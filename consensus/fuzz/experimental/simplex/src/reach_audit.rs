@@ -12,24 +12,45 @@
 //! admission of its fault profile on the runner's table (`admit_profile`,
 //! armed by [`fault_profile::run`]), the per-request handoff answers
 //! (`arm_per_request`) and the size plan. Then it records them with the
-//! runner's own recorder (`record_run_modes`).
+//! runner's own recorder (`record_run_modes`). The Twins, ByzzFuzz, floor and
+//! rollback runners record no mode label, so their decoders record none.
+//!
+//! The standard and BLS12-381 VRF audit targets also record the audit labels
+//! of a run ([`Exact`]) in both modes, in execute mode after the entry
+//! returns, and carry a joint profile ([`JOINTS`]): a run of either witnesses
+//! the cells of the Simplex mode space ([`SIMPLEX_MODES`]) it took, with its
+//! end-of-run oracles.
 
 use crate::{
-    Chaos, CodeCoverage, FuzzInput, N7AuditInput, SimplexCertificateMock,
-    SimplexCertificateMockAttributable, Standard, chaos, compound, fuzz_cert_mock, fuzz_n7_audit,
-    inputs::{ChaosInput, ClogInput, CompoundInput, SlowInput, clogged, enveloped, slowed},
-    invariants::{OPTIMISTIC_VOTE, PROGRESS_GAPS_JUDGED},
+    Byzzfuzz, Chaos, CodeCoverage, FloorFuzzInput, FuzzInput, N7AuditInput,
+    SimplexBls12381ThresholdVrf, SimplexCertificateMock, SimplexCertificateMockAttributable,
+    Standard, TwinsMutator, chaos, compound, fuzz, fuzz_audit_with, fuzz_cert_mock,
+    fuzz_floor_audit, fuzz_n7_audit, gray,
+    inputs::{
+        CampaignInput, ChaosInput, ClogInput, CompoundInput, SlowInput, TwinsMutatorInput,
+        VrfAuditInput, VrfChaosInput, clogged, enveloped, slowed,
+    },
+    invariants::{EARLY_HANDOFF_VOTE, OPTIMISTIC_VOTE, PROGRESS_GAPS_JUDGED},
+    rollback,
+};
+use commonware_consensus::{
+    simplex::elector::{Config as ElectorConfig, Elector, Mode as ElectorMode},
+    types::{TermLength, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
     block_relay::{HANDOFF_STAGE, HANDOFF_VOTE},
     fault_profile::{self, ProfileRunner},
     framing::{FramedInput, catalog},
+    gray_failure::{self, GrayFailureInput},
+    mode_liveness::ElectorKind,
     reach::{
-        RequiredProfile,
-        audit::Target,
+        AxisValue, Exclusion, ExtraCell, JointAxis, JointProfile, RequiredProfile,
+        audit::{Joint, Target},
         decode_input,
-        labels::{fault, mode, oracle},
+        labels::{audit as exact, fault, mode, oracle},
+        record_audit_modes,
     },
+    rollback::RollbackInput,
     simplex::Simplex,
     sizes,
 };
@@ -172,6 +193,435 @@ const CHAOS_DECODE: &[&str] = &[
 /// The runtime labels of the chaos target.
 const CHAOS_EXECUTE: &[&str] = &[oracle::SAFETY_MEASURED, oracle::LIVENESS_CHECKED];
 
+/// The decode-time labels of the BLS12-381 VRF audit target.
+const VRF_AUDIT_DECODE: &[&str] = &[
+    mode::N4,
+    mode::F0,
+    mode::F1,
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::PARTITION_CONNECTED,
+    mode::PARTITION_STATIC,
+    mode::PARTITION_ADAPTIVE,
+    mode::DEGRADED_ACTIVE,
+    mode::WITHHOLD_ACTIVE,
+    exact::ELECTOR_DYNAMIC,
+];
+
+/// The runtime labels of the BLS12-381 VRF audit target.
+const VRF_AUDIT_EXECUTE: &[&str] = &[
+    oracle::SAFETY_MEASURED,
+    oracle::LIVENESS_CHECKED,
+    oracle::LIVENESS_SAFETY_ONLY,
+];
+
+/// The decode-time labels of the BLS12-381 VRF chaos target.
+const VRF_CHAOS_DECODE: &[&str] = &[
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::FORWARDING_DISABLED,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::FORWARDING_SILENT_LEADER,
+    mode::SIZES_ARMED,
+    mode::REPORTING_NON_SOLO,
+];
+
+/// The decode-time labels of the gray-failure target: those of the
+/// committees and terms it decodes, under its armed plan.
+const GRAY_DECODE: &[&str] = &[
+    mode::N4,
+    mode::N5,
+    mode::N6,
+    mode::N7,
+    mode::TERM_1,
+    mode::TERM_MULTI,
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    fault::GRAY_FAILURE_ACTIVE,
+];
+
+/// The runtime labels of the floor and gray-failure targets.
+const PROGRESS_EXECUTE: &[&str] = &[oracle::SAFETY_MEASURED, oracle::LIVENESS_CHECKED];
+
+/// The runtime labels of the Twins mutator target, whose runner records its
+/// liveness verdict and no end-of-run safety label.
+const TWINS_EXECUTE: &[&str] = &[oracle::LIVENESS_CHECKED, oracle::LIVENESS_SAFETY_ONLY];
+
+/// The runtime labels of the ByzzFuzz target, whose runner records no oracle
+/// label: the runtime events of its handoffs and optimistic votes.
+const BYZZFUZZ_EXECUTE: &[&str] = &[HANDOFF_STAGE, HANDOFF_VOTE, OPTIMISTIC_VOTE];
+
+/// The runtime labels of the rollback target, whose runner records no oracle
+/// label.
+const ROLLBACK_EXECUTE: &[&str] = &[OPTIMISTIC_VOTE];
+
+/// No label: the Twins, ByzzFuzz, floor and rollback runners record no mode
+/// label before their runs.
+const NONE: &[&str] = &[];
+
+/// The values the audit labels name for a run ([`labels::audit`]): its
+/// effective term length, its lookahead and the kind of its elector.
+///
+/// [`labels::audit`]: commonware_consensus_fuzz_core::reach::labels::audit
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Exact {
+    pub term_length: TermLength,
+    pub optimistic_views: ViewDelta,
+    pub elector: ElectorKind,
+}
+
+impl Exact {
+    /// The values of a run of `input` under the scheme `P`.
+    pub fn of<P: Simplex>(input: &FuzzInput) -> Self {
+        Self {
+            term_length: P::effective_term_length(input.term_length),
+            optimistic_views: input.optimistic_views,
+            elector: elector_kind::<P>(),
+        }
+    }
+
+    /// Records the audit labels of the values ([`record_audit_modes`]).
+    pub fn record(self) {
+        record_audit_modes(self.term_length, self.optimistic_views, self.elector);
+    }
+}
+
+/// Dynamic for an elector that elects from the certificate that unlocks a
+/// view (its mode has no early leader, as the threshold VRF's `Random`), so
+/// consensus never pipelines its handoffs; cyclic otherwise, as every
+/// scheduled elector of these harnesses is a round robin.
+pub fn elector_kind<P: Simplex>() -> ElectorKind {
+    let early = <<<P::Elector as ElectorConfig<P::Scheme>>::Elector as Elector<P::Scheme>>::Mode as ElectorMode>::early::<()>();
+    if early.is_some() {
+        ElectorKind::Cyclic
+    } else {
+        ElectorKind::Dynamic
+    }
+}
+
+/// A value that holds when a run reached every label of `all`.
+const fn when(name: &'static str, all: &'static [&'static str]) -> AxisValue {
+    AxisValue {
+        name,
+        all,
+        any: &[],
+        none: &[],
+        safety_only: false,
+    }
+}
+
+/// A value of a run-wide setting that a heterogeneous plan varies per node
+/// (the lookahead, the handoff, the knobs): it holds on no run of such a plan
+/// ([`fault::HETERO_ACTIVE`]).
+const fn run_wide(name: &'static str, all: &'static [&'static str]) -> AxisValue {
+    AxisValue {
+        none: &[fault::HETERO_ACTIVE],
+        ..when(name, all)
+    }
+}
+
+/// A handoff value: the honest applications decide `label` themselves, so
+/// a run whose handoff requests are answered one by one
+/// ([`mode::HANDOFF_PER_REQUEST`]) takes no handoff value, nor does a run
+/// whose heterogeneous plan varies it.
+const fn handoff(name: &'static str, label: &'static [&'static str]) -> AxisValue {
+    AxisValue {
+        none: &[mode::HANDOFF_PER_REQUEST, fault::HETERO_ACTIVE],
+        ..when(name, label)
+    }
+}
+
+/// The labels a value of the fault schedule excludes: a channel cut (the
+/// first two, which [`PARTITION_THEN_HEAL`] and [`PERSISTENT_CUT`] narrow),
+/// then every fault family beside the partition, the channel cut and the
+/// knobs, so a run with another network, node, storage, heterogeneous or
+/// Byzantine fault takes no fault-schedule value. A withheld block makes a
+/// run safety-only, as an aggressive heterogeneous plan can.
+const CONNECTED_EXCLUDES: &[&str] = &[
+    fault::CHANNEL_CUT_TEMP,
+    fault::CHANNEL_CUT_PERSIST,
+    mode::DEGRADED_ACTIVE,
+    mode::WITHHOLD_ACTIVE,
+    mode::REJECT_CERT_ARMED,
+    fault::HETERO_ACTIVE,
+    fault::CLOG_ACTIVE,
+    fault::SLOW_ACTIVE,
+    fault::CRASH_ACTIVE,
+    fault::TORN_CRASH_ACTIVE,
+    fault::CONGESTION_TEMP,
+    fault::CONGESTION_PERSIST,
+    fault::UNCLOG_BURST,
+    fault::VERIFY_DELAY_ACTIVE,
+    fault::STORAGE_IO_ACTIVE,
+    fault::GRAY_FAILURE_ACTIVE,
+    fault::ROLLBACK_ACTIVE,
+];
+
+pub const TERM_1: AxisValue = when("term_1", &[exact::TERM_1]);
+pub const TERM_2: AxisValue = when("term_2", &[exact::TERM_2]);
+pub const TERM_3: AxisValue = when("term_3", &[exact::TERM_3]);
+pub const TERM_4: AxisValue = when("term_4", &[exact::TERM_4]);
+pub const LOOKAHEAD_ZERO: AxisValue = run_wide("lookahead_zero", &[mode::LOOKAHEAD_ZERO]);
+pub const LOOKAHEAD_INSIDE: AxisValue = run_wide("lookahead_inside", &[mode::LOOKAHEAD_INSIDE]);
+pub const LOOKAHEAD_BOUNDARY: AxisValue =
+    run_wide("lookahead_boundary", &[mode::LOOKAHEAD_BOUNDARY]);
+pub const LOOKAHEAD_ABOVE: AxisValue = run_wide("lookahead_above", &[mode::LOOKAHEAD_ABOVE]);
+pub const LOOKAHEAD_2: AxisValue = run_wide("lookahead_2", &[exact::LOOKAHEAD_2]);
+pub const LOOKAHEAD_3: AxisValue = run_wide("lookahead_3", &[exact::LOOKAHEAD_3]);
+pub const HANDOFF_WAIT: AxisValue = handoff("handoff_wait", &[mode::HANDOFF_WAIT]);
+pub const HANDOFF_STAGE_MODE: AxisValue = handoff("handoff_stage", &[mode::HANDOFF_STAGE]);
+pub const HANDOFF_VOTE_MODE: AxisValue = handoff("handoff_vote", &[mode::HANDOFF_VOTE]);
+pub const ELECTOR_CYCLIC: AxisValue = when("elector_cyclic", &[exact::ELECTOR_CYCLIC]);
+pub const ELECTOR_DYNAMIC: AxisValue = when("elector_dynamic", &[exact::ELECTOR_DYNAMIC]);
+/// No partition, no channel cut and no other fault family.
+pub const CONNECTED: AxisValue = AxisValue {
+    none: CONNECTED_EXCLUDES,
+    ..when("connected", &[mode::PARTITION_CONNECTED])
+};
+/// A static or adaptive partition, which heals at GST, no persistent channel
+/// cut and no other fault family.
+pub const PARTITION_THEN_HEAL: AxisValue = AxisValue {
+    name: "partition_then_heal",
+    all: &[],
+    any: &[mode::PARTITION_STATIC, mode::PARTITION_ADAPTIVE],
+    none: CONNECTED_EXCLUDES.split_at(1).1,
+    safety_only: false,
+};
+/// A channel cut that outlasts GST, and no other fault family: the run checks
+/// safety only.
+pub const PERSISTENT_CUT: AxisValue = AxisValue {
+    none: CONNECTED_EXCLUDES.split_at(2).1,
+    safety_only: true,
+    ..when("persistent_cut", &[fault::CHANNEL_CUT_PERSIST])
+};
+pub const KNOBS_DEFAULT: AxisValue = AxisValue {
+    none: &[
+        fault::KNOBS_SAFE,
+        fault::KNOBS_AGGRESSIVE,
+        fault::HETERO_ACTIVE,
+    ],
+    ..when("knobs_default", &[])
+};
+pub const KNOBS_LIVENESS_SAFE: AxisValue = run_wide("knobs_liveness_safe", &[fault::KNOBS_SAFE]);
+/// An aggressive engine knob: the run checks safety only.
+pub const KNOBS_AGGRESSIVE: AxisValue = AxisValue {
+    safety_only: true,
+    ..run_wide("knobs_aggressive", &[fault::KNOBS_AGGRESSIVE])
+};
+
+const NO_LOOKAHEAD: &str = "a single-view term has no lookahead";
+const SINGLE_VIEW: &str = "a dynamic elector runs single-view terms";
+const NO_DYNAMIC_LOOKAHEAD: &str = "a dynamic elector runs single-view terms, with no lookahead";
+const NO_PIPELINE: &str = "a dynamic elector never pipelines a handoff";
+const NO_VRF_KNOBS: &str = "not decodable on this base: no VRF catalog carries knobs";
+const NO_VRF_CUT: &str = "not decodable on this base: no VRF catalog carries a channel cut";
+
+const fn exclusion(first: &AxisValue, second: &AxisValue, reason: &'static str) -> Exclusion {
+    Exclusion {
+        first: first.name,
+        second: second.name,
+        reason,
+    }
+}
+
+/// The lookahead classes a single-view term cannot take.
+const SINGLE_VIEW_EXCLUSIONS: &[Exclusion] = &[
+    exclusion(&TERM_1, &LOOKAHEAD_INSIDE, NO_LOOKAHEAD),
+    exclusion(&TERM_1, &LOOKAHEAD_BOUNDARY, NO_LOOKAHEAD),
+    exclusion(&TERM_1, &LOOKAHEAD_ABOVE, NO_LOOKAHEAD),
+];
+
+/// [`SINGLE_VIEW_EXCLUSIONS`] and every value a dynamic elector cannot take.
+const SIMPLEX_EXCLUSIONS: &[Exclusion] = &[
+    exclusion(&TERM_1, &LOOKAHEAD_INSIDE, NO_LOOKAHEAD),
+    exclusion(&TERM_1, &LOOKAHEAD_BOUNDARY, NO_LOOKAHEAD),
+    exclusion(&TERM_1, &LOOKAHEAD_ABOVE, NO_LOOKAHEAD),
+    exclusion(&TERM_2, &ELECTOR_DYNAMIC, SINGLE_VIEW),
+    exclusion(&TERM_4, &ELECTOR_DYNAMIC, SINGLE_VIEW),
+    exclusion(&LOOKAHEAD_INSIDE, &ELECTOR_DYNAMIC, NO_DYNAMIC_LOOKAHEAD),
+    exclusion(&LOOKAHEAD_BOUNDARY, &ELECTOR_DYNAMIC, NO_DYNAMIC_LOOKAHEAD),
+    exclusion(&LOOKAHEAD_ABOVE, &ELECTOR_DYNAMIC, NO_DYNAMIC_LOOKAHEAD),
+    exclusion(&HANDOFF_STAGE_MODE, &ELECTOR_DYNAMIC, NO_PIPELINE),
+    exclusion(&HANDOFF_VOTE_MODE, &ELECTOR_DYNAMIC, NO_PIPELINE),
+    exclusion(&ELECTOR_DYNAMIC, &PERSISTENT_CUT, NO_VRF_CUT),
+    exclusion(&ELECTOR_DYNAMIC, &KNOBS_LIVENESS_SAFE, NO_VRF_KNOBS),
+    exclusion(&ELECTOR_DYNAMIC, &KNOBS_AGGRESSIVE, NO_VRF_KNOBS),
+];
+
+/// The handoffs at both edges of a three-view term: a vote handoff with the
+/// lookahead one view short of the term, and a staged one with the lookahead
+/// at the term. A witness of the first also cast an early handoff vote (an
+/// honest leader's notarize at a term start before it entered the view); one
+/// of the second had an honest application stage a block for a handoff
+/// request, the only runtime label a staged handoff records.
+const TRIPLES: &[ExtraCell] = &[
+    ExtraCell {
+        values: &[TERM_3, LOOKAHEAD_2, HANDOFF_VOTE_MODE],
+        events: &[EARLY_HANDOFF_VOTE],
+    },
+    ExtraCell {
+        values: &[TERM_3, LOOKAHEAD_3, HANDOFF_STAGE_MODE],
+        events: &[HANDOFF_STAGE],
+    },
+];
+
+/// A witness of a cell of liveness-checked values ran the end-of-run safety
+/// checks and checked progress: the standard runner checks progress on every
+/// run its mode table admits ([`mode_liveness::evaluate`]) and fails a run
+/// that stalls.
+///
+/// [`mode_liveness::evaluate`]: commonware_consensus_fuzz_core::mode_liveness::evaluate
+const WITNESS: &[&str] = &[oracle::SAFETY_MEASURED, oracle::LIVENESS_CHECKED];
+
+/// A witness of a cell with a safety-only value ([`PERSISTENT_CUT`],
+/// [`KNOBS_AGGRESSIVE`]) ran the end-of-run safety checks under a safety-only
+/// heal.
+const SAFETY_ONLY_WITNESS: &[&str] = &[oracle::SAFETY_MEASURED, oracle::LIVENESS_SAFETY_ONLY];
+
+/// The runs of each cell by liveness verdict; those whose honest
+/// applications answered a handoff request with `Stage` or `Vote`
+/// ([`HANDOFF_STAGE`], [`HANDOFF_VOTE`]: the application's answer, which a
+/// cancelled request or a certified parent leaves without a vote); and those
+/// whose honest nodes cast an early handoff vote or an optimistic vote
+/// ([`EARLY_HANDOFF_VOTE`], [`OPTIMISTIC_VOTE`]: the node's own notarize
+/// ahead of its parent's certification).
+const SHOWN: &[&str] = &[
+    oracle::LIVENESS_CHECKED,
+    oracle::LIVENESS_SAFETY_ONLY,
+    HANDOFF_STAGE,
+    HANDOFF_VOTE,
+    EARLY_HANDOFF_VOTE,
+    OPTIMISTIC_VOTE,
+];
+
+const TERM: JointAxis = JointAxis {
+    name: "term",
+    values: &[TERM_1, TERM_2, TERM_4],
+};
+const LOOKAHEAD: JointAxis = JointAxis {
+    name: "lookahead",
+    values: &[
+        LOOKAHEAD_ZERO,
+        LOOKAHEAD_INSIDE,
+        LOOKAHEAD_BOUNDARY,
+        LOOKAHEAD_ABOVE,
+    ],
+};
+const HANDOFF: JointAxis = JointAxis {
+    name: "handoff",
+    values: &[HANDOFF_WAIT, HANDOFF_STAGE_MODE, HANDOFF_VOTE_MODE],
+};
+const FAULT_SCHEDULE: JointAxis = JointAxis {
+    name: "fault_schedule",
+    values: &[CONNECTED, PARTITION_THEN_HEAL, PERSISTENT_CUT],
+};
+const KNOBS: JointAxis = JointAxis {
+    name: "knobs",
+    values: &[KNOBS_DEFAULT, KNOBS_LIVENESS_SAFE, KNOBS_AGGRESSIVE],
+};
+
+/// The valid Simplex mode space: term lengths 1, 2 and 4, the lookahead
+/// classes, the handoffs, the cyclic and the dynamic elector, a connected
+/// network, a partition that heals and a persistent channel cut, and the knob
+/// classes. A single-view term has no lookahead, and a dynamic elector runs
+/// single-view terms that never pipeline a handoff; no VRF target decodes
+/// knobs or a channel cut. A persistent cut and an aggressive knob make a run
+/// safety-only, so their cells take safety-only witnesses and every other cell
+/// a run that checked progress. The two three-view handoff cells complete it.
+pub static SIMPLEX_MODES: JointProfile = JointProfile {
+    name: "simplex_modes",
+    axes: &[
+        TERM,
+        LOOKAHEAD,
+        HANDOFF,
+        JointAxis {
+            name: "elector",
+            values: &[ELECTOR_CYCLIC, ELECTOR_DYNAMIC],
+        },
+        FAULT_SCHEDULE,
+        KNOBS,
+    ],
+    excluded: SIMPLEX_EXCLUSIONS,
+    extra: TRIPLES,
+    oracle: WITNESS,
+    safety_only_oracle: SAFETY_ONLY_WITNESS,
+    shown: SHOWN,
+};
+
+/// The cells of [`SIMPLEX_MODES`] with the cyclic elector: those of the
+/// standard target.
+pub static CYCLIC_MODES: JointProfile = JointProfile {
+    name: "simplex_modes_cyclic",
+    axes: &[
+        TERM,
+        LOOKAHEAD,
+        HANDOFF,
+        JointAxis {
+            name: "elector",
+            values: &[ELECTOR_CYCLIC],
+        },
+        FAULT_SCHEDULE,
+        KNOBS,
+    ],
+    excluded: SINGLE_VIEW_EXCLUSIONS,
+    extra: TRIPLES,
+    oracle: WITNESS,
+    safety_only_oracle: SAFETY_ONLY_WITNESS,
+    shown: SHOWN,
+};
+
+/// The cells of [`SIMPLEX_MODES`] with the dynamic elector: those of the
+/// BLS12-381 VRF audit target.
+pub static DYNAMIC_MODES: JointProfile = JointProfile {
+    name: "simplex_modes_dynamic",
+    axes: &[
+        JointAxis {
+            name: "term",
+            values: &[TERM_1],
+        },
+        JointAxis {
+            name: "lookahead",
+            values: &[LOOKAHEAD_ZERO],
+        },
+        JointAxis {
+            name: "handoff",
+            values: &[HANDOFF_WAIT],
+        },
+        JointAxis {
+            name: "elector",
+            values: &[ELECTOR_DYNAMIC],
+        },
+        JointAxis {
+            name: "fault_schedule",
+            values: &[CONNECTED, PARTITION_THEN_HEAL],
+        },
+        JointAxis {
+            name: "knobs",
+            values: &[KNOBS_DEFAULT],
+        },
+    ],
+    excluded: &[],
+    extra: &[],
+    oracle: WITNESS,
+    safety_only_oracle: SAFETY_ONLY_WITNESS,
+    shown: SHOWN,
+};
+
+/// The joint profile of each target that has one, for `--joint`.
+pub const JOINTS: [Joint; 2] = [
+    Joint {
+        target: "exp_simplex_cert_mock",
+        profile: &CYCLIC_MODES,
+    },
+    Joint {
+        target: "exp_simplex_bls12381_vrf_audit",
+        profile: &DYNAMIC_MODES,
+    },
+];
+
 /// Records the modes of a standard run of `input` under the scheme `P`, with
 /// its fault profile admitted on `runner`'s table and armed, and its
 /// per-request handoff answers armed, as its runner arms them.
@@ -189,11 +639,46 @@ fn arm_sizes(input: &FuzzInput) -> Option<sizes::SizesGuard> {
     input.sizes_enable.then(|| sizes::arm(input.runtime_tape()))
 }
 
-/// The decode-time labels of a standard input. Both certificate mocks the
-/// target draws between run the same terms.
+/// The decode-time labels of a standard input, and its audit labels. Both
+/// certificate mocks the target draws between run the same terms under a
+/// round robin.
 fn decode_standard(data: &[u8]) {
     if let Some(input) = decode_input::<FuzzInput>(data) {
+        let exact = Exact::of::<SimplexCertificateMock>(&input);
         record_standard::<SimplexCertificateMock>(input, ProfileRunner::Standard);
+        exact.record();
+    }
+}
+
+/// Runs a standard input through its entry, then records its audit labels.
+fn execute_standard(data: &[u8]) {
+    if let Some(input) = decode_input::<FuzzInput>(data) {
+        let exact = Exact::of::<SimplexCertificateMock>(&input);
+        fuzz_cert_mock::<Standard, CodeCoverage>(input);
+        exact.record();
+    }
+}
+
+/// The decode-time labels of a BLS12-381 VRF audit input, on the audited
+/// runner's profile table, and its audit labels. The entry rejects no
+/// certification.
+fn decode_vrf_audit(data: &[u8]) {
+    if let Some(input) = decode_input::<VrfAuditInput>(data) {
+        let input = input.into_fuzz_input();
+        let exact = Exact::of::<SimplexBls12381ThresholdVrf>(&input);
+        record_standard::<SimplexBls12381ThresholdVrf>(input, ProfileRunner::N7Audit);
+        exact.record();
+    }
+}
+
+/// Runs a BLS12-381 VRF audit input through its entry, then records its audit
+/// labels.
+fn execute_vrf_audit(data: &[u8]) {
+    if let Some(input) = decode_input::<VrfAuditInput>(data) {
+        let input = input.into_fuzz_input();
+        let exact = Exact::of::<SimplexBls12381ThresholdVrf>(&input);
+        fuzz_audit_with::<SimplexBls12381ThresholdVrf>(input, false);
+        exact.record();
     }
 }
 
@@ -228,26 +713,45 @@ fn decode_compound(data: &[u8]) {
     }
 }
 
-/// The decode-time labels of a chaos input, whose episode arms no per-request
-/// handoff answers.
+/// Records the modes of a chaos episode of `input` under the scheme `P`,
+/// whose episode arms no per-request handoff answers.
+fn record_chaos<P: Simplex>(mut input: FuzzInput) {
+    chaos::runner::pin_input(&mut input);
+    let steps = chaos::runner::episode_steps(&input);
+    let (admitted, budget) = chaos::runner::admit_profile(&mut input, steps);
+    fault_profile::run(admitted, budget, || {
+        let _sizes = arm_sizes(&input);
+        crate::record_run_modes(&input, P::effective_term_length(input.term_length));
+    });
+}
+
+/// The decode-time labels of a chaos input.
 fn decode_chaos(data: &[u8]) {
     if let Some(input) = decode_input::<ChaosInput>(data) {
-        let mut input = input.into_fuzz_input();
-        chaos::runner::pin_input(&mut input);
-        let steps = chaos::runner::episode_steps(&input);
-        let (admitted, budget) = chaos::runner::admit_profile(&mut input, steps);
-        fault_profile::run(admitted, budget, || {
-            let _sizes = arm_sizes(&input);
-            crate::record_run_modes(
-                &input,
-                SimplexCertificateMock::effective_term_length(input.term_length),
-            );
+        record_chaos::<SimplexCertificateMock>(input.into_fuzz_input());
+    }
+}
+
+/// The decode-time labels of a BLS12-381 VRF chaos input.
+fn decode_vrf_chaos(data: &[u8]) {
+    if let Some(input) = decode_input::<VrfChaosInput>(data) {
+        record_chaos::<SimplexBls12381ThresholdVrf>(input.into_fuzz_input());
+    }
+}
+
+/// The decode-time labels of a gray-failure input: its standard run's modes
+/// under its armed plan.
+fn decode_gray(data: &[u8]) {
+    if let Some(input) = decode_input::<GrayFailureInput>(data) {
+        let (run, plan) = gray::decode(&input);
+        gray_failure::run(plan, || {
+            record_standard::<SimplexCertificateMock>(run, ProfileRunner::Standard);
         });
     }
 }
 
 /// Every target the Simplex `reach_audit` tool knows.
-pub const TARGETS: [Target; 6] = [
+pub const TARGETS: [Target; 13] = [
     Target {
         profile: RequiredProfile {
             target: "exp_simplex_cert_mock_attributable_n7_audit",
@@ -270,11 +774,7 @@ pub const TARGETS: [Target; 6] = [
             execute_required: STANDARD_EXECUTE,
         },
         decode: decode_standard,
-        execute: |data| {
-            if let Some(input) = decode_input(data) {
-                fuzz_cert_mock::<Standard, CodeCoverage>(input);
-            }
-        },
+        execute: execute_standard,
     },
     Target {
         profile: RequiredProfile {
@@ -332,6 +832,108 @@ pub const TARGETS: [Target; 6] = [
             }
         },
     },
+    Target {
+        profile: RequiredProfile {
+            target: "exp_simplex_bls12381_vrf_audit",
+            prefix_len: Some(VrfAuditInput::PREFIX_LEN),
+            decode_required: VRF_AUDIT_DECODE,
+            execute_required: VRF_AUDIT_EXECUTE,
+        },
+        decode: decode_vrf_audit,
+        execute: execute_vrf_audit,
+    },
+    Target {
+        profile: RequiredProfile {
+            target: "exp_simplex_bls12381_vrf_chaos",
+            prefix_len: Some(VrfChaosInput::PREFIX_LEN),
+            decode_required: VRF_CHAOS_DECODE,
+            execute_required: CHAOS_EXECUTE,
+        },
+        decode: decode_vrf_chaos,
+        execute: |data| {
+            if let Some(input) = decode_input::<VrfChaosInput>(data) {
+                fuzz::<SimplexBls12381ThresholdVrf, Chaos, CodeCoverage>(input.into_fuzz_input());
+            }
+        },
+    },
+    Target {
+        profile: RequiredProfile {
+            target: "exp_simplex_cert_mock_twins_mutator",
+            prefix_len: Some(TwinsMutatorInput::PREFIX_LEN),
+            decode_required: NONE,
+            execute_required: TWINS_EXECUTE,
+        },
+        decode: |data| {
+            let _ = decode_input::<TwinsMutatorInput>(data);
+        },
+        execute: |data| {
+            if let Some(input) = decode_input::<TwinsMutatorInput>(data) {
+                fuzz_cert_mock::<TwinsMutator, CodeCoverage>(input.into_fuzz_input());
+            }
+        },
+    },
+    Target {
+        profile: RequiredProfile {
+            target: "exp_simplex_cert_mock_byzzfuzz",
+            prefix_len: Some(CampaignInput::PREFIX_LEN),
+            decode_required: NONE,
+            execute_required: BYZZFUZZ_EXECUTE,
+        },
+        decode: |data| {
+            let _ = decode_input::<CampaignInput>(data);
+        },
+        execute: |data| {
+            if let Some(input) = decode_input::<CampaignInput>(data) {
+                fuzz_cert_mock::<Byzzfuzz, CodeCoverage>(input.into_fuzz_input());
+            }
+        },
+    },
+    Target {
+        profile: RequiredProfile {
+            target: "exp_simplex_cert_mock_floor_audit",
+            prefix_len: None,
+            decode_required: NONE,
+            execute_required: PROGRESS_EXECUTE,
+        },
+        decode: |data| {
+            let _ = decode_input::<FloorFuzzInput>(data);
+        },
+        execute: |data| {
+            if let Some(input) = decode_input(data) {
+                fuzz_floor_audit::<SimplexCertificateMockAttributable>(input);
+            }
+        },
+    },
+    Target {
+        profile: RequiredProfile {
+            target: "exp_simplex_cert_mock_gray_failure",
+            prefix_len: None,
+            decode_required: GRAY_DECODE,
+            execute_required: PROGRESS_EXECUTE,
+        },
+        decode: decode_gray,
+        execute: |data| {
+            if let Some(input) = decode_input(data) {
+                gray::fuzz::<SimplexCertificateMock>(input);
+            }
+        },
+    },
+    Target {
+        profile: RequiredProfile {
+            target: "exp_simplex_cert_mock_rollback",
+            prefix_len: None,
+            decode_required: NONE,
+            execute_required: ROLLBACK_EXECUTE,
+        },
+        decode: |data| {
+            let _ = decode_input::<RollbackInput>(data);
+        },
+        execute: |data| {
+            if let Some(input) = decode_input(data) {
+                rollback::fuzz::<SimplexCertificateMock>(input);
+            }
+        },
+    },
 ];
 
 #[cfg(test)]
@@ -341,15 +943,16 @@ mod tests {
         channel_cut::ChannelCutExt,
         congestion::CongestionExt,
         extensions::{
-            BaseExt, ClogExt, CompoundExt, CoreProfile, NetworkExt, RejectCertExt, SlowExt,
-            StandardN4, StandardN7, StrategyExt, TermExt, WithholdExt,
+            BaseExt, ClogExt, CompoundExt, CoreProfile, LowCapVrfN4, NetworkExt, RejectCertExt,
+            SlowExt, StandardN4, StandardN7, StrategyExt, TermExt, WithholdExt,
         },
         fault_envelope::PLAN_SLOT_BYTES,
         fault_profile::{FaultProfileExt, Profile},
         framing::{ConfigTuple, MIN_TAPE_LEN, PlanExtension, SlottedFramedInput},
         hetero::HeteroExt,
         knobs::KnobsExt,
-        reach::{CampaignReport, audit},
+        reach::{CampaignReport, JointWitnesses, audit},
+        seed_gen::DEFAULT_COUNT,
         storage_io::StorageIoExt,
     };
     use std::{collections::BTreeSet, fs, marker::PhantomData, path::PathBuf};
@@ -514,6 +1117,16 @@ mod tests {
     /// fault, and seven correct nodes; no quiet pair.
     const N7_CONFIGURATIONS: &[u8] = &[0, 10, 11, 12, 14];
 
+    /// Four nodes with one fault and four correct nodes.
+    const VRF_CONFIGURATIONS: &[u8] = &[0, 14];
+
+    /// The bytes of an unframed input: every byte steps through its values.
+    fn raw(i: usize) -> Vec<u8> {
+        (0..160)
+            .map(|byte| u8::try_from((i * 31 + byte * 7) % 256).expect("a byte"))
+            .collect()
+    }
+
     /// The structured batch of `target`.
     fn batch(name: &str) -> Vec<Vec<u8>> {
         (0..BATCH)
@@ -574,6 +1187,35 @@ mod tests {
                     tape: tape(i),
                 }
                 .encode(),
+                "exp_simplex_bls12381_vrf_audit" => FramedInput {
+                    extensions: (
+                        base::<LowCapVrfN4>(i),
+                        term(i),
+                        network::<LowCapVrfN4>(i, VRF_CONFIGURATIONS),
+                        strategy(i),
+                        withhold(i),
+                    ),
+                    tape: tape(i),
+                }
+                .encode(),
+                "exp_simplex_bls12381_vrf_chaos" => FramedInput {
+                    extensions: (base::<LowCapVrfN4>(i), term(i)),
+                    tape: tape(i),
+                }
+                .encode(),
+                "exp_simplex_cert_mock_twins_mutator" => FramedInput {
+                    extensions: (base::<StandardN4>(i), term(i), strategy(i)),
+                    tape: tape(i),
+                }
+                .encode(),
+                "exp_simplex_cert_mock_byzzfuzz" => FramedInput {
+                    extensions: (base::<StandardN4>(i), term(i)),
+                    tape: tape(i),
+                }
+                .encode(),
+                "exp_simplex_cert_mock_floor_audit"
+                | "exp_simplex_cert_mock_gray_failure"
+                | "exp_simplex_cert_mock_rollback" => raw(i),
                 other => panic!("no batch for {other}"),
             })
             .collect()
@@ -624,7 +1266,11 @@ mod tests {
 
     /// The empty input decodes to the mild defaults: four nodes (seven for the
     /// seven-node audit) under single-view terms that wait for certification,
-    /// with nothing armed. The gate names every other required label.
+    /// with nothing armed; the BLS12-381 VRF audit target runs one fault on
+    /// a connected network under its dynamic elector, and both VRF targets
+    /// forward nothing. The gate names every other required label. The
+    /// gray-failure target draws the term and the handoff of every input from
+    /// its stream, and four honest validators for the empty input.
     #[test]
     fn the_empty_input_misses_every_label_beyond_the_mild_defaults() {
         let standard_missing: Vec<&str> = STANDARD_DECODE
@@ -637,10 +1283,37 @@ mod tests {
             missing.extend_from_slice(extra);
             missing
         };
-        let cases: [(&str, Vec<&str>); 6] = [
+        let except = |labels: &[&'static str], reached: &[&str]| -> Vec<&'static str> {
+            labels
+                .iter()
+                .copied()
+                .filter(|label| !reached.contains(label))
+                .collect()
+        };
+        let cases: [(&str, Vec<&str>); 8] = [
             (
                 "exp_simplex_cert_mock_attributable_n7_audit",
                 N7_DECODE[1..].to_vec(),
+            ),
+            (
+                "exp_simplex_bls12381_vrf_audit",
+                except(
+                    VRF_AUDIT_DECODE,
+                    &[
+                        mode::N4,
+                        mode::F1,
+                        mode::HANDOFF_WAIT,
+                        mode::PARTITION_CONNECTED,
+                        exact::ELECTOR_DYNAMIC,
+                    ],
+                ),
+            ),
+            (
+                "exp_simplex_bls12381_vrf_chaos",
+                except(
+                    VRF_CHAOS_DECODE,
+                    &[mode::HANDOFF_WAIT, mode::FORWARDING_DISABLED],
+                ),
             ),
             ("exp_simplex_cert_mock", standard_missing.clone()),
             ("exp_simplex_cert_mock_clog", with(&[fault::CLOG_ACTIVE])),
@@ -670,6 +1343,22 @@ mod tests {
         .missing(N7_DECODE);
         assert!(n7.contains(&mode::REJECT_CERT_ARMED));
         assert!(n7.contains(&mode::WITHHOLD_ACTIVE));
+        let gray = target("exp_simplex_cert_mock_gray_failure");
+        let report = decode_report(gray, &[Vec::new()]);
+        assert_eq!(report.empty_inputs, 1);
+        let reached = |labels: &[&str]| {
+            labels
+                .iter()
+                .filter(|label| report.runs_reached.contains_key(**label))
+                .count()
+        };
+        assert_eq!(reached(&[mode::N4]), 1);
+        assert_eq!(reached(&[mode::N5, mode::N6, mode::N7]), 0);
+        assert_eq!(reached(&[mode::TERM_1, mode::TERM_MULTI]), 1);
+        assert_eq!(
+            reached(&[mode::HANDOFF_WAIT, mode::HANDOFF_STAGE, mode::HANDOFF_VOTE]),
+            1
+        );
     }
 
     /// Writes `inputs` into a fresh directory named for `name`.
@@ -840,6 +1529,241 @@ mod tests {
         );
         for label in [fault::ROLLBACK_ACTIVE, fault::CLOG_ACTIVE] {
             assert!(decoded.contains_key(label), "{label}: {decoded:?}");
+        }
+    }
+
+    /// The valid cells of `profile`, each as the sorted names of its values.
+    fn valid_cells(profile: &'static JointProfile) -> BTreeSet<Vec<&'static str>> {
+        JointWitnesses::new(profile)
+            .cells()
+            .into_iter()
+            .filter(|cell| cell.excluded.is_none())
+            .map(|cell| {
+                let mut values = cell.values;
+                values.sort_unstable();
+                values
+            })
+            .collect()
+    }
+
+    /// The profiles are well formed, the standard and VRF audit profiles
+    /// together have the valid cells of the Simplex mode space, and each joint
+    /// names a profiled target.
+    #[test]
+    fn the_target_profiles_split_the_simplex_modes() {
+        for profile in [&SIMPLEX_MODES, &CYCLIC_MODES, &DYNAMIC_MODES] {
+            assert_eq!(profile.validate(), Ok(()), "{}", profile.name);
+        }
+        let union: BTreeSet<_> = valid_cells(&CYCLIC_MODES)
+            .union(&valid_cells(&DYNAMIC_MODES))
+            .cloned()
+            .collect();
+        assert_eq!(valid_cells(&SIMPLEX_MODES), union);
+        for joint in &JOINTS {
+            assert!(
+                TARGETS
+                    .iter()
+                    .any(|target| target.profile.target == joint.target),
+                "{}",
+                joint.target
+            );
+        }
+    }
+
+    /// A value of the fault schedule holds on no run with another fault
+    /// family, and a partition that heals on no run with a persistent cut; a
+    /// value of the lookahead, the handoff or the knobs holds on no run of a
+    /// heterogeneous plan. The persistent cut and the aggressive knob are the
+    /// safety-only values.
+    #[test]
+    fn the_axis_values_hold_on_no_compound_run() {
+        let holds =
+            |value: &AxisValue, labels: &[&str]| value.holds(|label| labels.contains(&label));
+        let schedules = [
+            (&CONNECTED, mode::PARTITION_CONNECTED),
+            (&PARTITION_THEN_HEAL, mode::PARTITION_STATIC),
+            (&PARTITION_THEN_HEAL, mode::PARTITION_ADAPTIVE),
+            (&PERSISTENT_CUT, fault::CHANNEL_CUT_PERSIST),
+        ];
+        for (value, label) in schedules {
+            assert!(holds(value, &[label]), "{}", value.name);
+            for other in [
+                mode::DEGRADED_ACTIVE,
+                mode::WITHHOLD_ACTIVE,
+                mode::REJECT_CERT_ARMED,
+                fault::HETERO_ACTIVE,
+                fault::CONGESTION_TEMP,
+                fault::CONGESTION_PERSIST,
+                fault::CLOG_ACTIVE,
+                fault::SLOW_ACTIVE,
+                fault::CRASH_ACTIVE,
+                fault::STORAGE_IO_ACTIVE,
+                fault::GRAY_FAILURE_ACTIVE,
+                fault::ROLLBACK_ACTIVE,
+            ] {
+                assert!(
+                    !holds(value, &[label, other]),
+                    "{} with {other}",
+                    value.name
+                );
+            }
+        }
+        assert!(!holds(
+            &CONNECTED,
+            &[mode::PARTITION_CONNECTED, fault::CHANNEL_CUT_TEMP]
+        ));
+        assert!(!holds(
+            &PARTITION_THEN_HEAL,
+            &[mode::PARTITION_STATIC, fault::CHANNEL_CUT_PERSIST]
+        ));
+        assert!(holds(
+            &PARTITION_THEN_HEAL,
+            &[mode::PARTITION_STATIC, fault::CHANNEL_CUT_TEMP]
+        ));
+        for value in [
+            LOOKAHEAD_ZERO,
+            LOOKAHEAD_INSIDE,
+            LOOKAHEAD_BOUNDARY,
+            LOOKAHEAD_ABOVE,
+            LOOKAHEAD_2,
+            LOOKAHEAD_3,
+            HANDOFF_WAIT,
+            HANDOFF_STAGE_MODE,
+            HANDOFF_VOTE_MODE,
+            KNOBS_DEFAULT,
+            KNOBS_LIVENESS_SAFE,
+            KNOBS_AGGRESSIVE,
+        ] {
+            assert!(holds(&value, value.all), "{}", value.name);
+            let hetero = [value.all, &[fault::HETERO_ACTIVE]].concat();
+            assert!(!holds(&value, &hetero), "{}", value.name);
+        }
+        let safety_only: Vec<&str> = SIMPLEX_MODES
+            .axes
+            .iter()
+            .flat_map(|axis| axis.values)
+            .filter(|value| value.safety_only)
+            .map(|value| value.name)
+            .collect();
+        assert_eq!(safety_only, ["persistent_cut", "knobs_aggressive"]);
+    }
+
+    fn run_joint(args: &[&str]) -> (i32, String, String) {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = audit::run_with(&args, &TARGETS, &JOINTS, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    /// A decode audit of the standard covering seeds with `--joint` prints
+    /// the cyclic matrix and fails the gate on cells it only decoded; a
+    /// target without a joint profile refuses the flag.
+    #[test]
+    fn the_joint_gate_fails_on_a_decoded_only_corpus() {
+        let name = "exp_simplex_cert_mock";
+        let seeds: Vec<Vec<u8>> = crate::seed_gen::covering_seeds()
+            .into_iter()
+            .filter(|seed| seed.target == name)
+            .map(|seed| seed.data)
+            .collect();
+        let dir = corpus("joint", &seeds);
+        let path = dir.to_str().unwrap();
+        let (code, out, err) = run_joint(&[
+            "--target",
+            name,
+            "--corpus",
+            path,
+            "--joint",
+            "--check-gate",
+        ]);
+        assert_eq!(code, audit::EXIT_GATE, "{out}{err}");
+        assert!(out.contains("joint: simplex_modes_cyclic\n"), "{out}");
+        assert!(out.contains("pair term x lookahead:\n"), "{out}");
+        assert!(out.contains(" DECODED-ONLY"), "{out}");
+        assert!(
+            out.lines()
+                .filter(|line| line.starts_with("  "))
+                .all(|row| !row.contains("EMPTY")),
+            "{out}"
+        );
+        assert!(
+            err.contains("joint gate failed, missing term_1 x lookahead_zero (decoded only), "),
+            "{err}"
+        );
+        assert!(!err.contains("not reached"), "{err}");
+        assert!(!err.contains("unwitnessed"), "{err}");
+        let (code, _, err) = run_joint(&[
+            "--target",
+            "exp_simplex_cert_mock_clog",
+            "--corpus",
+            path,
+            "--joint",
+        ]);
+        assert_eq!(code, audit::EXIT_USAGE);
+        assert!(err.contains("has no joint profile"), "{err}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The seed batch of the target named `name`.
+    fn seeds(name: &str) -> Vec<Vec<u8>> {
+        crate::seed_gen::TARGETS
+            .iter()
+            .find(|seed| seed.name == name)
+            .map(|seed| (seed.generate)(DEFAULT_COUNT))
+            .expect("a seed target")
+    }
+
+    /// Every decoder records what its runner records before the run: on the
+    /// first seed of each target, every decode-mode label is an execute-mode
+    /// label too.
+    #[test]
+    fn every_decoder_records_what_its_runner_records() {
+        for target in &TARGETS {
+            let name = target.profile.target;
+            let seeds = seeds(name);
+            let (decoded, _) = audit::run_one(target, audit::Mode::Decode, &seeds[0]);
+            let (executed, _) = audit::run_one(target, audit::Mode::Execute, &seeds[0]);
+            for label in decoded.keys() {
+                assert!(
+                    executed.contains_key(label),
+                    "{name}: {label}: {executed:?}"
+                );
+            }
+        }
+    }
+
+    /// Every execute profile is reachable: the target's seed batch, executed
+    /// in order until its runs reach every label the profile requires, passes
+    /// the execute gate.
+    #[commonware_macros::test_group("slow")]
+    #[test]
+    fn every_execute_profile_passes_on_its_seed_batch() {
+        for target in &TARGETS {
+            let name = target.profile.target;
+            let required = target.profile.required(audit::Mode::Execute);
+            let mut report = CampaignReport::new(name);
+            for seed in seeds(name) {
+                let (executed, byzantine) = audit::run_one(target, audit::Mode::Execute, &seed);
+                report.record_run(
+                    seed.len(),
+                    target.profile.prefix_plus_min_tape(),
+                    &executed,
+                    &byzantine,
+                );
+                if report.missing(&required).is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(
+                report.check_gate(&required),
+                Ok(()),
+                "{name}: {}",
+                report.format_text(&required)
+            );
         }
     }
 }
