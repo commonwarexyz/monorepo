@@ -29,7 +29,7 @@ use commonware_codec::{
 use commonware_cryptography::{
     Hasher as _, Sha256, ed25519::PublicKey as Ed25519PublicKey, sha256::Digest,
 };
-use commonware_macros::select;
+use commonware_macros::{select, test_traced};
 use commonware_p2p::{CheckedSender, LimitedSender, Receiver as _, Recipients, Sender as _};
 use commonware_parallel::{Rayon, Sequential, Strategy, mocks, rayon::ThreadPoolBuilder};
 use commonware_runtime::{
@@ -292,7 +292,9 @@ fn state_prunes_exact_exits_but_keeps_floor() {
     assert!(state.proof(View::new(3)).is_none());
 }
 
-#[test]
+// Another test can reach the resolver's span first on an untraced thread.
+// Initialize tracing before installing the thread-local recorder.
+#[test_traced]
 fn local_cache_materialization_keeps_request_trace_parent_and_root_until_cancel() {
     let spans = SpanRecorder::default();
     tracing::subscriber::with_default(tracing_subscriber::registry().with(spans.clone()), || {
