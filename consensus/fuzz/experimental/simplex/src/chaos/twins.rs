@@ -847,6 +847,11 @@ pub(crate) fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInp
                 "chaos-twins: skipping input (reached={reached} byz_leads_next={byz_leads_next} byz={byz} crash={crash} warmup_tip={warmup_tip} crash_tip={})",
                 clock.latest[crash],
             ));
+            #[cfg(test)]
+            if tests::RETURN_AT_EARLY_RETURN.take() {
+                crate::tests::close_vote_channel_of(&context, &oracle, managed[0].validator())
+                    .await;
+            }
             // A warm-up that ends before its first step has checked nothing.
             check_safety::<P>(
                 &honest,
@@ -857,6 +862,8 @@ pub(crate) fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInp
                 input.optimistic_views,
                 input.handoff,
             );
+            crate::check_managed_engines(managed.iter_mut());
+            crate::check_honest_blocks(&oracle, &participants, &HashSet::from([byz])).await;
             return;
         }
         lifecycle::crash_stop(&mut managed[crash_slot]).await;
@@ -979,6 +986,9 @@ mod tests {
         /// Ends the warm-up loop before its first step, so the run takes the
         /// early return.
         pub(super) static END_WARM_UP: Cell<bool> = const { Cell::new(false) };
+        /// Makes the early return close the vote channel of the first honest
+        /// engine, so that engine returns on its own.
+        pub(super) static RETURN_AT_EARLY_RETURN: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Runs a Chaos Twins input that takes the early return.
@@ -1007,5 +1017,27 @@ mod tests {
     fn the_early_return_checks_safety() {
         let _plant = plant(Plant::HistoryVoteWithoutEntry, 0);
         run_to_the_early_return();
+    }
+
+    #[test]
+    #[should_panic(expected = "ENGINE-RETURNED violated")]
+    fn the_early_return_checks_the_engines() {
+        RETURN_AT_EARLY_RETURN.set(true);
+        let result = panic::catch_unwind(run_to_the_early_return);
+        RETURN_AT_EARLY_RETURN.set(false);
+        if let Err(payload) = result {
+            panic::resume_unwind(payload);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "HONEST-BLOCK violated")]
+    fn the_early_return_checks_honest_blocks() {
+        crate::tests::PLANT_HONEST_BLOCK.set(true);
+        let result = panic::catch_unwind(run_to_the_early_return);
+        crate::tests::PLANT_HONEST_BLOCK.set(false);
+        if let Err(payload) = result {
+            panic::resume_unwind(payload);
+        }
     }
 }

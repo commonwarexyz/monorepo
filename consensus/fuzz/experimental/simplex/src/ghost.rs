@@ -1080,9 +1080,12 @@ fn last_finalized<P: simplex::Simplex>(reporters: &[Summary<P>]) -> u64 {
 /// (`ghost world not fault-free:`), only the ghost is blocked on network 1 and
 /// nothing on network 2 (`unexpected block:`), then on the honest engines of
 /// cluster 1:
-/// no invalid certificate, the recorded vote invariants with the ghost as the
-/// only Byzantine identity, the `N4F1C3` safety and agreement checks, and the
-/// state bounds. A connected run without degraded links that does not finalize
+/// no returned engine, no invalid certificate, the recorded vote invariants
+/// with the ghost as the only Byzantine identity, the history checks and the
+/// `N4F1C3` safety and agreement checks; then on the four engines of cluster 2
+/// the same engine, certificate, vote and history checks with no Byzantine
+/// identity (`ghost world not fault-free:`); then the state bounds of the
+/// honest engines of cluster 1. A connected run without degraded links that does not finalize
 /// `required_containers` within its window fails with `simplex: no progress`;
 /// a run with a static partition or degraded links that makes no progress after
 /// its GST fails with `simplex: no progress after GST`. Both come before the

@@ -4079,7 +4079,7 @@ struct MockTwinsBackend<P: simplex::Simplex> {
     record_audit: bool,
     hb_log: Option<happens_before::capture::EventLog>,
     warn_dispatch: Option<Dispatch>,
-    /// The honest engines of a TwinsMutator run that ran for the whole run, kept by
+    /// The honest engines of a Twins run that ran for the whole run, kept by
     /// `check_invariants` for [`Self::check_state_bounds`].
     whole_run: Vec<WholeRunEngine<P, TwinsElector<P>>>,
     /// Settings of the secondary half and the Twins case; `None` keeps the
