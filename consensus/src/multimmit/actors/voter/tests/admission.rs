@@ -518,7 +518,8 @@ fn relayed_double_vote_blocks_its_signer_not_the_relays() {
         first_relay.send(
             Recipients::One(node.me.clone()),
             node.envelope(ConsensusMessage::Vote(
-                node.committee.vote(Participant::from_usize(signer), &first_leader),
+                node.committee
+                    .vote(Participant::from_usize(signer), &first_leader),
             ))
             .encode(),
             false,
@@ -526,7 +527,8 @@ fn relayed_double_vote_blocks_its_signer_not_the_relays() {
         second_relay.send(
             Recipients::One(node.me.clone()),
             node.envelope(ConsensusMessage::Vote(
-                node.committee.vote(Participant::from_usize(signer), &alternate),
+                node.committee
+                    .vote(Participant::from_usize(signer), &alternate),
             ))
             .encode(),
             false,
@@ -537,7 +539,9 @@ fn relayed_double_vote_blocks_its_signer_not_the_relays() {
         while node.blocker.blocked().is_empty() {
             select! {
                 () = context.sleep(Duration::from_millis(1)) => {},
-                () = context.sleep_until(deadline) => panic!("a verified double vote must block its signer"),
+                () = context.sleep_until(deadline) => {
+                    panic!("a verified double vote must block its signer")
+                },
             }
         }
         assert_eq!(
@@ -547,7 +551,11 @@ fn relayed_double_vote_blocks_its_signer_not_the_relays() {
 
         // The voter counts the block under the batcher-labelled name the dashboard reads.
         assert_eq!(
-            metric_sum(&context.encode(), "objective_equivocation_batcher_blocked_total", &[]),
+            metric_sum(
+                &context.encode(),
+                "objective_equivocation_batcher_blocked_total",
+                &[]
+            ),
             1.0,
         );
     });
@@ -613,23 +621,26 @@ fn application_eventual_validity_restores_correct_chain_liveness() {
             select! {
                 result = consensus_rx.recv() => {
                     let (_, bytes) = result.expect("the network must stay up");
-                    let envelope =
-                        Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
-                            bytes,
-                            &node.envelope_cfg(node.committee.codec()),
-                        )
-                        .expect("the node must emit canonical envelopes");
+                    let envelope = Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
+                        bytes,
+                        &node.envelope_cfg(node.committee.codec()),
+                    )
+                    .expect("the node must emit canonical envelopes");
                     match envelope.into_payload() {
                         ConsensusMessage::NoVote(vote) => {
-                            assert!(node.committee.verifier.verify_novote(&mut test_rng(), &vote, &Sequential));
+                            assert!(node.committee.verifier.verify_novote(
+                                &mut test_rng(),
+                                &vote,
+                                &Sequential
+                            ));
                             saw_novote = true;
                         }
                         ConsensusMessage::Nullify(nullify) => {
-                            assert!(
-                                node.committee
-                                    .verifier
-                                    .verify_nullify(&mut test_rng(), &nullify, &Sequential)
-                            );
+                            assert!(node.committee.verifier.verify_nullify(
+                                &mut test_rng(),
+                                &nullify,
+                                &Sequential
+                            ));
                             saw_nullify = true;
                         }
                         _ => {}

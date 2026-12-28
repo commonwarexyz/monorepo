@@ -929,8 +929,8 @@ impl Lookahead {
 cfg_if::cfg_if! {
     if #[cfg(not(target_arch = "wasm32"))] {
         use crate::types::Round;
-        use commonware_utils::Array;
         use commonware_p2p::Recipients;
+        use commonware_utils::Array;
 
         mod actors;
         pub mod config;

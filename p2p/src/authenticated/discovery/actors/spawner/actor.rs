@@ -145,9 +145,8 @@ where
                                 let connection_id = reservation.id();
                                 let _registration =
                                     router.register(peer.clone(), connection_id, reservation);
-                                let Some(channels) = router
-                                    .ready(peer.clone(), connection_id, messenger)
-                                    .await
+                                let Some(channels) =
+                                    router.ready(peer.clone(), connection_id, messenger).await
                                 else {
                                     debug!(?peer, "router shut down during peer setup");
                                     return;

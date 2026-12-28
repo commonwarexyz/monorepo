@@ -712,7 +712,11 @@ pub(super) async fn wait_for_da_certificate(
                     continue;
                 };
                 assert!(
-                    node.committee.verifier.verify_da_certificate(&mut test_rng(), &certificate, &Sequential),
+                    node.committee.verifier.verify_da_certificate(
+                        &mut test_rng(),
+                        &certificate,
+                        &Sequential
+                    ),
                     "the observed DA successor must verify"
                 );
                 if certificate.header() == expected {
@@ -746,7 +750,10 @@ pub(super) async fn wait_for_live_publication<S: Fixture>(
         select! {
             () = context.sleep(Duration::from_millis(10)) => {},
             () = context.sleep_until(deadline) => {
-                panic!("the expected publication must be installed: {:?}", hooks.events());
+                panic!(
+                    "the expected publication must be installed: {:?}",
+                    hooks.events()
+                );
             },
         }
     }

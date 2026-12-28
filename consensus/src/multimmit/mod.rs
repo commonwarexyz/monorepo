@@ -134,13 +134,13 @@ cfg_if::cfg_if! {
         pub mod mocks;
         pub(crate) mod order;
         pub(crate) mod storage;
-        #[cfg(test)]
-        mod tests;
-        #[cfg(test)]
-        pub(crate) mod testing;
         #[cfg(feature = "mocks")]
         #[doc(hidden)]
         pub mod test_utils;
+        #[cfg(test)]
+        pub(crate) mod testing;
+        #[cfg(test)]
+        mod tests;
         #[cfg(any(test, feature = "mocks"))]
         mod twins;
         mod wire;

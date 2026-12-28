@@ -3607,14 +3607,12 @@ mod tests {
                 let mut app = harness.processor.app.clone();
                 app.process_probe = Some(probe.clone());
                 let execution = &harness.processor.execution;
-                let mut first = Box::pin(process_shared(
-                    execution,
-                    &app,
-                    &context,
-                    ancestry.clone(),
-                ));
+                let mut first =
+                    Box::pin(process_shared(execution, &app, &context, ancestry.clone()));
                 select! {
-                    result = &mut first => panic!("processing must reach the execution gate: {result:?}"),
+                    result = &mut first => {
+                        panic!("processing must reach the execution gate: {result:?}")
+                    },
                     result = started => result.expect("processing must start"),
                 }
 
@@ -3691,7 +3689,9 @@ mod tests {
                     digested(block2.clone()),
                 ));
                 select! {
-                    result = &mut first => panic!("first rebuild must reach the replay gate: {result:?}"),
+                    result = &mut first => {
+                        panic!("first rebuild must reach the replay gate: {result:?}")
+                    },
                     result = started => result.expect("first replay must start"),
                 }
 
@@ -3730,7 +3730,9 @@ mod tests {
                 assert!(futures::poll!(&mut duplicate_started).is_pending());
 
                 // Releasing the processing completes every remaining rebuild from one call.
-                release.send(()).expect("shared processing must remain active");
+                release
+                    .send(())
+                    .expect("shared processing must remain active");
                 let (second_result, third_result) = select! {
                     result = &mut duplicate_started => {
                         result.expect("duplicate replay signal must remain available");

@@ -518,21 +518,21 @@ where
                 let Serve { view, responder } = query;
                 let _ = responder.send(self.state.proof(view));
             },
-            Some(message) = self.handler.recv() else break => {
-                match message {
-                    HandlerMessage::Produce { key, response } => match key {
-                        ResolverKey::View(view) => self.on_produce(view, ViewRequirement::Exit,response),
-                        ResolverKey::Nullification(view) => self.on_produce(view, ViewRequirement::Nullification, response),
-                        ResolverKey::Certificate { chain, after } => {
-                            self.on_produce_certificate(chain, after, response);
-                        }
-                    },
-                    HandlerMessage::Deliver {
-                        delivery,
-                        value,
-                        response,
-                    } => self.on_deliver(delivery, value, response),
-                }
+            Some(message) = self.handler.recv() else break => match message {
+                HandlerMessage::Produce { key, response } => match key {
+                    ResolverKey::View(view) =>
+                        self.on_produce(view, ViewRequirement::Exit, response),
+                    ResolverKey::Nullification(view) =>
+                        self.on_produce(view, ViewRequirement::Nullification, response),
+                    ResolverKey::Certificate { chain, after } => {
+                        self.on_produce_certificate(chain, after, response);
+                    }
+                },
+                HandlerMessage::Deliver {
+                    delivery,
+                    value,
+                    response,
+                } => self.on_deliver(delivery, value, response),
             },
         }
     }

@@ -1434,7 +1434,9 @@ fn all_validators_recover_durable_timeout_batch_before_certificate() {
         let mut nullifiers = BTreeSet::new();
         for _ in 0..1000 {
             let (sender, message) = select! {
-                message = egress.recv() => message.expect("timeout publication must remain observable"),
+                message = egress.recv() => {
+                    message.expect("timeout publication must remain observable")
+                },
                 () = context.sleep(Duration::from_millis(10)) => {
                     if novoters.len() == online.len() && nullifiers.len() == online.len() {
                         break;
@@ -1478,7 +1480,10 @@ fn all_validators_recover_durable_timeout_batch_before_certificate() {
         // Each validator holds its durable timeout batch and no exit proof, then crashes.
         let mut generations = BTreeMap::new();
         for &node in &online {
-            let inspection = cluster.inspect(node).await.expect("engine must remain live");
+            let inspection = cluster
+                .inspect(node)
+                .await
+                .expect("engine must remain live");
             assert_eq!(inspection.view(), stalled);
             assert_eq!(inspection.local_artifacts(), 2);
             assert!(inspection.pending_barrier().is_none());
@@ -1508,7 +1513,10 @@ fn all_validators_recover_durable_timeout_batch_before_certificate() {
             context.sleep(Duration::from_millis(10)).await;
             exited = true;
             for &node in &online {
-                let inspection = cluster.inspect(node).await.expect("engine must remain live");
+                let inspection = cluster
+                    .inspect(node)
+                    .await
+                    .expect("engine must remain live");
                 exited &= inspection.view() > stalled;
             }
             if exited {
@@ -1518,7 +1526,10 @@ fn all_validators_recover_durable_timeout_batch_before_certificate() {
         if !exited {
             let mut stalled = Vec::new();
             for &node in &online {
-                let inspection = cluster.inspect(node).await.expect("engine must remain live");
+                let inspection = cluster
+                    .inspect(node)
+                    .await
+                    .expect("engine must remain live");
                 stalled.push((
                     node,
                     inspection.view(),

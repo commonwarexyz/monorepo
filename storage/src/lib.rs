@@ -21,8 +21,10 @@ commonware_macros::stability_scope!(BETA, cfg(feature = "std") {
     mod bitmap;
     mod error;
     mod view;
-    pub use crate::bitmap::{BitMap as AuthenticatedBitMap, MerkleizedBitMap, UnmerkleizedBitMap};
-    pub use crate::error::Error;
+    pub use crate::{
+        bitmap::{BitMap as AuthenticatedBitMap, MerkleizedBitMap, UnmerkleizedBitMap},
+        error::Error,
+    };
     pub mod freezer;
     pub mod index;
     pub mod journal;
@@ -116,16 +118,11 @@ commonware_macros::stability_scope!(BETA, cfg(feature = "std") {
     /// A storage primitive may scan a partition through the parent, open a blob
     /// through one child, and remove it through another.
     pub trait Context:
-        commonware_runtime::Storage
-        + commonware_runtime::Clock
-        + commonware_runtime::Metrics
+        commonware_runtime::Storage + commonware_runtime::Clock + commonware_runtime::Metrics
     {
     }
-    impl<
-        T: commonware_runtime::Storage
-            + commonware_runtime::Clock
-            + commonware_runtime::Metrics,
-    > Context for T
+    impl<T: commonware_runtime::Storage + commonware_runtime::Clock + commonware_runtime::Metrics>
+        Context for T
     {
     }
 });

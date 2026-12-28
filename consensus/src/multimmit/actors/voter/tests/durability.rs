@@ -127,7 +127,9 @@ async fn assert_journal_stall_does_not_block_voter(
         select! {
             () = context.sleep(Duration::from_millis(10)) => {},
             () = context.sleep_until(peer_deadline) => {
-                panic!("pending journal storage must not block peer verification or machine service");
+                panic!(
+                    "pending journal storage must not block peer verification or machine service"
+                );
             },
         }
     }

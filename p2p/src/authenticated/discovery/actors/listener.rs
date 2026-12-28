@@ -272,13 +272,7 @@ where
                     let supervisor = supervisor.clone();
                     move |context| async move {
                         Self::handshake(
-                            context,
-                            address,
-                            stream,
-                            sink,
-                            raw_stream,
-                            tracker,
-                            supervisor,
+                            context, address, stream, sink, raw_stream, tracker, supervisor,
                         )
                         .await;
 

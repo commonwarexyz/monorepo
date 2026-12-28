@@ -110,7 +110,9 @@ impl<E: Clock, R: Receiver, H: Hasher, S: Scheme, St: Strategy> IngressReceiver<
                 };
                 let weight = bytes.len();
                 if weight > self.config.max_frame_bytes {
-                    return ControlFlow::Break(Some(IngressOutcome::Invalid { reason: InvalidIngress::Decode }));
+                    return ControlFlow::Break(Some(IngressOutcome::Invalid {
+                        reason: InvalidIngress::Decode,
+                    }));
                 }
                 let received_at = self.context.current();
                 let config = self.config.clone();

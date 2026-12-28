@@ -895,9 +895,12 @@ fn engine_restart_preserves_every_active_publication_family(#[case] physical_pag
                     let DataMessage::Block(block) = envelope.into_payload() else {
                         continue;
                     };
-                    if !blocks.iter().any(|existing: &SignedTransactionBlock<_, _>| {
-                        existing.header().height() == block.header().height()
-                    }) {
+                    if !blocks
+                        .iter()
+                        .any(|existing: &SignedTransactionBlock<_, _>| {
+                            existing.header().height() == block.header().height()
+                        })
+                    {
                         blocks.push(block);
                         blocks.sort_unstable_by_key(|block| block.header().height());
                     }

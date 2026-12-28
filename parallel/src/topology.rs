@@ -203,10 +203,7 @@ cfg_if::cfg_if! {
             ///
             /// Panics if `cpu` is at or past `CPU_SETSIZE`.
             fn set(&mut self, cpu: usize) {
-                assert!(
-                    cpu < CPU_SETSIZE,
-                    "cpu must be below CPU_SETSIZE"
-                );
+                assert!(cpu < CPU_SETSIZE, "cpu must be below CPU_SETSIZE");
 
                 // SAFETY: cpu is below CPU_SETSIZE (asserted above) and the set is valid.
                 unsafe { libc::CPU_SET(cpu, &mut self.0) };
@@ -356,7 +353,12 @@ cfg_if::cfg_if! {
                 // Offer every pool its spare siblings first. Otherwise the first
                 // pool in a cache could take the second thread of a peer's core.
                 for plan in &mut ordered {
-                    for core in plan.topology.domains.iter().flat_map(|domain| &domain.cores) {
+                    for core in plan
+                        .topology
+                        .domains
+                        .iter()
+                        .flat_map(|domain| &domain.cores)
+                    {
                         plan.include_spares(core, &mut taken);
                     }
                 }
@@ -389,16 +391,25 @@ cfg_if::cfg_if! {
 
                 // Reserve full groups across all pools before a remainder can split one up.
                 let mut taken = CpuSet::empty();
-                if plans.iter_mut().all(|p| p.reserve_homes(&mut taken, &common).is_some())
-                    && plans.iter_mut().all(|p| p.reserve_groups(&mut taken, &common).is_some())
-                    && plans.iter_mut().all(|p| p.fill(&mut taken, &common).is_some())
+                if plans
+                    .iter_mut()
+                    .all(|p| p.reserve_homes(&mut taken, &common).is_some())
+                    && plans
+                        .iter_mut()
+                        .all(|p| p.reserve_groups(&mut taken, &common).is_some())
+                    && plans
+                        .iter_mut()
+                        .all(|p| p.fill(&mut taken, &common).is_some())
                 {
                     return Some(taken);
                 }
 
                 // With identical masks, every CPU in a home is interchangeable.
                 // Floating workers can use any remaining CPU.
-                if plans[1..].iter().all(|plan| plan.allowed == plans[0].allowed) {
+                if plans[1..]
+                    .iter()
+                    .all(|plan| plan.allowed == plans[0].allowed)
+                {
                     return None;
                 }
 
@@ -411,7 +422,9 @@ cfg_if::cfg_if! {
                             return None;
                         }
                         let mask = home.map_or(*plan.allowed, |home| {
-                            plan.topology.domains[usize::from(home)].within(plan.allowed).0
+                            plan.topology.domains[usize::from(home)]
+                                .within(plan.allowed)
+                                .0
                         });
                         choices.extend(std::iter::repeat_n(mask, width));
                     }
@@ -451,7 +464,9 @@ cfg_if::cfg_if! {
                 domains.sort_by_cached_key(|domain| {
                     (
                         Reverse(domain.cpus_in(&free).count()),
-                        self.share.as_ref().is_none_or(|old| !domain.intersects(old)),
+                        self.share
+                            .as_ref()
+                            .is_none_or(|old| !domain.intersects(old)),
                     )
                 });
                 (free, domains)
@@ -460,7 +475,9 @@ cfg_if::cfg_if! {
             /// Keep each full group in one cache while there is room.
             fn reserve_groups(&mut self, taken: &mut CpuSet, common: &CpuSet) -> Option<()> {
                 let width = self.groups[0].0;
-                let count = self.groups.iter()
+                let count = self
+                    .groups
+                    .iter()
                     .filter(|&&(size, home)| size == width && home.is_none())
                     .count();
                 if count == 0 {
@@ -493,7 +510,10 @@ cfg_if::cfg_if! {
                 let cpus = domains
                     .into_iter()
                     .flat_map(|domain| domain.candidates(&free, &occupied, &reserved, common))
-                    .chain(free.cpus().filter(|&cpu| self.topology.domain_of(cpu).is_none()));
+                    .chain(
+                        free.cpus()
+                            .filter(|&cpu| self.topology.domain_of(cpu).is_none()),
+                    );
                 self.reserved.reserve(cpus, remaining, taken)
             }
 
@@ -800,7 +820,9 @@ cfg_if::cfg_if! {
                     domain.group_cores(|cpu| {
                         let path =
                             format!("/sys/devices/system/cpu/cpu{cpu}/topology/core_cpus_list");
-                        std::fs::read_to_string(path).ok().map(|list| list.trim().to_owned())
+                        std::fs::read_to_string(path)
+                            .ok()
+                            .map(|list| list.trim().to_owned())
                     });
                 }
                 Some(topology)
@@ -815,10 +837,7 @@ cfg_if::cfg_if! {
 
                 // cpu_set_t cannot represent CPUs at or past CPU_SETSIZE, so a topology that
                 // contains one cannot be pinned faithfully.
-                if lists
-                    .iter()
-                    .any(|(cpu, _)| *cpu >= CPU_SETSIZE)
-                {
+                if lists.iter().any(|(cpu, _)| *cpu >= CPU_SETSIZE) {
                     return None;
                 }
                 let max_cpu = lists.iter().map(|(cpu, _)| *cpu).max()?;
@@ -865,7 +884,12 @@ cfg_if::cfg_if! {
         /// Applies the latest request, or the initial home if no request has arrived.
         fn start_mask(home: Option<CpuSet>) {
             let previous = MASK.replace(WorkerMask::Ready(thread_affinity()));
-            if let WorkerMask::Pending { preferred, minimum, share } = previous {
+            if let WorkerMask::Pending {
+                preferred,
+                minimum,
+                share,
+            } = previous
+            {
                 apply_mask(preferred, minimum, share);
             } else if let Some(home) = home {
                 apply_mask(Some(home), 2, None);
@@ -877,7 +901,11 @@ cfg_if::cfg_if! {
             // A broadcast can arrive before the start handler sets the worker's mask.
             let inherited = match MASK.get() {
                 WorkerMask::Starting | WorkerMask::Pending { .. } => {
-                    MASK.set(WorkerMask::Pending { preferred, minimum, share });
+                    MASK.set(WorkerMask::Pending {
+                        preferred,
+                        minimum,
+                        share,
+                    });
                     return;
                 }
                 WorkerMask::Ready(Some(inherited)) => inherited,

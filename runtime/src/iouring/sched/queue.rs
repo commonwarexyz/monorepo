@@ -199,9 +199,15 @@ use std::{cell::Cell, marker::PhantomData, mem::MaybeUninit, thread};
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "loom")] {
-        use loom::sync::{Arc, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}};
+        use loom::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        };
     } else {
-        use std::sync::{Arc, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        };
     }
 }
 

@@ -90,7 +90,10 @@ fn mutable_journal_sync_failure_stops_production_engine() {
         let mut joined = Box::pin(running.join());
         select! {
             result = &mut joined => {
-                assert!(result.is_ok(), "the engine root must stop on its own after the failure");
+                assert!(
+                    result.is_ok(),
+                    "the engine root must stop on its own after the failure"
+                );
             },
             () = context.sleep(Duration::from_secs(2)) => {
                 panic!("the engine root must stop after the mutable journal failure");
@@ -369,12 +372,11 @@ fn publication_retries_until_semantic_supersession() {
             select! {
                 result = settled_rx.recv() => {
                     let (_, bytes) = result.expect("the network must stay up");
-                    let envelope =
-                        Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
-                            bytes,
-                            &node.envelope_cfg(node.committee.codec()),
-                        )
-                        .expect("the node must emit canonical envelopes");
+                    let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
+                        bytes,
+                        &node.envelope_cfg(node.committee.codec()),
+                    )
+                    .expect("the node must emit canonical envelopes");
                     if let DataMessage::Block(sent) = envelope.into_payload() {
                         assert_ne!(
                             sent.header(),

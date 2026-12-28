@@ -195,7 +195,11 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
 
         // V0's prefix includes mutable payload that may shrink after metadata was read.
         // A complete prefix must retain the original length, which yields the logical size.
-        let parse_len = if raw.len() < requested { Widen::widen(raw.len()) } else { raw_len };
+        let parse_len = if raw.len() < requested {
+            Widen::widen(raw.len())
+        } else {
+            raw_len
+        };
         header::resolve(&raw, parse_len, layouts, versions, partition, name)
     }
 

@@ -2483,27 +2483,30 @@ mod tests {
                 let (source_release_tx, source_release_rx) = oneshot::channel();
                 let first_cache = cache_ref.clone();
                 let first_blob = blob.clone();
-                let first = context.child("first").dedicated().spawn(move |_| async move {
-                    let mut buf = vec![0; PAGE_SIZE.get() as usize];
-                    let mut read = Box::pin(first_cache.read_after_miss(
-                        &first_blob,
-                        blob_id,
-                        UninitSlice::new(&mut buf),
-                        0,
-                    ));
+                let first = context
+                    .child("first")
+                    .dedicated()
+                    .spawn(move |_| async move {
+                        let mut buf = vec![0; PAGE_SIZE.get() as usize];
+                        let mut read = Box::pin(first_cache.read_after_miss(
+                            &first_blob,
+                            blob_id,
+                            UninitSlice::new(&mut buf),
+                            0,
+                        ));
 
-                    // Publish the handoff only after the source's poll has returned, then park on
-                    // an unrelated signal so source wakeups cannot repoll the cache read.
-                    assert!(poll!(&mut read).is_pending());
-                    source_polled_tx
-                        .send(())
-                        .expect("source poll receiver dropped");
-                    source_release_rx
-                        .await
-                        .expect("source release signal dropped");
-                    read.await.unwrap();
-                    buf
-                });
+                        // Publish the handoff only after the source's poll has returned, then park on
+                        // an unrelated signal so source wakeups cannot repoll the cache read.
+                        assert!(poll!(&mut read).is_pending());
+                        source_polled_tx
+                            .send(())
+                            .expect("source poll receiver dropped");
+                        source_release_rx
+                            .await
+                            .expect("source release signal dropped");
+                        read.await.unwrap();
+                        buf
+                    });
                 source_polled_rx
                     .await
                     .expect("source cache poll never completed");
@@ -2536,7 +2539,9 @@ mod tests {
             // fails instead of leaving the runtime parked indefinitely.
             let (first_buf, second_buf) = select! {
                 result = concurrent_reads => result,
-                _ = context.sleep(Duration::from_secs(10)) => panic!("concurrent page fetch timed out"),
+                _ = context.sleep(Duration::from_secs(10)) => {
+                    panic!("concurrent page fetch timed out")
+                },
             };
 
             // Both waiters must receive the validated logical page from one physical backend read.

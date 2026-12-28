@@ -95,8 +95,8 @@ commonware_macros::stability_scope!(ALPHA {
     extern crate alloc;
 
     pub use scheme::{
-        Faest128f, Faest128s, Faest192f, Faest192s, Faest256f, Faest256s, FaestEm128f,
-        FaestEm128s, FaestEm192f, FaestEm192s, FaestEm256f, FaestEm256s, PrivateKey, PublicKey,
-        Signature, Variant,
+        Faest128f, Faest128s, Faest192f, Faest192s, Faest256f, Faest256s, FaestEm128f, FaestEm128s,
+        FaestEm192f, FaestEm192s, FaestEm256f, FaestEm256s, PrivateKey, PublicKey, Signature,
+        Variant,
     };
 });

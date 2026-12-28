@@ -617,7 +617,10 @@ where
                     debug!(?voter, "voter stopped, shutting down engine");
                 },
                 ingress = &mut ingress_task => {
-                    debug!(?ingress, "ingress or verifier stopped, shutting down engine");
+                    debug!(
+                        ?ingress,
+                        "ingress or verifier stopped, shutting down engine"
+                    );
                 },
                 resolver = &mut resolver_task => {
                     debug!(?resolver, "resolver stopped, shutting down engine");

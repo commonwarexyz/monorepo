@@ -692,7 +692,10 @@ mod tests {
             select! {
                 _ = &mut *lookups => panic!("lookup must wait for the held actor"),
                 response = self.serve(stored) => {
-                    assert!(response.is_some(), "the readers must hold the stored height");
+                    assert!(
+                        response.is_some(),
+                        "the readers must hold the stored height"
+                    );
                 },
             }
         }

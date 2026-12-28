@@ -1454,10 +1454,13 @@ impl<
                             },
                         );
                         self.record_handoff_event(HandoffEventKind::RelayedBeforeCertification);
-                        pending_propose = Some(Request(request, span, ProposalState::Held(payload)));
+                        pending_propose =
+                            Some(Request(request, span, ProposalState::Held(payload)));
                         continue;
                     }
-                    Ok(ProposalResponse::Prepared(Handoff::Vote(payload) | Handoff::Stage(payload))) => {
+                    Ok(ProposalResponse::Prepared(
+                        Handoff::Vote(payload) | Handoff::Stage(payload),
+                    )) => {
                         self.record_handoff_event(HandoffEventKind::CandidateReturned);
                         (Ok(payload), false)
                     }
@@ -1544,7 +1547,8 @@ impl<
                         &mut resolver,
                         &mut pending_propose,
                         &mut pending_verify,
-                    ).await;
+                    )
+                    .await;
 
                     // Sync everything appended this iteration (during message
                     // processing and construction) in a single coalesced sync.

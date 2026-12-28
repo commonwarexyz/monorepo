@@ -80,12 +80,12 @@ commonware_macros::stability_scope!(BETA {
 
     cfg_if! {
         if #[cfg(any(feature = "std", test))] {
+            use self::rayon::{ThreadPoolBuildError, ThreadPoolBuilder};
             use futures::{
+                FutureExt as _,
                 channel::oneshot,
                 future::{self, Either},
-                FutureExt as _,
             };
-            use self::rayon::{ThreadPoolBuildError, ThreadPoolBuilder};
             use std::{
                 panic::{self, AssertUnwindSafe, Location},
                 pin::Pin,
@@ -179,11 +179,7 @@ commonware_macros::stability_scope!(BETA {
         ///
         /// After an error, remaining items may be skipped. If multiple items fail, any of
         /// their errors may be returned. Successful results preserve batch order.
-        pub fn try_map_collect_vec<I, P, F, R, E>(
-            self,
-            prepare: P,
-            map_op: F,
-        ) -> Result<Vec<R>, E>
+        pub fn try_map_collect_vec<I, P, F, R, E>(self, prepare: P, map_op: F) -> Result<Vec<R>, E>
         where
             I: IntoIterator<Item: Send>,
             P: FnOnce(Vec<Range<usize>>) -> I,
@@ -194,7 +190,8 @@ commonware_macros::stability_scope!(BETA {
             if self.is_whole() {
                 prepare(self.ranges).into_iter().map(map_op).collect()
             } else {
-                self.strategy.try_map_collect_vec(prepare(self.ranges), map_op)
+                self.strategy
+                    .try_map_collect_vec(prepare(self.ranges), map_op)
             }
         }
     }
@@ -245,7 +242,11 @@ commonware_macros::stability_scope!(BETA {
             }
             let cut = (self.rows.saturating_mul(row) / workers)
                 .saturating_add(tile_cost.saturating_mul(3));
-            if cut < whole { (cut, false) } else { (whole, true) }
+            if cut < whole {
+                (cut, false)
+            } else {
+                (whole, true)
+            }
         }
 
         /// The grid among `grids` with the shortest estimated critical path when `workers`
@@ -330,7 +331,10 @@ commonware_macros::stability_scope!(BETA {
         fn parallel(strategy: &'scope S, grids: &[Grid], len: usize, workers: usize) -> Self {
             let (grid, _, whole) = Grid::choose(grids, len, workers);
             let rows = grids[grid].rows;
-            assert!(rows.checked_mul(len).is_some(), "rows * len must fit in usize");
+            assert!(
+                rows.checked_mul(len).is_some(),
+                "rows * len must fit in usize"
+            );
             Self {
                 strategy,
                 grid,
@@ -502,10 +506,11 @@ commonware_macros::stability_scope!(BETA {
                 splittable: false,
             };
             shares.splittable = !whole
-                && shares
-                    .pending
-                    .iter()
-                    .any(|pending| shares.split(pending.0.load(AtomicOrdering::Relaxed)).is_some());
+                && shares.pending.iter().any(|pending| {
+                    shares
+                        .split(pending.0.load(AtomicOrdering::Relaxed))
+                        .is_some()
+                });
             shares
         }
 
@@ -551,7 +556,9 @@ commonware_macros::stability_scope!(BETA {
                     AtomicOrdering::Relaxed,
                 ) {
                     Ok(_) => {
-                        return Some(start * self.unit..stop.saturating_mul(self.unit).min(self.cells));
+                        return Some(
+                            start * self.unit..stop.saturating_mul(self.unit).min(self.cells),
+                        );
                     }
                     Err(current) => word = current,
                 }
@@ -871,13 +878,7 @@ commonware_macros::stability_scope!(BETA {
         /// assert_eq!(sums, [10, 26, 42]);
         /// ```
         #[track_caller]
-        fn run_tiles<R, F>(
-            &self,
-            len: usize,
-            grids: &[Grid],
-            _multiplier: usize,
-            run: F,
-        ) -> R
+        fn run_tiles<R, F>(&self, len: usize, grids: &[Grid], _multiplier: usize, run: F) -> R
         where
             R: Send,
             F: for<'scope> FnOnce(Tiles<'scope, Self>) -> R + Send,
@@ -1209,9 +1210,12 @@ commonware_macros::stability_scope!(BETA {
             F: Fn(I::Item) -> R + Send + Sync,
             R: Send,
         {
-            self.map_init_collect_vec_with_multiplier(iter, multiplier, || (), |_, item| {
-                map_op(item)
-            })
+            self.map_init_collect_vec_with_multiplier(
+                iter,
+                multiplier,
+                || (),
+                |_, item| map_op(item),
+            )
         }
 
         /// Maps each element, filtering out `None` results and tracking their keys.
@@ -1785,9 +1789,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                 (Some(rayon::Placement::Wide { .. }), _) | (None, Body::Caller) => {
                     policy::Pools::Fixed(policy::Placement::Wide)
                 }
-                (None, Body::Placed) if self.groups.groups().len() > 1 => {
-                    policy::Pools::Either
-                }
+                (None, Body::Placed) if self.groups.groups().len() > 1 => policy::Pools::Either,
                 (None, Body::Group | Body::Placed) => {
                     policy::Pools::Fixed(policy::Placement::Local)
                 }
@@ -1833,8 +1835,9 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                 let _nudge = nudge;
                 match plan.execution {
                     policy::RunExecution::Parallel if plan.measure => {
-                        let (result, busy) =
-                            rayon::measure_with(self.clock.clone(), || run(plan.execution, placement));
+                        let (result, busy) = rayon::measure_with(self.clock.clone(), || {
+                            run(plan.execution, placement)
+                        });
                         (result, Some(busy))
                     }
                     policy::RunExecution::Parallel | policy::RunExecution::Serial => {
@@ -2024,11 +2027,12 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                             {
                                 plan = policy.choose_spawn_placement(caller, len, threads, plan);
                             }
-                            let placement = if admitted && plan.placement != Some(policy::Placement::Wide) {
-                                rayon::Placement::Local(group)
-                            } else {
-                                wide
-                            };
+                            let placement =
+                                if admitted && plan.placement != Some(policy::Placement::Wide) {
+                                    rayon::Placement::Local(group)
+                                } else {
+                                    wide
+                                };
                             (wide, placement, lease.into_wide())
                         }
                     };
@@ -2049,9 +2053,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                         None
                     };
                     let recorder = if measure_round_trip {
-                        policy.map(|policy| {
-                            policy.spawn_recorder(caller, len, threads, plan, seed)
-                        })
+                        policy.map(|policy| policy.spawn_recorder(caller, len, threads, plan, seed))
                     } else {
                         None
                     };
@@ -2069,22 +2071,22 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                         // narrower one that cannot supply the learned width, executes Wide without
                         // training the descendant-placement estimate.
                         let mut plan = plan;
-                        let placement = if own.is_none()
-                            && matches!(placement, rayon::Placement::Local(_))
-                        {
-                            let current = worker_pool
-                                .current_placement()
-                                .expect("external root must run on a worker of its pool");
-                            let (rayon::Placement::Local(group) | rayon::Placement::Wide { near: group }) = current;
-                            if s.groups.groups()[group].placeable() {
-                                rayon::Placement::Local(group)
+                        let placement =
+                            if own.is_none() && matches!(placement, rayon::Placement::Local(_)) {
+                                let current = worker_pool
+                                    .current_placement()
+                                    .expect("external root must run on a worker of its pool");
+                                let (rayon::Placement::Local(group)
+                                | rayon::Placement::Wide { near: group }) = current;
+                                if s.groups.groups()[group].placeable() {
+                                    rayon::Placement::Local(group)
+                                } else {
+                                    plan.placement = None;
+                                    rayon::Placement::Wide { near: group }
+                                }
                             } else {
-                                plan.placement = None;
-                                rayon::Placement::Wide { near: group }
-                            }
-                        } else {
-                            placement
-                        };
+                                placement
+                            };
 
                         // The pool aborts on an uncaught panic in a spawned job, so catch the
                         // panic and propagate it to the awaiting task. The job measures its own
@@ -2314,13 +2316,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
         }
 
         #[track_caller]
-        fn run_tiles<R, F>(
-            &self,
-            len: usize,
-            grids: &[Grid],
-            multiplier: usize,
-            run: F,
-        ) -> R
+        fn run_tiles<R, F>(&self, len: usize, grids: &[Grid], multiplier: usize, run: F) -> R
         where
             R: Send,
             F: for<'scope> FnOnce(Tiles<'scope, Self>) -> R + Send,
@@ -2330,13 +2326,18 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             // see only one item per share and could run them serially.
             let (_, cells, _) = Grid::choose(grids, len, 1);
             let work = cells.saturating_mul(multiplier);
-            self.execute(len, work, Body::Placed, |execution, placement| match execution {
-                policy::RunExecution::Serial => run(Tiles::serial(self, grids, len)),
-                policy::RunExecution::Parallel => {
-                    let placed = self.placed(placement);
-                    run(Tiles::parallel(&placed, grids, len, placed.parallelism))
-                }
-            })
+            self.execute(
+                len,
+                work,
+                Body::Placed,
+                |execution, placement| match execution {
+                    policy::RunExecution::Serial => run(Tiles::serial(self, grids, len)),
+                    policy::RunExecution::Parallel => {
+                        let placed = self.placed(placement);
+                        run(Tiles::parallel(&placed, grids, len, placed.parallelism))
+                    }
+                },
+            )
         }
 
         #[track_caller]
@@ -2358,14 +2359,21 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             RD: Fn(R, R) -> R + Send + Sync,
         {
             let items: Vec<I::Item> = iter.into_iter().collect();
-            self.execute(items.len(), items.len(), Body::Placed, |execution, placement| match execution {
-                policy::RunExecution::Serial => {
-                    Sequential.fold_init(items, init, identity, fold_op, reduce_op)
-                }
-                policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || {
-                    rayon::fold_init(items, &init, &identity, &fold_op, &reduce_op)
-                }),
-            })
+            self.execute(
+                items.len(),
+                items.len(),
+                Body::Placed,
+                |execution, placement| match execution {
+                    policy::RunExecution::Serial => {
+                        Sequential.fold_init(items, init, identity, fold_op, reduce_op)
+                    }
+                    policy::RunExecution::Parallel => {
+                        self.groups.pool().install_in(placement, || {
+                            rayon::fold_init(items, &init, &identity, &fold_op, &reduce_op)
+                        })
+                    }
+                },
+            )
         }
 
         #[track_caller]
@@ -2376,12 +2384,18 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             T: Send,
         {
             let items: Vec<I::Item> = iter.into_iter().collect();
-            self.execute(items.len(), items.len(), Body::Placed, |execution, placement| match execution {
-                policy::RunExecution::Serial => Sequential.map_collect_vec(items, map_op),
-                policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || {
-                    rayon::map_collect_vec(items, &map_op)
-                }),
-            })
+            self.execute(
+                items.len(),
+                items.len(),
+                Body::Placed,
+                |execution, placement| match execution {
+                    policy::RunExecution::Serial => Sequential.map_collect_vec(items, map_op),
+                    policy::RunExecution::Parallel => self
+                        .groups
+                        .pool()
+                        .install_in(placement, || rayon::map_collect_vec(items, &map_op)),
+                },
+            )
         }
 
         #[track_caller]
@@ -2393,12 +2407,18 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             E: Send,
         {
             let items: Vec<I::Item> = iter.into_iter().collect();
-            self.try_execute(items.len(), items.len(), Body::Placed, |execution, placement| match execution {
-                policy::RunExecution::Serial => Sequential.try_map_collect_vec(items, map_op),
-                policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || {
-                    rayon::try_map_collect_vec(items, &map_op)
-                }),
-            })
+            self.try_execute(
+                items.len(),
+                items.len(),
+                Body::Placed,
+                |execution, placement| match execution {
+                    policy::RunExecution::Serial => Sequential.try_map_collect_vec(items, map_op),
+                    policy::RunExecution::Parallel => self
+                        .groups
+                        .pool()
+                        .install_in(placement, || rayon::try_map_collect_vec(items, &map_op)),
+                },
+            )
         }
 
         #[track_caller]
@@ -2411,12 +2431,21 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             R: Send,
         {
             let items: Vec<I::Item> = iter.into_iter().collect();
-            self.execute(items.len(), items.len(), Body::Placed, |execution, placement| match execution {
-                policy::RunExecution::Serial => Sequential.map_init_collect_vec(items, init, map_op),
-                policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || {
-                    rayon::map_init_collect_vec(items, &init, &map_op)
-                }),
-            })
+            self.execute(
+                items.len(),
+                items.len(),
+                Body::Placed,
+                |execution, placement| match execution {
+                    policy::RunExecution::Serial => {
+                        Sequential.map_init_collect_vec(items, init, map_op)
+                    }
+                    policy::RunExecution::Parallel => {
+                        self.groups.pool().install_in(placement, || {
+                            rayon::map_init_collect_vec(items, &init, &map_op)
+                        })
+                    }
+                },
+            )
         }
 
         #[track_caller]
@@ -2435,12 +2464,21 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             R: Send,
         {
             let items: Vec<I::Item> = iter.into_iter().collect();
-            self.execute(items.len(), items.len().saturating_mul(multiplier), Body::Placed, |execution, placement| match execution {
-                policy::RunExecution::Serial => Sequential.map_init_collect_vec(items, init, map_op),
-                policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || {
-                    rayon::map_init_collect_vec(items, &init, &map_op)
-                }),
-            })
+            self.execute(
+                items.len(),
+                items.len().saturating_mul(multiplier),
+                Body::Placed,
+                |execution, placement| match execution {
+                    policy::RunExecution::Serial => {
+                        Sequential.map_init_collect_vec(items, init, map_op)
+                    }
+                    policy::RunExecution::Parallel => {
+                        self.groups.pool().install_in(placement, || {
+                            rayon::map_init_collect_vec(items, &init, &map_op)
+                        })
+                    }
+                },
+            )
         }
 
         #[track_caller]
@@ -2460,14 +2498,21 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             RD: Fn(R, R) -> R + Send + Sync,
         {
             let items: Vec<I::Item> = iter.into_iter().collect();
-            self.try_execute(items.len(), items.len(), Body::Placed, |execution, placement| match execution {
-                policy::RunExecution::Serial => {
-                    Sequential.try_fold(items, identity, fold_op, reduce_op)
-                }
-                policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || {
-                    rayon::try_fold(items, &identity, &fold_op, &reduce_op)
-                }),
-            })
+            self.try_execute(
+                items.len(),
+                items.len(),
+                Body::Placed,
+                |execution, placement| match execution {
+                    policy::RunExecution::Serial => {
+                        Sequential.try_fold(items, identity, fold_op, reduce_op)
+                    }
+                    policy::RunExecution::Parallel => {
+                        self.groups.pool().install_in(placement, || {
+                            rayon::try_fold(items, &identity, &fold_op, &reduce_op)
+                        })
+                    }
+                },
+            )
         }
 
         #[track_caller]
@@ -2487,11 +2532,17 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
 
             // A strategy without a policy always joins on its pool under its own placement.
             if self.policy.is_none() {
-                return self.groups.pool().install_in(self.resolve_placement(), || rayon::join(a, b));
+                return self
+                    .groups
+                    .pool()
+                    .install_in(self.resolve_placement(), || rayon::join(a, b));
             }
             self.execute(1, 1, Body::Placed, |execution, placement| match execution {
                 policy::RunExecution::Serial => (a(), b()),
-                policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || rayon::join(a, b)),
+                policy::RunExecution::Parallel => self
+                    .groups
+                    .pool()
+                    .install_in(placement, || rayon::join(a, b)),
             })
         }
 

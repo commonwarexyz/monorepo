@@ -3799,7 +3799,7 @@ mod tests {
                 result = &mut durable => result,
                 _ = context.sleep(Duration::from_secs(1)) => {
                     panic!("barrier must panic without waiting for the pending sync")
-                }
+                },
             };
             let panic = result
                 .expect_err("sync failure must panic even when another sync reports shutdown");
@@ -3902,7 +3902,7 @@ mod tests {
                 result = durable => result,
                 _ = context.sleep(Duration::from_secs(1)) => {
                     panic!("barrier must resolve once every handle completes")
-                }
+                },
             };
             assert_eq!(result, !shutdown);
         });

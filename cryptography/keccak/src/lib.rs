@@ -108,11 +108,13 @@ commonware_macros::stability_scope!(ALPHA {
     mod sha3_256;
     mod sponge;
 
-    pub use keccak256::Keccak256;
     pub use commonware_cryptography::sha3_256::Digest as Sha3_256Digest;
+    pub use keccak256::Keccak256;
+    pub use permutation::{WORDS, permute, permute_hybrid, permute_many, permute_three};
     pub use scheme::Sha3_256;
     pub use sha3_256::{Hasher, hash, hash_many, hash_pair_parts, keccak256_many};
-    pub use sponge::sha3_256 as hash_parts;
-    pub use sponge::{Permute, SHAKE128, SHAKE256, Sha3, Shake, Squeeze, sha3_256, shake256};
-    pub use permutation::{WORDS, permute, permute_hybrid, permute_many, permute_three};
+    pub use sponge::{
+        Permute, SHAKE128, SHAKE256, Sha3, Shake, Squeeze, sha3_256 as hash_parts, sha3_256,
+        shake256,
+    };
 });

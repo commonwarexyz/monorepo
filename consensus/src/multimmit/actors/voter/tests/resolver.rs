@@ -111,21 +111,27 @@ async fn skip_first_view(
 fn resolver_port_receives_machine_issued_requests() {
     DeterministicRunner::timed(Duration::from_secs(5)).start(|context| async move {
         let mut node = NodeBuilder::new(47, Role::Validator(Participant::new(0)), "primary")
-            .start(&context).await;
+            .start(&context)
+            .await;
         let (vqc, _) = exits(&node.committee);
         let (_, mut replies) = skip_first_view(&context, &mut node, vqc).await;
         select! {
             request = node.resolver.recv() => {
-                let Requested(ResolveRequest { job, .. }) = request.expect("the voter must keep running");
+                let Requested(ResolveRequest { job, .. }) =
+                    request.expect("the voter must keep running");
                 assert_eq!(job.view(), View::new(1));
                 assert_eq!(job.requirement, ViewRequirement::Nullification);
             },
-            () = context.sleep(Duration::from_millis(200)) => panic!("the voter must request the skipped view's proof"),
+            () = context.sleep(Duration::from_millis(200)) => {
+                panic!("the voter must request the skipped view's proof")
+            },
         }
 
         // The scripted resolver withholds the proof, so no vote can follow yet.
         select! {
-            _ = second_view_vote(&node, &mut replies) => panic!("a vote must wait for the skipped-view nullification"),
+            _ = second_view_vote(&node, &mut replies) => {
+                panic!("a vote must wait for the skipped-view nullification")
+            },
             () = context.sleep(Duration::from_millis(50)) => {},
         }
     });
@@ -149,7 +155,11 @@ fn skipped_view_nullification_resolves_from_a_peer_node() {
 
         // Seed only resolver custody. A broadcast cannot satisfy the test.
         let mut builder = NodeBuilder::new(seed + 1, Role::Observer, "server")
-            .network(Committee::<Suite>::builder(seed, 6).build(), oracle.clone(), 1)
+            .network(
+                Committee::<Suite>::builder(seed, 6).build(),
+                oracle.clone(),
+                1,
+            )
             .production_resolver();
         builder.resolver_custody = vec![
             ViewProof::Nullification(Box::new(nullification)),
@@ -161,17 +171,33 @@ fn skipped_view_nullification_resolves_from_a_peer_node() {
             jitter: Duration::ZERO,
             success_rate: probability!(1.0),
         };
-        oracle.add_link(node.me.clone(), server.me.clone(), link.clone()).await.unwrap();
-        oracle.add_link(server.me.clone(), node.me.clone(), link).await.unwrap();
+        oracle
+            .add_link(node.me.clone(), server.me.clone(), link.clone())
+            .await
+            .unwrap();
+        oracle
+            .add_link(server.me.clone(), node.me.clone(), link)
+            .await
+            .unwrap();
         assert!(!node.inspect().await.ready_artifacts().contains(&expected));
         let (leader, mut replies) = skip_first_view(&context, &mut node, vqc).await;
         select! {
             vote = second_view_vote(&node, &mut replies) => {
                 assert_eq!(vote.signer(), Participant::new(0));
                 assert_eq!(vote.body().leader(), leader);
-                assert!(node.committee.verifier.verify_vote::<_,commonware_cryptography::Sha256,_>(&mut test_rng(), &vote, &Sequential));
+                assert!(
+                    node.committee
+                        .verifier
+                        .verify_vote::<_, commonware_cryptography::Sha256, _>(
+                            &mut test_rng(),
+                            &vote,
+                            &Sequential
+                        )
+                );
             },
-            () = context.sleep(Duration::from_millis(450)) => panic!("gap retrieval must enable a vote before the view times out"),
+            () = context.sleep(Duration::from_millis(450)) => {
+                panic!("gap retrieval must enable a vote before the view times out")
+            },
         }
         assert!(node.inspect().await.ready_artifacts().contains(&expected));
     });

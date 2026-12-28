@@ -3787,8 +3787,8 @@ mod tests {
     ) -> bool {
         sender.send(Recipients::One(to.clone()), IoBuf::from(b"ping"), false);
         select! {
-            message = receiver.recv() => { message.is_ok() },
-            _ = context.sleep(Duration::from_secs(1)) => { false },
+            message = receiver.recv() => message.is_ok(),
+            _ = context.sleep(Duration::from_secs(1)) => false,
         }
     }
 

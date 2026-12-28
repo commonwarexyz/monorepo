@@ -493,7 +493,10 @@ pub(super) async fn assert_closed_without_peer_payload(
                 }
             },
             _ = &mut closed => {
-                assert!(ctx.current() < deadline, "{label}: connection still open after 50 ms");
+                assert!(
+                    ctx.current() < deadline,
+                    "{label}: connection still open after 50 ms"
+                );
                 return;
             },
             _ = ctx.sleep_until(deadline) => {

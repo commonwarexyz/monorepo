@@ -377,10 +377,11 @@ mod tests {
                 .collect();
 
             // Create a supervisor that just drops spawn messages
-            let (supervisor, mut supervisor_rx) = Mailbox::<spawner::Message<_, _, PublicKey, _>>::new(
-                context.child("supervisor_mailbox"),
-                NZUsize!(100),
-            );
+            let (supervisor, mut supervisor_rx) =
+                Mailbox::<spawner::Message<_, _, PublicKey, _>>::new(
+                    context.child("supervisor_mailbox"),
+                    NZUsize!(100),
+                );
             context
                 .child("supervisor")
                 .spawn(|_| async move { while supervisor_rx.recv().await.is_some() {} });
@@ -400,10 +401,7 @@ mod tests {
                                 next_query_at: Some(context.current()),
                             });
                         }
-                        Some(tracker::Message::Dial {
-                            name,
-                            reservation,
-                        }) => {
+                        Some(tracker::Message::Dial { name, reservation }) => {
                             dial_count += 1;
                             let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                 sake::X25519,
@@ -414,7 +412,14 @@ mod tests {
                             let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
-                            let _ = reservation.send(Some((res, ingress, Pair { own: None, peer: suite })));
+                            let _ = reservation.send(Some((
+                                res,
+                                ingress,
+                                Pair {
+                                    own: None,
+                                    peer: suite,
+                                },
+                            )));
                         }
                         _ => {}
                     },
@@ -540,10 +545,11 @@ mod tests {
                 .map(|i| PrivateKey::from_seed(i).public_key())
                 .collect();
 
-            let (supervisor, mut supervisor_rx) = Mailbox::<spawner::Message<_, _, PublicKey, _>>::new(
-                context.child("supervisor_mailbox"),
-                NZUsize!(100),
-            );
+            let (supervisor, mut supervisor_rx) =
+                Mailbox::<spawner::Message<_, _, PublicKey, _>>::new(
+                    context.child("supervisor_mailbox"),
+                    NZUsize!(100),
+                );
             context
                 .child("supervisor")
                 .spawn(|_| async move { while supervisor_rx.recv().await.is_some() {} });
@@ -561,10 +567,7 @@ mod tests {
                                 next_query_at: None,
                             });
                         }
-                        Some(tracker::Message::Dial {
-                            name,
-                            reservation,
-                        }) => {
+                        Some(tracker::Message::Dial { name, reservation }) => {
                             dial_count += 1;
                             let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                 sake::X25519,
@@ -575,7 +578,14 @@ mod tests {
                             let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
-                            let _ = reservation.send(Some((res, ingress, Pair { own: None, peer: suite })));
+                            let _ = reservation.send(Some((
+                                res,
+                                ingress,
+                                Pair {
+                                    own: None,
+                                    peer: suite,
+                                },
+                            )));
                         }
                         _ => {}
                     },

@@ -13,6 +13,6 @@ commonware_macros::stability_scope!(ALPHA {
 commonware_macros::stability_scope!(BETA {
     mod crc32c;
     mod scheme;
-    pub use scheme::{Crc32, Digest};
     pub use crc32c::{checksum, checksum_parts, extend};
+    pub use scheme::{Crc32, Digest};
 });

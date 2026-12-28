@@ -5118,11 +5118,9 @@ mod tests {
                         .shard(peers[sender_idx].index.get() as u16)
                         .expect("missing target shard")
                         .encode();
-                    peers[sender_idx].sender.send(
-                        Recipients::One(receiver.clone()),
-                        shard,
-                        true,
-                    );
+                    peers[sender_idx]
+                        .sender
+                        .send(Recipients::One(receiver.clone()), shard, true);
                 }
                 context.sleep(config.link.latency * 2).await;
 
@@ -5165,17 +5163,14 @@ mod tests {
                         .shard(peers[1].index.get() as u16)
                         .expect("missing pressure shard")
                         .encode();
-                    peers[1].sender.send(
-                        Recipients::One(receiver.clone()),
-                        shard,
-                        true,
-                    );
+                    peers[1]
+                        .sender
+                        .send(Recipients::One(receiver.clone()), shard, true);
                 }
                 context.sleep(config.link.latency * 2).await;
 
                 let [evicted_block, retained_block] = &pressure_blocks;
-                for (block, should_reconstruct) in
-                    [(evicted_block, false), (retained_block, true)]
+                for (block, should_reconstruct) in [(evicted_block, false), (retained_block, true)]
                 {
                     for sender_idx in [2usize, 4, 5] {
                         let shard = block
@@ -5198,7 +5193,8 @@ mod tests {
                         let block_sub = peers[receiver_idx].mailbox.subscribe(commitment);
                         select! {
                             result = block_sub => {
-                                let block = result.expect("retained pressure block should reconstruct");
+                                let block =
+                                    result.expect("retained pressure block should reconstruct");
                                 assert_eq!(block.commitment(), commitment);
                             },
                             _ = context.sleep(Duration::from_secs(5)) => {
@@ -5207,11 +5203,7 @@ mod tests {
                         }
                     } else {
                         assert!(
-                            peers[receiver_idx]
-                                .mailbox
-                                .get(commitment)
-                                .await
-                                .is_none(),
+                            peers[receiver_idx].mailbox.get(commitment).await.is_none(),
                             "evicted same-peer shard should not reconstruct"
                         );
                     }

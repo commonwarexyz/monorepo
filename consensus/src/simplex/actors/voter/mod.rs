@@ -3852,7 +3852,7 @@ mod tests {
                 },
                 _ = context.sleep(Duration::from_secs(2)) => {
                     panic!("expected current-view nullify before leader timeout expired");
-                }
+                },
             }
         });
     }
@@ -4119,12 +4119,9 @@ mod tests {
                 ..
             } = ed25519::fixture(&mut context, &namespace, n);
 
-            let oracle = start_test_network_with_peers(
-                context.child("network"),
-                participants.clone(),
-                true,
-            )
-            .await;
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
 
             let elector = RoundRobin::<Sha256>::default().with_term(
                 term_length,
@@ -4133,8 +4130,7 @@ mod tests {
             );
             let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
-            let local_index =
-                usize::from(built_elector.elect(Round::new(epoch, View::new(1)), ()));
+            let local_index = usize::from(built_elector.elect(Round::new(epoch, View::new(1)), ()));
 
             let pending_syncs = PendingSyncs::default();
             let voter_context = DelayedSyncContext {
@@ -4196,7 +4192,8 @@ mod tests {
             loop {
                 select! {
                     msg = batcher_receiver.recv() => {
-                        if let batcher::Message::Constructed(Vote::Notarize(notarize)) = msg.unwrap()
+                        if let batcher::Message::Constructed(Vote::Notarize(notarize)) =
+                            msg.unwrap()
                             && notarize.view() == View::new(1)
                         {
                             break;
@@ -4204,7 +4201,7 @@ mod tests {
                     },
                     _ = context.sleep(Duration::from_secs(5)) => {
                         panic!("expected notarize for view 1 after journal sync");
-                    }
+                    },
                 }
             }
         });
@@ -4269,7 +4266,7 @@ mod tests {
                     },
                     _ = context.sleep(Duration::from_secs(5)) => {
                         panic!("expected nullify for view 1");
-                    }
+                    },
                 }
             };
             let nullification =
@@ -4387,22 +4384,20 @@ mod tests {
 
             loop {
                 select! {
-                    msg = batcher_receiver.recv() => {
-                        match msg.unwrap() {
-                            batcher::Message::Update { .. } => {}
-                            batcher::Message::Constructed(Vote::Notarize(notarize))
-                                if notarize.view() == View::new(2) =>
-                            {
-                                break;
-                            }
-                            _ => {}
+                    msg = batcher_receiver.recv() => match msg.unwrap() {
+                        batcher::Message::Update { .. } => {}
+                        batcher::Message::Constructed(Vote::Notarize(notarize))
+                            if notarize.view() == View::new(2) =>
+                        {
+                            break;
                         }
+                        _ => {}
                     },
                     _ = context.sleep(Duration::from_secs(8)) => {
                         panic!(
                             "expected optimistic notarize for view 2 after local parent notarize"
                         );
-                    }
+                    },
                 }
             }
 
@@ -5101,14 +5096,20 @@ mod tests {
             select! {
                 message = relayed.recv() => {
                     let (relayed_digest, _) = message.expect("relay observer must remain open");
-                    assert_ne!(relayed_digest, digest, "released handoff must not relay again");
+                    assert_ne!(
+                        relayed_digest, digest,
+                        "released handoff must not relay again"
+                    );
                 },
                 message = batcher.recv() => {
                     if let batcher::Message::Constructed(Vote::Notarize(vote)) =
                         message.expect("batcher must remain open")
                         && vote.view() == View::new(3)
                     {
-                        assert_eq!(vote.proposal.payload, digest, "released handoff must be voted");
+                        assert_eq!(
+                            vote.proposal.payload, digest,
+                            "released handoff must be voted"
+                        );
                         return;
                     }
                 },
@@ -5135,7 +5136,10 @@ mod tests {
                         message.expect("batcher must remain open")
                         && vote.view() == View::new(3)
                     {
-                        assert_eq!(vote.proposal.payload, digest, "retained handoff must be voted");
+                        assert_eq!(
+                            vote.proposal.payload, digest,
+                            "retained handoff must be voted"
+                        );
                         observed_vote = true;
                     }
                 },
@@ -6052,27 +6056,23 @@ mod tests {
                             parent_certified = true;
                         }
                     },
-                    message = fixture.batcher.recv() => {
-                        match message.unwrap() {
-                            batcher::Message::Update { current, .. }
-                                if current == View::new(3) =>
-                            {
-                                entered_child = true;
-                            }
-                            batcher::Message::Constructed(Vote::Nullify(nullify))
-                                if nullify.view() == View::new(3) =>
-                            {
-                                assert!(entered_child, "child nullified before becoming current");
-                                child_nullified = true;
-                            }
-                            _ => {}
+                    message = fixture.batcher.recv() => match message.unwrap() {
+                        batcher::Message::Update { current, .. } if current == View::new(3) => {
+                            entered_child = true;
                         }
+                        batcher::Message::Constructed(Vote::Nullify(nullify))
+                            if nullify.view() == View::new(3) =>
+                        {
+                            assert!(entered_child, "child nullified before becoming current");
+                            child_nullified = true;
+                        }
+                        _ => {}
                     },
                     _ = context.sleep_until(deadline) => {
                         panic!(
                             "expected dropped handoff to nullify view 3 before normal deadlines"
                         );
-                    }
+                    },
                 }
             }
             assert_eq!(
@@ -6987,7 +6987,8 @@ mod tests {
             loop {
                 select! {
                     msg = batcher_receiver.recv() => {
-                        if let batcher::Message::Constructed(Vote::Notarize(notarize)) = msg.unwrap()
+                        if let batcher::Message::Constructed(Vote::Notarize(notarize)) =
+                            msg.unwrap()
                             && notarize.view() == View::new(1)
                         {
                             break;
@@ -6995,7 +6996,7 @@ mod tests {
                     },
                     _ = context.sleep(Duration::from_secs(5)) => {
                         panic!("expected notarize for view 1");
-                    }
+                    },
                 }
             }
 
@@ -7013,7 +7014,8 @@ mod tests {
             loop {
                 select! {
                     msg = batcher_receiver.recv() => {
-                        if let batcher::Message::Constructed(Vote::Notarize(notarize)) = msg.unwrap()
+                        if let batcher::Message::Constructed(Vote::Notarize(notarize)) =
+                            msg.unwrap()
                             && notarize.view() == View::new(2)
                         {
                             break;
@@ -7021,7 +7023,7 @@ mod tests {
                     },
                     _ = context.sleep(Duration::from_secs(5)) => {
                         panic!("expected optimistic notarize for view 2");
-                    }
+                    },
                 }
             }
 
@@ -7043,7 +7045,7 @@ mod tests {
                     },
                     _ = context.sleep(Duration::from_secs(5)) => {
                         panic!("expected failed certification to nullify view 1");
-                    }
+                    },
                 }
             }
 
@@ -7063,7 +7065,8 @@ mod tests {
             loop {
                 select! {
                     msg = batcher_receiver.recv() => {
-                        if let batcher::Message::Constructed(Vote::Notarize(notarize)) = msg.unwrap()
+                        if let batcher::Message::Constructed(Vote::Notarize(notarize)) =
+                            msg.unwrap()
                             && notarize.view() == View::new(3)
                         {
                             panic!("rejected ancestry must not produce a view 3 notarize");
@@ -7079,8 +7082,7 @@ mod tests {
 
             // Nullify the failed ancestor to abandon the term and confirm the
             // voter can advance.
-            let (_, nullification) =
-                build_nullification(&schemes, Round::new(epoch, View::new(1)));
+            let (_, nullification) = build_nullification(&schemes, Round::new(epoch, View::new(1)));
             mailbox.recovered(Certificate::Nullification(nullification));
             loop {
                 select! {
@@ -7093,7 +7095,7 @@ mod tests {
                     },
                     _ = context.sleep(Duration::from_secs(5)) => {
                         panic!("expected nullification to advance to the next term");
-                    }
+                    },
                 }
             }
         });
@@ -11221,16 +11223,14 @@ mod tests {
                         {
                             panic!("stale verification failure nullified the replacement proposal");
                         }
-                        batcher::Message::Update { .. }
-                        | batcher::Message::Constructed(_) => {}
+                        batcher::Message::Update { .. } | batcher::Message::Constructed(_) => {}
                     },
                     message = resolver_receiver.recv() => match message.unwrap() {
                         MailboxMessage::Certified {
                             view: judged,
                             location,
                             ..
-                        } if judged == view =>
-                        {
+                        } if judged == view => {
                             assert!(location.is_some());
                             break;
                         }
@@ -11373,9 +11373,11 @@ mod tests {
             let reported = loop {
                 select! {
                     msg = resolver_receiver.recv() => match msg.unwrap() {
-                        MailboxMessage::Certified { view: judged, location, .. }
-                            if judged == view5 =>
-                        {
+                        MailboxMessage::Certified {
+                            view: judged,
+                            location,
+                            ..
+                        } if judged == view5 => {
                             break Some(location.is_some());
                         }
                         MailboxMessage::Certified { .. }
@@ -11487,9 +11489,11 @@ mod tests {
             let certified = loop {
                 select! {
                     msg = resolver_receiver.recv() => match msg.unwrap() {
-                        MailboxMessage::Certified { view: judged, location, .. }
-                            if judged == target_view =>
-                        {
+                        MailboxMessage::Certified {
+                            view: judged,
+                            location,
+                            ..
+                        } if judged == target_view => {
                             break Some(location.is_some());
                         }
                         MailboxMessage::Certified { .. }
@@ -14020,8 +14024,8 @@ mod tests {
 
             // Advance to follower view 3.
             let target_view = View::new(3);
-            let parent_payload = advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view)
-            .await;
+            let parent_payload =
+                advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view).await;
 
             // Send proposal + payload.
             let proposal = Proposal::new(
@@ -14042,9 +14046,11 @@ mod tests {
             loop {
                 select! {
                     msg = resolver_receiver.recv() => match msg.unwrap() {
-                        MailboxMessage::Certified { view: judged, location, .. }
-                            if judged == target_view =>
-                        {
+                        MailboxMessage::Certified {
+                            view: judged,
+                            location,
+                            ..
+                        } if judged == target_view => {
                             assert!(location.is_none(), "expected failed certification");
                             break;
                         }
@@ -14134,10 +14140,15 @@ mod tests {
             loop {
                 select! {
                     msg = resolver_receiver.recv() => match msg.unwrap() {
-                        MailboxMessage::Certified { view: judged, location, .. }
-                            if judged == target_view =>
-                        {
-                            assert!(location.is_none(), "replayed certification should be a failure");
+                        MailboxMessage::Certified {
+                            view: judged,
+                            location,
+                            ..
+                        } if judged == target_view => {
+                            assert!(
+                                location.is_none(),
+                                "replayed certification should be a failure"
+                            );
                             replayed_certified = true;
                         }
                         _ => {}

@@ -452,10 +452,8 @@ where
                     } => {
                         let process = process_span(&span);
                         let _guard = process.entered();
-                        let am_leader = self
-                            .scheme
-                            .me()
-                            .is_some_and(|m| m.signer() == Some(leader));
+                        let am_leader =
+                            self.scheme.me().is_some_and(|m| m.signer() == Some(leader));
                         current = Current {
                             view: new_current,
                             leader: Some(leader),
@@ -528,7 +526,6 @@ where
                             let participants = self.forward_targets(round, &proposal, leader);
                             self.forward_proposal(proposal, participants);
                         }
-
                     }
                     Message::Constructed(message) => {
                         // Skip votes below the viewport floor. Our own votes
@@ -580,7 +577,10 @@ where
                 self.record_peer_activity(&sender);
 
                 // Skip certificates outside the viewport
-                if !self.viewport(finalized, current.view).admits_certificate(view) {
+                if !self
+                    .viewport(finalized, current.view)
+                    .admits_certificate(view)
+                {
                     continue;
                 }
 
