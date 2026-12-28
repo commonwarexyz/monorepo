@@ -271,7 +271,7 @@ impl<E: Clock + Supervisor, N: Array> Inbox<E, N> {
             self.invalid.inc();
             return Err(Error::InvalidChannel);
         };
-        throttle.receive(true).await;
+        throttle.receive().await;
 
         // Send message to application without blocking.
         //
