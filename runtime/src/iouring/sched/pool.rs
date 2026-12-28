@@ -444,10 +444,11 @@ impl Pool {
     /// Place `runnable`, delivered for `origin`, in a pool worker's run queue
     /// `ready`, or hand it back for the global queue, as the module
     /// documentation's placement section describes. A woken runnable, and any
-    /// runnable of a pool of one worker, is pushed as [`Self::enqueue`] does,
-    /// and an admitted first runnable as [`Self::enqueue_spawned`] does. What
-    /// the result holds, the caller pushes into the global queue once it holds
-    /// no worker borrow. A spawn belongs to the poll running on the current
+    /// runnable of a pool of one worker, is pushed as [`Self::enqueue`] does.
+    /// Any other admitted first runnable is pushed marked, so that another
+    /// worker can steal it even while it is alone in the run queue. What the
+    /// result holds, the caller pushes into the global queue once it holds no
+    /// worker borrow. A spawn belongs to the poll running on the current
     /// thread, if any. The caller owns `ready` for a worker in this pool, and
     /// the runnable belongs to this pool's task set.
     #[inline]
@@ -463,7 +464,7 @@ impl Pool {
 
         match Polling::on_spawn() {
             Spawn::Outside | Spawn::First if ready.is_empty() => {
-                self.enqueue_spawned(ready, runnable);
+                self.queued(ready.push_marked(runnable));
                 Placed::Local
             }
 
@@ -493,15 +494,6 @@ impl Pool {
     #[inline]
     pub fn enqueue(&self, ready: &mut Ready, runnable: Runnable) {
         let push = ready.push(runnable);
-        self.queued(push);
-    }
-
-    /// Queue a new task's first runnable as [`Self::enqueue`] does, marked
-    /// so that another worker can steal it even while it is alone in the run
-    /// queue.
-    #[inline]
-    pub fn enqueue_spawned(&self, ready: &mut Ready, runnable: Runnable) {
-        let push = ready.push_marked(runnable);
         self.queued(push);
     }
 
@@ -799,6 +791,12 @@ pub mod tests {
         pub fn push(&self, runnable: Runnable) -> Result<(), Runnable> {
             self.push_batch(iter::once(runnable))
                 .map_err(|mut refused| refused.next().unwrap())
+        }
+
+        /// Queue `runnable` marked in `ready`, as [`Pool::place`] does with a
+        /// new task's first runnable that it admits.
+        pub fn enqueue_spawned(&self, ready: &mut Ready, runnable: Runnable) {
+            self.queued(ready.push_marked(runnable));
         }
 
         /// Take the oldest runnable from the global queue.
