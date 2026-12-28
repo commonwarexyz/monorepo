@@ -120,15 +120,16 @@ impl<S> Storage<S> {
 impl<S: crate::Storage> crate::Storage for Storage<S> {
     type Blob = Blob<S::Blob>;
 
-    async fn open_versioned(
+    async fn open_with_mode(
         &self,
         partition: &str,
         name: &[u8],
         versions: RangeInclusive<BlobVersion>,
+        mode: crate::BlobMode,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
         self.open_versioned_with(
             partition,
-            self.inner.open_versioned(partition, name, versions),
+            self.inner.open_with_mode(partition, name, versions, mode),
         )
         .await
     }

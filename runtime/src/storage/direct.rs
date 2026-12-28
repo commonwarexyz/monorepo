@@ -1,102 +1,57 @@
 //! Direct I/O on a blob's own descriptor.
 //!
 //! Direct I/O moves bytes between the caller's memory and the device without the page cache, and
-//! requires every offset, length, and buffer address to be a multiple of a block. [Access] tracks
-//! whether an open's descriptor uses it, and [Span] widens a byte range to the blocks that hold it.
+//! requires every offset, length, and buffer address to be a multiple of a block. [enable] turns it
+//! on for a descriptor, and [Span] widens a byte range to the blocks that hold it.
 
 use crate::BLOB_PAGE_SIZE;
-use commonware_utils::sync::{RwLock, RwLockReadGuard};
 use std::{fs::File, io};
 
 /// The unit of direct I/O. It is the largest logical block size of supported devices, so it
 /// satisfies the alignment they require of offsets, lengths, and buffers.
 pub(crate) const BLOCK: usize = BLOB_PAGE_SIZE as usize;
 
-/// Whether an open's descriptor uses direct I/O.
+/// Switch `file` to direct I/O if its filesystem and device allow it, and return whether they do.
 ///
-/// An open starts direct if its filesystem and device allow it. [Self::leave] switches it to
-/// buffered I/O for the rest of its life. Whole-block I/O is valid in both states, so only I/O
-/// that needs the page cache has to leave first.
-///
-/// The lock is held shared by each direct write until it returns, so the switch waits for them. The
-/// page cache can hold several blocks as one unit, and a buffered write to one of them would keep
-/// the kernel from dropping a copy of another that a direct write in flight made stale.
-pub(crate) struct Access(RwLock<bool>);
+/// The caller must have read or written the file's header, which need not be aligned, before this
+/// call.
+#[cfg(target_os = "linux")]
+pub(crate) fn enable(file: &File) -> io::Result<bool> {
+    use crate::IoBufMut;
+    use commonware_utils::NZUsize;
+    use std::os::fd::AsRawFd as _;
 
-impl Access {
-    pub(crate) const fn new(direct: bool) -> Self {
-        Self(RwLock::new(direct))
+    match set_direct(file, true) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => return Ok(false),
+        Err(error) => return Err(error),
     }
 
-    /// Switch `file` to direct I/O if its filesystem and device allow it.
-    ///
-    /// The caller must have read or written the file's header, which need not be aligned, before
-    /// this call.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn negotiate(file: &File) -> io::Result<Self> {
-        use crate::IoBufMut;
-        use commonware_utils::NZUsize;
-        use std::os::fd::AsRawFd as _;
-
-        match set_direct(file, true) {
-            Ok(()) => {}
-            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
-                return Ok(Self::new(false));
-            }
-            Err(error) => return Err(error),
+    // A filesystem can accept the flag and still reject the I/O, for example when the device's
+    // logical block is larger than ours.
+    let mut block = IoBufMut::with_alignment(BLOCK, NZUsize!(BLOCK));
+    loop {
+        // SAFETY: `file` owns a valid fd for this call, and `block` is an exclusive allocation
+        // of BLOCK bytes that outlives it.
+        let ret = unsafe { libc::pread(file.as_raw_fd(), block.as_mut_ptr().cast(), BLOCK, 0) };
+        if ret >= 0 {
+            return Ok(true);
         }
-
-        // A filesystem can accept the flag and still reject the I/O, for example when the device's
-        // logical block is larger than ours.
-        let mut block = IoBufMut::with_alignment(BLOCK, NZUsize!(BLOCK));
-        loop {
-            // SAFETY: `file` owns a valid fd for this call, and `block` is an exclusive allocation
-            // of BLOCK bytes that outlives it.
-            let ret = unsafe { libc::pread(file.as_raw_fd(), block.as_mut_ptr().cast(), BLOCK, 0) };
-            if ret >= 0 {
-                return Ok(Self::new(true));
-            }
-            let error = io::Error::last_os_error();
-            match error.raw_os_error() {
-                Some(libc::EINTR) => continue,
-                Some(libc::EINVAL) => break,
-                _ => return Err(error),
-            }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EINVAL) => break,
+            _ => return Err(error),
         }
-        set_direct(file, false)?;
-        Ok(Self::new(false))
     }
+    set_direct(file, false)?;
+    Ok(false)
+}
 
-    /// Direct I/O is only requested on Linux.
-    #[cfg(not(target_os = "linux"))]
-    pub(crate) const fn negotiate(_: &File) -> io::Result<Self> {
-        Ok(Self::new(false))
-    }
-
-    /// Return whether the descriptor uses direct I/O. Once this returns `false` it always does.
-    pub(crate) fn is_direct(&self) -> bool {
-        *self.0.read()
-    }
-
-    /// Keep the descriptor direct until the guard drops, or return `None` if it is buffered.
-    pub(crate) fn hold(&self) -> Option<RwLockReadGuard<'_, bool>> {
-        let guard = self.0.read();
-        guard.then_some(guard)
-    }
-
-    /// Switch `file` to buffered I/O once its direct writes in flight return. No effect if it
-    /// already is.
-    pub(crate) fn leave(&self, file: &File) -> io::Result<()> {
-        if !self.is_direct() {
-            return Ok(());
-        }
-        let mut direct = self.0.write();
-        if *direct {
-            set_direct(file, false)?;
-            *direct = false;
-        }
-        Ok(())
-    }
+/// Direct I/O is only requested on Linux.
+#[cfg(not(target_os = "linux"))]
+pub(crate) const fn enable(_: &File) -> io::Result<bool> {
+    Ok(false)
 }
 
 /// Set whether `file` uses direct I/O.
@@ -119,12 +74,6 @@ fn set_direct(file: &File, direct: bool) -> io::Result<()> {
     if unsafe { libc::fcntl(fd, libc::F_SETFL, flags) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(())
-}
-
-/// Direct I/O is only requested on Linux.
-#[cfg(not(target_os = "linux"))]
-const fn set_direct(_: &File, _: bool) -> io::Result<()> {
     Ok(())
 }
 
@@ -161,11 +110,6 @@ impl Span {
             .is_some_and(|end| end <= Self::MAX_END)
             .then_some(span)
     }
-
-    /// Return whether the range is exactly its blocks.
-    pub(crate) const fn is_whole(&self) -> bool {
-        self.range == self.len
-    }
 }
 
 #[cfg(test)]
@@ -175,17 +119,16 @@ mod tests {
     #[test]
     fn test_span() {
         let block = BLOCK as u64;
-        for (offset, len, expected, whole) in [
-            (0, BLOCK, (0, 0, BLOCK), true),
-            (block, 3 * BLOCK, (block, 0, 3 * BLOCK), true),
-            (0, 1, (0, 0, BLOCK), false),
-            (block - 1, 1, (0, BLOCK - 1, BLOCK), false),
-            (block - 1, 2, (0, BLOCK - 1, 2 * BLOCK), false),
-            (block + 7, BLOCK, (block, 7, 2 * BLOCK), false),
+        for (offset, len, expected) in [
+            (0, BLOCK, (0, 0, BLOCK)),
+            (block, 3 * BLOCK, (block, 0, 3 * BLOCK)),
+            (0, 1, (0, 0, BLOCK)),
+            (block - 1, 1, (0, BLOCK - 1, BLOCK)),
+            (block - 1, 2, (0, BLOCK - 1, 2 * BLOCK)),
+            (block + 7, BLOCK, (block, 7, 2 * BLOCK)),
         ] {
             let span = Span::new(offset, len).unwrap();
             assert_eq!((span.offset, span.skip, span.len), expected);
-            assert_eq!(span.is_whole(), whole);
         }
 
         // The blocks of a range near the largest offset can end past it.
@@ -198,14 +141,12 @@ mod tests {
     /// A file whose filesystem rejects direct I/O is buffered from the start and stays readable.
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_negotiate_without_direct_support() {
+    fn test_enable_without_direct_support() {
         use std::os::unix::fs::FileExt as _;
 
         // procfs rejects O_DIRECT.
         let file = File::open("/proc/self/stat").unwrap();
-        let access = Access::negotiate(&file).unwrap();
-        assert!(!access.is_direct());
-        assert!(access.hold().is_none());
+        assert!(!enable(&file).unwrap());
         assert_eq!(file.read_at(&mut [0], 0).unwrap(), 1);
     }
 }

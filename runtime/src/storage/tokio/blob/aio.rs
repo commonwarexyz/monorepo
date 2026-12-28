@@ -315,7 +315,7 @@ fn run(file: &Arc<Shared>, reads: Vec<Read>, tx: &tokio::sync::mpsc::UnboundedSe
     // Unless the open is direct, every range has blocks, and a context is available (it is not
     // when, for example, the kernel's request limit is exhausted), the submission is served by one
     // positioned read per range, each on its own blocking task.
-    if !file.access.is_direct()
+    if !file.direct
         || reads
             .iter()
             .any(|read| Span::new(read.offset, read.len).is_none())
@@ -411,10 +411,14 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("storage_tokio_aio_{label}_{}", std::process::id()));
         let storage = Storage::new(Config::new(directory.clone(), Layout::ALL));
-        let (blob, _) = storage.open("partition", b"blob").await.unwrap();
+        let versions = crate::DEFAULT_BLOB_VERSION..=crate::DEFAULT_BLOB_VERSION;
+        let (blob, _, _) = storage
+            .open_with_mode("partition", b"blob", versions, crate::BlobMode::Direct)
+            .await
+            .unwrap();
         blob.fill(&data).await;
         assert!(
-            blob.shared.access.is_direct(),
+            blob.shared.direct,
             "temporary directory must support O_DIRECT"
         );
         (storage, blob, directory)
