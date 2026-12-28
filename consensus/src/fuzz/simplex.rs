@@ -4,6 +4,8 @@ mod bounds;
 mod connected;
 mod disrupter;
 mod invariants;
+#[cfg(test)]
+mod planted;
 mod schemes;
 mod strategy;
 mod types;
@@ -39,13 +41,14 @@ use commonware_p2p::{
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::{
-    Clock, Handle, IoBuf, Runner, Spawner, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    Clock, IoBuf, Runner, Spawner, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
 use commonware_utils::{
-    FuzzRng, NZDuration, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, probability,
+    FuzzRng, NZDuration, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, SystemTimeExt as _,
+    probability,
 };
 pub(super) use connected::ConnectedPlan;
-use futures::future::join_all;
+use futures::future::{join_all, pending};
 use schemes::{
     Simplex, SimplexBls12381MinPk, SimplexBls12381MinSig, SimplexBls12381MultisigMinPk,
     SimplexBls12381MultisigMinSig, SimplexEd25519, SimplexFaest, SimplexFnDsa, SimplexMlDsa,
@@ -55,6 +58,7 @@ use std::{
     collections::HashMap,
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     panic,
+    pin::pin,
     sync::Arc,
     time::Duration,
 };
@@ -70,12 +74,52 @@ const MIN_REQUIRED_CONTAINERS: u64 = 5;
 const MAX_REQUIRED_CONTAINERS: u64 = 50;
 const MAX_SLEEP_DURATION: Duration = Duration::from_secs(15);
 const SLOT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+const MIN_PRE_GST_DURATION: Duration = Duration::from_secs(30);
+const MAX_PRE_GST_DURATION: Duration = Duration::from_secs(120);
+/// Shortest time every correct validator has to finalize the required containers after GST.
+const POST_GST_LIVENESS_WINDOW: Duration = Duration::from_secs(180);
 const NAMESPACE: &[u8] = b"consensus_fuzz";
 const MAX_RAW_BYTES: usize = 32_768;
 
 /// Honest handoff decisions: wait for parent certification, relay early but hold the vote,
 /// or vote early.
 const HANDOFF_DECISIONS: [Handoff<()>; 3] = [Handoff::Wait, Handoff::Stage(()), Handoff::Vote(())];
+
+/// A synchronous link: every link of a connected network without faults, and every link after
+/// GST.
+const FAST_LINK: Link = Link {
+    latency: Duration::from_millis(10),
+    jitter: Duration::from_millis(1),
+    success_rate: probability!(1.0),
+};
+
+/// Simulated time a connected run that can finalize keeps its pre-GST links: two seconds per
+/// required container, within `[MIN_PRE_GST_DURATION, MAX_PRE_GST_DURATION]`. The shortest
+/// bound outlasts every engine timeout twice, so a pre-GST stall spans several timeouts.
+const fn pre_gst_heal_after(required_containers: u64) -> Duration {
+    let secs = required_containers.saturating_mul(2);
+    let min = MIN_PRE_GST_DURATION.as_secs();
+    let max = MAX_PRE_GST_DURATION.as_secs();
+    if secs < min {
+        MIN_PRE_GST_DURATION
+    } else if secs > max {
+        MAX_PRE_GST_DURATION
+    } else {
+        Duration::from_secs(secs)
+    }
+}
+
+/// Simulated time every correct validator has to finalize the required containers after GST:
+/// one second per required container, at least `POST_GST_LIVENESS_WINDOW`. A view whose leader
+/// is faulty can wait out the one-second leader timeout, so long runs get a longer window.
+const fn post_gst_liveness_window(required_containers: u64) -> Duration {
+    let min = POST_GST_LIVENESS_WINDOW.as_secs();
+    if required_containers > min {
+        Duration::from_secs(required_containers)
+    } else {
+        POST_GST_LIVENESS_WINDOW
+    }
+}
 
 /// Network configuration for fuzz testing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,15 +325,10 @@ async fn setup_network<P: Simplex>(
 
     let registrations = register(&mut oracle, &participants).await;
 
-    let link = Link {
-        latency: Duration::from_millis(10),
-        jitter: Duration::from_millis(1),
-        success_rate: probability!(1.0),
-    };
     link_peers(
         &mut oracle,
         &participants,
-        Action::Link(link),
+        Action::Link(FAST_LINK),
         input.partition.filter(),
     )
     .await;
@@ -473,8 +512,10 @@ fn run<P: Simplex>(input: FuzzInput) -> Outcome {
     let cfg = deterministic::Config::new().with_rng(rng);
     let executor = deterministic::Runner::new(cfg);
     executor.start(|mut context| async move {
-        let (oracle, participants, schemes, mut registrations) =
+        let (mut oracle, participants, schemes, mut registrations) =
             setup_network::<P>(&mut context, &input).await;
+        #[cfg(test)]
+        planted::cut(&mut oracle, &participants, &input).await;
 
         let relay = Arc::new(relay::Relay::<Sha256Digest, _>::new());
         let mut reporters = Vec::new();
@@ -518,27 +559,20 @@ fn run<P: Simplex>(input: FuzzInput) -> Outcome {
 
         // Wait for finalization or timeout
         let outcome = if input.partition == Partition::Connected && config.can_finalize() {
-            let mut finalizers = Vec::new();
-            for (validator, reporter) in reporters.iter_mut() {
-                let required_containers = input.required_containers;
-                let (mut latest, mut monitor): (View, IndexSubscription<View>) =
-                    reporter.subscribe().await;
-                finalizers.push(
-                    context
-                        .child("finalizer")
-                        .with_attribute("public_key", validator)
-                        .spawn(move |_| async move {
-                            while latest.get() < required_containers {
-                                latest = monitor.recv().await.expect("event missing");
-                            }
-                        }),
-                );
-            }
             let signers = schemes[config.faults as usize..].to_vec();
-            await_finalizers::<P>(&context, finalizers, signers).await
+            await_finalizers::<P>(
+                &context,
+                &mut oracle,
+                &participants,
+                &mut reporters,
+                &input,
+                Mode::Standard,
+                signers,
+            )
+            .await
         } else {
             context.sleep(MAX_SLEEP_DURATION).await;
-            Outcome::Elapsed
+            Ok(Outcome::Elapsed)
         };
 
         let states = invariants::extract(
@@ -549,33 +583,121 @@ fn run<P: Simplex>(input: FuzzInput) -> Outcome {
             config.n as usize,
         );
         invariants::check::<P>(config, input.term_length, states);
-        outcome
+        outcome.unwrap_or_else(|liveness| panic!("{liveness}"))
     })
 }
 
-/// Waits for every finalizer, unless a correct validator spends its last one-time slot first:
-/// an exhausted signer stops voting, so the run could wait forever.
+/// A correct validator's identity and the reporter of its engine.
+type HonestReporter<P> = (
+    Ed25519PublicKey,
+    reporter::Reporter<
+        deterministic::Context,
+        <P as Simplex>::Scheme,
+        <P as Simplex>::Elector,
+        Sha256Digest,
+    >,
+);
+
+/// Waits, under partial synchrony, until every correct validator finalizes the required
+/// containers. The pre-GST links stay until `pre_gst_heal_after` passes; then every directed
+/// link becomes `FAST_LINK` (GST), and the validators must finish within
+/// `post_gst_liveness_window`, or this returns the liveness failure. The caller checks the
+/// safety invariants before it panics with it, so a stall that a safety violation causes is
+/// reported as that violation. A correct validator that spends its last one-time slot ends the
+/// run in either phase: an exhausted signer stops voting, so the run can stall with no
+/// liveness bug.
 async fn await_finalizers<P: Simplex>(
     context: &deterministic::Context,
-    finalizers: Vec<Handle<()>>,
+    oracle: &mut Oracle<Ed25519PublicKey, deterministic::Context>,
+    participants: &[Ed25519PublicKey],
+    reporters: &mut [HonestReporter<P>],
+    input: &FuzzInput,
+    mode: Mode,
     signers: Vec<P::Scheme>,
-) -> Outcome {
-    let finalized = join_all(finalizers);
-    if signers.iter().all(|signer| P::slots_left(signer).is_none()) {
-        finalized.await;
-        return Outcome::Finalized;
+) -> Result<Outcome, String> {
+    let mut finalizers = Vec::new();
+    for (validator, reporter) in reporters.iter_mut() {
+        let required_containers = input.required_containers;
+        let (mut latest, mut monitor): (View, IndexSubscription<View>) = reporter.subscribe().await;
+        finalizers.push(
+            context
+                .child("finalizer")
+                .with_attribute("public_key", &*validator)
+                .spawn(move |_| async move {
+                    while latest.get() < required_containers {
+                        latest = monitor.recv().await.expect("event missing");
+                    }
+                }),
+        );
     }
-    let exhausted = async {
+    let mut finalized = pin!(join_all(finalizers));
+    let mut exhausted = pin!(async {
+        if signers.iter().all(|signer| P::slots_left(signer).is_none()) {
+            return pending().await;
+        }
         while signers
             .iter()
             .all(|signer| P::slots_left(signer) != Some(0))
         {
             context.sleep(SLOT_CHECK_INTERVAL).await;
         }
-    };
+    });
+
+    let pre_gst = pre_gst_heal_after(input.required_containers);
     select! {
-        _ = finalized => Outcome::Finalized,
-        _ = exhausted => Outcome::SlotsExhausted,
+        _ = &mut finalized => return Ok(Outcome::Finalized),
+        _ = &mut exhausted => return Ok(Outcome::SlotsExhausted),
+        _ = context.sleep(pre_gst) => {},
+    }
+
+    #[cfg(test)]
+    let link = planted::heal_link();
+    #[cfg(not(test))]
+    let link = FAST_LINK;
+    link_peers(oracle, participants, Action::Update(link), None).await;
+
+    let window = post_gst_liveness_window(input.required_containers);
+    select! {
+        _ = &mut finalized => Ok(Outcome::Finalized),
+        _ = &mut exhausted => Ok(Outcome::SlotsExhausted),
+        _ = context.sleep(window) => {
+            // A signer can spend its last slot after the last slot check.
+            if signers.iter().any(|signer| P::slots_left(signer) == Some(0)) {
+                return Ok(Outcome::SlotsExhausted);
+            }
+            let progress: Vec<_> = reporters
+                .iter()
+                .map(|(validator, reporter)| {
+                    let index = participants
+                        .iter()
+                        .position(|participant| participant == validator)
+                        .expect("a correct validator participates");
+                    let finalized = reporter.finalizations.lock().keys().max().map(|view| view.get());
+                    let notarized = reporter.notarizations.lock().keys().max().map(|view| view.get());
+                    let nullified = reporter.nullifications.lock().keys().max().map(|view| view.get());
+                    format!(
+                        "validator {index}: finalized={finalized:?} notarized={notarized:?} \
+                         nullified={nullified:?}"
+                    )
+                })
+                .collect();
+            Err(format!(
+                "Invariant violation: liveness failure after GST heal: mode={mode:?} \
+                 pre_gst={pre_gst:?} window={window:?} now={:?} \
+                 required_containers={} term_length={:?} optimistic_views={:?} \
+                 heterogeneous_optimism={} handoff={:?} degraded_network={} strategy={:?} \
+                 progress=[{}]",
+                context.current().epoch(),
+                input.required_containers,
+                input.term_length,
+                input.optimistic_views,
+                input.heterogeneous_optimism,
+                input.handoff,
+                input.degraded_network,
+                input.strategy,
+                progress.join("; "),
+            ))
+        },
     }
 }
 
@@ -599,6 +721,8 @@ fn run_with_twin_mutator<P: Simplex>(input: FuzzInput) -> Outcome {
             input.partition.filter(),
         )
         .await;
+        #[cfg(test)]
+        planted::cut(&mut oracle, participants.as_ref(), &input).await;
 
         let relay = Arc::new(relay::Relay::<Sha256Digest, _>::new());
         let mut reporters = Vec::new();
@@ -784,32 +908,25 @@ fn run_with_twin_mutator<P: Simplex>(input: FuzzInput) -> Outcome {
                 recovered,
                 resolver,
             );
-            reporters.push((validator, reporter));
+            reporters.push((validator.clone(), reporter));
         }
 
         // Wait for finalization or timeout
         let outcome = if input.partition == Partition::Connected && config.can_finalize() {
-            let mut finalizers = Vec::new();
-            for (validator, reporter) in reporters.iter_mut() {
-                let required_containers = input.required_containers;
-                let (mut latest, mut monitor): (View, IndexSubscription<View>) =
-                    reporter.subscribe().await;
-                finalizers.push(
-                    context
-                        .child("finalizer")
-                        .with_attribute("public_key", validator)
-                        .spawn(move |_| async move {
-                            while latest.get() < required_containers {
-                                latest = monitor.recv().await.expect("event missing");
-                            }
-                        }),
-                );
-            }
             let signers = schemes[config.faults as usize..].to_vec();
-            await_finalizers::<P>(&context, finalizers, signers).await
+            await_finalizers::<P>(
+                &context,
+                &mut oracle,
+                participants.as_ref(),
+                &mut reporters,
+                &input,
+                Mode::Twin,
+                signers,
+            )
+            .await
         } else {
             context.sleep(MAX_SLEEP_DURATION).await;
-            Outcome::Elapsed
+            Ok(Outcome::Elapsed)
         };
 
         let states = invariants::extract(
@@ -820,7 +937,7 @@ fn run_with_twin_mutator<P: Simplex>(input: FuzzInput) -> Outcome {
             config.n as usize,
         );
         invariants::check::<P>(config, input.term_length, states);
-        outcome
+        outcome.unwrap_or_else(|liveness| panic!("{liveness}"))
     })
 }
 

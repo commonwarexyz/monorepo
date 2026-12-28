@@ -337,9 +337,10 @@ impl WotsCKeys {
 /// Slot budget: a correct validator signs at most two votes per view (a notarize, then a
 /// finalize or a nullify; a nullify retry resends the cached vote), so 1,024 slots last 512
 /// views. A connected run that can finalize needs at most `MAX_REQUIRED_CONTAINERS` (50)
-/// finalized views, well inside that budget, but the harness bounds neither its views nor its
-/// time: timeouts and Byzantine votes can spend views that finalize nothing. Such a run ends as
-/// `Outcome::SlotsExhausted` when a correct validator spends its last slot. Any other run ends
+/// finalized views, well inside that budget, but the harness bounds its simulated time, not its
+/// views: before GST and in the window after it, timeouts and Byzantine votes can spend views
+/// that finalize nothing. Such a run ends as `Outcome::SlotsExhausted`, in either phase, when a
+/// correct validator spends its last slot. Any other run ends
 /// after `MAX_SLEEP_DURATION` (15 s) and waits for no progress, so exhaustion cannot fail it.
 /// Byzantine identities may exhaust their slots (a twin's engine shares them with its
 /// Disrupter); an exhausted signer stops voting, and in a run that can finalize the correct
@@ -411,10 +412,12 @@ mod tests {
     use super::{
         super::{
             FAULT_INJECTION_RATIO, FN_DSA_MAX_REQUIRED_CONTAINERS, FuzzInput, HANDOFF_DECISIONS,
-            MAX_REQUIRED_CONTAINERS, MIN_NUMBER_OF_FAULTS, MIN_REQUIRED_CONTAINERS, Mode,
-            NAMESPACE, Outcome, Scheme,
+            MAX_PRE_GST_DURATION, MAX_REQUIRED_CONTAINERS, MIN_NUMBER_OF_FAULTS,
+            MIN_PRE_GST_DURATION, MIN_REQUIRED_CONTAINERS, Mode, NAMESPACE, Outcome,
+            POST_GST_LIVENESS_WINDOW, Scheme,
             connected::{ConnectedPlan, TERM_LENGTH_BOUNDARIES, connected_input},
-            run_simulation,
+            planted::{self, Stall},
+            post_gst_liveness_window, pre_gst_heal_after, run_simulation,
             strategy::StrategyChoice,
         },
         Ed25519PublicKey, FaestEm128f, FnDsa512, RoundRobin, Sha256Digest, Simplex, SimplexFaest,
@@ -438,7 +441,7 @@ mod tests {
     use commonware_runtime::{Runner as _, deterministic};
     use commonware_utils::{NZU32, TestRng, test_rng};
     use rand_core::Rng as _;
-    use std::collections::BTreeSet;
+    use std::{collections::BTreeSet, time::Duration};
 
     const TEST_CONTAINERS: u64 = 1000;
     const SEED: u64 = 0;
@@ -723,6 +726,23 @@ mod tests {
         }
     }
 
+    /// Planted fault: a network cut until GST keeps every correct validator in its first view,
+    /// where it signs at most two votes. Finalizing the required view takes at least two correct
+    /// votes in every view up to it, more than the slots of all correct validators, so the run
+    /// ends as `Outcome::SlotsExhausted` after GST.
+    #[test]
+    fn test_wots_c_exhaustion_after_gst_ends_run() {
+        const CONTAINERS: u64 = 3 * TreeLayout::<2, 3>::SLOTS as u64;
+        let _stall = planted::set(Stall::Cut);
+        for mode in [Mode::Standard, Mode::Twin] {
+            let input = connected_input(SEED, CONTAINERS, TermLength::ONE);
+            assert_eq!(
+                run_simulation::<SimplexWotsCSmall>(input, mode),
+                Outcome::SlotsExhausted
+            );
+        }
+    }
+
     /// The FN-DSA container bound maps drawn inputs into the bound and keeps the fault window
     /// inside the run, leaves inputs within the bound and the shared bound unchanged, and
     /// leaves the counts that tests and plans set themselves alone.
@@ -783,6 +803,144 @@ mod tests {
         }
         .with_max_containers(FN_DSA_MAX_REQUIRED_CONTAINERS);
         assert_eq!(small.required_containers, 1);
+    }
+
+    /// The pre-GST phase lasts two seconds per required container, clamped to its bounds.
+    #[test]
+    fn test_pre_gst_heal_after() {
+        assert_eq!(pre_gst_heal_after(0), MIN_PRE_GST_DURATION);
+        assert_eq!(pre_gst_heal_after(5), Duration::from_secs(30));
+        assert_eq!(pre_gst_heal_after(15), Duration::from_secs(30));
+        assert_eq!(pre_gst_heal_after(16), Duration::from_secs(32));
+        assert_eq!(pre_gst_heal_after(31), Duration::from_secs(62));
+        assert_eq!(pre_gst_heal_after(50), Duration::from_secs(100));
+        assert_eq!(pre_gst_heal_after(60), Duration::from_secs(120));
+        assert_eq!(pre_gst_heal_after(61), MAX_PRE_GST_DURATION);
+        assert_eq!(pre_gst_heal_after(u64::MAX), MAX_PRE_GST_DURATION);
+        assert_eq!(MAX_PRE_GST_DURATION, Duration::from_secs(120));
+    }
+
+    /// The post-GST window gives one second per required container, at least 180 seconds.
+    #[test]
+    fn test_post_gst_liveness_window() {
+        assert_eq!(POST_GST_LIVENESS_WINDOW, Duration::from_secs(180));
+        assert_eq!(post_gst_liveness_window(0), POST_GST_LIVENESS_WINDOW);
+        assert_eq!(
+            post_gst_liveness_window(MAX_REQUIRED_CONTAINERS),
+            POST_GST_LIVENESS_WINDOW
+        );
+        assert_eq!(post_gst_liveness_window(180), POST_GST_LIVENESS_WINDOW);
+        assert_eq!(post_gst_liveness_window(181), Duration::from_secs(181));
+        assert_eq!(post_gst_liveness_window(1000), Duration::from_secs(1000));
+    }
+
+    /// Decodes fuzzer bytes as the fuzz targets do.
+    fn decode(bytes: &[u8]) -> FuzzInput {
+        FuzzInput::arbitrary_take_rest(Unstructured::new(bytes)).expect("input decodes")
+    }
+
+    /// Inputs of the ML-DSA and BLS12-381 multisignature twin targets: connected runs with
+    /// multi-view terms and early votes, which can advance many views by nullification on the
+    /// twin links before GST.
+    const ML_DSA_TWIN_INPUT: [u8; 15] = [
+        0x00, 0x00, 0x00, 0x76, 0x62, 0x01, 0xf1, 0x08, 0x00, 0x00, 0x00, 0x00, 0x76, 0x01, 0x04,
+    ];
+    const ML_DSA_TWIN_INPUT_MINIMIZED: [u8; 14] = [
+        0x00, 0x00, 0x00, 0x76, 0x62, 0x01, 0xf1, 0x08, 0x00, 0x00, 0x76, 0x04, 0x01, 0x04,
+    ];
+    const MULTISIG_MINSIG_TWIN_INPUT: [u8; 16] = [
+        0xfc, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xfe,
+        0xf1,
+    ];
+    const MULTISIG_MINSIG_TWIN_DEGRADED_INPUT: [u8; 11] = [
+        0x3b, 0xa5, 0x01, 0x7e, 0x44, 0x44, 0x44, 0x44, 0x01, 0x26, 0x3f,
+    ];
+
+    #[test]
+    fn test_ml_dsa_twin_input_finalizes() {
+        assert_eq!(
+            Scheme::MlDsa.run(decode(&ML_DSA_TWIN_INPUT), Mode::Twin),
+            Outcome::Finalized
+        );
+    }
+
+    #[test]
+    fn test_ml_dsa_twin_input_minimized_finalizes() {
+        assert_eq!(
+            Scheme::MlDsa.run(decode(&ML_DSA_TWIN_INPUT_MINIMIZED), Mode::Twin),
+            Outcome::Finalized
+        );
+    }
+
+    #[test]
+    fn test_multisig_minsig_twin_input_finalizes() {
+        assert_eq!(
+            Scheme::MultisigMinSig.run(decode(&MULTISIG_MINSIG_TWIN_INPUT), Mode::Twin),
+            Outcome::Finalized
+        );
+    }
+
+    #[test]
+    fn test_multisig_minsig_twin_degraded_input_finalizes() {
+        assert_eq!(
+            Scheme::MultisigMinSig.run(decode(&MULTISIG_MINSIG_TWIN_DEGRADED_INPUT), Mode::Twin),
+            Outcome::Finalized
+        );
+    }
+
+    /// A network that loses every message before GST finalizes after the heal, with one-view
+    /// and multi-view terms.
+    #[test]
+    fn test_cut_until_gst_finalizes() {
+        let _stall = planted::set(Stall::Cut);
+        for mode in [Mode::Standard, Mode::Twin] {
+            for term_length in TERM_LENGTH_BOUNDARIES {
+                let input = connected_input(SEED, MIN_REQUIRED_CONTAINERS, term_length);
+                assert_eq!(Scheme::Ed25519.run(input, mode), Outcome::Finalized);
+            }
+        }
+    }
+
+    /// Planted fault: a network that keeps losing every message after GST fails the
+    /// post-GST liveness check.
+    #[test]
+    #[should_panic(expected = "Invariant violation: liveness failure after GST heal")]
+    fn test_cut_through_gst_fails_liveness_standard() {
+        let _stall = planted::set(Stall::CutThroughGst);
+        let input = connected_input(SEED, MIN_REQUIRED_CONTAINERS, TermLength::ONE);
+        Scheme::Ed25519.run(input, Mode::Standard);
+    }
+
+    /// Planted fault: as above, in twin mode.
+    #[test]
+    #[should_panic(expected = "Invariant violation: liveness failure after GST heal")]
+    fn test_cut_through_gst_fails_liveness_twin() {
+        let _stall = planted::set(Stall::CutThroughGst);
+        let input = connected_input(SEED, MIN_REQUIRED_CONTAINERS, TermLength::ONE);
+        Scheme::Ed25519.run(input, Mode::Twin);
+    }
+
+    const SMOKE_INPUTS: usize = 50;
+    const SMOKE_INPUT_BYTES: usize = 64;
+
+    /// Generated inputs end without a panic in both modes.
+    fn smoke(mode: Mode) {
+        let mut rng = test_rng();
+        for _ in 0..SMOKE_INPUTS {
+            let mut bytes = vec![0u8; SMOKE_INPUT_BYTES];
+            rng.fill_bytes(&mut bytes);
+            Scheme::Ed25519.run(decode(&bytes), mode);
+        }
+    }
+
+    #[test]
+    fn test_smoke_standard() {
+        smoke(Mode::Standard);
+    }
+
+    #[test]
+    fn test_smoke_twin() {
+        smoke(Mode::Twin);
     }
 
     #[test_group("slow")]
