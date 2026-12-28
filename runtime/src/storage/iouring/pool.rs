@@ -22,7 +22,7 @@ use super::{Unlinked, open::Files};
 use crate::{
     Error,
     iouring::slab::{Id, Slab},
-    utils::thread::ThreadStartHook,
+    utils::{guard, thread::ThreadStartHook},
 };
 use commonware_utils::{
     bitmap::BitMap,
@@ -34,7 +34,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
     io, mem,
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -283,7 +282,7 @@ impl Drop for Reservation {
     }
 }
 
-/// A directory operation releases its turn on every exit, including a panic.
+/// Dropping a directory turn lets the next job in the partition run.
 pub(super) struct Turn {
     queue: Arc<Queue>,
     /// Only this partition's next operation becomes eligible on drop.
@@ -359,21 +358,17 @@ impl Pool {
     }
 
     /// Submit `f` through [Self::submit] on the first poll and await its result.
-    /// Dropping the future leaves an accepted job in the pool. If `f` panics,
-    /// the caller awaiting the result resumes the panic.
+    /// Dropping the future leaves an accepted job in the pool.
     pub(super) async fn submit_and_wait<T: Send + 'static>(
         &self,
         f: impl FnOnce() -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let (send, receive) = oneshot::channel();
         self.submit(move || {
-            let _ = send.send(catch_unwind(AssertUnwindSafe(f)));
+            let _ = send.send(f());
         })?;
 
-        match receive.await.map_err(|_| Error::Closed)? {
-            Ok(result) => result,
-            Err(panic) => resume_unwind(panic),
-        }
+        receive.await.unwrap_or(Err(Error::Closed))
     }
 
     /// Queue `job` without taking a directory turn. It can run alongside
@@ -664,7 +659,7 @@ impl Queue {
         let queue = self.clone();
         thread::Builder::new()
             .name(format!("iou-fs-{number}"))
-            .spawn(move || queue.run(number))?;
+            .spawn(move || guard::run(|| queue.run(number)))?;
         Ok(())
     }
 
@@ -723,14 +718,10 @@ impl Queue {
             state.busy += 1;
             self.schedule(state);
 
-            // A result receiver can run arbitrary wake code. Never lose a
-            // worker or its slot to an observer's panic.
             let closing = matches!(work, Work::Close(_));
-            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| match work {
+            match work {
                 Work::Job(job) => job(),
                 Work::Close(files) => drop(files),
-            })) {
-                mem::forget(panic);
             }
 
             state = self.state.lock();
@@ -765,9 +756,10 @@ mod tests {
         },
     };
     use commonware_formatting::hex;
-    use futures::executor::block_on;
+    use futures::{FutureExt as _, executor::block_on};
     use std::{
         fs::{self, File},
+        panic::{AssertUnwindSafe, catch_unwind},
         sync::{Weak, mpsc},
         task::{Context, Wake, Waker},
     };
@@ -1015,8 +1007,25 @@ mod tests {
         assert!(older.upgrade().is_none());
     }
 
-    /// Retire each queue as its last turn ends. Even a panicking worker
-    /// must promote its own successors without another submission.
+    /// An escaping panic must abort on the filesystem worker even when
+    /// the caller has already dropped the result future.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn abandoned_storage_job_panic_aborts() {
+        guard::tests::assert_aborts("storage", "filesystem job failed", || {
+            let pool = Pool::start(1, TIMEOUT, ThreadStartHook::default());
+            let release = block_on(pool.pause());
+
+            // Queue the job behind the only worker, then abandon the result.
+            let job = pool.submit_and_wait::<()>(|| panic!("filesystem job failed"));
+            assert!(job.now_or_never().is_none());
+            release.send(()).unwrap();
+            pool.shutdown();
+        });
+    }
+
+    /// Releasing a turn promotes successors without another submission.
+    /// Retire each queue as its last turn ends.
     #[test]
     fn test_partition_handoff_and_retirement() {
         let pool = Pool::start(2, TIMEOUT, ThreadStartHook::default());
@@ -1024,7 +1033,6 @@ mod tests {
         let (send, receive) = mpsc::channel();
         pool.submit_ordered("a", move |_turn| {
             gate.recv_timeout(TIMEOUT).unwrap();
-            panic!("directory job");
         })
         .unwrap();
         for i in 1..=4 {

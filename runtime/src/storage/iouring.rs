@@ -109,7 +109,6 @@ use std::{
     io::{Error as IoError, ErrorKind},
     num::NonZeroU32,
     ops::RangeInclusive,
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -278,9 +277,7 @@ impl Storage {
         let (send, receive) = oneshot::channel();
         self.pool.submit_ordered(partition, move |turn| {
             let mut cleanup = Cleanup::default();
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                work(&storage, turn.partition(), &mut cleanup)
-            }));
+            let result = work(&storage, turn.partition(), &mut cleanup);
 
             // Register the close before the next job can run out of
             // descriptors. Release the turn before waking the caller.
@@ -306,10 +303,7 @@ impl Storage {
             }
         })?;
 
-        match receive.await.map_err(|_| Error::Closed)? {
-            Ok(result) => result,
-            Err(panic) => resume_unwind(panic),
-        }
+        receive.await.unwrap_or(Err(Error::Closed))
     }
 
     /// Reserve the batch's partitions and return its removal ticket.
