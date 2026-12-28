@@ -1343,7 +1343,8 @@ fn run_inner<P: Simplex>(
                 .filter(|&k| matches!(managed[k].lifecycle(), ValidatorLifecycle::Running))
                 .map(|k| reporters[k].recording().inner().clone())
                 .collect();
-            let effect_state = state::state_descriptor::<P>(&effect_reporters, n) ^ tag;
+            let effect_state =
+                state::state_descriptor::<P>(&effect_reporters, n, term_length, baseline) ^ tag;
             let reward = if matches!(chooser, Chooser::Input) {
                 let campaign = policy::campaign(fault::N_FAULTS);
                 let mut c = campaign.lock();
