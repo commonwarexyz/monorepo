@@ -2049,7 +2049,7 @@ impl Worker {
             // Waiting for an expired deadline would not block, so this ends a
             // search as well, and the catch-up's callbacks run user code.
             let deadline = self.local.borrow_mut().park_deadline();
-            let now = Instant::now();
+            let mut now = Instant::now();
             if deadline.is_some_and(|deadline| deadline <= now) {
                 if let Some(searcher) = &mut searcher {
                     searcher.leave_search();
@@ -2088,7 +2088,10 @@ impl Worker {
 
                         continue;
                     }
-                    Park::Wait => {}
+
+                    // The search can outlast a few graces, so time the spin
+                    // and the wait from its end.
+                    Park::Wait => now = Instant::now(),
                 }
             }
 
@@ -2108,8 +2111,7 @@ impl Worker {
                 // until the worker returns it before user code, when it goes
                 // round again, or at its next park. A worker claimed from a
                 // long wait looks before it hands its duty on, so the wait is
-                // recorded before callbacks can return that count. The time
-                // since `now` includes the search before the wait.
+                // recorded before callbacks can return that count.
                 if let Some(searcher) = &mut searcher {
                     searcher.finish_park();
                     searcher.waited(now.elapsed());
