@@ -56,6 +56,7 @@ use commonware_consensus_fuzz_core::{
     NAMESPACE, NetworkChannels, TwinsBackend, TwinsCase, TwinsDisrupter, TwinsElector, TwinsSetup,
     TwinsTopology,
     continuation::{Channel, Hook, ReplicaTap, Role, gate, tap_elector, tap_finalized},
+    ingress::Sample,
     knobs::KnobPlan,
     reach, run_twins_with_backend_and_hook,
     simplex::Simplex,
@@ -75,7 +76,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     marker::PhantomData,
     num::NonZeroUsize,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
 };
 
 type PrimaryApp<P> = AlwaysAcceptBlockBuilderApp<CodingCtx<P>, SchemeOf<P>, CodingB<P>>;
@@ -117,8 +118,11 @@ struct CodingTwinsBackend<P: Simplex, W = NoWorkload> {
     workload: W,
     /// The second instance of the Byzantine identity.
     second: SecondInstance,
-    /// The honest nodes at the end of the run, for RF-8.
+    /// The honest nodes at the end of the run, for RF-8, RD-1, RB-1 and RD-2.
     honest: Vec<usize>,
+    /// Whether the run waited for honest progress past the prefix under
+    /// checked liveness.
+    progress_checked: bool,
     _marker: PhantomData<fn() -> P>,
 }
 
@@ -188,6 +192,7 @@ impl<P: Simplex, W> CodingTwinsBackend<P, W> {
             workload,
             second,
             honest: Vec::new(),
+            progress_checked: false,
             _marker: PhantomData,
         }
     }
@@ -356,6 +361,22 @@ where
                 // since setup and hold the node's partitions. They stop, and
                 // the executor drops them in one more pass, before their
                 // replacement opens the same partitions from `Start::Floor`.
+                // Their metrics go with them, so RD-2, RD-1 and RB-1 judge them
+                // first. They may stop before their first decode, so RD-1 here
+                // needs no sample.
+                super::super::runner::check_ingress(
+                    context,
+                    "index",
+                    &[pending.idx],
+                    Sample::Optional,
+                );
+                super::super::runner::check_labelled_shard_engines(
+                    context,
+                    "index",
+                    &[pending.idx],
+                    coding_disrupter::check_no_dropped_shards_so_far,
+                    super::super::runner::ShardSite::FloorStart,
+                );
                 let [actor, shards] = state.validators.remove(pending.idx).tasks;
                 actor.abort();
                 shards.abort();
@@ -745,17 +766,19 @@ where
         if let Some(pending) = state.pending_floor.take() {
             self.start_floor_node(context, state, pending).await;
         }
+        let liveness = Liveness::sampled(
+            self.input.handoff,
+            self.input.optimistic_views,
+            self.input.term_length,
+        );
+        self.progress_checked = liveness == Liveness::Checked;
         wait_for_liveness(
             context,
             &state.honest,
             prefix_end,
             self.input.trailing_blocks.into(),
             self.stack_label.clone(),
-            Liveness::sampled(
-                self.input.handoff,
-                self.input.optimistic_views,
-                self.input.term_length,
-            ),
+            liveness,
             self.workload.excused(),
         )
         .await;
@@ -767,6 +790,7 @@ where
         state: &mut Self::State,
         _topology: &TwinsTopology<P, Self::Case>,
     ) {
+        reach::record(reach::labels::oracle::SAFETY_MEASURED);
         self.workload.check_end();
         self.honest = state.honest.iter().map(|(idx, _)| *idx).collect();
         // The compromised primary's application accepts everything.
@@ -988,11 +1012,46 @@ where
         );
         run_twins_with_backend_and_hook::<P, _>(&mut context, &mut backend, scenario_entropy, hook)
             .await;
-        (
-            backend.floor_node,
-            context.auditor().state(),
-            context.current().epoch(),
-        )
+        // A metrics read is an auditor event, so RD-2, RD-1 and RB-1 run after
+        // the state is read. A run that selected no case judges no node.
+        let state = context.auditor().state();
+        if !backend.honest.is_empty() {
+            // RD-1 and RD-2 keep the precondition of
+            // `coding_disrupter::check_no_dropped_shards`: each honest engine
+            // consumes its mailboxes without waiting on the network, every
+            // sender goes through the network's quota, the clog layer releases
+            // one message per poll and each receiver paces each origin to the
+            // quota. A run that waited for honest progress under checked
+            // liveness, and was not excused, finalized blocks whose shards the
+            // honest engines decoded, so both checks need a sample; a
+            // continuation, a safety-only or an excused run may end before any.
+            let progress = backend.progress_checked
+                && !backend
+                    .workload
+                    .excused()
+                    .is_some_and(|excused| excused.load(Ordering::Relaxed));
+            let (sample, no_dropped_shards): (Sample, fn(&str)) = if progress {
+                (Sample::Required, coding_disrupter::check_no_dropped_shards)
+            } else {
+                (
+                    Sample::Optional,
+                    coding_disrupter::check_no_dropped_shards_so_far,
+                )
+            };
+            super::super::runner::check_ingress(&context, "index", &backend.honest, sample);
+            // The compromised identity's engines carry its index, so RD-1 and
+            // RB-1 judge the honest indexes only. RB-2 judges the forged blocks
+            // a coding Disrupter logs with the shard holds it probes; a Twins
+            // run has no coding Disrupter, so it has neither and runs no RB-2.
+            super::super::runner::check_labelled_shard_engines(
+                &context,
+                "index",
+                &backend.honest,
+                no_dropped_shards,
+                super::super::runner::ShardSite::End,
+            );
+        }
+        (backend.floor_node, state, context.current().epoch())
     })
 }
 
@@ -1094,6 +1153,21 @@ mod tests {
         assert_eq!(floor.map(|(_, height)| height), Some(Height::new(3)));
         assert_eq!(reach::count(FLOOR_START), 1);
         reach::reset();
+    }
+
+    /// A live control of RD-1 on the floor node's genesis-started shard
+    /// engine, whose metrics go with its tasks when the floor node starts: a
+    /// decoded shard it dropped at a full mailbox, planted into the check
+    /// before the floor start only, fails the run.
+    #[test]
+    #[should_panic(expected = "RD-1 violated")]
+    fn a_planted_shard_drop_before_the_floor_start_fails_the_coding_twins_run() {
+        use super::super::super::runner::{
+            ShardSite,
+            seams::{ShardPlant, plant_shard_fault},
+        };
+        let _plant = plant_shard_fault(ShardPlant::Dropped, ShardSite::FloorStart);
+        let _ = run_coding_twins::<SimplexCertificateMock>(floor_input(), None);
     }
 
     /// Planted control of the floor read: the finalization the floor node

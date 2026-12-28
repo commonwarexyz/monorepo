@@ -2420,7 +2420,7 @@ where
 #[cfg(test)]
 #[allow(dead_code, reason = "read by tests")]
 pub(crate) mod seams {
-    use super::{ApplicationChoice, poison_tape::RetryCheck};
+    use super::{ApplicationChoice, ShardSite, poison_tape::RetryCheck};
     use std::{
         cell::{Cell, RefCell},
         time::Duration,
@@ -2503,12 +2503,28 @@ pub(crate) mod seams {
         Dropped,
     }
 
+    /// A fault planted into the next labelled shard check
+    /// ([`super::check_labelled_shard_engines`]) at its site on this thread.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum ShardPlant {
+        /// The metrics gain a sample of the first judged node that counts one
+        /// decoded shard dropped at a full mailbox.
+        Dropped,
+        /// The first judged cache gauge holds more blocks than the record
+        /// window.
+        OverWindow,
+        /// The metrics lose every sample of the decode counter, as a renamed
+        /// counter would.
+        NoDecodeSample,
+    }
+
     thread_local! {
         static RAISED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
         static TRACE: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
         static CRASH_PLANT: RefCell<Option<CrashPlant>> = const { RefCell::new(None) };
         static INGRESS_PLANT: RefCell<Option<IngressPlant>> = const { RefCell::new(None) };
         static ACCEPTING_PLANT: Cell<bool> = const { Cell::new(false) };
+        static SHARD_PLANT: Cell<Option<(ShardPlant, ShardSite)>> = const { Cell::new(None) };
     }
 
     /// The guard of [`plant_accepting_application`]: on drop, the plant goes
@@ -2537,6 +2553,63 @@ pub(crate) mod seams {
         } else {
             choice
         }
+    }
+
+    /// The guard of [`plant_shard_fault`]: on drop, it clears a plant that no
+    /// check took.
+    #[must_use = "the plant clears when the guard drops"]
+    pub(crate) struct ShardPlanted;
+
+    impl Drop for ShardPlanted {
+        fn drop(&mut self) {
+            SHARD_PLANT.set(None);
+        }
+    }
+
+    /// Plants `plant` into the next labelled shard check at `site` on this
+    /// thread, for the life of the guard; checks at other sites leave it.
+    pub(crate) fn plant_shard_fault(plant: ShardPlant, site: ShardSite) -> ShardPlanted {
+        SHARD_PLANT.set(Some((plant, site)));
+        ShardPlanted
+    }
+
+    /// The metric `lines` a labelled shard check at `site` reads, whose first
+    /// judged node is `node`, with a fault planted at `site` applied once.
+    pub(super) fn plant_shards(
+        label: &str,
+        site: ShardSite,
+        node: Option<String>,
+        mut lines: Vec<String>,
+    ) -> Vec<String> {
+        let plant = match SHARD_PLANT.get() {
+            Some((plant, at)) if at == site => {
+                SHARD_PLANT.set(None);
+                plant
+            }
+            _ => return lines,
+        };
+        match plant {
+            ShardPlant::Dropped => {
+                let node = node.expect("a judged node");
+                lines.push(format!(
+                    "planted_shard_ingress_decode_total{{{label}=\"{node}\",status=\"Dropped\"}} 1"
+                ));
+            }
+            ShardPlant::OverWindow => {
+                let gauge = lines
+                    .iter_mut()
+                    .find(|line| {
+                        !line.starts_with('#') && line.contains("reconstructed_blocks_cache_count")
+                    })
+                    .expect("a judged cache gauge");
+                let (sample, _) = gauge.rsplit_once(' ').expect("a sample has a value");
+                *gauge = format!("{sample} 1000000");
+            }
+            ShardPlant::NoDecodeSample => {
+                lines.retain(|line| !line.contains("shard_ingress_decode_total"));
+            }
+        }
+        lines
     }
 
     /// The guard of [`plant_ingress_fault`]: on drop, it clears a plant that no
@@ -2608,11 +2681,13 @@ pub(crate) mod seams {
         TRACE.with(|trace| trace.borrow_mut().clear());
     }
 
-    /// Clears the forced misses, the crash and RD-2 plants and the trace.
+    /// Clears the forced misses, the crash, RD-2 and shard plants and the
+    /// trace.
     pub(crate) fn reset() {
         force_phase2_miss(Vec::new());
         CRASH_PLANT.with(|planted| *planted.borrow_mut() = None);
         INGRESS_PLANT.with(|planted| *planted.borrow_mut() = None);
+        SHARD_PLANT.set(None);
     }
 
     /// Takes the steps recorded on this thread so far.
@@ -2658,6 +2733,47 @@ where
     (run.state, run.end)
 }
 
+/// Where a labelled shard check ([`check_labelled_shard_engines`]) runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShardSite {
+    /// Before a floor start stops the floor node's genesis-started engines.
+    FloorStart,
+    /// At the end of a run.
+    End,
+}
+
+/// RD-1, as `no_dropped_shards` judges it, and RB-1 over the shard engines of
+/// the nodes whose `label` value `honest` holds, one engine each, as the
+/// current metrics of `context` count them; the other nodes' engines are left
+/// out. `site` names where the check runs.
+pub(super) fn check_labelled_shard_engines<T: std::fmt::Display>(
+    context: &deterministic::Context,
+    label: &str,
+    honest: &[T],
+    no_dropped_shards: fn(&str),
+    #[cfg_attr(
+        not(test),
+        expect(unused_variables, reason = "read by the shard plant")
+    )]
+    site: ShardSite,
+) {
+    let honest_line = ingress::labelled(label, honest);
+    let metrics: Vec<String> = context
+        .encode()
+        .lines()
+        .filter(|line| honest_line(line))
+        .map(str::to_string)
+        .collect();
+    #[cfg(test)]
+    let metrics = seams::plant_shards(
+        label,
+        site,
+        honest.first().map(ToString::to_string),
+        metrics,
+    );
+    check_shard_metrics(&metrics.join("\n"), honest.len(), no_dropped_shards);
+}
+
 /// RD-1, as `no_dropped_shards` judges it, and RB-1 over the current metrics of
 /// `context`, which hold `engines` honest shard engines.
 fn check_shard_engines(
@@ -2666,11 +2782,23 @@ fn check_shard_engines(
     no_dropped_shards: fn(&str),
 ) {
     let metrics = context.encode();
+    #[cfg_attr(not(test), expect(unused_variables, reason = "read by the test trace"))]
+    let lines = check_shard_metrics(&metrics, engines, no_dropped_shards);
+    #[cfg(test)]
+    seams::push(seams::Event::ShardsChecked(
+        context.current().epoch(),
+        lines.iter().map(|line| line.to_string()).collect(),
+    ));
+}
+
+/// RD-1, as `no_dropped_shards` judges it, and RB-1 over `metrics`, which
+/// hold `engines` honest shard engines; returns the cache gauge lines.
+fn check_shard_metrics(metrics: &str, engines: usize, no_dropped_shards: fn(&str)) -> Vec<&str> {
     // RD-1: no honest shard engine dropped a decoded shard at a full mailbox.
     // A run whose congestion bursts releases unpaced (`congestion::bursts`),
     // which can fill the mailbox, so it skips the check.
     if !congestion::bursts() {
-        no_dropped_shards(&metrics);
+        no_dropped_shards(metrics);
     }
 
     // RB-1: every honest shard engine keeps its reconstructed-block cache
@@ -2691,11 +2819,7 @@ fn check_shard_engines(
         gauges.len()
     );
     coding_disrupter::check_cache_bound(&gauges, SHARD_RECORDS.get());
-    #[cfg(test)]
-    seams::push(seams::Event::ShardsChecked(
-        context.current().epoch(),
-        lines.iter().map(|line| line.to_string()).collect(),
-    ));
+    lines
 }
 
 /// RB-2 over one incarnation of a node's shard engine: a node that still

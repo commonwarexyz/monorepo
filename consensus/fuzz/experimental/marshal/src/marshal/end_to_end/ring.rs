@@ -1792,9 +1792,9 @@ where
 
 /// [`fuzz_marshal_coding_twins_ring`] under the clogs of `input`, drawn from
 /// the same bytes. The clogs end before the post-prefix liveness wait. The
-/// run makes the checks of its basic run; like the basic coding Twins
-/// targets, it reads no ingress drop counter. Instantiate with the `P` of the
-/// basic target.
+/// run makes the checks of its basic run, RD-1 over the honest shard engines
+/// included, as the basic coding Twins targets do. Instantiate with the `P` of
+/// the basic target.
 pub fn fuzz_marshal_coding_twins_ring_clog<P>(input: Clogged<RingTwinsInput>)
 where
     P: Simplex,

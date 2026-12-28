@@ -1637,6 +1637,52 @@ mod tests {
         fuzz_marshal_coding_twins::<SimplexCertificateMock>(twins_input(2));
     }
 
+    /// The healthy side of the coding Twins RD-1 and RB-1 controls: the same
+    /// run with nothing planted passes.
+    #[test]
+    fn a_coding_twins_run_passes_its_shard_checks() {
+        fuzz_marshal_coding_twins::<SimplexCertificateMock>(twins_input(2));
+    }
+
+    /// A live control of RD-1 on the coding Twins runner: a decoded shard an
+    /// honest engine dropped at a full mailbox fails the run.
+    #[test]
+    #[should_panic(expected = "RD-1 violated")]
+    fn a_planted_shard_drop_fails_the_coding_twins_run() {
+        use super::super::runner::{
+            ShardSite,
+            seams::{ShardPlant, plant_shard_fault},
+        };
+        let _plant = plant_shard_fault(ShardPlant::Dropped, ShardSite::End);
+        fuzz_marshal_coding_twins::<SimplexCertificateMock>(twins_input(2));
+    }
+
+    /// A live control of the RD-1 blind guard on the coding Twins runner: a
+    /// run that waited for honest progress and judges no decode sample fails.
+    #[test]
+    #[should_panic(expected = "RD-1 blind")]
+    fn a_coding_twins_run_without_a_decode_sample_fails_rd1_blind() {
+        use super::super::runner::{
+            ShardSite,
+            seams::{ShardPlant, plant_shard_fault},
+        };
+        let _plant = plant_shard_fault(ShardPlant::NoDecodeSample, ShardSite::End);
+        fuzz_marshal_coding_twins::<SimplexCertificateMock>(twins_input(2));
+    }
+
+    /// A live control of RB-1 on the coding Twins runner: an honest shard
+    /// engine caching more blocks than its record window fails the run.
+    #[test]
+    #[should_panic(expected = "RB-1 violated")]
+    fn a_planted_cache_overflow_fails_the_coding_twins_run() {
+        use super::super::runner::{
+            ShardSite,
+            seams::{ShardPlant, plant_shard_fault},
+        };
+        let _plant = plant_shard_fault(ShardPlant::OverWindow, ShardSite::End);
+        fuzz_marshal_coding_twins::<SimplexCertificateMock>(twins_input(2));
+    }
+
     /// The other side of the Twins RF-8 controls: an honest node that blocks
     /// the compromised identity passes on both Twins runners.
     #[test]
