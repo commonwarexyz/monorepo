@@ -1741,6 +1741,9 @@ where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
     input.base.marshal = MarshalMode::Coding;
+    // The coding workload has no floor copy for a node that starts from a
+    // floor, so every honest node starts from genesis.
+    input.base.floor = None;
     let workload = twins_workload(input.bytes, None);
     run_coding_twins_workload::<P, _>(input.base, None, workload, SecondInstance::Engine)
 }

@@ -1215,8 +1215,9 @@ pub struct MarshalTwinsInput {
     pub trailing_blocks: u8,
     /// Simplex forwarding policy used by every engine.
     pub forwarding: ForwardPolicy,
-    /// Honest node that joins late from a floor instead of genesis. Only the
-    /// general standard Twins target honors it.
+    /// Honest node that joins late from a floor instead of genesis. The general
+    /// standard and coding Twins targets and the standard workload target
+    /// honor it, without a continuation.
     pub floor: Option<FloorStart>,
     /// Leadership term length every engine runs; the scripted prefix spans
     /// `rounds * term_length` views.

@@ -501,38 +501,36 @@ fn the_release_reverts_twins_changes() {
 
 #[test]
 fn a_twins_floor_node_is_not_held_back_under_a_prefix() {
-    // The input of the floor-join test: without a prefix the node in slot 1 waits for
-    // the others to finalize height 3, then joins from that floor.
-    let mut input = twins_input(vec![0, 0b11_0000], 1);
-    input.strategy = StrategyChoice::SmallScope {
-        fault_rounds: 1,
-        fault_rounds_bound: 1,
-    };
-    input.trailing_blocks = 2;
-    input.floor = Some(FloorStart { slot: 1, height: 3 });
-    let seen = Arc::new(Mutex::new(TwinsRecorded::default()));
-    let watch = Watch::default();
-    let (floor, _, _) = drive_twins(
-        Twins::Standard,
-        input,
-        Some(TwinsRecorders::new(Twins::Standard, &seen)),
-        &watch,
-    );
-    let checks = watch.seen.lock().checks.clone();
-    assert!(
-        checks.len() == 2 && checks.iter().all(ActorCheck::ok),
-        "{checks:?}"
-    );
-    // Every honest node ran from genesis from the start.
-    assert_eq!(floor, None);
-    let seen = seen.lock();
-    assert_eq!(seen.reads.len(), 3);
-    for (_, processed, _) in &seen.reads {
+    for base in [Twins::Standard, Twins::Coding] {
+        // The input of the floor-join test: without a prefix the node in slot 1 waits
+        // for the others to finalize height 3, then joins from that floor.
+        let mut input = twins_input(vec![0, 0b11_0000], 1);
+        input.strategy = StrategyChoice::SmallScope {
+            fault_rounds: 1,
+            fault_rounds_bound: 1,
+        };
+        input.trailing_blocks = 2;
+        input.floor = Some(FloorStart { slot: 1, height: 3 });
+        let seen = Arc::new(Mutex::new(TwinsRecorded::default()));
+        let watch = Watch::default();
+        let (floor, _, _) =
+            drive_twins(base, input, Some(TwinsRecorders::new(base, &seen)), &watch);
+        let checks = watch.seen.lock().checks.clone();
         assert!(
-            matches!(processed, Some(Some(height)) if *height >= 1),
-            "{:?}",
-            seen.reads
+            checks.len() == 2 && checks.iter().all(ActorCheck::ok),
+            "{base:?}: {checks:?}"
         );
+        // Every honest node ran from genesis from the start.
+        assert_eq!(floor, None, "{base:?}");
+        let seen = seen.lock();
+        assert_eq!(seen.reads.len(), 3, "{base:?}");
+        for (_, processed, _) in &seen.reads {
+            assert!(
+                matches!(processed, Some(Some(height)) if *height >= 1),
+                "{base:?}: {:?}",
+                seen.reads
+            );
+        }
     }
 }
 

@@ -1314,7 +1314,7 @@ fn check_delivered_finalized(
 /// only, so no fuzz input changes.
 #[cfg(test)]
 pub(crate) mod plant {
-    use super::{BTreeSet, Link, Round, Sha256Digest};
+    use super::{BTreeSet, Height, Link, Round, Sha256Digest};
     use std::cell::Cell;
 
     thread_local! {
@@ -1351,6 +1351,9 @@ pub(crate) mod plant {
         /// Whether the ancestry walks leave out the link of every block at
         /// height 1.
         static UNLINKED: Cell<bool> = const { Cell::new(false) };
+        /// Whether a Twins floor node is checked against the height above its
+        /// anchor.
+        static SHIFTED_FLOOR: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Records every block an ancestry walk on this thread reaches below the
@@ -1377,6 +1380,22 @@ pub(crate) mod plant {
     /// block, until the returned guard drops.
     pub(crate) fn other_read() -> Flag {
         Flag(&READ, READ.replace(true))
+    }
+
+    /// Checks the floor node of a Twins run on this thread against the height
+    /// above its anchor, so its first delivery, the anchor block, is out of
+    /// place, until the returned guard drops.
+    pub(crate) fn shifted_floor() -> Flag {
+        Flag(&SHIFTED_FLOOR, SHIFTED_FLOOR.replace(true))
+    }
+
+    /// The height a Twins floor node anchored at `height` is checked from.
+    pub(crate) fn floor(height: Height) -> Height {
+        if SHIFTED_FLOOR.get() {
+            height.next()
+        } else {
+            height
+        }
     }
 
     /// Guard of a boolean plant: restores its previous value on drop.

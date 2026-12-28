@@ -3112,7 +3112,7 @@ where
                         DurabilityTap::new(tap_finalized(tap, marshaled), durability),
                         finalized.clone(),
                     ),
-                    genesis_commitment,
+                    Floor::Genesis(genesis_commitment),
                     config.forwarding,
                     &config.knobs,
                     (vote_sender, gate(tap, vote_receiver, Channel::Vote)),

@@ -175,6 +175,14 @@ fn ordinary_runs() -> Vec<(&'static str, String)> {
     coding_faulty.strategy = small(1);
     let (state, _) = run_coding_twins::<SimplexCertificateMock>(coding_faulty, None);
     runs.push(("coding twins faulty", state));
+    // The coding floor start, on the input of the floor-join test.
+    let mut coding_floored = twins_input(vec![0, 0], 1);
+    coding_floored.marshal = MarshalMode::Coding;
+    coding_floored.strategy = small(1);
+    coding_floored.trailing_blocks = 2;
+    coding_floored.floor = Some(FloorStart { slot: 1, height: 3 });
+    let (state, _) = run_coding_twins::<SimplexCertificateMock>(coding_floored, None);
+    runs.push(("coding twins floor", state));
     runs
 }
 
