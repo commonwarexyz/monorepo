@@ -50,7 +50,10 @@ Run minifuzz tests that explore 100 cases per signature scheme:
 cargo test -p commonware-consensus fuzz::simplex::schemes::tests::minifuzz_
 ```
 
-Reproduce a failure by passing the reported `MINIFUZZ_BRANCH` token to the same test:
+Simplex tests print the replay token before each branch so it survives a process
+abort. Pass the last `MINIFUZZ_BRANCH` value printed for the failing test to
+that same test.
+
 ```bash
 MINIFUZZ_BRANCH=0x... cargo test -p commonware-consensus minifuzz_ed25519_connected -- --nocapture
 ```
