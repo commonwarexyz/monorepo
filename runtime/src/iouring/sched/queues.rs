@@ -257,7 +257,8 @@ pub struct Patience {
 
 impl Patience {
     /// Whether to leave `queue` to its owner, which polled or replaced its lone
-    /// marked runnable during `grace`. Any other backlog gets no grace.
+    /// marked runnable during `grace`, or to another thief claiming it. Any
+    /// other backlog gets no grace, including one that formed during it.
     #[inline]
     fn leaves(&mut self, queue: &LocalQueue, grace: impl FnOnce()) -> bool {
         let Some(seen) = queue.lone_marked() else {
@@ -269,11 +270,14 @@ impl Patience {
         }
 
         grace();
-        if queue.lone_marked() != Some(seen) {
-            return true;
+        match queue.lone_marked() {
+            Some(now) if now == seen => {
+                self.eager = EAGER;
+                false
+            }
+            Some(_) => true,
+            None => !queue.is_stealable(),
         }
-        self.eager = EAGER;
-        false
     }
 }
 
@@ -408,8 +412,9 @@ pub mod tests {
     }
 
     /// A thief leaves a lone marked runnable whose owner replaces it during the
-    /// grace. One that outlasts it is taken, and so are the next [`EAGER`]
-    /// without a grace, after which the thief waits again.
+    /// grace, but not a backlog that forms meanwhile. One that outlasts it is
+    /// taken, and so are the next [`EAGER`] without a grace, after which the
+    /// thief waits again.
     #[test]
     fn test_patience_follows_the_owner() {
         let set = Tasks::new(1);
@@ -422,7 +427,7 @@ pub mod tests {
             tasks.push(task);
             assert!(matches!(
                 owner.push_marked(runnable),
-                queue::Push::Pushed(1)
+                queue::Push::Pushed(_)
             ));
         };
 
@@ -437,6 +442,10 @@ pub mod tests {
                 push(&mut owner);
             }));
         }
+
+        // A second wake during the grace makes a backlog, which is taken.
+        assert!(!patience.leaves(&queue, || push(&mut owner)));
+        owner.pop().unwrap().discard();
 
         // A busy owner leaves its runnable queued.
         let mut waits = 0;
