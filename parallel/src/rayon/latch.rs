@@ -131,7 +131,7 @@ impl CoreLatch {
     #[inline]
     unsafe fn set(this: *const Self) -> bool {
         // SAFETY: the caller guarantees `this` is valid on entry, and the swap is the last access.
-        let old_state = unsafe { (*this).state.swap(SET, Ordering::AcqRel) };
+        let old_state = unsafe { (*this).state.swap(SET, Ordering::SeqCst) };
         old_state == SLEEPING
     }
 

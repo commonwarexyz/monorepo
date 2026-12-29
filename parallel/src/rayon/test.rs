@@ -94,6 +94,7 @@ fn use_current_thread_rejects_a_worker() {
         .use_current_thread()
         .build();
     assert!(second.is_err());
+    assert_eq!(first.current_thread_index(), Some(0));
 }
 
 /// A pool whose workers never started holds queued jobs until a taken-over thread yields to it.

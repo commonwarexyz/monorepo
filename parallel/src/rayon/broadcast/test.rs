@@ -1,5 +1,7 @@
 use crate::rayon::{ThreadPoolBuilder, unwind};
 use commonware_utils::NZUsize;
+#[cfg(target_os = "linux")]
+use std::{env, os::unix::process::ExitStatusExt as _, process::Command};
 use std::{
     sync::{
         Arc,
@@ -25,6 +27,47 @@ fn spawn_broadcast_pool() {
     let mut v: Vec<_> = rx.into_iter().collect();
     v.sort_unstable();
     assert!(v.into_iter().eq(0..7));
+}
+
+/// A capture dropped by the last broadcast job follows the detached job's panic policy.
+#[cfg(target_os = "linux")]
+#[cfg_attr(miri, ignore)]
+#[test]
+fn spawn_broadcast_drop_panic_aborts() {
+    const CHILD: &str = "COMMONWARE_BROADCAST_DROP_PANIC";
+
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("broadcast capture dropped");
+        }
+    }
+
+    // Run the only job on the caller, outside the worker loop's abort guard.
+    if env::var_os(CHILD).is_some() {
+        let pool = ThreadPoolBuilder::new(NZUsize!(1))
+            .use_current_thread()
+            .build()
+            .unwrap();
+        let capture = PanicOnDrop;
+        pool.spawn_broadcast(move |_| {
+            let _ = &capture;
+        });
+        let _ = unwind::halt_unwinding(|| pool.yield_now());
+        return;
+    }
+
+    // Only the intended panic followed by an abort satisfies the contract.
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let name = format!("{module}::spawn_broadcast_drop_panic_aborts");
+    let output = Command::new(env::current_exe().unwrap())
+        .args([&name, "--exact", "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{stderr}");
+    assert!(stderr.contains("broadcast capture dropped"), "{stderr}");
 }
 
 #[test]

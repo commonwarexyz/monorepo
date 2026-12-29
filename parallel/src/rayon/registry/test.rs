@@ -800,6 +800,36 @@ fn pool_drop_runs_queued_jobs() {
     assert_eq!(ran.load(Ordering::SeqCst), 30);
 }
 
+/// A detached broadcast keeps the pool running until its last capture has been dropped.
+#[commonware_macros::test_group("miri")]
+#[test]
+fn spawn_broadcast_delays_termination_until_drop() {
+    struct ReportOnDrop(Arc<super::Registry>, mpsc::Sender<usize>);
+    impl Drop for ReportOnDrop {
+        fn drop(&mut self) {
+            let _ = self.1.send(self.0.terminate_count.load(Ordering::Acquire));
+        }
+    }
+
+    // Leave the broadcast as the only owner keeping the pool running.
+    let pool = ThreadPoolBuilder::new(NZUsize!(1))
+        .use_current_thread()
+        .build()
+        .unwrap();
+    let registry = Arc::clone(pool.registry());
+    let (tx, rx) = mpsc::channel();
+    let report = ReportOnDrop(Arc::clone(&registry), tx);
+    pool.spawn_broadcast(move |_| {
+        let _ = &report;
+    });
+    drop(pool);
+
+    // The caller runs the queued job and releases the last reference.
+    assert_eq!(yield_now(), Some(Yield::Executed));
+    assert_eq!(rx.try_recv(), Ok(1));
+    assert_eq!(registry.terminate_count.load(Ordering::Acquire), 0);
+}
+
 /// A panic in an operation installed under either placement reaches the installing thread, from
 /// outside the pool, from a worker that runs the operation itself, and from a worker of another
 /// group.

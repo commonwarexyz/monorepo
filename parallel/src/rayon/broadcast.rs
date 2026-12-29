@@ -4,7 +4,7 @@ use super::{
     meter::Context,
     registry::{Registry, WorkerThread},
 };
-use std::{fmt, marker::PhantomData, sync::Arc};
+use std::{fmt, marker::PhantomData, mem::ManuallyDrop, sync::Arc};
 
 #[cfg(test)]
 mod test;
@@ -91,32 +91,44 @@ where
         .collect()
 }
 
-/// Execute `op` on every thread in the pool. It will be executed on each
-/// thread when they have nothing else to do locally, before they try to
-/// steal work from other threads. This function returns immediately after
-/// injecting the jobs.
+/// Queues `op` once per worker and returns without waiting for the calls to finish.
+/// Each worker runs broadcasts after its local jobs and before stealing.
 ///
-/// Unsafe because `registry` must not yet have terminated.
+/// # Safety
+///
+/// The caller must keep `registry` running until the broadcast acquires its reference.
 pub(super) unsafe fn spawn_broadcast_in<OP>(op: OP, registry: &Arc<Registry>)
 where
     OP: Fn(BroadcastContext<'_>) + Send + Sync + 'static,
 {
-    let job = ArcJob::new({
-        let registry = Arc::clone(registry);
-        move || {
-            registry.catch_unwind(|| BroadcastContext::with(&op));
-            registry.terminate(); // (*) permit registry to terminate now
-        }
+    // All workers share one callback. Its last owner releases the registry reference.
+    registry.increment_terminate_count();
+    let guard = SpawnBroadcast {
+        registry: Arc::clone(registry),
+        op: ManuallyDrop::new(op),
+    };
+    let job = ArcJob::new(move || {
+        let op = &*guard.op;
+        guard.registry.catch_unwind(|| BroadcastContext::with(op));
     });
 
-    let n_threads = registry.num_threads();
-    let job_refs = (0..n_threads).map(|_| {
-        // Ensure that registry cannot terminate until this job has executed
-        // on each thread. This ref is decremented at the (*) above.
-        registry.increment_terminate_count();
-
-        ArcJob::as_static_job_ref(&job)
-    });
-
+    // Each worker receives a reference to the same job.
+    let job_refs = (0..registry.num_threads()).map(|_| ArcJob::as_static_job_ref(&job));
     registry.inject_broadcast(job_refs);
+}
+
+/// Keeps the pool running while the detached callback and its captures are dropped.
+struct SpawnBroadcast<OP> {
+    registry: Arc<Registry>,
+    op: ManuallyDrop<OP>,
+}
+
+impl<OP> Drop for SpawnBroadcast<OP> {
+    fn drop(&mut self) {
+        self.registry.catch_unwind(|| {
+            // SAFETY: the last job reference owns the callback exclusively and drops it once.
+            unsafe { ManuallyDrop::drop(&mut self.op) };
+        });
+        self.registry.terminate();
+    }
 }

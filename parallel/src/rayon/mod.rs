@@ -80,9 +80,17 @@
 //! - Added a busy-time meter for measured runs. Stack jobs run in their creator's context, and
 //!   hand-offs, scheduler waits, yields, and detached jobs run in none. Busy-time tests read a
 //!   virtual clock.
+//! - Setting a latch uses the same sequential ordering as entering sleep ([Rayon #1297]).
+//! - Detached broadcasts keep the pool running through callback destruction ([Rayon #1327]).
+//! - A failed pool build releases the caller's worker registration ([Rayon #1351]).
+//! - Stable merges derive comparisons from the cleanup guard's pointers ([Rayon #1319]).
 //!
 //! [rayon-core]: https://crates.io/crates/rayon-core/1.13.0
 //! [rayon]: https://crates.io/crates/rayon/1.12.0
+//! [Rayon #1297]: https://github.com/rayon-rs/rayon/pull/1297
+//! [Rayon #1327]: https://github.com/rayon-rs/rayon/pull/1327
+//! [Rayon #1351]: https://github.com/rayon-rs/rayon/pull/1351
+//! [Rayon #1319]: https://github.com/rayon-rs/rayon/issues/1319
 
 use std::{error::Error, fmt, io, num::NonZeroUsize, sync, thread};
 
@@ -321,8 +329,8 @@ impl ThreadPoolBuilder {
     ///
     /// # Leaks
     ///
-    /// The current thread keeps its worker state for the rest of its life, so the pool's registry
-    /// is leaked.
+    /// After a successful build the current thread keeps its worker state for the rest of its
+    /// life, so the pool's registry is leaked. A failed build leaves pool membership unchanged.
     pub const fn use_current_thread(mut self) -> Self {
         self.use_current_thread = true;
         self

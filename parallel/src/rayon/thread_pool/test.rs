@@ -118,6 +118,45 @@ fn failed_thread_stack() {
     assert!(start_count <= 1);
 }
 
+/// A failed worker spawn leaves the caller free to join another pool.
+#[test]
+fn use_current_thread_after_spawn_error() {
+    // Force the first OS thread to fail after the caller becomes worker zero.
+    let result = ThreadPoolBuilder::new(NZUsize!(2))
+        .use_current_thread()
+        .stack_size(isize::MAX as usize)
+        .build();
+    assert!(result.is_err(), "the worker stack must be too large");
+
+    // Build again on the same thread.
+    let pool = ThreadPoolBuilder::new(NZUsize!(1))
+        .use_current_thread()
+        .build()
+        .unwrap();
+    assert_eq!(pool.current_thread_index(), Some(0));
+}
+
+/// Unwinding after a worker starts releases both the caller and the registry.
+#[commonware_macros::test_group("miri")]
+#[test]
+fn use_current_thread_after_name_panic() {
+    // Start worker one, then unwind while naming worker two.
+    let (starts, handler) = count_handler();
+    let builder = ThreadPoolBuilder::new(NZUsize!(3))
+        .use_current_thread()
+        .start_handler(handler)
+        .thread_name(|worker| {
+            assert_ne!(worker.index, 2, "stop building the pool");
+            worker.index.to_string()
+        });
+    let result = unwind::halt_unwinding(|| builder.build());
+    assert!(result.is_err(), "the naming panic must propagate");
+
+    // The failed pool must release its start handler when the worker exits.
+    assert_eq!(crate::rayon::current_thread_index(), None);
+    assert_eq!(wait_for_counter(starts), 1);
+}
+
 #[test]
 fn panic_thread_name() {
     let (start_count, start_handler) = count_handler();
