@@ -132,6 +132,7 @@ use core::{
     fmt::Debug,
     hash::Hash,
     marker::PhantomData,
+    mem::size_of,
     num::{NonZeroU32, NonZeroUsize},
     ops::Range,
 };
@@ -704,6 +705,7 @@ pub struct EpochTree<V: Variant, E: EpochConfig> {
     label: Label,
     roots: Vec<PublicKey<V>>,
     active_roots: usize,
+    verified_roots: bool,
     #[cfg(feature = "std")]
     initial_subtree: FlatSubtree<V, E>,
     _epoch: PhantomData<E>,
@@ -738,29 +740,45 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
             "active_roots must be in 1..=E::NUM_ROOTS"
         );
 
-        // Keep the first subtree ready for signing when caching is enabled.
-        let initial_subtree = FlatSubtree::<V, E>::build(&seed, label, 0);
         let mut roots = Vec::with_capacity(E::NUM_ROOTS);
-        roots.push(initial_subtree.root());
-
-        // Only the roots of the other active subtrees need to survive construction.
-        if active_roots > 1 {
-            let rest: Vec<usize> = (1..active_roots).collect();
-            let tail_roots =
-                strategy.map_collect_vec(&rest, |&r| compute_subtree_root::<V, E>(&seed, label, r));
-            roots.extend(tail_roots);
-        }
+        let initial_subtree = if E::SUBTREE_HEIGHT == 0 {
+            // Pure slot-major: batch keys in SIMD-wide chunks directly across active slots.
+            let chunk_starts: Vec<(usize, usize)> = (0..active_roots)
+                .step_by(KEYGEN_LEAF_CHUNK)
+                .map(|start| (start, (active_roots - start).min(KEYGEN_LEAF_CHUNK)))
+                .collect();
+            let chunks = strategy.map_collect_vec(&chunk_starts, |&(start, count)| {
+                PreparedKey::<V>::public_keys_batch(&seed, label, start as u64, count)
+            });
+            for chunk in chunks {
+                roots.extend(chunk);
+            }
+            FlatSubtree::<V, E>::from_leaves(&label, 0, roots[0].as_ref().to_vec())
+        } else {
+            let initial_subtree = FlatSubtree::<V, E>::build(&seed, label, 0);
+            roots.push(initial_subtree.root());
+            if active_roots > 1 {
+                let rest: Vec<usize> = (1..active_roots).collect();
+                let tail_roots = strategy
+                    .map_collect_vec(&rest, |&r| compute_subtree_root::<V, E>(&seed, label, r));
+                roots.extend(tail_roots);
+            }
+            initial_subtree
+        };
 
         // Inactive entries still commit to the label and their own position.
         for r in active_roots..E::NUM_ROOTS {
             roots.push(empty_subtree_root::<V>(&label, r as u32));
         }
 
+        #[cfg(not(feature = "std"))]
+        let _ = initial_subtree;
         Self {
             seed: Secret::new(seed),
             label,
             roots,
             active_roots,
+            verified_roots: true,
             #[cfg(feature = "std")]
             initial_subtree,
             _epoch: PhantomData,
@@ -803,6 +821,7 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
             label: roots.label,
             roots: roots.roots,
             active_roots,
+            verified_roots: E::SUBTREE_HEIGHT > 0 || active_roots <= 1,
             #[cfg(feature = "std")]
             initial_subtree,
             _epoch: PhantomData,
@@ -1012,7 +1031,7 @@ struct SlidingState<V: Variant, E: EpochConfig> {
 impl<V: Variant, E: EpochConfig> SlidingState<V, E> {
     fn new(initial: FlatSubtree<V, E>, active_roots: usize) -> Self {
         let per_root = slots_per_root::<E>();
-        let next_leaves = if active_roots > 1 {
+        let next_leaves = if E::SUBTREE_HEIGHT > 0 && active_roots > 1 {
             vec![0u8; per_root * V::N]
         } else {
             Vec::new()
@@ -1109,6 +1128,9 @@ impl<V: Variant, E: EpochConfig> SlidingState<V, E> {
         active_roots: usize,
         max_leaves: usize,
     ) -> usize {
+        if E::SUBTREE_HEIGHT == 0 {
+            return 0;
+        }
         let per_root = slots_per_root::<E>();
         if max_leaves == 0
             || self.next_root_idx >= active_roots
@@ -1139,6 +1161,7 @@ struct SignerState<V: Variant, E: EpochConfig> {
     roots: Vec<PublicKey<V>>,
     active_roots: usize,
     max_slots: u32,
+    verified_roots: bool,
     #[cfg(feature = "std")]
     sliding: Mutex<SlidingState<V, E>>,
     #[cfg(not(feature = "std"))]
@@ -1169,6 +1192,7 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
             roots: tree.roots,
             active_roots,
             max_slots,
+            verified_roots: tree.verified_roots,
             #[cfg(feature = "std")]
             sliding,
             #[cfg(not(feature = "std"))]
@@ -1177,9 +1201,23 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
         }
     }
 
+    fn disable(&self) {
+        #[cfg(feature = "std")]
+        {
+            self.sliding.lock().next_slot = u64::from(self.max_slots);
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.next_slot.store(self.max_slots, AtomicOrdering::SeqCst);
+        }
+    }
+
     fn prepare_next_subtree(&self, max_leaves: usize) -> usize {
         #[cfg(feature = "std")]
         {
+            if E::SUBTREE_HEIGHT == 0 {
+                return 0;
+            }
             let mut guard = self.sliding.lock();
             self.seed.expose(|s| {
                 guard.step_next_subtree_batch(s, self.label, self.active_roots, max_leaves)
@@ -1207,40 +1245,50 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
                 return None;
             }
             let slot = requested.unwrap_or(guard.next_slot as u32);
-            let root_idx = slot as usize / per_root;
-            let leaf_idx = slot as usize % per_root;
-
-            // A failed root check disables further signing with this tree.
-            let path = self.seed.expose(|s| {
-                guard
-                    .subtree(
-                        s,
-                        self.label,
-                        &self.roots,
-                        self.active_roots,
-                        root_idx,
-                        requested.is_some(),
-                    )
-                    .map(|subtree| subtree.merkle_path(leaf_idx))
-            });
-            let Some(path) = path else {
-                guard.next_slot = u64::from(self.max_slots);
+            if slot >= self.max_slots {
                 return None;
+            }
+
+            let path = if E::SUBTREE_HEIGHT == 0 {
+                // Pure slot-major layout carries no lower sibling hashes.
+                E::build_path(|_| unreachable!("SUBTREE_HEIGHT is zero"))
+            } else {
+                let root_idx = slot as usize / per_root;
+                let leaf_idx = slot as usize % per_root;
+
+                // A failed root check disables further signing with this tree.
+                let path = self.seed.expose(|s| {
+                    guard
+                        .subtree(
+                            s,
+                            self.label,
+                            &self.roots,
+                            self.active_roots,
+                            root_idx,
+                            requested.is_some(),
+                        )
+                        .map(|subtree| subtree.merkle_path(leaf_idx))
+                });
+                let Some(path) = path else {
+                    guard.next_slot = u64::from(self.max_slots);
+                    return None;
+                };
+
+                // Prepare the next subtree in batches as signing advances.
+                if guard.current.root_idx == root_idx && guard.next_built <= leaf_idx {
+                    self.seed.expose(|s| {
+                        guard.step_next_subtree_batch(
+                            s,
+                            self.label,
+                            self.active_roots,
+                            NEXT_SUBTREE_STEP_BATCH,
+                        );
+                    });
+                }
+                path
             };
             if requested.is_none() {
                 guard.next_slot += 1;
-            }
-
-            // Prepare the next subtree in batches as signing advances.
-            if guard.current.root_idx == root_idx && guard.next_built <= leaf_idx {
-                self.seed.expose(|s| {
-                    guard.step_next_subtree_batch(
-                        s,
-                        self.label,
-                        self.active_roots,
-                        NEXT_SUBTREE_STEP_BATCH,
-                    );
-                });
             }
             (slot, path)
         };
@@ -1249,7 +1297,11 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
         let (slot, path) = {
             // Without a cache, only counter reservations need an atomic update.
             let slot = match requested {
-                Some(slot) if self.next_slot() < u64::from(self.max_slots) => slot,
+                Some(slot)
+                    if slot < self.max_slots && self.next_slot() < u64::from(self.max_slots) =>
+                {
+                    slot
+                }
                 Some(_) => return None,
                 None => self
                     .next_slot
@@ -1259,23 +1311,37 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
                     .ok()?,
             };
 
-            // Rebuild and check the reserved slot's subtree before signing.
-            let root_idx = slot as usize / per_root;
-            let leaf_idx = slot as usize % per_root;
-            let subtree = self
-                .seed
-                .expose(|s| FlatSubtree::<V, E>::build(s, self.label, root_idx));
-            if subtree.root() != self.roots[root_idx] {
-                self.next_slot.store(self.max_slots, AtomicOrdering::SeqCst);
-                return None;
-            }
-            (slot, subtree.merkle_path(leaf_idx))
+            let path = if E::SUBTREE_HEIGHT == 0 {
+                E::build_path(|_| unreachable!("SUBTREE_HEIGHT is zero"))
+            } else {
+                // Rebuild and check the reserved slot's subtree before signing.
+                let root_idx = slot as usize / per_root;
+                let leaf_idx = slot as usize % per_root;
+                let subtree = self
+                    .seed
+                    .expose(|s| FlatSubtree::<V, E>::build(s, self.label, root_idx));
+                if subtree.root() != self.roots[root_idx] {
+                    self.next_slot.store(self.max_slots, AtomicOrdering::SeqCst);
+                    return None;
+                }
+                subtree.merkle_path(leaf_idx)
+            };
+            (slot, path)
         };
 
         // The slot and its path are private to this attempt.
         let signature = self.seed.expose(|s| {
             PreparedKey::<V>::sign_stateless_digest(s, self.label, u64::from(slot), digest)
         });
+        if E::SUBTREE_HEIGHT == 0 && !self.verified_roots {
+            // Verify restored height-zero roots lazily outside the lock and fail closed on mismatch.
+            if signature.recover_public_key_digest(self.label, u64::from(slot), digest)
+                != Some(self.roots[slot as usize].clone())
+            {
+                self.disable();
+                return None;
+            }
+        }
         Some(VoteSignature {
             slot,
             signature,
@@ -1763,7 +1829,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
     /// Upper bound on the encoded size of a certificate for at most `participants` validators.
     pub fn max_certificate_size(participants: u32) -> usize {
         commonware_utils::bitmap::BitMap::<1>::max_encode_size(u64::from(participants))
-            + participants as usize * VoteSignature::<V, E>::SIZE
+            .saturating_add((participants as usize).saturating_mul(VoteSignature::<V, E>::SIZE))
     }
 
     /// Bounded certificate codec config matching this scheme's participant count.
@@ -2093,30 +2159,90 @@ fn build_binary_tree<D: Digest>(
     nodes
 }
 
-/// Builds one chunk's padded participant Merkle tree from precomputed signer metadata digests and
-/// that chunk's contiguous packed `V::N`-byte subtree roots.
-fn build_chunk_tree<V: Variant>(
+#[inline]
+fn max_items_size_saturating(count: usize, item_size: usize) -> usize {
+    UInt(count as u64)
+        .encode_size()
+        .saturating_add(count.saturating_mul(item_size))
+}
+
+/// Evaluates a single subtree root inside chunk `chunk_idx` without heap allocation.
+///
+/// Recursion depth is bounded by `validator_tree_depth(u32::MAX) == 32`.
+fn chunk_subtree_root<V: Variant>(
     chunk_idx: u32,
-    padded: usize,
+    height: u8,
+    node_idx: u32,
     signer_metas: &[V::Digest],
     chunk_roots: &[u8],
-) -> Vec<V::Digest> {
-    let n = signer_metas.len();
-    debug_assert_eq!(chunk_roots.len(), n * V::N);
-    let mut leaves = Vec::with_capacity(padded);
-    for (i, (meta, root)) in signer_metas
-        .iter()
-        .zip(chunk_roots.chunks_exact(V::N))
-        .enumerate()
-    {
-        leaves.push(hash_chunk_leaf::<V>(chunk_idx, i as u32, meta, root));
+) -> V::Digest {
+    if height == 0 {
+        let i = node_idx as usize;
+        if i < signer_metas.len() {
+            let off = i * V::N;
+            hash_chunk_leaf::<V>(
+                chunk_idx,
+                node_idx,
+                &signer_metas[i],
+                &chunk_roots[off..off + V::N],
+            )
+        } else {
+            hash_empty_chunk_leaf::<V>(chunk_idx, node_idx)
+        }
+    } else {
+        let left = chunk_subtree_root::<V>(
+            chunk_idx,
+            height - 1,
+            node_idx * 2,
+            signer_metas,
+            chunk_roots,
+        );
+        let right = chunk_subtree_root::<V>(
+            chunk_idx,
+            height - 1,
+            node_idx * 2 + 1,
+            signer_metas,
+            chunk_roots,
+        );
+        hash_chunk_node::<V::Hasher>(chunk_idx, height, node_idx, &left, &right)
     }
-    for pad_idx in n..padded {
-        leaves.push(hash_empty_chunk_leaf::<V>(chunk_idx, pad_idx as u32));
+}
+
+/// Emits canonical multiproof siblings for `indices` inside chunk `chunk_idx`, evaluating only
+/// the missing sibling subtrees instead of hashing selected signer branches.
+fn prove_chunk_multiproof_into<V: Variant>(
+    chunk_idx: u32,
+    depth: usize,
+    indices: &[u32],
+    signer_metas: &[V::Digest],
+    chunk_roots: &[u8],
+    proof: &mut Vec<V::Digest>,
+) {
+    let mut cur: Vec<u32> = indices.to_vec();
+    let mut next = Vec::with_capacity(cur.len());
+
+    for h in 0..depth {
+        next.clear();
+        let mut i = 0;
+        while i < cur.len() {
+            let idx = cur[i];
+            if (idx & 1) == 0 && i + 1 < cur.len() && cur[i + 1] == idx + 1 {
+                next.push(idx >> 1);
+                i += 2;
+            } else {
+                proof.push(chunk_subtree_root::<V>(
+                    chunk_idx,
+                    h as u8,
+                    idx ^ 1,
+                    signer_metas,
+                    chunk_roots,
+                ));
+                next.push(idx >> 1);
+                i += 1;
+            }
+        }
+        core::mem::swap(&mut cur, &mut next);
     }
-    build_binary_tree(&leaves, |h, node_idx, left, right| {
-        hash_chunk_node::<V::Hasher>(chunk_idx, h, node_idx, left, right)
-    })
 }
 
 /// Appends a canonical deduplicated Merkle multiproof for strictly ascending leaf `indices`.
@@ -2441,10 +2567,33 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
         let n = participants.len();
         let count = NonZeroU32::new(n.try_into().ok()?)?;
         let padded = n.checked_next_power_of_two()?;
-        padded.checked_mul(2)?;
-        E::NUM_ROOTS.checked_mul(2)?;
+        let val_depth = validator_tree_depth(count.get());
+        let digest_bytes = size_of::<V::Digest>();
+        if n.checked_mul(digest_bytes)
+            .is_none_or(|bytes| bytes > isize::MAX as usize)
+        {
+            return None;
+        }
+        if E::NUM_ROOTS
+            .checked_mul(2)
+            .and_then(|nodes| nodes.checked_mul(digest_bytes))
+            .is_none_or(|bytes| bytes > isize::MAX as usize)
+        {
+            return None;
+        }
+        if E::NUM_ROOTS == 1
+            && padded
+                .checked_mul(2)
+                .and_then(|nodes| nodes.checked_mul(digest_bytes))
+                .is_none_or(|bytes| bytes > isize::MAX as usize)
+        {
+            return None;
+        }
         let stride = n.checked_mul(V::N)?;
         let total_raw = E::NUM_ROOTS.checked_mul(stride)?;
+        if total_raw > isize::MAX as usize {
+            return None;
+        }
 
         let entries: Vec<(u32, &P, &EpochRoots<V, E>)> = participants
             .keys()
@@ -2493,7 +2642,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
             strategy.map_collect_vec(&chunk_indices, |&r| {
                 let start = r * stride;
                 let chunk_slice = &chunk_roots_raw[start..start + stride];
-                build_chunk_tree::<V>(r as u32, padded, &signer_metas, chunk_slice)[1]
+                chunk_subtree_root::<V>(r as u32, val_depth as u8, 0, &signer_metas, chunk_slice)
             })
         };
 
@@ -2561,22 +2710,23 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
             });
         }
 
-        // Rebuild only the active chunk trees on the fly to emit each chunk's participant
-        // multiproof in ascending chunk order, then open the active chunk roots to the epoch root.
+        // Evaluate only missing sibling subtrees in each active chunk in ascending chunk order,
+        // then open the active chunk roots to the epoch root.
         let n = self.signer_metas.len();
-        let padded = n.next_power_of_two();
+        let val_depth = validator_tree_depth(self.commitment.participants.get());
         let stride = n * V::N;
         let mut proof = Vec::new();
         let mut active_chunks = Vec::with_capacity(by_chunk.len());
         for (chunk_idx, chunk_signers) in by_chunk {
             let start = chunk_idx * stride;
-            let chunk_tree = build_chunk_tree::<V>(
+            prove_chunk_multiproof_into::<V>(
                 chunk_idx as u32,
-                padded,
+                val_depth,
+                &chunk_signers,
                 &self.signer_metas,
                 &self.chunk_roots_raw[start..start + stride],
+                &mut proof,
             );
-            prove_multiproof_into(&chunk_tree, &chunk_signers, &mut proof);
             active_chunks.push(chunk_idx as u32);
         }
         prove_multiproof_into(&self.chunks_tree, &active_chunks, &mut proof);
@@ -2680,14 +2830,14 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
     pub fn max_proof_size(participants: u32) -> usize {
         let n = participants as usize;
         let max_hashes = max_proof_hashes_for_committee::<E>(participants);
-        commonware_codec::util::max_items_size(n, SignerProof::<P>::SIZE)
-            + commonware_codec::util::max_items_size(max_hashes, V::Digest::SIZE)
+        max_items_size_saturating(n, SignerProof::<P>::SIZE)
+            .saturating_add(max_items_size_saturating(max_hashes, V::Digest::SIZE))
     }
 
     /// Upper bound on the encoded size of a [LightCertificate] for `participants` validators.
     pub fn max_light_certificate_size(participants: u32) -> usize {
         Generic::<P, V, E, N>::max_certificate_size(participants)
-            + Self::max_proof_size(participants)
+            .saturating_add(Self::max_proof_size(participants))
     }
 
     /// Verifies an unmodified consensus [Certificate] and its upper [CertificateProof] against
@@ -4914,6 +5064,22 @@ mod tests {
         assert_eq!(signer.next_slot(), 16);
         assert!(signer.sign_digest(None, &digest).is_none());
         assert_eq!(signer.next_slot(), 16);
+
+        // Repeat with HEIGHT = 0 (pure slot-major): restored slot 1 mismatch must fail closed.
+        let full_h0 = EpochTree::<WotsCBlake3W16, TreeLayout<2, 0>>::build(seed, label);
+        let mut bad_h0_roots = full_h0.roots();
+        let mut bad_h0_bytes = bad_h0_roots.roots[1].as_ref().to_vec();
+        bad_h0_bytes[0] ^= 0xFF;
+        bad_h0_roots.roots[1] = PublicKey::decode(Copying(bad_h0_bytes.as_slice()))
+            .expect("changing one byte must preserve the key width");
+        let corrupted_h0 =
+            EpochTree::<WotsCBlake3W16, TreeLayout<2, 0>>::from_roots(seed, bad_h0_roots)
+                .expect("slot 0 must still match");
+        let signer_h0 = SignerState::new(Participant::new(0), corrupted_h0);
+        assert!(signer_h0.sign_digest(Some(0), &digest).is_some());
+        assert!(signer_h0.sign_digest(Some(1), &digest).is_none());
+        assert_eq!(signer_h0.next_slot(), 2);
+        assert!(signer_h0.sign_digest(Some(0), &digest).is_none());
     }
 
     #[cfg(feature = "arbitrary")]
