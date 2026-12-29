@@ -1031,13 +1031,21 @@ describe("Drop-in viem v2 zero-callsite-change compatibility", () => {
       })
     ).rejects.toThrow(/weight 1 < account threshold 2/i);
 
-    // 5. Ambiguous broadcast timeout (node accepted tx, connection dropped before response) MUST
-    //    NOT roll back the nonce!
+    // 5. Definite JSON-RPC rejection (-32000 insufficient funds) rolls back nonce cleanly (no gap),
+    //    while ambiguous socket hang up preserves nonce!
     const rpc3 = createMockCommonwareRpc();
+    let rejectRpcOnce = false;
     let dropNextBroadcastResponse = false;
     const ambigTransport = custom(
       {
         async request(args) {
+          if (args.method === "eth_sendRawTransaction" && rejectRpcOnce) {
+            rejectRpcOnce = false;
+            const err = Object.assign(new Error("insufficient funds for gas * price + value"), {
+              code: -32000,
+            });
+            throw err;
+          }
           if (args.method === "eth_sendRawTransaction" && dropNextBroadcastResponse) {
             dropNextBroadcastResponse = false;
             await rpc3.request(args); // Node accepted it!
@@ -1052,12 +1060,22 @@ describe("Drop-in viem v2 zero-callsite-change compatibility", () => {
       seed: "0x8888888888888888888888888888888888888888888888888888888888888888",
       transport: ambigTransport,
     });
-    await ambigClient.sendTransaction({ to: recipient, value: 1n }); // nonce 0
+    // Definite RPC rejection on BootstrapPq rolls back cleanly -> retry still uses nonce 0, then 1!
+    rejectRpcOnce = true;
+    await expect(ambigClient.sendTransaction({ to: recipient, value: 1n })).rejects.toThrow(
+      /insufficient funds/i
+    );
+    await ambigClient.sendTransaction({ to: recipient, value: 1n }); // BootstrapPq nonce 0
+    // Definite RPC rejection on Registered nonce 1 rolls back cleanly -> next tx gets nonce 1!
+    rejectRpcOnce = true;
+    await expect(ambigClient.sendTransaction({ to: recipient, value: 2n })).rejects.toThrow(
+      /insufficient funds/i
+    );
     dropNextBroadcastResponse = true;
     await expect(ambigClient.sendTransaction({ to: recipient, value: 2n })).rejects.toThrow(
       /socket hang up/i
     );
-    // Next tx MUST reserve nonce 2 (NOT reuse nonce 1 that the node already accepted)!
+    // Ambiguous broadcast kept nonce 1 reserved -> next tx gets nonce 2 (NOT reusing nonce 1)!
     await ambigClient.sendTransaction({ to: recipient, value: 3n });
     expect(rpc3.submittedAaTxs.map((t) => t.nonce)).toEqual([0n, 1n, 2n]);
   });

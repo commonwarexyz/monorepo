@@ -57,6 +57,8 @@ export interface PreparedAaTransactionRequest {
   maxPriorityFeePerGas: bigint;
   accessList: AccessList;
   type: "eip1559";
+  /** `true` iff this preparation call advanced a local `AaLaneCoordinator` nonce reservation. */
+  nonceReserved?: boolean;
 }
 
 const FREEZE_CLASSICAL_SELECTOR = encodeFunctionData({
@@ -228,6 +230,20 @@ export class AaLaneCoordinator {
     const chosen = chainNonce > local ? chainNonce : local;
     this.nextNonce.set(key, chosen + 1n);
     return chosen;
+  }
+
+  /**
+   * Reserves nonce `0` for a `BootstrapPq` transaction without ever advancing `nextNonce` past `1`.
+   * Returns `true` iff this call transitioned the lane from `0` to `1` (so rollback should undo it).
+   */
+  reserveBootstrapNonce(chainId: number, address: Address): boolean {
+    const key = this.laneKey(chainId, address, 0);
+    const local = this.nextNonce.get(key) ?? 0n;
+    if (local === 0n) {
+      this.nextNonce.set(key, 1n);
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -526,12 +542,13 @@ export async function prepareAaTransactionRequest(params: {
   // succeed — so a failed estimate/fee lookup can never leak a reserved nonce.
   // BootstrapPq always requires nonce === 0n on-chain.
   let nonceBig: bigint;
+  let nonceReserved = false;
   if (req.nonce !== undefined) {
     nonceBig = typeof req.nonce === "bigint" ? req.nonce : BigInt(req.nonce as number);
   } else if (authMode === AaAuthMode.BootstrapPq) {
     nonceBig = 0n;
     if (reserveNonce && coordinator) {
-      coordinator.reserveNonce(chainId, account.address, 0, 0n);
+      nonceReserved = coordinator.reserveBootstrapNonce(chainId, account.address);
     }
   } else {
     const chainNonce =
@@ -543,10 +560,12 @@ export async function prepareAaTransactionRequest(params: {
             })) as Hex
           )
         : await read2dNonce(client as RpcRequester, account.address, nonceKey);
-    nonceBig =
-      reserveNonce && coordinator
-        ? coordinator.reserveNonce(chainId, account.address, nonceKey, chainNonce)
-        : chainNonce;
+    if (reserveNonce && coordinator) {
+      nonceBig = coordinator.reserveNonce(chainId, account.address, nonceKey, chainNonce);
+      nonceReserved = true;
+    } else {
+      nonceBig = chainNonce;
+    }
   }
 
   return {
@@ -564,5 +583,6 @@ export async function prepareAaTransactionRequest(params: {
     maxPriorityFeePerGas,
     accessList,
     type: "eip1559",
+    ...(nonceReserved ? { nonceReserved: true } : {}),
   };
 }

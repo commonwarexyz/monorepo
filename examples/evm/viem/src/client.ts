@@ -124,6 +124,39 @@ export type CommonwareClient = Client<Transport, Chain, PqLocalAccount> &
   CommonwareAaActions;
 
 /**
+ * Returns `true` iff `err` carries an explicit JSON-RPC rejection error code from the node
+ * (e.g. `-32000` insufficient funds / invalid tx, `-32602` invalid params, `3` execution revert)
+ * rather than an ambiguous transport/timeout/network failure where the node may have accepted the tx.
+ */
+function isDefiniteRpcRejection(err: unknown): boolean {
+  let cur: unknown = err;
+  for (let depth = 0; depth < 8 && cur && typeof cur === "object"; depth++) {
+    const obj = cur as Record<string, unknown>;
+    const name = typeof obj.name === "string" ? obj.name : "";
+    if (
+      name === "TimeoutError" ||
+      name === "HttpRequestError" ||
+      name === "WebSocketRequestError"
+    ) {
+      return false;
+    }
+    if (
+      typeof obj.code === "number" &&
+      obj.code !== -1 &&
+      ((obj.code <= -32000 && obj.code >= -32099) ||
+        obj.code === -32600 ||
+        obj.code === -32601 ||
+        obj.code === -32602 ||
+        obj.code === 3)
+    ) {
+      return true;
+    }
+    cur = obj.cause;
+  }
+  return false;
+}
+
+/**
  * One-line factory returning a full viem wallet + public client configured for Commonware `0x7a`
  * post-quantum transactions.
  *
@@ -228,7 +261,7 @@ export function createCommonwareClient(
               coordinator,
               reserveNonce: args.nonce === undefined,
             });
-            if (args.nonce === undefined) {
+            if (args.nonce === undefined && prepared.nonceReserved) {
               reservedNonce = BigInt(prepared.nonce);
             }
 
@@ -244,7 +277,13 @@ export function createCommonwareClient(
             })) as Hex;
             return { txHash: hash, authMode: prepared.authMode };
           } catch (err) {
-            if (!broadcastAttempted && reservedNonce !== undefined) {
+            // Roll back on pre-broadcast failures OR definite JSON-RPC rejections (e.g. -32000
+            // insufficient funds / invalid tx). Preserve the reservation on ambiguous network /
+            // timeout failures where the node may have already accepted the transaction.
+            if (
+              reservedNonce !== undefined &&
+              (!broadcastAttempted || isDefiniteRpcRejection(err))
+            ) {
               coordinator.rollbackNonce(
                 chainId,
                 activeAccount.address,
