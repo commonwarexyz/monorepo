@@ -540,6 +540,7 @@ fn commit(db: &mut Accounts, slots: Slots) {
 /// Settles the input's blocks against its accounts and checks every plan,
 /// selection and settlement against the model.
 pub fn fuzz(input: FuzzInput) {
+    crate::stateful::reject_override("transfers_invariants");
     let cfg = deterministic::Config::new().with_rng(FuzzRng::from(input.entropy));
     let runner = deterministic::Runner::new(cfg);
     runner.start_recorded(|mut context| async move {

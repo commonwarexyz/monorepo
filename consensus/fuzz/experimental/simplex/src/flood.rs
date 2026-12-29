@@ -41,6 +41,7 @@ use commonware_consensus_fuzz_core::{
     SimplexCertificateMock, block_relay,
     byzantine::Counting,
     clog, fuzz_mailbox_size,
+    knobs::reject_override,
     progress::Watch,
     run_digest::RecordedRunner as _,
     sample_optimistic_views, setup_network,
@@ -1090,6 +1091,7 @@ pub fn run(input: &FuzzInput) -> Report {
 }
 
 pub fn fuzz(input: FuzzInput) {
+    reject_override("flood::fuzz");
     run(&input);
 }
 

@@ -45,7 +45,9 @@ use commonware_consensus::{
 };
 use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX, CertCfgOf, CertifyChoice, ManagedValidator, N4F0C4, PublicKeyOf,
-    ValidatorLifecycle, build_validator_with_reporter, clog, progress,
+    ValidatorLifecycle, build_validator_with_reporter, clog,
+    knobs::reject_override,
+    progress,
     run_digest::RecordedRunner as _,
     simplex::Simplex,
     simplex_audit::{ActivityRecorder, summaries},
@@ -747,6 +749,7 @@ async fn restart_amnesia<P: Simplex>(
 /// its timing, still deterministic under the single-threaded scheduler since the
 /// role is fixed for the episode.
 pub fn run<P: Simplex>(input: commonware_consensus_fuzz_core::FuzzInput, chooser: Chooser) {
+    reject_override("MalloryContainer");
     // The hard step cap (truncation guard): allow at least the requested finalization
     // budget so the episode can attempt its full container budget.
     let steps = MALLORY_EPISODE_STEPS.max(input.required_containers as usize);

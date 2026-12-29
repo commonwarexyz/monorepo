@@ -1818,6 +1818,22 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
    the registry or a vector or plan not as it prints is rejected, and that the summary a failure
    prints names every knob of every node.
 
+   The knobs pairwise set holds every pair of levels of two factors: each knob at its smallest and
+   its largest liveness-safe value, or at each liveness-safe forwarding and skip policy; each size
+   of the size plan but the sync engine's batches at its default and its smallest value; and the
+   sync engine's fetch batch (16 or 1), apply batch (16 or 1) and outstanding requests (8 or 1).
+   Every row runs the unpruned restart run quiet and with one restart before GST under its knobs and
+   sizes, and the unpruned state-sync run under its knobs, sizes and sync settings; each factor
+   alone at each of its levels runs the state-sync run. Every run holds I16, and every state-sync
+   run's joiner syncs. Each size but the sync engine's batches alone at its smallest value runs the
+   restart run as the extremes do. A unit test verifies that every row's knobs, sizes and sync
+   settings reach the configurations the state-sync driver builds. With the planted leader timeout
+   above, the quiet restart run of a row with the smallest leader timeout and a small size panics
+   with `I16 violated`. Unit tests verify that under `GLUE_FUZZ_KNOB_OVERRIDE` every target of the
+   seed registry stops at its start: a target that draws engine settings on a value it cannot parse,
+   and each target that draws none (`stateful_probe`, `stateful_db_sync` and `transfers_invariants`)
+   whatever the variable holds, the empty text included.
+
    The soak runs the restart cluster, unpruned, over `any`, immutable compact and keyless
    standard through three cycles, each cutting one node's links while the other three apply new
    heights, restoring them until every node applies new heights, then crashing and restarting
@@ -2054,7 +2070,10 @@ reference implementation and may change without amending this document.
   other stream, so no target's structured input or prefix changes, except that when the replay
   variable `GLUE_FUZZ_KNOB_OVERRIDE` is set its replacements (a printed knob vector, a printed
   per-node plan, or single knobs) then apply to the drawn settings; unset, it changes nothing, and
-  a value it cannot parse stops the run. An empty tape draws the defaults, the stack constants.
+  a value it cannot parse stops the run. A target of the crate that draws no engine settings
+  (`stateful_probe`, `stateful_db_sync`, `transfers_invariants`) stops at its start when the
+  variable is set, to any text, with a message naming the variable and the target.
+  An empty tape draws the defaults, the stack constants.
   The settings fix eleven knobs of every engine: the leader timeout,
   the certification timeout as a gap above it, the timeout retry, the skip timeout as a margin
   above the larger of the certification timeout and the timeout retry, the Simplex fetch timeout

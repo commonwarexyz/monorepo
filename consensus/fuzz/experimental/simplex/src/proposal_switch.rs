@@ -55,6 +55,7 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     BlockFilterChoice, CertCfgOf, CertifyChoice, DEFAULT_MAILBOX_SIZE, EPOCH,
     FuzzInput as BaseInput, N4F0C4, PublicKeyOf, ReporterWiring, build_validator_with_reporter,
+    knobs::reject_override,
     run_digest::RecordedRunner as _,
     setup_network,
     simplex::{Simplex, SimplexSecp256r1},
@@ -522,6 +523,7 @@ pub struct Observed {
 
 /// The fuzz entry.
 pub fn fuzz(input: FuzzInput) {
+    reject_override("proposal_switch::fuzz");
     run(&input);
 }
 

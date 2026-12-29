@@ -64,6 +64,7 @@ use commonware_consensus_fuzz_core::{
     bounded_fuzz_runtime_config,
     byzantine::Counting,
     clog,
+    knobs::reject_override,
     progress::Watch,
     reach,
     run_digest::RecordedRunner as _,
@@ -1951,6 +1952,7 @@ pub fn run(input: &FuzzInput) -> Outcome {
 }
 
 pub fn fuzz(input: FuzzInput) {
+    reject_override("evidence::fuzz");
     run(&input);
 }
 

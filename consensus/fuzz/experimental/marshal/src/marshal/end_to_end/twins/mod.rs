@@ -61,7 +61,7 @@ use commonware_consensus_fuzz_core::{
         Channel, Hook, ReplicaTap, Role, gate, tap_automaton, tap_elector, tap_reporter,
     },
     ingress::Sample,
-    knobs::KnobPlan,
+    knobs::{KnobPlan, reject_override},
     reach, run_twins_with_backend_and_hook,
     simplex::Simplex,
     strategy::StrategyChoice,
@@ -1041,6 +1041,7 @@ where
 /// faulty one acts only inside the scripted prefix, so it never makes the run
 /// safety-only).
 pub fn fuzz_marshal_standard_twins(input: MarshalTwinsInput) {
+    reject_override("fuzz_marshal_standard_twins");
     let _ = run_standard_twins(input, None);
 }
 
@@ -1092,6 +1093,7 @@ where
 /// `N4F1C3` Twins, `SplitHeader` strategy. Liveness: as the general campaign.
 /// App: fixed always-accept.
 pub fn fuzz_marshal_standard_deferred_cert_mock_twins_split_header(mut input: MarshalTwinsInput) {
+    reject_override("fuzz_marshal_standard_deferred_cert_mock_twins_split_header");
     input.marshal = MarshalMode::StandardDeferred;
     let _ = run_split_header_twins::<DeferredMarshal>(input, MarshalChoice::Deferred, None);
 }
@@ -1102,6 +1104,7 @@ pub fn fuzz_marshal_standard_deferred_cert_mock_twins_split_header(mut input: Ma
 /// Inline certification structurally returns true, so this target covers the
 /// verify-side split-header invariant, not certification poisoning.
 pub fn fuzz_marshal_standard_inline_cert_mock_twins_split_header(mut input: MarshalTwinsInput) {
+    reject_override("fuzz_marshal_standard_inline_cert_mock_twins_split_header");
     input.marshal = MarshalMode::StandardInline;
     let _ = run_split_header_twins::<InlineMarshal>(input, MarshalChoice::Inline, None);
 }

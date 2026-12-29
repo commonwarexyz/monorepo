@@ -64,6 +64,7 @@ use commonware_consensus::{
 };
 use commonware_consensus_fuzz_core::{
     clog,
+    knobs::reject_override,
     network::{
         ByzantineFirstReceiver, ByzantinePolicy, Router, Wedge, WedgeChannel, WedgeDrop,
         WedgeEvent, WedgeNode, WedgePhase, WedgeReceiver, WedgeRequest, WedgeRole,
@@ -910,6 +911,7 @@ async fn apply_action<K: Array, D: commonware_cryptography::Digest>(
 /// Safety invariants run inside every execution. The crash oracle is post-GST
 /// liveness measured from each correct node's height at GST.
 pub fn fuzz_marshal_standard_scenarios<P: Simplex>(input: NotarizationBlockSplitScenarioInput) {
+    reject_override("fuzz_marshal_standard_scenarios");
     // With the fuzz log on, the run prints the counts it reached.
     let _reach = reach::RunLog::start();
     modes::record_marshal_scenario_modes(&input);

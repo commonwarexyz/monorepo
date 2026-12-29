@@ -38,6 +38,7 @@ use super::{
     framing::{FramedInput, framed_input},
     hetero::PhaseVerifyDelay,
     invariants::ConsensusParentDigest,
+    knobs::{self, Stack},
     runner::{HonestApps, dissemination_input, run_standard_disrupter_workload},
     twins::{
         Ctx, RefusedBlocks, SchemeOf, SecondInstance, TwinsRun, VerifiedHook,
@@ -64,7 +65,9 @@ use commonware_consensus_fuzz_core::{
     byzantine::{self, TwinBuilt},
     clog::Clogged,
     fault_envelope::FaultEnvelope,
-    ingress, reach,
+    ingress,
+    knobs::reject_override,
+    reach,
     simplex::Simplex,
     workloads::{
         ByzantineEntry, ByzantineOp, Delivered, FloorCopy, Ledger, Operation, Outcome,
@@ -1034,6 +1037,7 @@ pub(crate) fn run_standard_block_dissemination_ring<P: Simplex>(
 /// operation, and the run keeps the liveness check of the basic target.
 /// Instantiate with the `P` of the basic target.
 pub fn fuzz_marshal_standard_block_dissemination_ring<P: Simplex>(input: RingDisrupterInput) {
+    reject_override("fuzz_marshal_standard_block_dissemination_ring");
     let _ = run_standard_block_dissemination_ring::<P>(input);
 }
 
@@ -1054,6 +1058,7 @@ pub fn fuzz_marshal_standard_block_dissemination_ring<P: Simplex>(input: RingDis
 pub fn fuzz_marshal_standard_block_dissemination_ring_clog<P: Simplex>(
     input: Clogged<RingDisrupterInput>,
 ) {
+    reject_override("fuzz_marshal_standard_block_dissemination_ring_clog");
     ingress::checked(|| input.run(fuzz_marshal_standard_block_dissemination_ring::<P>));
 }
 
@@ -1082,6 +1087,7 @@ where
 /// the same run with Deferred marshal, with a ring operation in every block.
 /// The disrupter builds no block, so every block is honest.
 pub fn fuzz_marshal_standard_disrupter_ring<P: Simplex>(input: RingDisrupterInput) {
+    let _knobs = knobs::arm(&input.base, Stack::Standard);
     let _ = run_standard_disrupter_ring::<P, DeferredMarshal>(MarshalChoice::Deferred, input);
 }
 
@@ -1089,6 +1095,7 @@ pub fn fuzz_marshal_standard_disrupter_ring<P: Simplex>(input: RingDisrupterInpu
 /// [`fuzz_marshal_standard_inline_disrupter`](super::fuzz_marshal_standard_inline_disrupter):
 /// the same run with Inline marshal, with a ring operation in every block.
 pub fn fuzz_marshal_standard_inline_disrupter_ring<P: Simplex>(input: RingDisrupterInput) {
+    let _knobs = knobs::arm(&input.base, Stack::Standard);
     let _ = run_standard_disrupter_ring::<P, InlineMarshal>(MarshalChoice::Inline, input);
 }
 
@@ -1105,6 +1112,7 @@ where
     P: Simplex,
     M: super::twins::stack::TwinsMarshal<P, RingApp<StandardApp<P>>>,
 {
+    let _knobs = knobs::arm(&envelope.inner.base, Stack::Standard);
     ingress::checked(|| {
         compound::run_with(
             envelope,
@@ -1712,6 +1720,7 @@ pub(crate) fn run_standard_twins_ring(input: RingTwinsInput) -> TwinsRun {
 /// that starts from a floor takes its ring state from the honest node with the
 /// lowest index that started at genesis.
 pub fn fuzz_marshal_standard_twins_ring(input: RingTwinsInput) {
+    reject_override("fuzz_marshal_standard_twins_ring");
     let _ = run_standard_twins_ring(input);
 }
 
@@ -1727,6 +1736,7 @@ pub fn fuzz_marshal_standard_twins_ring(input: RingTwinsInput) {
 /// propose. That is far below the mailbox's capacity. The clog layer releases
 /// what it holds paced, one message per poll.
 pub fn fuzz_marshal_standard_twins_ring_clog(input: Clogged<RingTwinsInput>) {
+    reject_override("fuzz_marshal_standard_twins_ring_clog");
     ingress::checked(|| input.run(fuzz_marshal_standard_twins_ring));
 }
 
@@ -1756,6 +1766,7 @@ where
     P: Simplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
+    reject_override("fuzz_marshal_coding_twins_ring");
     let _ = run_coding_twins_ring::<P>(input);
 }
 
@@ -1769,6 +1780,7 @@ where
     P: Simplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
+    reject_override("fuzz_marshal_coding_twins_ring_clog");
     input.run(fuzz_marshal_coding_twins_ring::<P>);
 }
 

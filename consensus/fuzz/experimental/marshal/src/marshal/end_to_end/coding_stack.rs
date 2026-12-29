@@ -11,6 +11,7 @@ use super::{
     app::{BlockContextRegistry, BuildableBlock, DeliveryReporter, is_term_end},
     channel_cut,
     finalized_log::FinalizedLog,
+    knobs,
     processed_tap::{ProcessedTap, TappedContext},
     twins::{PublicKeyOf, SchemeOf, stack::spawn_acknowledger},
 };
@@ -69,9 +70,7 @@ use commonware_runtime::{
     Clock as _, Handle, Spawner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
 use commonware_storage::archive::immutable;
-use commonware_utils::{
-    FuzzRng, NZDuration, NZU8, NZU32, NZU64, NZUsize, NonZeroDuration, SystemTimeExt as _,
-};
+use commonware_utils::{FuzzRng, NZU8, NZU32, NZU64, NZUsize, NonZeroDuration, SystemTimeExt as _};
 use rand::RngExt as _;
 use std::{
     cell::RefCell, collections::BTreeSet, fmt, future::Future, marker::PhantomData,
@@ -552,9 +551,10 @@ where
         backfill_sender,
         marshal_gate(tap, backfill_receiver, MarshalChannel::Backfill),
     );
+    let production = knobs::armed().production;
     let resolver = resolver::init(
         context.child("resolver"),
-        resolver::Config {
+        knobs::resolver_config(resolver::Config {
             name: validator.clone(),
             peer_provider: oracle.manager(),
             blocker: ResolverBlockRecorder {
@@ -568,11 +568,11 @@ where
                 }),
             },
             mailbox_size: config.mailbox_size,
-            fetch_timeout: NZDuration!(Duration::from_secs(2)),
-            fetch_retry_delay: Duration::from_millis(100),
-            priority_requests: false,
-            priority_responses: false,
-        },
+            fetch_timeout: NonZeroDuration::new_panic(production.fetch_timeout()),
+            fetch_retry_delay: production.fetch_retry_delay(),
+            priority_requests: production.priority_requests(),
+            priority_responses: production.priority_responses(),
+        }),
         backfill,
     );
 
@@ -583,11 +583,12 @@ where
         block_codec_config: (),
         strategy: Sequential,
         mailbox_size: shards_mailbox_size,
-        peer_buffer_size: NZUsize!(64),
-        records: SHARD_RECORDS,
+        peer_buffer_size: production.peer_buffer_size(),
+        records: knobs::shard_records(),
         peer_provider: oracle.manager(),
     };
-    let (shard_engine, shard_mailbox) = shards::Engine::new(context.child("shards"), shard_config);
+    let (shard_engine, shard_mailbox) =
+        shards::Engine::new(context.child("shards"), knobs::shards_config(shard_config));
     let (shard_sender, shard_receiver) = control.register(2, TEST_QUOTA).await.unwrap();
     let shard_receiver = channel_cut::wrap(
         &validator,
@@ -1144,7 +1145,9 @@ where
             mailbox_size: sizes::mailbox(NZUsize!(1024)),
             epoch: Epoch::zero(),
             floor,
-            leader_timeout: NonZeroDuration::new_panic(knobs.leader_timeout()),
+            leader_timeout: knobs::leader_timeout(NonZeroDuration::new_panic(
+                knobs.leader_timeout(),
+            )),
             certification_timeout: knobs.certification_timeout(),
             timeout_retry: NonZeroDuration::new_panic(settings.timeout_retry),
             fetch_timeout: settings.fetch_timeout,

@@ -192,6 +192,7 @@ pub use input::{
     StatefulTwinsFuzzInput, SyncControls,
 };
 pub use invariants::Counts;
+pub(crate) use knobs::reject_override;
 pub use liveness::{LivenessOutcome, LivenessSkip};
 use marshal::Marshal;
 #[cfg(feature = "stateful-cert-mock-multi-epoch")]

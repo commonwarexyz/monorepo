@@ -41,8 +41,12 @@ use commonware_consensus::{
     },
     types::{TermLength, ViewDelta},
 };
+#[cfg(test)]
+use commonware_glue::stateful::db::SyncEngineConfig;
 use commonware_utils::FuzzRng;
 use rand::RngExt as _;
+#[cfg(test)]
+use std::num::NonZeroUsize;
 use std::{
     fmt::{self, Write as _},
     num::NonZeroU64,
@@ -1349,6 +1353,23 @@ pub(super) fn resolved_summary(nodes: &[NodeSettings]) -> String {
 /// Unset, it changes nothing. A value it cannot parse stops the run.
 pub(super) const KNOB_OVERRIDE_ENV: &str = "GLUE_FUZZ_KNOB_OVERRIDE";
 
+/// Fails a run of `target`, a target that draws no cluster settings, when
+/// [`KNOB_OVERRIDE_ENV`] is set, to any text: the run would ignore the
+/// replacements, so a replay under it would not test what it claims. Read
+/// once per process; unset, it does nothing.
+///
+/// # Panics
+///
+/// Panics, naming the variable and `target`, when the variable is set.
+pub(crate) fn reject_override(target: &str) {
+    static SET: OnceLock<bool> = OnceLock::new();
+    let set = *SET.get_or_init(|| std::env::var_os(KNOB_OVERRIDE_ENV).is_some());
+    assert!(
+        !set,
+        "{KNOB_OVERRIDE_ENV} is set, but target `{target}` does not apply knob overrides"
+    );
+}
+
 /// One replacement of [`KNOB_OVERRIDE_ENV`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Replacement {
@@ -1708,6 +1729,328 @@ pub(super) fn liveness_safe_corners() -> [ClusterSettings; 3] {
     ]
 }
 
+/// A setting of the sync engine a pairwise row sets: each at its value in
+/// the state-sync driver (end 0) or at 1 (end 1).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SyncField {
+    /// Operations fetched per request: 16, the largest sync batch of the
+    /// state-sync input, or 1.
+    FetchBatch,
+    /// Operations applied per step: 16, as the fetch batch, or 1.
+    ApplyBatch,
+    /// Outstanding requests: the stack's 8, or 1.
+    MaxOutstanding,
+}
+
+#[cfg(test)]
+impl SyncField {
+    /// Every sync field.
+    pub(super) const ALL: [Self; 3] = [Self::FetchBatch, Self::ApplyBatch, Self::MaxOutstanding];
+
+    /// The value of the field at `end`.
+    const fn value(self, end: usize) -> u64 {
+        match (self, end) {
+            (Self::FetchBatch | Self::ApplyBatch, 0) => 16,
+            (Self::MaxOutstanding, 0) => {
+                super::stack::SYNC_CONFIG.max_outstanding_requests.get() as u64
+            }
+            _ => 1,
+        }
+    }
+}
+
+/// A factor of the pairwise set: an engine knob at one of its levels (the
+/// smallest and the largest liveness-safe value of a knob of times or view
+/// counts, every liveness-safe value of the forwarding and skip policies); a
+/// size of the size plan ([`super::sizes::Sizes`]) other than the sync
+/// engine's batches, at its default (level 0) or smallest value (level 1);
+/// or a sync engine setting ([`SyncField`]).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Factor {
+    Knob(GlueKnob),
+    Size(usize),
+    Sync(SyncField),
+}
+
+#[cfg(test)]
+impl Factor {
+    /// The picks of the levels of an engine knob.
+    fn knob_levels(knob: GlueKnob) -> Vec<Pick> {
+        match safe_bounds(knob) {
+            Some((lowest, highest)) => vec![lowest, highest],
+            None => (0..knob.counts().0).map(Pick::Safe).collect(),
+        }
+    }
+
+    /// The number of levels of the factor.
+    pub(super) fn levels(self) -> usize {
+        match self {
+            Self::Knob(knob) => Self::knob_levels(knob).len(),
+            Self::Size(_) | Self::Sync(_) => 2,
+        }
+    }
+}
+
+/// The sizes of the size plan a pairwise row varies: every size but the sync
+/// engine's batches, which [`SyncField`] sets.
+#[cfg(test)]
+pub(super) fn pairwise_sizes() -> Vec<usize> {
+    super::sizes::Sizes::NAMES
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| !matches!(**name, "fetch_batch" | "one_apply"))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// One row of the pairwise set: every node's knobs, the size plan and the
+/// sync engine settings of the state-sync driver.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PairwiseRow {
+    pub(super) knobs: EngineKnobs,
+    pub(super) sizes: super::sizes::Sizes,
+    pub(super) sync: SyncEngineConfig,
+}
+
+#[cfg(test)]
+impl PairwiseRow {
+    /// The row with every knob and size at its default and every sync
+    /// setting at level 0.
+    fn base() -> Self {
+        let sync = |field: SyncField| field.value(0);
+        Self {
+            knobs: EngineKnobs::DEFAULT,
+            sizes: super::sizes::Sizes::default(),
+            sync: SyncEngineConfig {
+                fetch_batch_size: NonZeroU64::new(sync(SyncField::FetchBatch)).expect("nonzero"),
+                apply_batch_size: NonZeroU64::new(sync(SyncField::ApplyBatch)).expect("nonzero"),
+                max_outstanding_requests: NonZeroUsize::new(
+                    sync(SyncField::MaxOutstanding) as usize
+                )
+                .expect("nonzero"),
+            },
+        }
+    }
+
+    /// The row with `factor` at `level`.
+    fn with(self, factor: Factor, level: usize) -> Self {
+        match factor {
+            Factor::Knob(knob) => Self {
+                knobs: self.knobs.with(knob, Factor::knob_levels(knob)[level]),
+                ..self
+            },
+            Factor::Size(index) => Self {
+                sizes: if level == 1 {
+                    self.sizes.with_smallest(index)
+                } else {
+                    self.sizes
+                },
+                ..self
+            },
+            Factor::Sync(field) => {
+                let value = field.value(level);
+                let mut sync = self.sync;
+                match field {
+                    SyncField::FetchBatch => {
+                        sync.fetch_batch_size = NonZeroU64::new(value).expect("nonzero");
+                    }
+                    SyncField::ApplyBatch => {
+                        sync.apply_batch_size = NonZeroU64::new(value).expect("nonzero");
+                    }
+                    SyncField::MaxOutstanding => {
+                        sync.max_outstanding_requests =
+                            NonZeroUsize::new(value as usize).expect("nonzero");
+                    }
+                }
+                Self { sync, ..self }
+            }
+        }
+    }
+
+    /// The row with `factor` at `level` and every other factor as in
+    /// [`Self::base`].
+    pub(super) fn alone(factor: Factor, level: usize) -> Self {
+        Self::base().with(factor, level)
+    }
+
+    /// The level `factor` holds in the row: `None` for a knob at its
+    /// default.
+    pub(super) fn level(&self, factor: Factor) -> Option<usize> {
+        match factor {
+            Factor::Knob(knob) => {
+                let pick = self.knobs.pick(knob);
+                Factor::knob_levels(knob)
+                    .iter()
+                    .position(|level| *level == pick)
+            }
+            Factor::Size(index) => Some(usize::from(self.sizes.is_smallest(index))),
+            Factor::Sync(field) => {
+                let value = match field {
+                    SyncField::FetchBatch => self.sync.fetch_batch_size.get(),
+                    SyncField::ApplyBatch => self.sync.apply_batch_size.get(),
+                    SyncField::MaxOutstanding => self.sync.max_outstanding_requests.get() as u64,
+                };
+                (0..2).find(|level| field.value(*level) == value)
+            }
+        }
+    }
+
+    /// The row's knobs on every node.
+    pub(super) const fn settings(&self) -> ClusterSettings {
+        ClusterSettings::new(self.knobs, HeteroPlan::DEFAULT)
+    }
+}
+
+#[cfg(test)]
+impl fmt::Display for PairwiseRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} sizes={:?} sync=fetch:{},apply:{},outstanding:{}",
+            self.settings(),
+            self.sizes,
+            self.sync.fetch_batch_size,
+            self.sync.apply_batch_size,
+            self.sync.max_outstanding_requests
+        )
+    }
+}
+
+/// The factors of the pairwise set: every engine knob with more than one
+/// level, in registry order, then every size of [`pairwise_sizes`], then
+/// every sync setting.
+#[cfg(test)]
+pub(super) fn pairwise_factors() -> Vec<Factor> {
+    GlueKnob::ALL
+        .into_iter()
+        .map(Factor::Knob)
+        .filter(|factor| factor.levels() > 1)
+        .chain(pairwise_sizes().into_iter().map(Factor::Size))
+        .chain(SyncField::ALL.into_iter().map(Factor::Sync))
+        .collect()
+}
+
+/// The pairwise set: rows that together hold every pair of levels of two
+/// factors of [`pairwise_factors`]. Each row sets [`MAX_CHANGED`] knobs, as
+/// many as a drawn plan changes, and every size and sync setting. Built
+/// greedily: each row takes the knobs and levels that hold the most knob
+/// pairs no earlier row holds, then the most pairs of those knobs with the
+/// other factors, then the levels of the other factors that hold the most
+/// open pairs.
+#[cfg(test)]
+pub(super) fn pairwise_rows() -> Vec<PairwiseRow> {
+    /// The knobs and levels of a row and the open pairs they hold.
+    struct Choice {
+        paired: usize,
+        reaching: usize,
+        knobs: [(usize, usize); MAX_CHANGED],
+    }
+
+    let factors = pairwise_factors();
+    let count = factors.len();
+    let levels: Vec<usize> = factors.iter().map(|factor| factor.levels()).collect();
+    let widest = levels.iter().copied().max().expect("a factor");
+    let knobs = factors
+        .iter()
+        .filter(|factor| matches!(factor, Factor::Knob(_)))
+        .count();
+    let others = count - knobs;
+    assert!(knobs >= MAX_CHANGED && others < u32::BITS as usize);
+    assert!(levels[knobs..].iter().all(|levels| *levels == 2));
+    let slot = |a: usize, b: usize, x: usize, y: usize| {
+        let (a, b, x, y) = if a < b { (a, b, x, y) } else { (b, a, y, x) };
+        ((a * count + b) * widest + x) * widest + y
+    };
+    let mut open = vec![false; count * count * widest * widest];
+    for a in 0..count {
+        for b in a + 1..count {
+            for x in 0..levels[a] {
+                for y in 0..levels[b] {
+                    open[slot(a, b, x, y)] = true;
+                }
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    while open.iter().any(|pair| *pair) {
+        // The knobs and their levels.
+        let mut best: Option<Choice> = None;
+        for a in 0..knobs {
+            for b in a + 1..knobs {
+                for c in b + 1..knobs {
+                    for x in 0..levels[a] {
+                        for y in 0..levels[b] {
+                            for z in 0..levels[c] {
+                                let chosen = [(a, x), (b, y), (c, z)];
+                                let mut paired = 0;
+                                for (i, (u, x)) in chosen.iter().enumerate() {
+                                    for (v, y) in &chosen[i + 1..] {
+                                        paired += usize::from(open[slot(*u, *v, *x, *y)]);
+                                    }
+                                }
+                                let mut reaching = 0;
+                                for (u, x) in &chosen {
+                                    for v in knobs..count {
+                                        for y in 0..2 {
+                                            reaching += usize::from(open[slot(*u, v, *x, y)]);
+                                        }
+                                    }
+                                }
+                                if best.as_ref().is_none_or(|best| {
+                                    (paired, reaching) > (best.paired, best.reaching)
+                                }) {
+                                    best = Some(Choice {
+                                        paired,
+                                        reaching,
+                                        knobs: chosen,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut chosen = best.expect("a choice of knobs").knobs.to_vec();
+        // The levels of every other factor.
+        let mut best: Option<(usize, u32)> = None;
+        for ends in 0..1u32 << others {
+            let mut held = 0;
+            for v in 0..others {
+                let y = ((ends >> v) & 1) as usize;
+                for (u, x) in &chosen {
+                    held += usize::from(open[slot(*u, knobs + v, *x, y)]);
+                }
+                for w in v + 1..others {
+                    let z = ((ends >> w) & 1) as usize;
+                    held += usize::from(open[slot(knobs + v, knobs + w, y, z)]);
+                }
+            }
+            if best.is_none_or(|(most, _)| held > most) {
+                best = Some((held, ends));
+            }
+        }
+        let (_, ends) = best.expect("a choice of levels");
+        chosen.extend((0..others).map(|v| (knobs + v, ((ends >> v) & 1) as usize)));
+        for (i, (u, x)) in chosen.iter().enumerate() {
+            for (v, y) in &chosen[i + 1..] {
+                open[slot(*u, *v, *x, *y)] = false;
+            }
+        }
+        rows.push(
+            chosen
+                .iter()
+                .fold(PairwiseRow::base(), |row, (factor, level)| {
+                    row.with(factors[*factor], *level)
+                }),
+        );
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1718,6 +2061,241 @@ mod tests {
     };
     use commonware_utils::NZU32;
     use std::collections::BTreeSet;
+
+    /// Names what an override child starts: one target, or the targets of
+    /// the seed registry it classifies.
+    const CHILD_ENV: &str = "GLUE_FUZZ_KNOBS_TEST_CHILD";
+
+    /// The entry of the override child, a no-op outside it: starts the target
+    /// [`CHILD_ENV`] names on the input of empty bytes.
+    #[cfg(not(feature = "stateful-all"))]
+    #[test]
+    fn a_child_process_starts_a_target_under_the_override() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let Some(target) = std::env::var_os(CHILD_ENV) else {
+            return;
+        };
+        let data = || Unstructured::new(&[]);
+        match target.to_str() {
+            Some("transfers") => {
+                crate::transfers::fuzz(Arbitrary::arbitrary_take_rest(data()).expect("an input"))
+            }
+            #[cfg(feature = "stateful-probe")]
+            Some("probe") => super::super::fuzz_stateful_probe(
+                Arbitrary::arbitrary_take_rest(data()).expect("an input"),
+            ),
+            #[cfg(feature = "stateful-db-sync")]
+            Some("db_sync") => super::super::fuzz_stateful_db_sync(
+                Arbitrary::arbitrary_take_rest(data()).expect("an input"),
+            ),
+            _ => panic!("no such target: {target:?}"),
+        }
+    }
+
+    /// Under the override, each target of the build that draws no cluster
+    /// settings fails at its start with the message naming the variable and
+    /// the target, whatever the variable holds, the empty text included.
+    /// With every target built, `every_target_applies_or_rejects_the_override`
+    /// checks the whole seed registry instead.
+    #[cfg(not(feature = "stateful-all"))]
+    #[test]
+    fn a_target_without_knobs_rejects_the_override() {
+        let (_, path) = module_path!().split_once("::").expect("a crate path");
+        let entry = format!("{path}::a_child_process_starts_a_target_under_the_override");
+        let targets = [
+            ("transfers", "transfers_invariants"),
+            #[cfg(feature = "stateful-probe")]
+            ("probe", "fuzz_stateful_probe"),
+            #[cfg(feature = "stateful-db-sync")]
+            ("db_sync", "fuzz_stateful_db_sync"),
+        ];
+        for (child, target) in targets {
+            for text in ["leader_timeout=2000ms", ""] {
+                let output =
+                    std::process::Command::new(std::env::current_exe().expect("the test binary"))
+                        .args(["--exact", &entry, "--nocapture", "--test-threads=1"])
+                        .env(CHILD_ENV, child)
+                        .env(KNOB_OVERRIDE_ENV, text)
+                        .output()
+                        .expect("the child process runs");
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(!output.status.success(), "{child} {text:?}: {stderr}");
+                assert!(
+                    stderr.contains(&format!(
+                        "{KNOB_OVERRIDE_ENV} is set, but target `{target}` does not apply knob overrides"
+                    )),
+                    "{child} {text:?}: {stderr}"
+                );
+            }
+        }
+    }
+
+    /// The targets of the seed registry that draw no cluster settings, and so
+    /// reject the override.
+    #[cfg(feature = "stateful-all")]
+    const REJECTING_TARGETS: [&str; 3] =
+        ["stateful_db_sync", "stateful_probe", "transfers_invariants"];
+
+    /// The override every target of the classification child reads: a name
+    /// no knob has, so a target that parses the variable fails on it.
+    #[cfg(feature = "stateful-all")]
+    const BAD_PIN: &str = "leadr_timeout=250ms";
+
+    /// The [`CHILD_ENV`] value that starts only [`REJECTING_TARGETS`].
+    #[cfg(feature = "stateful-all")]
+    const REJECTING: &str = "rejecting";
+
+    /// The entry of the classification child, a no-op outside it: every
+    /// target of the seed registry ([`crate::seed_gen::TARGETS`]) on zero
+    /// bytes of its shortest seed length under the override, each printing
+    /// `target <name> <first line of its panic>`, or `ran`. With
+    /// [`CHILD_ENV`] set to [`REJECTING`] it starts only
+    /// [`REJECTING_TARGETS`].
+    #[cfg(feature = "stateful-all")]
+    #[test]
+    fn a_child_process_starts_every_target_under_the_override() {
+        let Some(child) = std::env::var_os(CHILD_ENV) else {
+            return;
+        };
+        std::panic::set_hook(Box::new(|_| {}));
+        for target in &crate::seed_gen::TARGETS {
+            if child == REJECTING && !REJECTING_TARGETS.contains(&target.name) {
+                continue;
+            }
+            let data = vec![0; target.min_bytes];
+            let line = match std::panic::catch_unwind(|| (target.execute)(&data)) {
+                Ok(()) => "ran".to_owned(),
+                Err(payload) => payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("")
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned(),
+            };
+            println!("target {} {line}", target.name);
+        }
+    }
+
+    /// The stdout of the classification child started with [`CHILD_ENV`] set
+    /// to `child` under the override `text`, which must exit successfully.
+    #[cfg(feature = "stateful-all")]
+    fn classify(child: &str, text: &str) -> String {
+        let (_, path) = module_path!().split_once("::").expect("a crate path");
+        let entry = format!("{path}::a_child_process_starts_every_target_under_the_override");
+        let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", &entry, "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, child)
+            .env(KNOB_OVERRIDE_ENV, text)
+            .output()
+            .expect("the child process runs");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            output.status.success(),
+            "{child} {text:?}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        stdout
+    }
+
+    /// The first panic line the classification child printed for `name`.
+    #[cfg(feature = "stateful-all")]
+    fn outcome<'a>(stdout: &'a str, name: &str) -> &'a str {
+        let prefix = format!("target {name} ");
+        stdout
+            .lines()
+            .find_map(|line| line.split_once(&prefix).map(|(_, outcome)| outcome))
+            .unwrap_or_else(|| panic!("{name} printed nothing: {stdout}"))
+    }
+
+    /// Whether `outcome` is the rejection of the override by a target that
+    /// applies none.
+    #[cfg(feature = "stateful-all")]
+    fn rejects(outcome: &str) -> bool {
+        outcome.starts_with(&format!("{KNOB_OVERRIDE_ENV} is set, but target `"))
+            && outcome.ends_with("` does not apply knob overrides")
+    }
+
+    /// Under an override, every target of the seed registry fails at its
+    /// start: a target that draws cluster settings on the override's text as
+    /// it draws them, every other target with the message naming the
+    /// variable and the target. No target runs. Every other target also
+    /// rejects the override set to the empty text.
+    #[cfg(feature = "stateful-all")]
+    #[test]
+    fn every_target_applies_or_rejects_the_override() {
+        let stdout = classify("all", BAD_PIN);
+        for target in &crate::seed_gen::TARGETS {
+            let outcome = outcome(&stdout, target.name);
+            if REJECTING_TARGETS.contains(&target.name) {
+                assert!(rejects(outcome), "{}: {outcome}", target.name);
+            } else {
+                assert!(
+                    outcome.starts_with(&format!("{KNOB_OVERRIDE_ENV}={BAD_PIN:?}: ")),
+                    "{}: {outcome}",
+                    target.name
+                );
+            }
+        }
+        let stdout = classify(REJECTING, "");
+        for name in REJECTING_TARGETS {
+            assert!(
+                crate::seed_gen::TARGETS
+                    .iter()
+                    .any(|target| target.name == name),
+                "{name} is not a target"
+            );
+            let outcome = outcome(&stdout, name);
+            assert!(rejects(outcome), "{name} \"\": {outcome}");
+        }
+    }
+
+    /// The pairwise rows hold every pair of levels of two factors: every
+    /// engine knob, the forwarding and skip policies at each of their
+    /// liveness-safe values among them, every size but the sync batches,
+    /// and each sync engine setting; each row changes [`MAX_CHANGED`] knobs,
+    /// all to liveness-safe values.
+    #[test]
+    fn the_knobs_pairwise_rows_hold_every_pair_of_ends() {
+        let factors = pairwise_factors();
+        let knobs: Vec<GlueKnob> = factors
+            .iter()
+            .filter_map(|factor| match factor {
+                Factor::Knob(knob) => Some(*knob),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(knobs, GlueKnob::ALL);
+        assert_eq!(
+            Factor::Knob(GlueKnob::SkipPolicy).levels(),
+            GlueKnob::SkipPolicy.counts().0 as usize
+        );
+        let rows = pairwise_rows();
+        for row in &rows {
+            assert!(row.settings().is_liveness_safe(), "{row}");
+            assert_eq!(row.knobs.changed().count(), MAX_CHANGED, "{row}");
+            for index in 0..super::super::sizes::Sizes::NAMES.len() {
+                if !pairwise_sizes().contains(&index) {
+                    assert!(!row.sizes.is_smallest(index), "{row}");
+                }
+            }
+        }
+        for (i, a) in factors.iter().enumerate() {
+            for b in &factors[i + 1..] {
+                for x in 0..a.levels() {
+                    for y in 0..b.levels() {
+                        assert!(
+                            rows.iter()
+                                .any(|row| row.level(*a) == Some(x) && row.level(*b) == Some(y)),
+                            "{a:?}={x} {b:?}={y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     fn picks(knob: GlueKnob) -> Vec<Pick> {
         let (safe, risky) = knob.counts();

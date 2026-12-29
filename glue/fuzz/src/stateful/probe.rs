@@ -41,6 +41,7 @@ use super::{
     app::Block,
     backend::{Any, Backend as _},
     input::{ProbeEvent, StatefulProbeFuzzInput},
+    knobs,
     marshal::Standard as StandardMarshal,
     observe::{Acking, Observed, ObservedBlocker, Witness, certify, inject, prefix},
     run_digest::RecordedRunner as _,
@@ -159,6 +160,7 @@ type RawSender = Sender<PublicKey, deterministic::Context>;
 
 /// libFuzzer entry point.
 pub fn fuzz_stateful_probe(input: StatefulProbeFuzzInput) {
+    knobs::reject_override("fuzz_stateful_probe");
     let raw_bytes = input.raw_bytes.clone();
     runner::report(&raw_bytes, || run_stateful_probe(input));
 }

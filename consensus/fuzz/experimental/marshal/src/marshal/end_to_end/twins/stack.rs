@@ -13,6 +13,7 @@ use super::{
         finalized_log::{FinalizedLog, LoggedBlocks, LoggedCertificates},
         hetero::PhaseVerifyDelay,
         invariants::Liveness,
+        knobs,
         processed_tap::{ProcessedTap, TappedContext},
         runner::{heal_mode, report_unmeasured},
     },
@@ -71,9 +72,7 @@ use commonware_runtime::{
     deterministic,
 };
 use commonware_storage::archive::immutable;
-use commonware_utils::{
-    Array, NZDuration, NZU8, NZU32, NZU64, NZUsize, NonZeroDuration, channel::oneshot,
-};
+use commonware_utils::{Array, NZU8, NZU32, NZU64, NZUsize, NonZeroDuration, channel::oneshot};
 use std::{
     fmt::{self, Write as _},
     num::NonZeroUsize,
@@ -697,18 +696,19 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
                     WedgeChannel::MarshalBackfill,
                 ),
             );
+            let production = knobs::armed().production;
             resolver::init(
                 context.child("resolver"),
-                resolver::Config {
+                knobs::resolver_config(resolver::Config {
                     name: validator.clone(),
                     peer_provider: oracle.manager(),
                     blocker: tap_blocker(tap, oracle.control(validator.clone())),
                     mailbox_size: config.mailbox_size,
-                    fetch_timeout: NZDuration!(Duration::from_secs(2)),
-                    fetch_retry_delay: Duration::from_millis(100),
-                    priority_requests: false,
-                    priority_responses: false,
-                },
+                    fetch_timeout: NonZeroDuration::new_panic(production.fetch_timeout()),
+                    fetch_retry_delay: production.fetch_retry_delay(),
+                    priority_requests: production.priority_requests(),
+                    priority_responses: production.priority_responses(),
+                }),
                 backfill,
             )
         }
@@ -1013,7 +1013,9 @@ where
             mailbox_size: sizes::mailbox(NZUsize!(1024)),
             epoch: Epoch::zero(),
             floor,
-            leader_timeout: NonZeroDuration::new_panic(knobs.leader_timeout()),
+            leader_timeout: knobs::leader_timeout(NonZeroDuration::new_panic(
+                knobs.leader_timeout(),
+            )),
             certification_timeout: knobs.certification_timeout(),
             timeout_retry: NonZeroDuration::new_panic(settings.timeout_retry),
             fetch_timeout: settings.fetch_timeout,

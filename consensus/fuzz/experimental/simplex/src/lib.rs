@@ -61,6 +61,7 @@ use commonware_consensus_fuzz_core::{
     fuzz_runtime_timeout,
     gray_failure::{self, GrayController},
     hetero::WindowScale,
+    knobs::reject_override,
     mode_liveness::{self, ElectorKind, ModeLivenessInput},
     network::{
         FinalizationOmissionChannel, FinalizationOmissionReceiver, NotarizeOmissionReceiver,
@@ -4414,6 +4415,7 @@ fn run_with_twins_mutator<P: simplex::Simplex>(
     state_coverage: bool,
     happens_before: bool,
 ) {
+    reject_override("TwinsMutator");
     let _ = run_twins::<P>(
         input,
         TwinsRole::Mutator,
@@ -4430,6 +4432,7 @@ fn run_with_twins_campaign<P: simplex::Simplex>(
     state_coverage: bool,
     happens_before: bool,
 ) {
+    reject_override("TwinsCampaign");
     let _ = run_twins::<P>(
         input,
         TwinsRole::Campaign,
@@ -6318,6 +6321,7 @@ pub fn fuzz_audit_notarize_omission_with<P: simplex::Simplex>(mut input: FuzzInp
 /// history for correct engines. Compromised twin halves retain the ordinary
 /// summary Reporter and participate only in signer-filtered vote checks.
 pub fn fuzz_twins_audit<P: simplex::Simplex, M: FuzzMode>(input: FuzzInput) {
+    reject_override("fuzz_twins_audit");
     let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     let role = match M::MODE {
         Mode::TwinsMutator => TwinsRole::Mutator,

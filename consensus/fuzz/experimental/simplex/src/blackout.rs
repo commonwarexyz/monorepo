@@ -69,7 +69,9 @@ use commonware_consensus_fuzz_core::{
     BlockFilterChoice, CertifyChoice, MAX_TERM_LENGTH, N4F0C4, NAMESPACE, PublicKeyOf,
     ReporterWiring, build_validator_with_reporter, clog, draw_lookahead_and_handoff,
     durability::JournalFrontier,
-    gray_failure, progress, setup_network, setup_network_with_keys,
+    gray_failure,
+    knobs::reject_override,
+    progress, setup_network, setup_network_with_keys,
     simplex::{Simplex, SimplexCertificateMock, SimplexWotsC},
     simplex_audit::ReporterRecords,
     slow, state_bounds,
@@ -490,6 +492,7 @@ pub fn all_nullified(cut: &[CutValue]) -> bool {
 
 /// The fuzz entry.
 pub fn fuzz(input: FuzzInput) {
+    reject_override("blackout::fuzz");
     let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     run(input);
@@ -497,6 +500,7 @@ pub fn fuzz(input: FuzzInput) {
 
 /// The fuzz entry of the WOTS+C variant.
 pub fn fuzz_wots_c(input: FuzzInput) {
+    reject_override("blackout::fuzz_wots_c");
     let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     run_inner::<SimplexWotsC>(input, Plant::None, false);

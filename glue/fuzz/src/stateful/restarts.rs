@@ -1068,6 +1068,53 @@ mod tests {
         assert!(message.starts_with("I16 violated:"), "{message}");
     }
 
+    /// Every row of the knobs pairwise set, under its size plan, keeps
+    /// post-GST liveness as the extremes do. A restart run starts no sync
+    /// engine, so the rows' sync settings do not reach it.
+    #[test_group("slow")]
+    #[test]
+    fn the_knobs_pairwise_rows_keep_post_gst_liveness() {
+        use crate::stateful::sizes;
+        for row in knobs::pairwise_rows() {
+            println!("{row}");
+            let _sizes = sizes::force(row.sizes);
+            sweep(row.settings());
+        }
+    }
+
+    /// Every size alone at its smallest value keeps post-GST liveness as the
+    /// extremes do: every size of [`knobs::pairwise_sizes`], since a restart
+    /// run starts no sync engine and so takes neither sync batch.
+    #[test_group("slow")]
+    #[test]
+    fn every_smallest_size_keeps_post_gst_liveness_with_default_knobs() {
+        use crate::stateful::sizes::{self, Sizes};
+        for index in knobs::pairwise_sizes() {
+            println!("{}", Sizes::NAMES[index]);
+            let _sizes = sizes::force(Sizes::default().with_smallest(index));
+            sweep(ClusterSettings::DEFAULT);
+        }
+    }
+
+    /// The pairwise set catches a misfiled timer in a pair: the quiet run of
+    /// the first row with the leader timeout at its smallest extreme and a
+    /// size at its smallest value passes, and with a leader timeout no engine
+    /// progresses under filed as that extreme, the same run fails I16.
+    #[test]
+    fn a_misfiled_unsafe_leader_timeout_fails_a_knobs_pairwise_row() {
+        use crate::stateful::sizes::{self, Sizes};
+        let leader_timeout = knobs::Factor::Knob(knobs::GlueKnob::LeaderTimeout);
+        let row = knobs::pairwise_rows()
+            .into_iter()
+            .find(|row| row.level(leader_timeout) == Some(0) && row.sizes != Sizes::default())
+            .expect("a row with the smallest leader timeout and a small size");
+        let _sizes = sizes::force(row.sizes);
+        let _ = extreme_run(row.settings(), 0);
+        let _planted = knobs::plant_unsafe_leader_timeout();
+        let message = runner::failure(|| extreme_run(row.settings(), 0));
+        assert!(message.starts_with("I16 violated:"), "{row}: {message}");
+    }
+
     /// A restart of `victim` after one of its heights, down for 500 ms.
     const fn restart(victim: usize) -> RestartEvent {
         RestartEvent {

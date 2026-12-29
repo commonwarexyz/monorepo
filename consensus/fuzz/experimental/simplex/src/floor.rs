@@ -40,7 +40,9 @@ use commonware_consensus_fuzz_core::{
     channel_cut::ChannelCutGate,
     genesis_floor,
     hetero::WindowScale,
-    journaled_votes, print_fuzz_input,
+    journaled_votes,
+    knobs::reject_override,
+    print_fuzz_input,
     progress::{
         self, FaultPhaseOutcome, HealMode, Phase, PipelineOutcome, PostGstPlan, ThreePhaseDriver,
         Watch,
@@ -308,6 +310,7 @@ type Recorder<P> = commonware_consensus_fuzz_core::simplex_audit::RecordingRepor
 /// Fuzz the audited Standard harness with honest engines that start from a
 /// finalized floor (see [`FloorMode`]).
 pub fn fuzz_floor_audit<P: simplex::Simplex>(input: FloorFuzzInput) {
+    reject_override("fuzz_floor_audit");
     let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     print_floor_input::<P>(&input);
     let raw_bytes = input.base.raw_bytes.clone();
