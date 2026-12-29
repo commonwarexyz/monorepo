@@ -145,9 +145,9 @@ impl Worker {
     /// its polls so far. Short polls cost few reads, and polls of a steady
     /// length overrun the end by at most about one of them. While a backlog is
     /// left, the batch reads the clock after every poll, so polls of any length
-    /// overrun the slice by at most one. Each read after a poll also paces the
-    /// forced looks at the global queue ([`Shift::pace`]), so the picks
-    /// themselves read no clock.
+    /// overrun the slice by at most one. Each read after a poll, and one more
+    /// at the end of a full batch, also paces the forced looks at the global
+    /// queue ([`Shift::pace`]), so the picks themselves read no clock.
     ///
     /// A batch past its end goes on until the run queue has room. A pass into a
     /// full queue still fires one due sleep, whose wake would overflow the
@@ -209,6 +209,10 @@ impl Worker {
 
             polled += 1;
             if polled == BATCH_SIZE {
+                // The polls since the last reading pace the next forced look
+                // too, so slow ones at the end of a full batch bring it
+                // forward.
+                shift.pace(polled, start.elapsed());
                 break;
             }
 
