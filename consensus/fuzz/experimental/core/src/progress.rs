@@ -517,7 +517,11 @@ pub trait ThreePhaseDriver {
     /// What the run returns.
     type EndResult;
 
-    /// Whether the run checks progress after its heal.
+    /// Whether the run checks progress after its heal. Read before the fault
+    /// phase and again after it: a fault phase that leaves the run unable to
+    /// make progress, such as one that takes a node down for good past the
+    /// committee's tolerance, turns the run to [`HealMode::SafetyOnly`]. A run
+    /// never turns back to [`HealMode::Progress`].
     fn mode(&self) -> HealMode;
 
     /// The topology [`heal`] restores.
@@ -596,8 +600,11 @@ pub trait ThreePhaseDriver {
 ///
 /// 1. Records [`reach::labels::oracle::LIVENESS_SAFETY_ONLY`] for a run under
 ///    [`HealMode::SafetyOnly`].
-/// 2. Runs the fault phase. A run whose watched nodes completed during it
-///    records [`reach::labels::oracle::LIVENESS_CHECKED`] under
+/// 2. Runs the fault phase. A run under [`HealMode::Progress`] whose driver
+///    then gives [`HealMode::SafetyOnly`] goes on under it and records
+///    [`reach::labels::oracle::LIVENESS_SAFETY_ONLY`]. A run whose watched
+///    nodes completed during it records
+///    [`reach::labels::oracle::LIVENESS_CHECKED`] under
 ///    [`HealMode::Progress`], releases its clogs ([`clog::release_all`]) and
 ///    goes to the end-of-run checks. A run that reached GST heals over the
 ///    driver's baseline ([`heal`]) and calls the driver's `after_heal`; its
@@ -626,11 +633,16 @@ pub async fn run_three_phase<D: ThreePhaseDriver>(
     participants: &[D::Key],
     mut driver: D,
 ) -> D::EndResult {
-    let mode = driver.mode();
+    let mut mode = driver.mode();
     if mode == HealMode::SafetyOnly {
         reach::record(reach::labels::oracle::LIVENESS_SAFETY_ONLY);
     }
-    let (healed_at, since) = match driver.run_fault_phase(context).await {
+    let fault_phase = driver.run_fault_phase(context).await;
+    if mode == HealMode::Progress && driver.mode() == HealMode::SafetyOnly {
+        mode = HealMode::SafetyOnly;
+        reach::record(reach::labels::oracle::LIVENESS_SAFETY_ONLY);
+    }
+    let (healed_at, since) = match fault_phase {
         FaultPhaseOutcome::CompletedBeforeGst => {
             if mode == HealMode::Progress {
                 reach::record(reach::labels::oracle::LIVENESS_CHECKED);
@@ -776,6 +788,8 @@ mod tests {
     /// whose gate returns `reached`; it excuses a stall when `excuse`.
     struct Mock {
         mode: HealMode,
+        /// The mode the fault phase leaves, when it changes it.
+        mode_after: Option<HealMode>,
         fault: FaultPhaseOutcome,
         plan: PostGstPlan,
         reached: bool,
@@ -787,6 +801,7 @@ mod tests {
         fn new(mode: HealMode, fault: FaultPhaseOutcome, plan: PostGstPlan, reached: bool) -> Self {
             Self {
                 mode,
+                mode_after: None,
                 fault,
                 plan,
                 reached,
@@ -825,6 +840,9 @@ mod tests {
             self.call("run_fault_phase");
             context.sleep(Duration::from_secs(2)).await;
             self.seen.borrow_mut().faults_end = Some(context.current());
+            if let Some(mode) = self.mode_after {
+                self.mode = mode;
+            }
             self.fault
         }
 
@@ -962,6 +980,52 @@ mod tests {
             assert_eq!(seen.after_gate, Some((None, outcome)));
             assert_eq!(seen.checked, Some(outcome));
             assert_eq!(recorded, labels, "{mode:?}");
+        }
+    }
+
+    /// A run whose fault phase turns its driver to safety-only goes on under
+    /// it: its gate waits the safety tail, judges no stall and records the
+    /// safety-only label once. A safety-only run that its driver turns to
+    /// progress stays safety-only.
+    #[test]
+    fn a_fault_phase_can_turn_a_run_safety_only() {
+        let since = SystemTime::UNIX_EPOCH + Duration::from_millis(1234);
+        for (mode, after) in [
+            (HealMode::Progress, HealMode::SafetyOnly),
+            (HealMode::SafetyOnly, HealMode::Progress),
+        ] {
+            let mut driver = Mock::new(
+                mode,
+                FaultPhaseOutcome::Connected { since },
+                one_watch(),
+                false,
+            );
+            driver.mode_after = Some(after);
+            let (seen, labels) = run_mock(driver);
+            assert_eq!(
+                seen.calls,
+                [
+                    "run_fault_phase",
+                    "plan_post_gst",
+                    "wait_gate",
+                    "after_gate",
+                    "check_safety"
+                ],
+                "{mode:?}"
+            );
+            assert_eq!(
+                seen.phase.map(|(.., window)| window),
+                Some(SAFETY_TAIL_WINDOW),
+                "{mode:?}"
+            );
+            let outcome = PipelineOutcome {
+                mode: HealMode::SafetyOnly,
+                healed_at: None,
+                gate_reached: Some(false),
+                unmeasured: false,
+            };
+            assert_eq!(seen.checked, Some(outcome), "{mode:?}");
+            assert_eq!(labels, [0, 1, 0], "{mode:?}");
         }
     }
 

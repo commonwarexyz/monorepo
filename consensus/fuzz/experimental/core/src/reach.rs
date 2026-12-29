@@ -263,6 +263,9 @@ pub mod labels {
         pub const CHANNEL_CUT_BLOCK_RELAY: &str = "fault_channel_cut_block_relay";
         pub const STORAGE_IO_ACTIVE: &str = "fault_storage_io_active";
         pub const STORAGE_IO_BITFLIP: &str = "fault_storage_io_bitflip";
+        /// A second storage victim with a plan of its own
+        /// ([`crate::storage_io::StorageIoPlan::draw_second`]).
+        pub const STORAGE_IO_TWO_VICTIMS: &str = "fault_storage_io_two_victims";
         pub const GRAY_FAILURE_ACTIVE: &str = "fault_gray_failure_active";
         pub const ROLLBACK_ACTIVE: &str = "fault_rollback_active";
         /// Every fault label.
@@ -283,6 +286,7 @@ pub mod labels {
             CHANNEL_CUT_BLOCK_RELAY,
             STORAGE_IO_ACTIVE,
             STORAGE_IO_BITFLIP,
+            STORAGE_IO_TWO_VICTIMS,
             GRAY_FAILURE_ACTIVE,
             ROLLBACK_ACTIVE,
         ];
@@ -419,6 +423,10 @@ pub fn record_audit_modes(
 /// pins. `reject_cert` says whether every correct validator rejects
 /// certification of one view.
 ///
+/// A storage plan records its second victim and plan when the committee draws
+/// one ([`crate::storage_io::StorageIoPlan::draw_second`]), and the bit flip
+/// of either plan. A runner that arms no plan clears it first.
+///
 /// The strategy is recorded only for a run with a Byzantine node or an
 /// adaptive partition, the two places it acts. The fault plans of the
 /// wrappers around the input (clogs, slow links, crashes) are not in it;
@@ -479,7 +487,21 @@ pub fn record_fuzz_input_modes(input: &FuzzInput, term_length: TermLength, rejec
     record_channel_cut(&input.channel_cut);
     if !input.storage_io.is_mild() {
         record(fault::STORAGE_IO_ACTIVE);
-        if input.storage_io.mode == StorageIoMode::Bitflip {
+        let second = input
+            .storage_io
+            .draw_second(
+                input.configuration.n as usize,
+                input.configuration.faults as usize,
+                input.runtime_tape(),
+            )
+            .map(|(_, plan)| plan);
+        if second.is_some() {
+            record(fault::STORAGE_IO_TWO_VICTIMS);
+        }
+        if std::iter::once(input.storage_io)
+            .chain(second)
+            .any(|plan| plan.mode == StorageIoMode::Bitflip)
+        {
             record(fault::STORAGE_IO_BITFLIP);
         }
     }
@@ -2068,6 +2090,43 @@ mod tests {
         input
     }
 
+    /// A storage plan on seven validators with two Byzantine ones records its second victim
+    /// when the tape draws one, and the bit flip of the second plan; on four validators it
+    /// records none.
+    #[test]
+    fn a_second_storage_victim_is_recorded() {
+        use crate::storage_io::StorageIoPlan;
+        use labels::fault;
+        let plan = StorageIoExt { raw: [4, 0] }.resolve();
+        let tape = |seed: u8| vec![seed; 16];
+        let drawn = |seed: u8| plan.draw_second(7, 2, &tape(seed)).map(|(_, plan)| plan);
+        let with_second = (0..=u8::MAX)
+            .find(|seed| drawn(*seed).is_some_and(|second| second.mode != StorageIoMode::Bitflip))
+            .expect("a tape draws a second plan");
+        let flipped = (0..=u8::MAX)
+            .find(|seed| drawn(*seed).is_some_and(|second| second.mode == StorageIoMode::Bitflip))
+            .expect("a tape draws a second bit flip");
+        let without = (0..=u8::MAX)
+            .find(|seed| drawn(*seed).is_none())
+            .expect("a tape draws no second plan");
+        let run = |configuration, seed: u8, storage_io: StorageIoPlan| {
+            let mut input = base();
+            input.configuration = configuration;
+            input.storage_io = storage_io;
+            input.tape = tape(seed);
+            modes(&input, false)
+        };
+        let two = |labels: &BTreeSet<&str>| labels.contains(fault::STORAGE_IO_TWO_VICTIMS);
+        let flip = |labels: &BTreeSet<&str>| labels.contains(fault::STORAGE_IO_BITFLIP);
+        let labels = run(N7F2C5, with_second, plan);
+        assert!(labels.contains(fault::STORAGE_IO_ACTIVE) && two(&labels) && !flip(&labels));
+        let labels = run(N7F2C5, flipped, plan);
+        assert!(two(&labels) && flip(&labels));
+        assert!(!two(&run(N7F2C5, without, plan)));
+        assert!(!two(&run(N4F1C3, with_second, plan)));
+        assert!(!two(&run(N7F2C5, with_second, StorageIoPlan::OFF)));
+    }
+
     fn modes(input: &FuzzInput, reject_cert: bool) -> BTreeSet<&'static str> {
         labels_of(|| record_fuzz_input_modes(input, input.term_length, reject_cert))
     }
@@ -2484,6 +2543,14 @@ mod tests {
             input.optimistic_views = ViewDelta::new(lookahead);
             reached.extend(modes(&input, false));
         }
+        let mut input = base();
+        input.configuration = N7F2C5;
+        input.storage_io = StorageIoExt { raw: [4, 0] }.resolve();
+        input.tape = (0..=u8::MAX)
+            .map(|seed| vec![seed; 16])
+            .find(|tape| input.storage_io.draw_second(7, 2, tape).is_some())
+            .expect("a tape draws a second victim");
+        reached.extend(modes(&input, false));
         let wrappers = [
             fault::CLOG_ACTIVE,
             fault::SLOW_ACTIVE,

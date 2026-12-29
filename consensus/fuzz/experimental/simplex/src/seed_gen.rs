@@ -231,9 +231,15 @@ fn channel_cut(i: usize) -> ChannelCutExt {
     }
 }
 
+/// Storage plans off for a [`quiet`] seed, else stepping through every mode
+/// at a step that moves on by one every five seeds, so the configurations,
+/// which repeat every five, meet each mode.
 fn storage_io(i: usize) -> StorageIoExt {
     StorageIoExt {
-        raw: [selector(&[0, 4, 5, 6, 7], i + 3), byte(i * 5)],
+        raw: [
+            quieted(i, selector(&[0, 4, 5, 6, 7], i + i / 5)),
+            byte(i * 5),
+        ],
     }
 }
 
@@ -263,6 +269,7 @@ fn standard(i: usize) -> catalog::Standard {
         hetero(i),
         channel_cut(i),
         fault_profile(i),
+        storage_io(i),
     )
 }
 
@@ -932,6 +939,8 @@ const STANDARD_AXES: &[&str] = &[
     fault::CONGESTION_PERSIST,
     fault::HETERO_ACTIVE,
     fault::CHANNEL_CUT_TEMP,
+    fault::STORAGE_IO_ACTIVE,
+    fault::STORAGE_IO_BITFLIP,
     fault::CHANNEL_CUT_PERSIST,
     axes::LIVENESS_BOUND,
     axes::SAFETY_ONLY,
@@ -953,6 +962,8 @@ const CLOG_AXES: &[&str] = &[
     fault::CONGESTION_TEMP,
     fault::HETERO_ACTIVE,
     fault::CHANNEL_CUT_TEMP,
+    fault::STORAGE_IO_ACTIVE,
+    fault::STORAGE_IO_BITFLIP,
     fault::CLOG_ACTIVE,
     axes::LIVENESS_BOUND,
     axes::SAFETY_ONLY,
@@ -974,6 +985,8 @@ const SLOW_AXES: &[&str] = &[
     fault::CONGESTION_TEMP,
     fault::HETERO_ACTIVE,
     fault::CHANNEL_CUT_TEMP,
+    fault::STORAGE_IO_ACTIVE,
+    fault::STORAGE_IO_BITFLIP,
     fault::SLOW_ACTIVE,
     axes::LIVENESS_BOUND,
     axes::SAFETY_ONLY,
@@ -995,6 +1008,8 @@ const COMPOUND_AXES: &[&str] = &[
     fault::CONGESTION_TEMP,
     fault::HETERO_ACTIVE,
     fault::CHANNEL_CUT_TEMP,
+    fault::STORAGE_IO_ACTIVE,
+    fault::STORAGE_IO_BITFLIP,
     fault::CLOG_ACTIVE,
     fault::SLOW_ACTIVE,
     axes::LIVENESS_BOUND,
@@ -1044,6 +1059,9 @@ const N7_AXES: &[&str] = &[
     fault::CONGESTION_TEMP,
     fault::HETERO_ACTIVE,
     fault::CHANNEL_CUT_TEMP,
+    fault::STORAGE_IO_ACTIVE,
+    fault::STORAGE_IO_BITFLIP,
+    fault::STORAGE_IO_TWO_VICTIMS,
     axes::LIVENESS_BOUND,
     axes::SAFETY_ONLY,
 ];
@@ -2194,6 +2212,7 @@ fn n7(i: usize) -> catalog::N7Audit {
         hetero(i),
         channel_cut(i),
         fault_profile(i),
+        storage_io(i),
     )
 }
 

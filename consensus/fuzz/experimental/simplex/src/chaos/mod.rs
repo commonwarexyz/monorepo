@@ -63,7 +63,7 @@ pub(crate) mod hosts;
 pub(crate) mod log;
 pub(crate) mod runner;
 pub(crate) mod schedule;
-mod storage;
+pub(crate) mod storage;
 pub(crate) mod twins;
 pub(crate) mod watch;
 

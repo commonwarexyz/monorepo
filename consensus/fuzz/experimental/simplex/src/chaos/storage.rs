@@ -83,18 +83,18 @@ use std::{sync::Arc, time::Duration};
 
 /// How long the victim's engine may take to return after a failure was
 /// injected into it.
-pub(super) const STOP_WINDOW: Duration = Duration::from_secs(1);
+pub(crate) const STOP_WINDOW: Duration = Duration::from_secs(1);
 
 /// The interval at which the episode polls the victim's engine during
 /// [`STOP_WINDOW`], and the wait after a faulty restart's window for a failure
 /// injected at its end.
-const STOP_POLL: Duration = Duration::from_millis(10);
+pub(crate) const STOP_POLL: Duration = Duration::from_millis(10);
 
 /// The simulated time a plan's faults add to an episode at most: one stop
 /// window and its last wait, one restart downtime, and the tear's wait for
 /// unsynced writes at the crash of a faulty restart. A plan waits for one
 /// stop at most: the first stop or faulty restart spends it.
-pub(super) const STORAGE_IO_EXTRA: Duration = Duration::from_millis(
+pub(crate) const STORAGE_IO_EXTRA: Duration = Duration::from_millis(
     STOP_WINDOW.as_millis() as u64
         + 2 * STOP_POLL.as_millis() as u64
         + CHAOS_RESTART_DOWNTIME.as_millis() as u64
@@ -109,32 +109,32 @@ const SWALLOW_BEFORE_CRASH: Duration = Duration::from_millis(250);
 
 /// The prefix of the failure of an I/O error plan whose victim kept running
 /// after an injected failure.
-pub(super) const LIVE_FAILURE_SWALLOWED: &str =
+pub(crate) const LIVE_FAILURE_SWALLOWED: &str =
     "storage_io: an injected failure did not stop the victim";
 
 /// The prefix of the failure of a faulty restart whose victim kept running.
-pub(super) const RESTART_FAILURE_SWALLOWED: &str =
+pub(crate) const RESTART_FAILURE_SWALLOWED: &str =
     "storage_io: an injected restart failure did not stop the victim";
 
 /// The prefix of the failure of a flipped journal whose replay is not one its
 /// recovery may return.
-pub(super) const FLIP_DIVERGED: &str =
+pub(crate) const FLIP_DIVERGED: &str =
     "storage_io: a flipped closed blob replayed records its recovery may not return";
 
 /// The prefix of the failure of a panic the controller's hook did not let
 /// unwind.
-pub(super) const STRAY_PANIC: &str = "storage_io: a panic outside the victim's storage failure";
+pub(crate) const STRAY_PANIC: &str = "storage_io: a panic outside the victim's storage failure";
 
 /// The prefix of the failure of a read-back of the victim's voter journal,
 /// after the faulty incarnation of a restart plan crashed, that does not keep
 /// the records the journal held before that incarnation.
-pub(super) const READBACK_DIVERGED: &str =
+pub(crate) const READBACK_DIVERGED: &str =
     "storage_io: a read-back after the faulty incarnation lost durable records";
 
 /// The message of the assertion of
 /// [`seams::Plant::UnrelatedInFaultyWindow`].
 #[cfg(test)]
-pub(super) const UNRELATED_ASSERTION: &str = "a planted assertion unrelated to storage";
+pub(crate) const UNRELATED_ASSERTION: &str = "a planted assertion unrelated to storage";
 
 /// The storage faults of one episode (see the module documentation).
 pub(super) struct StorageFaults {
