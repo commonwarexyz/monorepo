@@ -2099,7 +2099,7 @@ async fn standard_faults<P, R>(
 ) -> (FaultPhaseOutcome, Option<Healing<PublicKeyOf<P>>>)
 where
     P: simplex::Simplex,
-    R: Monitor<Index = View> + Clone,
+    R: Monitor<Index = View>,
 {
     if let Some(runner) = runner {
         let (rebase, initial_partition) = trusted::release_standard(
@@ -2339,7 +2339,7 @@ struct StandardDriver<'a, P: simplex::Simplex, R, H, F> {
 impl<P, R, H, F, T> ThreePhaseDriver for StandardDriver<'_, P, R, H, F>
 where
     P: simplex::Simplex,
-    R: Monitor<Index = View> + Clone,
+    R: Monitor<Index = View>,
     H: AsyncFnOnce(&mut [(PublicKeyOf<P>, R)]) -> Option<u64>,
     F: AsyncFnOnce(StandardEnd<P, R>) -> T,
 {
