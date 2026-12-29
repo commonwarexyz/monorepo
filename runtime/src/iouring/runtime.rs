@@ -236,9 +236,9 @@
 //! See [`super::sched::idle`] for parking order.
 //!
 //! A held search count suppresses kicks, so a worker returns it before user
-//! code and before another turn without parking. Every drive-loop exit,
-//! including unwinding, withdraws any live idle publication and returns a held
-//! count before root destruction.
+//! code and before another turn without parking, except to serve its own work
+//! between two searches. Every drive-loop exit, including unwinding, withdraws
+//! any live idle publication and returns a held count before root destruction.
 //!
 //! ## Shutdown
 //!
@@ -346,7 +346,7 @@ use super::{
     },
     panics::{Panic, Panics},
     sched::{
-        idle::{MAX_WORKERS, Searcher},
+        idle::{MAX_WORKERS, Park, Searcher},
         local::{Local, Role, RootWaker, Scope, Service, Snapshot},
         pool::{Pool, Shift},
         task::{Finishing, Task, with_root_poll},
@@ -2049,7 +2049,7 @@ impl Worker {
             // Waiting for an expired deadline would not block, so this ends a
             // search as well, and the catch-up's callbacks run user code.
             let deadline = self.local.borrow_mut().park_deadline();
-            let now = Instant::now();
+            let mut now = Instant::now();
             if deadline.is_some_and(|deadline| deadline <= now) {
                 if let Some(searcher) = &mut searcher {
                     searcher.leave_search();
@@ -2065,18 +2065,34 @@ impl Worker {
             // Steal, then publish idleness before the last look for work. A
             // push racing this look either shows up here or leaves some worker,
             // not necessarily this one, woken or running to take it.
-            if let Some(searcher) = &mut searcher
-                && self.search_before_park(searcher)
-            {
-                // Running again ends a search, and the catch-up's callbacks run
-                // user code.
-                searcher.leave_search();
+            if let Some(searcher) = &mut searcher {
+                match self.search_before_park(searcher) {
+                    Park::Run => {
+                        // Running again ends a search, and the catch-up's
+                        // callbacks run user code.
+                        searcher.leave_search();
 
-                if owed {
-                    self.catch_up(None);
+                        if owed {
+                            self.catch_up(None);
+                        }
+
+                        continue;
+                    }
+
+                    // Serve this worker's own work before the next search,
+                    // keeping the count unless a callback runs.
+                    Park::Search => {
+                        if owed {
+                            self.catch_up(Some(searcher));
+                        }
+
+                        continue;
+                    }
+
+                    // The search can outlast a few graces, so time the spin
+                    // and the wait from its end.
+                    Park::Wait => now = Instant::now(),
                 }
-
-                continue;
             }
 
             #[cfg(test)]
@@ -2093,10 +2109,10 @@ impl Worker {
                 // Withdraw before callbacks so their kicks cannot spend a wake
                 // on this already running worker. A claim's count stays held
                 // until the worker returns it before user code, when it goes
-                // round again, or at its next park. A worker claimed from a
-                // long wait looks before it hands its duty on, so the wait is
-                // recorded before callbacks can return that count. The time
-                // since `now` includes the search before the wait.
+                // round again without searching, or at its next park. A worker
+                // claimed from a long wait looks before it hands its duty on,
+                // so the wait is recorded before callbacks can return that
+                // count.
                 if let Some(searcher) = &mut searcher {
                     searcher.finish_park();
                     searcher.waited(now.elapsed());

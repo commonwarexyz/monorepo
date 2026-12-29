@@ -2,7 +2,7 @@
 //!
 //! Each pool worker's run queue is a [`Queue`] of its runnables. Only the
 //! holder of its [`Owner`] pushes and pops. Other workers hold the shared
-//! handle and steal half of an unclaimed backlog with [`Queue::steal_into`].
+//! handle and steal half of an unclaimed backlog with [`Queue::steal`].
 //!
 //! # Overview
 //!
@@ -123,17 +123,19 @@
 //! releases the claim, then publishes them unmarked with one tail store, so a
 //! lone value it moves cannot be claimed again while it stays alone. It goes
 //! only into a queue with at least half its slots free, so the batch always
-//! fits. [`Queue::is_stealable`] is a hint about the source's backlog. The
-//! claim checks the source again, and the steal also checks the destination's
-//! room.
+//! fits. A thief first asks [`Queue::offer`] what one snapshot of the source
+//! holds. The claim checks the source again, and the steal also checks the
+//! destination's room.
 //!
 //! A claim takes a lone value only if the owner marked it as it pushed it.
 //! The tail word carries a mark beside its position, set by the store that
 //! publishes a value pushed marked and clear in every other tail store. A
 //! lone value is the newest one published, so the tail that shows it alone
-//! also says whether it is marked, and a mark names no other value. The claim
-//! checks the mark in the tail it loads for the head snapshot that its
-//! exchange compares, so a lone claim takes exactly the value it checked.
+//! also says whether it is marked, and a mark names no other value. The offer
+//! checks the mark in the tail it loads after the head, and the claim makes
+//! one exchange, on that same head, so a lone claim takes exactly the value the
+//! offer checked, or nothing. The claim of a backlog retries when the head
+//! moves, and takes no value it then finds alone.
 //!
 //! A steal from a queue of eight slots into an empty one:
 //!
@@ -280,6 +282,24 @@ pub struct Queue<T>(
     Arc<CachePadded<Inner<T>>>,
 );
 
+/// A lone marked value that a snapshot showed, named by the head word it was
+/// alone under. A pop or a claim moves the head, so the word reads the same
+/// only while that value is still the oldest one queued.
+#[derive(Clone, Copy)]
+pub struct Lone(u64);
+
+/// What one snapshot of a queue offers a thief, from [`Queue::offer`].
+#[derive(Clone, Copy)]
+pub enum Offer {
+    /// Nothing a steal would take: no value, a lone unmarked one, or any behind
+    /// a held claim.
+    Nothing,
+    /// A lone value that was pushed marked.
+    Lone(Lone),
+    /// Two values or more.
+    Backlog,
+}
+
 /// Unique owner of a queue, movable between threads but never shared.
 pub struct Owner<T>(
     /// The same indices and storage reached by the shared queue handle.
@@ -347,18 +367,6 @@ const fn tail_word(tail: u32, marked: bool) -> u64 {
     tail as u64 | if marked { MARKED } else { 0 }
 }
 
-/// Values a claim takes from an unclaimed backlog of `available` whose newest
-/// value the tail word `word` publishes: half rounded down, or a lone value
-/// whole if `word` marks it.
-#[inline]
-const fn claim_count(available: u32, word: u64) -> u32 {
-    if available == 1 && word & MARKED != 0 {
-        1
-    } else {
-        available / 2
-    }
-}
-
 impl<T> Queue<T> {
     /// An empty queue that thieves may steal from.
     pub fn shared() -> Self {
@@ -395,30 +403,41 @@ impl<T> Queue<T> {
         Owner(self.0.clone(), PhantomData)
     }
 
-    /// Whether a snapshot shows no claim and a backlog a claim would take
-    /// from: two or more values, or a lone value pushed marked. Concurrent
-    /// changes can make this hint stale before a steal claims them.
-    pub fn is_stealable(&self) -> bool {
+    /// What one snapshot of the queue offers a thief. Concurrent changes can
+    /// make this hint stale before a steal claims anything.
+    pub fn offer(&self) -> Offer {
         // Shared head updates release the tail they observed. Acquire the
         // head first so the tail cannot lag behind it and turn the wrapping
         // distance into a false backlog.
-        let (real, gap) = unpack(self.0.head.load(Ordering::Acquire));
+        let head = self.0.head.load(Ordering::Acquire);
         let word = self.0.tail.load(Ordering::Acquire);
+        let (real, gap) = unpack(head);
         let available = (word as u32).wrapping_sub(real as u32);
-        gap == 0 && claim_count(available, word) > 0
+        if gap == 0 && available > 1 {
+            Offer::Backlog
+        } else if gap == 0 && available == 1 && word & MARKED != 0 {
+            Offer::Lone(Lone(head))
+        } else {
+            Offer::Nothing
+        }
     }
 
-    /// Move half the unclaimed backlog, rounded down, into `into`, returning
-    /// how many values moved. A lone value is claimed only if it was pushed
-    /// marked.
+    /// Whether [`Self::offer`] shows anything to steal.
+    pub fn is_stealable(&self) -> bool {
+        !matches!(self.offer(), Offer::Nothing)
+    }
+
+    /// Move what `offer`, from this queue, showed into `into`, returning how
+    /// many values moved: half the backlog, rounded down, or the lone value. If
+    /// that one heads a backlog by now, half of it moves.
     ///
-    /// Moves none when the backlog is empty or a lone unmarked value, while
-    /// another thief holds a claim, or when `into` has fewer than half its
-    /// slots free. The claim is released before the values are published
-    /// unmarked in `into` with one tail store. Panics if `into` belongs to
-    /// this queue or this queue is exclusive.
+    /// Moves none when the lone value is no longer queued or the backlog is
+    /// down to one value, while another thief holds a claim, or when `into` has
+    /// fewer than half its slots free. The claim is released before the values
+    /// are published unmarked in `into` with one tail store. Panics if `into`
+    /// belongs to this queue or this queue is exclusive.
     #[must_use]
-    pub fn steal_into(&self, into: &mut Owner<T>) -> usize {
+    pub fn steal(&self, offer: Offer, into: &mut Owner<T>) -> usize {
         assert!(!self.0.exclusive, "steal source must be a shared queue");
         assert!(
             !Arc::ptr_eq(&into.0, &self.0),
@@ -433,7 +452,14 @@ impl<T> Queue<T> {
             return 0;
         }
 
-        let Some((first, count)) = self.claim() else {
+        let claim = match offer {
+            Offer::Nothing => None,
+            // One attempt, so an owner that keeps replacing its lone value
+            // cannot hold the thief here.
+            Offer::Lone(Lone(head)) => self.claim_at(head, 1).ok().flatten(),
+            Offer::Backlog => self.claim(),
+        };
+        let Some((first, count)) = claim else {
             return 0;
         };
         for offset in 0..count {
@@ -453,53 +479,64 @@ impl<T> Queue<T> {
         Widen::widen(count)
     }
 
-    /// Claim half the published backlog, rounded down, returning the first
-    /// claimed position as a 55-bit count and the count claimed, or `None`
-    /// while another claim is held, when no value is published, or when the
-    /// only one is not marked. Every bound is checked before the exchange, so
-    /// the caller can move and release the claimed values without further
-    /// bound checks.
+    /// Claim half the published backlog, rounded down, as [`Self::claim_at`]
+    /// does at the current head, until the head holds still or shows fewer than
+    /// two values.
     fn claim(&self) -> Option<(u64, u32)> {
         let mut head = self.0.head.load(Ordering::Acquire);
         loop {
-            let (real, gap) = unpack(head);
-            if gap != 0 {
-                return None;
-            }
-
-            // Acquire the owner's release publication before reading any
-            // slot that a successful claim grants us.
-            let word = self.0.tail.load(Ordering::Acquire);
-            let available = (word as u32).wrapping_sub(real as u32);
-
-            // An overflow can pair an old head with the republished tail. That
-            // head cannot be claimed, so refresh it before checking bounds.
-            if available > CAPACITY as u32 {
-                head = self.0.head.load(Ordering::Acquire);
-                continue;
-            }
-
-            // The exchange below compares this head, so a lone claim takes
-            // the value whose mark it checked, or none. The tail word that
-            // shows the value alone carries its mark.
-            let count = claim_count(available, word);
-            if count == 0 {
-                return None;
-            }
-            assert!(count <= HALF, "claim must not exceed half the queue");
-            let claimed = pack(real.wrapping_add(u64::from(count)), count);
-
-            // Release carries the observed tail to later acquiring head
-            // readers, preserving their head-before-tail snapshot order.
-            match self
-                .0
-                .head
-                .compare_exchange(head, claimed, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => return Some((real, count)),
+            match self.claim_at(head, 0) {
+                Ok(claim) => return claim,
                 Err(actual) => head = actual,
             }
         }
+    }
+
+    /// Claim half the values published past `head`, rounded down but at least
+    /// `least`, returning the first claimed position as a 55-bit count and the
+    /// count claimed. Returns `None` while another claim is held or if that is
+    /// no value, and the current head as the error if it is no longer `head`.
+    /// Every bound is checked before the exchange, so the caller can move and
+    /// release the claimed values without further bound checks.
+    ///
+    /// A `least` of one takes a lone value, but only one still queued under
+    /// `head` and marked while it is alone.
+    fn claim_at(&self, head: u64, least: u32) -> Result<Option<(u64, u32)>, u64> {
+        let (real, gap) = unpack(head);
+        if gap != 0 {
+            return Ok(None);
+        }
+
+        // Acquire the owner's release publication before reading any slot that
+        // a successful claim grants us.
+        let word = self.0.tail.load(Ordering::Acquire);
+        let available = (word as u32).wrapping_sub(real as u32);
+
+        // An overflow can pair an old head with the republished tail. That
+        // head cannot be claimed, so refresh it before checking bounds.
+        if available > CAPACITY as u32 {
+            return Err(self.0.head.load(Ordering::Acquire));
+        }
+
+        // The tail just loaded decides what a lone claim may take, not the
+        // offer the caller saw, so it never claims a free slot or a value that
+        // the owner may pop with a store.
+        if available < least || (available == 1 && word & MARKED == 0) {
+            return Ok(None);
+        }
+        let count = (available / 2).max(least);
+        if count == 0 {
+            return Ok(None);
+        }
+        assert!(count <= HALF, "claim must not exceed half the queue");
+        let claimed = pack(real.wrapping_add(u64::from(count)), count);
+
+        // Release carries the observed tail to later acquiring head readers,
+        // preserving their head-before-tail snapshot order.
+        self.0
+            .head
+            .compare_exchange(head, claimed, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Some((real, count)))
     }
 
     /// Release a claim once its slots have been read, clearing the gap to lift
@@ -884,8 +921,15 @@ pub mod tests {
         sync::{Barrier, atomic::AtomicUsize, mpsc},
     };
 
-    /// Claims held by a test in place of a paused thief.
+    /// Steals, and claims held by a test in place of a paused thief.
     impl<T> Queue<T> {
+        /// Steal what the queue offers now, as a thief that gives no lone value
+        /// a grace does.
+        #[must_use]
+        pub fn steal_into(&self, into: &mut Owner<T>) -> usize {
+            self.steal(self.offer(), into)
+        }
+
         /// Claim the oldest `count` values as a thief paused after its claim
         /// exchange would hold them. Panics unless no claim is held and `count`
         /// is positive, at most [`HALF`], and within the available values, or if
@@ -1596,6 +1640,50 @@ pub mod tests {
             assert_eq!(drain(&mut into), (0..count).collect::<Vec<_>>());
             assert_eq!(drain(&mut owner), (count..available).collect::<Vec<_>>());
         }
+    }
+
+    /// A lone value's offer names that value. A steal by it takes half of what
+    /// is queued from it on, but nothing once the owner has replaced it, even
+    /// by another lone marked value, and nothing from another queue at the same
+    /// head that is empty or holds a value left alone unmarked. A backlog's
+    /// offer takes no value the owner has left alone since, marked or not.
+    #[test]
+    fn test_steal_takes_what_its_offer_showed() {
+        let queue = Queue::shared();
+        let destination = Queue::shared();
+        let other = Queue::shared();
+        let mut owner = queue.owner();
+        let mut into = destination.owner();
+        let mut left = other.owner();
+
+        // Another queue at the same head offers no slot to the offer's claim.
+        assert!(matches!(owner.push_marked(0), Push::Pushed(1)));
+        let offer = queue.offer();
+        assert!(matches!(offer, Offer::Lone(_)));
+        assert_eq!(other.steal(offer, &mut into), 0);
+        assert!(matches!(left.push(9), Push::Pushed(1)));
+        assert_eq!(other.steal(offer, &mut into), 0);
+        assert_eq!(drain(&mut left), [9]);
+
+        // The owner replaces the value it offered.
+        assert_eq!(owner.pop(), Some(0));
+        assert!(matches!(owner.push_marked(1), Push::Pushed(1)));
+        assert_eq!(queue.steal(offer, &mut into), 0);
+
+        // It queues three more behind the next one.
+        let offer = queue.offer();
+        owner.push_batch(2..5);
+        assert_eq!(queue.steal(offer, &mut into), 2);
+        assert_eq!(drain(&mut into), [1, 2]);
+
+        // It pops a backlog down to one marked value.
+        assert!(matches!(owner.push_marked(5), Push::Pushed(3)));
+        let offer = queue.offer();
+        assert!(matches!(offer, Offer::Backlog));
+        assert_eq!(owner.pop(), Some(3));
+        assert_eq!(owner.pop(), Some(4));
+        assert_eq!(queue.steal(offer, &mut into), 0);
+        assert_eq!(drain(&mut owner), [5]);
     }
 
     /// A steal refuses a destination whose room a held claim pins at zero,
