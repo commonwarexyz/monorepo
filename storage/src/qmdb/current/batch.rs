@@ -78,7 +78,7 @@ impl<const N: usize> ChunkOverlay<N> {
     /// `set_bit` / `clear_bit` / `chunk_mut` calls must be the bitmap given here.
     /// `capacity` estimates the number of distinct chunks the overlay will modify,
     /// including appended chunks.
-    fn new<B: bitmap::Readable<N>>(base: &B, len: u64, capacity: usize) -> Self {
+    pub(super) fn new<B: bitmap::Readable<N>>(base: &B, len: u64, capacity: usize) -> Self {
         // Every dirty chunk is unpruned and below len, including the final partial chunk.
         let parent = Dimensions::of(base);
         let max_chunks =
@@ -93,7 +93,11 @@ impl<const N: usize> ChunkOverlay<N> {
 
     /// Load-or-create a chunk: returns a mutable reference to the materialized chunk bytes. On
     /// first access for an existing chunk, reads from `base`.
-    fn chunk_mut<B: bitmap::Readable<N>>(&mut self, base: &B, idx: usize) -> &mut [u8; N] {
+    pub(super) fn chunk_mut<B: bitmap::Readable<N>>(
+        &mut self,
+        base: &B,
+        idx: usize,
+    ) -> &mut [u8; N] {
         let parent = self.parent;
         self.chunks.entry(idx).or_insert_with(|| {
             let base_has_partial = !parent.len.is_multiple_of(Self::CHUNK_BITS);
@@ -108,7 +112,7 @@ impl<const N: usize> ChunkOverlay<N> {
     }
 
     /// Set a single bit (used for pushes and active operations).
-    fn set_bit<B: bitmap::Readable<N>>(&mut self, base: &B, loc: u64) {
+    pub(super) fn set_bit<B: bitmap::Readable<N>>(&mut self, base: &B, loc: u64) {
         let idx = bitmap::Prunable::<N>::to_chunk_index(loc);
         let rel = (loc % Self::CHUNK_BITS) as usize;
         let chunk = self.chunk_mut(base, idx);
@@ -117,7 +121,7 @@ impl<const N: usize> ChunkOverlay<N> {
 
     /// Clear a single bit (used for superseded locations). Skips locations in pruned chunks
     /// since those bits are already inactive.
-    fn clear_bit<B: bitmap::Readable<N>>(&mut self, base: &B, loc: u64) {
+    pub(super) fn clear_bit<B: bitmap::Readable<N>>(&mut self, base: &B, loc: u64) {
         let idx = bitmap::Prunable::<N>::to_chunk_index(loc);
         if idx < self.parent.pruned_chunks {
             return;
@@ -161,9 +165,9 @@ impl<F: Graftable, const N: usize> Candidates<F> for &BitmapView<'_, N> {
 ///
 /// Nodes the chain appended or updated come from the chain, and every other position comes from
 /// `base`.
-struct Layered<'a, R: Readable, B> {
-    batch: &'a R,
-    base: &'a B,
+pub(super) struct Layered<'a, R: Readable, B> {
+    pub(super) batch: &'a R,
+    pub(super) base: &'a B,
 }
 
 impl<R: Readable, B: Readable<Family = R::Family, Digest = R::Digest>> Readable

@@ -1,0 +1,268 @@
+//! The operation frontier, activity bits, and Current's grafted MMB.
+
+use super::{Error, MAX_VALUE, Operation};
+use crate::{
+    merkle::{Family as _, Readable, hasher::Hasher as _},
+    mmb::{Family, Location, MerkleizedBatch, Position, mem::Mmb},
+    qmdb::{
+        self,
+        current::{
+            batch::{BitmapView, ChunkOverlay, Layered},
+            db::compute_ops_root_witness,
+            grafting,
+        },
+    },
+};
+use commonware_codec::Encode as _;
+use commonware_cryptography::{Sha256, sha256::Digest};
+use commonware_parallel::Sequential;
+use commonware_utils::bitmap::{Prunable, Readable as _};
+use std::{collections::VecDeque, sync::Arc};
+
+type TreeBatch = Arc<MerkleizedBatch<Digest, Sequential>>;
+
+pub(super) struct Summary<const N: usize> {
+    pub bits: Prunable<N>,
+    pub roots: Vec<Digest>,
+    pub frontier: Mmb<Digest>,
+    grafted: Mmb<Digest>,
+}
+
+pub(super) struct Changes<const N: usize> {
+    pub ops: TreeBatch,
+    pub root: Digest,
+    overlay: Arc<ChunkOverlay<N>>,
+    roots: Vec<Digest>,
+    grafted: TreeBatch,
+}
+
+fn canonical<const N: usize>(
+    bits: &impl commonware_utils::bitmap::Readable<N>,
+    ops: &impl Readable<Family = Family, Digest = Digest>,
+    grafts: &impl Readable<Family = Family, Digest = Digest>,
+    floor: Location,
+    ops_root: Digest,
+) -> Result<Digest, Error> {
+    let storage = grafting::Storage::<_, Sha256, _, _>::new(grafts, grafting::height::<N>(), ops);
+    let witness = compute_ops_root_witness::<_, Sha256, _, _, N>(
+        bits,
+        &storage,
+        Location::new(bits.len()),
+        floor,
+    )?;
+    Ok(witness.root::<Sha256>(&ops_root))
+}
+
+fn graft<const N: usize>(
+    tree: &Mmb<Digest>,
+    inputs: Vec<(usize, Digest, [u8; N])>,
+) -> Result<TreeBatch, Error> {
+    let mut batch = tree.new_batch();
+    for (idx, digest) in grafting::grafted_leaf_digests::<Sha256, _, N>(&Sequential, inputs) {
+        let loc = Location::new(idx as u64);
+        batch = if loc < tree.leaves() {
+            batch.update_leaf_digest(loc, digest)?
+        } else {
+            batch.add_leaf_digest(digest)
+        };
+    }
+    Ok(batch.merkleize(
+        tree,
+        &grafting::hasher::<Family, Sha256>(grafting::height::<N>()),
+    ))
+}
+
+impl<const N: usize> Summary<N> {
+    pub const WIDTH: u64 = {
+        assert!(N.is_power_of_two(), "bitmap width must be a power of two");
+        Prunable::<N>::CHUNK_SIZE_BITS
+    };
+
+    pub fn prepare(
+        &self,
+        items: &[Operation],
+        clears: &[u64],
+        floor: Location,
+    ) -> Result<Changes<N>, Error> {
+        let hasher = qmdb::hasher::<Sha256>();
+        let start = self.bits.len();
+        let end = start.checked_add(items.len() as u64).ok_or(Error::Size)?;
+        if end > *Family::MAX_LEAVES || usize::try_from(end.div_ceil(Self::WIDTH)).is_err() {
+            return Err(Error::Size);
+        }
+        let ops = self
+            .frontier
+            .new_batch()
+            .add_many(&hasher, items)
+            .merkleize(&self.frontier, &hasher);
+        let mut overlay = ChunkOverlay::new(&self.bits, end, clears.len() + 1);
+        for &loc in clears {
+            overlay.clear_bit(&self.bits, loc);
+        }
+        for (loc, op) in (start..).zip(items) {
+            if !matches!(op, Operation::Delete(_)) {
+                overlay.set_bit(&self.bits, loc);
+            }
+        }
+        for idx in self.bits.complete_chunks()..overlay.complete_chunks() {
+            overlay.chunk_mut(&self.bits, idx);
+        }
+        let overlay = Arc::new(overlay);
+        let bits = BitmapView::over(vec![Arc::clone(&overlay)], &self.bits);
+        let height = grafting::height::<N>();
+        let mut inputs = Vec::new();
+        for (&idx, &chunk) in &overlay.chunks {
+            if let Some(&root) = self.roots.get(idx) {
+                inputs.push((idx, root, chunk));
+            }
+        }
+        // MMB can finish a subtree a few blocks after its last bit was written.
+        let mut roots = Vec::new();
+        for idx in self.roots.len() as u64..grafting::graftable_chunks::<Family>(end, height) {
+            let pos = Family::subtree_root_position(Location::new(idx * Self::WIDTH), height);
+            let root = ops.get_node(pos).ok_or(Error::Snapshot)?;
+            inputs.push((idx as usize, root, bits.get_chunk(idx as usize)));
+            roots.push(root);
+        }
+        let grafted = graft(&self.grafted, inputs)?;
+        let ops_root = ops.root(&hasher, Family::inactive_peaks(ops.leaves(), floor))?;
+        let root = canonical(
+            &bits,
+            &Layered {
+                batch: &ops,
+                base: &self.frontier,
+            },
+            &Layered {
+                batch: &grafted,
+                base: &self.grafted,
+            },
+            floor,
+            ops_root,
+        )?;
+        Ok(Changes {
+            ops,
+            root,
+            overlay,
+            roots,
+            grafted,
+        })
+    }
+
+    pub fn apply(&mut self, changes: Changes<N>) {
+        // The parent header was checked before mutation.
+        self.frontier
+            .apply_batch(&changes.ops)
+            .expect("matching operation frontier");
+        self.frontier.prune_all();
+        self.frontier.shrink_if_sparse();
+        self.grafted
+            .apply_batch(&changes.grafted)
+            .expect("matching grafted parent");
+        self.roots.extend(changes.roots);
+        self.bits.extend_to(changes.overlay.len);
+        for (&idx, chunk) in &changes.overlay.chunks {
+            self.bits.set_chunk_by_index(idx, chunk);
+        }
+    }
+
+    /// Rebuild the ops frontier from aligned subtree roots and the entire retained
+    /// suffix. A pruned chunk must already be graftable, so no peak splits it.
+    pub fn rebuild(
+        bits: Prunable<N>,
+        mut roots: Vec<Digest>,
+        log: &VecDeque<Operation>,
+        floor: Location,
+    ) -> Result<(Self, Digest), Error> {
+        let size = bits.len();
+        let start = size.checked_sub(log.len() as u64).ok_or(Error::Snapshot)?;
+        let height = grafting::height::<N>();
+        if size == 0
+            || size > *Family::MAX_LEAVES
+            || *floor >= size
+            || !start.is_multiple_of(Self::WIDTH)
+            || start / Self::WIDTH != roots.len() as u64
+            || roots.len() as u64 > grafting::graftable_chunks::<Family>(size, height)
+        {
+            return Err(Error::Snapshot);
+        }
+        let leaves = Location::new(size);
+        let mut first = 0;
+        let mut peaks = Vec::new();
+        for (pos, h) in Family::peaks(Family::location_to_position(leaves)) {
+            let digest = subtree::<N>(pos, h, first, start, log, &mut roots)?;
+            peaks.push(digest);
+            first += 1 << h;
+        }
+        let frontier = Mmb::from_components(Vec::new(), leaves, peaks)?;
+        let hasher = qmdb::hasher::<Sha256>();
+        let ops_root = frontier.root(&hasher, Family::inactive_peaks(leaves, floor))?;
+        let mut grafted = Mmb::new();
+        // Bound temporary chunk staging independently of the length of history.
+        for (page, group) in roots.chunks(1024).enumerate() {
+            let inputs = (page * 1024..)
+                .zip(group)
+                .map(|(i, &root)| (i, root, *bits.get_chunk(i)))
+                .collect();
+            let page = graft(&grafted, inputs)?;
+            grafted.apply_batch(&page)?;
+        }
+        let root = canonical(&bits, &frontier, &grafted, floor, ops_root)?;
+        Ok((
+            Self {
+                bits,
+                roots,
+                frontier,
+                grafted,
+            },
+            root,
+        ))
+    }
+}
+
+fn subtree<const N: usize>(
+    pos: Position,
+    height: u32,
+    first: u64,
+    start: u64,
+    log: &VecDeque<Operation>,
+    roots: &mut Vec<Digest>,
+) -> Result<Digest, Error> {
+    let hasher = qmdb::hasher::<Sha256>();
+    if height == grafting::height::<N>() && first < start {
+        return roots
+            .get((first / Summary::<N>::WIDTH) as usize)
+            .copied()
+            .ok_or(Error::Snapshot);
+    }
+    if height == 0 {
+        let offset = first.checked_sub(start).ok_or(Error::Snapshot)?;
+        let item = log
+            .get(usize::try_from(offset).map_err(|_| Error::Size)?)
+            .ok_or(Error::Snapshot)?;
+        match item {
+            Operation::Update(record) if record.value.len() > MAX_VALUE => {
+                return Err(Error::Value);
+            }
+            Operation::Commit(Some(metadata), _) if metadata.len() > MAX_VALUE => {
+                return Err(Error::Value);
+            }
+            _ => {}
+        }
+        return Ok(hasher.leaf_digest(pos, &item.encode()));
+    }
+    let (left, right) = Family::children(pos, height);
+    let a = subtree::<N>(left, height - 1, first, start, log, roots)?;
+    let b = subtree::<N>(
+        right,
+        height - 1,
+        first + (1 << (height - 1)),
+        start,
+        log,
+        roots,
+    )?;
+    let digest = hasher.node_digest(pos, &a, &b);
+    if height == grafting::height::<N>() {
+        roots.push(digest);
+    }
+    Ok(digest)
+}
