@@ -661,14 +661,11 @@ where
         let _ = accumulator.account(change);
     }
 
-    // Defense-in-depth: reject any block that read accounts or storage slots absent from the BAL.
+    // Defense-in-depth: reject any block that read accounts, storage slots, or code/key blobs
+    // absent from the preloaded BAL snapshot.
     let misses = preloaded.take_misses();
     let post_misses = post_tx_db.take_misses();
-    if !misses.accounts.is_empty()
-        || !misses.storage.is_empty()
-        || !post_misses.accounts.is_empty()
-        || !post_misses.storage.is_empty()
-    {
+    if !misses.is_empty() || !post_misses.is_empty() {
         return Err(ExecutionError::Invalid(
             "EIP-7928 BAL incomplete: follower missed state outside BAL".into(),
         ));

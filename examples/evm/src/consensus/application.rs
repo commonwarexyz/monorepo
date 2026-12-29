@@ -619,21 +619,11 @@ where
                     }
                 }
             }
-            for (raw, _) in &txs {
-                if raw.first().copied() == Some(TX_AA_NATIVE_TYPE)
-                    && let Ok(aa_tx) = TxAaNative::decode_2718(raw)
-                    && !aa_tx.bootstrap_spec.is_empty()
-                    && let Ok(spec) =
-                        commonware_evm_rules::BootstrapSpec::from_rlp_bytes(&aa_tx.bootstrap_spec)
-                {
-                    for k in &spec.keys {
-                        if let Some(kt) = commonware_evm_rules::KeyType::from_u8(k.key_type)
-                            && let Ok(blob) = commonware_evm_rules::encode_key_blob(kt, &k.pubkey)
-                        {
-                            let h = commonware_evm_rules::aa::key_blob_id(&blob);
-                            if !db.codes.contains_key(&h) {
-                                key_blob_hashes.insert(h);
-                            }
+            for (raw, sender) in &txs {
+                if let Ok(recovered) = Self::decode_eth_tx(raw, *sender) {
+                    for h in commonware_evm_rules::extract_tx_key_blob_hashes(recovered.inner()) {
+                        if !db.codes.contains_key(&h) {
+                            key_blob_hashes.insert(h);
                         }
                     }
                 }

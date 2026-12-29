@@ -343,16 +343,18 @@ impl PreloadedDb {
                 db.insert_code(h, g.code.clone());
                 h
             };
-            db.insert_account(
-                addr,
-                Some(AccountRecord {
-                    nonce: g.nonce,
-                    balance: g.balance,
-                    code_hash,
-                }),
-            );
-            for (&slot, &val) in &g.storage {
-                db.insert_storage(addr, slot, val);
+            let rec = AccountRecord {
+                nonce: g.nonce,
+                balance: g.balance,
+                code_hash,
+            };
+            if !rec.is_empty() {
+                db.insert_account(addr, Some(rec));
+                for (&slot, &val) in &g.storage {
+                    if !val.is_zero() {
+                        db.insert_storage(addr, slot, val);
+                    }
+                }
             }
         }
         db
@@ -527,10 +529,10 @@ pub fn merge_genesis_and_diff(
         };
         if !rec.is_empty() {
             accounts.insert(addr, Some(rec));
-        }
-        for (&slot, &val) in &g.storage {
-            if !val.is_zero() {
-                storage.insert((addr, slot), val);
+            for (&slot, &val) in &g.storage {
+                if !val.is_zero() {
+                    storage.insert((addr, slot), val);
+                }
             }
         }
     }
@@ -607,7 +609,15 @@ pub fn state_diff_from_accumulator(
     }
 
     for (key, delta) in acc.storage_sorted() {
-        storage.insert((key.address(), key.key()), delta.current);
+        let addr = key.address();
+        // If an account ends the block deleted (e.g., same-tx CREATE + SELFDESTRUCT under
+        // EIP-6780), ensure no orphaned non-zero storage slot is written to `StorageQmdb`.
+        let value = if matches!(accounts.get(&addr), Some(None)) {
+            U256::ZERO
+        } else {
+            delta.current
+        };
+        storage.insert((addr, key.key()), value);
     }
 
     for (&hash, bc) in acc.code() {
@@ -670,6 +680,10 @@ where
         .collect();
 
     // 2. Storage: stage modified keys and emit Put/Delete slots.
+    //    Under Osaka (EIP-6780 + EIP-161), `SELFDESTRUCT` can only destroy contracts created in
+    //    the same transaction and empty accounts never hold committed slots, so `diff.cleared_storage`
+    //    cannot refer to pre-existing committed `StorageQmdb` entries (while remaining populated
+    //    in `StateDiff` for in-memory `PreloadedDb::apply_diff` snapshots and downstream indexers).
     let stor_keys: Vec<blake3::Digest> = diff
         .storage
         .iter()

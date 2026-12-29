@@ -686,3 +686,195 @@ fn follower_parallel_bal_rejects_omitted_state_on_incomplete_db() {
         "expected BAL incomplete rejection on parallel-phase miss, got: {err:?}"
     );
 }
+
+/// Regression test: parallel follower rejects when a `CodeQmdb` key blob accessed by
+/// `IAccountManager (0x201)` is missing from an incomplete (`complete == false`) follower DB, and
+/// succeeds identically to the proposer once `extract_tx_key_blob_hashes` preloads it.
+#[test]
+fn follower_parallel_bal_enforces_code_qmdb_key_blob_preloading() {
+    use alloy_sol_types::SolCall as _;
+    use commonware_cryptography::Signer as _;
+    use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey as FnDsaKey};
+    use commonware_evm_rules::{
+        ACCOUNT_MANAGER_ADDRESS, IAccountManager, KeyType, aa::key_blob_id, encode_key_blob,
+        extract_tx_key_blob_hashes, pop_digest,
+    };
+
+    let (sender_key, sender) = key_from_seed(0x66);
+    let pq_signer = FnDsaKey::<FnDsa512>::from_seed(99);
+    let pq_pubkey = Bytes::copy_from_slice(pq_signer.public_key().as_ref());
+    let blob = encode_key_blob(KeyType::FnDsa512Draft, &pq_pubkey).expect("blob");
+    let blob_hash = key_blob_id(&blob);
+    let pop = pop_digest(
+        DEFAULT_CHAIN_ID,
+        sender,
+        blob_hash,
+        commonware_evm_rules::TxAuthRole::FullAccess as u8,
+        1,
+    );
+    let pop_sig = Bytes::copy_from_slice(
+        pq_signer
+            .sign(commonware_evm_rules::AA_CRYPTO_NAMESPACE, pop.as_slice())
+            .as_ref(),
+    );
+
+    let calldata = Bytes::from(
+        IAccountManager::addFullAccessKeyCall {
+            keyType: KeyType::FnDsa512Draft as u8,
+            pubkey: pq_pubkey,
+            weight: 1,
+            validAfter: alloy_primitives::Uint::ZERO,
+            validUntil: alloy_primitives::Uint::ZERO,
+            popSig: pop_sig,
+        }
+        .abi_encode(),
+    );
+
+    let mut alloc = BTreeMap::new();
+    alloc.insert(
+        EIP2935_HISTORY_ADDRESS,
+        GenesisAccount {
+            balance: U256::ZERO,
+            nonce: 1,
+            code: EIP2935_HISTORY_BYTECODE,
+            storage: BTreeMap::new(),
+        },
+    );
+    alloc.insert(
+        ACCOUNT_MANAGER_ADDRESS,
+        GenesisAccount {
+            balance: U256::ZERO,
+            nonce: 1,
+            code: Bytes::new(),
+            storage: BTreeMap::new(),
+        },
+    );
+    alloc.insert(
+        sender,
+        GenesisAccount {
+            balance: U256::from(10_000_000_000_000_000_000u128),
+            nonce: 0,
+            code: Bytes::new(),
+            storage: BTreeMap::new(),
+        },
+    );
+    // Simulate `CodeQmdb` already holding this key blob from an earlier block.
+    let mut full_db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    full_db.insert_code(blob_hash, blob.clone());
+
+    let raw_tx = sign_eip1559(
+        &sender_key,
+        TxEip1559 {
+            chain_id: DEFAULT_CHAIN_ID,
+            nonce: 0,
+            max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000u128,
+            max_priority_fee_per_gas: 1_000_000_000u128,
+            gas_limit: 500_000,
+            to: TxKind::Call(ACCOUNT_MANAGER_ADDRESS),
+            value: U256::ZERO,
+            access_list: AccessList::default(),
+            input: calldata,
+        },
+    );
+
+    // Verify `extract_tx_key_blob_hashes` discovers the key blob from standard `0x02` calldata.
+    let decoded = decode_tx(&raw_tx, sender).expect("decode tx");
+    assert_eq!(extract_tx_key_blob_hashes(decoded.inner()), vec![blob_hash]);
+
+    let txs = vec![(raw_tx, sender)];
+    let dummy_pk = ed25519::PrivateKey::from_seed(1).public_key();
+    let staking = StaticCommitteePolicy::new(Set::try_from(vec![dummy_pk]).unwrap());
+
+    let proposer_out = execute_proposer_with_bal(
+        DEFAULT_CHAIN_ID,
+        &staking,
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        &full_db,
+        1,
+        B256::repeat_byte(0x01),
+        1_700_000_001,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &txs,
+        false,
+        decode_tx,
+    )
+    .expect("proposer succeeds");
+    let bal = decode_bal(&proposer_out.bal_bytes).expect("valid BAL");
+
+    // 1. Without preloading `blob_hash` on an incomplete follower DB, follower MUST reject via
+    //    `misses.codes` instead of silently charging deposit gas / diverging!
+    let mut missing_code_db = full_db.clone_isolated();
+    missing_code_db.complete = false;
+    missing_code_db.codes.remove(&blob_hash);
+    missing_code_db.insert_account(BENEFICIARY, None);
+    // Ensure all BAL-touched storage slots on `0x201` and EIP-2935 are present so only `codes` misses.
+    for entry in &bal {
+        for sc in &entry.storage_changes {
+            missing_code_db
+                .storage
+                .entry((entry.address, sc.slot))
+                .or_insert(U256::ZERO);
+        }
+        for &slot in &entry.storage_reads {
+            missing_code_db
+                .storage
+                .entry((entry.address, slot))
+                .or_insert(U256::ZERO);
+        }
+    }
+
+    let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).expect("rayon pool");
+    let err = execute_follower_parallel_bal(
+        DEFAULT_CHAIN_ID,
+        &staking,
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        &rayon,
+        Arc::new(missing_code_db.clone_isolated()),
+        1,
+        B256::repeat_byte(0x01),
+        1_700_000_001,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &txs,
+        &bal,
+        proposer_out.bal_bytes.clone(),
+        proposer_out.bal_hash,
+        decode_tx,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ExecutionError::Invalid(_)),
+        "follower missing CodeQmdb key blob must be rejected, got: {err:?}"
+    );
+
+    // 2. Once preloaded via `extract_tx_key_blob_hashes`, incomplete follower matches proposer!
+    let mut preloaded_code_db = missing_code_db;
+    preloaded_code_db.insert_code(blob_hash, blob);
+    let follower_out = execute_follower_parallel_bal(
+        DEFAULT_CHAIN_ID,
+        &staking,
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        &rayon,
+        Arc::new(preloaded_code_db),
+        1,
+        B256::repeat_byte(0x01),
+        1_700_000_001,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &txs,
+        &bal,
+        proposer_out.bal_bytes,
+        proposer_out.bal_hash,
+        decode_tx,
+    )
+    .expect("follower with preloaded key blob matches proposer bit-for-bit");
+    assert_eq!(follower_out.diff, proposer_out.diff);
+    assert_eq!(follower_out.gas_used, proposer_out.gas_used);
+}

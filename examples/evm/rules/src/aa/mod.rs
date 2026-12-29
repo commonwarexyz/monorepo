@@ -23,7 +23,7 @@ pub use crypto::{
 };
 pub use precompile::{
     ECRECOVER_ADDRESS, EIP1271_INVALID, EIP1271_MAGIC, FNDSA512_VERIFY_ADDRESS, IAccountManager,
-    MLDSA65_VERIFY_ADDRESS, aa_precompiles,
+    MLDSA65_VERIFY_ADDRESS, aa_precompiles, extract_tx_key_blob_hashes,
 };
 pub use storage::{
     AccountMeta, KeySlotMeta, MAX_FUNCTION_CALL_SELECTORS, is_account_frozen, pack_selectors,
