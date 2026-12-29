@@ -839,7 +839,7 @@ fn percent(part: u64, whole: u64) -> f64 {
 }
 
 /// `value` as a JSON string.
-fn json_string(value: &str) -> String {
+pub(crate) fn json_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for c in value.chars() {

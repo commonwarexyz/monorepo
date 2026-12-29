@@ -1335,6 +1335,28 @@ mod tests {
     /// Bytes of a batch input: enough for every field of every decoder.
     const INPUT_LEN: usize = 96;
 
+    /// The campaign manifest schedules and configures every target of this
+    /// tool, gates each joint profile, and lists every other fuzz target of
+    /// the package as unaudited.
+    #[test]
+    fn the_campaign_manifest_covers_every_target() {
+        use commonware_consensus_fuzz_core::campaign_gate::{CAMPAIGN_MANIFEST, Manifest};
+        let manifest = Manifest::parse(CAMPAIGN_MANIFEST).unwrap();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz_targets");
+        let mut fuzz_targets: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
+            .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
+            .collect();
+        fuzz_targets.sort();
+        let fuzz_targets: Vec<&str> = fuzz_targets.iter().map(String::as_str).collect();
+        let targets: Vec<&str> = TARGETS.iter().map(|target| target.profile.target).collect();
+        let joints: Vec<&str> = JOINTS.iter().map(|joint| joint.target).collect();
+        let problems = manifest.suite_problems("marshal", &fuzz_targets, &targets, &joints);
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
     fn target(name: &str) -> &'static Target {
         TARGETS
             .iter()
