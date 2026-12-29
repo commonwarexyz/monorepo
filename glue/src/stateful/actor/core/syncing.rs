@@ -331,12 +331,10 @@ where
 
         // Completion is an irreversible startup floor. Persist it only after every handoff through
         // `completed_height` is durable and before exposing the databases.
-        if until_stopped(context, self.plan.set_completed(completed_height))
-            .await
-            .is_none()
-        {
+        let Some(Ok(_)) = until_stopped(context, self.plan.set_completed(completed_height)).await
+        else {
             return;
-        }
+        };
         let _ = self.metrics.sync_done.try_set(1);
 
         for subscriber in self.database_subscribers.drain(..) {
@@ -1317,9 +1315,16 @@ mod tests {
         });
     }
 
-    #[test]
-    fn partial_window_acknowledges_before_completion_metadata() {
-        deterministic::Runner::default().start(|mut context| async move {
+    #[rstest::rstest]
+    #[case::durable(Ok(()))]
+    #[case::closed(Err(RuntimeError::Closed))]
+    #[case::aborted(Err(RuntimeError::Aborted))]
+    #[should_panic(expected = "injected completion failure")]
+    #[case::failed(Err(std::io::Error::other("injected completion failure").into()))]
+    fn partial_window_acknowledges_before_completion_metadata(
+        #[case] result: Result<(), RuntimeError>,
+    ) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
             let fixture = scheme_mocks::fixture(&mut context, b"syncing-harness", 1);
             let initial = fixtures::finalization(&fixture, 7, Sha256::fill(9));
             let newest = TestBlock::new(9, 11);
@@ -1350,6 +1355,9 @@ mod tests {
             let (mut harness, mut mailbox, _syncer_receiver, completion) =
                 TestHarness::new_syncing_on(syncing_context, marshal).await;
             harness.syncing.plan = harness.syncing.plan.set_floor(initial.clone()).await;
+            let sync_done = harness.syncing.metrics.sync_done.clone();
+            let (subscribe, readers) = oneshot::channel();
+            harness.syncing.database_subscribers.push(subscribe);
             let actor = context
                 .child("syncing_actor")
                 .spawn(move |_| harness.syncing.run());
@@ -1396,21 +1404,36 @@ mod tests {
                     "durable handoff should acknowledge before completion metadata",
                 );
             }
+            let completed = result.is_ok();
             completion_gate
                 .release
-                .send(Ok(()))
+                .send(result)
                 .expect("completion must be waiting on the metadata flush");
 
-            drop(mailbox);
+            // Only a successful metadata sync may enter processing. An interrupted actor
+            // must stop even while the caller still holds its mailbox.
+            if completed {
+                drop(mailbox);
+            }
             actor.await.expect("syncing actor failed");
+            assert_eq!(sync_done.get(), if completed { 1 } else { 0 });
+            assert_eq!(readers.await.is_ok(), completed);
 
+            // Choose the restart that discards the unconfirmed completion write.
+            context
+                .storage()
+                .set_config(deterministic::FaultConfig::in_call_order());
             let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 "syncing-test",
                 (),
             )
             .await;
-            assert_eq!(reopened.completed(), Some(Height::new(9)));
+            if completed {
+                assert_eq!(reopened.completed(), Some(Height::new(9)));
+            } else {
+                assert_eq!(reopened.floor(), Some(&initial));
+            }
         });
     }
 

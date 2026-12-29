@@ -328,7 +328,7 @@ where
         .flatten() else {
             return;
         };
-        let Some(_) = until_stopped(
+        let Some(Ok(_)) = until_stopped(
             self.context.as_present(),
             self.plan.set_completed(anchor.height),
         )
