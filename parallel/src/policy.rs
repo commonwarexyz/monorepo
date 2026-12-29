@@ -1106,7 +1106,7 @@ fn nanos(duration: Duration) -> u64 {
 /// Runs confined to one placement record into its estimate without consulting the choice, so
 /// either estimate may exist before the first consultation.
 #[derive(Clone, Copy, Debug, Default)]
-struct Choice {
+struct PlacementChoice<const SPAWN: bool> {
     /// Estimated wall time of work using Wide placement.
     wide_ns: Estimate,
     /// Estimated wall time of work using Local placement.
@@ -1115,10 +1115,16 @@ struct Choice {
     cadence: Cadence<Placement>,
 }
 
-impl Choice {
-    /// The faster placement once both are measured, and Wide until then or on a tie.
+type Choice = PlacementChoice<false>;
+
+impl<const SPAWN: bool> PlacementChoice<SPAWN> {
+    /// Keep ordinary runs Wide on ties. A spawned job cannot measure the cost of competing
+    /// with its caller, so require Wide to save more than 1/32 of Local before spreading out.
     const fn preferred(&self) -> Placement {
         match (self.wide_ns.get(), self.local_ns.get()) {
+            (Some(wide_ns), Some(local_ns)) if SPAWN && wide_ns >= local_ns - local_ns / 32 => {
+                Placement::Local
+            }
             (Some(wide_ns), Some(local_ns)) if local_ns < wide_ns => Placement::Local,
             _ => Placement::Wide,
         }
@@ -1134,9 +1140,8 @@ impl Choice {
 
     /// Returns the placement to use and whether to measure it.
     ///
-    /// A placement without an estimate is timed first, Wide before Local. After that the placement
-    /// with the lower wall-time estimate is preferred and the other is probed on this choice's
-    /// [`Cadence`].
+    /// A placement without an estimate is timed first, Wide before Local. After that the
+    /// non-preferred placement is probed on this choice's [`Cadence`].
     ///
     /// The probe interval grows with the slower placement's loss to the faster of the preferred
     /// placement and `rival_ns`. A caller that could still take a path other than the placements
@@ -1214,7 +1219,7 @@ pub(super) struct InFlightGuard {
 #[derive(Clone, Copy, Debug, Default)]
 struct SpawnEntry {
     /// Descendant placement, chosen and trained only by admitted external roots on grouped pools.
-    placement: Choice,
+    placement: PlacementChoice<true>,
     /// The hand-off overhead: the time from channel setup to observed result of a job offloaded
     /// from outside the pool, minus the job's own wall time.
     overhead_ns: Estimate,
@@ -2853,7 +2858,22 @@ mod tests {
         assert_eq!(choice.choose(None).0, Placement::Wide);
     }
 
-    /// Equal estimates leave Wide preferred.
+    #[test]
+    fn spawn_placement_requires_a_clear_wide_win() {
+        let mut entry = SpawnEntry::default();
+        let choice = &mut entry.placement;
+        choice.record_spawn(Placement::Wide, 3_200_000);
+        choice.record_spawn(Placement::Local, 3_200_000);
+        assert_eq!(choice.choose(None), (Placement::Local, false));
+
+        // A probe within 1/32 of Local should not move the next batch across groups.
+        choice.record_spawn(Placement::Wide, 3_100_000);
+        assert_eq!(choice.choose(None), (Placement::Local, false));
+        choice.record_spawn(Placement::Wide, 3_099_999);
+        assert_eq!(choice.choose(None), (Placement::Wide, false));
+    }
+
+    /// Equal estimates leave Wide preferred for ordinary runs.
     #[test]
     fn choice_ties_prefer_wide() {
         let mut choice = Choice::default();
