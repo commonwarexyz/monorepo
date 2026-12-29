@@ -49,6 +49,7 @@ use super::{
         self, Heal, HealMode, HealNetwork, LivenessSkip, Phase, TargetPolicy, WaitResult, Watch,
     },
     marshal::Standard,
+    run_digest::RecordedRunner as _,
     runner::{self, CorrectEngine, NodeConfig, RestartEvent, RunReport},
     stack::{PipelineConfig, SYNC_CONFIG},
     tags, trace_oracle, yielding_sync,
@@ -60,8 +61,10 @@ use commonware_consensus::{
 use commonware_cryptography::Sha256;
 use commonware_glue::stateful::{PruneConfig, db::SyncEngineConfig};
 use commonware_macros::select;
+#[cfg(test)]
+use commonware_runtime::Runner as _;
 use commonware_runtime::{
-    Clock, Metrics as _, Runner as _, deterministic, telemetry::traces::collector::TraceStorage,
+    Clock, Metrics as _, deterministic, telemetry::traces::collector::TraceStorage,
 };
 use commonware_utils::FuzzRng;
 use rand::RngExt as _;
@@ -164,7 +167,7 @@ fn execute_with_schedule(
         fixed_tip: draw_fixed_tip(&input.raw_bytes),
     };
     trace_oracle::run_with_oracle(|trace| {
-        deterministic::Runner::new(config).start(|context| {
+        deterministic::Runner::new(config).start_recorded(|context| {
             run(
                 context, input, schedule, pipeline, settings, mode, window, trace,
             )

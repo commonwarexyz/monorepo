@@ -28,6 +28,7 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     CertifyChoice, EPOCH, FAULT_INJECTION_RATIO, FAULT_PHASE, N4F0C4, PublicKeyOf, block_relay,
     progress,
+    run_digest::RecordedRunner as _,
     simplex::Simplex,
     simplex_audit::{ActivityRecorder, summaries},
     spawn_filtered_validator_with_reporter,
@@ -37,7 +38,7 @@ use commonware_cryptography::{
     Hasher, Sha256, certificate::Verifier as CertificateScheme, sha256::Digest as Sha256Digest,
 };
 use commonware_macros::select;
-use commonware_runtime::{Clock, Runner, Spawner, Supervisor, deterministic};
+use commonware_runtime::{Clock, Spawner, Supervisor, deterministic};
 use commonware_utils::{FuzzRng, sync::Mutex};
 use futures::future::join_all;
 use rand::RngExt as _;
@@ -548,7 +549,7 @@ pub fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInput) {
         .with_timeout(Some(runtime_deadline()));
     let executor = deterministic::Runner::new(cfg);
 
-    executor.start(|mut context| async move {
+    executor.start_recorded(|mut context| async move {
         let gate = FaultGate::new();
         let setup =
             setup_engines::<P>(&mut context, &mut input, gate.clone(), "byzzfuzz", None).await;

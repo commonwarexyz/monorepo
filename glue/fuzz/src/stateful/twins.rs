@@ -39,6 +39,7 @@ use super::{
         broadcast_router, certificate_forwarder, certificate_router, resolver_forwarder,
         resolver_router, shared_router, vote_forwarder, vote_router,
     },
+    run_digest::RecordedRunner as _,
     runner::{self, CorrectEngine, NodeConfig, Outcome, RunReport},
     stack::{
         CERTIFICATION_TIMEOUT, EngineChannels, EngineConfig, FETCH_TIMEOUT, LEADER_TIMEOUT,
@@ -53,7 +54,7 @@ use commonware_consensus::{
     types::TermLength,
 };
 use commonware_macros::select;
-use commonware_runtime::{Clock, Runner as _, Supervisor as _, deterministic};
+use commonware_runtime::{Clock, Supervisor as _, deterministic};
 use commonware_utils::FuzzRng;
 use futures::future::join_all;
 use std::{fmt::Write as _, time::Duration};
@@ -347,7 +348,7 @@ where
         .with_rng(FuzzRng::new(entropy.clone()))
         .with_timeout(twins_runtime_timeout(window));
     let _sizes = super::sizes::arm(&entropy);
-    deterministic::Runner::new(config).start(|context| {
+    deterministic::Runner::new(config).start_recorded(|context| {
         run::<B, M>(
             context, target, input, entropy, case, pipeline, settings, window,
         )

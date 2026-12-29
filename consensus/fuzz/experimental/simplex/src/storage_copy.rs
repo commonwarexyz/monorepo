@@ -552,10 +552,11 @@ pub(crate) struct Setup<P: simplex::Simplex> {
 impl<P: simplex::Simplex> Setup<P> {
     #[cfg(any(feature = "mocks", test))]
     fn new(kind: Kind, plan_byte: u8, term_length: u64, plant: Option<Plant>) -> Self {
-        use commonware_runtime::Runner as _;
+        use commonware_consensus_fuzz_core::run_digest::RecordedRunner as _;
         // The scheme only supplies the journal's codec configuration. It is
         // made on a runtime of its own, so the run's random stream is untouched.
-        let journal_scheme = deterministic::Runner::default().start(|mut context| async move {
+        let executor = deterministic::Runner::default();
+        let journal_scheme = executor.start_recorded(|mut context| async move {
             P::setup(&mut context, b"storage_copy", N4F1C3.n)
                 .1
                 .swap_remove(0)

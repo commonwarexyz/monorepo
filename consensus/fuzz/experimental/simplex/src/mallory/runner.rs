@@ -46,6 +46,7 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX, CertCfgOf, CertifyChoice, ManagedValidator, N4F0C4, PublicKeyOf,
     ValidatorLifecycle, build_validator_with_reporter, clog, progress,
+    run_digest::RecordedRunner as _,
     simplex::Simplex,
     simplex_audit::{ActivityRecorder, summaries},
     yielding_sync,
@@ -55,7 +56,9 @@ use commonware_cryptography::{
 };
 use commonware_macros::select;
 use commonware_p2p::{Receiver as _, simulated::Oracle};
-use commonware_runtime::{Clock, Runner, Spawner, Supervisor, deterministic};
+#[cfg(test)]
+use commonware_runtime::Runner;
+use commonware_runtime::{Clock, Spawner, Supervisor, deterministic};
 use commonware_utils::{
     FuzzRng,
     channel::{mpsc, oneshot},
@@ -807,7 +810,7 @@ fn run_inner<P: Simplex>(
     #[cfg(test)]
     let hb_log_for_test = hb_log.clone();
 
-    executor.start(|mut context| async move {
+    executor.start_recorded(|mut context| async move {
         // `oracle` and `participants` are retained (not moved into the topology
         // controller) because a durable restart re-registers channels through the
         // oracle and rebuilds an engine over the participant set.

@@ -70,7 +70,9 @@ use commonware_consensus_fuzz_core::{
         self, FaultPhaseOutcome, HealMode, Phase, PipelineOutcome, PostGstPlan, TargetPolicy,
         ThreePhaseDriver, Watch,
     },
-    reach, run_twins_with_backend_and_hook, scheduled_partition, setup_baseline_network,
+    reach,
+    run_digest::RecordedRunner as _,
+    run_twins_with_backend_and_hook, scheduled_partition, setup_baseline_network,
     setup_degraded_network, setup_network, simplex,
     simplex_audit::{self, ActivityRecorder, RecordingReporter, summaries},
     sizes, slow, spawn_filtered_validator_with_settings_in, spawn_network_fault_scheduler,
@@ -92,8 +94,10 @@ use commonware_macros::select;
 use commonware_p2p::simulated::{Link, Oracle, SplitTarget};
 use commonware_parallel::Sequential;
 use commonware_resolver::p2p::mocks::{Message as ResolverMessage, Payload as ResolverPayload};
+#[cfg(test)]
+use commonware_runtime::Runner;
 use commonware_runtime::{
-    Clock, Handle, IoBuf, Metrics, Runner, Spawner, Supervisor as _,
+    Clock, Handle, IoBuf, Metrics, Spawner, Supervisor as _,
     buffer::paged::CacheRef,
     deterministic,
     telemetry::traces::collector::{CollectingLayer, TraceStorage},
@@ -3106,7 +3110,7 @@ fn run_standard_once_armed<P: simplex::Simplex>(
     });
     let hb_log = happens_before.then(happens_before::capture::EventLog::new);
 
-    executor.start(move |mut context| async move {
+    executor.start_recorded(move |mut context| async move {
         let started = context.current();
         let StandardNetwork {
             oracle,
@@ -3822,7 +3826,7 @@ fn run_audited_standard_once_armed<P: simplex::Simplex>(
         )
     });
 
-    executor.start(move |mut context| async move {
+    executor.start_recorded(move |mut context| async move {
         let started = context.current();
         let StandardNetwork {
             oracle,
@@ -5650,7 +5654,7 @@ fn run_twins_full<P: simplex::Simplex>(
 
     let hb_log_run = hb_log.clone();
     let execute = |warn_dispatch: Option<Dispatch>| {
-        executor.start(|mut context| async move {
+        executor.start_recorded(|mut context| async move {
             let scenario_entropy = input.runtime_tape().to_vec();
             let mut backend = MockTwinsBackend::<P>::new(
                 input,

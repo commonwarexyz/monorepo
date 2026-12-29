@@ -47,6 +47,158 @@ pub mod types;
 pub mod utils;
 pub mod workloads;
 pub mod yielding_sync;
+
+pub mod run_digest {
+    //! The auditor digests of the deterministic runtimes that one run of a fuzz
+    //! target drives, kept on this thread while a determinism check captures them.
+    //!
+    //! A runner records the digest of every runtime it runs:
+    //! [`RecordedRunner::start_recorded`] and
+    //! [`RecordedRunner::orchestrate_recorded`] run a runtime and record its
+    //! digest after it ends, task teardown included, and [`record`] records one
+    //! where a helper owns the runtime. Outside [`capture`] a record reads one
+    //! thread-local slot and returns without calling its closure, so a libFuzzer
+    //! run formats no digest. [`run_twice`] is the determinism check.
+
+    use commonware_runtime::deterministic;
+    use std::{
+        any::Any,
+        cell::RefCell,
+        future::Future,
+        panic::{self, AssertUnwindSafe},
+    };
+
+    /// The start of the panic message of a run whose two executions disagree
+    /// on whether it panics or, when both pass, on their run digests
+    /// ([`run_twice`]).
+    pub const DETERMINISM_MISMATCH: &str = "determinism mismatch";
+
+    thread_local! {
+        static CAPTURED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    }
+
+    /// Whether a capture is open on this thread.
+    pub fn capturing() -> bool {
+        CAPTURED.with_borrow(Option::is_some)
+    }
+
+    /// Appends `digest()` to the capture open on this thread; does nothing,
+    /// and does not call `digest`, when none is open. `digest` runs outside
+    /// the slot's borrow, so it may record or capture too.
+    pub fn record(digest: impl FnOnce() -> String) {
+        if !capturing() {
+            return;
+        }
+        let digest = digest();
+        CAPTURED.with_borrow_mut(|captured| {
+            if let Some(digests) = captured {
+                digests.push(digest);
+            }
+        });
+    }
+
+    /// Runs `run` with a capture open on this thread and returns its output
+    /// and the digests recorded during it, in order. A capture already open
+    /// is set aside for the call and restored after it, also when `run`
+    /// panics; the digests of `run` do not reach it.
+    pub fn capture<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+        struct Restore(Option<Vec<String>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let outer = self.0.take();
+                CAPTURED.with(|captured| {
+                    if let Ok(mut captured) = captured.try_borrow_mut() {
+                        *captured = outer;
+                    }
+                });
+            }
+        }
+        let restore = Restore(CAPTURED.replace(Some(Vec::new())));
+        let output = run();
+        let digests = CAPTURED.with_borrow_mut(Option::take).unwrap_or_default();
+        drop(restore);
+        (output, digests)
+    }
+
+    /// The message of a panic `payload`.
+    pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap_or_else(|| "<not displayable>".to_string())
+    }
+
+    /// Calls `run` twice in a row, capturing the digests of each call, and
+    /// returns those of the first when the two agree. Panics as the first call
+    /// did when both panic, and with a [`DETERMINISM_MISMATCH`] message when
+    /// only one does or when both pass with different digests.
+    pub fn run_twice(run: impl Fn()) -> Vec<String> {
+        let once = || panic::catch_unwind(AssertUnwindSafe(|| capture(&run).1));
+        let first = once();
+        let second = once();
+        match (first, second) {
+            (Ok(first), Ok(second)) => {
+                assert!(
+                    first == second,
+                    "{DETERMINISM_MISMATCH}: run digests differed: first={first:?} second={second:?}"
+                );
+                first
+            }
+            (Err(payload), Err(_)) => panic::resume_unwind(payload),
+            (Ok(_), Err(payload)) => panic!(
+                "{DETERMINISM_MISMATCH}: the input passed, then panicked when it ran again: {}",
+                panic_message(&*payload)
+            ),
+            (Err(payload), Ok(_)) => panic!(
+                "{DETERMINISM_MISMATCH}: the input panicked, then passed when it ran again: {}",
+                panic_message(&*payload)
+            ),
+        }
+    }
+
+    /// A deterministic runtime that records the digest of its auditor after
+    /// it ends ([`record`]).
+    pub trait RecordedRunner {
+        /// Runs `f` as `commonware_runtime::Runner::start` does, then records
+        /// the digest.
+        fn start_recorded<F, Fut>(self, f: F) -> Fut::Output
+        where
+            F: FnOnce(deterministic::Context) -> Fut,
+            Fut: Future;
+
+        /// Runs `f` as [`deterministic::Runner::orchestrate`] does, then
+        /// records the digest. Every host of the world records into that one
+        /// auditor.
+        fn orchestrate_recorded<F, Fut>(self, f: F) -> Fut::Output
+        where
+            F: FnOnce(deterministic::World) -> Fut,
+            Fut: Future;
+    }
+
+    impl RecordedRunner for deterministic::Runner {
+        fn start_recorded<F, Fut>(self, f: F) -> Fut::Output
+        where
+            F: FnOnce(deterministic::Context) -> Fut,
+            Fut: Future,
+        {
+            let (output, checkpoint) = self.start_and_recover(f);
+            record(|| checkpoint.auditor().state());
+            output
+        }
+
+        fn orchestrate_recorded<F, Fut>(self, f: F) -> Fut::Output
+        where
+            F: FnOnce(deterministic::World) -> Fut,
+            Fut: Future,
+        {
+            let (output, checkpoint) = self.orchestrate_and_recover(f);
+            record(|| checkpoint.auditor().state());
+            output
+        }
+    }
+}
+
 use crate::{
     disrupter::Disrupter,
     simplex_audit::{ActivityRecorder, RecordingAutomaton, RecordingReporter},
@@ -3747,7 +3899,7 @@ mod tests {
     use crate::simplex::Simplex as _;
     use commonware_runtime::{Runner as _, Storage as _};
     use commonware_utils::channel::oneshot;
-    use std::future::pending;
+    use std::{future::pending, panic::AssertUnwindSafe};
 
     /// Only a task that returned on its own counts as returned: not a running
     /// task, not an aborted one, and not one whose result was already read.
@@ -4020,6 +4172,153 @@ mod tests {
         // order, so only some seeds reach the read while the section is owned.
         let raced = (0..32).filter(|seed| read_after_abort(*seed)).count();
         assert!(raced > 0, "no seed read the journal before its release");
+    }
+
+    /// A record outside a capture calls nothing. A capture keeps its records
+    /// in order, and an inner capture, also one that panics, gives the outer
+    /// one back without its records.
+    #[test]
+    fn run_digests_are_kept_only_inside_a_capture() {
+        run_digest::record(|| unreachable!("no capture is open"));
+        let ((), outer) = run_digest::capture(|| {
+            run_digest::record(|| "a".to_string());
+            let ((), inner) = run_digest::capture(|| run_digest::record(|| "b".to_string()));
+            assert_eq!(inner, ["b"]);
+            let panicked = panic::catch_unwind(|| {
+                run_digest::capture(|| {
+                    run_digest::record(|| "c".to_string());
+                    panic!("planted failure inside a capture");
+                })
+            });
+            assert!(panicked.is_err());
+            run_digest::record(|| "d".to_string());
+        });
+        assert_eq!(outer, ["a", "d"]);
+        run_digest::record(|| unreachable!("the capture is closed"));
+    }
+
+    /// A digest closure that records or captures itself runs outside the
+    /// slot's borrow: its own records come first, then its digest.
+    #[test]
+    fn a_digest_may_record_while_it_is_formatted() {
+        assert!(!run_digest::capturing());
+        let ((), digests) = run_digest::capture(|| {
+            assert!(run_digest::capturing());
+            run_digest::record(|| {
+                run_digest::record(|| "inner".to_string());
+                let ((), nested) =
+                    run_digest::capture(|| run_digest::record(|| "nested".to_string()));
+                assert_eq!(nested, ["nested"]);
+                "outer".to_string()
+            });
+        });
+        assert_eq!(digests, ["inner", "outer"]);
+        assert!(!run_digest::capturing());
+    }
+
+    /// An auditor handle read after its runtime ends holds the digest of the
+    /// run's checkpoint, task teardown included: a pending task whose
+    /// destructor draws from the runtime's random stream changes the digest
+    /// after the root future returns.
+    #[test]
+    fn an_auditor_read_after_the_run_includes_its_teardown() {
+        use rand::Rng as _;
+
+        struct DrawOnDrop(deterministic::Context);
+        impl Drop for DrawOnDrop {
+            fn drop(&mut self) {
+                self.0.next_u64();
+            }
+        }
+        let ((inside, auditor), checkpoint) =
+            deterministic::Runner::seeded(7).start_and_recover(|context| async move {
+                let guard = DrawOnDrop(context.child("guard"));
+                let _pending = context.child("pending").spawn(move |_| async move {
+                    let _guard = guard;
+                    pending::<()>().await;
+                });
+                context.sleep(Duration::from_millis(1)).await;
+                (context.auditor().state(), context.auditor())
+            });
+        assert_ne!(inside, auditor.state());
+        assert_eq!(auditor.state(), checkpoint.auditor().state());
+    }
+
+    /// Two calls that record the same digests pass with them. Planted
+    /// nondeterminism fails with a [`run_digest::DETERMINISM_MISMATCH`]
+    /// message: digests that change without a panic, and a panic in only one
+    /// call. When both calls panic, the first panic is the result.
+    #[test]
+    fn run_twice_compares_the_panics_and_digests_of_two_calls() {
+        let message = |payload: Box<dyn std::any::Any + Send>| run_digest::panic_message(&*payload);
+        assert_eq!(
+            run_digest::run_twice(|| run_digest::record(|| "same".to_string())),
+            ["same"]
+        );
+
+        let calls = std::cell::Cell::new(0u32);
+        let next = || calls.replace(calls.get() + 1);
+        let digests = panic::catch_unwind(AssertUnwindSafe(|| {
+            run_digest::run_twice(|| {
+                let call = next();
+                run_digest::record(|| format!("call {call}"));
+            })
+        }));
+        assert!(message(digests.unwrap_err()).starts_with(run_digest::DETERMINISM_MISMATCH),);
+
+        for panics_on in [0, 1] {
+            calls.set(0);
+            let once = panic::catch_unwind(AssertUnwindSafe(|| {
+                run_digest::run_twice(|| assert_ne!(next(), panics_on, "planted panic"))
+            }));
+            assert!(message(once.unwrap_err()).starts_with(run_digest::DETERMINISM_MISMATCH));
+        }
+
+        calls.set(0);
+        let both = panic::catch_unwind(AssertUnwindSafe(|| {
+            run_digest::run_twice(|| panic!("planted panic {}", next()))
+        }));
+        assert_eq!(message(both.unwrap_err()), "planted panic 0");
+    }
+
+    /// A runtime run through `start_recorded` or `orchestrate_recorded`
+    /// records one digest: the same for two runs of one seed and program, and
+    /// another for a run that spawns one more task, also on a second host of
+    /// the world.
+    #[test]
+    fn a_runtime_run_records_its_auditor_digest() {
+        use run_digest::RecordedRunner as _;
+
+        let single = |tasks: usize| {
+            run_digest::capture(|| {
+                deterministic::Runner::seeded(7).start_recorded(move |context| async move {
+                    for _ in 0..tasks {
+                        context.child("task").spawn(|_| async {}).await.unwrap();
+                    }
+                })
+            })
+            .1
+        };
+        assert_eq!(single(1).len(), 1);
+        assert_eq!(single(1), single(1));
+        assert_ne!(single(1), single(2));
+
+        let hosts = |tasks: usize| {
+            run_digest::capture(|| {
+                deterministic::Runner::seeded(7).orchestrate_recorded(move |world| async move {
+                    let simulator = world.host(hosts::SIMULATOR).context();
+                    simulator.child("task").spawn(|_| async {}).await.unwrap();
+                    let validator = world.host(hosts::validator_ip(0)).context();
+                    for _ in 0..tasks {
+                        validator.child("task").spawn(|_| async {}).await.unwrap();
+                    }
+                })
+            })
+            .1
+        };
+        assert_eq!(hosts(1).len(), 1);
+        assert_eq!(hosts(1), hosts(1));
+        assert_ne!(hosts(1), hosts(2));
     }
 
     #[test]

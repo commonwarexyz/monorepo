@@ -124,7 +124,10 @@ where
     let (mut outcome, mut checkpoint) = runner.start_and_recover(|context| phase(context, None));
     loop {
         match outcome {
-            Phase::Done(output) => return output,
+            Phase::Done(output) => {
+                super::run_digest::record(|| checkpoint.auditor().state());
+                return output;
+            }
             Phase::Crash(carry) => {
                 (outcome, checkpoint) =
                     deterministic::Runner::from(checkpoint).start_and_recover(|context| {

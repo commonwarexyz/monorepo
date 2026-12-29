@@ -1673,19 +1673,26 @@ pub(crate) fn run_store(input: MarshalActorStoreInput, hooks: &StoreHooks) -> St
     // Every run suspends its syncs, so a restart or the runtime crash, when
     // the input has one, can land inside a sync.
     let _suspend = yielding_sync::scope(STORE_SYNC_TURNS);
-    torn_crash::run(executor, |context, carry| {
+    let (trace, auditor) = torn_crash::run(executor, |context, carry| {
         store_phase(context, input.clone(), hooks.clone(), carry)
-    })
+    });
+    // The last runtime has ended, its task teardown included.
+    if let Some(auditor) = auditor {
+        commonware_consensus_fuzz_core::run_digest::record(|| auditor.state());
+    }
+    trace
 }
 
 /// One runtime of a store run: the whole run, or the part before or after the
-/// runtime crash.
+/// runtime crash. While a run digest capture is open
+/// (`commonware_consensus_fuzz_core::run_digest`), the last one returns its
+/// auditor with the trace, for the digest after the runtime ends.
 async fn store_phase(
     mut context: deterministic::Context,
     input: MarshalActorStoreInput,
     hooks: StoreHooks,
     carry: Option<StoreCarry>,
-) -> Phase<StoreCarry, StoreTrace> {
+) -> Phase<StoreCarry, (StoreTrace, Option<Arc<deterministic::Auditor>>)> {
     let unbuffered = input.unbuffered;
     let settings = StoreSettings::of(&input);
     {
@@ -2543,7 +2550,9 @@ async fn store_phase(
         }
         ledger.stopped(&application, &hooks);
         trace.release_clocks();
-        Phase::Done(trace)
+        let auditor =
+            commonware_consensus_fuzz_core::run_digest::capturing().then(|| context.auditor());
+        Phase::Done((trace, auditor))
     }
 }
 

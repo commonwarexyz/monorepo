@@ -35,6 +35,7 @@ use commonware_consensus::types::TermLength;
 use commonware_consensus_fuzz_core::{
     clog::ClogPlan,
     reach::decode_input,
+    run_digest,
     seed_gen::{
         CONSTRUCTED_MAX_BYTES, MAX_SEED_BYTES, MIN_SEED_BYTES, SeedRng, SeedSummary, SeedTarget,
         axes::joined, framed_tape, pick, select, spread,
@@ -812,10 +813,20 @@ const fn constructed(
 }
 
 /// Runs `data` as a target of input `T` does: nothing when it does not
-/// decode.
+/// decode. While a capture of `commonware_consensus_fuzz_core::run_digest` is
+/// open, which the determinism check of `glue_minifuzz` reads, the run
+/// digests of the run (`crate::stateful::run_digest`) go to it.
 fn run<'a, T: arbitrary::Arbitrary<'a>>(data: &'a [u8], entry: impl FnOnce(T)) {
-    if let Ok(input) = decoded::<T>(data) {
+    let Ok(input) = decoded::<T>(data) else {
+        return;
+    };
+    if !run_digest::capturing() {
         entry(input);
+        return;
+    }
+    let ((), digests) = crate::stateful::run_digest::capture(|| entry(input));
+    for digest in digests {
+        run_digest::record(|| digest);
     }
 }
 
@@ -1251,5 +1262,39 @@ mod tests {
         let target = target("transfers_invariants");
         let seeds = (target.generate)(DEFAULT_COUNT);
         (target.execute)(&seeds[0]);
+    }
+
+    /// The first transfers seed passes the determinism check of
+    /// `glue_minifuzz`: its run records a digest, which reaches the capture
+    /// of `commonware_consensus_fuzz_core::run_digest`, and two runs record
+    /// the same digests.
+    #[test]
+    fn transfers_runs_twice_with_equal_run_digests() {
+        let target = target("transfers_invariants");
+        let seed = (target.generate)(1).swap_remove(0);
+        let digests = run_digest::run_twice(|| (target.execute)(&seed));
+        assert!(!digests.is_empty(), "no run digest");
+        assert!(
+            digests.iter().all(|digest| !digest.is_empty()),
+            "{digests:?}"
+        );
+    }
+
+    /// Every registered target records a run digest on its first seed, so a
+    /// determinism check of `glue_minifuzz` compares more than whether each
+    /// run panicked.
+    #[commonware_macros::test_group("slow")]
+    #[test]
+    fn every_minifuzz_target_records_a_run_digest() {
+        for target in &TARGETS {
+            let seed = (target.generate)(1).swap_remove(0);
+            let ((), digests) = run_digest::capture(|| (target.execute)(&seed));
+            assert!(!digests.is_empty(), "{}: no run digest", target.name);
+            assert!(
+                digests.iter().all(|digest| !digest.is_empty()),
+                "{}: an empty run digest",
+                target.name
+            );
+        }
     }
 }

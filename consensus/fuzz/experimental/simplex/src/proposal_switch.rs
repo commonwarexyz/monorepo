@@ -55,6 +55,7 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     BlockFilterChoice, CertCfgOf, CertifyChoice, DEFAULT_MAILBOX_SIZE, EPOCH,
     FuzzInput as BaseInput, N4F0C4, PublicKeyOf, ReporterWiring, build_validator_with_reporter,
+    run_digest::RecordedRunner as _,
     setup_network,
     simplex::{Simplex, SimplexSecp256r1},
     strategy::StrategyChoice,
@@ -63,9 +64,7 @@ use commonware_consensus_fuzz_core::{
 use commonware_cryptography::{certificate::Verifier as _, sha256::Digest as Sha256Digest};
 use commonware_p2p::{CheckedSender, LimitedSender, Receiver as _, Recipients, Sender as _};
 use commonware_parallel::Sequential;
-use commonware_runtime::{
-    Clock, IoBuf, IoBufs, Runner, Spawner as _, Supervisor as _, deterministic,
-};
+use commonware_runtime::{Clock, IoBuf, IoBufs, Spawner as _, Supervisor as _, deterministic};
 use commonware_utils::{
     FuzzRng, TestRng, TryCollect as _, non_empty,
     ordered::{Quorum as _, Set},
@@ -911,7 +910,7 @@ fn run_inner(input: &FuzzInput, options: Options, observe: bool) -> (Report, Vec
     let steps = input.steps.clone();
     let rng = FuzzRng::new(input.raw_bytes.clone());
     let executor = deterministic::Runner::new(deterministic::Config::new().with_rng(rng));
-    executor.start(|mut context| async move {
+    executor.start_recorded(|mut context| async move {
         let log = Log {
             enabled: observe,
             start: context.current(),

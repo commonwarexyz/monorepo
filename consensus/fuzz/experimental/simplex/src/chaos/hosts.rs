@@ -43,6 +43,7 @@ use commonware_consensus_fuzz_core::{
     clog, congestion, default_link, fault_log, fault_profile, gray_failure,
     hosts::Cluster,
     print_fuzz_input, rollback,
+    run_digest::RecordedRunner as _,
     simplex::Simplex,
     single_node_tear::TEAR_TAG,
     slow,
@@ -411,7 +412,7 @@ fn run_armed<P: Simplex>(input: FuzzInput, steps: usize, plans: Option<TornCrash
 
     #[cfg(test)]
     log::push(format!("paced={}", clog::paced()));
-    executor.orchestrate(|world| async move {
+    executor.orchestrate_recorded(|world| async move {
         let (cluster, schemes, channels) = Cluster::<P>::start_with_hook(
             world,
             input.configuration.n,

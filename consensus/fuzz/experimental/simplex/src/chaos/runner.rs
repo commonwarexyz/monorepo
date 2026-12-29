@@ -120,6 +120,7 @@ use commonware_consensus_fuzz_core::{
     progress::{self, HealMode},
     reach,
     rollback::{self, Controller, RollbackPlan},
+    run_digest::RecordedRunner as _,
     simplex::Simplex,
     simplex_audit::{RecordingReporter, summaries},
     single_node_tear::{self, ShadowStorage, TEAR_TAG, TearPlan},
@@ -129,9 +130,9 @@ use commonware_consensus_fuzz_core::{
 };
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_p2p::simulated::{Error as SimError, Link, Oracle};
+use commonware_runtime::{Clock, Supervisor, deterministic};
 #[cfg(test)]
-use commonware_runtime::Spawner as _;
-use commonware_runtime::{Clock, Runner, Supervisor, deterministic};
+use commonware_runtime::{Runner, Spawner as _};
 use commonware_utils::{Array, FuzzRng};
 use rand::RngExt as _;
 use std::{collections::HashSet, fmt::Write as _, sync::Arc, time::Duration};
@@ -1324,7 +1325,7 @@ fn run_armed<P: Simplex>(input: commonware_consensus_fuzz_core::FuzzInput, steps
     let executor = deterministic::Runner::new(cfg);
     let mut tears = Tears::new(&input);
 
-    executor.start(|mut context| async move {
+    executor.start_recorded(|mut context| async move {
         // `oracle` and `participants` are retained: restarts re-register and
         // rebuild through them; the connectivity controller gets its own clone.
         let (mut oracle, participants, schemes, mut registrations) =

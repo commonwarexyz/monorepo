@@ -74,6 +74,7 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     ManagedValidator, N4F1C3, PublicKeyOf, build_validator_with_reporter, byzantine, clog,
     progress,
+    run_digest::RecordedRunner as _,
     simplex::Simplex,
     simplex_audit::{ActivityRecorder, RecordingReporter, summaries},
     single_node_tear, sizes,
@@ -88,9 +89,7 @@ use commonware_p2p::{
     simulated::{Oracle, SplitOrigin, SplitTarget},
 };
 use commonware_parallel::Sequential;
-use commonware_runtime::{
-    Clock, IoBuf, Runner, Supervisor, buffer::paged::CacheRef, deterministic,
-};
+use commonware_runtime::{Clock, IoBuf, Supervisor, buffer::paged::CacheRef, deterministic};
 use commonware_utils::{FuzzRng, NZDuration, NZUsize};
 use rand::RngExt as _;
 use std::{cmp::Ordering, collections::HashSet, sync::Arc, time::Duration};
@@ -701,7 +700,7 @@ pub(crate) fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInp
     let executor = deterministic::Runner::new(cfg);
     let mut tears = Tears::<PublicKeyOf<P>>::new(&input);
 
-    executor.start(|mut context| async move {
+    executor.start_recorded(|mut context| async move {
         let (mut oracle, participants, schemes, mut registrations) =
             commonware_consensus_fuzz_core::setup_network::<P>(&mut context, &input).await;
         commonware_consensus_fuzz_core::print_fuzz_input::<P>(commonware_consensus_fuzz_core::Mode::ChaosTwins, &input);

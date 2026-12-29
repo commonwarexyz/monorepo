@@ -2,13 +2,14 @@
 //! blocks of transfers, each plan and settlement checked against a model of
 //! the module (`fuzz_targets/transfers_invariants.rs`).
 
+use crate::stateful::run_digest::RecordedRunner as _;
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_glue::transfers::{Account, Change, Plan, Rejection, Selection, Transfer};
 use commonware_parallel::{
     Rayon, Sequential, Strategy,
     mocks::{Explorer, TASKS, inline},
 };
-use commonware_runtime::{Runner, deterministic};
+use commonware_runtime::deterministic;
 use commonware_storage::qmdb::any::batch::Slot;
 use commonware_utils::{Entropy, FuzzRng, sequence::FixedBytes};
 use rand::{Rng, RngExt as _, seq::SliceRandom as _};
@@ -541,7 +542,7 @@ fn commit(db: &mut Accounts, slots: Slots) {
 pub fn fuzz(input: FuzzInput) {
     let cfg = deterministic::Config::new().with_rng(FuzzRng::from(input.entropy));
     let runner = deterministic::Runner::new(cfg);
-    runner.start(|mut context| async move {
+    runner.start_recorded(|mut context| async move {
         let mut db: Accounts = input
             .accounts
             .iter()

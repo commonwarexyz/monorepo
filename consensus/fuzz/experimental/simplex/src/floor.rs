@@ -45,8 +45,9 @@ use commonware_consensus_fuzz_core::{
         self, FaultPhaseOutcome, HealMode, Phase, PipelineOutcome, PostGstPlan, ThreePhaseDriver,
         Watch,
     },
-    reach, sample_optimistic_views, simplex, start_disrupter_with_epoch_relay_and_tag,
-    state_bounds,
+    reach,
+    run_digest::RecordedRunner as _,
+    sample_optimistic_views, simplex, start_disrupter_with_epoch_relay_and_tag, state_bounds,
     utils::{self, BaselineTopology, Partition, SetPartition},
     yielding_sync,
 };
@@ -54,7 +55,9 @@ use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
 use commonware_macros::select;
 use commonware_p2p::simulated::Oracle;
 use commonware_parallel::Sequential;
-use commonware_runtime::{Clock, Handle, Runner, Supervisor as _, deterministic};
+#[cfg(test)]
+use commonware_runtime::Runner;
+use commonware_runtime::{Clock, Handle, Supervisor as _, deterministic};
 use commonware_utils::{FuzzRng, NZU32, TestRng, non_empty};
 use std::{
     collections::HashSet,
@@ -378,7 +381,7 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
         crate::STANDARD_CERTIFICATION_TIMEOUT,
     );
     let executor = deterministic::Runner::new(runtime_config(&input));
-    executor.start(move |mut context| async move {
+    executor.start_recorded(move |mut context| async move {
         let FloorFuzzInput {
             mode,
             floor_view,

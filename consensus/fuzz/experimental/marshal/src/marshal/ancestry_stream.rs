@@ -13,11 +13,9 @@ use commonware_consensus::{
     },
     types::{Epoch, Height, Round, View},
 };
-use commonware_consensus_fuzz_core::MAX_RAW_BYTES;
+use commonware_consensus_fuzz_core::{MAX_RAW_BYTES, run_digest::RecordedRunner as _};
 use commonware_cryptography::{Digest as _, Digested, Digestible as _, Sha256, sha256};
-use commonware_runtime::{
-    Runner as _, Supervisor as _, deterministic, telemetry::metrics::histogram::Timed,
-};
+use commonware_runtime::{Supervisor as _, deterministic, telemetry::metrics::histogram::Timed};
 use commonware_utils::{FuzzRng, channel::oneshot, sync::Mutex};
 use futures::{FutureExt as _, StreamExt as _, future::BoxFuture};
 use std::{future::Future, sync::Arc};
@@ -542,7 +540,7 @@ pub(crate) fn run_ancestry_stream(input: AncestryStreamInput) -> StreamTrace {
         ..
     } = input;
 
-    executor.start(|context| async move {
+    executor.start_recorded(|context| async move {
         let mut trace = StreamTrace::default();
         let chain = Arc::new(chain());
         let provider = ScriptedProvider {

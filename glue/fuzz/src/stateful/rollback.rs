@@ -53,6 +53,7 @@ use super::{
         Addressing, Routing, backfill_routing, broadcast_routing, certificate_routing,
         simplex_resolver_routing,
     },
+    run_digest::RecordedRunner as _,
     runner::{self, CorrectEngine, NodeConfig, Reportable, RunReport},
     stack::{EngineChannels, PipelineConfig, RawChannels, round_robin},
     trace_oracle, yielding_sync,
@@ -66,8 +67,10 @@ use commonware_consensus::{
 use commonware_cryptography::certificate::Verifier;
 use commonware_macros::select;
 use commonware_p2p::{Recipients, Sender as SenderTrait, simulated::SplitOrigin};
+#[cfg(test)]
+use commonware_runtime::Runner as _;
 use commonware_runtime::{
-    Clock as _, IoBuf, Runner as _, deterministic, telemetry::traces::collector::TraceStorage,
+    Clock as _, IoBuf, deterministic, telemetry::traces::collector::TraceStorage,
 };
 use commonware_utils::{
     FuzzRng, TryCollect as _,
@@ -661,7 +664,7 @@ fn execute<B: Backend>(input: StatefulRollbackDbFuzzInput) -> RollbackReport {
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     let _sizes = super::sizes::arm(&input.raw_bytes);
     trace_oracle::run_with_oracle(|trace| {
-        deterministic::Runner::new(config).start(|context| {
+        deterministic::Runner::new(config).start_recorded(|context| {
             run::<B>(
                 context, input, plan, pipeline, settings, mode, window, trace,
             )

@@ -48,6 +48,7 @@ use super::{
     knobs::ClusterSettings,
     liveness::{self, HealMode, HealNetwork, Phase, TargetPolicy, WaitResult},
     marshal::Standard,
+    run_digest::RecordedRunner as _,
     runner::{self, CorrectEngine, NodeConfig, RestartEvent, RunReport},
     stack::{self, PipelineConfig},
     storage_io::{self, StorageFaults, StorageIoPlan},
@@ -55,7 +56,6 @@ use super::{
 };
 use commonware_consensus::types::View;
 use commonware_runtime::{
-    Runner as _,
     deterministic::{self, World},
     telemetry::traces::collector::TraceStorage,
 };
@@ -188,13 +188,13 @@ fn execute_planned<B: Backend>(
     trace_oracle::run_with_oracle(|trace| {
         let runner = deterministic::Runner::new(config);
         if planned {
-            return runner.start(|context| {
+            return runner.start_recorded(|context| {
                 run::<B>(
                     context, None, target, input, schedule, pipeline, settings, mode, window, trace,
                 )
             });
         }
-        runner.orchestrate(|world| async move {
+        runner.orchestrate_recorded(|world| async move {
             let context = world.host(hosts::SIMULATOR).context();
             run::<B>(
                 context,

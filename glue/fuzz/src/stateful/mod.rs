@@ -155,6 +155,7 @@ mod probe;
 mod restarts;
 #[cfg(feature = "stateful-cert-mock-rollback-db")]
 mod rollback;
+pub(crate) mod run_digest;
 pub(crate) mod runner;
 pub(crate) mod sizes;
 #[cfg(all(test, feature = "stateful-cert-mock-restarts-db"))]
