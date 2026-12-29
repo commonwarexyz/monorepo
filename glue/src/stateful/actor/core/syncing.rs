@@ -127,7 +127,7 @@ where
                 debug!("syncing loop received shutdown signal");
             },
             Ok(artifact) = &mut self.completion else {
-                debug!("state sync stopped before confirming its floor");
+                debug!("state sync stopped before handing off its databases");
                 break;
             } => {
                 converged = Some(artifact);

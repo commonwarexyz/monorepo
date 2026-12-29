@@ -393,7 +393,12 @@ mod tests {
         Operation<mmr::Family, Cfg = (), Metadata: PartialEq + std::fmt::Debug>
     {
         /// The full db that serves the same operations.
-        type Full: sync::Source<Family = mmr::Family, Digest = Digest, Op = Self> + 'static;
+        type Full: sync::Source<
+                Family = mmr::Family,
+                Digest = Digest,
+                Op = Self,
+                Error: commonware_storage::Error,
+            > + 'static;
 
         /// Add the mutation derived from `seed` to a storage batch.
         fn mutate(batch: TestBatch<mmr::Family, Self>, seed: u64) -> TestBatch<mmr::Family, Self>;
@@ -831,7 +836,12 @@ mod tests {
         target: Target,
     ) where
         O: AdapterOperation,
-        S: sync::Source<Family = mmr::Family, Digest = Digest, Op = O> + 'static,
+        S: sync::Source<
+                Family = mmr::Family,
+                Digest = Digest,
+                Op = O,
+                Error: commonware_storage::Error,
+            > + 'static,
     {
         // A larger target the source never serves. Its sync attempt
         // hangs so the test can observe the gauges while they diverge.
@@ -907,7 +917,12 @@ mod tests {
         latest_metadata: O::Metadata,
     ) where
         O: AdapterOperation,
-        S: sync::Source<Family = mmr::Family, Digest = Digest, Op = O> + 'static,
+        S: sync::Source<
+                Family = mmr::Family,
+                Digest = Digest,
+                Op = O,
+                Error: commonware_storage::Error,
+            > + 'static,
     {
         let [stale_target, latest_target] = <[Target; 2]>::try_from(targets).unwrap();
         let (stale_request_tx, mut stale_request_rx) = mpsc::channel(1);

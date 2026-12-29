@@ -107,6 +107,7 @@ impl CallGate {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DbCall {
     Init,
+    Sync,
     Apply,
     Snapshot,
     Finalize,

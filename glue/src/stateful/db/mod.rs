@@ -121,7 +121,7 @@ use commonware_utils::{
     channel::{fallible::AsyncFallibleExt, mpsc, oneshot, ring},
 };
 use futures::{
-    FutureExt as _,
+    FutureExt as _, TryFutureExt as _,
     future::{BoxFuture, Either, pending},
     join,
 };
@@ -652,7 +652,8 @@ pub struct SyncEngineConfig {
 /// A [`ManagedDb`] that can be built by syncing it from peers.
 pub trait StateSyncDb<E, R>: ManagedDb<E> {
     /// Error returned by [`Self::sync_db`].
-    type SyncError: Debug + Send;
+    /// Preserve interruptions from the database and the source.
+    type SyncError: StorageError + Send + 'static;
 
     /// Syncs a new database from `source` to `target` and returns it.
     ///
@@ -758,7 +759,8 @@ impl<D: Digest, T> TipUpdate<D, T> {
 /// A [`DatabaseSet`] that can be built by one-time state sync.
 pub trait StateSyncSet<E, R>: DatabaseSet<E> {
     /// Error returned if any database in the set fails state sync.
-    type Error: Debug + Send;
+    /// Only a closed resource or aborted wait can interrupt the actor quietly.
+    type Error: StorageError + Send;
 
     /// Syncs every database from `sources` to `targets`, carried by `anchor`, and returns the
     /// synced set with an anchor whose targets every database reached.
@@ -776,6 +778,40 @@ pub trait StateSyncSet<E, R>: DatabaseSet<E> {
         tip_updates: ring::Receiver<TipUpdate<D, Self::SyncTargets>>,
         sync_config: SyncEngineConfig,
     ) -> impl Future<Output = Result<(Self, Anchor<D>), Self::Error>> + Send;
+}
+
+/// Why a [`StateSyncSet`] of two or more databases could not converge.
+#[derive(Debug, thiserror::Error)]
+pub enum TupleSyncError {
+    /// A database could not reach or persist its target.
+    #[error("state sync failed (index {index}, db {database}): {error}")]
+    Database {
+        /// Zero-based position in the set.
+        index: usize,
+        /// The database's Rust type.
+        database: &'static str,
+        /// The member's original sync error.
+        error: Box<dyn StorageError + Send>,
+    },
+    /// A database or coordinator task terminated without returning its result.
+    #[error("state sync task exited: {0}")]
+    Task(#[from] RuntimeError),
+    /// Coordination ended before every member agreed on an anchor.
+    #[error("state sync coordinator did not report a converged anchor")]
+    MissingAnchor,
+    /// The databases returned a different set of targets from the coordinator.
+    #[error("state sync database targets do not match the coordinator target set")]
+    TargetMismatch,
+}
+
+impl StorageError for TupleSyncError {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Database { error, .. } => error.is_closed_or_aborted(),
+            Self::Task(error) => error.is_closed_or_aborted(),
+            Self::MissingAnchor | Self::TargetMismatch => false,
+        }
+    }
 }
 
 /// An error opening a [`ManagedDb`].
@@ -914,8 +950,9 @@ where
             }
         };
 
-        let (db_result, (converged_anchor, converged_target)) = join!(sync, coordinator);
-        let database = db_result?;
+        // A database error ends sync even if a reporter keeps the progress channel open.
+        let (database, (converged_anchor, converged_target)) =
+            futures::try_join!(sync, coordinator.map(Ok))?;
         assert!(
             T::sync_target(&database) == converged_target,
             "state sync database target does not match the coordinator target",
@@ -1156,7 +1193,7 @@ macro_rules! impl_state_sync_set {
                 $R: Send + 'static,
             )+
         {
-            type Error = String;
+            type Error = TupleSyncError;
 
             async fn sync<D: Digest>(
                 context: E,
@@ -1185,8 +1222,13 @@ macro_rules! impl_state_sync_set {
                 let (completion_tx, mut completion_rx) = ring::channel(NZUsize!(1));
                 let coordinator_targets = targets.clone();
                 let initial_targets = targets.clone();
-                let first_db_error: Arc<commonware_utils::sync::Mutex<Option<String>>> =
-                    Arc::new(commonware_utils::sync::Mutex::new(None));
+
+                // A member can fail before the caller joins its task.
+                //
+                //   member error -> coordinator exits -> sibling loses its finish channel
+                //
+                // Keep the original cause regardless of join order.
+                let first_db_error = Arc::new(commonware_utils::sync::Mutex::new(None));
 
                 // The coordinator applies the convergence rules and dispatches each generation.
                 let coordinator_handle = context.child("coordinator").spawn({
@@ -1287,7 +1329,7 @@ macro_rules! impl_state_sync_set {
                             };
                         }
                     }
-                });
+                }).abort_on_drop();
 
                 // Each database task runs its sync and reports the assigned generations whose
                 // targets it has reached.
@@ -1397,55 +1439,51 @@ macro_rules! impl_state_sync_set {
                                         };
                                     }
                                 };
-                                let (sync_result, _) = join!(sync, forward_reached);
-                                let result = sync_result.map_err(|err| {
-                                    format!(
-                                        "state sync failed (index {}, db {}): {err:?}",
-                                        $idx,
-                                        core::any::type_name::<$T>(),
-                                    )
-                                });
-                                if let Err(err) = &result {
-                                    let mut first = first_db_error.lock();
-                                    if first.is_none() {
-                                        *first = Some(err.clone());
-                                    }
-                                }
+
+                                // A reporter may outlive its database. Record a failed sync
+                                // before the coordinator can close sibling waits.
+                                let result = futures::try_join!(sync, forward_reached.map(Ok))
+                                    .map(|(database, ())| database)
+                                    .map_err(|error| {
+                                        first_db_error.lock().get_or_insert_with(|| {
+                                            TupleSyncError::Database {
+                                                index: $idx,
+                                                database: core::any::type_name::<$T>(),
+                                                error: Box::new(error),
+                                            }
+                                        });
+                                    });
                                 let _ = completion_signal.send_lossy(());
                                 result
                             }
-                        }),
+                        }).abort_on_drop(),
                     )+
                 );
 
-                let synced = join!(
-                    $(
+                // A sibling may still be waiting for a peer. Dropping its join aborts
+                // the worker without requiring another response to drive cancellation.
+                let databases = async {
+                    futures::try_join!($(
                         async {
-                            db_handles.$idx
-                                .await
-                                .expect("state sync database task exited")
+                            db_handles.$idx.join().await?.map_err(|()| {
+                                first_db_error.lock().take().expect("failed member recorded its error")
+                            })
                         },
-                    )+
-                );
-                let converged_anchor = coordinator_handle
-                    .await
-                    .expect("state sync coordinator task exited");
-
-                if let Some(err) = first_db_error.lock().take() {
-                    return Err(err);
-                }
-
-                let synced = ($(
-                    Single::new(concat!("stateful.db.", stringify!($idx)), synced.$idx?),
-                )+);
-                let Some((converged_anchor, converged_targets)) = converged_anchor else {
-                    return Err("state sync coordinator did not report a converged anchor".into());
+                    )+)
                 };
+                let (synced, converged_anchor) = futures::try_join!(
+                    databases,
+                    coordinator_handle.join().map_err(TupleSyncError::Task),
+                )?;
+
+                // Only a fully converged set can be handed to the actor.
+                let synced = ($(
+                    Single::new(concat!("stateful.db.", stringify!($idx)), synced.$idx),
+                )+);
+                let (converged_anchor, converged_targets) =
+                    converged_anchor.ok_or(TupleSyncError::MissingAnchor)?;
                 if <Self as DatabaseSet<E>>::committed_targets(&synced).await != converged_targets {
-                    return Err(
-                        "state sync database targets do not match the coordinator target set"
-                            .into(),
-                    );
+                    return Err(TupleSyncError::TargetMismatch);
                 }
 
                 Ok((synced, converged_anchor))
@@ -1807,7 +1845,8 @@ mod tests {
     use super::{
         Anchor, Barrier, Closed, CoordinatorAction, CoordinatorState, DatabaseSet, InitError,
         ManagedDb, ReachedEvent, Reader, Single, StateSyncDb, StateSyncSet, SyncEngineConfig,
-        TipUpdate, cell::tests::split, dispatch_queued_tips, drain_generation_updates, mailbox,
+        TipUpdate, TupleSyncError, cell::tests::split, dispatch_queued_tips,
+        drain_generation_updates, mailbox,
     };
     use crate::stateful::tests::mocks::{
         FlushControl, TestDb as GatedDb, TestMerkleized, TestUnmerkleized, anchor as mock_anchor,
@@ -1818,6 +1857,7 @@ mod tests {
         Clock, Error as RuntimeError, Handle, Runner as _, Spawner as _, Supervisor as _,
         deterministic, reschedule,
     };
+    use commonware_storage::Error as _;
     use commonware_utils::{
         NZU64, NZUsize,
         channel::{mpsc, oneshot, ring},
@@ -2889,7 +2929,7 @@ mod tests {
     impl<E: Send> ManagedDb<E> for FailingStateSyncDb {
         test_batches!();
         type Error = Infallible;
-        type Config = ();
+        type Config = (RuntimeError, Option<oneshot::Sender<ring::Sender<u64>>>);
         type SyncTarget = u64;
         unit_snapshot!();
 
@@ -3315,26 +3355,24 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
-    struct TestSyncError;
-
-    #[derive(Debug)]
-    struct FinishClosedSyncError;
-
     impl<E: Send> StateSyncDb<E, ()> for FailingStateSyncDb {
-        type SyncError = TestSyncError;
+        type SyncError = RuntimeError;
 
         async fn sync_db(
             _context: E,
-            _config: Self::Config,
+            (error, retain): Self::Config,
             _resolver: (),
             _target: Self::SyncTarget,
             _tip_updates: ring::Receiver<Self::SyncTarget>,
             _finish: Option<mpsc::Receiver<()>>,
-            _reached_target: Option<ring::Sender<Self::SyncTarget>>,
+            reached_target: Option<ring::Sender<Self::SyncTarget>>,
             _sync_config: SyncEngineConfig,
         ) -> Result<Self, Self::SyncError> {
-            Err(TestSyncError)
+            // A progress reporter may still have a sender when the database exits.
+            if let Some(retain) = retain {
+                assert!(retain.send(reached_target.unwrap()).is_ok());
+            }
+            Err(error)
         }
     }
 
@@ -3381,7 +3419,7 @@ mod tests {
     }
 
     impl<E: Send> StateSyncDb<E, ()> for FinishClosedSyncDb {
-        type SyncError = FinishClosedSyncError;
+        type SyncError = RuntimeError;
 
         async fn sync_db(
             _context: E,
@@ -3400,7 +3438,7 @@ mod tests {
                 Some(()) => Ok(Self {
                     final_target: target,
                 }),
-                None => Err(FinishClosedSyncError),
+                None => Err(RuntimeError::Exited),
             }
         }
     }
@@ -4083,16 +4121,25 @@ mod tests {
         });
     }
 
-    #[test]
-    fn single_state_sync_preserves_db_error_when_target_channel_closes() {
+    #[rstest::rstest]
+    #[case::closed_target(false, RuntimeError::WriteFailed)]
+    #[case::live_reporter(true, RuntimeError::Closed)]
+    fn single_state_sync_preserves_db_error(
+        #[case] live_reporter: bool,
+        #[case] cause: RuntimeError,
+    ) {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
-            let (mut tip_tx, tip_rx) = ring::channel(NonZeroUsize::new(1).unwrap());
-            let _ = tip_tx.send(TipUpdate::new(anchor(1), 1u64)).await;
+            // Only a queued tip lets the coordinator notice a dropped target receiver.
+            let (mut tip_tx, tip_rx) = ring::channel(NZUsize!(1));
+            let (retain, held) = oneshot::channel();
+            if !live_reporter {
+                let _ = tip_tx.send(TipUpdate::new(anchor(1), 1u64)).await;
+            }
 
             let result =
                 <Single<FailingStateSyncDb> as StateSyncSet<deterministic::Context, ()>>::sync(
                     context,
-                    (),
+                    (cause.clone(), live_reporter.then_some(retain)),
                     (),
                     anchor(0),
                     0,
@@ -4105,7 +4152,13 @@ mod tests {
                 )
                 .await;
 
-            assert!(matches!(result, Err(TestSyncError)));
+            let Err(error) = result else {
+                panic!("a failed member cannot produce a synced database");
+            };
+            assert_eq!(error.to_string(), cause.to_string());
+            if live_reporter {
+                assert!(held.await.unwrap().is_closed());
+            }
         });
     }
 
@@ -4373,15 +4426,29 @@ mod tests {
             )
             .await;
 
-            let err = match result {
-                Ok(_) => panic!("tuple state sync should reject a mismatched database target"),
-                Err(err) => err,
-            };
-            assert!(
-                err.contains("database targets do not match"),
-                "error should identify the target mismatch, got: {err}"
-            );
+            assert!(matches!(result, Err(TupleSyncError::TargetMismatch)));
         });
+    }
+
+    fn assert_sync_failure<T>(result: Result<T, TupleSyncError>, expected: RuntimeError) {
+        let Err(error) = result else {
+            panic!("a failed member cannot produce a synced set");
+        };
+        assert_eq!(
+            error.is_closed_or_aborted(),
+            expected.is_closed_or_aborted()
+        );
+        let TupleSyncError::Database {
+            index,
+            database,
+            error,
+        } = error
+        else {
+            panic!("a member failed before convergence");
+        };
+        assert_eq!(index, 1);
+        assert_eq!(database, core::any::type_name::<FailingStateSyncDb>());
+        assert_eq!(error.to_string(), expected.to_string());
     }
 
     #[test]
@@ -4395,7 +4462,7 @@ mod tests {
                     ((), ()),
                 >>::sync(
                     context,
-                    ((), ()),
+                    ((), (RuntimeError::WriteFailed, None)),
                     ((), ()),
                     anchor(0),
                     (0, 0),
@@ -4408,18 +4475,43 @@ mod tests {
                 )
                 .await;
 
-            let err = match result {
-                Ok(_) => panic!("tuple state sync should return the database sync error"),
-                Err(err) => err,
-            };
-            assert!(
-                err.contains("state sync failed (index 1, db"),
-                "error should include failing database index: {err}"
-            );
-            assert!(
-                err.contains("FailingStateSyncDb"),
-                "error should include failing database type: {err}"
-            );
+            assert_sync_failure(result, RuntimeError::WriteFailed);
+        });
+    }
+
+    #[rstest::rstest]
+    fn interrupted_tuple_sync_cancels_a_parked_database(
+        #[values(false, true)] live_reporter: bool,
+    ) {
+        deterministic::Runner::timed(Duration::from_secs(1)).start(|context| async move {
+            // The first database cannot reach its target until released.
+            let (_tips, tip_rx) = ring::channel(NZUsize!(1));
+            let (mut release, parked) = oneshot::channel();
+            let (retain, held) = oneshot::channel();
+            let result = <(Single<SlowSyncDb>, Single<FailingStateSyncDb>) as StateSyncSet<
+                deterministic::Context,
+                (oneshot::Receiver<()>, ()),
+            >>::sync(
+                context,
+                ((), (RuntimeError::Closed, live_reporter.then_some(retain))),
+                (parked, ()),
+                anchor(0),
+                (0, 0),
+                tip_rx,
+                SyncEngineConfig {
+                    fetch_batch_size: NZU64!(1),
+                    apply_batch_size: NZU64!(1),
+                    max_outstanding_requests: NZUsize!(1),
+                },
+            )
+            .await;
+
+            // The interrupted member must release the whole set without finishing the first.
+            assert_sync_failure(result, RuntimeError::Closed);
+            release.closed().await;
+            if live_reporter {
+                assert!(held.await.unwrap().is_closed());
+            }
         });
     }
 
@@ -4435,7 +4527,7 @@ mod tests {
                 (oneshot::Receiver<()>, ()),
             >>::sync(
                 context,
-                ((), ()),
+                ((), (RuntimeError::WriteFailed, None)),
                 (release, ()),
                 anchor(0),
                 (0, 0),
@@ -4448,23 +4540,16 @@ mod tests {
             )
             .await;
 
-            let err = match result {
-                Ok(_) => panic!("tuple state sync should return the database sync error"),
-                Err(err) => err,
-            };
-            assert!(
-                err.contains("state sync failed (index 1, db"),
-                "error should include failing database index: {err}"
-            );
-            assert!(
-                err.contains("FailingStateSyncDb"),
-                "error should include failing database type: {err}"
-            );
+            assert_sync_failure(result, RuntimeError::WriteFailed);
         });
     }
 
-    #[test]
-    fn tuple_state_sync_preserves_original_failure_when_peer_finish_channel_closes() {
+    #[rstest::rstest]
+    #[case::interrupted(RuntimeError::Aborted)]
+    #[case::failed(RuntimeError::WriteFailed)]
+    fn tuple_state_sync_preserves_original_failure_when_peer_finish_channel_closes(
+        #[case] cause: RuntimeError,
+    ) {
         deterministic::Runner::timed(Duration::from_secs(1)).start(|context| async move {
             let (_tip_tx, tip_rx) = ring::channel(NonZeroUsize::new(1).unwrap());
 
@@ -4474,7 +4559,7 @@ mod tests {
                     ((), ()),
                 >>::sync(
                     context,
-                    ((), ()),
+                    ((), (cause.clone(), None)),
                     ((), ()),
                     anchor(0),
                     (0, 0),
@@ -4487,18 +4572,7 @@ mod tests {
                 )
                 .await;
 
-            let err = match result {
-                Ok(_) => panic!("tuple state sync should return the database sync error"),
-                Err(err) => err,
-            };
-            assert!(
-                err.contains("state sync failed (index 1, db"),
-                "error should include failing database index: {err}"
-            );
-            assert!(
-                err.contains("FailingStateSyncDb"),
-                "error should include failing database type: {err}"
-            );
+            assert_sync_failure(result, cause);
         });
     }
 
