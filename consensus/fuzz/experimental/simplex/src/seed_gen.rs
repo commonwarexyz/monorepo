@@ -270,6 +270,19 @@ fn campaign(i: usize) -> catalog::Campaign {
     (base(i, CONTAINERS), term(i))
 }
 
+fn chaos(i: usize) -> catalog::Chaos {
+    (
+        base::<StandardN4>(i, CONTAINERS),
+        term(i),
+        knobs(i),
+        congestion(i),
+        hetero(i),
+        channel_cut(i),
+        storage_io(i),
+        fault_profile(i),
+    )
+}
+
 /// A plan slot: all zero for a [`quiet`] seed, else bytes that step through
 /// every value.
 fn slot(i: usize) -> [u8; PLAN_SLOT_BYTES] {
@@ -438,11 +451,21 @@ fn inspect_n7(data: &[u8]) -> Result<SeedSummary, String> {
 }
 
 fn inspect_chaos(data: &[u8]) -> Result<SeedSummary, String> {
+    inspect_chaos_of("exp_simplex_cert_mock_chaos", data)
+}
+
+fn inspect_chaos_hosts(data: &[u8]) -> Result<SeedSummary, String> {
+    inspect_chaos_of("exp_simplex_cert_mock_chaos_hosts", data)
+}
+
+/// A chaos seed of the target named `name`, summarized with the labels of
+/// its decoder.
+fn inspect_chaos_of(name: &str, data: &[u8]) -> Result<SeedSummary, String> {
     let framed: ChaosInput = decoded(data)?;
     let mut input = framed.into_fuzz_input();
     crate::chaos::runner::pin_input(&mut input);
     Ok(SeedSummary {
-        axes: profiled("exp_simplex_cert_mock_chaos", data),
+        axes: profiled(name, data),
         ..resolved(&input, ())
     })
 }
@@ -526,7 +549,7 @@ fn inspect_vrf_chaos(data: &[u8]) -> Result<SeedSummary, String> {
     let mut input = framed.into_fuzz_input();
     crate::chaos::runner::pin_input(&mut input);
     Ok(SeedSummary {
-        axes: modes::<SimplexBls12381ThresholdVrf>(&input),
+        axes: profiled("exp_simplex_bls12381_vrf_chaos", data),
         ..resolved(&input, ())
     })
 }
@@ -544,7 +567,7 @@ fn inspect_vrf_audit(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: VrfAuditInput = decoded(data)?;
     let input = framed.into_fuzz_input();
     Ok(SeedSummary {
-        axes: modes::<SimplexBls12381ThresholdVrf>(&input),
+        axes: profiled("exp_simplex_bls12381_vrf_audit", data),
         ..resolved(&input, ())
     })
 }
@@ -1132,6 +1155,11 @@ const VRF_AXES: &[&str] = &[
     mode::FORWARDING_SILENT_LEADER,
     mode::SIZES_ARMED,
     mode::REPORTING_NON_SOLO,
+    fault::KNOBS_SAFE,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
+    fault::STORAGE_IO_ACTIVE,
+    fault::STORAGE_IO_BITFLIP,
 ];
 
 const VRF_STRATEGY_AXES: &[&str] = &[
@@ -1157,6 +1185,12 @@ const VRF_AUDIT_AXES: &[&str] = &[
     mode::PARTITION_ADAPTIVE,
     mode::DEGRADED_ACTIVE,
     mode::WITHHOLD_ACTIVE,
+    fault::KNOBS_SAFE,
+    fault::KNOBS_AGGRESSIVE,
+    fault::CONGESTION_TEMP,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
+    fault::CHANNEL_CUT_PERSIST,
 ];
 
 const STORAGE_COPY_AXES: &[&str] = &[
@@ -1410,6 +1444,11 @@ pub const TARGETS: [SeedTarget; 46] = [
                     network::<LowCapVrfN4>(i, &[0, 14, 7, 15, 3]),
                     strategy(i),
                     withhold(i),
+                    knobs(i),
+                    congestion(i),
+                    hetero(i),
+                    channel_cut(i),
+                    fault_profile(i),
                 )
             })
         },
@@ -1427,7 +1466,16 @@ pub const TARGETS: [SeedTarget; 46] = [
         VRF_AXES,
         |count| {
             framed("exp_simplex_bls12381_vrf_chaos", count, |i| {
-                (base::<LowCapVrfN4>(i, VRF_CONTAINERS), term(i))
+                (
+                    base::<LowCapVrfN4>(i, VRF_CONTAINERS),
+                    term(i),
+                    knobs(i),
+                    congestion(i),
+                    hetero(i),
+                    channel_cut(i),
+                    storage_io(i),
+                    fault_profile(i),
+                )
             })
         },
         inspect_vrf_chaos,
@@ -1579,13 +1627,13 @@ pub const TARGETS: [SeedTarget; 46] = [
     ),
     constructed(
         "exp_simplex_cert_mock_chaos_hosts",
-        "Campaign",
-        CAMPAIGN_PREFIX,
-        CAMPAIGN_AXES,
-        |count| framed("exp_simplex_cert_mock_chaos_hosts", count, campaign),
-        inspect_campaign,
+        "Chaos",
+        ChaosInput::PREFIX_LEN,
+        CHAOS_AXES,
+        |count| framed("exp_simplex_cert_mock_chaos_hosts", count, chaos),
+        inspect_chaos_hosts,
         |data| {
-            run(data, |input: CampaignInput| {
+            run(data, |input: ChaosInput| {
                 fuzz_chaos_hosts::<SimplexCertificateMock>(input.into_fuzz_input());
             });
         },
@@ -1608,20 +1656,7 @@ pub const TARGETS: [SeedTarget; 46] = [
         "Chaos",
         ChaosInput::PREFIX_LEN,
         CHAOS_AXES,
-        |count| {
-            framed("exp_simplex_cert_mock_chaos", count, |i| {
-                (
-                    base::<StandardN4>(i, CONTAINERS),
-                    term(i),
-                    knobs(i),
-                    congestion(i),
-                    hetero(i),
-                    channel_cut(i),
-                    storage_io(i),
-                    fault_profile(i),
-                )
-            })
-        },
+        |count| framed("exp_simplex_cert_mock_chaos", count, chaos),
         inspect_chaos,
         |data| {
             run(data, |input: ChaosInput| {
@@ -2326,6 +2361,15 @@ fn covering_standard(row: &[&AxisValue]) -> catalog::Standard {
     extensions.0.containers = COVERING_CONTAINERS;
     extensions.1 = covering_term(row);
     extensions.2.partition = covering_partition(row);
+    extensions.5 = covering_knobs(row);
+    if takes(row, &reach_audit::PERSISTENT_CUT) {
+        extensions.8 = COVERING_PERSISTENT_CUT;
+    }
+    extensions
+}
+
+/// The knobs of `row`: one liveness-safe or aggressive knob, or the defaults.
+fn covering_knobs(row: &[&AxisValue]) -> KnobsExt {
     let knobs = if takes(row, &reach_audit::KNOBS_LIVENESS_SAFE) {
         10
     } else if takes(row, &reach_audit::KNOBS_AGGRESSIVE) {
@@ -2333,23 +2377,26 @@ fn covering_standard(row: &[&AxisValue]) -> catalog::Standard {
     } else {
         0
     };
-    extensions.5 = KnobsExt {
+    KnobsExt {
         raw: [knobs, 0, 0, 0],
-    };
-    if takes(row, &reach_audit::PERSISTENT_CUT) {
-        extensions.8 = ChannelCutExt { raw: [7, 0] };
     }
-    extensions
 }
 
+/// The channel cut of a row that takes a persistent cut.
+const COVERING_PERSISTENT_CUT: ChannelCutExt = ChannelCutExt { raw: [7, 0] };
+
 /// The extensions of a dynamic row on the BLS12-381 VRF audit target: the
-/// row's partition on the mild defaults of every other field, on four nodes
-/// with one fault.
+/// row's partition, knobs and channel cut on the mild defaults of every other
+/// field, on four nodes with one fault.
 fn covering_vrf(row: &[&AxisValue]) -> catalog::VrfAudit {
     let mut extensions = <catalog::VrfAudit as ConfigTuple>::mild_default();
     extensions.0.containers = COVERING_VRF_CONTAINERS;
     extensions.1 = covering_term(row);
     extensions.2.partition = covering_partition(row);
+    extensions.5 = covering_knobs(row);
+    if takes(row, &reach_audit::PERSISTENT_CUT) {
+        extensions.8 = COVERING_PERSISTENT_CUT;
+    }
     extensions
 }
 

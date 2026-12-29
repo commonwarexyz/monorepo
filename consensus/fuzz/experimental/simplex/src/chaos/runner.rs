@@ -112,10 +112,11 @@ use commonware_consensus_fuzz_core::{
     channel_cut::{self, ChannelCutGate, ChannelCutPlan},
     clog, congestion, default_link,
     fault_budget::{self, Fault, FaultBudget},
-    fault_profile::{self, Admission, Admitted, Outer, ProfileRunner},
+    fault_profile::{self, Admission, Admitted, FaultFamily, Outer, ProfileRunner},
     gray_failure::{self, GrayController},
     hetero::WindowScale,
     journaled_votes,
+    mode_liveness::ElectorKind,
     progress::{self, HealMode},
     reach,
     rollback::{self, Controller, RollbackPlan},
@@ -162,10 +163,6 @@ const CHAOS_LIVENESS_WINDOW: Duration = Duration::from_secs(120);
 /// gets to emit any conflicting or invalid activity before the root future
 /// returns.
 pub(crate) const CHAOS_FINISH_SETTLE: Duration = CHAOS_STEP_TIMEOUT;
-/// Leader timeout of every chaos validator at the default knobs.
-pub(super) const CHAOS_LEADER_TIMEOUT: Duration = Duration::from_secs(1);
-/// Certification timeout of every chaos validator at the default knobs.
-pub(super) const CHAOS_CERTIFICATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The step timeout of an episode under `scale`: [`CHAOS_STEP_TIMEOUT`]
 /// stretched by the slowest engine ([`WindowScale::scale_window`]), or
@@ -731,6 +728,19 @@ pub(super) trait Crashes<P: Simplex> {
         relay: &Arc<relay::Relay<Sha256Digest, PublicKeyOf<P>>>,
         input: &commonware_consensus_fuzz_core::FuzzInput,
     );
+
+    /// A context on the storage of `mv`, which a storage fault plan reads and
+    /// changes while `mv` is down: a child of `context`, the episode's own,
+    /// when every validator's storage is the runtime's.
+    async fn storage(
+        &mut self,
+        mv: &ChaosValidator<P>,
+        context: &deterministic::Context,
+    ) -> deterministic::Context;
+
+    /// Ends the storage fault plan's use of the storage of `mv`, which is
+    /// down, after [`Self::storage`].
+    async fn release(&mut self, mv: &ChaosValidator<P>);
 }
 
 impl<P: Simplex> Crashes<P> for Tears<PublicKeyOf<P>> {
@@ -798,6 +808,16 @@ impl<P: Simplex> Crashes<P> for Tears<PublicKeyOf<P>> {
         )
         .await
     }
+
+    async fn storage(
+        &mut self,
+        _mv: &ChaosValidator<P>,
+        context: &deterministic::Context,
+    ) -> deterministic::Context {
+        context.child("storage")
+    }
+
+    async fn release(&mut self, _mv: &ChaosValidator<P>) {}
 }
 
 /// Durable restart: abort both handles (no-op after a crash), wait `downtime`,
@@ -1205,7 +1225,7 @@ fn run_with<P: Simplex>(
     steps: usize,
 ) -> String {
     pin_input(&mut input);
-    let (admitted, budget) = admit_profile(&mut input, steps);
+    let (admitted, budget) = admit_profile::<P>(&mut input, steps);
     fault_profile::run(admitted, budget, move || run_armed::<P>(input, steps))
 }
 
@@ -1226,15 +1246,21 @@ pub(super) fn checks_liveness(input: &FuzzInput) -> bool {
 /// deadline ([`runtime_deadline`]), and the budget checks safety only unless
 /// the episode checks liveness ([`checks_liveness`]). An admitted cut becomes
 /// the episode's static partition, which the network builder applies. Without
-/// an active profile it arms nothing.
-pub(crate) fn admit_profile(
+/// an active profile it arms nothing. A rollback stages the leader of a view
+/// that the elector schedules ([`rollback::leaders`]), which a dynamic elector
+/// of scheme `P` does not, so under one a rollback profile is the profile a
+/// runner without rollbacks applies in its place ([`ProfileRunner::Standard`]).
+pub(crate) fn admit_profile<P: Simplex>(
     input: &mut commonware_consensus_fuzz_core::FuzzInput,
     steps: usize,
 ) -> (Admitted, Option<FaultBudget>) {
     if !input.fault_profile.is_active() {
         return (Admitted::default(), None);
     }
-    let plan = input.fault_profile.on(ProfileRunner::Chaos);
+    let mut plan = input.fault_profile.on(ProfileRunner::Chaos);
+    if crate::elector_kind::<P>() == ElectorKind::Dynamic && plan.has(FaultFamily::Rollback) {
+        plan = plan.on(ProfileRunner::Standard);
+    }
     let n = input.configuration.n as usize;
     let gst = runtime_deadline(steps, input.window_scale());
     let mut budget = fault_profile::prepare_budget(n, 0, gst, checks_liveness(input));
@@ -1260,7 +1286,7 @@ pub(crate) fn admit_profile(
 /// the trigger wait, the wait for `L`'s vote and the wait for the others'
 /// progress, each at most [`STAGE_DEADLINE`], the plan's stage delay and
 /// downtime, and a crash and a restart.
-fn rollback_extra(plan: &RollbackPlan) -> Duration {
+pub(super) fn rollback_extra(plan: &RollbackPlan) -> Duration {
     STAGE_DEADLINE * 3
         + plan.stage_delay
         + plan.down
@@ -2437,7 +2463,12 @@ pub(super) mod tests {
 
     /// The storage plan of mode `mode` failing `ops` at 100 % on validator
     /// `victim` from step `step` on.
-    fn storage_plan(mode: StorageIoMode, ops: Ops, victim: usize, step: usize) -> StorageIoPlan {
+    pub(in crate::chaos) fn storage_plan(
+        mode: StorageIoMode,
+        ops: Ops,
+        victim: usize,
+        step: usize,
+    ) -> StorageIoPlan {
         StorageIoPlan {
             mode,
             ops,
@@ -2484,7 +2515,7 @@ pub(super) mod tests {
 
     /// The `(step, action, validator)` of every Kill, Start and Reload the
     /// drawn steps of an unfaulted episode enacted, from its decision log.
-    fn lifecycle(log: &[String]) -> Vec<(usize, &'static str, usize)> {
+    pub(in crate::chaos) fn lifecycle(log: &[String]) -> Vec<(usize, &'static str, usize)> {
         let mut actions = Vec::new();
         for line in log {
             let Some(rest) = line.strip_prefix("step=") else {
@@ -2513,7 +2544,7 @@ pub(super) mod tests {
     }
 
     /// The lines of `log` that start with `prefix`.
-    fn lines<'a>(log: &'a [String], prefix: &str) -> Vec<&'a String> {
+    pub(in crate::chaos) fn lines<'a>(log: &'a [String], prefix: &str) -> Vec<&'a String> {
         log.iter().filter(|line| line.starts_with(prefix)).collect()
     }
 

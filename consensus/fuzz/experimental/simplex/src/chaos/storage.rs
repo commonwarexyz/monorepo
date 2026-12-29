@@ -379,7 +379,9 @@ impl StorageFaults {
         crashes.kill(mv, context).await;
         self.end_incarnation(mv, rearm);
         if flip {
-            self.flip(mv, context).await;
+            let disk = crashes.storage(mv, context).await;
+            self.flip(mv, &disk).await;
+            crashes.release(mv).await;
         }
     }
 
@@ -497,7 +499,8 @@ impl StorageFaults {
             .controller
             .clone()
             .expect("a due plan has a controller");
-        let truth = read_raw_journal(context, mv.partition(), 0)
+        let disk = crashes.storage(mv, context).await;
+        let truth = read_raw_journal(&disk, mv.partition(), 0)
             .await
             .unwrap_or_else(|error| {
                 panic!(
@@ -506,6 +509,7 @@ impl StorageFaults {
                     mv.idx()
                 )
             });
+        crashes.release(mv).await;
         controller.begin_incarnation();
         controller.arm_once(RESTART_OPS, self.plan.rate);
         #[cfg(test)]
@@ -547,17 +551,18 @@ impl StorageFaults {
         self.judge_return(mv, &controller);
         crashes.kill(mv, context).await;
         controller.begin_incarnation();
+        let disk = crashes.storage(mv, context).await;
         #[cfg(test)]
         if seams::take(|plant| plant == seams::Plant::ReadbackLosesJournal).is_some() {
-            context
-                .remove(mv.partition(), None)
+            disk.remove(mv.partition(), None)
                 .await
                 .expect("the planted removal of the journal succeeds");
         }
         #[allow(unused_mut, reason = "planted into by tests")]
-        let mut after = read_raw_journal(context, mv.partition(), 1)
+        let mut after = read_raw_journal(&disk, mv.partition(), 1)
             .await
             .map_err(|error| format!("{error:?}"));
+        crashes.release(mv).await;
         #[cfg(test)]
         if seams::take(|plant| plant == seams::Plant::ReadbackFails).is_some() {
             after = Err("a planted read failure".to_string());
@@ -597,7 +602,8 @@ impl StorageFaults {
     }
 
     /// Flips one bit of a non-final page of one of the crashed victim `mv`'s
-    /// closed journal blobs and judges the journal's replay against the read
+    /// closed journal blobs, on `context`, a context on its storage
+    /// ([`Crashes::storage`]), and judges the journal's replay against the read
     /// before the flip ([`judge_journal_replay`]). The decision log records
     /// the replay's outcome: whether it failed or how many of the records
     /// held it kept, and whether the flipped section was the journal's last.
