@@ -2472,6 +2472,10 @@ pub(super) mod tests {
         // The floor retires key1 from reads, and it stays indexed until it is pruned.
         assert_eq!(db.get(&key1).await.unwrap(), None);
         assert_eq!(db.get(&key2).await.unwrap(), Some(v2));
+        assert_eq!(
+            db.get_many(&[key2, key1, key3, key2]).await.unwrap(),
+            [Some(v2), None, Some(v3), Some(v2)]
+        );
         assert_eq!(db.index.len(), 3);
 
         // Prune past the first Set (loc 1). With items_per_section=1, pruning to loc 2 removes

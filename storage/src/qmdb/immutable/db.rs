@@ -8,7 +8,9 @@ use crate::{
     },
     merkle::{Family, Location, Proof},
     qmdb::{
-        Error, chain,
+        Error,
+        candidate::{Candidate, fill},
+        chain,
         metrics::Metrics,
         operation::{Committable as _, Key, KeyConfig},
         sync::source,
@@ -296,18 +298,18 @@ where
         let _timer = self.metrics.get_many_timer();
         self.metrics.get_many_calls.inc();
         self.metrics.lookups_requested.inc_by(keys.len() as u64);
-        let mut candidates: Vec<(usize, u64)> = Vec::with_capacity(keys.len());
+        let mut candidates = Vec::with_capacity(keys.len());
         let mut results: Vec<Option<V::Value>> = vec![None; keys.len()];
 
         // Every location at or above `floor` whose translated key matches a requested key is a
-        // candidate for it, including collisions. They are read in one batch below, each location
-        // once, and resolved by comparing full keys.
+        // candidate for it, including collisions. Each location is read once and resolved
+        // by comparing full keys.
         for (key_idx, key) in keys.iter().enumerate() {
             for loc in self.index.get(key.borrow().as_ref()) {
                 if loc < *floor {
                     continue;
                 }
-                candidates.push((key_idx, loc));
+                Candidate::push(&mut candidates, key_idx, loc);
             }
         }
 
@@ -315,37 +317,24 @@ where
             return Ok(results);
         }
 
-        candidates.sort_unstable_by_key(|&(_, pos)| pos);
-
-        let same_pos = |a: &(usize, u64), b: &(usize, u64)| a.1 == b.1;
-        let mut positions: Vec<u64> = Vec::with_capacity(candidates.len());
-        positions.extend(candidates.chunk_by(same_pos).map(|group| group[0].1));
-
-        let ops = self.journal.read_many(&positions).await?;
-        assert_eq!(
-            ops.len(),
-            positions.len(),
-            "read_many returns one operation per position"
-        );
-
-        for (op, group) in ops.into_iter().zip(candidates.chunk_by(same_pos)) {
-            let Operation::Set(k, v) = op else {
-                unreachable!(
-                    "location does not reference set operation. loc={}",
-                    group[0].1
-                );
-            };
-            let mut pending = None;
-            for &(key_idx, _) in group {
-                if results[key_idx].is_some() || &k != keys[key_idx].borrow() {
-                    continue;
-                }
-                if let Some(prev) = pending.replace(key_idx) {
-                    results[prev] = Some(v.clone());
-                }
-            }
-            if let Some(last) = pending {
-                results[last] = Some(v);
+        Candidate::compact(&mut candidates);
+        let mut order = None;
+        for chunk in Candidate::chunks(&candidates, keys.len()) {
+            let ops = self.journal.read_many(chunk).await?;
+            assert_eq!(
+                ops.len(),
+                chunk.len(),
+                "read_many returns one operation per position"
+            );
+            for (op, candidate) in ops.into_iter().zip(chunk) {
+                let Operation::Set(k, v) = op else {
+                    unreachable!(
+                        "location does not reference set operation. loc={}",
+                        candidate.position
+                    );
+                };
+                let slots = candidate.slots(keys, &mut order, &k);
+                fill(slots, &mut results, v, core::convert::identity);
             }
         }
 

@@ -14,7 +14,7 @@ use crate::{
     merkle::{Family, Location, Proof},
     qmdb::{
         any::{
-            db::Db,
+            db::{Db, push_position},
             operation::{Operation, update},
             ordered::{Neighbors, find_next_key_ascending},
         },
@@ -1144,8 +1144,9 @@ where
         // location per key.
         let mut locations = Vec::with_capacity(mutations.len() * 3 / 2);
         if self.ancestors.is_empty() {
-            db.index
-                .get_many(mutations.keys(), |_, loc| locations.push(*loc));
+            db.index.get_many(mutations.keys(), |_, loc| {
+                push_position(&mut locations, *loc)
+            });
         } else {
             // Keys whose committed locations still matter, each with the one location (if any) to
             // leave out of its own, probed together below.
@@ -1156,7 +1157,7 @@ where
                     // A later put recreates the key, even if the index still holds an older write.
                     Some(DiffEntry::Deleted { .. }) => {}
                     Some(DiffEntry::Active { loc, .. }) => {
-                        locations.push(*loc);
+                        push_position(&mut locations, *loc);
                         if U::SIBLINGS && value.is_none() {
                             let size = db.log.size();
                             let replaced = if *loc < size {
@@ -1173,7 +1174,7 @@ where
             db.index
                 .get_many(probes.iter().map(|(key, _)| key), |idx, loc| {
                     if Some(*loc) != probes[idx].1 {
-                        locations.push(*loc);
+                        push_position(&mut locations, *loc);
                     }
                 });
         }
@@ -2656,7 +2657,7 @@ where
             let Some((iter, _)) = db.index.prev_translated_key(key.as_ref()) else {
                 continue;
             };
-            prev_locations.extend(iter.copied());
+            iter.for_each(|loc| push_position(&mut prev_locations, *loc));
         }
         prev_locations.sort();
         prev_locations.dedup();
@@ -2865,9 +2866,11 @@ where
         // batch leaves alone.
         let mut locations = Vec::new();
         for key in &evicted {
-            locations.extend(db.index.get(key.as_ref()).copied());
+            db.index
+                .get(key.as_ref())
+                .for_each(|loc| push_position(&mut locations, *loc));
             if let Some((bucket, _)) = db.index.prev_translated_key(key.as_ref()) {
-                locations.extend(bucket.copied());
+                bucket.for_each(|loc| push_position(&mut locations, *loc));
             }
         }
         locations.sort_unstable();
@@ -3466,6 +3469,37 @@ pub(crate) mod tests {
     type AnyOrdered = AnyOrderedOf<sha256::Digest>;
     type CurrentUnordered = CurrentUnorderedOf<sha256::Digest>;
     type CurrentOrdered = CurrentOrderedOf<sha256::Digest>;
+
+    #[test]
+    fn shared_bucket_bounds_existing_locations() {
+        deterministic::Runner::default().start(|context| async move {
+            // Every mutation probes the same set of live locations.
+            let config = fixed_db_config::<OneCap>("shared-locations");
+            let db = AnyOrdered::init(context, config, None).await.unwrap();
+            let keys: Vec<_> = (0..64).map(|i| colliding_digest(1, i)).collect();
+            let writes = |batch: UnmerkleizedBatch<_, _, _, _>| {
+                keys.iter()
+                    .fold(batch, |batch, &key| batch.write(key, Some(key)))
+            };
+            let seed = writes(db.new_batch())
+                .merkleize_with(&db, &mut Hold)
+                .await
+                .unwrap();
+            let db = db.apply_batch(seed).await.unwrap();
+
+            // Deduplication alone preserves the peak allocation in the vector's capacity.
+            let prepared = writes(db.new_batch()).prepare(&db).unwrap();
+            let locations = prepared
+                .merkleizer
+                .gather_existing_locations(&prepared.mutations, prepared.db);
+            assert_eq!(locations.len(), keys.len());
+            assert!(
+                locations.capacity() <= 4 * keys.len(),
+                "capacity={}",
+                locations.capacity()
+            );
+        });
+    }
 
     /// A tagged value that counts the clones of its original. A decoded value starts a new
     /// count.
