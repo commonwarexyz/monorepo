@@ -127,11 +127,9 @@ stability_scope!(BETA {
 
         /// Sends a message to a set of recipients.
         ///
-        /// # Offline Recipients
+        /// # Delivery
         ///
-        /// If a recipient is offline at the time a message is sent, the message
-        /// will be dropped. It is up to the application to handle retries (if
-        /// necessary).
+        /// Delivery is best effort. The application handles any retries.
         ///
         /// # Panics
         ///
@@ -183,11 +181,9 @@ stability_scope!(BETA {
         /// destructor must not call any sender, directly or indirectly, or wait for a send to
         /// finish.
         ///
-        /// # Offline Recipients
+        /// # Delivery
         ///
-        /// If a recipient is offline at the time a message is sent, the message
-        /// will be dropped. It is up to the application to handle retries (if
-        /// necessary).
+        /// Delivery is best effort. The application handles any retries.
         ///
         /// # Panics
         ///
@@ -212,6 +208,9 @@ stability_scope!(BETA {
         ) -> Result<Vec<Self::Name>, SendError>;
 
         /// Returns the recipients from [`Sender::try_send`] or an empty list on error.
+        ///
+        /// Senders can drop payloads while holding a lock. Payload destructors must not call
+        /// a sender, directly or indirectly, or wait for a send to finish.
         fn send(
             &mut self,
             recipients: Recipients<Self::Name>,

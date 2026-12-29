@@ -76,6 +76,16 @@ impl<S: Sender, V: Encode> WrappedSender<S, V> {
         message: V,
         priority: bool,
     ) -> Result<Vec<S::Name>, SendError> {
+        self.try_send_ref(recipients, &message, priority)
+    }
+
+    /// Encodes and sends a borrowed message. See [`Sender::try_send`].
+    pub fn try_send_ref(
+        &mut self,
+        recipients: Recipients<S::Name>,
+        message: &V,
+        priority: bool,
+    ) -> Result<Vec<S::Name>, SendError> {
         self.sender
             .try_send(recipients, message.encode_iobufs(), priority)
     }
