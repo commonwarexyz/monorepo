@@ -45,7 +45,9 @@ use commonware_consensus_fuzz_core::{
         self, FaultPhaseOutcome, HealMode, Phase, PipelineOutcome, PostGstPlan, ThreePhaseDriver,
         Watch,
     },
-    reach, setup_network_with_keys, simplex,
+    reach,
+    run_digest::RecordedRunner as _,
+    setup_network_with_keys, simplex,
     simplex_audit::{ActivityRecorder, summaries},
     spawn_filtered_validator_with_reporter_in,
     utils::{Action, BaselineTopology, Partition, link_peers, register_plain},
@@ -55,9 +57,9 @@ use commonware_p2p::{
     CheckedSender, LimitedSender, Recipients, Sender,
     simulated::{Config as NetworkConfig, Network},
 };
-use commonware_runtime::{
-    Clock, Handle, IoBuf, IoBufs, Runner, Spawner, Supervisor as _, deterministic,
-};
+#[cfg(test)]
+use commonware_runtime::Runner;
+use commonware_runtime::{Clock, Handle, IoBuf, IoBufs, Spawner, Supervisor as _, deterministic};
 use commonware_utils::{FuzzRng, NZUsize, sync::Mutex};
 use rand::{Rng as _, TryCryptoRng, TryRng};
 use std::{
@@ -492,7 +494,7 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
     let _sizes = input
         .sizes_enable
         .then(|| commonware_consensus_fuzz_core::sizes::arm(&tape));
-    deterministic::Runner::new(cfg).start(move |mut context| async move {
+    deterministic::Runner::new(cfg).start_recorded(move |mut context| async move {
         let started = context.current();
         let config = input.configuration;
         let n = config.n as usize;

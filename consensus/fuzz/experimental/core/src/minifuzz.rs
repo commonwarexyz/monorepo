@@ -34,22 +34,25 @@
 //!   (`MINIFUZZ_BRANCH = 0x` and 24 hex digits) and takes no `--seed` or
 //!   `--partition`. `--replay-file` runs the bytes of a file (at most
 //!   [`MAX_REPLAY_BYTES`]) through the target once and takes no search option.
-//! - `--determinism-every <N>` (default 0, off) runs every `N`-th input of a
-//!   search twice in a row in this process. When one of the two runs panics
-//!   and the other does not, the search fails with a panic message that starts
-//!   with [`DETERMINISM_MISMATCH`]; when both panic, it fails as the first run
-//!   did. The re-run does not count as an input. A target exposes no state of
-//!   its run, so the check compares only whether each run panicked.
+//! - `--determinism-every <N>` (default [`DEFAULT_DETERMINISM_EVERY`], 0 for
+//!   off) runs every `N`-th input of a search twice in a row in this process
+//!   and captures the run digests of each run ([`crate::run_digest`]): the
+//!   auditor digest of every deterministic runtime the run drives, in order.
+//!   When one of the two runs panics and the other does not, or both pass
+//!   with different digests, the search fails with a panic message that
+//!   starts with [`DETERMINISM_MISMATCH`]; when both panic, it fails as the
+//!   first run did. The re-run does not count as an input. For a target that
+//!   records no digest the check compares only whether each run panicked.
 //! - On a failure, `--crash-out` receives the bytes of the failing input, which
 //!   `--replay-file` and `cargo fuzz run` replay.
 //! - `--report-json` receives one JSON object on a pass and on a failure, with
 //!   the keys `target`, `status` (`"pass"` or `"fail"`), `iterations` (the inputs
 //!   the target ran), `elapsed_ms`, `seed` (`null` with `--reproduce` and
 //!   `--replay-file`), `branch` (the failure's token, else `null`), `crash_file`
-//!   (the `--crash-out` path when it was written, else `null`) and `error` (the
+//!   (the `--crash-out` path when it was written, else `null`), `error` (the
 //!   panic message on one line of at most [`MAX_ERROR_CHARS`] characters, else
-//!   `null`). With `--determinism-every` above 0 it ends with one more key,
-//!   `determinism_checks` (the inputs that ran twice).
+//!   `null`), `determinism_every` (the `N` of `--determinism-every`, 0 for
+//!   `--replay-file`) and `determinism_checks` (the inputs that ran twice).
 //!
 //! The runner checks both output paths before the search and writes each file
 //! through a new file of its own renamed over it: a link at the file or at its
@@ -63,12 +66,15 @@
 //! failure, [`EXIT_USAGE`] for a bad command line, an unknown target, or a file
 //! the runner cannot read or write.
 
-use crate::{reach::audit::MAX_FILE_BYTES, seed_gen::SeedTarget};
+use crate::{
+    reach::audit::MAX_FILE_BYTES,
+    run_digest::{self, panic_message},
+    seed_gen::SeedTarget,
+};
 use commonware_invariants::minifuzz::Builder;
 use rand::rngs::SysRng;
 use rand_core::TryRng as _;
 use std::{
-    any::Any,
     ffi::{OsStr, OsString},
     fmt::Write as _,
     fs,
@@ -105,9 +111,14 @@ pub const MAX_REPLAY_BYTES: u64 = MAX_FILE_BYTES;
 /// The command line.
 pub const USAGE: &str = "usage: minifuzz --list-targets [--all-targets]\n       minifuzz --target <name> [--budget <secs>] [--limit <N>] [--min-iterations <N>]\n                [--seed <u64>] [--partition <k>/<total>] [--reproduce <hex-branch>]\n                [--determinism-every <N>] [--replay-file <path>] [--crash-out <path>]\n                [--report-json <path>]\n";
 
+/// The `--determinism-every` of a search without the option: one input in
+/// this many runs twice.
+pub const DEFAULT_DETERMINISM_EVERY: u64 = 50;
+
 /// The start of the panic message of an input whose two runs disagree on
-/// whether it panics (`--determinism-every`).
-pub const DETERMINISM_MISMATCH: &str = "determinism mismatch";
+/// whether it panics or, when both pass, on their run digests
+/// (`--determinism-every`).
+pub use crate::run_digest::DETERMINISM_MISMATCH;
 
 /// Name endings of the targets that add happens-before or state-coverage
 /// feedback to a libFuzzer target, which a search without coverage feedback
@@ -359,15 +370,6 @@ struct Outcome {
     determinism_checks: u64,
 }
 
-/// The message of a panic `payload`, as `minifuzz` reads it.
-fn panic_message(payload: &(dyn Any + Send)) -> String {
-    payload
-        .downcast_ref::<String>()
-        .cloned()
-        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
-        .unwrap_or_else(|| "<not displayable>".to_string())
-}
-
 /// The branch token of `minifuzz`'s failure `message`.
 fn branch_token(message: &str) -> Option<String> {
     let (_, rest) = message.split_once(BRANCH_KEY)?;
@@ -391,25 +393,6 @@ fn error_line(message: &str) -> String {
         .collect()
 }
 
-/// Runs `bytes` through `target` twice. Panics as the first run did when both
-/// panic, and with a [`DETERMINISM_MISMATCH`] message when only one does.
-fn run_twice(target: &SeedTarget, bytes: &[u8]) {
-    let first = panic::catch_unwind(AssertUnwindSafe(|| (target.execute)(bytes)));
-    let second = panic::catch_unwind(AssertUnwindSafe(|| (target.execute)(bytes)));
-    match (first, second) {
-        (Ok(()), Ok(())) => {}
-        (Err(payload), Err(_)) => panic::resume_unwind(payload),
-        (Ok(()), Err(payload)) => panic!(
-            "{DETERMINISM_MISMATCH}: the input passed, then panicked when it ran again: {}",
-            panic_message(&*payload)
-        ),
-        (Err(payload), Ok(())) => panic!(
-            "{DETERMINISM_MISMATCH}: the input panicked, then passed when it ran again: {}",
-            panic_message(&*payload)
-        ),
-    }
-}
-
 /// Searches `target` with `builder`, running every `determinism_every`-th
 /// input twice (none for 0).
 fn search(target: &SeedTarget, builder: Builder, determinism_every: u64) -> Outcome {
@@ -429,7 +412,7 @@ fn search(target: &SeedTarget, builder: Builder, determinism_every: u64) -> Outc
             iterations += 1;
             if determinism_every > 0 && iterations.is_multiple_of(determinism_every) {
                 determinism_checks += 1;
-                run_twice(target, bytes);
+                run_digest::run_twice(|| (target.execute)(bytes));
             } else {
                 (target.execute)(bytes);
             }
@@ -607,32 +590,28 @@ fn json_or_null(value: Option<&str>) -> String {
 }
 
 /// The report of a run as one JSON object, with its keys in a fixed order;
-/// `determinism_checks` ends it only when `determinism` is set.
+/// `determinism_every` is the `--determinism-every` of the run.
 fn report(
     target: &str,
     outcome: &Outcome,
     elapsed: Duration,
     seed: Option<u64>,
     crash_file: Option<&str>,
-    determinism: bool,
+    determinism_every: u64,
 ) -> String {
     let failure = outcome.failure.as_ref();
     let status = if failure.is_some() { "fail" } else { "pass" };
     let seed = seed.map_or_else(|| "null".to_string(), |seed| seed.to_string());
     let error = failure.map(|failure| error_line(&failure.message));
-    let checks = if determinism {
-        format!(",\"determinism_checks\":{}", outcome.determinism_checks)
-    } else {
-        String::new()
-    };
     format!(
-        "{{\"target\":{},\"status\":\"{status}\",\"iterations\":{},\"elapsed_ms\":{},\"seed\":{seed},\"branch\":{},\"crash_file\":{},\"error\":{}{checks}}}\n",
+        "{{\"target\":{},\"status\":\"{status}\",\"iterations\":{},\"elapsed_ms\":{},\"seed\":{seed},\"branch\":{},\"crash_file\":{},\"error\":{},\"determinism_every\":{determinism_every},\"determinism_checks\":{}}}\n",
         json_string(target),
         outcome.iterations,
         u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         json_or_null(failure.and_then(|failure| failure.branch.as_deref())),
         json_or_null(crash_file),
         json_or_null(error.as_deref()),
+        outcome.determinism_checks,
     )
 }
 
@@ -719,7 +698,14 @@ fn run_with(
         }
     }
 
-    let determinism_every = options.determinism_every.unwrap_or(0);
+    // A replay runs its one input once.
+    let determinism_every = if options.replay_file.is_some() {
+        0
+    } else {
+        options
+            .determinism_every
+            .unwrap_or(DEFAULT_DETERMINISM_EVERY)
+    };
     let start = Instant::now();
     let (outcome, seed) = if let Some(file) = &options.replay_file {
         match read_bounded(file) {
@@ -788,14 +774,7 @@ fn run_with(
         }
     }
     if let Some(file) = &options.report_json {
-        let json = report(
-            name,
-            &outcome,
-            elapsed,
-            seed,
-            crash_file,
-            determinism_every > 0,
-        );
+        let json = report(name, &outcome, elapsed, seed, crash_file, determinism_every);
         if let Err(error) = write_output(file, json.as_bytes()) {
             let _ = writeln!(err, "minifuzz: {}: {error}", file.display());
             code = EXIT_USAGE;
@@ -850,7 +829,9 @@ pub fn main(targets: &[SeedTarget]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::seed_gen::SeedSummary;
+    use crate::{run_digest::RecordedRunner as _, seed_gen::SeedSummary};
+    use commonware_runtime::{Spawner as _, Supervisor as _, deterministic};
+    use commonware_utils::FuzzRng;
     use std::cell::{Cell, RefCell};
 
     const MIN_BYTES: usize = 64;
@@ -899,6 +880,44 @@ mod tests {
             !bytes.last().is_some_and(|b| b % 4 == 0),
             "planted failure\nsecond line"
         );
+    }
+
+    /// Records one run digest of its input.
+    fn digests_input(bytes: &[u8]) {
+        record(bytes);
+        run_digest::record(|| format!("{bytes:02x?}"));
+    }
+
+    /// Planted state that leaks from one run into the next without a panic:
+    /// records one run digest that counts the earlier calls on this thread.
+    fn digests_calls(bytes: &[u8]) {
+        record(bytes);
+        let call = CALLS.with(|calls| calls.replace(calls.get() + 1));
+        run_digest::record(|| format!("call {call}"));
+    }
+
+    /// Runs one deterministic runtime seeded by the input and records its
+    /// digest. With `leak`, every second call on this thread spawns one more
+    /// task, so the runtime's events depend on an earlier run.
+    fn runtime(bytes: &[u8], leak: bool) {
+        record(bytes);
+        let call = CALLS.with(|calls| calls.replace(calls.get() + 1));
+        let planted = leak && !call.is_multiple_of(2);
+        let config = deterministic::Config::new().with_rng(FuzzRng::new(bytes.to_vec()));
+        deterministic::Runner::new(config).start_recorded(move |context| async move {
+            context.child("work").spawn(|_| async {}).await.unwrap();
+            if planted {
+                context.child("planted").spawn(|_| async {}).await.unwrap();
+            }
+        });
+    }
+
+    fn runtime_healthy(bytes: &[u8]) {
+        runtime(bytes, false);
+    }
+
+    fn runtime_leaks(bytes: &[u8]) {
+        runtime(bytes, true);
     }
 
     fn no_seeds(_: usize) -> Vec<Vec<u8>> {
@@ -1271,7 +1290,9 @@ mod tests {
         let report = fs::read_to_string(&json).unwrap();
         let iterations: u64 = field(&report, "iterations").parse().unwrap();
         assert!(iterations >= 3, "{report}");
-        assert_eq!(take_count(), iterations);
+        let checks: u64 = field(&report, "determinism_checks").parse().unwrap();
+        assert_eq!(checks, iterations / DEFAULT_DETERMINISM_EVERY, "{report}");
+        assert_eq!(take_count(), iterations + checks);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1307,10 +1328,9 @@ mod tests {
         let bytes = fs::read(&crash).unwrap();
         assert!((MIN_BYTES..=MAX_BYTES).contains(&bytes.len()));
         assert_eq!(bytes.last().map(|b| b % 4), Some(0));
-        assert_eq!(
-            field(&report, "iterations").parse::<usize>().unwrap(),
-            take_lengths().len()
-        );
+        let iterations: usize = field(&report, "iterations").parse().unwrap();
+        let checks: usize = field(&report, "determinism_checks").parse().unwrap();
+        assert_eq!(iterations + checks, take_lengths().len(), "{report}");
 
         let again = dir.join("again.json");
         let (code, _, _) = cli(&[
@@ -1403,6 +1423,8 @@ mod tests {
             assert_eq!(field(&report, "status"), "\"pass\"");
             assert_eq!(field(&report, "iterations"), "1");
             assert_eq!(field(&report, "seed"), "null");
+            assert_eq!(field(&report, "determinism_every"), "0");
+            assert_eq!(field(&report, "determinism_checks"), "0");
         }
         fs::write(&input, vec![1u8; MAX_REPLAY_BYTES as usize + 1]).unwrap();
         let missing = dir.join("missing.bin");
@@ -1606,18 +1628,26 @@ mod tests {
         }
     }
 
-    /// Without the option, or with 0, a run reports no determinism key and
-    /// its log line ends at the elapsed time.
+    /// Without `--determinism-every` one input in
+    /// [`DEFAULT_DETERMINISM_EVERY`] runs twice; with `--determinism-every 0`
+    /// none does. The report names the rate and the checks
+    /// either way, and the log line counts the checks only when the rate is
+    /// above 0.
     #[test]
-    fn determinism_checks_are_off_by_default() {
-        let dir = scratch("determinism-off");
+    fn determinism_checks_sample_inputs_by_default() {
+        let dir = scratch("determinism-default");
         let json = dir.join("report.json");
-        for extra in [&[][..], &["--determinism-every", "0"]] {
+        let limit = 2 * DEFAULT_DETERMINISM_EVERY;
+        let limit_arg = limit.to_string();
+        for (extra, every, checks) in [
+            (&[][..], DEFAULT_DETERMINISM_EVERY, 2),
+            (&["--determinism-every", "0"], 0, 0),
+        ] {
             let mut args = vec![
                 "--target",
                 "passes",
                 "--limit",
-                "10",
+                &limit_arg,
                 "--seed",
                 "7",
                 "--report-json",
@@ -1626,18 +1656,25 @@ mod tests {
             args.extend_from_slice(extra);
             let (code, _, err) = cli(&args);
             assert_eq!(code, EXIT_OK, "{extra:?}: {err}");
-            assert_eq!(take_lengths().len(), 10, "{extra:?}");
+            assert_eq!(take_lengths().len() as u64, limit + checks, "{extra:?}");
             let report = fs::read_to_string(&json).unwrap();
+            assert_eq!(field(&report, "iterations"), limit_arg, "{report}");
             assert!(
-                report.ends_with(",\"error\":null}\n"),
+                report.ends_with(&format!(
+                    ",\"error\":null,\"determinism_every\":{every},\"determinism_checks\":{checks}}}\n"
+                )),
                 "{extra:?}: {report}"
             );
-            assert!(!report.contains("determinism"), "{extra:?}: {report}");
             assert!(
-                err.contains("minifuzz: passes: pass, 10 inputs in "),
+                err.contains(&format!("minifuzz: passes: pass, {limit} inputs in ")),
                 "{err}"
             );
-            assert!(err.ends_with(" ms\n"), "{extra:?}: {err}");
+            let end = if every > 0 {
+                format!(" ms, {checks} of them run twice\n")
+            } else {
+                " ms\n".to_string()
+            };
+            assert!(err.ends_with(&end), "{extra:?}: {err}");
         }
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1669,7 +1706,10 @@ mod tests {
         let report = fs::read_to_string(&json).unwrap();
         assert_eq!(field(&report, "iterations"), "10");
         assert_eq!(field(&report, "determinism_checks"), "3");
-        assert!(report.ends_with(",\"determinism_checks\":3}\n"), "{report}");
+        assert!(
+            report.ends_with(",\"determinism_every\":3,\"determinism_checks\":3}\n"),
+            "{report}"
+        );
         assert!(err.contains("pass, 10 inputs in "), "{err}");
         assert!(err.ends_with(" ms, 3 of them run twice\n"), "{err}");
         fs::remove_dir_all(dir).unwrap();
@@ -1847,6 +1887,107 @@ mod tests {
             field(&report, "determinism_checks"),
             field(&report, "iterations")
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two passing runs of one input that record different run digests fail
+    /// the check. A target whose
+    /// digests depend only on its input passes, and without the check the
+    /// leaking target passes too.
+    #[test]
+    fn a_determinism_check_compares_the_run_digests() {
+        let dir = scratch("determinism-digests");
+        let json = dir.join("report.json");
+        let targets = [
+            target("digests_input", digests_input),
+            target("digests_calls", digests_calls),
+        ];
+        let run = |name: &str, every: &str| {
+            cli_over(
+                &targets,
+                &[
+                    "--target",
+                    name,
+                    "--limit",
+                    "5",
+                    "--seed",
+                    "7",
+                    "--determinism-every",
+                    every,
+                    "--report-json",
+                    arg(&json),
+                ],
+            )
+        };
+        let (code, _, err) = run("digests_input", "1");
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert_eq!(take_lengths().len(), 10);
+        let report = fs::read_to_string(&json).unwrap();
+        assert_eq!(field(&report, "determinism_checks"), "5", "{report}");
+
+        let (code, _, err) = run("digests_calls", "1");
+        assert_eq!(code, EXIT_FAILURE, "{err}");
+        assert_eq!(take_lengths().len(), 2);
+        let report = fs::read_to_string(&json).unwrap();
+        assert!(
+            field(&report, "error")
+                .starts_with(&format!("\"{DETERMINISM_MISMATCH}: run digests differed: ")),
+            "{report}"
+        );
+        assert_eq!(field(&report, "iterations"), "1", "{report}");
+        assert_eq!(field(&report, "determinism_checks"), "1", "{report}");
+
+        let (code, _, err) = run("digests_calls", "0");
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert_eq!(take_lengths().len(), 5);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Planted nondeterminism in a deterministic runtime: a target that spawns
+    /// one more task on every second run changes its run digest without a
+    /// panic and fails the check. The same target without the planted task
+    /// records one digest per run and passes.
+    #[test]
+    fn a_determinism_check_catches_a_runtime_that_depends_on_an_earlier_run() {
+        let dir = scratch("determinism-runtime");
+        let json = dir.join("report.json");
+        let targets = [
+            target("runtime_healthy", runtime_healthy),
+            target("runtime_leaks", runtime_leaks),
+        ];
+        let ((), digests) = run_digest::capture(|| runtime_healthy(&[1; MIN_BYTES]));
+        assert_eq!(digests.len(), 1, "{digests:?}");
+        take_lengths();
+        for (name, code) in [
+            ("runtime_healthy", EXIT_OK),
+            ("runtime_leaks", EXIT_FAILURE),
+        ] {
+            let (found, _, err) = cli_over(
+                &targets,
+                &[
+                    "--target",
+                    name,
+                    "--limit",
+                    "3",
+                    "--seed",
+                    "7",
+                    "--determinism-every",
+                    "1",
+                    "--report-json",
+                    arg(&json),
+                ],
+            );
+            assert_eq!(found, code, "{name}: {err}");
+            let report = fs::read_to_string(&json).unwrap();
+            if code == EXIT_FAILURE {
+                assert!(
+                    field(&report, "error").starts_with(&format!("\"{DETERMINISM_MISMATCH}: ")),
+                    "{report}"
+                );
+            } else {
+                assert_eq!(field(&report, "determinism_checks"), "3", "{report}");
+            }
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

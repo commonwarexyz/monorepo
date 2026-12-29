@@ -65,7 +65,9 @@ use commonware_consensus_fuzz_core::{
     byzantine::Counting,
     clog,
     progress::Watch,
-    reach, sample_optimistic_views, setup_network,
+    reach,
+    run_digest::RecordedRunner as _,
+    sample_optimistic_views, setup_network,
     simplex::{Simplex, SimplexEd25519},
     simplex_audit::{ActivityRecorder, summaries},
     start_validator_engine,
@@ -79,7 +81,7 @@ use commonware_p2p::{
     simulated::Link,
 };
 use commonware_parallel::Sequential;
-use commonware_runtime::{Clock, IoBuf, Metrics, Runner, Spawner, Supervisor as _, deterministic};
+use commonware_runtime::{Clock, IoBuf, Metrics, Spawner, Supervisor as _, deterministic};
 use commonware_utils::{NZU32, SystemTimeExt as _, TestRng, probability, sync::Mutex};
 use rand::{Rng, RngExt as _};
 use std::{
@@ -1637,7 +1639,7 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Outcome {
         term_length: input.term_length,
         optimistic_views: input.optimistic_views,
     };
-    deterministic::Runner::new(cfg).start(move |mut context| async move {
+    deterministic::Runner::new(cfg).start_recorded(move |mut context| async move {
         let started = context.current();
         let config = base.configuration;
         let (mut oracle, participants, schemes, mut registrations) =

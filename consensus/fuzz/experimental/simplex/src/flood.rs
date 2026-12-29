@@ -42,6 +42,7 @@ use commonware_consensus_fuzz_core::{
     byzantine::Counting,
     clog, fuzz_mailbox_size,
     progress::Watch,
+    run_digest::RecordedRunner as _,
     sample_optimistic_views, setup_network,
     simplex::Simplex,
     simplex_audit::{ActivityRecorder, Event, summaries},
@@ -52,7 +53,7 @@ use commonware_consensus_fuzz_core::{
 };
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_p2p::{CheckedSender, LimitedSender, Receiver, Recipients};
-use commonware_runtime::{Clock, IoBuf, Metrics, Runner, Spawner, Supervisor as _, deterministic};
+use commonware_runtime::{Clock, IoBuf, Metrics, Spawner, Supervisor as _, deterministic};
 use commonware_utils::{FuzzRng, NZU32, SystemTimeExt as _, sync::Mutex};
 use rand::{Rng, RngExt as _, TryCryptoRng, TryRng};
 use std::{
@@ -823,7 +824,7 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Report {
     let required = input.required_containers;
     let bursts = input.bursts;
     let _sizes = commonware_consensus_fuzz_core::sizes::arm(&input.raw_bytes);
-    deterministic::Runner::new(cfg).start(move |mut context| async move {
+    deterministic::Runner::new(cfg).start_recorded(move |mut context| async move {
         let started = context.current();
         let config = base.configuration;
         let (oracle, participants, schemes, mut registrations) =

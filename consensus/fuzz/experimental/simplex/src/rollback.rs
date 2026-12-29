@@ -50,12 +50,13 @@ use commonware_consensus_fuzz_core::{
     draw_lookahead_and_handoff, fault_log, fuzz_mailbox_size, print_fuzz_input,
     progress::{self, HealMode, Phase, TargetPolicy},
     rollback::{self, Controller, Roles, RollbackInput, RollbackPlan, Sighting},
+    run_digest::RecordedRunner as _,
     setup_network,
     simplex::Simplex,
     utils::Partition,
     yielding_sync,
 };
-use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic};
+use commonware_runtime::{Clock as _, Supervisor as _, deterministic};
 use commonware_utils::FuzzRng;
 use rand::RngExt as _;
 use std::{
@@ -256,7 +257,7 @@ pub(crate) fn run_once<P: Simplex>(input: FuzzInput) -> String {
             .with_rng(FuzzRng::new(input.runtime_tape().to_vec()))
             .with_timeout(Some(budget + progress::DEADLINE_MARGIN)),
     );
-    executor.start(|mut context| async move {
+    executor.start_recorded(|mut context| async move {
         let (mut oracle, participants, schemes, mut registrations) =
             setup_network::<P>(&mut context, &input).await;
         let relay = Arc::new(relay::Relay::new());

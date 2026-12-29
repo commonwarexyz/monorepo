@@ -22,8 +22,9 @@
 //! `floor not updated, at or below existing` (a replayed or superseded floor
 //! update), all under the target `commonware_consensus::simplex::marshal::core::actor`.
 
+use commonware_consensus_fuzz_core::run_digest::RecordedRunner as _;
 use commonware_runtime::{
-    Runner,
+    deterministic,
     telemetry::traces::collector::{CollectingLayer, RecordedEvent, TraceStorage},
 };
 use tracing::{Dispatch, Level, dispatcher, level_filters::LevelFilter};
@@ -194,14 +195,18 @@ pub(crate) fn run_checked<T>(profile: TraceProfile, run: impl FnOnce() -> T) -> 
     output
 }
 
-/// Starts `executor` on `f` under [`run_checked`].
-pub(crate) fn start<R, F, Fut>(profile: TraceProfile, executor: R, f: F) -> Fut::Output
+/// Starts `executor` on `f` under [`run_checked`] and records the run's
+/// digest (`commonware_consensus_fuzz_core::run_digest`).
+pub(crate) fn start<F, Fut>(
+    profile: TraceProfile,
+    executor: deterministic::Runner,
+    f: F,
+) -> Fut::Output
 where
-    R: Runner,
-    F: FnOnce(R::Context) -> Fut,
+    F: FnOnce(deterministic::Context) -> Fut,
     Fut: Future,
 {
-    run_checked(profile, || executor.start(f))
+    run_checked(profile, || executor.start_recorded(f))
 }
 
 #[cfg(test)]

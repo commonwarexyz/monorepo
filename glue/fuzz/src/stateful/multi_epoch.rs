@@ -54,6 +54,7 @@ use super::{
     liveness::{self, HealMode, HealNetwork, Phase, TargetPolicy, WaitResult},
     marshal::{Marshal, Standard},
     net_faults::{self, NetFaults, NetFaultsReport},
+    run_digest::RecordedRunner as _,
     runner::{self, CorrectEngine, NodeConfig, Reportable, RestartEvent, RunReport},
     stack::{PipelineConfig, SimplexConfig, start_simplex},
     storage_io, trace_oracle, yielding_sync,
@@ -78,8 +79,10 @@ use commonware_p2p::{
     utils::mux::{Builder as _, Muxer},
 };
 use commonware_parallel::Sequential;
+#[cfg(test)]
+use commonware_runtime::Runner as _;
 use commonware_runtime::{
-    Clock as _, Metrics as _, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    Clock as _, Metrics as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
     telemetry::traces::collector::TraceStorage,
 };
 use commonware_utils::{
@@ -919,7 +922,7 @@ fn execute(input: StatefulMultiEpochFuzzInput) -> (RunReport, Measured) {
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     let _sizes = super::sizes::arm(&entropy);
     trace_oracle::run_with_oracle(|trace| {
-        deterministic::Runner::new(config).start(|context| {
+        deterministic::Runner::new(config).start_recorded(|context| {
             run(
                 context, input, events, restarted, pipeline, settings, mode, trace,
             )

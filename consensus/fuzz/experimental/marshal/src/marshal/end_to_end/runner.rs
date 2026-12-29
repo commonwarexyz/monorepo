@@ -150,6 +150,7 @@ use commonware_consensus_fuzz_core::{
         self, FaultPhaseOutcome, HealMode, Phase, PipelineOutcome, PostGstPlan, TargetPolicy,
     },
     reach,
+    run_digest::RecordedRunner as _,
     simplex::Simplex,
     sizes, slow, start_disrupter_with_epoch, state_bounds,
     strategy::StrategyChoice,
@@ -778,7 +779,7 @@ where
 {
     if hosts {
         trace_oracle::run_checked(profile, || {
-            executor.orchestrate(|world| {
+            executor.orchestrate_recorded(|world| {
                 let context = world.host(SIMULATOR).context();
                 run(context, Some(world))
             })

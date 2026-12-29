@@ -706,9 +706,14 @@ fn run_inner<P: Simplex>(input: FuzzInput, plant: Plant, observe: bool) -> (Repo
             .with_rng(rng)
             .with_timeout(Some(runtime_deadline(yielding_sync::turns()))),
     );
-    torn_crash::run(executor, |context, carry| {
+    let (output, auditor) = torn_crash::run(executor, |context, carry| {
         blackout_phase::<P>(context, input.clone(), plant, observe, carry)
-    })
+    });
+    // The last runtime has ended, its task teardown included.
+    if let Some(auditor) = auditor {
+        commonware_consensus_fuzz_core::run_digest::record(|| auditor.state());
+    }
+    output
 }
 
 /// Brings `clock` up to every finalization the `live` reporters recorded. A monitor holds
@@ -728,14 +733,16 @@ fn settle_frontier<P: Simplex>(
 }
 
 /// One runtime of a blackout run: the whole run, or the part before or after the runtime
-/// crash.
+/// crash. While a run digest capture is open
+/// (`commonware_consensus_fuzz_core::run_digest`), the last one returns its auditor with the
+/// output, for the digest after the runtime ends.
 async fn blackout_phase<P: Simplex>(
     mut context: deterministic::Context,
     input: FuzzInput,
     plant: Plant,
     observe: bool,
     carry: Option<BlackoutCarry<P>>,
-) -> Phase<BlackoutCarry<P>, (Report, Vec<Observed>)> {
+) -> Phase<BlackoutCarry<P>, ((Report, Vec<Observed>), Option<Arc<deterministic::Auditor>>)> {
     let base = base_input(input.raw_bytes.clone());
     let live = live_validators(input.absent);
     let term_length = P::effective_term_length(base.term_length);
@@ -1350,7 +1357,9 @@ async fn blackout_phase<P: Simplex>(
         full_restart_after_nullify,
         slots_exhausted,
     };
-    Phase::Done((report, recorder.events))
+    let auditor =
+        commonware_consensus_fuzz_core::run_digest::capturing().then(|| context.auditor());
+    Phase::Done(((report, recorder.events), auditor))
 }
 
 /// Restarts `mv` as [`restart_durable`] does, but on an empty partition, for

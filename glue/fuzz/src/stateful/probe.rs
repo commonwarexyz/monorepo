@@ -43,6 +43,7 @@ use super::{
     input::{ProbeEvent, StatefulProbeFuzzInput},
     marshal::Standard as StandardMarshal,
     observe::{Acking, Observed, ObservedBlocker, Witness, certify, inject, prefix},
+    run_digest::RecordedRunner as _,
     runner::{self, Reportable},
     stack::{TEST_QUOTA, archive_config},
 };
@@ -74,9 +75,7 @@ use commonware_p2p::{
     simulated::{Config as NetworkConfig, Link, Network as SimulatedNetwork, Oracle, Sender},
 };
 use commonware_parallel::Sequential;
-use commonware_runtime::{
-    Clock, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
-};
+use commonware_runtime::{Clock, Supervisor as _, buffer::paged::CacheRef, deterministic};
 use commonware_storage::archive::prunable;
 use commonware_utils::{
     Faults, FuzzRng, N3f1, NZDuration, NZU64, NZUsize,
@@ -169,7 +168,7 @@ pub fn fuzz_stateful_probe(input: StatefulProbeFuzzInput) {
 /// A run is fully determined by its input bytes.
 pub fn run_stateful_probe(input: StatefulProbeFuzzInput) -> ProbeReport {
     let config = deterministic::Config::new().with_rng(FuzzRng::new(input.raw_bytes.clone()));
-    deterministic::Runner::new(config).start(|context| run(context, input))
+    deterministic::Runner::new(config).start_recorded(|context| run(context, input))
 }
 
 /// Why a probe run stopped.
