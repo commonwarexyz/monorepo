@@ -3,7 +3,6 @@ use crate::{
     consensus::{self, EpochConfig},
     engine::{ConsensusDomains, MAX_PARAM_BYTES, private as engine_private},
     rs::{self, DIGEST_LEN},
-    simd::chains::{self, ChainJob, MAX_N},
 };
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
@@ -16,6 +15,7 @@ use commonware_cryptography::{Digest, Hasher, SecretHasher};
 use commonware_cryptography_blake3::{Hasher as Blake3Hasher, keyed_hash as blake3_keyed_hash};
 use commonware_cryptography_keccak::{Permute as KeccakPermute, WORDS as KECCAK_WORDS, shake256};
 use commonware_cryptography_sha2::sha256;
+use commonware_cryptography_wots_c::chains::{self, ChainJob, MAX_N};
 use commonware_formatting::Hex;
 use commonware_simd::{Neon, Operation, Simd, X86V4C, dispatch};
 use commonware_utils::{Array, Span, sequence::FixedBytes};
@@ -223,8 +223,8 @@ pub(crate) fn encode_positions(d: usize, symbols: &[u8], out: &mut [u16]) {
 
 pub(crate) mod private {
     use super::{ChainJob, DIGEST_LEN, HashFamily, Variant};
-    use crate::simd::chains::MAX_N;
     use commonware_cryptography::{Hasher as _, SecretHasher as _};
+    use commonware_cryptography_wots_c::chains::MAX_N;
     use zeroize::Zeroizing;
 
     pub trait HashSuite: HashFamily {

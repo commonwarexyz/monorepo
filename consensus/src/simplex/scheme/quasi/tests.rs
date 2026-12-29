@@ -2,10 +2,10 @@ use super::*;
 use crate::{
     Reporter,
     simplex::{
-        scheme::reporter::AttributableReporter,
+        scheme::{Namespace, reporter::AttributableReporter},
         types::{
             Activity, ConflictingNotarize, Finalization, Finalize, Notarization, Notarize,
-            Nullification, Nullify, Proposal, Vote,
+            Nullification, Nullify, Proposal, Subject, Vote,
         },
     },
     types::{Round, View},
@@ -35,7 +35,7 @@ use commonware_cryptography_quasi::{
 };
 use commonware_cryptography_slh_dsa::{PrivateKey, SlhDsaSha2_128s};
 use commonware_parallel::Sequential;
-use commonware_utils::{TestRng, non_empty, test_rng};
+use commonware_utils::{N3f1, TestRng, non_empty, test_rng};
 use core::{marker::PhantomData, num::NonZeroU32};
 use rand_core::Rng as _;
 use rstest::rstest;

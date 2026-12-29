@@ -78,11 +78,10 @@
 //! ```
 
 use crate::{
-    QuorumVariant, TreeLayout,
+    QuorumVariant,
     engine::{MAX_PARAM_BYTES, private::ConsensusEngine as _},
     rs::DIGEST_LEN,
     scheme::{Label, SEED_LEN, Variant},
-    simd::chains::MAX_N,
 };
 #[cfg(not(feature = "std"))]
 use alloc::{
@@ -98,25 +97,30 @@ use commonware_codec::{
     varint::{MAX_U64_VARINT_SIZE, UInt},
 };
 use commonware_cryptography::{
-    Digest, Hasher, PublicKey as IdentityPublicKey, Secret, Signer as IdentitySigner,
+    Hasher, PublicKey as IdentityPublicKey, Signer as IdentitySigner,
     certificate::{
         AssemblyError, Attestation, Attester, Namespace, Signers, Subject, Verification,
     },
 };
+use commonware_cryptography_wots_c::{
+    chains::MAX_N,
+    merkle::{
+        self, ChunkMajorCore, EpochKeyEngine, EpochTreeCore, SignerStateCore, SuperTreeDomains,
+        max_chunk_major_proof_hashes as max_proof_hashes, slots_per_root,
+    },
+};
+pub use commonware_cryptography_wots_c::{
+    consensus::EpochConfig,
+    merkle::{ChunkSignerProof as SignerProof, EpochCommitment},
+};
 use commonware_parallel::Strategy;
-#[cfg(feature = "std")]
-use commonware_utils::sync::Mutex;
 use commonware_utils::{
     Faults, N3f1, Participant,
     bitmap::BitMap,
     iter::NonEmpty,
     ordered::{BiMap, Quorum, Set},
 };
-#[cfg(not(feature = "std"))]
-use core::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
-use core::{
-    fmt::Debug, hash::Hash, marker::PhantomData, mem::size_of, num::NonZeroU32, ops::Range,
-};
+use core::{fmt::Debug, hash::Hash, marker::PhantomData, num::NonZeroU32, ops::Range};
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
 use std::{
@@ -179,110 +183,71 @@ fn statement_digest<V: QuorumVariant, E: EpochConfig>(
     out
 }
 
-/// Limit temporary chain storage per worker while deriving leaves.
-const KEYGEN_LEAF_CHUNK: usize = 512;
-
-/// Leaves prepared in one step for cached subtrees when `SUBTREE_HEIGHT > 0`.
-#[cfg(feature = "std")]
-const NEXT_SUBTREE_STEP_BATCH: usize = 8;
-
-/// Dimensions of a complete epoch tree. Both the slot count and the number of roots are powers of
-/// two.
-pub trait EpochConfig:
-    Copy + Debug + Default + Hash + Ord + Send + Sync + 'static + sealed::SealedEpoch
-{
-    /// Total number of one-time signing slots covered by one epoch tree (power of two).
-    const SLOTS: usize;
-
-    /// Number of Merkle subtree roots published per validator (power of two, `<= SLOTS`).
-    const NUM_ROOTS: usize;
-
-    /// Height of each Merkle subtree (`log2(SLOTS / NUM_ROOTS)`), equal to the Merkle path
-    /// length in hashes (`0` for pure slot-major layouts).
-    const SUBTREE_HEIGHT: usize;
-
-    /// Inline fixed-size array of `SUBTREE_HEIGHT` Merkle sibling nodes (zero heap allocation).
-    type Path<T: Clone + Debug + Eq + Hash + Send + Sync + 'static>: AsRef<[T]>
-        + AsMut<[T]>
-        + Clone
-        + Debug
-        + Eq
-        + Hash
-        + Send
-        + Sync
-        + 'static;
-
-    /// Builds an inline path by invoking `f(level)` for each level in `0..SUBTREE_HEIGHT`.
-    fn build_path<T>(f: impl FnMut(usize) -> T) -> Self::Path<T>
-    where
-        T: Clone + Debug + Eq + Hash + Send + Sync + 'static;
-}
-
-mod sealed {
-    pub trait SealedEpoch {}
-}
-
-impl<const ROOTS: usize, const HEIGHT: usize> sealed::SealedEpoch for TreeLayout<ROOTS, HEIGHT> {}
-
-impl<const ROOTS: usize, const HEIGHT: usize> EpochConfig for TreeLayout<ROOTS, HEIGHT> {
-    const SLOTS: usize = Self::SLOTS;
-    const NUM_ROOTS: usize = Self::SLOTS >> HEIGHT;
-    const SUBTREE_HEIGHT: usize = HEIGHT;
-    type Path<T: Clone + Debug + Eq + Hash + Send + Sync + 'static> = [T; HEIGHT];
-
-    fn build_path<T>(f: impl FnMut(usize) -> T) -> Self::Path<T>
-    where
-        T: Clone + Debug + Eq + Hash + Send + Sync + 'static,
-    {
-        core::array::from_fn(f)
-    }
-}
-
-#[inline(always)]
-const fn slots_per_root<E: EpochConfig>() -> usize {
-    E::SLOTS / E::NUM_ROOTS
-}
-
 #[inline(always)]
 fn check_committee_size<V: QuorumVariant, E: EpochConfig>(participants: usize) -> Option<u32> {
     let n = u32::try_from(participants).ok()?;
     V::supports_committee_for_slots(n, E::SLOTS).then_some(n)
 }
 
-#[inline]
-fn hash_merkle_node<V: QuorumVariant>(
-    label: &Label,
-    root_idx: u32,
-    height: u8,
-    node_idx: u32,
-    left: &[u8],
-    right: &[u8],
-) -> [u8; MAX_N] {
-    V::Engine::hash_n(
-        &[
-            V::Engine::DOMAINS.node,
-            label,
-            &root_idx.to_le_bytes(),
-            &[height],
-            &node_idx.to_le_bytes(),
-            &left[..V::Engine::NODE_LEN],
-            &right[..V::Engine::NODE_LEN],
-        ],
-        V::Engine::NODE_LEN,
-    )
+#[inline(always)]
+const fn super_domains<V: QuorumVariant>() -> SuperTreeDomains {
+    SuperTreeDomains {
+        signer_meta: V::Engine::DOMAINS.lc_signer_meta,
+        chunk_leaf: V::Engine::DOMAINS.lc_chunk_leaf,
+        empty_chunk_leaf: V::Engine::DOMAINS.lc_empty_chunk_leaf,
+        chunk_node: V::Engine::DOMAINS.lc_chunk_node,
+        super_node: V::Engine::DOMAINS.lc_super_node,
+        super_root: V::Engine::DOMAINS.lc_super_root,
+    }
 }
 
-#[inline]
-fn empty_subtree_root<V: QuorumVariant>(label: &Label, root_idx: u32) -> V::Key {
-    let raw = V::Engine::hash_n(
-        &[
-            V::Engine::DOMAINS.empty_root,
-            label,
-            &root_idx.to_le_bytes(),
-        ],
-        V::Engine::NODE_LEN,
-    );
-    V::Engine::decode_key(&raw[..V::Engine::NODE_LEN])
+struct QuorumKeyEngine<V: QuorumVariant>(PhantomData<V>);
+
+impl<V: QuorumVariant> EpochKeyEngine for QuorumKeyEngine<V> {
+    type Key = V::Key;
+    type Sig = V::Sig;
+    type Payload = [u8; DIGEST_LEN];
+
+    const NODE_LEN: usize = V::Engine::NODE_LEN;
+    const DOMAIN_NODE: &'static [u8] = V::Engine::DOMAINS.node;
+    const DOMAIN_EMPTY_ROOT: &'static [u8] = V::Engine::DOMAINS.empty_root;
+
+    fn hash_n(parts: &[&[u8]]) -> [u8; MAX_N] {
+        V::Engine::hash_n(parts, V::Engine::NODE_LEN)
+    }
+
+    fn decode_key(raw: &[u8]) -> Self::Key {
+        V::Engine::decode_key(raw)
+    }
+
+    fn public_keys_batch(
+        seed: &[u8; SEED_LEN],
+        label: Label,
+        start_counter: u64,
+        count: usize,
+    ) -> Vec<Self::Key> {
+        V::Engine::public_keys_batch(seed, label, start_counter, count)
+    }
+
+    fn sign_stateless(
+        seed: &[u8; SEED_LEN],
+        label: Label,
+        counter: u64,
+        payload: &Self::Payload,
+    ) -> Self::Sig {
+        V::Engine::sign_stateless_payload(seed, label, counter, payload)
+    }
+
+    fn recover_key(
+        label: Label,
+        counter: u64,
+        payload: &Self::Payload,
+        signature: &Self::Sig,
+    ) -> Option<Self::Key> {
+        Some(V::Engine::recover_key_single(
+            label, counter, payload, signature,
+        ))
+    }
 }
 
 #[inline]
@@ -292,40 +257,7 @@ fn compute_merkle_root_from_path<V: QuorumVariant, E: EpochConfig>(
     leaf: &[u8],
     path: &[V::Key],
 ) -> Option<(usize, [u8; MAX_N])> {
-    let slot_usize = slot as usize;
-    if slot_usize >= E::SLOTS || path.len() != E::SUBTREE_HEIGHT {
-        return None;
-    }
-    let per_root = slots_per_root::<E>();
-    let root_idx = slot_usize / per_root;
-    let mut idx = (slot_usize % per_root) as u32;
-
-    let mut cur = [0u8; MAX_N];
-    cur[..V::Engine::NODE_LEN].copy_from_slice(&leaf[..V::Engine::NODE_LEN]);
-    for (h, sib) in path.iter().enumerate() {
-        let is_right = (idx & 1) == 1;
-        idx >>= 1;
-        cur = if is_right {
-            hash_merkle_node::<V>(
-                label,
-                root_idx as u32,
-                (h + 1) as u8,
-                idx,
-                sib.as_ref(),
-                &cur[..V::Engine::NODE_LEN],
-            )
-        } else {
-            hash_merkle_node::<V>(
-                label,
-                root_idx as u32,
-                (h + 1) as u8,
-                idx,
-                &cur[..V::Engine::NODE_LEN],
-                sib.as_ref(),
-            )
-        };
-    }
-    Some((root_idx, cur))
+    merkle::compute_merkle_root_from_path::<QuorumKeyEngine<V>, E>(label, slot, leaf, path)
 }
 
 #[inline]
@@ -335,139 +267,13 @@ fn verify_merkle_path<V: QuorumVariant, E: EpochConfig>(
     leaf: &[u8],
     path: &[V::Key],
 ) -> bool {
-    compute_merkle_root_from_path::<V, E>(&roots.label, slot, leaf, path).is_some_and(
-        |(root_idx, cur)| cur[..V::Engine::NODE_LEN] == *roots.roots[root_idx].as_ref(),
+    merkle::verify_merkle_path::<QuorumKeyEngine<V>, E>(
+        &roots.label,
+        &roots.roots,
+        slot,
+        leaf,
+        path,
     )
-}
-
-/// Packed subtree of `2 * B - 1` nodes, each `V::Engine::NODE_LEN` bytes. Here `B = SLOTS / NUM_ROOTS`.
-#[derive(Clone)]
-struct FlatSubtree<V: QuorumVariant, E: EpochConfig> {
-    #[cfg(feature = "std")]
-    root_idx: usize,
-    nodes: Vec<u8>,
-    _marker: PhantomData<(V, E)>,
-}
-
-impl<V: QuorumVariant, E: EpochConfig> FlatSubtree<V, E> {
-    fn from_leaves(label: &Label, root_idx: usize, leaves: Vec<u8>) -> Self {
-        let n = V::Engine::NODE_LEN;
-        let per_root = slots_per_root::<E>();
-        debug_assert_eq!(leaves.len(), per_root * n);
-        let total_nodes = 2 * per_root - 1;
-        let mut nodes = vec![0u8; total_nodes * n];
-        nodes[..per_root * n].copy_from_slice(&leaves);
-
-        let mut prev_off = 0usize;
-        let mut prev_len = per_root;
-        for h in 1..=E::SUBTREE_HEIGHT {
-            let cur_off = prev_off + prev_len;
-            let cur_len = prev_len >> 1;
-            for i in 0..cur_len {
-                let left_start = (prev_off + 2 * i) * n;
-                let right_start = (prev_off + 2 * i + 1) * n;
-                let parent = hash_merkle_node::<V>(
-                    label,
-                    root_idx as u32,
-                    h as u8,
-                    i as u32,
-                    &nodes[left_start..left_start + n],
-                    &nodes[right_start..right_start + n],
-                );
-                let dst = (cur_off + i) * n;
-                nodes[dst..dst + n].copy_from_slice(&parent[..n]);
-            }
-            prev_off = cur_off;
-            prev_len = cur_len;
-        }
-        Self {
-            #[cfg(feature = "std")]
-            root_idx,
-            nodes,
-            _marker: PhantomData,
-        }
-    }
-
-    fn build(seed: &[u8; SEED_LEN], label: Label, root_idx: usize) -> Self {
-        let n = V::Engine::NODE_LEN;
-        let per_root = slots_per_root::<E>();
-        let base_slot = (root_idx * per_root) as u64;
-        let mut leaves = vec![0u8; per_root * n];
-        let mut done = 0usize;
-        while done < per_root {
-            let chunk = (per_root - done).min(KEYGEN_LEAF_CHUNK);
-            let pks = V::Engine::public_keys_batch(seed, label, base_slot + done as u64, chunk);
-            for (k, pk) in pks.iter().enumerate() {
-                let off = (done + k) * n;
-                leaves[off..off + n].copy_from_slice(pk.as_ref());
-            }
-            done += chunk;
-        }
-        Self::from_leaves(&label, root_idx, leaves)
-    }
-
-    fn root(&self) -> V::Key {
-        let n = V::Engine::NODE_LEN;
-        let start = self.nodes.len() - n;
-        V::Engine::decode_key(&self.nodes[start..])
-    }
-
-    fn merkle_path(&self, leaf_idx: usize) -> E::Path<V::Key> {
-        let n = V::Engine::NODE_LEN;
-        let mut idx = leaf_idx;
-        let mut level_off = 0usize;
-        let mut level_len = slots_per_root::<E>();
-
-        E::build_path(|_| {
-            let sib = idx ^ 1;
-            let off = (level_off + sib) * n;
-            let node = V::Engine::decode_key(&self.nodes[off..off + n]);
-            level_off += level_len;
-            level_len >>= 1;
-            idx >>= 1;
-            node
-        })
-    }
-}
-
-/// Computes only the `V::Key` root of subtree `root_idx` using bounded working memory.
-fn compute_subtree_root<V: QuorumVariant, E: EpochConfig>(
-    seed: &[u8; SEED_LEN],
-    label: Label,
-    root_idx: usize,
-) -> V::Key {
-    let n = V::Engine::NODE_LEN;
-    let per_root = slots_per_root::<E>();
-    let base_slot = (root_idx * per_root) as u64;
-    let mut level = vec![0u8; per_root * n];
-    let mut done = 0usize;
-    while done < per_root {
-        let chunk = (per_root - done).min(KEYGEN_LEAF_CHUNK);
-        let pks = V::Engine::public_keys_batch(seed, label, base_slot + done as u64, chunk);
-        for (k, pk) in pks.iter().enumerate() {
-            let off = (done + k) * n;
-            level[off..off + n].copy_from_slice(pk.as_ref());
-        }
-        done += chunk;
-    }
-
-    let mut cur_len = per_root;
-    for h in 1..=E::SUBTREE_HEIGHT {
-        let next_len = cur_len >> 1;
-        for i in 0..next_len {
-            let parent = hash_merkle_node::<V>(
-                &label,
-                root_idx as u32,
-                h as u8,
-                i as u32,
-                &level[2 * i * n..(2 * i + 1) * n],
-                &level[(2 * i + 1) * n..(2 * i + 2) * n],
-            );
-            level[i * n..(i + 1) * n].copy_from_slice(&parent[..n]);
-        }
-        cur_len = next_len;
-    }
-    V::Engine::decode_key(&level[..n])
 }
 
 /// Published per-validator epoch Merkle roots (`label` + `E::NUM_ROOTS` roots).
@@ -637,148 +443,69 @@ where
 
 /// One validator's secret seed and public commitments for an epoch.
 pub struct EpochTree<V: QuorumVariant, E: EpochConfig> {
-    seed: Secret<[u8; SEED_LEN]>,
-    label: Label,
-    roots: Vec<V::Key>,
-    active_roots: usize,
-    verified_roots: bool,
-    #[cfg(feature = "std")]
-    initial_subtree: FlatSubtree<V, E>,
-    _epoch: PhantomData<E>,
+    core: EpochTreeCore<QuorumKeyEngine<V>, E>,
 }
 
 impl<V: QuorumVariant, E: EpochConfig> EpochTree<V, E> {
-    /// Builds all `E::NUM_ROOTS` subtrees sequentially.
+    /// Builds all subtrees sequentially.
     pub fn build(seed: [u8; SEED_LEN], label: Label) -> Self {
         Self::build_parallel(seed, label, &commonware_parallel::Sequential)
     }
 
-    /// Builds all subtrees in parallel using `strategy`.
+    /// Builds all subtrees in parallel using strategy.
     pub fn build_parallel(seed: [u8; SEED_LEN], label: Label, strategy: &impl Strategy) -> Self {
         Self::build_prefix(seed, label, E::NUM_ROOTS, strategy)
     }
 
-    /// Builds `active_roots` subtrees and fills unused entries with distinct empty commitments.
-    ///
-    /// For pure slot-major layouts (`E::SUBTREE_HEIGHT == 0`), keys are generated in SIMD-wide
-    /// chunks of up to 512 slots per worker to saturate all hash lanes.
+    /// Builds active_roots subtrees and fills unused entries with distinct empty commitments.
     ///
     /// # Panics
     ///
-    /// Panics if `active_roots == 0` or `active_roots > E::NUM_ROOTS`.
+    /// Panics if active_roots is zero or exceeds E::NUM_ROOTS.
     pub fn build_prefix(
         seed: [u8; SEED_LEN],
         label: Label,
         active_roots: usize,
         strategy: &impl Strategy,
     ) -> Self {
-        assert!(
-            active_roots >= 1 && active_roots <= E::NUM_ROOTS,
-            "active_roots must be in 1..=E::NUM_ROOTS"
-        );
-
-        let mut roots = Vec::with_capacity(E::NUM_ROOTS);
-        let initial_subtree = if E::SUBTREE_HEIGHT == 0 {
-            // Pure slot-major: batch keys in SIMD-wide chunks directly across active slots.
-            let chunk_starts: Vec<(usize, usize)> = (0..active_roots)
-                .step_by(KEYGEN_LEAF_CHUNK)
-                .map(|start| (start, (active_roots - start).min(KEYGEN_LEAF_CHUNK)))
-                .collect();
-            let chunks = strategy.map_collect_vec(&chunk_starts, |&(start, count)| {
-                V::Engine::public_keys_batch(&seed, label, start as u64, count)
-            });
-            for chunk in chunks {
-                roots.extend(chunk);
-            }
-            FlatSubtree::<V, E>::from_leaves(&label, 0, roots[0].as_ref().to_vec())
-        } else {
-            let initial_subtree = FlatSubtree::<V, E>::build(&seed, label, 0);
-            roots.push(initial_subtree.root());
-            if active_roots > 1 {
-                let rest: Vec<usize> = (1..active_roots).collect();
-                let tail_roots = strategy
-                    .map_collect_vec(&rest, |&r| compute_subtree_root::<V, E>(&seed, label, r));
-                roots.extend(tail_roots);
-            }
-            initial_subtree
-        };
-
-        for r in active_roots..E::NUM_ROOTS {
-            roots.push(empty_subtree_root::<V>(&label, r as u32));
-        }
-
-        #[cfg(not(feature = "std"))]
-        let _ = initial_subtree;
         Self {
-            seed: Secret::new(seed),
-            label,
-            roots,
-            active_roots,
-            verified_roots: true,
-            #[cfg(feature = "std")]
-            initial_subtree,
-            _epoch: PhantomData,
+            core: EpochTreeCore::build_prefix(seed, label, active_roots, strategy),
         }
     }
 
-    /// Restores a full tree from its seed and registered roots. Returns `None` for an empty
-    /// commitment or a mismatch in the first subtree. The signer checks each later root before
-    /// returning a signature for it.
+    /// Restores a full tree from its seed and registered roots.
     pub fn from_roots(seed: [u8; SEED_LEN], roots: EpochRoots<V, E>) -> Option<Self> {
         Self::from_roots_prefix(seed, roots, E::NUM_ROOTS)
     }
 
-    /// Restores a tree with signing limited to the first `active_roots` subtrees. Returns `None`
-    /// if the count falls outside `1..=E::NUM_ROOTS`, any active root is an empty commitment or
-    /// the first subtree disagrees with its registration.
+    /// Restores a tree with signing limited to the first active_roots subtrees.
     pub fn from_roots_prefix(
         seed: [u8; SEED_LEN],
         roots: EpochRoots<V, E>,
         active_roots: usize,
     ) -> Option<Self> {
-        debug_assert_eq!(roots.roots.len(), E::NUM_ROOTS);
-        if active_roots == 0 || active_roots > E::NUM_ROOTS {
-            return None;
-        }
-        if (0..active_roots)
-            .any(|r| roots.roots[r] == empty_subtree_root::<V>(&roots.label, r as u32))
-        {
-            return None;
-        }
-
-        let initial_subtree = FlatSubtree::<V, E>::build(&seed, roots.label, 0);
-        if initial_subtree.root() != roots.roots[0] {
-            return None;
-        }
         Some(Self {
-            seed: Secret::new(seed),
-            label: roots.label,
-            roots: roots.roots,
-            active_roots,
-            verified_roots: E::SUBTREE_HEIGHT > 0 || active_roots <= 1,
-            #[cfg(feature = "std")]
-            initial_subtree,
-            _epoch: PhantomData,
+            core: EpochTreeCore::from_roots_prefix(seed, roots.label, roots.roots, active_roots)?,
         })
     }
 
-    /// Returns the public `EpochRoots` committed to by this tree.
+    /// Returns the public EpochRoots committed to by this tree.
     pub fn roots(&self) -> EpochRoots<V, E> {
         EpochRoots {
-            label: self.label,
-            roots: self.roots.clone(),
+            label: self.core.label(),
+            roots: self.core.roots().to_vec(),
             _epoch: PhantomData,
         }
     }
 
-    /// Returns the number of active subtrees backed by real QOTS keys.
+    /// Returns the number of active subtrees backed by real keys.
     pub const fn active_roots(&self) -> usize {
-        self.active_roots
+        self.core.active_roots()
     }
 
     /// Returns the maximum number of signing slots available in this tree.
     pub const fn max_slots(&self) -> usize {
-        self.active_roots * slots_per_root::<E>()
+        self.core.max_slots()
     }
 }
 
@@ -953,308 +680,34 @@ impl<V: QuorumVariant, E: EpochConfig> arbitrary::Arbitrary<'_> for Certificate<
     }
 }
 
-#[cfg(feature = "std")]
-struct SlidingState<V: QuorumVariant, E: EpochConfig> {
-    next_slot: u64,
-    current: FlatSubtree<V, E>,
-    previous: Option<FlatSubtree<V, E>>,
-    next_root_idx: usize,
-    next_leaves: Vec<u8>,
-    next_built: usize,
-}
-
-#[cfg(feature = "std")]
-impl<V: QuorumVariant, E: EpochConfig> SlidingState<V, E> {
-    fn new(initial: FlatSubtree<V, E>, active_roots: usize) -> Self {
-        let per_root = slots_per_root::<E>();
-        let next_leaves = if E::SUBTREE_HEIGHT > 0 && active_roots > 1 {
-            vec![0u8; per_root * V::Engine::NODE_LEN]
-        } else {
-            Vec::new()
-        };
-        Self {
-            next_slot: 0,
-            current: initial,
-            previous: None,
-            next_root_idx: 1,
-            next_leaves,
-            next_built: 0,
-        }
-    }
-
-    fn subtree(
-        &mut self,
-        seed: &[u8; SEED_LEN],
-        label: Label,
-        roots: &[V::Key],
-        active_roots: usize,
-        target_root: usize,
-        assigned: bool,
-    ) -> Option<&FlatSubtree<V, E>> {
-        if self.current.root_idx == target_root {
-            return Some(&self.current);
-        }
-        if self
-            .previous
-            .as_ref()
-            .is_some_and(|s| s.root_idx == target_root)
-        {
-            return self.previous.as_ref();
-        }
-
-        let per_root = slots_per_root::<E>();
-        let n = V::Engine::NODE_LEN;
-        let new_subtree = if target_root == self.next_root_idx && !self.next_leaves.is_empty() {
-            if self.next_built < per_root {
-                let base_slot = (target_root * per_root) as u64;
-                let mut done = self.next_built;
-                while done < per_root {
-                    let chunk = (per_root - done).min(KEYGEN_LEAF_CHUNK);
-                    let pks =
-                        V::Engine::public_keys_batch(seed, label, base_slot + done as u64, chunk);
-                    for (k, pk) in pks.iter().enumerate() {
-                        let off = (done + k) * n;
-                        self.next_leaves[off..off + n].copy_from_slice(pk.as_ref());
-                    }
-                    done += chunk;
-                }
-            }
-            let leaves = core::mem::take(&mut self.next_leaves);
-            FlatSubtree::<V, E>::from_leaves(&label, target_root, leaves)
-        } else {
-            FlatSubtree::<V, E>::build(seed, label, target_root)
-        };
-
-        if new_subtree.root() != roots[target_root] {
-            return None;
-        }
-
-        let old = core::mem::replace(&mut self.current, new_subtree);
-        self.previous = assigned.then_some(old);
-        self.next_root_idx = target_root + 1;
-        self.next_built = 0;
-        if self.next_root_idx < active_roots {
-            if self.next_leaves.len() != per_root * n {
-                self.next_leaves = vec![0u8; per_root * n];
-            }
-        } else {
-            self.next_leaves.clear();
-        }
-        Some(&self.current)
-    }
-
-    fn step_next_subtree_batch(
-        &mut self,
-        seed: &[u8; SEED_LEN],
-        label: Label,
-        active_roots: usize,
-        max_leaves: usize,
-    ) -> usize {
-        if E::SUBTREE_HEIGHT == 0 {
-            return 0;
-        }
-        let per_root = slots_per_root::<E>();
-        if max_leaves == 0
-            || self.next_root_idx >= active_roots
-            || self.next_built >= per_root
-            || self.next_leaves.is_empty()
-        {
-            return 0;
-        }
-        let count = (per_root - self.next_built).min(max_leaves);
-        let start_slot = (self.next_root_idx * per_root + self.next_built) as u64;
-        let pks = V::Engine::public_keys_batch(seed, label, start_slot, count);
-        let n = V::Engine::NODE_LEN;
-        for (k, pk) in pks.iter().enumerate() {
-            let off = (self.next_built + k) * n;
-            self.next_leaves[off..off + n].copy_from_slice(pk.as_ref());
-        }
-        self.next_built += count;
-        count
-    }
-}
-
+#[derive(Debug)]
 struct SignerState<V: QuorumVariant, E: EpochConfig> {
     index: Participant,
-    seed: Secret<[u8; SEED_LEN]>,
-    label: Label,
-    roots: Vec<V::Key>,
-    active_roots: usize,
     max_slots: u32,
-    verified_roots: bool,
-    #[cfg(feature = "std")]
-    sliding: Mutex<SlidingState<V, E>>,
-    #[cfg(not(feature = "std"))]
-    next_slot: AtomicU32,
-    _epoch: PhantomData<E>,
-}
-
-impl<V: QuorumVariant, E: EpochConfig> Debug for SignerState<V, E> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("SignerState")
-            .field("index", &self.index)
-            .field("active_roots", &self.active_roots)
-            .field("max_slots", &self.max_slots)
-            .finish()
-    }
+    core: SignerStateCore<QuorumKeyEngine<V>, E>,
 }
 
 impl<V: QuorumVariant, E: EpochConfig> SignerState<V, E> {
     fn new(index: Participant, tree: EpochTree<V, E>) -> Self {
-        let max_slots = u32::try_from(tree.max_slots()).expect("the slot count must fit in u32");
-        let active_roots = tree.active_roots;
-        #[cfg(feature = "std")]
-        let sliding = Mutex::new(SlidingState::new(tree.initial_subtree, active_roots));
+        let core = SignerStateCore::new(index, tree.core);
+        let max_slots = core.max_slots;
         Self {
             index,
-            seed: tree.seed,
-            label: tree.label,
-            roots: tree.roots,
-            active_roots,
             max_slots,
-            verified_roots: tree.verified_roots,
-            #[cfg(feature = "std")]
-            sliding,
-            #[cfg(not(feature = "std"))]
-            next_slot: AtomicU32::new(0),
-            _epoch: PhantomData,
-        }
-    }
-
-    fn disable(&self) {
-        #[cfg(feature = "std")]
-        {
-            self.sliding.lock().next_slot = u64::from(self.max_slots);
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            self.next_slot.store(self.max_slots, AtomicOrdering::SeqCst);
+            core,
         }
     }
 
     fn prepare_next_subtree(&self, max_leaves: usize) -> usize {
-        #[cfg(feature = "std")]
-        {
-            if E::SUBTREE_HEIGHT == 0 {
-                return 0;
-            }
-            let mut guard = self.sliding.lock();
-            self.seed.expose(|s| {
-                guard.step_next_subtree_batch(s, self.label, self.active_roots, max_leaves)
-            })
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            let _ = max_leaves;
-            0
-        }
+        self.core.prepare_next_subtree(max_leaves)
     }
 
-    /// Reserves the next counter slot when `requested` is `None`, or signs at `Some(slot)`
-    /// (caller must have already marked `slot` spent).
     fn sign_payload(
         &self,
         requested: Option<u32>,
         payload: &[u8; DIGEST_LEN],
     ) -> Option<VoteSignature<V, E>> {
-        let per_root = slots_per_root::<E>();
-
-        #[cfg(feature = "std")]
-        let (slot, path) = {
-            let mut guard = self.sliding.lock();
-            if guard.next_slot >= u64::from(self.max_slots) {
-                return None;
-            }
-            let slot = requested.unwrap_or(guard.next_slot as u32);
-            if slot >= self.max_slots {
-                return None;
-            }
-
-            let path = if E::SUBTREE_HEIGHT == 0 {
-                // Pure slot-major layout carries no lower sibling hashes.
-                E::build_path(|_| unreachable!("SUBTREE_HEIGHT is zero"))
-            } else {
-                let root_idx = slot as usize / per_root;
-                let leaf_idx = slot as usize % per_root;
-                let path = self.seed.expose(|s| {
-                    guard
-                        .subtree(
-                            s,
-                            self.label,
-                            &self.roots,
-                            self.active_roots,
-                            root_idx,
-                            requested.is_some(),
-                        )
-                        .map(|subtree| subtree.merkle_path(leaf_idx))
-                });
-                let Some(path) = path else {
-                    guard.next_slot = u64::from(self.max_slots);
-                    return None;
-                };
-                if guard.current.root_idx == root_idx && guard.next_built <= leaf_idx {
-                    self.seed.expose(|s| {
-                        guard.step_next_subtree_batch(
-                            s,
-                            self.label,
-                            self.active_roots,
-                            NEXT_SUBTREE_STEP_BATCH,
-                        );
-                    });
-                }
-                path
-            };
-            if requested.is_none() {
-                guard.next_slot += 1;
-            }
-            (slot, path)
-        };
-
-        #[cfg(not(feature = "std"))]
-        let (slot, path) = {
-            let slot = match requested {
-                Some(slot)
-                    if slot < self.max_slots && self.next_slot() < u64::from(self.max_slots) =>
-                {
-                    slot
-                }
-                Some(_) => return None,
-                None => self
-                    .next_slot
-                    .try_update(AtomicOrdering::SeqCst, AtomicOrdering::SeqCst, |cur| {
-                        (cur < self.max_slots).then(|| cur + 1)
-                    })
-                    .ok()?,
-            };
-            let path = if E::SUBTREE_HEIGHT == 0 {
-                E::build_path(|_| unreachable!("SUBTREE_HEIGHT is zero"))
-            } else {
-                let root_idx = slot as usize / per_root;
-                let leaf_idx = slot as usize % per_root;
-                let subtree = self
-                    .seed
-                    .expose(|s| FlatSubtree::<V, E>::build(s, self.label, root_idx));
-                if subtree.root() != self.roots[root_idx] {
-                    self.next_slot.store(self.max_slots, AtomicOrdering::SeqCst);
-                    return None;
-                }
-                subtree.merkle_path(leaf_idx)
-            };
-            (slot, path)
-        };
-
-        let signature = self
-            .seed
-            .expose(|s| V::Engine::sign_stateless_payload(s, self.label, u64::from(slot), payload));
-        if E::SUBTREE_HEIGHT == 0 && !self.verified_roots {
-            // Verify restored height-zero roots lazily outside the lock and fail closed on mismatch.
-            let recovered =
-                V::Engine::recover_key_single(self.label, u64::from(slot), payload, &signature);
-            if recovered != self.roots[slot as usize] {
-                self.disable();
-                return None;
-            }
-        }
+        let (slot, signature, path) = self.core.sign(requested, payload)?;
         Some(VoteSignature {
             slot,
             signature,
@@ -1264,30 +717,11 @@ impl<V: QuorumVariant, E: EpochConfig> SignerState<V, E> {
     }
 
     fn recover_slot(&self, slot: u64) {
-        let next = slot.saturating_add(1);
-        #[cfg(feature = "std")]
-        {
-            let mut guard = self.sliding.lock();
-            if next > guard.next_slot {
-                guard.next_slot = next;
-            }
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            let next_u32 = u32::try_from(next).unwrap_or(u32::MAX);
-            self.next_slot.fetch_max(next_u32, AtomicOrdering::SeqCst);
-        }
+        self.core.recover_slot(slot);
     }
 
     fn next_slot(&self) -> u64 {
-        #[cfg(feature = "std")]
-        {
-            self.sliding.lock().next_slot
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            u64::from(self.next_slot.load(AtomicOrdering::SeqCst))
-        }
+        self.core.next_slot()
     }
 }
 
@@ -1869,13 +1303,6 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
     }
 }
 
-#[inline]
-fn max_items_size_saturating(count: usize, item_size: usize) -> usize {
-    UInt(count as u64)
-        .encode_size()
-        .saturating_add(count.saturating_mul(item_size))
-}
-
 fn map_vote_batches<V: QuorumVariant, T: Sync, R: Clone + Send>(
     items: &[T],
     process: impl Fn(&[T]) -> Vec<R> + Sync,
@@ -1913,431 +1340,6 @@ fn verify_votes_chunk<V: QuorumVariant, E: EpochConfig>(
             verify_merkle_path(roots, vote.slot, pk.as_ref(), vote.path.as_ref())
         })
         .collect()
-}
-
-#[inline(always)]
-const fn chunks_tree_depth<E: EpochConfig>() -> usize {
-    E::NUM_ROOTS.trailing_zeros() as usize
-}
-
-#[inline(always)]
-const fn validator_tree_depth(participants: u32) -> usize {
-    if participants <= 1 {
-        0
-    } else {
-        (participants - 1).ilog2() as usize + 1
-    }
-}
-
-fn single_tree_max_hashes(leaves: u128, queried: u128) -> u128 {
-    if leaves <= 1 || queried == 0 {
-        return 0;
-    }
-    let depth = u128::from((leaves - 1).ilog2() + 1);
-    let padded = 1u128 << depth;
-    let by_depth = queried.saturating_mul(depth);
-    (padded / 2)
-        .min(padded.saturating_sub(queried))
-        .min(by_depth)
-}
-
-fn max_proof_hashes_u128(max_participants: u128, signers: u128, num_roots: u128) -> u128 {
-    let s = signers.min(max_participants);
-    if max_participants == 0 || s == 0 {
-        return 0;
-    }
-    let k_max = s.min(num_roots);
-    let eval_k = |k: u128| -> u128 {
-        let chunk_hashes = single_tree_max_hashes(num_roots, k);
-        let q = s / k;
-        let rem = s % k;
-        let val_hashes = rem
-            .saturating_mul(single_tree_max_hashes(max_participants, q + 1))
-            .saturating_add((k - rem).saturating_mul(single_tree_max_hashes(max_participants, q)));
-        chunk_hashes.saturating_add(val_hashes)
-    };
-
-    let mut best = eval_k(1).max(eval_k(k_max));
-    if num_roots >= 2 {
-        let half_r = num_roots / 2;
-        if half_r >= 1 && half_r <= k_max {
-            best = best.max(eval_k(half_r));
-        }
-    }
-    if max_participants >= 2 {
-        let depth = u128::from((max_participants - 1).ilog2() + 1);
-        let padded = 1u128 << depth;
-        let x_star = padded / (2 * depth);
-        if x_star >= 1 {
-            let k0 = s / x_star;
-            for cand in [k0, k0.saturating_add(1)] {
-                if cand >= 1 && cand <= k_max {
-                    best = best.max(eval_k(cand));
-                }
-            }
-        }
-    }
-    best
-}
-
-fn max_proof_hashes<E: EpochConfig>(max_participants: usize, signers: usize) -> usize {
-    let best = max_proof_hashes_u128(
-        max_participants as u128,
-        signers as u128,
-        E::NUM_ROOTS as u128,
-    );
-    usize::try_from(best.min(u128::from(u32::MAX))).unwrap_or(usize::MAX)
-}
-
-fn max_proof_hashes_for_committee<E: EpochConfig>(participants: u32) -> usize {
-    let n = u128::from(participants);
-    let r = E::NUM_ROOTS as u128;
-    if n == 0 {
-        return 0;
-    }
-    let mut best = max_proof_hashes_u128(n, n, r);
-    if n >= 2 {
-        let depth = u128::from((n - 1).ilog2() + 1);
-        let padded = 1u128 << depth;
-        let half = padded / 2;
-        let x_peak = half.div_ceil(depth);
-        let k_bound = n.min(r).min(n / x_peak);
-        if k_bound >= 1 {
-            let cand =
-                single_tree_max_hashes(r, k_bound).saturating_add(k_bound.saturating_mul(half));
-            best = best.max(cand);
-        }
-    }
-    usize::try_from(best.min(u128::from(u32::MAX))).unwrap_or(usize::MAX)
-}
-
-#[inline]
-fn hash_signer_meta<P: IdentityPublicKey, V: QuorumVariant>(
-    participant_idx: u32,
-    identity: &P,
-    label: &Label,
-) -> V::ConsensusDigest {
-    let id_bytes = identity.encode();
-    let mut prefix = [0u8; MAX_U64_VARINT_SIZE];
-    let prefix_len = {
-        let mut cursor: &mut [u8] = &mut prefix;
-        UInt(id_bytes.len() as u64).write(&mut cursor);
-        MAX_U64_VARINT_SIZE - cursor.len()
-    };
-    V::ConsensusHasher::hash(&[
-        V::Engine::DOMAINS.lc_signer_meta,
-        &participant_idx.to_le_bytes(),
-        &prefix[..prefix_len],
-        id_bytes.as_ref(),
-        label,
-    ])
-}
-
-#[inline]
-fn hash_chunk_leaf<V: QuorumVariant>(
-    chunk_idx: u32,
-    participant_idx: u32,
-    signer_meta: &V::ConsensusDigest,
-    subtree_root: &[u8],
-) -> V::ConsensusDigest {
-    V::ConsensusHasher::hash(&[
-        V::Engine::DOMAINS.lc_chunk_leaf,
-        &chunk_idx.to_le_bytes(),
-        &participant_idx.to_le_bytes(),
-        signer_meta,
-        &subtree_root[..V::Engine::NODE_LEN],
-    ])
-}
-
-#[inline]
-fn hash_empty_chunk_leaf<V: QuorumVariant>(chunk_idx: u32, leaf_idx: u32) -> V::ConsensusDigest {
-    V::ConsensusHasher::hash(&[
-        V::Engine::DOMAINS.lc_empty_chunk_leaf,
-        &chunk_idx.to_le_bytes(),
-        &leaf_idx.to_le_bytes(),
-    ])
-}
-
-#[inline]
-fn hash_chunk_node<V: QuorumVariant>(
-    chunk_idx: u32,
-    height: u8,
-    node_idx: u32,
-    left: &V::ConsensusDigest,
-    right: &V::ConsensusDigest,
-) -> V::ConsensusDigest {
-    V::ConsensusHasher::hash(&[
-        V::Engine::DOMAINS.lc_chunk_node,
-        &chunk_idx.to_le_bytes(),
-        &[height],
-        &node_idx.to_le_bytes(),
-        left,
-        right,
-    ])
-}
-
-#[inline]
-fn hash_super_node<V: QuorumVariant>(
-    height: u8,
-    node_idx: u32,
-    left: &V::ConsensusDigest,
-    right: &V::ConsensusDigest,
-) -> V::ConsensusDigest {
-    V::ConsensusHasher::hash(&[
-        V::Engine::DOMAINS.lc_super_node,
-        &[height],
-        &node_idx.to_le_bytes(),
-        left,
-        right,
-    ])
-}
-
-#[inline]
-fn hash_super_root<V: QuorumVariant, E: EpochConfig>(
-    participants: NonZeroU32,
-    chunks_tree_root: &V::ConsensusDigest,
-) -> V::ConsensusDigest {
-    let mut params = [0u8; MAX_PARAM_BYTES];
-    let params_len = V::Engine::write_parameters::<E>(&mut params);
-    V::ConsensusHasher::hash(&[
-        V::Engine::DOMAINS.lc_super_root,
-        &params[..params_len],
-        &participants.get().to_le_bytes(),
-        chunks_tree_root,
-    ])
-}
-
-fn build_binary_tree<D: Digest>(
-    leaves: &[D],
-    mut hash_node: impl FnMut(u8, u32, &D, &D) -> D,
-) -> Vec<D> {
-    let m = leaves.len();
-    debug_assert!(m.is_power_of_two());
-    let mut nodes = vec![D::EMPTY; 2 * m];
-    nodes[m..].copy_from_slice(leaves);
-    let depth = m.trailing_zeros() as usize;
-
-    for h in 1..=depth {
-        let count = m >> h;
-        let start = count;
-        for idx in 0..count {
-            let k = start + idx;
-            let left = nodes[2 * k];
-            let right = nodes[2 * k + 1];
-            nodes[k] = hash_node(h as u8, idx as u32, &left, &right);
-        }
-    }
-    nodes
-}
-
-/// Evaluates a single subtree root inside chunk `chunk_idx` without heap allocation.
-///
-/// Recursion depth is bounded by `validator_tree_depth(u32::MAX) == 32`.
-fn chunk_subtree_root<V: QuorumVariant>(
-    chunk_idx: u32,
-    height: u8,
-    node_idx: u32,
-    signer_metas: &[V::ConsensusDigest],
-    chunk_roots: &[u8],
-) -> V::ConsensusDigest {
-    if height == 0 {
-        let i = node_idx as usize;
-        if i < signer_metas.len() {
-            let off = i * V::Engine::NODE_LEN;
-            hash_chunk_leaf::<V>(
-                chunk_idx,
-                node_idx,
-                &signer_metas[i],
-                &chunk_roots[off..off + V::Engine::NODE_LEN],
-            )
-        } else {
-            hash_empty_chunk_leaf::<V>(chunk_idx, node_idx)
-        }
-    } else {
-        let left = chunk_subtree_root::<V>(
-            chunk_idx,
-            height - 1,
-            node_idx * 2,
-            signer_metas,
-            chunk_roots,
-        );
-        let right = chunk_subtree_root::<V>(
-            chunk_idx,
-            height - 1,
-            node_idx * 2 + 1,
-            signer_metas,
-            chunk_roots,
-        );
-        hash_chunk_node::<V>(chunk_idx, height, node_idx, &left, &right)
-    }
-}
-
-/// Emits canonical multiproof siblings for `indices` inside chunk `chunk_idx`, evaluating only
-/// the missing sibling subtrees instead of hashing selected signer branches.
-fn prove_chunk_multiproof_into<V: QuorumVariant>(
-    chunk_idx: u32,
-    depth: usize,
-    indices: &[u32],
-    signer_metas: &[V::ConsensusDigest],
-    chunk_roots: &[u8],
-    proof: &mut Vec<V::ConsensusDigest>,
-) {
-    let mut cur: Vec<u32> = indices.to_vec();
-    let mut next = Vec::with_capacity(cur.len());
-
-    for h in 0..depth {
-        next.clear();
-        let mut i = 0;
-        while i < cur.len() {
-            let idx = cur[i];
-            if (idx & 1) == 0 && i + 1 < cur.len() && cur[i + 1] == idx + 1 {
-                next.push(idx >> 1);
-                i += 2;
-            } else {
-                proof.push(chunk_subtree_root::<V>(
-                    chunk_idx,
-                    h as u8,
-                    idx ^ 1,
-                    signer_metas,
-                    chunk_roots,
-                ));
-                next.push(idx >> 1);
-                i += 1;
-            }
-        }
-        core::mem::swap(&mut cur, &mut next);
-    }
-}
-
-fn prove_multiproof_into<D: Digest>(tree: &[D], indices: &[u32], proof: &mut Vec<D>) {
-    let m = tree.len() / 2;
-    let depth = m.trailing_zeros() as usize;
-    let mut cur: Vec<u32> = indices.to_vec();
-    let mut next = Vec::with_capacity(cur.len());
-
-    for h in 0..depth {
-        let level_start = m >> h;
-        next.clear();
-        let mut i = 0;
-        while i < cur.len() {
-            let idx = cur[i];
-            if (idx & 1) == 0 && i + 1 < cur.len() && cur[i + 1] == idx + 1 {
-                next.push(idx >> 1);
-                i += 2;
-            } else {
-                proof.push(tree[level_start + ((idx as usize) ^ 1)]);
-                next.push(idx >> 1);
-                i += 1;
-            }
-        }
-        core::mem::swap(&mut cur, &mut next);
-    }
-}
-
-fn verify_multiproof_from<'a, D: Digest>(
-    depth: usize,
-    leaves: Vec<(u32, D)>,
-    proof_iter: &mut core::slice::Iter<'a, D>,
-    mut hash_node: impl FnMut(u8, u32, &D, &D) -> D,
-) -> Option<D> {
-    if leaves.is_empty() {
-        return None;
-    }
-    let mut cur = leaves;
-    let mut next = Vec::with_capacity(cur.len());
-
-    for h in 0..depth {
-        let height = (h + 1) as u8;
-        next.clear();
-        let mut i = 0;
-        while i < cur.len() {
-            let (idx, hash) = cur[i];
-            if (idx & 1) == 0 && i + 1 < cur.len() && cur[i + 1].0 == idx + 1 {
-                let parent = hash_node(height, idx >> 1, &hash, &cur[i + 1].1);
-                next.push((idx >> 1, parent));
-                i += 2;
-            } else {
-                let sib = proof_iter.next()?;
-                let parent = if (idx & 1) == 0 {
-                    hash_node(height, idx >> 1, &hash, sib)
-                } else {
-                    hash_node(height, idx >> 1, sib, &hash)
-                };
-                next.push((idx >> 1, parent));
-                i += 1;
-            }
-        }
-        core::mem::swap(&mut cur, &mut next);
-    }
-
-    if cur.len() != 1 || cur[0].0 != 0 {
-        return None;
-    }
-    Some(cur[0].1)
-}
-
-/// A light client's trusted committee size and the super-root that binds it.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-pub struct EpochCommitment<D: Digest> {
-    /// Number of validators before padding the tree.
-    pub participants: NonZeroU32,
-    /// Commitment to the committee, its size and the QUASI parameters.
-    pub root: D,
-}
-
-impl<D: Digest> Write for EpochCommitment<D> {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.participants.write(buf);
-        self.root.write(buf);
-    }
-}
-
-impl<D: Digest> Read for EpochCommitment<D> {
-    type Cfg = ();
-
-    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        Ok(Self {
-            participants: NonZeroU32::read(buf)?,
-            root: D::read(buf)?,
-        })
-    }
-}
-
-impl<D: Digest> FixedSize for EpochCommitment<D> {
-    const SIZE: usize = NonZeroU32::SIZE + D::SIZE;
-}
-
-/// Identifies one signing validator and its epoch label inside a [CertificateProof].
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-pub struct SignerProof<P: IdentityPublicKey> {
-    /// Signer's identity public key.
-    pub identity: P,
-    /// Per-epoch QUASI domain-separation label.
-    pub label: Label,
-}
-
-impl<P: IdentityPublicKey> Write for SignerProof<P> {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.identity.write(buf);
-        buf.put_slice(&self.label);
-    }
-}
-
-impl<P: IdentityPublicKey> Read for SignerProof<P> {
-    type Cfg = ();
-
-    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        Ok(Self {
-            identity: P::read(buf)?,
-            label: Label::read(buf)?,
-        })
-    }
-}
-
-impl<P: IdentityPublicKey> FixedSize for SignerProof<P> {
-    const SIZE: usize = P::SIZE + crate::LABEL_LEN;
 }
 
 /// Identifies the signing validators and carries the shared chunk-major Merkle multiproofs for a
@@ -2501,134 +1503,51 @@ where
 /// can be rebuilt on demand during proof generation without keeping all chunk trees in memory.
 #[derive(Clone, Debug)]
 pub struct EpochSuperTree<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig> {
-    commitment: EpochCommitment<V::ConsensusDigest>,
-    identities: Vec<P>,
-    labels: Vec<Label>,
-    signer_metas: Vec<V::ConsensusDigest>,
-    chunk_roots_raw: Vec<u8>,
-    chunks_tree: Vec<V::ConsensusDigest>,
+    core: ChunkMajorCore<P, V::ConsensusHasher>,
     _phantom: PhantomData<E>,
 }
 
 impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig> EpochSuperTree<P, V, E> {
     /// Builds a chunk-major commitment to the ordered committee.
-    ///
-    /// Returns `None` if the committee fails `V::supports_committee_for_slots`, is empty, exceeds
-    /// `u32::MAX` or overflows allocation bounds.
     pub fn build(
         participants: &BiMap<P, EpochRoots<V, E>>,
         strategy: &impl Strategy,
     ) -> Option<Self> {
-        let n_u32 = check_committee_size::<V, E>(participants.len())?;
-        let n = participants.len();
-        let count = NonZeroU32::new(n_u32)?;
-        let padded = n.checked_next_power_of_two()?;
-        let val_depth = validator_tree_depth(n_u32);
-        let digest_bytes = size_of::<V::ConsensusDigest>();
-        if n.checked_mul(digest_bytes)
-            .is_none_or(|bytes| bytes > isize::MAX as usize)
-        {
-            return None;
-        }
-        if E::NUM_ROOTS
-            .checked_mul(2)
-            .and_then(|nodes| nodes.checked_mul(digest_bytes))
-            .is_none_or(|bytes| bytes > isize::MAX as usize)
-        {
-            return None;
-        }
-        if E::NUM_ROOTS == 1
-            && padded
-                .checked_mul(2)
-                .and_then(|nodes| nodes.checked_mul(digest_bytes))
-                .is_none_or(|bytes| bytes > isize::MAX as usize)
-        {
-            return None;
-        }
-        let stride = n.checked_mul(V::Engine::NODE_LEN)?;
-        let total_raw = E::NUM_ROOTS.checked_mul(stride)?;
-        if total_raw > isize::MAX as usize {
-            return None;
-        }
-
-        let entries: Vec<(u32, &P, &EpochRoots<V, E>)> = participants
-            .keys()
-            .iter()
-            .zip(participants.values())
-            .enumerate()
-            .map(|(i, (id, roots))| (i as u32, id, roots))
-            .collect();
-
-        let signer_metas = strategy.map_collect_vec(&entries, |&(idx, id, roots)| {
-            hash_signer_meta::<P, V>(idx, id, &roots.label)
-        });
-
-        let mut chunk_roots_raw = vec![0u8; total_raw];
-        for (i, (_, _, roots)) in entries.iter().enumerate() {
-            for (r, root) in roots.roots().iter().enumerate() {
-                let off = r * stride + i * V::Engine::NODE_LEN;
-                chunk_roots_raw[off..off + V::Engine::NODE_LEN].copy_from_slice(root.as_ref());
-            }
-        }
-
-        let chunk_roots: Vec<V::ConsensusDigest> = if E::NUM_ROOTS == 1 {
-            let mut leaves = strategy.map_collect_vec(&entries, |&(idx, _, roots)| {
-                hash_chunk_leaf::<V>(
-                    0,
-                    idx,
-                    &signer_metas[idx as usize],
-                    roots.roots()[0].as_ref(),
-                )
-            });
-            leaves.reserve(padded - n);
-            for pad_idx in n..padded {
-                leaves.push(hash_empty_chunk_leaf::<V>(0, pad_idx as u32));
-            }
-            vec![
-                build_binary_tree(&leaves, |h, node_idx, left, right| {
-                    hash_chunk_node::<V>(0, h, node_idx, left, right)
-                })[1],
-            ]
-        } else {
-            let chunk_indices: Vec<usize> = (0..E::NUM_ROOTS).collect();
-            strategy.map_collect_vec(&chunk_indices, |&r| {
-                let start = r * stride;
-                let chunk_slice = &chunk_roots_raw[start..start + stride];
-                chunk_subtree_root::<V>(r as u32, val_depth as u8, 0, &signer_metas, chunk_slice)
-            })
-        };
-
-        let chunks_tree = build_binary_tree(&chunk_roots, hash_super_node::<V>);
-
-        let mut identities = Vec::with_capacity(n);
-        let mut labels = Vec::with_capacity(n);
-        for (_, id, roots) in entries {
+        let _ = check_committee_size::<V, E>(participants.len())?;
+        let mut identities = Vec::with_capacity(participants.len());
+        let mut labels = Vec::with_capacity(participants.len());
+        let mut roots = Vec::with_capacity(participants.len());
+        for (id, r) in participants.keys().iter().zip(participants.values()) {
             identities.push(id.clone());
-            labels.push(roots.label);
+            labels.push(r.label);
+            roots.push(r.roots());
         }
-
-        Some(Self {
-            commitment: EpochCommitment {
-                participants: count,
-                root: hash_super_root::<V, E>(count, &chunks_tree[1]),
-            },
+        let mut params = [0u8; MAX_PARAM_BYTES];
+        let param_len = V::Engine::write_parameters::<E>(&mut params);
+        let core = ChunkMajorCore::build(
             identities,
             labels,
-            signer_metas,
-            chunk_roots_raw,
-            chunks_tree,
+            &roots,
+            E::NUM_ROOTS,
+            V::Engine::NODE_LEN,
+            &params[..param_len],
+            super_domains::<V>(),
+            strategy,
+        )?;
+        Some(Self {
+            core,
             _phantom: PhantomData,
         })
     }
 
     /// Returns the commitment to authenticate at the epoch boundary.
     pub const fn commitment(&self) -> EpochCommitment<V::ConsensusDigest> {
-        self.commitment
+        self.core.commitment()
     }
 
     /// Constructs a [CertificateProof] for a [Certificate] without verifying signatures or quorum.
     pub fn prove(&self, certificate: &Certificate<V, E>) -> Option<CertificateProof<P, V, E>> {
-        if certificate.signers.len() != self.commitment.participants.get() as usize {
+        if certificate.signers.len() != self.core.commitment().participants.get() as usize {
             return None;
         }
         let count = certificate.signers.count();
@@ -2637,8 +1556,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig> EpochSuperTree<P, V
         }
 
         let per_root = slots_per_root::<E>();
-        let mut signers = Vec::with_capacity(count);
-        let mut by_chunk: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+        let mut signer_chunks = Vec::with_capacity(count);
         for (signer, vote) in certificate
             .signers
             .iter()
@@ -2647,39 +1565,14 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig> EpochSuperTree<P, V
             if (vote.slot as usize) >= E::SLOTS {
                 return None;
             }
-            let idx = usize::from(signer);
-            let chunk_idx = (vote.slot as usize) / per_root;
-            by_chunk.entry(chunk_idx).or_default().push(signer.get());
-            signers.push(SignerProof {
-                identity: self.identities[idx].clone(),
-                label: self.labels[idx],
-            });
+            signer_chunks.push((signer.get(), (vote.slot as usize) / per_root));
         }
 
-        let n = self.signer_metas.len();
-        let val_depth = validator_tree_depth(self.commitment.participants.get());
-        let stride = n * V::Engine::NODE_LEN;
-        let mut proof = Vec::new();
-        let mut active_chunks = Vec::with_capacity(by_chunk.len());
-        for (chunk_idx, chunk_signers) in by_chunk {
-            let start = chunk_idx * stride;
-            prove_chunk_multiproof_into::<V>(
-                chunk_idx as u32,
-                val_depth,
-                &chunk_signers,
-                &self.signer_metas,
-                &self.chunk_roots_raw[start..start + stride],
-                &mut proof,
-            );
-            active_chunks.push(chunk_idx as u32);
-        }
-        prove_multiproof_into(&self.chunks_tree, &active_chunks, &mut proof);
-
+        let (signers, proof) = self.core.prove(&signer_chunks)?;
         Some(CertificateProof::new(signers, proof))
     }
 
-    /// Wraps `certificate` with its upper [CertificateProof] as a self-contained
-    /// [LightCertificate].
+    /// Wraps certificate with its upper [CertificateProof] as a self-contained [LightCertificate].
     pub fn prove_certificate(
         &self,
         certificate: Certificate<V, E>,
@@ -2730,10 +1623,19 @@ fn recover_chunk_leaves_chunk<P: IdentityPublicKey, V: QuorumVariant, E: EpochCo
                 vote.path.as_ref(),
             )?;
             let chunk_idx = root_idx as u32;
-            let signer_meta =
-                hash_signer_meta::<P, V>(idx, &signer_proof.identity, &signer_proof.label);
-            let leaf =
-                hash_chunk_leaf::<V>(chunk_idx, idx, &signer_meta, &r_r[..V::Engine::NODE_LEN]);
+            let signer_meta = merkle::hash_signer_meta::<P, V::ConsensusHasher>(
+                V::Engine::DOMAINS.lc_signer_meta,
+                idx,
+                &signer_proof.identity,
+                &signer_proof.label,
+            );
+            let leaf = merkle::hash_chunk_leaf::<V::ConsensusHasher>(
+                V::Engine::DOMAINS.lc_chunk_leaf,
+                chunk_idx,
+                idx,
+                &signer_meta,
+                &r_r[..V::Engine::NODE_LEN],
+            );
             Some((chunk_idx, idx, leaf))
         })
         .collect()
@@ -2771,13 +1673,9 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace>
         self.commitment.participants.get() as usize
     }
 
-    /// Upper bound on the encoded size of a [CertificateProof] for `participants` validators.
+    /// Upper bound on the encoded size of a [CertificateProof].
     pub fn max_proof_size(participants: u32) -> usize {
-        let n = participants as usize;
-        let max_hashes = max_proof_hashes_for_committee::<E>(participants);
-        max_items_size_saturating(n, SignerProof::<P>::SIZE).saturating_add(
-            max_items_size_saturating(max_hashes, V::ConsensusDigest::SIZE),
-        )
+        ChunkMajorCore::<P, V::ConsensusHasher>::max_proof_size::<E>(participants)
     }
 
     /// Upper bound on the encoded size of a [LightCertificate] for `participants` validators.
@@ -2880,53 +1778,16 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace>
         leaves: &[Option<(u32, u32, V::ConsensusDigest)>],
         proof: &[V::ConsensusDigest],
     ) -> bool {
-        if leaves.is_empty() {
-            return false;
-        }
-
-        let mut by_chunk: BTreeMap<u32, Vec<(u32, V::ConsensusDigest)>> = BTreeMap::new();
-        for entry in leaves {
-            let Some((chunk_idx, participant_idx, leaf)) = *entry else {
-                return false;
-            };
-            by_chunk
-                .entry(chunk_idx)
-                .or_default()
-                .push((participant_idx, leaf));
-        }
-
-        let val_depth = validator_tree_depth(self.commitment.participants.get());
-        let chunks_depth = chunks_tree_depth::<E>();
-        let mut proof_iter = proof.iter();
-
-        let mut chunk_roots = Vec::with_capacity(by_chunk.len());
-        for (chunk_idx, chunk_leaves) in by_chunk {
-            let Some(chunk_root) = verify_multiproof_from(
-                val_depth,
-                chunk_leaves,
-                &mut proof_iter,
-                |h, node_idx, left, right| {
-                    hash_chunk_node::<V>(chunk_idx, h, node_idx, left, right)
-                },
-            ) else {
-                return false;
-            };
-            chunk_roots.push((chunk_idx, chunk_root));
-        }
-
-        let Some(chunks_root) = verify_multiproof_from(
-            chunks_depth,
-            chunk_roots,
-            &mut proof_iter,
-            hash_super_node::<V>,
-        ) else {
-            return false;
-        };
-        if proof_iter.next().is_some() {
-            return false;
-        }
-
-        hash_super_root::<V, E>(self.commitment.participants, &chunks_root) == self.commitment.root
+        let mut params = [0u8; MAX_PARAM_BYTES];
+        let param_len = V::Engine::write_parameters::<E>(&mut params);
+        ChunkMajorCore::<P, V::ConsensusHasher>::verify_leaves(
+            self.commitment,
+            E::NUM_ROOTS,
+            &params[..param_len],
+            super_domains::<V>(),
+            leaves,
+            proof,
+        )
     }
 
     fn check_light_structure<F: Faults>(
@@ -3423,7 +2284,7 @@ mod tests {
     use super::*;
     use crate::{
         QuasiBlake3Q0, QuasiBlake3Q1, QuasiBlake3Q2, QuasiBlake3Q6, QuasiBlake3Q8, QuasiBlake3Q16,
-        QuasiBlake3Q32, QuasiSha3Q0, QuasiSha3Q1, QuasiSha256Q0, QuasiSha256Q1, rs,
+        QuasiBlake3Q32, QuasiSha3Q0, QuasiSha3Q1, QuasiSha256Q0, QuasiSha256Q1, TreeLayout, rs,
         sugar::{
             Signature as SugarSignature, SugarBlake3S2W1024, SugarBlake3S3W512Unstretched,
             SugarBlake3S3W1024, SugarSha3S3W512Unstretched, SugarSha256S3W512Unstretched,
@@ -3433,6 +2294,7 @@ mod tests {
     use bytes::Bytes;
     use commonware_codec::{Copying, Decode, DecodeExt, Encode};
     use commonware_cryptography::{
+        Digest,
         certificate::{StatefulSigner as _, UnboundedCodec as _, Verifier as _},
         ed25519::{PrivateKey as EdPrivateKey, PublicKey as EdPublicKey},
         sha256::Digest as Sha256Digest,

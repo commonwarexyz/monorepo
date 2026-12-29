@@ -6,12 +6,20 @@
 //! [EpochCommitment], and the fallback roster digest.
 
 use super::{
-    Certificate, QuorumLightVerifier, Route, Scheme, layouts_compatible, namespaces,
+    Certificate, QuorumLightVerifier, ROSTER_DOMAIN, Scheme, layouts_compatible, namespaces,
     roster_commitment,
 };
 pub use crate::simplex::scheme::wots_c::fallback::FallbackProof;
 use crate::{
-    simplex::{scheme::Namespace, types::Subject},
+    simplex::{
+        scheme::{
+            Namespace,
+            composite::{
+                max_tagged_certificate_size, verify_certificates_3way, verify_fallback_light,
+            },
+        },
+        types::Subject,
+    },
     types::Epoch,
 };
 use bytes::BufMut;
@@ -26,7 +34,7 @@ use commonware_cryptography_quasi::{
     sugar::Variant as SugarVariant,
 };
 use commonware_parallel::Strategy;
-use commonware_utils::{N3f1, max, ordered::BiMap};
+use commonware_utils::{N3f1, ordered::BiMap};
 use rand_core::CryptoRng;
 use std::marker::PhantomData;
 
@@ -163,18 +171,6 @@ pub struct LightVerifier<
 impl<P: PublicKey, S: SugarVariant, ES: EpochConfig, Q: QuasiVariant, EQ: EpochConfig, F: PublicKey>
     LightVerifier<P, S, ES, Q, EQ, F>
 {
-    fn verify_fallback<D: Digest>(
-        &self,
-        subject: Subject<'_, D>,
-        proof: &FallbackProof<P, F>,
-    ) -> bool {
-        proof.roster.len() == self.certificate_codec_config()
-            && roster_commitment::<S::Hasher>(&proof.roster) == self.roster_digest
-            && proof
-                .certificate
-                .verify::<N3f1, _>(&proof.roster, &self.fallback_ns, subject)
-    }
-
     /// Opens a trusted [Checkpoint] produced by [Prover::checkpoint].
     ///
     /// Returns `None` if the layouts are incompatible, the two commitments disagree on committee
@@ -237,72 +233,43 @@ impl<P: PublicKey, S: SugarVariant, ES: EpochConfig, Q: QuasiVariant, EQ: EpochC
         strategy: &impl Strategy,
     ) -> Vec<bool> {
         let participants = self.sugar.commitment().participants;
-        let mut valid = vec![false; certificates.len()];
-        let mut sugar_indices = Vec::new();
-        let mut sugar_batch = Vec::new();
-        let mut quasi_indices = Vec::new();
-        let mut quasi_batch = Vec::new();
-        let mut fallback_indices = Vec::new();
-        let mut fallback_batch = Vec::new();
-
-        for (i, (subject, certificate)) in certificates.iter().enumerate() {
-            let Some(route) = Route::new::<ES, EQ, _>(self.epoch, *subject) else {
-                continue;
-            };
-            match certificate {
-                Certificate::Sugar(cert)
-                    if route.accepts_sugar_certificate(participants, &cert.certificate) =>
-                {
-                    sugar_indices.push(i);
-                    sugar_batch.push((*subject, cert));
-                }
-                Certificate::Quasi(cert)
-                    if route.accepts_quasi_certificate(participants, &cert.certificate) =>
-                {
-                    quasi_indices.push(i);
-                    quasi_batch.push((*subject, cert));
-                }
-                Certificate::Fallback(proof)
-                    if route.accepts_fallback_certificate(
-                        participants,
-                        proof.certificate.signers().len(),
-                    ) =>
-                {
-                    fallback_indices.push(i);
-                    fallback_batch.push((*subject, proof));
-                }
-                _ => {}
-            }
-        }
-
-        if !sugar_batch.is_empty() {
-            let results = self.sugar.verify_certificates(rng, &sugar_batch, strategy);
-            for (index, ok) in sugar_indices.into_iter().zip(results) {
-                valid[index] = ok;
-            }
-        }
-        if !quasi_batch.is_empty() {
-            let results = self.quasi.verify_certificates(rng, &quasi_batch, strategy);
-            for (index, ok) in quasi_indices.into_iter().zip(results) {
-                valid[index] = ok;
-            }
-        }
-        if !fallback_batch.is_empty() {
-            let results = strategy.map_collect_vec(&fallback_batch, |(subject, proof)| {
-                self.verify_fallback(*subject, proof)
-            });
-            for (index, ok) in fallback_indices.into_iter().zip(results) {
-                valid[index] = ok;
-            }
-        }
-        valid
+        verify_certificates_3way::<ES, EQ, _, _, _, _, _, _, _>(
+            self.epoch,
+            participants,
+            rng,
+            certificates,
+            strategy,
+            Certificate::as_tagged_ref,
+            |route, n, lc| {
+                route.accepts_notarize_certificate(
+                    n,
+                    lc.certificate.signers.len(),
+                    lc.certificate.signatures.iter().map(|s| s.slot),
+                )
+            },
+            |route, n, lc| route.accepts_quasi_certificate(n, &lc.certificate),
+            |proof| proof.certificate.signers().len(),
+            |rng, batch| self.sugar.verify_certificates(rng, batch, strategy),
+            |rng, batch| self.quasi.verify_certificates(rng, batch, strategy),
+            |subject, proof| {
+                verify_fallback_light::<P, F, S::Hasher, _>(
+                    ROSTER_DOMAIN,
+                    &self.roster_digest,
+                    participants.get() as usize,
+                    &self.fallback_ns,
+                    subject,
+                    proof,
+                )
+            },
+        )
     }
 
     fn max_certificate_size(participants: u32) -> usize {
-        let sugar = QuorumLightVerifier::<P, S, ES>::max_certificate_size(participants);
-        let quasi = QuorumLightVerifier::<P, Q, EQ>::max_certificate_size(participants);
-        let fallback = FallbackProof::<P, F>::max_encode_size(participants);
-        1usize.saturating_add(max(sugar, max(quasi, fallback)))
+        max_tagged_certificate_size(
+            QuorumLightVerifier::<P, S, ES>::max_certificate_size(participants),
+            QuorumLightVerifier::<P, Q, EQ>::max_certificate_size(participants),
+            FallbackProof::<P, F>::max_encode_size(participants),
+        )
     }
 
     fn certificate_codec_config(&self) -> usize {

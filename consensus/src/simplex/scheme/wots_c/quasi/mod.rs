@@ -59,49 +59,24 @@ mod tests;
 #[cfg(feature = "mocks")]
 pub use super::mocks::quasi as fixture;
 use crate::{
-    simplex::{scheme::Namespace, types::Subject},
+    simplex::scheme::composite::{
+        derive_namespaces, layouts_compatible,
+        quorum_quasi::{LightVerifier as QuasiLightVerifier, Scheme as QuasiScheme},
+        roster_commitment as shared_roster_commitment,
+        stateless::Scheme as Fallback,
+    },
     types::Epoch,
 };
-use commonware_codec::Encode;
-use commonware_cryptography::{Digest, Hasher, PublicKey, Signer};
+use commonware_cryptography::{Hasher, PublicKey};
 use commonware_cryptography_quasi::{
     Variant as QuasiVariant,
-    consensus::{self as quasi_consensus, EpochConfig as QuasiEpochConfig},
+    consensus::{self as quasi_consensus, EpochConfig},
 };
-use commonware_cryptography_wots_c::{
-    Variant as WotsVariant,
-    consensus::{self as wots_consensus, EpochConfig as WotsEpochConfig},
-};
-use commonware_utils::{N3f1, ordered::BiMap};
+use commonware_cryptography_wots_c::{Variant as WotsVariant, consensus as wots_consensus};
+use commonware_utils::ordered::BiMap;
 pub use light::{Checkpoint, FallbackProof, LightVerifier, Prover};
 pub use proof::{Certificate, Proof};
-use quorum_quasi::{LightVerifier as QuasiLightVerifier, Scheme as QuasiScheme};
 pub use scheme::Scheme;
-use stateless::Scheme as Fallback;
-
-mod quorum_quasi {
-    use super::{N3f1, Namespace, Subject};
-
-    commonware_cryptography_quasi::impl_certificate_quasi!(Subject<'a, D>, Namespace, N3f1);
-}
-
-mod stateless {
-    use super::{N3f1, Namespace, Signer, Subject};
-
-    commonware_cryptography::impl_certificate_individual!(
-        "Fallback", Subject<'a, D>, Namespace, N3f1, K, K: Signer
-    );
-
-    impl<P: commonware_utils::Array, K: Signer> Scheme<P, K> {
-        pub(super) const fn roster(&self) -> &commonware_utils::ordered::BiMap<P, K::PublicKey> {
-            &self.generic.participants
-        }
-
-        pub(super) const fn namespace(&self) -> &Namespace {
-            &self.generic.namespace
-        }
-    }
-}
 
 /// Commits to the ordered pairs of validator identities and fallback keys.
 const ROSTER_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_WOTS_C_QUASI_ROSTER";
@@ -116,78 +91,22 @@ const QUASI_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_WOTS_C_QUASI_QUASI";
 const FALLBACK_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_WOTS_C_QUASI_FALLBACK";
 
 fn roster_commitment<H: Hasher>(roster: &BiMap<impl PublicKey, impl PublicKey>) -> H::Digest {
-    H::hash(&[ROSTER_DOMAIN, &roster.encode()])
+    shared_roster_commitment::<H>(ROSTER_DOMAIN, roster)
 }
 
-/// Checks that the WOTS+C and QUASI layouts form a valid view horizon (`EW::SLOTS >= 1` and
-/// `EQ::SLOTS >= 2 * EW::SLOTS`).
-#[inline(always)]
-const fn layouts_compatible<EW: WotsEpochConfig, EQ: QuasiEpochConfig>() -> bool {
-    EW::SLOTS >= 1
-        && match EW::SLOTS.checked_mul(2) {
-            Some(need) => EQ::SLOTS >= need,
-            None => false,
-        }
-}
-
-/// Derives the three domain-separated signing namespaces for one epoch.
-/// Only the application base namespace has variable length, so it comes last.
-fn namespaces<V: WotsVariant, EW: WotsEpochConfig, Q: QuasiVariant, EQ: QuasiEpochConfig>(
+fn namespaces<V: WotsVariant, EW: EpochConfig, Q: QuasiVariant, EQ: EpochConfig>(
     base: &[u8],
     epoch: Epoch,
     roster: &V::Digest,
 ) -> (V::Digest, V::Digest, V::Digest) {
-    let derive = |domain: &[u8]| {
-        V::Hasher::hash(&[
-            domain,
-            &epoch.get().to_be_bytes(),
-            &wots_consensus::parameters::<V, EW>(),
-            &quasi_consensus::parameters::<Q, EQ>(),
-            roster,
-            base,
-        ])
-    };
-    (
-        derive(WOTS_DOMAIN),
-        derive(QUASI_DOMAIN),
-        derive(FALLBACK_DOMAIN),
+    derive_namespaces::<V::Hasher>(
+        WOTS_DOMAIN,
+        QUASI_DOMAIN,
+        FALLBACK_DOMAIN,
+        base,
+        epoch,
+        &wots_consensus::parameters::<V, EW>(),
+        &quasi_consensus::parameters::<Q, EQ>(),
+        roster,
     )
-}
-
-/// Deterministic role-and-view route determining the exact required signature scheme and slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Route {
-    /// `Notarize(v, B)` within `1 <= v <= EW::SLOTS`: WOTS+C slot `v - 1`.
-    Wots(u32),
-    /// `Finalize(v, B)` (even slot `2*(v - 1)`) or `Nullify(v)` (odd slot `2*(v - 1) + 1`)
-    /// within `1 <= v <= EW::SLOTS`.
-    Quasi(u32),
-    /// Any vote strictly beyond the one-time view horizon (`v > EW::SLOTS`).
-    Fallback,
-}
-
-impl Route {
-    fn new<EW: WotsEpochConfig, EQ: QuasiEpochConfig, D: Digest>(
-        epoch: Epoch,
-        subject: Subject<'_, D>,
-    ) -> Option<Self> {
-        debug_assert!(layouts_compatible::<EW, EQ>());
-        let round = match subject {
-            Subject::Notarize { proposal } | Subject::Finalize { proposal } => proposal.round,
-            Subject::Nullify { round } => round,
-        };
-        if round.epoch() != epoch {
-            return None;
-        }
-        let index = round.view().get().checked_sub(1)?;
-        if index >= EW::SLOTS as u64 {
-            return Some(Self::Fallback);
-        }
-        let idx = index as u32;
-        match subject {
-            Subject::Notarize { .. } => Some(Self::Wots(idx)),
-            Subject::Finalize { .. } => Some(Self::Quasi(2 * idx)),
-            Subject::Nullify { .. } => Some(Self::Quasi(2 * idx + 1)),
-        }
-    }
 }

@@ -74,36 +74,7 @@ commonware_macros::stability_mod!(ALPHA, mod simd);
 commonware_macros::stability_mod!(ALPHA, pub mod sugar);
 
 commonware_macros::stability_scope!(ALPHA {
-    /// A forest of `ROOTS` complete binary Merkle trees, each `HEIGHT` edges tall.
-    ///
-    /// Setting `HEIGHT = 0` gives a pure slot-major layout with zero per-signer Merkle path bytes,
-    /// where every one-time public key is published directly as a subtree root and light-client
-    /// proofs open active slots through the chunk-major [consensus::EpochSuperTree].
-    ///
-    /// ```
-    /// use commonware_cryptography_quasi::TreeLayout;
-    ///
-    /// type SlotMajor = TreeLayout<4096, 0>;
-    /// assert_eq!(SlotMajor::SLOTS, 4096);
-    ///
-    /// type Subtree = TreeLayout<4096, 5>;
-    /// assert_eq!(Subtree::SLOTS, 131_072);
-    /// ```
-    #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-    pub struct TreeLayout<const ROOTS: usize, const HEIGHT: usize>;
-
-    impl<const ROOTS: usize, const HEIGHT: usize> TreeLayout<ROOTS, HEIGHT> {
-        /// Number of one-time keys across all roots.
-        pub const SLOTS: usize = {
-            assert!(ROOTS.is_power_of_two());
-            assert!(HEIGHT < u32::BITS as usize && ROOTS <= (u32::MAX as usize >> HEIGHT));
-
-            // Each packed subtree and the tree above the roots must fit in a single allocation.
-            assert!((1usize << HEIGHT) <= isize::MAX as usize / (2 * simd::chains::MAX_N));
-            assert!(ROOTS <= isize::MAX as usize / (2 * 32));
-            ROOTS << HEIGHT
-        };
-    }
+    pub use commonware_cryptography_wots_c::TreeLayout;
 
     pub use engine::QuorumVariant;
     pub use scheme::{

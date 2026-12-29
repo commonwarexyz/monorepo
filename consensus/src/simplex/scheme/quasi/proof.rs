@@ -4,18 +4,12 @@
 //! for in-horizon `Notarize`, Deterministic QUASI for in-horizon `Finalize`/`Nullify`, or
 //! stateless fallback beyond the horizon), mixed-scheme certificates are unrepresentable.
 
-use super::Route;
+use crate::simplex::scheme::composite::TaggedRef;
 use bytes::BufMut;
 use commonware_codec::{
     Buf, EncodeSize, Error, FixedSize, MaxEncodeSize, Read, ReadExt, ReadSize, Write,
 };
-use commonware_cryptography_quasi::{
-    Variant as QuasiVariant,
-    consensus::{self as quasi_consensus, EpochConfig},
-    sugar::Variant as SugarVariant,
-};
 use commonware_utils::max;
-use core::num::NonZeroU32;
 
 /// Tagged per-vote signature carrying a Salted Sugar-QUASI, Deterministic QUASI, or fallback
 /// signature.
@@ -180,37 +174,22 @@ where
     }
 }
 
-impl Route {
-    /// Enforces exact subject-to-variant matching and exact per-slot binding on a Salted
-    /// Sugar-QUASI certificate.
-    pub(super) fn accepts_sugar_certificate<S: SugarVariant, ES: EpochConfig>(
-        self,
-        participants: NonZeroU32,
-        cert: &quasi_consensus::Certificate<S, ES>,
-    ) -> bool {
-        matches!(self, Self::Sugar(slot)
-            if cert.signers.len() == participants.get() as usize
-                && cert.signatures.iter().all(|s| s.slot == slot))
+impl<S, Q, F> Proof<S, Q, F> {
+    pub(super) const fn as_tagged_ref(&self) -> TaggedRef<'_, S, Q, F> {
+        match self {
+            Self::Sugar(v) => TaggedRef::Notarize(v),
+            Self::Quasi(v) => TaggedRef::Quasi(v),
+            Self::Fallback(v) => TaggedRef::Fallback(v),
+        }
     }
+}
 
-    /// Enforces exact subject-to-variant matching and exact per-slot binding on a Deterministic
-    /// QUASI certificate.
-    pub(super) fn accepts_quasi_certificate<Q: QuasiVariant, EQ: EpochConfig>(
-        self,
-        participants: NonZeroU32,
-        cert: &quasi_consensus::Certificate<Q, EQ>,
-    ) -> bool {
-        matches!(self, Self::Quasi(slot)
-            if cert.signers.len() == participants.get() as usize
-                && cert.signatures.iter().all(|s| s.slot == slot))
-    }
-
-    /// Enforces exact subject-to-variant matching on a stateless fallback certificate.
-    pub(super) const fn accepts_fallback_certificate(
-        self,
-        participants: NonZeroU32,
-        signers_len: usize,
-    ) -> bool {
-        matches!(self, Self::Fallback) && signers_len == participants.get() as usize
+impl<S, Q, F> Certificate<S, Q, F> {
+    pub(super) const fn as_tagged_ref(&self) -> TaggedRef<'_, S, Q, F> {
+        match self {
+            Self::Sugar(v) => TaggedRef::Notarize(v),
+            Self::Quasi(v) => TaggedRef::Quasi(v),
+            Self::Fallback(v) => TaggedRef::Fallback(v),
+        }
     }
 }

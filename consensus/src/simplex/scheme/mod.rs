@@ -83,6 +83,7 @@ pub mod ml_dsa;
 commonware_macros::stability_mod!(ALPHA, pub mod secp256r1);
 commonware_macros::stability_mod!(ALPHA, pub mod faest);
 commonware_macros::stability_mod!(ALPHA, pub mod fn_dsa);
+commonware_macros::stability_mod!(ALPHA, pub(crate) mod composite);
 commonware_macros::stability_mod!(ALPHA, pub mod quasi);
 commonware_macros::stability_mod!(ALPHA, pub mod slh_dsa);
 commonware_macros::stability_mod!(ALPHA, pub mod wots_c);

@@ -3,19 +3,27 @@
 //! horizon.
 
 use super::{
-    Certificate, Fallback, Proof, QuorumScheme, Route, layouts_compatible, namespaces,
-    roster_commitment,
+    Certificate, Fallback, Proof, QuorumScheme, layouts_compatible, namespaces, roster_commitment,
 };
 use crate::{
-    simplex::{scheme::Namespace, types::Subject},
+    simplex::{
+        scheme::{
+            Namespace,
+            composite::{
+                Route, assemble_3way, max_tagged_certificate_size, verify_attestation_3way,
+                verify_attestations_3way, verify_certificates_3way,
+            },
+        },
+        types::Subject,
+    },
     types::Epoch,
 };
 use commonware_codec::types::lazy::Lazy;
 use commonware_cryptography::{
-    Digest, PublicKey, Signer, Verifier as SignatureVerifier,
+    Digest, PublicKey, Signer,
     certificate::{
         AssemblyError, Attestation, Attester, Membership, Roster, Signer as _, StatefulSigner,
-        Subject as _, UnboundedCodec, Verification, Verifier, individual, verify_then_assemble,
+        UnboundedCodec, Verification, Verifier, individual, verify_then_assemble,
     },
 };
 use commonware_cryptography_quasi::{
@@ -29,19 +37,18 @@ use commonware_parallel::Strategy;
 use commonware_utils::{
     N3f1,
     iter::NonEmpty,
-    max,
     ordered::{BiMap, Set},
     sync::Mutex,
 };
 use rand_core::CryptoRng;
-use std::{collections::BTreeSet, fmt, num::NonZeroU32, sync::Arc};
+use std::{fmt, num::NonZeroU32, sync::Arc};
 
 type SharedSlotSigner<P, V, E> = Arc<Mutex<SlotSigner<P, V, E, Namespace>>>;
 type LocalKeys<S, ES, Q, EQ, K> = (EpochTree<S, ES>, EpochTree<Q, EQ>, K);
 
-/// Pure QUASI Simplex voting scheme using Salted Sugar-QUASI for in-horizon `Notarize`,
-/// Deterministic QUASI for in-horizon `Finalize` and `Nullify` (on disjoint even/odd slots),
-/// and stateless fallback `K` beyond `ES::SLOTS` views.
+/// Simplex voting scheme using Salted Sugar-QUASI for in-horizon `Notarize`, Deterministic QUASI
+/// for in-horizon `Finalize` and `Nullify` (on disjoint even/odd slots), and stateless fallback `K`
+/// beyond `ES::SLOTS` views.
 #[derive(Clone)]
 pub struct Scheme<
     P: PublicKey,
@@ -178,12 +185,12 @@ impl<P: PublicKey, S: SugarVariant, ES: EpochConfig, Q: QuasiVariant, EQ: EpochC
 {
     type Name = P;
 
-    fn me(&self) -> Option<Membership> {
-        self.fallback.me()
+    fn participants(&self) -> &Set<Self::Name> {
+        self.fallback.participants()
     }
 
-    fn participants(&self) -> &Set<P> {
-        self.sugar.participants()
+    fn me(&self) -> Option<Membership> {
+        self.fallback.me()
     }
 }
 
@@ -222,77 +229,36 @@ impl<P: PublicKey, S: SugarVariant, ES: EpochConfig, Q: QuasiVariant, EQ: EpochC
         certificates: &[(Subject<'a, D>, &'a Self::Certificate)],
         strategy: &impl Strategy,
     ) -> Vec<bool> {
-        let mut valid = vec![false; certificates.len()];
-        let mut sugar_indices = Vec::new();
-        let mut sugar_batch = Vec::new();
-        let mut quasi_indices = Vec::new();
-        let mut quasi_batch = Vec::new();
-        let mut fallback_indices = Vec::new();
-        let mut fallback_batch = Vec::new();
-
-        for (i, (subject, certificate)) in certificates.iter().enumerate() {
-            let Some(route) = Route::new::<ES, EQ, _>(self.epoch, *subject) else {
-                continue;
-            };
-            match certificate {
-                Certificate::Sugar(cert)
-                    if route.accepts_sugar_certificate(self.committee_size, cert) =>
-                {
-                    sugar_indices.push(i);
-                    sugar_batch.push((*subject, cert));
-                }
-                Certificate::Quasi(cert)
-                    if route.accepts_quasi_certificate(self.committee_size, cert) =>
-                {
-                    quasi_indices.push(i);
-                    quasi_batch.push((*subject, cert));
-                }
-                Certificate::Fallback(cert)
-                    if route.accepts_fallback_certificate(
-                        self.committee_size,
-                        cert.signers().len(),
-                    ) =>
-                {
-                    fallback_indices.push(i);
-                    fallback_batch.push((*subject, cert));
-                }
-                _ => {}
-            }
-        }
-
-        if !sugar_batch.is_empty() {
-            let results = self.sugar.verify_certificates(rng, &sugar_batch, strategy);
-            for (index, ok) in sugar_indices.into_iter().zip(results) {
-                valid[index] = ok;
-            }
-        }
-        if !quasi_batch.is_empty() {
-            let results = self.quasi.verify_certificates(rng, &quasi_batch, strategy);
-            for (index, ok) in quasi_indices.into_iter().zip(results) {
-                valid[index] = ok;
-            }
-        }
-        if !fallback_batch.is_empty() {
-            let roster = self.fallback.roster();
-            let ns = self.fallback.namespace();
-            let results = strategy.map_collect_vec(&fallback_batch, |(subject, cert)| {
-                cert.verify::<N3f1, _>(roster, ns, *subject)
-            });
-            for (index, ok) in fallback_indices.into_iter().zip(results) {
-                valid[index] = ok;
-            }
-        }
-        valid
+        let roster = self.fallback.roster();
+        let ns = self.fallback.namespace();
+        verify_certificates_3way::<ES, EQ, _, _, _, _, _, _, _>(
+            self.epoch,
+            self.committee_size,
+            rng,
+            certificates,
+            strategy,
+            Certificate::as_tagged_ref,
+            |route, n, cert| {
+                route.accepts_notarize_certificate(
+                    n,
+                    cert.signers.len(),
+                    cert.signatures.iter().map(|s| s.slot),
+                )
+            },
+            Route::accepts_quasi_certificate,
+            |cert| cert.signers().len(),
+            |rng, batch| self.sugar.verify_certificates(rng, batch, strategy),
+            |rng, batch| self.quasi.verify_certificates(rng, batch, strategy),
+            |subject, cert| cert.verify::<N3f1, _>(roster, ns, subject),
+        )
     }
 
     fn max_certificate_size(participants: u32) -> usize {
-        1usize.saturating_add(max(
+        max_tagged_certificate_size(
             QuorumScheme::<P, S, ES>::max_certificate_size(participants),
-            max(
-                QuorumScheme::<P, Q, EQ>::max_certificate_size(participants),
-                Fallback::<P, K>::max_certificate_size(participants),
-            ),
-        ))
+            QuorumScheme::<P, Q, EQ>::max_certificate_size(participants),
+            Fallback::<P, K>::max_certificate_size(participants),
+        )
     }
 
     fn certificate_codec_config(&self) -> usize {
@@ -309,7 +275,7 @@ impl<P: PublicKey, S: SugarVariant, ES: EpochConfig, Q: QuasiVariant, EQ: EpochC
         _finalized: u64,
     ) -> Option<Attestation<Self>> {
         match Route::new::<ES, EQ, _>(self.epoch, subject)? {
-            Route::Sugar(slot) => {
+            Route::Notarize(slot) => {
                 let mut signer = self.sugar_signer.as_ref()?.lock();
                 Some(Attestation {
                     signer: signer.index(),
@@ -371,44 +337,19 @@ impl<P: PublicKey, S: SugarVariant, ES: EpochConfig, Q: QuasiVariant, EQ: EpochC
         attestation: &Attestation<Self>,
         strategy: &impl Strategy,
     ) -> bool {
-        let signer = attestation.signer;
-        match (
-            Route::new::<ES, EQ, _>(self.epoch, subject),
-            attestation.signature.get(),
-        ) {
-            (Some(Route::Sugar(slot)), Some(Proof::Sugar(s))) if s.slot == slot => {
-                self.sugar.verify_attestation(
-                    rng,
-                    subject,
-                    &Attestation {
-                        signer,
-                        signature: s.clone().into(),
-                    },
-                    strategy,
-                )
-            }
-            (Some(Route::Quasi(slot)), Some(Proof::Quasi(s))) if s.slot == slot => {
-                self.quasi.verify_attestation(
-                    rng,
-                    subject,
-                    &Attestation {
-                        signer,
-                        signature: s.clone().into(),
-                    },
-                    strategy,
-                )
-            }
-            (Some(Route::Fallback), Some(Proof::Fallback(s))) => self.fallback.verify_attestation(
-                rng,
-                subject,
-                &Attestation {
-                    signer,
-                    signature: s.clone().into(),
-                },
-                strategy,
-            ),
-            _ => false,
-        }
+        verify_attestation_3way::<Self, _, _, _, _, ES, EQ, _, _, _>(
+            self.epoch,
+            subject,
+            attestation,
+            &self.sugar,
+            &self.quasi,
+            &self.fallback,
+            rng,
+            strategy,
+            Proof::as_tagged_ref,
+            |v| v.slot,
+            |v| v.slot,
+        )
     }
 
     fn verify_attestations<R, D, I>(
@@ -423,85 +364,21 @@ impl<P: PublicKey, S: SugarVariant, ES: EpochConfig, Q: QuasiVariant, EQ: EpochC
         D: Digest,
         I: IntoIterator<Item = Attestation<Self>>,
     {
-        let mut invalid = BTreeSet::new();
-        let mut sugar_batch = Vec::new();
-        let mut quasi_batch = Vec::new();
-        let mut fallback_batch = Vec::new();
-        let mut verified = Vec::new();
-        let route = Route::new::<ES, EQ, _>(self.epoch, subject);
-
-        for att in attestations {
-            match (route, att.signature.get()) {
-                (Some(Route::Sugar(slot)), Some(Proof::Sugar(s))) if s.slot == slot => {
-                    sugar_batch.push(Attestation {
-                        signer: att.signer,
-                        signature: s.clone().into(),
-                    });
-                }
-                (Some(Route::Quasi(slot)), Some(Proof::Quasi(s))) if s.slot == slot => {
-                    quasi_batch.push(Attestation {
-                        signer: att.signer,
-                        signature: s.clone().into(),
-                    });
-                }
-                (Some(Route::Fallback), Some(Proof::Fallback(_))) => {
-                    fallback_batch.push(att);
-                }
-                _ => {
-                    invalid.insert(att.signer);
-                }
-            }
-        }
-
-        if !fallback_batch.is_empty() {
-            let ns = subject.namespace(self.fallback.namespace());
-            let msg = subject.message();
-            let roster = self.fallback.roster();
-            let results = strategy.map_collect_vec(&fallback_batch, |att| {
-                let Some(key) = roster.value(att.signer.into()) else {
-                    return false;
-                };
-                let Some(Proof::Fallback(sig)) = att.signature.get() else {
-                    return false;
-                };
-                key.verify(ns, &msg, sig)
-            });
-            for (att, ok) in fallback_batch.into_iter().zip(results) {
-                if ok {
-                    verified.push(att);
-                } else {
-                    invalid.insert(att.signer);
-                }
-            }
-        }
-
-        if !sugar_batch.is_empty() {
-            let result = self
-                .sugar
-                .verify_attestations(rng, subject, sugar_batch, strategy);
-            invalid.extend(result.invalid);
-            verified.extend(result.verified.into_iter().map(|att| {
-                let vote = att.signature.get().expect("a verified vote must decode");
-                Attestation {
-                    signer: att.signer,
-                    signature: Proof::Sugar(vote.clone()).into(),
-                }
-            }));
-        }
-        if !quasi_batch.is_empty() {
-            let result = self
-                .quasi
-                .verify_attestations(rng, subject, quasi_batch, strategy);
-            invalid.extend(result.invalid);
-            verified.extend(result.verified.into_iter().map(|att| {
-                let vote = att.signature.get().expect("a verified vote must decode");
-                Attestation {
-                    signer: att.signer,
-                    signature: Proof::Quasi(vote.clone()).into(),
-                }
-            }));
-        }
-        Verification::new(verified, invalid.into_iter().collect())
+        verify_attestations_3way::<Self, _, _, _, _, ES, EQ, _, _, _, _>(
+            self.epoch,
+            subject,
+            attestations,
+            &self.sugar,
+            &self.quasi,
+            &self.fallback,
+            rng,
+            strategy,
+            Proof::as_tagged_ref,
+            |v| v.slot,
+            |v| v.slot,
+            Proof::Sugar,
+            Proof::Quasi,
+        )
     }
 
     fn optimistic_assemble<'a, R, D, I, J>(
@@ -530,68 +407,17 @@ impl<P: PublicKey, S: SugarVariant, ES: EpochConfig, Q: QuasiVariant, EQ: EpochC
     where
         I: Iterator<Item = Attestation<Self>>,
     {
-        let mut iter = attestations.into_iter();
-        let first = iter.next().expect("NonEmpty contains at least one item");
-        match first.signature.get().cloned() {
-            Some(Proof::Sugar(vote)) => {
-                let mut items = vec![Attestation::<QuorumScheme<P, S, ES>> {
-                    signer: first.signer,
-                    signature: vote.into(),
-                }];
-                for att in iter {
-                    match att.signature.get() {
-                        Some(Proof::Sugar(v)) => items.push(Attestation {
-                            signer: att.signer,
-                            signature: v.clone().into(),
-                        }),
-                        _ => return Err(AssemblyError::MalformedSignature(att.signer)),
-                    }
-                }
-                let cert = self
-                    .sugar
-                    .assemble(NonEmpty::try_new(items.into_iter()).unwrap(), strategy)?;
-                Ok(Certificate::Sugar(cert))
-            }
-            Some(Proof::Quasi(vote)) => {
-                let mut items = vec![Attestation::<QuorumScheme<P, Q, EQ>> {
-                    signer: first.signer,
-                    signature: vote.into(),
-                }];
-                for att in iter {
-                    match att.signature.get() {
-                        Some(Proof::Quasi(v)) => items.push(Attestation {
-                            signer: att.signer,
-                            signature: v.clone().into(),
-                        }),
-                        _ => return Err(AssemblyError::MalformedSignature(att.signer)),
-                    }
-                }
-                let cert = self
-                    .quasi
-                    .assemble(NonEmpty::try_new(items.into_iter()).unwrap(), strategy)?;
-                Ok(Certificate::Quasi(cert))
-            }
-            Some(Proof::Fallback(sig)) => {
-                let mut items = vec![Attestation::<Fallback<P, K>> {
-                    signer: first.signer,
-                    signature: sig.into(),
-                }];
-                for att in iter {
-                    match att.signature.get() {
-                        Some(Proof::Fallback(s)) => items.push(Attestation {
-                            signer: att.signer,
-                            signature: s.clone().into(),
-                        }),
-                        _ => return Err(AssemblyError::MalformedSignature(att.signer)),
-                    }
-                }
-                let cert = self
-                    .fallback
-                    .assemble(NonEmpty::try_new(items.into_iter()).unwrap(), strategy)?;
-                Ok(Certificate::Fallback(cert))
-            }
-            None => Err(AssemblyError::MalformedSignature(first.signer)),
-        }
+        assemble_3way(
+            attestations,
+            &self.sugar,
+            &self.quasi,
+            &self.fallback,
+            strategy,
+            Proof::as_tagged_ref,
+            Certificate::Sugar,
+            Certificate::Quasi,
+            Certificate::Fallback,
+        )
     }
 
     fn is_attributable() -> bool {

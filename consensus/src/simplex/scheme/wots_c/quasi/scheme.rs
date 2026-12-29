@@ -2,28 +2,34 @@
 //! finalizations/nullifications, and stateless fallback beyond the view horizon.
 
 use super::{
-    Certificate, Fallback, Proof, QuasiScheme, Route, layouts_compatible, namespaces,
-    roster_commitment,
+    Certificate, Fallback, Proof, QuasiScheme, layouts_compatible, namespaces, roster_commitment,
 };
 use crate::{
     simplex::{
-        scheme::{Namespace, wots_c::Scheme as Wots},
+        scheme::{
+            Namespace,
+            composite::{
+                Route, assemble_3way, max_tagged_certificate_size, verify_attestation_3way,
+                verify_attestations_3way, verify_certificates_3way,
+            },
+            wots_c::Scheme as Wots,
+        },
         types::Subject,
     },
     types::Epoch,
 };
 use commonware_codec::types::lazy::Lazy;
 use commonware_cryptography::{
-    Digest, PublicKey, Signer, Verifier as SignatureVerifier,
+    Digest, PublicKey, Signer,
     certificate::{
         AssemblyError, Attestation, Attester, Membership, Roster, Signer as _, StatefulSigner,
-        Subject as _, UnboundedCodec, Verification, Verifier, individual, verify_then_assemble,
+        UnboundedCodec, Verification, Verifier, individual, verify_then_assemble,
     },
 };
 use commonware_cryptography_quasi::{
     Variant as QuasiVariant,
     consensus::{
-        self as quasi_consensus, EpochConfig as QuasiEpochConfig, EpochRoots as QuasiEpochRoots,
+        self as quasi_consensus, EpochConfig, EpochRoots as QuasiEpochRoots,
         EpochTree as QuasiEpochTree, SlotSigner as QuasiSlotSigner,
         VoteSignature as QuasiVoteSignature,
     },
@@ -31,21 +37,19 @@ use commonware_cryptography_quasi::{
 use commonware_cryptography_wots_c::{
     Variant as WotsVariant,
     consensus::{
-        self as wots_consensus, EpochConfig as WotsEpochConfig, EpochRoots as WotsEpochRoots,
-        EpochTree as WotsEpochTree, SlotSigner as WotsSlotSigner,
-        VoteSignature as WotsVoteSignature,
+        self as wots_consensus, EpochRoots as WotsEpochRoots, EpochTree as WotsEpochTree,
+        SlotSigner as WotsSlotSigner, VoteSignature as WotsVoteSignature,
     },
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{
     N3f1,
     iter::NonEmpty,
-    max,
     ordered::{BiMap, Set},
     sync::Mutex,
 };
 use rand_core::CryptoRng;
-use std::{collections::BTreeSet, fmt, num::NonZeroU32, sync::Arc};
+use std::{fmt, num::NonZeroU32, sync::Arc};
 
 type SharedWotsSigner<P, V, EW> = Arc<Mutex<WotsSlotSigner<P, V, EW, Namespace>>>;
 type SharedQuasiSigner<P, Q, EQ> = Arc<Mutex<QuasiSlotSigner<P, Q, EQ, Namespace>>>;
@@ -58,9 +62,9 @@ type LocalKeys<V, EW, Q, EQ, K> = (WotsEpochTree<V, EW>, QuasiEpochTree<Q, EQ>, 
 pub struct Scheme<
     P: PublicKey,
     V: WotsVariant,
-    EW: WotsEpochConfig,
+    EW: EpochConfig,
     Q: QuasiVariant,
-    EQ: QuasiEpochConfig,
+    EQ: EpochConfig,
     K: Signer,
 > {
     epoch: Epoch,
@@ -72,14 +76,8 @@ pub struct Scheme<
     pub(super) quasi_signer: Option<SharedQuasiSigner<P, Q, EQ>>,
 }
 
-impl<
-    P: PublicKey,
-    V: WotsVariant,
-    EW: WotsEpochConfig,
-    Q: QuasiVariant,
-    EQ: QuasiEpochConfig,
-    K: Signer,
-> fmt::Debug for Scheme<P, V, EW, Q, EQ, K>
+impl<P: PublicKey, V: WotsVariant, EW: EpochConfig, Q: QuasiVariant, EQ: EpochConfig, K: Signer>
+    fmt::Debug for Scheme<P, V, EW, Q, EQ, K>
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Scheme")
@@ -90,14 +88,8 @@ impl<
     }
 }
 
-impl<
-    P: PublicKey,
-    V: WotsVariant,
-    EW: WotsEpochConfig,
-    Q: QuasiVariant,
-    EQ: QuasiEpochConfig,
-    K: Signer,
-> Scheme<P, V, EW, Q, EQ, K>
+impl<P: PublicKey, V: WotsVariant, EW: EpochConfig, Q: QuasiVariant, EQ: EpochConfig, K: Signer>
+    Scheme<P, V, EW, Q, EQ, K>
 {
     /// Builds a signing scheme if all three rosters match in identity order, the committee
     /// satisfies `Q::supports_committee_for_slots`, `EQ::SLOTS >= 2 * EW::SLOTS`, and all three
@@ -195,48 +187,30 @@ impl<
     }
 }
 
-impl<
-    P: PublicKey,
-    V: WotsVariant,
-    EW: WotsEpochConfig,
-    Q: QuasiVariant,
-    EQ: QuasiEpochConfig,
-    K: Signer,
-> Roster for Scheme<P, V, EW, Q, EQ, K>
+impl<P: PublicKey, V: WotsVariant, EW: EpochConfig, Q: QuasiVariant, EQ: EpochConfig, K: Signer>
+    Roster for Scheme<P, V, EW, Q, EQ, K>
 {
     type Name = P;
+
+    fn participants(&self) -> &Set<Self::Name> {
+        self.fallback.participants()
+    }
 
     fn me(&self) -> Option<Membership> {
         self.fallback.me()
     }
-
-    fn participants(&self) -> &Set<P> {
-        self.wots.participants()
-    }
 }
 
-impl<
-    P: PublicKey,
-    V: WotsVariant,
-    EW: WotsEpochConfig,
-    Q: QuasiVariant,
-    EQ: QuasiEpochConfig,
-    K: Signer,
-> UnboundedCodec for Scheme<P, V, EW, Q, EQ, K>
+impl<P: PublicKey, V: WotsVariant, EW: EpochConfig, Q: QuasiVariant, EQ: EpochConfig, K: Signer>
+    UnboundedCodec for Scheme<P, V, EW, Q, EQ, K>
 {
     fn certificate_codec_config_unbounded() -> usize {
         u32::MAX as usize
     }
 }
 
-impl<
-    P: PublicKey,
-    V: WotsVariant,
-    EW: WotsEpochConfig,
-    Q: QuasiVariant,
-    EQ: QuasiEpochConfig,
-    K: Signer,
-> Verifier for Scheme<P, V, EW, Q, EQ, K>
+impl<P: PublicKey, V: WotsVariant, EW: EpochConfig, Q: QuasiVariant, EQ: EpochConfig, K: Signer>
+    Verifier for Scheme<P, V, EW, Q, EQ, K>
 {
     type Subject<'a, D: Digest> = Subject<'a, D>;
     type Faults = N3f1;
@@ -262,77 +236,36 @@ impl<
         certificates: &[(Subject<'a, D>, &'a Self::Certificate)],
         strategy: &impl Strategy,
     ) -> Vec<bool> {
-        let mut valid = vec![false; certificates.len()];
-        let mut wots_indices = Vec::new();
-        let mut wots_batch = Vec::new();
-        let mut quasi_indices = Vec::new();
-        let mut quasi_batch = Vec::new();
-        let mut fallback_indices = Vec::new();
-        let mut fallback_batch = Vec::new();
-
-        for (i, (subject, certificate)) in certificates.iter().enumerate() {
-            let Some(route) = Route::new::<EW, EQ, _>(self.epoch, *subject) else {
-                continue;
-            };
-            match certificate {
-                Certificate::Wots(cert)
-                    if route.accepts_wots_certificate(self.committee_size, cert) =>
-                {
-                    wots_indices.push(i);
-                    wots_batch.push((*subject, cert));
-                }
-                Certificate::Quasi(cert)
-                    if route.accepts_quasi_certificate(self.committee_size, cert) =>
-                {
-                    quasi_indices.push(i);
-                    quasi_batch.push((*subject, cert));
-                }
-                Certificate::Fallback(cert)
-                    if route.accepts_fallback_certificate(
-                        self.committee_size,
-                        cert.signers().len(),
-                    ) =>
-                {
-                    fallback_indices.push(i);
-                    fallback_batch.push((*subject, cert));
-                }
-                _ => {}
-            }
-        }
-
-        if !wots_batch.is_empty() {
-            let results = self.wots.verify_certificates(rng, &wots_batch, strategy);
-            for (index, ok) in wots_indices.into_iter().zip(results) {
-                valid[index] = ok;
-            }
-        }
-        if !quasi_batch.is_empty() {
-            let results = self.quasi.verify_certificates(rng, &quasi_batch, strategy);
-            for (index, ok) in quasi_indices.into_iter().zip(results) {
-                valid[index] = ok;
-            }
-        }
-        if !fallback_batch.is_empty() {
-            let roster = self.fallback.roster();
-            let ns = self.fallback.namespace();
-            let results = strategy.map_collect_vec(&fallback_batch, |(subject, cert)| {
-                cert.verify::<N3f1, _>(roster, ns, *subject)
-            });
-            for (index, ok) in fallback_indices.into_iter().zip(results) {
-                valid[index] = ok;
-            }
-        }
-        valid
+        let roster = self.fallback.roster();
+        let ns = self.fallback.namespace();
+        verify_certificates_3way::<EW, EQ, _, _, _, _, _, _, _>(
+            self.epoch,
+            self.committee_size,
+            rng,
+            certificates,
+            strategy,
+            Certificate::as_tagged_ref,
+            |route, n, cert| {
+                route.accepts_notarize_certificate(
+                    n,
+                    cert.signers.len(),
+                    cert.signatures.iter().map(|s| s.slot),
+                )
+            },
+            Route::accepts_quasi_certificate,
+            |cert| cert.signers().len(),
+            |rng, batch| self.wots.verify_certificates(rng, batch, strategy),
+            |rng, batch| self.quasi.verify_certificates(rng, batch, strategy),
+            |subject, cert| cert.verify::<N3f1, _>(roster, ns, subject),
+        )
     }
 
     fn max_certificate_size(participants: u32) -> usize {
-        1usize.saturating_add(max(
+        max_tagged_certificate_size(
             Wots::<P, V, EW>::max_certificate_size(participants),
-            max(
-                QuasiScheme::<P, Q, EQ>::max_certificate_size(participants),
-                Fallback::<P, K>::max_certificate_size(participants),
-            ),
-        ))
+            QuasiScheme::<P, Q, EQ>::max_certificate_size(participants),
+            Fallback::<P, K>::max_certificate_size(participants),
+        )
     }
 
     fn certificate_codec_config(&self) -> usize {
@@ -340,14 +273,8 @@ impl<
     }
 }
 
-impl<
-    P: PublicKey,
-    V: WotsVariant,
-    EW: WotsEpochConfig,
-    Q: QuasiVariant,
-    EQ: QuasiEpochConfig,
-    K: Signer,
-> StatefulSigner for Scheme<P, V, EW, Q, EQ, K>
+impl<P: PublicKey, V: WotsVariant, EW: EpochConfig, Q: QuasiVariant, EQ: EpochConfig, K: Signer>
+    StatefulSigner for Scheme<P, V, EW, Q, EQ, K>
 {
     fn sign_after<D: Digest>(
         &self,
@@ -355,7 +282,7 @@ impl<
         _finalized: u64,
     ) -> Option<Attestation<Self>> {
         match Route::new::<EW, EQ, _>(self.epoch, subject)? {
-            Route::Wots(slot) => {
+            Route::Notarize(slot) => {
                 let mut signer = self.wots_signer.as_ref()?.lock();
                 Some(Attestation {
                     signer: signer.index(),
@@ -405,14 +332,8 @@ impl<
     }
 }
 
-impl<
-    P: PublicKey,
-    V: WotsVariant,
-    EW: WotsEpochConfig,
-    Q: QuasiVariant,
-    EQ: QuasiEpochConfig,
-    K: Signer,
-> Attester for Scheme<P, V, EW, Q, EQ, K>
+impl<P: PublicKey, V: WotsVariant, EW: EpochConfig, Q: QuasiVariant, EQ: EpochConfig, K: Signer>
+    Attester for Scheme<P, V, EW, Q, EQ, K>
 {
     type Signature = Proof<WotsVoteSignature<V, EW>, QuasiVoteSignature<Q, EQ>, K::Signature>;
 
@@ -423,44 +344,19 @@ impl<
         attestation: &Attestation<Self>,
         strategy: &impl Strategy,
     ) -> bool {
-        let signer = attestation.signer;
-        match (
-            Route::new::<EW, EQ, _>(self.epoch, subject),
-            attestation.signature.get(),
-        ) {
-            (Some(Route::Wots(slot)), Some(Proof::Wots(s))) if s.slot == slot => {
-                self.wots.verify_attestation(
-                    rng,
-                    subject,
-                    &Attestation {
-                        signer,
-                        signature: s.clone().into(),
-                    },
-                    strategy,
-                )
-            }
-            (Some(Route::Quasi(slot)), Some(Proof::Quasi(s))) if s.slot == slot => {
-                self.quasi.verify_attestation(
-                    rng,
-                    subject,
-                    &Attestation {
-                        signer,
-                        signature: s.clone().into(),
-                    },
-                    strategy,
-                )
-            }
-            (Some(Route::Fallback), Some(Proof::Fallback(s))) => self.fallback.verify_attestation(
-                rng,
-                subject,
-                &Attestation {
-                    signer,
-                    signature: s.clone().into(),
-                },
-                strategy,
-            ),
-            _ => false,
-        }
+        verify_attestation_3way::<Self, _, _, _, _, EW, EQ, _, _, _>(
+            self.epoch,
+            subject,
+            attestation,
+            &self.wots,
+            &self.quasi,
+            &self.fallback,
+            rng,
+            strategy,
+            Proof::as_tagged_ref,
+            |v| v.slot,
+            |v| v.slot,
+        )
     }
 
     fn verify_attestations<R, D, I>(
@@ -475,85 +371,21 @@ impl<
         D: Digest,
         I: IntoIterator<Item = Attestation<Self>>,
     {
-        let mut invalid = BTreeSet::new();
-        let mut wots_batch = Vec::new();
-        let mut quasi_batch = Vec::new();
-        let mut fallback_batch = Vec::new();
-        let mut verified = Vec::new();
-        let route = Route::new::<EW, EQ, _>(self.epoch, subject);
-
-        for att in attestations {
-            match (route, att.signature.get()) {
-                (Some(Route::Wots(slot)), Some(Proof::Wots(s))) if s.slot == slot => {
-                    wots_batch.push(Attestation {
-                        signer: att.signer,
-                        signature: s.clone().into(),
-                    });
-                }
-                (Some(Route::Quasi(slot)), Some(Proof::Quasi(s))) if s.slot == slot => {
-                    quasi_batch.push(Attestation {
-                        signer: att.signer,
-                        signature: s.clone().into(),
-                    });
-                }
-                (Some(Route::Fallback), Some(Proof::Fallback(_))) => {
-                    fallback_batch.push(att);
-                }
-                _ => {
-                    invalid.insert(att.signer);
-                }
-            }
-        }
-
-        if !fallback_batch.is_empty() {
-            let ns = subject.namespace(self.fallback.namespace());
-            let msg = subject.message();
-            let roster = self.fallback.roster();
-            let results = strategy.map_collect_vec(&fallback_batch, |att| {
-                let Some(key) = roster.value(att.signer.into()) else {
-                    return false;
-                };
-                let Some(Proof::Fallback(sig)) = att.signature.get() else {
-                    return false;
-                };
-                key.verify(ns, &msg, sig)
-            });
-            for (att, ok) in fallback_batch.into_iter().zip(results) {
-                if ok {
-                    verified.push(att);
-                } else {
-                    invalid.insert(att.signer);
-                }
-            }
-        }
-
-        if !wots_batch.is_empty() {
-            let result = self
-                .wots
-                .verify_attestations(rng, subject, wots_batch, strategy);
-            invalid.extend(result.invalid);
-            verified.extend(result.verified.into_iter().map(|att| {
-                let vote = att.signature.get().expect("a verified vote must decode");
-                Attestation {
-                    signer: att.signer,
-                    signature: Proof::Wots(vote.clone()).into(),
-                }
-            }));
-        }
-        if !quasi_batch.is_empty() {
-            let result = self
-                .quasi
-                .verify_attestations(rng, subject, quasi_batch, strategy);
-            invalid.extend(result.invalid);
-            verified.extend(result.verified.into_iter().map(|att| {
-                let vote = att.signature.get().expect("a verified vote must decode");
-                Attestation {
-                    signer: att.signer,
-                    signature: Proof::Quasi(vote.clone()).into(),
-                }
-            }));
-        }
-        Verification::new(verified, invalid.into_iter().collect())
+        verify_attestations_3way::<Self, _, _, _, _, EW, EQ, _, _, _, _>(
+            self.epoch,
+            subject,
+            attestations,
+            &self.wots,
+            &self.quasi,
+            &self.fallback,
+            rng,
+            strategy,
+            Proof::as_tagged_ref,
+            |v| v.slot,
+            |v| v.slot,
+            Proof::Wots,
+            Proof::Quasi,
+        )
     }
 
     fn optimistic_assemble<'a, R, D, I, J>(
@@ -582,72 +414,19 @@ impl<
     where
         I: Iterator<Item = Attestation<Self>>,
     {
-        let mut iter = attestations.into_iter();
-        let first = iter.next().expect("NonEmpty contains at least one item");
-        match first.signature.get().cloned() {
-            Some(Proof::Wots(vote)) => {
-                let mut items = vec![Attestation::<Wots<P, V, EW>> {
-                    signer: first.signer,
-                    signature: vote.into(),
-                }];
-                for att in iter {
-                    match att.signature.get() {
-                        Some(Proof::Wots(v)) => items.push(Attestation {
-                            signer: att.signer,
-                            signature: v.clone().into(),
-                        }),
-                        _ => return Err(AssemblyError::MalformedSignature(att.signer)),
-                    }
-                }
-                let cert = self
-                    .wots
-                    .assemble(NonEmpty::try_new(items.into_iter()).unwrap(), strategy)?;
-                Ok(Certificate::Wots(cert))
-            }
-            Some(Proof::Quasi(vote)) => {
-                let mut items = vec![Attestation::<QuasiScheme<P, Q, EQ>> {
-                    signer: first.signer,
-                    signature: vote.into(),
-                }];
-                for att in iter {
-                    match att.signature.get() {
-                        Some(Proof::Quasi(v)) => items.push(Attestation {
-                            signer: att.signer,
-                            signature: v.clone().into(),
-                        }),
-                        _ => return Err(AssemblyError::MalformedSignature(att.signer)),
-                    }
-                }
-                let cert = self
-                    .quasi
-                    .assemble(NonEmpty::try_new(items.into_iter()).unwrap(), strategy)?;
-                Ok(Certificate::Quasi(cert))
-            }
-            Some(Proof::Fallback(sig)) => {
-                let mut items = vec![Attestation::<Fallback<P, K>> {
-                    signer: first.signer,
-                    signature: sig.into(),
-                }];
-                for att in iter {
-                    match att.signature.get() {
-                        Some(Proof::Fallback(s)) => items.push(Attestation {
-                            signer: att.signer,
-                            signature: s.clone().into(),
-                        }),
-                        _ => return Err(AssemblyError::MalformedSignature(att.signer)),
-                    }
-                }
-                let cert = self
-                    .fallback
-                    .assemble(NonEmpty::try_new(items.into_iter()).unwrap(), strategy)?;
-                Ok(Certificate::Fallback(cert))
-            }
-            None => Err(AssemblyError::MalformedSignature(first.signer)),
-        }
+        assemble_3way(
+            attestations,
+            &self.wots,
+            &self.quasi,
+            &self.fallback,
+            strategy,
+            Proof::as_tagged_ref,
+            Certificate::Wots,
+            Certificate::Quasi,
+            Certificate::Fallback,
+        )
     }
 
-    /// Individual QUASI `Finalize` and `Nullify` shares are quorum-only and non-attributable on
-    /// their own, so `AttributableReporter` filters individual votes and forwards certificates.
     fn is_attributable() -> bool {
         false
     }

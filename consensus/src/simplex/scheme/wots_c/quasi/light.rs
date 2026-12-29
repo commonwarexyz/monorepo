@@ -1,16 +1,24 @@
 //! Light-client prover and verifier for the slot-major WOTS+C + Deterministic QUASI scheme.
 //!
 //! A [Checkpoint] commits to all three authenticated registrations in identical identity order:
-//! the WOTS+C chunk-major [wots_consensus::EpochCommitment], the Deterministic QUASI chunk-major
-//! [quasi_consensus::EpochCommitment], and the fallback roster digest.
+//! the WOTS+C chunk-major [EpochCommitment], the Deterministic QUASI chunk-major
+//! [EpochCommitment], and the fallback roster digest.
 
 use super::{
-    Certificate, QuasiLightVerifier, Route, Scheme, layouts_compatible, namespaces,
+    Certificate, QuasiLightVerifier, ROSTER_DOMAIN, Scheme, layouts_compatible, namespaces,
     roster_commitment,
 };
 pub use crate::simplex::scheme::wots_c::fallback::FallbackProof;
 use crate::{
-    simplex::{scheme::Namespace, types::Subject},
+    simplex::{
+        scheme::{
+            Namespace,
+            composite::{
+                max_tagged_certificate_size, verify_certificates_3way, verify_fallback_light,
+            },
+        },
+        types::Subject,
+    },
     types::Epoch,
 };
 use bytes::BufMut;
@@ -22,19 +30,16 @@ use commonware_cryptography::{
 use commonware_cryptography_quasi::{
     Variant as QuasiVariant,
     consensus::{
-        self as quasi_consensus, EpochCommitment as QuasiEpochCommitment,
-        EpochConfig as QuasiEpochConfig, EpochSuperTree as QuasiEpochSuperTree,
+        self as quasi_consensus, EpochCommitment, EpochConfig,
+        EpochSuperTree as QuasiEpochSuperTree,
     },
 };
 use commonware_cryptography_wots_c::{
     Variant as WotsVariant,
-    consensus::{
-        self as wots_consensus, EpochCommitment as WotsEpochCommitment,
-        EpochConfig as WotsEpochConfig, EpochSuperTree as WotsEpochSuperTree,
-    },
+    consensus::{self as wots_consensus, EpochSuperTree as WotsEpochSuperTree},
 };
 use commonware_parallel::Strategy;
-use commonware_utils::{N3f1, max, ordered::BiMap};
+use commonware_utils::{N3f1, ordered::BiMap};
 use rand_core::CryptoRng;
 use std::marker::PhantomData;
 
@@ -43,9 +48,9 @@ use std::marker::PhantomData;
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Checkpoint<DW: Digest, DQ: Digest> {
     /// Chunk-major commitment to all validators' WOTS+C roots.
-    pub wots: WotsEpochCommitment<DW>,
+    pub wots: EpochCommitment<DW>,
     /// Chunk-major commitment to all validators' Deterministic QUASI roots.
-    pub quasi: QuasiEpochCommitment<DQ>,
+    pub quasi: EpochCommitment<DQ>,
     /// Digest committing to the ordered `(identity, fallback_key)` roster.
     pub roster: DW,
 }
@@ -63,16 +68,15 @@ impl<DW: Digest, DQ: Digest> Read for Checkpoint<DW, DQ> {
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
         Ok(Self {
-            wots: WotsEpochCommitment::read(buf)?,
-            quasi: QuasiEpochCommitment::read(buf)?,
+            wots: EpochCommitment::read(buf)?,
+            quasi: EpochCommitment::read(buf)?,
             roster: DW::read(buf)?,
         })
     }
 }
 
 impl<DW: Digest, DQ: Digest> FixedSize for Checkpoint<DW, DQ> {
-    const SIZE: usize =
-        WotsEpochCommitment::<DW>::SIZE + QuasiEpochCommitment::<DQ>::SIZE + DW::SIZE;
+    const SIZE: usize = EpochCommitment::<DW>::SIZE + EpochCommitment::<DQ>::SIZE + DW::SIZE;
 }
 
 type FullCertificate<V, EW, Q, EQ, S> = Certificate<
@@ -91,9 +95,9 @@ type LightCertificate<P, V, EW, Q, EQ, F> = Certificate<
 pub struct Prover<
     P: PublicKey,
     V: WotsVariant,
-    EW: WotsEpochConfig,
+    EW: EpochConfig,
     Q: QuasiVariant,
-    EQ: QuasiEpochConfig,
+    EQ: EpochConfig,
     F: PublicKey,
 > {
     wots: WotsEpochSuperTree<P, V, EW>,
@@ -101,14 +105,8 @@ pub struct Prover<
     roster: BiMap<P, F>,
 }
 
-impl<
-    P: PublicKey,
-    V: WotsVariant,
-    EW: WotsEpochConfig,
-    Q: QuasiVariant,
-    EQ: QuasiEpochConfig,
-    K: Signer,
-> Scheme<P, V, EW, Q, EQ, K>
+impl<P: PublicKey, V: WotsVariant, EW: EpochConfig, Q: QuasiVariant, EQ: EpochConfig, K: Signer>
+    Scheme<P, V, EW, Q, EQ, K>
 {
     /// Builds both chunk-major super-trees on demand when light proofs are needed.
     pub fn prover(
@@ -123,14 +121,8 @@ impl<
     }
 }
 
-impl<
-    P: PublicKey,
-    V: WotsVariant,
-    EW: WotsEpochConfig,
-    Q: QuasiVariant,
-    EQ: QuasiEpochConfig,
-    F: PublicKey,
-> Prover<P, V, EW, Q, EQ, F>
+impl<P: PublicKey, V: WotsVariant, EW: EpochConfig, Q: QuasiVariant, EQ: EpochConfig, F: PublicKey>
+    Prover<P, V, EW, Q, EQ, F>
 {
     /// Returns the compact checkpoint to authenticate at the epoch boundary.
     pub fn checkpoint(&self) -> Checkpoint<V::Digest, Q::Digest> {
@@ -164,9 +156,9 @@ impl<
 pub struct LightVerifier<
     P: PublicKey,
     V: WotsVariant,
-    EW: WotsEpochConfig,
+    EW: EpochConfig,
     Q: QuasiVariant,
-    EQ: QuasiEpochConfig,
+    EQ: EpochConfig,
     F: PublicKey,
 > {
     epoch: Epoch,
@@ -177,27 +169,9 @@ pub struct LightVerifier<
     _key: PhantomData<F>,
 }
 
-impl<
-    P: PublicKey,
-    V: WotsVariant,
-    EW: WotsEpochConfig,
-    Q: QuasiVariant,
-    EQ: QuasiEpochConfig,
-    F: PublicKey,
-> LightVerifier<P, V, EW, Q, EQ, F>
+impl<P: PublicKey, V: WotsVariant, EW: EpochConfig, Q: QuasiVariant, EQ: EpochConfig, F: PublicKey>
+    LightVerifier<P, V, EW, Q, EQ, F>
 {
-    fn verify_fallback<D: Digest>(
-        &self,
-        subject: Subject<'_, D>,
-        proof: &FallbackProof<P, F>,
-    ) -> bool {
-        proof.roster.len() == self.certificate_codec_config()
-            && roster_commitment::<V::Hasher>(&proof.roster) == self.roster_digest
-            && proof
-                .certificate
-                .verify::<N3f1, _>(&proof.roster, &self.fallback_ns, subject)
-    }
-
     /// Opens a trusted [Checkpoint] produced by [Prover::checkpoint].
     ///
     /// Returns `None` if the layouts are incompatible, the two commitments disagree on committee
@@ -215,10 +189,9 @@ impl<
         let (wots_ns, quasi_ns, fallback_ns) =
             namespaces::<V, EW, Q, EQ>(base, epoch, &checkpoint.roster);
         let quasi = QuasiLightVerifier::new(&quasi_ns, checkpoint.quasi)?;
-        let wots = super::super::LightVerifier::new(&wots_ns, checkpoint.wots);
         Some(Self {
             epoch,
-            wots,
+            wots: super::super::LightVerifier::new(&wots_ns, checkpoint.wots),
             quasi,
             roster_digest: checkpoint.roster,
             fallback_ns: Namespace::new(&fallback_ns),
@@ -227,28 +200,16 @@ impl<
     }
 }
 
-impl<
-    P: PublicKey,
-    V: WotsVariant,
-    EW: WotsEpochConfig,
-    Q: QuasiVariant,
-    EQ: QuasiEpochConfig,
-    F: PublicKey,
-> UnboundedCodec for LightVerifier<P, V, EW, Q, EQ, F>
+impl<P: PublicKey, V: WotsVariant, EW: EpochConfig, Q: QuasiVariant, EQ: EpochConfig, F: PublicKey>
+    UnboundedCodec for LightVerifier<P, V, EW, Q, EQ, F>
 {
     fn certificate_codec_config_unbounded() -> usize {
         u32::MAX as usize
     }
 }
 
-impl<
-    P: PublicKey,
-    V: WotsVariant,
-    EW: WotsEpochConfig,
-    Q: QuasiVariant,
-    EQ: QuasiEpochConfig,
-    F: PublicKey,
-> Verifier for LightVerifier<P, V, EW, Q, EQ, F>
+impl<P: PublicKey, V: WotsVariant, EW: EpochConfig, Q: QuasiVariant, EQ: EpochConfig, F: PublicKey>
+    Verifier for LightVerifier<P, V, EW, Q, EQ, F>
 {
     type Subject<'a, D: Digest> = Subject<'a, D>;
     type Faults = N3f1;
@@ -271,72 +232,43 @@ impl<
         strategy: &impl Strategy,
     ) -> Vec<bool> {
         let participants = self.wots.commitment().participants;
-        let mut valid = vec![false; certificates.len()];
-        let mut wots_indices = Vec::new();
-        let mut wots_batch = Vec::new();
-        let mut quasi_indices = Vec::new();
-        let mut quasi_batch = Vec::new();
-        let mut fallback_indices = Vec::new();
-        let mut fallback_batch = Vec::new();
-
-        for (i, (subject, certificate)) in certificates.iter().enumerate() {
-            let Some(route) = Route::new::<EW, EQ, _>(self.epoch, *subject) else {
-                continue;
-            };
-            match certificate {
-                Certificate::Wots(cert)
-                    if route.accepts_wots_certificate(participants, &cert.certificate) =>
-                {
-                    wots_indices.push(i);
-                    wots_batch.push((*subject, cert));
-                }
-                Certificate::Quasi(cert)
-                    if route.accepts_quasi_certificate(participants, &cert.certificate) =>
-                {
-                    quasi_indices.push(i);
-                    quasi_batch.push((*subject, cert));
-                }
-                Certificate::Fallback(proof)
-                    if route.accepts_fallback_certificate(
-                        participants,
-                        proof.certificate.signers().len(),
-                    ) =>
-                {
-                    fallback_indices.push(i);
-                    fallback_batch.push((*subject, proof));
-                }
-                _ => {}
-            }
-        }
-
-        if !wots_batch.is_empty() {
-            let results = self.wots.verify_certificates(rng, &wots_batch, strategy);
-            for (index, ok) in wots_indices.into_iter().zip(results) {
-                valid[index] = ok;
-            }
-        }
-        if !quasi_batch.is_empty() {
-            let results = self.quasi.verify_certificates(rng, &quasi_batch, strategy);
-            for (index, ok) in quasi_indices.into_iter().zip(results) {
-                valid[index] = ok;
-            }
-        }
-        if !fallback_batch.is_empty() {
-            let results = strategy.map_collect_vec(&fallback_batch, |(subject, proof)| {
-                self.verify_fallback(*subject, proof)
-            });
-            for (index, ok) in fallback_indices.into_iter().zip(results) {
-                valid[index] = ok;
-            }
-        }
-        valid
+        verify_certificates_3way::<EW, EQ, _, _, _, _, _, _, _>(
+            self.epoch,
+            participants,
+            rng,
+            certificates,
+            strategy,
+            Certificate::as_tagged_ref,
+            |route, n, lc| {
+                route.accepts_notarize_certificate(
+                    n,
+                    lc.certificate.signers.len(),
+                    lc.certificate.signatures.iter().map(|s| s.slot),
+                )
+            },
+            |route, n, lc| route.accepts_quasi_certificate(n, &lc.certificate),
+            |proof| proof.certificate.signers().len(),
+            |rng, batch| self.wots.verify_certificates(rng, batch, strategy),
+            |rng, batch| self.quasi.verify_certificates(rng, batch, strategy),
+            |subject, proof| {
+                verify_fallback_light::<P, F, V::Hasher, _>(
+                    ROSTER_DOMAIN,
+                    &self.roster_digest,
+                    participants.get() as usize,
+                    &self.fallback_ns,
+                    subject,
+                    proof,
+                )
+            },
+        )
     }
 
     fn max_certificate_size(participants: u32) -> usize {
-        let wots = super::super::LightVerifier::<P, V, EW>::max_certificate_size(participants);
-        let quasi = QuasiLightVerifier::<P, Q, EQ>::max_certificate_size(participants);
-        let fallback = FallbackProof::<P, F>::max_encode_size(participants);
-        1usize.saturating_add(max(wots, max(quasi, fallback)))
+        max_tagged_certificate_size(
+            super::super::LightVerifier::<P, V, EW>::max_certificate_size(participants),
+            QuasiLightVerifier::<P, Q, EQ>::max_certificate_size(participants),
+            FallbackProof::<P, F>::max_encode_size(participants),
+        )
     }
 
     fn certificate_codec_config(&self) -> usize {

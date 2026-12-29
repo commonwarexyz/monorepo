@@ -28,7 +28,6 @@ use crate::{
     engine::{ConsensusDomains, MAX_PARAM_BYTES, private as engine_private},
     rs::DIGEST_LEN,
     scheme::{MAX_L, private as scheme_private},
-    simd::chains::{ChainJob, MAX_N},
 };
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
@@ -38,6 +37,7 @@ use commonware_codec::{
     Write,
 };
 use commonware_cryptography::{Digest, Hasher, SecretHasher};
+use commonware_cryptography_wots_c::chains::{ChainJob, MAX_N};
 use commonware_formatting::Hex;
 use commonware_utils::{Array, Span, sequence::FixedBytes};
 use core::{

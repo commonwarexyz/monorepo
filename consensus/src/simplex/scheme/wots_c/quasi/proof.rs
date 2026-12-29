@@ -4,21 +4,12 @@
 //! in-horizon `Notarize`, Deterministic QUASI for in-horizon `Finalize`/`Nullify`, or stateless
 //! fallback beyond the horizon), mixed-scheme certificates are unrepresentable.
 
-use super::Route;
+use crate::simplex::scheme::composite::TaggedRef;
 use bytes::BufMut;
 use commonware_codec::{
     Buf, EncodeSize, Error, FixedSize, MaxEncodeSize, Read, ReadExt, ReadSize, Write,
 };
-use commonware_cryptography_quasi::{
-    Variant as QuasiVariant,
-    consensus::{self as quasi_consensus, EpochConfig as QuasiEpochConfig},
-};
-use commonware_cryptography_wots_c::{
-    Variant as WotsVariant,
-    consensus::{self as wots_consensus, EpochConfig as WotsEpochConfig},
-};
 use commonware_utils::max;
-use core::num::NonZeroU32;
 
 /// Tagged per-vote signature carrying a WOTS+C, Deterministic QUASI, or fallback signature.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -182,37 +173,22 @@ where
     }
 }
 
-impl Route {
-    /// Enforces exact subject-to-variant matching and exact per-slot binding on a WOTS+C
-    /// certificate.
-    pub(super) fn accepts_wots_certificate<V: WotsVariant, EW: WotsEpochConfig>(
-        self,
-        participants: NonZeroU32,
-        cert: &wots_consensus::Certificate<V, EW>,
-    ) -> bool {
-        matches!(self, Self::Wots(slot)
-            if cert.signers.len() == participants.get() as usize
-                && cert.signatures.iter().all(|s| s.slot == slot))
+impl<W, Q, F> Proof<W, Q, F> {
+    pub(super) const fn as_tagged_ref(&self) -> TaggedRef<'_, W, Q, F> {
+        match self {
+            Self::Wots(v) => TaggedRef::Notarize(v),
+            Self::Quasi(v) => TaggedRef::Quasi(v),
+            Self::Fallback(v) => TaggedRef::Fallback(v),
+        }
     }
+}
 
-    /// Enforces exact subject-to-variant matching and exact per-slot binding on a Deterministic
-    /// QUASI certificate.
-    pub(super) fn accepts_quasi_certificate<Q: QuasiVariant, EQ: QuasiEpochConfig>(
-        self,
-        participants: NonZeroU32,
-        cert: &quasi_consensus::Certificate<Q, EQ>,
-    ) -> bool {
-        matches!(self, Self::Quasi(slot)
-            if cert.signers.len() == participants.get() as usize
-                && cert.signatures.iter().all(|s| s.slot == slot))
-    }
-
-    /// Enforces exact subject-to-variant matching on a stateless fallback certificate.
-    pub(super) const fn accepts_fallback_certificate(
-        self,
-        participants: NonZeroU32,
-        signers_len: usize,
-    ) -> bool {
-        matches!(self, Self::Fallback) && signers_len == participants.get() as usize
+impl<W, Q, F> Certificate<W, Q, F> {
+    pub(super) const fn as_tagged_ref(&self) -> TaggedRef<'_, W, Q, F> {
+        match self {
+            Self::Wots(v) => TaggedRef::Notarize(v),
+            Self::Quasi(v) => TaggedRef::Quasi(v),
+            Self::Fallback(v) => TaggedRef::Fallback(v),
+        }
     }
 }

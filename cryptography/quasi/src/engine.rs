@@ -5,11 +5,12 @@
 //! epoch trees, slot signers, quorum verifiers and chunk-major light-client proofs to share one
 //! implementation with distinct domain separators and soundness checks.
 
-use crate::{Label, SEED_LEN, consensus::EpochConfig, simd::chains::MAX_N};
+use crate::{Label, SEED_LEN, consensus::EpochConfig};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use commonware_codec::{FixedArray, FixedSize};
 use commonware_cryptography::{Digest, SecretHasher};
+use commonware_cryptography_wots_c::chains::MAX_N;
 use commonware_utils::Array;
 use core::{fmt::Debug, hash::Hash, num::NonZeroUsize};
 #[cfg(feature = "std")]

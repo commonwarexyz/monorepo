@@ -94,10 +94,26 @@ extern crate alloc;
     commonware_stability_RESERVED
 )))] // ALPHA
 pub mod consensus;
+#[cfg(not(any(
+    commonware_stability_BETA,
+    commonware_stability_GAMMA,
+    commonware_stability_DELTA,
+    commonware_stability_EPSILON,
+    commonware_stability_RESERVED
+)))] // ALPHA
+#[doc(hidden)]
+pub mod merkle;
 commonware_macros::stability_mod!(ALPHA, mod scheme);
 commonware_macros::stability_mod!(ALPHA, mod simd);
 
 commonware_macros::stability_scope!(ALPHA {
+    #[doc(hidden)]
+    pub mod chains {
+        pub use crate::simd::{
+            ChainJob, MAX_N, blake3_run_chains, sha256_run_chains, sha3_run_chains,
+        };
+    }
+
     /// A forest of `ROOTS` complete binary Merkle trees, each `HEIGHT` edges tall.
     ///
     /// Each path carries one hash per level. The root count must be a power of two
