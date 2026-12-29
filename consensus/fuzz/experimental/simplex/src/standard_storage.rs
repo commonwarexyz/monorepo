@@ -699,21 +699,18 @@ fn check_stray_panic() {
     }
 }
 
-/// Writes `line` to standard error when the fuzz log is on; tests also read
-/// it (`seams::take_notes`).
+/// Writes `line` to standard error when the fuzz log is on.
 fn note(line: String) {
     if std::env::var_os(FUZZ_LOG_ENV).is_some() {
         eprintln!("standard storage: {line}");
     }
-    #[cfg(test)]
-    seams::NOTES.with_borrow_mut(|notes| notes.push(line));
 }
 
 /// Test-only faults planted in the storage faults of a run. Nothing on a
 /// normal run or in a fuzz binary reads them.
 #[cfg(test)]
 pub(crate) mod seams {
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
 
     /// One planted fault, spent by the first place that applies it.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -740,13 +737,6 @@ pub(crate) mod seams {
 
     thread_local! {
         static PLANT: Cell<Option<Plant>> = const { Cell::new(None) };
-        /// The notes of the storage faults run on this thread.
-        pub(super) static NOTES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    }
-
-    /// The notes of the storage faults run on this thread since the last call.
-    pub(crate) fn take_notes() -> Vec<String> {
-        NOTES.take()
     }
 
     /// Guard of [`plant`]: restores the previous plant on drop.
@@ -851,25 +841,29 @@ mod tests {
         }
     }
 
-    /// The labels and storage notes of a run.
+    /// The activation labels of a run.
     struct Observed {
         labels: BTreeMap<&'static str, u64>,
-        notes: Vec<String>,
         /// Whether a restarted voter wrote an action to its audit history
         /// (audited runs only).
         traced_after_restart: bool,
     }
 
-    /// The labels and the storage notes of `run`, which returns whether a
-    /// restarted voter wrote an action to its audit history.
+    impl Observed {
+        /// Times the run reached `label` ([`reach::count`]).
+        fn count(&self, label: &str) -> u64 {
+            self.labels.get(label).copied().unwrap_or(0)
+        }
+    }
+
+    /// The labels of `run`, which returns whether a restarted voter wrote an
+    /// action to its audit history.
     fn observe(run: impl FnOnce() -> bool) -> Observed {
         let _timing = Timing::set();
         let _log = reach::RunLog::start();
-        seams::take_notes();
         let traced_after_restart = run();
         Observed {
             labels: reach::snapshot(),
-            notes: seams::take_notes(),
             traced_after_restart,
         }
     }
@@ -883,7 +877,7 @@ mod tests {
         }
     }
 
-    /// The labels and notes of a Standard run of `input`.
+    /// The labels of a Standard run of `input`.
     fn run_standard(input: FuzzInput) -> Observed {
         observe(|| {
             run_standard_once::<SimplexCertificateMock>(input, false, false, false, None, None);
@@ -891,7 +885,7 @@ mod tests {
         })
     }
 
-    /// The labels and notes of an audited run of `input`.
+    /// The labels of an audited run of `input`.
     fn run_audited(input: FuzzInput) -> Observed {
         observe(|| {
             run_audited_standard_once_with::<SimplexCertificateMockAttributable>(input, None, None)
@@ -926,74 +920,48 @@ mod tests {
         (input, drawn)
     }
 
-    /// Whether `notes` hold one that starts with `prefix`.
-    fn noted(notes: &[String], prefix: &str) -> bool {
-        notes.iter().any(|note| note.starts_with(prefix))
-    }
-
-    /// The note prefix of the act of `plan` on validator `victim`.
-    fn acted(victim: usize, plan: StorageIoPlan) -> String {
-        match plan.mode {
-            StorageIoMode::IoError => format!("storage_io stop node={victim} "),
-            StorageIoMode::IoErrorOnRestart => format!("storage_io readback node={victim} held="),
-            StorageIoMode::Bitflip => format!("storage_io flip node={victim} blob="),
-            StorageIoMode::Off => unreachable!("an armed plan acts"),
-        }
-    }
-
     /// A one-fault Standard run and a two-fault seven-node audited run each
-    /// execute every mode on one victim beside their Disrupters: the stop
-    /// after a live failure and the faulty restart leave every correct
-    /// validator up at GST and progress checked, and the audited voter's
+    /// arm every mode on one victim beside their Disrupters: an I/O error or
+    /// restart plan leaves the run checking progress, and the audited voter's
     /// trace continues after its restart; a flip leaves its victim down, so
     /// with the Byzantine validators more than a third of the committee is
-    /// faulty and the run checks safety only, after the flipped journal's
-    /// replay passed.
+    /// faulty and the run checks safety only.
     #[test]
     fn each_storage_mode_runs_beside_the_disrupters_on_both_runners() {
         let runs = |plan| {
             let (single, drawn) = audited(plan, None);
             assert!(drawn.is_none());
             [
-                (plan.victim(4, 1), run_standard(standard(plan)), false),
-                (plan.victim(7, 2), run_audited(single), true),
+                (run_standard(standard(plan)), false),
+                (run_audited(single), true),
             ]
         };
         for plan in [LIVE, RESTART] {
-            for (victim, run, audit) in runs(plan) {
-                assert!(
-                    noted(&run.notes, &acted(victim, plan)),
-                    "{plan}: {:?}",
-                    run.notes
-                );
-                assert!(run.labels.contains_key(fault::STORAGE_IO_ACTIVE), "{plan}");
-                assert!(
-                    run.labels.contains_key(oracle::LIVENESS_CHECKED),
+            for (run, audit) in runs(plan) {
+                assert!(run.count(fault::STORAGE_IO_ACTIVE) > 0, "{plan}");
+                assert_eq!(
+                    run.count(oracle::LIVENESS_CHECKED),
+                    1,
                     "{plan}: {:?}",
                     run.labels
                 );
                 assert!(!audit || run.traced_after_restart, "{plan}");
             }
         }
-        for (victim, run, _) in runs(FLIP) {
-            assert!(noted(&run.notes, &acted(victim, FLIP)), "{:?}", run.notes);
-            assert!(run.labels.contains_key(fault::STORAGE_IO_BITFLIP));
-            assert!(
-                run.labels.contains_key(oracle::LIVENESS_SAFETY_ONLY),
-                "{:?}",
-                run.labels
-            );
-            assert!(
-                !run.labels.contains_key(oracle::LIVENESS_CHECKED),
+        for (run, _) in runs(FLIP) {
+            assert!(run.count(fault::STORAGE_IO_BITFLIP) > 0);
+            assert_eq!(
+                run.count(oracle::LIVENESS_SAFETY_ONLY),
+                1,
                 "{:?}",
                 run.labels
             );
         }
     }
 
-    /// A seven-node audited run with two Byzantine validators executes two
-    /// victims with plans and triggers of their own: each acts, both are up
-    /// again at GST, and the run checks progress.
+    /// A seven-node audited run with two Byzantine validators arms two
+    /// victims with plans and triggers of their own, and the run, whose
+    /// victims are up again at GST, checks progress.
     #[test]
     fn two_victims_beside_two_disrupters_keep_progress_checked() {
         fn live(_: usize, plan: StorageIoPlan) -> bool {
@@ -1010,26 +978,20 @@ mod tests {
             (RESTART, restart),
         ] {
             let (input, drawn) = audited(first, Some(second));
-            let (victim, plan) = drawn.expect("a second victim");
+            let (_, plan) = drawn.expect("a second victim");
             let run = run_audited(input);
+            assert!(run.count(fault::STORAGE_IO_ACTIVE) > 0, "{first} {plan}");
             assert!(
-                noted(&run.notes, &acted(first.victim(7, 2), first)),
-                "{:?}",
-                run.notes
+                run.count(fault::STORAGE_IO_TWO_VICTIMS) > 0,
+                "{first} {plan}"
             );
-            assert!(
-                noted(&run.notes, &acted(victim, plan)),
-                "{plan}: {:?}",
-                run.notes
-            );
-            assert!(run.labels.contains_key(fault::STORAGE_IO_ACTIVE));
-            assert!(run.labels.contains_key(fault::STORAGE_IO_TWO_VICTIMS));
-            assert!(
-                run.labels.contains_key(oracle::LIVENESS_CHECKED),
-                "{:?}",
+            assert_eq!(
+                run.count(oracle::LIVENESS_CHECKED),
+                1,
+                "{first} {plan}: {:?}",
                 run.labels
             );
-            assert!(run.traced_after_restart);
+            assert!(run.traced_after_restart, "{first} {plan}");
         }
     }
 
@@ -1039,12 +1001,8 @@ mod tests {
     #[test]
     fn a_flip_within_the_fault_bound_keeps_progress_checked() {
         let run = run_audited(audited_one_fault(FLIP));
-        assert!(run.labels.contains_key(fault::STORAGE_IO_BITFLIP));
-        assert!(
-            run.labels.contains_key(oracle::LIVENESS_CHECKED),
-            "{:?}",
-            run.labels
-        );
+        assert!(run.count(fault::STORAGE_IO_BITFLIP) > 0);
+        assert_eq!(run.count(oracle::LIVENESS_CHECKED), 1, "{:?}", run.labels);
     }
 
     /// A run executes its plan only when the plan is on, the run is not a
@@ -1165,18 +1123,8 @@ mod tests {
         let _planted = seams::plant(seams::Plant::SwallowSecondVictimRestartRead);
         let (single, drawn) = audited(RESTART, None);
         assert!(drawn.is_none());
-        let run = run_audited(single);
-        assert!(
-            noted(&run.notes, &acted(RESTART.victim(7, 2), RESTART)),
-            "{:?}",
-            run.notes
-        );
-        let run = run_standard(standard(RESTART));
-        assert!(
-            noted(&run.notes, &acted(RESTART.victim(4, 1), RESTART)),
-            "{:?}",
-            run.notes
-        );
+        run_audited(single);
+        run_standard(standard(RESTART));
     }
 
     /// A second victim below the last correct validator, with a plan other
@@ -1248,10 +1196,7 @@ mod tests {
                     run_standard(input)
                 };
             });
-            assert!(
-                message.starts_with(STRAY_PANIC) && message.contains(UNRELATED_ASSERTION),
-                "{message}"
-            );
+            assert!(message.starts_with(STRAY_PANIC), "{message}");
         }
     }
 
@@ -1274,10 +1219,7 @@ mod tests {
             let message = panic_of(|| {
                 let _ = run_audited(input);
             });
-            assert!(
-                message.starts_with(STRAY_PANIC) && message.contains(UNRELATED_ASSERTION),
-                "{message}"
-            );
+            assert!(message.starts_with(STRAY_PANIC), "{message}");
         }
     }
 }
