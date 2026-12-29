@@ -1,0 +1,70 @@
+[package]
+name = "commonware-evm"
+edition.workspace = true
+publish = false
+version.workspace = true
+license.workspace = true
+description = "Composable, post-quantum parallel EVM L1 validator library built on Commonware glue, QMDB, Simplex, Marshal, and evm2."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/examples/evm"
+documentation = "https://docs.rs/commonware-evm"
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+bench = false
+
+[[bin]]
+name = "commonware-evm-node"
+path = "src/bin/node.rs"
+required-features = ["cli"]
+bench = false
+
+[features]
+default = []
+cli = ["dep:clap", "dep:tracing-subscriber"]
+
+[dependencies]
+ahash.workspace = true
+alloy-consensus.workspace = true
+alloy-eip7928.workspace = true
+alloy-eips.workspace = true
+alloy-primitives.workspace = true
+alloy-rlp.workspace = true
+alloy-sol-types.workspace = true
+bytes.workspace = true
+clap = { workspace = true, features = ["derive"], optional = true }
+commonware-broadcast.workspace = true
+commonware-codec = { workspace = true, features = ["std"] }
+commonware-coding.workspace = true
+commonware-consensus.workspace = true
+commonware-cryptography = { workspace = true, features = ["std"] }
+commonware-cryptography-fn-dsa = { workspace = true, features = ["std"] }
+commonware-cryptography-ml-dsa = { workspace = true, features = ["std"] }
+commonware-cryptography-ml-kem = { workspace = true, features = ["std"] }
+commonware-evm-rules.workspace = true
+commonware-glue.workspace = true
+commonware-macros.workspace = true
+commonware-math = { workspace = true, features = ["std"] }
+commonware-p2p.workspace = true
+commonware-parallel = { workspace = true, features = ["std"] }
+commonware-resolver.workspace = true
+commonware-runtime.workspace = true
+commonware-storage = { workspace = true, features = ["std"] }
+commonware-stream.workspace = true
+commonware-utils = { workspace = true, features = ["std"] }
+evm2.workspace = true
+futures.workspace = true
+prometheus-client.workspace = true
+rand_core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
+
+[dev-dependencies]
+commonware-glue = { workspace = true, features = ["test-utils"] }
+commonware-macros.workspace = true
+rand.workspace = true

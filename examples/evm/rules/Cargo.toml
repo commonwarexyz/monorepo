@@ -1,0 +1,34 @@
+[package]
+name = "commonware-evm-rules"
+edition.workspace = true
+publish = false
+version.workspace = true
+license.workspace = true
+description = "Pure, deterministic EVM execution rules, Native AA, and header projection shared by commonware-evm and exoware-evm."
+readme = "../README.md"
+homepage.workspace = true
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/examples/evm/rules"
+documentation = "https://docs.rs/commonware-evm-rules"
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+alloy-consensus.workspace = true
+alloy-eip7928.workspace = true
+alloy-eips.workspace = true
+alloy-primitives.workspace = true
+alloy-rlp.workspace = true
+alloy-sol-types.workspace = true
+bytes.workspace = true
+commonware-codec = { workspace = true, features = ["std"] }
+commonware-cryptography = { workspace = true, features = ["std"] }
+commonware-cryptography-fn-dsa = { workspace = true, features = ["std"] }
+commonware-cryptography-ml-dsa = { workspace = true, features = ["std"] }
+commonware-utils = { workspace = true, features = ["std"] }
+evm2.workspace = true
+thiserror.workspace = true

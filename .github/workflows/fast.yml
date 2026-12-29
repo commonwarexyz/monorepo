@@ -145,7 +145,7 @@ jobs:
             echo "ERROR: cached Dylint libraries missing" >&2
             exit 1
           fi
-          cargo +"${{ steps.toolchain.outputs.version }}" dylint --no-metadata "${lib_args[@]}" --workspace -- --all-targets --features commonware-utils/analysis
+          cargo +"${{ steps.toolchain.outputs.version }}" dylint --no-metadata "${lib_args[@]}" --workspace -- --all-targets --exclude commonware-evm --exclude commonware-evm-rules --features commonware-utils/analysis
         else
           just dylint
           built=("$CARGO_TARGET_DIR"/dylint/libraries/*/release/lib*@*.so)
@@ -1183,8 +1183,10 @@ jobs:
             msrv-args: ",mailloc-allocator-api"
           - name: rest-1
             args: --workspace --exclude commonware-runtime --exclude commonware-allocator --partition 1/2
+            msrv-args: " --exclude commonware-evm --exclude commonware-evm-rules"
           - name: rest-2
             args: --workspace --exclude commonware-runtime --exclude commonware-allocator --partition 2/2
+            msrv-args: " --exclude commonware-evm --exclude commonware-evm-rules"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

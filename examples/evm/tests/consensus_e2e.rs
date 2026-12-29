@@ -1,0 +1,227 @@
+//! Deterministic multi-validator consensus integration tests for `commonware-evm`.
+//!
+//! Spins up a full 4-validator cluster on `commonware_runtime::deterministic` +
+//! `commonware_p2p::simulated`, exercising Simplex, Marshal, `glue::stateful`, 3-QMDB, and the
+//! non-blocking outbox with real post-quantum (`FnDsa512Preset` and `MlDsa65Preset`) consensus.
+
+use alloy_primitives::{Address, B256, U256, address};
+use commonware_cryptography::Signer as _;
+use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey as FnDsaPrivateKey};
+use commonware_cryptography_ml_dsa::{MlDsa65, PrivateKey as MlDsaPrivateKey};
+use commonware_evm::{
+    ChannelSink, EvmConfig, EvmNode, FnDsa512Preset, GenesisAccount, MlDsa65Preset,
+    OrchestratorConfig, OutboxEvent, SchemeBuilder, ValidatorNetwork, channels,
+    max_p2p_message_size,
+    rules::{FeePolicy, StaticCommitteePolicy},
+};
+use commonware_p2p::{
+    Manager as _,
+    simulated::{Config as SimNetConfig, Link, Network},
+};
+use commonware_parallel::Sequential;
+use commonware_runtime::{
+    Clock as _, Quota, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+};
+use commonware_utils::{NZU16, NZU32, NZUsize, ordered::Set, probability::Probability};
+use std::{collections::BTreeMap, marker::PhantomData, time::Duration};
+
+const ALICE: Address = address!("1111111111111111111111111111111111111111");
+
+/// Runs a 4-validator deterministic cluster using `presets` until every validator finalizes at
+/// least `target_height` blocks, returning the finalized block hashes per validator.
+fn run_cluster_e2e<SB>(presets: Vec<SB>, target_height: u64, seed: u64) -> Vec<Vec<(u64, B256)>>
+where
+    SB: SchemeBuilder,
+    SB::Scheme: commonware_cryptography::certificate::UnboundedCodec,
+    <SB::Scheme as commonware_cryptography::certificate::Verifier>::Certificate:
+        commonware_codec::Read<
+                Cfg: commonware_cryptography::certificate::ScopeCfg<
+                    commonware_consensus::types::Epoch,
+                >,
+            >,
+{
+    let cfg = deterministic::Config::default().with_seed(seed);
+    let executor = deterministic::Runner::new(cfg);
+
+    executor.start(|context| async move {
+        let participants_vec: Vec<SB::PublicKey> =
+            presets.iter().map(SchemeBuilder::public_key).collect();
+        let participants = Set::try_from(participants_vec.clone()).expect("unique participants");
+        let n = u32::try_from(participants_vec.len()).expect("small n");
+
+        let (network, oracle) = Network::new(
+            context.child("sim_network"),
+            SimNetConfig {
+                max_size: max_p2p_message_size::<SB>(n),
+                disconnect_on_block: true,
+                tracked_peer_sets: NZUsize!(4),
+                max_peers_per_set: NZUsize!(16),
+            },
+        );
+        network.start();
+
+        let mut manager = oracle.manager();
+        let _ = manager.track(0, participants.clone());
+
+        let link = Link {
+            latency: Duration::from_millis(10),
+            jitter: Duration::from_millis(2),
+            success_rate: Probability::try_from(1.0).expect("valid probability"),
+        };
+        for a in &participants_vec {
+            for b in &participants_vec {
+                if a != b {
+                    oracle
+                        .add_link(a.clone(), b.clone(), link.clone())
+                        .await
+                        .expect("add link");
+                }
+            }
+        }
+
+        let quota = Quota::per_second(NZU32!(10_000));
+        let mut outbox_rxs = Vec::with_capacity(presets.len());
+        let mut _handles = Vec::with_capacity(presets.len());
+
+        const VAL_LABELS: [&str; 8] = [
+            "validator_0",
+            "validator_1",
+            "validator_2",
+            "validator_3",
+            "validator_4",
+            "validator_5",
+            "validator_6",
+            "validator_7",
+        ];
+
+        for (idx, preset) in presets.into_iter().enumerate() {
+            let pk = preset.public_key();
+            let ctrl = oracle.control(pk.clone());
+            let votes = ctrl.register(channels::VOTES, quota).await.unwrap();
+            let certificates = ctrl.register(channels::CERTIFICATES, quota).await.unwrap();
+            let resolver = ctrl.register(channels::RESOLVER, quota).await.unwrap();
+            let backfill = ctrl.register(channels::BACKFILL, quota).await.unwrap();
+            let broadcast = ctrl.register(channels::BROADCAST, quota).await.unwrap();
+            let qmdb_sync = ctrl.register(channels::QMDB_SYNC, quota).await.unwrap();
+            let probe = ctrl.register(channels::PROBE, quota).await.unwrap();
+
+            let mut evm_cfg = EvmConfig::new(participants.clone());
+            evm_cfg.partition_prefix = format!("val-{idx}");
+            evm_cfg.genesis_alloc = BTreeMap::from([(
+                ALICE,
+                GenesisAccount {
+                    balance: U256::from(1_000_000_000_000_000_000u128),
+                    nonce: 0,
+                    code: Default::default(),
+                    storage: BTreeMap::new(),
+                },
+            )]);
+
+            let (sink, rx) = ChannelSink::new();
+            let page_cache = CacheRef::new(NZU16!(4096), NZUsize!(128));
+            let val_net = ValidatorNetwork {
+                votes,
+                certificates,
+                resolver,
+                backfill,
+                broadcast,
+                qmdb_sync,
+                probe,
+                peer_provider: oracle.manager(),
+                blocker: oracle.control(pk),
+                _marker: PhantomData,
+            };
+
+            let (node_handle, consensus_handle) = EvmNode::builder(
+                evm_cfg,
+                preset,
+                StaticCommitteePolicy::new(participants.clone()),
+                Sequential,
+            )
+            .with_fee_policy(FeePolicy::Eip1559CoinbaseEndOfBlock)
+            .with_sink(sink)
+            .start(
+                context.child(VAL_LABELS[idx]),
+                page_cache,
+                val_net,
+                OrchestratorConfig::default(),
+            )
+            .await
+            .expect("validator start");
+
+            outbox_rxs.push((node_handle, rx));
+            _handles.push(consensus_handle);
+        }
+
+        // Wait for every validator to finalize at least `target_height` blocks and collect outbox
+        // notifications.
+        let mut results = vec![Vec::new(); outbox_rxs.len()];
+        for _tick in 0..400 {
+            context.sleep(Duration::from_millis(100)).await;
+            for (idx, (_handle, rx)) in outbox_rxs.iter_mut().enumerate() {
+                while let Ok(ev) = rx.try_recv() {
+                    if let OutboxEvent::Block(b) = ev {
+                        results[idx].push((b.number(), b.hash));
+                    }
+                }
+            }
+            if results
+                .iter()
+                .all(|blocks| blocks.last().is_some_and(|&(h, _)| h >= target_height))
+            {
+                break;
+            }
+        }
+
+        results
+    })
+}
+
+#[test]
+fn four_validator_fndsa512_pq_consensus_reaches_finality() {
+    let presets: Vec<FnDsa512Preset> = (1u64..=4)
+        .map(|s| FnDsa512Preset::new(FnDsaPrivateKey::<FnDsa512>::from_seed(s)))
+        .collect();
+    let per_validator = run_cluster_e2e(presets, 3, 42);
+
+    assert_eq!(per_validator.len(), 4);
+    for (idx, blocks) in per_validator.iter().enumerate() {
+        assert!(
+            blocks.len() >= 3,
+            "validator {idx} only finalized {} blocks",
+            blocks.len()
+        );
+        // Verify strict ascending height order starting at 1.
+        for (i, &(h, _)) in blocks.iter().enumerate() {
+            assert_eq!(h, (i as u64) + 1);
+        }
+    }
+    // Every validator agrees bit-for-bit on every Ethereum block hash (and thus 3-QMDB roots).
+    let expected = &per_validator[0][..3];
+    for (idx, blocks) in per_validator.iter().enumerate().skip(1) {
+        assert_eq!(
+            &blocks[..3],
+            expected,
+            "validator {idx} diverged from validator 0"
+        );
+    }
+}
+
+#[test]
+fn four_validator_mldsa65_fips204_pq_consensus_reaches_finality() {
+    let presets: Vec<MlDsa65Preset> = (11u64..=14)
+        .map(|s| MlDsa65Preset::new(MlDsaPrivateKey::<MlDsa65>::from_seed(s)))
+        .collect();
+    let per_validator = run_cluster_e2e(presets, 3, 99);
+
+    assert_eq!(per_validator.len(), 4);
+    let expected = &per_validator[0][..3];
+    assert_eq!(expected.len(), 3);
+    for (idx, blocks) in per_validator.iter().enumerate().skip(1) {
+        assert_eq!(
+            &blocks[..3],
+            expected,
+            "ML-DSA-65 validator {idx} diverged from validator 0"
+        );
+    }
+}

@@ -1,0 +1,168 @@
+//! Core `evm2` type definitions (`CwEvmTypes`), transaction envelope (`CwTxEnvelope`),
+//! and pure per-transaction authorization context (`TxAuthContext`).
+
+use alloy_consensus::{
+    SignableTransaction as _, TxEip1559, TxEip2930, TxLegacy, transaction::TxEip4844Variant,
+};
+use alloy_eips::eip2718::Typed2718;
+use alloy_primitives::{Address, B256, Bytes, U256, address, map::B256Map};
+use evm2::{
+    BaseEvmConfigSelector, Evm, EvmTypesHost, SpecId,
+    ethereum::{LazyTxEip7702, TxEnvelope},
+};
+
+/// Half of the secp256k1 curve order `n` (EIP-2 canonical low-s upper bound).
+pub const SECP256K1_HALF_N: U256 = U256::from_be_bytes([
+    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf, 0xe9, 0x2f, 0x46, 0x68, 0x1b, 0x20, 0xa0,
+]);
+
+/// Recovers the secp256k1 sender of a standard EIP-2718 Ethereum transaction envelope using
+/// `evm2`'s built-in secp256k1 backend, enforcing EIP-2 low-s non-malleability.
+pub fn recover_eth_tx_sender(envelope: &alloy_consensus::TxEnvelope) -> Result<Address, String> {
+    let sig = envelope.signature();
+    if sig.s() > SECP256K1_HALF_N || sig.s().is_zero() || sig.r().is_zero() {
+        return Err("non-canonical secp256k1 signature (EIP-2 low-s)".into());
+    }
+    let sig_hash = match envelope {
+        alloy_consensus::TxEnvelope::Legacy(signed) => signed.tx().signature_hash(),
+        alloy_consensus::TxEnvelope::Eip2930(signed) => signed.tx().signature_hash(),
+        alloy_consensus::TxEnvelope::Eip1559(signed) => signed.tx().signature_hash(),
+        alloy_consensus::TxEnvelope::Eip4844(signed) => signed.tx().signature_hash(),
+        alloy_consensus::TxEnvelope::Eip7702(signed) => signed.tx().signature_hash(),
+    };
+    let mut sig_bytes = [0u8; 64];
+    sig_bytes[..32].copy_from_slice(&sig.r().to_be_bytes::<32>());
+    sig_bytes[32..64].copy_from_slice(&sig.s().to_be_bytes::<32>());
+    let recid = u8::from(sig.v());
+    let recovered_word = evm2::precompiles::crypto()
+        .secp256k1_ecrecover(&sig_bytes, recid, &sig_hash.0)
+        .map_err(|_| "secp256k1 ecrecover failed".to_string())?;
+    Ok(Address::from_word(recovered_word.into()))
+}
+
+/// EIP-2718 transaction type byte for unified Native AA / Post-Quantum transactions.
+pub const TX_AA_NATIVE_TYPE: u8 = 0x7a;
+
+/// Internal sentinel address whose transient storage tracks newly staged `CodeQmdb` key blobs
+/// inside a transaction so reverting frames roll back key registrations automatically.
+pub const KEY_BLOB_TSTORE_ADDR: Address = address!("00000000000000000000000000000000000002ff");
+
+/// Authorization role of the currently executing transaction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TxAuthRole {
+    /// Full-access key (or implicit classical secp256k1 key).
+    #[default]
+    FullAccess = 0,
+    /// Scoped NEAR-style `FunctionCall` session key.
+    FunctionCall = 1,
+}
+
+/// Pure per-transaction authorization metadata exposed via `evm.tx_env().ext`.
+///
+/// `Default` corresponds to a standard classical ECDSA transaction (`FullAccess`, virtual slot `0`,
+/// `is_pq = false`), which `evm2`'s standard `0x00..=0x04` handlers install automatically.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TxAuthContext {
+    /// Authorization role of the signing key(s).
+    pub role: TxAuthRole,
+    /// Key slot that authorized this transaction (`0` for implicit secp256k1 or multisig).
+    pub key_slot: u16,
+    /// Whether the transaction was authorized strictly by post-quantum key(s).
+    pub is_pq: bool,
+    /// Total verified post-quantum `FullAccess` weight for this transaction.
+    pub pq_verified_weight: u16,
+}
+
+/// Per-EVM extension state (transient per-tx scratchpad, cleared before/after every transaction).
+#[derive(Clone, Debug, Default)]
+pub struct CwEvmExt {
+    /// Content-addressed key blobs staged during the current transaction; liveness is gated by
+    /// journaled transient storage under [`KEY_BLOB_TSTORE_ADDR`] so frame reverts discard them.
+    pub staged_key_blobs: B256Map<Bytes>,
+}
+
+/// Per-transaction result extensions returned cleanly from `evm.transact(...)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CwTxResultExt {
+    /// Priority fee (tip) accumulated for end-of-block beneficiary/treasury credit.
+    pub priority_fee: U256,
+    /// New `CodeQmdb` key blobs committed by this transaction (surviving frame reverts).
+    pub new_key_blobs: Vec<(B256, Bytes)>,
+}
+
+/// Transaction envelope executed by `CwEvmTypes`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CwTxEnvelope {
+    /// Standard Ethereum EIP-2718 envelope (`0x00`, `0x01`, `0x02`, `0x03`, `0x04`).
+    Ethereum(TxEnvelope),
+}
+
+impl From<TxEnvelope> for CwTxEnvelope {
+    fn from(tx: TxEnvelope) -> Self {
+        Self::Ethereum(tx)
+    }
+}
+
+impl Typed2718 for CwTxEnvelope {
+    fn ty(&self) -> u8 {
+        match self {
+            Self::Ethereum(tx) => tx.ty(),
+        }
+    }
+}
+
+impl CwTxEnvelope {
+    /// Extracts a legacy (`0x00`) transaction reference.
+    pub const fn as_legacy(&self) -> Option<&TxLegacy> {
+        match self {
+            Self::Ethereum(tx) => tx.as_legacy(),
+        }
+    }
+
+    /// Extracts an EIP-2930 (`0x01`) transaction reference.
+    pub const fn as_eip2930(&self) -> Option<&TxEip2930> {
+        match self {
+            Self::Ethereum(tx) => tx.as_eip2930(),
+        }
+    }
+
+    /// Extracts an EIP-1559 (`0x02`) transaction reference.
+    pub const fn as_eip1559(&self) -> Option<&TxEip1559> {
+        match self {
+            Self::Ethereum(tx) => tx.as_eip1559(),
+        }
+    }
+
+    /// Extracts an EIP-4844 (`0x03`) transaction reference.
+    pub const fn as_eip4844(&self) -> Option<&TxEip4844Variant> {
+        match self {
+            Self::Ethereum(tx) => tx.as_eip4844(),
+        }
+    }
+
+    /// Extracts an EIP-7702 (`0x04`) transaction reference.
+    pub const fn as_eip7702(&self) -> Option<&LazyTxEip7702> {
+        match self {
+            Self::Ethereum(tx) => tx.as_eip7702(),
+        }
+    }
+}
+
+/// Custom `evm2` type family for Commonware EVM chains.
+#[derive(Clone, Copy, Debug)]
+pub struct CwEvmTypes;
+
+impl EvmTypesHost for CwEvmTypes {
+    type ConfigSelector = BaseEvmConfigSelector;
+    type SpecId = SpecId;
+    type Tx = CwTxEnvelope;
+    type EvmExt = CwEvmExt;
+    type MessageExt = ();
+    type MessageResultExt = ();
+    type TxEnvExt = TxAuthContext;
+    type TxResultExt = CwTxResultExt;
+    type BlockEnvExt = u64; // Consensus epoch reconstructed from header.extra_data.
+    type Host<'a> = Evm<'a, Self>;
+}
