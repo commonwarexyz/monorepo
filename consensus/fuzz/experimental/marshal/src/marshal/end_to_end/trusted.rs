@@ -746,6 +746,7 @@ pub(super) async fn release_coding<P>(
                     certificate,
                     resolver,
                     CodingFaults {
+                        epoch: Epoch::zero(),
                         shards: Some((shards, leads)),
                         rng,
                         forged_height: false,

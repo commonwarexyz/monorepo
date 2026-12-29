@@ -104,6 +104,9 @@ pub(crate) type Leads = Box<dyn Fn(View) -> bool + Send>;
 
 /// Byzantine behaviour beyond consensus-channel equivocation.
 pub(crate) struct CodingFaults<P: Simplex> {
+    /// The epoch of every round the identity signs: its own proposals, its
+    /// leader faults and its answers to the votes it reads.
+    pub(crate) epoch: Epoch,
     /// Shard channel of the Byzantine identity and the views it leads.
     pub(crate) shards: Option<(MarshalNetwork<P>, Leads)>,
     /// Samples every fault decision.
@@ -120,6 +123,7 @@ impl<P: Simplex> CodingFaults<P> {
     /// Consensus-channel equivocation only.
     pub(crate) fn none() -> Self {
         Self {
+            epoch: Epoch::zero(),
             shards: None,
             rng: FuzzRng::new(Vec::new()),
             forged_height: false,
@@ -429,6 +433,22 @@ fn conflicting_proposal<P: Simplex>(
         payload.config(),
     ));
     Proposal::new(proposal.round, proposal.parent, payload)
+}
+
+/// The proposals the identity of `epoch` signs in answer to a vote on
+/// `proposal`: the proposal and a conflicting one, both in `epoch`, so a
+/// disrupter of the epoch before answers in that epoch.
+fn answers<P: Simplex>(
+    proposal: &Proposal<CommitmentOf<P>>,
+    epoch: Epoch,
+) -> [Proposal<CommitmentOf<P>>; 2] {
+    let proposal = Proposal::new(
+        Round::new(epoch, proposal.view()),
+        proposal.parent,
+        proposal.payload,
+    );
+    let conflicting = conflicting_proposal::<P>(&proposal);
+    [proposal, conflicting]
 }
 
 fn send_notarize<P: Simplex>(
@@ -1450,6 +1470,7 @@ pub(crate) fn start_claims<P: Simplex>(
 fn leader_fault_shards<P: Simplex>(
     scheme: &SchemeOf<P>,
     fault: LeaderFault,
+    epoch: Epoch,
     view: View,
     parent: (View, CommitmentOf<P>),
 ) -> (CommitmentOf<P>, Vec<ShardOf<P>>)
@@ -1459,7 +1480,7 @@ where
     let n = u16::try_from(scheme.participants().len()).expect("participant count fits");
     let config = coding_config_for_participants(n);
     let context = CodingCtx::<P> {
-        round: Round::new(Epoch::zero(), view),
+        round: Round::new(epoch, view),
         leader: own_key::<P>(scheme),
         parent,
     };
@@ -1550,6 +1571,7 @@ where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
     let CodingFaults {
+        epoch,
         shards,
         mut rng,
         forged_height,
@@ -1619,7 +1641,7 @@ where
                 continue;
             }
             let proposal = Proposal::new(
-                Round::new(Epoch::zero(), view),
+                Round::new(epoch, view),
                 View::new(view.get().saturating_sub(1)),
                 seed,
             );
@@ -1677,7 +1699,7 @@ where
                     let parent = (parent_view, finalize.proposal.payload);
                     if let Some(fault) = LeaderFault::sample(&mut rng, forged_height) {
                         let (commitment, shards) =
-                            leader_fault_shards::<P>(&scheme, fault, view, parent);
+                            leader_fault_shards::<P>(&scheme, fault, epoch, view, parent);
                         if matches!(fault, LeaderFault::ForgedHeight) {
                             log.lock().forged.push((view, commitment));
                         }
@@ -1689,7 +1711,7 @@ where
                             );
                         }
                         let proposal =
-                            Proposal::new(Round::new(Epoch::zero(), view), parent_view, commitment);
+                            Proposal::new(Round::new(epoch, view), parent_view, commitment);
                         send_notarize::<P>(&scheme, &mut vote_sender, proposal);
                     }
                 }
@@ -1702,35 +1724,28 @@ where
             }
             match vote {
                 Vote::Notarize(vote) => {
-                    let proposals = [
-                        vote.proposal.clone(),
-                        conflicting_proposal::<P>(&vote.proposal),
-                    ];
-                    for proposal in proposals {
+                    for proposal in answers::<P>(&vote.proposal, epoch) {
                         if emitted.insert((0u8, proposal.clone())) {
                             send_notarize::<P>(&scheme, &mut vote_sender, proposal);
                         }
                     }
                 }
                 Vote::Finalize(vote) => {
-                    let proposals = [
-                        vote.proposal.clone(),
-                        conflicting_proposal::<P>(&vote.proposal),
-                    ];
-                    for proposal in proposals {
+                    for proposal in answers::<P>(&vote.proposal, epoch) {
                         if emitted.insert((1u8, proposal.clone())) {
                             send_finalize::<P>(&scheme, &mut vote_sender, proposal);
                         }
                     }
                 }
                 Vote::Nullify(vote) => {
+                    let round = Round::new(epoch, vote.round.view());
                     if !emitted.insert((
                         2u8,
-                        Proposal::new(vote.round, View::zero(), CommitmentOf::<P>::EMPTY),
+                        Proposal::new(round, View::zero(), CommitmentOf::<P>::EMPTY),
                     )) {
                         continue;
                     }
-                    let Some(vote) = Nullify::sign::<CommitmentOf<P>>(&scheme, vote.round) else {
+                    let Some(vote) = Nullify::sign::<CommitmentOf<P>>(&scheme, round) else {
                         continue;
                     };
                     let message = Vote::<SchemeOf<P>, CommitmentOf<P>>::Nullify(vote).encode();
@@ -1811,6 +1826,30 @@ mod tests {
         assert_eq!(conflicting.parent, proposal.parent);
         assert_ne!(conflicting.payload, proposal.payload);
         assert_eq!(conflicting.payload.config(), proposal.payload.config());
+    }
+
+    /// The answers to a vote of a later epoch name the identity's epoch, keep
+    /// the vote's view and parent, and differ only in payload.
+    #[test]
+    fn answers_name_the_identity_epoch() {
+        let payload = TestCommitment::from((
+            Sha256::hash(&[b"block"]),
+            Sha256::hash(&[b"root"]),
+            Sha256::hash(&[b"context"]),
+            commonware_consensus::simplex::marshal::mocks::harness::GENESIS_CODING_CONFIG,
+        ));
+        let read = Proposal::new(
+            Round::new(Epoch::new(2), View::new(5)),
+            View::new(4),
+            payload,
+        );
+        let [answer, conflicting] = answers::<SimplexCertificateMock>(&read, Epoch::new(1));
+        for proposal in [&answer, &conflicting] {
+            assert_eq!(proposal.round, Round::new(Epoch::new(1), View::new(5)));
+            assert_eq!(proposal.parent, read.parent);
+        }
+        assert_eq!(answer.payload, read.payload);
+        assert_ne!(conflicting.payload, read.payload);
     }
 
     fn answer(requester: usize, kind: AnswerKind, at: u64) -> AnswerRecord {

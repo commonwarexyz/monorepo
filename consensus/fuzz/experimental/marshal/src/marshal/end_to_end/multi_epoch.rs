@@ -96,12 +96,12 @@ use commonware_actor::Feedback;
 use commonware_broadcast::buffered;
 use commonware_codec::Read;
 use commonware_consensus::{
-    Epochable as _, Heightable as _, Reporter, Reporters,
+    Block, Epochable as _, Heightable as _, Reporter, Reporters,
     simplex::{
         Engine, Floor, config,
         marshal::{
             Config, Start, Update,
-            core::{Actor, Mailbox},
+            core::{Actor, Mailbox, Variant},
             mocks::{
                 block::ready,
                 harness::{LINK, NUM_VALIDATORS, PAGE_CACHE_SIZE, PAGE_SIZE, TEST_QUOTA},
@@ -110,6 +110,7 @@ use commonware_consensus::{
             standard::{Deferred, Standard},
             store::{BlockReader, Blocks, Certificates},
         },
+        scheme::Scheme as SimplexScheme,
         types::Finalization,
     },
     types::{Epoch, Epocher as _, FixedEpocher, Height, ViewDelta},
@@ -528,36 +529,45 @@ struct Outcome {
 pub fn fuzz_marshal_standard_multi_epoch<P: MultiEpochSimplex>(
     envelope: FaultEnvelope<MarshalMultiEpochInput>,
 ) -> Report {
-    ingress::checked(|| {
-        let (envelope, crash, mut budget, settings, cut) =
-            compound::prepare_with(envelope, |input| &mut input.base);
-        if envelope.inner.prune_completed_epochs && budget.phase() == BudgetPhase::PreGst {
-            budget.enter(BudgetPhase::SafetyOnly);
-        }
-        let congestion =
-            compound::congestion_of(envelope.axes, &envelope.inner.base.raw_bytes, &mut budget);
-        let mut outcome = None;
-        let compound = compound::run_prepared(
-            envelope,
-            crash,
-            budget,
-            settings,
-            cut,
-            congestion,
-            |input| {
-                outcome = Some(run_multi_epoch::<P>(input));
-            },
-        );
-        let outcome = outcome.expect("the run returns its outcome");
-        Report {
-            compound,
-            target: outcome.target,
-            checked: outcome.checked,
-            epochs: outcome.epochs,
-            delivered: outcome.delivered,
-            state: outcome.state,
-        }
-    })
+    ingress::checked(|| run_envelope(envelope, run_multi_epoch::<P>))
+}
+
+/// The run `run` of `envelope`'s input under its stacked faults: the compound
+/// preparation of the input's disrupter input, a pruning run's budget moved to
+/// safety only before the congestion plan is asked for, and the report of the
+/// run.
+fn run_envelope(
+    envelope: FaultEnvelope<MarshalMultiEpochInput>,
+    run: impl FnOnce(MarshalMultiEpochInput) -> Outcome,
+) -> Report {
+    let (envelope, crash, mut budget, settings, cut) =
+        compound::prepare_with(envelope, |input| &mut input.base);
+    if envelope.inner.prune_completed_epochs && budget.phase() == BudgetPhase::PreGst {
+        budget.enter(BudgetPhase::SafetyOnly);
+    }
+    let congestion =
+        compound::congestion_of(envelope.axes, &envelope.inner.base.raw_bytes, &mut budget);
+    let mut outcome = None;
+    let compound = compound::run_prepared(
+        envelope,
+        crash,
+        budget,
+        settings,
+        cut,
+        congestion,
+        |input| {
+            outcome = Some(run(input));
+        },
+    );
+    let outcome = outcome.expect("the run returns its outcome");
+    Report {
+        compound,
+        target: outcome.target,
+        checked: outcome.checked,
+        epochs: outcome.epochs,
+        delivered: outcome.delivered,
+        state: outcome.state,
+    }
 }
 
 /// The liveness contract of a run: as the basic disrupter target decides it
@@ -1558,83 +1568,21 @@ impl<P: MultiEpochSimplex> Orchestrator<P> {
     /// Hints marshal at the last height of `epoch` when a backup message came
     /// on the subchannel of a later epoch.
     fn hint(&self, epoch: Epoch, message: Option<(u64, commonware_p2p::Message<PublicKeyOf<P>>)>) {
-        let Some((subchannel, (from, _))) = message else {
-            return;
-        };
-        if subchannel > epoch.get() && subchannel <= MAX_EPOCHS {
-            reach::record(HINTED);
-            self.mailbox
-                .hint_finalized(self.last(epoch), NonEmptyVec::new(from));
-        }
+        hint::<P, _>(&self.mailbox, epoch, self.last(epoch), message);
     }
 
-    /// Asks marshal to prune below `last`, the last height of the epoch the
-    /// node completed and processed, and waits until both of its finalized
-    /// stores completed a prune.
-    ///
-    /// Invariant: completed_epochs_are_pruned. Marshal acts on a request to
-    /// prune a processed height: within [`PRUNE_WINDOW`] both finalized stores
-    /// complete a prune, each below at least the newest finalization the node
-    /// held at or below the requested height. Marshal keeps that finalization
-    /// and may keep older blocks, so this is the least a request removes.
+    /// Asks marshal to prune below `last` and waits for both finalized stores
+    /// ([`prune_below`]).
     async fn prune(&self, context: &deterministic::Context, last: Height) {
-        let stores = &self.node.stores;
-        let (blocks, certificates) = stores.completed();
-        #[cfg(test)]
-        let (record, send) = {
-            let plant = seams::prune_plant();
-            if plant == Some(seams::PrunePlant::AboveFloor) {
-                self.mailbox.prune(Height::new(u64::MAX));
-            }
-            (
-                plant != Some(seams::PrunePlant::Unrequested),
-                plant != Some(seams::PrunePlant::Unsent),
-            )
-        };
-        #[cfg(not(test))]
-        let (record, send) = (true, true);
-        if record {
-            stores.request(last);
-        }
-        if send {
-            self.mailbox.prune(last);
-        }
-        let deadline = context.current() + PRUNE_WINDOW;
-        loop {
-            let (blocks_now, certificates_now) = stores.completed();
-            if blocks_now > blocks && certificates_now > certificates {
-                break;
-            }
-            assert!(
-                context.current() < deadline,
-                "Invariant violation: completed_epochs_are_pruned: node{} asked marshal to prune \
-                 below height {}, and its finalized stores completed no prune within {:?}; \
-                 stack={}",
-                self.idx,
-                last.get(),
-                PRUNE_WINDOW,
-                self.stack,
-            );
-            context.sleep(POLL).await;
-        }
-        let (Some((blocks_min, _)), Some((certificates_min, Some(newest)))) = stores.latest()
-        else {
-            return;
-        };
-        for (store, min) in [("blocks", blocks_min), ("finalizations", certificates_min)] {
-            assert!(
-                min >= newest,
-                "Invariant violation: completed_epochs_are_pruned: node{} asked marshal to prune \
-                 below height {}, and its {store} store pruned only below height {}, under \
-                 height {}, the newest finalization it held at or below the requested height; \
-                 stack={}",
-                self.idx,
-                last.get(),
-                min.get(),
-                newest.get(),
-                self.stack,
-            );
-        }
+        prune_below::<P, _>(
+            context,
+            &self.mailbox,
+            &self.node.stores,
+            self.idx,
+            last,
+            &self.stack,
+        )
+        .await;
     }
 
     async fn run(mut self, context: deterministic::Context) {
@@ -1705,6 +1653,94 @@ impl<P: MultiEpochSimplex> Orchestrator<P> {
             epoch = next;
             held = Some(ack);
         }
+    }
+}
+
+/// Hints `mailbox` at `last`, the last height of the current epoch `epoch`,
+/// naming the sender, when the backup `message` came on the subchannel of a
+/// later epoch (up to `MAX_EPOCHS`).
+fn hint<P: Simplex, V: Variant>(
+    mailbox: &Mailbox<SchemeOf<P>, V>,
+    epoch: Epoch,
+    last: Height,
+    message: Option<(u64, commonware_p2p::Message<PublicKeyOf<P>>)>,
+) {
+    let Some((subchannel, (from, _))) = message else {
+        return;
+    };
+    if subchannel > epoch.get() && subchannel <= MAX_EPOCHS {
+        reach::record(HINTED);
+        mailbox.hint_finalized(last, NonEmptyVec::new(from));
+    }
+}
+
+/// Asks the marshal of `mailbox` of node `idx` to prune below `last`, the last
+/// height of the epoch the node completed and processed, and waits until both
+/// of its finalized stores, which `stores` logs, completed a prune.
+///
+/// Invariant: completed_epochs_are_pruned. Marshal acts on a request to
+/// prune a processed height: within [`PRUNE_WINDOW`] both finalized stores
+/// complete a prune, each below at least the newest finalization the node
+/// held at or below the requested height. Marshal keeps that finalization
+/// and may keep older blocks, so this is the least a request removes.
+async fn prune_below<P: Simplex, V: Variant>(
+    context: &deterministic::Context,
+    mailbox: &Mailbox<SchemeOf<P>, V>,
+    stores: &Stores,
+    idx: usize,
+    last: Height,
+    stack: &str,
+) {
+    let (blocks, certificates) = stores.completed();
+    #[cfg(test)]
+    let (record, send) = {
+        let plant = seams::prune_plant();
+        if plant == Some(seams::PrunePlant::AboveFloor) {
+            mailbox.prune(Height::new(u64::MAX));
+        }
+        (
+            plant != Some(seams::PrunePlant::Unrequested),
+            plant != Some(seams::PrunePlant::Unsent),
+        )
+    };
+    #[cfg(not(test))]
+    let (record, send) = (true, true);
+    if record {
+        stores.request(last);
+    }
+    if send {
+        mailbox.prune(last);
+    }
+    let deadline = context.current() + PRUNE_WINDOW;
+    loop {
+        let (blocks_now, certificates_now) = stores.completed();
+        if blocks_now > blocks && certificates_now > certificates {
+            break;
+        }
+        assert!(
+            context.current() < deadline,
+            "Invariant violation: completed_epochs_are_pruned: node{idx} asked marshal to prune \
+             below height {}, and its finalized stores completed no prune within {:?}; \
+             stack={stack}",
+            last.get(),
+            PRUNE_WINDOW,
+        );
+        context.sleep(POLL).await;
+    }
+    let (Some((blocks_min, _)), Some((certificates_min, Some(newest)))) = stores.latest() else {
+        return;
+    };
+    for (store, min) in [("blocks", blocks_min), ("finalizations", certificates_min)] {
+        assert!(
+            min >= newest,
+            "Invariant violation: completed_epochs_are_pruned: node{idx} asked marshal to prune \
+             below height {}, and its {store} store pruned only below height {}, under \
+             height {}, the newest finalization it held at or below the requested height; \
+             stack={stack}",
+            last.get(),
+            min.get(),
+            newest.get(),
+        );
     }
 }
 
@@ -1822,14 +1858,19 @@ const MAX_POST_GST_WINDOW: Duration = Duration::from_secs(
 /// delivered is of the epoch of that height, verifies under that epoch's
 /// scheme and under no adjacent epoch's. A height whose finalization marshal
 /// no longer serves (pruned, or finalized only by a descendant) is skipped.
-async fn check_epoch_certificates<P: Simplex>(
+async fn check_epoch_certificates<P, V>(
     idx: usize,
-    mailbox: &Mailbox<SchemeOf<P>, Standard<B<P>>>,
+    mailbox: &Mailbox<SchemeOf<P>, V>,
     heights: &BTreeSet<Height>,
     epocher: &FixedEpocher,
     provider: &MultiEpochProvider<SchemeOf<P>>,
     stack: &str,
-) -> usize {
+) -> usize
+where
+    P: Simplex,
+    V: Variant,
+    SchemeOf<P>: SimplexScheme<V::Commitment>,
+{
     let mut checked = 0;
     for height in heights.iter().filter(|height| !height.is_zero()) {
         let Some(finalization) = mailbox.get_finalization(*height).await else {
@@ -2275,7 +2316,7 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
                     storage_io::seams::Plant::StrayInEndChecks,
                 )
                 .await;
-                check_epoch_certificates::<P>(
+                check_epoch_certificates::<P, _>(
                     *idx, &mailbox, &heights, &epocher, &provider, &stack,
                 )
                 .await;
@@ -2313,7 +2354,7 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
                 end: commonware_utils::SystemTimeExt::epoch(&context.current()),
             }
         };
-        let driver = MultiEpochDriver::<P, _> {
+        let driver = MultiEpochDriver::<P, _, _> {
             oracle: &oracle,
             participants: &participants,
             apps: &apps,
@@ -2330,14 +2371,19 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
         };
         progress::run_three_phase(&context, &oracle, &participants, driver).await
     });
-    let lowest = outcome
-        .epochs
+    record_lowest_epoch(&outcome.epochs);
+    outcome
+}
+
+/// Records the lowest of `epochs`, the highest epoch each honest node
+/// entered.
+fn record_lowest_epoch(epochs: &[(usize, Epoch)]) {
+    let lowest = epochs
         .iter()
         .map(|(_, epoch)| epoch.get())
         .min()
         .unwrap_or(0);
     reach::record(LOWEST_EPOCH[lowest.min(MAX_EPOCHS) as usize]);
-    outcome
 }
 
 /// The public keys of the honest nodes `honest`.
@@ -2380,7 +2426,7 @@ async fn degrade<P: Simplex>(
 /// it. A checked run's window is stretched by `scale`; a safety-only run waits
 /// at most [`progress::SAFETY_TAIL_WINDOW`], which outlasts [`PRUNE_WINDOW`].
 /// The run ends with `finish`, its end-of-run checks.
-struct MultiEpochDriver<'a, P: Simplex, F> {
+struct MultiEpochDriver<'a, P: Simplex, Bk: Block, F> {
     /// The network of the run.
     oracle: &'a Oracle<PublicKeyOf<P>, deterministic::Context>,
     /// The participants, in index order.
@@ -2388,7 +2434,7 @@ struct MultiEpochDriver<'a, P: Simplex, F> {
     /// The honest nodes' applications, by participant index.
     apps: &'a [(
         usize,
-        commonware_consensus::simplex::marshal::mocks::application::Application<B<P>>,
+        commonware_consensus::simplex::marshal::mocks::application::Application<Bk>,
     )],
     /// The height every honest node must reach.
     target: u64,
@@ -2411,9 +2457,10 @@ struct MultiEpochDriver<'a, P: Simplex, F> {
     finish: F,
 }
 
-impl<P, F, T> progress::ThreePhaseDriver for MultiEpochDriver<'_, P, F>
+impl<P, Bk, F, T> progress::ThreePhaseDriver for MultiEpochDriver<'_, P, Bk, F>
 where
     P: Simplex,
+    Bk: Block,
     F: AsyncFnOnce() -> T,
 {
     type Key = PublicKeyOf<P>;
@@ -2726,7 +2773,7 @@ mod tests {
 
     type Mock = SimplexCertificateMock;
 
-    fn decode(data: &[u8]) -> FaultEnvelope<MarshalMultiEpochInput> {
+    pub(super) fn decode(data: &[u8]) -> FaultEnvelope<MarshalMultiEpochInput> {
         super::super::framing::FramedMultiEpoch::decode(data).into_inner()
     }
 
@@ -2749,7 +2796,7 @@ mod tests {
         }
     }
 
-    fn input(
+    pub(super) fn input(
         epoch_length: u8,
         boundaries: u8,
         post_boundary_blocks: u8,
@@ -2769,7 +2816,7 @@ mod tests {
     }
 
     /// The envelope of `input` with the plans drawn from `plan_bytes`.
-    fn envelope(
+    pub(super) fn envelope(
         input: MarshalMultiEpochInput,
         plan_bytes: &[u8],
     ) -> FaultEnvelope<MarshalMultiEpochInput> {
@@ -2777,7 +2824,7 @@ mod tests {
     }
 
     /// The panic message of `run`, which must fail.
-    fn failure(run: impl FnOnce()) -> String {
+    pub(super) fn failure(run: impl FnOnce()) -> String {
         let payload =
             panic::catch_unwind(panic::AssertUnwindSafe(run)).expect_err("the run must fail");
         payload
@@ -3512,7 +3559,7 @@ mod tests {
 
     /// A crash of node 0 once it delivered a few heights, with a slow
     /// application.
-    fn boundary_crash() -> crash::Crash {
+    pub(super) fn boundary_crash() -> crash::Crash {
         crash::Crash {
             node: 0,
             cut: 0,
