@@ -985,10 +985,18 @@ impl ArcWake for WakeAndWait {
         for waker in wakers {
             waker.wake();
         }
-        spin_until(
-            || this.ran.load(Ordering::SeqCst) != 0,
-            "another worker must run a task the callback woke",
-        );
+
+        // Give up well before the runner's ten-second metrics sleep fires. A
+        // steal can leave that sleep on a parked worker, which it would then
+        // wake to run a task even if the callback's worker held a count.
+        let deadline = Instant::now() + RESCUE;
+        while this.ran.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "another worker must run a task the callback woke"
+            );
+            std::hint::spin_loop();
+        }
         this.done.store(true, Ordering::SeqCst);
     }
 }
@@ -1368,7 +1376,7 @@ fn claim_then_mail() -> [Turn; 2] {
 /// sync after its permit is released or a turn that must finish without the
 /// inbox lock another thread holds, before it gives up. It is well before
 /// worker zero's ten second process metrics tick.
-const RESCUE: Duration = Duration::from_secs(5);
+pub(super) const RESCUE: Duration = Duration::from_secs(5);
 
 /// Unpark the worker of `unparker` unless `progress` reports within
 /// [`RESCUE`], recording in `rescued` that it needed the notification.
@@ -4138,7 +4146,9 @@ fn test_network_and_storage_on_multiple_workers() {
 
 /// Shutdown completes the writes that tasks dropped while they were still
 /// queued behind a one-slot ring, on the ring of each worker, so a second
-/// runner reads back every byte.
+/// runner reads back every byte. The root issues the first writer's writes on
+/// worker zero's ring itself, since a spawned task could be stolen, and sends
+/// the others to worker one.
 #[test]
 fn test_shutdown_drains_queued_writes_on_every_ring() {
     // Each worker's ring has a single slot, so later writes queue behind the
@@ -4169,20 +4179,19 @@ fn test_shutdown_drains_queued_writes_on_every_ring() {
                     // including submissions queued behind the single slot.
                     let _ = futures::poll!(&mut write);
                 }
-
-                pending::<()>().await;
             };
 
-            // The first writer stays here, and the others start on worker one.
+            // The root registers the first writer's writes itself, and the
+            // others start on worker one.
             if actor == 0 {
-                context.child("writer").spawn(move |_| write);
+                write.await;
             } else {
-                let _ = spawn_elsewhere(&context, write);
+                let _ = spawn_elsewhere(&context, async move {
+                    write.await;
+                    pending::<()>().await;
+                });
             }
         }
-
-        // The first writer runs once the root yields.
-        reschedule().await;
     });
 
     // Shutdown completed every write, so a second runner over the same
@@ -4261,12 +4270,17 @@ fn test_remote_driver_failure_interrupts_root_even_when_task_panics_are_caught()
 #[test]
 fn test_operation_and_sleep_follow_their_task_to_another_worker() {
     Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
+        let pool = context.shared.pool.clone();
         let (socket, mut peer) = UnixStream::pair().unwrap();
         socket.set_nonblocking(true).unwrap();
         let (move_task, moved) = oneshot::channel::<()>();
+        let (moved_polled, polled_there) = oneshot::channel::<()>();
         let (report_polls, polls_done) = oneshot::channel::<()>();
 
-        // The task registers here, on worker zero, then waits for a wake.
+        // The task registers here, on worker zero, then waits for a wake. It
+        // is spawned and first polled while worker one is parked, so as its
+        // worker's lone runnable it kicks no worker that could steal it.
+        every_worker_waits(&pool).await;
         let mover = context.child("mover").spawn(move |context| async move {
             let registered = thread::current().id();
             let fd: Arc<OwnedFd> = Arc::new(socket.into());
@@ -4292,14 +4306,20 @@ fn test_operation_and_sleep_follow_their_task_to_another_worker() {
             let polled = thread::current().id();
             assert!(futures::poll!(&mut recv).is_pending());
             assert!(futures::poll!(&mut sleep).is_pending());
+            moved_polled.send(()).unwrap();
             report_polls.send(()).unwrap();
             let received = recv.await.unwrap();
             (registered, polled, received)
         });
         reschedule().await;
 
+        // The waker wakes the task on worker one only once this worker is
+        // parked, then waits idle until that worker has polled it, so no other
+        // worker can steal it.
         let (waker, other) = spawn_elsewhere(&context, async move {
+            spin_until(|| is_waiting(&pool, 0), "worker zero must park");
             move_task.send(()).unwrap();
+            polled_there.await.unwrap();
         });
         waker.await.unwrap();
         polls_done.await.unwrap();
