@@ -94,6 +94,7 @@ mod cursor;
 mod metrics;
 mod storage;
 
+use crate::Error as StorageError;
 pub use storage::{Config, Queue, Reader};
 use thiserror::Error;
 
@@ -104,4 +105,10 @@ pub enum Error {
     Journal(#[from] crate::journal::Error),
     #[error("position out of range: {0} (queue size is {1})")]
     PositionOutOfRange(u64, u64),
+}
+
+impl StorageError for Error {
+    fn is_closed_or_aborted(&self) -> bool {
+        matches!(self, Self::Journal(err) if err.is_closed_or_aborted())
+    }
 }

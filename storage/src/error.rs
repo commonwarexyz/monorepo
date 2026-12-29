@@ -22,13 +22,15 @@ impl Error for Infallible {
 #[cfg(test)]
 mod tests {
     use super::Error;
-    use crate::{archive, freezer, journal, merkle, metadata, mmr, ordinal, qmdb};
+    use crate::{archive, freezer, journal, merkle, metadata, mmr, ordinal, qmdb, queue};
     use commonware_codec::Error as CodecError;
     use commonware_cryptography::sha256::Digest;
     use commonware_runtime::Error as RuntimeError;
 
     #[test]
     fn storage_interruption_follows_the_operation() {
+        type Authenticated = journal::authenticated::Error<mmr::Family>;
+
         // Track the same runtime result through both the data and index paths.
         for err in [
             RuntimeError::Closed,
@@ -41,6 +43,14 @@ mod tests {
             let archive = archive::Error::Freezer(freezer::Error::Journal(data()));
             let ordinal = archive::Error::Ordinal(ordinal::Error::Runtime(err.clone()));
             let tree = qmdb::Error::<mmr::Family>::Merkle(merkle::Error::Metadata(index()));
+            let leaves = Authenticated::Journal(data());
+            let nodes = Authenticated::Merkle(merkle::Error::Metadata(index()));
+            assert_eq!(leaves.is_closed_or_aborted(), interrupted);
+            assert_eq!(nodes.is_closed_or_aborted(), interrupted);
+            assert_eq!(
+                queue::Error::Journal(data()).is_closed_or_aborted(),
+                interrupted
+            );
             assert_eq!(archive.is_closed_or_aborted(), interrupted);
             assert_eq!(ordinal.is_closed_or_aborted(), interrupted);
             assert_eq!(tree.is_closed_or_aborted(), interrupted);
@@ -58,10 +68,15 @@ mod tests {
             );
         }
 
+        // An acknowledgement beyond the published range is a caller error.
+        assert!(!queue::Error::PositionOutOfRange(4, 4).is_closed_or_aborted());
+
         // A decoder can attach an arbitrary cause to invalid stored bytes.
         let codec = || CodecError::Wrapped("record", Box::new(RuntimeError::Closed));
         assert!(!archive::Error::from(journal::Error::Codec(codec())).is_closed_or_aborted());
         assert!(!freezer::Error::Codec(codec()).is_closed_or_aborted());
+        assert!(!Authenticated::Journal(journal::Error::Codec(codec())).is_closed_or_aborted());
+        assert!(!queue::Error::Journal(journal::Error::Codec(codec())).is_closed_or_aborted());
     }
 
     #[test]

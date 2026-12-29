@@ -44,7 +44,7 @@
 //! recoverable.
 
 use crate::{
-    Context,
+    Context, Error as StorageError,
     journal::{
         Error as JournalError,
         contiguous::{Batch, Contiguous, Many, Mutable},
@@ -93,6 +93,15 @@ pub enum Error<F: Family> {
 
     #[error("journal error: {0}")]
     Journal(#[from] super::Error),
+}
+
+impl<F: Family> StorageError for Error<F> {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Merkle(err) => err.is_closed_or_aborted(),
+            Self::Journal(err) => err.is_closed_or_aborted(),
+        }
+    }
 }
 
 /// Strong ref to a [`MerkleizedBatch`] in the journal-batch chain.
