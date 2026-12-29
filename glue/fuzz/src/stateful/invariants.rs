@@ -348,6 +348,29 @@ impl EngineObservations {
             .count()
     }
 
+    /// The highest height this engine has applied since it last started:
+    /// zero before that start applied a height, and while a restart has not
+    /// recorded its new start's plan. A height an earlier start applied does
+    /// not count, so a crash before that height became durable does not
+    /// leave it counted.
+    pub(super) fn max_applied_since_start(&self) -> u64 {
+        let records = self.0.lock();
+        if records.restarting {
+            return 0;
+        }
+        records
+            .timeline
+            .iter()
+            .rev()
+            .take_while(|event| !matches!(event, Event::Startup(_)))
+            .filter_map(|event| match event {
+                Event::Applied(applied) => Some(applied.height.get()),
+                Event::Startup(_) | Event::Delivered(..) => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Record what the startup plan decided when the engine started.
     pub(super) fn note_startup(&self, startup: Startup) {
         let mut records = self.0.lock();

@@ -128,8 +128,10 @@ const fn base_recovery_window_stable() -> Duration {
 }
 
 /// Timer-derived extra post-GST allowance for `state_sync` covering probe
-/// retries and small-batch p2p database sync.
-const fn state_sync_extra_window() -> Duration {
+/// retries and small-batch p2p database sync. Stretched by the run's window
+/// scale, it is also how long after GST a joiner held to a fixed tip has to
+/// finish its sync and hold the state of the tip.
+pub(super) const fn state_sync_extra_window() -> Duration {
     PROBE_RETRY
         .saturating_mul(STATE_SYNC_PROBE_CYCLES)
         .saturating_add(RESOLVER_TIMEOUT.saturating_mul(STATE_SYNC_RESOLVER_CYCLES))
@@ -256,10 +258,11 @@ pub enum LivenessSkip {
     EmptyWatchSet,
     /// The run never started (for example, no Twins case).
     SkippedRun,
-    /// The state-sync joiner was still syncing at GST. The target bounds
-    /// neither its block rate nor how long a serving node takes to serve a
-    /// fetch, so no sync settings guarantee the joiner catches up: it is
-    /// waited for, but only the safety invariants judge it.
+    /// The state-sync joiner was still syncing at GST on a run whose tip
+    /// keeps moving. The target bounds neither its block rate nor how long a
+    /// serving node takes to serve a fetch, so no sync settings guarantee the
+    /// joiner catches up: it is waited for, but only the safety invariants
+    /// judge it.
     SyncInProgress,
     /// The run's engine settings hold an aggressive value: a timer, a fetch
     /// or resolver delay, or a view retention outside the liveness-safe

@@ -30,6 +30,11 @@ pub(crate) const DB_SYNC_TAG: u8 = 0x6d;
 /// crash plans from (`hosts::draw_plan`).
 pub(crate) const HOST_PLAN_TAG: u8 = 0x6e;
 
+/// Mixed into every byte of the stream the state-sync target draws, before
+/// the runtime starts, whether a joiner still syncing at GST is held to a
+/// fixed tip.
+pub(crate) const STATE_SYNC_FIXED_TIP_TAG: u8 = 0x6f;
+
 /// The stream of `tape` with every byte XORed with `tag`.
 pub(crate) fn tagged(tape: &[u8], tag: u8) -> FuzzRng {
     FuzzRng::new(tape.iter().map(|byte| byte ^ tag).collect())
@@ -58,6 +63,7 @@ pub(crate) fn all() -> Vec<(&'static str, u8)> {
         ("twins faults", TWINS_FAULT_TAG),
         ("database-set sync", DB_SYNC_TAG),
         ("host crash plans", HOST_PLAN_TAG),
+        ("state-sync fixed tip", STATE_SYNC_FIXED_TIP_TAG),
         ("storage faults", GLUE_STORAGE_IO_TAG),
         ("engine knobs", GLUE_KNOBS_TAG),
         ("per-node settings", GLUE_HETERO_TAG),
