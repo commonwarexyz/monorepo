@@ -264,7 +264,7 @@ impl<I> Crashed<I> {
     }
 
     /// [`Self::run`] with the victim of the crash on a host of its own
-    /// ([`VictimHost`]), which [`on_hosts`] tells the runner.
+    /// (`VictimHost`), which `on_hosts` tells the runner.
     pub fn run_on_hosts<R>(self, f: impl FnOnce(I) -> R) -> R {
         let _armed = Armed::new(self.crash);
         let _hosts = OnHosts::new();
@@ -437,7 +437,7 @@ pub(crate) async fn track<K: Array>(
 }
 
 /// The next torn plan of a victim host from `plans` ([`draw_plan`]), or the
-/// plan [`seams::force_host_plan`] forces.
+/// plan `seams::force_host_plan` forces.
 fn next_plan(plans: &mut FuzzRng) -> TornCrash {
     #[cfg(test)]
     if let Some(plan) = seams::FORCED_HOST_PLAN.get() {

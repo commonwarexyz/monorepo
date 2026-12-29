@@ -2177,7 +2177,7 @@ fn takes_row(counts: &std::collections::BTreeMap<&'static str, u64>, row: &[&Axi
 ///
 /// # Panics
 ///
-/// Panics if none of [`MAX_COVERING_CANDIDATES`] candidates takes the row.
+/// Panics if none of `MAX_COVERING_CANDIDATES` candidates takes the row.
 pub fn covering_seed(row_index: usize, rows: usize, row: Vec<&'static AxisValue>) -> CoveringSeed {
     let (target, kind) = covering_target(&row);
     let audited = reach_audit::TARGETS

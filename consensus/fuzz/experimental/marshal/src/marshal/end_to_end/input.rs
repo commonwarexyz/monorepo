@@ -493,7 +493,7 @@ pub struct MarshalDisrupterInput {
     /// Height the byzantine leader of the block-dissemination and coding
     /// disrupter targets claims for its block, relative to the contiguous
     /// child height; the other targets ignore it. Those two runners pin a
-    /// forged run's other fields ([`Self::forge`]).
+    /// forged run's other fields (`Self::forge`).
     pub height_offset: HeightOffset,
     /// The honest application. Under `Faulty` the block-dissemination
     /// target's rejects the byzantine leader's first view, so the block that
