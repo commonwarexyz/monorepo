@@ -2235,10 +2235,21 @@ mod loom_tests {
         let mut ready = pool.queue(index).owner();
         while runs.total() < runs.each.len() {
             let seen = parker.observe();
-            if searcher.search(&mut ready) || searcher.publish_and_look(&mut ready) != Park::Wait {
-                searcher.leave_search();
-                run_queued(pool, set, &mut ready, runs);
-                continue;
+            let park = if searcher.search(&mut ready) {
+                Park::Run
+            } else {
+                searcher.publish_and_look(&mut ready)
+            };
+            match park {
+                Park::Run => {
+                    searcher.leave_search();
+                    run_queued(pool, set, &mut ready, runs);
+                    continue;
+                }
+                // As in the drive loop, the count stays held for the next
+                // search.
+                Park::Search => continue,
+                Park::Wait => {}
             }
             if runs.total() < runs.each.len() {
                 parker.park(seen, None);

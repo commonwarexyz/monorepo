@@ -2779,9 +2779,20 @@ mod loom_tests {
                 continue;
             }
 
-            if searcher.search(ready) || searcher.publish_and_look(ready) != Park::Wait {
-                searcher.leave_search();
-                continue;
+            let park = if searcher.search(ready) {
+                Park::Run
+            } else {
+                searcher.publish_and_look(ready)
+            };
+            match park {
+                Park::Run => {
+                    searcher.leave_search();
+                    continue;
+                }
+                // As in the drive loop, the count stays held for the next
+                // search.
+                Park::Search => continue,
+                Park::Wait => {}
             }
             if completed.load(Ordering::Acquire) == tasks {
                 searcher.finish_park();
@@ -2837,9 +2848,20 @@ mod loom_tests {
                 continue;
             }
 
-            if searcher.search(ready) || searcher.publish_and_look(ready) != Park::Wait {
-                searcher.leave_search();
-                continue;
+            let park = if searcher.search(ready) {
+                Park::Run
+            } else {
+                searcher.publish_and_look(ready)
+            };
+            match park {
+                Park::Run => {
+                    searcher.leave_search();
+                    continue;
+                }
+                // As in the drive loop, the count stays held for the next
+                // search.
+                Park::Search => continue,
+                Park::Wait => {}
             }
             if stop.load(Ordering::Acquire) {
                 searcher.finish_park();
