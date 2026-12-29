@@ -356,12 +356,27 @@ The timing of a Standard run with a network fault:
          (`longest_in_flight`): the longest latency that the slowest link the
          slow plan makes of a baseline edge, or of the degraded link, can draw
          (`slow::slowest`, `utils::longest_latency`). The simulated network
-         draws a message's latency when the message is sent, these runs set no
-         bandwidth limit, and a link delivers in order, so every such message
-         has arrived by then.
+         draws a message's latency when the message is sent, no bandwidth
+         limit binds after the heal (the fault phase's end lifts a temporary
+         one, which finishes every transfer it held, and a run with a
+         persistent one does not require its target), and a link delivers in
+         order, so every such message has arrived by then.
       2. Until the node of every honest reporter has read what its receivers
-         queued (`clog::drain`), at most 10 s (`CLOG_DRAIN_BOUND`). A node that
-         has not fails the run as `simplex: blind after GST`
+         queued (`clog::drain`), within a limit set when the wait starts: 10 s
+         (`CLOG_DRAIN_BOUND`) plus the longest one of those receivers needs to
+         return what it holds then at its paced rate. A plain receiver paces
+         each origin at one message per quota interval (1/1,024 s) and all
+         origins together at four per interval, earliest-read first. With at
+         most four origins holding messages it needs its largest origin
+         backlog times the interval. With more, earlier-read messages of the
+         other origins can take every receiver-wide turn first, so it needs
+         at most its largest origin backlog times the interval plus the rest
+         of its backlog times a quarter of the interval. A receiver behind a
+         released hold returns one queued message per runtime cycle (the
+         deterministic runtime's default, 1 ms), so it needs at most its whole
+         backlog times the cycle. A run with unclog bursts releases unpaced,
+         and its limit is 10 s, as it is with nothing queued. A node that has
+         not read by the limit fails the run as `simplex: blind after GST`
          (`BLIND_AFTER_GST`): its baselines would miss what it holds.
       3. `PROCESSING_ALLOWANCE` (100 ms), for the nodes to act on what they
          read.
@@ -378,6 +393,11 @@ The timing of a Standard run with a network fault:
       - A run that checks only safety reads its views right after the heal:
         it does not require its target.
     - The waits count inside the post-GST window, which counts from the heal.
+      The quota bounds the drain's limit: each origin sends a node at most
+      1,024 messages per second on each channel, after a burst of one
+      second's quota, so the backlog at the wait's start, and the limit with
+      it, grows at most linearly with the time from the network's start to
+      the wait. Messages that arrive during the wait do not change the limit.
       On the corpora above the drain never waited, and the first wait lasted
       24 ms on healthy links and up to 6,520 ms with slow spells.
 11. **Planted controls use a test-only override of the lead-in.** Tests that
