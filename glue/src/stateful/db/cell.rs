@@ -18,7 +18,7 @@ use thiserror::Error;
 /// last reference drops.
 type Slot<T> = AsyncRwLock<Option<T>>;
 
-/// A read found that the [`Writer`] had dropped or a mutation was interrupted.
+/// Storage closed, a wait was aborted, or a reader lost its [`Writer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 #[error("database closed")]
 pub struct Closed;

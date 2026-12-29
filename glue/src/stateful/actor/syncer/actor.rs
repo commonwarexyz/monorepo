@@ -625,8 +625,10 @@ mod tests {
                     (),
                 )
                 .await
+                .unwrap()
                 .set_floor(selected)
-                .await;
+                .await
+                .unwrap();
                 drop(plan);
 
                 let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
@@ -634,7 +636,8 @@ mod tests {
                     &partition,
                     (),
                 )
-                .await;
+                .await
+                .unwrap();
                 assert!(plan.floor().is_some());
                 plan.floor().expect("persisted selected floor").clone()
             } else {
@@ -881,7 +884,8 @@ mod tests {
                 "syncer-floor-install",
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             let startup = open::<deterministic::Context, WedgeApp, TestVariant, _>(
                 context.child("databases"),
                 &marshal,
@@ -952,7 +956,8 @@ mod tests {
             assert!(marshal.mailbox.get_anchor().await.is_none());
             let plan =
                 SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
-                    .await;
+                    .await
+                    .unwrap();
 
             // Interrupt the block read while both actors are running.
             let read = reads.arm();
@@ -965,7 +970,8 @@ mod tests {
             assert!(has_metric_value(&context.encode(), "publications_total", 0));
             let plan =
                 SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
-                    .await;
+                    .await
+                    .unwrap();
             assert!(plan.completed().is_none());
             marshal.abort().await;
         });
@@ -1013,8 +1019,10 @@ mod tests {
                 let plan =
                     SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
                         .await
+                        .unwrap()
                         .set_floor(selected.clone())
-                        .await;
+                        .await
+                        .unwrap();
                 let writes = PendingSyncs::default();
                 let storage = DelayedSyncContext {
                     inner: context.child("marshal"),
@@ -1061,7 +1069,8 @@ mod tests {
         deterministic::Runner::from(checkpoint).start(|context| async move {
             let plan =
                 SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
-                    .await;
+                    .await
+                    .unwrap();
             assert_eq!(plan.floor(), Some(&selected));
             assert!(stopped, "Stateful must stop with its floor unresolved");
         });
@@ -1081,8 +1090,10 @@ mod tests {
             let plan =
                 SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
                     .await
+                    .unwrap()
                     .set_floor(selected)
-                    .await;
+                    .await
+                    .unwrap();
             let marshal = fixtures::prunable_marshal_fixture(
                 context.child("marshal"),
                 prefix,
@@ -1103,7 +1114,8 @@ mod tests {
             // recovering from marshal's installed floor would fail startup.
             let plan =
                 SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
-                    .await;
+                    .await
+                    .unwrap();
             let marshal = fixtures::prunable_marshal_fixture(
                 context.child("marshal"),
                 prefix,
@@ -1124,7 +1136,8 @@ mod tests {
             let _ = actor.await;
             let plan =
                 SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
-                    .await;
+                    .await
+                    .unwrap();
             assert_eq!(plan.completed(), Some(block.height()));
             marshal.abort().await;
         });
