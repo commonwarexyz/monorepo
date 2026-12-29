@@ -219,7 +219,7 @@ where
         cfg: Config,
         block_codec_config: <V::ApplicationBlock as Read>::Cfg,
         certificate_codec_config: <S::Certificate as Read>::Cfg,
-    ) -> Self {
+    ) -> Result<Self, metadata::Error> {
         // Initialize metadata
         let metadata = Metadata::init(
             context.child("metadata"),
@@ -228,13 +228,12 @@ where
                 codec_config: ((), ()),
             },
         )
-        .await
-        .expect("failed to initialize metadata");
+        .await?;
 
         // We don't eagerly initialize any epoch caches here, they will be
         // initialized on demand, otherwise there could be coordination issues
         // around the verifier provider.
-        Self {
+        Ok(Self {
             context,
             cfg,
             block_codec_config,
@@ -242,7 +241,7 @@ where
             metadata,
             view_floor: None,
             caches: BTreeMap::new(),
-        }
+        })
     }
 
     /// Restore the floor that [`Self::view_floor`] returned before a restart. Call this before

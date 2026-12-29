@@ -78,7 +78,10 @@ pub(super) struct Stream<E: Context> {
 impl<E: Context> Stream<E> {
     /// Loads the processed height and round floor from the metadata store in
     /// `application_metadata_partition`.
-    pub(super) async fn new(context: E, application_metadata_partition: &str) -> Self {
+    pub(super) async fn new(
+        context: E,
+        application_metadata_partition: &str,
+    ) -> Result<Self, metadata::Error> {
         let metadata: Metadata<E, U64, UInt<u64>> = Metadata::init(
             context,
             metadata::Config {
@@ -86,18 +89,17 @@ impl<E: Context> Stream<E> {
                 codec_config: (),
             },
         )
-        .await
-        .expect("failed to initialize application metadata");
+        .await?;
         let state = State::new(
             metadata
                 .get(&LATEST_KEY)
                 .map(|height| Height::new(height.0)),
         );
-        Self {
+        Ok(Self {
             metadata,
             state,
             synced: true,
-        }
+        })
     }
 
     /// Returns whether every buffered value has been synced.
@@ -232,7 +234,9 @@ mod tests {
         runner.start(|context| async move {
             // A store holding only the processed height loads with the zero round floor.
             seed_processed_height(context.child("seed"), Height::new(7)).await;
-            let mut stream = Stream::new(context.child("first"), PARTITION).await;
+            let mut stream = Stream::new(context.child("first"), PARTITION)
+                .await
+                .unwrap();
             assert_eq!(stream.processed_height(), Some(Height::new(7)));
             assert_eq!(stream.cutoff(), Cutoff::zero());
 
@@ -242,7 +246,9 @@ mod tests {
             stream.acknowledge(Height::new(8));
             let stream = stream.sync().await.expect("stream sync must succeed");
             drop(stream);
-            let stream = Stream::new(context.child("second"), PARTITION).await;
+            let stream = Stream::new(context.child("second"), PARTITION)
+                .await
+                .unwrap();
             assert_eq!(stream.processed_height(), Some(Height::new(8)));
             assert_eq!(stream.cutoff(), cutoff);
         });
@@ -254,11 +260,15 @@ mod tests {
         runner.start(|context| async move {
             // A round cutoff persists its epoch and view.
             let at_round = Cutoff::Round(Round::new(Epoch::new(2), View::new(40)));
-            let mut stream = Stream::new(context.child("first"), PARTITION).await;
+            let mut stream = Stream::new(context.child("first"), PARTITION)
+                .await
+                .unwrap();
             stream.set_cutoff(at_round);
             let stream = stream.sync().await.expect("stream sync must succeed");
             drop(stream);
-            let mut stream = Stream::new(context.child("second"), PARTITION).await;
+            let mut stream = Stream::new(context.child("second"), PARTITION)
+                .await
+                .unwrap();
             assert_eq!(stream.cutoff(), at_round);
 
             // An epoch cutoff replaces it and reopens as an epoch cutoff, without the old view.
@@ -267,7 +277,9 @@ mod tests {
             assert_eq!(stream.cutoff(), whole_epoch);
             let stream = stream.sync().await.expect("stream sync must succeed");
             drop(stream);
-            let mut stream = Stream::new(context.child("third"), PARTITION).await;
+            let mut stream = Stream::new(context.child("third"), PARTITION)
+                .await
+                .unwrap();
             assert_eq!(stream.cutoff(), whole_epoch);
 
             // A round cutoff in a later epoch replaces the epoch cutoff and reopens with its view.
@@ -275,7 +287,9 @@ mod tests {
             stream.set_cutoff(later);
             let stream = stream.sync().await.expect("stream sync must succeed");
             drop(stream);
-            let stream = Stream::new(context.child("fourth"), PARTITION).await;
+            let stream = Stream::new(context.child("fourth"), PARTITION)
+                .await
+                .unwrap();
             assert_eq!(stream.cutoff(), later);
         });
     }
@@ -284,7 +298,9 @@ mod tests {
     fn test_pending_anchor_round_trips_and_clears() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
-            let mut stream = Stream::new(context.child("first"), PARTITION).await;
+            let mut stream = Stream::new(context.child("first"), PARTITION)
+                .await
+                .unwrap();
             assert_eq!(stream.pending_anchor(), None);
 
             stream.set_pending_anchor(Height::new(19));
@@ -292,7 +308,9 @@ mod tests {
             let stream = stream.sync().await.expect("stream sync must succeed");
             drop(stream);
 
-            let mut stream = Stream::new(context.child("second"), PARTITION).await;
+            let mut stream = Stream::new(context.child("second"), PARTITION)
+                .await
+                .unwrap();
             assert_eq!(stream.pending_anchor(), Some(Height::new(19)));
             stream.acknowledge(Height::new(19));
             stream.clear_pending_anchor();
@@ -300,7 +318,9 @@ mod tests {
             let stream = stream.sync().await.expect("stream sync must succeed");
             drop(stream);
 
-            let stream = Stream::new(context.child("third"), PARTITION).await;
+            let stream = Stream::new(context.child("third"), PARTITION)
+                .await
+                .unwrap();
             assert_eq!(stream.pending_anchor(), None);
             assert_eq!(stream.processed_height(), Some(Height::new(19)));
         });

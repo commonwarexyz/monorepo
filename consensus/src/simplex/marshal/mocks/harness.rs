@@ -6221,6 +6221,7 @@ pub(crate) async fn seed_cache<H: TestHarness>(
         (),
     )
     .await
+    .unwrap()
 }
 
 /// Puts the finalization of `finalized` into marshal's cache under `partition_prefix` and

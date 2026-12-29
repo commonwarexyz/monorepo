@@ -822,6 +822,7 @@ mod tests {
             (),
         )
         .await
+        .unwrap()
     }
 
     // Writes a block directly into the cache's per-epoch notarized storage,
@@ -2171,7 +2172,8 @@ mod tests {
                     (),
                     (),
                 )
-                .await;
+                .await
+                .unwrap();
                 let (_mgr, handle) = mgr.put_notarized(round, digest, &block).await.unwrap();
                 handle.await.expect("failed to sync block");
             }
@@ -2184,7 +2186,8 @@ mod tests {
                 (),
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(
                 mgr.find_block_matching(digest, |_| true).await,
                 None,
@@ -2409,7 +2412,8 @@ mod tests {
                     (),
                     (),
                 )
-                .await;
+                .await
+                .unwrap();
                 let _mgr = mgr.put_finalization(round, digest, &finalization).await;
             }
 
@@ -2419,7 +2423,8 @@ mod tests {
                 (),
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             let mgr = mgr.load_persisted_epochs().await.unwrap();
             assert!(
                 mgr.get_finalization_for(digest).await.is_some(),
@@ -2535,7 +2540,8 @@ mod tests {
                     (),
                     (),
                 )
-                .await;
+                .await
+                .unwrap();
                 let _mgr = mgr
                     .put_finalization(far_round, far.digest(), &far_finalization)
                     .await;
@@ -2549,6 +2555,7 @@ mod tests {
                 (),
             )
             .await
+            .unwrap()
             .load_persisted_epochs()
             .await
             .unwrap();
@@ -2579,6 +2586,7 @@ mod tests {
                 (),
             )
             .await
+            .unwrap()
             .load_persisted_epochs()
             .await
             .unwrap();
@@ -2653,7 +2661,8 @@ mod tests {
                         (),
                         (),
                     )
-                    .await;
+                    .await
+                    .unwrap();
                     let _mgr = mgr.put_finalization(round, digest, &finalization).await;
                 }
 
@@ -2691,6 +2700,7 @@ mod tests {
                     (),
                 )
                 .await
+                .unwrap()
                 .load_persisted_epochs()
                 .await
                 .unwrap();
@@ -2767,6 +2777,7 @@ mod tests {
                         (),
                     )
                     .await
+                    .unwrap()
                     .put_finalization(round, digest, &finalization)
                     .await;
 
@@ -2798,6 +2809,7 @@ mod tests {
                     (),
                 )
                 .await
+                .unwrap()
                 .load_persisted_epochs()
                 .await
                 .unwrap()
@@ -2860,7 +2872,8 @@ mod tests {
                     (),
                     (),
                 )
-                .await;
+                .await
+                .unwrap();
                 let (mgr, handle) = mgr
                     .put_notarization(round, digest, &notarization)
                     .await
@@ -2876,7 +2889,8 @@ mod tests {
                 (),
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             let mgr = mgr.load_persisted_epochs().await.unwrap();
             assert!(
                 mgr.get_notarization(round).await.is_some(),

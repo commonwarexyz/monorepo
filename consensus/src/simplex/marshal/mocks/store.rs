@@ -7,8 +7,8 @@ use crate::{
     types::Height,
 };
 use commonware_cryptography::Digestible;
-use commonware_runtime::{Clock as _, Handle, deterministic};
-use commonware_storage::{Error as StorageError, archive::Identifier};
+use commonware_runtime::{Clock as _, Error, Handle, deterministic};
+use commonware_storage::{Error as StorageError, archive::Identifier, journal};
 use commonware_utils::{channel::oneshot, sync::Mutex};
 use std::{
     sync::{
@@ -381,6 +381,16 @@ impl Gate {
     }
 }
 
+/// Operations issued directly by the actor, independently of its readers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ActorCall {
+    Get,
+    Has,
+    Put,
+    Sync,
+    Prune,
+}
+
 /// The handles a test keeps to steer a [`Held`] store and its readers.
 #[derive(Clone, Default)]
 pub(crate) struct Controls {
@@ -392,6 +402,8 @@ pub(crate) struct Controls {
     pub(crate) read: Gate,
     /// Holds the actor's block lookup before it reaches the archive.
     pub(crate) block_lookup: Gate,
+    /// Fail the next matching actor call through the archive's journal error.
+    pub(crate) fault: Arc<Mutex<Option<(ActorCall, Error)>>>,
     /// Fails the next reader `get`.
     pub(crate) fail_read: Arc<AtomicBool>,
     /// Interrupts the next reader `get` as if the storage worker closed.
@@ -400,6 +412,15 @@ pub(crate) struct Controls {
     pub(crate) reads: Arc<AtomicUsize>,
     /// Counts the readers that are alive.
     pub(crate) readers: Arc<AtomicUsize>,
+}
+
+impl Controls {
+    fn check(&self, call: ActorCall) -> Result<(), journal::Error> {
+        if let Some((_, error)) = self.fault.lock().take_if(|(op, _)| *op == call) {
+            return Err(error.into());
+        }
+        Ok(())
+    }
 }
 
 /// A finalized store with gates, failure injection and read counters for tests.
@@ -502,7 +523,7 @@ impl<R: BlockReader> BlockReader for HeldReader<R> {
     }
 }
 
-impl<T: Blocks> Blocks for Held<T> {
+impl<T: Blocks<Error: From<journal::Error>>> Blocks for Held<T> {
     type Block = T::Block;
     type Reader = HeldReader<T::Reader>;
     type Error = T::Error;
@@ -516,18 +537,21 @@ impl<T: Blocks> Blocks for Held<T> {
         digest: <Self::Block as Digestible>::Digest,
         block: &Self::Block,
     ) -> Result<Self, Self::Error> {
+        self.controls.check(ActorCall::Put)?;
         self.inner = self.inner.put(digest, block).await?;
         Ok(self)
     }
 
     async fn sync(mut self) -> Result<Self, Self::Error> {
         self.controls.sync.pass().await;
+        self.controls.check(ActorCall::Sync)?;
         self.inner = self.inner.sync().await?;
         Ok(self)
     }
 
     async fn start_sync(mut self) -> Result<(Self, Handle<()>), Self::Error> {
         self.controls.sync.pass().await;
+        self.controls.check(ActorCall::Sync)?;
         let handle;
         (self.inner, handle) = self.inner.start_sync().await?;
         Ok((self, handle))
@@ -538,11 +562,13 @@ impl<T: Blocks> Blocks for Held<T> {
         id: Identifier<'_, <Self::Block as Digestible>::Digest>,
     ) -> Result<Option<Self::Block>, Self::Error> {
         self.controls.block_lookup.pass().await;
+        self.controls.check(ActorCall::Get)?;
         self.inner.get(id).await
     }
 
     async fn prune(mut self, min: Height) -> Result<Self, Self::Error> {
         self.controls.prune.pass().await;
+        self.controls.check(ActorCall::Prune)?;
         self.inner = self.inner.prune(min).await?;
         Ok(self)
     }
@@ -560,7 +586,7 @@ impl<T: Blocks> Blocks for Held<T> {
     }
 }
 
-impl<T: Certificates> Certificates for Held<T> {
+impl<T: Certificates<Error: From<journal::Error>>> Certificates for Held<T> {
     type BlockDigest = T::BlockDigest;
     type Commitment = T::Commitment;
     type Verifier = T::Verifier;
@@ -577,18 +603,21 @@ impl<T: Certificates> Certificates for Held<T> {
         digest: Self::BlockDigest,
         finalization: &Finalization<Self::Verifier, Self::Commitment>,
     ) -> Result<Self, Self::Error> {
+        self.controls.check(ActorCall::Put)?;
         self.inner = self.inner.put(height, digest, finalization).await?;
         Ok(self)
     }
 
     async fn sync(mut self) -> Result<Self, Self::Error> {
         self.controls.sync.pass().await;
+        self.controls.check(ActorCall::Sync)?;
         self.inner = self.inner.sync().await?;
         Ok(self)
     }
 
     async fn start_sync(mut self) -> Result<(Self, Handle<()>), Self::Error> {
         self.controls.sync.pass().await;
+        self.controls.check(ActorCall::Sync)?;
         let handle;
         (self.inner, handle) = self.inner.start_sync().await?;
         Ok((self, handle))
@@ -598,15 +627,18 @@ impl<T: Certificates> Certificates for Held<T> {
         &self,
         id: Identifier<'_, Self::BlockDigest>,
     ) -> Result<Option<Finalization<Self::Verifier, Self::Commitment>>, Self::Error> {
+        self.controls.check(ActorCall::Get)?;
         self.inner.get(id).await
     }
 
     async fn has(&self, height: Height) -> Result<bool, Self::Error> {
+        self.controls.check(ActorCall::Has)?;
         self.inner.has(height).await
     }
 
     async fn prune(mut self, min: Height) -> Result<Self, Self::Error> {
         self.controls.prune.pass().await;
+        self.controls.check(ActorCall::Prune)?;
         self.inner = self.inner.prune(min).await?;
         Ok(self)
     }

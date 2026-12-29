@@ -1,8 +1,10 @@
 //! Interfaces for stores of finalized certificates and blocks.
 //!
 //! The marshal actor owns both stores. [CertificateReader] and [BlockReader] serve heights while
-//! the actor writes. The reader task checks both height lookups and prepared reads for
-//! [interruptions](StorageError::is_closed_or_aborted).
+//! the actor writes. Both tasks stop when storage reports an
+//! [interruption](StorageError::is_closed_or_aborted) and panic on other storage errors.
+//! Custom stores must report an interruption only for a runtime close or an aborted wait.
+//! Misclassifying an I/O failure would let the actor stop without surfacing the failure.
 //!
 //! Here height 4 ends a section of a prunable store.
 //!

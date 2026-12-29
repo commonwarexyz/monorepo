@@ -67,7 +67,10 @@
 //! the caller leaves. When the actor exits, the runtime cancels the reader task. It drops the reads
 //! in flight before releasing the store readers.
 
-use super::{Variant, durability::Interrupted};
+use super::{
+    Variant,
+    durability::{Interrupted, storage_error},
+};
 use crate::{
     Heightable as _,
     simplex::{
@@ -343,7 +346,7 @@ where
         self.finalizations
             .get(height)
             .await
-            .map_err(|err| read_error("failed to read finalization", err))
+            .map_err(storage_error("failed to read finalization"))
     }
 
     /// Reads the finalized block at `height` in its stored form. [Self::finalized] restores
@@ -352,7 +355,7 @@ where
         self.blocks
             .get(height)
             .await
-            .map_err(|err| read_error("failed to read finalized block", err))
+            .map_err(storage_error("failed to read finalized block"))
     }
 
     /// Reads and restores the finalized block at `height` without a known digest.
@@ -410,15 +413,7 @@ where
 /// A prepared read can span stores with different error types. Map their
 /// interruptions to the single error the reader loop handles.
 pub(super) fn prepared<T>(read: Result<T, impl StorageError>) -> Result<T, Interrupted> {
-    read.map_err(|err| read_error("prepared peer read failed", err))
-}
-
-/// An interrupted read ends the reader loop. Any other read error panics with its cause.
-fn read_error(operation: &str, error: impl StorageError) -> Interrupted {
-    if error.is_closed_or_aborted() {
-        return Interrupted;
-    }
-    panic!("{operation}: {error}");
+    read.map_err(storage_error("prepared peer read failed"))
 }
 
 /// A pending floor and a miss both defer to the actor. Interruption drops the reply.
@@ -454,7 +449,7 @@ mod tests {
         simplex::{
             marshal::{
                 Identifier, Start,
-                core::{CommitmentFallback, DigestFallback, Mailbox, Processed},
+                core::{Actor, CommitmentFallback, DigestFallback, Mailbox, Processed},
                 mocks::{
                     application::Application,
                     harness::{
@@ -463,7 +458,7 @@ mod tests {
                         V, actor_config, finalized_chain, finalized_response, has_block,
                         seed_cache, seed_stores, start_actor,
                     },
-                    store::{Controls, Gate, Held},
+                    store::{ActorCall, Controls, Gate, Held},
                 },
                 resolver::handler,
                 standard::Standard,
@@ -482,11 +477,11 @@ mod tests {
     };
     use commonware_macros::select;
     use commonware_runtime::{
-        Clock as _, Runner as _, Supervisor as _, deterministic,
+        Clock as _, Error, Runner as _, Supervisor as _, deterministic,
         mocks::{DelayedReadContext, Gates},
         utils::reschedule,
     };
-    use commonware_utils::{NZU64, NZUsize, channel::oneshot, probability};
+    use commonware_utils::{NZU64, NZUsize, channel::oneshot, probability, vec::NonEmptyVec};
     use std::{
         future::Future,
         pin::{Pin, pin},
@@ -1114,6 +1109,146 @@ mod tests {
             assert!(mailbox.get_block(Height::new(9)).await.is_none());
             assert!(mailbox.get_info(Height::new(9)).await.is_none());
             assert!(mailbox.get_finalization(Height::new(9)).await.is_none());
+        });
+    }
+
+    /// Startup cannot publish a floor backed by an interrupted anchor write.
+    #[rstest::rstest]
+    #[case::closed(Error::Closed)]
+    #[case::aborted(Error::Aborted)]
+    #[should_panic(expected = "injected anchor failure")]
+    #[case::failed(std::io::Error::other("injected anchor failure").into())]
+    fn interrupted_anchor(
+        #[case] error: Error,
+        #[values(ActorCall::Get, ActorCall::Put, ActorCall::Sync)] call: ActorCall,
+    ) {
+        runner().start(|mut context| async move {
+            // Start with empty archives so initialization must store genesis.
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let config = actor_config::<H>(
+                "anchor",
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            );
+            let (certificates, blocks) =
+                <Prunable as Stores<H>>::open(&context.child("stores"), "anchor").await;
+            let blocks = Held::new(blocks);
+            let controls = blocks.controls();
+            *controls.fault.lock() = Some((call, error));
+
+            // The caller can stop before handing out a mailbox.
+            let result = Actor::<_, Standard<B>, _, _, _, _, _>::try_init(
+                context.child("actor"),
+                certificates,
+                blocks,
+                config,
+            )
+            .await;
+            assert!(controls.fault.lock().is_none());
+            assert!(result.is_err());
+        });
+    }
+
+    /// The startup floor needs both the processed certificate and any durable successor.
+    #[rstest::rstest]
+    #[case::processed(true)]
+    #[case::successor(false)]
+    fn interrupted_cutoff_read(#[case] processed: bool) {
+        runner().start(|mut context| async move {
+            // Make the same certificate back either the anchor or its successor.
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let [one] = finalized_chain::<H, 1>(&schemes);
+            seed_stores::<H, Prunable>(&context.child("seed"), "cutoff", &[&one.0], &[&one]).await;
+            let mut config = actor_config::<H>(
+                "cutoff",
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            );
+            config.start = Start::Anchor(if processed {
+                one.0
+            } else {
+                H::genesis_block(NUM_VALIDATORS as u16)
+            });
+
+            // Closing the certificate store must stop startup before the floor is available.
+            let (certificates, blocks) =
+                <Prunable as Stores<H>>::open(&context.child("stores"), "cutoff").await;
+            let certificates = Held::new(certificates);
+            let controls = certificates.controls();
+            *controls.fault.lock() = Some((ActorCall::Get, Error::Closed));
+            let result = Actor::<_, Standard<B>, _, _, _, _, _>::try_init(
+                context.child("actor"),
+                certificates,
+                blocks,
+                config,
+            )
+            .await;
+            assert!(controls.fault.lock().is_none());
+            assert!(result.is_err());
+        });
+    }
+
+    /// A dropped reply is distinct from a confirmed miss. Neither an interrupted write
+    /// nor an interrupted sync submission authorizes delivery.
+    #[rstest::rstest]
+    #[case::closed(Error::Closed)]
+    #[case::aborted(Error::Aborted)]
+    #[should_panic(expected = "journal error: runtime error: io error: injected actor fault")]
+    #[case::failed(std::io::Error::other("injected actor fault").into())]
+    fn interrupted_actor_store(
+        #[case] error: Error,
+        #[values(
+            ActorCall::Get,
+            ActorCall::Has,
+            ActorCall::Put,
+            ActorCall::Sync,
+            ActorCall::Prune
+        )]
+        call: ActorCall,
+    ) {
+        runner().start(|mut context| async move {
+            // Finish one block so both a lookup and a prune have a real target.
+            let application = Application::default();
+            let run = Run::<2>::start(
+                &mut context,
+                "actor-store",
+                1,
+                application.clone(),
+                |_, _, _, _| {},
+            )
+            .await;
+            run.processed(1).await;
+            let controls = match call {
+                ActorCall::Has | ActorCall::Sync => &run.certificates,
+                _ => &run.blocks,
+            };
+            *controls.fault.lock() = Some((call, error));
+
+            // A digest lookup goes directly to the writer. A hint probes the certificate index.
+            let one = &run.chain[0].0;
+            match call {
+                ActorCall::Get => {
+                    let reply = run
+                        .mailbox()
+                        .try_get_block(Identifier::Digest(H::digest(one)))
+                        .await;
+                    assert!(reply.is_err());
+                }
+                ActorCall::Has => run.mailbox().hint_finalized(
+                    Height::new(2),
+                    NonEmptyVec::new(one.inner().context.leader.clone()),
+                ),
+                ActorCall::Put | ActorCall::Sync => run.finalize(2),
+                ActorCall::Prune => run.mailbox().prune(Height::new(1)),
+            }
+
+            // Check effects after the actor can no longer publish anything.
+            run.marshal.handle.await.unwrap();
+            assert!(controls.fault.lock().is_none());
+            assert!(run.marshal.resolver.targeted().is_empty());
+            assert!(!application.blocks().contains_key(&Height::new(2)));
         });
     }
 
