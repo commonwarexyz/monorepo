@@ -164,8 +164,9 @@ produces, and on whether a block verifies.
 - **R8 — Safety and conditional post-GST liveness.** The Twins cluster targets
   (`stateful_cert_mock_twins`, `stateful_cert_mock_twins_coding`, `stateful_cert_mock_twins_db`
   and `stateful_cert_mock_twins_coding_db`) MUST assert post-prefix liveness (I16) on a run whose
-  prefix has a bound and whose engines run neither `Handoff::Vote` nor an aggressive engine
-  setting (§7.1), and are safety-only on every other run. The clogged
+  prefix has a bound, whose engines run neither `Handoff::Vote` nor an aggressive engine
+  setting, and whose storage fault plan did not leave its victim out (§7.1), and are safety-only
+  on every other run. The clogged
   database-adapter target (`stateful_cert_mock_restarts_db_clog`) and the multi-epoch target are
   safety-only whenever their clogs or slow links persist past GST (R28). A run of those
   safety-only targets or modes that makes no progress MUST NOT be reported as a failure.
@@ -210,13 +211,16 @@ produces, and on whether a block verifies.
     `state_sync` for the joiner, to apply one height above its baseline at GST, at most
     `SAFETY_TAIL_WINDOW` (15 s) after GST, so the end-of-run checks see its state after the
     restart. Missing it fails nothing.
-  - On `restarts_db` and `restarts_db_clog`, the victim of the storage fault plan (§7.2) takes
-    over one event of the restart schedule before the mode is decided, so it is prune-vulnerable
-    as every restarted identity is. When the plan flipped a bit of the victim's storage, a
-    failed read-back after a faulty restart left the victim down, or a failure of an I/O error
-    plan had not reached the victim's code at GST, the victim is left out of I16 from GST and out
-    of the safety-only wait for restarted nodes, and the other three, a quorum, are watched;
-    every end-of-run check still covers all four nodes' records.
+  - On `restarts_db`, `restarts_db_clog`, `state_sync` and `multi_epoch`, the victim of the
+    storage fault plan (§7.2) takes over one event of the restart schedule before the mode is
+    decided, so it is prune-vulnerable as every restarted identity is. When the plan flipped a
+    bit of the victim's storage, a failed read-back after a faulty restart left the victim down,
+    or a failure of an I/O error plan had not reached the victim's code at GST, the victim is
+    left out of I16 from GST and out of the safety-only wait for restarted nodes, and the other
+    three, a quorum, are watched; every end-of-run check still covers all four nodes' records.
+    On an unpruned `state_sync` run whose victim so left out is a serving node and whose joiner
+    is still syncing at GST, fewer than three synced nodes are watched, so the run is
+    `HealMode::SafetyOnly(SyncInProgress)` from GST (§7.4).
   - Every cluster target draws engine settings from its tape (§11, Engine settings). After the
     target's own mode rules, `liveness::apply_settings` moves a `HealMode::Progress` run whose
     settings are not liveness-safe to `HealMode::SafetyOnly(AggressiveKnobs)`, on every target
@@ -243,8 +247,9 @@ produces, and on whether a block verifies.
   skipped with its reason; an empty eligible set, or one with no watched node, is reported as
   skipped, never passed.
 
-  The Twins targets check post-prefix I16 on a run whose prefix has a bound and whose engines run
-  no `Handoff::Vote`, and safety only on every other run. The restart-based targets (`restarts`,
+  The Twins targets check post-prefix I16 on a run whose prefix has a bound, whose engines run
+  no `Handoff::Vote` and whose storage fault plan left no victim out, and safety only on every
+  other run. The restart-based targets (`restarts`,
   `restarts_db`, `restarts_db_clog`, `state_sync` and `multi_epoch`) check I16 whenever their
   network heals at GST and at most one identity can fall behind the prune boundary, and
   `rollback_db` on every run; on every target, only a run whose engines run liveness-safe settings.
@@ -272,9 +277,10 @@ produces, and on whether a block verifies.
   governed by R25. The probe target is governed separately by R20 and R21.
 - **R12 — Restart scope.** The restart targets, plain and database-adapter, MUST accept a
   fuzz-controlled schedule that can crash and restart correct identities while retaining their
-  storage, so lazy recovery is exercised. All four identities MUST be correct in any run that
-  exercises restarts, and at most one identity may be down at a time. The Twins target MUST NOT
-  restart either half of the compromised identity.
+  storage, so lazy recovery is exercised. Restarts apply only to correct identities, and at most
+  one correct identity may be down at a time. The Twins targets MUST NOT restart either half of
+  the compromised identity: their only restart is the one a storage fault plan takes over, of
+  one of their three correct identities (§7.1).
   A restart run with no storage fault plan runs each identity on a host of its own (§7.2), so a
   restart crashes the victim's host and tears its unsynced writes while the other identities keep
   running. The whole-cluster torn-crash target crashes the whole runtime instead (§7.9): every
@@ -291,12 +297,17 @@ produces, and on whether a block verifies.
   `state_sync`), the Phase-2 post-GST window and the deterministic runtime deadline are fixed
   deterministic functions of the decoded liveness mode, `term_length`, `required_heights`,
   `restarts` (for the restart and state-sync targets), whether a storage fault plan is armed (for
-  `restarts_db` and `restarts_db_clog`), the rollback plan's crash, stage delay, and downtime (for
-  `rollback_db`), and the run's engine settings (§11), independent of database adapter, capped by a
-  fixed per-target maximum derived from the stack timers:
-  - Twins targets: a run that checks I16 (§7.1) waits at most its post-prefix window
-    (`twins_post_prefix_window`, 28.75 s to 138.5 s), and its runtime deadline lies
-    `DEADLINE_MARGIN` (60 s) past that window; every other run ends at `RUN_TIMEOUT` (30 s).
+  `restarts_db`, `restarts_db_clog`, `state_sync` and the Twins targets), the rollback plan's
+  crash, stage delay, and downtime (for `rollback_db`), and the run's engine settings (§11),
+  independent of database adapter, capped by a fixed per-target maximum derived from the stack
+  timers:
+  - Twins targets: a run with an armed storage fault plan runs its single crash and restart first
+    (at most 17.02 s: 10 s `runner::latest_restart_phase(1)` + 7.02 s
+    `storage_io::STORAGE_IO_EXTRA`). A run that checks I16 (§7.1) then waits at most its
+    post-prefix window (`twins_post_prefix_window`, 28.75 s to 138.5 s), and its runtime deadline
+    lies `DEADLINE_MARGIN` (60 s) past that window (plus 17.02 s when a storage fault plan is
+    armed, at most 215.52 s under default settings); every other run waits at most `RUN_TIMEOUT`
+    (30 s) after the restart phase (if armed).
   - `restarts`, `restarts_db`, `restarts_db_clog`: post-GST window at most 35.25 s (15 s in
     `SafetyOnly`); runtime deadline at most 125.25 s on `restarts` (worst-case 3 restarts, each
     charged the longest downtime of §7.2: 30 s Phase 1 + 35.25 s window + 60 s
@@ -311,7 +322,9 @@ produces, and on whether a block verifies.
     window + 60 s `DEADLINE_MARGIN`).
   - `state_sync`: post-GST window at most 50.25 s (15 s in `SafetyOnly`); runtime deadline at
     most 161.25 s (worst-case 3 restarts + joiner crash, each charged the longest downtime of
-    §7.2: 51.0 s Phase 1 + 50.25 s window + 60 s `DEADLINE_MARGIN`).
+    §7.2: 51.0 s Phase 1 + 50.25 s window + 60 s `DEADLINE_MARGIN`), and at most 168.27 s with an
+    armed storage fault plan, whose latest GST also counts `storage_io::STORAGE_IO_EXTRA`
+    (7.02 s).
   - `torn_crash_db`: post-GST window at most 35.25 s (15 s in `SafetyOnly`), a function of the
     mode, `term_length` and `required_heights`; runtime deadline at most 105.30 s (worst-case 3
     crashes, each charged a 3 s progress wait and a 16 ms plan wait, + 1 s `PHASE_BOUND_MARGIN`:
@@ -321,9 +334,10 @@ produces, and on whether a block verifies.
     by its window scale, 100 % to 209 % (`knobs::MAX_SCALE_PCT`), and its runtime deadline moves
     with the window; every `SafetyOnly` window, `RUN_TIMEOUT` and every bound on the phases before
     GST stay as above. The largest windows are then 289.465 s on the Twins targets (deadline
-    349.465 s); 73.6725 s on `restarts`, `restarts_db` and `restarts_db_clog` (deadlines
-    163.6725 s, 170.6925 s and 186.9425 s); 77.8525 s on `rollback_db` (163.8025 s); 105.0225 s
-    on `state_sync` (216.0225 s); and 73.6725 s on `torn_crash_db` (143.7225 s). The multi-epoch
+    349.465 s, or 366.485 s with an armed storage fault plan); 73.6725 s on `restarts`,
+    `restarts_db` and `restarts_db_clog` (deadlines 163.6725 s, 170.6925 s and 186.9425 s);
+    77.8525 s on `rollback_db` (163.8025 s); 105.0225 s on `state_sync` (216.0225 s, 223.0425 s
+    with a storage fault plan); and 73.6725 s on `torn_crash_db` (143.7225 s). The multi-epoch
     window of §7.8 stretches by the same scale.
 - **R14 — Deterministic execution.** Every target MUST reproduce the same behavior and observations
   from the same input. Scheduling and randomized choices MUST depend only on the input bytes and
@@ -489,7 +503,8 @@ produces, and on whether a block verifies.
   4. under `HealMode::Progress`, it waits for every message sent before GST to cross its link
      (the longest latency of the slowest link before the heal) and for every node held to I16 to
      read what the network delivered to it (`clog::drain`), within `CLOG_DRAIN_BOUND` (10 s); on
-     `restarts_db_clog` a storage fault victim left out of I16 (R8) is not waited for. A node that
+     `restarts_db_clog` and `multi_epoch` a storage fault victim left out of I16 (R8) is not
+     waited for. A node that
      has not read it by then fails the run with `I16 violated: glue: blind after GST`, because no
      fresh baseline can be read: the run skips the heal barrier and the post-GST wait, runs its
      end-of-run safety checks (I15, I17, and I1-I14 as they apply), and raises that failure only
@@ -633,10 +648,10 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   and I16 progress gate.
 - `trace_oracle.rs` — the forbidden processor events of I17, the scoped collector that gathers
   each all-correct run's `WARN` and `ERROR` events, and their exact-match check.
-- `storage_io.rs` — the storage faults of §7.2: the plan and its decoding, the controller and the
-  storage wrapper that fail the victim's storage, the panic hook that tells the victim's stops
-  from stray panics, the bit flip in a closed blob, and the driver that arms the plan and judges
-  every engine's end.
+- `storage_io.rs` — the storage faults of §7.2, which §7.1, §7.4 and §7.8 draw too: the plan and
+  its decoding, the controller and the storage wrapper that fail the victim's storage, the panic
+  hook that tells the victim's stops from stray panics, the bit flip in a closed blob, and the
+  driver that arms the plan and judges every engine's end.
 - `invariants.rs` — the checks in §8.
 - `tags.rs` — the tags of the byte streams a run draws from its tape: each draw (a restart
   schedule, a fault schedule, a plan, the short-input fallback of each extension) reads the tape
@@ -841,15 +856,35 @@ to `P` alike.
    leader's early vote on a parent the compromised identity leaves uncertified can cost the term,
    and an unbounded prefix keeps the halves partitioned, so those runs wait `RUN_TIMEOUT` and a
    stalled run there is not a liveness failure. I1-I4 and I14 are checked over everything
-   observed, before a checked run's I16 failure. Both halves of the compromised identity run the
+   observed, and I13 over a correct identity a storage fault plan restarted (step 5), before a
+   checked run's I16 failure. Both halves of the compromised identity run the
    correct application's read-back too, so the primary half stays configured like the correct
    nodes; their reads are not judged.
+5. **Storage faults.** A run with a Twins case draws the storage fault plan of §7.2 step 5; the
+   empty input has none. The plan's victim is one of the three correct identities, never a half
+   of the compromised identity (R12): its victim selector modulo 3 picks one in increasing
+   identity order. The run's record prints the drawn plan beside the input, and its restart record
+   names the victim. A plan that acts takes over one crash and restart of the victim, the first
+   event of the restart stream of §7.2, paced by the victim's progress and with the downtime it
+   draws, and its modes, its stop rule and its judgments are those of §7.2. That single crash and
+   restart runs first as Phase 1, from the engines' start (at most 17.02 s, §7.2 pacing and
+   `storage_io::STORAGE_IO_EXTRA`). When Phase 1 ends, the plan stops drawing faults and records
+   whether the victim was flipped, left down, or still has an undelivered failure; any of those
+   makes the run safety-only (`LivenessSkip::StorageFault`): such a victim is not waited for,
+   and beside the compromised identity it leaves two correct identities, below the quorum of
+   three. The step-4 wait then begins from that point: every watched correct node (all three
+   correct identities in a checked run, including the restarted victim; the surviving correct
+   identities in a safety-only run) MUST reach both `required_heights` distinct heights past the
+   script's last round and at least `required_heights` fresh heights above the highest height any
+   watched correct node had applied when Phase 1 ended. Heights applied before Phase 1 ended do
+   not satisfy this fresh-progress target on their own. With a plan, every storage sync waits 16
+   scheduler turns and the victim restarts inside the runtime, as in §7.2 step 4.
 
 Twins observations MUST be keyed by engine because the compromised halves share an identity.
 
 Input: `RunBaseExt` and `TwinsExt`, a 5-byte prefix with the tape from byte 5; the
 database-adapter Twins targets put `DatabaseExt` first, a 6-byte prefix with the tape from
-byte 6.
+byte 6. Each draws its storage fault plan and its restart from the tape without adding a byte.
 
 ### 7.2 Restart and database-adapter targets
 
@@ -907,7 +942,8 @@ byte 6.
    hosts' storage does not change.
 5. **Storage faults (database-adapter target).** Each run draws a storage fault plan from two
    bytes of its tape's own stream (`storage_io`); the empty input and the restart target have
-   none. The plan picks one of the four identities as its victim and one event of the restart
+   none. The state-sync (§7.4), multi-epoch (§7.8) and Twins (§7.1) targets draw the same plan.
+   The plan picks one of the four identities as its victim and one event of the restart
    schedule, whose victim it takes over. Its faults hit every partition named by the victim's
    prefix, alone or followed by a dash: the Simplex voter journal, the marshal archives and
    metadata, the startup plan, the Stateful actor's metadata and the database's partitions, but
@@ -973,9 +1009,11 @@ byte 6.
 
    A panic outside the victim, a victim panic before any delivered failure or flip, a victim
    panic outside a poll that received a failure (such as a failed assertion) whose message
-   neither carries a delivered failure's exact error nor, after a flip, holds a corruption error
-   or equals a fixed stop message that drops one, a failure the victim survives, and any other
-   end of an engine fail the run. Nothing is drawn while another
+   neither carries a delivered failure's exact error, nor, after a flip, holds a corruption error
+   or equals a fixed stop message that drops one, nor, once a panic of its incarnation was
+   accepted, equals a fixed stop message of a task that joins a victim task that panicked (the
+   stateful start joining its state sync task), a failure the victim survives, and any other end
+   of an engine fail the run. Nothing is drawn while another
    identity is down for a restart, and the engines are judged after every restart. GST ends the
    plan's draws. The plan is printed beside the input and in the restart record of a failing run; an
    off plan leaves the run unchanged.
@@ -1018,7 +1056,11 @@ and the tape after them, completed to 8 bytes when fewer remain.
    joiner has not reached within 3 s crashes it where it is. The joiner's downtime is drawn from
    the values of §7.2, from the restart stream before the general schedule's events, and both
    are drawn from the input before the runtime starts. The general restart schedule then runs
-   over every node, paced as in §7.2. The completion of all scheduled crashes is GST.
+   over every node, paced as in §7.2. The completion of all scheduled crashes is GST. A run with
+   general restarts draws the storage fault plan of §7.2 step 5: it takes over one event of the
+   general schedule, never the joiner crash, and its victim is any of the four identities, the
+   joiner included. A run without general restarts has no plan. With an armed plan, the latest
+   GST counts `storage_io::STORAGE_IO_EXTRA` (7.02 s, R13).
 4. **Post-GST recovery and measurement (Phase 2).** When `prune == None`, the driver enters
    `HealMode::Progress`: it waits `longest_latency(&LINK)` plus `PROCESSING_ALLOWANCE`, reads fresh
    per-node `max_applied` baselines, and requires every watched node to reach
@@ -1061,6 +1103,12 @@ and the tape after them, completed to 8 bytes when fewer remain.
    its sync state (`excluded: Some(PruneEnabled)`). Otherwise the driver runs a bounded
    safety-only tail that also waits for the joiner and every restarted node to apply one height
    above its baseline at GST, and reports `LivenessOutcome::Skipped(PruneEnabled)`.
+   A storage fault victim left out of I16 (R8) is not watched, and a joiner so left is not held
+   to a fixed tip. When the victim so left is a serving node and the joiner is still syncing at
+   GST on an unpruned run, fewer than three synced nodes are watched, so the run is
+   `HealMode::SafetyOnly(SyncInProgress)` from GST: its safety-only tail waits for the joiner and
+   every restarted node to apply one height above its baseline, and the run reports
+   `LivenessOutcome::Skipped(SyncInProgress)`.
    I1-I4, I9, I10, and I14 are checked. The joiner's first read-back, at the height above its sync
    anchor, reads every key the sync brought in.
 5. **Durability.** As in §7.2: syncs wait 16 scheduler turns, a restart awaits the aborted
@@ -1253,10 +1301,20 @@ Input: the 5-byte `DbSyncExt`, with the tape from byte 5.
      (`<prefix>-simplex-e<epoch>`); then the node acknowledges it. Until then marshal's processed
      height stays below the boundary, so neither pruning nor a restart passes the boundary before
      the node entered the next epoch.
+
+   The node ends when its marshal, its Stateful actor, its floor server or the engine of its
+   current epoch ends.
 3. **Faults.** Paced restarts as in §7.2, and the clogs and slow links of §7.7, healed at GST
-   when they are temporary. Pruning, when drawn, is the stateful actor's periodic marshal and
-   QMDB pruning, so it removes completed epochs' blocks. A run with no restart keeps a temporary
-   plan for its fault window (R28) after its engines start, then reaches GST and heals it.
+   when they are temporary. A run with restarts draws the storage fault plan of §7.2 step 5,
+   which takes over one event of its schedule; a run without restarts has none. The plan's
+   faults hit every partition of the victim, among them the journal of each epoch's engine
+   (`<prefix>-simplex-e<epoch>`) and each epoch's marshal cache, and §7.2's rules for the voter
+   journal apply to each epoch's journal: a flip in one keeps the victim down after the judged
+   replay, and a faulty restart reads each one before and after. With an armed plan, the latest
+   GST counts `storage_io::STORAGE_IO_EXTRA` (7.02 s). Pruning, when drawn, is the stateful
+   actor's periodic marshal and QMDB pruning, so it removes completed epochs' blocks. A run with
+   no restart keeps a temporary plan for its fault window (R28) after its engines start, then
+   reaches GST and heals it.
 4. **Measurement.** I1-I4, I9, I13, I14, I15 and I17 as in §7.7, and I19 at every boundary a
    node crosses. At the heal, `TargetPolicy::AdvanceGlobalMaxBelow` sets the height
    `h = max(min(global_max + 1, last(4)), target)`, where `global_max` is the highest height any
@@ -1269,8 +1327,8 @@ Input: the 5-byte `DbSyncExt`, with the tape from byte 5.
      window (I16). On a pruned run with one restarted identity, that identity is waited for
      without being watched; with no restart, every node below `last(4)` is watched. A wait that did not stall, including one with no watched node, is followed by up to
      5 s for the epoch entries of I18 before the end-of-run checks, so those checks also cover
-     that tail. I18 covers every node but one waited for without being watched, so a node already
-     at `last(4)` stays covered.
+     that tail. I18 covers every node but one waited for without being watched and a storage
+     fault victim left out of I16 (R8), so a node already at `last(4)` stays covered.
    - Under `HealMode::SafetyOnly`, Phase 2 is a safety-only tail. It waits at most
      `SAFETY_TAIL_WINDOW` (15 s) after GST, in place of that window, until every watched node
      applied `target` heights, counting heights applied before GST, and every restarted node
@@ -1325,25 +1383,29 @@ state-sync, and rollback targets, with both compromised halves excluded from the
 comparisons. I4 applies
 to every target. I7-I8 apply to the probe target. I9 applies to every cluster target that prunes,
 I10 to the state-sync target, and I11 to the database-set target. I12 applies to the probe target
-and to every cluster target. I13 applies to the restart, database-adapter, state-sync, and
-rollback targets. I14 applies to correct nodes in the Twins, restart, database-adapter,
-state-sync, and rollback targets, and to every member of the synced set in the database-set
-target. The compact adapters support no historical reads (R19), so they read no key or write.
+and to every cluster target. I13 applies to the Twins (when a storage-fault plan restarts a
+correct identity), restart, database-adapter, state-sync, and rollback targets. I14 applies to
+correct nodes in the Twins, restart, database-adapter, state-sync, and rollback targets, and to
+every member of the synced set in the database-set target. The compact adapters support no
+historical reads (R19), so they read no key or write.
 I15 applies to the correct nodes of the clogged database-adapter and multi-epoch targets. I16
-applies to the Twins runs whose prefix has a bound and whose engines run neither `Handoff::Vote`
-nor an aggressive engine setting (§7.1), over the three correct identities, and to the runs of
+applies to the Twins runs whose prefix has a bound, whose engines run neither `Handoff::Vote`
+nor an aggressive engine setting and whose storage fault plan left no victim out (§7.1), over
+the three correct identities, and to the runs of
 the restart, database-adapter, clogged database-adapter, state-sync and multi-epoch targets in
 `HealMode::Progress` (R8): over all four correct nodes, except the state-sync joiner when its
 sync had not finished at GST and its run keeps the tip moving (§7.4), when `prune == None`, and
 over the nodes that never crash
-when `prune == Some(_)`; and to the `rollback_db` runs in `HealMode::Progress`, every run with
+when `prune == Some(_)`, in each case without a storage fault victim R8 leaves out (an unpruned
+state-sync run whose victim so left out is a serving node beside a joiner still syncing at GST
+is safety-only, §7.4); and to the `rollback_db` runs in `HealMode::Progress`, every run with
 liveness-safe engine settings (all four nodes when `prune ==
 None` or `!plan.crash`; the surviving 3-node quorum `P`, `O1`, `O2` when `prune == Some(_)` and
 `plan.crash`). I17 applies to every run of the restart, database-adapter, clogged
 database-adapter, multi-epoch, rollback, and state-sync targets. I18 applies to the multi-epoch
-target's runs whose post-GST wait under `HealMode::Progress` did not stall, over every node but
-one waited for without being watched, and I19 to every run
-of the multi-epoch target. I1-I3, I13 and I14
+target's runs whose post-GST wait under `HealMode::Progress` did not stall, over every node
+except one waited for without being watched (§7.8) or a storage-fault victim left out of I16
+(R8), and I19 to every run of the multi-epoch target. I1-I3, I13 and I14
 apply to the multi-epoch target's correct nodes as to the restart target's. I20 applies to every
 run of the Twins, restart, database-adapter, clogged database-adapter, state-sync, rollback,
 multi-epoch and whole-cluster torn-crash targets.
@@ -1432,9 +1494,10 @@ liveness-safe engine settings), over all four correct nodes.
   database resolver handed to the network in a cluster target MUST fit
   `stateful::db::p2p::max_payload_size` for the resolver's configuration. An application sizes
   its network from these limits, so a larger payload is one the network refuses.
-- **I13 — Durability bracket across a restart.** In the restart, database-adapter, state-sync,
-  and rollback targets, at every start after the first that does not choose peer state sync, the
-  node MUST resume at or above what was durable and at or below what was in flight. `Applied` is
+- **I13 — Durability bracket across a restart.** In the Twins (for a correct identity restarted by
+  a storage-fault plan), restart, database-adapter, state-sync, and rollback targets, at every
+  start after the first that does not choose peer state sync, the node MUST resume at or above
+  what was durable and at or below what was in flight. `Applied` is
   recorded before the database's durability barrier and before the acknowledgement, so it is in
   flight, not durable; genesis (height 0) is acknowledged through redelivery without being applied.
   `marshal_durable` is the higher of the previous start's recovered marshal processed height and,
@@ -1548,7 +1611,9 @@ liveness-safe engine settings), over all four correct nodes.
   watches its joiner only when the joiner's sync finished before GST or its run holds it to a
   fixed tip (§7.4), and over the nodes
   that never crash when `prune == Some(_)` (the multi-epoch target with the capped target and
-  window of §7.8), and in the rollback target
+  window of §7.8), in each case without a storage fault victim R8 leaves out (an unpruned
+  state-sync run whose victim so left out is a serving node beside a joiner still syncing at GST
+  is in `HealMode::SafetyOnly`, §7.4), and in the rollback target
   on every run in `HealMode::Progress`, one with liveness-safe engine settings (all four nodes
   when `prune == None` or `!plan.crash`, and `P`, `O1`, `O2` when
   `prune == Some(_)` and `plan.crash`), every eligible correct node MUST make fresh applied-state
@@ -1621,13 +1686,16 @@ liveness-safe engine settings), over all four correct nodes.
     `TERM_STALL_TIMEOUT + LEADER_TIMEOUT + CERTIFICATION_TIMEOUT + FETCH_TIMEOUT` = 4.25 s for a
     longer one, plus twice the post-GST recovery window above for `term_length` and
     `required_heights`. The runtime deadline lies `DEADLINE_MARGIN` (60 s) past the stretched
-    window. A miss panics with `I16 violated: glue twins: no post-prefix progress within <window>:
-    scripted_through=.. required=..` followed by each correct node's `node<i>={max_applied=..}` and
-    the run's pipeline configuration, raised only after I1-I4 and I14 complete. A passing run
+    window, and 17.02 s more on a run with an armed storage fault plan, whose restart phase
+    (§7.1, R13) comes before the window and is not stretched. A miss panics with `I16 violated:
+    glue twins: no post-prefix progress within <window>: scripted_through=.. required=..`
+    followed by each correct node's `node<i>={max_applied=..}` and the run's pipeline
+    configuration, raised only after I1-I4 and I14 complete. A passing run
     records `LivenessOutcome::Checked { watched: 3, target: required_heights, elapsed, excluded:
     None }`; a run whose prefix has no bound, or whose handoff or a correct node's own handoff is
     `Handoff::Vote`, records `LivenessOutcome::Skipped(SafetyOnlyTarget)`; a run whose running
-    engines hold an aggressive value records `Skipped(AggressiveKnobs)`; and a run with no selected
+    engines hold an aggressive value records `Skipped(AggressiveKnobs)`; a run whose storage fault
+    plan left its victim out (§7.1) records `Skipped(StorageFault)`; and a run with no selected
     Twins case records `Skipped(SkippedRun)`. Across 2,112 synthetic checked runs on the default
     engine settings (1,056 per marshal variant, every adapter, prefix 1 to 16, term length 1 to 4,
     every drawn lookahead, `Wait` and `Stage`, every `FaultArming` combination), every run reached
@@ -1636,10 +1704,12 @@ liveness-safe engine settings), over all four correct nodes.
   I16 holds under the unified three-phase GST model for all-correct recovery runs: all four nodes
   on unpruned restart-based and state-sync runs and on unpruned or non-crashing rollback runs; the
   nodes that never crash on pruned restart-based and state-sync runs with at most one
-  prune-vulnerable identity and on pruned crashing rollback runs. Twins runs whose prefix has no
-  bound or whose handoff is `Handoff::Vote`, runs with persistent clogs or slow links, and pruned
-  runs with more than one prune-vulnerable identity or with clogs or slow links armed stay
-  safety-only.
+  prune-vulnerable identity and on pruned crashing rollback runs; on the restart-based, state-sync
+  and multi-epoch runs, all but a storage fault victim R8 leaves out. Twins runs whose prefix has
+  no bound, whose handoff is `Handoff::Vote` or whose storage fault plan left its victim out,
+  runs with persistent clogs or slow links, pruned runs with more than one prune-vulnerable
+  identity or with clogs or slow links armed, and unpruned state-sync runs whose storage fault
+  victim left out is a serving node beside a joiner still syncing at GST stay safety-only.
 
 - **I17 — No forbidden processor event.** In the restart, database-adapter, clogged
   database-adapter, multi-epoch, rollback, and state-sync targets, on every run, an engine MUST NOT emit a
@@ -1677,8 +1747,8 @@ liveness-safe engine settings), over all four correct nodes.
 
 - **I18 — Every epoch entered.** In the multi-epoch target, on a run whose post-GST wait under
   `HealMode::Progress` did not stall, every correct node except one waited for without being
-  watched (§7.8) MUST have started the engine of every epoch `0..=boundaries` within 5 s of the
-  wait's end, since a node can apply heights past a
+  watched (§7.8) and any storage-fault victim left out of I16 (R8) MUST have started the engine of
+  every epoch `0..=boundaries` within 5 s of the wait's end, since a node can apply heights past a
   boundary before its orchestrator releases it. A run that fails it panics with `I18 violated: engine <index> never
   entered epoch <epoch>`.
 
@@ -1714,8 +1784,10 @@ no exclusion may be introduced in code.
   with clogs or slow links armed or with more than one prune-vulnerable identity (`PruneControls`
   can legally prune blocks or QMDB operations a restarted or late-joining node needs), the one
   prune-vulnerable identity of a pruned run, the crashed leader `L` in a pruned crashing rollback
-  run, and a state-sync joiner still syncing at GST on a run that keeps the tip moving (§7.4)
-  remain excluded from I16 per R8;
+  run, a state-sync joiner still syncing at GST on a run that keeps the tip moving (§7.4), a
+  storage fault victim left out of I16, a Twins run whose storage fault plan left its victim out
+  (§7.1), and an unpruned state-sync run whose victim so left is a serving node beside a joiner
+  still syncing at GST (§7.4) remain excluded from I16 per R8;
   stalled runs there are healthy.
 - **Contract-violating application faults.** Proposals whose commitments disagree with their
   merkleized result, and replays that disagree with the block replayed, are excluded by A3.
@@ -2046,11 +2118,13 @@ reference implementation and may change without amending this document.
   victim's code MUST stop the victim's engine through a panic of one of its tasks; a failure the
   victim survives, a panic of any task outside the victim, a victim panic before any delivered
   failure or flip, a victim panic outside a poll that received a failure whose message neither
-  carries a delivered failure's exact error nor, after a flip, holds a corruption error or equals a
-  fixed stop message that drops one, and an end of any other engine fail the run,
-  because a storage failure is fatal and never a miss. A bit flip lands only between a crash and a restart, in a
-  closed blob: in a non-final page of a blob of more than one page, where recovery may not truncate
-  it, or in any byte of a blob of one page or less or of a metadata copy, where recovery
+  carries a delivered failure's exact error, nor, after a flip, holds a corruption error or equals
+  a fixed stop message that drops one, nor, once a panic of its incarnation was accepted, equals a
+  fixed stop message of a task that joins a victim task that panicked, and an end of any other
+  engine fail the run, because a storage failure is fatal and never a miss. A bit flip lands only
+  between a crash and a restart, in a closed blob: in a non-final page of a blob of more than one
+  page, where recovery may not truncate it, or in any byte of a blob of one page or less or of a
+  metadata copy, where recovery
   currently can truncate that page or fall back to the other copy. After a flip in the voter
   journal, the journal's replay MUST fail, or return the records it held before the flip in their
   order, with every other section unchanged and the flipped section a prefix of what it held; the

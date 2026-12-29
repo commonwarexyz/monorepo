@@ -42,6 +42,16 @@
 //! every epoch up to `boundaries` (I18). A safety-only run waits for every
 //! restarted node below that last height to apply one height past its
 //! baseline at GST, at most [`liveness::SAFETY_TAIL_WINDOW`].
+//!
+//! A run with restarts draws a storage fault plan from its tape, as the
+//! database-adapter restart target does ([`StorageFaults`]): its victim takes
+//! over one restart event, and its faults hit every partition of the victim
+//! ([`stack::epoch_partitions`]), the voter journal of each epoch's engine
+//! among them. The orchestrator ends with its epoch's engine, and the node
+//! with its orchestrator or any of its storage-owning actors, so a stop on a
+//! storage failure ends the node. A victim on a flipped blob, left down, or
+//! with a failure that had not reached its code at GST is held to neither
+//! I16 nor I18.
 
 use super::{
     MAX_TERM_LENGTH, NUM_IDENTITIES, PublicKey, Scheme,
@@ -56,8 +66,9 @@ use super::{
     net_faults::{self, NetFaults, NetFaultsReport},
     run_digest::RecordedRunner as _,
     runner::{self, CorrectEngine, NodeConfig, Reportable, RestartEvent, RunReport},
-    stack::{PipelineConfig, SimplexConfig, start_simplex},
-    storage_io, trace_oracle, yielding_sync,
+    stack::{self, PipelineConfig, SimplexConfig, start_simplex},
+    storage_io::{self, StorageFaults, StorageIoPlan},
+    trace_oracle, yielding_sync,
 };
 use bytes::Bytes;
 use commonware_actor::Feedback;
@@ -491,7 +502,9 @@ pub(super) struct Consensus<M: Marshal, EC> {
 }
 
 /// The epoch orchestrator of one start of a node (see the module
-/// documentation). It runs until the node is crashed.
+/// documentation). It runs until the node is crashed, marshal stops, or the
+/// engine of its current epoch ends, so a stop of that engine on a storage
+/// failure ends the node.
 pub(super) async fn orchestrate<M, EC, VS, CS, RS>(
     context: deterministic::Context,
     oracle: Oracle<PublicKey, deterministic::Context>,
@@ -560,11 +573,11 @@ pub(super) async fn orchestrate<M, EC, VS, CS, RS>(
         let scheme = epochs
             .scheme(epoch)
             .expect("a node holds a scheme for every epoch");
-        let engine = start_simplex::<M, EC>(
-            storage_io::passthrough(yielding_sync::YieldingSyncContext::new(
+        let mut engine = start_simplex::<M, EC>(
+            storage_io::wrap(
                 context.child("engine").with_attribute("epoch", epoch),
-                yielding_sync::turns(),
-            )),
+                &consensus.partition_prefix,
+            ),
             &oracle,
             identity.clone(),
             SimplexConfig {
@@ -605,17 +618,30 @@ pub(super) async fn orchestrate<M, EC, VS, CS, RS>(
                 },
                 message = vote_backup.recv() => hint(&marshal, &epochs, epoch, message),
                 message = certificate_backup.recv() => hint(&marshal, &epochs, epoch, message),
+                // The epoch's engine ended: the node stops with it.
+                _ = &mut engine => return,
             }
         };
-        #[cfg(test)]
-        if let Some(stall) = seams::take_handoff_stall() {
-            context.sleep(stall).await;
-        }
-        check_epoch_certificates::<M>(&marshal, &epochs, epoch, &identity).await;
-        let block = marshal
-            .get_block(epochs.last(epoch))
-            .await
-            .expect("marshal keeps a delivered boundary block until the node acknowledges it");
+        // The epoch's engine runs until the handoff aborts it: a stop of it
+        // before then stops the node too.
+        let block = select! {
+            _ = &mut engine => return,
+            block = async {
+                #[cfg(test)]
+                if let Some(stall) = seams::take_handoff_stall() {
+                    context.sleep(stall).await;
+                }
+                check_epoch_certificates::<M>(&marshal, &epochs, epoch, &identity).await;
+                marshal.try_get_block(epochs.last(epoch)).await
+            } => block,
+        };
+        // A dropped reply means marshal stopped, on a crash of the node or a
+        // storage failure: the node stops with it.
+        let Ok(block) = block else {
+            return;
+        };
+        let block =
+            block.expect("marshal keeps a delivered boundary block until the node acknowledges it");
         let next = epoch.next();
         epochs
             .anchors
@@ -838,9 +864,10 @@ pub fn fuzz_stateful_cert_mock_multi_epoch(input: StatefulMultiEpochClogFuzzInpu
     let input = with_network_faults(input);
     let raw_bytes = input.inner.raw_bytes.clone();
     let controls = format!(
-        "{:?} {} {} clogs={:?} slow={:?} heal_at_gst={}",
+        "{:?} {} {} {} clogs={:?} slow={:?} heal_at_gst={}",
         input.inner,
         input.inner.pipeline(),
+        StorageIoPlan::draw(&raw_bytes),
         ClusterSettings::draw(&raw_bytes),
         input.clogs,
         input.slow,
@@ -854,10 +881,20 @@ pub fn fuzz_stateful_cert_mock_multi_epoch(input: StatefulMultiEpochClogFuzzInpu
 ///
 /// A run is fully determined by its input.
 pub fn run_stateful_multi_epoch(input: StatefulMultiEpochClogFuzzInput) -> MultiEpochReport {
+    run_planned(input, None)
+}
+
+/// [`run_stateful_multi_epoch`] under the storage fault plan `plan`, or under
+/// the plan its tape draws ([`StorageIoPlan::draw`]) when `plan` is `None`.
+fn run_planned(
+    input: StatefulMultiEpochClogFuzzInput,
+    plan: Option<StorageIoPlan>,
+) -> MultiEpochReport {
     let input = with_network_faults(input);
     let mut measured = None;
     let faults = input.run(|inner| {
-        let (run, epochs) = execute(inner);
+        let plan = plan.unwrap_or_else(|| StorageIoPlan::draw(&inner.raw_bytes));
+        let (run, epochs) = execute(inner, plan);
         measured = Some(epochs);
         run
     });
@@ -884,11 +921,17 @@ struct Measured {
     certificates: usize,
 }
 
-/// Runs one case over the cluster of four correct nodes and returns its
-/// report and what it measured of the epochs.
-fn execute(input: StatefulMultiEpochFuzzInput) -> (RunReport, Measured) {
+/// Runs one case over the cluster of four correct nodes under the storage
+/// fault plan `plan`, whose victim takes over one restart event before the
+/// run's mode is decided, and returns its report and what it measured of the
+/// epochs.
+fn execute(input: StatefulMultiEpochFuzzInput, plan: StorageIoPlan) -> (RunReport, Measured) {
     let pipeline = input.pipeline();
-    let events = runner::tape_schedule(&input.raw_bytes, input.restarts);
+    let mut events = runner::tape_schedule(&input.raw_bytes, input.restarts);
+    let (faults, _scope) = StorageFaults::arm(plan, &input.raw_bytes, &mut events, |prefix| {
+        stack::epoch_partitions::<Any>(prefix, MAX_EPOCHS)
+    });
+    let planned = !faults.plan().is_mild();
     let restarted = liveness::prune_vulnerable(&events);
     let settings = ClusterSettings::draw(&input.raw_bytes);
     let mode = liveness::apply_settings(
@@ -914,17 +957,24 @@ fn execute(input: StatefulMultiEpochFuzzInput) -> (RunReport, Measured) {
     let fault_window = net_faults::fault_window_without_restarts(events.len());
     let latest_gst = runner::latest_restart_phase(input.restarts)
         + fault_window
-        + net_faults::drain_bound(&runner::LINK);
+        + net_faults::drain_bound(&runner::LINK)
+        + if planned {
+            storage_io::STORAGE_IO_EXTRA
+        } else {
+            Duration::ZERO
+        };
     let entropy = input.raw_bytes.clone();
+    // A victim stops on a storage failure by panicking in one of its tasks.
     let config = deterministic::Config::new()
         .with_rng(FuzzRng::new(entropy.clone()))
-        .with_timeout(Some(liveness::runtime_timeout(latest_gst, window)));
+        .with_timeout(Some(liveness::runtime_timeout(latest_gst, window)))
+        .with_catch_panics(planned);
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     let _sizes = super::sizes::arm(&entropy);
     trace_oracle::run_with_oracle(|trace| {
         deterministic::Runner::new(config).start_recorded(|context| {
             run(
-                context, input, events, restarted, pipeline, settings, mode, trace,
+                context, input, events, restarted, faults, pipeline, settings, mode, trace,
             )
         })
     })
@@ -935,7 +985,8 @@ async fn run(
     mut context: deterministic::Context,
     input: StatefulMultiEpochFuzzInput,
     events: Vec<RestartEvent>,
-    restarted: BTreeSet<usize>,
+    mut restarted: BTreeSet<usize>,
+    mut faults: StorageFaults,
     pipeline: PipelineConfig,
     settings: ClusterSettings,
     mode: HealMode,
@@ -989,18 +1040,36 @@ async fn run(
     // without restarts keeps its temporary clogs and slow links for their
     // window instead.
     let fault_window = net_faults::fault_window_without_restarts(events.len());
-    runner::paced_restarts(&context, &cluster, &mut correct, &observations, events).await;
+    if faults.plan().is_mild() {
+        runner::note_restarts(format!("{events:?}"));
+    } else {
+        runner::note_restarts(format!("{events:?} {}", faults.plan()));
+    }
+    faults
+        .paced_restarts(&context, &cluster, &mut correct, &observations, events)
+        .await;
     net_faults::hold_without_restarts(&context, fault_window).await;
+    // A victim on a flipped blob, left down, or with a failure that had not
+    // reached its code at GST, may stop at any time: the other three, a
+    // quorum, are held to I16 and I18 without it.
+    if let Some(unwatched) = faults.unwatched() {
+        restarted.remove(&unwatched);
+    }
+    let watched = faults.watched(correct.iter().map(|node| node.engine));
 
     // Phase 2: heal barrier, then every watched node below the ceiling must
     // apply the target height and make fresh progress. A heal at GST that
     // leaves a node blind fails I16, raised after the end-of-run safety checks.
     let blind = if net_faults::temporary_degraded() {
+        let drained: Vec<_> = watched
+            .iter()
+            .map(|engine| cluster.participants[*engine].clone())
+            .collect();
         net_faults::heal_at_gst(
             &context,
             &cluster.oracle,
             &cluster.participants,
-            &cluster.participants,
+            &drained,
             &runner::LINK,
             mode,
         )
@@ -1008,9 +1077,8 @@ async fn run(
     } else {
         None
     };
-    let watched: Vec<usize> = correct.iter().map(|node| node.engine).collect();
     // The nodes waited for and not watched, which I18 does not cover.
-    let (wait, unwatched) = if let Some(stall) = blind {
+    let (wait, mut unwatched) = if let Some(stall) = blind {
         (
             WaitResult::Stalled(format!("{stall} {pipeline}")),
             BTreeSet::new(),
@@ -1085,9 +1153,11 @@ async fn run(
             .collect();
         (wait, unwatched)
     };
+    unwatched.extend(faults.unwatched());
 
     // The end-of-run checks also cover the wait for epoch entries, of every
-    // node but one waited for and not watched.
+    // node but one waited for and not watched and a storage fault victim left
+    // out of I16.
     let entries = mode == HealMode::Progress && matches!(wait, WaitResult::Completed { .. });
     let judged: Vec<(usize, &Epochs)> = epochs
         .iter()
@@ -1100,9 +1170,15 @@ async fn run(
             context.sleep(ENTRY_POLL).await;
         }
     }
+    // The storage faults are judged first: a failure that has not reached the
+    // victim's code by then is dropped with the victim's crash, so none
+    // reaches it unjudged. The checks after the last await see every stop,
+    // panic, block and event of the run.
+    faults.check_end(&context, &mut correct).await;
+    invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
+    faults.check_settled(&mut correct);
     net_faults::check_ingress(|| context.encode(), &watched, Sample::Required);
     trace_oracle::check(&trace);
-    invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
     let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();
     if entries {
@@ -1145,8 +1221,8 @@ fn entered_every_epoch(epochs: &[(usize, &Epochs)], boundaries: u8) -> bool {
 
 /// I18: on a run whose post-GST wait under [`HealMode::Progress`] completed,
 /// every node of `epochs`, by engine (every node but one waited for and not
-/// watched), entered every epoch `0..=boundaries` within [`ENTRY_WINDOW`] of
-/// the wait's end.
+/// watched and a storage fault victim left out of I16), entered every epoch
+/// `0..=boundaries` within [`ENTRY_WINDOW`] of the wait's end.
 fn check_epochs_entered(epochs: &[(usize, &Epochs)], boundaries: u8) {
     for (engine, epochs) in epochs {
         let entered = epochs.entered();
@@ -1294,6 +1370,12 @@ mod tests {
 
     fn decode(data: &[u8]) -> StatefulMultiEpochClogFuzzInput {
         StatefulMultiEpochClogFuzzInput::decode(data)
+    }
+
+    /// The run of `input` without a storage fault plan, whatever its tape
+    /// draws.
+    fn unplanned(input: StatefulMultiEpochClogFuzzInput) -> MultiEpochReport {
+        run_planned(input, Some(StorageIoPlan::OFF))
     }
 
     /// `inner` with neither clogs nor slow links.
@@ -1629,9 +1711,8 @@ mod tests {
         let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let _planted = seams::use_anchors_only();
         let _lost = seams::lose_anchors();
-        let message = runner::failure(|| {
-            run_stateful_multi_epoch(connected(input(2, 3, 2, 3, Some(AGGRESSIVE_PRUNE), 7)))
-        });
+        let message =
+            runner::failure(|| unplanned(connected(input(2, 3, 2, 3, Some(AGGRESSIVE_PRUNE), 7))));
         assert!(
             message.starts_with("a node records the boundary payload"),
             "{message}"
@@ -1695,8 +1776,7 @@ mod tests {
     fn a_node_cut_off_past_the_target_fails_i16() {
         let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let _planted = plant::report(Reported::StallAfterGst(2));
-        let message =
-            runner::failure(|| run_stateful_multi_epoch(connected(input(2, 1, 1, 1, None, 5))));
+        let message = runner::failure(|| unplanned(connected(input(2, 1, 1, 1, None, 5))));
         assert!(
             message.starts_with(liveness::NO_PROGRESS_AFTER_GST),
             "{message}"
@@ -1740,7 +1820,7 @@ mod tests {
 
         let stranded = {
             let _planted = plant::report(Reported::StallAfterGst(victim));
-            run_stateful_multi_epoch(connected(inner.clone()))
+            unplanned(connected(inner.clone()))
         };
         assert!(
             matches!(
@@ -1756,7 +1836,7 @@ mod tests {
         let _planted = plant::report(Reported::StallAfterGst(
             (victim + 1) % NUM_IDENTITIES as usize,
         ));
-        let message = runner::failure(|| run_stateful_multi_epoch(connected(inner)));
+        let message = runner::failure(|| unplanned(connected(inner)));
         assert!(
             message.starts_with(liveness::NO_PROGRESS_AFTER_GST),
             "{message}"
@@ -1864,5 +1944,122 @@ mod tests {
             ),
             "{report}"
         );
+    }
+
+    /// A plan of `mode` at a rate of 100% on identity 2 at the first restart,
+    /// failing `ops` when it fails a live operation.
+    fn storage_plan(mode: storage_io::StorageIoMode, ops: storage_io::Ops) -> StorageIoPlan {
+        StorageIoPlan {
+            mode,
+            ops,
+            rate: 100,
+            victim_select: 2,
+            trigger_step: 0,
+            bit: 0,
+        }
+    }
+
+    /// The unpruned run of two restarts across two boundaries under `plan`,
+    /// its failures and flips confined to the victim's epoch journals, with
+    /// `plant` planted: what it measured and what the plan did.
+    fn epoch_journal_run(
+        plan: StorageIoPlan,
+        plant: Option<storage_io::seams::Plant>,
+    ) -> (MultiEpochReport, storage_io::seams::Summary) {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
+        let _confined = storage_io::seams::confine("-simplex-e");
+        let _journal = storage_io::seams::flip_journal();
+        let _planted = plant.map(storage_io::seams::plant);
+        let report = run_planned(connected(input(2, 2, 1, 2, None, 3)), Some(plan));
+        let summary = storage_io::seams::last().expect("a planned run records what its plan did");
+        (report, summary)
+    }
+
+    /// The plans of every mode that acts, on the victim's epoch journals.
+    fn epoch_journal_plans() -> [StorageIoPlan; 3] {
+        use storage_io::{Ops, RESTART_OPS, StorageIoMode};
+        [
+            storage_plan(StorageIoMode::IoError, Ops::ALL),
+            storage_plan(StorageIoMode::Bitflip, Ops::NONE),
+            storage_plan(StorageIoMode::IoErrorOnRestart, RESTART_OPS),
+        ]
+    }
+
+    /// A run whose plan fails the victim's epoch journals live or at a
+    /// restart, or flips a bit of one at a crash, passes its checks and
+    /// repeats.
+    #[test]
+    fn storage_faults_in_the_epoch_journals_repeat() {
+        for plan in epoch_journal_plans() {
+            assert_eq!(
+                epoch_journal_run(plan, None),
+                epoch_journal_run(plan, None),
+                "{plan}"
+            );
+        }
+    }
+
+    /// The message of the run of [`epoch_journal_run`] under `plan` with
+    /// `plant`, which must fail.
+    fn epoch_journal_failure(plan: StorageIoPlan, plant: storage_io::seams::Plant) -> String {
+        runner::failure(|| epoch_journal_run(plan, Some(plant)))
+    }
+
+    /// The control of the stop check on the epochs' engines: a live failure
+    /// of an epoch journal that the victim swallows fails the run.
+    #[test]
+    fn a_swallowed_live_failure_of_an_epoch_journal_fails_the_run() {
+        let [live, _, _] = epoch_journal_plans();
+        let message = epoch_journal_failure(live, storage_io::seams::Plant::SwallowLiveFailure);
+        assert!(
+            message.starts_with(storage_io::LIVE_FAILURE_SWALLOWED),
+            "{message}"
+        );
+    }
+
+    /// The control of the faulty restart on the epochs' engines: a failure
+    /// of an epoch journal at a restart that the victim swallows fails the
+    /// run.
+    #[test]
+    fn a_swallowed_restart_failure_of_an_epoch_journal_fails_the_run() {
+        let [_, _, restart] = epoch_journal_plans();
+        let message =
+            epoch_journal_failure(restart, storage_io::seams::Plant::SwallowRestartFailure);
+        assert!(
+            message.starts_with(storage_io::RESTART_FAILURE_SWALLOWED),
+            "{message}"
+        );
+    }
+
+    /// The control of the read-back of the epoch journals: a record of a
+    /// journal's ground truth that returns changed fails the run.
+    #[test]
+    fn a_readback_that_changes_an_epoch_journal_record_fails_the_run() {
+        let [_, _, restart] = epoch_journal_plans();
+        let message =
+            epoch_journal_failure(restart, storage_io::seams::Plant::ReadbackChangesRecord);
+        assert!(
+            message.starts_with(storage_io::READBACK_DIVERGED),
+            "{message}"
+        );
+    }
+
+    /// The control of the judged flip of an epoch journal: a replay that
+    /// lacks a record of a section the flip did not change fails the run.
+    #[test]
+    fn a_lost_record_of_an_unflipped_epoch_journal_section_fails_the_run() {
+        let [_, flip, _] = epoch_journal_plans();
+        let message =
+            epoch_journal_failure(flip, storage_io::seams::Plant::FlipLosesUnflippedRecord);
+        assert!(message.starts_with(storage_io::FLIP_DIVERGED), "{message}");
+    }
+
+    /// The control of the panic filter on the multi-epoch target: a panic
+    /// outside the victim fails the run.
+    #[test]
+    fn a_stray_panic_fails_the_multi_epoch_run() {
+        let [live, _, _] = epoch_journal_plans();
+        let message = epoch_journal_failure(live, storage_io::seams::Plant::StrayPanic);
+        assert!(message.starts_with(storage_io::STRAY_PANIC), "{message}");
     }
 }

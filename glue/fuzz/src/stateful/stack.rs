@@ -72,7 +72,7 @@ use commonware_runtime::{Handle, Quota, Supervisor as _, buffer::paged::CacheRef
 use commonware_storage::{archive::prunable, mmr, translator::TwoCap};
 use commonware_utils::{FuzzRng, NZDuration, NZU32, NZU64, NZUsize, NonZeroDuration};
 use rand::RngExt as _;
-use std::{fmt, num::NonZeroU64, sync::Arc, time::Duration};
+use std::{fmt, num::NonZeroU64, ops::RangeInclusive, sync::Arc, time::Duration};
 
 /// Per-peer rate whose burst also sizes every simulated channel's receiver capacity.
 pub(crate) const TEST_QUOTA: Quota = Quota::per_second(NZU32!(1_024));
@@ -265,6 +265,32 @@ const ARCHIVE_PARTITIONS: [&str; 3] = ["metadata", "key", "value"];
 /// [`Backend::partitions`] gives them under [`QMDB_PAGE_SIZE`], the page size
 /// of the database's page cache.
 pub(super) fn partitions<B: Backend>(prefix: &str) -> Vec<storage_io::Partition> {
+    node_partitions::<B>(prefix, [format!("{prefix}-simplex")], 0..=0)
+}
+
+/// Every storage partition of the multi-epoch engine whose partitions start
+/// with `prefix`, over backend `B`: as [`partitions`], with the voter journal
+/// of each epoch `0..=max_epoch` (`{prefix}-simplex-e{epoch}`) in place of the
+/// one Simplex journal, and marshal's epoch cache of each of those epochs.
+#[cfg(feature = "stateful-cert-mock-multi-epoch")]
+pub(super) fn epoch_partitions<B: Backend>(
+    prefix: &str,
+    max_epoch: u64,
+) -> Vec<storage_io::Partition> {
+    node_partitions::<B>(
+        prefix,
+        (0..=max_epoch).map(|epoch| format!("{prefix}-simplex-e{epoch}")),
+        0..=max_epoch,
+    )
+}
+
+/// The partitions of [`partitions`], with the voter journals `journals` and
+/// marshal's epoch cache of each epoch of `epochs`.
+fn node_partitions<B: Backend>(
+    prefix: &str,
+    journals: impl IntoIterator<Item = String>,
+    epochs: RangeInclusive<u64>,
+) -> Vec<storage_io::Partition> {
     let archive = |name: String, kind: &str| {
         if kind == "metadata" {
             storage_io::Partition::metadata(name)
@@ -272,23 +298,28 @@ pub(super) fn partitions<B: Backend>(prefix: &str) -> Vec<storage_io::Partition>
             storage_io::Partition::sliced(name, PAGE_SIZE)
         }
     };
-    let mut partitions = vec![
-        storage_io::Partition::sliced(format!("{prefix}-simplex"), PAGE_SIZE),
+    let mut partitions: Vec<_> = journals
+        .into_iter()
+        .map(|journal| storage_io::Partition::sliced(journal, PAGE_SIZE))
+        .collect();
+    partitions.extend([
         storage_io::Partition::metadata(format!("{prefix}-application-metadata")),
         storage_io::Partition::metadata(format!("{prefix}-cache-metadata")),
         storage_io::Partition::metadata(format!("{prefix}-state_sync_metadata")),
-    ];
+    ]);
     for name in ARCHIVES {
         for kind in ARCHIVE_PARTITIONS {
             partitions.push(archive(format!("{prefix}-{name}-{kind}"), kind));
         }
     }
-    for name in CACHE_ARCHIVES {
-        for kind in ARCHIVE_PARTITIONS {
-            partitions.push(archive(
-                format!("{prefix}-cache-cache-0-{name}-{kind}"),
-                kind,
-            ));
+    for epoch in epochs {
+        for name in CACHE_ARCHIVES {
+            for kind in ARCHIVE_PARTITIONS {
+                partitions.push(archive(
+                    format!("{prefix}-cache-cache-{epoch}-{name}-{kind}"),
+                    kind,
+                ));
+            }
         }
     }
     partitions.extend(B::partitions(prefix, QMDB_PAGE_SIZE));
@@ -718,8 +749,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
 
     #[cfg(feature = "stateful-cert-mock-multi-epoch")]
     if let Some(epochs) = epochs {
-        // The orchestrator runs until the node is crashed.
-        return super::multi_epoch::orchestrate::<M, EC, _, _, _>(
+        let orchestrator = super::multi_epoch::orchestrate::<M, EC, _, _, _>(
             context,
             oracle,
             identity,
@@ -739,8 +769,16 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
                 channels.certificate,
                 channels.simplex_resolver,
             ),
-        )
-        .await;
+        );
+        // As below, with the orchestrator, which ends with its epoch's
+        // engine, in place of the one Simplex engine.
+        select! {
+            _ = marshal => {},
+            _ = stateful => {},
+            _ = serving => {},
+            _ = orchestrator => {},
+        }
+        return;
     }
 
     let simplex = start_simplex::<M, EC>(
@@ -1119,5 +1157,68 @@ mod tests {
                 );
             }
         });
+    }
+
+    /// The partitions of a multi-epoch engine are those of a one-epoch
+    /// engine, in their order, with a voter journal and marshal's epoch cache
+    /// for every epoch in place of the one journal and the cache of epoch
+    /// zero.
+    #[cfg(feature = "stateful-cert-mock-multi-epoch")]
+    #[test]
+    fn a_multi_epoch_engine_lists_the_journal_and_cache_of_every_epoch() {
+        use crate::stateful::backend::Any;
+        let names = |partitions: Vec<storage_io::Partition>| -> Vec<String> {
+            partitions
+                .into_iter()
+                .map(|partition| partition.name)
+                .collect()
+        };
+        let one = names(partitions::<Any>("engine-2"));
+        let multi = names(epoch_partitions::<Any>("engine-2", 2));
+        let caches = |names: &[String], epoch: u64| -> Vec<String> {
+            let cache = format!("engine-2-cache-cache-{epoch}-");
+            names
+                .iter()
+                .filter(|name| name.starts_with(&cache))
+                .cloned()
+                .collect()
+        };
+        let journals = |names: &[String]| -> Vec<String> {
+            names
+                .iter()
+                .filter(|name| storage_io::is_voter_journal("engine-2", name))
+                .cloned()
+                .collect()
+        };
+        let shared = |names: &[String]| -> Vec<String> {
+            names
+                .iter()
+                .filter(|name| {
+                    !storage_io::is_voter_journal("engine-2", name)
+                        && !name.starts_with("engine-2-cache-cache-")
+                })
+                .cloned()
+                .collect()
+        };
+        assert_eq!(journals(&one), ["engine-2-simplex"]);
+        assert_eq!(
+            journals(&multi),
+            [
+                "engine-2-simplex-e0",
+                "engine-2-simplex-e1",
+                "engine-2-simplex-e2"
+            ]
+        );
+        assert_eq!(shared(&multi), shared(&one));
+        let first = caches(&one, 0);
+        assert!(!first.is_empty());
+        for epoch in 0..=2 {
+            let expected: Vec<String> = first
+                .iter()
+                .map(|name| name.replace("cache-cache-0-", &format!("cache-cache-{epoch}-")))
+                .collect();
+            assert_eq!(caches(&multi, epoch), expected, "epoch {epoch}");
+        }
+        assert!(caches(&multi, 3).is_empty());
     }
 }
