@@ -1431,15 +1431,16 @@ pub struct Worker {
     /// behind because its expiry ran out of budget or of fires, left
     /// cancellations queued because its flushes ran out, or stopped draining
     /// the kernel's task work at its budget. While set, the next polling batch
-    /// lasts [`pool::BACKLOG_SLICE`], so the remaining due timers get their
-    /// next budgeted pass without waiting for a full batch. A pool worker
-    /// limits its own sleep fires to its run queue's room, with a cap of one
-    /// when the queue is full. Refiles and request deadlines still draw from
-    /// the full expiry budgets. Cleared by a pass that leaves none of these
-    /// behind. A pass that runs out of budget while draining a detached wheel
-    /// bucket can leave its bound at or below its time with only later
-    /// deadlines left to refile (see [`Wheel::bound`]), which sets this for a
-    /// few more passes.
+    /// aims to last [`pool::BACKLOG_SLICE`], so the remaining due timers get
+    /// their next budgeted pass without waiting for a full batch. It runs
+    /// longer while the run queue is full, and [`BATCH_SIZE`] polls end it
+    /// regardless (see [`Worker::poll_pool`]). A pool worker limits its own
+    /// sleep fires to its run queue's room, with a cap of one when the queue is
+    /// full. Refiles and request deadlines still draw from the full expiry
+    /// budgets. Cleared by a pass that leaves none of these behind. A pass that
+    /// runs out of budget while draining a detached wheel bucket can leave its
+    /// bound at or below its time with only later deadlines left to refile (see
+    /// [`Wheel::bound`]), which sets this for a few more passes.
     ///
     /// [`Wheel::bound`]: super::wheel::Wheel::bound
     backlog: bool,
@@ -2028,8 +2029,8 @@ impl Worker {
                 continue;
             }
 
-            // Busy turns use only service's time sample. Take a fresh sample
-            // at this actual idle boundary after any elapsed callback time.
+            // Take a fresh time sample at this actual idle boundary, after any
+            // elapsed callback time. Busy turns do not reach this clock read.
             // Waiting for an expired deadline would not block, so this ends a
             // search as well, and the catch-up's callbacks run user code.
             let deadline = self.local.borrow_mut().park_deadline();
