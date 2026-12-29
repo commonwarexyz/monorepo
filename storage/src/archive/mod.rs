@@ -25,7 +25,7 @@ pub enum Identifier<'a, K: Array> {
     Key(&'a K),
 }
 
-/// What the archive can tell from its in-memory index without starting I/O.
+/// Whether an owned read can finish a lookup without borrowing the archive.
 pub enum Lookup<R> {
     /// No retained record can match.
     Missing,

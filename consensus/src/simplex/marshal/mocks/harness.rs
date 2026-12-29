@@ -5931,33 +5931,37 @@ impl<H: TestHarness> Stores<H> for Immutable {
         .expect("failed to initialize finalizations archive");
         let blocks = immutable::Archive::init(
             context.child("finalized_blocks"),
-            immutable::Config {
-                metadata_partition: format!("{partition_prefix}-finalized_blocks-metadata"),
-                freezer_table_partition: format!(
-                    "{partition_prefix}-finalized_blocks-freezer-table"
-                ),
-                freezer_table_initial_size: 64,
-                freezer_table_resize_frequency: NZU8!(10),
-                freezer_table_resize_chunk_size: NZU32!(10),
-                freezer_key_partition: format!("{partition_prefix}-finalized_blocks-freezer-key"),
-                freezer_key_page_cache: page_cache,
-                freezer_value_partition: format!(
-                    "{partition_prefix}-finalized_blocks-freezer-value"
-                ),
-                freezer_value_target_size: 1024,
-                freezer_value_compression: None,
-                ordinal_partition: format!("{partition_prefix}-finalized_blocks-ordinal"),
-                items_per_section: NZU64!(10),
-                codec_config: (),
-                replay_buffer: NZUsize!(1024),
-                freezer_key_write_buffer: NZUsize!(1024),
-                freezer_value_write_buffer: NZUsize!(1024),
-                ordinal_write_buffer: NZUsize!(1024),
-            },
+            immutable_blocks_config(partition_prefix, page_cache),
         )
         .await
         .expect("failed to initialize finalized blocks archive");
         (certificates, blocks)
+    }
+}
+
+/// Block archive configuration shared by the harness and peer lookup tests.
+pub(crate) fn immutable_blocks_config(
+    partition_prefix: &str,
+    page_cache: CacheRef,
+) -> immutable::Config<()> {
+    immutable::Config {
+        metadata_partition: format!("{partition_prefix}-finalized_blocks-metadata"),
+        freezer_table_partition: format!("{partition_prefix}-finalized_blocks-freezer-table"),
+        freezer_table_initial_size: 64,
+        freezer_table_resize_frequency: NZU8!(10),
+        freezer_table_resize_chunk_size: NZU32!(10),
+        freezer_key_partition: format!("{partition_prefix}-finalized_blocks-freezer-key"),
+        freezer_key_page_cache: page_cache,
+        freezer_value_partition: format!("{partition_prefix}-finalized_blocks-freezer-value"),
+        freezer_value_target_size: 1024,
+        freezer_value_compression: None,
+        ordinal_partition: format!("{partition_prefix}-finalized_blocks-ordinal"),
+        items_per_section: NZU64!(10),
+        codec_config: (),
+        replay_buffer: NZUsize!(1024),
+        freezer_key_write_buffer: NZUsize!(1024),
+        freezer_value_write_buffer: NZUsize!(1024),
+        ordinal_write_buffer: NZUsize!(1024),
     }
 }
 

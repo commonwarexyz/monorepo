@@ -274,6 +274,11 @@ pub(crate) struct SectionReader<B: Blob, I, V: Codec> {
 }
 
 impl<B: Blob, I: Record, V: CodecShared> SectionReader<B, I, V> {
+    /// Split the section when key and value lookups follow different indexes.
+    pub(crate) fn into_parts(self) -> (FixedReader<B, I>, Reader<B, V>) {
+        (self.index, self.values)
+    }
+
     /// Check the index entry before reading its value.
     pub(crate) async fn get(
         &self,

@@ -219,6 +219,7 @@ use crate::Error as StorageError;
 use commonware_runtime::buffer::paged::CacheRef;
 use commonware_utils::Array;
 use std::num::{NonZeroU8, NonZeroU32, NonZeroUsize};
+pub(crate) use storage::KeyReader;
 pub use storage::{Checkpoint, Cursor, Freezer};
 use thiserror::Error;
 

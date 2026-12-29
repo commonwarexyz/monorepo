@@ -29,6 +29,8 @@
 //!
 //! Use [Archive::reader] to read by index while the owner writes. The [Reader] sees values
 //! published by the latest completed sync and can read them during the next sync.
+//! [Archive::prepare_read_by_key] reads one table slot and lets a separate task
+//! follow the chain in the flushed key and value journals.
 //!
 //! # Querying for Gaps
 //!
@@ -151,7 +153,7 @@ pub struct Config<C> {
 mod tests {
     use super::*;
     use crate::{
-        archive::{Archive as ArchiveTrait, Error, Identifier},
+        archive::{Archive as ArchiveTrait, Error, Identifier, Lookup},
         freezer,
         journal::Error as JournalError,
         ordinal,
@@ -252,6 +254,57 @@ mod tests {
             assert_shareable(&scoped(archive));
         }
         let _ = check::<deterministic::Context, Digest, i32>;
+    }
+
+    #[test]
+    fn prepared_key_reads_hold_the_selected_chain() {
+        deterministic::Runner::default().start(|context| async move {
+            // A chain that crosses sections and survives a reopen.
+            let mut cfg = config(4);
+            cfg.freezer_table_initial_size = 1;
+            cfg.freezer_table_resize_frequency = NZU8!(255);
+            cfg.freezer_value_target_size = 8;
+            let archive = Archive::init(context.child("seed"), cfg.clone())
+                .await
+                .unwrap();
+            assert!(matches!(
+                archive.prepare_read_by_key(key(0)).await.unwrap(),
+                Lookup::Missing
+            ));
+            drop(fill(archive, 0..4).await);
+            let archive = Archive::<_, Digest, i32>::init(context.child("open"), cfg)
+                .await
+                .unwrap();
+
+            // Select a hit and a miss before either read starts.
+            let Lookup::Read(hit) = archive.prepare_read_by_key(key(0)).await.unwrap() else {
+                panic!("flushed keys must be readable");
+            };
+            let Lookup::Read(miss) = archive.prepare_read_by_key(key(4)).await.unwrap() else {
+                panic!("a chain walk must check the full key");
+            };
+
+            // A pending record can be seen only through the live handle.
+            let archive = archive.put(4, key(4), &4).await.unwrap();
+            assert!(matches!(
+                archive.prepare_read_by_key(key(4)).await.unwrap(),
+                Lookup::Fallback
+            ));
+            assert_eq!(
+                archive.get(Identifier::Key(&key(4))).await.unwrap(),
+                Some(4)
+            );
+
+            // Publish a new head for each key and drop the writer before polling.
+            let archive = archive.put_sync(5, key(0), &5).await.unwrap();
+            let Lookup::Read(new) = archive.prepare_read_by_key(key(4)).await.unwrap() else {
+                panic!("the next flush must include the new record");
+            };
+            drop(archive);
+            assert_eq!(hit.await.unwrap(), Some(0));
+            assert_eq!(miss.await.unwrap(), None);
+            assert_eq!(new.await.unwrap(), Some(4));
+        });
     }
 
     #[test]

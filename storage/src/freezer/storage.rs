@@ -2,6 +2,7 @@ use super::{Config, Error, Identifier};
 use crate::{
     Context,
     journal::segmented::{
+        fixed,
         glob::Reader,
         oversized::{Config as OversizedConfig, Oversized, Record as OversizedRecord},
     },
@@ -13,9 +14,9 @@ use commonware_cryptography::Hasher;
 use commonware_cryptography_crc::{self as crc32, Crc32};
 use commonware_runtime::{
     Blob, BufMut, IoBuf, IoBufMut, ReadOptions, WriteOptions, buffer,
-    telemetry::metrics::{Counter, MetricsExt as _},
+    telemetry::metrics::{Counter, MetricsExt as _, raw},
 };
-use commonware_utils::{Array, Span};
+use commonware_utils::{Array, Span, radix::Map};
 use futures::future::try_join;
 use std::{cmp::Ordering, collections::BTreeSet, num::NonZeroUsize, ops::Deref, sync::Arc};
 use tracing::debug;
@@ -391,6 +392,35 @@ where
             value_size: u32::arbitrary(u)?,
         })
     }
+}
+
+/// The fixed prefix of one section containing the keys and their links.
+pub(crate) struct KeyReader<B: Blob, K: Array>(fixed::Reader<B, Record<K>>);
+
+/// Walk immutable links from a head selected by the table owner.
+///
+/// ```text
+/// head -> (key, cursor, next) -> (key, cursor, next) -> ...
+/// ```
+async fn find<K: Array, F: Future<Output = Result<Record<K>, crate::journal::Error>>>(
+    key: &K,
+    mut next: Option<(u64, u64)>,
+    unnecessary_reads: &raw::Counter,
+    read: impl Fn(u64, u64) -> F,
+) -> Result<Option<Cursor>, Error> {
+    while let Some((section, position)) = next {
+        let record = read(section, position).await?;
+        if record.key.as_ref() == key.as_ref() {
+            return Ok(Some(Cursor::new(
+                section,
+                record.value_offset,
+                record.value_size,
+            )));
+        }
+        unnecessary_reads.inc();
+        next = record.next();
+    }
+    Ok(None)
 }
 
 /// The freezer's state, boxed so the public [Freezer] handle stays pointer-sized.
@@ -869,53 +899,30 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         Ok(value)
     }
 
-    /// Find the first key entry matching `key`, returning it with its section.
-    ///
-    /// Reads key entries only, never values.
-    async fn find_key(&self, key: &K) -> Result<Option<(u64, Record<K>)>, Error> {
-        // Get head of the chain from table
-        let table_index = self.table_index(key);
-        let (entry1, entry2) = Self::read_table(&self.table, table_index).await?;
-        let Some((mut section, mut position, _)) = Self::read_latest_entry(&entry1, &entry2) else {
-            return Ok(None);
-        };
+    /// Resolve the mutable table slot before handing the chain to a reader.
+    async fn head(&self, key: &K) -> Result<Option<(u64, u64)>, Error> {
+        let (a, b) = Self::read_table(&self.table, self.table_index(key)).await?;
+        Ok(Self::read_latest_entry(&a, &b).map(|(section, position, _)| (section, position)))
+    }
 
-        // Follow the linked list chain to find the first matching key
-        loop {
-            // Get the key entry from the fixed key index (efficient, good cache locality)
-            let key_entry = self.oversized.get(section, position).await?;
-
-            // Check if this key matches
-            if key_entry.key.as_ref() == key.as_ref() {
-                return Ok(Some((section, key_entry)));
-            }
-
-            // Increment unnecessary reads
-            self.unnecessary_reads.inc();
-
-            // Follow the chain
-            let Some(next) = key_entry.next() else {
-                break; // End of chain
-            };
-            section = next.0;
-            position = next.1;
-        }
-
-        Ok(None)
+    async fn find_key(&self, key: &K) -> Result<Option<Cursor>, Error> {
+        find(
+            key,
+            self.head(key).await?,
+            self.unnecessary_reads.metric(),
+            |section, position| self.oversized.get(section, position),
+        )
+        .await
     }
 
     /// Get the first value for a given key.
     async fn get_key(&self, key: &K) -> Result<Option<V>, Error> {
         self.gets.inc();
 
-        let Some((section, key_entry)) = self.find_key(key).await? else {
+        let Some(cursor) = self.find_key(key).await? else {
             return Ok(None);
         };
-        let value = self
-            .oversized
-            .get_value(section, key_entry.value_offset, key_entry.value_size)
-            .await?;
-        Ok(Some(value))
+        self.get_cursor(cursor).await.map(Some)
     }
 
     /// See [Freezer::get].
@@ -1178,14 +1185,52 @@ impl<E: Context, K: Array, V: CodecShared> Freezer<E, K, V> {
         self.0.destroy().await
     }
 
-    /// Capture a value section without I/O. A [Cursor] identifies the section, offset and size to
-    /// read.
-    ///
-    /// Call after [Self::sync]. Buffered values cause
-    /// [SectionNotFlushed](crate::journal::Error::SectionNotFlushed) because the reader reads
-    /// directly from the blob.
-    pub(crate) fn capture(&self, section: u64) -> Result<Reader<E::Blob, V>, Error> {
-        Ok(self.0.oversized.capture_values(section)?)
+    /// Capture the key and value prefixes after [Self::sync] without I/O.
+    /// Buffered data can return [SectionNotFlushed](crate::journal::Error::SectionNotFlushed).
+    /// Only the archive owner needs the key index.
+    pub(crate) fn capture(
+        &self,
+        section: u64,
+        keys: &mut Map<Arc<KeyReader<E::Blob, K>>>,
+    ) -> Result<Reader<E::Blob, V>, Error> {
+        let (index, values) = self.0.oversized.capture(section)?.into_parts();
+        keys.insert(section, Arc::new(KeyReader(index)));
+        Ok(values)
+    }
+
+    /// Read the table once. A later put can replace the head but cannot change any
+    /// record reachable through the captured key sections.
+    pub(crate) async fn prepare_key(
+        &self,
+        key: K,
+        keys: &Map<Arc<KeyReader<E::Blob, K>>>,
+    ) -> Result<
+        Option<impl Future<Output = Result<Option<Cursor>, Error>> + Send + use<E, K, V>>,
+        Error,
+    > {
+        self.0.gets.inc();
+        let Some(head) = self.0.head(&key).await? else {
+            return Ok(None);
+        };
+
+        // Cloning the radix map pins all sections the chain can cross.
+        let keys = keys.clone();
+        let unnecessary_reads = self.0.unnecessary_reads.metric().clone();
+        Ok(Some(async move {
+            let keys = &keys;
+            find(
+                &key,
+                Some(head),
+                &unnecessary_reads,
+                |section, position| async move {
+                    let reader = keys
+                        .get(section)
+                        .ok_or(crate::journal::Error::SectionOutOfRange(section))?;
+                    reader.0.get(position).await
+                },
+            )
+            .await
+        }))
     }
 
     /// Sections that contain values.

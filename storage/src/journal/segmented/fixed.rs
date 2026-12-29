@@ -86,14 +86,14 @@ fn decode_item<A: CodecFixedShared>(
 ///
 /// The view keeps the blob open across prune and journal drop. Later appends fall outside its
 /// bounds.
-pub(super) struct Reader<B: Blob, A> {
+pub(crate) struct Reader<B: Blob, A> {
     sealed: Sealed<B>,
     _array: PhantomData<A>,
 }
 
 impl<B: Blob, A: CodecFixedShared> Reader<B, A> {
     /// Read the item at `position`, or fail with [Error::ItemOutOfRange] past the view.
-    pub(super) async fn get(&self, position: u64) -> Result<A, Error> {
+    pub(crate) async fn get(&self, position: u64) -> Result<A, Error> {
         let offset = item_offset::<A>(position)?;
         decode_item(position, self.sealed.read_at(offset, A::SIZE).await)
     }
