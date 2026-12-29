@@ -20,7 +20,7 @@
 
 use super::{
     soundness,
-    unrank::{binom, count_sum, unrank_positions},
+    unrank::{count_sum, cum_sum, unrank_positions},
 };
 use crate::{
     Blake3, HashFamily, Label, QuorumVariant, SEED_LEN, Sha3, Sha256,
@@ -45,6 +45,7 @@ use core::{
     fmt::{self, Debug, Display},
     hash::Hash,
     marker::PhantomData,
+    num::NonZeroUsize,
     ops::Deref,
 };
 use scheme_private::HashSuite as _;
@@ -224,8 +225,8 @@ macro_rules! define_sugar_profile {
             };
             assert!(cap >= (1u128 << $word_bits));
             assert!(
-                binom($verify_steps + $l as u32, $l as u32).is_some(),
-                "unranking binomial intermediate overflowed u128"
+                cum_sum($l - 1, $verify_steps as i64, $w).is_some(),
+                "unranking cumulative intermediate overflowed u128"
             );
         };
 
@@ -318,7 +319,7 @@ define_sugar_profile!(
     160
 );
 define_sugar_profile!(
-    "Unstretched flat-2^-64 g >= 2 profile: 10 chains of W=1024, 176-byte signature, 3,259 verify steps, 86-bit words, K=1 (zero stretching), flat 2^-64 split margin (sound for n = 3f+2 or 3f+3 <= 258 at 32,768 views).",
+    "Unstretched flat-2^-64 g >= 2 profile: 10 chains of W=1024, 176-byte signature, 3,259 verify steps, 86-bit words, K=1 (zero stretching), flat 2^-64 split margin (sound for n = 3f+2 <= 191 or 3f+3 <= 258 at 32,768 views).",
     S2W1024,
     10,
     1024,
@@ -330,7 +331,7 @@ define_sugar_profile!(
     176
 );
 define_sugar_profile!(
-    "Compact stretched g >= 2 profile: 8 chains of W=1024, 144-byte signature, 1,731 verify steps, 63-bit words, K=16,384 stretch, 2^-40 split margin (sound for n = 3f+2 or 3f+3 <= 258 at 32,768 views).",
+    "Compact stretched g >= 2 profile: 8 chains of W=1024, 144-byte signature, 1,731 verify steps, 63-bit words, K=16,384 stretch, 2^-40 split margin (sound for n = 3f+2 <= 134 or 3f+3 <= 258 at 32,768 views).",
     S2W1024Compact,
     8,
     1024,
@@ -380,6 +381,8 @@ impl<H: HashFamily, P: Parameters> engine_private::ConsensusEngine for Sugar<H, 
     const NODE_LEN: usize = P::N;
     const DOMAINS: ConsensusDomains = SUGAR_CONSENSUS_DOMAINS;
     const VERIFY_WORK_PER_VOTE: usize = P::VERIFY_STEPS as usize;
+    const MIN_VERIFY_BATCH: NonZeroUsize = NonZeroUsize::new(16usize.div_ceil(P::L)).unwrap();
+    const SUPPORTS_COUNTER_MODE: bool = true;
 
     #[inline]
     fn hash_n(parts: &[&[u8]], n: usize) -> [u8; MAX_N] {
@@ -408,7 +411,7 @@ impl<H: HashFamily, P: Parameters> engine_private::ConsensusEngine for Sugar<H, 
 
     #[inline]
     fn write_parameters<E: EpochConfig>(out: &mut [u8; MAX_PARAM_BYTES]) -> usize {
-        let params = parameters::<Self, E>();
+        let params = const { parameters::<Self, E>() };
         out[..params.len()].copy_from_slice(&params);
         params.len()
     }
@@ -458,8 +461,8 @@ impl<H: HashFamily, P: Parameters> engine_private::ConsensusEngine for Sugar<H, 
         counter: u64,
         payload: &[u8; DIGEST_LEN],
         sig: &Self::Sig,
-    ) -> Option<Self::Key> {
-        Some(recover_public_key::<Self>(label, counter, payload, sig))
+    ) -> Self::Key {
+        recover_public_key::<Self>(label, counter, payload, sig)
     }
 
     #[inline]
@@ -575,11 +578,19 @@ fn derive_key_tweak<H: Hasher<Digest: FixedArray<32>>>(label: &Label, counter: u
 }
 
 #[inline]
-fn derive_salt<V: Variant>(seed: &[u8; SEED_LEN], label: &Label, counter: u64) -> [u8; MAX_N] {
-    let mut full = V::Hasher::hash_secret(&[DOMAIN_SALT, seed, label, &counter.to_le_bytes()]);
-    let mut out = [0u8; MAX_N];
+fn derive_salt<V: Variant>(
+    seed: &[u8; SEED_LEN],
+    label: &Label,
+    counter: u64,
+) -> Zeroizing<[u8; MAX_N]> {
+    let full = Zeroizing::new(V::Hasher::hash_secret(&[
+        DOMAIN_SALT,
+        seed,
+        label,
+        &counter.to_le_bytes(),
+    ]));
+    let mut out = Zeroizing::new([0u8; MAX_N]);
     out[..V::N].copy_from_slice(&full.as_ref()[..V::N]);
-    full.zeroize();
     out
 }
 
@@ -611,6 +622,7 @@ fn hash_pk_from_tips_and_salt<V: Variant>(
     counter: u64,
     salt: &[u8],
     tips: &[[u8; MAX_N]],
+    secret_salt: bool,
 ) -> PublicKey<V> {
     let n = V::N;
     let l = V::L;
@@ -618,16 +630,13 @@ fn hash_pk_from_tips_and_salt<V: Variant>(
     for (i, tip) in tips.iter().enumerate().take(l) {
         flat[i * n..(i + 1) * n].copy_from_slice(&tip[..n]);
     }
-    let pk = V::Suite::hash_n(
-        &[
-            DOMAIN_PK,
-            label,
-            &counter.to_le_bytes(),
-            &salt[..n],
-            &flat[..l * n],
-        ],
-        n,
-    );
+    let counter_bytes = counter.to_le_bytes();
+    let parts: [&[u8]; 5] = [DOMAIN_PK, label, &counter_bytes, &salt[..n], &flat[..l * n]];
+    let pk = if secret_salt {
+        V::Suite::hash_secret_n(&parts, n)
+    } else {
+        V::Suite::hash_n(&parts, n)
+    };
     PublicKey::decode(Copying(&pk[..n])).expect("derived public key must match variant width")
 }
 
@@ -858,12 +867,15 @@ impl<V: Variant> PreparedKey<V> {
         for i in 0..l {
             tips[i] = jobs[i].val;
         }
-        let public_key = hash_pk_from_tips_and_salt::<V>(&label, counter, &salt[..n], &tips[..l]);
+        let public_key =
+            hash_pk_from_tips_and_salt::<V>(&label, counter, &salt[..n], &tips[..l], true);
+        let mut owned_salt = [0u8; MAX_N];
+        owned_salt[..n].copy_from_slice(&salt[..n]);
         Self {
             label,
             counter,
             public_key,
-            salt,
+            salt: owned_salt,
             table,
         }
     }
@@ -874,7 +886,7 @@ impl<V: Variant> PreparedKey<V> {
         let l = V::L;
         let max_pos = (V::W - 1) as u32;
 
-        let mut salt = derive_salt::<V>(seed, &label, counter);
+        let salt = derive_salt::<V>(seed, &label, counter);
         let key = derive_key_tweak::<V::Hasher>(&label, counter);
         let mut starts = [[0u8; MAX_N]; MAX_L];
         derive_chain_starts::<V>(seed, &label, counter, &mut starts);
@@ -895,13 +907,15 @@ impl<V: Variant> PreparedKey<V> {
         for i in 0..l {
             tips[i] = jobs[i].val;
         }
-        let pk = hash_pk_from_tips_and_salt::<V>(&label, counter, &salt[..n], &tips[..l]);
-        salt.zeroize();
-        pk
+        hash_pk_from_tips_and_salt::<V>(&label, counter, &salt[..n], &tips[..l], true)
     }
 
     /// Computes `count` consecutive public keys starting at `start_counter`, pooling all
     /// `count * V::L` chains into a single SIMD batch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `start_counter + count - 1` overflows `u64` or `count * V::L` overflows `usize`.
     pub fn public_keys_batch(
         seed: &[u8; SEED_LEN],
         label: Label,
@@ -911,18 +925,20 @@ impl<V: Variant> PreparedKey<V> {
         if count == 0 {
             return Vec::new();
         }
+        start_counter
+            .checked_add((count - 1) as u64)
+            .expect("key counter overflow");
         let n = V::N;
         let l = V::L;
+        let total_jobs = count.checked_mul(l).expect("batch size overflow");
         let max_pos = (V::W - 1) as u32;
-        let mut jobs = Vec::with_capacity(count * l);
+        let mut jobs = Vec::with_capacity(total_jobs);
         let mut salts = Zeroizing::new(Vec::with_capacity(count));
         let mut starts = [[0u8; MAX_N]; MAX_L];
 
         for k in 0..count {
-            let counter = start_counter
-                .checked_add(k as u64)
-                .expect("key counter overflow");
-            salts.push(derive_salt::<V>(seed, &label, counter));
+            let counter = start_counter + k as u64;
+            salts.push(*derive_salt::<V>(seed, &label, counter));
             let key = derive_key_tweak::<V::Hasher>(&label, counter);
             derive_chain_starts::<V>(seed, &label, counter, &mut starts);
             for (i, &start) in starts.iter().enumerate().take(l) {
@@ -948,6 +964,7 @@ impl<V: Variant> PreparedKey<V> {
                 start_counter + k as u64,
                 &salt[..n],
                 &tips[..l],
+                true,
             ));
         }
         out
@@ -963,7 +980,7 @@ impl<V: Variant> PreparedKey<V> {
     ) -> Signature<V> {
         let n = V::N;
         let l = V::L;
-        let mut salt = derive_salt::<V>(seed, &label, counter);
+        let salt = derive_salt::<V>(seed, &label, counter);
         let mut positions = [0u16; MAX_L];
         derive_positions::<V>(
             &label,
@@ -994,7 +1011,6 @@ impl<V: Variant> PreparedKey<V> {
         for i in 0..l {
             raw[(i + 1) * n..(i + 2) * n].copy_from_slice(&jobs[i].val[..n]);
         }
-        salt.zeroize();
         for job in &mut jobs[..l] {
             job.val.zeroize();
         }
@@ -1101,7 +1117,7 @@ pub fn recover_public_key<V: Variant>(
     for i in 0..l {
         tips[i] = jobs[i].val;
     }
-    hash_pk_from_tips_and_salt::<V>(&label, counter, salt, &tips[..l])
+    hash_pk_from_tips_and_salt::<V>(&label, counter, salt, &tips[..l], false)
 }
 
 fn recover_keys_impl<V: Variant, D: Borrow<[u8; DIGEST_LEN]>>(
@@ -1144,6 +1160,7 @@ fn recover_keys_impl<V: Variant, D: Borrow<[u8; DIGEST_LEN]>>(
             counter,
             salt,
             &tips[..l],
+            false,
         ));
     }
     out
@@ -1326,6 +1343,14 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_ne!(b, c);
+    }
+
+    #[test]
+    #[should_panic(expected = "key counter overflow")]
+    fn public_keys_batch_panics_on_counter_overflow() {
+        let seed = [0x22u8; SEED_LEN];
+        let label = [0x33u8; LABEL_LEN];
+        let _ = PreparedKey::<SugarBlake3S3W1024>::public_keys_batch(&seed, label, u64::MAX, 2);
     }
 
     #[cfg(feature = "arbitrary")]

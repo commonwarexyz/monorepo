@@ -1,6 +1,7 @@
-//! Deterministic QUASI consensus votes authenticated by Merkle roots registered for one epoch.
+//! Deterministic QUASI and Salted Sugar-QUASI consensus votes authenticated by Merkle roots
+//! registered for one epoch.
 //!
-//! A full tree divides `E::SLOTS` one-time QOTS keys among `E::NUM_ROOTS` subtrees. Setting
+//! A full tree divides `E::SLOTS` one-time keys among `E::NUM_ROOTS` subtrees. Setting
 //! `HEIGHT = 0` (`TreeLayout<SLOTS, 0>`) yields a pure slot-major layout with zero per-signer
 //! Merkle path bytes: every one-time public key is published directly as a subtree root.
 //!
@@ -12,27 +13,31 @@
 //!           /   \
 //!          *     *                     SUBTREE_HEIGHT levels (0 for TreeLayout<SLOTS, 0>)
 //!         / \   / \
-//!     K(s0) K(s1) ... K(s_{B-1})       B = SLOTS / NUM_ROOTS one-time QOTS keys
+//!     K(s0) K(s1) ... K(s_{B-1})       B = SLOTS / NUM_ROOTS one-time keys
 //! ```
 //!
-//! # Deterministic QUASI Soundness
+//! The application selects the hash family. If several families share an identity key, give each
+//! a distinct namespace for registrations and votes.
 //!
-//! For every subject, the committee derives one shared 32-byte statement digest binding the
-//! variant parameters, tree layout, committee size, namespace and message. The statement digest
-//! is Reed-Solomon encoded over `GF(2^8)` across `min(n, 256)` evaluation coordinates. Participant
-//! `i` authenticates only the `V::D` codeword bytes at coordinate `t_i = i mod min(n, 256)` under
-//! its one-time QOTS key `K(slot)`.
+//! # Soundness
 //!
-//! Under `N3f1` (`f = (n - 1) / 3`), any quorum of `n - f` participants includes at least
-//! `h = n - 2f` honest signers spanning `c_min(n) = ceil(h / ceil(n / min(n, 256)))` distinct
-//! coordinates. Construction of [SlotSigner], [Generic], [EpochSuperTree] and
-//! [LightClientVerifier] enforces `V::supports_committee(n)` (`ceil(32 / V::D) <= c_min(n)` for
-//! `V::D >= 1`), ensuring that no Byzantine coalition of `<= f` signers can reuse honest shares
-//! to forge a quorum certificate for any distinct statement.
+//! Construction of [SlotSigner], [Generic], [EpochSuperTree] and [LightClientVerifier] enforces
+//! `V::supports_committee_for_slots(n, E::SLOTS)` under `N3f1` (`f = (n - 1) / 3`). Quorum
+//! assembly and certificate verification also require the chosen [Faults] model to be at least as
+//! strong as `N3f1`.
 //!
-//! Individual QOTS shares authenticate only `8 * V::D` bits of the Reed-Solomon codeword and are
-//! therefore **non-attributable** on their own (`Generic::is_attributable() == false`);
-//! unforgeability holds at the quorum level.
+//! - **Deterministic QUASI** Reed-Solomon encodes the 32-byte statement digest over `GF(2^8)`
+//!   across `min(n, 256)` coordinates (`V::D >= 1`). Soundness requires honest signers of a step
+//!   to sign a single statement at one assigned slot. Use [SlotSigner] (counter-mode
+//!   [Generic::signer] returns `None`), and certificate verification rejects mixed-slot
+//!   certificates.
+//! - **Salted Sugar-QUASI** commits a per-slot secret salt in each public key and uses
+//!   counter-free constant-sum unranking with optional shared proposal stretching under honest
+//!   quorum overlap `g = n - 3f >= 2`. Both [SlotSigner] and counter-mode [Generic::signer] are
+//!   supported.
+//!
+//! Individual shares are **non-attributable** on their own (`Generic::is_attributable() == false`).
+//! Unforgeability holds at the quorum level.
 //!
 //! # Recovery
 //!
@@ -46,12 +51,12 @@
 //! # Light Clients
 //!
 //! [EpochSuperTree] arranges registered subtree roots in chunk-major order using full 32-byte
-//! `V::Digest` nodes for every leaf and internal node above `R_{i,r}`, preserving 128-bit
-//! collision resistance everywhere across validators:
+//! `V::ConsensusDigest` nodes for every leaf and internal node above `R_{i,r}`, preserving
+//! 128-bit collision resistance everywhere across validators:
 //!
 //! ```text
-//!   subject -> statement_digest (32 B) -> RS codeword (shared across committee)
-//!   codeword[i % min(n, 256)] + label + VoteSignature
+//!   subject -> statement_digest (32 B) -> prepared subject (RS codeword or stretched digest)
+//!   payload + label + VoteSignature
 //!                        |
 //!                        v
 //!                     K(slot)
@@ -60,16 +65,16 @@
 //!                     R_{i,r}  <- full validators compare with registered root r
 //!                        |  bind chunk r, participant index i and signer metadata hash
 //!                        v
-//!                 chunk leaf (r, i)  (full V::Digest)
+//!                 chunk leaf (r, i)  (full V::ConsensusDigest)
 //!                        |  shared multiproof over signing participants in chunk r
 //!                        v
-//!                   chunk root r     (full V::Digest)
+//!                   chunk root r     (full V::ConsensusDigest)
 //!                        |  shared multiproof over active chunks in 0..NUM_ROOTS
 //!                        v
-//!                 chunk tree root    (full V::Digest)
-//!                        |  bind QUASI parameters, tree dimensions and participant count
+//!                 chunk tree root    (full V::ConsensusDigest)
+//!                        |  bind variant parameters, tree dimensions and participant count
 //!                        v
-//!                 epoch super-root   (full V::Digest)
+//!                 epoch super-root   (full V::ConsensusDigest)
 //! ```
 
 use crate::{
@@ -102,7 +107,7 @@ use commonware_parallel::Strategy;
 #[cfg(feature = "std")]
 use commonware_utils::sync::Mutex;
 use commonware_utils::{
-    Faults, Participant,
+    Faults, N3f1, Participant,
     bitmap::BitMap,
     iter::NonEmpty,
     ordered::{BiMap, Quorum, Set},
@@ -110,11 +115,7 @@ use commonware_utils::{
 #[cfg(not(feature = "std"))]
 use core::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use core::{
-    fmt::Debug,
-    hash::Hash,
-    marker::PhantomData,
-    num::{NonZeroU32, NonZeroUsize},
-    ops::Range,
+    fmt::Debug, hash::Hash, marker::PhantomData, mem::size_of, num::NonZeroU32, ops::Range,
 };
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
@@ -640,6 +641,7 @@ pub struct EpochTree<V: QuorumVariant, E: EpochConfig> {
     label: Label,
     roots: Vec<V::Key>,
     active_roots: usize,
+    verified_roots: bool,
     #[cfg(feature = "std")]
     initial_subtree: FlatSubtree<V, E>,
     _epoch: PhantomData<E>,
@@ -712,18 +714,23 @@ impl<V: QuorumVariant, E: EpochConfig> EpochTree<V, E> {
             label,
             roots,
             active_roots,
+            verified_roots: true,
             #[cfg(feature = "std")]
             initial_subtree,
             _epoch: PhantomData,
         }
     }
 
-    /// Restores a full tree from its seed and registered roots.
+    /// Restores a full tree from its seed and registered roots. Returns `None` for an empty
+    /// commitment or a mismatch in the first subtree. The signer checks each later root before
+    /// returning a signature for it.
     pub fn from_roots(seed: [u8; SEED_LEN], roots: EpochRoots<V, E>) -> Option<Self> {
         Self::from_roots_prefix(seed, roots, E::NUM_ROOTS)
     }
 
-    /// Restores a tree with signing limited to the first `active_roots` subtrees.
+    /// Restores a tree with signing limited to the first `active_roots` subtrees. Returns `None`
+    /// if the count falls outside `1..=E::NUM_ROOTS`, any active root is an empty commitment or
+    /// the first subtree disagrees with its registration.
     pub fn from_roots_prefix(
         seed: [u8; SEED_LEN],
         roots: EpochRoots<V, E>,
@@ -748,6 +755,7 @@ impl<V: QuorumVariant, E: EpochConfig> EpochTree<V, E> {
             label: roots.label,
             roots: roots.roots,
             active_roots,
+            verified_roots: E::SUBTREE_HEIGHT > 0 || active_roots <= 1,
             #[cfg(feature = "std")]
             initial_subtree,
             _epoch: PhantomData,
@@ -1073,6 +1081,7 @@ struct SignerState<V: QuorumVariant, E: EpochConfig> {
     roots: Vec<V::Key>,
     active_roots: usize,
     max_slots: u32,
+    verified_roots: bool,
     #[cfg(feature = "std")]
     sliding: Mutex<SlidingState<V, E>>,
     #[cfg(not(feature = "std"))]
@@ -1103,11 +1112,23 @@ impl<V: QuorumVariant, E: EpochConfig> SignerState<V, E> {
             roots: tree.roots,
             active_roots,
             max_slots,
+            verified_roots: tree.verified_roots,
             #[cfg(feature = "std")]
             sliding,
             #[cfg(not(feature = "std"))]
             next_slot: AtomicU32::new(0),
             _epoch: PhantomData,
+        }
+    }
+
+    fn disable(&self) {
+        #[cfg(feature = "std")]
+        {
+            self.sliding.lock().next_slot = u64::from(self.max_slots);
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.next_slot.store(self.max_slots, AtomicOrdering::SeqCst);
         }
     }
 
@@ -1225,6 +1246,15 @@ impl<V: QuorumVariant, E: EpochConfig> SignerState<V, E> {
         let signature = self
             .seed
             .expose(|s| V::Engine::sign_stateless_payload(s, self.label, u64::from(slot), payload));
+        if E::SUBTREE_HEIGHT == 0 && !self.verified_roots {
+            // Verify restored height-zero roots lazily outside the lock and fail closed on mismatch.
+            let recovered =
+                V::Engine::recover_key_single(self.label, u64::from(slot), payload, &signature);
+            if recovered != self.roots[slot as usize] {
+                self.disable();
+                return None;
+            }
+        }
         Some(VoteSignature {
             slot,
             signature,
@@ -1273,26 +1303,25 @@ pub struct SlotSigner<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N:
 }
 
 impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> SlotSigner<P, V, E, N> {
-    /// Opens a full tree at its registered participant index.
+    /// Opens a tree at its registered participant index.
     ///
-    /// Returns `None` if the committee size fails `V::supports_committee_for_slots`, `tree` is
-    /// partial or its roots are not registered in `participants`.
+    /// Returns `None` if the committee size fails `V::supports_committee_for_slots` or `tree`'s
+    /// roots are not registered in `participants`.
     pub fn new(
         namespace: &[u8],
         participants: &BiMap<P, EpochRoots<V, E>>,
         tree: EpochTree<V, E>,
     ) -> Option<Self> {
         let participants_u32 = check_committee_size::<V, E>(participants.len())?;
-        if tree.max_slots() != E::SLOTS {
-            return None;
-        }
         let identity = participants.get_key(&tree.roots())?.clone();
         let index = participants.position(&identity)?;
+        let signer = SignerState::new(Participant::from_usize(index), tree);
+        let spent = BitMap::zeroes(u64::from(signer.max_slots));
         Some(Self {
             participants: participants_u32,
-            signer: SignerState::new(Participant::from_usize(index), tree),
+            signer,
             namespace: N::derive(namespace),
-            spent: BitMap::zeroes(E::SLOTS as u64),
+            spent,
             _identity: PhantomData,
         })
     }
@@ -1309,13 +1338,13 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> SlotS
 
     /// Returns whether `slot` is within range and already spent.
     pub fn is_spent(&self, slot: u32) -> bool {
-        (slot as usize) < E::SLOTS && self.spent.get(u64::from(slot))
+        slot < self.signer.max_slots && self.spent.get(u64::from(slot))
     }
 
     /// Marks a slot as spent. Returns false for an invalid or already spent slot.
     pub fn mark_spent(&mut self, slot: u32) -> bool {
         let index = u64::from(slot);
-        if slot as usize >= E::SLOTS || self.spent.get(index) {
+        if slot >= self.signer.max_slots || self.spent.get(index) {
             return false;
         }
         self.spent.set(index, true);
@@ -1345,8 +1374,8 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> SlotS
         exclude: u32,
         subject: impl Subject<Namespace = N>,
     ) -> Option<VoteSignature<V, E>> {
-        if (slot as usize) >= E::SLOTS
-            || (exclude as usize) >= E::SLOTS
+        if slot >= self.signer.max_slots
+            || exclude >= self.signer.max_slots
             || self.spent.get(u64::from(slot))
             || self.spent.get(u64::from(exclude))
         {
@@ -1383,15 +1412,20 @@ pub struct Generic<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Na
 }
 
 impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Generic<P, V, E, N> {
-    /// Creates a signer for the participant whose label and full root list match `tree`.
+    /// Creates a counter-mode signer for the participant whose label and full root list match
+    /// `tree`.
     ///
-    /// Returns `None` if the committee size fails `V::supports_committee_for_slots` or `tree` is
-    /// not registered in `participants`.
+    /// Returns `None` if `V` does not support counter mode (use [SlotSigner] for Deterministic
+    /// QUASI), the committee size fails `V::supports_committee_for_slots`, or `tree` is not
+    /// registered in `participants`.
     pub fn signer(
         namespace: &[u8],
         participants: BiMap<P, EpochRoots<V, E>>,
         tree: EpochTree<V, E>,
     ) -> Option<Self> {
+        if !V::Engine::SUPPORTS_COUNTER_MODE {
+            return None;
+        }
         check_committee_size::<V, E>(participants.len())?;
         let roots = tree.roots();
         let index = participants
@@ -1479,10 +1513,9 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
         })
     }
 
-    /// Verifies a single attestation share against its signer's codeword symbols and registered
-    /// roots.
+    /// Verifies a single attestation share against its signer's registered roots.
     ///
-    /// Individual shares are non-attributable; unforgeability holds across a verified quorum.
+    /// Individual shares are non-attributable. Unforgeability holds across a verified quorum.
     pub fn verify_attestation<S>(
         &self,
         subject: impl Subject<Namespace = N>,
@@ -1505,19 +1538,17 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
         let digest =
             statement_digest::<V, E>(n, subject.namespace(&self.namespace), &subject.message());
         let payload = V::Engine::single_vote_payload(&digest, n, attestation.signer.get());
-        let Some(pk) = V::Engine::recover_key_single(
+        let pk = V::Engine::recover_key_single(
             roots.label,
             u64::from(vote.slot),
             &payload,
             &vote.signature,
-        ) else {
-            return false;
-        };
+        );
         verify_merkle_path(roots, vote.slot, pk.as_ref(), vote.path.as_ref())
     }
 
-    /// Checks attestations in one pooled SIMD batch using a single Reed-Solomon encoding of the
-    /// subject digest.
+    /// Checks attestations in one pooled SIMD batch, preparing the subject once only when at
+    /// least one attestation passes cheap membership, decode and slot checks.
     pub fn verify_attestations<S, R, I>(
         &self,
         _rng: &mut R,
@@ -1535,13 +1566,8 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
             return Verification::new(Vec::new(), Vec::new());
         }
 
-        let n = self.participants.len() as u32;
-        let digest =
-            statement_digest::<V, E>(n, subject.namespace(&self.namespace), &subject.message());
-        let prepared = V::Engine::prepare_subject(&digest, n);
-
-        let mut batch_indices = Vec::with_capacity(items.len());
-        let mut batch_inputs = Vec::with_capacity(items.len());
+        // Filter candidates before running RS encoding or Sugar digest stretching.
+        let mut candidates = Vec::with_capacity(items.len());
         for (i, att) in items.iter().enumerate() {
             let idx: usize = att.signer.into();
             let Some(roots) = self.participants.value(idx) else {
@@ -1553,15 +1579,26 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
             if (vote.slot as usize) >= E::SLOTS {
                 continue;
             }
-            let payload = V::Engine::vote_payload(&prepared, att.signer.get());
-            batch_indices.push(i);
-            batch_inputs.push((roots, payload, vote));
+            candidates.push((i, att.signer.get(), roots, vote));
         }
 
-        let batch_ok = map_vote_batches::<V, _, _>(&batch_inputs, verify_votes_chunk, strategy);
         let mut ok_flags = vec![false; items.len()];
-        for (item_idx, ok) in batch_indices.into_iter().zip(batch_ok) {
-            ok_flags[item_idx] = ok;
+        if !candidates.is_empty() {
+            let n = self.participants.len() as u32;
+            let digest =
+                statement_digest::<V, E>(n, subject.namespace(&self.namespace), &subject.message());
+            let prepared = V::Engine::prepare_subject(&digest, n);
+
+            let mut batch_inputs = Vec::with_capacity(candidates.len());
+            for &(_, signer, roots, vote) in &candidates {
+                let payload = V::Engine::vote_payload(&prepared, signer);
+                batch_inputs.push((roots, payload, vote));
+            }
+
+            let batch_ok = map_vote_batches::<V, _, _>(&batch_inputs, verify_votes_chunk, strategy);
+            for ((item_idx, _, _, _), ok) in candidates.into_iter().zip(batch_ok) {
+                ok_flags[item_idx] = ok;
+            }
         }
 
         let mut verified = Vec::with_capacity(items.len());
@@ -1586,6 +1623,15 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
         F: Faults,
         I: Iterator<Item = Attestation<S>>,
     {
+        let n_nz = NonZeroU32::new(self.participants.len() as u32)
+            .ok_or(AssemblyError::InsufficientAttestations(1, 0))?;
+        if !__private::faults_meet_n3f1::<F>(n_nz) {
+            return Err(AssemblyError::InsufficientAttestations(
+                N3f1::quorum(n_nz),
+                0,
+            ));
+        }
+
         let mut entries: Vec<(Participant, VoteSignature<V, E>)> = Vec::new();
         let mut seen = BTreeSet::new();
 
@@ -1655,17 +1701,22 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
         self.assemble::<S, F, _>(all).map_err(|_| result)
     }
 
-    /// Verifies a quorum of distinct registered signers and their QOTS signatures.
+    /// Verifies a quorum of distinct registered signers and their signatures.
     pub fn verify_certificate<F: Faults>(
         &self,
         subject: impl Subject<Namespace = N>,
         certificate: &Certificate<V, E>,
         strategy: &impl Strategy,
     ) -> bool {
-        let mut batch_inputs = Vec::with_capacity(certificate.signatures.len());
-        if !self.collect_certificate_votes::<F>(subject, certificate, &mut batch_inputs) {
+        if !self.check_certificate_structure::<F>(certificate) {
             return false;
         }
+        let n = self.participants.len() as u32;
+        let digest =
+            statement_digest::<V, E>(n, subject.namespace(&self.namespace), &subject.message());
+        let prepared = V::Engine::prepare_subject(&digest, n);
+        let mut batch_inputs = Vec::with_capacity(certificate.signatures.len());
+        self.push_certificate_votes(&prepared, certificate, &mut batch_inputs);
         map_vote_batches::<V, _, _>(&batch_inputs, verify_votes_chunk, strategy)
             .into_iter()
             .all(|ok| ok)
@@ -1683,13 +1734,39 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
         S: Subject<Namespace = N>,
         I: IntoIterator<Item = (S, &'a Certificate<V, E>)>,
     {
+        let n = self.participants.len() as u32;
+        let mut digest_index: BTreeMap<[u8; DIGEST_LEN], usize> = BTreeMap::new();
+        let mut unique_digests: Vec<[u8; DIGEST_LEN]> = Vec::new();
+        let mut staged: Vec<Option<(usize, &'a Certificate<V, E>)>> = Vec::new();
+
+        for (subject, certificate) in certificates {
+            if !self.check_certificate_structure::<F>(certificate) {
+                staged.push(None);
+                continue;
+            }
+            let digest =
+                statement_digest::<V, E>(n, subject.namespace(&self.namespace), &subject.message());
+            let idx = *digest_index.entry(digest).or_insert_with(|| {
+                let next = unique_digests.len();
+                unique_digests.push(digest);
+                next
+            });
+            staged.push(Some((idx, certificate)));
+        }
+
+        // Prepare each distinct statement digest once, in parallel across cores.
+        let prepared_subjects = strategy.map_collect_vec(&unique_digests, |digest| {
+            V::Engine::prepare_subject(digest, n)
+        });
+
         let mut items = Vec::new();
-        let spans: Vec<_> = certificates
+        let spans: Vec<Option<Range<usize>>> = staged
             .into_iter()
-            .map(|(subject, certificate)| {
-                collect_vote_range(&mut items, |items| {
-                    self.collect_certificate_votes::<F>(subject, certificate, items)
-                })
+            .map(|entry| {
+                let (idx, certificate) = entry?;
+                let start = items.len();
+                self.push_certificate_votes(&prepared_subjects[idx], certificate, &mut items);
+                Some(start..items.len())
             })
             .collect();
 
@@ -1700,12 +1777,13 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
             .collect()
     }
 
-    fn collect_certificate_votes<'a, F: Faults>(
-        &'a self,
-        subject: impl Subject<Namespace = N>,
-        certificate: &'a Certificate<V, E>,
-        out: &mut Vec<VoteCheckItem<'a, V, E>>,
-    ) -> bool {
+    fn check_certificate_structure<F: Faults>(&self, certificate: &Certificate<V, E>) -> bool {
+        let Some(n_nz) = NonZeroU32::new(self.participants.len() as u32) else {
+            return false;
+        };
+        if !__private::faults_meet_n3f1::<F>(n_nz) {
+            return false;
+        }
         if certificate.signers.len() != self.participants.len() {
             return false;
         }
@@ -1715,36 +1793,56 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
             return false;
         }
 
-        let n = self.participants.len() as u32;
-        let digest =
-            statement_digest::<V, E>(n, subject.namespace(&self.namespace), &subject.message());
-        let prepared = V::Engine::prepare_subject(&digest, n);
-
-        out.reserve(count);
+        let mut common_slot: Option<u32> = None;
         for (signer, vote) in certificate
             .signers
             .iter()
             .zip(certificate.signatures.iter())
         {
-            let idx: usize = signer.into();
-            let Some(roots) = self.participants.value(idx) else {
+            if self.participants.value(signer.into()).is_none() {
                 return false;
-            };
+            }
             if (vote.slot as usize) >= E::SLOTS {
                 return false;
             }
-            let payload = V::Engine::vote_payload(&prepared, signer.get());
-            out.push((roots, payload, vote));
+            if !V::Engine::SUPPORTS_COUNTER_MODE {
+                match common_slot {
+                    Some(slot) if slot != vote.slot => return false,
+                    None => common_slot = Some(vote.slot),
+                    _ => {}
+                }
+            }
         }
         true
     }
 
-    /// Votes share one pooled SIMD batch of QOTS chain evaluations.
+    fn push_certificate_votes<'a>(
+        &'a self,
+        prepared: &<V::Engine as crate::engine::private::ConsensusEngine>::PreparedSubject,
+        certificate: &'a Certificate<V, E>,
+        out: &mut Vec<VoteCheckItem<'a, V, E>>,
+    ) {
+        out.reserve(certificate.signatures.len());
+        for (signer, vote) in certificate
+            .signers
+            .iter()
+            .zip(certificate.signatures.iter())
+        {
+            let roots = self
+                .participants
+                .value(signer.into())
+                .expect("validated participant index must exist");
+            let payload = V::Engine::vote_payload(prepared, signer.get());
+            out.push((roots, payload, vote));
+        }
+    }
+
+    /// Votes share one pooled SIMD batch of hash-chain evaluations.
     pub const fn is_batchable() -> bool {
         true
     }
 
-    /// Individual QUASI shares are non-attributable; unforgeability holds only at quorum.
+    /// Individual shares are non-attributable. Unforgeability holds only at quorum.
     pub const fn is_attributable() -> bool {
         false
     }
@@ -1752,7 +1850,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
     /// Upper bound on the encoded size of a certificate for at most `participants` validators.
     pub fn max_certificate_size(participants: u32) -> usize {
         commonware_utils::bitmap::BitMap::<1>::max_encode_size(u64::from(participants))
-            + participants as usize * VoteSignature::<V, E>::SIZE
+            .saturating_add((participants as usize).saturating_mul(VoteSignature::<V, E>::SIZE))
     }
 
     /// Bounded certificate codec config matching this scheme's participant count.
@@ -1771,17 +1869,11 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
     }
 }
 
-fn collect_vote_range<T>(
-    items: &mut Vec<T>,
-    collect: impl FnOnce(&mut Vec<T>) -> bool,
-) -> Option<Range<usize>> {
-    let start = items.len();
-    if collect(items) {
-        Some(start..items.len())
-    } else {
-        items.truncate(start);
-        None
-    }
+#[inline]
+fn max_items_size_saturating(count: usize, item_size: usize) -> usize {
+    UInt(count as u64)
+        .encode_size()
+        .saturating_add(count.saturating_mul(item_size))
 }
 
 fn map_vote_batches<V: QuorumVariant, T: Sync, R: Clone + Send>(
@@ -1790,7 +1882,7 @@ fn map_vote_batches<V: QuorumVariant, T: Sync, R: Clone + Send>(
     strategy: &impl Strategy,
 ) -> Vec<R> {
     let work = V::Engine::VERIFY_WORK_PER_VOTE;
-    strategy.run_batches(items.len(), NonZeroUsize::MIN, work, |batches| {
+    strategy.run_batches(items.len(), V::Engine::MIN_VERIFY_BATCH, work, |batches| {
         if batches.is_whole() {
             return process(items);
         }
@@ -2038,28 +2130,83 @@ fn build_binary_tree<D: Digest>(
     nodes
 }
 
-fn build_chunk_tree<V: QuorumVariant>(
+/// Evaluates a single subtree root inside chunk `chunk_idx` without heap allocation.
+///
+/// Recursion depth is bounded by `validator_tree_depth(u32::MAX) == 32`.
+fn chunk_subtree_root<V: QuorumVariant>(
     chunk_idx: u32,
-    padded: usize,
+    height: u8,
+    node_idx: u32,
     signer_metas: &[V::ConsensusDigest],
     chunk_roots: &[u8],
-) -> Vec<V::ConsensusDigest> {
-    let n = signer_metas.len();
-    debug_assert_eq!(chunk_roots.len(), n * V::Engine::NODE_LEN);
-    let mut leaves = Vec::with_capacity(padded);
-    for (i, (meta, root)) in signer_metas
-        .iter()
-        .zip(chunk_roots.chunks_exact(V::Engine::NODE_LEN))
-        .enumerate()
-    {
-        leaves.push(hash_chunk_leaf::<V>(chunk_idx, i as u32, meta, root));
+) -> V::ConsensusDigest {
+    if height == 0 {
+        let i = node_idx as usize;
+        if i < signer_metas.len() {
+            let off = i * V::Engine::NODE_LEN;
+            hash_chunk_leaf::<V>(
+                chunk_idx,
+                node_idx,
+                &signer_metas[i],
+                &chunk_roots[off..off + V::Engine::NODE_LEN],
+            )
+        } else {
+            hash_empty_chunk_leaf::<V>(chunk_idx, node_idx)
+        }
+    } else {
+        let left = chunk_subtree_root::<V>(
+            chunk_idx,
+            height - 1,
+            node_idx * 2,
+            signer_metas,
+            chunk_roots,
+        );
+        let right = chunk_subtree_root::<V>(
+            chunk_idx,
+            height - 1,
+            node_idx * 2 + 1,
+            signer_metas,
+            chunk_roots,
+        );
+        hash_chunk_node::<V>(chunk_idx, height, node_idx, &left, &right)
     }
-    for pad_idx in n..padded {
-        leaves.push(hash_empty_chunk_leaf::<V>(chunk_idx, pad_idx as u32));
+}
+
+/// Emits canonical multiproof siblings for `indices` inside chunk `chunk_idx`, evaluating only
+/// the missing sibling subtrees instead of hashing selected signer branches.
+fn prove_chunk_multiproof_into<V: QuorumVariant>(
+    chunk_idx: u32,
+    depth: usize,
+    indices: &[u32],
+    signer_metas: &[V::ConsensusDigest],
+    chunk_roots: &[u8],
+    proof: &mut Vec<V::ConsensusDigest>,
+) {
+    let mut cur: Vec<u32> = indices.to_vec();
+    let mut next = Vec::with_capacity(cur.len());
+
+    for h in 0..depth {
+        next.clear();
+        let mut i = 0;
+        while i < cur.len() {
+            let idx = cur[i];
+            if (idx & 1) == 0 && i + 1 < cur.len() && cur[i + 1] == idx + 1 {
+                next.push(idx >> 1);
+                i += 2;
+            } else {
+                proof.push(chunk_subtree_root::<V>(
+                    chunk_idx,
+                    h as u8,
+                    idx ^ 1,
+                    signer_metas,
+                    chunk_roots,
+                ));
+                next.push(idx >> 1);
+                i += 1;
+            }
+        }
+        core::mem::swap(&mut cur, &mut next);
     }
-    build_binary_tree(&leaves, |h, node_idx, left, right| {
-        hash_chunk_node::<V>(chunk_idx, h, node_idx, left, right)
-    })
 }
 
 fn prove_multiproof_into<D: Digest>(tree: &[D], indices: &[u32], proof: &mut Vec<D>) {
@@ -2376,10 +2523,33 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig> EpochSuperTree<P, V
         let n = participants.len();
         let count = NonZeroU32::new(n_u32)?;
         let padded = n.checked_next_power_of_two()?;
-        padded.checked_mul(2)?;
-        E::NUM_ROOTS.checked_mul(2)?;
+        let val_depth = validator_tree_depth(n_u32);
+        let digest_bytes = size_of::<V::ConsensusDigest>();
+        if n.checked_mul(digest_bytes)
+            .is_none_or(|bytes| bytes > isize::MAX as usize)
+        {
+            return None;
+        }
+        if E::NUM_ROOTS
+            .checked_mul(2)
+            .and_then(|nodes| nodes.checked_mul(digest_bytes))
+            .is_none_or(|bytes| bytes > isize::MAX as usize)
+        {
+            return None;
+        }
+        if E::NUM_ROOTS == 1
+            && padded
+                .checked_mul(2)
+                .and_then(|nodes| nodes.checked_mul(digest_bytes))
+                .is_none_or(|bytes| bytes > isize::MAX as usize)
+        {
+            return None;
+        }
         let stride = n.checked_mul(V::Engine::NODE_LEN)?;
         let total_raw = E::NUM_ROOTS.checked_mul(stride)?;
+        if total_raw > isize::MAX as usize {
+            return None;
+        }
 
         let entries: Vec<(u32, &P, &EpochRoots<V, E>)> = participants
             .keys()
@@ -2424,7 +2594,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig> EpochSuperTree<P, V
             strategy.map_collect_vec(&chunk_indices, |&r| {
                 let start = r * stride;
                 let chunk_slice = &chunk_roots_raw[start..start + stride];
-                build_chunk_tree::<V>(r as u32, padded, &signer_metas, chunk_slice)[1]
+                chunk_subtree_root::<V>(r as u32, val_depth as u8, 0, &signer_metas, chunk_slice)
             })
         };
 
@@ -2487,19 +2657,20 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig> EpochSuperTree<P, V
         }
 
         let n = self.signer_metas.len();
-        let padded = n.next_power_of_two();
+        let val_depth = validator_tree_depth(self.commitment.participants.get());
         let stride = n * V::Engine::NODE_LEN;
         let mut proof = Vec::new();
         let mut active_chunks = Vec::with_capacity(by_chunk.len());
         for (chunk_idx, chunk_signers) in by_chunk {
             let start = chunk_idx * stride;
-            let chunk_tree = build_chunk_tree::<V>(
+            prove_chunk_multiproof_into::<V>(
                 chunk_idx as u32,
-                padded,
+                val_depth,
+                &chunk_signers,
                 &self.signer_metas,
                 &self.chunk_roots_raw[start..start + stride],
+                &mut proof,
             );
-            prove_multiproof_into(&chunk_tree, &chunk_signers, &mut proof);
             active_chunks.push(chunk_idx as u32);
         }
         prove_multiproof_into(&self.chunks_tree, &active_chunks, &mut proof);
@@ -2604,14 +2775,15 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace>
     pub fn max_proof_size(participants: u32) -> usize {
         let n = participants as usize;
         let max_hashes = max_proof_hashes_for_committee::<E>(participants);
-        commonware_codec::util::max_items_size(n, SignerProof::<P>::SIZE)
-            + commonware_codec::util::max_items_size(max_hashes, V::ConsensusDigest::SIZE)
+        max_items_size_saturating(n, SignerProof::<P>::SIZE).saturating_add(
+            max_items_size_saturating(max_hashes, V::ConsensusDigest::SIZE),
+        )
     }
 
     /// Upper bound on the encoded size of a [LightCertificate] for `participants` validators.
     pub fn max_light_certificate_size(participants: u32) -> usize {
         Generic::<P, V, E, N>::max_certificate_size(participants)
-            + Self::max_proof_size(participants)
+            .saturating_add(Self::max_proof_size(participants))
     }
 
     /// Verifies an unmodified consensus [Certificate] and its upper [CertificateProof] against
@@ -2623,10 +2795,18 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace>
         proof: &CertificateProof<P, V, E>,
         strategy: &impl Strategy,
     ) -> bool {
-        let mut items = Vec::with_capacity(certificate.signatures.len());
-        if !self.collect_light_votes::<F>(subject, certificate, proof, &mut items) {
+        if !self.check_light_structure::<F>(certificate, proof) {
             return false;
         }
+        let participants = self.commitment.participants.get();
+        let digest = statement_digest::<V, E>(
+            participants,
+            subject.namespace(&self.namespace),
+            &subject.message(),
+        );
+        let prepared = V::Engine::prepare_subject(&digest, participants);
+        let mut items = Vec::with_capacity(certificate.signatures.len());
+        self.push_light_votes(&prepared, certificate, proof, &mut items);
         let recovered = map_vote_batches::<V, _, _>(&items, recover_chunk_leaves_chunk, strategy);
         self.verify_leaves(&recovered, &proof.proof)
     }
@@ -2642,14 +2822,47 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace>
         S: Subject<Namespace = N>,
         I: IntoIterator<Item = (S, &'a Certificate<V, E>, &'a CertificateProof<P, V, E>)>,
     {
+        let participants = self.commitment.participants.get();
+        let mut digest_index: BTreeMap<[u8; DIGEST_LEN], usize> = BTreeMap::new();
+        let mut unique_digests: Vec<[u8; DIGEST_LEN]> = Vec::new();
+        let mut staged: Vec<(
+            Option<(usize, &'a Certificate<V, E>, &'a CertificateProof<P, V, E>)>,
+            &'a [V::ConsensusDigest],
+        )> = Vec::new();
+
+        for (subject, certificate, proof) in certificates {
+            if !self.check_light_structure::<F>(certificate, proof) {
+                staged.push((None, &proof.proof));
+                continue;
+            }
+            let digest = statement_digest::<V, E>(
+                participants,
+                subject.namespace(&self.namespace),
+                &subject.message(),
+            );
+            let idx = *digest_index.entry(digest).or_insert_with(|| {
+                let next = unique_digests.len();
+                unique_digests.push(digest);
+                next
+            });
+            staged.push((Some((idx, certificate, proof)), &proof.proof));
+        }
+
+        // Prepare each distinct statement digest once, in parallel across cores.
+        let prepared_subjects = strategy.map_collect_vec(&unique_digests, |digest| {
+            V::Engine::prepare_subject(digest, participants)
+        });
+
         let mut items = Vec::new();
-        let spans: Vec<_> = certificates
+        let spans: Vec<(Option<Range<usize>>, &'a [V::ConsensusDigest])> = staged
             .into_iter()
-            .map(|(subject, certificate, proof)| {
-                let span = collect_vote_range(&mut items, |items| {
-                    self.collect_light_votes::<F>(subject, certificate, proof, items)
+            .map(|(entry, proof_hashes)| {
+                let span = entry.map(|(idx, certificate, proof)| {
+                    let start = items.len();
+                    self.push_light_votes(&prepared_subjects[idx], certificate, proof, &mut items);
+                    start..items.len()
                 });
-                (span, &proof.proof)
+                (span, proof_hashes)
             })
             .collect();
 
@@ -2716,13 +2929,14 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace>
         hash_super_root::<V, E>(self.commitment.participants, &chunks_root) == self.commitment.root
     }
 
-    fn collect_light_votes<'a, F: Faults>(
+    fn check_light_structure<F: Faults>(
         &self,
-        subject: impl Subject<Namespace = N>,
-        certificate: &'a Certificate<V, E>,
-        proof: &'a CertificateProof<P, V, E>,
-        out: &mut Vec<LightVoteCheckItem<'a, P, V, E>>,
+        certificate: &Certificate<V, E>,
+        proof: &CertificateProof<P, V, E>,
     ) -> bool {
+        if !__private::faults_meet_n3f1::<F>(self.commitment.participants) {
+            return false;
+        }
         let participants = self.commitment.participants.get();
         if certificate.signers.len() != participants as usize {
             return false;
@@ -2733,27 +2947,39 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace>
             return false;
         }
 
-        let digest = statement_digest::<V, E>(
-            participants,
-            subject.namespace(&self.namespace),
-            &subject.message(),
-        );
-        let prepared = V::Engine::prepare_subject(&digest, participants);
+        let mut common_slot: Option<u32> = None;
+        for vote in &certificate.signatures {
+            if (vote.slot as usize) >= E::SLOTS {
+                return false;
+            }
+            if !V::Engine::SUPPORTS_COUNTER_MODE {
+                match common_slot {
+                    Some(slot) if slot != vote.slot => return false,
+                    None => common_slot = Some(vote.slot),
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
 
-        out.reserve(count);
+    fn push_light_votes<'a>(
+        &self,
+        prepared: &<V::Engine as crate::engine::private::ConsensusEngine>::PreparedSubject,
+        certificate: &'a Certificate<V, E>,
+        proof: &'a CertificateProof<P, V, E>,
+        out: &mut Vec<LightVoteCheckItem<'a, P, V, E>>,
+    ) {
+        out.reserve(certificate.signatures.len());
         for ((signer, vote), signer_proof) in certificate
             .signers
             .iter()
             .zip(certificate.signatures.iter())
             .zip(proof.signers.iter())
         {
-            if (vote.slot as usize) >= E::SLOTS {
-                return false;
-            }
-            let payload = V::Engine::vote_payload(&prepared, signer.get());
+            let payload = V::Engine::vote_payload(prepared, signer.get());
             out.push((signer.get(), signer_proof, payload, vote));
         }
-        true
     }
 }
 
@@ -2762,16 +2988,34 @@ pub mod __private {
     #[cfg(not(feature = "std"))]
     pub use alloc::vec::Vec;
     pub use commonware_codec::types::lazy::Lazy;
+    use commonware_utils::{Faults, N3f1};
+    use core::num::NonZeroU32;
     #[cfg(feature = "std")]
     pub use std::vec::Vec;
+
+    /// Returns whether `F` enforces at least `N3f1` quorum intersection for `participants`.
+    #[inline]
+    pub fn faults_meet_n3f1<F: Faults>(participants: NonZeroU32) -> bool {
+        F::quorum(participants) >= N3f1::quorum(participants)
+            && F::max_faults(participants) <= N3f1::max_faults(participants)
+    }
+
+    #[inline]
+    pub fn check_faults<F: Faults>(participants: usize) -> bool {
+        let Ok(n) = u32::try_from(participants) else {
+            return false;
+        };
+        NonZeroU32::new(n).is_some_and(faults_meet_n3f1::<F>)
+    }
 }
 
-/// Generates a Deterministic QUASI [commonware_cryptography::certificate::StatefulSigner]
-/// for the protocol's `Subject`, `Namespace` and `Faults`.
+/// Generates a [QuorumVariant]($crate::QuorumVariant)
+/// [StatefulSigner](commonware_cryptography::certificate::StatefulSigner) and [LightVerifier] for
+/// the protocol's `Subject`, `Namespace` and `Faults` (at least as strong as `N3f1`).
 #[macro_export]
 macro_rules! impl_certificate_quasi {
     ($subject:ty, $namespace:ty, $faults:ty) => {
-        /// Protocol-specific consensus Deterministic QUASI signing and verification scheme.
+        /// Protocol-specific consensus signing and verification scheme for a [QuorumVariant].
         #[derive(Clone, Debug)]
         pub struct Scheme<
             P: commonware_cryptography::PublicKey,
@@ -2787,8 +3031,9 @@ macro_rules! impl_certificate_quasi {
             E: $crate::consensus::EpochConfig,
         > Scheme<P, V, E>
         {
-            /// Creates a signing scheme if `participants` satisfies `V::supports_committee` and
-            /// `tree` matches a registered participant.
+            /// Creates a counter-mode signing scheme if `V` supports counter mode, `participants`
+            /// satisfies `V::supports_committee_for_slots` and `Faults` is at least as strong as
+            /// `N3f1`, and `tree` matches a registered participant.
             pub fn signer(
                 namespace: &[u8],
                 participants: commonware_utils::ordered::BiMap<
@@ -2797,13 +3042,16 @@ macro_rules! impl_certificate_quasi {
                 >,
                 tree: $crate::consensus::EpochTree<V, E>,
             ) -> Option<Self> {
+                if !$crate::consensus::__private::check_faults::<$faults>(participants.len()) {
+                    return None;
+                }
                 Some(Self {
                     generic: $crate::consensus::Generic::signer(namespace, participants, tree)?,
                 })
             }
 
             /// Creates a read-only verifier scheme if `participants` satisfies
-            /// `V::supports_committee`.
+            /// `V::supports_committee_for_slots` and `Faults` is at least as strong as `N3f1`.
             pub fn verifier(
                 namespace: &[u8],
                 participants: commonware_utils::ordered::BiMap<
@@ -2811,6 +3059,9 @@ macro_rules! impl_certificate_quasi {
                     $crate::consensus::EpochRoots<V, E>,
                 >,
             ) -> Option<Self> {
+                if !$crate::consensus::__private::check_faults::<$faults>(participants.len()) {
+                    return None;
+                }
                 Some(Self {
                     generic: $crate::consensus::Generic::verifier(namespace, participants)?,
                 })
@@ -3045,11 +3296,16 @@ macro_rules! impl_certificate_quasi {
         > LightVerifier<P, V, E>
         {
             /// Opens the authenticated commitment for this epoch if its committee size satisfies
-            /// `V::supports_committee`.
+            /// `V::supports_committee_for_slots` and `Faults` is at least as strong as `N3f1`.
             pub fn new(
                 namespace: &[u8],
                 commitment: $crate::consensus::EpochCommitment<V::ConsensusDigest>,
             ) -> Option<Self> {
+                if !$crate::consensus::__private::faults_meet_n3f1::<$faults>(
+                    commitment.participants,
+                ) {
+                    return None;
+                }
                 Some(Self {
                     generic: $crate::consensus::LightClientVerifier::new(namespace, commitment)?,
                 })
@@ -3166,8 +3422,8 @@ macro_rules! impl_certificate_quasi {
 mod tests {
     use super::*;
     use crate::{
-        QuasiBlake3Q1, QuasiBlake3Q2, QuasiBlake3Q6, QuasiBlake3Q8, QuasiBlake3Q16, QuasiBlake3Q32,
-        QuasiSha3Q1, QuasiSha256Q1, rs,
+        QuasiBlake3Q0, QuasiBlake3Q1, QuasiBlake3Q2, QuasiBlake3Q6, QuasiBlake3Q8, QuasiBlake3Q16,
+        QuasiBlake3Q32, QuasiSha3Q0, QuasiSha3Q1, QuasiSha256Q0, QuasiSha256Q1, rs,
         sugar::{
             Signature as SugarSignature, SugarBlake3S2W1024, SugarBlake3S3W512Unstretched,
             SugarBlake3S3W1024, SugarSha3S3W512Unstretched, SugarSha256S3W512Unstretched,
@@ -3272,18 +3528,35 @@ mod tests {
         };
 
         let quorum = N3f1::quorum(NonZeroU32::new(n as u32).unwrap()) as usize;
-        let schemes: Vec<Scheme<EdPublicKey, V, E>> = trees
-            .into_iter()
-            .take(quorum)
-            .map(|t| Scheme::signer(ns, participants.clone(), t).expect("sound committee"))
-            .collect();
         assert!(!Scheme::<EdPublicKey, V, E>::is_attributable());
         assert!(Scheme::<EdPublicKey, V, E>::is_batchable());
 
-        let atts: Vec<_> = schemes
-            .iter()
-            .map(|s| s.sign_after(subject, 0).expect("slot available"))
-            .collect();
+        let mut counter_schemes: Vec<Scheme<EdPublicKey, V, E>> = Vec::new();
+        let atts: Vec<Attestation<Scheme<EdPublicKey, V, E>>> = if V::Engine::SUPPORTS_COUNTER_MODE
+        {
+            counter_schemes = trees
+                .into_iter()
+                .take(quorum)
+                .map(|t| Scheme::signer(ns, participants.clone(), t).expect("sound committee"))
+                .collect();
+            counter_schemes
+                .iter()
+                .map(|s| s.sign_after(subject, 0).expect("slot available"))
+                .collect()
+        } else {
+            trees
+                .into_iter()
+                .take(quorum)
+                .map(|t| {
+                    let mut signer = SlotSigner::new(ns, &participants, t).unwrap();
+                    let sig = signer.sign(0, subject).expect("slot available");
+                    Attestation {
+                        signer: signer.index(),
+                        signature: sig.into(),
+                    }
+                })
+                .collect()
+        };
 
         let verifier =
             Scheme::<EdPublicKey, V, E>::verifier(ns, participants).expect("sound committee");
@@ -3348,9 +3621,11 @@ mod tests {
         ));
         assert!(lv.verify_certificate(&mut rng, subject, &light_cert, &strategy));
         assert!(!lv.verify_certificate(&mut rng, bad_subject, &light_cert, &strategy));
-        assert_eq!(schemes[0].next_slot(), Some(1));
-        schemes[0].recover_slot(1);
-        let _ = schemes[0].prepare_next_subtree(1);
+        if let Some(scheme) = counter_schemes.first() {
+            assert_eq!(scheme.next_slot(), Some(1));
+            scheme.recover_slot(1);
+            let _ = scheme.prepare_next_subtree(1);
+        }
     }
 
     #[test]
@@ -3472,21 +3747,18 @@ mod tests {
         }
         assert_ne!(m1.digest, m2.digest);
 
-        let schemes: Vec<_> = trees
+        let mut signers: Vec<_> = trees
             .into_iter()
-            .map(|t| {
-                Scheme::<EdPublicKey, QuasiBlake3Q1, SlotMajor64>::signer(
-                    ns,
-                    participants.clone(),
-                    t,
-                )
-                .unwrap()
-            })
+            .map(|t| SlotSigner::new(ns, &participants, t).unwrap())
             .collect();
 
-        // Honest signer 0 signs M1; its individual share ALSO verifies on colliding M2!
+        // Honest signer 0 signs M1. Its individual share also verifies on colliding M2.
         let mut rng = test_rng();
-        let honest_att0 = schemes[0].sign_after(m1, 0).unwrap();
+        let honest_att0: Attestation<Scheme<EdPublicKey, QuasiBlake3Q1, SlotMajor64>> =
+            Attestation {
+                signer: signers[0].index(),
+                signature: signers[0].sign(0, m1).unwrap().into(),
+            };
         assert!(verifier.verify_attestation(&mut rng, m1, &honest_att0, &Sequential));
         assert!(verifier.verify_attestation(&mut rng, m2, &honest_att0, &Sequential));
 
@@ -3494,11 +3766,17 @@ mod tests {
         // plus f Byzantine shares forged directly for M2 (participants honest..quorum).
         let mut forged_atts = Vec::with_capacity(quorum);
         forged_atts.push(honest_att0);
-        for s in &schemes[1..honest] {
-            forged_atts.push(s.sign_after(m1, 0).unwrap());
+        for s in &mut signers[1..honest] {
+            forged_atts.push(Attestation {
+                signer: s.index(),
+                signature: s.sign(0, m1).unwrap().into(),
+            });
         }
-        for s in &schemes[honest..quorum] {
-            forged_atts.push(s.sign_after(m2, 0).unwrap());
+        for s in &mut signers[honest..quorum] {
+            forged_atts.push(Attestation {
+                signer: s.index(),
+                signature: s.sign(0, m2).unwrap().into(),
+            });
         }
         let forged_cert = verifier
             .assemble(
@@ -3573,21 +3851,16 @@ mod tests {
             digest: Sha256Digest::from([0xaa; 32]),
         };
 
-        let schemes: Vec<_> = trees
+        let atts: Vec<Attestation<Scheme<EdPublicKey, QuasiBlake3Q1, SlotMajor4096>>> = trees
             .into_iter()
             .take(quorum)
             .map(|t| {
-                Scheme::<EdPublicKey, QuasiBlake3Q1, SlotMajor4096>::signer(
-                    ns,
-                    participants.clone(),
-                    t,
-                )
-                .unwrap()
+                let mut signer = SlotSigner::new(ns, &participants, t).unwrap();
+                Attestation {
+                    signer: signer.index(),
+                    signature: signer.sign(0, subject).unwrap().into(),
+                }
             })
-            .collect();
-        let atts: Vec<_> = schemes
-            .iter()
-            .map(|s| s.sign_after(subject, 0).unwrap())
             .collect();
         let verifier =
             Scheme::<EdPublicKey, QuasiBlake3Q1, SlotMajor4096>::verifier(ns, participants.clone())
@@ -3822,6 +4095,272 @@ mod tests {
         );
         assert!(reg.verify(&sk.public_key(), b"sugar-reg"));
         assert!(!reg.verify(&sk.public_key(), b"wrong-ns"));
+    }
+
+    #[test]
+    fn q0_rejected_at_all_consensus_boundaries() {
+        let strategy = Sequential;
+        let ns = b"q0-reject";
+
+        assert!(!QuasiBlake3Q0::supports_committee_for_slots(6, 64));
+        assert!(!QuasiSha256Q0::supports_committee_for_slots(6, 64));
+        assert!(!QuasiSha3Q0::supports_committee_for_slots(6, 64));
+
+        let (p, trees) = build_committee::<QuasiBlake3Q0, SlotMajor64>(6, 64, 800, &strategy);
+        let first_tree = trees.into_iter().next().unwrap();
+        assert!(
+            SlotSigner::<EdPublicKey, QuasiBlake3Q0, SlotMajor64, TestNs>::new(ns, &p, first_tree)
+                .is_none()
+        );
+        assert!(
+            Generic::<EdPublicKey, QuasiBlake3Q0, SlotMajor64, TestNs>::verifier(ns, p.clone())
+                .is_none()
+        );
+        assert!(EpochSuperTree::build(&p, &strategy).is_none());
+        assert!(
+            LightClientVerifier::<EdPublicKey, QuasiBlake3Q0, SlotMajor64, TestNs>::new(
+                ns,
+                EpochCommitment {
+                    participants: NonZeroU32::new(6).unwrap(),
+                    root: <QuasiBlake3Q0 as Variant>::Digest::EMPTY,
+                },
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn det_quasi_rejects_counter_signer_and_mixed_slot_certificates() {
+        let strategy = Sequential;
+        let ns = b"det-slot-enforce";
+        let (p, trees) = build_committee::<QuasiBlake3Q16, SlotMajor64>(4, 64, 810, &strategy);
+
+        // Counter-mode signer is rejected for Deterministic QUASI.
+        let mut iter = trees.into_iter();
+        let t0 = iter.next().unwrap();
+        let t1 = iter.next().unwrap();
+        let t2 = iter.next().unwrap();
+        assert!(
+            Generic::<EdPublicKey, QuasiBlake3Q16, SlotMajor64, TestNs>::signer(
+                ns,
+                p.clone(),
+                EpochTree::from_roots([0u8; SEED_LEN], p.value(0).unwrap().clone()).unwrap_or_else(
+                    || {
+                        let seed = [0x11u8; SEED_LEN];
+                        EpochTree::build(seed, [0x22u8; 16])
+                    }
+                ),
+            )
+            .is_none()
+        );
+
+        let subject = TestSubject {
+            tag: b"finalize",
+            digest: Sha256Digest::from([0x55; 32]),
+        };
+        let mut s0 =
+            SlotSigner::<EdPublicKey, QuasiBlake3Q16, SlotMajor64, TestNs>::new(ns, &p, t0)
+                .unwrap();
+        let mut s1 =
+            SlotSigner::<EdPublicKey, QuasiBlake3Q16, SlotMajor64, TestNs>::new(ns, &p, t1)
+                .unwrap();
+        let mut s2 =
+            SlotSigner::<EdPublicKey, QuasiBlake3Q16, SlotMajor64, TestNs>::new(ns, &p, t2)
+                .unwrap();
+
+        // Sign signer 0 at slot 0, signers 1 and 2 at slot 1 -> mixed slots must fail verification.
+        let verifier =
+            Scheme::<EdPublicKey, QuasiBlake3Q16, SlotMajor64>::verifier(ns, p.clone()).unwrap();
+        let mixed_atts: Vec<Attestation<Scheme<EdPublicKey, QuasiBlake3Q16, SlotMajor64>>> = vec![
+            Attestation {
+                signer: s0.index(),
+                signature: s0.sign(0, subject).unwrap().into(),
+            },
+            Attestation {
+                signer: s1.index(),
+                signature: s1.sign(1, subject).unwrap().into(),
+            },
+            Attestation {
+                signer: s2.index(),
+                signature: s2.sign(1, subject).unwrap().into(),
+            },
+        ];
+        let mixed_cert = verifier
+            .assemble(
+                NonEmpty::try_new(mixed_atts.into_iter()).unwrap(),
+                &Sequential,
+            )
+            .unwrap();
+        let mut rng = test_rng();
+        assert!(!verifier.verify_certificate(&mut rng, subject, &mixed_cert, &strategy));
+
+        let super_tree = verifier.epoch_super_tree(&strategy).unwrap();
+        let lc_proof = super_tree.prove(&mixed_cert).unwrap();
+        let lc = LightClientVerifier::<EdPublicKey, QuasiBlake3Q16, SlotMajor64, TestNs>::new(
+            ns,
+            super_tree.commitment(),
+        )
+        .unwrap();
+        assert!(!lc.verify_certificate::<N3f1>(subject, &mixed_cert, &lc_proof, &strategy));
+
+        // Same-slot certificate passes both full and light verification.
+        let aligned_atts: Vec<Attestation<Scheme<EdPublicKey, QuasiBlake3Q16, SlotMajor64>>> = vec![
+            Attestation {
+                signer: s0.index(),
+                signature: s0.sign(2, subject).unwrap().into(),
+            },
+            Attestation {
+                signer: s1.index(),
+                signature: s1.sign(2, subject).unwrap().into(),
+            },
+            Attestation {
+                signer: s2.index(),
+                signature: s2.sign(2, subject).unwrap().into(),
+            },
+        ];
+        let aligned_cert = verifier
+            .assemble(
+                NonEmpty::try_new(aligned_atts.into_iter()).unwrap(),
+                &Sequential,
+            )
+            .unwrap();
+        assert!(verifier.verify_certificate(&mut rng, subject, &aligned_cert, &strategy));
+        let aligned_proof = super_tree.prove(&aligned_cert).unwrap();
+        assert!(lc.verify_certificate::<N3f1>(subject, &aligned_cert, &aligned_proof, &strategy));
+    }
+
+    #[test]
+    fn weak_faults_rejected_by_generic_and_light_verifier() {
+        struct WeakFaults;
+        impl Faults for WeakFaults {
+            fn max_faults(n: NonZeroU32) -> u32 {
+                n.get() - 1
+            }
+        }
+
+        let strategy = Sequential;
+        let ns = b"weak-faults";
+        let (p, trees) = build_committee::<QuasiBlake3Q16, SlotMajor64>(4, 64, 820, &strategy);
+        let generic =
+            Generic::<EdPublicKey, QuasiBlake3Q16, SlotMajor64, TestNs>::verifier(ns, p.clone())
+                .unwrap();
+        let subject = TestSubject {
+            tag: b"finalize",
+            digest: Sha256Digest::from([0x66; 32]),
+        };
+
+        // Even a 3-of-4 valid quorum certificate must be rejected under WeakFaults.
+        let atts: Vec<Attestation<Scheme<EdPublicKey, QuasiBlake3Q16, SlotMajor64>>> = trees
+            .into_iter()
+            .take(3)
+            .map(|t| {
+                let mut s =
+                    SlotSigner::<EdPublicKey, QuasiBlake3Q16, SlotMajor64, TestNs>::new(ns, &p, t)
+                        .unwrap();
+                Attestation {
+                    signer: s.index(),
+                    signature: s.sign(0, subject).unwrap().into(),
+                }
+            })
+            .collect();
+        assert!(
+            generic
+                .assemble::<Scheme<EdPublicKey, QuasiBlake3Q16, SlotMajor64>, WeakFaults, _>(
+                    NonEmpty::try_new(atts.clone().into_iter()).unwrap()
+                )
+                .is_err()
+        );
+
+        let cert = generic
+            .assemble::<Scheme<EdPublicKey, QuasiBlake3Q16, SlotMajor64>, N3f1, _>(
+                NonEmpty::try_new(atts.into_iter()).unwrap(),
+            )
+            .unwrap();
+        assert!(generic.verify_certificate::<N3f1>(subject, &cert, &strategy));
+        assert!(!generic.verify_certificate::<WeakFaults>(subject, &cert, &strategy));
+
+        let super_tree = generic.epoch_super_tree(&strategy).unwrap();
+        let proof = super_tree.prove(&cert).unwrap();
+        let lc = LightClientVerifier::<EdPublicKey, QuasiBlake3Q16, SlotMajor64, TestNs>::new(
+            ns,
+            super_tree.commitment(),
+        )
+        .unwrap();
+        assert!(lc.verify_certificate::<N3f1>(subject, &cert, &proof, &strategy));
+        assert!(!lc.verify_certificate::<WeakFaults>(subject, &cert, &proof, &strategy));
+    }
+
+    #[test]
+    fn height_zero_from_roots_mismatch_fails_closed() {
+        type Layout = TreeLayout<2, 0>;
+        let seed = [0x44u8; SEED_LEN];
+        let label = [0x88u8; 16];
+        let full = EpochTree::<QuasiBlake3Q16, Layout>::build(seed, label);
+        let mut bad_roots = full.roots();
+        let mut raw = bad_roots.roots[1].as_ref().to_vec();
+        raw[0] ^= 0xff;
+        bad_roots.roots[1] =
+            <QuasiBlake3Q16 as QuorumVariant>::Key::decode(Copying(raw.as_slice())).unwrap();
+
+        let restored = EpochTree::<QuasiBlake3Q16, Layout>::from_roots(seed, bad_roots)
+            .expect("slot 0 matches");
+        let signer = SignerState::new(Participant::new(0), restored);
+        let payload = [0x11u8; DIGEST_LEN];
+
+        // Slot 0 matches its registered root and signs cleanly.
+        assert!(signer.sign_payload(Some(0), &payload).is_some());
+        // Slot 1 detects the corrupted root, returns None, and disables further signing.
+        assert!(signer.sign_payload(Some(1), &payload).is_none());
+        assert_eq!(signer.next_slot(), 2);
+        assert!(signer.sign_payload(Some(0), &payload).is_none());
+    }
+
+    #[test]
+    fn full_power_of_two_committee_emits_zero_participant_siblings() {
+        let strategy = Sequential;
+        let ns = b"full-pow2";
+        let (p, trees) = build_committee::<QuasiBlake3Q16, SlotMajor64>(4, 64, 830, &strategy);
+        let subject = TestSubject {
+            tag: b"finalize",
+            digest: Sha256Digest::from([0x99; 32]),
+        };
+        let verifier =
+            Scheme::<EdPublicKey, QuasiBlake3Q16, SlotMajor64>::verifier(ns, p.clone()).unwrap();
+        let atts: Vec<Attestation<Scheme<EdPublicKey, QuasiBlake3Q16, SlotMajor64>>> = trees
+            .into_iter()
+            .map(|t| {
+                let mut s =
+                    SlotSigner::<EdPublicKey, QuasiBlake3Q16, SlotMajor64, TestNs>::new(ns, &p, t)
+                        .unwrap();
+                Attestation {
+                    signer: s.index(),
+                    signature: s.sign(0, subject).unwrap().into(),
+                }
+            })
+            .collect();
+        let cert = verifier
+            .assemble(NonEmpty::try_new(atts.into_iter()).unwrap(), &Sequential)
+            .unwrap();
+        let super_tree = verifier.epoch_super_tree(&strategy).unwrap();
+        let proof = super_tree.prove(&cert).unwrap();
+
+        // All 4 participants in a 4-leaf chunk need 0 participant siblings + 6 upper chunk siblings.
+        assert_eq!(proof.proof.len(), 6);
+        let lc = LightClientVerifier::<EdPublicKey, QuasiBlake3Q16, SlotMajor64, TestNs>::new(
+            ns,
+            super_tree.commitment(),
+        )
+        .unwrap();
+        assert!(lc.verify_certificate::<N3f1>(subject, &cert, &proof, &strategy));
+    }
+
+    #[test]
+    fn max_size_bounds_saturate_without_overflow() {
+        let small =
+            LightClientVerifier::<EdPublicKey, QuasiBlake3Q32, TreeLayout<1, 0>, TestNs>::max_light_certificate_size(6);
+        let huge =
+            LightClientVerifier::<EdPublicKey, QuasiBlake3Q32, TreeLayout<1, 0>, TestNs>::max_light_certificate_size(u32::MAX);
+        assert!(huge >= small);
     }
 
     #[cfg(feature = "arbitrary")]

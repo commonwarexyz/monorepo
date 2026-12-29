@@ -1,25 +1,33 @@
-//! Deterministic QUASI quorum one-time signatures over GF(2^8) Reed-Solomon codes.
+//! Deterministic QUASI and Salted Sugar-QUASI quorum one-time signatures.
 //!
-//! A [Variant] pairs a [HashFamily] ([Blake3], [Sha256] or [Sha3]) with a [Parameters] profile
-//! (`Q0` through `Q32`). Instead of authenticating a full 256-bit message digest per signer,
-//! Deterministic QUASI Reed-Solomon encodes the 32-byte statement digest over the AES field
+//! A Deterministic QUASI [Variant] pairs a [HashFamily] ([Blake3], [Sha256] or [Sha3]) with a
+//! [Parameters] profile (`Q0` through `Q32`). Instead of authenticating a full 256-bit message
+//! digest per signer, Deterministic QUASI Reed-Solomon encodes the 32-byte statement digest over
 //! `GF(2^8) = GF(2)[X] / (X^8 + X^4 + X^3 + X + 1)` across the committee's evaluation points.
 //! Each validator authenticates only `D` codeword bytes with a tweaked hash-chain Quasi One-Time
 //! Signature (QOTS) requiring no salt grinding.
 //!
+//! Salted Sugar-QUASI ([sugar]) pairs counter-free constant-sum unranking with root-committed
+//! secret salts and optional shared proposal-digest stretching for quorum-signed notarizations
+//! when honest quorum overlap `g = n - 3f >= 2`.
+//!
 //! ```text
-//!   profile   D (symbols)   L (chains)   max pos        sig bytes   min n (N3f1)
-//!   -------   -----------   ----------   ------------   ---------   ------------
-//!   Q0                  0            1   [1]                   16              1
-//!   Q1                  1            2   [255, 255]            32             92
-//!   Q2                  2            3   [255,255,510]         48             44
-//!   Q3                  3            5   [255;4, 2]            80             32
-//!   Q4                  4            6   [255;5, 3]            96             22
-//!   Q6                  6            8   [255;7, 5]           128             16
-//!   Q8                  8           10   [255;9, 7]           160             10
-//!   Q16                16           18   [255;17, 15]         288              2
-//!   Q32                32           34   [255;33, 31]         544              1
+//!   profile   D (symbols)   L (chains)   max pos        sig bytes   n >= (N3f1)
+//!   -------   -----------   ----------   ------------   ---------   -----------
+//!   Q0                  0            1   [1]                   16   fixed-stmt
+//!   Q1                  1            2   [255, 255]            32            92
+//!   Q2                  2            3   [255,255,510]         48            44
+//!   Q3                  3            5   [255;4, 2]            80            29
+//!   Q4                  4            6   [255;5, 3]            96            20
+//!   Q6                  6            8   [255;7, 5]           128            14
+//!   Q8                  8           10   [255;9, 7]           160             8
+//!   Q16                16           18   [255;17, 15]         288             2
+//!   Q32                32           34   [255;33, 31]         544             1
 //! ```
+//!
+//! The `n >=` column gives the smallest uninterrupted committee threshold. Because `f = (n - 1) / 3`
+//! steps at `3k + 1`, a few smaller non-square sizes (such as `n = 90` for `Q1`) are also sound.
+//! Call [Variant::supports_committee] for an exact check. Consensus constructors require `D >= 1`.
 //!
 //! Under `N3f1` (`f = (n - 1) / 3`), any quorum of `n - f` signers contains at least `h = n - 2f`
 //! honest signers spanning at least `c_min(n) = ceil(h / ceil(n / min(n, 256)))` distinct
@@ -29,8 +37,8 @@
 //! (not attributable on their own).
 //!
 //! `commonware-simd` accelerates both GF(2^8) Reed-Solomon evaluation (GFNI `VGF2P8MULB` on
-//! x86v4c and nibble lookup tables on AVX2, NEON, Armv9 and WASM) and multi-lane hash-chain
-//! execution across BLAKE3, SHA-256 and SHA3-256.
+//! x86v4c and nibble lookup tables on AVX2, NEON and Armv9) and multi-lane hash-chain execution
+//! across BLAKE3, SHA-256 and SHA3-256.
 
 #![doc(
     html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",

@@ -243,5 +243,11 @@ mod tests {
                 "expected n={n} rejected for g>=2"
             );
         }
+
+        // Exact g = 2 committee upper bounds at V = 32,768 for S2W1024 and S2W1024Compact.
+        assert!(is_sound(191, 32_768, 86, 1, 2, 64));
+        assert!(!is_sound(194, 32_768, 86, 1, 2, 64));
+        assert!(is_sound(134, 32_768, 63, 16_384, 2, 40));
+        assert!(!is_sound(137, 32_768, 63, 16_384, 2, 40));
     }
 }

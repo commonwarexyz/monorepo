@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use commonware_codec::{FixedArray, FixedSize};
 use commonware_cryptography::{Digest, SecretHasher};
 use commonware_utils::Array;
-use core::{fmt::Debug, hash::Hash};
+use core::{fmt::Debug, hash::Hash, num::NonZeroUsize};
 #[cfg(feature = "std")]
 use std::vec::Vec;
 use zeroize::Zeroize;
@@ -36,7 +36,8 @@ pub struct ConsensusDomains {
 
 pub(crate) mod private {
     use super::{
-        ConsensusDomains, EpochConfig, Label, MAX_N, MAX_PARAM_BYTES, QuorumVariant, SEED_LEN, Vec,
+        ConsensusDomains, EpochConfig, Label, MAX_N, MAX_PARAM_BYTES, NonZeroUsize, QuorumVariant,
+        SEED_LEN, Vec,
     };
     use crate::rs::DIGEST_LEN;
 
@@ -44,7 +45,7 @@ pub(crate) mod private {
     pub trait ConsensusEngine: QuorumVariant {
         /// Per-subject precomputed state shared across every signer in a batch or certificate
         /// (an RS codeword for Deterministic QUASI, or a stretched 32-byte digest for Sugar-QUASI).
-        type PreparedSubject;
+        type PreparedSubject: Send + Sync;
 
         /// Chain node and one-time public-key width in bytes (`16`).
         const NODE_LEN: usize;
@@ -54,6 +55,15 @@ pub(crate) mod private {
 
         /// Estimated chain-step work per vote for parallel batch partitioning.
         const VERIFY_WORK_PER_VOTE: usize;
+
+        /// Minimum votes per parallel worker batch so small-L profiles fill wide SIMD lanes.
+        const MIN_VERIFY_BATCH: NonZeroUsize;
+
+        /// Whether arbitrary per-signer counter-mode slots are sound in a single certificate.
+        ///
+        /// Deterministic QUASI requires all signers in a certificate to authenticate the same
+        /// assigned slot, whereas Salted Sugar-QUASI commits a fresh secret salt per slot.
+        const SUPPORTS_COUNTER_MODE: bool;
 
         /// Hashes `parts` and truncates to `n` bytes (`n <= MAX_N`).
         fn hash_n(parts: &[&[u8]], n: usize) -> [u8; MAX_N];
@@ -111,7 +121,7 @@ pub(crate) mod private {
             counter: u64,
             payload: &[u8; DIGEST_LEN],
             sig: &Self::Sig,
-        ) -> Option<Self::Key>;
+        ) -> Self::Key;
 
         /// Recovers candidate public keys for a batch of votes in one pooled SIMD chain execution.
         fn recover_keys_batch(

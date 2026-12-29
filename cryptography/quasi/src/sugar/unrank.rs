@@ -7,6 +7,23 @@
 //! Cumulative counts use the hockey-stick inclusion-exclusion identity in exact `u128`
 //! arithmetic, requiring zero heap allocations and zero static lookup tables.
 
+/// Factorials `0! ..= 12!` for single-division small-`k` binomial fast paths.
+const FACTORIAL: [u128; 13] = [
+    1,
+    1,
+    2,
+    6,
+    24,
+    120,
+    720,
+    5_040,
+    40_320,
+    362_880,
+    3_628_800,
+    39_916_800,
+    479_001_600,
+];
+
 /// Computes the exact binomial coefficient `C(n, k)`, returning `None` on `u128` overflow.
 #[inline]
 pub const fn binom(n: u32, k: u32) -> Option<u128> {
@@ -14,6 +31,34 @@ pub const fn binom(n: u32, k: u32) -> Option<u128> {
         return Some(0);
     }
     let k = if k > n - k { n - k } else { k };
+    if k == 0 {
+        return Some(1);
+    }
+    if k == 1 {
+        return Some(n as u128);
+    }
+
+    // For small k (every Sugar profile has k <= 10), multiply all k falling factors and divide
+    // once by the constant k! when the numerator fits in u128.
+    if (k as usize) < FACTORIAL.len() {
+        let mut num: u128 = 1;
+        let mut i: u32 = 0;
+        let mut ok = true;
+        while i < k {
+            match num.checked_mul((n - i) as u128) {
+                Some(prod) => num = prod,
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if ok {
+            return Some(num / FACTORIAL[k as usize]);
+        }
+    }
+
     let mut acc: u128 = 1;
     let mut i: u32 = 1;
     while i <= k {
@@ -162,8 +207,9 @@ pub const fn cum_sum(chains: usize, max_sum: i64, radix: usize) -> Option<u128> 
 ///
 /// # Panics
 ///
-/// Panics if `out.len() != chains`, `chains == 0`, `radix < 2`, or `rank` is out of range for
-/// `(chains, radix, verify_steps)`.
+/// Panics if `out.len() != chains`, `chains == 0`, `radix < 2`, `radix - 1 > u16::MAX`,
+/// `verify_steps > chains * (radix - 1)`, an intermediate `cum_sum` overflows `u128`, or `rank`
+/// is out of range for `(chains, radix, verify_steps)`.
 pub fn unrank_positions(
     mut rank: u128,
     chains: usize,
@@ -194,8 +240,10 @@ pub fn unrank_positions(
         let top = cum_sum(rem_k, i64::from(rem_sum - lo_y), radix)
             .expect("profile unranking parameters must fit in u128");
 
+        // Maintain invariant: skipped == prefix(lo - 1) whenever lo > lo_y, and 0 when lo == lo_y.
         let mut lo = lo_y;
         let mut hi = hi_y;
+        let mut skipped: u128 = 0;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let below = cum_sum(rem_k, i64::from(rem_sum) - i64::from(mid) - 1, radix)
@@ -205,16 +253,12 @@ pub fn unrank_positions(
                 hi = mid;
             } else {
                 lo = mid + 1;
+                skipped = prefix;
             }
         }
         let y = lo;
-        if y > lo_y {
-            let prev_below = cum_sum(rem_k, i64::from(rem_sum - y), radix)
-                .expect("profile unranking parameters must fit in u128");
-            let skipped = top - prev_below;
-            debug_assert!(skipped <= rank);
-            rank -= skipped;
-        }
+        debug_assert!(skipped <= rank);
+        rank -= skipped;
         *slot = (max_digit - y) as u16;
         rem_sum -= y;
     }

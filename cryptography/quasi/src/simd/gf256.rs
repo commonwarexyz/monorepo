@@ -2,9 +2,9 @@
 //! `GF(2)[X] / (X^8 + X^4 + X^3 + X + 1)` (modulus `0x11b`).
 //!
 //! On `x86_v4c`, hardware GFNI (`VGF2P8MULB`) multiplies 64 field elements per instruction,
-//! enabling Horner evaluation with zero table lookups. Portable SIMD backends (AVX2, NEON, Armv9,
-//! WASM SIMD128 and scalar) use 4-bit nibble lookup tables with `u8_table_lookup` over an 8 KiB
-//! Vandermonde power table.
+//! enabling Horner evaluation with zero table lookups. Portable SIMD backends (AVX2, NEON, Armv9
+//! and scalar) use 4-bit nibble lookup tables with `u8_table_lookup` over an 8 KiB Vandermonde
+//! power table.
 
 use commonware_simd::{Operation, Simd, X86V4C, dispatch};
 
@@ -152,34 +152,38 @@ impl<S: Simd> Operation<S> for EncodeAllOp<'_> {
 
     #[inline(always)]
     fn portable(self, simd: S) {
-        // Evaluate each stripe as a Vandermonde linear combination so the scalar coefficient
-        // selects a pair of 16-byte nibble lookup tables reused across all lanes.
+        // Hoist each scalar coefficient's 16-byte nibble tables across all chunks of its stripe.
         let mask_lo = simd.u8_splat(0x0f);
-        let mut chunk_start = 0usize;
-        while chunk_start < self.domain {
-            let take = (self.domain - chunk_start).min(S::U8_LANES);
-            for stripe in 0..self.symbols {
-                let (start, len) = stripe_range(self.symbols, stripe);
-                let coeffs = &self.digest[start..start + len];
-                let mut acc = simd.u8_splat(coeffs[0]);
-                for (j, &c) in coeffs.iter().enumerate().skip(1) {
+        for stripe in 0..self.symbols {
+            let (start, len) = stripe_range(self.symbols, stripe);
+            let coeffs = &self.digest[start..start + len];
+            let stripe_out = &mut self.out[stripe * self.domain..(stripe + 1) * self.domain];
+            stripe_out.fill(coeffs[0]);
+            for (j, &c) in coeffs.iter().enumerate().skip(1) {
+                if c == 0 {
+                    continue;
+                }
+                let lo = simd.u8_table_load(&MUL_LO[c as usize]);
+                let hi = simd.u8_table_load(&MUL_HI[c as usize]);
+                let mut chunk_start = 0usize;
+                while chunk_start < self.domain {
+                    let take = (self.domain - chunk_start).min(S::U8_LANES);
                     let xj = simd.u8_load(&VANDERMONDE[j][chunk_start..]);
-                    let lo = simd.u8_table_load(&MUL_LO[c as usize]);
-                    let hi = simd.u8_table_load(&MUL_HI[c as usize]);
                     let prod = simd.u8_xor(
                         simd.u8_table_lookup(lo, simd.u8_and(xj, mask_lo)),
                         simd.u8_table_lookup(hi, simd.u8_shr::<4>(xj)),
                     );
-                    acc = simd.u8_xor(acc, prod);
-                }
-                let dst = &mut self.out[stripe * self.domain + chunk_start..][..take];
-                if take == S::U8_LANES {
-                    simd.u8_store(acc, dst);
-                } else {
-                    simd.u8_store_partial(acc, dst);
+                    let dst = &mut stripe_out[chunk_start..chunk_start + take];
+                    if take == S::U8_LANES {
+                        let cur = simd.u8_load(dst);
+                        simd.u8_store(simd.u8_xor(cur, prod), dst);
+                    } else {
+                        let cur = simd.u8_load_partial(dst);
+                        simd.u8_store_partial(simd.u8_xor(cur, prod), dst);
+                    }
+                    chunk_start += S::U8_LANES;
                 }
             }
-            chunk_start += S::U8_LANES;
         }
     }
 }
@@ -256,6 +260,19 @@ impl<S: Simd> Operation<S> for EncodePartyOp<'_> {
 
     #[inline(always)]
     fn portable(self, simd: S) {
+        if self.symbols == 1 {
+            // Evaluate the single degree-31 stripe directly with scalar nibble lookups,
+            // avoiding the 1 KiB degree-packing scratch buffer.
+            let lo = &MUL_LO[self.coord as usize];
+            let hi = &MUL_HI[self.coord as usize];
+            let mut acc = 0u8;
+            for &c in self.digest.iter().rev() {
+                acc = (lo[(acc & 0x0f) as usize] ^ hi[(acc >> 4) as usize]) ^ c;
+            }
+            self.out[0] = acc;
+            return;
+        }
+
         // Because coord is fixed for the entire call, load its nibble tables once and advance
         // all stripes in parallel via Horner's method.
         let (rows, k_max) = self.pack_by_degree();
@@ -338,30 +355,14 @@ mod tests {
     impl<S: Simd> Operation<S> for OwnedEncodeAll<'_> {
         type Output = Vec<u8>;
 
-        fn x86_v4c(self, simd: S) -> Vec<u8>
-        where
-            S: X86V4C,
-        {
-            let mut out = vec![0u8; self.symbols * self.domain];
-            EncodeAllOp {
-                digest: self.digest,
-                symbols: self.symbols,
-                domain: self.domain,
-                out: &mut out,
-            }
-            .x86_v4c(simd);
-            out
-        }
-
         fn portable(self, simd: S) -> Vec<u8> {
             let mut out = vec![0u8; self.symbols * self.domain];
-            EncodeAllOp {
+            simd.execute(EncodeAllOp {
                 digest: self.digest,
                 symbols: self.symbols,
                 domain: self.domain,
                 out: &mut out,
-            }
-            .portable(simd);
+            });
             out
         }
     }
@@ -376,30 +377,14 @@ mod tests {
     impl<S: Simd> Operation<S> for OwnedEncodeParty<'_> {
         type Output = Vec<u8>;
 
-        fn x86_v4c(self, simd: S) -> Vec<u8>
-        where
-            S: X86V4C,
-        {
-            let mut out = vec![0u8; self.symbols];
-            EncodePartyOp {
-                digest: self.digest,
-                symbols: self.symbols,
-                coord: self.coord,
-                out: &mut out,
-            }
-            .x86_v4c(simd);
-            out
-        }
-
         fn portable(self, simd: S) -> Vec<u8> {
             let mut out = vec![0u8; self.symbols];
-            EncodePartyOp {
+            simd.execute(EncodePartyOp {
                 digest: self.digest,
                 symbols: self.symbols,
                 coord: self.coord,
                 out: &mut out,
-            }
-            .portable(simd);
+            });
             out
         }
     }

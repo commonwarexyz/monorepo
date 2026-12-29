@@ -14,14 +14,16 @@ use commonware_codec::{
 };
 use commonware_cryptography::{Digest, Hasher, SecretHasher};
 use commonware_cryptography_blake3::{Hasher as Blake3Hasher, keyed_hash as blake3_keyed_hash};
-use commonware_cryptography_keccak::shake256;
+use commonware_cryptography_keccak::{Permute as KeccakPermute, WORDS as KECCAK_WORDS, shake256};
 use commonware_cryptography_sha2::sha256;
 use commonware_formatting::Hex;
+use commonware_simd::{Neon, Operation, Simd, X86V4C, dispatch};
 use commonware_utils::{Array, Span, sequence::FixedBytes};
 use core::{
     fmt::{Debug, Display},
     hash::Hash,
     marker::PhantomData,
+    num::NonZeroUsize,
     ops::Deref,
 };
 use private::HashSuite as _;
@@ -77,9 +79,6 @@ pub enum Error {
     /// The provided symbol slice length did not match the variant's symbol width `V::D`.
     #[error("expected {expected} symbols, got {actual}")]
     InvalidSymbolCount { expected: usize, actual: usize },
-    /// The committee size does not satisfy the Deterministic QUASI soundness bound.
-    #[error("committee size {participants} is too small for {symbols} symbols")]
-    CommitteeTooSmall { participants: u32, symbols: usize },
 }
 
 /// Hash family powering a QUASI instantiation.
@@ -225,13 +224,21 @@ pub(crate) fn encode_positions(d: usize, symbols: &[u8], out: &mut [u16]) {
 pub(crate) mod private {
     use super::{ChainJob, DIGEST_LEN, HashFamily, Variant};
     use crate::simd::chains::MAX_N;
-    use commonware_cryptography::Hasher as _;
+    use commonware_cryptography::{Hasher as _, SecretHasher as _};
+    use zeroize::Zeroizing;
 
     pub trait HashSuite: HashFamily {
         fn hash_n(parts: &[&[u8]], n: usize) -> [u8; MAX_N] {
             let full = Self::Hasher::hash(parts);
             let mut out = [0u8; MAX_N];
             out[..n].copy_from_slice(&full[..n]);
+            out
+        }
+
+        fn hash_secret_n(parts: &[&[u8]], n: usize) -> [u8; MAX_N] {
+            let full = Zeroizing::new(Self::Hasher::hash_secret(parts));
+            let mut out = [0u8; MAX_N];
+            out[..n].copy_from_slice(&full.as_ref()[..n]);
             out
         }
 
@@ -323,20 +330,11 @@ impl private::HashSuite for Sha256 {
             return *digest;
         }
         let key: [u8; 32] = <Self as HashFamily>::Hasher::hash(&[DOMAIN_STRETCH, digest]).into();
-        // Absorb one full 64-byte block so each sequential step executes a single compression.
-        let mut base = sha256::Hasher::new();
-        base.update(&key);
-        base.update(&[0u8; 32]);
-        let mut state = *digest;
-        let mut block = [0u8; 36];
-        for step in 1..steps {
-            block[..4].copy_from_slice(&step.to_le_bytes());
-            block[4..].copy_from_slice(&state);
-            let mut h = base.clone();
-            h.update(&block);
-            state = h.finalize();
-        }
-        state
+        dispatch(Sha256StretchOp {
+            key,
+            digest: *digest,
+            steps,
+        })
     }
 }
 
@@ -365,14 +363,168 @@ impl private::HashSuite for Sha3 {
             return *digest;
         }
         let key: [u8; 32] = <Self as HashFamily>::Hasher::hash(&[DOMAIN_STRETCH, digest]).into();
-        let mut state = *digest;
-        let mut block = [0u8; 36];
-        for step in 1..steps {
-            block[..4].copy_from_slice(&step.to_le_bytes());
-            block[4..].copy_from_slice(&state);
-            state = <Self as HashFamily>::Hasher::hash(&[&key, &block]).into();
+        dispatch(Sha3StretchOp {
+            key,
+            digest: *digest,
+            steps,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Sha256StretchOp {
+    key: [u8; 32],
+    digest: [u8; DIGEST_LEN],
+    steps: u32,
+}
+
+impl Sha256StretchOp {
+    #[inline(always)]
+    fn run_hw<S: Simd>(
+        self,
+        simd: S,
+        compress: impl Fn(&[[S::U32x4; 2]; 1], [[S::U32x4; 4]; 1]) -> [[S::U32x4; 2]; 1],
+    ) -> [u8; DIGEST_LEN] {
+        // Compress the 64-byte key block once so each step runs a single compression.
+        let iv = [
+            simd.u32x4_load(&sha256::IV),
+            simd.u32x4_load(&sha256::IV[4..]),
+        ];
+        let zero = simd.u32x4_load(&[0; 4]);
+        let key_block = [
+            simd.u32x4_load_be(&self.key),
+            simd.u32x4_load_be(&self.key[16..]),
+            zero,
+            zero,
+        ];
+        let mid = compress(&[iv], [key_block])[0];
+
+        let mut block = [0u32; 16];
+        for (dst, bytes) in block[1..9].iter_mut().zip(self.digest.as_chunks::<4>().0) {
+            *dst = u32::from_be_bytes(*bytes);
         }
-        state
+        block[9] = 0x8000_0000;
+        block[15] = ((64 + 36) * 8) as u32;
+
+        for step in 1..self.steps {
+            block[0] = step.swap_bytes();
+            let input = [
+                simd.u32x4_load(&block[0..]),
+                simd.u32x4_load(&block[4..]),
+                simd.u32x4_load(&block[8..]),
+                simd.u32x4_load(&block[12..]),
+            ];
+            let [abcd, efgh] = compress(&[mid], [input])[0];
+            simd.u32x4_store(abcd, &mut block[1..5]);
+            simd.u32x4_store(efgh, &mut block[5..9]);
+        }
+
+        let mut out = [0u8; DIGEST_LEN];
+        for (dst, &word) in out.as_chunks_mut::<4>().0.iter_mut().zip(&block[1..9]) {
+            *dst = word.to_be_bytes();
+        }
+        out
+    }
+}
+
+impl<S: Simd> Operation<S> for Sha256StretchOp {
+    type Output = [u8; DIGEST_LEN];
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S) -> [u8; DIGEST_LEN]
+    where
+        S: X86V4C,
+    {
+        simd.zero_upper();
+        self.run_hw(
+            simd,
+            #[inline(always)]
+            |m, b| sha256::compress_sha_ni(simd, m, b),
+        )
+    }
+
+    #[inline(always)]
+    fn neon(self, simd: S) -> [u8; DIGEST_LEN]
+    where
+        S: Neon,
+    {
+        self.run_hw(
+            simd,
+            #[inline(always)]
+            |m, b| sha256::compress_neon(simd, m, b),
+        )
+    }
+
+    #[inline(always)]
+    fn portable(self, _simd: S) -> [u8; DIGEST_LEN] {
+        let mut key_block = [0u32; 16];
+        for (dst, bytes) in key_block[..8].iter_mut().zip(self.key.as_chunks::<4>().0) {
+            *dst = u32::from_be_bytes(*bytes);
+        }
+        let mid = sha256::compress_scalar(sha256::IV, key_block);
+
+        let mut state = [0u32; 8];
+        for (dst, bytes) in state.iter_mut().zip(self.digest.as_chunks::<4>().0) {
+            *dst = u32::from_be_bytes(*bytes);
+        }
+        let mut block = [0u32; 16];
+        block[9] = 0x8000_0000;
+        block[15] = ((64 + 36) * 8) as u32;
+
+        for step in 1..self.steps {
+            block[0] = step.swap_bytes();
+            block[1..9].copy_from_slice(&state);
+            state = sha256::compress_scalar(mid, block);
+        }
+
+        let mut out = [0u8; DIGEST_LEN];
+        for (dst, &word) in out.as_chunks_mut::<4>().0.iter_mut().zip(&state) {
+            *dst = word.to_be_bytes();
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Sha3StretchOp {
+    key: [u8; 32],
+    digest: [u8; DIGEST_LEN],
+    steps: u32,
+}
+
+impl<S: Simd> Operation<S> for Sha3StretchOp {
+    type Output = [u8; DIGEST_LEN];
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> [u8; DIGEST_LEN] {
+        let mut k = [0u64; 4];
+        for (dst, bytes) in k.iter_mut().zip(self.key.as_chunks::<8>().0) {
+            *dst = u64::from_le_bytes(*bytes);
+        }
+        let mut s = [0u64; 4];
+        for (dst, bytes) in s.iter_mut().zip(self.digest.as_chunks::<8>().0) {
+            *dst = u64::from_le_bytes(*bytes);
+        }
+
+        // Each step absorbs key (32 B) || step_le (4 B) || state (32 B) into a 136-byte rate block.
+        for step in 1..self.steps {
+            let mut a = [0u64; KECCAK_WORDS];
+            a[0..4].copy_from_slice(&k);
+            a[4] = u64::from(step) | (s[0] << 32);
+            a[5] = (s[0] >> 32) | (s[1] << 32);
+            a[6] = (s[1] >> 32) | (s[2] << 32);
+            a[7] = (s[2] >> 32) | (s[3] << 32);
+            a[8] = (s[3] >> 32) | (0x06u64 << 32);
+            a[16] = 1u64 << 63;
+            simd.execute(KeccakPermute(&mut a));
+            s = [a[0], a[1], a[2], a[3]];
+        }
+
+        let mut out = [0u8; DIGEST_LEN];
+        for (dst, &word) in out.as_chunks_mut::<8>().0.iter_mut().zip(&s) {
+            *dst = word.to_le_bytes();
+        }
+        out
     }
 }
 
@@ -426,7 +578,7 @@ define_profile!(
     48
 );
 define_profile!(
-    "Three symbols per signer: 3 data chains + 2 base-256 checksum chains (80-byte signature; sound for n >= 32).",
+    "Three symbols per signer: 3 data chains + 2 base-256 checksum chains (80-byte signature; sound for n >= 29).",
     Q3,
     3,
     5,
@@ -434,7 +586,7 @@ define_profile!(
     80
 );
 define_profile!(
-    "Four symbols per signer: 4 data chains + 2 base-256 checksum chains (96-byte signature; sound for n >= 22).",
+    "Four symbols per signer: 4 data chains + 2 base-256 checksum chains (96-byte signature; sound for n >= 20).",
     Q4,
     4,
     6,
@@ -442,7 +594,7 @@ define_profile!(
     96
 );
 define_profile!(
-    "Six symbols per signer: 6 data chains + 2 base-256 checksum chains (128-byte signature; sound for n >= 16).",
+    "Six symbols per signer: 6 data chains + 2 base-256 checksum chains (128-byte signature; sound for n >= 14).",
     Q6,
     6,
     8,
@@ -450,7 +602,7 @@ define_profile!(
     128
 );
 define_profile!(
-    "Eight symbols per signer: 8 data chains + 2 base-256 checksum chains (160-byte signature; sound for n >= 10).",
+    "Eight symbols per signer: 8 data chains + 2 base-256 checksum chains (160-byte signature; sound for n >= 8).",
     Q8,
     8,
     10,
@@ -494,7 +646,8 @@ impl<H: HashFamily, P: Parameters> QuorumVariant for Quasi<H, P> {
 
     #[inline(always)]
     fn supports_committee_for_slots(participants: u32, _slots: usize) -> bool {
-        rs::is_sound(participants, P::D)
+        // Consensus subjects carry variable proposals, so fixed-statement Q0 (D = 0) is rejected.
+        P::D >= 1 && rs::is_sound(participants, P::D)
     }
 }
 
@@ -517,6 +670,8 @@ impl<H: HashFamily, P: Parameters> engine_private::ConsensusEngine for Quasi<H, 
         2 => 510,
         _ => 128 * (P::D + 1),
     };
+    const MIN_VERIFY_BATCH: NonZeroUsize = NonZeroUsize::new(16usize.div_ceil(P::L)).unwrap();
+    const SUPPORTS_COUNTER_MODE: bool = false;
 
     #[inline]
     fn hash_n(parts: &[&[u8]], n: usize) -> [u8; MAX_N] {
@@ -545,7 +700,7 @@ impl<H: HashFamily, P: Parameters> engine_private::ConsensusEngine for Quasi<H, 
 
     #[inline]
     fn write_parameters<E: EpochConfig>(out: &mut [u8; MAX_PARAM_BYTES]) -> usize {
-        let params = consensus::parameters::<Self, E>();
+        let params = const { consensus::parameters::<Self, E>() };
         out[..params.len()].copy_from_slice(&params);
         params.len()
     }
@@ -606,8 +761,9 @@ impl<H: HashFamily, P: Parameters> engine_private::ConsensusEngine for Quasi<H, 
         counter: u64,
         payload: &[u8; DIGEST_LEN],
         sig: &Self::Sig,
-    ) -> Option<Self::Key> {
+    ) -> Self::Key {
         recover_public_key::<Self>(label, counter, &payload[..P::D], sig)
+            .expect("symbol width matches P::D")
     }
 
     #[inline]
@@ -622,13 +778,13 @@ pub type QuasiBlake3Q0 = Quasi<Blake3, Q0>;
 pub type QuasiBlake3Q1 = Quasi<Blake3, Q1>;
 /// BLAKE3 with `Q2` profile (48-byte signature, `n >= 44`).
 pub type QuasiBlake3Q2 = Quasi<Blake3, Q2>;
-/// BLAKE3 with `Q3` profile (80-byte signature, `n >= 32`).
+/// BLAKE3 with `Q3` profile (80-byte signature, `n >= 29`).
 pub type QuasiBlake3Q3 = Quasi<Blake3, Q3>;
-/// BLAKE3 with `Q4` profile (96-byte signature, `n >= 22`).
+/// BLAKE3 with `Q4` profile (96-byte signature, `n >= 20`).
 pub type QuasiBlake3Q4 = Quasi<Blake3, Q4>;
-/// BLAKE3 with `Q6` profile (128-byte signature, `n >= 16`).
+/// BLAKE3 with `Q6` profile (128-byte signature, `n >= 14`).
 pub type QuasiBlake3Q6 = Quasi<Blake3, Q6>;
-/// BLAKE3 with `Q8` profile (160-byte signature, `n >= 10`).
+/// BLAKE3 with `Q8` profile (160-byte signature, `n >= 8`).
 pub type QuasiBlake3Q8 = Quasi<Blake3, Q8>;
 /// BLAKE3 with `Q16` profile (288-byte signature, `n >= 2`).
 pub type QuasiBlake3Q16 = Quasi<Blake3, Q16>;
@@ -641,13 +797,13 @@ pub type QuasiSha256Q0 = Quasi<Sha256, Q0>;
 pub type QuasiSha256Q1 = Quasi<Sha256, Q1>;
 /// SHA-256 with `Q2` profile (48-byte signature, `n >= 44`).
 pub type QuasiSha256Q2 = Quasi<Sha256, Q2>;
-/// SHA-256 with `Q3` profile (80-byte signature, `n >= 32`).
+/// SHA-256 with `Q3` profile (80-byte signature, `n >= 29`).
 pub type QuasiSha256Q3 = Quasi<Sha256, Q3>;
-/// SHA-256 with `Q4` profile (96-byte signature, `n >= 22`).
+/// SHA-256 with `Q4` profile (96-byte signature, `n >= 20`).
 pub type QuasiSha256Q4 = Quasi<Sha256, Q4>;
-/// SHA-256 with `Q6` profile (128-byte signature, `n >= 16`).
+/// SHA-256 with `Q6` profile (128-byte signature, `n >= 14`).
 pub type QuasiSha256Q6 = Quasi<Sha256, Q6>;
-/// SHA-256 with `Q8` profile (160-byte signature, `n >= 10`).
+/// SHA-256 with `Q8` profile (160-byte signature, `n >= 8`).
 pub type QuasiSha256Q8 = Quasi<Sha256, Q8>;
 /// SHA-256 with `Q16` profile (288-byte signature, `n >= 2`).
 pub type QuasiSha256Q16 = Quasi<Sha256, Q16>;
@@ -660,13 +816,13 @@ pub type QuasiSha3Q0 = Quasi<Sha3, Q0>;
 pub type QuasiSha3Q1 = Quasi<Sha3, Q1>;
 /// SHA3-256 with `Q2` profile (48-byte signature, `n >= 44`).
 pub type QuasiSha3Q2 = Quasi<Sha3, Q2>;
-/// SHA3-256 with `Q3` profile (80-byte signature, `n >= 32`).
+/// SHA3-256 with `Q3` profile (80-byte signature, `n >= 29`).
 pub type QuasiSha3Q3 = Quasi<Sha3, Q3>;
-/// SHA3-256 with `Q4` profile (96-byte signature, `n >= 22`).
+/// SHA3-256 with `Q4` profile (96-byte signature, `n >= 20`).
 pub type QuasiSha3Q4 = Quasi<Sha3, Q4>;
-/// SHA3-256 with `Q6` profile (128-byte signature, `n >= 16`).
+/// SHA3-256 with `Q6` profile (128-byte signature, `n >= 14`).
 pub type QuasiSha3Q6 = Quasi<Sha3, Q6>;
-/// SHA3-256 with `Q8` profile (160-byte signature, `n >= 10`).
+/// SHA3-256 with `Q8` profile (160-byte signature, `n >= 8`).
 pub type QuasiSha3Q8 = Quasi<Sha3, Q8>;
 /// SHA3-256 with `Q16` profile (288-byte signature, `n >= 2`).
 pub type QuasiSha3Q16 = Quasi<Sha3, Q16>;
@@ -729,7 +885,6 @@ pub struct PublicKey<V: Variant> {
 impl<V: Variant> PublicKey<V> {
     /// Returns an all-zero placeholder key used internally when initializing fixed-size buffers.
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn zero() -> Self {
         Self::decode(Copying(&[0u8; MAX_N][..V::N]))
             .expect("zero bytes must match variant public key size")
@@ -952,6 +1107,10 @@ impl<V: Variant> PreparedKey<V> {
 
     /// Computes `count` consecutive public keys starting at `start_counter`, pooling all
     /// `count * V::L` chains into a single SIMD batch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `start_counter + count - 1` overflows `u64` or `count * V::L` overflows `usize`.
     pub fn public_keys_batch(
         seed: &[u8; SEED_LEN],
         label: Label,
@@ -961,9 +1120,13 @@ impl<V: Variant> PreparedKey<V> {
         if count == 0 {
             return Vec::new();
         }
+        start_counter
+            .checked_add((count - 1) as u64)
+            .expect("key counter overflow");
         let n = V::N;
         let l = V::L;
-        let mut jobs = Vec::with_capacity(count * l);
+        let total_jobs = count.checked_mul(l).expect("batch size overflow");
+        let mut jobs = Vec::with_capacity(total_jobs);
         let mut starts = [[0u8; MAX_N]; MAX_L];
         for k in 0..count {
             let counter = start_counter + k as u64;
@@ -1248,6 +1411,7 @@ pub fn verify_batch<V: Variant>(items: &[BatchItem<'_, V>]) -> Vec<bool> {
 mod tests {
     use super::*;
     use commonware_codec::Encode as _;
+    use commonware_simd::check_dispatch;
     use commonware_utils::TestRng;
     use rand_core::Rng as _;
     use rstest::rstest;
@@ -1427,6 +1591,86 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn stretch_digest_matches_reference_across_all_backends() {
+        let digest = [0x5Au8; DIGEST_LEN];
+        let steps = 37u32;
+
+        // SHA-256 reference: absorb 64-byte padded key block, then hash step_le || state.
+        let sha256_key: [u8; 32] =
+            <Sha256 as HashFamily>::Hasher::hash(&[DOMAIN_STRETCH, &digest]).into();
+        let mut base = sha256::Hasher::new();
+        base.update(&sha256_key);
+        base.update(&[0u8; 32]);
+        let mut expected_sha256 = digest;
+        let mut block = [0u8; 36];
+        for step in 1..steps {
+            block[..4].copy_from_slice(&step.to_le_bytes());
+            block[4..].copy_from_slice(&expected_sha256);
+            let mut h = base.clone();
+            h.update(&block);
+            expected_sha256 = h.finalize();
+        }
+        let got_sha256 = check_dispatch(Sha256StretchOp {
+            key: sha256_key,
+            digest,
+            steps,
+        });
+        assert_eq!(got_sha256, expected_sha256);
+        assert_eq!(Sha256::stretch_digest(&digest, steps), expected_sha256);
+        assert_eq!(Sha256::stretch_digest(&digest, 1), digest);
+
+        // SHA3-256 reference: hash(key || step_le || state).
+        let sha3_key: [u8; 32] =
+            <Sha3 as HashFamily>::Hasher::hash(&[DOMAIN_STRETCH, &digest]).into();
+        let mut expected_sha3 = digest;
+        for step in 1..steps {
+            block[..4].copy_from_slice(&step.to_le_bytes());
+            block[4..].copy_from_slice(&expected_sha3);
+            expected_sha3 = <Sha3 as HashFamily>::Hasher::hash(&[&sha3_key, &block]).into();
+        }
+        let got_sha3 = check_dispatch(Sha3StretchOp {
+            key: sha3_key,
+            digest,
+            steps,
+        });
+        assert_eq!(got_sha3, expected_sha3);
+        assert_eq!(Sha3::stretch_digest(&digest, steps), expected_sha3);
+        assert_eq!(Sha3::stretch_digest(&digest, 1), digest);
+    }
+
+    #[test]
+    fn public_keys_batch_counter_bounds() {
+        let seed = [0x22u8; SEED_LEN];
+        let label = [0x33u8; LABEL_LEN];
+        assert!(
+            PreparedKey::<QuasiBlake3Q1>::public_keys_batch(&seed, label, u64::MAX, 0).is_empty()
+        );
+        assert_eq!(
+            PreparedKey::<QuasiBlake3Q1>::public_keys_batch(&seed, label, u64::MAX, 1),
+            vec![PreparedKey::<QuasiBlake3Q1>::public_key_only(
+                &seed,
+                label,
+                u64::MAX
+            )]
+        );
+        assert_eq!(
+            PreparedKey::<QuasiBlake3Q1>::public_keys_batch(&seed, label, u64::MAX - 1, 2),
+            vec![
+                PreparedKey::<QuasiBlake3Q1>::public_key_only(&seed, label, u64::MAX - 1),
+                PreparedKey::<QuasiBlake3Q1>::public_key_only(&seed, label, u64::MAX),
+            ]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "key counter overflow")]
+    fn public_keys_batch_panics_on_counter_overflow() {
+        let seed = [0x22u8; SEED_LEN];
+        let label = [0x33u8; LABEL_LEN];
+        let _ = PreparedKey::<QuasiBlake3Q1>::public_keys_batch(&seed, label, u64::MAX, 2);
     }
 
     #[cfg(feature = "arbitrary")]
