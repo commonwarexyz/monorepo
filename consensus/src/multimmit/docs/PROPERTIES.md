@@ -327,7 +327,7 @@ before accepting state. Rejected input creates no durable decision.
 - `multimmit::scheme::tests::batch::batched_verdicts_match_for_every_artifact_kind_for_both_variants`
 - `multimmit::storage::journal::tests::oversized_record_is_rejected`
 - `multimmit::storage::journal::tests::recovery_rejects_complete_invalid_tail_record`
-- `multimmit::storage::snapshot::tests::checksum_mismatch_recovers_previous_snapshot`
+- `multimmit::storage::snapshot::tests::checksum_mismatch_recovers_current_snapshot`
 
 **Integration tests**
 
@@ -459,7 +459,7 @@ generation before releasing recovered work.
 
 The core pauses new writes and drains the staged prefix before taking a snapshot. This
 guarantees a cut even under continuous load. The journal retains all records above the cut.
-Pruning waits until the replacement checkpoint is durable.
+Pruning waits until both copies of the replacement checkpoint are durable.
 
 **Focused tests**
 
@@ -468,6 +468,10 @@ Pruning waits until the replacement checkpoint is durable.
 - `multimmit::storage::journal::tests::rolled_sections_prune_behind_a_checkpoint`
 - `multimmit::machine::tests::proposal::a_proposal_on_another_vqc_than_the_exit_leaves_a_restorable_checkpoint`
 - `multimmit::storage::snapshot::tests::crash_during_replacement_recovers_old_then_completed_replacement_recovers_new`
+- `multimmit::storage::snapshot::tests::crash_during_second_copy_recovers_replacement_and_open_restores_redundancy`
+- `multimmit::storage::recovery::tests::checkpoint_bit_flip_after_prune_preserves_latest_checkpoint_and_heals_mirror`
+- `multimmit::storage::recovery::tests::recovery_mirrors_interrupted_second_copy_before_pruning`
+- `multimmit::storage::recovery::tests::recovery_fails_closed_when_surviving_copy_flips_after_interrupted_mirror`
 
 **Integration tests**
 

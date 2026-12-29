@@ -1079,6 +1079,105 @@ mod tests {
     }
 
     #[test_traced]
+    fn test_init_resets_invalid_copy_to_stub_until_sync() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = Config {
+                partition: "test".into(),
+                codec_config: ((0..).into(), ()),
+            };
+            let mut metadata =
+                Metadata::<_, U64, Vec<u8>>::init(context.child("first"), cfg.clone())
+                    .await
+                    .unwrap();
+            let key = U64::new(42);
+            let first = b"hello".to_vec();
+            let second = b"world".to_vec();
+            metadata.put(key.clone(), first.clone());
+            metadata = metadata.sync().await.unwrap();
+            metadata.put(key.clone(), second);
+            metadata.sync().await.unwrap();
+
+            // Corrupt one byte of the newer copy, reopen to recover the older copy, and verify
+            // that init durably truncated the invalid copy to a 1-byte stub so its payload cannot
+            // be restored into a valid generation.
+            let (blob, _) = context.open("test", b"left").await.unwrap();
+            let orig = blob
+                .read_at(0, 1, ReadOptions::default())
+                .await
+                .unwrap()
+                .coalesce()
+                .as_ref()[0];
+            blob.write_at(0, vec![orig ^ 0x01], WriteOptions::SYNC)
+                .await
+                .unwrap();
+            drop(blob);
+
+            let metadata = Metadata::<_, U64, Vec<u8>>::init(context.child("second"), cfg.clone())
+                .await
+                .unwrap();
+            assert_eq!(metadata.get(&key).unwrap(), &first);
+            drop(metadata);
+
+            let (blob, len) = context.open("test", b"left").await.unwrap();
+            assert_eq!(len, 1);
+            blob.write_at(0, vec![orig], WriteOptions::SYNC)
+                .await
+                .unwrap();
+            drop(blob);
+
+            let metadata = Metadata::<_, U64, Vec<u8>>::init(context.child("third"), cfg.clone())
+                .await
+                .unwrap();
+            assert_eq!(metadata.get(&key).unwrap(), &first);
+            drop(metadata);
+
+            // Corrupting the surviving copy before a sync repairs the stub must fail closed with
+            // corruption instead of treating the stub as an empty store.
+            let (blob, _) = context.open("test", b"right").await.unwrap();
+            let right_byte = blob
+                .read_at(0, 1, ReadOptions::default())
+                .await
+                .unwrap()
+                .coalesce()
+                .as_ref()[0];
+            blob.write_at(0, vec![right_byte ^ 0x01], WriteOptions::SYNC)
+                .await
+                .unwrap();
+            drop(blob);
+
+            let result =
+                Metadata::<_, U64, Vec<u8>>::init(context.child("fourth"), cfg.clone()).await;
+            assert!(matches!(result, Err(Error::Corruption(_))));
+
+            // Restoring the surviving copy and syncing repairs the stub copy cleanly.
+            let (blob, _) = context.open("test", b"right").await.unwrap();
+            blob.write_at(0, vec![right_byte], WriteOptions::SYNC)
+                .await
+                .unwrap();
+            drop(blob);
+
+            let metadata = Metadata::<_, U64, Vec<u8>>::init(context.child("fifth"), cfg.clone())
+                .await
+                .unwrap();
+            metadata.sync().await.unwrap();
+
+            // Corrupting the original copy now recovers from the repaired stub copy.
+            let (blob, _) = context.open("test", b"right").await.unwrap();
+            blob.write_at(0, vec![right_byte ^ 0x01], WriteOptions::SYNC)
+                .await
+                .unwrap();
+            drop(blob);
+
+            let metadata = Metadata::<_, U64, Vec<u8>>::init(context.child("sixth"), cfg)
+                .await
+                .unwrap();
+            assert_eq!(metadata.get(&key).unwrap(), &first);
+            metadata.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
     fn test_recover_corrupted_both() {
         // Initialize the deterministic context
         let executor = deterministic::Runner::default();

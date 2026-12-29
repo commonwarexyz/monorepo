@@ -1,10 +1,12 @@
 //! Durable machine snapshots, stored outside the safety journal.
 //!
-//! The store holds one acknowledged machine [`Snapshot`] and swaps it atomically in a
-//! [`Metadata`] store. A write lands in the older of two blobs and replaces the newer only once
-//! synced, so a crash mid-write recovers the previous complete snapshot. The snapshot grows with
-//! the committee, so keeping it out of the journal frees its size from the journal's per-record
-//! bounds.
+//! The store holds one acknowledged machine [`Snapshot`] in a two-copy [`Metadata`] store.
+//! [`SnapshotStore::store`] writes the replacement to the older blob first and then mirrors it to
+//! the second blob once synced. A crash during the first write leaves the previous snapshot intact
+//! while the journal still covers the gap. Once both copies are synced, the caller may prune the
+//! covered journal sections without a single-copy checksum mismatch rolling back to an older
+//! checkpoint. The snapshot grows with the committee, so keeping it out of the journal frees its
+//! size from the journal's per-record bounds.
 
 use crate::{
     multimmit::{
@@ -46,6 +48,10 @@ where
     D: Digest,
 {
     /// Opens the store and returns the newest durable snapshot, if any.
+    ///
+    /// When a snapshot is present, this mirrors it into the other backing copy before returning so
+    /// an interrupted second write of [`Self::store`] or a single-copy checksum fallback cannot
+    /// leave a stale or damaged backup copy behind a pruned journal.
     pub async fn open(
         context: E,
         partition: String,
@@ -69,24 +75,32 @@ where
                 actual: snapshot.epoch(),
             });
         }
+        let inner = if snapshot.is_some() {
+            inner.sync().await?
+        } else {
+            inner
+        };
         Ok((Self { inner }, snapshot))
     }
 
-    /// Durably replaces the newest snapshot.
+    /// Durably replaces the newest snapshot in both backing copies.
     ///
-    /// Completes once the swap is synced. Callers off the hot path may run it on a task and
-    /// reclaim the store from the handle.
+    /// Writes the replacement to the older blob first, then mirrors it to the other blob once
+    /// synced. Callers off the hot path may run it on a task and reclaim the store from the
+    /// handle.
     pub async fn store(self, snapshot: Snapshot<S, D>) -> Result<Self, SnapshotError> {
         let inner = self
             .inner
             .put_sync(U64::new(SNAPSHOT_KEY), snapshot)
+            .await?
+            .sync()
             .await?;
         Ok(Self { inner })
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::multimmit::{
         config::{Profile, Role, Tuning},
@@ -95,8 +109,8 @@ mod tests {
     };
     use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
     use commonware_runtime::{
-        Blob as _, Runner as _, Spawner as _, Storage as _, Supervisor as _, WriteOptions,
-        deterministic,
+        Blob as _, ReadOptions, Runner as _, Spawner as _, Storage as _, Supervisor as _,
+        WriteOptions, deterministic,
         mocks::{
             DeferredSync, DelayedSyncContext, PendingSyncs, WriteFaultContext, WriteFaults,
             next_pending_sync,
@@ -252,41 +266,175 @@ mod tests {
         });
     }
 
-    #[test]
-    fn checksum_mismatch_recovers_previous_snapshot() {
-        let fixture = fixture();
-        deterministic::Runner::default().start(|context| async move {
-            let (store, _) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
-                context.child("open"),
-                PARTITION.into(),
-                fixture.codec,
-                fixture.epoch,
-            )
+    /// Flips one byte in `blob` of `partition` and syncs it to disk.
+    pub(crate) async fn flip_byte(context: &deterministic::Context, partition: &str, blob: &[u8]) {
+        let (handle, len) = context.open(partition, blob).await.unwrap();
+        assert!(len > 0, "target metadata blob must not be empty");
+        let byte = handle
+            .read_at(0, 1, ReadOptions::default())
+            .await
+            .unwrap()
+            .coalesce()
+            .as_ref()[0];
+        handle
+            .write_at(0, vec![byte ^ 0x01], WriteOptions::SYNC)
             .await
             .unwrap();
-            let store = store.store(fixture.first.clone()).await.unwrap();
-            let store = store.store(fixture.replacement).await.unwrap();
-            drop(store);
+    }
 
-            // Corrupt the blob that holds the replacement.
-            let (current, _) = context.open(PARTITION, b"left").await.unwrap();
-            current
-                .write_at(0, b"malformed".to_vec(), WriteOptions::SYNC)
+    #[test]
+    fn checksum_mismatch_recovers_current_snapshot() {
+        let fixture = fixture();
+        for name in ["left", "right"] {
+            let damaged = name.as_bytes();
+            let first = fixture.first.clone();
+            let replacement = fixture.replacement.clone();
+            let codec = fixture.codec;
+            let epoch = fixture.epoch;
+            deterministic::Runner::default().start(|context| async move {
+                // After the first store, corrupting either copy still recovers that snapshot
+                // instead of falling back to an empty store.
+                let first_partition = format!("{PARTITION}-first-{name}");
+                let (store, _) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
+                    context.child("open_first"),
+                    first_partition.clone(),
+                    codec,
+                    epoch,
+                )
                 .await
                 .unwrap();
-            drop(current);
+                drop(store.store(first.clone()).await.unwrap());
+                flip_byte(&context, &first_partition, damaged).await;
 
-            let (store, snapshot) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
-                context.child("reopen"),
-                PARTITION.into(),
-                fixture.codec,
-                fixture.epoch,
-            )
-            .await
-            .unwrap();
-            assert_eq!(snapshot, Some(fixture.first.clone()));
-            assert_eq!(covered(&store), fixture.first.cursor());
-        });
+                let (store, snapshot) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
+                    context.child("reopen_first"),
+                    first_partition,
+                    codec,
+                    epoch,
+                )
+                .await
+                .unwrap();
+                assert_eq!(snapshot, Some(first.clone()));
+                assert_eq!(covered(&store), first.cursor());
+
+                // After replacing a snapshot, corrupting either copy still recovers the
+                // replacement instead of rolling back to the previous snapshot.
+                let replace_partition = format!("{PARTITION}-replace-{name}");
+                let (store, _) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
+                    context.child("open_replace"),
+                    replace_partition.clone(),
+                    codec,
+                    epoch,
+                )
+                .await
+                .unwrap();
+                let store = store.store(first).await.unwrap();
+                drop(store.store(replacement.clone()).await.unwrap());
+                flip_byte(&context, &replace_partition, damaged).await;
+
+                let (store, snapshot) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
+                    context.child("reopen_replace"),
+                    replace_partition.clone(),
+                    codec,
+                    epoch,
+                )
+                .await
+                .unwrap();
+                assert_eq!(snapshot, Some(replacement.clone()));
+                assert_eq!(covered(&store), replacement.cursor());
+                drop(store);
+
+                // `open` above healed the damaged copy, so flipping both copies now corrupts both
+                // and fails closed with a storage corruption error.
+                flip_byte(&context, &replace_partition, b"left").await;
+                flip_byte(&context, &replace_partition, b"right").await;
+                let result = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
+                    context.child("reopen_both_corrupt"),
+                    replace_partition,
+                    codec,
+                    epoch,
+                )
+                .await;
+                assert!(matches!(
+                    result,
+                    Err(SnapshotError::Storage(MetadataError::Corruption(_)))
+                ));
+            });
+        }
+    }
+
+    #[test]
+    fn crash_during_second_copy_recovers_replacement_and_open_restores_redundancy() {
+        let fixture = fixture();
+        for name in ["left", "right"] {
+            let damaged = name.as_bytes();
+            let epoch = fixture.epoch;
+            let codec = fixture.codec;
+            let first = fixture.first.clone();
+            let replacement = fixture.replacement.clone();
+            deterministic::Runner::default().start(|context| async move {
+                let partition = format!("{PARTITION}-second-copy-{name}");
+                let pending = PendingSyncs::default();
+                let faults = WriteFaults::default();
+                let storage = WriteFaultContext {
+                    inner: DelayedSyncContext {
+                        inner: context.child("open"),
+                        pending: pending.clone(),
+                    },
+                    faults: faults.clone(),
+                };
+                let (store, _) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
+                    storage,
+                    partition.clone(),
+                    codec,
+                    epoch,
+                )
+                .await
+                .unwrap();
+                let store = store.store(first).await.unwrap();
+
+                // Let the first replacement copy sync, then fail the second copy's write so the
+                // older copy still holds the previous snapshot.
+                pending.arm();
+                let DeferredSync { release, blocked } = next_pending_sync(&pending);
+                let swap_replacement = replacement.clone();
+                let swap = context
+                    .child("swap")
+                    .spawn(move |_| async move { store.store(swap_replacement).await });
+                blocked.await.unwrap();
+                faults.arm();
+                release.send(Ok(())).unwrap();
+                assert!(matches!(
+                    swap.await.unwrap(),
+                    Err(SnapshotError::Storage(_))
+                ));
+
+                // Reopening recovers the synced replacement and mirrors it into the other copy so
+                // a later single-copy bit flip still recovers the replacement.
+                let (store, snapshot) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
+                    context.child("recover"),
+                    partition.clone(),
+                    codec,
+                    epoch,
+                )
+                .await
+                .unwrap();
+                assert_eq!(snapshot, Some(replacement.clone()));
+                drop(store);
+
+                flip_byte(&context, &partition, damaged).await;
+                let (store, snapshot) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
+                    context.child("reopen_after_flip"),
+                    partition,
+                    codec,
+                    epoch,
+                )
+                .await
+                .unwrap();
+                assert_eq!(snapshot, Some(replacement.clone()));
+                assert_eq!(covered(&store), replacement.cursor());
+            });
+        }
     }
 
     #[test]

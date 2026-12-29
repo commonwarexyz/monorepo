@@ -14,6 +14,12 @@ use tracing::{debug, warn};
 /// The names of the two blobs that store metadata.
 const BLOB_NAMES: [&[u8]; 2] = [b"left", b"right"];
 
+/// Byte length left on an invalid copy during [Metadata::init].
+///
+/// Short enough to fail the minimum version-plus-checksum length check on reopen while discarding
+/// all bytes beyond the first so a torn generation cannot be reconstituted.
+const INVALID_STUB_LEN: u64 = 1;
+
 /// Information about a value in a [Wrapper].
 struct Info {
     start: usize,
@@ -101,28 +107,48 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
         let (left_blob, left_len) = context.open(&cfg.partition, BLOB_NAMES[0]).await?;
         let (right_blob, right_len) = context.open(&cfg.partition, BLOB_NAMES[1]).await?;
 
-        // Find latest blob (the one with the higher version). Syncs alternate copies
-        // and drain the previous sync first, so at most one copy is ever mid-write: both copies
-        // failing validation is corruption, and adopting a fresh store would mask it.
+        // Find latest blob (the one with the higher version). Syncs alternate copies and drain the
+        // previous sync first, so at most one copy is ever mid-write: both copies failing
+        // validation is corruption, and adopting a fresh store would mask it. Keep the valid copy
+        // as `cursor` so the next sync overwrites the reset stub copy first.
         let left = Self::load(&cfg.codec_config, 0, left_blob, left_len).await?;
         let right = Self::load(&cfg.codec_config, 1, right_blob, right_len).await?;
-        if matches!((&left, &right), (Loaded::Invalid(_), Loaded::Invalid(_))) {
-            return Err(Error::Corruption(
-                "both metadata copies failed validation".into(),
-            ));
-        }
-        let (left_map, left_wrapper) = Self::normalize(left).await?;
-        let (right_map, right_wrapper) = Self::normalize(right).await?;
-
-        // Choose latest blob
-        let mut map = left_map;
-        let mut cursor = 0;
-        let mut version = left_wrapper.version;
-        if right_wrapper.version > left_wrapper.version {
-            cursor = 1;
-            map = right_map;
-            version = right_wrapper.version;
-        }
+        let (cursor, version, map, left_wrapper, right_wrapper) = match (left, right) {
+            (Loaded::Invalid(_), Loaded::Invalid(_)) => {
+                return Err(Error::Corruption(
+                    "both metadata copies failed validation".into(),
+                ));
+            }
+            (Loaded::Valid(left_map, left_wrapper), Loaded::Invalid(right_blob)) => {
+                let version = left_wrapper.version;
+                let right_wrapper = Self::reset_invalid(right_blob).await?;
+                (0, version, left_map, left_wrapper, right_wrapper)
+            }
+            (Loaded::Invalid(left_blob), Loaded::Valid(right_map, right_wrapper)) => {
+                let version = right_wrapper.version;
+                let left_wrapper = Self::reset_invalid(left_blob).await?;
+                (1, version, right_map, left_wrapper, right_wrapper)
+            }
+            (Loaded::Valid(left_map, left_wrapper), Loaded::Valid(right_map, right_wrapper)) => {
+                if right_wrapper.version > left_wrapper.version {
+                    (
+                        1,
+                        right_wrapper.version,
+                        right_map,
+                        left_wrapper,
+                        right_wrapper,
+                    )
+                } else {
+                    (
+                        0,
+                        left_wrapper.version,
+                        left_map,
+                        left_wrapper,
+                        right_wrapper,
+                    )
+                }
+            }
+        };
         let next_version = version.checked_add(1).expect("version overflow");
 
         // Create metrics
@@ -229,18 +255,14 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
         ))
     }
 
-    /// Adopt a valid copy, or durably reset the one copy a crash left mid-write.
-    async fn normalize(
-        copy: Loaded<E::Blob, K, V>,
-    ) -> Result<(BTreeMap<K, V>, Wrapper<E::Blob, K>), Error> {
-        match copy {
-            Loaded::Valid(map, wrapper) => Ok((map, wrapper)),
-            Loaded::Invalid(blob) => {
-                blob.resize(0).await?;
-                blob.sync().await?;
-                Ok((BTreeMap::new(), Wrapper::empty(blob)))
-            }
-        }
+    /// Durably reduces an invalid copy to a non-empty stub that still fails validation on reopen.
+    ///
+    /// Every valid rewrite is at least 12 bytes, so the stub never needs a shrinking resize and
+    /// retains no payload pages from an incomplete write.
+    async fn reset_invalid(blob: E::Blob) -> Result<Wrapper<E::Blob, K>, Error> {
+        blob.resize(INVALID_STUB_LEN).await?;
+        blob.sync().await?;
+        Ok(Wrapper::empty(blob))
     }
 
     /// See [Metadata::get].
@@ -708,6 +730,10 @@ impl<E: Context, K: Span, V: Codec> Metadata<E, K, V> {
     }
 
     /// Atomically commit the current state of [Metadata].
+    ///
+    /// Writes to the older of the two backing copies when it has pending changes, and is a no-op
+    /// once both copies already hold the latest state. Calling sync a second time after a
+    /// mutation, or once after [Self::init], brings both copies up to date.
     pub async fn sync(mut self) -> Result<Self, Error> {
         self.0.sync().await?;
         Ok(self)
