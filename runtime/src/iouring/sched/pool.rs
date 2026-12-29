@@ -56,15 +56,15 @@
 //! It reads the clock now and then to time each batch of its polls, and after
 //! each of those readings [`Shift::pace`] scales the picks between forced ones
 //! by the rate of the batch's polls so far, so that forced picks come about
-//! [`GLOBAL_CHECK`] apart. Their distance shrinks at once, grows at most to
-//! twice the batch's polls, and is never below [`MIN_SPAN`] picks, so the run
-//! queue keeps every other pick. A pick itself reads no clock, and time outside
-//! the batches, such as an idle wait, does not read as long polls. Other picks
-//! try the local queue first. An empty local queue prompts a global take if its
-//! mirror is nonzero, and an empty global take falls back to the local queue. A
-//! global take appends a batch only when the run queue has room below half
-//! full. A worker whose run queue stays at least half full can take at most one
-//! global runnable per forced pick.
+//! [`GLOBAL_CHECK`] apart. Their distance shrinks at once. It grows, at most
+//! doubling at each reading, only from the next forced pick, and is never below
+//! [`MIN_SPAN`] picks, so the run queue keeps every other pick. A pick itself
+//! reads no clock, and time outside the batches, such as an idle wait, does not
+//! read as long polls. Other picks try the local queue first. An empty local
+//! queue prompts a global take if its mirror is nonzero, and an empty global
+//! take falls back to the local queue. A global take appends a batch only when
+//! the run queue has room below half full. A worker whose run queue stays at
+//! least half full can take at most one global runnable per forced pick.
 //!
 //! [global queue interval]: crate::iouring::Config::with_global_queue_interval
 //!
@@ -673,9 +673,11 @@ pub struct Shift<'a> {
     /// Configured interval, the most picks between forced global checks. An
     /// empty run queue can trigger an earlier check.
     interval: u32,
-    /// Picks from one forced check to the next. Starts at `interval`, and
-    /// [`Self::pace`] keeps it between [`MIN_SPAN`] and `interval`.
+    /// Length in picks of the running countdown to the next forced check.
     span: u32,
+    /// Length of the countdowns after it. Starts at `interval`, and
+    /// [`Self::pace`] keeps it between [`MIN_SPAN`] and `interval`.
+    next: u32,
 }
 
 impl<'a> Shift<'a> {
@@ -688,6 +690,7 @@ impl<'a> Shift<'a> {
             until_global: interval,
             interval,
             span: interval,
+            next: interval,
         }
     }
 
@@ -704,7 +707,8 @@ impl<'a> Shift<'a> {
         // a division off this path.
         self.until_global -= 1;
         if self.until_global == 0 {
-            self.until_global = self.span;
+            self.span = self.next;
+            self.until_global = self.next;
             if self.pool.has_global() {
                 return Pick::Global;
             }
@@ -724,13 +728,15 @@ impl<'a> Shift<'a> {
     /// that rate. `polled` must be nonzero. The caller may pass every reading
     /// it takes of a batch.
     ///
-    /// The span shrinks at once and stays between [`MIN_SPAN`] and the
-    /// configured interval. It grows at most to twice `polled`, so the few
-    /// short polls that may start a batch do not undo a span that long polls
-    /// cut, while a longer run of short polls restores the interval. An
-    /// interval of [`MIN_SPAN`] or less is never paced.
+    /// The span stays between [`MIN_SPAN`] and the configured interval. A
+    /// shorter one cuts the running countdown at once. A longer one, at most
+    /// twice the last, starts with the next countdown, so the short polls that
+    /// may start a batch do not put off a forced pick that long polls brought
+    /// forward, while a few readings of short polls restore the interval
+    /// however short the batches are. An interval of [`MIN_SPAN`] or less is
+    /// never paced.
     ///
-    /// The countdown keeps the picks made since the last forced one. If they
+    /// A cut countdown keeps the picks made since the last forced one. If they
     /// already reach the new span, the next pick is forced. Repeated readings
     /// therefore do not add up, and no reading brings two forced picks closer
     /// than [`MIN_SPAN`].
@@ -747,12 +753,14 @@ impl<'a> Shift<'a> {
             .saturating_mul(GLOBAL_CHECK_NANOS)
             .saturating_add(elapsed / 2)
             / elapsed;
-        let most = polls.saturating_mul(2).max(self.span.into());
-        let span = rate.min(most).clamp(MIN_SPAN.into(), self.interval.into()) as u32;
+        let most = u64::from(self.next) * 2;
+        self.next = rate.min(most).clamp(MIN_SPAN.into(), self.interval.into()) as u32;
 
-        let done = self.span - self.until_global;
-        self.span = span;
-        self.until_global = span.saturating_sub(done).max(1);
+        if self.next < self.span {
+            let done = self.span - self.until_global;
+            self.span = self.next;
+            self.until_global = self.next.saturating_sub(done).max(1);
+        }
     }
 
     /// Return the oldest global runnable and append the rest of its capped
@@ -1294,10 +1302,9 @@ pub mod tests {
     }
 
     /// Pacing scales the span so that forced picks come about [`GLOBAL_CHECK`]
-    /// apart at the rate of a batch's polls: it shrinks at once after long
-    /// polls, grows at most to twice the batch's polls however often the batch
-    /// reads the clock, and stays between [`MIN_SPAN`] and the interval. An
-    /// interval of [`MIN_SPAN`] or less is never paced.
+    /// apart at the rate of a batch's polls: it shrinks after long polls, at
+    /// most doubles at each reading, and stays between [`MIN_SPAN`] and the
+    /// interval. An interval of [`MIN_SPAN`] or less is never paced.
     #[test]
     fn test_pace_scales_the_span_by_the_rate_of_polls() {
         let pool = pool(2);
@@ -1305,7 +1312,7 @@ pub mod tests {
         let mut shift = Shift::new(&pool, 31);
         let mut pace = |polled, elapsed| {
             shift.pace(polled, elapsed);
-            shift.span
+            shift.next
         };
 
         // One poll of 25 us gives eight picks for 200 us, and polls of at least
@@ -1314,25 +1321,16 @@ pub mod tests {
         assert_eq!(pace(1, us(100)), MIN_SPAN);
         assert_eq!(pace(1, Duration::MAX), MIN_SPAN);
 
-        // Polls of 25 us again: the span grows with the batch, up to the rate.
-        for (polled, span) in [(1, 2), (3, 6), (9, 8), (25, 8)] {
+        // Polls of 25 us again: the span doubles up to the rate.
+        for (polled, span) in [(1, 4), (3, 8), (9, 8), (25, 8)] {
             assert_eq!(pace(polled, us(25) * polled as u32), span);
         }
 
         // Polls too short to measure restore the interval and go no further.
         assert_eq!(pace(1, us(200)), MIN_SPAN);
-        for (polled, span) in [(1, 2), (3, 6), (9, 18), (25, 31), (41, 31)] {
+        for (polled, span) in [(1, 4), (3, 8), (9, 16), (25, 31), (41, 31)] {
             assert_eq!(pace(polled, Duration::ZERO), span);
         }
-
-        // Reading the clock after every poll grows the span no faster.
-        assert_eq!(pace(1, us(200)), MIN_SPAN);
-        for polled in 1..=9 {
-            assert_eq!(pace(polled, us(1)), 2 * polled as u32);
-        }
-
-        // The first short polls of later batches keep what the span reached.
-        assert_eq!(pace(1, us(1)), 18);
 
         // Intervals too short to pace stay as configured.
         for interval in 1..=MIN_SPAN {
@@ -1344,10 +1342,27 @@ pub mod tests {
         }
     }
 
+    /// A span that long polls cut doubles at each reading of short polls, so
+    /// batches of one poll each restore the interval, even one above twice a
+    /// full batch's polls.
+    #[test]
+    fn test_pace_recovers_over_batches_of_one_poll() {
+        let pool = pool(2);
+        let mut shift = Shift::new(&pool, 256);
+        shift.pace(1, Duration::from_millis(1));
+        assert_eq!(shift.next, MIN_SPAN);
+
+        for next in [4, 8, 16, 32, 64, 128, 256] {
+            shift.pace(1, Duration::ZERO);
+            assert_eq!(shift.next, next);
+        }
+    }
+
     /// Pacing keeps the picks made since the last forced one, so readings that
     /// repeat do not add up, and a span cut to those picks or fewer forces the
     /// next pick. A reading right after a forced pick still leaves the run
-    /// queue a pick before the next.
+    /// queue a pick before the next. A longer span leaves the running countdown
+    /// and starts with the next.
     #[test]
     fn test_pace_keeps_the_picks_made_since_the_last_forced_one() {
         let pool = pool(2);
@@ -1364,9 +1379,17 @@ pub mod tests {
             assert_eq!((shift.span, shift.until_global), (8, 3));
         }
 
-        // Short polls grow the span and count the same five picks.
+        // Short polls lengthen the countdowns after this one, which runs out
+        // as before.
         shift.pace(25, us(25));
-        assert_eq!((shift.span, shift.until_global), (31, 26));
+        assert_eq!((shift.next, shift.until_global), (16, 3));
+        for _ in 0..3 {
+            assert!(matches!(shift.step(|| None), Pick::Empty));
+        }
+        assert_eq!((shift.span, shift.until_global), (16, 16));
+        for _ in 0..5 {
+            assert!(matches!(shift.step(|| None), Pick::Empty));
+        }
 
         // Long polls cut the span below the picks made, so the next pick is
         // forced. With readings after each poll, every other one is from then
