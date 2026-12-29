@@ -3807,6 +3807,24 @@ pub(super) mod tests {
         let results = db.get_many(&[&key, &k_missing, &key, &key]).await.unwrap();
         assert_eq!(results, vec![Some(value), None, Some(value), Some(value)]);
 
+        // Retire the original key while its position still shares a crowded bucket.
+        let mut batch = db.new_batch();
+        let mut live = key;
+        for i in 2..=42 {
+            live.0[31] = i;
+            batch = batch.set(live, live);
+        }
+        let batch = batch
+            .with_inactivity_floor(Location::new(3))
+            .merkleize(&db)
+            .await
+            .unwrap();
+        let db = db.apply_batch(batch).await.unwrap();
+        assert_eq!(
+            db.get_many(&[live, key, k_missing, live]).await.unwrap(),
+            [Some(live), None, None, Some(live)]
+        );
+
         db.destroy().await.unwrap();
     }
 }

@@ -911,6 +911,23 @@ fn read_op_from_ancestors<F: Family, H: Hasher, U: update::Update, S: Strategy>(
     unreachable!("location {loc} not found in ancestor chain (db_size={db_size})")
 }
 
+/// Equal first locations prove two consecutive probes saw the same bucket.
+/// A different iteration order only loses this shortcut.
+fn extend_bucket<'a, F: Family>(
+    out: &mut Vec<Location<F>>,
+    last: &mut Option<Location<F>>,
+    mut bucket: impl Iterator<Item = &'a Location<F>>,
+) {
+    let Some(&first) = bucket.next() else { return };
+    if last.replace(first) == Some(first) {
+        return;
+    }
+    push_position(out, first);
+    for &pos in bucket {
+        push_position(out, pos);
+    }
+}
+
 /// Read helpers on [`Merkleizer`].
 ///
 /// # Operation-location model
@@ -1144,9 +1161,24 @@ where
         // location per key.
         let mut locations = Vec::with_capacity(mutations.len() * 3 / 2);
         if self.ancestors.is_empty() {
-            db.index.get_many(mutations.keys(), |_, loc| {
-                push_position(&mut locations, *loc)
+            // Keep batched index probes for mutations that fit the initial buffer.
+            let mut crowded = false;
+            db.index.get_many(mutations.keys(), |_, &loc| {
+                if locations.len() == locations.capacity() {
+                    crowded = true;
+                } else {
+                    locations.push(loc);
+                }
             });
+
+            // Sorted mutations can visit a crowded bucket many times in a row.
+            if crowded {
+                locations.clear();
+                let mut last = None;
+                for key in mutations.keys() {
+                    extend_bucket(&mut locations, &mut last, db.index.get(key.as_ref()));
+                }
+            }
         } else {
             // Keys whose committed locations still matter, each with the one location (if any) to
             // leave out of its own, probed together below.
@@ -2643,6 +2675,7 @@ where
         // Look up prev_translated_key for created/deleted keys, including staged deletes. The
         // bucket before a key usually holds one location.
         let mut prev_locations = Vec::with_capacity(deleted.len() + created.len());
+        let mut last = None;
         for key in deleted
             .iter()
             .map(|(k, _)| k)
@@ -2657,7 +2690,7 @@ where
             let Some((iter, _)) = db.index.prev_translated_key(key.as_ref()) else {
                 continue;
             };
-            iter.for_each(|loc| push_position(&mut prev_locations, *loc));
+            extend_bucket(&mut prev_locations, &mut last, iter);
         }
         prev_locations.sort();
         prev_locations.dedup();
