@@ -479,35 +479,39 @@ impl Pool {
     /// pool's task set.
     #[inline]
     pub fn place(&self, ready: &mut Ready, origin: Origin, runnable: Runnable) -> Placed {
-        if matches!(origin, Origin::Wake) {
-            if self.workers() > 1 && Polling::on_wake() {
-                self.queued(ready.push_marked(runnable), KICK_IN_POLL);
-            } else {
-                self.enqueue(ready, runnable);
-            }
-            return Placed::Local;
-        }
+        // No peer could take what a pool of one worker marks or exports.
         if self.workers() == 1 {
             self.enqueue(ready, runnable);
             return Placed::Local;
         }
 
-        match Polling::on_spawn() {
-            Spawn::Outside | Spawn::First if ready.is_empty() => {
-                self.queued(ready.push_marked(runnable), KICK);
+        match origin {
+            Origin::Wake => {
+                if Polling::in_poll() {
+                    self.queued(ready.push_marked(runnable), KICK_IN_POLL);
+                } else {
+                    self.enqueue(ready, runnable);
+                }
                 Placed::Local
             }
+            Origin::Spawn => match Polling::on_spawn() {
+                Spawn::Outside | Spawn::First if ready.is_empty() => {
+                    self.queued(ready.push_marked(runnable), KICK);
+                    Placed::Local
+                }
 
-            // The mirror is only a hint. Takes return a pair one runnable at a
-            // time only if its push still finds the global queue empty. The pop
-            // finds a lone marked runnable, normally the poll's first spawn,
-            // but possibly a wake, such as one queued after a thief took that
-            // spawn. Without one, this spawn goes alone.
-            Spawn::Later if !self.has_global() => match ready.pop_lone_marked() {
-                Some(first) => Placed::GlobalPair(first, runnable),
-                None => Placed::Global(runnable),
+                // The mirror is only a hint. Takes return a pair one runnable
+                // at a time only if its push still finds the global queue
+                // empty. The pop finds a lone marked runnable, normally the
+                // poll's first spawn, but possibly a wake, such as one queued
+                // after a thief took that spawn. Without one, this spawn goes
+                // alone.
+                Spawn::Later if !self.has_global() => match ready.pop_lone_marked() {
+                    Some(first) => Placed::GlobalPair(first, runnable),
+                    None => Placed::Global(runnable),
+                },
+                _ => Placed::Global(runnable),
             },
-            _ => Placed::Global(runnable),
         }
     }
 

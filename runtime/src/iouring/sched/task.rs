@@ -272,10 +272,10 @@ impl Polling {
             .unwrap_or(Spawn::Outside)
     }
 
-    /// Whether this thread is polling a task or root whose future has not
-    /// finished.
+    /// Whether this thread is inside a task or root poll whose future has not
+    /// finished, so that a wake it makes counts as one from inside a poll.
     #[inline]
-    pub fn on_wake() -> bool {
+    pub fn in_poll() -> bool {
         POLLING
             .try_with(|polling| polling.is_poll() && polling.flags.get() & FINISHED == 0)
             .unwrap_or(false)
@@ -2116,9 +2116,9 @@ pub mod tests {
         POLLING.with(|polling| assert_eq!(polling.flags.get(), 0));
 
         with_root_poll(|| {
-            assert!(Polling::on_wake());
+            assert!(Polling::in_poll());
             finish();
-            assert!(!Polling::on_wake());
+            assert!(!Polling::in_poll());
         });
     }
 
