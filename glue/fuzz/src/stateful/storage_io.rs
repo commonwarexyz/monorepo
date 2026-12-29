@@ -19,8 +19,9 @@
 //!   the plan.
 //! - [`StorageIoMode::IoError`]: from a drawn restart step on, the first of the
 //!   victim's operations of a drawn class that its draw at a drawn rate hits
-//!   fails. The victim must stop on it; the driver restarts it on its durable
-//!   storage.
+//!   fails. The victim must stop on it within [`STOP_WINDOW`] of the moment
+//!   the failure reaches its code ([`StorageFaults`]); the driver restarts it
+//!   on its durable storage.
 //! - [`StorageIoMode::Bitflip`]: at the victim's first crash from a drawn step
 //!   on, one bit of a non-final page of one of its closed blobs flips. A
 //!   victim whose voter journal flipped stays down, and a read of the journal
@@ -403,8 +404,12 @@ pub(crate) struct StorageFaultController {
     carried: Mutex<Vec<String>>,
     injected: AtomicUsize,
     injected_total: AtomicUsize,
+    observed: AtomicUsize,
+    first_observed: Mutex<Option<SystemTime>>,
+    clock: Mutex<Option<deterministic::Context>>,
     failed_ops: AtomicU8,
     accepted_panics: AtomicUsize,
+    first_accepted: Mutex<Option<SystemTime>>,
     #[cfg(test)]
     partitions: Mutex<std::collections::BTreeSet<String>>,
 }
@@ -430,8 +435,12 @@ impl StorageFaultController {
             carried: Mutex::new(Vec::new()),
             injected: AtomicUsize::new(0),
             injected_total: AtomicUsize::new(0),
+            observed: AtomicUsize::new(0),
+            first_observed: Mutex::new(None),
+            clock: Mutex::new(None),
             failed_ops: AtomicU8::new(0),
             accepted_panics: AtomicUsize::new(0),
+            first_accepted: Mutex::new(None),
             #[cfg(test)]
             partitions: Mutex::new(std::collections::BTreeSet::new()),
         }
@@ -557,6 +566,67 @@ impl StorageFaultController {
         self.injected_total.load(Ordering::Relaxed)
     }
 
+    /// Times what reaches the victim from now on by `context`'s clock
+    /// ([`Self::first_observed`], [`Self::first_accepted`]), until
+    /// [`Self::clear_clock`].
+    pub(crate) fn set_clock(&self, context: &deterministic::Context) {
+        *self.clock.lock() = Some(context.child("storage_io_clock"));
+    }
+
+    /// Drops the clock of [`Self::set_clock`], whose context must not outlive
+    /// its runtime.
+    fn clear_clock(&self) {
+        self.clock.lock().take();
+    }
+
+    /// The current time by the clock of [`Self::set_clock`], if it is set.
+    fn now(&self) -> Option<SystemTime> {
+        self.clock.lock().as_ref().map(Clock::current)
+    }
+
+    /// The failures injected into the victim's current incarnation that
+    /// reached its code: delivered errors and swallowed draws. A failed
+    /// [`Blob::start_sync`] draws when it starts but reaches its caller only
+    /// when its handle is first polled, so a handle no code polls counts in
+    /// [`Self::injected`] and not here.
+    pub(crate) fn observed(&self) -> usize {
+        self.observed.load(Ordering::Relaxed)
+    }
+
+    /// When the first failure of [`Self::observed`] reached the victim's
+    /// code; `None` before one did, or without a clock.
+    pub(crate) fn first_observed(&self) -> Option<SystemTime> {
+        *self.first_observed.lock()
+    }
+
+    /// When the hook accepted the first panic of
+    /// [`Self::accepted_panics`]; `None` before it did, or without a clock.
+    pub(crate) fn first_accepted(&self) -> Option<SystemTime> {
+        *self.first_accepted.lock()
+    }
+
+    /// Counts a failure that reached the victim's code, and times the first
+    /// one of the incarnation.
+    fn observe(&self) {
+        self.observed.fetch_add(1, Ordering::Relaxed);
+        if self.first_observed.lock().is_some() {
+            return;
+        }
+        let now = self.now();
+        *self.first_observed.lock() = now;
+    }
+
+    /// Counts a panic the hook accepted, and times the first one of the
+    /// incarnation.
+    fn accept(&self) {
+        self.accepted_panics.fetch_add(1, Ordering::Relaxed);
+        if self.first_accepted.lock().is_some() {
+            return;
+        }
+        let now = self.now();
+        *self.first_accepted.lock() = now;
+    }
+
     /// The operations that failed in the victim's current incarnation.
     pub(crate) fn failed_ops(&self) -> Ops {
         Ops(self.failed_ops.load(Ordering::Relaxed))
@@ -576,15 +646,18 @@ impl StorageFaultController {
     }
 
     /// Forgets what the victim's previous incarnation received: its injected
-    /// failures and the errors delivered, the operations they failed, and its
-    /// accepted panics. A driver calls it whenever the victim's engine is crashed or
-    /// about to be built again, so no failure of one incarnation excuses a
-    /// panic or a return of the next.
+    /// and observed failures and the errors delivered, the operations they
+    /// failed, and its accepted panics. A driver calls it whenever the
+    /// victim's engine is crashed or about to be built again, so no failure of
+    /// one incarnation excuses a panic or a return of the next.
     pub(crate) fn begin_incarnation(&self) {
         self.carried.lock().clear();
         self.injected.store(0, Ordering::Relaxed);
+        self.observed.store(0, Ordering::Relaxed);
+        *self.first_observed.lock() = None;
         self.failed_ops.store(0, Ordering::Relaxed);
         self.accepted_panics.store(0, Ordering::Relaxed);
+        *self.first_accepted.lock() = None;
     }
 
     /// A draw below `bound` from the controller's stream; zero for a zero
@@ -607,9 +680,9 @@ impl StorageFaultController {
 
     /// The failure of `op` on `partition`, when the controller is armed for it
     /// and its draw at the armed rate hits; counted, and `None` when it is
-    /// swallowed. Draws only for an armed operation on a victim partition,
-    /// and never for a scan of an epoch-cache partition
-    /// ([`UNFAILED_SCAN_INFIX`]).
+    /// swallowed, which counts it as observed at once. Draws only for an armed
+    /// operation on a victim partition, and never for a scan of an epoch-cache
+    /// partition ([`UNFAILED_SCAN_INFIX`]).
     fn draw_failure(&self, partition: &str, op: Ops) -> Option<Error> {
         if !self.is_armed()
             || !self.matches(partition)
@@ -636,6 +709,7 @@ impl StorageFaultController {
         self.failed_ops.fetch_or(op.0, Ordering::Relaxed);
         if self.swallow.load(Ordering::Relaxed) || self.swallow_next.swap(false, Ordering::Relaxed)
         {
+            self.observe();
             return None;
         }
         Some(Error::Io(Arc::new(io::Error::other(format!(
@@ -643,11 +717,25 @@ impl StorageFaultController {
         )))))
     }
 
+    /// The handle of a started sync of `partition` whose failure the
+    /// controller draws now ([`Self::draw_failure`]); it delivers the failure
+    /// when it is first polled. `None` when nothing fails. A handle dropped
+    /// unpolled delivers nothing, as one still parked: the plan does not tell
+    /// them apart, and both count as never delivered.
+    fn failed_start_sync(self: &Arc<Self>, partition: &str) -> Option<Handle<()>> {
+        let error = self.draw_failure(partition, Ops::SYNC)?;
+        let controller = self.clone();
+        Some(Handle::from_future(async move {
+            Err(controller.deliver(error))
+        }))
+    }
+
     /// Delivers `error` to the victim's current incarnation and to the victim
-    /// poll running on this thread, if any, and returns it: from then on the
-    /// hook accepts a panic of any victim task of the incarnation that
-    /// carries it.
+    /// poll running on this thread, if any, counts it as observed, and returns
+    /// it: from then on the hook accepts a panic of any victim task of the
+    /// incarnation that carries it.
     fn deliver(&self, error: Error) -> Error {
+        self.observe();
         if let Error::Io(io) = &error {
             self.carried.lock().push(io.to_string());
         }
@@ -720,7 +808,7 @@ pub(crate) fn task(
 
 /// The context of the database resolver of the node whose partitions start
 /// with `prefix`: a [`task`] context. In tests, a planted seam makes its own
-/// task read the victim's storage first.
+/// task meet a failure of the victim's storage (`seams::resolver_task`).
 pub(crate) fn resolver(
     context: deterministic::Context,
     prefix: &str,
@@ -729,7 +817,7 @@ pub(crate) fn resolver(
     let mut context = task(context, prefix);
     #[cfg(test)]
     {
-        context.resolver = seams::planted(seams::Plant::FailResolver);
+        context.resolver = seams::resolver_plant();
     }
     context
 }
@@ -857,7 +945,7 @@ fn install_hook() {
                 None => false,
             };
             if accepted {
-                controller.accepted_panics.fetch_add(1, Ordering::Relaxed);
+                controller.accept();
                 if std::env::var_os(REPORT_ENV).is_some() {
                     eprintln!("storage_io: victim stopped on a storage failure: {info}");
                 }
@@ -917,10 +1005,10 @@ impl<F: Future> Future for VictimTask<F> {
 pub(crate) struct StorageFaultContext<E> {
     inner: E,
     controller: Option<Arc<StorageFaultController>>,
-    /// Whether the next task spawned through this context, and not through
-    /// its children, does the read of [`seams::Plant::FailResolver`] first.
+    /// The planted fault the next task spawned through this context, and not
+    /// through its children, meets ([`seams::resolver_task`]).
     #[cfg(test)]
-    resolver: bool,
+    resolver: Option<seams::Plant>,
 }
 
 impl<E> StorageFaultContext<E> {
@@ -930,7 +1018,7 @@ impl<E> StorageFaultContext<E> {
             inner,
             controller,
             #[cfg(test)]
-            resolver: false,
+            resolver: None,
         }
     }
 
@@ -1034,13 +1122,11 @@ impl<E: Spawner> Spawner for StorageFaultContext<E> {
             return self.inner.spawn(move |inner| f(Self::new(inner, None)));
         };
         #[cfg(test)]
-        if self.resolver {
+        if let Some(plant) = self.resolver {
             return self.inner.spawn(move |inner| VictimTask {
                 inner: Box::pin(async move {
-                    if let Err(error) = seams::resolver_read(&controller) {
-                        panic!("failed to serve snapshot: {error}");
-                    }
-                    f(Self::new(inner, Some(controller))).await
+                    let context = Self::new(inner, Some(controller));
+                    seams::resolver_task(plant, context, f).await
                 }),
             });
         }
@@ -1166,10 +1252,9 @@ impl<B: Blob> Blob for StorageFaultBlob<B> {
 
     async fn start_sync(&self) -> Handle<()> {
         if let Some((controller, partition)) = &self.fault
-            && let Some(error) = controller.draw_failure(partition, Ops::SYNC)
+            && let Some(failed) = controller.failed_start_sync(partition)
         {
-            let controller = controller.clone();
-            return Handle::from_future(async move { Err(controller.deliver(error)) });
+            return failed;
         }
         self.inner.start_sync().await
     }
@@ -1964,8 +2049,9 @@ where
     Some(flip)
 }
 
-/// How long the victim's engine may take to stop after a failure was injected
-/// into it, and how long a replay of a flipped blob is watched.
+/// How long the victim's engine may take to stop after a failure reached its
+/// code ([`StorageFaults::await_stop`]) or after a faulty restart, and how long
+/// a replay of a flipped blob is watched.
 pub(crate) const STOP_WINDOW: Duration = Duration::from_secs(1);
 
 /// The interval at which the driver polls the victim's engine during
@@ -1984,8 +2070,8 @@ pub(crate) const STORAGE_IO_EXTRA: Duration = Duration::from_millis(
         + MAX_RESTART_WAIT.as_millis()) as u64,
 );
 
-/// The prefix of the failure of a victim that kept running after a failure
-/// was injected into its running engine.
+/// The prefix of the failure of a victim that did not stop within
+/// [`STOP_WINDOW`] of a failure that reached its running engine's code.
 pub(crate) const LIVE_FAILURE_SWALLOWED: &str = "STORAGE-IO violated: live failure swallowed";
 
 /// The prefix of the failure of a victim that kept running after a failure
@@ -2018,13 +2104,27 @@ pub(crate) const READBACK_DIVERGED: &str = "STORAGE-IO violated: read-back diver
 /// - An I/O error plan arms the controller once from that event on
 ///   ([`StorageFaultController::arm_once`]): the first failure drawn is the
 ///   only one, so a victim that swallows or retries it meets no other that
-///   would stop it. At each event boundary, after each restart of the victim,
-///   before each crash of the victim and at GST, a failure injected into the
-///   running victim must stop its
-///   engine within [`STOP_WINDOW`]. Once it stops, the plan is spent and
-///   disarmed, and the victim restarts on its durable storage after a downtime
-///   drawn from the controller's stream; a crash of the victim due at that
-///   event then restarts it once more.
+///   would stop it. The failure reaches the victim's code when its error is
+///   delivered, for a failed [`Blob::start_sync`] at the first poll of its
+///   handle, or when it is swallowed
+///   ([`StorageFaultController::observed`]). The victim's engine must stop
+///   within [`STOP_WINDOW`] of that moment: the hook accepts a panic of one of
+///   its tasks, which is the engine's stop as on a runtime that does not
+///   catch panics, where the first task panic ends the node
+///   ([`Self::panic_stop`]); the driver then crashes the victim. The
+///   driver judges this at each event boundary, after each restart of the
+///   victim, before each crash of the victim and at GST, from the times the
+///   controller recorded. A failure drawn and not yet delivered opens no
+///   window: a later delivery starts it, and a crash of the victim drops it
+///   undelivered with its incarnation. A failure still undelivered at GST
+///   may reach the victim after it: the victim is then left out of I16
+///   ([`Self::unwatched`]), the window of a later delivery is judged at the
+///   end of the run ([`Self::check_end`]), a victim that stops on it stays
+///   down, and a failure no code received by then owes no stop: the victim
+///   is crashed then and stays down, so no code receives it later. Once the
+///   victim stops, the plan is spent and disarmed, and the victim restarts on
+///   its durable storage after a downtime drawn from the controller's stream;
+///   a crash of the victim due at that event then restarts it once more.
 /// - A restart plan turns the victim's restart at that event into three
 ///   incarnations ([`Self::faulty_restart`]): its voter journal read after the
 ///   crash is the ground truth; the faulty restart fails the first open, read
@@ -2053,9 +2153,11 @@ pub(crate) const READBACK_DIVERGED: &str = "STORAGE-IO violated: read-back diver
 /// excused only for the victim, after the hook accepted, in that incarnation,
 /// a panic of one of its tasks. Any other return of an engine, and any panic
 /// the hook did not let unwind ([`take_stray_panic`]), fails the run. GST ends
-/// the plan's failures: nothing fails from then on, and only the end of a
-/// victim on a flipped blob is excused. An off plan changes nothing in the
-/// run.
+/// the plan's draws: nothing is drawn from then on, and only a stop of the
+/// victim on a flipped blob, or on a failure undelivered at GST, is excused,
+/// where a stop is the end of its engine or, on an I/O error plan, the first
+/// accepted panic of one of its tasks ([`Self::panic_stop`]). An off plan
+/// changes nothing in the run.
 pub(crate) struct StorageFaults {
     plan: StorageIoPlan,
     controller: Option<Arc<StorageFaultController>>,
@@ -2066,6 +2168,17 @@ pub(crate) struct StorageFaults {
     spent: bool,
     down: bool,
     flipped: Option<Flip>,
+    /// Whether a failure drawn into the victim's incarnation before GST had
+    /// not reached its code at GST.
+    pending: bool,
+}
+
+impl Drop for StorageFaults {
+    fn drop(&mut self) {
+        if let Some(controller) = &self.controller {
+            controller.clear_clock();
+        }
+    }
 }
 
 impl StorageFaults {
@@ -2081,6 +2194,7 @@ impl StorageFaults {
             spent: true,
             down: false,
             flipped: None,
+            pending: false,
         }
     }
 
@@ -2117,6 +2231,7 @@ impl StorageFaults {
             spent: false,
             down: false,
             flipped: None,
+            pending: false,
         };
         (faults, Some(scope))
     }
@@ -2126,8 +2241,9 @@ impl StorageFaults {
         self.plan
     }
 
-    /// The identity that stays down for the rest of the run, if a flip or a
-    /// failed read-back of a restart plan took it.
+    /// The identity that stays down for the rest of the run, if a flip, a
+    /// failed read-back of a restart plan, or the end of the run's judgment
+    /// of a failure undelivered at GST took it.
     pub(crate) fn down_for_good(&self) -> Option<usize> {
         self.down.then_some(self.victim)
     }
@@ -2140,9 +2256,10 @@ impl StorageFaults {
     }
 
     /// The identity I16 does not watch: the victim of a plan that flipped a
-    /// bit of its storage, or that left it down for good.
+    /// bit of its storage, that left it down for good, or whose failure had
+    /// not reached its code at GST.
     pub(crate) fn unwatched(&self) -> Option<usize> {
-        (self.flipped.is_some() || self.down).then_some(self.victim)
+        (self.flipped.is_some() || self.down || self.pending).then_some(self.victim)
     }
 
     /// The identities of `nodes` that I16 watches: all but [`Self::unwatched`].
@@ -2170,8 +2287,9 @@ impl StorageFaults {
         let Some(controller) = &self.controller else {
             return;
         };
-        // The plan injects one failure per run: once one is injected, the
-        // victim must stop on it and nothing arms the plan again.
+        // The plan injects one failure per run: once one is injected, nothing
+        // arms the plan again, and the victim must stop on it once it reaches
+        // the victim's code.
         if self.plan.mode == StorageIoMode::IoError
             && !self.spent
             && !self.down
@@ -2199,9 +2317,34 @@ impl StorageFaults {
         }
     }
 
-    /// Requires a failure injected into the current incarnation of the running
-    /// victim `node` to stop its engine within [`STOP_WINDOW`]; nothing for
-    /// another node, an engine that ended, or no injected failure.
+    /// Whether the hook accepted a panic of a task of the victim `node` after
+    /// the failure of an I/O error plan reached its code: the engine's stop
+    /// on that failure, as on a runtime that does not catch panics, where the
+    /// first task panic ends the node, even while its root task runs on.
+    fn panic_stop<B, M, EC>(
+        &self,
+        node: &CorrectEngine<B, M, EC>,
+        controller: &StorageFaultController,
+    ) -> bool
+    where
+        B: Backend,
+        M: Marshal,
+        EC: ElectorConfig,
+    {
+        self.plan.mode == StorageIoMode::IoError
+            && node.engine == self.victim
+            && controller.observed() > 0
+            && controller.accepted_panics() > 0
+    }
+
+    /// Requires a failure that reached the code of the victim `node` in its
+    /// current incarnation to have stopped its engine within [`STOP_WINDOW`]
+    /// of the first one ([`StorageFaultController::first_observed`]): its
+    /// first accepted panic ([`Self::panic_stop`]) comes by then, waiting for
+    /// the end of the window while it is open. A panic the hook did not let
+    /// unwind during the wait fails the run first. Nothing for another node,
+    /// for a failure drawn and not yet delivered, or for no failure; an end
+    /// without an accepted panic is left to [`Self::judge_return`].
     async fn await_stop<B, M, EC>(
         &self,
         context: &deterministic::Context,
@@ -2213,29 +2356,57 @@ impl StorageFaults {
         MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
         EC: ElectorConfig,
     {
-        let injected = controller.injected();
-        if node.engine != self.victim || injected == 0 || node.is_finished() {
+        if node.engine != self.victim {
             return;
         }
-        let deadline = context.current() + STOP_WINDOW;
-        while !node.is_finished() && context.current() < deadline {
+        let observed = controller.observed();
+        if observed == 0 {
+            if controller.injected() > 0 {
+                note(format!(
+                    "pending node={} ops={} injected={}",
+                    node.engine,
+                    controller.failed_ops(),
+                    controller.injected(),
+                ));
+            }
+            return;
+        }
+        let first = controller
+            .first_observed()
+            .expect("the driver sets the clock before it arms the plan");
+        let deadline = first + STOP_WINDOW;
+        while !node.is_finished()
+            && !self.panic_stop(node, controller)
+            && context.current() < deadline
+        {
             context.sleep(STOP_POLL).await;
         }
+        self.check_stray_panic();
+        if node.is_finished() && controller.accepted_panics() == 0 {
+            return;
+        }
         assert!(
-            node.is_finished(),
-            "{LIVE_FAILURE_SWALLOWED}: engine{} kept running {STOP_WINDOW:?} after {injected} \
-             injected failures of {} ({})",
+            controller
+                .first_accepted()
+                .is_some_and(|stopped| stopped <= deadline),
+            "{LIVE_FAILURE_SWALLOWED}: engine{} did not stop within {STOP_WINDOW:?} of the first \
+             of {observed} injected failures of {} that reached it (reached at {:?}, stopped at \
+             {:?}, {})",
             node.engine,
             controller.failed_ops(),
+            since_start(Some(first)),
+            since_start(controller.first_accepted()),
             self.plan,
         );
     }
 
-    /// Judges an end of `node`'s engine, if it ended, and reports whether it
+    /// Judges a stop of `node`'s engine, if it stopped, and reports whether it
     /// did. A panic the hook did not accept fails the run first, so an end it
-    /// caused is reported as that panic. Only the victim's end after a panic
-    /// the hook accepted in its current incarnation is excused; it spends and
-    /// disarms the plan. Any other end fails the run.
+    /// caused is reported as that panic. Only the victim's stop after a panic
+    /// the hook accepted in its current incarnation is excused: its engine
+    /// ended, or, on the failure of an I/O error plan, a task of it panicked
+    /// ([`Self::panic_stop`]). An excused stop spends and disarms the plan.
+    /// Any other end fails the run.
     fn judge_return<B, M, EC>(
         &mut self,
         node: &mut CorrectEngine<B, M, EC>,
@@ -2247,7 +2418,8 @@ impl StorageFaults {
         MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
         EC: ElectorConfig,
     {
-        if !node.is_finished() {
+        let ended = node.is_finished();
+        if !ended && !self.panic_stop(node, controller) {
             return false;
         }
         self.check_stray_panic();
@@ -2259,10 +2431,14 @@ impl StorageFaults {
             self.plan,
         );
         note(format!(
-            "stop node={} ops={} injected={} accepted={accepted}",
+            "stop node={} ops={} injected={} observed={} accepted={accepted} ended={ended} \
+             observed_at={:?} stopped_at={:?}",
             node.engine,
             controller.failed_ops(),
             controller.injected(),
+            controller.observed(),
+            since_start(controller.first_observed()),
+            since_start(controller.first_accepted()),
         ));
         self.spent = true;
         controller.disarm();
@@ -2270,10 +2446,11 @@ impl StorageFaults {
     }
 
     /// Judges the engines at an event boundary: a stray panic fails the run, a
-    /// failure injected into the running victim must stop its engine within
-    /// [`STOP_WINDOW`], and every end is judged ([`Self::judge_return`]). The
-    /// victim's excused end restarts it after a downtime drawn from the
-    /// controller's stream, or leaves it down for good after a flip.
+    /// failure that reached the running victim's code must stop its engine
+    /// within [`STOP_WINDOW`] ([`Self::await_stop`]), and every stop is judged
+    /// ([`Self::judge_return`]). The victim's excused stop crashes it and
+    /// restarts it after a downtime drawn from the controller's stream, or
+    /// leaves it down for good after a flip.
     async fn check_engines<B, M, EC>(
         &mut self,
         context: &deterministic::Context,
@@ -2347,8 +2524,9 @@ impl StorageFaults {
         }
     }
 
-    /// Leaves the victim down for good: stopped on a flipped blob, or after a
-    /// failed read-back of a restart plan.
+    /// Leaves the victim down for good: stopped on a flipped blob, after a
+    /// failed read-back of a restart plan, or stopped or crashed by the end of
+    /// the run's judgment of a failure undelivered at GST.
     fn go_down(&mut self) {
         self.down = true;
         note(format!("down node={}", self.victim));
@@ -2357,9 +2535,11 @@ impl StorageFaults {
     /// Runs a restart schedule as [`super::runner::paced_restarts`] does, with
     /// the plan's faults: each event is judged at its boundary and after its
     /// restart ([`Self::check_engines`]), a crash of the victim goes through
-    /// [`Self::restart`], the plan injects nothing while another identity is
-    /// down, and an event whose victim is down for good does nothing. Ends the plan at GST, after the last event: the engines are
-    /// judged once more and nothing fails or is excused from then on.
+    /// [`Self::restart`], the plan draws nothing while another identity is
+    /// down, and an event whose victim is down for good does nothing. Ends the
+    /// plan's draws at GST, after the last event: the engines are judged once
+    /// more, and a failure still undelivered then is judged by
+    /// [`Self::check_end`].
     pub(crate) async fn paced_restarts<B, M, EC>(
         &mut self,
         context: &deterministic::Context,
@@ -2377,6 +2557,7 @@ impl StorageFaults {
             runner::paced_restarts(context, cluster, nodes, observations, events).await;
             return;
         };
+        controller.set_clock(context);
         for (index, event) in events.into_iter().enumerate() {
             self.begin_step(index);
             let heights =
@@ -2395,8 +2576,8 @@ impl StorageFaults {
             if event.victim == self.victim {
                 self.restart(context, cluster, node, event.downtime).await;
             } else {
-                // Nothing fails while another identity is down, so the
-                // victim does not stop beside it.
+                // Nothing is drawn while another identity is down, so the
+                // victim meets no new failure beside it.
                 let armed = controller.is_armed();
                 controller.disarm();
                 runner::restart_observed_with(context, cluster, node, event.downtime).await;
@@ -2408,23 +2589,33 @@ impl StorageFaults {
             // restarted victim, is judged now, before the next event.
             self.check_engines(context, cluster, nodes).await;
         }
+        #[cfg(test)]
+        seams::draw_before_gst(context, &controller).await;
         self.check_engines(context, cluster, nodes).await;
         controller.disarm();
         self.check_stray_panic();
+        // The engines' last check judged every failure that reached the
+        // victim's code, so one still in its incarnation is undelivered.
+        self.pending = controller.injected() > 0 && controller.observed() == 0;
+        #[cfg(test)]
+        if self.pending {
+            seams::release_after_gst();
+        }
         note(format!(
-            "gst {} injected={} flip={:?} down={:?}",
+            "gst {} injected={} flip={:?} down={:?} pending={}",
             self.plan,
             self.injected_total(),
             self.flipped,
             self.down_for_good(),
+            self.pending,
         ));
     }
 
     /// Crashes the victim `node` and restarts it after `downtime`, with the
     /// plan's fault when it is due: a flip of one of its closed blobs, or a
     /// faulty restart. Before the crash the plan stops injecting, a failure
-    /// already injected into its running engine must stop it first
-    /// ([`Self::await_stop`]), and an end it made is judged; an I/O error plan
+    /// that already reached its running engine's code must stop it first
+    /// ([`Self::await_stop`]), and a stop it made is judged; an I/O error plan
     /// that is not spent is armed again for the restart.
     async fn restart<B, M, EC>(
         &mut self,
@@ -2657,10 +2848,17 @@ impl StorageFaults {
         Some(starts)
     }
 
-    /// Fails the run when an engine ended after GST, but for a victim that
-    /// stopped on a panic accepted on its flipped blob, which stays down, or
-    /// on a panic the hook did not let unwind; nothing without a plan. The
-    /// driver calls it after its post-GST wait, before the end-of-run checks.
+    /// Judges the victim after GST and records what the plan did; nothing
+    /// without a plan. The driver calls it after its post-GST wait. A panic
+    /// the hook did not let unwind fails the run. A victim whose failure had
+    /// not reached its code at GST is judged as at an event boundary
+    /// ([`Self::await_stop`], [`Self::judge_return`]): a later delivery must
+    /// have stopped it within [`STOP_WINDOW`], and it then stays down. When no
+    /// code received the failure by now, it owes no stop, and the victim is
+    /// crashed and stays down, so no code receives the failure later. A
+    /// victim that ended on a panic accepted on its flipped blob stays down.
+    /// The other engines are judged after the driver's last await
+    /// ([`Self::check_settled`]).
     pub(crate) async fn check_end<B, M, EC>(
         &mut self,
         context: &deterministic::Context,
@@ -2675,21 +2873,31 @@ impl StorageFaults {
             return;
         };
         self.check_stray_panic();
-        for node in nodes {
-            if self.down_for_good() == Some(node.engine) || !node.is_finished() {
-                continue;
+        let victim = self.victim;
+        if self.down_for_good().is_none()
+            && let Some(node) = nodes.iter_mut().find(|node| node.engine == victim)
+        {
+            if self.pending {
+                self.await_stop(context, node, &controller).await;
+                if !self.judge_return(node, &controller) {
+                    note(format!(
+                        "undelivered node={} ops={} injected={}",
+                        node.engine,
+                        controller.failed_ops(),
+                        controller.injected(),
+                    ));
+                }
+                node.stop(context).await;
+                controller.begin_incarnation();
+                self.go_down();
+            } else if self.flipped.is_some()
+                && node.is_finished()
+                && controller.accepted_panics() > 0
+            {
+                node.stop(context).await;
+                controller.begin_incarnation();
+                self.go_down();
             }
-            assert!(
-                node.engine == self.victim
-                    && self.flipped.is_some()
-                    && controller.accepted_panics() > 0,
-                "{UNEXPECTED_EXIT}: engine{} ended after GST ({})",
-                node.engine,
-                self.plan,
-            );
-            node.stop(context).await;
-            controller.begin_incarnation();
-            self.go_down();
         }
         #[cfg(test)]
         seams::record(seams::Summary {
@@ -2697,9 +2905,46 @@ impl StorageFaults {
             injected_total: self.injected_total(),
             flipped: self.flipped.clone(),
             down: self.down_for_good(),
+            pending: self.pending,
+            spent: self.spent,
             partitions: controller.partitions(),
         });
     }
+
+    /// Judges the engines after GST without waiting; nothing without a plan.
+    /// A panic the hook did not let unwind fails the run, and so does the end
+    /// of any engine but the victim left down for good or ended on a panic
+    /// accepted on its flipped blob. The driver calls it after its last
+    /// await, so every stop and every panic of the run is judged.
+    pub(crate) fn check_settled<B, M, EC>(&self, nodes: &mut [CorrectEngine<B, M, EC>])
+    where
+        B: Backend,
+        M: Marshal,
+        MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
+        EC: ElectorConfig,
+    {
+        let Some(controller) = &self.controller else {
+            return;
+        };
+        self.check_stray_panic();
+        let flip_stop = self.flipped.is_some() && controller.accepted_panics() > 0;
+        for node in nodes {
+            let excused = self.down_for_good() == Some(node.engine)
+                || (node.engine == self.victim && flip_stop);
+            assert!(
+                excused || !node.is_finished(),
+                "{UNEXPECTED_EXIT}: engine{} ended after GST ({})",
+                node.engine,
+                self.plan,
+            );
+        }
+    }
+}
+
+/// The simulated time `at` as a duration since the epoch, where a run's clock
+/// starts, if any.
+fn since_start(at: Option<SystemTime>) -> Option<Duration> {
+    at.and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
 }
 
 /// Records `line` on standard error with the fuzz log on.
@@ -2714,12 +2959,21 @@ fn note(line: String) {
 #[cfg(test)]
 pub(crate) mod seams {
     use super::{
-        Artifact, DigestTrait, Flip, PAGE_SIZE, Partition, Scheme, StorageIoPlan, WriteOptions,
-        deterministic, open_journal, physical_page_size,
+        Artifact, DigestTrait, Duration, Flip, PAGE_SIZE, Partition, STOP_POLL, STOP_WINDOW,
+        Scheme, StorageFaultContext, StorageFaultController, StorageIoPlan, SystemTime,
+        WriteOptions, deterministic, open_journal, physical_page_size,
     };
+    use crate::stateful::PublicKey;
     use commonware_consensus::types::{Epoch, Round, View};
-    use commonware_runtime::Supervisor as _;
-    use std::cell::{Cell, RefCell};
+    use commonware_macros::select;
+    use commonware_p2p::{Blocker as _, simulated::Oracle};
+    use commonware_runtime::{Clock as _, Handle, Spawner, Supervisor as _};
+    use commonware_utils::channel::oneshot;
+    use std::{
+        cell::{Cell, RefCell},
+        future::{Future, pending},
+        sync::Arc,
+    };
 
     /// A fault planted into the next run on this thread.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2759,10 +3013,113 @@ pub(crate) mod seams {
         ReadbackChangesRecord,
         /// The read-back after the faulty incarnation's crash fails.
         ReadbackFails,
+        /// [`PAST_WINDOW`] before GST, the I/O error plan fails a started sync
+        /// of the victim's storage ([`draw_before_gst`]); the database
+        /// resolver's task polls its handle only after GST found the failure
+        /// undelivered ([`release_after_gst`]), and then panics on it, as a
+        /// failed serve does. No other victim operation fails.
+        DeliverAfterGst,
+        /// As [`Plant::DeliverAfterGst`], but the resolver serves on after it
+        /// received the failure: the victim runs on.
+        RunOnAfterGst,
+        /// As [`Plant::DeliverAfterGst`], but the handle is polled right before
+        /// the driver judges the storage faults at the end of the run, after
+        /// its post-GST wait ([`release_at_end`]).
+        DeliverAtEnd,
+        /// As [`Plant::DeliverAtEnd`], but the resolver serves on after it
+        /// received the failure: the victim runs on.
+        RunOnAtEnd,
+        /// As [`Plant::DeliverAfterGst`], but after GST the resolver spawns a
+        /// task that polls the handle and panics on the failure, while the
+        /// engine's root task runs on.
+        ChildPanicsAfterGst,
+        /// As [`Plant::DeliverAtEnd`], but the resolver spawns a task that
+        /// polls the handle, emits an event I17 forbids [`WITHIN_WINDOW`]
+        /// later, and then panics on the failure, while the engine's root task
+        /// runs on.
+        ForbiddenEventAtEnd,
+        /// As [`Plant::DeliverAtEnd`], but the resolver spawns a task that
+        /// polls the handle and panics on the failure [`WITHIN_WINDOW`] later,
+        /// and half that time after the release one correct identity blocks
+        /// another ([`release_at_end`]).
+        BlockAtEnd,
+        /// As [`Plant::DeliverAfterGst`], but the resolver would poll the
+        /// handle only after the driver judged the storage faults at the end
+        /// of the run ([`release_after_end`]): no code receives the failure.
+        NeverDeliver,
+        /// As [`Plant::NeverDeliver`], but the resolver never polls the
+        /// handle, and a task of the driver panics on an unrelated assertion
+        /// right after the driver judged the storage faults at the end of the
+        /// run ([`release_after_end`]).
+        StrayAfterEnd,
+        /// Right before GST, the I/O error plan fails a started sync of the
+        /// victim's storage, and a task the database resolver spawns polls its
+        /// handle at once and panics on the failure, while the engine's root
+        /// task runs on. No other victim operation fails.
+        ChildPanics,
+        /// As [`Plant::ChildPanics`], but the task panics [`PAST_WINDOW`]
+        /// after it received the failure, and the engines are judged at GST,
+        /// which comes [`LATE_GST`] after the draw.
+        ChildPanicsLate,
+        /// As [`Plant::ChildPanics`], but the task panics on an unrelated
+        /// assertion [`WITHIN_WINDOW`] after it received the failure, and the
+        /// victim runs on.
+        ChildPanicsUnrelated,
+        /// As [`Plant::ChildPanics`], but the task returns after it received
+        /// the failure: the victim runs on.
+        ChildRunsOn,
+    }
+
+    /// A wait past [`STOP_WINDOW`]: how long the failed sync of
+    /// [`Plant::DeliverAfterGst`] and the plants like it stays unpolled
+    /// before GST, and how long after it received the failure the task of
+    /// [`Plant::ChildPanicsLate`] panics.
+    pub(crate) const PAST_WINDOW: Duration = STOP_WINDOW.saturating_mul(2);
+
+    /// How long after the draw of [`Plant::ChildPanicsLate`] GST comes: past
+    /// [`PAST_WINDOW`].
+    const LATE_GST: Duration = STOP_WINDOW.saturating_mul(3);
+
+    /// How long after it received the failure the task of
+    /// [`Plant::ChildPanicsUnrelated`] panics: inside [`STOP_WINDOW`].
+    const WITHIN_WINDOW: Duration = STOP_WINDOW.checked_div(2).expect("a nonzero divisor");
+
+    impl Plant {
+        /// Whether the database resolver's task meets the plant
+        /// ([`resolver_task`]), so no other victim operation fails.
+        const fn resolver(self) -> bool {
+            matches!(
+                self,
+                Self::FailResolver
+                    | Self::DeliverAfterGst
+                    | Self::RunOnAfterGst
+                    | Self::DeliverAtEnd
+                    | Self::RunOnAtEnd
+                    | Self::ChildPanicsAfterGst
+                    | Self::ForbiddenEventAtEnd
+                    | Self::BlockAtEnd
+                    | Self::NeverDeliver
+                    | Self::StrayAfterEnd
+                    | Self::ChildPanics
+                    | Self::ChildPanicsLate
+                    | Self::ChildPanicsUnrelated
+                    | Self::ChildRunsOn
+            )
+        }
+
+        /// Whether the resolver's task panics on the failed sync once it is
+        /// released, rather than serving on.
+        const fn panics_on_release(self) -> bool {
+            matches!(
+                self,
+                Self::DeliverAfterGst | Self::DeliverAtEnd | Self::NeverDeliver
+            )
+        }
     }
 
     /// The message of the unrelated assertion of
-    /// [`Plant::UnrelatedVictimPanic`] and [`Plant::UnrelatedInFaultyWindow`].
+    /// [`Plant::UnrelatedVictimPanic`], [`Plant::UnrelatedInFaultyWindow`],
+    /// [`Plant::ChildPanicsUnrelated`] and [`Plant::StrayAfterEnd`].
     pub(crate) const UNRELATED_ASSERTION: &str = "a planted unrelated assertion of the victim";
 
     /// What the plan of a run did.
@@ -2772,6 +3129,11 @@ pub(crate) mod seams {
         pub(crate) injected_total: usize,
         pub(crate) flipped: Option<Flip>,
         pub(crate) down: Option<usize>,
+        /// Whether a failure drawn before GST had not reached the victim's
+        /// code at GST.
+        pub(crate) pending: bool,
+        /// Whether the plan stopped the victim.
+        pub(crate) spent: bool,
         /// Every partition the victim's contexts used.
         pub(crate) partitions: Vec<String>,
     }
@@ -2784,6 +3146,11 @@ pub(crate) mod seams {
         static RESOLVER_READ: Cell<bool> = const { Cell::new(false) };
         static JOURNAL_FLIP: Cell<bool> = const { Cell::new(false) };
         static READBACKS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static PLANTED_SYNC: RefCell<Option<oneshot::Sender<Handle<()>>>> =
+            const { RefCell::new(None) };
+        static RELEASE: RefCell<Option<oneshot::Sender<()>>> = const { RefCell::new(None) };
+        static DRAWN: Cell<Option<SystemTime>> = const { Cell::new(None) };
+        static HELD: Cell<Option<Duration>> = const { Cell::new(None) };
     }
 
     /// Plants `plant` into the next run on this thread; the guard restores
@@ -2990,29 +3357,288 @@ pub(crate) mod seams {
 
     /// Whether a failure of `partition` may be drawn under the planted seams.
     pub(super) fn may_fail(partition: &str) -> bool {
-        confined(partition) && (!planted(Plant::FailResolver) || RESOLVER_READ.get())
+        confined(partition) && (resolver_plant().is_none() || RESOLVER_READ.get())
     }
 
-    /// The read of [`Plant::FailResolver`] on `controller`'s prefix, the one
-    /// victim operation that may fail under it.
-    pub(super) fn resolver_read(
-        controller: &super::StorageFaultController,
-    ) -> Result<(), super::Error> {
+    /// The planted fault the database resolver's task meets, if any.
+    pub(super) fn resolver_plant() -> Option<Plant> {
+        PLANT.get().filter(|plant| plant.resolver())
+    }
+
+    /// Runs `serve`, the database resolver's task of the victim of `context`,
+    /// under `plant`. Under [`Plant::FailResolver`] it first reads the
+    /// victim's storage, the one victim operation that may fail, and panics
+    /// on a failure, as a failed serve does. Under the plants of
+    /// [`draw_before_gst`] it serves while it waits for the handle of the
+    /// failed sync, and then meets it as the plant says.
+    pub(super) async fn resolver_task<E, F, Fut, T>(
+        plant: Plant,
+        context: StorageFaultContext<E>,
+        serve: F,
+    ) -> T
+    where
+        E: Spawner,
+        F: FnOnce(StorageFaultContext<E>) -> Fut,
+        Fut: Future<Output = T>,
+    {
+        let controller = context
+            .controller
+            .clone()
+            .expect("a resolver task runs on the victim");
+        if plant == Plant::FailResolver {
+            RESOLVER_READ.set(true);
+            let read = controller.inject(controller.prefix(), super::Ops::READ);
+            RESOLVER_READ.set(false);
+            if let Err(error) = read {
+                panic!("failed to serve snapshot: {error}");
+            }
+            return serve(context).await;
+        }
+        let (sender, receiver) = oneshot::channel();
+        PLANTED_SYNC.set(Some(sender));
+        let planted = context.child("planted_sync");
+        select! {
+            served = serve(context) => served,
+            _ = meet_planted_sync(plant, planted, receiver) => unreachable!("never returns"),
+        }
+    }
+
+    /// Meets the handle of the failed sync that `receiver` brings as `plant`
+    /// says, and never returns.
+    async fn meet_planted_sync<E: Spawner>(
+        plant: Plant,
+        context: StorageFaultContext<E>,
+        receiver: oneshot::Receiver<Handle<()>>,
+    ) {
+        let Ok(handle) = receiver.await else {
+            return pending().await;
+        };
+        let controller = context
+            .controller
+            .clone()
+            .expect("a resolver task runs on the victim");
+        match plant {
+            Plant::DeliverAfterGst
+            | Plant::RunOnAfterGst
+            | Plant::DeliverAtEnd
+            | Plant::RunOnAtEnd
+            | Plant::ChildPanicsAfterGst
+            | Plant::ForbiddenEventAtEnd
+            | Plant::BlockAtEnd
+            | Plant::NeverDeliver => {
+                let (sender, release) = oneshot::channel();
+                RELEASE.set(Some(sender));
+                if release.await.is_err() {
+                    return pending().await;
+                }
+                if let (Some(drawn), Some(polled)) = (DRAWN.get(), controller.now()) {
+                    HELD.set(polled.duration_since(drawn).ok());
+                }
+                if matches!(
+                    plant,
+                    Plant::ChildPanicsAfterGst | Plant::ForbiddenEventAtEnd | Plant::BlockAtEnd
+                ) {
+                    let wait = (plant != Plant::ChildPanicsAfterGst).then(|| {
+                        let clock = controller.clock.lock();
+                        clock
+                            .as_ref()
+                            .expect("the driver set the clock")
+                            .sleep(WITHIN_WINDOW)
+                    });
+                    let _detached = context.spawn(move |_| async move {
+                        let received = handle.await;
+                        if let Some(wait) = wait {
+                            wait.await;
+                        }
+                        if plant == Plant::ForbiddenEventAtEnd {
+                            tracing::warn!(
+                                target: super::super::trace_oracle::PROCESSOR,
+                                "application rejected block"
+                            );
+                        }
+                        if let Err(error) = received {
+                            panic!("failed to serve snapshot: {error}");
+                        }
+                    });
+                } else if let Err(error) = handle.await
+                    && plant.panics_on_release()
+                {
+                    panic!("failed to serve snapshot: {error}");
+                }
+            }
+            Plant::ChildPanics
+            | Plant::ChildPanicsLate
+            | Plant::ChildPanicsUnrelated
+            | Plant::ChildRunsOn => {
+                let wait = match plant {
+                    Plant::ChildPanicsLate => Some(PAST_WINDOW),
+                    Plant::ChildPanicsUnrelated => Some(WITHIN_WINDOW),
+                    _ => None,
+                };
+                let wait = wait.map(|wait| {
+                    let clock = controller.clock.lock();
+                    clock
+                        .as_ref()
+                        .expect("the driver set the clock")
+                        .sleep(wait)
+                });
+                let _detached = context.spawn(move |_| async move {
+                    let received = handle.await;
+                    if let Some(wait) = wait {
+                        wait.await;
+                    }
+                    if plant == Plant::ChildPanicsUnrelated {
+                        let holds = std::hint::black_box(false);
+                        assert!(holds, "{UNRELATED_ASSERTION}");
+                    }
+                    if let Err(error) = received
+                        && plant != Plant::ChildRunsOn
+                    {
+                        panic!("failed to serve snapshot: {error}");
+                    }
+                });
+            }
+            _ => {}
+        }
+        pending().await
+    }
+
+    /// Under a plant of the database resolver that draws before GST, fails a
+    /// started sync of the victim's storage and hands its handle, unpolled,
+    /// to the resolver's task of the running victim, then lets it run for
+    /// one poll interval, [`PAST_WINDOW`] under [`Plant::DeliverAfterGst`]
+    /// and the plants like it, or [`LATE_GST`] under
+    /// [`Plant::ChildPanicsLate`].
+    pub(super) async fn draw_before_gst(
+        context: &deterministic::Context,
+        controller: &Arc<StorageFaultController>,
+    ) {
+        let Some(plant) = resolver_plant().filter(|plant| *plant != Plant::FailResolver) else {
+            return;
+        };
         RESOLVER_READ.set(true);
-        let read = controller.inject(controller.prefix(), super::Ops::READ);
+        let failed = controller.failed_start_sync(controller.prefix());
         RESOLVER_READ.set(false);
-        read
+        let failed = failed.expect("the plan is armed for syncs before GST");
+        DRAWN.set(Some(context.current()));
+        let sender = PLANTED_SYNC
+            .take()
+            .expect("the running victim's resolver waits for the failed sync");
+        assert!(
+            sender.send(failed).is_ok(),
+            "the running victim's resolver takes the failed sync"
+        );
+        let wait = match plant {
+            Plant::DeliverAfterGst
+            | Plant::RunOnAfterGst
+            | Plant::DeliverAtEnd
+            | Plant::RunOnAtEnd
+            | Plant::ChildPanicsAfterGst
+            | Plant::ForbiddenEventAtEnd
+            | Plant::BlockAtEnd
+            | Plant::NeverDeliver
+            | Plant::StrayAfterEnd => PAST_WINDOW,
+            Plant::ChildPanicsLate => LATE_GST,
+            _ => STOP_POLL,
+        };
+        context.sleep(wait).await;
+    }
+
+    /// Lets the resolver's task under [`Plant::DeliverAfterGst`],
+    /// [`Plant::RunOnAfterGst`] or [`Plant::ChildPanicsAfterGst`] meet the
+    /// handle of the failed sync.
+    pub(super) fn release_after_gst() {
+        if matches!(
+            resolver_plant(),
+            Some(Plant::DeliverAfterGst | Plant::RunOnAfterGst | Plant::ChildPanicsAfterGst)
+        ) {
+            release();
+        }
+    }
+
+    /// Lets the resolver's task under [`Plant::DeliverAtEnd`] and the plants
+    /// like it poll the handle of the failed sync, and waits one poll
+    /// interval, so it does before the driver's next step; the driver calls
+    /// it right before it judges the storage faults at the end of the run.
+    /// Under [`Plant::BlockAtEnd`], identity 0 blocks identity 1 on the
+    /// network of `oracle`, whose participants are `participants`, half of
+    /// [`WITHIN_WINDOW`] after the release.
+    pub(crate) async fn release_at_end(
+        context: &deterministic::Context,
+        oracle: &Oracle<PublicKey, deterministic::Context>,
+        participants: &[PublicKey],
+    ) {
+        let Some(plant) = resolver_plant().filter(|plant| {
+            matches!(
+                plant,
+                Plant::DeliverAtEnd
+                    | Plant::RunOnAtEnd
+                    | Plant::ForbiddenEventAtEnd
+                    | Plant::BlockAtEnd
+            )
+        }) else {
+            return;
+        };
+        release();
+        if plant == Plant::BlockAtEnd {
+            let mut control = oracle.control(participants[0].clone());
+            let blocked = participants[1].clone();
+            let delay = WITHIN_WINDOW.checked_div(2).expect("a nonzero divisor");
+            context
+                .child("planted_block")
+                .spawn(move |context| async move {
+                    context.sleep(delay).await;
+                    commonware_p2p::block!(control, blocked, "planted block");
+                });
+        }
+        context.sleep(STOP_POLL).await;
+    }
+
+    /// Lets the resolver's task under [`Plant::NeverDeliver`] poll the handle
+    /// of the failed sync, if it still runs, or under [`Plant::StrayAfterEnd`]
+    /// spawns a task that panics on an unrelated assertion, and waits one
+    /// poll interval; the driver calls it right after it judges the storage
+    /// faults at the end of the run.
+    pub(crate) async fn release_after_end(context: &deterministic::Context) {
+        match resolver_plant() {
+            Some(Plant::NeverDeliver) => release(),
+            Some(Plant::StrayAfterEnd) => {
+                context.child("planted_stray").spawn(|_| async move {
+                    let holds = std::hint::black_box(false);
+                    assert!(holds, "{UNRELATED_ASSERTION}");
+                });
+            }
+            _ => return,
+        }
+        context.sleep(STOP_POLL).await;
+    }
+
+    fn release() {
+        if let Some(release) = RELEASE.take() {
+            let _ = release.send(());
+        }
+    }
+
+    /// Takes how long the failed sync of a released plant stayed unpolled
+    /// after its draw, in the last run on this thread, if its handle was
+    /// polled.
+    pub(crate) fn take_held() -> Option<Duration> {
+        HELD.take()
     }
 
     pub(super) fn record(summary: Summary) {
         LAST.set(Some(summary));
     }
 
-    /// Clears what [`last`] and [`take_readbacks`] would take, at the start
-    /// of each run.
+    /// Clears what [`last`] and [`take_readbacks`] would take, and the
+    /// handles the resolver seams pass, at the start of each run.
     pub(super) fn clear() {
         LAST.set(None);
         READBACKS.with(|readbacks| readbacks.borrow_mut().clear());
+        PLANTED_SYNC.set(None);
+        RELEASE.set(None);
+        DRAWN.set(None);
+        HELD.set(None);
     }
 
     /// Records the outcome of the read-back of the voter journal of a restart
@@ -3922,6 +4548,68 @@ mod tests {
             assert_eq!(observed.injected(), 1);
             assert_eq!(observed.accepted_panics(), 1);
             assert_eq!(take_stray_panic(), None);
+        });
+    }
+
+    /// A started sync that fails draws its failure when it starts, and the
+    /// failure reaches the victim's code, which times it, when its handle is
+    /// first polled: a dropped handle never reaches it. A swallowed failure
+    /// reaches it at its draw. The first panic the hook accepts is timed too.
+    #[test]
+    fn a_failed_start_sync_is_observed_when_its_handle_is_first_polled() {
+        let controller = controller(&[]);
+        let observed = controller.clone();
+        with_engine_scopes(&controller, |context| async move {
+            observed.set_clock(&context);
+            let stack = wrap(context.child("victim"), VICTIM);
+            let (blob, _) = stack.open(VICTIM, b"a").await.unwrap();
+            blob.write_at(0, vec![1; 8], WriteOptions::default())
+                .await
+                .unwrap();
+            observed.arm(Ops::SYNC, 100);
+
+            drop(blob.start_sync().await);
+            assert_eq!((observed.injected(), observed.observed()), (1, 0));
+            let sync = blob.start_sync().await;
+            assert_eq!((observed.injected(), observed.observed()), (2, 0));
+            context.sleep(Duration::from_secs(2)).await;
+            assert_eq!(observed.first_observed(), None);
+            let polled = context.current();
+            assert!(is_io(sync.await));
+            assert_eq!(observed.observed(), 1);
+            assert_eq!(observed.first_observed(), Some(polled));
+
+            observed.begin_incarnation();
+            assert_eq!((observed.observed(), observed.first_observed()), (0, None));
+            observed.swallow_next();
+            let drawn = context.current();
+            let swallowed = blob.start_sync().await;
+            assert_eq!((observed.injected(), observed.observed()), (1, 1));
+            assert_eq!(observed.first_observed(), Some(drawn));
+            context.sleep(Duration::from_secs(1)).await;
+            swallowed
+                .await
+                .expect("a swallowed failure leaves the sync to storage");
+            assert_eq!(observed.first_observed(), Some(drawn));
+
+            observed.begin_incarnation();
+            let panicked = Arc::new(Mutex::new(None));
+            let at = panicked.clone();
+            let engine = stack.child("engine").spawn(|context| async move {
+                let (blob, _) = context.open(VICTIM, b"b").await.unwrap();
+                let sync = blob.start_sync().await;
+                context.sleep(Duration::from_secs(1)).await;
+                *at.lock() = Some(context.current());
+                sync.await.expect("unable to sync");
+            });
+            assert!(engine.await.is_err());
+            assert_eq!(observed.accepted_panics(), 1);
+            let panicked = *panicked.lock();
+            assert!(panicked.is_some());
+            assert_eq!(observed.first_observed(), panicked);
+            assert_eq!(observed.first_accepted(), panicked);
+            assert_eq!(take_stray_panic(), None);
+            observed.clear_clock();
         });
     }
 

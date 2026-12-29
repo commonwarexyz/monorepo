@@ -26,9 +26,11 @@
 //! The database-adapter targets also draw a storage fault plan from the tape
 //! ([`storage_io::StorageFaults`]): its victim takes over one restart event
 //! and counts as restarted, and its faults hit that identity's storage alone.
-//! After a flip of one of the victim's blobs, the other three nodes are held
-//! to I16 without it. An off plan, the restart target's always, changes
-//! nothing.
+//! After a flip of one of the victim's blobs, a failed read-back that left it
+//! down, or with a failure that had not reached its code at GST, the other
+//! three nodes are held to I16 without it, and the heal at GST does not wait
+//! for it to read its messages. An off plan, the restart target's always,
+//! changes nothing.
 
 use super::{
     NUM_IDENTITIES,
@@ -293,21 +295,28 @@ async fn run<B: Backend>(
     super::net_faults::hold_without_restarts(&context, fault_window).await;
     #[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
     let _ = fault_window;
-    // A victim on a flipped blob may stop on it at any time: the other three,
-    // a quorum, are held to I16 without it.
+    // A victim on a flipped blob, or with a failure that had not reached its
+    // code at GST, may stop on it at any time: the other three, a quorum, are
+    // held to I16 without it.
     if let Some(unwatched) = faults.unwatched() {
         restarted.remove(&unwatched);
     }
 
     // Phase 2: heal barrier, fresh post-heal baselines, and bounded recovery.
-    // A heal at GST that leaves a node blind fails I16, raised after the
-    // end-of-run safety checks.
+    // A heal at GST that leaves a watched node blind fails I16, raised after
+    // the end-of-run safety checks.
+    let watched = faults.watched(correct.iter().map(|node| node.engine));
     #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
     let blind = if super::net_faults::temporary_degraded() {
+        let drained: Vec<_> = watched
+            .iter()
+            .map(|engine| cluster.participants[*engine].clone())
+            .collect();
         super::net_faults::heal_at_gst(
             &context,
             &cluster.oracle,
             &cluster.participants,
+            &drained,
             &runner::LINK,
             mode,
         )
@@ -317,7 +326,6 @@ async fn run<B: Backend>(
     };
     #[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
     let blind: Option<String> = None;
-    let watched = faults.watched(correct.iter().map(|node| node.engine));
     let wait = if let Some(stall) = blind {
         WaitResult::Stalled(format!("{stall} {pipeline}"))
     } else {
@@ -372,15 +380,24 @@ async fn run<B: Backend>(
         wait
     };
 
+    #[cfg(test)]
+    storage_io::seams::release_at_end(&context, &cluster.oracle, &cluster.participants).await;
+    // The storage faults are judged first: a failure that has not reached the
+    // victim's code by then is dropped with the victim's crash, so none
+    // reaches it unjudged. The checks after the last await see every stop,
+    // panic, block and event of the run.
+    faults.check_end(&context, &mut correct).await;
+    #[cfg(test)]
+    storage_io::seams::release_after_end(&context).await;
+    invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
+    faults.check_settled(&mut correct);
     #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
     super::net_faults::check_ingress(
         &context,
         &watched,
         commonware_consensus_fuzz_core::ingress::Sample::Required,
     );
-    faults.check_end(&context, &mut correct).await;
     trace_oracle::check(&trace);
-    invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
     let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();
     runner::build_report::<B, Standard>(target, pipeline, outcome, liveness, counts)

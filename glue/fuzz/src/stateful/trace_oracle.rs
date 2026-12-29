@@ -37,7 +37,7 @@ impl ForbiddenSite {
 }
 
 /// The module path the stateful processor's events carry as their target.
-const PROCESSOR: &str = "commonware_glue::stateful::actor::processor";
+pub(super) const PROCESSOR: &str = "commonware_glue::stateful::actor::processor";
 
 /// The sites I17 forbids. Each is reachable only when what a node is asked to
 /// process disagrees with the correct application, which runs on every node

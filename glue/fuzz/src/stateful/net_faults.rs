@@ -59,9 +59,9 @@ pub const CLOG_SCALE: u32 = 3;
 /// of a restart run.
 pub const FAULT_WINDOW: Duration = clog::CLOG_WINDOW.checked_div(CLOG_SCALE).unwrap();
 
-/// How long a heal at GST waits for every node to read what the network
-/// delivered to it before the heal ([`clog::drain`]) before it fails with
-/// [`BLIND_AFTER_GST`].
+/// How long a heal at GST waits for every node held to I16 to read what the
+/// network delivered to it before the heal ([`clog::drain`]) before it fails
+/// with [`BLIND_AFTER_GST`].
 pub(super) const CLOG_DRAIN_BOUND: Duration = Duration::from_secs(10);
 
 /// The start of the failure message of a run whose heal at GST cannot read
@@ -458,7 +458,8 @@ pub(super) fn drain_bound(link: &Link) -> Duration {
 
 /// Heals the clogs and slow links of a run whose plans heal at GST
 /// ([`temporary_degraded`]), over the network of `oracle` between
-/// `participants`, whose links are `link` without slow links:
+/// `participants`, whose links are `link` without slow links, and waits for
+/// the nodes of `drained`, those held to I16:
 /// 1. ends the slow links so that every pair gets `link` ([`slow::gst_to_heal`]);
 /// 2. installs `link` on every ordered pair in place, which keeps the
 ///    messages in flight ([`slow::install`]);
@@ -466,9 +467,9 @@ pub(super) fn drain_bound(link: &Link) -> Duration {
 ///
 /// Under [`HealMode::Progress`] it then waits until every message sent
 /// before GST has crossed its link (the longest latency of
-/// [`slow::slowest`]) and every node has read what the network delivered to
-/// it ([`clog::drain`]); [`liveness::end_fault_phase`] then adds its
-/// processing allowance and reads the baselines. When a node has not read it
+/// [`slow::slowest`]) and every node of `drained` has read what the network
+/// delivered to it ([`clog::drain`]); [`liveness::end_fault_phase`] then adds
+/// its processing allowance and reads the baselines. When one has not read it
 /// within [`CLOG_DRAIN_BOUND`], no fresh baseline can be read, and it returns
 /// the I16 failure message, starting with [`BLIND_AFTER_GST`], for the caller
 /// to raise after its end-of-run safety checks ([`liveness::WaitResult::Stalled`]).
@@ -478,6 +479,7 @@ pub(super) async fn heal_at_gst(
     context: &deterministic::Context,
     oracle: &Oracle<PublicKey, deterministic::Context>,
     participants: &[PublicKey],
+    drained: &[PublicKey],
     link: &Link,
     mode: HealMode,
 ) -> Option<String> {
@@ -496,7 +498,7 @@ pub(super) async fn heal_at_gst(
     context
         .sleep(liveness::longest_latency(&slow::slowest(link)))
         .await;
-    let drained = clog::drain(context, participants, CLOG_DRAIN_BOUND).await;
+    let drained = clog::drain(context, drained, CLOG_DRAIN_BOUND).await;
     (!drained).then(|| {
         format!(
             "{BLIND_AFTER_GST}: a node left messages delivered before the heal unread for \
@@ -1153,11 +1155,13 @@ pub(super) mod tests {
                 });
                 assert_eq!(report.run, run_stateful_db_restarts(base), "{report}");
                 assert_eq!((report.held, report.slowed), (0, 0), "{report}");
-                // A storage plan that flipped a bit of its victim's storage
-                // leaves the victim out of I16.
-                let flipped = crate::stateful::storage_io::seams::last()
-                    .is_some_and(|summary| summary.flipped.is_some());
-                let expected = if flipped { 3 } else { 4 };
+                // A storage plan that flipped a bit of its victim's storage,
+                // left it down, or had a failure undelivered at GST leaves the
+                // victim out of I16.
+                let unwatched = crate::stateful::storage_io::seams::last().is_some_and(|summary| {
+                    summary.flipped.is_some() || summary.down.is_some() || summary.pending
+                });
+                let expected = if unwatched { 3 } else { 4 };
                 if prune_disabled {
                     assert!(
                         matches!(
