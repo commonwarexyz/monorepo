@@ -862,6 +862,7 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
                     None::<&continuation::Runner<P>>,
                     config.faults as usize,
                     &reporters,
+                    &[],
                     ActivityRecorder::recording,
                 ),
             );

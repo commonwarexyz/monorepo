@@ -150,7 +150,7 @@ const CHAOS_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 const CHAOS_AGGRESSIVE_STEP_TIMEOUT: Duration = Duration::from_secs(1);
 /// Fixed deterministic downtime inside a [`Action::Reload`], between abort and
 /// rebuild.
-pub(super) const CHAOS_RESTART_DOWNTIME: Duration = Duration::from_secs(2);
+pub(crate) const CHAOS_RESTART_DOWNTIME: Duration = Duration::from_secs(2);
 /// Upper bound of the RNG-drawn jitter before each enactment, roughly one view
 /// time: the fuzzer controls the protocol phase a fault lands in.
 const CHAOS_JITTER_MS: u64 = 2_000;

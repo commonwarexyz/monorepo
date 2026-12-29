@@ -70,6 +70,9 @@ const N7_DECODE: &[&str] = &[
     fault::KNOBS_SAFE,
     fault::HETERO_ACTIVE,
     fault::CHANNEL_CUT_TEMP,
+    fault::STORAGE_IO_ACTIVE,
+    fault::STORAGE_IO_BITFLIP,
+    fault::STORAGE_IO_TWO_VICTIMS,
 ];
 
 /// The runtime labels of the seven-node audit target.
@@ -98,6 +101,8 @@ const STANDARD_DECODE: &[&str] = &[
     fault::CONGESTION_TEMP,
     fault::HETERO_ACTIVE,
     fault::CHANNEL_CUT_TEMP,
+    fault::STORAGE_IO_ACTIVE,
+    fault::STORAGE_IO_BITFLIP,
 ];
 
 /// [`STANDARD_DECODE`] and the clogs of the clog target.
@@ -117,6 +122,8 @@ const CLOG_DECODE: &[&str] = &[
     fault::CONGESTION_TEMP,
     fault::HETERO_ACTIVE,
     fault::CHANNEL_CUT_TEMP,
+    fault::STORAGE_IO_ACTIVE,
+    fault::STORAGE_IO_BITFLIP,
     fault::CLOG_ACTIVE,
 ];
 
@@ -137,6 +144,8 @@ const SLOW_DECODE: &[&str] = &[
     fault::CONGESTION_TEMP,
     fault::HETERO_ACTIVE,
     fault::CHANNEL_CUT_TEMP,
+    fault::STORAGE_IO_ACTIVE,
+    fault::STORAGE_IO_BITFLIP,
     fault::SLOW_ACTIVE,
 ];
 
@@ -157,6 +166,8 @@ const COMPOUND_DECODE: &[&str] = &[
     fault::CONGESTION_TEMP,
     fault::HETERO_ACTIVE,
     fault::CHANNEL_CUT_TEMP,
+    fault::STORAGE_IO_ACTIVE,
+    fault::STORAGE_IO_BITFLIP,
     fault::CLOG_ACTIVE,
     fault::SLOW_ACTIVE,
 ];
@@ -625,6 +636,7 @@ pub const JOINTS: [Joint; 2] = [
 /// per-request handoff answers armed, as its runner arms them.
 fn record_standard<P: Simplex>(mut input: FuzzInput, runner: ProfileRunner) {
     let (admitted, budget) = crate::admit_profile(&mut input, false, runner);
+    crate::standard_storage::admit(&mut input, false);
     fault_profile::run(admitted, budget, || {
         let _per_request = crate::arm_per_request(&input);
         let _sizes = arm_sizes(&input);
@@ -1082,7 +1094,7 @@ mod tests {
     fn storage_io(i: usize) -> StorageIoExt {
         StorageIoExt {
             raw: [
-                selector(&[0, 4, 5, 6, 7], i + 3),
+                selector(&[0, 4, 5, 6, 7], i + i / 5 + 3),
                 u8::try_from(i * 5 % 256).unwrap(),
             ],
         }
@@ -1117,6 +1129,7 @@ mod tests {
             hetero(i),
             channel_cut(i),
             fault_profile(i),
+            storage_io(i),
         )
     }
 
@@ -1158,6 +1171,7 @@ mod tests {
                         hetero(i),
                         channel_cut(i),
                         fault_profile(i),
+                        storage_io(i),
                     ),
                     tape: tape(i),
                 }

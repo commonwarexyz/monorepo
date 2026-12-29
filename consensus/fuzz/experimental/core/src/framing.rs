@@ -604,8 +604,8 @@ pub mod catalog {
     pub type TwinsMutator = (BaseExt<StandardN4>, TermExt, StrategyExt);
     /// The storage copy targets (5 bytes).
     pub type StorageCopy = (BaseExt<StandardN4>, TermExt, StorageCopyExt);
-    /// The VRF audit target (22 bytes): the extensions of [`Standard`] on the
-    /// VRF base.
+    /// The VRF audit target (22 bytes): the extensions of [`Standard`] but
+    /// the storage faults, on the VRF base.
     pub type VrfAudit = (
         BaseExt<LowCapVrfN4>,
         TermExt,
@@ -622,7 +622,7 @@ pub mod catalog {
     pub type Ghost = (BaseExt<StandardN4>, TermExt, GhostNetExt, GhostExt);
     /// The twin config targets (10 bytes).
     pub type TwinConfig = (BaseExt<StandardN4>, TermExt, TwinConfigExt);
-    /// The standard targets and [`crate::FuzzInput`]'s own decoder (22 bytes):
+    /// The standard targets and [`crate::FuzzInput`]'s own decoder (24 bytes):
     /// four nodes, or five or six for one configuration selector each.
     pub type Standard = (
         BaseExt<StandardN4>,
@@ -635,6 +635,7 @@ pub mod catalog {
         HeteroExt,
         ChannelCutExt,
         FaultProfileExt,
+        StorageIoExt,
     );
     /// The audit targets on the standard profile (11 bytes): four nodes, or
     /// five or six for one configuration selector each.
@@ -646,7 +647,7 @@ pub mod catalog {
         WithholdExt,
         RejectCertExt,
     );
-    /// The seven-node audit target (23 bytes): seven nodes, or five or six
+    /// The seven-node audit target (25 bytes): seven nodes, or five or six
     /// for one configuration selector each.
     pub type N7Audit = (
         BaseExt<StandardN7>,
@@ -660,6 +661,7 @@ pub mod catalog {
         HeteroExt,
         ChannelCutExt,
         FaultProfileExt,
+        StorageIoExt,
     );
 }
 
@@ -732,13 +734,13 @@ mod tests {
         assert_eq!(FramedInput::<VrfAudit>::PREFIX_LEN, 22);
         assert_eq!(FramedInput::<Ghost>::PREFIX_LEN, 8);
         assert_eq!(FramedInput::<TwinConfig>::PREFIX_LEN, 10);
-        assert_eq!(FramedInput::<Standard>::PREFIX_LEN, 22);
+        assert_eq!(FramedInput::<Standard>::PREFIX_LEN, 24);
         assert_eq!(FramedInput::<Audit>::PREFIX_LEN, 11);
-        assert_eq!(FramedInput::<N7Audit>::PREFIX_LEN, 23);
+        assert_eq!(FramedInput::<N7Audit>::PREFIX_LEN, 25);
         assert_eq!(SlottedFramedInput::<Campaign, ClogExt>::PREFIX_LEN, 20);
-        assert_eq!(SlottedFramedInput::<Standard, ClogExt>::PREFIX_LEN, 38);
-        assert_eq!(SlottedFramedInput::<Standard, SlowExt>::PREFIX_LEN, 38);
-        assert_eq!(SlottedFramedInput::<Standard, CompoundExt>::PREFIX_LEN, 38);
+        assert_eq!(SlottedFramedInput::<Standard, ClogExt>::PREFIX_LEN, 40);
+        assert_eq!(SlottedFramedInput::<Standard, SlowExt>::PREFIX_LEN, 40);
+        assert_eq!(SlottedFramedInput::<Standard, CompoundExt>::PREFIX_LEN, 40);
     }
 
     /// The format's tags are `0x10..=0x23`, each used once, and none is a tag
@@ -992,7 +994,7 @@ mod tests {
     #[test]
     fn short_inputs_keep_their_literal_bytes_and_complete_the_rest_as_defined() {
         let mut rng = commonware_utils::test_rng();
-        for len in 1..=23 + MIN_TAPE_LEN {
+        for len in 1..=25 + MIN_TAPE_LEN {
             for _ in 0..64 {
                 let raw = bytes(&mut rng, len);
                 let framed = FramedInput::<N7Audit>::decode(&raw);
@@ -1009,6 +1011,7 @@ mod tests {
                     hetero,
                     channel_cut,
                     fault_profile,
+                    storage_io,
                 ) = framed.extensions;
                 defined_extension(&base, &raw, 0, 2, 0x10);
                 defined_extension(&term, &raw, 2, 2, 0x11);
@@ -1021,7 +1024,8 @@ mod tests {
                 defined_extension(&hetero, &raw, 17, 2, 0x20);
                 defined_extension(&channel_cut, &raw, 19, 2, 0x21);
                 defined_extension(&fault_profile, &raw, 21, 2, 0x23);
-                assert_eq!(framed.tape, defined_tape(&raw, 23), "{raw:?}");
+                defined_extension(&storage_io, &raw, 23, 2, 0x22);
+                assert_eq!(framed.tape, defined_tape(&raw, 25), "{raw:?}");
 
                 let (_, omission) = FramedInput::<NotarizeOmission>::decode(&raw).extensions;
                 defined_extension(&omission, &raw, 2, 1, 0x16);
@@ -1040,12 +1044,13 @@ mod tests {
                 defined_extension(&channel_cut, &raw, 12, 2, 0x21);
                 defined_extension(&storage_io, &raw, 14, 2, 0x22);
                 defined_extension(&fault_profile, &raw, 16, 2, 0x23);
-                let (.., congestion, hetero, channel_cut, fault_profile) =
+                let (.., congestion, hetero, channel_cut, fault_profile, storage_io) =
                     FramedInput::<Standard>::decode(&raw).extensions;
                 defined_extension(&congestion, &raw, 14, 2, 0x1f);
                 defined_extension(&hetero, &raw, 16, 2, 0x20);
                 defined_extension(&channel_cut, &raw, 18, 2, 0x21);
                 defined_extension(&fault_profile, &raw, 20, 2, 0x23);
+                defined_extension(&storage_io, &raw, 22, 2, 0x22);
             }
         }
         defined_short_tapes::<VrfChaos>();
@@ -1065,7 +1070,7 @@ mod tests {
     #[test]
     fn inputs_at_the_boundaries_reach_every_mode() {
         let mut rng = commonware_utils::test_rng();
-        for len in [22, 23, 24, 30, 31] {
+        for len in [24, 25, 26, 32, 33] {
             let mut modes: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
             for _ in 0..4_096 {
                 let framed = FramedInput::<N7Audit>::decode(&bytes(&mut rng, len));
@@ -1075,6 +1080,7 @@ mod tests {
                 let hetero = framed.extensions.8.mode();
                 let channel_cut = framed.extensions.9.mode();
                 let profile = framed.extensions.10.profile();
+                let storage_io = framed.extensions.11.mode();
                 let input = framed.into_fuzz_input();
                 let mut see = |name, value: String| {
                     modes.entry(name).or_default().insert(value);
@@ -1085,6 +1091,7 @@ mod tests {
                 see("hetero", format!("{hetero:?}"));
                 see("channel_cut", format!("{channel_cut:?}"));
                 see("fault_profile", format!("{profile:?}"));
+                see("storage_io", format!("{storage_io:?}"));
                 see("forwarding", format!("{:?}", input.forwarding));
                 see(
                     "strategy",
@@ -1114,6 +1121,7 @@ mod tests {
                 ("hetero", 3),
                 ("channel_cut", 3),
                 ("fault_profile", 12),
+                ("storage_io", 4),
                 ("forwarding", 3),
                 ("strategy", 3),
                 ("withhold", 2),
@@ -1133,7 +1141,7 @@ mod tests {
                 );
             }
         }
-        for len in [37, 38, 39, 45, 46] {
+        for len in [39, 40, 41, 47, 48] {
             let masks: BTreeSet<u8> = (0..1_024)
                 .map(|_| {
                     let raw = bytes(&mut rng, len);
@@ -1563,33 +1571,38 @@ mod tests {
         assert!(cut > 0);
     }
 
-    /// The storage fault extension, at its offset in the chaos tuple, gives
-    /// the input its plan; a tuple without it gives no fault.
+    /// The storage fault extension, at its offset in the chaos, standard and
+    /// seven-node audit tuples, gives the input its plan; a tuple without it
+    /// gives no fault.
     #[test]
     fn the_storage_io_extension_gives_the_input_its_plan() {
         let mut rng = commonware_utils::test_rng();
         let mut faulted = 0;
         for _ in 0..1_024 {
             let raw = bytes(&mut rng, 40);
-            let plan = StorageIoExt::decode(&raw[14..16]).resolve();
+            let plan = |offset: usize| StorageIoExt::decode(&raw[offset..offset + 2]).resolve();
             let chaos = FramedInput::<Chaos>::decode(&raw).into_fuzz_input();
-            assert_eq!(chaos.storage_io, plan);
+            assert_eq!(chaos.storage_io, plan(14));
             let vrf_chaos = FramedInput::<VrfChaos>::decode(&raw).into_fuzz_input();
-            assert_eq!(vrf_chaos.storage_io, plan);
+            assert_eq!(vrf_chaos.storage_io, plan(14));
+            let standard = FramedInput::<Standard>::decode(&raw).into_fuzz_input();
+            assert_eq!(standard.storage_io, plan(22));
+            let n7 = FramedInput::<N7Audit>::decode(&raw).into_fuzz_input();
+            assert_eq!(n7.storage_io, plan(23));
             for input in [
-                FramedInput::<Standard>::decode(&raw).into_fuzz_input(),
                 FramedInput::<VrfAudit>::decode(&raw).into_fuzz_input(),
                 FramedInput::<Campaign>::decode(&raw).into_fuzz_input(),
-                FramedInput::<N7Audit>::decode(&raw).into_fuzz_input(),
+                FramedInput::<Audit>::decode(&raw).into_fuzz_input(),
             ] {
                 assert!(input.storage_io.is_mild());
             }
             faulted += usize::from(!chaos.storage_io.is_mild());
+            faulted += usize::from(!standard.storage_io.is_mild() && !n7.storage_io.is_mild());
         }
         assert!(faulted > 0);
     }
 
-    /// The fault profile extension, last in each tuple that has it, gives the
+    /// The fault profile extension, at its offset in each tuple that has it, gives the
     /// input its plan, made liveness-safe in the liveness lane, also on a
     /// quiet pair; a tuple without it gives no profile.
     #[test]

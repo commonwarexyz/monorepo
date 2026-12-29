@@ -26,6 +26,7 @@ pub mod reach_audit;
 pub mod rollback;
 #[cfg(any(feature = "mocks", test))]
 pub mod seed_gen;
+mod standard_storage;
 pub mod state_cov;
 pub mod storage_copy;
 mod trace_oracle;
@@ -154,7 +155,7 @@ fn block_relay_gate<K>(
 type BlockCut = Arc<commonware_utils::sync::Mutex<Option<Partition>>>;
 
 /// The reporter of an honest engine of a Standard run.
-type StandardRecorder<P> = ActivityRecorder<
+pub(crate) type StandardRecorder<P> = ActivityRecorder<
     deterministic::Context,
     <P as simplex::Simplex>::Scheme,
     <P as simplex::Simplex>::Elector,
@@ -162,7 +163,7 @@ type StandardRecorder<P> = ActivityRecorder<
 >;
 
 /// The reporter of an honest engine of an audited Standard run.
-type AuditedRecorder<P> = RecordingReporter<
+pub(crate) type AuditedRecorder<P> = RecordingReporter<
     deterministic::Context,
     <P as simplex::Simplex>::Scheme,
     <P as simplex::Simplex>::Elector,
@@ -553,19 +554,59 @@ fn lead_in_blocks(tape: &[u8]) -> u64 {
 /// network fault ([`has_network_fault`]), which then runs as one with no
 /// schedule at all.
 pub(crate) fn fault_schedule(input: &FuzzInput, trusted: bool) -> Option<FaultSchedule> {
-    (!trusted && has_network_fault(input)).then(|| {
-        let lead_in_blocks = lead_in_blocks(input.runtime_tape());
-        #[cfg(test)]
-        let lead_in_blocks = tests::LEAD_IN.get().unwrap_or(lead_in_blocks);
-        let fault_duration = gst_after(input.runtime_tape());
-        #[cfg(test)]
-        let fault_duration = tests::FAULT_DURATION.get().unwrap_or(fault_duration);
-        FaultSchedule {
-            lead_in_blocks,
-            lead_in_timeout: LEAD_IN_TIMEOUT,
-            fault_duration,
-        }
-    })
+    (!trusted && has_network_fault(input)).then(|| drawn_fault_schedule(input))
+}
+
+/// The fault schedule of a run of `input` that has a fault phase: its lead-in
+/// ([`lead_in_blocks`], [`LEAD_IN_TIMEOUT`]) and its fault duration
+/// ([`gst_after`]), drawn from the runtime tape.
+fn drawn_fault_schedule(input: &FuzzInput) -> FaultSchedule {
+    let lead_in_blocks = lead_in_blocks(input.runtime_tape());
+    #[cfg(test)]
+    let lead_in_blocks = tests::LEAD_IN.get().unwrap_or(lead_in_blocks);
+    let fault_duration = gst_after(input.runtime_tape());
+    #[cfg(test)]
+    let fault_duration = tests::FAULT_DURATION.get().unwrap_or(fault_duration);
+    FaultSchedule {
+        lead_in_blocks,
+        lead_in_timeout: LEAD_IN_TIMEOUT,
+        fault_duration,
+    }
+}
+
+/// The fault schedule of a Standard run of `input` ([`fault_schedule`]), or
+/// one drawn as for a network fault ([`drawn_fault_schedule`]) when the run
+/// executes its storage plan (`storage`) and has no network fault: the storage
+/// faults run in the fault phase.
+fn standard_fault_schedule(
+    input: &FuzzInput,
+    trusted: bool,
+    storage: bool,
+) -> Option<FaultSchedule> {
+    fault_schedule(input, trusted).or_else(|| storage.then(|| drawn_fault_schedule(input)))
+}
+
+/// The runtime of a Standard run of `input` with the fault schedule
+/// `schedule` ([`runtime_config`]), with room for the storage faults of a run
+/// that executes its plan (`storage`, [`standard_storage::extra`]), whose
+/// runtime also catches the panics the controllers' hook lets unwind.
+fn standard_runtime_config(
+    input: &FuzzInput,
+    schedule: Option<&FaultSchedule>,
+    storage: bool,
+) -> deterministic::Config {
+    let config = runtime_config(
+        input.runtime_tape(),
+        input,
+        schedule.map(FaultSchedule::latest_gst),
+    );
+    if !storage {
+        return config;
+    }
+    let timeout = config
+        .timeout()
+        .map(|timeout| timeout + standard_storage::extra(input));
+    config.with_timeout(timeout).with_catch_panics(true)
 }
 
 /// The shortest post-GST window (see [`post_gst_window`]).
@@ -2034,11 +2075,16 @@ async fn standard_network<P: simplex::Simplex>(
 /// its fault phase up to its heal ([`start_fault_phase`], [`end_fault_phase`])
 /// and returns what the heal leaves to do ([`Healing`]). Any other run has no
 /// network fault: its wait counts from `started`, the start of its runtime.
+///
+/// The storage faults of a run that executes its plan (`storage`) run in its
+/// fault phase, from its onset; its GST waits for their last stop and restart
+/// ([`standard_storage::StorageFaults::run`]).
 #[allow(clippy::too_many_arguments)]
 async fn standard_faults<P, R>(
     context: &deterministic::Context,
     started: SystemTime,
     schedule: Option<&FaultSchedule>,
+    storage: Option<&mut standard_storage::StorageFaults<'_, P, R>>,
     runner: Option<&mut continuation::Runner<P>>,
     input: &mut FuzzInput,
     oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
@@ -2053,7 +2099,7 @@ async fn standard_faults<P, R>(
 ) -> (FaultPhaseOutcome, Option<Healing<PublicKeyOf<P>>>)
 where
     P: simplex::Simplex,
-    R: Monitor<Index = View>,
+    R: Monitor<Index = View> + Clone,
 {
     if let Some(runner) = runner {
         let (rebase, initial_partition) = trusted::release_standard(
@@ -2084,7 +2130,7 @@ where
     let Some(schedule) = schedule else {
         return (FaultPhaseOutcome::Connected { since: started }, None);
     };
-    let phase = start_fault_phase::<P, _>(
+    let mut phase = start_fault_phase::<P, _>(
         context,
         schedule,
         input,
@@ -2096,8 +2142,120 @@ where
         reporters,
     )
     .await;
+    if let Some(storage) = storage {
+        let onset = phase.gst - schedule.fault_duration;
+        storage.run(context, onset, schedule.fault_duration).await;
+        phase.gst = phase.gst.max(context.current());
+    }
     let healing = end_fault_phase(context, phase, oracle, participants, healed).await;
     (FaultPhaseOutcome::Heal, Some(healing))
+}
+
+/// Builds an incarnation of storage victim `idx` of a Standard run of `input`
+/// on `context`, on its durable partition and with the engine settings of its
+/// node ([`FuzzInput::node_config`]), keeping `reporter` when it is given
+/// ([`standard_storage::Builder`]).
+#[allow(clippy::too_many_arguments)]
+fn build_storage_victim<
+    P,
+    R,
+    PendingSender,
+    PendingReceiver,
+    RecoveredSender,
+    RecoveredReceiver,
+    ResolverSender,
+    ResolverReceiver,
+>(
+    context: &deterministic::Context,
+    input: &FuzzInput,
+    oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+    participants: &[PublicKeyOf<P>],
+    relay: &Arc<block_relay::Relay<PublicKeyOf<P>>>,
+    idx: usize,
+    reporter: Option<R>,
+    scheme: P::Scheme,
+    pending: (PendingSender, PendingReceiver),
+    recovered: (RecoveredSender, RecoveredReceiver),
+    resolver: (ResolverSender, ResolverReceiver),
+) -> commonware_consensus_fuzz_core::ManagedValidator<P, R>
+where
+    P: simplex::Simplex,
+    R: commonware_consensus_fuzz_core::HarnessReporter<
+            P,
+            P::Elector,
+            block_relay::Mailbox<PublicKeyOf<P>>,
+        >,
+    PendingSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    PendingReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    RecoveredSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    RecoveredReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ResolverSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    ResolverReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+{
+    let term_length = P::effective_term_length(input.term_length);
+    let validator = participants[idx].clone();
+    let node = input.node_config(idx, term_length);
+    let ctx = context
+        .child("validator")
+        .with_attribute("public_key", &validator);
+    commonware_consensus_fuzz_core::build_filtered_validator_with_floor::<
+        P,
+        P::Elector,
+        R,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+    >(
+        reporter,
+        ctx,
+        oracle,
+        participants,
+        scheme,
+        validator.clone(),
+        P::elector(term_length, node.optimistic_views),
+        relay.clone(),
+        node.knobs.leader_timeout(),
+        node.knobs.certification_timeout(),
+        input.mailbox_size,
+        node.forwarding,
+        validator.to_string(),
+        pending,
+        recovered,
+        resolver,
+        input.certify,
+        node.handoff,
+        input.reporting,
+        commonware_consensus_fuzz_core::genesis_floor::<P>(),
+        EngineSettings::from_knobs(&node.knobs),
+    )
+}
+
+/// The voter-trace capture of an audited engine: each voter trace its node's
+/// subscriber reports is recorded in the audit log that `slot` holds once
+/// the engine starts.
+fn audit_capture<P: simplex::Simplex>(
+    slot: Arc<OnceLock<simplex_audit::AuditLog<P::Scheme, Sha256Digest>>>,
+) -> Arc<dyn Fn(happens_before::EventKind, u64, Option<u64>) + Send + Sync> {
+    Arc::new(move |kind, view, parent: Option<u64>| {
+        let kind = match kind {
+            happens_before::EventKind::CertifyFailed => {
+                simplex_audit::VoterTraceKind::CertifyFailed
+            }
+            happens_before::EventKind::SendNotarize => simplex_audit::VoterTraceKind::Notarize,
+            happens_before::EventKind::SendFinalize => simplex_audit::VoterTraceKind::Finalize,
+            _ => return,
+        };
+        slot.get()
+            .expect("voter traced before audited engine started")
+            .record(simplex_audit::Event::VoterTrace {
+                kind,
+                round: Round::new(Epoch::new(EPOCH), View::new(view)),
+                parent: parent.map(View::new),
+            });
+    })
 }
 
 /// What the end-of-run checks of a Standard or audited Standard run take back
@@ -2105,6 +2263,9 @@ where
 struct StandardEnd<P: simplex::Simplex, R> {
     /// The honest reporters.
     reporters: Vec<(PublicKeyOf<P>, R)>,
+    /// The storage victims that were stopped, whose engines did not run for
+    /// the whole run.
+    stopped: Vec<usize>,
     /// The trusted continuation, if the run is one.
     runner: Option<continuation::Runner<P>>,
     /// The run's input.
@@ -2127,6 +2288,12 @@ struct StandardEnd<P: simplex::Simplex, R> {
 /// progress-gap check ([`check_gaps`]) and, when `honest_terms` is set and the
 /// run has no backlog past its heal ([`backlog_free`]), the honest-term tail.
 /// A run that checks safety only waits its [`safety_tail`].
+///
+/// The storage faults of a run that executes its plan (`storage`) run in its
+/// fault phase ([`standard_faults`]). A victim they leave down for good is not
+/// waited for and counts as a Byzantine leader in the progress-gap check; the
+/// run turns safety-only when the victims down for good leave no progress to
+/// check ([`standard_storage::keeps_progress`]).
 struct StandardDriver<'a, P: simplex::Simplex, R, H, F> {
     mode: HealMode,
     started: SystemTime,
@@ -2144,6 +2311,10 @@ struct StandardDriver<'a, P: simplex::Simplex, R, H, F> {
     reporters: Vec<(PublicKeyOf<P>, R)>,
     gray: Option<&'a mut GrayController<PublicKeyOf<P>>>,
     skip: Option<&'a PublicKeyOf<P>>,
+    /// The storage faults of a run that executes its plan.
+    storage: Option<standard_storage::StorageFaults<'a, P, R>>,
+    /// The victims the storage faults left down for good.
+    down: Vec<usize>,
     /// Whether a planted post-heal outage applies ([`tests::plant_outage`]).
     #[cfg(test)]
     outage: bool,
@@ -2168,7 +2339,7 @@ struct StandardDriver<'a, P: simplex::Simplex, R, H, F> {
 impl<P, R, H, F, T> ThreePhaseDriver for StandardDriver<'_, P, R, H, F>
 where
     P: simplex::Simplex,
-    R: Monitor<Index = View>,
+    R: Monitor<Index = View> + Clone,
     H: AsyncFnOnce(&mut [(PublicKeyOf<P>, R)]) -> Option<u64>,
     F: AsyncFnOnce(StandardEnd<P, R>) -> T,
 {
@@ -2196,6 +2367,7 @@ where
             context,
             self.started,
             self.schedule,
+            self.storage.as_mut(),
             self.runner.as_mut(),
             &mut self.input,
             self.oracle,
@@ -2210,6 +2382,16 @@ where
         )
         .await;
         self.healing = healing;
+        if let Some(storage) = &self.storage {
+            self.down = storage.down();
+            let config = self.input.configuration;
+            if !standard_storage::keeps_progress(config.n, config.faults, &self.down) {
+                self.mode = HealMode::SafetyOnly;
+            }
+            if self.skip.is_none() {
+                self.skip = self.down.first().map(|idx| &self.participants[*idx]);
+            }
+        }
         outcome
     }
 
@@ -2345,6 +2527,11 @@ where
         context: &deterministic::Context,
         stall: &progress::Stall<'_>,
     ) -> Option<String> {
+        // A stray panic or a victim's engine that returned stalls the run;
+        // either fails it here, before the stall does.
+        if let Some(storage) = &mut self.storage {
+            storage.finish();
+        }
         Some(watched_stall_state(context, self.participants, stall))
     }
 
@@ -2360,7 +2547,8 @@ where
         if self.mode == HealMode::SafetyOnly || self.gray.is_some() {
             return;
         }
-        check_gaps(self.gaps.take(), phase, self.input.configuration.faults);
+        let faults = self.input.configuration.faults + self.down.len() as u32;
+        check_gaps(self.gaps.take(), phase, faults);
         if backlog_free()
             && let Some(honest_terms) = self.honest_terms.take()
         {
@@ -2368,14 +2556,43 @@ where
         }
     }
 
-    async fn check_safety(self, _context: &deterministic::Context, _outcome: PipelineOutcome) -> T {
-        (self.finish)(StandardEnd {
+    async fn check_safety(
+        mut self,
+        _context: &deterministic::Context,
+        _outcome: PipelineOutcome,
+    ) -> T {
+        let mut storage = self.storage.take();
+        let stopped = storage.as_mut().map_or_else(Vec::new, |storage| {
+            storage.finish();
+            storage.stopped()
+        });
+        #[cfg(test)]
+        if storage.is_some()
+            && standard_storage::seams::take(standard_storage::seams::Plant::StrayAtEnd)
+        {
+            let planted = _context.child("unrelated").spawn(|_| async move {
+                panic!("{}", chaos::storage::UNRELATED_ASSERTION);
+            });
+            assert!(
+                planted.await.is_err(),
+                "the runtime catches the planted panic"
+            );
+        }
+        // The storage faults' scope outlives the end-of-run checks, so the
+        // hook keeps judging panics until they end, and the storage faults'
+        // checks run again after their last await.
+        let checked = (self.finish)(StandardEnd {
             reporters: self.reporters,
+            stopped,
             runner: self.runner,
             input: self.input,
             honest_terms_after: self.honest_terms_after,
         })
-        .await
+        .await;
+        if let Some(storage) = &mut storage {
+            storage.finish();
+        }
+        checked
     }
 }
 
@@ -2568,11 +2785,13 @@ type WholeRunEngine<P, EC> = (
 
 /// The engines of `reporters` that ran for the whole run. `reporters` holds the
 /// honest participants in index order from `first`; a trusted continuation may
-/// have crashed some of them.
+/// have crashed some of them, and storage faults stopped the participants in
+/// `stopped`.
 fn whole_run_engines<P, EC, R>(
     runner: Option<&continuation::Runner<P>>,
     first: usize,
     reporters: &[(PublicKeyOf<P>, R)],
+    stopped: &[usize],
     recorder: impl Fn(&R) -> &RecordingReporter<deterministic::Context, P::Scheme, EC, Sha256Digest>,
 ) -> Vec<WholeRunEngine<P, EC>>
 where
@@ -2582,7 +2801,10 @@ where
     reporters
         .iter()
         .enumerate()
-        .filter(|(offset, _)| !runner.is_some_and(|runner| runner.was_crashed(first + offset)))
+        .filter(|(offset, _)| {
+            !runner.is_some_and(|runner| runner.was_crashed(first + offset))
+                && !stopped.contains(&(first + offset))
+        })
         .map(|(_, (validator, reporter))| {
             (
                 state_bounds::Node::public_key(validator),
@@ -2846,7 +3068,8 @@ fn run_standard_once_armed<P: simplex::Simplex>(
     warn_dispatch: Option<Dispatch>,
     hook: Option<continuation::Hook<P>>,
 ) -> Option<RunAudit> {
-    let schedule = fault_schedule(&input, hook.is_some());
+    let storage_armed = standard_storage::admit(&mut input, hook.is_some());
+    let schedule = standard_fault_schedule(&input, hook.is_some(), storage_armed);
     let _per_request = arm_per_request(&input);
     // The engines take a stall timeout drawn per input, and every run without
     // a continuation whose input enables the fuzzed sizes a size plan.
@@ -2869,11 +3092,18 @@ fn run_standard_once_armed<P: simplex::Simplex>(
             P::effective_term_length(input.term_length),
         )
     });
-    let executor = deterministic::Runner::new(runtime_config(
-        input.runtime_tape(),
+    let executor = deterministic::Runner::new(standard_runtime_config(
         &input,
-        schedule.as_ref().map(FaultSchedule::latest_gst),
+        schedule.as_ref(),
+        storage_armed,
     ));
+    // Syncs suspend for a few turns, so a victim's restart judges what its
+    // journal holds against what its reporter saw.
+    let _suspend = storage_armed.then(|| {
+        commonware_consensus_fuzz_core::yielding_sync::scope(
+            commonware_consensus_fuzz_core::yielding_sync::SYNC_SUSPEND_TURNS,
+        )
+    });
     let hb_log = happens_before.then(happens_before::capture::EventLog::new);
 
     executor.start(move |mut context| async move {
@@ -2956,8 +3186,101 @@ fn run_standard_once_armed<P: simplex::Simplex>(
         // Spawn honest validators
         let peers: Arc<[PublicKeyOf<P>]> = participants.clone().into();
         let ambiguous: Arc<[u32]> = Vec::new().into();
+        let mut storage = storage_armed.then(|| {
+            let build_input = input.clone();
+            let (oracle, participants, relay, channel_cut) =
+                (&oracle, &participants, &relay, &channel_cut);
+            let (hb_log, warn_dispatch, peers, ambiguous) =
+                (&hb_log, &warn_dispatch, &peers, &ambiguous);
+            let builder: standard_storage::Builder<'_, P, StandardRecorder<P>> =
+                Box::new(move |context, rebuild| {
+                    let i = rebuild.idx;
+                    let (pending, recovered, resolver) =
+                        channel_cut::wrap(channel_cut, &participants[i], rebuild.channels);
+                    let Some(log) = hb_log else {
+                        return build_storage_victim(
+                            context,
+                            &build_input,
+                            oracle,
+                            participants,
+                            relay,
+                            i,
+                            rebuild.reporter,
+                            rebuild.scheme,
+                            pending,
+                            recovered,
+                            resolver,
+                        );
+                    };
+                    // As for every honest engine: sniffing over the channel
+                    // cut, under the node's subscriber.
+                    let cfg = rebuild.scheme.certificate_codec_config();
+                    let sink = || sniff_sink(hb_log, i as u32, peers, ambiguous);
+                    let pending = (
+                        pending.0,
+                        SniffingReceiver::<P, _>::new(
+                            pending.1,
+                            SniffChannel::Vote,
+                            cfg.clone(),
+                            sink(),
+                        ),
+                    );
+                    let recovered = (
+                        recovered.0,
+                        SniffingReceiver::<P, _>::new(
+                            recovered.1,
+                            SniffChannel::Certificate,
+                            cfg.clone(),
+                            sink(),
+                        ),
+                    );
+                    let resolver = (
+                        resolver.0,
+                        SniffingReceiver::<P, _>::new(
+                            resolver.1,
+                            SniffChannel::Resolver,
+                            cfg,
+                            sink(),
+                        ),
+                    );
+                    let mut subscriber =
+                        happens_before::capture::NodeSubscriber::new(i as u32, log.clone());
+                    if let Some(inner) = warn_dispatch {
+                        subscriber = subscriber.with_inner(inner.clone());
+                    }
+                    let dispatch = Dispatch::new(subscriber);
+                    dispatcher::with_default(&dispatch, || {
+                        build_storage_victim(
+                            context,
+                            &build_input,
+                            oracle,
+                            participants,
+                            relay,
+                            i,
+                            rebuild.reporter,
+                            rebuild.scheme,
+                            pending,
+                            recovered,
+                            resolver,
+                        )
+                    })
+                });
+            standard_storage::StorageFaults::arm(
+                &input,
+                participants,
+                oracle,
+                builder,
+                StandardRecorder::<P>::recording,
+            )
+        });
         for i in (config.faults as usize)..(config.n as usize) {
             let validator = participants[i].clone();
+            if let Some(storage) = storage.as_mut().filter(|storage| storage.is_victim(i)) {
+                let channels = registrations.remove(&validator).unwrap();
+                let reporter = storage.spawn(&context, i, channels, schemes[i].clone());
+                reporters.push((validator, reporter));
+                continue;
+            }
             // The channel cut sits under the sniffing, so a dropped message is
             // never recorded as an arrival.
             let (pending, recovered, resolver) = channel_cut::wrap(
@@ -3168,6 +3491,7 @@ fn run_standard_once_armed<P: simplex::Simplex>(
         });
         let finish = async |StandardEnd {
                                 reporters,
+                                stopped,
                                 runner,
                                 input,
                                 honest_terms_after,
@@ -3315,6 +3639,7 @@ fn run_standard_once_armed<P: simplex::Simplex>(
                     runner.as_ref(),
                     config.faults as usize,
                     &reporters,
+                    &stopped,
                     ActivityRecorder::recording,
                 ),
             );
@@ -3337,6 +3662,8 @@ fn run_standard_once_armed<P: simplex::Simplex>(
             reporters,
             gray: gray.as_mut(),
             skip: None,
+            storage,
+            down: Vec::new(),
             #[cfg(test)]
             outage: true,
             honest_terms,
@@ -3459,7 +3786,11 @@ fn run_audited_standard_once_armed<P: simplex::Simplex>(
     notarize_omission: Option<NotarizeOmission>,
     hook: Option<continuation::Hook<P>>,
 ) -> AuditRun {
-    let schedule = fault_schedule(&input, hook.is_some());
+    // The omission model's victim restarts without it, so its runs execute
+    // no storage plan.
+    let storage_armed =
+        standard_storage::admit(&mut input, hook.is_some() || notarize_omission.is_some());
+    let schedule = standard_fault_schedule(&input, hook.is_some(), storage_armed);
     let _per_request = arm_per_request(&input);
     // The engines take a stall timeout drawn per input, and a size plan when
     // the input enables the fuzzed sizes.
@@ -3478,11 +3809,18 @@ fn run_audited_standard_once_armed<P: simplex::Simplex>(
             P::effective_term_length(input.term_length),
         )
     });
-    let executor = deterministic::Runner::new(runtime_config(
-        input.runtime_tape(),
+    let executor = deterministic::Runner::new(standard_runtime_config(
         &input,
-        schedule.as_ref().map(FaultSchedule::latest_gst),
+        schedule.as_ref(),
+        storage_armed,
     ));
+    // Syncs suspend for a few turns, so a victim's restart judges what its
+    // journal holds against what its reporter saw.
+    let _suspend = storage_armed.then(|| {
+        commonware_consensus_fuzz_core::yielding_sync::scope(
+            commonware_consensus_fuzz_core::yielding_sync::SYNC_SUSPEND_TURNS,
+        )
+    });
 
     executor.start(move |mut context| async move {
         let started = context.current();
@@ -3590,8 +3928,55 @@ fn run_audited_standard_once_armed<P: simplex::Simplex>(
             }
         }
 
+        let mut storage = storage_armed.then(|| {
+            let build_input = input.clone();
+            let (oracle, participants, relay, channel_cut) =
+                (&oracle, &participants, &relay, &channel_cut);
+            let builder: standard_storage::Builder<'_, P, AuditedRecorder<P>> =
+                Box::new(move |context, rebuild| {
+                    let i = rebuild.idx;
+                    let (pending, recovered, resolver) =
+                        channel_cut::wrap(channel_cut, &participants[i], rebuild.channels);
+                    // As for every honest engine: the node's audit subscriber,
+                    // whose voter traces reach the audit log the victim keeps.
+                    let audit_slot = Arc::new(OnceLock::new());
+                    if let Some(reporter) = &rebuild.reporter {
+                        assert!(audit_slot.set(reporter.audit()).is_ok());
+                    }
+                    let capture = audit_capture::<P>(audit_slot.clone());
+                    let inner = dispatcher::get_default(Dispatch::clone);
+                    let subscriber =
+                        happens_before::capture::NodeSubscriber::for_audit(i as u32, capture)
+                            .with_inner(inner);
+                    let dispatch = Dispatch::new(subscriber);
+                    let mv = dispatcher::with_default(&dispatch, || {
+                        build_storage_victim(
+                            context,
+                            &build_input,
+                            oracle,
+                            participants,
+                            relay,
+                            i,
+                            rebuild.reporter,
+                            rebuild.scheme,
+                            pending,
+                            recovered,
+                            resolver,
+                        )
+                    });
+                    let _ = audit_slot.set(mv.reporter().audit());
+                    mv
+                });
+            standard_storage::StorageFaults::arm(&input, participants, oracle, builder, |r| r)
+        });
         for i in (config.faults as usize)..(config.n as usize) {
             let validator = participants[i].clone();
+            if let Some(storage) = storage.as_mut().filter(|storage| storage.is_victim(i)) {
+                let channels = registrations.remove(&validator).unwrap();
+                let reporter = storage.spawn(&context, i, channels, schemes[i].clone());
+                reporters.push((validator, reporter));
+                continue;
+            }
             let ctx = context
                 .child("validator")
                 .with_attribute("public_key", &validator);
@@ -3674,29 +4059,7 @@ fn run_audited_standard_once_armed<P: simplex::Simplex>(
             };
             let audit_slot =
                 Arc::new(OnceLock::<simplex_audit::AuditLog<P::Scheme, Sha256Digest>>::new());
-            let audit_writer = audit_slot.clone();
-            let capture = Arc::new(move |kind, view, parent: Option<u64>| {
-                let kind = match kind {
-                    happens_before::EventKind::CertifyFailed => {
-                        simplex_audit::VoterTraceKind::CertifyFailed
-                    }
-                    happens_before::EventKind::SendNotarize => {
-                        simplex_audit::VoterTraceKind::Notarize
-                    }
-                    happens_before::EventKind::SendFinalize => {
-                        simplex_audit::VoterTraceKind::Finalize
-                    }
-                    _ => return,
-                };
-                audit_writer
-                    .get()
-                    .expect("voter traced before audited engine started")
-                    .record(simplex_audit::Event::VoterTrace {
-                        kind,
-                        round: Round::new(Epoch::new(EPOCH), View::new(view)),
-                        parent: parent.map(View::new),
-                    });
-            });
+            let capture = audit_capture::<P>(audit_slot.clone());
             let inner = dispatcher::get_default(Dispatch::clone);
             let subscriber = happens_before::capture::NodeSubscriber::for_audit(i as u32, capture)
                 .with_inner(inner);
@@ -3737,6 +4100,7 @@ fn run_audited_standard_once_armed<P: simplex::Simplex>(
         });
         let finish = async |StandardEnd {
                                 reporters,
+                                stopped,
                                 runner,
                                 input,
                                 honest_terms_after,
@@ -3754,8 +4118,13 @@ fn run_audited_standard_once_armed<P: simplex::Simplex>(
                 runner.check_with("end", base);
             }
 
-            let whole_run =
-                whole_run_engines(runner.as_ref(), config.faults as usize, &reporters, |r| r);
+            let whole_run = whole_run_engines(
+                runner.as_ref(),
+                config.faults as usize,
+                &reporters,
+                &stopped,
+                |r| r,
+            );
             if !config.is_valid() {
                 let run = AuditRun {
                     valid: false,
@@ -3948,6 +4317,8 @@ fn run_audited_standard_once_armed<P: simplex::Simplex>(
             skip: notarize_omission
                 .as_ref()
                 .map(|omission| &participants[omission.victim]),
+            storage,
+            down: Vec::new(),
             #[cfg(test)]
             outage: false,
             honest_terms,
@@ -5850,6 +6221,7 @@ pub fn fuzz_audit_with<P: simplex::Simplex>(mut input: FuzzInput, reject_cert: b
     let congestion = input.congestion;
     let hetero = input.hetero;
     let channel_cut = input.channel_cut;
+    let storage_io = input.storage_io;
     let fault_profile = input.fault_profile;
     let run_result = clog::with_burst_release(congestion.unclog_burst(), || {
         panic::catch_unwind(panic::AssertUnwindSafe(|| {
@@ -5862,7 +6234,7 @@ pub fn fuzz_audit_with<P: simplex::Simplex>(mut input: FuzzInput, reject_cert: b
     });
     if let Err(payload) = run_result {
         eprintln!(
-            "Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {hetero} {channel_cut} {fault_profile}"
+            "Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {hetero} {channel_cut} {storage_io} {fault_profile}"
         );
         panic::resume_unwind(payload);
     }

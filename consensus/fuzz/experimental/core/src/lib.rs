@@ -563,7 +563,7 @@ pub struct FuzzInput {
 }
 
 /// Decodes the standard input of the composable format
-/// ([`framing::catalog::Standard`], 22 bytes, then the runtime tape) and
+/// ([`framing::catalog::Standard`], 24 bytes, then the runtime tape) and
 /// converts it with [`framing::FramedInput::into_fuzz_input`]. Every byte
 /// string decodes, the empty one to the mild defaults of the extensions and
 /// an empty tape.
@@ -3931,7 +3931,7 @@ mod tests {
         let decode =
             |bytes: &[u8]| FuzzInput::arbitrary_take_rest(Unstructured::new(bytes)).unwrap();
         let prefix = framing::FramedInput::<framing::catalog::Standard>::PREFIX_LEN;
-        assert_eq!(prefix, 22);
+        assert_eq!(prefix, 24);
         assert!(decode(&[]).runtime_tape().is_empty());
 
         // Short inputs differ in their completed tapes, and literal tape bytes

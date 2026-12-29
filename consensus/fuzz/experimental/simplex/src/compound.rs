@@ -227,6 +227,7 @@ mod tests {
         fault_profile::FaultProfilePlan,
         hetero::HeteroPlan,
         knobs::KnobPlan,
+        storage_io::StorageIoPlan,
     };
     use commonware_macros::test_group;
     use commonware_utils::TestRng;
@@ -261,8 +262,8 @@ mod tests {
     }
 
     /// Three inputs that stack all three axes and check progress at the
-    /// default knobs and homogeneous settings, with no channel cut and no fault
-    /// profile: two with an adaptive cut of their own, and a connected one the
+    /// default knobs and homogeneous settings, with no channel cut, no fault
+    /// profile and no storage faults: two with an adaptive cut of their own, and a connected one the
     /// cut axis cuts.
     fn pinned() -> [FaultEnvelope<FuzzInput>; 3] {
         let adaptive = Partition::Adaptive(Vec::new());
@@ -281,6 +282,7 @@ mod tests {
             envelope.inner.hetero = HeteroPlan::DEFAULT;
             envelope.inner.channel_cut = ChannelCutPlan::OFF;
             envelope.inner.fault_profile = FaultProfilePlan::OFF;
+            envelope.inner.storage_io = StorageIoPlan::OFF;
             envelope
         })
     }
@@ -553,6 +555,7 @@ mod tests {
         envelope.inner.hetero = HeteroPlan::DEFAULT;
         envelope.inner.channel_cut = ChannelCutPlan::OFF;
         envelope.inner.fault_profile = FaultProfilePlan::OFF;
+        envelope.inner.storage_io = StorageIoPlan::OFF;
         run(envelope, bursting_run);
     }
 
@@ -583,6 +586,7 @@ mod tests {
         envelope.inner.hetero = HeteroPlan::DEFAULT;
         envelope.inner.channel_cut = ChannelCutPlan::OFF;
         envelope.inner.fault_profile = FaultProfilePlan::OFF;
+        envelope.inner.storage_io = StorageIoPlan::OFF;
         let required = envelope.inner.required_containers;
         crate::tests::HEALS.with_borrow_mut(Vec::clear);
         let report = run(envelope.clone(), standard_run);
