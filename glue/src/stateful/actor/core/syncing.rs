@@ -1184,7 +1184,7 @@ mod tests {
 
             // A database reply after the flush proves the actor entered processing.
             release.send(Ok(())).unwrap();
-            let reader = reporter.subscribe_databases().await;
+            let reader = reporter.subscribe_databases().await.unwrap();
             assert!(matches!(
                 coordinator.try_recv(),
                 Err(TryRecvError::Disconnected)
@@ -1385,8 +1385,8 @@ mod tests {
                 .await
                 .unwrap();
             let sync_done = harness.syncing.metrics.sync_done.clone();
-            let (subscribe, readers) = oneshot::channel();
-            harness.syncing.database_subscribers.push(subscribe);
+            let subscriber = mailbox.clone();
+            let mut readers = Box::pin(subscriber.subscribe_databases());
             let actor = context
                 .child("syncing_actor")
                 .spawn(move |_| harness.syncing.run());
@@ -1400,6 +1400,7 @@ mod tests {
                     mailbox.report(Update::Block(digested(block.clone()), acknowledgement)),
                     Feedback::Ok
                 ));
+                assert!(poll!(&mut readers).is_pending());
                 parent = block;
                 let proposal = TestBlock::new(height + 10, digest + 10);
                 assert!(
@@ -1441,12 +1442,13 @@ mod tests {
 
             // Only a successful metadata sync may enter processing. An interrupted actor
             // must stop even while the caller still holds its mailbox.
+            assert_eq!(readers.await.is_ok(), completed);
+            drop(subscriber);
             if completed {
                 drop(mailbox);
             }
             actor.await.expect("syncing actor failed");
             assert_eq!(sync_done.get(), if completed { 1 } else { 0 });
-            assert_eq!(readers.await.is_ok(), completed);
 
             // Choose the restart that discards the unconfirmed completion write.
             context

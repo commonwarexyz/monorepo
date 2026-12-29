@@ -1479,7 +1479,7 @@ fn out_of_order_certifications_complete_on_qmdb() {
             },
         );
         let stateful_actor = stateful.start();
-        let _databases = stateful_mailbox.subscribe_databases().await;
+        let _databases = stateful_mailbox.subscribe_databases().await.unwrap();
 
         for block in &blocks {
             assert!(
@@ -1608,7 +1608,7 @@ fn finalizations_and_certifications_complete_during_proposal_parent_lookup_on_qm
             },
         );
         let stateful_actor = stateful.start();
-        let databases = stateful_mailbox.subscribe_databases().await;
+        let databases = stateful_mailbox.subscribe_databases().await.unwrap();
 
         for block in &blocks {
             assert!(
@@ -1815,7 +1815,9 @@ fn stable_leader_finalizations_outpace_slow_qmdb_sync() {
             },
         );
         let stateful_actor = stateful.start();
-        let databases = drive_pending_syncs(&pending, stateful_mailbox.subscribe_databases()).await;
+        let databases = drive_pending_syncs(&pending, stateful_mailbox.subscribe_databases())
+            .await
+            .unwrap();
 
         // The actor answers the database subscription from its processing loop, after startup has
         // completed every sync, so the syncs counted once the gate is armed come from finalization.
@@ -1991,7 +1993,7 @@ fn overlapping_finalizations_complete_on_multi_qmdb() {
             },
         );
         let stateful_actor = stateful.start();
-        let databases = stateful_mailbox.subscribe_databases().await;
+        let databases = stateful_mailbox.subscribe_databases().await.unwrap();
 
         for block in &blocks {
             assert!(
@@ -2514,7 +2516,7 @@ fn build_on_losing_branch_goes_stale_on_qmdb(#[case] step: BuildStep) {
             NoopQmdbResolver,
             None,
         );
-        let databases = stateful_mailbox.subscribe_databases().await;
+        let databases = stateful_mailbox.subscribe_databases().await.unwrap();
         for block in &blocks {
             assert!(
                 marshal
@@ -2587,7 +2589,7 @@ fn build_completes_across_parent_finalization_on_qmdb() {
             NoopQmdbResolver,
             None,
         );
-        let databases = stateful_mailbox.subscribe_databases().await;
+        let databases = stateful_mailbox.subscribe_databases().await.unwrap();
         for block in &blocks {
             assert!(
                 marshal
@@ -2707,7 +2709,7 @@ fn build_on_losing_branch_goes_stale_on_multi_qmdb(#[case] step: BuildStep) {
             (NoopQmdbResolver, NoopCompactQmdbResolver),
             None,
         );
-        let databases = stateful_mailbox.subscribe_databases().await;
+        let databases = stateful_mailbox.subscribe_databases().await.unwrap();
         for block in &blocks {
             assert!(
                 marshal
@@ -2797,7 +2799,7 @@ fn build_merkleized_before_losing_is_refused_by_the_cache_on_multi_qmdb() {
             (NoopQmdbResolver, NoopCompactQmdbResolver),
             None,
         );
-        let databases = stateful_mailbox.subscribe_databases().await;
+        let databases = stateful_mailbox.subscribe_databases().await.unwrap();
         for block in &blocks {
             assert!(
                 marshal
@@ -2896,7 +2898,7 @@ fn build_completes_across_parent_finalization_on_multi_qmdb() {
             (NoopQmdbResolver, NoopCompactQmdbResolver),
             None,
         );
-        let databases = stateful_mailbox.subscribe_databases().await;
+        let databases = stateful_mailbox.subscribe_databases().await.unwrap();
         for block in &blocks {
             assert!(
                 marshal
@@ -3008,7 +3010,7 @@ fn apply_waits_for_a_read_guard_held_by_a_build_on_multi_qmdb(#[case] parent_fin
             (NoopQmdbResolver, NoopCompactQmdbResolver),
             None,
         );
-        let databases = stateful_mailbox.subscribe_databases().await;
+        let databases = stateful_mailbox.subscribe_databases().await.unwrap();
         build.readers.lock().replace(databases.clone());
         for block in &blocks {
             assert!(
@@ -3149,7 +3151,7 @@ fn build_completes_across_prune_on_multi_qmdb() {
                 retained_qmdb_blocks: 0,
             }),
         );
-        let databases = stateful_mailbox.subscribe_databases().await;
+        let databases = stateful_mailbox.subscribe_databases().await.unwrap();
         for block in &blocks {
             assert!(
                 marshal
@@ -3333,7 +3335,7 @@ fn pruning_waits_for_held_reader_on_real_qmdbs() {
             },
         );
         let stateful_actor = stateful.start();
-        let databases = stateful_mailbox.subscribe_databases().await;
+        let databases = stateful_mailbox.subscribe_databases().await.unwrap();
 
         for block in &blocks {
             assert!(

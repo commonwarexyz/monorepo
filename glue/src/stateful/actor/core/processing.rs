@@ -855,7 +855,7 @@ mod tests {
     async fn processing_fence<A: Application<deterministic::Context>>(
         mailbox: &Mailbox<deterministic::Context, A>,
     ) {
-        drop(mailbox.subscribe_databases().await);
+        drop(mailbox.subscribe_databases().await.unwrap());
     }
 
     /// Spawns a [`Processing`] loop for `app` over an ungated [`TestDb`], on any runtime. Returns
@@ -3844,12 +3844,12 @@ mod tests {
                 .await
                 .expect("second finalization should start");
             assert_eq!(applied_finalizations.lock().as_slice(), [Height::new(1)]);
-            drop(first_marker.await);
+            drop(first_marker.await.unwrap());
             assert!(poll!(&mut second_marker).is_pending());
             apply_release
                 .send(())
                 .expect("second finalization should remain active");
-            drop(second_marker.await);
+            drop(second_marker.await.unwrap());
             assert_eq!(
                 applied_finalizations.lock().as_slice(),
                 [Height::new(1), Height::new(2)]

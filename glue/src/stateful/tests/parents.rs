@@ -150,7 +150,7 @@ fn children_follow_the_finalized_parent(
             (NoopQmdbResolver, NoopCompactQmdbResolver),
             None,
         );
-        let readers = mailbox.subscribe_databases().await;
+        let readers = mailbox.subscribe_databases().await.unwrap();
         assert!(verify(&context, &mut mailbox, &one, &genesis).await);
         assert!(verify(&context, &mut mailbox, &a, &one).await);
         assert!(verify(&context, &mut mailbox, &b, &one).await);
@@ -393,7 +393,7 @@ fn recover_parent_during_child_build(#[case] cut: Cut) {
                 std::convert::identity, app, multi_qmdb_config,
                 (NoopQmdbResolver, NoopCompactQmdbResolver), None,
             );
-        let readers = mailbox.subscribe_databases().await;
+        let readers = mailbox.subscribe_databases().await.unwrap();
         wait_processed(&marshal, &genesis).await;
         deliver(&mut marshal, &fixture, one).await;
         wait_processed(&marshal, one).await;
@@ -478,7 +478,7 @@ fn recover_parent_during_child_build(#[case] cut: Cut) {
             check_before_parent(&snapshots.latest().unwrap(), one, parent).await;
             resume.send(()).unwrap();
         }
-        let readers = mailbox.subscribe_databases().await;
+        let readers = mailbox.subscribe_databases().await.unwrap();
         wait_processed(&marshal, parent).await;
         check_snapshot(&snapshots.latest().unwrap(), parent).await;
         assert_eq!(build.reconstructions.load(Ordering::SeqCst), usize::from(replay));
