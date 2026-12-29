@@ -1,5 +1,6 @@
 //! Compound runs of the end-to-end disrupter
-//! (`exp_marshal_e2e_standard_deferred_cert_mock_compound` and
+//! (`exp_marshal_e2e_standard_deferred_cert_mock_compound`,
+//! `exp_marshal_e2e_standard_inline_cert_mock_compound` and
 //! `exp_marshal_e2e_coding_cert_mock_compound`): clogs, slow links and one
 //! crash stacked on one run, coordinated by the fault budget.
 //!
@@ -60,8 +61,12 @@ use super::{
     congestion,
     hetero::{self, Settings, VerifyDelayPlan},
     invariants::Liveness,
-    runner::{run_coding_disrupter, run_standard_disrupter},
-    twins::SchemeOf,
+    modes,
+    runner::{run_coding_disrupter, run_standard_disrupter, run_standard_disrupter_with},
+    twins::{
+        SchemeOf,
+        stack::{InlineMarshal, MarshalChoice},
+    },
 };
 use commonware_consensus::simplex::{
     marshal::mocks::harness::{LINK, NUM_VALIDATORS},
@@ -77,6 +82,7 @@ use commonware_consensus_fuzz_core::{
     hetero::HeteroPlan,
     ingress,
     mode_liveness::ModeLivenessInput,
+    reach,
     simplex::Simplex,
     slow,
 };
@@ -165,6 +171,35 @@ pub fn fuzz_marshal_standard_compound<P: Simplex>(
             let _ = run_standard_disrupter::<P>(input, None, None, None);
         })
     })
+}
+
+/// The entry of `exp_marshal_e2e_standard_inline_cert_mock_compound`: the
+/// standard inline disrupter run of `envelope`'s input with the stacked faults
+/// of [`fuzz_marshal_standard_compound`], drawn from the same bytes and
+/// admitted by the same fault budget.
+///
+/// RD-2 is checked with the precondition of [`fuzz_marshal_standard_compound`]:
+/// the inline marshal disseminates blocks through the same buffered broadcast
+/// engine. A faulty application makes the run safety-only, and the runner
+/// checks the rounds the honest nodes finalized against their application's
+/// verdicts (`check_inline_rejected_rounds`). The run records the reach label
+/// `marshal_inline_compound` once its runner returned.
+pub fn fuzz_marshal_standard_inline_compound<P: Simplex>(
+    envelope: FaultEnvelope<MarshalDisrupterInput>,
+) -> Report {
+    let report = ingress::checked(|| {
+        run(envelope, |input| {
+            let _ = run_standard_disrupter_with::<P, InlineMarshal>(
+                MarshalChoice::Inline,
+                input,
+                None,
+                None,
+                None,
+            );
+        })
+    });
+    reach::record(modes::INLINE_COMPOUND);
+    report
 }
 
 /// The entry of `exp_marshal_e2e_coding_cert_mock_compound`: the coding
@@ -760,6 +795,105 @@ pub(crate) mod tests {
             );
             assert_eq!(reach::count(oracle::SAFETY_MEASURED), 1, "coding={coding}");
         }
+        reach::reset();
+    }
+
+    /// The inline compound entry runs the empty input and small inputs without
+    /// a panic.
+    #[test]
+    fn small_inline_compound_inputs_run() {
+        for data in [&[][..], &[3, 2, 1, 1], &bytes(7, 64)] {
+            let _ = fuzz_marshal_standard_inline_compound::<SimplexCertificateMock>(decode(data));
+        }
+    }
+
+    /// The inline compound entry on the checked input under the plans of the
+    /// first pinned seed, which stack clogs, slow links and a crash: the run
+    /// checks liveness, measures safety and records `marshal_inline_compound`
+    /// once. The input's empty raw bytes draw no channel cut and no congestion.
+    #[test]
+    fn an_accepting_inline_compound_run_checks_liveness() {
+        use commonware_consensus_fuzz_core::reach::labels::oracle;
+        let data = bytes(PINNED[0], 64);
+        let envelope = FaultEnvelope::new(checked(Vec::new(), 3), Plans::of(&data, 0));
+        assert_eq!(
+            envelope.axes.bits(),
+            Axes::CLOG | Axes::SLOW | Axes::THIRD,
+            "{}",
+            envelope.axes
+        );
+        reach::reset();
+        let report = fuzz_marshal_standard_inline_compound::<SimplexCertificateMock>(envelope);
+        assert_ne!(report.budget.phase(), Phase::SafetyOnly, "{report}");
+        assert_eq!(reach::count(oracle::LIVENESS_CHECKED), 1, "{report}");
+        assert_eq!(reach::count(oracle::LIVENESS_SAFETY_ONLY), 0, "{report}");
+        assert_eq!(reach::count(oracle::SAFETY_MEASURED), 1, "{report}");
+        assert_eq!(reach::count(modes::INLINE_COMPOUND), 1, "{report}");
+        reach::reset();
+    }
+
+    /// The inline compound entry under the faulty application, on the input
+    /// and envelope of [`a_faulty_compound_run_checks_safety_only`]: its budget
+    /// ends safety-only, the honest applications refuse to build in the views
+    /// they reject, and the run measures safety, gives no checked liveness
+    /// verdict and records `marshal_inline_compound` once.
+    #[test]
+    fn a_faulty_inline_compound_run_checks_safety_only() {
+        use crate::marshal::end_to_end::REJECTED_VIEW_BUILD;
+        use commonware_consensus_fuzz_core::reach::labels::oracle;
+        let data = bytes(7, 64);
+        let input = MarshalDisrupterInput {
+            application: ApplicationChoice::Faulty,
+            ..checked(Vec::new(), 3)
+        };
+        reach::reset();
+        let report = fuzz_marshal_standard_inline_compound::<SimplexCertificateMock>(
+            FaultEnvelope::new(input, Plans::of(&data, 0)),
+        );
+        assert_eq!(report.budget.phase(), Phase::SafetyOnly, "{report}");
+        assert!(reach::count(REJECTED_VIEW_BUILD) > 0, "{report}");
+        assert_eq!(reach::count(oracle::LIVENESS_SAFETY_ONLY), 1, "{report}");
+        assert_eq!(reach::count(oracle::LIVENESS_CHECKED), 0, "{report}");
+        assert_eq!(reach::count(oracle::SAFETY_MEASURED), 1, "{report}");
+        assert_eq!(reach::count(modes::INLINE_COMPOUND), 1, "{report}");
+        reach::reset();
+    }
+
+    /// Planted control of the Inline round check through the inline compound
+    /// entry: with every round counted as one the honest applications reject,
+    /// the blocks the faulty run of
+    /// [`a_faulty_inline_compound_run_checks_safety_only`] finalizes below the
+    /// epoch's last height fail it.
+    #[test]
+    #[should_panic(expected = "inline_rejected_rounds_finalize_boundaries: round")]
+    fn an_inline_compound_run_finalizing_rejected_rounds_fails_the_round_check() {
+        let data = bytes(7, 64);
+        let input = MarshalDisrupterInput {
+            application: ApplicationChoice::Faulty,
+            ..checked(Vec::new(), 3)
+        };
+        let _planted = crate::marshal::end_to_end::invariants::plant::rejected_rounds();
+        let _ = fuzz_marshal_standard_inline_compound::<SimplexCertificateMock>(
+            FaultEnvelope::new(input, Plans::of(&data, 0)),
+        );
+    }
+
+    /// Planted control of RD-2 through the inline compound entry: a `Dropped`
+    /// sample planted into the end-of-run check of the run of
+    /// [`an_accepting_inline_compound_run_checks_liveness`] fails it, and the
+    /// failed run records no `marshal_inline_compound`.
+    #[test]
+    fn a_dropped_broadcast_fails_rd2_on_the_inline_compound() {
+        let data = bytes(PINNED[0], 64);
+        reach::reset();
+        let message = panic_of(|| {
+            let _planted = seams::plant_ingress_fault(seams::IngressPlant::Dropped);
+            let _ = fuzz_marshal_standard_inline_compound::<SimplexCertificateMock>(
+                FaultEnvelope::new(checked(Vec::new(), 3), Plans::of(&data, 0)),
+            );
+        });
+        assert!(message.starts_with("RD-2 violated"), "{message}");
+        assert_eq!(reach::count(modes::INLINE_COMPOUND), 0);
         reach::reset();
     }
 

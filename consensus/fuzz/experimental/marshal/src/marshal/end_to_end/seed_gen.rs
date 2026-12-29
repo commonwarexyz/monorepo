@@ -32,10 +32,12 @@ use super::{
     fuzz_marshal_standard_disrupter, fuzz_marshal_standard_disrupter_ring,
     fuzz_marshal_standard_disrupter_ring_compound, fuzz_marshal_standard_gray_failure,
     fuzz_marshal_standard_inline_cert_mock_twins_split_header,
-    fuzz_marshal_standard_inline_disrupter, fuzz_marshal_standard_inline_disrupter_ring,
-    fuzz_marshal_standard_inline_disrupter_ring_compound, fuzz_marshal_standard_multi_epoch,
-    fuzz_marshal_standard_rollback, fuzz_marshal_standard_scenarios, fuzz_marshal_standard_twins,
-    fuzz_marshal_standard_twins_ring, fuzz_marshal_standard_twins_ring_clog, gray,
+    fuzz_marshal_standard_inline_compound, fuzz_marshal_standard_inline_disrupter,
+    fuzz_marshal_standard_inline_disrupter_ring,
+    fuzz_marshal_standard_inline_disrupter_ring_compound, fuzz_marshal_standard_inline_rollback,
+    fuzz_marshal_standard_multi_epoch, fuzz_marshal_standard_rollback,
+    fuzz_marshal_standard_scenarios, fuzz_marshal_standard_twins, fuzz_marshal_standard_twins_ring,
+    fuzz_marshal_standard_twins_ring_clog, gray,
     input::{MarshalDisrupterExt, MarshalTwinsExt, NotarizationSplitExt},
     modes,
     multi_epoch::{
@@ -1232,7 +1234,7 @@ fn twins_seeds(name: &str, count: usize) -> Vec<Vec<u8>> {
 }
 
 /// Every marshal fuzz target.
-pub const TARGETS: [SeedTarget; 42] = [
+pub const TARGETS: [SeedTarget; 44] = [
     guided(
         "exp_marshal_actor_standard_store_cert_mock",
         "Store",
@@ -1834,6 +1836,27 @@ pub const TARGETS: [SeedTarget; 42] = [
         },
     ),
     constructed(
+        "exp_marshal_e2e_standard_inline_cert_mock_compound",
+        "Compound",
+        COMPOUND_PREFIX,
+        COMPOUND_AXES,
+        |count| {
+            slotted::<_, MarshalCompoundExt>(
+                "exp_marshal_e2e_standard_inline_cert_mock_compound",
+                count,
+                |i| (disrupter(i),),
+            )
+        },
+        inspect_compound::<false>,
+        |data| {
+            run(data, |input: FramedCompoundDisrupter| {
+                let _ = fuzz_marshal_standard_inline_compound::<SimplexCertificateMock>(
+                    input.into_inner(),
+                );
+            });
+        },
+    ),
+    constructed(
         "exp_marshal_e2e_standard_inline_cert_mock_disrupter_crash",
         "CrashedDisrupter",
         CRASH_PREFIX,
@@ -1926,6 +1949,27 @@ pub const TARGETS: [SeedTarget; 42] = [
             run(
                 data,
                 fuzz_marshal_standard_inline_disrupter::<SimplexCertificateMock>,
+            )
+        },
+    ),
+    guided(
+        "exp_marshal_e2e_standard_inline_cert_mock_rollback",
+        "Rollback",
+        ROLLBACK_AXES,
+        |count| {
+            select(
+                "exp_marshal_e2e_standard_inline_cert_mock_rollback",
+                count,
+                GUIDED_LENGTHS,
+                ROLLBACK_AXES,
+                rollback_summary,
+            )
+        },
+        |data| found(rollback_summary(data)),
+        |data| {
+            run(
+                data,
+                fuzz_marshal_standard_inline_rollback::<SimplexCertificateMock>,
             )
         },
     ),
@@ -2071,7 +2115,7 @@ fn covering_target(row: &[&AxisValue]) -> (&'static str, CoveringKind) {
     } else if takes(row, &INLINE) {
         if extra || clog {
             (
-                "exp_marshal_e2e_standard_inline_cert_mock_disrupter_ring_compound",
+                "exp_marshal_e2e_standard_inline_cert_mock_compound",
                 CoveringKind::Compound,
             )
         } else if crash {

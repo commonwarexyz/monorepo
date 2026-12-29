@@ -36,6 +36,7 @@ use super::{
     modes::{self, Variant},
     multi_epoch::{self, MarshalMultiEpochInput},
     ring::fuzz_marshal_standard_inline_disrupter_ring_compound,
+    rollback,
     runner::{
         POST_GST_MEASURED, fuzz_marshal_coding_disrupter, fuzz_marshal_standard_disrupter,
         fuzz_marshal_standard_inline_disrupter,
@@ -52,6 +53,7 @@ use commonware_consensus_fuzz_core::{
         decode_input,
         labels::{audit, fault, mode, oracle},
     },
+    rollback::RollbackInput,
     sizes,
 };
 
@@ -135,6 +137,16 @@ const SCENARIO_DECODE: &[&str] = &[
     mode::FORWARDING_SILENT_LEADER,
 ];
 
+/// The decode-time labels of the inline rollback target: its stack, its armed
+/// plan and the three forwarding policies its base stream draws.
+const ROLLBACK_DECODE: &[&str] = &[
+    modes::VARIANT_INLINE,
+    fault::ROLLBACK_ACTIVE,
+    mode::FORWARDING_DISABLED,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::FORWARDING_SILENT_LEADER,
+];
+
 /// The runtime labels of every profiled target.
 const EXECUTE: &[&str] = &[
     oracle::SAFETY_MEASURED,
@@ -154,6 +166,27 @@ const DISRUPTER_EXECUTE: &[&str] = &[
     PREPARE_STAGE,
     PREPARE_VOTE,
     POST_GST_MEASURED,
+];
+
+/// [`DISRUPTER_EXECUTE`] and the label the inline compound entry records once
+/// its runner returned.
+const INLINE_COMPOUND_EXECUTE: &[&str] = &[
+    oracle::SAFETY_MEASURED,
+    oracle::LIVENESS_CHECKED,
+    PREPARE_WAIT,
+    PREPARE_STAGE,
+    PREPARE_VOTE,
+    POST_GST_MEASURED,
+    modes::INLINE_COMPOUND,
+];
+
+/// The runtime labels of the inline rollback target: its safety checks, its
+/// two liveness phases with the check that no validator blocked another, and
+/// the label its entry records once its runner returned.
+const INLINE_ROLLBACK_EXECUTE: &[&str] = &[
+    oracle::SAFETY_MEASURED,
+    oracle::LIVENESS_CHECKED,
+    modes::INLINE_ROLLBACK,
 ];
 
 /// [`EXECUTE`] and the epoch events of the multi-epoch target.
@@ -309,6 +342,16 @@ fn decode_scenario(data: &[u8]) {
     }
 }
 
+/// Records the decode-time labels of a rollback input, decoded as its target
+/// decodes it ([`RollbackInput`]), on the runner of `variant`, with its plan
+/// armed as the run arms it.
+fn decode_rollback(data: &[u8], variant: Variant) {
+    if let Some(input) = decode_input::<RollbackInput>(data) {
+        let (input, plan) = rollback::decode(&input);
+        commonware_consensus_fuzz_core::rollback::run(plan, || record_run(input, variant));
+    }
+}
+
 /// Records the decode-time labels of a multi-epoch input, decoded as its
 /// target decodes it ([`FramedMultiEpoch`]). Its entry also moves a pruning
 /// run's budget to safety only after the preparation, before it asks for the
@@ -341,7 +384,7 @@ fn decode_twins(data: &[u8]) {
 }
 
 /// Every target the marshal `reach_audit` tool knows.
-pub const TARGETS: [Target; 17] = [
+pub const TARGETS: [Target; 19] = [
     Target {
         profile: profile(
             "exp_marshal_e2e_standard_deferred_cert_mock_disrupter",
@@ -574,6 +617,37 @@ pub const TARGETS: [Target; 17] = [
                 let _ = fuzz_marshal_standard_inline_disrupter_ring_compound::<
                     SimplexCertificateMock,
                 >(framed.into_inner());
+            }
+        },
+    },
+    Target {
+        profile: profile(
+            "exp_marshal_e2e_standard_inline_cert_mock_compound",
+            COMPOUND_PREFIX,
+            COMPOUND_DECODE,
+            INLINE_COMPOUND_EXECUTE,
+        ),
+        decode: |data| decode_compound(data, Variant::Inline),
+        execute: |data| {
+            if let Some(framed) = decode_input::<FramedCompoundDisrupter>(data) {
+                let _ = compound::fuzz_marshal_standard_inline_compound::<SimplexCertificateMock>(
+                    framed.into_inner(),
+                );
+            }
+        },
+    },
+    Target {
+        // The input is unframed: its plan and its base run share its bytes.
+        profile: RequiredProfile {
+            target: "exp_marshal_e2e_standard_inline_cert_mock_rollback",
+            prefix_len: None,
+            decode_required: ROLLBACK_DECODE,
+            execute_required: INLINE_ROLLBACK_EXECUTE,
+        },
+        decode: |data| decode_rollback(data, Variant::Inline),
+        execute: |data| {
+            if let Some(input) = decode_input::<RollbackInput>(data) {
+                rollback::fuzz_marshal_standard_inline_rollback::<SimplexCertificateMock>(input);
             }
         },
     },
@@ -1028,6 +1102,12 @@ pub static CODING_COMPOUND_MODES: JointProfile = marshal_modes!(
     compound_families!(),
     &[]
 );
+pub static INLINE_COMPOUND_MODES: JointProfile = marshal_modes!(
+    "marshal_modes_inline_compound",
+    [INLINE],
+    compound_families!(),
+    &[]
+);
 pub static INLINE_RING_COMPOUND_MODES: JointProfile = marshal_modes!(
     "marshal_modes_inline_ring_compound",
     [INLINE],
@@ -1046,7 +1126,7 @@ pub static INLINE_SLOW_MODES: JointProfile =
     marshal_modes!("marshal_modes_inline_slow", [INLINE], [SLOW], &[]);
 
 /// The joint profile of each target that has one, for `--joint`.
-pub const JOINTS: [Joint; 14] = [
+pub const JOINTS: [Joint; 15] = [
     Joint {
         target: "exp_marshal_e2e_standard_deferred_cert_mock_disrupter",
         profile: &DEFERRED_MODES,
@@ -1096,6 +1176,10 @@ pub const JOINTS: [Joint; 14] = [
         profile: &CODING_COMPOUND_MODES,
     },
     Joint {
+        target: "exp_marshal_e2e_standard_inline_cert_mock_compound",
+        profile: &INLINE_COMPOUND_MODES,
+    },
+    Joint {
         target: "exp_marshal_e2e_standard_inline_cert_mock_disrupter_ring_compound",
         profile: &INLINE_RING_COMPOUND_MODES,
     },
@@ -1109,6 +1193,7 @@ pub const JOINTS: [Joint; 14] = [
 mod tests {
     use super::*;
     use crate::marshal::end_to_end::hetero;
+    use commonware_consensus::simplex::ForwardPolicy;
     use commonware_consensus_fuzz_core::{
         fault_envelope::FaultEnvelope,
         reach::{self, CampaignReport, audit, labels::input},
@@ -1175,7 +1260,13 @@ mod tests {
             let name = target.profile.target;
             let report = decode_report(target, &inputs);
             assert_eq!(report.runs, BATCH as u64);
-            assert_eq!(report.prefixed_runs, BATCH as u64, "{name}");
+            // An unframed target has no prefix, so no run counts toward one.
+            let prefixed = if target.profile.prefix_len.is_some() {
+                BATCH as u64
+            } else {
+                0
+            };
+            assert_eq!(report.prefixed_runs, prefixed, "{name}");
             assert_eq!(report.short_inputs, 0, "{name}");
             assert_eq!(
                 report.check_gate(target.profile.decode_required),
@@ -1190,12 +1281,24 @@ mod tests {
     /// configuration extensions (6 bytes on the disrupter and Twins targets,
     /// 8 on the multi-epoch one, 3 on the scenario one) and the 16-byte
     /// fault-plan slot of a compound, crash, clog, slow-link or multi-epoch
-    /// target. A 1-byte input is short on every target, and the short share
-    /// counts it.
+    /// target. A 1-byte input is short on every framed target, and the short
+    /// share counts it. The rollback target's input is unframed: it has no
+    /// prefix, and no input is short.
     #[test]
     fn a_one_byte_input_is_short_on_every_target() {
         for target in &TARGETS {
             let name = target.profile.target;
+            if name.ends_with("_rollback") {
+                assert_eq!(target.profile.prefix_len, None, "{name}");
+                let report = decode_report(target, &[vec![0u8]]);
+                assert_eq!(
+                    (report.prefixed_runs, report.short_inputs),
+                    (0, 0),
+                    "{name}"
+                );
+                assert_eq!(report.length_summary().short_pct, None, "{name}");
+                continue;
+            }
             let expected = if name.ends_with("_multi_epoch") {
                 24
             } else if ["_compound", "_crash", "_clog", "_slow"]
@@ -1229,12 +1332,37 @@ mod tests {
     /// input arms the fault plans its preparation draws from that byte, and
     /// misses the others; a crash, clog or slow-link input arms the plan its
     /// slot draws. On the scenario extension the byte draws the
-    /// split-notarization template and silent voters.
+    /// split-notarization template and silent voters. A rollback input arms
+    /// its plan and runs the inline stack on every input, and its byte draws
+    /// one forwarding policy, which [`rollback::decode`] reads.
     #[test]
     fn a_one_byte_input_misses_every_mode_beyond_the_lower_bounds() {
         let data = [0u8];
         for target in &TARGETS {
             let name = target.profile.target;
+            if name.ends_with("_rollback") {
+                let (input, _) = rollback::decode(&RollbackInput::new(data.to_vec()));
+                let drawn = match input.forwarding {
+                    ForwardPolicy::Disabled => mode::FORWARDING_DISABLED,
+                    ForwardPolicy::SilentVoters => mode::FORWARDING_SILENT_VOTERS,
+                    ForwardPolicy::SilentLeader => mode::FORWARDING_SILENT_LEADER,
+                };
+                let missing: Vec<&str> = ROLLBACK_DECODE
+                    .iter()
+                    .copied()
+                    .filter(|label| {
+                        ![modes::VARIANT_INLINE, fault::ROLLBACK_ACTIVE, drawn].contains(label)
+                    })
+                    .collect();
+                assert_eq!(missing.len(), 2, "{name}");
+                let report = decode_report(target, &[data.to_vec()]);
+                assert_eq!(
+                    report.check_gate(target.profile.decode_required),
+                    Err(missing),
+                    "{name}"
+                );
+                continue;
+            }
             if name.ends_with("_scenarios") {
                 let report = decode_report(target, &[data.to_vec()]);
                 assert_eq!(
@@ -1445,15 +1573,19 @@ mod tests {
         (code, String::from_utf8(out).unwrap())
     }
 
-    /// The command line of the tool: the target list with each prefix, and a
-    /// JSON decode audit of a corpus directory whose gate passes on the batch,
-    /// with no short input, and fails on a 1-byte input, which is short.
+    /// The command line of the tool: the target list with each prefix (`none`
+    /// for an unframed input), and a JSON decode audit of a corpus directory
+    /// whose gate passes on the batch, with no short input, and fails on a
+    /// 1-byte input, which is short.
     #[test]
     fn the_command_line_lists_targets_and_audits_a_corpus() {
         let (code, out) = run(&["--list-targets"]);
         assert_eq!(code, audit::EXIT_OK);
         for target in &TARGETS {
-            let prefix = target.profile.prefix_len.expect("a framed prefix");
+            let prefix = target
+                .profile
+                .prefix_len
+                .map_or_else(|| "none".to_string(), |prefix| prefix.to_string());
             assert!(
                 out.contains(&format!("{} prefix_len={prefix}\n", target.profile.target)),
                 "{out}"
