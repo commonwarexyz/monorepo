@@ -860,7 +860,6 @@ where
         // some elements around. Hopefully we'll choose a better pivot this time.
         if !was_balanced {
             break_patterns(v);
-            limit -= 1;
         }
 
         // Choose a pivot and try guessing whether the slice is already sorted.
@@ -893,6 +892,11 @@ where
         let (mid, was_p) = partition(v, pivot, is_less);
         was_balanced = cmp::min(mid, len - mid) >= len / 8;
         was_partitioned = was_p;
+
+        // Both children inherit the cost of this split, even if neither stays in this loop.
+        if !was_balanced {
+            limit -= 1;
+        }
 
         // Split the slice into `left`, `pivot`, and `right`.
         let (left, right) = v.split_at_mut(mid);
@@ -1936,6 +1940,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn quicksort_limits_unbalanced_parallel_splits() {
+        // Undo each partition from the smallest prefix up. The pivot samples put
+        // four keys at the high end and leave the preceding prefix on the left.
+        const N: usize = 4096;
+        let mut values: Vec<_> = (0..N).collect();
+        for len in (2004..=N).step_by(4) {
+            let quarter = len / 4;
+            values.swap(0, len - 4);
+            values.swap(quarter + 1, len - 1);
+            values.swap(2 * quarter, len - 2);
+            values.swap(2 * quarter + 1, len - 3);
+            values.swap(0, quarter);
+        }
+
+        // Stop a quadratic walk before it can exhaust the worker's stack.
+        let comparisons = AtomicUsize::new(0);
+        let budget = 4 * N * (N.ilog2() as usize + 1);
+        quicksort_in_pool(&mut values, |a, b| {
+            assert!(comparisons.fetch_add(1, Ordering::Relaxed) < budget);
+            a < b
+        });
+        assert!(values.into_iter().eq(0..N));
     }
 
     /// Presorted, reversed, and all-equal inputs, and presorted runs with reversed and swapped
