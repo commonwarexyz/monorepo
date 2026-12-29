@@ -134,8 +134,10 @@
 //! also says whether it is marked, and a mark names no other value. The offer
 //! checks the mark in the tail it loads after the head, and the claim makes
 //! one exchange, on that same head, so a lone claim takes exactly the value the
-//! offer checked, or nothing. The claim of a backlog retries when the head
-//! moves, and takes no value it then finds alone.
+//! offer checked, or nothing. The claim of a backlog also makes one exchange,
+//! so a head that moved since its load ends it with nothing, and it takes no
+//! value it finds alone. An owner that keeps popping and pushing therefore
+//! cannot hold a thief in a claim, and the thief's next look covers the rest.
 //!
 //! A steal from a queue of eight slots into an empty one:
 //!
@@ -194,8 +196,9 @@
 //! stores none. The owner pops every other value with an exchange on the
 //! head, including a lone marked value and a lone unmarked one while a claim
 //! is held. The exchange arbitrates between the pop and a claim: whichever
-//! moves `real` first owns the oldest value. The other retries from the new
-//! head and finds the queue empty only if that value was the last.
+//! moves `real` first owns the oldest value. A pop that loses retries from the
+//! new head and finds the queue empty only if that value was the last, and a
+//! claim that loses takes nothing.
 //!
 //! # Dropping handles
 //!
@@ -456,7 +459,7 @@ impl<T> Queue<T> {
             Offer::Nothing => None,
             // One attempt, so an owner that keeps replacing its lone value
             // cannot hold the thief here.
-            Offer::Lone(Lone(head)) => self.claim_at(head, 1).ok().flatten(),
+            Offer::Lone(Lone(head)) => self.claim_at(head, 1),
             Offer::Backlog => self.claim(),
         };
         let Some((first, count)) = claim else {
@@ -480,31 +483,26 @@ impl<T> Queue<T> {
     }
 
     /// Claim half the published backlog, rounded down, as [`Self::claim_at`]
-    /// does at the current head, until the head holds still or shows fewer than
-    /// two values.
+    /// does at the current head. One attempt: a head that moves meanwhile, as
+    /// an owner that pops and pushes can make it do every time, ends the claim
+    /// with nothing.
     fn claim(&self) -> Option<(u64, u32)> {
-        let mut head = self.0.head.load(Ordering::Acquire);
-        loop {
-            match self.claim_at(head, 0) {
-                Ok(claim) => return claim,
-                Err(actual) => head = actual,
-            }
-        }
+        self.claim_at(self.0.head.load(Ordering::Acquire), 0)
     }
 
     /// Claim half the values published past `head`, rounded down but at least
     /// `least`, returning the first claimed position as a 55-bit count and the
-    /// count claimed. Returns `None` while another claim is held or if that is
-    /// no value, and the current head as the error if it is no longer `head`.
-    /// Every bound is checked before the exchange, so the caller can move and
-    /// release the claimed values without further bound checks.
+    /// count claimed. Returns `None` while another claim is held, if that is
+    /// no value, or if the head is no longer `head`. Every bound is checked
+    /// before the exchange, so the caller can move and release the claimed
+    /// values without further bound checks.
     ///
     /// A `least` of one takes a lone value, but only one still queued under
     /// `head` and marked while it is alone.
-    fn claim_at(&self, head: u64, least: u32) -> Result<Option<(u64, u32)>, u64> {
+    fn claim_at(&self, head: u64, least: u32) -> Option<(u64, u32)> {
         let (real, gap) = unpack(head);
         if gap != 0 {
-            return Ok(None);
+            return None;
         }
 
         // Acquire the owner's release publication before reading any slot that
@@ -513,20 +511,20 @@ impl<T> Queue<T> {
         let available = (word as u32).wrapping_sub(real as u32);
 
         // An overflow can pair an old head with the republished tail. That
-        // head cannot be claimed, so refresh it before checking bounds.
+        // head cannot be claimed.
         if available > CAPACITY as u32 {
-            return Err(self.0.head.load(Ordering::Acquire));
+            return None;
         }
 
         // The tail just loaded decides what a lone claim may take, not the
         // offer the caller saw, so it never claims a free slot or a value that
         // the owner may pop with a store.
         if available < least || (available == 1 && word & MARKED == 0) {
-            return Ok(None);
+            return None;
         }
         let count = (available / 2).max(least);
         if count == 0 {
-            return Ok(None);
+            return None;
         }
         assert!(count <= HALF, "claim must not exceed half the queue");
         let claimed = pack(real.wrapping_add(u64::from(count)), count);
@@ -536,7 +534,8 @@ impl<T> Queue<T> {
         self.0
             .head
             .compare_exchange(head, claimed, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Some((real, count)))
+            .ok()
+            .map(|_| (real, count))
     }
 
     /// Release a claim once its slots have been read, clearing the gap to lift
