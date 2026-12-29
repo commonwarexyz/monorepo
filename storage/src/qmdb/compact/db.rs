@@ -1075,7 +1075,10 @@ impl<F: Family, H: Hasher, O: Operation<F>, S: Strategy> crate::qmdb::sync::Merk
 pub(crate) mod tests {
     use super::*;
     use crate::{
-        journal::contiguous::{fixed, variable::Config as JournalConfig},
+        journal::{
+            Error as JournalError,
+            contiguous::{fixed, variable::Config as JournalConfig},
+        },
         metadata::{Config as MetadataConfig, Metadata},
         qmdb::{
             ProofExt as _,
@@ -2520,7 +2523,7 @@ pub(crate) mod tests {
         (db, tip)
     }
 
-    /// A durability operation that journals a pending import.
+    /// A durability operation that covers the current tip.
     #[derive(Clone, Copy)]
     enum Persist {
         Sync,
@@ -2543,6 +2546,45 @@ pub(crate) mod tests {
                 let size = db.size();
                 db.prune(size).await.unwrap()
             }
+        }
+    }
+
+    /// A torn successor cannot roll back a witness whose data is durable above the watermark.
+    pub(crate) fn test_compact_torn_successor_preserves_tip<O: TestOperation>() {
+        let partition = "compact-torn-successor";
+        for barrier in [Persist::Commit, Persist::StartSync] {
+            let (target, checkpoint) =
+                deterministic::Runner::default().start_and_recover(|context| async move {
+                    // Leave several witnesses beyond the bootstrap watermark.
+                    let mut db = open_db::<O>(context.child("seed"), partition).await;
+                    for seed in 1..=7 {
+                        (db, _) = apply_seed(db, seed).await;
+                    }
+                    let db = persist(db, barrier).await;
+                    let target = db.target();
+
+                    // A failed write can leave any subset of the next witness on disk.
+                    let (db, _) = apply_seed(db, 8).await;
+                    context
+                        .storage()
+                        .set_write_faults(Some(deterministic::WriteConfig {
+                            failure_rate: probability!(1.0),
+                            retention_rate: probability!(0.5),
+                            mode: deterministic::PartialWriteMode::Subset,
+                        }));
+                    assert!(matches!(
+                        db.commit().await,
+                        Err(Error::Journal(JournalError::Runtime(RError::Io(_))))
+                    ));
+                    target
+                });
+
+            // Without a size bound the selected witness must recover the same size and root.
+            deterministic::Runner::from(checkpoint).start(|context| async move {
+                context.storage().set_write_faults(None);
+                let db = open_db::<O>(context, partition).await;
+                assert_eq!(db.target(), target);
+            });
         }
     }
 
@@ -4383,6 +4425,7 @@ pub(crate) mod tests {
                 test_compact_bounded_initialization_restores_commit_metadata_and_floor,
                 test_compact_bounded_initialization_persists_across_reopen,
                 test_compact_commit_persists_across_reopen,
+                test_compact_torn_successor_preserves_tip,
                 test_compact_bounded_initialization_to_committed_entry_after_reopen,
                 test_compact_sync_after_commit,
                 test_compact_import_persists,
