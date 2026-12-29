@@ -2093,9 +2093,13 @@ impl Worker {
                 // Withdraw before callbacks so their kicks cannot spend a wake
                 // on this already running worker. A claim's count stays held
                 // until the worker returns it before user code, when it goes
-                // round again, or at its next park.
+                // round again, or at its next park. A worker claimed from a
+                // long wait looks before it hands its duty on, so the wait is
+                // recorded before callbacks can return that count. The time
+                // since `now` includes the search before the wait.
                 if let Some(searcher) = &mut searcher {
                     searcher.finish_park();
+                    searcher.waited(now.elapsed());
                 }
 
                 if !result.expect("io_uring kernel wait failed") {
@@ -2120,9 +2124,11 @@ impl Worker {
                 }
 
                 // End this publication even when spinning or a notification
-                // avoided blocking. The next park needs a fresh publication.
+                // avoided blocking, and record the wait as above. The next park
+                // needs a fresh publication.
                 if let Some(searcher) = &mut searcher {
                     searcher.finish_park();
+                    searcher.waited(now.elapsed());
                 }
             }
 
@@ -2132,12 +2138,6 @@ impl Worker {
             // time stale leaves the clock read to such a poll, so a turn that
             // only repolls registered sleeps reads no clock for them.
             self.local.borrow_mut().mark_clock_stale();
-
-            // A worker claimed from a long wait looks before it hands its duty
-            // on. The time since `now` includes the search before the wait.
-            if let Some(searcher) = &mut searcher {
-                searcher.waited(now.elapsed());
-            }
         }
     }
 }
