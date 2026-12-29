@@ -94,9 +94,12 @@ pub struct CwTxResultExt {
 
 /// Transaction envelope executed by `CwEvmTypes`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum CwTxEnvelope {
     /// Standard Ethereum EIP-2718 envelope (`0x00`, `0x01`, `0x02`, `0x03`, `0x04`).
     Ethereum(TxEnvelope),
+    /// Unified Native AA / Post-Quantum transaction (`0x7a`).
+    AaNative(crate::aa::TxAaNative),
 }
 
 impl From<TxEnvelope> for CwTxEnvelope {
@@ -105,10 +108,17 @@ impl From<TxEnvelope> for CwTxEnvelope {
     }
 }
 
+impl From<crate::aa::TxAaNative> for CwTxEnvelope {
+    fn from(tx: crate::aa::TxAaNative) -> Self {
+        Self::AaNative(tx)
+    }
+}
+
 impl Typed2718 for CwTxEnvelope {
     fn ty(&self) -> u8 {
         match self {
             Self::Ethereum(tx) => tx.ty(),
+            Self::AaNative(tx) => tx.ty(),
         }
     }
 }
@@ -118,6 +128,7 @@ impl CwTxEnvelope {
     pub const fn as_legacy(&self) -> Option<&TxLegacy> {
         match self {
             Self::Ethereum(tx) => tx.as_legacy(),
+            Self::AaNative(_) => None,
         }
     }
 
@@ -125,6 +136,7 @@ impl CwTxEnvelope {
     pub const fn as_eip2930(&self) -> Option<&TxEip2930> {
         match self {
             Self::Ethereum(tx) => tx.as_eip2930(),
+            Self::AaNative(_) => None,
         }
     }
 
@@ -132,6 +144,7 @@ impl CwTxEnvelope {
     pub const fn as_eip1559(&self) -> Option<&TxEip1559> {
         match self {
             Self::Ethereum(tx) => tx.as_eip1559(),
+            Self::AaNative(_) => None,
         }
     }
 
@@ -139,6 +152,7 @@ impl CwTxEnvelope {
     pub const fn as_eip4844(&self) -> Option<&TxEip4844Variant> {
         match self {
             Self::Ethereum(tx) => tx.as_eip4844(),
+            Self::AaNative(_) => None,
         }
     }
 
@@ -146,6 +160,15 @@ impl CwTxEnvelope {
     pub const fn as_eip7702(&self) -> Option<&LazyTxEip7702> {
         match self {
             Self::Ethereum(tx) => tx.as_eip7702(),
+            Self::AaNative(_) => None,
+        }
+    }
+
+    /// Extracts a Native AA / Post-Quantum (`0x7a`) transaction reference.
+    pub const fn as_aa_native(&self) -> Option<&crate::aa::TxAaNative> {
+        match self {
+            Self::AaNative(tx) => Some(tx),
+            Self::Ethereum(_) => None,
         }
     }
 }

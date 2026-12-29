@@ -23,8 +23,8 @@ use alloy_eip7928::BlockAccessList;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::{Decodable as _, Encodable as _};
 use commonware_evm_rules::{
-    CanonicalReceipt, CwEvmTypes, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, FeePolicy, StakingPolicy,
-    build_evm,
+    AaError, CanonicalReceipt, CwEvmTypes, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, FeePolicy,
+    StakingPolicy, build_evm,
 };
 use commonware_glue::stateful::ExecutionError;
 use commonware_parallel::Strategy;
@@ -225,8 +225,15 @@ where
         included_raws.push(raw.clone());
         included_senders.push(*sender);
 
-        if let Ok(Some(info)) = evm.read_account_info(sender) {
-            committed_nonces.insert((*sender, 0), info.nonce);
+        match recovered.inner() {
+            CwTxEnvelope::AaNative(aa_tx) => {
+                committed_nonces.insert((*sender, aa_tx.nonce_key), aa_tx.nonce.saturating_add(1));
+            }
+            CwTxEnvelope::Ethereum(_) => {
+                if let Ok(Some(info)) = evm.read_account_info(sender) {
+                    committed_nonces.insert((*sender, 0), info.nonce);
+                }
+            }
         }
     }
 
@@ -289,7 +296,86 @@ struct ParallelTxOutcome {
     new_key_blobs: Vec<(B256, Bytes)>,
     pending_state: PendingState,
     sender: Address,
+    nonce_key: u16,
     sender_nonce: Option<u64>,
+}
+
+enum ParallelTxResult {
+    Ok(ParallelTxOutcome),
+    /// Tx referenced a `CodeQmdb` key blob registered by an earlier tx in the same block.
+    MissingIntraBlockKeyBlob(B256),
+    Err(ExecutionError),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_bal_tx<F>(
+    chain_id: u64,
+    block_env: BlockEnv<CwEvmTypes>,
+    preloaded: Arc<PreloadedDb>,
+    precompiles: Vec<evm2::precompiles::Precompile<CwEvmTypes>>,
+    parsed_bal: Arc<Bal>,
+    i: usize,
+    raw: &Bytes,
+    sender: Address,
+    decode_tx: &F,
+) -> ParallelTxResult
+where
+    F: Fn(&Bytes, Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError>,
+{
+    let recovered = match decode_tx(raw, sender) {
+        Ok(r) => r,
+        Err(e) => return ParallelTxResult::Err(e),
+    };
+    let tx_type = alloy_eips::eip2718::Typed2718::ty(recovered.inner());
+    let bal_idx = (i + 1) as u64;
+
+    let mut evm = build_evm(chain_id, block_env, DbRef::new(preloaded), precompiles);
+    evm.overlay_db_mut().bal_context.set_bal(parsed_bal);
+    evm.overlay_db_mut()
+        .bal_context
+        .set_bal_index(BlockAccessIndex::new(bal_idx));
+
+    let executed = match evm.transact(&recovered) {
+        Ok(ex) => ex,
+        Err(evm2::registry::HandlerError::External(ref ext)) => {
+            if let Some(AaError::KeyBlobNotFound(key_id)) = ext.downcast_ref::<AaError>() {
+                return ParallelTxResult::MissingIntraBlockKeyBlob(*key_id);
+            }
+            return ParallelTxResult::Err(ExecutionError::Invalid(format!(
+                "parallel tx {i} failed: {ext}"
+            )));
+        }
+        Err(e) => {
+            return ParallelTxResult::Err(ExecutionError::Invalid(format!(
+                "parallel tx {i} failed: {e}"
+            )));
+        }
+    };
+
+    let (nonce_key, sender_nonce) = match recovered.inner() {
+        CwTxEnvelope::AaNative(aa_tx) => (aa_tx.nonce_key, Some(aa_tx.nonce.saturating_add(1))),
+        CwTxEnvelope::Ethereum(_) => (
+            0u16,
+            executed
+                .account_changes()
+                .find(|a| a.address == sender)
+                .and_then(|a| a.current.map(|info| info.nonce)),
+        ),
+    };
+    let detached = executed.detach();
+
+    ParallelTxResult::Ok(ParallelTxOutcome {
+        tx_type,
+        tx_gas: detached.result.tx_gas_used(),
+        status: detached.result.is_success(),
+        logs: detached.result.logs,
+        priority_fee: detached.result.ext.priority_fee,
+        new_key_blobs: detached.result.ext.new_key_blobs,
+        pending_state: detached.pending_state,
+        sender,
+        nonce_key,
+        sender_nonce,
+    })
 }
 
 /// Follower-side parallel execution using the proposer's EIP-7928 [`BlockAccessList`].
@@ -371,51 +457,19 @@ where
         .collect();
 
     let precompiles = staking.precompiles();
-    let per_tx_results: Vec<Result<ParallelTxOutcome, ExecutionError>> =
+    let per_tx_results: Vec<ParallelTxResult> =
         strategy.map_collect_vec(&indexed_txs, |&(i, raw, sender)| {
-            let recovered = decode_tx(raw, sender)?;
-            let tx_type = alloy_eips::eip2718::Typed2718::ty(recovered.inner());
-            let bal_idx = (i + 1) as u64;
-
-            let mut evm = build_evm(
+            run_single_bal_tx(
                 chain_id,
                 block_env,
-                DbRef::new(Arc::clone(&preloaded)),
+                Arc::clone(&preloaded),
                 precompiles.clone(),
-            );
-            evm.overlay_db_mut()
-                .bal_context
-                .set_bal(Arc::clone(&parsed_bal));
-            evm.overlay_db_mut()
-                .bal_context
-                .set_bal_index(BlockAccessIndex::new(bal_idx));
-
-            let executed = evm
-                .transact(&recovered)
-                .map_err(|e| ExecutionError::Invalid(format!("parallel tx {i} failed: {e}")))?;
-            let sender_nonce = executed
-                .account_changes()
-                .find(|a| a.address == sender)
-                .and_then(|a| a.current.map(|info| info.nonce));
-            let detached = executed.detach();
-
-            let tx_gas = detached.result.tx_gas_used();
-            let status = detached.result.is_success();
-            let logs = detached.result.logs;
-            let priority_fee = detached.result.ext.priority_fee;
-            let new_key_blobs = detached.result.ext.new_key_blobs;
-
-            Ok(ParallelTxOutcome {
-                tx_type,
-                tx_gas,
-                status,
-                logs,
-                priority_fee,
-                new_key_blobs,
-                pending_state: detached.pending_state,
+                Arc::clone(&parsed_bal),
+                i,
+                raw,
                 sender,
-                sender_nonce,
-            })
+                &decode_tx,
+            )
         });
 
     // 3. Deterministic ordered fold of all parallel outcomes into `accumulator` + `rebuilt_ctx`.
@@ -426,7 +480,44 @@ where
     let mut total_priority_fee = U256::ZERO;
 
     for (i, res) in per_tx_results.into_iter().enumerate() {
-        let out = res?;
+        let out = match res {
+            ParallelTxResult::Ok(o) => o,
+            ParallelTxResult::Err(e) => return Err(e),
+            ParallelTxResult::MissingIntraBlockKeyBlob(missing_id) => {
+                // An earlier tx `0..i` in this block registered `missing_id`: inject accumulated
+                // intra-block key blobs into a cloned snapshot and re-run ONLY tx `i` against the
+                // exact attached BAL at index `i + 1`.
+                if !extra_key_blobs.iter().any(|(h, _)| *h == missing_id) {
+                    return Err(ExecutionError::Invalid(format!(
+                        "AA key blob {missing_id} missing from CodeQmdb and prior block txs"
+                    )));
+                }
+                let mut patched_db = (*preloaded).clone();
+                for (h, blob) in &extra_key_blobs {
+                    patched_db.insert_code(*h, blob.clone());
+                }
+                let (raw, sender) = &txs[i];
+                match run_single_bal_tx(
+                    chain_id,
+                    block_env,
+                    Arc::new(patched_db),
+                    precompiles.clone(),
+                    Arc::clone(&parsed_bal),
+                    i,
+                    raw,
+                    *sender,
+                    &decode_tx,
+                ) {
+                    ParallelTxResult::Ok(o) => o,
+                    ParallelTxResult::Err(e) => return Err(e),
+                    ParallelTxResult::MissingIntraBlockKeyBlob(id) => {
+                        return Err(ExecutionError::Invalid(format!(
+                            "AA key blob {id} still missing after intra-block patch"
+                        )));
+                    }
+                }
+            }
+        };
         if cumulative_gas.saturating_add(out.tx_gas) > gas_limit {
             return Err(ExecutionError::Invalid("block gas limit exceeded".into()));
         }
@@ -440,7 +531,7 @@ where
             out.logs,
         ));
         if let Some(nonce) = out.sender_nonce {
-            committed_nonces.insert((out.sender, 0), nonce);
+            committed_nonces.insert((out.sender, out.nonce_key), nonce);
         }
 
         let bal_idx = (i + 1) as u64;

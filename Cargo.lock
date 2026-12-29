@@ -2885,6 +2885,7 @@ dependencies = [
  "commonware-cryptography-ml-dsa",
  "commonware-utils",
  "evm2",
+ "p256 0.14.0",
  "thiserror 2.0.18",
 ]
 

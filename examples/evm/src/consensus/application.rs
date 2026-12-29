@@ -33,10 +33,14 @@ use commonware_cryptography::{
 };
 use commonware_evm_rules::{
     ACCOUNT_MANAGER_ADDRESS, CanonicalReceipt, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, ExtraData,
-    FeePolicy, StakingPolicy, VALIDATOR_PRECOMPILE_ADDRESS, compute_merkle_root,
-    compute_receipts_root, compute_state_root, eip1559_next_base_fee,
+    FeePolicy, StakingPolicy, TxAaNative, VALIDATOR_PRECOMPILE_ADDRESS,
+    aa::storage::{
+        slot_account_meta, slot_key_escrow, slot_key_id, slot_key_meta, slot_key_selectors,
+        slot_key_target, slot_nonce_2d,
+    },
+    compute_merkle_root, compute_receipts_root, compute_state_root, eip1559_next_base_fee,
     header::{OsakaHeaderInput, build_osaka_header},
-    tx::recover_eth_tx_sender,
+    tx::{TX_AA_NATIVE_TYPE, recover_eth_tx_sender},
 };
 use commonware_glue::stateful::{
     Application, ExecutionError, Finality, Input, Proposed,
@@ -167,11 +171,26 @@ where
         }
     }
 
-    /// Decodes a standard EIP-2718 raw transaction into `evm2`'s [`TxEnvelope`].
+    /// Decodes either a standard EIP-2718 Ethereum transaction (`0x00..=0x04`) or a unified Native
+    /// AA / Post-Quantum transaction (`0x7a`) into `CwTxEnvelope`.
     fn decode_eth_tx(
         raw: &Bytes,
         sender: Address,
     ) -> Result<Recovered<CwTxEnvelope>, ExecutionError> {
+        if raw.first().copied() == Some(TX_AA_NATIVE_TYPE) {
+            let aa_tx = TxAaNative::decode_2718(raw)
+                .map_err(|e| ExecutionError::Invalid(format!("0x7a decode failed: {e}")))?;
+            if aa_tx.sender != sender {
+                return Err(ExecutionError::Invalid(
+                    "0x7a tx.sender does not match block sender".into(),
+                ));
+            }
+            return Ok(Recovered::new_unchecked(
+                CwTxEnvelope::AaNative(aa_tx),
+                sender,
+            ));
+        }
+
         let mut slice = raw.as_ref();
         let envelope = alloy_consensus::TxEnvelope::decode_2718(&mut slice)
             .map_err(|e| ExecutionError::Invalid(format!("tx decode failed: {e}")))?;
@@ -191,7 +210,8 @@ where
         ))
     }
 
-    /// Collects the set of addresses & storage slots to preload for `txs`.
+    /// Collects the set of addresses & storage slots to preload for `txs` (including `0x201` AA
+    /// metadata/slot keys for both classical and `0x7a` transactions).
     fn collect_preload_keys(
         &self,
         txs: &[(Bytes, Address)],
@@ -212,6 +232,54 @@ where
 
         for (raw, sender) in txs {
             addrs.insert(*sender);
+            // Every tx checks `is_account_frozen(sender)` in `0x201`.
+            slots.insert((ACCOUNT_MANAGER_ADDRESS, slot_account_meta(*sender)));
+
+            if raw.first().copied() == Some(TX_AA_NATIVE_TYPE) {
+                if let Ok(aa_tx) = TxAaNative::decode_2718(raw) {
+                    if let alloy_primitives::TxKind::Call(to) = aa_tx.to {
+                        addrs.insert(to);
+                    }
+                    for item in aa_tx.access_list.iter() {
+                        addrs.insert(item.address);
+                        for &slot in &item.storage_keys {
+                            slots.insert((item.address, U256::from_be_bytes(slot.0)));
+                        }
+                    }
+                    if aa_tx.nonce_key != 0 {
+                        slots.insert((
+                            ACCOUNT_MANAGER_ADDRESS,
+                            slot_nonce_2d(*sender, aa_tx.nonce_key),
+                        ));
+                    }
+                    for w in &aa_tx.signers {
+                        if w.key_slot != 0 {
+                            slots.insert((
+                                ACCOUNT_MANAGER_ADDRESS,
+                                slot_key_meta(*sender, w.key_slot),
+                            ));
+                            slots.insert((
+                                ACCOUNT_MANAGER_ADDRESS,
+                                slot_key_id(*sender, w.key_slot),
+                            ));
+                            slots.insert((
+                                ACCOUNT_MANAGER_ADDRESS,
+                                slot_key_target(*sender, w.key_slot),
+                            ));
+                            slots.insert((
+                                ACCOUNT_MANAGER_ADDRESS,
+                                slot_key_selectors(*sender, w.key_slot),
+                            ));
+                            slots.insert((
+                                ACCOUNT_MANAGER_ADDRESS,
+                                slot_key_escrow(*sender, w.key_slot),
+                            ));
+                        }
+                    }
+                }
+                continue;
+            }
+
             let mut slice = raw.as_ref();
             if let Ok(env) = alloy_consensus::TxEnvelope::decode_2718(&mut slice) {
                 if let Some(to) = env.to() {
@@ -230,8 +298,9 @@ where
         (addrs.into_iter().collect(), slots.into_iter().collect())
     }
 
-    /// Cryptographically verifies that every transaction in `block` recovers to the claimed
-    /// sender in `senders` and matches this chain's `chain_id` (when replay-protected).
+    /// Cryptographically verifies that every standard transaction recovers to the claimed sender
+    /// in `senders`, and every `0x7a` transaction passes stateless structural validation (full
+    /// stateful PQ signature verification against `0x201` + `CodeQmdb` runs inside `evm2`).
     fn verify_block_senders(
         &self,
         transactions: &[Bytes],
@@ -245,6 +314,21 @@ where
             transactions.iter().zip(senders.iter().copied()).collect();
         let results: Vec<Result<(), ExecutionError>> =
             self.strategy.map_collect_vec(&pairs, |&(raw, claimed)| {
+                if raw.first().copied() == Some(TX_AA_NATIVE_TYPE) {
+                    let aa_tx = TxAaNative::decode_2718(raw)
+                        .map_err(|e| ExecutionError::Invalid(format!("0x7a decode failed: {e}")))?;
+                    if aa_tx.sender != claimed {
+                        return Err(ExecutionError::Invalid(format!(
+                            "0x7a sender mismatch: claimed {claimed}, tx.sender {}",
+                            aa_tx.sender
+                        )));
+                    }
+                    aa_tx
+                        .validate_stateless(chain_id)
+                        .map_err(ExecutionError::Invalid)?;
+                    return Ok(());
+                }
+
                 let mut slice = raw.as_ref();
                 let envelope = alloy_consensus::TxEnvelope::decode_2718(&mut slice)
                     .map_err(|e| ExecutionError::Invalid(format!("tx decode failed: {e}")))?;

@@ -7,6 +7,7 @@
 //! during live parallel consensus, sequential replay, and `exoware-evm`'s multi-round speculative
 //! `eth_call` prefetch.
 
+pub mod aa;
 pub mod evm;
 pub mod fee;
 pub mod header;
@@ -58,6 +59,10 @@ pub const BASE_SYSTEM_ACCOUNTS: [Address; 2] =
     [VALIDATOR_PRECOMPILE_ADDRESS, ACCOUNT_MANAGER_ADDRESS];
 
 /// Re-exports of primary rule types.
+pub use aa::{
+    AaAuthMode, AaError, AaSignerWitness, BootstrapKey, BootstrapSpec, IAccountManager, KeyType,
+    SigVerifyCache, TxAaNative, aa_precompiles, eip1271_digest, encode_key_blob, pop_digest,
+};
 pub use evm::{CwHooks, build_evm, cw_precompiles, cw_tx_registry, run_eip2935_system_call};
 pub use fee::{FeePolicy, eip1559_effective_gas_price, eip1559_next_base_fee};
 pub use header::{

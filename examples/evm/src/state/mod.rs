@@ -423,9 +423,20 @@ impl PreloadedDb {
         self.storage.insert((addr, slot), value);
     }
 
+    /// Decodes raw bytes from `CodeQmdb` into an `evm2` [`Bytecode`], preserving EIP-7702
+    /// delegation designators (`0xef0100 || 20B target`) while safely wrapping `0xefaa01` PQ key
+    /// blobs and regular contract bytecode via `Bytecode::new_legacy`.
+    fn decode_stored_code(raw: Bytes) -> Bytecode {
+        if raw.len() == 23 && raw[..3] == [0xef, 0x01, 0x00] {
+            Bytecode::new_eip7702(Address::from_slice(&raw[3..23]))
+        } else {
+            Bytecode::new_legacy(raw)
+        }
+    }
+
     /// Inserts bytecode or a `0xefaa01` PQ key blob into the snapshot.
     pub fn insert_code(&mut self, hash: B256, raw: Bytes) {
-        self.codes.insert(hash, Bytecode::new_legacy(raw));
+        self.codes.insert(hash, Self::decode_stored_code(raw));
     }
 
     /// Applies a [`StateDiff`] in-place to advance an in-memory snapshot across blocks.
@@ -457,7 +468,7 @@ impl PreloadedDb {
         }
         for code in &diff.code {
             self.codes
-                .insert(code.hash, Bytecode::new_legacy(code.code.clone()));
+                .insert(code.hash, Self::decode_stored_code(code.code.clone()));
         }
     }
 }

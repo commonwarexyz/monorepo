@@ -3,13 +3,20 @@
 
 use crate::{
     ACTIVE_SPEC, CwEvmExt, CwEvmTypes, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, KEY_BLOB_TSTORE_ADDR,
+    aa::{
+        AaError, aa_precompiles,
+        eip7702::{execute_eip7702_with_freeze_veto, prepare_eip7702_with_freeze_veto},
+        is_account_frozen,
+        tx::{execute_aa_native, prepare_aa_native},
+    },
+    tx::TX_AA_NATIVE_TYPE,
 };
 use alloy_primitives::{Address, B256, Bytes, U256};
 use evm2::{
     Evm, ExecutionConfig, SpecId,
     bytecode::Bytecode,
     env::BlockEnv,
-    ethereum::{self, eip1559, eip2930, eip4844, eip7702, legacy},
+    ethereum::{self, eip1559, eip2930, eip4844, legacy},
     evm::{
         DynDatabase, SystemTx, TxResult,
         handler::{GasSettlement, TxHandlerHooks},
@@ -27,11 +34,20 @@ pub struct CwHooks;
 impl TxHandlerHooks<CwEvmTypes> for CwHooks {
     fn before_execution(
         host: &mut Evm<'_, CwEvmTypes>,
-        _envelope: &CwTxEnvelope,
+        envelope: &CwTxEnvelope,
         caller: Address,
         upfront_fee: U256,
     ) -> HandlerResult<()> {
-        host.ext_mut().staged_key_blobs.clear();
+        // Note: `0x7a` BootstrapPq stages key blobs during prepare BEFORE `before_execution`, so
+        // only clear `staged_key_blobs` for standard Ethereum transactions (and always clear in
+        // `settle_transaction`).
+        if matches!(envelope, CwTxEnvelope::Ethereum(_)) {
+            host.ext_mut().staged_key_blobs.clear();
+            // Quantum-freeze gate: reject classical 0x00..=0x04 txs once `freezeClassical()` ran!
+            if is_account_frozen(host, caller)? {
+                return Err(AaError::ClassicalFrozen.into_handler_err());
+            }
+        }
         ethereum::charge_upfront(host, caller, upfront_fee)?;
         Ok(())
     }
@@ -135,20 +151,30 @@ pub fn cw_tx_registry() -> TxRegistry<CwEvmTypes, TxResult<CwEvmTypes>> {
         4,
         CwTxEnvelope::as_eip7702,
         handler(
-            eip7702::prepare_with_hooks::<CwEvmTypes, CwHooks>,
-            eip7702::execute_prepared::<CwEvmTypes, CwHooks>,
+            prepare_eip7702_with_freeze_veto,
+            execute_eip7702_with_freeze_veto,
         ),
+    );
+    reg.register(
+        TX_AA_NATIVE_TYPE,
+        CwTxEnvelope::as_aa_native,
+        handler(prepare_aa_native, execute_aa_native),
     );
     reg
 }
 
-/// Builds the precompile table combining Osaka base precompiles with `extra` custom precompiles.
+/// Builds the precompile table combining Osaka base precompiles, Native AA & PQ precompiles
+/// (`0x01` frozen-aware `ECRECOVER`, `0x201` `IAccountManager`, `0x0202` `FNDSA512_VERIFY`,
+/// `0x0203` `MLDSA65_VERIFY`), and `extra` custom precompiles.
 pub fn cw_precompiles(
     spec_id: SpecId,
     extra: impl IntoIterator<Item = Precompile<CwEvmTypes>>,
 ) -> Precompiles<CwEvmTypes> {
     let mut precompiles = Precompiles::<CwEvmTypes>::base(spec_id);
     let map = precompiles.as_map_mut();
+    for precompile in aa_precompiles() {
+        map.insert(precompile);
+    }
     for precompile in extra {
         map.insert(precompile);
     }

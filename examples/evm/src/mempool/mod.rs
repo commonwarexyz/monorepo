@@ -6,7 +6,8 @@ use alloy_consensus::Transaction as _;
 use alloy_eips::eip2718::Decodable2718 as _;
 use alloy_primitives::{Address, B256, Bytes, keccak256};
 use commonware_evm_rules::{
-    DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, eip1559_effective_gas_price, tx::recover_eth_tx_sender,
+    DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, TxAaNative, eip1559_effective_gas_price,
+    tx::{TX_AA_NATIVE_TYPE, recover_eth_tx_sender},
 };
 use commonware_utils::{channel::ring, sync::Mutex};
 use evm2::ethereum::TxEnvelope;
@@ -189,8 +190,31 @@ impl Mempool {
         rx
     }
 
-    /// Decodes and admits a standard Ethereum EIP-2718 raw transaction (`0x00..=0x04`).
+    /// Decodes and admits either a standard Ethereum EIP-2718 raw transaction (`0x00..=0x04`) or
+    /// a unified Native AA / Post-Quantum transaction (`0x7a`).
     pub fn submit_raw_tx(&self, raw: Bytes) -> Result<B256, MempoolError> {
+        if raw.first().copied() == Some(TX_AA_NATIVE_TYPE) {
+            let tx = TxAaNative::decode_2718(&raw).map_err(MempoolError::InvalidEncoding)?;
+            tx.validate_stateless(self.config.chain_id)
+                .map_err(MempoolError::InvalidSignature)?;
+            if tx.gas_limit < 21_000 || tx.gas_limit > self.config.max_tx_gas_limit {
+                return Err(MempoolError::InvalidGasLimit(tx.gas_limit));
+            }
+            let hash = keccak256(&raw);
+            let pool_tx = PoolTx {
+                raw,
+                hash,
+                sender: tx.sender,
+                nonce_key: tx.nonce_key,
+                nonce: tx.nonce,
+                gas_limit: tx.gas_limit,
+                max_fee_per_gas: tx.max_fee_per_gas,
+                max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
+                tx_type: TX_AA_NATIVE_TYPE,
+            };
+            return self.insert_validated(pool_tx);
+        }
+
         let mut slice = raw.as_ref();
         let envelope = alloy_consensus::TxEnvelope::decode_2718(&mut slice)
             .map_err(|e| MempoolError::InvalidEncoding(e.to_string()))?;
