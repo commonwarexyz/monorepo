@@ -60,14 +60,15 @@ pub const BASE_SYSTEM_ACCOUNTS: [Address; 2] =
 
 /// Re-exports of primary rule types.
 pub use aa::{
-    AaAuthMode, AaError, AaSignerWitness, BootstrapKey, BootstrapSpec, IAccountManager, KeyType,
-    SigVerifyCache, TxAaNative, aa_precompiles, eip1271_digest, encode_key_blob, pop_digest,
+    AA_CRYPTO_NAMESPACE, AaAuthMode, AaError, AaSignerWitness, BootstrapKey, BootstrapSpec,
+    IAccountManager, KeyType, TxAaNative, aa_precompiles, eip1271_digest, encode_key_blob,
+    pop_digest,
 };
 pub use evm::{CwHooks, build_evm, cw_precompiles, cw_tx_registry, run_eip2935_system_call};
 pub use fee::{FeePolicy, eip1559_effective_gas_price, eip1559_next_base_fee};
 pub use header::{
     EMPTY_REQUESTS_HASH, EMPTY_WITHDRAWALS_ROOT, ExtraData, ExtraDataError, build_osaka_header,
-    compute_merkle_root, compute_state_root,
+    compute_merkle_root, compute_state_root, compute_transactions_root,
 };
 pub use receipt::{CanonicalReceipt, compute_logs_bloom, compute_receipts_root};
 pub use staking::{

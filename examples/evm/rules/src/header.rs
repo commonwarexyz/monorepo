@@ -92,26 +92,52 @@ pub fn compute_state_root(accounts_root: B256, storage_root: B256, code_ops_root
     keccak256(&buf)
 }
 
-/// Computes a deterministic Keccak-256 binary Merkle root over `leaves`.
+/// Computes a domain-separated, second-preimage-resistant Keccak-256 binary Merkle root over
+/// `leaves` without odd-leaf duplication.
 ///
+/// Leaf hashing uses prefix `0x00`, internal nodes use prefix `0x01`, odd nodes are promoted
+/// unchanged (never duplicated), and the final root binds the exact leaf count.
 /// Returns `EMPTY_ROOT_HASH` when `leaves` is empty.
 pub fn compute_merkle_root(leaves: &[B256]) -> B256 {
     if leaves.is_empty() {
         return alloy_consensus::EMPTY_ROOT_HASH;
     }
-    let mut level: Vec<B256> = leaves.to_vec();
-    let mut pair = [0u8; 64];
+    let mut level: Vec<B256> = leaves
+        .iter()
+        .map(|leaf| {
+            let mut buf = [0u8; 33];
+            buf[0] = 0x00;
+            buf[1..].copy_from_slice(leaf.as_slice());
+            keccak256(buf)
+        })
+        .collect();
+    let mut pair = [0u8; 65];
+    pair[0] = 0x01;
     while level.len() > 1 {
         let mut next = Vec::with_capacity(level.len().div_ceil(2));
         for chunk in level.chunks(2) {
-            pair[..32].copy_from_slice(chunk[0].as_slice());
-            let right = if chunk.len() == 2 { chunk[1] } else { chunk[0] };
-            pair[32..].copy_from_slice(right.as_slice());
-            next.push(keccak256(pair));
+            if chunk.len() == 2 {
+                pair[1..33].copy_from_slice(chunk[0].as_slice());
+                pair[33..65].copy_from_slice(chunk[1].as_slice());
+                next.push(keccak256(pair));
+            } else {
+                // Promote odd node without duplication so `[a, b, c]` != `[a, b, c, c]`.
+                next.push(chunk[0]);
+            }
         }
         level = next;
     }
-    level[0]
+    let mut final_buf = [0u8; 41];
+    final_buf[0] = 0x02;
+    final_buf[1..9].copy_from_slice(&(leaves.len() as u64).to_be_bytes());
+    final_buf[9..41].copy_from_slice(level[0].as_slice());
+    keccak256(final_buf)
+}
+
+/// Computes the canonical Ethereum Yellow Paper ordered Merkle Patricia Trie root over
+/// EIP-2718 encoded transaction payloads.
+pub fn compute_transactions_root<T: AsRef<[u8]>>(encoded_txs: &[T]) -> B256 {
+    alloy_trie::root::ordered_trie_root_encoded(encoded_txs)
 }
 
 /// Inputs for constructing a canonical Osaka `alloy_consensus::Header`.

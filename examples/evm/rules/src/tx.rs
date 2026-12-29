@@ -2,10 +2,11 @@
 //! and pure per-transaction authorization context (`TxAuthContext`).
 
 use alloy_consensus::{
-    SignableTransaction as _, TxEip1559, TxEip2930, TxLegacy, transaction::TxEip4844Variant,
+    SignableTransaction as _, Transaction, TxEip1559, TxEip2930, TxLegacy,
+    transaction::TxEip4844Variant,
 };
-use alloy_eips::eip2718::Typed2718;
-use alloy_primitives::{Address, B256, Bytes, U256, address, map::B256Map};
+use alloy_eips::{eip2718::Typed2718, eip2930::AccessList, eip7702::SignedAuthorization};
+use alloy_primitives::{Address, B256, Bytes, TxKind, U256, address, map::B256Map};
 use evm2::{
     BaseEvmConfigSelector, Evm, EvmTypesHost, SpecId,
     ethereum::{LazyTxEip7702, TxEnvelope},
@@ -119,6 +120,133 @@ impl Typed2718 for CwTxEnvelope {
         match self {
             Self::Ethereum(tx) => tx.ty(),
             Self::AaNative(tx) => tx.ty(),
+        }
+    }
+}
+
+impl Transaction for CwTxEnvelope {
+    fn chain_id(&self) -> Option<u64> {
+        match self {
+            Self::Ethereum(tx) => tx.chain_id(),
+            Self::AaNative(tx) => Some(tx.chain_id),
+        }
+    }
+
+    fn nonce(&self) -> u64 {
+        match self {
+            Self::Ethereum(tx) => tx.nonce(),
+            Self::AaNative(tx) => tx.nonce,
+        }
+    }
+
+    fn gas_limit(&self) -> u64 {
+        match self {
+            Self::Ethereum(tx) => tx.gas_limit(),
+            Self::AaNative(tx) => tx.gas_limit,
+        }
+    }
+
+    fn gas_price(&self) -> Option<u128> {
+        match self {
+            Self::Ethereum(tx) => tx.gas_price(),
+            Self::AaNative(_) => None,
+        }
+    }
+
+    fn max_fee_per_gas(&self) -> u128 {
+        match self {
+            Self::Ethereum(tx) => tx.max_fee_per_gas(),
+            Self::AaNative(tx) => tx.max_fee_per_gas,
+        }
+    }
+
+    fn max_priority_fee_per_gas(&self) -> Option<u128> {
+        match self {
+            Self::Ethereum(tx) => tx.max_priority_fee_per_gas(),
+            Self::AaNative(tx) => Some(tx.max_priority_fee_per_gas),
+        }
+    }
+
+    fn max_fee_per_blob_gas(&self) -> Option<u128> {
+        match self {
+            Self::Ethereum(tx) => tx.max_fee_per_blob_gas(),
+            Self::AaNative(_) => None,
+        }
+    }
+
+    fn priority_fee_or_price(&self) -> u128 {
+        match self {
+            Self::Ethereum(tx) => tx.priority_fee_or_price(),
+            Self::AaNative(tx) => tx.max_priority_fee_per_gas,
+        }
+    }
+
+    fn effective_gas_price(&self, base_fee: Option<u64>) -> u128 {
+        match self {
+            Self::Ethereum(tx) => tx.effective_gas_price(base_fee),
+            Self::AaNative(tx) => base_fee.map_or(tx.max_fee_per_gas, |bf| {
+                let bf = u128::from(bf);
+                let tip = tx
+                    .max_priority_fee_per_gas
+                    .min(tx.max_fee_per_gas.saturating_sub(bf));
+                bf.saturating_add(tip)
+            }),
+        }
+    }
+
+    fn is_dynamic_fee(&self) -> bool {
+        match self {
+            Self::Ethereum(tx) => tx.is_dynamic_fee(),
+            Self::AaNative(_) => true,
+        }
+    }
+
+    fn kind(&self) -> TxKind {
+        match self {
+            Self::Ethereum(tx) => tx.kind(),
+            Self::AaNative(tx) => tx.to,
+        }
+    }
+
+    fn is_create(&self) -> bool {
+        match self {
+            Self::Ethereum(tx) => tx.is_create(),
+            Self::AaNative(tx) => matches!(tx.to, TxKind::Create),
+        }
+    }
+
+    fn value(&self) -> U256 {
+        match self {
+            Self::Ethereum(tx) => tx.value(),
+            Self::AaNative(tx) => tx.value,
+        }
+    }
+
+    fn input(&self) -> &Bytes {
+        match self {
+            Self::Ethereum(tx) => tx.input(),
+            Self::AaNative(tx) => &tx.data,
+        }
+    }
+
+    fn access_list(&self) -> Option<&AccessList> {
+        match self {
+            Self::Ethereum(tx) => tx.access_list(),
+            Self::AaNative(tx) => Some(&tx.access_list),
+        }
+    }
+
+    fn blob_versioned_hashes(&self) -> Option<&[B256]> {
+        match self {
+            Self::Ethereum(tx) => tx.blob_versioned_hashes(),
+            Self::AaNative(_) => None,
+        }
+    }
+
+    fn authorization_list(&self) -> Option<&[SignedAuthorization]> {
+        match self {
+            Self::Ethereum(tx) => tx.authorization_list(),
+            Self::AaNative(_) => None,
         }
     }
 }

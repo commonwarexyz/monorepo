@@ -603,7 +603,7 @@ fn admin_validator_policy_rotation_via_standard_eip1559_tx() {
                 nonce: 0,
                 max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000u128,
                 max_priority_fee_per_gas: 1_000_000_000u128,
-                gas_limit: 200_000,
+                gas_limit: 1_000_000,
                 to: TxKind::Call(VALIDATOR_PRECOMPILE_ADDRESS),
                 value: U256::ZERO,
                 access_list: AccessList::default(),

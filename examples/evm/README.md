@@ -37,12 +37,12 @@ let (node, consensus_handle) = EvmNode::builder(
 | Crate | Purpose |
 | :--- | :--- |
 | **`commonware-evm-rules`** (`examples/evm/rules`) | Pure, zero-runtime, zero-consensus EVM rules shared verbatim by validators and downstream `exoware-evm` RPC/tracing replicas: Osaka `Header`, `CwHooks` end-of-block tips, `StakingPolicy<P>`, `TxAaNative (0x7a)`, `IAccountManager (0x201)`, frozen-aware `ECRECOVER (0x01)`, `FNDSA512_VERIFY (0x0202)`, `MLDSA65_VERIFY (0x0203)`, and custom EIP-7702 freeze veto. |
-| **`commonware-evm`** (`examples/evm`) | Runtime-agnostic validator library (`EvmNode::builder`) wiring `glue::stateful`, 3-QMDB (`AccountsQmdb`, `StorageQmdb`, `CodeQmdb`), `Simplex` + `Marshal` + 3× muxed QMDB state-sync resolvers, dual-lane parallel execution + EIP-7928 proposer-built Block Access Lists, 64-shard mempool, and non-blocking `FinalizedBlockSink` outbox. |
+| **`commonware-evm`** (`examples/evm`) | Runtime-agnostic validator library (`EvmNode::builder`) wiring `glue::stateful`, 3-QMDB (`AccountsQmdb`, `StorageQmdb`, `CodeQmdb`), multi-epoch `Simplex` + `Marshal` + 3× muxed QMDB state-sync resolvers, EIP-7928 proposer-built Block Access Lists with `Rayon` parallel follower verification, 64-shard authenticated mempool, and bounded non-blocking `FinalizedBlockSink` outbox. |
 
 ### Post-Quantum Consensus & P2P Presets
 
-- **`FnDsa512Preset` (default)**: FN-DSA-512 (Falcon-512, pre-FIPS 206 `ALPHA`) Simplex consensus + **ML-KEM-768 (`BETA`)** `SakeCups` V2 Named PQ P2P. Compact quorum certificates (~22.6 KB at `n = 50`).
-- **`MlDsa65Preset`**: Finalized **NIST FIPS 204 (`BETA`)** ML-DSA-65 Simplex consensus + **ML-KEM-768** `SakeCups` P2P — one-line swap.
+- **`FnDsa512Preset` (default)**: FN-DSA-512 (Falcon-512, pre-FIPS 206 `ALPHA`) Simplex consensus + **ML-KEM-768 (`BETA`)** `SakeCups` Named (`cups::Version::V1`) PQ P2P. Compact quorum certificates (~22.6 KB at `n = 50`).
+- **`MlDsa65Preset`**: Finalized **NIST FIPS 204 (`BETA`)** ML-DSA-65 Simplex consensus + **ML-KEM-768** `SakeCups` Named P2P — one-line swap.
 - **`Ed25519Preset`**: Classical Ed25519 preset for rapid deterministic simulation.
 
 ---
@@ -58,10 +58,11 @@ Existing wallets (**MetaMask, Rabby, Foundry, Hardware Signers**) work out of th
 - From your existing MetaMask wallet, send a single top-level `0x02` transaction to `IAccountManager (0x0000...0201)`:
   - `addFullAccessKey(keyType = 0x10 /* FN-DSA-512 */ | 0x21 /* ML-DSA-65 */, pubkey, weight, validAfter, validUntil, popSig)`
   - Optionally add scoped NEAR-style `FunctionCall` session keys via `addFunctionCallKey(...)` (pinned to 1 target contract, 1..=8 explicit 4-byte selectors, `value == 0`, storage-only gas allowance where `0x201.balance == 0` always, and independent 2D parallel nonces `nonce_key == key_slot`).
-  - Public keys are stored content-addressed in `CodeQmdb` under the `0xefaa01` prefix (EIP-3541 non-executable magic) with revert-safe transient-storage staging.
+  - Public keys are stored content-addressed in `CodeQmdb` under the `0xefaa01` prefix (EIP-3541 non-executable magic) with revert-safe transient-storage staging; newly registered or rotated keys become active on the next block (`N + 1`).
+  - Raising `threshold > 1` immediately disables single-key classical secp256k1 bypasses (`0x00..=0x04`, EIP-7702, and `ECRECOVER`) so M-of-N multisig thresholds are strictly enforced even before full PQ freeze.
 
 ### Phase 3 — Permanent Post-Quantum Freeze (`freezeClassical()`)
-- Submit a `0x7a` (`TxAaNative`) transaction **signed by your PQ key(s) meeting `threshold`** calling `IAccountManager(0x201).freezeClassical()`:
+- Submit a `0x7a` (`TxAaNative`) transaction **signed by non-expiring PQ key(s) meeting `threshold`** calling `IAccountManager(0x201).freezeClassical()`:
   1. Permanently disables classical secp256k1 `0x00..=0x04` transactions for your address.
   2. Atomically clears any active EIP-7702 delegation designator (`0xef0100...`) and vetoes all future EIP-7702 authorizations targeting your address.
   3. Activates frozen-aware `ECRECOVER (0x01)` so ERC-2612 `permit()`, Permit2, and Seaport reject quantum-forged secp256k1 signatures for your address without modifying deployed Solidity contracts.

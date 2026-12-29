@@ -2849,10 +2849,8 @@ dependencies = [
  "commonware-evm-rules",
  "commonware-glue",
  "commonware-macros",
- "commonware-math",
  "commonware-p2p",
  "commonware-parallel",
- "commonware-resolver",
  "commonware-runtime",
  "commonware-storage",
  "commonware-stream",
@@ -2873,11 +2871,11 @@ name = "commonware-evm-rules"
 version = "2026.12.0"
 dependencies = [
  "alloy-consensus",
- "alloy-eip7928",
  "alloy-eips",
  "alloy-primitives",
  "alloy-rlp",
  "alloy-sol-types",
+ "alloy-trie",
  "bytes",
  "commonware-codec",
  "commonware-cryptography",
@@ -6077,9 +6075,9 @@ dependencies = [
 
 [[package]]
 name = "num_enum"
-version = "0.7.7"
+version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3366ff2f9d8e9a371fafcbf03e1b747312f1f0cbdb188bfab2dd17e97f825a24"
+checksum = "5d0bca838442ec211fa11de3a8b0e0e8f3a4522575b5c4c06ed722e005036f26"
 dependencies = [
  "num_enum_derive",
  "rustversion",
@@ -6087,13 +6085,13 @@ dependencies = [
 
 [[package]]
 name = "num_enum_derive"
-version = "0.7.7"
+version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b91242475ccaa0ffebbaf838d3d463cb942504f3300d4db21288b8b9adefea68"
+checksum = "680998035259dcfcafe653688bf2aa6d3e2dc05e98be6ab46afb089dc84f1df8"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.5",
+ "syn 2.0.119",
 ]
 
 [[package]]

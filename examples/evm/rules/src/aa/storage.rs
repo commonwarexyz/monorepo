@@ -3,13 +3,19 @@
 //!
 //! All state lives under [`ACCOUNT_MANAGER_ADDRESS`] (`0x0000...0201`) with domain-separated
 //! Keccak-256 storage slots so it NEVER collides with user contract storage.
+//!
+//! Every helper returns [`DbResult`] so BAL-coverage or database failures propagate directly as
+//! fatal errors (`PrecompileError::Database` / `HandlerError`) and NEVER fail open.
 
 use crate::{
     ACCOUNT_MANAGER_ADDRESS, CwEvmTypes, KEY_BLOB_TSTORE_ADDR, TxAuthRole,
     aa::crypto::{KeyType, key_blob_id},
 };
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
-use evm2::{Evm, evm::Database as _, registry::HandlerResult};
+use evm2::{
+    Evm,
+    evm::{Database as _, DbResult},
+};
 
 /// Maximum number of explicit 4-byte function selectors allowed on a `FunctionCall` session key
 /// (packed into a single 256-bit storage word: 8 × 32 bits = 256 bits).
@@ -29,6 +35,8 @@ pub const MAX_KEY_SLOT: u16 = u16::MAX;
 /// - bits `48..64`: `active_full_weight` (`u16`)
 /// - bits `64..80`: `total_pq_weight` (`u16`)
 /// - bits `80..96`: `next_slot` (`u16`, starts at `1`)
+/// - bits `96..112`: `permanent_pq_weight` (`u16`: non-expiring PQ `FullAccess` weight with
+///   `valid_after == 0 && valid_until == 0`)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AccountMeta {
     /// Whether this account has registered AA keys (`>= 1`).
@@ -46,6 +54,9 @@ pub struct AccountMeta {
     pub total_pq_weight: u16,
     /// Monotonic next slot ID to allocate (`>= 1`; `0` means uninitialized -> starts at `1`).
     pub next_slot: u16,
+    /// Sum of weights of active **non-expiring** post-quantum `FullAccess` key slots
+    /// (`valid_after == 0 && valid_until == 0`), enforced by `freezeClassical()` anti-lockout.
+    pub permanent_pq_weight: u16,
 }
 
 impl AccountMeta {
@@ -66,6 +77,7 @@ impl AccountMeta {
         lo |= u128::from(self.active_full_weight) << 48;
         lo |= u128::from(self.total_pq_weight) << 64;
         lo |= u128::from(self.next_slot) << 80;
+        lo |= u128::from(self.permanent_pq_weight) << 96;
         U256::from(lo)
     }
 
@@ -83,6 +95,7 @@ impl AccountMeta {
             active_full_weight: ((lo >> 48) & 0xffff) as u16,
             total_pq_weight: ((lo >> 64) & 0xffff) as u16,
             next_slot: ((lo >> 80) & 0xffff) as u16,
+            permanent_pq_weight: ((lo >> 96) & 0xffff) as u16,
         }
     }
 
@@ -185,6 +198,15 @@ impl KeySlotMeta {
         }
         true
     }
+
+    /// Returns `true` iff this key is a permanent (non-expiring) PQ `FullAccess` key.
+    pub const fn is_permanent_pq_full_access(&self) -> bool {
+        self.active
+            && matches!(self.role, TxAuthRole::FullAccess)
+            && self.key_type.is_post_quantum()
+            && self.valid_after == 0
+            && self.valid_until == 0
+    }
 }
 
 /// Packs up to 8 4-byte selectors into a single 256-bit word.
@@ -247,6 +269,16 @@ pub fn slot_nonce_2d(account: Address, nonce_key: u16) -> U256 {
     slot_hash(b"aa:n2d", account, nonce_key)
 }
 
+/// Deterministic O(1) uniqueness slot recording whether `key_id` is currently active on `account`
+/// (prevents registering the same physical public key in multiple slots to double-count threshold).
+pub fn slot_active_key_id(account: Address, key_id: B256) -> U256 {
+    let mut buf = Vec::with_capacity(7 + 20 + 32);
+    buf.extend_from_slice(b"aa:kact");
+    buf.extend_from_slice(account.as_slice());
+    buf.extend_from_slice(key_id.as_slice());
+    U256::from_be_bytes(keccak256(&buf).0)
+}
+
 fn slot_hash(tag: &[u8], account: Address, idx: u16) -> U256 {
     let mut buf = Vec::with_capacity(tag.len() + 22);
     buf.extend_from_slice(tag);
@@ -256,10 +288,7 @@ fn slot_hash(tag: &[u8], account: Address, idx: u16) -> U256 {
 }
 
 /// Reads [`AccountMeta`] for `account` from `0x201` storage.
-pub fn read_account_meta(
-    evm: &mut Evm<'_, CwEvmTypes>,
-    account: Address,
-) -> HandlerResult<AccountMeta> {
+pub fn read_account_meta(evm: &mut Evm<'_, CwEvmTypes>, account: Address) -> DbResult<AccountMeta> {
     let slot = slot_account_meta(account);
     let word = evm
         .state_mut()
@@ -273,7 +302,7 @@ pub fn write_account_meta(
     evm: &mut Evm<'_, CwEvmTypes>,
     account: Address,
     meta: AccountMeta,
-) -> HandlerResult<()> {
+) -> DbResult<()> {
     let slot = slot_account_meta(account);
     evm.state_mut()
         .storage_slot(&ACCOUNT_MANAGER_ADDRESS, slot)?
@@ -282,8 +311,36 @@ pub fn write_account_meta(
 }
 
 /// Returns `true` if `account` has permanently frozen classical ECDSA (`legacy_ecdsa_disabled`).
-pub fn is_account_frozen(evm: &mut Evm<'_, CwEvmTypes>, account: Address) -> HandlerResult<bool> {
+pub fn is_account_frozen(evm: &mut Evm<'_, CwEvmTypes>, account: Address) -> DbResult<bool> {
     Ok(read_account_meta(evm, account)?.frozen)
+}
+
+/// Reads whether `key_id` is currently active in any slot of `account`.
+pub fn read_active_key_id(
+    evm: &mut Evm<'_, CwEvmTypes>,
+    account: Address,
+    key_id: B256,
+) -> DbResult<bool> {
+    let slot = slot_active_key_id(account, key_id);
+    let word = evm
+        .state_mut()
+        .storage_slot(&ACCOUNT_MANAGER_ADDRESS, slot)?
+        .current();
+    Ok(!word.is_zero())
+}
+
+/// Marks `key_id` as active or inactive on `account`.
+pub fn write_active_key_id(
+    evm: &mut Evm<'_, CwEvmTypes>,
+    account: Address,
+    key_id: B256,
+    active: bool,
+) -> DbResult<()> {
+    let slot = slot_active_key_id(account, key_id);
+    evm.state_mut()
+        .storage_slot(&ACCOUNT_MANAGER_ADDRESS, slot)?
+        .set(if active { U256::ONE } else { U256::ZERO });
+    Ok(())
 }
 
 /// Reads [`KeySlotMeta`] for `(account, slot)` from `0x201` storage.
@@ -291,7 +348,7 @@ pub fn read_key_meta(
     evm: &mut Evm<'_, CwEvmTypes>,
     account: Address,
     slot: u16,
-) -> HandlerResult<Option<KeySlotMeta>> {
+) -> DbResult<Option<KeySlotMeta>> {
     let s = slot_key_meta(account, slot);
     let word = evm
         .state_mut()
@@ -306,7 +363,7 @@ pub fn write_key_meta(
     account: Address,
     slot: u16,
     meta: KeySlotMeta,
-) -> HandlerResult<()> {
+) -> DbResult<()> {
     let s = slot_key_meta(account, slot);
     evm.state_mut()
         .storage_slot(&ACCOUNT_MANAGER_ADDRESS, s)?
@@ -315,11 +372,7 @@ pub fn write_key_meta(
 }
 
 /// Reads `key_id` for `(account, slot)` from `0x201` storage.
-pub fn read_key_id(
-    evm: &mut Evm<'_, CwEvmTypes>,
-    account: Address,
-    slot: u16,
-) -> HandlerResult<B256> {
+pub fn read_key_id(evm: &mut Evm<'_, CwEvmTypes>, account: Address, slot: u16) -> DbResult<B256> {
     let s = slot_key_id(account, slot);
     let word = evm
         .state_mut()
@@ -334,7 +387,7 @@ pub fn write_key_id(
     account: Address,
     slot: u16,
     key_id: B256,
-) -> HandlerResult<()> {
+) -> DbResult<()> {
     let s = slot_key_id(account, slot);
     evm.state_mut()
         .storage_slot(&ACCOUNT_MANAGER_ADDRESS, s)?
@@ -347,7 +400,7 @@ pub fn read_key_target(
     evm: &mut Evm<'_, CwEvmTypes>,
     account: Address,
     slot: u16,
-) -> HandlerResult<Address> {
+) -> DbResult<Address> {
     let s = slot_key_target(account, slot);
     let word = evm
         .state_mut()
@@ -362,7 +415,7 @@ pub fn write_key_target(
     account: Address,
     slot: u16,
     target: Address,
-) -> HandlerResult<()> {
+) -> DbResult<()> {
     let s = slot_key_target(account, slot);
     evm.state_mut()
         .storage_slot(&ACCOUNT_MANAGER_ADDRESS, s)?
@@ -375,7 +428,7 @@ pub fn read_key_selectors(
     evm: &mut Evm<'_, CwEvmTypes>,
     account: Address,
     slot: u16,
-) -> HandlerResult<U256> {
+) -> DbResult<U256> {
     let s = slot_key_selectors(account, slot);
     Ok(evm
         .state_mut()
@@ -389,7 +442,7 @@ pub fn write_key_selectors(
     account: Address,
     slot: u16,
     packed: U256,
-) -> HandlerResult<()> {
+) -> DbResult<()> {
     let s = slot_key_selectors(account, slot);
     evm.state_mut()
         .storage_slot(&ACCOUNT_MANAGER_ADDRESS, s)?
@@ -402,7 +455,7 @@ pub fn read_key_escrow(
     evm: &mut Evm<'_, CwEvmTypes>,
     account: Address,
     slot: u16,
-) -> HandlerResult<U256> {
+) -> DbResult<U256> {
     let s = slot_key_escrow(account, slot);
     Ok(evm
         .state_mut()
@@ -416,7 +469,7 @@ pub fn write_key_escrow(
     account: Address,
     slot: u16,
     allowance: U256,
-) -> HandlerResult<()> {
+) -> DbResult<()> {
     let s = slot_key_escrow(account, slot);
     evm.state_mut()
         .storage_slot(&ACCOUNT_MANAGER_ADDRESS, s)?
@@ -429,7 +482,7 @@ pub fn read_nonce_2d(
     evm: &mut Evm<'_, CwEvmTypes>,
     account: Address,
     nonce_key: u16,
-) -> HandlerResult<u64> {
+) -> DbResult<u64> {
     let s = slot_nonce_2d(account, nonce_key);
     let word = evm
         .state_mut()
@@ -444,7 +497,7 @@ pub fn write_nonce_2d(
     account: Address,
     nonce_key: u16,
     nonce: u64,
-) -> HandlerResult<()> {
+) -> DbResult<()> {
     let s = slot_nonce_2d(account, nonce_key);
     evm.state_mut()
         .storage_slot(&ACCOUNT_MANAGER_ADDRESS, s)?
@@ -452,16 +505,13 @@ pub fn write_nonce_2d(
     Ok(())
 }
 
-/// Loads a `0xefaa01` key blob by `key_id`, checking in-tx staged blobs first, then `CodeQmdb`
-/// (via `evm.overlay_db_mut()`).
-pub fn load_key_blob(evm: &mut Evm<'_, CwEvmTypes>, key_id: B256) -> HandlerResult<Option<Bytes>> {
-    if let Some(blob) = evm.ext().staged_key_blobs.get(&key_id) {
-        return Ok(Some(blob.clone()));
-    }
-    let bc = evm
-        .overlay_db_mut()
-        .get_code_by_hash(&key_id)
-        .map_err(evm2::registry::HandlerError::from)?;
+/// Reads a committed `0xefaa01` key blob strictly from parent `CodeQmdb` (ignoring transient
+/// staging).
+pub fn load_committed_key_blob(
+    evm: &mut Evm<'_, CwEvmTypes>,
+    key_id: B256,
+) -> DbResult<Option<Bytes>> {
+    let bc = evm.overlay_db_mut().get_code_by_hash(&key_id)?;
     let raw = bc.original_bytes();
     if raw.is_empty() {
         Ok(None)
@@ -470,21 +520,50 @@ pub fn load_key_blob(evm: &mut Evm<'_, CwEvmTypes>, key_id: B256) -> HandlerResu
     }
 }
 
+/// Loads a `0xefaa01` key blob by `key_id`.
+///
+/// Honors an in-tx staged blob ONLY when its journaled transient-storage marker under
+/// [`KEY_BLOB_TSTORE_ADDR`] is still non-zero (so reverted sub-calls NEVER leak stale blobs!).
+/// Otherwise falls through strictly to committed parent `CodeQmdb`.
+pub fn load_key_blob(evm: &mut Evm<'_, CwEvmTypes>, key_id: B256) -> DbResult<Option<Bytes>> {
+    let slot = U256::from_be_bytes(key_id.0);
+    let live = !evm
+        .state_mut()
+        .tload(&KEY_BLOB_TSTORE_ADDR, &slot)
+        .is_zero();
+    if live && let Some(blob) = evm.ext().staged_key_blobs.get(&key_id) {
+        return Ok(Some(blob.clone()));
+    }
+    load_committed_key_blob(evm, key_id)
+}
+
 /// Stages a content-addressed `0xefaa01` key blob in journaled transient storage + `CwEvmExt` so
 /// it commits to `CodeQmdb` ONLY if the enclosing frame does NOT revert.
 ///
-/// Returns `(key_id, is_new)` where `is_new` is `true` if `CodeQmdb` does not already hold
-/// `key_id` (so callers charge `KEY_BLOB_DEPOSIT_GAS_PER_BYTE * blob.len()`).
-pub fn stage_key_blob(evm: &mut Evm<'_, CwEvmTypes>, blob: Bytes) -> HandlerResult<(B256, bool)> {
+/// `is_new` is determined strictly from committed parent `CodeQmdb` AND the live journaled
+/// transient-storage marker — NEVER from unjournaled `staged_key_blobs`! Thus:
+/// - If a sub-call stages a blob and reverts, the tstore marker rolls back to `0`, and a second
+///   call in the same tx re-stages it cleanly (`is_new = true`) and marks tstore `= 1`.
+/// - Two different transactions in the same block registering the same new key both see
+///   `is_new = true` against parent `CodeQmdb` on both sequential proposers and parallel followers!
+pub fn stage_key_blob(evm: &mut Evm<'_, CwEvmTypes>, blob: Bytes) -> DbResult<(B256, bool)> {
     let key_id = key_blob_id(&blob);
-    let exists = load_key_blob(evm, key_id)?.is_some();
-    if !exists {
-        evm.ext_mut().staged_key_blobs.insert(key_id, blob);
-        let slot = U256::from_be_bytes(key_id.0);
-        evm.state_mut()
-            .tstore(&KEY_BLOB_TSTORE_ADDR, &slot, &U256::ONE);
+    let committed = load_committed_key_blob(evm, key_id)?.is_some();
+    if committed {
+        return Ok((key_id, false));
     }
-    Ok((key_id, !exists))
+    let slot = U256::from_be_bytes(key_id.0);
+    let already_live_in_tx = !evm
+        .state_mut()
+        .tload(&KEY_BLOB_TSTORE_ADDR, &slot)
+        .is_zero();
+    if already_live_in_tx {
+        return Ok((key_id, false));
+    }
+    evm.ext_mut().staged_key_blobs.insert(key_id, blob);
+    evm.state_mut()
+        .tstore(&KEY_BLOB_TSTORE_ADDR, &slot, &U256::ONE);
+    Ok((key_id, true))
 }
 
 #[cfg(test)]
@@ -501,6 +580,7 @@ mod tests {
             active_full_weight: 5,
             total_pq_weight: 4,
             next_slot: 7,
+            permanent_pq_weight: 3,
         };
         let w = meta.encode_word();
         assert_eq!(AccountMeta::decode_word(w), meta);

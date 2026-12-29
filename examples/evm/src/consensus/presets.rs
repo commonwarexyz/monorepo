@@ -1,10 +1,10 @@
 //! Post-quantum and classical consensus + P2P presets.
 //!
 //! - [`FnDsa512Preset`]: Default PQ validator preset (**FN-DSA-512** consensus + **ML-KEM-768**
-//!   `SakeCups` V2 Named P2P). Compact certificates (22.6 KB at `n=50`); note `fn-dsa` is ALPHA
-//!   and pre-final FIPS 206.
+//!   `SakeCups` Named (`cups::Version::V1`) P2P). Compact certificates (22.6 KB at `n=50`); note
+//!   `fn-dsa` is ALPHA and pre-final FIPS 206.
 //! - [`MlDsa65Preset`]: Finalized **NIST FIPS 204** (`BETA`) PQ preset (**ML-DSA-65** consensus +
-//!   **ML-KEM-768** P2P) — one-line drop-in swap.
+//!   **ML-KEM-768** `SakeCups` Named P2P) — one-line drop-in swap.
 //! - [`Ed25519Preset`]: Classical Ed25519 preset for fast deterministic unit testing.
 
 use crate::types::CONSENSUS_NAMESPACE;
@@ -70,8 +70,8 @@ impl FnDsa512Preset {
         self
     }
 
-    /// Builds the matching `SakeCups` V2 Named post-quantum P2P transport (`FnDsa512` +
-    /// `MlKem768` + `ChaCha20Poly1305`).
+    /// Builds the matching `SakeCups` Named (`cups::Version::V1`) post-quantum P2P transport
+    /// (`FnDsa512` + `MlKem768` + `ChaCha20Poly1305`).
     pub fn p2p_transport<S: Strategy>(
         &self,
         synchrony_bound: Duration,
@@ -113,7 +113,7 @@ impl SchemeBuilder for FnDsa512Preset {
 }
 
 /// Finalized NIST FIPS 204 (`BETA`) Post-Quantum consensus preset using **ML-DSA-65** +
-/// **ML-KEM-768** `SakeCups` V2 Named P2P.
+/// **ML-KEM-768** `SakeCups` Named (`cups::Version::V1`) P2P.
 #[derive(Clone)]
 pub struct MlDsa65Preset {
     signer: cw_mldsa::PrivateKey<MlDsa65>,
@@ -135,8 +135,8 @@ impl MlDsa65Preset {
         self
     }
 
-    /// Builds the matching `SakeCups` V2 Named post-quantum P2P transport (`MlDsa65` + `MlKem768`
-    /// + `ChaCha20Poly1305`).
+    /// Builds the matching `SakeCups` Named (`cups::Version::V1`) post-quantum P2P transport
+    /// (`MlDsa65` + `MlKem768` + `ChaCha20Poly1305`).
     pub fn p2p_transport<S: Strategy>(
         &self,
         synchrony_bound: Duration,

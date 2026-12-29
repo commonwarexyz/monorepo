@@ -1,11 +1,12 @@
-//! Full runtime-agnostic validator orchestrator wiring Simplex, Marshal, `glue::stateful`,
-//! 3-QMDB state-sync resolvers (muxed over one P2P channel), and the non-blocking outbox.
+//! Full runtime-agnostic multi-epoch validator orchestrator wiring Simplex, Marshal,
+//! `glue::stateful`, 3-QMDB state-sync resolvers (muxed over one P2P channel), on-chain staking
+//! epoch transitions, and the bounded non-blocking outbox.
 //!
 //! Works identically over `commonware_runtime::tokio` (production) and
 //! `commonware_runtime::deterministic` (reproducible multi-validator simulations).
 
 use crate::{
-    consensus::SchemeBuilder,
+    consensus::{SchemeBuilder, application::EpochTransition},
     node::{BuiltEvmNode, EvmConfig, NodeHandle, StateReader},
     state::EvmDatabases,
     types::{AccountKey, AccountRecord, EvmBlock, StorageSlotValue},
@@ -24,7 +25,7 @@ use commonware_consensus::{
             standard::{Deferred, Standard},
         },
     },
-    types::{Epoch, FixedEpocher, TermLength, ViewDelta},
+    types::{Epoch, Epocher as _, FixedEpocher, TermLength, ViewDelta},
 };
 use commonware_cryptography::{
     Digested, Digestible as _, blake3,
@@ -36,16 +37,19 @@ use commonware_glue::stateful::{
     db::{Publisher, SnapshotsOf, SyncEngineConfig, p2p as qmdb_resolver},
     probe::{self, Config as ProbeConfig, Probe},
 };
+use commonware_macros::select;
 use commonware_p2p::{
     Blocker, Provider, Receiver, Sender, max_message_size,
-    utils::mux::{Muxer, prefixed},
+    utils::mux::{Builder as _, Muxer, prefixed},
 };
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Handle, Metrics, Spawner, Supervisor, buffer::paged::CacheRef};
 use commonware_storage::{
     Context as StorageContext, archive::prunable, mmr, qmdb::current, translator::TwoCap,
 };
-use commonware_utils::{NZDuration, NZU32, NZU64, NZUsize, sync::Mutex};
+use commonware_utils::{
+    NZDuration, NZU32, NZU64, NZUsize, channel::mpsc, sync::Mutex, vec::NonEmptyVec,
+};
 use rand_core::CryptoRng;
 use std::{
     num::{NonZeroU64, NonZeroUsize},
@@ -55,11 +59,11 @@ use std::{
 
 /// Standard P2P channel IDs used by a `commonware-evm` validator.
 pub mod channels {
-    /// Simplex vote messages.
+    /// Simplex vote messages (muxed per epoch internally).
     pub const VOTES: u64 = 0;
-    /// Simplex certificate messages.
+    /// Simplex certificate messages (muxed per epoch internally).
     pub const CERTIFICATES: u64 = 1;
-    /// Simplex resolver messages.
+    /// Simplex resolver messages (muxed per epoch internally).
     pub const RESOLVER: u64 = 2;
     /// Marshal backfill messages.
     pub const BACKFILL: u64 = 3;
@@ -162,7 +166,9 @@ where
         max_op,
     );
     max_message_size([
-        simplex::max_payload_size::<SB::Scheme, blake3::Digest>(participants),
+        prefixed(simplex::max_payload_size::<SB::Scheme, blake3::Digest>(
+            participants,
+        )),
         marshal::max_payload_size::<Standard<EvmBlock<SB::PublicKey, blake3::Digest>>, SB::Scheme>(
             participants,
             &(),
@@ -174,9 +180,10 @@ where
     ])
 }
 
-/// Starts the complete validator stack (3-QMDB `Stateful`, `Marshal`, `BufferedBroadcast`,
-/// `Muxer` + 3× `qmdb_resolver::Actor`, `Probe`, and `Simplex`) and returns the external
-/// [`NodeHandle`] alongside the top-level consensus task [`Handle`].
+/// Starts the complete multi-epoch validator stack (3-QMDB `Stateful`, `Marshal`,
+/// `BufferedBroadcast`, `Muxer` + 3× `qmdb_resolver::Actor`, `Probe`, and the epoch-transitioning
+/// `Simplex` driver) and returns the external [`NodeHandle`] alongside the top-level consensus
+/// driver task [`Handle`].
 #[allow(clippy::too_many_arguments)]
 pub async fn start_validator<E, SB, Staking, S, NetS, NetR, P2pProvider, P2pBlocker>(
     context: E,
@@ -216,6 +223,10 @@ where
         finalized_height,
         metrics: _,
     } = built;
+
+    // Wire epoch boundary notification channel from `Application::finalized()` to our epoch driver.
+    let (boundary_tx, mut boundary_rx) = mpsc::channel::<EpochTransition<SB::PublicKey>>(8);
+    application.set_epoch_boundary_sender(boundary_tx);
 
     // Construct canonical genesis block once for Marshal & Simplex floor.
     let genesis_block = application.genesis().await;
@@ -444,11 +455,11 @@ where
         context.child("deferred"),
         stateful_mailbox.clone(),
         marshal_mailbox.clone(),
-        epocher,
+        epocher.clone(),
     );
 
     marshal_actor.start(stateful_mailbox.clone(), buffer, resolver);
-    probe_mailbox.attach(marshal_mailbox);
+    probe_mailbox.attach(marshal_mailbox.clone());
     stateful_actor.start();
 
     let readers_slot = Arc::new(Mutex::new(None));
@@ -461,49 +472,154 @@ where
         });
 
     let term = u32::try_from(config.term_length.max(1)).unwrap_or(1);
-    let elector = if term > 1 {
-        RoundRobin::<blake3::Blake3>::default().with_term(
-            TermLength::new(std::num::NonZeroU32::new(term).unwrap_or(NZU32!(1))),
-            NZDuration!(Duration::from_secs(5)),
-            ViewDelta::new(2),
-        )
-    } else {
-        RoundRobin::<blake3::Blake3>::default()
-    };
+    let scheme_builder = scheme_builder.clone();
+    let blocker = network.blocker;
 
-    // Simplex consensus engine.
-    let simplex_cfg = simplex::Config {
-        scheme: initial_scheme,
-        elector,
-        blocker: network.blocker,
-        automaton: deferred.clone(),
-        relay: deferred.clone(),
-        reporter: deferred,
-        strategy,
-        partition: format!("{prefix}-simplex"),
-        mailbox_size,
-        epoch: Epoch::zero(),
-        floor: Floor::Genesis(genesis_digest),
-        views_per_section: NZU64!(64),
-        replay_buffer: io_buf,
-        write_buffer: io_buf,
-        page_cache,
-        leader_timeout: NZDuration!(orchestrator.leader_timeout),
-        certification_timeout: orchestrator.certification_timeout,
-        timeout_retry: NZDuration!(orchestrator.timeout_retry),
-        view_retention: ViewDelta::new(orchestrator.view_retention),
-        skip: SkipPolicy::Enabled {
-            timeout: Duration::from_secs(5),
-            budget: simplex::SkipBudget::Participants,
-        },
-        fetch_timeout: NZDuration!(orchestrator.fetch_timeout),
-        fetch_retry_delay: orchestrator.fetch_retry_delay,
-        forward: ForwardPolicy::Disabled,
-        track_historical_votes: false,
-    };
+    // Multi-epoch Simplex driver: muxes votes/certificates/resolver by epoch ID, handles
+    // epoch-boundary transitions resolved by `StakingPolicy::resolve_committee`, and forwards
+    // higher-epoch message hints to Marshal so lagging validators catch up seamlessly.
+    let consensus_handle = context
+        .child("epoch_driver")
+        .spawn(move |driver_ctx| async move {
+            let (votes_mux, mut votes_handle, mut vote_backup) = Muxer::builder(
+                driver_ctx.child("votes_mux"),
+                network.votes.0,
+                network.votes.1,
+            )
+            .with_backup()
+            .build();
+            votes_mux.start();
 
-    let engine = simplex::Engine::new(context.child("simplex"), simplex_cfg);
-    let consensus_handle = engine.start(network.votes, network.certificates, network.resolver);
+            let (certs_mux, mut certs_handle, mut cert_backup) = Muxer::builder(
+                driver_ctx.child("certs_mux"),
+                network.certificates.0,
+                network.certificates.1,
+            )
+            .with_backup()
+            .build();
+            certs_mux.start();
+
+            let (res_mux, mut res_handle) = Muxer::new(
+                driver_ctx.child("resolver_mux"),
+                network.resolver.0,
+                network.resolver.1,
+            );
+            res_mux.start();
+
+            let make_elector = || {
+                if term > 1 {
+                    RoundRobin::<blake3::Blake3>::default().with_term(
+                        TermLength::new(std::num::NonZeroU32::new(term).unwrap_or(NZU32!(1))),
+                        NZDuration!(Duration::from_secs(5)),
+                        ViewDelta::new(2),
+                    )
+                } else {
+                    RoundRobin::<blake3::Blake3>::default()
+                }
+            };
+
+            let mut current_epoch = Epoch::zero();
+            let mut current_scheme = initial_scheme;
+            let mut current_floor = Floor::Genesis(genesis_digest);
+            let mut active_engine: Option<Handle<()>> = None;
+
+            loop {
+                let epoch_id = current_epoch.get();
+                let votes_sub = votes_handle
+                    .register(epoch_id)
+                    .await
+                    .expect("register epoch votes");
+                let certs_sub = certs_handle
+                    .register(epoch_id)
+                    .await
+                    .expect("register epoch certs");
+                let res_sub = res_handle
+                    .register(epoch_id)
+                    .await
+                    .expect("register epoch resolver");
+
+                let simplex_cfg = simplex::Config {
+                    scheme: current_scheme,
+                    elector: make_elector(),
+                    blocker: blocker.clone(),
+                    automaton: deferred.clone(),
+                    relay: deferred.clone(),
+                    reporter: deferred.clone(),
+                    strategy: strategy.clone(),
+                    partition: format!("{prefix}-simplex-e{epoch_id}"),
+                    mailbox_size,
+                    epoch: current_epoch,
+                    floor: current_floor,
+                    views_per_section: NZU64!(64),
+                    replay_buffer: io_buf,
+                    write_buffer: io_buf,
+                    page_cache: page_cache.clone(),
+                    leader_timeout: NZDuration!(orchestrator.leader_timeout),
+                    certification_timeout: orchestrator.certification_timeout,
+                    timeout_retry: NZDuration!(orchestrator.timeout_retry),
+                    view_retention: ViewDelta::new(orchestrator.view_retention),
+                    skip: SkipPolicy::Enabled {
+                        timeout: Duration::from_secs(5),
+                        budget: simplex::SkipBudget::Participants,
+                    },
+                    fetch_timeout: NZDuration!(orchestrator.fetch_timeout),
+                    fetch_retry_delay: orchestrator.fetch_retry_delay,
+                    forward: ForwardPolicy::Disabled,
+                    track_historical_votes: false,
+                };
+
+                let engine = simplex::Engine::new(
+                    driver_ctx
+                        .child("simplex")
+                        .with_attribute("epoch", current_epoch),
+                    simplex_cfg,
+                );
+                let handle = engine.start(votes_sub, certs_sub, res_sub);
+                if let Some(old) = active_engine.replace(handle) {
+                    old.abort();
+                }
+
+                let last_height = epocher.last(current_epoch);
+                let transition = loop {
+                    let engine_ref = active_engine.as_mut().expect("active engine");
+                    select! {
+                        _ = engine_ref => return,
+                        msg = boundary_rx.recv() => {
+                            let Some(t) = msg else { return; };
+                            if t.closed_epoch == current_epoch {
+                                break t;
+                            }
+                            let _ = t.ack.send(());
+                        },
+                        vote = vote_backup.recv() => {
+                            if let Some((other_epoch, (sender, _))) = vote
+                                && other_epoch > epoch_id
+                                && let Some(last) = last_height
+                            {
+                                marshal_mailbox.hint_finalized(last, NonEmptyVec::new(sender));
+                            }
+                        },
+                        cert = cert_backup.recv() => {
+                            if let Some((other_epoch, (sender, _))) = cert
+                                && other_epoch > epoch_id
+                                && let Some(last) = last_height
+                            {
+                                marshal_mailbox.hint_finalized(last, NonEmptyVec::new(sender));
+                            }
+                        },
+                    }
+                };
+
+                let next_epoch = current_epoch.next();
+                let next_scheme = scheme_builder.build(transition.next_committee);
+                provider.register(next_epoch, next_scheme.clone());
+                let _ = transition.ack.send(());
+
+                current_epoch = next_epoch;
+                current_scheme = next_scheme;
+                current_floor = Floor::Genesis(transition.boundary_digest);
+            }
+        });
 
     let node_handle = NodeHandle::new(
         mempool,

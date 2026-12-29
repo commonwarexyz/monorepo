@@ -1,5 +1,5 @@
 //! Cryptographic primitives, domain separators, content-addressed `0xefaa01` key blobs, and
-//! multi-algorithm signature verification for NEAR-inspired Native AA & Post-Quantum EOAs.
+//! canonical multi-algorithm signature verification for NEAR-inspired Native AA & Post-Quantum EOAs.
 //!
 //! Supported algorithms:
 //! - Classical: `Secp256k1` (`0x01`), `Ed25519` (`0x02`), `Secp256r1` (`0x03`),
@@ -7,24 +7,24 @@
 //! - Post-Quantum: `FnDsa512Draft` (`0x10`, Falcon-512), `FnDsa1024Draft` (`0x11`, Falcon-1024),
 //!   `MlDsa44` (`0x20`, FIPS 204), `MlDsa65` (`0x21`, FIPS 204), `MlDsa87` (`0x22`, FIPS 204).
 //!
-//! All three signing contexts use strictly disjoint domain separators so a signature produced for
-//! one context can NEVER be replayed in another:
+//! All signing contexts use strictly disjoint domain separators and exact-consumption canonical
+//! encodings (no trailing bytes, strict secp256k1 `v in {0, 1}` + EIP-2 low-s, strict P-256 low-s,
+//! RFC 4648 base64url WebAuthn challenge + UP flag check):
 //! - [`DOMAIN_AA_TX`]: `0x7a` transaction authorization.
 //! - [`DOMAIN_AA_POP`]: Proof-of-possession during key registration / rotation.
 //! - [`DOMAIN_AA_SIG`]: Off-chain / EIP-1271 `isValidSignature`.
+//! - [`AA_CRYPTO_NAMESPACE`]: Commonware cryptography namespace passed to Ed25519 / FN-DSA / ML-DSA.
 
 use crate::tx::SECP256K1_HALF_N;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
-use commonware_codec::{Copying, ReadExt as _};
+use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::{Verifier as _, ed25519};
 use commonware_cryptography_fn_dsa::{self as cw_fndsa, FnDsa512, FnDsa1024};
 use commonware_cryptography_ml_dsa::{self as cw_mldsa, MlDsa44, MlDsa65, MlDsa87};
-use commonware_utils::sync::Mutex;
 use p256::ecdsa::{
     Signature as P256Signature, VerifyingKey as P256VerifyingKey,
     signature::hazmat::PrehashVerifier as _,
 };
-use std::{collections::HashSet, sync::Arc};
 
 /// Domain separator for `0x7a` (`TxAaNative`) transaction signing digests.
 pub const DOMAIN_AA_TX: &[u8] = b"_COMMONWARE_EVM_AA_TX_V1";
@@ -37,6 +37,10 @@ pub const DOMAIN_AA_SIG: &[u8] = b"_COMMONWARE_EVM_AA_SIG_V1";
 
 /// Domain separator for counterfactual PQ-from-Block-0 address derivation.
 pub const DOMAIN_PQ_ADDR: &[u8] = b"_COMMONWARE_EVM_PQ_ADDR_V1";
+
+/// Commonware cryptographic namespace passed when signing and verifying Ed25519, FN-DSA, and
+/// ML-DSA keys in `commonware-evm-rules`.
+pub const AA_CRYPTO_NAMESPACE: &[u8] = b"_COMMONWARE_EVM_AA_CRYPTO_V1";
 
 /// 3-byte magic header prefixing every content-addressed key blob stored in `CodeQmdb`.
 ///
@@ -53,17 +57,27 @@ pub const KEY_BLOB_LOAD_GAS: u64 = 2_600;
 /// Maximum permitted public key length (4 KiB; ML-DSA-87 is 2,592 bytes).
 pub const MAX_PUBKEY_LEN: usize = 4_096;
 
+/// Maximum permitted signature / witness length per signer (ML-DSA-87 is 4,627 bytes).
+pub const MAX_SIGNATURE_LEN: usize = 4_627;
+
+/// Maximum permitted WebAuthn `authenticatorData` byte length.
+pub const MAX_WEBAUTHN_AUTH_DATA_LEN: usize = 512;
+
+/// Maximum permitted WebAuthn `clientDataJSON` byte length.
+pub const MAX_WEBAUTHN_CLIENT_DATA_LEN: usize = 1_024;
+
 /// Supported cryptographic signature algorithms for native AA keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum KeyType {
-    /// Ethereum secp256k1 ECDSA (20-byte address or 65-byte uncompressed pubkey; 65-byte `r||s||v` sig).
+    /// Ethereum secp256k1 ECDSA (20-byte address or 65-byte uncompressed pubkey; 65-byte `r||s||v` sig with `v in {0, 1}`).
     Secp256k1 = 0x01,
     /// Classical Ed25519 (32-byte pubkey; 64-byte signature).
     Ed25519 = 0x02,
-    /// NIST P-256 / secp256r1 ECDSA (33-byte compressed or 65-byte uncompressed; 64-byte `r||s`).
+    /// NIST P-256 / secp256r1 ECDSA (33-byte compressed SEC1 pubkey; 64-byte canonical low-s `r||s`).
     Secp256r1 = 0x03,
-    /// WebAuthn / Passkey over NIST P-256 (33/65-byte pubkey; `authenticatorData || clientDataJSON` + 64-byte `r||s`).
+    /// WebAuthn / Passkey over NIST P-256 (33-byte compressed SEC1 pubkey; strict
+    /// `auth_len (u16 BE) || auth_data || client_len (u16 BE) || client_data_json || sig (64B)`).
     WebAuthnP256 = 0x04,
     /// Post-Quantum **FN-DSA-512** (Falcon-512 draft / pre-FIPS 206; 897-byte pubkey, 666-byte sig).
     FnDsa512Draft = 0x10,
@@ -118,6 +132,22 @@ impl KeyType {
             Self::MlDsa44 => 14_000,
             Self::MlDsa65 => 18_000,
             Self::MlDsa87 => 24_000,
+        }
+    }
+
+    /// Maximum permitted signature / witness byte length for this algorithm.
+    pub const fn max_signature_len(self) -> usize {
+        match self {
+            Self::Secp256k1 => 65,
+            Self::Ed25519 | Self::Secp256r1 => 64,
+            Self::WebAuthnP256 => {
+                2 + MAX_WEBAUTHN_AUTH_DATA_LEN + 2 + MAX_WEBAUTHN_CLIENT_DATA_LEN + 64
+            }
+            Self::FnDsa512Draft => 666,
+            Self::FnDsa1024Draft => 1_280,
+            Self::MlDsa44 => 2_420,
+            Self::MlDsa65 => 3_309,
+            Self::MlDsa87 => 4_627,
         }
     }
 }
@@ -177,50 +207,55 @@ pub fn key_blob_id(blob: &[u8]) -> B256 {
     keccak256(blob)
 }
 
-/// Validates that `pubkey` is syntactically well-formed for `key_type`.
+/// Validates that `pubkey` is canonically encoded with exact byte consumption for `key_type`.
 pub fn validate_pubkey_format(key_type: KeyType, pubkey: &[u8]) -> Result<(), CryptoError> {
     match key_type {
         KeyType::Secp256k1 => {
-            if pubkey.len() == 20 || (pubkey.len() == 65 && pubkey[0] == 0x04) {
+            if pubkey.len() == 20 {
                 Ok(())
             } else {
                 Err(CryptoError::InvalidPublicKey(
-                    "secp256k1 pubkey must be 20B address or 65B uncompressed SEC1",
+                    "secp256k1 pubkey must be canonical 20-byte Ethereum address",
                 ))
             }
         }
         KeyType::Ed25519 => {
-            ed25519::PublicKey::read(&mut Copying(pubkey))
+            ed25519::PublicKey::decode(Copying(pubkey))
                 .map_err(|_| CryptoError::InvalidPublicKey("invalid ed25519 pubkey"))?;
             Ok(())
         }
         KeyType::Secp256r1 | KeyType::WebAuthnP256 => {
+            if pubkey.len() != 33 {
+                return Err(CryptoError::InvalidPublicKey(
+                    "P-256 pubkey must be canonical 33-byte compressed SEC1",
+                ));
+            }
             P256VerifyingKey::from_sec1_bytes(pubkey)
                 .map_err(|_| CryptoError::InvalidPublicKey("invalid P-256 SEC1 pubkey"))?;
             Ok(())
         }
         KeyType::FnDsa512Draft => {
-            cw_fndsa::PublicKey::<FnDsa512>::read(&mut Copying(pubkey))
+            cw_fndsa::PublicKey::<FnDsa512>::decode(Copying(pubkey))
                 .map_err(|_| CryptoError::InvalidPublicKey("invalid FN-DSA-512 pubkey"))?;
             Ok(())
         }
         KeyType::FnDsa1024Draft => {
-            cw_fndsa::PublicKey::<FnDsa1024>::read(&mut Copying(pubkey))
+            cw_fndsa::PublicKey::<FnDsa1024>::decode(Copying(pubkey))
                 .map_err(|_| CryptoError::InvalidPublicKey("invalid FN-DSA-1024 pubkey"))?;
             Ok(())
         }
         KeyType::MlDsa44 => {
-            cw_mldsa::PublicKey::<MlDsa44>::read(&mut Copying(pubkey))
+            cw_mldsa::PublicKey::<MlDsa44>::decode(Copying(pubkey))
                 .map_err(|_| CryptoError::InvalidPublicKey("invalid ML-DSA-44 pubkey"))?;
             Ok(())
         }
         KeyType::MlDsa65 => {
-            cw_mldsa::PublicKey::<MlDsa65>::read(&mut Copying(pubkey))
+            cw_mldsa::PublicKey::<MlDsa65>::decode(Copying(pubkey))
                 .map_err(|_| CryptoError::InvalidPublicKey("invalid ML-DSA-65 pubkey"))?;
             Ok(())
         }
         KeyType::MlDsa87 => {
-            cw_mldsa::PublicKey::<MlDsa87>::read(&mut Copying(pubkey))
+            cw_mldsa::PublicKey::<MlDsa87>::decode(Copying(pubkey))
                 .map_err(|_| CryptoError::InvalidPublicKey("invalid ML-DSA-87 pubkey"))?;
             Ok(())
         }
@@ -250,19 +285,60 @@ pub fn eip1271_digest(chain_id: u64, account: Address, app_hash: B256) -> B256 {
     keccak256(&buf)
 }
 
-/// Verifies `signature` by `pubkey` (of type `key_type`) over `digest` using the real
-/// cryptographic backend.
+/// Encodes `bytes` using RFC 4648 §5 unpadded `base64url` (the exact encoding used for WebAuthn
+/// `clientDataJSON.challenge`).
+pub fn encode_base64url_nopad(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Verifies `signature` by `pubkey` (of type `key_type`) over `digest` using exact-consumption
+/// canonical encodings.
 ///
+/// Commonware algorithms (`Ed25519`, `FnDsa*`, `MlDsa*`) verify under [`AA_CRYPTO_NAMESPACE`].
 /// Returns `Ok(None)` for stateless algorithms, or `Ok(Some(UpdatedKeyState))` for future
-/// stateful PQ schemes (e.g. `WotsC`).
+/// stateful PQ schemes.
 pub fn verify_signature(
     key_type: KeyType,
     pubkey: &[u8],
     digest: B256,
     signature: &[u8],
 ) -> Result<Option<UpdatedKeyState>, CryptoError> {
+    if signature.len() > key_type.max_signature_len() {
+        return Err(CryptoError::InvalidSignature(
+            "signature exceeds canonical maximum length",
+        ));
+    }
     match key_type {
         KeyType::Secp256k1 => {
+            if pubkey.len() != 20 {
+                return Err(CryptoError::InvalidPublicKey(
+                    "secp256k1 pubkey must be 20-byte address",
+                ));
+            }
             if signature.len() != 65 {
                 return Err(CryptoError::InvalidSignature(
                     "secp256k1 signature must be 65 bytes (r||s||v)",
@@ -275,13 +351,12 @@ pub fn verify_signature(
                     "non-canonical secp256k1 signature (EIP-2 low-s)",
                 ));
             }
-            let v_raw = signature[64];
-            let recid = match v_raw {
-                0 | 1 => v_raw,
-                27 | 28 => v_raw - 27,
+            // Strictly accept only canonical `v in {0, 1}` (no 27/28 malleability).
+            let recid = match signature[64] {
+                0 | 1 => signature[64],
                 _ => {
                     return Err(CryptoError::InvalidSignature(
-                        "secp256k1 recovery id must be 0/1 or 27/28",
+                        "secp256k1 recovery id must be canonical 0 or 1",
                     ));
                 }
             };
@@ -291,115 +366,75 @@ pub fn verify_signature(
                 .secp256k1_ecrecover(&sig64, recid, &digest.0)
                 .map_err(|_| CryptoError::VerificationFailed)?;
             let recovered = Address::from_word(word.into());
-            let expected = if pubkey.len() == 20 {
-                Address::from_slice(pubkey)
-            } else if pubkey.len() == 65 && pubkey[0] == 0x04 {
-                Address::from_slice(&keccak256(&pubkey[1..])[12..])
-            } else {
-                return Err(CryptoError::InvalidPublicKey("invalid secp256k1 pubkey"));
-            };
-            if recovered == expected {
+            if recovered == Address::from_slice(pubkey) {
                 Ok(None)
             } else {
                 Err(CryptoError::VerificationFailed)
             }
         }
         KeyType::Ed25519 => {
-            let pk = ed25519::PublicKey::read(&mut Copying(pubkey))
+            let pk = ed25519::PublicKey::decode(Copying(pubkey))
                 .map_err(|_| CryptoError::InvalidPublicKey("invalid ed25519 pubkey"))?;
-            let sig = ed25519::Signature::read(&mut Copying(signature))
+            let sig = ed25519::Signature::decode(Copying(signature))
                 .map_err(|_| CryptoError::InvalidSignature("invalid ed25519 signature"))?;
-            if pk.verify(b"", digest.as_slice(), &sig) {
+            if pk.verify(AA_CRYPTO_NAMESPACE, digest.as_slice(), &sig) {
                 Ok(None)
             } else {
                 Err(CryptoError::VerificationFailed)
             }
         }
         KeyType::Secp256r1 => verify_p256(pubkey, digest.as_slice(), signature),
-        KeyType::WebAuthnP256 => {
-            // Compact WebAuthn payload: `auth_len (u16 BE) || authenticatorData || clientDataJSON || sig (64B)`.
-            // For direct digest verification without authenticator wrapper, accepts 64-byte raw P-256 sig
-            // over `sha256(authenticatorData || sha256(clientDataJSON))` or direct prehash.
-            if signature.len() == 64 {
-                return verify_p256(pubkey, digest.as_slice(), signature);
-            }
-            if signature.len() < 2 + 64 {
-                return Err(CryptoError::InvalidSignature("truncated WebAuthn payload"));
-            }
-            let auth_len = u16::from_be_bytes([signature[0], signature[1]]) as usize;
-            let sig_start = signature.len() - 64;
-            if 2 + auth_len > sig_start {
-                return Err(CryptoError::InvalidSignature("invalid WebAuthn auth_len"));
-            }
-            let auth_data = &signature[2..2 + auth_len];
-            let client_json = &signature[2 + auth_len..sig_start];
-            let sig64 = &signature[sig_start..];
-            // Verify the challenge digest appears in clientDataJSON (hex-encoded or raw bytes).
-            let client_hash = evm2::precompiles::crypto().sha256(client_json);
-            let mut signed_msg = Vec::with_capacity(auth_data.len() + 32);
-            signed_msg.extend_from_slice(auth_data);
-            signed_msg.extend_from_slice(&client_hash);
-            let final_hash = evm2::precompiles::crypto().sha256(&signed_msg);
-            // Bind `digest` into the WebAuthn challenge by verifying clientDataJSON contains its hex.
-            let digest_hex = alloy_primitives::hex::encode(digest.as_slice());
-            if !client_json
-                .windows(digest_hex.len())
-                .any(|w| w == digest_hex.as_bytes())
-            {
-                return Err(CryptoError::VerificationFailed);
-            }
-            verify_p256(pubkey, &final_hash, sig64)
-        }
+        KeyType::WebAuthnP256 => verify_webauthn_p256(pubkey, digest, signature),
         KeyType::FnDsa512Draft => {
-            let pk = cw_fndsa::PublicKey::<FnDsa512>::read(&mut Copying(pubkey))
+            let pk = cw_fndsa::PublicKey::<FnDsa512>::decode(Copying(pubkey))
                 .map_err(|_| CryptoError::InvalidPublicKey("invalid FN-DSA-512 pubkey"))?;
-            let sig = cw_fndsa::Signature::<FnDsa512>::read(&mut Copying(signature))
+            let sig = cw_fndsa::Signature::<FnDsa512>::decode(Copying(signature))
                 .map_err(|_| CryptoError::InvalidSignature("invalid FN-DSA-512 signature"))?;
-            if pk.verify(b"", digest.as_slice(), &sig) {
+            if pk.verify(AA_CRYPTO_NAMESPACE, digest.as_slice(), &sig) {
                 Ok(None)
             } else {
                 Err(CryptoError::VerificationFailed)
             }
         }
         KeyType::FnDsa1024Draft => {
-            let pk = cw_fndsa::PublicKey::<FnDsa1024>::read(&mut Copying(pubkey))
+            let pk = cw_fndsa::PublicKey::<FnDsa1024>::decode(Copying(pubkey))
                 .map_err(|_| CryptoError::InvalidPublicKey("invalid FN-DSA-1024 pubkey"))?;
-            let sig = cw_fndsa::Signature::<FnDsa1024>::read(&mut Copying(signature))
+            let sig = cw_fndsa::Signature::<FnDsa1024>::decode(Copying(signature))
                 .map_err(|_| CryptoError::InvalidSignature("invalid FN-DSA-1024 signature"))?;
-            if pk.verify(b"", digest.as_slice(), &sig) {
+            if pk.verify(AA_CRYPTO_NAMESPACE, digest.as_slice(), &sig) {
                 Ok(None)
             } else {
                 Err(CryptoError::VerificationFailed)
             }
         }
         KeyType::MlDsa44 => {
-            let pk = cw_mldsa::PublicKey::<MlDsa44>::read(&mut Copying(pubkey))
+            let pk = cw_mldsa::PublicKey::<MlDsa44>::decode(Copying(pubkey))
                 .map_err(|_| CryptoError::InvalidPublicKey("invalid ML-DSA-44 pubkey"))?;
-            let sig = cw_mldsa::Signature::<MlDsa44>::read(&mut Copying(signature))
+            let sig = cw_mldsa::Signature::<MlDsa44>::decode(Copying(signature))
                 .map_err(|_| CryptoError::InvalidSignature("invalid ML-DSA-44 signature"))?;
-            if pk.verify(b"", digest.as_slice(), &sig) {
+            if pk.verify(AA_CRYPTO_NAMESPACE, digest.as_slice(), &sig) {
                 Ok(None)
             } else {
                 Err(CryptoError::VerificationFailed)
             }
         }
         KeyType::MlDsa65 => {
-            let pk = cw_mldsa::PublicKey::<MlDsa65>::read(&mut Copying(pubkey))
+            let pk = cw_mldsa::PublicKey::<MlDsa65>::decode(Copying(pubkey))
                 .map_err(|_| CryptoError::InvalidPublicKey("invalid ML-DSA-65 pubkey"))?;
-            let sig = cw_mldsa::Signature::<MlDsa65>::read(&mut Copying(signature))
+            let sig = cw_mldsa::Signature::<MlDsa65>::decode(Copying(signature))
                 .map_err(|_| CryptoError::InvalidSignature("invalid ML-DSA-65 signature"))?;
-            if pk.verify(b"", digest.as_slice(), &sig) {
+            if pk.verify(AA_CRYPTO_NAMESPACE, digest.as_slice(), &sig) {
                 Ok(None)
             } else {
                 Err(CryptoError::VerificationFailed)
             }
         }
         KeyType::MlDsa87 => {
-            let pk = cw_mldsa::PublicKey::<MlDsa87>::read(&mut Copying(pubkey))
+            let pk = cw_mldsa::PublicKey::<MlDsa87>::decode(Copying(pubkey))
                 .map_err(|_| CryptoError::InvalidPublicKey("invalid ML-DSA-87 pubkey"))?;
-            let sig = cw_mldsa::Signature::<MlDsa87>::read(&mut Copying(signature))
+            let sig = cw_mldsa::Signature::<MlDsa87>::decode(Copying(signature))
                 .map_err(|_| CryptoError::InvalidSignature("invalid ML-DSA-87 signature"))?;
-            if pk.verify(b"", digest.as_slice(), &sig) {
+            if pk.verify(AA_CRYPTO_NAMESPACE, digest.as_slice(), &sig) {
                 Ok(None)
             } else {
                 Err(CryptoError::VerificationFailed)
@@ -408,11 +443,170 @@ pub fn verify_signature(
     }
 }
 
+/// Strict WebAuthn Level 2/3 P-256 verification.
+///
+/// Canonical binary framing (exact consumption):
+/// `auth_len (u16 BE) || authenticatorData (>= 37B) || client_len (u16 BE) || clientDataJSON || sig (64B)`
+///
+/// Enforces:
+/// 1. `authenticatorData.len() >= 37` with User Present (`UP`, bit `0x01` of byte 32) set.
+/// 2. `clientDataJSON` is valid UTF-8 JSON object containing exact `"type":"webauthn.get"` and
+///    `"challenge":"<base64url_nopad(digest)>"` string fields.
+/// 3. Canonical low-s P-256 signature over `sha256(authenticatorData || sha256(clientDataJSON))`.
+fn verify_webauthn_p256(
+    pubkey: &[u8],
+    digest: B256,
+    signature: &[u8],
+) -> Result<Option<UpdatedKeyState>, CryptoError> {
+    if signature.len() < 2 + 37 + 2 + 2 + 64 {
+        return Err(CryptoError::InvalidSignature("truncated WebAuthn payload"));
+    }
+    let auth_len = u16::from_be_bytes([signature[0], signature[1]]) as usize;
+    if !(37..=MAX_WEBAUTHN_AUTH_DATA_LEN).contains(&auth_len) {
+        return Err(CryptoError::InvalidSignature(
+            "invalid WebAuthn authenticatorData length",
+        ));
+    }
+    let client_len_off = 2 + auth_len;
+    if client_len_off + 2 + 64 > signature.len() {
+        return Err(CryptoError::InvalidSignature("invalid WebAuthn framing"));
+    }
+    let client_len =
+        u16::from_be_bytes([signature[client_len_off], signature[client_len_off + 1]]) as usize;
+    if client_len == 0 || client_len > MAX_WEBAUTHN_CLIENT_DATA_LEN {
+        return Err(CryptoError::InvalidSignature(
+            "invalid WebAuthn clientDataJSON length",
+        ));
+    }
+    let expected_total = client_len_off + 2 + client_len + 64;
+    if signature.len() != expected_total {
+        return Err(CryptoError::InvalidSignature(
+            "non-canonical WebAuthn payload length",
+        ));
+    }
+    let auth_data = &signature[2..client_len_off];
+    // Require User Present (UP = 0x01) flag at authenticatorData[32].
+    if (auth_data[32] & 0x01) == 0 {
+        return Err(CryptoError::VerificationFailed);
+    }
+    let client_json_bytes = &signature[client_len_off + 2..client_len_off + 2 + client_len];
+    let client_json = core::str::from_utf8(client_json_bytes)
+        .map_err(|_| CryptoError::InvalidSignature("clientDataJSON is not UTF-8"))?;
+    let trimmed = client_json.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return Err(CryptoError::InvalidSignature(
+            "clientDataJSON must be a JSON object",
+        ));
+    }
+    let expected_challenge = encode_base64url_nopad(digest.as_slice());
+    if !json_has_string_field(trimmed, "type", "webauthn.get")
+        || !json_has_string_field(trimmed, "challenge", &expected_challenge)
+    {
+        return Err(CryptoError::VerificationFailed);
+    }
+
+    let sig64 = &signature[expected_total - 64..];
+    let client_hash = evm2::precompiles::crypto().sha256(client_json_bytes);
+    let mut signed_msg = Vec::with_capacity(auth_data.len() + 32);
+    signed_msg.extend_from_slice(auth_data);
+    signed_msg.extend_from_slice(&client_hash);
+    let final_hash = evm2::precompiles::crypto().sha256(&signed_msg);
+    verify_p256(pubkey, &final_hash, sig64)
+}
+
+/// Checks whether a top-level JSON object contains `"<key>": "<value>"` (handling optional
+/// whitespace around `:` and ensuring the key is a real JSON property name, not inside a value).
+fn json_has_string_field(json: &str, key: &str, value: &str) -> bool {
+    let bytes = json.as_bytes();
+    let mut i = 1; // skip leading '{'
+    let end = bytes.len().saturating_sub(1); // before trailing '}'
+    while i < end {
+        while i < end && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b',') {
+            i += 1;
+        }
+        if i >= end || bytes[i] != b'"' {
+            return false;
+        }
+        let Some((k, next)) = parse_json_str(json, i) else {
+            return false;
+        };
+        i = next;
+        while i < end && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i >= end || bytes[i] != b':' {
+            return false;
+        }
+        i += 1;
+        while i < end && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i >= end {
+            return false;
+        }
+        if bytes[i] == b'"' {
+            let Some((v, next)) = parse_json_str(json, i) else {
+                return false;
+            };
+            if k == key && v == value {
+                return true;
+            }
+            i = next;
+        } else {
+            // Skip primitive or nested value (boolean/number/null/object/array).
+            let mut depth = 0usize;
+            while i < end {
+                match bytes[i] {
+                    b'"' => {
+                        let Some((_, next)) = parse_json_str(json, i) else {
+                            return false;
+                        };
+                        i = next;
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        if depth == 0 {
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    b',' if depth == 0 => break,
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+fn parse_json_str(s: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some((&s[start + 1..i], i + 1)),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 fn verify_p256(
     pubkey: &[u8],
     prehash: &[u8],
     signature: &[u8],
 ) -> Result<Option<UpdatedKeyState>, CryptoError> {
+    if pubkey.len() != 33 {
+        return Err(CryptoError::InvalidPublicKey(
+            "P-256 pubkey must be canonical 33-byte compressed SEC1",
+        ));
+    }
     if signature.len() != 64 {
         return Err(CryptoError::InvalidSignature(
             "P-256 signature must be 64 bytes (r||s)",
@@ -431,53 +625,12 @@ fn verify_p256(
     Ok(None)
 }
 
-/// Bounded content-addressed signature verification cache keyed by `(signing_digest, key_id)`.
-///
-/// Because `key_id = keccak256(0xefaa01 || key_type || pubkey)` commits to the exact public key,
-/// this cache is **mathematically immune to stale-key bugs across `rotateKey`/`revokeKey`**:
-/// verifying `slot` liveness, role, weight, and threshold still happens against live `0x201`
-/// storage on every transaction.
-#[derive(Clone, Debug)]
-pub struct SigVerifyCache {
-    entries: Arc<Mutex<HashSet<(B256, B256)>>>,
-    max_entries: usize,
-}
-
-impl Default for SigVerifyCache {
-    fn default() -> Self {
-        Self::new(65_536)
-    }
-}
-
-impl SigVerifyCache {
-    /// Creates a bounded signature cache holding up to `max_entries` verified pairs.
-    pub fn new(max_entries: usize) -> Self {
-        Self {
-            entries: Arc::new(Mutex::new(HashSet::new())),
-            max_entries: max_entries.max(64),
-        }
-    }
-
-    /// Returns `true` if `(digest, key_id)` was already cryptographically verified.
-    pub fn contains(&self, digest: B256, key_id: B256) -> bool {
-        self.entries.lock().contains(&(digest, key_id))
-    }
-
-    /// Records a verified `(digest, key_id)` pair, clearing if capacity is reached.
-    pub fn insert(&self, digest: B256, key_id: B256) {
-        let mut guard = self.entries.lock();
-        if guard.len() >= self.max_entries {
-            guard.clear();
-        }
-        guard.insert((digest, key_id));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use commonware_codec::Encode as _;
     use commonware_cryptography::Signer as _;
+    use p256::ecdsa::{SigningKey as P256SigningKey, signature::hazmat::PrehashSigner as _};
 
     #[test]
     fn fndsa512_and_mldsa65_and_ed25519_verify_roundtrip() {
@@ -486,7 +639,7 @@ mod tests {
         // FN-DSA-512
         let fn_sk = cw_fndsa::PrivateKey::<FnDsa512>::from_seed(7);
         let fn_pk = fn_sk.public_key().encode();
-        let fn_sig = fn_sk.sign(b"", digest.as_slice()).encode();
+        let fn_sig = fn_sk.sign(AA_CRYPTO_NAMESPACE, digest.as_slice()).encode();
         let blob = encode_key_blob(KeyType::FnDsa512Draft, fn_pk.as_ref()).unwrap();
         let (kt, pk_bytes) = decode_key_blob(&blob).unwrap();
         assert_eq!(kt, KeyType::FnDsa512Draft);
@@ -494,10 +647,15 @@ mod tests {
         assert!(verify_signature(kt, pk_bytes, digest, fn_sig.as_ref()).is_ok());
         assert!(verify_signature(kt, pk_bytes, keccak256(b"wrong"), fn_sig.as_ref()).is_err());
 
+        // Reject trailing bytes on FN-DSA-512 signature!
+        let mut padded = fn_sig.to_vec();
+        padded.push(0x00);
+        assert!(verify_signature(kt, pk_bytes, digest, &padded).is_err());
+
         // ML-DSA-65 (NIST FIPS 204)
         let ml_sk = cw_mldsa::PrivateKey::<MlDsa65>::from_seed(11);
         let ml_pk = ml_sk.public_key().encode();
-        let ml_sig = ml_sk.sign(b"", digest.as_slice()).encode();
+        let ml_sig = ml_sk.sign(AA_CRYPTO_NAMESPACE, digest.as_slice()).encode();
         let ml_blob = encode_key_blob(KeyType::MlDsa65, ml_pk.as_ref()).unwrap();
         let (ml_kt, ml_pk_bytes) = decode_key_blob(&ml_blob).unwrap();
         assert_eq!(ml_kt, KeyType::MlDsa65);
@@ -507,9 +665,57 @@ mod tests {
         // Ed25519
         let ed_sk = ed25519::PrivateKey::from_seed(19);
         let ed_pk = ed_sk.public_key().encode();
-        let ed_sig = ed_sk.sign(b"", digest.as_slice()).encode();
+        let ed_sig = ed_sk.sign(AA_CRYPTO_NAMESPACE, digest.as_slice()).encode();
         assert!(
             verify_signature(KeyType::Ed25519, ed_pk.as_ref(), digest, ed_sig.as_ref()).is_ok()
+        );
+    }
+
+    #[test]
+    fn webauthn_base64url_and_flags_roundtrip() {
+        let sk = P256SigningKey::from_bytes(&[0x42u8; 32].into()).unwrap();
+        let vk_compressed = sk.verifying_key().to_sec1_point(true);
+        let digest = keccak256(b"webauthn-tx");
+        let challenge = encode_base64url_nopad(digest.as_slice());
+
+        let mut auth_data = [0u8; 37];
+        auth_data[32] = 0x05; // UP | UV
+        let client_json = format!(
+            r#"{{"type":"webauthn.get","challenge":"{challenge}","origin":"https://example.com"}}"#
+        );
+        let client_hash = evm2::precompiles::crypto().sha256(client_json.as_bytes());
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&auth_data);
+        msg.extend_from_slice(&client_hash);
+        let final_hash = evm2::precompiles::crypto().sha256(&msg);
+        let sig: P256Signature = sk.sign_prehash(&final_hash).unwrap();
+        let norm = sig.normalize_s();
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(auth_data.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&auth_data);
+        payload.extend_from_slice(&(client_json.len() as u16).to_be_bytes());
+        payload.extend_from_slice(client_json.as_bytes());
+        payload.extend_from_slice(&norm.to_bytes());
+
+        assert!(
+            verify_signature(
+                KeyType::WebAuthnP256,
+                vk_compressed.as_bytes(),
+                digest,
+                &payload
+            )
+            .is_ok()
+        );
+        // Raw 64-byte fallback MUST be rejected!
+        assert!(
+            verify_signature(
+                KeyType::WebAuthnP256,
+                vk_compressed.as_bytes(),
+                digest,
+                &norm.to_bytes()
+            )
+            .is_err()
         );
     }
 
@@ -518,11 +724,9 @@ mod tests {
         let cid = 13_370;
         let acc = Address::repeat_byte(0x42);
         let hash = B256::repeat_byte(0x99);
-        let pop = pop_digest(cid, acc, hash, 0, 1);
-        let sig = eip1271_digest(cid, acc, hash);
-        assert_ne!(pop, sig);
-        assert_ne!(DOMAIN_AA_TX, DOMAIN_AA_POP);
-        assert_ne!(DOMAIN_AA_TX, DOMAIN_AA_SIG);
-        assert_ne!(DOMAIN_AA_POP, DOMAIN_AA_SIG);
+        assert_ne!(
+            pop_digest(cid, acc, hash, 0, 1),
+            eip1271_digest(cid, acc, hash)
+        );
     }
 }

@@ -6,13 +6,14 @@ use crate::{
     aa::{
         crypto::{
             DOMAIN_AA_TX, DOMAIN_PQ_ADDR, KEY_BLOB_DEPOSIT_GAS_PER_BYTE, KEY_BLOB_LOAD_GAS,
-            KeyType, decode_key_blob, encode_key_blob, verify_signature,
+            KeyType, MAX_SIGNATURE_LEN, decode_key_blob, encode_key_blob, key_blob_id,
+            verify_signature,
         },
         storage::{
-            AccountMeta, KeySlotMeta, is_account_frozen, load_key_blob, read_account_meta,
-            read_key_escrow, read_key_id, read_key_meta, read_key_selectors, read_key_target,
-            read_nonce_2d, selector_allowed, stage_key_blob, write_account_meta, write_key_escrow,
-            write_key_id, write_key_meta, write_nonce_2d,
+            AccountMeta, KeySlotMeta, load_key_blob, read_account_meta, read_key_escrow,
+            read_key_id, read_key_meta, read_key_selectors, read_key_target, read_nonce_2d,
+            selector_allowed, stage_key_blob, write_account_meta, write_active_key_id,
+            write_key_escrow, write_key_id, write_key_meta, write_nonce_2d,
         },
     },
     evm::CwHooks,
@@ -50,11 +51,10 @@ pub const MAX_BOOTSTRAP_KEYS: usize = 16;
 /// Strongly-typed AA transaction execution errors (downcastable from [`HandlerError::External`]).
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum AaError {
-    /// Classical ECDSA is permanently disabled for this PQ-frozen account.
-    #[error("classical ECDSA disabled: account is PQ-frozen")]
+    /// Classical ECDSA is disabled (account is PQ-frozen or requires `threshold > 1`).
+    #[error("classical ECDSA disabled: account is PQ-frozen or requires multisig threshold > 1")]
     ClassicalFrozen,
-    /// Required `CodeQmdb` key blob was not found (also signals intra-block key creation to
-    /// parallel BAL followers).
+    /// Required `CodeQmdb` key blob was not found.
     #[error("AA key blob not found in CodeQmdb: {0}")]
     KeyBlobNotFound(B256),
     /// Invalid AA transaction structure, scope, or signature.
@@ -76,7 +76,8 @@ pub enum AaAuthMode {
     /// Registered `IAccountManager (0x201)` key slot(s): single key, M-of-N multisig, or
     /// `FunctionCall` session key.
     Registered = 0x00,
-    /// Implicit classical secp256k1 key (same EOA key as MetaMask/Foundry; rejected once frozen).
+    /// Implicit classical secp256k1 key (same EOA key as MetaMask/Foundry; rejected once frozen
+    /// or once `threshold > 1`).
     ImplicitSecp256k1 = 0x01,
     /// Counterfactual PQ-from-Block-0 atomic account activation + first execution.
     BootstrapPq = 0x02,
@@ -118,7 +119,7 @@ pub struct BootstrapKey {
 ///
 /// The account's deterministic address is `keccak256(DOMAIN_PQ_ADDR || rlp(spec))[12..32]`.
 /// Users can receive ETH/ERC-20 tokens at this address before Block 0 and atomically activate
-/// their PQ keys + execute their first transaction in one `0x7a` `BootstrapPq` transaction!
+/// their PQ keys + execute their first transaction in one owner-signed `0x7a` `BootstrapPq` tx.
 #[derive(Clone, Debug, PartialEq, Eq, RlpEncodable, RlpDecodable)]
 pub struct BootstrapSpec {
     /// Domain/user salt for unique counterfactual addresses.
@@ -157,6 +158,92 @@ impl BootstrapSpec {
         let hash = keccak256(&buf);
         Address::from_slice(&hash[12..32])
     }
+
+    /// Statelessly validates keys, uniqueness, checked weights, and cryptographic PQ threshold
+    /// signatures for a `BootstrapPq` transaction (usable by both mempool admission and EVM).
+    ///
+    /// Returns `(validated_keys, total_weight, total_pq_weight, signed_pq_weight, verify_gas)`.
+    #[allow(clippy::type_complexity)]
+    pub fn validate_and_verify_witnesses(
+        &self,
+        digest: B256,
+        signers: &[AaSignerWitness],
+    ) -> Result<(Vec<(KeyType, Bytes, B256, u16)>, u16, u16, u16, u64), String> {
+        if self.keys.is_empty() || self.keys.len() > MAX_BOOTSTRAP_KEYS {
+            return Err("invalid BootstrapSpec key count".into());
+        }
+        if self.threshold == 0 {
+            return Err("BootstrapSpec threshold must be >= 1".into());
+        }
+        let mut total_weight: u16 = 0;
+        let mut total_pq_weight: u16 = 0;
+        let mut seen_key_ids = BTreeSet::new();
+        let mut validated_keys = Vec::with_capacity(self.keys.len());
+
+        for k in &self.keys {
+            let kt = KeyType::from_u8(k.key_type)
+                .ok_or_else(|| format!("unsupported bootstrap key_type {}", k.key_type))?;
+            if k.weight == 0 {
+                return Err("bootstrap key weight must be >= 1".into());
+            }
+            let blob = encode_key_blob(kt, &k.pubkey).map_err(|e| e.to_string())?;
+            let key_id = key_blob_id(&blob);
+            if !seen_key_ids.insert(key_id) {
+                return Err("duplicate public key in BootstrapSpec".into());
+            }
+            total_weight = total_weight
+                .checked_add(k.weight)
+                .ok_or_else(|| "bootstrap total weight overflow".to_string())?;
+            if kt.is_post_quantum() {
+                total_pq_weight = total_pq_weight
+                    .checked_add(k.weight)
+                    .ok_or_else(|| "bootstrap PQ weight overflow".to_string())?;
+            }
+            validated_keys.push((kt, blob, key_id, k.weight));
+        }
+
+        if total_pq_weight < self.threshold {
+            return Err("BootstrapPq requires PQ key weight >= threshold".into());
+        }
+
+        let mut signed_pq_weight: u16 = 0;
+        let mut all_pq = true;
+        let mut seen_slots = BTreeSet::new();
+        let mut verify_gas: u64 = 0;
+
+        for witness in signers {
+            if witness.key_slot == 0
+                || usize::from(witness.key_slot) > validated_keys.len()
+                || !seen_slots.insert(witness.key_slot)
+            {
+                return Err("invalid bootstrap witness slot".into());
+            }
+            let idx = usize::from(witness.key_slot) - 1;
+            let (kt, _, _, weight) = validated_keys[idx];
+            let pk_bytes = &self.keys[idx].pubkey;
+            verify_gas = verify_gas.saturating_add(kt.verify_gas());
+            verify_signature(kt, pk_bytes, digest, &witness.signature)
+                .map_err(|e| e.to_string())?;
+            if kt.is_post_quantum() {
+                signed_pq_weight = signed_pq_weight
+                    .checked_add(weight)
+                    .ok_or_else(|| "bootstrap signed weight overflow".to_string())?;
+            } else {
+                all_pq = false;
+            }
+        }
+        if !all_pq || signed_pq_weight < self.threshold {
+            return Err("BootstrapPq witnesses must be PQ and meet threshold".into());
+        }
+
+        Ok((
+            validated_keys,
+            total_weight,
+            total_pq_weight,
+            signed_pq_weight,
+            verify_gas,
+        ))
+    }
 }
 
 /// Unified EIP-2718 `0x7a` Native Account Abstraction & Post-Quantum transaction.
@@ -187,7 +274,7 @@ pub struct TxAaNative {
     pub data: Bytes,
     /// Optional EIP-2930 access list.
     pub access_list: AccessList,
-    /// Parallel access enforcement mode (`0` = Dynamic, `1` = Strict).
+    /// Reserved access enforcement mode (`0` only; non-zero rejected).
     pub access_mode: u8,
     /// Optional RLP-encoded [`BootstrapSpec`] (MUST be non-empty iff `auth_mode == 0x02`).
     pub bootstrap_spec: Bytes,
@@ -227,7 +314,9 @@ impl TxAaNative {
     ///
     /// Commits to `DOMAIN_AA_TX`, every execution parameter, `auth_mode`, `keccak256(bootstrap_spec)`,
     /// AND the exact sorted list of `signer_slots` so no relayer or proposer can swap, reorder, or
-    /// strip witnesses to mutate `tx_hash`.
+    /// strip witnesses. Combined with canonical exact-consumption signature encodings, transaction
+    /// hashes are non-malleable for deterministic signature schemes (Ed25519, RFC 6979 ECDSA,
+    /// deterministic ML-DSA).
     pub fn signing_digest(&self) -> B256 {
         let mut al_rlp = Vec::new();
         self.access_list.encode(&mut al_rlp);
@@ -263,6 +352,30 @@ impl TxAaNative {
         keccak256(&buf)
     }
 
+    /// Computes EIP-2028 calldata gas and EIP-7623 floor tokens over `bootstrap_spec` and all
+    /// signer witness bytes so witness payload bytes are never free block space.
+    pub fn witness_data_gas(&self) -> (u64, u64) {
+        let mut standard = 0u64;
+        let mut floor_tokens = 0u64;
+        let mut count_bytes = |bytes: &[u8]| {
+            for &b in bytes {
+                if b == 0 {
+                    standard = standard.saturating_add(4);
+                    floor_tokens = floor_tokens.saturating_add(1);
+                } else {
+                    standard = standard.saturating_add(16);
+                    floor_tokens = floor_tokens.saturating_add(4);
+                }
+            }
+        };
+        count_bytes(&self.bootstrap_spec);
+        for w in &self.signers {
+            count_bytes(&w.signature);
+        }
+        let floor_extra = floor_tokens.saturating_mul(10);
+        (standard, floor_extra)
+    }
+
     /// Validates stateless structural invariants (called by both mempool ingress and block
     /// verification before stateful execution).
     pub fn validate_stateless(&self, expected_chain_id: u64) -> Result<(), String> {
@@ -274,14 +387,22 @@ impl TxAaNative {
         }
         let mode = AaAuthMode::from_u8(self.auth_mode)
             .ok_or_else(|| format!("unsupported auth_mode 0x{:02x}", self.auth_mode))?;
-        if self.access_mode > 1 {
-            return Err(format!("invalid access_mode {}", self.access_mode));
+        if self.access_mode != 0 {
+            return Err(format!("unsupported access_mode {}", self.access_mode));
         }
         if self.max_priority_fee_per_gas > self.max_fee_per_gas {
             return Err("max_priority_fee_per_gas exceeds max_fee_per_gas".into());
         }
         if self.signers.is_empty() || self.signers.len() > MAX_AA_SIGNERS {
             return Err(format!("invalid signer count {}", self.signers.len()));
+        }
+        for w in &self.signers {
+            if w.signature.is_empty() || w.signature.len() > MAX_SIGNATURE_LEN {
+                return Err(format!(
+                    "witness signature length {} out of bounds (1..={MAX_SIGNATURE_LEN})",
+                    w.signature.len()
+                ));
+            }
         }
         // Strictly ascending `key_slot` prevents duplicate-slot replay AND witness reordering!
         for pair in self.signers.windows(2) {
@@ -317,8 +438,14 @@ impl TxAaNative {
                     if !self.value.is_zero() {
                         return Err("FunctionCall tx must have value == 0".into());
                     }
-                    if !matches!(self.to, TxKind::Call(_)) {
+                    let TxKind::Call(target) = self.to else {
                         return Err("FunctionCall tx cannot deploy contracts".into());
+                    };
+                    if target == self.sender || is_forbidden_session_target(target) {
+                        return Err(
+                            "FunctionCall tx cannot target self, zero address, or precompiles"
+                                .into(),
+                        );
                     }
                     if self.data.len() < 4 {
                         return Err("FunctionCall tx requires 4-byte function selector".into());
@@ -346,6 +473,35 @@ impl TxAaNative {
         }
         Ok(())
     }
+
+    /// Cryptographically authenticates stateless `0x7a` modes (`ImplicitSecp256k1` and
+    /// `BootstrapPq`) for mempool ingress without needing chain state.
+    ///
+    /// Returns `Ok(true)` if authenticated statelessly, `Ok(false)` if `Registered` mode
+    /// (requires on-chain `0x201` + `CodeQmdb` state verification), or `Err` if invalid.
+    pub fn authenticate_stateless(&self) -> Result<bool, String> {
+        let mode = AaAuthMode::from_u8(self.auth_mode)
+            .ok_or_else(|| format!("unsupported auth_mode 0x{:02x}", self.auth_mode))?;
+        let digest = self.signing_digest();
+        match mode {
+            AaAuthMode::ImplicitSecp256k1 => {
+                verify_signature(
+                    KeyType::Secp256k1,
+                    self.sender.as_slice(),
+                    digest,
+                    &self.signers[0].signature,
+                )
+                .map_err(|e| format!("invalid ImplicitSecp256k1 signature: {e}"))?;
+                Ok(true)
+            }
+            AaAuthMode::BootstrapPq => {
+                let spec = BootstrapSpec::from_rlp_bytes(&self.bootstrap_spec)?;
+                spec.validate_and_verify_witnesses(digest, &self.signers)?;
+                Ok(true)
+            }
+            AaAuthMode::Registered => Ok(false),
+        }
+    }
 }
 
 /// Prepared state passed between `prepare_aa_native` and `execute_aa_native`.
@@ -360,12 +516,15 @@ pub struct PreparedAaTx {
     escrow_slot: Option<(u16, U256)>,
 }
 
-/// Validates a `0x7a` [`TxAaNative`] transaction, authenticates all signers against live `0x201`
-/// storage + `CodeQmdb` (or counterfactual `BootstrapSpec`), bumps the appropriate 1D/2D nonce,
-/// and charges upfront gas.
+/// Validates a `0x7a` [`TxAaNative`] transaction, checks nonce and balance BEFORE verifying
+/// cryptographic witnesses, authenticates signers against live `0x201` storage + `CodeQmdb`
+/// (or counterfactual `BootstrapSpec`), bumps the 1D/2D nonce, and charges upfront gas.
 pub fn prepare_aa_native(
     req: &mut TxRequest<'_, '_, CwEvmTypes, TxAaNative>,
 ) -> HandlerResult<PreparedAaTx> {
+    // Always clear any leftover transient key-blob map from a prior failed handler first!
+    req.host.ext_mut().staged_key_blobs.clear();
+
     let tx = req.tx.inner();
     let caller = tx.sender;
     if req.tx.signer() != caller {
@@ -398,7 +557,7 @@ pub fn prepare_aa_native(
     validate_nonce_not_overflow(tx.nonce)?;
 
     let (access_list_accounts, access_list_storage_keys) = access_list_counts(&tx.access_list);
-    let (mut intrinsic, floor_gas) = intrinsic_and_floor_gas(
+    let (mut intrinsic, mut floor_gas) = intrinsic_and_floor_gas(
         req.host.version(),
         caller,
         tx.to,
@@ -407,6 +566,46 @@ pub fn prepare_aa_native(
         access_list_storage_keys,
         tx.value,
     );
+    let (witness_gas, witness_floor) = tx.witness_data_gas();
+    intrinsic = intrinsic.saturating_add(witness_gas);
+    floor_gas = floor_gas.saturating_add(witness_floor);
+
+    // Check nonce and balance BEFORE running expensive PQ signature verifications!
+    let max_gas_cost = U256::from(tx.gas_limit).saturating_mul(max_fee_per_gas);
+    let required_balance = max_gas_cost.saturating_add(tx.value);
+
+    let sender_nonce = if tx.nonce_key == 0 {
+        let account = req.host.state_mut().account(&caller)?;
+        let current_nonce = account.nonce();
+        if current_nonce != tx.nonce {
+            return Err(HandlerError::InvalidNonce {
+                expected: current_nonce,
+                got: tx.nonce,
+            });
+        }
+        if account.balance() < required_balance {
+            return Err(
+                AaError::Invalid("insufficient balance for gas + value".into()).into_handler_err(),
+            );
+        }
+        current_nonce
+    } else {
+        let current_2d = read_nonce_2d(req.host, caller, tx.nonce_key)?;
+        if current_2d != tx.nonce {
+            return Err(HandlerError::InvalidNonce {
+                expected: current_2d,
+                got: tx.nonce,
+            });
+        }
+        let account = req.host.state_mut().account(&caller)?;
+        if account.balance() < required_balance {
+            return Err(
+                AaError::Invalid("insufficient balance for FunctionCall gas".into())
+                    .into_handler_err(),
+            );
+        }
+        current_2d
+    };
 
     let digest = tx.signing_digest();
     let timestamp = req.host.block().timestamp.to::<u64>();
@@ -420,7 +619,8 @@ pub fn prepare_aa_native(
 
     match mode {
         AaAuthMode::ImplicitSecp256k1 => {
-            if is_account_frozen(req.host, caller)? {
+            let meta = read_account_meta(req.host, caller)?;
+            if meta.frozen || meta.threshold > 1 {
                 return Err(AaError::ClassicalFrozen.into_handler_err());
             }
             aa_extra_gas = aa_extra_gas.saturating_add(KeyType::Secp256k1.verify_gas());
@@ -446,8 +646,8 @@ pub fn prepare_aa_native(
 
             if tx.nonce_key == 0 {
                 // FullAccess single-key or M-of-N multisig.
-                let mut total_weight: u32 = 0;
-                let mut pq_weight: u32 = 0;
+                let mut total_weight: u16 = 0;
+                let mut pq_weight: u16 = 0;
                 let mut all_pq = true;
                 for witness in &tx.signers {
                     let kmeta =
@@ -486,17 +686,21 @@ pub fn prepare_aa_native(
                         .saturating_add(blob_kt.verify_gas());
                     verify_signature(blob_kt, pk_bytes, digest, &witness.signature)
                         .map_err(|e| AaError::Invalid(e.to_string()).into_handler_err())?;
-                    total_weight = total_weight.saturating_add(u32::from(kmeta.weight));
+                    total_weight = total_weight.checked_add(kmeta.weight).ok_or_else(|| {
+                        AaError::Invalid("multisig weight overflow".into()).into_handler_err()
+                    })?;
                     if blob_kt.is_post_quantum() {
-                        pq_weight = pq_weight.saturating_add(u32::from(kmeta.weight));
+                        pq_weight = pq_weight.checked_add(kmeta.weight).ok_or_else(|| {
+                            AaError::Invalid("PQ weight overflow".into()).into_handler_err()
+                        })?;
                     } else {
                         all_pq = false;
                     }
                 }
-                if total_weight < u32::from(meta.threshold.max(1)) {
+                let required = meta.threshold.max(1);
+                if total_weight < required {
                     return Err(AaError::Invalid(format!(
-                        "insufficient multisig weight: got {total_weight}, need {}",
-                        meta.threshold
+                        "insufficient multisig weight: got {total_weight}, need {required}"
                     ))
                     .into_handler_err());
                 }
@@ -508,8 +712,8 @@ pub fn prepare_aa_native(
                 auth_ctx = TxAuthContext {
                     role: TxAuthRole::FullAccess,
                     key_slot: primary_slot,
-                    is_pq: all_pq && pq_weight >= u32::from(meta.threshold.max(1)),
-                    pq_verified_weight: u16::try_from(pq_weight).unwrap_or(u16::MAX),
+                    is_pq: all_pq && pq_weight >= required,
+                    pq_verified_weight: pq_weight,
                 };
             } else {
                 // Scoped NEAR-style FunctionCall session key (`nonce_key == key_slot >= 1`).
@@ -538,7 +742,10 @@ pub fn prepare_aa_native(
                     );
                 };
                 let allowed_target = read_key_target(req.host, caller, slot)?;
-                if target != allowed_target || is_forbidden_session_target(target) {
+                if target != allowed_target
+                    || target == caller
+                    || is_forbidden_session_target(target)
+                {
                     return Err(
                         AaError::Invalid("FunctionCall target mismatch".into()).into_handler_err()
                     );
@@ -549,6 +756,13 @@ pub fn prepare_aa_native(
                 if !selector_allowed(sel_word, kmeta.selector_count, sel) {
                     return Err(
                         AaError::Invalid("FunctionCall selector not permitted".into())
+                            .into_handler_err(),
+                    );
+                }
+                let allowance = read_key_escrow(req.host, caller, slot)?;
+                if allowance < max_gas_cost {
+                    return Err(
+                        AaError::Invalid("insufficient FunctionCall gas allowance".into())
                             .into_handler_err(),
                     );
                 }
@@ -569,14 +783,6 @@ pub fn prepare_aa_native(
                 verify_signature(blob_kt, pk_bytes, digest, &witness.signature)
                     .map_err(|e| AaError::Invalid(e.to_string()).into_handler_err())?;
 
-                let allowance = read_key_escrow(req.host, caller, slot)?;
-                let max_gas_cost = U256::from(tx.gas_limit).saturating_mul(max_fee_per_gas);
-                if allowance < max_gas_cost {
-                    return Err(
-                        AaError::Invalid("insufficient FunctionCall gas allowance".into())
-                            .into_handler_err(),
-                    );
-                }
                 escrow_slot = Some((slot, allowance));
                 auth_ctx = TxAuthContext {
                     role: TxAuthRole::FunctionCall,
@@ -613,71 +819,40 @@ pub fn prepare_aa_native(
                 }
             }
 
-            // Stage all initial key blobs & validate PQ weight invariant.
-            let mut total_weight: u32 = 0;
-            let mut total_pq_weight: u32 = 0;
-            let mut staged_keys: Vec<(KeyType, Bytes, B256, u16)> =
-                Vec::with_capacity(spec.keys.len());
+            // Verify ALL keys, uniqueness, weights, and PQ threshold signatures BEFORE staging any
+            // blobs or mutating any storage!
+            let (validated_keys, total_weight, total_pq_weight, signed_pq_weight, verify_gas) =
+                spec.validate_and_verify_witnesses(digest, &tx.signers)
+                    .map_err(|e| AaError::Invalid(e).into_handler_err())?;
+            aa_extra_gas = aa_extra_gas.saturating_add(verify_gas);
 
-            for k in &spec.keys {
-                let kt = KeyType::from_u8(k.key_type).ok_or_else(|| {
-                    AaError::Invalid(format!("unsupported bootstrap key_type {}", k.key_type))
-                        .into_handler_err()
-                })?;
-                if k.weight == 0 {
-                    return Err(AaError::Invalid("bootstrap key weight must be >= 1".into())
-                        .into_handler_err());
-                }
-                let blob = encode_key_blob(kt, &k.pubkey)
-                    .map_err(|e| AaError::Invalid(e.to_string()).into_handler_err())?;
+            // Stage key blobs and charge deposit gas + SSTORE activation gas.
+            let mut staged_keys: Vec<(KeyType, B256, u16)> =
+                Vec::with_capacity(validated_keys.len());
+            for (kt, blob, _, weight) in validated_keys {
                 let blob_len = blob.len() as u64;
                 let (key_id, is_new) = stage_key_blob(req.host, blob)?;
                 if is_new {
                     aa_extra_gas = aa_extra_gas
                         .saturating_add(blob_len.saturating_mul(KEY_BLOB_DEPOSIT_GAS_PER_BYTE));
                 }
-                total_weight = total_weight.saturating_add(u32::from(k.weight));
-                if kt.is_post_quantum() {
-                    total_pq_weight = total_pq_weight.saturating_add(u32::from(k.weight));
-                }
-                staged_keys.push((kt, k.pubkey.clone(), key_id, k.weight));
+                // 3 SSTORE slots per bootstrap key (kmeta, kid, kact).
+                aa_extra_gas = aa_extra_gas.saturating_add(60_000);
+                staged_keys.push((kt, key_id, weight));
             }
+            // AccountMeta SSTORE.
+            aa_extra_gas = aa_extra_gas.saturating_add(20_000);
 
-            if total_pq_weight < u32::from(spec.threshold) {
-                return Err(AaError::Invalid(
-                    "BootstrapPq requires PQ key weight >= threshold".into(),
-                )
-                .into_handler_err());
-            }
-
-            // Verify signing witnesses against the bootstrap keys (must meet PQ threshold!).
-            let mut signed_pq_weight: u32 = 0;
-            let mut all_pq = true;
-            let mut seen = BTreeSet::new();
-            for witness in &tx.signers {
-                if witness.key_slot == 0
-                    || usize::from(witness.key_slot) > staged_keys.len()
-                    || !seen.insert(witness.key_slot)
-                {
-                    return Err(AaError::Invalid("invalid bootstrap witness slot".into())
-                        .into_handler_err());
-                }
-                let (kt, ref pk_bytes, _, weight) = staged_keys[usize::from(witness.key_slot) - 1];
-                aa_extra_gas = aa_extra_gas.saturating_add(kt.verify_gas());
-                verify_signature(kt, pk_bytes, digest, &witness.signature)
-                    .map_err(|e| AaError::Invalid(e.to_string()).into_handler_err())?;
-                if kt.is_post_quantum() {
-                    signed_pq_weight = signed_pq_weight.saturating_add(u32::from(weight));
-                } else {
-                    all_pq = false;
-                }
-            }
-            if !all_pq || signed_pq_weight < u32::from(spec.threshold) {
-                return Err(AaError::Invalid(
-                    "BootstrapPq witnesses must be PQ and meet threshold".into(),
-                )
-                .into_handler_err());
-            }
+            // Check gas limits BEFORE committing activation storage writes!
+            let candidate_intrinsic = intrinsic.saturating_add(aa_extra_gas);
+            validate_intrinsic_gas(tx.gas_limit, candidate_intrinsic, 0)?;
+            validate_floor_gas(tx.gas_limit, floor_gas)?;
+            validate_execution_gas_limit_cap(
+                req.host.version(),
+                tx.gas_limit,
+                candidate_intrinsic,
+                floor_gas,
+            )?;
 
             // Persist AccountMeta (already PQ-frozen from Block 0!) and all KeySlotMetas.
             let next_slot = u16::try_from(staged_keys.len() + 1).map_err(|_| {
@@ -691,12 +866,14 @@ pub fn prepare_aa_native(
                     frozen: true,
                     threshold: spec.threshold,
                     active_full_count: staged_keys.len() as u16,
-                    active_full_weight: u16::try_from(total_weight).unwrap_or(u16::MAX),
-                    total_pq_weight: u16::try_from(total_pq_weight).unwrap_or(u16::MAX),
+                    active_full_weight: total_weight,
+                    total_pq_weight,
                     next_slot,
+                    // Bootstrap keys are non-expiring (`valid_after = 0, valid_until = 0`).
+                    permanent_pq_weight: total_pq_weight,
                 },
             )?;
-            for (idx, (kt, _, key_id, weight)) in staged_keys.into_iter().enumerate() {
+            for (idx, (kt, key_id, weight)) in staged_keys.into_iter().enumerate() {
                 let slot = (idx + 1) as u16;
                 write_key_meta(
                     req.host,
@@ -713,6 +890,7 @@ pub fn prepare_aa_native(
                     },
                 )?;
                 write_key_id(req.host, caller, slot, key_id)?;
+                write_active_key_id(req.host, caller, key_id, true)?;
             }
 
             auth_ctx = TxAuthContext {
@@ -723,7 +901,7 @@ pub fn prepare_aa_native(
                     0
                 },
                 is_pq: true,
-                pq_verified_weight: u16::try_from(signed_pq_weight).unwrap_or(u16::MAX),
+                pq_verified_weight: signed_pq_weight,
             };
         }
     }
@@ -734,47 +912,19 @@ pub fn prepare_aa_native(
     validate_floor_gas(tx.gas_limit, floor_gas)?;
     validate_execution_gas_limit_cap(req.host.version(), tx.gas_limit, intrinsic, floor_gas)?;
 
-    // Check balance & bump 1D (`nonce_key == 0`) or 2D (`nonce_key >= 1`) nonce.
-    let max_gas_cost = U256::from(tx.gas_limit).saturating_mul(max_fee_per_gas);
-    let required_balance = max_gas_cost.saturating_add(tx.value);
-
-    let sender_nonce = if tx.nonce_key == 0 {
+    // Bump 1D (`nonce_key == 0`) or 2D (`nonce_key >= 1`) nonce after all checks pass.
+    if tx.nonce_key == 0 {
         let mut account = req.host.state_mut().account(&caller)?;
-        let current_nonce = account.nonce();
-        if current_nonce != tx.nonce {
-            return Err(HandlerError::InvalidNonce {
-                expected: current_nonce,
-                got: tx.nonce,
-            });
-        }
-        if account.balance() < required_balance {
-            return Err(
-                AaError::Invalid("insufficient balance for gas + value".into()).into_handler_err(),
-            );
-        }
-        // Bumping nonce from 0 -> 1 on BootstrapPq also permanently prevents CREATE/CREATE2 collisions!
-        account.set_nonce(current_nonce.saturating_add(1));
-        current_nonce
+        // Bumping nonce from 0 -> 1 on BootstrapPq permanently prevents CREATE/CREATE2 collisions!
+        account.set_nonce(sender_nonce.saturating_add(1));
     } else {
-        let current_2d = read_nonce_2d(req.host, caller, tx.nonce_key)?;
-        if current_2d != tx.nonce {
-            return Err(HandlerError::InvalidNonce {
-                expected: current_2d,
-                got: tx.nonce,
-            });
-        }
-        {
-            let account = req.host.state_mut().account(&caller)?;
-            if account.balance() < required_balance {
-                return Err(
-                    AaError::Invalid("insufficient balance for FunctionCall gas".into())
-                        .into_handler_err(),
-                );
-            }
-        }
-        write_nonce_2d(req.host, caller, tx.nonce_key, current_2d.saturating_add(1))?;
-        current_2d
-    };
+        write_nonce_2d(
+            req.host,
+            caller,
+            tx.nonce_key,
+            sender_nonce.saturating_add(1),
+        )?;
+    }
 
     warm_base_accounts(req.host, tx.to);
     warm_access_list(req.host, &tx.access_list);
@@ -909,6 +1059,11 @@ mod tests {
         let d0 = tx.signing_digest();
         tx.signers[0].key_slot = 2;
         assert_ne!(tx.signing_digest(), d0);
+
+        // Non-zero access_mode MUST fail stateless validation!
+        tx.access_mode = 1;
+        assert!(tx.validate_stateless(13_370).is_err());
+        tx.access_mode = 0;
 
         // Unsorted / duplicate signer slots MUST fail stateless validation!
         tx.signers.push(AaSignerWitness {

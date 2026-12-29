@@ -6,7 +6,7 @@
 //! `authority` has `legacy_ecdsa_disabled == true`, closing the quantum delegation vector
 //! completely while preserving standard EIP-7702 semantics for pre-Q EOAs.
 
-use crate::{CwEvmTypes, aa::storage::is_account_frozen, evm::CwHooks};
+use crate::{CwEvmTypes, aa::storage::read_account_meta, evm::CwHooks};
 use alloy_primitives::{Address, U256};
 use evm2::{
     env::TxEnvExt,
@@ -164,8 +164,10 @@ pub fn execute_eip7702_with_freeze_veto(
                 charges.rejected();
                 continue;
             };
-            // PQ freeze veto: skip delegation cleanly if authority froze classical ECDSA!
-            if is_account_frozen(req.host, authority)? {
+            // PQ freeze & multisig veto: skip delegation cleanly if authority froze classical
+            // ECDSA or enabled a multi-key threshold (`threshold > 1`)!
+            let auth_meta = read_account_meta(req.host, authority)?;
+            if auth_meta.frozen || auth_meta.threshold > 1 {
                 charges.rejected();
                 continue;
             }
@@ -186,8 +188,10 @@ pub fn execute_eip7702_with_freeze_veto(
                 refunds.rejected();
                 continue;
             };
-            // PQ freeze veto: skip delegation cleanly if authority froze classical ECDSA!
-            if is_account_frozen(req.host, authority)? {
+            // PQ freeze & multisig veto: skip delegation cleanly if authority froze classical
+            // ECDSA or enabled a multi-key threshold (`threshold > 1`)!
+            let auth_meta = read_account_meta(req.host, authority)?;
+            if auth_meta.frozen || auth_meta.threshold > 1 {
                 refunds.rejected();
                 continue;
             }

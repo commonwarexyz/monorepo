@@ -62,6 +62,8 @@ pub struct EvmConfig<P: commonware_cryptography::PublicKey> {
     pub term_length: u64,
     /// Genesis block timestamp (Unix seconds).
     pub genesis_timestamp: u64,
+    /// Maximum allowed forward timestamp drift (seconds) for candidate blocks in consensus.
+    pub max_timestamp_drift_secs: u64,
     /// Initial validator committee.
     pub initial_validators: Set<P>,
     /// Genesis account allocations (prefunded wallets, deployed contracts).
@@ -84,6 +86,7 @@ impl<P: commonware_cryptography::PublicKey> EvmConfig<P> {
             blocks_per_epoch: DEFAULT_BLOCKS_PER_EPOCH,
             term_length: DEFAULT_TERM_LENGTH,
             genesis_timestamp: 1_700_000_000,
+            max_timestamp_drift_secs: 2,
             initial_validators,
             genesis_alloc: BTreeMap::new(),
             mempool: MempoolConfig::default(),
@@ -174,7 +177,7 @@ where
         page_cache: CacheRef,
     ) -> Result<BuiltEvmNode<E, SB, Staking, S>, EvmError>
     where
-        E: StorageContext + Spawner + Clock + Metrics,
+        E: StorageContext + Spawner + Supervisor + Clock + Metrics,
         <SB::Scheme as commonware_cryptography::certificate::Verifier>::Certificate:
             commonware_codec::Read<Cfg: commonware_cryptography::certificate::ScopeCfg<Epoch>>,
         SB::Scheme: commonware_cryptography::certificate::UnboundedCodec,
@@ -279,7 +282,7 @@ where
 /// Wired components returned by [`EvmNodeBuilder::build_components`].
 pub struct BuiltEvmNode<E, SB, Staking, S>
 where
-    E: StorageContext + Spawner + Clock + Metrics,
+    E: StorageContext + Spawner + Supervisor + Clock + Metrics,
     SB: SchemeBuilder,
     SB::Scheme: commonware_cryptography::certificate::UnboundedCodec,
     Staking: StakingPolicy<SB::PublicKey>,

@@ -283,58 +283,6 @@ pub fn build_genesis_alloc(
     alloc
 }
 
-/// Writes the genesis allocation into an empty 3-QMDB batch tuple and merkleizes all three DBs.
-pub async fn apply_genesis_to_qmdb<E, S>(
-    alloc: &BTreeMap<Address, GenesisAccount>,
-    batches: EvmUnmerkleized<E, S>,
-) -> Result<EvmMerkleized<E, S>, ExecutionError>
-where
-    E: StorageContext + Spawner,
-    S: Strategy,
-{
-    let (mut acc_batch, mut stor_batch, mut code_batch) = batches;
-    let mut seen_code: BTreeSet<B256> = BTreeSet::new();
-
-    for (&address, account) in alloc {
-        let code_hash = if account.code.is_empty() {
-            KECCAK256_EMPTY
-        } else {
-            let hash = keccak256(&account.code);
-            if seen_code.insert(hash) {
-                let code_bytes = CodeBytes::new(account.code.clone())
-                    .map_err(|e| ExecutionError::Invalid(e.to_string()))?;
-                code_batch = code_batch.set(code_hash_key(hash), code_bytes);
-            }
-            hash
-        };
-        let record = AccountRecord {
-            nonce: account.nonce,
-            balance: account.balance,
-            code_hash,
-        };
-        acc_batch = acc_batch.write(account_key(address), Some(record));
-        for (&slot, &value) in &account.storage {
-            if !value.is_zero() {
-                stor_batch = stor_batch.write(
-                    storage_db_key(address, slot),
-                    Some(storage_slot_value(value)),
-                );
-            }
-        }
-    }
-
-    let acc_m = GlueUnmerkleized::merkleize(acc_batch)
-        .await
-        .map_err(map_batch_err)?;
-    let stor_m = GlueUnmerkleized::merkleize(stor_batch)
-        .await
-        .map_err(map_batch_err)?;
-    let code_m = GlueUnmerkleized::merkleize(code_batch)
-        .await
-        .map_err(map_batch_err)?;
-    Ok((acc_m, stor_m, code_m))
-}
-
 /// In-memory pre-warmed state snapshot implementing `evm2::evm::DatabaseRef`.
 ///
 /// When `complete` is `false`, any lookup missing from the cache is recorded in `misses` so the

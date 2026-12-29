@@ -6,7 +6,7 @@ use crate::{
     aa::{
         AaError, aa_precompiles,
         eip7702::{execute_eip7702_with_freeze_veto, prepare_eip7702_with_freeze_veto},
-        is_account_frozen,
+        storage::read_account_meta,
         tx::{execute_aa_native, prepare_aa_native},
     },
     tx::TX_AA_NATIVE_TYPE,
@@ -14,9 +14,8 @@ use crate::{
 use alloy_primitives::{Address, B256, Bytes, U256};
 use evm2::{
     Evm, ExecutionConfig, SpecId,
-    bytecode::Bytecode,
     env::BlockEnv,
-    ethereum::{self, eip1559, eip2930, eip4844, legacy},
+    ethereum::{self, eip1559, eip2930, legacy},
     evm::{
         DynDatabase, SystemTx, TxResult,
         handler::{GasSettlement, TxHandlerHooks},
@@ -29,6 +28,8 @@ use evm2::{
 /// Pure `evm2` transaction hooks implementing:
 /// 1. End-of-block priority fee accumulation (zero intra-block coinbase WAW contention).
 /// 2. Revert-safe `CodeQmdb` key-blob promotion via journaled transient storage.
+/// 3. Classical-tx rejection once an account freezes classical ECDSA OR raises multisig
+///    `threshold > 1`.
 pub struct CwHooks;
 
 impl TxHandlerHooks<CwEvmTypes> for CwHooks {
@@ -38,13 +39,13 @@ impl TxHandlerHooks<CwEvmTypes> for CwHooks {
         caller: Address,
         upfront_fee: U256,
     ) -> HandlerResult<()> {
-        // Note: `0x7a` BootstrapPq stages key blobs during prepare BEFORE `before_execution`, so
-        // only clear `staged_key_blobs` for standard Ethereum transactions (and always clear in
-        // `settle_transaction`).
+        // `0x7a` BootstrapPq stages key blobs during `prepare_aa_native` (which already cleared
+        // `staged_key_blobs` at entry); clear unconditionally for all classical transactions so
+        // no stale staged entries can ever survive a failed handler.
         if matches!(envelope, CwTxEnvelope::Ethereum(_)) {
             host.ext_mut().staged_key_blobs.clear();
-            // Quantum-freeze gate: reject classical 0x00..=0x04 txs once `freezeClassical()` ran!
-            if is_account_frozen(host, caller)? {
+            let meta = read_account_meta(host, caller)?;
+            if meta.frozen || meta.threshold > 1 {
                 return Err(AaError::ClassicalFrozen.into_handler_err());
             }
         }
@@ -96,13 +97,12 @@ impl TxHandlerHooks<CwEvmTypes> for CwHooks {
                 }
             }
             entries.sort_by_key(|(hash, _)| *hash);
-            for (pk_hash, blob) in entries {
-                host.overlay_db_mut()
-                    .cache
-                    .contracts
-                    .insert(pk_hash, Bytecode::new_legacy(blob.clone()));
-                new_key_blobs.push((pk_hash, blob));
-            }
+            // Do NOT insert newly staged key blobs into `overlay_db_mut().cache.contracts`:
+            // committed `CodeQmdb` lookups must depend strictly on parent block state so sequential
+            // proposers and parallel EIP-7928 BAL followers observe identical `is_new` deposit gas
+            // and key-blob visibility (new keys become active at block N + 1; `BootstrapPq` uses
+            // its own staged key inside the activating tx via the live tstore marker).
+            new_key_blobs.extend(entries);
         }
         host.ext_mut().staged_key_blobs.clear();
 
@@ -137,14 +137,6 @@ pub fn cw_tx_registry() -> TxRegistry<CwEvmTypes, TxResult<CwEvmTypes>> {
         handler(
             eip1559::prepare_with_hooks::<CwEvmTypes, CwHooks>,
             eip1559::execute_prepared::<CwEvmTypes, CwHooks>,
-        ),
-    );
-    reg.register(
-        3,
-        CwTxEnvelope::as_eip4844,
-        handler(
-            eip4844::prepare_with_hooks::<CwEvmTypes, CwHooks>,
-            eip4844::execute_prepared::<CwEvmTypes, CwHooks>,
         ),
     );
     reg.register(
@@ -230,7 +222,10 @@ mod tests {
     use alloy_primitives::keccak256;
     use alloy_sol_types::SolCall as _;
     use commonware_cryptography::{Signer as _, ed25519};
-    use evm2::evm::{AccountInfo, InMemoryDB};
+    use evm2::{
+        bytecode::Bytecode,
+        evm::{AccountInfo, InMemoryDB},
+    };
 
     #[test]
     fn eip2935_system_call_persists_parent_hash() {

@@ -19,11 +19,11 @@ bench = false
 
 [dependencies]
 alloy-consensus.workspace = true
-alloy-eip7928.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
 alloy-sol-types.workspace = true
+alloy-trie.workspace = true
 bytes.workspace = true
 commonware-codec = { workspace = true, features = ["std"] }
 commonware-cryptography = { workspace = true, features = ["std"] }

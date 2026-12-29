@@ -1,6 +1,5 @@
-//! Canonical transaction receipts, exact Keccak-256 logs bloom, and receipt roots.
+//! Canonical transaction receipts, exact Keccak-256 logs bloom, and Ethereum MPT receipt roots.
 
-use crate::header::compute_merkle_root;
 use alloy_consensus::{Eip658Value, Receipt, ReceiptEnvelope, ReceiptWithBloom};
 use alloy_primitives::{B256, Bloom, Log, keccak256, logs_bloom};
 use alloy_rlp::Encodable as _;
@@ -87,15 +86,18 @@ pub fn compute_logs_bloom(logs: &[Log]) -> Bloom {
     logs_bloom(logs.iter())
 }
 
-/// Computes the block-level Keccak-256 logs bloom and binary Merkle receipts root.
+/// Computes the block-level Keccak-256 logs bloom and canonical Ethereum ordered MPT receipts root.
 pub fn compute_receipts_root(receipts: &[CanonicalReceipt]) -> (Bloom, B256) {
     let mut block_bloom = Bloom::ZERO;
-    let mut hashes = Vec::with_capacity(receipts.len());
+    let mut encoded = Vec::with_capacity(receipts.len());
     for receipt in receipts {
         block_bloom.accrue_bloom(&receipt.logs_bloom);
-        hashes.push(receipt.hash());
+        encoded.push(receipt.encoded_2718());
     }
-    (block_bloom, compute_merkle_root(&hashes))
+    (
+        block_bloom,
+        alloy_trie::root::ordered_trie_root_encoded(&encoded),
+    )
 }
 
 #[cfg(test)]

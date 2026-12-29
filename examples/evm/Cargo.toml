@@ -34,7 +34,6 @@ alloy-eip7928.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
-alloy-sol-types.workspace = true
 bytes.workspace = true
 clap = { workspace = true, features = ["derive"], optional = true }
 commonware-broadcast.workspace = true
@@ -48,10 +47,8 @@ commonware-cryptography-ml-kem = { workspace = true, features = ["std"] }
 commonware-evm-rules.workspace = true
 commonware-glue.workspace = true
 commonware-macros.workspace = true
-commonware-math = { workspace = true, features = ["std"] }
 commonware-p2p.workspace = true
 commonware-parallel = { workspace = true, features = ["std"] }
-commonware-resolver.workspace = true
 commonware-runtime.workspace = true
 commonware-storage = { workspace = true, features = ["std"] }
 commonware-stream.workspace = true
@@ -65,7 +62,7 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, optional = true }
 
 [dev-dependencies]
+alloy-sol-types.workspace = true
 commonware-glue = { workspace = true, features = ["test-utils"] }
-commonware-macros.workspace = true
 k256 = { workspace = true, features = ["ecdsa", "std"] }
 rand.workspace = true

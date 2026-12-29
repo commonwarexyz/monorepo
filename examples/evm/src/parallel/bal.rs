@@ -1,24 +1,25 @@
-//! Lane 2: EIP-7928 proposer-built Block Access Lists (BAL) and parallel follower execution +
-//! strict BAL verification via `evm2::evm::bal`.
+//! EIP-7928 proposer-built Block Access Lists (BAL) and parallel follower execution + strict BAL
+//! verification via `evm2::evm::bal`.
 //!
 //! # Protocol
 //! - **Proposer**: Executes the block once with `evm2`'s native `BalContext` builder enabled
 //!   (index `0` = EIP-2935 system call, indices `1..=N` = transactions `0..N`, index `N + 1` =
-//!   end-of-block staking hook + single priority tip credit), RLP-encodes the canonical EIP-7928
-//!   [`BlockAccessList`], embeds it in `block.bal_bytes`, and commits `keccak256(&bal_bytes)` in
-//!   `header.block_access_list_hash`.
+//!   optional end-of-block staking `SystemTx` + single priority tip credit), RLP-encodes the
+//!   canonical EIP-7928 [`BlockAccessList`], embeds it in `block.bal_bytes`, and commits
+//!   `keccak256(&bal_bytes)` in `header.block_access_list_hash`.
 //! - **Follower**: Verifies `keccak256(&bal_bytes) == header.block_access_list_hash`, decodes the
-//!   BAL, preloads 100% of referenced accounts & slots in a single QMDB `get_many()` round,
-//!   executes all `N` transactions **in parallel across `Strategy`**, folds each detached
-//!   [`PendingState`] in order into both [`BlockStateAccumulator`] and a
-//!   fresh [`BalContext`] builder, and **strictly checks `rebuilt_bal == block_bal`**. Any
-//!   discrepancy rejects the block with [`ExecutionError::Invalid`].
+//!   BAL, preloads 100% of referenced accounts, storage slots, and `0x201` key blobs in a single
+//!   QMDB round, executes all `N` transactions **in parallel across `Strategy`**, rejects any
+//!   unloaded read outside the BAL, folds each detached [`PendingState`] in order into both
+//!   [`BlockStateAccumulator`] and a fresh [`BalContext`] builder, and **strictly checks
+//!   `rebuilt_bal == block_bal`**. Any discrepancy rejects the block with
+//!   [`ExecutionError::Invalid`].
 
 use crate::{
     state::{PreloadedDb, state_diff_from_accumulator},
     types::StateDiff,
 };
-use alloy_consensus::transaction::Recovered;
+use alloy_consensus::{Transaction as _, transaction::Recovered};
 use alloy_eip7928::BlockAccessList;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::{Decodable as _, Encodable as _};
@@ -35,6 +36,7 @@ use evm2::{
         AccountChangeRef, Bal, BalContext, BlockAccessIndex, DbRef, PendingState,
         StateChangeSink as _, StateChangeSource as _, SystemTx,
     },
+    registry::HandlerError,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -58,7 +60,7 @@ pub struct BalBlockExecution {
     pub bal_bytes: Bytes,
     /// `keccak256(&bal_bytes)` committed in `header.block_access_list_hash`.
     pub bal_hash: B256,
-    /// Transaction hashes dropped during block building (always empty on follower).
+    /// Permanently invalid transaction hashes to evict from the mempool (always empty on follower).
     pub rejected_hashes: Vec<B256>,
     /// Highest committed nonce per `(sender, nonce_key)` for mempool pruning.
     pub committed_nonces: Vec<((Address, u16), u64)>,
@@ -103,6 +105,120 @@ pub fn extract_bal_preload_keys(bal: &BlockAccessList) -> (Vec<Address>, Vec<(Ad
     (addrs.into_iter().collect(), slots.into_iter().collect())
 }
 
+/// Returns `true` iff a transaction execution error is permanent (the tx can never succeed in a
+/// future block and should be evicted from the mempool) rather than transient (future nonce gap,
+/// temporary insufficient balance, or base fee spike).
+fn is_permanent_tx_error(err: &HandlerError) -> bool {
+    match err {
+        HandlerError::InvalidNonce { expected, got } => *got < *expected,
+        HandlerError::External(ext) => ext.downcast_ref::<AaError>().is_none_or(|aa| match aa {
+            AaError::ClassicalFrozen => true,
+            // Missing key blob may exist once a preceding registration block finalizes.
+            AaError::KeyBlobNotFound(_) => false,
+            AaError::Invalid(msg) => !msg.contains("insufficient balance"),
+        }),
+        HandlerError::InsufficientFunds { .. } | HandlerError::GasLimitMoreThanBlock { .. } => {
+            false
+        }
+        other => !other.to_string().contains("basefee"),
+    }
+}
+
+/// Executes a single transaction against `working_db` strictly to discover any unloaded QMDB
+/// state misses and (once zero misses remain) return its `StateDiff` to advance `working_db`.
+///
+/// Used by the proposer's per-transaction preload loop so a deep dependent `SLOAD` chain only
+/// re-runs that single transaction rather than the entire block, and can never halt block
+/// production.
+#[allow(clippy::too_many_arguments)]
+pub fn probe_single_tx_for_preload<P, Staking, F>(
+    chain_id: u64,
+    staking: &Staking,
+    working_db: &PreloadedDb,
+    height: u64,
+    timestamp: u64,
+    gas_limit: u64,
+    base_fee: u64,
+    beneficiary: Address,
+    epoch: u64,
+    raw: &Bytes,
+    sender: Address,
+    decode_tx: &F,
+) -> Result<Option<StateDiff>, ExecutionError>
+where
+    P: commonware_cryptography::PublicKey,
+    Staking: StakingPolicy<P>,
+    F: Fn(&Bytes, Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError>,
+{
+    let recovered = decode_tx(raw, sender)?;
+    let block_env = BlockEnv::<CwEvmTypes> {
+        number: U256::from(height),
+        beneficiary,
+        timestamp: U256::from(timestamp),
+        gas_limit: U256::from(gas_limit),
+        basefee: U256::from(base_fee),
+        ext: epoch,
+        ..BlockEnv::<CwEvmTypes>::default()
+    };
+    let mut evm = build_evm(
+        chain_id,
+        block_env,
+        DbRef::new(Arc::new(working_db.clone())),
+        staking.precompiles(),
+    );
+    let mut acc = BlockStateAccumulator::new();
+    Ok(evm.transact(&recovered).ok().map(|executed| {
+        let outcome = executed.commit_to(&mut acc);
+        state_diff_from_accumulator(&acc, &outcome.ext.new_key_blobs)
+    }))
+}
+
+/// Executes the pre-block EIP-2935 system call against `working_db` to capture its `StateDiff`
+/// for the proposer's per-tx preload working copy.
+#[allow(clippy::too_many_arguments)]
+pub fn probe_eip2935_for_preload<P, Staking>(
+    chain_id: u64,
+    staking: &Staking,
+    working_db: &PreloadedDb,
+    height: u64,
+    parent_eth_hash: B256,
+    timestamp: u64,
+    gas_limit: u64,
+    base_fee: u64,
+    beneficiary: Address,
+    epoch: u64,
+) -> Option<StateDiff>
+where
+    P: commonware_cryptography::PublicKey,
+    Staking: StakingPolicy<P>,
+{
+    if height == 0 {
+        return None;
+    }
+    let block_env = BlockEnv::<CwEvmTypes> {
+        number: U256::from(height),
+        beneficiary,
+        timestamp: U256::from(timestamp),
+        gas_limit: U256::from(gas_limit),
+        basefee: U256::from(base_fee),
+        ext: epoch,
+        ..BlockEnv::<CwEvmTypes>::default()
+    };
+    let mut evm = build_evm(
+        chain_id,
+        block_env,
+        DbRef::new(Arc::new(working_db.clone())),
+        staking.precompiles(),
+    );
+    let mut acc = BlockStateAccumulator::new();
+    let sys_tx = SystemTx::new(
+        EIP2935_HISTORY_ADDRESS,
+        Bytes::copy_from_slice(parent_eth_hash.as_slice()),
+    );
+    let _ = evm.system_call(sys_tx).ok()?.commit_to(&mut acc);
+    Some(state_diff_from_accumulator(&acc, &[]))
+}
+
 /// Proposer-side execution with `evm2`'s native EIP-7928 BAL builder enabled.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_proposer_with_bal<P, Staking, F>(
@@ -145,7 +261,7 @@ where
     evm.overlay_db_mut().bal_context.enable_bal_builder();
 
     let mut accumulator = BlockStateAccumulator::new();
-    let mut extra_key_blobs: Vec<(B256, Bytes)> = Vec::new();
+    let mut extra_key_blobs: BTreeMap<B256, Bytes> = BTreeMap::new();
 
     // Index 0: pre-block EIP-2935 system call.
     evm.overlay_db_mut()
@@ -182,6 +298,17 @@ where
             }
         };
         let tx_type = alloy_eips::eip2718::Typed2718::ty(recovered.inner());
+        let tx_gas_limit = recovered.inner().gas_limit();
+
+        // Standard Ethereum block gas limit rule: `cumulative_gas + tx.gas_limit <= block.gas_limit`
+        // checked BEFORE execution so proposer and standard Ethereum clients never diverge.
+        if cumulative_gas.saturating_add(tx_gas_limit) > gas_limit {
+            if drop_invalid {
+                // Do not evict: tx may fit in the next block.
+                continue;
+            }
+            return Err(ExecutionError::Invalid("block gas limit exceeded".into()));
+        }
 
         // Set BAL index = included_tx_index + 1 (EIP-7928: index 0 is pre-block, 1..=N are txs).
         let tx_bal_idx = (included_raws.len() + 1) as u64;
@@ -190,20 +317,12 @@ where
             .set_bal_index(BlockAccessIndex::new(tx_bal_idx));
 
         let outcome = match evm.transact(&recovered) {
-            Ok(executed) => {
-                let tx_gas = executed.result().tx_gas_used();
-                if cumulative_gas.saturating_add(tx_gas) > gas_limit {
-                    let _ = executed.discard();
-                    if drop_invalid {
-                        break;
-                    }
-                    return Err(ExecutionError::Invalid("block gas limit exceeded".into()));
-                }
-                executed.commit_to(&mut accumulator)
-            }
+            Ok(executed) => executed.commit_to(&mut accumulator),
             Err(err) => {
                 if drop_invalid {
-                    rejected_hashes.push(keccak256(raw));
+                    if is_permanent_tx_error(&err) {
+                        rejected_hashes.push(keccak256(raw));
+                    }
                     continue;
                 }
                 return Err(ExecutionError::Invalid(format!(
@@ -213,7 +332,9 @@ where
         };
 
         let tx_gas = outcome.tx_gas_used();
-        extra_key_blobs.extend(outcome.ext.new_key_blobs.iter().cloned());
+        for (h, blob) in &outcome.ext.new_key_blobs {
+            extra_key_blobs.entry(*h).or_insert_with(|| blob.clone());
+        }
         total_priority_fee = total_priority_fee.saturating_add(outcome.ext.priority_fee);
         cumulative_gas = cumulative_gas.saturating_add(tx_gas);
         receipts.push(CanonicalReceipt::new(
@@ -237,15 +358,18 @@ where
         }
     }
 
-    // Index N + 1: post-block staking hook + single end-of-block priority tip credit.
+    // Index N + 1: optional post-block staking system tx + single end-of-block priority tip credit.
     let post_bal_idx = (included_raws.len() + 1) as u64;
     evm.overlay_db_mut()
         .bal_context
         .set_bal_index(BlockAccessIndex::new(post_bal_idx));
 
-    staking
-        .on_block_end(epoch, height, &mut evm)
-        .map_err(|e| ExecutionError::Invalid(format!("on_block_end failed: {e}")))?;
+    if let Some(sys_tx) = staking.on_block_end_system_tx(epoch, height) {
+        let _ = evm
+            .system_call(sys_tx)
+            .map_err(|e| ExecutionError::Invalid(format!("on_block_end_system_tx failed: {e}")))?
+            .commit_to(&mut accumulator);
+    }
 
     if !total_priority_fee.is_zero()
         && let Some(recipient) = fee_policy.tip_recipient(beneficiary)
@@ -272,7 +396,8 @@ where
         .take_alloy_bal()
         .unwrap_or_default();
     let (bal_bytes, bal_hash) = encode_bal(&alloy_bal);
-    let diff = state_diff_from_accumulator(&accumulator, &extra_key_blobs);
+    let extra_vec: Vec<(B256, Bytes)> = extra_key_blobs.into_iter().collect();
+    let diff = state_diff_from_accumulator(&accumulator, &extra_vec);
 
     Ok(BalBlockExecution {
         included_raws,
@@ -289,6 +414,7 @@ where
 
 struct ParallelTxOutcome {
     tx_type: u8,
+    tx_gas_limit: u64,
     tx_gas: u64,
     status: bool,
     logs: Vec<alloy_primitives::Log>,
@@ -298,13 +424,6 @@ struct ParallelTxOutcome {
     sender: Address,
     nonce_key: u16,
     sender_nonce: Option<u64>,
-}
-
-enum ParallelTxResult {
-    Ok(ParallelTxOutcome),
-    /// Tx referenced a `CodeQmdb` key blob registered by an earlier tx in the same block.
-    MissingIntraBlockKeyBlob(B256),
-    Err(ExecutionError),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -318,15 +437,13 @@ fn run_single_bal_tx<F>(
     raw: &Bytes,
     sender: Address,
     decode_tx: &F,
-) -> ParallelTxResult
+) -> Result<ParallelTxOutcome, ExecutionError>
 where
     F: Fn(&Bytes, Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError>,
 {
-    let recovered = match decode_tx(raw, sender) {
-        Ok(r) => r,
-        Err(e) => return ParallelTxResult::Err(e),
-    };
+    let recovered = decode_tx(raw, sender)?;
     let tx_type = alloy_eips::eip2718::Typed2718::ty(recovered.inner());
+    let tx_gas_limit = recovered.inner().gas_limit();
     let bal_idx = (i + 1) as u64;
 
     let mut evm = build_evm(chain_id, block_env, DbRef::new(preloaded), precompiles);
@@ -335,22 +452,9 @@ where
         .bal_context
         .set_bal_index(BlockAccessIndex::new(bal_idx));
 
-    let executed = match evm.transact(&recovered) {
-        Ok(ex) => ex,
-        Err(evm2::registry::HandlerError::External(ref ext)) => {
-            if let Some(AaError::KeyBlobNotFound(key_id)) = ext.downcast_ref::<AaError>() {
-                return ParallelTxResult::MissingIntraBlockKeyBlob(*key_id);
-            }
-            return ParallelTxResult::Err(ExecutionError::Invalid(format!(
-                "parallel tx {i} failed: {ext}"
-            )));
-        }
-        Err(e) => {
-            return ParallelTxResult::Err(ExecutionError::Invalid(format!(
-                "parallel tx {i} failed: {e}"
-            )));
-        }
-    };
+    let executed = evm
+        .transact(&recovered)
+        .map_err(|e| ExecutionError::Invalid(format!("parallel tx {i} failed: {e}")))?;
 
     let (nonce_key, sender_nonce) = match recovered.inner() {
         CwTxEnvelope::AaNative(aa_tx) => (aa_tx.nonce_key, Some(aa_tx.nonce.saturating_add(1))),
@@ -364,8 +468,9 @@ where
     };
     let detached = executed.detach();
 
-    ParallelTxResult::Ok(ParallelTxOutcome {
+    Ok(ParallelTxOutcome {
         tx_type,
+        tx_gas_limit,
         tx_gas: detached.result.tx_gas_used(),
         status: detached.result.is_success(),
         logs: detached.result.logs,
@@ -382,8 +487,9 @@ where
 ///
 /// All `N` transactions execute concurrently across `strategy` reading from `Arc<Bal>` at their
 /// exact `BlockAccessIndex`. Detached [`PendingState`]s are folded in transaction order into both
-/// [`BlockStateAccumulator`] and a rebuilt [`BalContext`], and the block is rejected unless the
-/// rebuilt [`BlockAccessList`] matches `block_bal` **bit-for-bit**.
+/// [`BlockStateAccumulator`] and a rebuilt [`BalContext`], and the block is rejected unless:
+/// 1. Zero reads fell outside the preloaded BAL (`misses.is_empty()`), AND
+/// 2. The rebuilt [`BlockAccessList`] matches `block_bal` **bit-for-bit**.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_follower_parallel_bal<P, Staking, S, F>(
     chain_id: u64,
@@ -410,6 +516,7 @@ where
     S: Strategy,
     F: Fn(&Bytes, Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError> + Sync,
 {
+    let _ = preloaded.take_misses();
     let parsed_bal = Arc::new(
         Bal::try_from(block_bal.as_slice())
             .map_err(|e| ExecutionError::Invalid(format!("invalid EIP-7928 BAL content: {e}")))?,
@@ -457,7 +564,7 @@ where
         .collect();
 
     let precompiles = staking.precompiles();
-    let per_tx_results: Vec<ParallelTxResult> =
+    let per_tx_results: Vec<Result<ParallelTxOutcome, ExecutionError>> =
         strategy.map_collect_vec(&indexed_txs, |&(i, raw, sender)| {
             run_single_bal_tx(
                 chain_id,
@@ -474,56 +581,22 @@ where
 
     // 3. Deterministic ordered fold of all parallel outcomes into `accumulator` + `rebuilt_ctx`.
     let mut receipts = Vec::with_capacity(txs.len());
-    let mut extra_key_blobs: Vec<(B256, Bytes)> = Vec::new();
+    let mut extra_key_blobs: BTreeMap<B256, Bytes> = BTreeMap::new();
     let mut committed_nonces: BTreeMap<(Address, u16), u64> = BTreeMap::new();
     let mut cumulative_gas = 0u64;
     let mut total_priority_fee = U256::ZERO;
 
     for (i, res) in per_tx_results.into_iter().enumerate() {
-        let out = match res {
-            ParallelTxResult::Ok(o) => o,
-            ParallelTxResult::Err(e) => return Err(e),
-            ParallelTxResult::MissingIntraBlockKeyBlob(missing_id) => {
-                // An earlier tx `0..i` in this block registered `missing_id`: inject accumulated
-                // intra-block key blobs into a cloned snapshot and re-run ONLY tx `i` against the
-                // exact attached BAL at index `i + 1`.
-                if !extra_key_blobs.iter().any(|(h, _)| *h == missing_id) {
-                    return Err(ExecutionError::Invalid(format!(
-                        "AA key blob {missing_id} missing from CodeQmdb and prior block txs"
-                    )));
-                }
-                let mut patched_db = (*preloaded).clone();
-                for (h, blob) in &extra_key_blobs {
-                    patched_db.insert_code(*h, blob.clone());
-                }
-                let (raw, sender) = &txs[i];
-                match run_single_bal_tx(
-                    chain_id,
-                    block_env,
-                    Arc::new(patched_db),
-                    precompiles.clone(),
-                    Arc::clone(&parsed_bal),
-                    i,
-                    raw,
-                    *sender,
-                    &decode_tx,
-                ) {
-                    ParallelTxResult::Ok(o) => o,
-                    ParallelTxResult::Err(e) => return Err(e),
-                    ParallelTxResult::MissingIntraBlockKeyBlob(id) => {
-                        return Err(ExecutionError::Invalid(format!(
-                            "AA key blob {id} still missing after intra-block patch"
-                        )));
-                    }
-                }
-            }
-        };
-        if cumulative_gas.saturating_add(out.tx_gas) > gas_limit {
+        let out = res?;
+        // Standard pre-execution block gas limit rule (matches proposer & Ethereum).
+        if cumulative_gas.saturating_add(out.tx_gas_limit) > gas_limit {
             return Err(ExecutionError::Invalid("block gas limit exceeded".into()));
         }
         cumulative_gas = cumulative_gas.saturating_add(out.tx_gas);
         total_priority_fee = total_priority_fee.saturating_add(out.priority_fee);
-        extra_key_blobs.extend(out.new_key_blobs);
+        for (h, blob) in out.new_key_blobs {
+            extra_key_blobs.entry(h).or_insert(blob);
+        }
         receipts.push(CanonicalReceipt::new(
             out.tx_type,
             out.status,
@@ -540,23 +613,32 @@ where
         rebuilt_ctx.commit_pending(&out.pending_state);
     }
 
-    // 4. Index N + 1: post-block staking hook + single end-of-block priority tip credit.
+    // 4. Index N + 1: optional post-block staking system tx + single end-of-block priority tip credit.
     let post_bal_idx = (txs.len() + 1) as u64;
     let mut post_evm = build_evm(
         chain_id,
         block_env,
-        DbRef::new(preloaded),
+        DbRef::new(Arc::clone(&preloaded)),
         staking.precompiles(),
     );
-    post_evm.overlay_db_mut().bal_context.set_bal(parsed_bal);
+    post_evm
+        .overlay_db_mut()
+        .bal_context
+        .set_bal(Arc::clone(&parsed_bal));
     post_evm
         .overlay_db_mut()
         .bal_context
         .set_bal_index(BlockAccessIndex::new(post_bal_idx));
 
-    staking
-        .on_block_end(epoch, height, &mut post_evm)
-        .map_err(|e| ExecutionError::Invalid(format!("on_block_end failed: {e}")))?;
+    rebuilt_ctx.set_bal_index(BlockAccessIndex::new(post_bal_idx));
+    if let Some(sys_tx) = staking.on_block_end_system_tx(epoch, height) {
+        let detached = post_evm
+            .system_call(sys_tx)
+            .map_err(|e| ExecutionError::Invalid(format!("on_block_end_system_tx failed: {e}")))?
+            .detach();
+        let _ = detached.pending_state.visit(&mut accumulator);
+        rebuilt_ctx.commit_pending(&detached.pending_state);
+    }
 
     if !total_priority_fee.is_zero()
         && let Some(recipient) = fee_policy.tip_recipient(beneficiary)
@@ -573,9 +655,16 @@ where
             created: original.is_none(),
             selfdestructed: false,
         };
-        rebuilt_ctx.set_bal_index(BlockAccessIndex::new(post_bal_idx));
         let _ = rebuilt_ctx.account(change);
         let _ = accumulator.account(change);
+    }
+
+    // Defense-in-depth: reject any block that read accounts or storage slots absent from the BAL.
+    let misses = preloaded.take_misses();
+    if !misses.accounts.is_empty() || !misses.storage.is_empty() {
+        return Err(ExecutionError::Invalid(
+            "EIP-7928 BAL incomplete: follower missed state outside BAL".into(),
+        ));
     }
 
     // 5. CRITICAL SECURITY GATE: verify rebuilt BAL matches proposer's BAL bit-for-bit!
@@ -586,7 +675,8 @@ where
         ));
     }
 
-    let diff = state_diff_from_accumulator(&accumulator, &extra_key_blobs);
+    let extra_vec: Vec<(B256, Bytes)> = extra_key_blobs.into_iter().collect();
+    let diff = state_diff_from_accumulator(&accumulator, &extra_vec);
     Ok(BalBlockExecution {
         included_raws: txs.iter().map(|(r, _)| r.clone()).collect(),
         included_senders: txs.iter().map(|(_, s)| *s).collect(),

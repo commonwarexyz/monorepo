@@ -24,10 +24,7 @@ use commonware_cryptography::{Signer as _, ed25519};
 use commonware_evm::{
     ChannelSink, Ed25519Preset, EvmConfig, EvmNode, GenesisAccount, OrchestratorConfig,
     OutboxEvent, SchemeBuilder, ValidatorNetwork, channels, max_p2p_message_size,
-    parallel::{
-        StrictAccessDb, StrictAccessViolation, decode_bal, execute_follower_parallel_bal,
-        execute_proposer_with_bal,
-    },
+    parallel::{decode_bal, execute_follower_parallel_bal, execute_proposer_with_bal},
     rules::{
         CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID,
         EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE, FeePolicy, StaticCommitteePolicy,
@@ -44,7 +41,7 @@ use commonware_runtime::{
     Clock as _, Quota, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
 use commonware_utils::{NZU16, NZU32, NZUsize, ordered::Set, probability::Probability};
-use evm2::{ethereum::TxEnvelope as Evm2TxEnvelope, evm::DatabaseRef as _};
+use evm2::ethereum::TxEnvelope as Evm2TxEnvelope;
 use k256::ecdsa::SigningKey;
 use std::{collections::BTreeMap, marker::PhantomData, sync::Arc, time::Duration};
 
@@ -283,24 +280,6 @@ fn differential_sequential_vs_rayon_parallel_bal_and_byzantine_rejection() {
     assert!(
         matches!(err, ExecutionError::Invalid(_)),
         "tampered BAL must be rejected as Invalid, got: {err:?}"
-    );
-}
-
-#[test]
-fn strict_access_db_rejects_undeclared_account_and_storage() {
-    let allowed = COUNTER_CONTRACT;
-    let forbidden = REVERT_CONTRACT;
-    let db = StrictAccessDb::new(PreloadedDb::default(), [allowed], [(allowed, U256::ZERO)]);
-
-    assert!(db.get_account(&allowed).is_ok());
-    assert!(db.get_storage(&allowed, &U256::ZERO).is_ok());
-    assert_eq!(
-        db.get_account(&forbidden).unwrap_err(),
-        StrictAccessViolation::UndeclaredAccount(forbidden)
-    );
-    assert_eq!(
-        db.get_storage(&allowed, &U256::from(1u64)).unwrap_err(),
-        StrictAccessViolation::UndeclaredStorage(allowed, U256::from(1u64))
     );
 }
 

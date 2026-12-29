@@ -1,13 +1,15 @@
-//! Non-blocking durable outbox decoupling `glue::stateful::Application::finalized()` from
-//! external block consumers such as `exoware-evm`.
+//! Bounded, ordered, non-blocking outbox decoupling `glue::stateful::Application::finalized()`
+//! from external block consumers such as `exoware-evm`.
 //!
-//! `Application::finalized()` NEVER awaits external network I/O; it appends finalized blocks to
-//! the outbox queue in O(1) and returns immediately. A background drainer actor streams blocks in
-//! strict ascending height order to [`FinalizedBlockSink::publish`] with exponential backoff.
+//! `Application::finalized()` NEVER awaits external network I/O; it performs a non-blocking
+//! bounded `try_send` and returns immediately. If the bounded queue overflows or a height gap
+//! exceeds the reorder window (e.g., after state sync or restart), an explicit
+//! [`OutboxEvent::StateSyncedGap`] is emitted so downstream consumers resync cleanly without
+//! ever stalling consensus or silently fabricating empty state.
 
 use crate::types::FinalizedBlock;
 use commonware_runtime::{Clock, Handle, Spawner};
-use commonware_utils::channel::mpsc;
+use commonware_utils::{channel::mpsc, sync::Mutex};
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -19,18 +21,27 @@ use std::{
 };
 use tracing::warn;
 
-/// Outbox notifications emitted for finalized blocks or state-sync gaps.
+/// Default bounded capacity of the in-memory outbox queue.
+pub const DEFAULT_OUTBOX_CAPACITY: usize = 1_024;
+
+/// Maximum out-of-order height gap buffered before emitting a gap notification and advancing.
+pub const MAX_REORDER_GAP: u64 = 64;
+
+/// Maximum consecutive publish retry attempts before logging and advancing past a stuck event.
+pub const MAX_DELIVERY_RETRIES: usize = 16;
+
+/// Outbox notifications emitted for finalized blocks or state-sync / recovery gaps.
 #[derive(Clone, Debug)]
 pub enum OutboxEvent {
     /// A finalized block ready to be persisted by downstream indexers (e.g. `exoware-evm`).
     Block(Arc<FinalizedBlock>),
-    /// The validator state-synced past `from_height..=synced_height` (blocks skipped by
-    /// `glue::stateful::Application::finalized`). Consumers running on `exoware-evm` (`#361`)
-    /// can either bootstrap from a snapshot at `synced_height` or trigger Marshal backfill.
+    /// One or more finalized heights (`from_height..=synced_height`) were skipped (e.g., via
+    /// QMDB state sync, restart without cached receipts, or outbox overflow). Consumers running
+    /// on `exoware-evm` (`#361`) can bootstrap from a snapshot or backfill via Marshal.
     StateSyncedGap {
-        /// Last finalized height delivered before state sync.
+        /// First height in the gap (or last height prior to sync).
         from_height: u64,
-        /// Height reached by state sync.
+        /// Highest height covered by the gap.
         synced_height: u64,
     },
 }
@@ -43,8 +54,8 @@ pub trait FinalizedBlockSink: Clone + Send + Sync + 'static {
 
     /// Publishes an [`OutboxEvent`] in strict ascending height order.
     ///
-    /// Retried automatically with backoff on error; because `exoware-evm` keys are deterministic,
-    /// at-least-once delivery is strictly idempotent.
+    /// Retried automatically with bounded exponential backoff on error; because `exoware-evm`
+    /// keys are deterministic, at-least-once delivery is strictly idempotent.
     fn publish(&self, event: OutboxEvent) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
@@ -92,27 +103,86 @@ impl FinalizedBlockSink for ChannelSink {
     }
 }
 
-/// Non-blocking outbox sender used inside `glue::stateful::Application::finalized()`.
+/// Non-blocking bounded outbox sender used inside `glue::stateful::Application::finalized()`.
 #[derive(Clone)]
 pub struct OutboxSender {
-    tx: mpsc::UnboundedSender<OutboxEvent>,
+    tx: mpsc::Sender<OutboxEvent>,
     pending: Arc<AtomicU64>,
+    overflow_gap: Arc<Mutex<Option<(u64, u64)>>>,
 }
 
 impl OutboxSender {
-    /// Enqueues a finalized block without ever blocking consensus.
-    pub fn push_block(&self, block: Arc<FinalizedBlock>) {
-        self.pending.fetch_add(1, Ordering::Relaxed);
-        let _ = self.tx.send(OutboxEvent::Block(block));
+    fn flush_overflow_gap(&self) {
+        let mut guard = self.overflow_gap.lock();
+        if let Some((from, to)) = *guard
+            && self
+                .tx
+                .try_send(OutboxEvent::StateSyncedGap {
+                    from_height: from,
+                    synced_height: to,
+                })
+                .is_ok()
+        {
+            self.pending.fetch_add(1, Ordering::Relaxed);
+            *guard = None;
+        }
     }
 
-    /// Reports a state-sync gap to the sink.
+    fn record_overflow(&self, from: u64, to: u64) {
+        let mut guard = self.overflow_gap.lock();
+        match *guard {
+            Some((cur_from, cur_to)) => {
+                *guard = Some((cur_from.min(from), cur_to.max(to)));
+            }
+            None => {
+                *guard = Some((from, to));
+            }
+        }
+    }
+
+    /// Enqueues a finalized block without ever blocking consensus.
+    ///
+    /// If the bounded channel is full, coalesces the dropped height into a
+    /// [`OutboxEvent::StateSyncedGap`] delivered as soon as capacity frees up.
+    pub fn push_block(&self, block: Arc<FinalizedBlock>) {
+        self.flush_overflow_gap();
+        let h = block.number();
+        if self.overflow_gap.lock().is_some() {
+            self.record_overflow(h, h);
+            return;
+        }
+        match self.tx.try_send(OutboxEvent::Block(block)) {
+            Ok(()) => {
+                self.pending.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {
+                warn!(
+                    height = h,
+                    "outbox queue full; coalescing height into gap notification"
+                );
+                self.record_overflow(h, h);
+            }
+        }
+    }
+
+    /// Reports a state-sync or restart gap (`from_height..=synced_height`) to the sink.
     pub fn push_gap(&self, from_height: u64, synced_height: u64) {
-        self.pending.fetch_add(1, Ordering::Relaxed);
-        let _ = self.tx.send(OutboxEvent::StateSyncedGap {
+        self.flush_overflow_gap();
+        if self.overflow_gap.lock().is_some() {
+            self.record_overflow(from_height, synced_height);
+            return;
+        }
+        match self.tx.try_send(OutboxEvent::StateSyncedGap {
             from_height,
             synced_height,
-        });
+        }) {
+            Ok(()) => {
+                self.pending.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {
+                self.record_overflow(from_height, synced_height);
+            }
+        }
     }
 
     /// Returns the number of queued outbox events awaiting sink acknowledgement.
@@ -121,14 +191,14 @@ impl OutboxSender {
     }
 }
 
-/// Spawns the background outbox drainer task on `context` (runtime-agnostic) and returns the
-/// non-blocking [`OutboxSender`] + task [`Handle`].
+/// Spawns the background bounded outbox drainer task on `context` (runtime-agnostic) and returns
+/// the non-blocking [`OutboxSender`] + task [`Handle`].
 pub fn spawn_outbox<E, S>(context: E, sink: S) -> (OutboxSender, Handle<()>)
 where
     E: Spawner + Clock,
     S: FinalizedBlockSink,
 {
-    let (tx, mut rx) = mpsc::unbounded_channel::<OutboxEvent>();
+    let (tx, mut rx) = mpsc::channel::<OutboxEvent>(DEFAULT_OUTBOX_CAPACITY);
     let pending = Arc::new(AtomicU64::new(0));
     let pending_worker = Arc::clone(&pending);
 
@@ -152,7 +222,25 @@ where
                     )
                     .await;
                     pending_worker.fetch_sub(1, Ordering::Relaxed);
-                    next_expected = Some(synced_height.saturating_add(1));
+                    let resume = synced_height.saturating_add(1);
+                    // Discard stale buffered heights at or below the gap.
+                    let stale_keys: Vec<u64> = reorder_buf
+                        .keys()
+                        .copied()
+                        .filter(|&k| k < resume)
+                        .collect();
+                    for k in stale_keys {
+                        if reorder_buf.remove(&k).is_some() {
+                            pending_worker.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                    let mut cur = resume;
+                    while let Some(buffered) = reorder_buf.remove(&cur) {
+                        deliver_with_backoff(&ctx, &sink, OutboxEvent::Block(buffered)).await;
+                        pending_worker.fetch_sub(1, Ordering::Relaxed);
+                        cur = cur.saturating_add(1);
+                    }
+                    next_expected = Some(cur);
                 }
                 OutboxEvent::Block(block) => {
                     let h = block.number();
@@ -162,8 +250,40 @@ where
                         continue;
                     }
                     if h > expected {
-                        // Emit explicit gap if blocks arrive out of order across state sync,
-                        // or buffer briefly when consecutive.
+                        if h.saturating_sub(expected) > MAX_REORDER_GAP
+                            || reorder_buf.len() >= MAX_REORDER_GAP as usize
+                        {
+                            // Bound reorder memory: emit explicit gap for missing heights and
+                            // drain forward so later blocks are never parked forever.
+                            let gap_end = h.saturating_sub(1);
+                            deliver_with_backoff(
+                                &ctx,
+                                &sink,
+                                OutboxEvent::StateSyncedGap {
+                                    from_height: expected,
+                                    synced_height: gap_end,
+                                },
+                            )
+                            .await;
+                            let stale_keys: Vec<u64> =
+                                reorder_buf.keys().copied().filter(|&k| k < h).collect();
+                            for k in stale_keys {
+                                if reorder_buf.remove(&k).is_some() {
+                                    pending_worker.fetch_sub(1, Ordering::Relaxed);
+                                }
+                            }
+                            deliver_with_backoff(&ctx, &sink, OutboxEvent::Block(block)).await;
+                            pending_worker.fetch_sub(1, Ordering::Relaxed);
+                            let mut cur = h.saturating_add(1);
+                            while let Some(buffered) = reorder_buf.remove(&cur) {
+                                deliver_with_backoff(&ctx, &sink, OutboxEvent::Block(buffered))
+                                    .await;
+                                pending_worker.fetch_sub(1, Ordering::Relaxed);
+                                cur = cur.saturating_add(1);
+                            }
+                            next_expected = Some(cur);
+                            continue;
+                        }
                         reorder_buf.insert(h, block);
                         continue;
                     }
@@ -181,7 +301,14 @@ where
         }
     });
 
-    (OutboxSender { tx, pending }, handle)
+    (
+        OutboxSender {
+            tx,
+            pending,
+            overflow_gap: Arc::new(Mutex::new(None)),
+        },
+        handle,
+    )
 }
 
 async fn deliver_with_backoff<E: Clock, S: FinalizedBlockSink>(
@@ -191,14 +318,20 @@ async fn deliver_with_backoff<E: Clock, S: FinalizedBlockSink>(
 ) {
     let mut backoff = Duration::from_millis(25);
     let max_backoff = Duration::from_secs(5);
-    loop {
+    for attempt in 0..MAX_DELIVERY_RETRIES {
         match sink.publish(event.clone()).await {
             Ok(()) => return,
             Err(err) => {
-                warn!(?err, ?backoff, "outbox sink publish failed; retrying");
+                warn!(
+                    ?err,
+                    attempt,
+                    ?backoff,
+                    "outbox sink publish failed; retrying"
+                );
                 clock.sleep(backoff).await;
                 backoff = (backoff * 2).min(max_backoff);
             }
         }
     }
+    warn!("outbox sink exceeded max delivery retries; dropping event to preserve liveness");
 }

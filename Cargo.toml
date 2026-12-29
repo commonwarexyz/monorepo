@@ -126,6 +126,7 @@ alloy-eips = { version = "2.7", default-features = false, features = ["serde"] }
 alloy-primitives = { version = "1.7", default-features = false, features = ["asm-keccak", "rlp", "serde", "std"] }
 alloy-rlp = { version = "0.3.17", default-features = false, features = ["derive"] }
 alloy-sol-types = { version = "1.7", default-features = false, features = ["std"] }
+alloy-trie = { version = "0.9.9", default-features = false }
 anyhow = { version = "1.0.103", default-features = false }
 arbitrary = "1.4.2"
 aws-config = "1.9.0"

@@ -34,11 +34,11 @@ use commonware_evm::{
     OutboxEvent, SchemeBuilder, ValidatorNetwork, channels, max_p2p_message_size,
     parallel::{decode_bal, execute_follower_parallel_bal, execute_proposer_with_bal},
     rules::{
-        ACCOUNT_MANAGER_ADDRESS, AaAuthMode, AaSignerWitness, BootstrapKey, BootstrapSpec,
-        CwEvmTypes, CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID,
-        EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE, FNDSA512_VERIFY_ADDRESS, FeePolicy,
-        IAccountManager, KeyType, MLDSA65_VERIFY_ADDRESS, StaticCommitteePolicy, TxAaNative,
-        TxAuthRole,
+        AA_CRYPTO_NAMESPACE, ACCOUNT_MANAGER_ADDRESS, AaAuthMode, AaSignerWitness, BootstrapKey,
+        BootstrapSpec, CwEvmTypes, CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_CHAIN_ID, EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE,
+        FNDSA512_VERIFY_ADDRESS, FeePolicy, IAccountManager, KeyType, MLDSA65_VERIFY_ADDRESS,
+        StaticCommitteePolicy, TxAaNative, TxAuthRole,
         aa::{EIP1271_MAGIC, eip1271_digest, encode_key_blob, key_blob_id, pop_digest},
         build_evm,
         tx::TX_AA_NATIVE_TYPE,
@@ -132,19 +132,13 @@ const fn game_contract_bytecode() -> Bytes {
 /// stores the 32-byte result (or 0 if empty) into slot 0!
 ///
 /// Bytecode:
-/// `CALLDATASIZE; PUSH1 0; PUSH1 0; CALLDATACOPY;`
-/// `PUSH1 0; PUSH1 0; MSTORE;` (clear return buffer mem[0..32] first!)
-/// `PUSH1 32; PUSH1 0; CALLDATASIZE; PUSH1 0; PUSH1 1; GAS; STATICCALL; POP;`
-/// `PUSH1 0; MLOAD; PUSH1 0; SSTORE; STOP`
+/// `calldatacopy(0, 0, cds); staticcall(gas, 1, 0, cds, 0x80, 32); sstore(0, mload(0x80)); stop`
 const fn ecrecover_probe_bytecode() -> Bytes {
     Bytes::from_static(&[
         0x36, 0x60, 0x00, 0x60, 0x00, 0x37, // calldatacopy(0, 0, calldatasize)
         0x60, 0x20, 0x60, 0x80, 0x36, 0x60, 0x00, 0x60, 0x01, 0x5a, 0xfa,
         0x50, // staticcall(gas, 1, 0, calldatasize, 0x80, 32)
-        0x3d, 0x60, 0x20, 0x14, 0x60, 0x1d, 0x57, // if returndatasize == 32 jump 0x1d
-        0x60, 0x00, 0x60, 0x00, 0x55, 0x00, // else sstore(0, 0); stop
-        0x5b, 0x60, 0x80, 0x51, 0x60, 0x00, 0x55,
-        0x00, // dest(0x1d): sstore(0, mload(0x80)); stop
+        0x60, 0x80, 0x51, 0x60, 0x00, 0x55, 0x00, // sstore(0, mload(0x80)); stop
     ])
 }
 
@@ -173,10 +167,9 @@ const fn precompile_probe_bytecode() -> Bytes {
         // Load target precompile addr from calldata[0..2] shifted right by 240 bits
         0x60, 0x00, 0x35, 0x60, 0xf0, 0x1c, // target_addr
         // STATICCALL(gas, target, 0, payload_len, 0x2000, 32)
-        0x60, 0x20, 0x61, 0x20, 0x00, 0x83, 0x60, 0x00, 0x84, 0x5a, 0xfa, 0x50, 0x3d, 0x15, 0x60,
-        0x26, 0x57, // if returndatasize == 0 jump 0x26
+        0x60, 0x20, 0x61, 0x20, 0x00, 0x83, 0x60, 0x00, 0x84, 0x5a, 0xfa, 0x50,
+        // mem[0x2000..0x2020] is zero-initialized on empty return, or holds the 32-byte word.
         0x61, 0x20, 0x00, 0x51, 0x60, 0x00, 0x55, 0x00, // sstore(0, mload(0x2000)); stop
-        0x5b, 0x60, 0x00, 0x60, 0x00, 0x55, 0x00, // dest(0x26): sstore(0, 0); stop
     ])
 }
 
@@ -291,8 +284,11 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
         TxAuthRole::FullAccess as u8,
         1,
     );
-    let fndsa_pop_sig =
-        Bytes::copy_from_slice(&alice_fndsa.sign(b"", fndsa_pop.as_slice()).encode());
+    let fndsa_pop_sig = Bytes::copy_from_slice(
+        &alice_fndsa
+            .sign(AA_CRYPTO_NAMESPACE, fndsa_pop.as_slice())
+            .encode(),
+    );
     let add_fndsa_call = IAccountManager::addFullAccessKeyCall {
         keyType: KeyType::FnDsa512Draft as u8,
         pubkey: alice_fndsa_pk,
@@ -327,8 +323,11 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
         TxAuthRole::FullAccess as u8,
         1,
     );
-    let mldsa_pop_sig =
-        Bytes::copy_from_slice(&alice_mldsa.sign(b"", mldsa_pop.as_slice()).encode());
+    let mldsa_pop_sig = Bytes::copy_from_slice(
+        &alice_mldsa
+            .sign(AA_CRYPTO_NAMESPACE, mldsa_pop.as_slice())
+            .encode(),
+    );
     let add_mldsa_call = IAccountManager::addFullAccessKeyCall {
         keyType: KeyType::MlDsa65 as u8,
         pubkey: alice_mldsa_pk,
@@ -455,8 +454,11 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
         }],
     };
     let fd = freeze_tx.signing_digest();
-    freeze_tx.signers[0].signature =
-        Bytes::copy_from_slice(&alice_fndsa.sign(b"", fd.as_slice()).encode());
+    freeze_tx.signers[0].signature = Bytes::copy_from_slice(
+        &alice_fndsa
+            .sign(AA_CRYPTO_NAMESPACE, fd.as_slice())
+            .encode(),
+    );
     let tx_pq_freeze = freeze_tx.encode_2718();
 
     // Tx 1: Alice signs a value transfer using her **ML-DSA-65 (FIPS 204)** key (slot 2) AFTER freeze!
@@ -468,7 +470,7 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
         nonce: 6,
         max_priority_fee_per_gas: 1_000_000_000,
         max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000,
-        gas_limit: 100_000,
+        gas_limit: 300_000,
         to: TxKind::Call(RECEIVER),
         value: U256::from(12_345u64),
         data: Bytes::new(),
@@ -481,8 +483,11 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
         }],
     };
     let md = mldsa_tx.signing_digest();
-    mldsa_tx.signers[0].signature =
-        Bytes::copy_from_slice(&alice_mldsa.sign(b"", md.as_slice()).encode());
+    mldsa_tx.signers[0].signature = Bytes::copy_from_slice(
+        &alice_mldsa
+            .sign(AA_CRYPTO_NAMESPACE, md.as_slice())
+            .encode(),
+    );
     let tx_mldsa_send = mldsa_tx.encode_2718();
 
     // Tx 2: Bob tries to re-delegate frozen Alice via EIP-7702 (0x04) using Alice's compromised
@@ -748,7 +753,7 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
     let staking = StaticCommitteePolicy::new(Set::try_from(vec![dummy_pk]).unwrap());
     let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
 
-    // ---- BLOCK 1: Counterfactual BootstrapPq (2-of-2) + Intra-Block rotateKey + Immediate Use! ----
+    // ---- BLOCK 1: Counterfactual BootstrapPq (2-of-2) Activation ----
     // Tx 0: Carol atomically activates her 2-of-2 PQ account AND sends 5_000 wei to RECEIVER!
     let mut boot_tx = TxAaNative {
         chain_id: DEFAULT_CHAIN_ID,
@@ -778,11 +783,57 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
     };
     let bd = boot_tx.signing_digest();
     boot_tx.signers[0].signature =
-        Bytes::copy_from_slice(&carol_fn.sign(b"", bd.as_slice()).encode());
+        Bytes::copy_from_slice(&carol_fn.sign(AA_CRYPTO_NAMESPACE, bd.as_slice()).encode());
     boot_tx.signers[1].signature =
-        Bytes::copy_from_slice(&carol_ml.sign(b"", bd.as_slice()).encode());
+        Bytes::copy_from_slice(&carol_ml.sign(AA_CRYPTO_NAMESPACE, bd.as_slice()).encode());
 
-    // Tx 1 (IN THE SAME BLOCK!): Carol rotates slot 1 from `carol_fn` to `carol_fn2`!
+    let b1_txs = vec![(boot_tx.encode_2718(), carol)];
+    let b1 = execute_proposer_with_bal(
+        DEFAULT_CHAIN_ID,
+        &staking,
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        &db,
+        1,
+        B256::repeat_byte(0x01),
+        1_700_000_001,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &b1_txs,
+        false,
+        decode_cw_tx,
+    )
+    .expect("block 1 must execute");
+    assert!(
+        b1.receipts[0].status,
+        "BootstrapPq 2-of-2 activation succeeds"
+    );
+    let b1_bal = decode_bal(&b1.bal_bytes).unwrap();
+    let b1_fol = execute_follower_parallel_bal(
+        DEFAULT_CHAIN_ID,
+        &staking,
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        &rayon,
+        Arc::new(db.clone()),
+        1,
+        B256::repeat_byte(0x01),
+        1_700_000_001,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &b1_txs,
+        &b1_bal,
+        b1.bal_bytes.clone(),
+        b1.bal_hash,
+        decode_cw_tx,
+    )
+    .expect("Rayon parallel BAL follower matches BootstrapPq block");
+    assert_eq!(b1_fol.diff, b1.diff);
+    db.apply_diff(&b1.diff);
+
+    // ---- BLOCK 2: rotateKey (slot 1 -> carol_fn2) + Confused-Deputy Depth-0 Revert ----
     let fn2_blob = encode_key_blob(KeyType::FnDsa512Draft, &carol_fn2_pk).unwrap();
     let fn2_id = key_blob_id(&fn2_blob);
     let fn2_pop = pop_digest(
@@ -792,7 +843,11 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         TxAuthRole::FullAccess as u8,
         1,
     );
-    let fn2_pop_sig = Bytes::copy_from_slice(&carol_fn2.sign(b"", fn2_pop.as_slice()).encode());
+    let fn2_pop_sig = Bytes::copy_from_slice(
+        &carol_fn2
+            .sign(AA_CRYPTO_NAMESPACE, fn2_pop.as_slice())
+            .encode(),
+    );
     let rot_call = IAccountManager::rotateKeyCall {
         slot: 1,
         newKeyType: KeyType::FnDsa512Draft as u8,
@@ -828,13 +883,54 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
     };
     let rd = rot_tx.signing_digest();
     rot_tx.signers[0].signature =
-        Bytes::copy_from_slice(&carol_fn.sign(b"", rd.as_slice()).encode());
+        Bytes::copy_from_slice(&carol_fn.sign(AA_CRYPTO_NAMESPACE, rd.as_slice()).encode());
     rot_tx.signers[1].signature =
-        Bytes::copy_from_slice(&carol_ml.sign(b"", rd.as_slice()).encode());
+        Bytes::copy_from_slice(&carol_ml.sign(AA_CRYPTO_NAMESPACE, rd.as_slice()).encode());
 
-    // Tx 2 (IN THE VERY SAME BLOCK!): Carol IMMEDIATELY signs with her brand-new rotated `carol_fn2`
-    // + `carol_ml`! Proves intra-block key-blob creation works identically on proposer AND parallel
-    // Rayon BAL follower!
+    let b2_rot_txs = vec![(rot_tx.encode_2718(), carol)];
+    let b2_rot = execute_proposer_with_bal(
+        DEFAULT_CHAIN_ID,
+        &staking,
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        &db,
+        2,
+        B256::repeat_byte(0x02),
+        1_700_000_002,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &b2_rot_txs,
+        false,
+        decode_cw_tx,
+    )
+    .expect("block 2 rotateKey must execute");
+    assert!(b2_rot.receipts[0].status, "rotateKey succeeds");
+    let b2_rot_bal = decode_bal(&b2_rot.bal_bytes).unwrap();
+    let b2_rot_fol = execute_follower_parallel_bal(
+        DEFAULT_CHAIN_ID,
+        &staking,
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        &rayon,
+        Arc::new(db.clone()),
+        2,
+        B256::repeat_byte(0x02),
+        1_700_000_002,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &b2_rot_txs,
+        &b2_rot_bal,
+        b2_rot.bal_bytes.clone(),
+        b2_rot.bal_hash,
+        decode_cw_tx,
+    )
+    .expect("Rayon parallel BAL follower matches rotateKey block");
+    assert_eq!(b2_rot_fol.diff, b2_rot.diff);
+    db.apply_diff(&b2_rot.diff);
+
+    // ---- BLOCK 3: Spend with newly rotated `carol_fn2`, confused-deputy revert, addFunctionCallKey ----
     let mut post_rot_tx = TxAaNative {
         chain_id: DEFAULT_CHAIN_ID,
         sender: carol,
@@ -843,7 +939,7 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         nonce: 2,
         max_priority_fee_per_gas: 1_000_000_000,
         max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000,
-        gas_limit: 100_000,
+        gas_limit: 200_000,
         to: TxKind::Call(RECEIVER),
         value: U256::from(7_000u64),
         data: Bytes::new(),
@@ -863,11 +959,11 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
     };
     let prd = post_rot_tx.signing_digest();
     post_rot_tx.signers[0].signature =
-        Bytes::copy_from_slice(&carol_fn2.sign(b"", prd.as_slice()).encode());
+        Bytes::copy_from_slice(&carol_fn2.sign(AA_CRYPTO_NAMESPACE, prd.as_slice()).encode());
     post_rot_tx.signers[1].signature =
-        Bytes::copy_from_slice(&carol_ml.sign(b"", prd.as_slice()).encode());
+        Bytes::copy_from_slice(&carol_ml.sign(AA_CRYPTO_NAMESPACE, prd.as_slice()).encode());
 
-    // Tx 3: Confused-deputy depth-0 attack — Carol calls DEPUTY_CONTRACT which nested-CALLs
+    // Confused-deputy depth-0 attack — Carol calls DEPUTY_CONTRACT which nested-CALLs
     // `0x201.addFullAccessKey`! MUST REVERT AND MUST NOT LEAK KEY BLOB TO CodeQmdb!
     let leaked_key = ed25519::PrivateKey::from_seed(999);
     let leaked_pk = Bytes::copy_from_slice(&leaked_key.public_key().encode());
@@ -880,8 +976,11 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         TxAuthRole::FullAccess as u8,
         1,
     );
-    let leaked_pop_sig =
-        Bytes::copy_from_slice(&leaked_key.sign(b"", leaked_pop.as_slice()).encode());
+    let leaked_pop_sig = Bytes::copy_from_slice(
+        &leaked_key
+            .sign(AA_CRYPTO_NAMESPACE, leaked_pop.as_slice())
+            .encode(),
+    );
     let deputy_call = IAccountManager::addFullAccessKeyCall {
         keyType: KeyType::Ed25519 as u8,
         pubkey: leaked_pk,
@@ -899,7 +998,7 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         nonce: 3,
         max_priority_fee_per_gas: 1_000_000_000,
         max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000,
-        gas_limit: 300_000,
+        gas_limit: 500_000,
         to: TxKind::Call(DEPUTY_CONTRACT),
         value: U256::ZERO,
         data: Bytes::from(deputy_call),
@@ -919,79 +1018,10 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
     };
     let dd = deputy_tx.signing_digest();
     deputy_tx.signers[0].signature =
-        Bytes::copy_from_slice(&carol_fn2.sign(b"", dd.as_slice()).encode());
+        Bytes::copy_from_slice(&carol_fn2.sign(AA_CRYPTO_NAMESPACE, dd.as_slice()).encode());
     deputy_tx.signers[1].signature =
-        Bytes::copy_from_slice(&carol_ml.sign(b"", dd.as_slice()).encode());
+        Bytes::copy_from_slice(&carol_ml.sign(AA_CRYPTO_NAMESPACE, dd.as_slice()).encode());
 
-    let b1_txs = vec![
-        (boot_tx.encode_2718(), carol),
-        (rot_tx.encode_2718(), carol),
-        (post_rot_tx.encode_2718(), carol),
-        (deputy_tx.encode_2718(), carol),
-    ];
-
-    let b1 = execute_proposer_with_bal(
-        DEFAULT_CHAIN_ID,
-        &staking,
-        FeePolicy::Eip1559CoinbaseEndOfBlock,
-        &db,
-        1,
-        B256::repeat_byte(0x01),
-        1_700_000_001,
-        DEFAULT_BLOCK_GAS_LIMIT,
-        DEFAULT_BASE_FEE,
-        BENEFICIARY,
-        0,
-        &b1_txs,
-        false,
-        decode_cw_tx,
-    )
-    .expect("block 1 must execute");
-
-    assert!(
-        b1.receipts[0].status,
-        "BootstrapPq 2-of-2 activation succeeds"
-    );
-    assert!(b1.receipts[1].status, "intra-block rotateKey succeeds");
-    assert!(
-        b1.receipts[2].status,
-        "immediate same-block spend with newly rotated PQ key succeeds"
-    );
-    assert!(
-        !b1.receipts[3].status,
-        "confused-deputy nested CALL to 0x201 MUST revert"
-    );
-    assert!(
-        !b1.diff.code.iter().any(|c| c.hash == leaked_id),
-        "reverted frame MUST NOT leak key blob to CodeQmdb"
-    );
-
-    // Verify Rayon parallel BAL follower matches proposer bit-for-bit even with intra-block rotate!
-    let b1_bal = decode_bal(&b1.bal_bytes).unwrap();
-    let b1_fol = execute_follower_parallel_bal(
-        DEFAULT_CHAIN_ID,
-        &staking,
-        FeePolicy::Eip1559CoinbaseEndOfBlock,
-        &rayon,
-        Arc::new(db.clone()),
-        1,
-        B256::repeat_byte(0x01),
-        1_700_000_001,
-        DEFAULT_BLOCK_GAS_LIMIT,
-        DEFAULT_BASE_FEE,
-        BENEFICIARY,
-        0,
-        &b1_txs,
-        &b1_bal,
-        b1.bal_bytes.clone(),
-        b1.bal_hash,
-        decode_cw_tx,
-    )
-    .expect("Rayon parallel BAL follower must match intra-block rotateKey");
-    assert_eq!(b1_fol.diff, b1.diff);
-    db.apply_diff(&b1.diff);
-
-    // ---- BLOCK 2: Add PQ FunctionCall Session Key (slot 3) & Execute in 2D Nonce Lane ----
     let sfn_blob = encode_key_blob(KeyType::FnDsa512Draft, &sess_fn_pk).unwrap();
     let sfn_id = key_blob_id(&sfn_blob);
     let sfn_pop = pop_digest(
@@ -1001,7 +1031,11 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         TxAuthRole::FunctionCall as u8,
         0,
     );
-    let sfn_pop_sig = Bytes::copy_from_slice(&sess_fn.sign(b"", sfn_pop.as_slice()).encode());
+    let sfn_pop_sig = Bytes::copy_from_slice(
+        &sess_fn
+            .sign(AA_CRYPTO_NAMESPACE, sfn_pop.as_slice())
+            .encode(),
+    );
     let add_fc_call = IAccountManager::addFunctionCallKeyCall {
         keyType: KeyType::FnDsa512Draft as u8,
         pubkey: sess_fn_pk,
@@ -1021,7 +1055,7 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         nonce: 4,
         max_priority_fee_per_gas: 1_000_000_000,
         max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000,
-        gas_limit: 500_000,
+        gas_limit: 800_000,
         to: TxKind::Call(ACCOUNT_MANAGER_ADDRESS),
         value: U256::ZERO,
         data: Bytes::from(add_fc_call),
@@ -1041,11 +1075,67 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
     };
     let afd = add_fc_tx.signing_digest();
     add_fc_tx.signers[0].signature =
-        Bytes::copy_from_slice(&carol_fn2.sign(b"", afd.as_slice()).encode());
+        Bytes::copy_from_slice(&carol_fn2.sign(AA_CRYPTO_NAMESPACE, afd.as_slice()).encode());
     add_fc_tx.signers[1].signature =
-        Bytes::copy_from_slice(&carol_ml.sign(b"", afd.as_slice()).encode());
+        Bytes::copy_from_slice(&carol_ml.sign(AA_CRYPTO_NAMESPACE, afd.as_slice()).encode());
 
-    // Immediately use slot 3 (`nonce_key = 3, nonce = 0`) to call GAME_CONTRACT with GAME_SELECTOR!
+    let b3_txs = vec![
+        (post_rot_tx.encode_2718(), carol),
+        (deputy_tx.encode_2718(), carol),
+        (add_fc_tx.encode_2718(), carol),
+    ];
+    let b3 = execute_proposer_with_bal(
+        DEFAULT_CHAIN_ID,
+        &staking,
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        &db,
+        3,
+        B256::repeat_byte(0x03),
+        1_700_000_003,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &b3_txs,
+        false,
+        decode_cw_tx,
+    )
+    .expect("block 3 executes");
+    assert!(b3.receipts[0].status, "rotated key spend succeeds");
+    assert!(
+        !b3.receipts[1].status,
+        "confused-deputy nested CALL to 0x201 MUST revert"
+    );
+    assert!(
+        !b3.diff.code.iter().any(|c| c.hash == leaked_id),
+        "reverted frame MUST NOT leak key blob to CodeQmdb"
+    );
+    assert!(b3.receipts[2].status, "addFunctionCallKey succeeds");
+    let b3_bal = decode_bal(&b3.bal_bytes).unwrap();
+    let b3_fol = execute_follower_parallel_bal(
+        DEFAULT_CHAIN_ID,
+        &staking,
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        &rayon,
+        Arc::new(db.clone()),
+        3,
+        B256::repeat_byte(0x03),
+        1_700_000_003,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &b3_txs,
+        &b3_bal,
+        b3.bal_bytes.clone(),
+        b3.bal_hash,
+        decode_cw_tx,
+    )
+    .expect("Rayon parallel BAL follower matches block 3");
+    assert_eq!(b3_fol.diff, b3.diff);
+    db.apply_diff(&b3.diff);
+
+    // ---- BLOCK 4: Execute PQ FunctionCall Session Key in 2D Nonce Lane ----
     let mut sess_tx = TxAaNative {
         chain_id: DEFAULT_CHAIN_ID,
         sender: carol,
@@ -1054,7 +1144,7 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         nonce: 0,
         max_priority_fee_per_gas: 1_000_000_000,
         max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000,
-        gas_limit: 120_000,
+        gas_limit: 200_000,
         to: TxKind::Call(GAME_CONTRACT),
         value: U256::ZERO,
         data: Bytes::copy_from_slice(&GAME_SELECTOR),
@@ -1068,37 +1158,31 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
     };
     let sd = sess_tx.signing_digest();
     sess_tx.signers[0].signature =
-        Bytes::copy_from_slice(&sess_fn.sign(b"", sd.as_slice()).encode());
+        Bytes::copy_from_slice(&sess_fn.sign(AA_CRYPTO_NAMESPACE, sd.as_slice()).encode());
 
-    // Also prove classical Ed25519 FunctionCall key on a FROZEN account is rejected when trying
-    // to execute (even if registered), keeping PQ-only freeze watertight!
     let _ = sess_ed_pk;
 
-    let b2_txs = vec![
-        (add_fc_tx.encode_2718(), carol),
-        (sess_tx.encode_2718(), carol),
-    ];
-    let b2 = execute_proposer_with_bal(
+    let b4_txs = vec![(sess_tx.encode_2718(), carol)];
+    let b4 = execute_proposer_with_bal(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
         &db,
-        2,
-        B256::repeat_byte(0x02),
-        1_700_000_002,
+        4,
+        B256::repeat_byte(0x04),
+        1_700_000_004,
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
         0,
-        &b2_txs,
+        &b4_txs,
         false,
         decode_cw_tx,
     )
-    .expect("block 2 session key execution succeeds");
+    .expect("block 4 session key execution succeeds");
 
-    assert!(b2.receipts[0].status, "addFunctionCallKey succeeds");
-    assert!(b2.receipts[1].status, "2D FunctionCall session tx succeeds");
-    let game_val = b2
+    assert!(b4.receipts[0].status, "2D FunctionCall session tx succeeds");
+    let game_val = b4
         .diff
         .storage
         .iter()
@@ -1107,7 +1191,7 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         .value;
     assert_eq!(game_val, U256::from(1u64));
     // Invariant: `0x201.balance == 0` ALWAYS (storage-only escrow)!
-    let am_bal = b2
+    let am_bal = b4
         .diff
         .accounts
         .iter()
@@ -1125,8 +1209,16 @@ fn native_pq_verify_precompiles_tx_auth_and_eip1271() {
     let mldsa_pk = Bytes::copy_from_slice(&mldsa.public_key().encode());
 
     let msg_hash = keccak256(b"hello post-quantum ethereum");
-    let fndsa_sig = Bytes::copy_from_slice(&fndsa.sign(b"", msg_hash.as_slice()).encode());
-    let mldsa_sig = Bytes::copy_from_slice(&mldsa.sign(b"", msg_hash.as_slice()).encode());
+    let fndsa_sig = Bytes::copy_from_slice(
+        &fndsa
+            .sign(AA_CRYPTO_NAMESPACE, msg_hash.as_slice())
+            .encode(),
+    );
+    let mldsa_sig = Bytes::copy_from_slice(
+        &mldsa
+            .sign(AA_CRYPTO_NAMESPACE, msg_hash.as_slice())
+            .encode(),
+    );
 
     // Build precompile probe inputs: `target_2bytes || pk_len (u16 BE) || pk || msg_hash (32B) || sig`.
     let build_probe_input = |addr: Address, pk: &Bytes, sig: &Bytes| -> Bytes {
@@ -1208,7 +1300,8 @@ fn native_pq_verify_precompiles_tx_auth_and_eip1271() {
         }],
     };
     let d1 = tx1.signing_digest();
-    tx1.signers[0].signature = Bytes::copy_from_slice(&fndsa.sign(b"", d1.as_slice()).encode());
+    tx1.signers[0].signature =
+        Bytes::copy_from_slice(&fndsa.sign(AA_CRYPTO_NAMESPACE, d1.as_slice()).encode());
     let res1 = evm
         .transact(&Recovered::new_unchecked(
             CwTxEnvelope::AaNative(tx1),
@@ -1217,6 +1310,13 @@ fn native_pq_verify_precompiles_tx_auth_and_eip1271() {
         .unwrap()
         .commit();
     assert!(res1.is_success());
+    // Commit block 1's new `CodeQmdb` key blobs before block 2 transactions use them!
+    for (key_id, blob) in &res1.ext.new_key_blobs {
+        evm.overlay_db_mut()
+            .cache
+            .contracts
+            .insert(*key_id, evm2::bytecode::Bytecode::new_legacy(blob.clone()));
+    }
     let slot0 = evm
         .state_mut()
         .storage_slot(&PRECOMPILE_PROBE, U256::ZERO)
@@ -1246,7 +1346,8 @@ fn native_pq_verify_precompiles_tx_auth_and_eip1271() {
         }],
     };
     let d2 = tx2.signing_digest();
-    tx2.signers[0].signature = Bytes::copy_from_slice(&fndsa.sign(b"", d2.as_slice()).encode());
+    tx2.signers[0].signature =
+        Bytes::copy_from_slice(&fndsa.sign(AA_CRYPTO_NAMESPACE, d2.as_slice()).encode());
     let res2 = evm
         .transact(&Recovered::new_unchecked(
             CwTxEnvelope::AaNative(tx2),
@@ -1267,7 +1368,11 @@ fn native_pq_verify_precompiles_tx_auth_and_eip1271() {
     let eip_digest = eip1271_digest(DEFAULT_CHAIN_ID, sender, app_hash);
     let mut eip_sig = Vec::new();
     eip_sig.extend_from_slice(&1u16.to_be_bytes());
-    eip_sig.extend_from_slice(&fndsa.sign(b"", eip_digest.as_slice()).encode());
+    eip_sig.extend_from_slice(
+        &fndsa
+            .sign(AA_CRYPTO_NAMESPACE, eip_digest.as_slice())
+            .encode(),
+    );
     let is_valid_call = IAccountManager::isValidSignatureCall {
         account: sender,
         hash: app_hash,
@@ -1295,7 +1400,8 @@ fn native_pq_verify_precompiles_tx_auth_and_eip1271() {
         }],
     };
     let d3 = tx3.signing_digest();
-    tx3.signers[0].signature = Bytes::copy_from_slice(&fndsa.sign(b"", d3.as_slice()).encode());
+    tx3.signers[0].signature =
+        Bytes::copy_from_slice(&fndsa.sign(AA_CRYPTO_NAMESPACE, d3.as_slice()).encode());
     let res3 = evm
         .transact(&Recovered::new_unchecked(
             CwTxEnvelope::AaNative(tx3),
@@ -1344,8 +1450,11 @@ fn four_validator_consensus_finalizes_pq_from_block_0_0x7a_transactions() {
         }],
     };
     let digest = tx.signing_digest();
-    tx.signers[0].signature =
-        Bytes::copy_from_slice(&carol_fn.sign(b"", digest.as_slice()).encode());
+    tx.signers[0].signature = Bytes::copy_from_slice(
+        &carol_fn
+            .sign(AA_CRYPTO_NAMESPACE, digest.as_slice())
+            .encode(),
+    );
     let raw_tx = tx.encode_2718();
 
     let cfg = deterministic::Config::default().with_seed(9001);

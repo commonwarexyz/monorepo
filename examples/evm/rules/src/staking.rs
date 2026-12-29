@@ -90,15 +90,10 @@ pub trait StakingPolicy<P: PublicKey>: Clone + Send + Sync + 'static {
         state: &R,
     ) -> impl Future<Output = Result<Set<P>, PolicyError>> + Send;
 
-    /// Optional end-of-block execution hook running inside deterministic block execution
-    /// (distinct from `glue::stateful::Application::finalized`).
-    fn on_block_end(
-        &self,
-        _epoch: u64,
-        _height: u64,
-        _evm: &mut Evm<'_, CwEvmTypes>,
-    ) -> Result<(), PolicyError> {
-        Ok(())
+    /// Optional end-of-block [`evm2::evm::SystemTx`] executed deterministically at EIP-7928 BAL
+    /// index `N + 1` on both proposer and parallel followers and committed to both state and BAL.
+    fn on_block_end_system_tx(&self, _epoch: u64, _height: u64) -> Option<evm2::evm::SystemTx> {
+        None
     }
 }
 
@@ -204,7 +199,15 @@ fn decode_key_words(len: usize, words: &[U256]) -> Vec<u8> {
     out
 }
 
-fn read_slot(evm: &mut Evm<'_, CwEvmTypes>, slot: U256) -> Result<U256, PrecompileError> {
+const COLD_SLOAD_GAS: u64 = 2_100;
+const SSTORE_SET_GAS: u64 = 20_000;
+
+fn read_slot(
+    evm: &mut Evm<'_, CwEvmTypes>,
+    gas: &mut GasTracker,
+    slot: U256,
+) -> Result<U256, PrecompileError> {
+    gas.spend(COLD_SLOAD_GAS)?;
     Ok(evm
         .state_mut()
         .storage_slot(&VALIDATOR_PRECOMPILE_ADDRESS, slot)?
@@ -213,9 +216,11 @@ fn read_slot(evm: &mut Evm<'_, CwEvmTypes>, slot: U256) -> Result<U256, Precompi
 
 fn write_slot(
     evm: &mut Evm<'_, CwEvmTypes>,
+    gas: &mut GasTracker,
     slot: U256,
     value: U256,
 ) -> Result<(), PrecompileError> {
+    gas.spend(SSTORE_SET_GAS)?;
     evm.state_mut()
         .storage_slot(&VALIDATOR_PRECOMPILE_ADDRESS, slot)?
         .set(value);
@@ -224,16 +229,17 @@ fn write_slot(
 
 fn read_all_keys(
     evm: &mut Evm<'_, CwEvmTypes>,
+    gas: &mut GasTracker,
     base: u64,
     count: usize,
 ) -> Result<Vec<Vec<u8>>, PrecompileError> {
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        let len = read_slot(evm, key_word_slot(base, i, 0))?.to::<usize>();
+        let len = read_slot(evm, gas, key_word_slot(base, i, 0))?.to::<usize>();
         let word_count = len.div_ceil(32);
         let mut words = Vec::with_capacity(word_count);
         for w in 0..word_count {
-            words.push(read_slot(evm, key_word_slot(base, i, w + 1))?);
+            words.push(read_slot(evm, gas, key_word_slot(base, i, w + 1))?);
         }
         out.push(decode_key_words(len, &words));
     }
@@ -242,6 +248,7 @@ fn read_all_keys(
 
 fn write_all_keys(
     evm: &mut Evm<'_, CwEvmTypes>,
+    gas: &mut GasTracker,
     base: u64,
     old_count: usize,
     keys: &[Vec<u8>],
@@ -250,7 +257,7 @@ fn write_all_keys(
         let words = encode_key_words(key)
             .map_err(|_| PrecompileError::Revert(Bytes::from_static(b"invalid key")))?;
         let old_len = if i < old_count {
-            read_slot(evm, key_word_slot(base, i, 0))?.to::<usize>()
+            read_slot(evm, gas, key_word_slot(base, i, 0))?.to::<usize>()
         } else {
             0
         };
@@ -260,54 +267,59 @@ fn write_all_keys(
             1 + old_len.div_ceil(32)
         };
         for (w, word) in words.iter().enumerate() {
-            write_slot(evm, key_word_slot(base, i, w), *word)?;
+            write_slot(evm, gas, key_word_slot(base, i, w), *word)?;
         }
         for w in words.len()..old_words {
-            write_slot(evm, key_word_slot(base, i, w), U256::ZERO)?;
+            write_slot(evm, gas, key_word_slot(base, i, w), U256::ZERO)?;
         }
     }
     for i in keys.len()..old_count {
-        let old_len = read_slot(evm, key_word_slot(base, i, 0))?.to::<usize>();
+        let old_len = read_slot(evm, gas, key_word_slot(base, i, 0))?.to::<usize>();
         let old_words = if old_len == 0 {
             0
         } else {
             1 + old_len.div_ceil(32)
         };
         for w in 0..old_words {
-            write_slot(evm, key_word_slot(base, i, w), U256::ZERO)?;
+            write_slot(evm, gas, key_word_slot(base, i, w), U256::ZERO)?;
         }
     }
     Ok(())
 }
 
-fn snapshot_before_epoch_mutation(evm: &mut Evm<'_, CwEvmTypes>) -> Result<(), PrecompileError> {
+fn snapshot_before_epoch_mutation(
+    evm: &mut Evm<'_, CwEvmTypes>,
+    gas: &mut GasTracker,
+) -> Result<(), PrecompileError> {
     let epoch_tag = U256::from(evm.block().ext.saturating_add(1));
-    let last_tag = read_slot(evm, SLOT_MODIFIED_EPOCH_TAG)?;
+    let last_tag = read_slot(evm, gas, SLOT_MODIFIED_EPOCH_TAG)?;
     if last_tag == epoch_tag {
         return Ok(());
     }
-    let count = read_slot(evm, SLOT_COUNT)?.to::<usize>();
-    let prev_count = read_slot(evm, SLOT_PREV_COUNT)?.to::<usize>();
-    let current_keys = read_all_keys(evm, CURRENT_KEYS_BASE, count)?;
-    write_all_keys(evm, PREV_KEYS_BASE, prev_count, &current_keys)?;
-    write_slot(evm, SLOT_PREV_COUNT, U256::from(count))?;
-    write_slot(evm, SLOT_MODIFIED_EPOCH_TAG, epoch_tag)?;
+    let count = read_slot(evm, gas, SLOT_COUNT)?.to::<usize>();
+    let prev_count = read_slot(evm, gas, SLOT_PREV_COUNT)?.to::<usize>();
+    let current_keys = read_all_keys(evm, gas, CURRENT_KEYS_BASE, count)?;
+    write_all_keys(evm, gas, PREV_KEYS_BASE, prev_count, &current_keys)?;
+    write_slot(evm, gas, SLOT_PREV_COUNT, U256::from(count))?;
+    write_slot(evm, gas, SLOT_MODIFIED_EPOCH_TAG, epoch_tag)?;
     Ok(())
 }
 
 fn require_admin_and_mutable(
     evm: &mut Evm<'_, CwEvmTypes>,
     message: &Message<CwEvmTypes>,
+    gas: &mut GasTracker,
 ) -> Result<(), PrecompileError> {
     if message.is_static()
         || message.kind != MessageKind::Call
         || message.destination != VALIDATOR_PRECOMPILE_ADDRESS
+        || !message.value.is_zero()
     {
         return Err(PrecompileError::Revert(Bytes::from_static(
-            b"validator manager: direct mutable call required",
+            b"validator manager: direct zero-value mutable call required",
         )));
     }
-    let admin_word = read_slot(evm, SLOT_ADMIN)?;
+    let admin_word = read_slot(evm, gas, SLOT_ADMIN)?;
     let admin = Address::from_word(admin_word.into());
     if message.caller != admin {
         return Err(PrecompileError::Revert(Bytes::from_static(
@@ -333,13 +345,13 @@ fn validator_manager_precompile<P: PublicKey>(
 
     match selector {
         IValidatorManager::getAdminCall::SELECTOR => {
-            let admin = Address::from_word(read_slot(evm, SLOT_ADMIN)?.into());
+            let admin = Address::from_word(read_slot(evm, gas, SLOT_ADMIN)?.into());
             Ok(PrecompileOutput::new(Bytes::from(
                 IValidatorManager::getAdminCall::abi_encode_returns(&admin),
             )))
         }
         IValidatorManager::getValidatorCountCall::SELECTOR => {
-            let count = read_slot(evm, SLOT_COUNT)?;
+            let count = read_slot(evm, gas, SLOT_COUNT)?;
             Ok(PrecompileOutput::new(Bytes::from(
                 IValidatorManager::getValidatorCountCall::abi_encode_returns(&count),
             )))
@@ -347,19 +359,20 @@ fn validator_manager_precompile<P: PublicKey>(
         IValidatorManager::getValidatorCall::SELECTOR => {
             let call = IValidatorManager::getValidatorCall::abi_decode(&input)
                 .map_err(|_| PrecompileError::Revert(Bytes::from_static(b"invalid abi")))?;
-            let count = read_slot(evm, SLOT_COUNT)?.to::<usize>();
+            let count = read_slot(evm, gas, SLOT_COUNT)?.to::<usize>();
             let idx = call.index.to::<usize>();
             if idx >= count {
                 return Err(PrecompileError::Revert(Bytes::from_static(
                     b"validator index out of bounds",
                 )));
             }
-            let len = read_slot(evm, key_word_slot(CURRENT_KEYS_BASE, idx, 0))?.to::<usize>();
+            let len = read_slot(evm, gas, key_word_slot(CURRENT_KEYS_BASE, idx, 0))?.to::<usize>();
             let word_count = len.div_ceil(32);
             let mut words = Vec::with_capacity(word_count);
             for w in 0..word_count {
                 words.push(read_slot(
                     evm,
+                    gas,
                     key_word_slot(CURRENT_KEYS_BASE, idx, w + 1),
                 )?);
             }
@@ -369,8 +382,8 @@ fn validator_manager_precompile<P: PublicKey>(
             )))
         }
         IValidatorManager::getValidatorsCall::SELECTOR => {
-            let count = read_slot(evm, SLOT_COUNT)?.to::<usize>();
-            let keys: Vec<Bytes> = read_all_keys(evm, CURRENT_KEYS_BASE, count)?
+            let count = read_slot(evm, gas, SLOT_COUNT)?.to::<usize>();
+            let keys: Vec<Bytes> = read_all_keys(evm, gas, CURRENT_KEYS_BASE, count)?
                 .into_iter()
                 .map(Bytes::from)
                 .collect();
@@ -381,15 +394,15 @@ fn validator_manager_precompile<P: PublicKey>(
         IValidatorManager::isValidatorCall::SELECTOR => {
             let call = IValidatorManager::isValidatorCall::abi_decode(&input)
                 .map_err(|_| PrecompileError::Revert(Bytes::from_static(b"invalid abi")))?;
-            let count = read_slot(evm, SLOT_COUNT)?.to::<usize>();
-            let keys = read_all_keys(evm, CURRENT_KEYS_BASE, count)?;
+            let count = read_slot(evm, gas, SLOT_COUNT)?.to::<usize>();
+            let keys = read_all_keys(evm, gas, CURRENT_KEYS_BASE, count)?;
             let found = keys.iter().any(|k| k.as_slice() == call.pubkey.as_ref());
             Ok(PrecompileOutput::new(Bytes::from(
                 IValidatorManager::isValidatorCall::abi_encode_returns(&found),
             )))
         }
         IValidatorManager::setAdminCall::SELECTOR => {
-            require_admin_and_mutable(evm, message)?;
+            require_admin_and_mutable(evm, message, gas)?;
             let call = IValidatorManager::setAdminCall::abi_decode(&input)
                 .map_err(|_| PrecompileError::Revert(Bytes::from_static(b"invalid abi")))?;
             if call.newAdmin == Address::ZERO {
@@ -397,47 +410,46 @@ fn validator_manager_precompile<P: PublicKey>(
                     b"validator manager: zero admin",
                 )));
             }
-            gas.spend(5_000)?;
             write_slot(
                 evm,
+                gas,
                 SLOT_ADMIN,
                 U256::from_be_bytes(call.newAdmin.into_word().0),
             )?;
             Ok(PrecompileOutput::new(Bytes::new()))
         }
         IValidatorManager::addValidatorCall::SELECTOR => {
-            require_admin_and_mutable(evm, message)?;
+            require_admin_and_mutable(evm, message, gas)?;
             let call = IValidatorManager::addValidatorCall::abi_decode(&input)
                 .map_err(|_| PrecompileError::Revert(Bytes::from_static(b"invalid abi")))?;
             let parsed = P::decode(Copying(call.pubkey.as_ref())).map_err(|_| {
                 PrecompileError::Revert(Bytes::from_static(b"validator manager: invalid pubkey"))
             })?;
             let canonical = parsed.encode().to_vec();
-            let count = read_slot(evm, SLOT_COUNT)?.to::<usize>();
+            let count = read_slot(evm, gas, SLOT_COUNT)?.to::<usize>();
             if count >= MAX_VALIDATORS {
                 return Err(PrecompileError::Revert(Bytes::from_static(
                     b"validator manager: max validators reached",
                 )));
             }
-            let mut keys = read_all_keys(evm, CURRENT_KEYS_BASE, count)?;
+            let mut keys = read_all_keys(evm, gas, CURRENT_KEYS_BASE, count)?;
             if keys.iter().any(|k| k == &canonical) {
                 return Err(PrecompileError::Revert(Bytes::from_static(
                     b"validator manager: duplicate validator",
                 )));
             }
-            gas.spend(25_000)?;
-            snapshot_before_epoch_mutation(evm)?;
+            snapshot_before_epoch_mutation(evm, gas)?;
             keys.push(canonical);
-            write_all_keys(evm, CURRENT_KEYS_BASE, count, &keys)?;
-            write_slot(evm, SLOT_COUNT, U256::from(keys.len()))?;
+            write_all_keys(evm, gas, CURRENT_KEYS_BASE, count, &keys)?;
+            write_slot(evm, gas, SLOT_COUNT, U256::from(keys.len()))?;
             Ok(PrecompileOutput::new(Bytes::new()))
         }
         IValidatorManager::removeValidatorCall::SELECTOR => {
-            require_admin_and_mutable(evm, message)?;
+            require_admin_and_mutable(evm, message, gas)?;
             let call = IValidatorManager::removeValidatorCall::abi_decode(&input)
                 .map_err(|_| PrecompileError::Revert(Bytes::from_static(b"invalid abi")))?;
-            let count = read_slot(evm, SLOT_COUNT)?.to::<usize>();
-            let mut keys = read_all_keys(evm, CURRENT_KEYS_BASE, count)?;
+            let count = read_slot(evm, gas, SLOT_COUNT)?.to::<usize>();
+            let mut keys = read_all_keys(evm, gas, CURRENT_KEYS_BASE, count)?;
             let Some(pos) = keys
                 .iter()
                 .position(|k| k.as_slice() == call.pubkey.as_ref())
@@ -451,15 +463,14 @@ fn validator_manager_precompile<P: PublicKey>(
                     b"validator manager: cannot remove last validator",
                 )));
             }
-            gas.spend(25_000)?;
-            snapshot_before_epoch_mutation(evm)?;
+            snapshot_before_epoch_mutation(evm, gas)?;
             keys.remove(pos);
-            write_all_keys(evm, CURRENT_KEYS_BASE, count, &keys)?;
-            write_slot(evm, SLOT_COUNT, U256::from(keys.len()))?;
+            write_all_keys(evm, gas, CURRENT_KEYS_BASE, count, &keys)?;
+            write_slot(evm, gas, SLOT_COUNT, U256::from(keys.len()))?;
             Ok(PrecompileOutput::new(Bytes::new()))
         }
         IValidatorManager::setValidatorsCall::SELECTOR => {
-            require_admin_and_mutable(evm, message)?;
+            require_admin_and_mutable(evm, message, gas)?;
             let call = IValidatorManager::setValidatorsCall::abi_decode(&input)
                 .map_err(|_| PrecompileError::Revert(Bytes::from_static(b"invalid abi")))?;
             if call.pubkeys.is_empty() || call.pubkeys.len() > MAX_VALIDATORS {
@@ -482,11 +493,10 @@ fn validator_manager_precompile<P: PublicKey>(
                 }
                 next_keys.push(canonical);
             }
-            gas.spend(25_000 + (next_keys.len() as u64) * 5_000)?;
-            let count = read_slot(evm, SLOT_COUNT)?.to::<usize>();
-            snapshot_before_epoch_mutation(evm)?;
-            write_all_keys(evm, CURRENT_KEYS_BASE, count, &next_keys)?;
-            write_slot(evm, SLOT_COUNT, U256::from(next_keys.len()))?;
+            let count = read_slot(evm, gas, SLOT_COUNT)?.to::<usize>();
+            snapshot_before_epoch_mutation(evm, gas)?;
+            write_all_keys(evm, gas, CURRENT_KEYS_BASE, count, &next_keys)?;
+            write_slot(evm, gas, SLOT_COUNT, U256::from(next_keys.len()))?;
             Ok(PrecompileOutput::new(Bytes::new()))
         }
         _ => Err(PrecompileError::Revert(Bytes::from_static(
