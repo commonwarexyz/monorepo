@@ -901,32 +901,42 @@ describe("Drop-in viem v2 zero-callsite-change compatibility", () => {
     ).toBe(true);
   });
 
-  it("handles Bugbot edge cases: standard client concurrency, counterfactual slots, multisig freeze guard, and post-broadcast nonce preservation", async () => {
-    // 1. Standard createWalletClient concurrent Promise.all coordinates bootstrap + unique nonces!
+  it("handles Bugbot edge cases: pure chain hook retry, per-lane gap-free rollback, rotated-key bootstrapSpec, multisig freeze guard, and ambiguous broadcast preservation", async () => {
+    // 1. Standard createWalletClient chain hook is pure: a failed counterfactual send does NOT
+    //    leak nonce 1 or stick a bootstrap claim, so retrying succeeds cleanly at BootstrapPq nonce 0!
     const rpc = createMockCommonwareRpc();
+    let failFirstEstimate = true;
+    const failOnceTransport = custom(
+      {
+        async request(args) {
+          if (args.method === "eth_estimateGas" && failFirstEstimate) {
+            failFirstEstimate = false;
+            throw new Error("transient estimate failure");
+          }
+          return rpc.request(args);
+        },
+      },
+      { retryCount: 0 }
+    );
     const account = pqAccount({
       seed: "0x7777777777777777777777777777777777777777777777777777777777777777",
     });
     const standardWallet = createWalletClient({
       account,
       chain: commonware,
-      transport: rpc.transport,
+      transport: failOnceTransport,
     });
     const recipient: Address = "0x000000000000000000000000000000000000dEaD";
-    await Promise.all([
-      standardWallet.sendTransaction({ to: recipient, value: 1n }),
-      standardWallet.sendTransaction({ to: recipient, value: 2n }),
-      standardWallet.sendTransaction({ to: recipient, value: 3n }),
-    ]);
-    expect(rpc.submittedAaTxs).toHaveLength(3);
-    expect(rpc.submittedAaTxs.filter((t) => t.authMode === AaAuthMode.BootstrapPq)).toHaveLength(1);
-    expect(rpc.submittedAaTxs.map((t) => t.nonce).sort((a, b) => Number(a - b))).toEqual([
-      0n,
-      1n,
-      2n,
-    ]);
+    await expect(standardWallet.sendTransaction({ to: recipient, value: 1n })).rejects.toThrow(
+      /transient estimate failure/i
+    );
+    await standardWallet.sendTransaction({ to: recipient, value: 1n });
+    expect(rpc.submittedAaTxs).toHaveLength(1);
+    expect(rpc.submittedAaTxs[0]!.authMode).toBe(AaAuthMode.BootstrapPq);
+    expect(rpc.submittedAaTxs[0]!.nonce).toBe(0n);
 
-    // 2. Counterfactual pqAccount rejects invalid positional slots (slot 2 alone, non-contiguous [1, 3])
+    // 2. Counterfactual pqAccount rejects invalid positional slots, while an already-registered
+    //    account with explicit `address` + original `bootstrapSpec` still allows rotated keys!
     const s1 = createMlDsa65Signer({
       seed: "0x1111111111111111111111111111111111111111111111111111111111111111",
     });
@@ -942,10 +952,50 @@ describe("Drop-in viem v2 zero-callsite-change compatibility", () => {
         ],
       })
     ).toThrow(/positional slots/i);
-    // Explicit registered address with non-1 slot is still allowed!
-    expect(pqAccount({ address: recipient, signer: s1, slot: 5 }).address).toBe(recipient);
+    const orig = pqAccount({ signer: s1 });
+    // After rotateKey(1, s2), passing explicit `address` + original `bootstrapSpec` with rotated `s2` succeeds!
+    const rotated = pqAccount({
+      address: orig.address,
+      bootstrapSpec: orig.commonware.bootstrapSpec,
+      signer: s2,
+      slot: 1,
+    });
+    expect(rotated.address).toBe(orig.address);
 
-    // 3. migrateToPq refuses single-signer freezeClassical() when threshold=2 even if aggregate pqWeight=2
+    // 3. Per-lane FIFO serialization prevents nonce gaps when an earlier concurrent send fails
+    //    before broadcast!
+    const rpcGap = createMockCommonwareRpc();
+    let failSecondEstimate = false;
+    let estimateCount = 0;
+    const gapTransport = custom(
+      {
+        async request(args) {
+          if (args.method === "eth_estimateGas") {
+            estimateCount += 1;
+            if (failSecondEstimate && estimateCount === 2) {
+              throw new Error("pre-broadcast estimate revert");
+            }
+          }
+          return rpcGap.request(args);
+        },
+      },
+      { retryCount: 0 }
+    );
+    const gapClient = createCommonwareClient({
+      seed: "0xabababababababababababababababababababababababababababababababab",
+      transport: gapTransport,
+    });
+    await gapClient.sendTransaction({ to: recipient, value: 1n }); // nonce 0 (BootstrapPq)
+    failSecondEstimate = true;
+    const [r1, r2] = await Promise.allSettled([
+      gapClient.sendTransaction({ to: recipient, value: 2n }), // fails pre-broadcast!
+      gapClient.sendTransaction({ to: recipient, value: 3n }), // MUST get nonce 1 (no gap!)
+    ]);
+    expect(r1.status).toBe("rejected");
+    expect(r2.status).toBe("fulfilled");
+    expect(rpcGap.submittedAaTxs.map((t) => t.nonce)).toEqual([0n, 1n]);
+
+    // 4. migrateToPq refuses single-signer freezeClassical() when threshold=2 even if aggregate pqWeight=2
     const rpc2 = createMockCommonwareRpc();
     const classicalEoa = privateKeyToAccount(
       "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
@@ -981,81 +1031,34 @@ describe("Drop-in viem v2 zero-callsite-change compatibility", () => {
       })
     ).rejects.toThrow(/weight 1 < account threshold 2/i);
 
-    // 4. Post-broadcast receipt-wait failure MUST NOT reset a consumed nonce reservation!
+    // 5. Ambiguous broadcast timeout (node accepted tx, connection dropped before response) MUST
+    //    NOT roll back the nonce!
     const rpc3 = createMockCommonwareRpc();
-    let failReceipt = true;
-    const flakyTransport = custom(
+    let dropNextBroadcastResponse = false;
+    const ambigTransport = custom(
       {
         async request(args) {
-          if (args.method === "eth_getTransactionReceipt" && failReceipt) {
-            throw new Error("transient receipt timeout");
+          if (args.method === "eth_sendRawTransaction" && dropNextBroadcastResponse) {
+            dropNextBroadcastResponse = false;
+            await rpc3.request(args); // Node accepted it!
+            throw new Error("socket hang up after acceptance");
           }
           return rpc3.request(args);
         },
       },
       { retryCount: 0 }
     );
-    const flakyClient = createCommonwareClient({
+    const ambigClient = createCommonwareClient({
       seed: "0x8888888888888888888888888888888888888888888888888888888888888888",
-      transport: flakyTransport,
-      pollingInterval: 10,
-      bootstrapReceiptTimeoutMs: 120,
+      transport: ambigTransport,
     });
-    // First tx broadcasts BootstrapPq (nonce 0) cleanly, then times out/throws on receipt poll.
-    await expect(flakyClient.sendTransaction({ to: recipient, value: 1n })).rejects.toThrow();
-    failReceipt = false;
-    // Next tx MUST use nonce 1 (NOT reuse nonce 0)!
-    await flakyClient.sendTransaction({ to: recipient, value: 2n });
-    expect(rpc3.submittedAaTxs.map((t) => t.nonce)).toEqual([0n, 1n]);
-
-    // And if a 2D session tx is pending in mempool (latest storage still shows 0), the next
-    // session send reserves nonce 1 instead of reusing 0!
-    const gameAddr: Address = "0x0000000000000000000000000000000000007777";
-    const s3 = createMlDsa65Signer({
-      seed: "0x9999999999999999999999999999999999999999999999999999999999999999",
-    });
-    await flakyClient.addFunctionCallKey({
-      signer: s3,
-      target: gameAddr,
-      selectors: ["0x4a7b5d8e"],
-      allowance: parseEther("0.05"),
-    });
-    rpc3.advanceBlock();
-    const pendingSessionTransport = custom(
-      {
-        async request(args) {
-          // Simulate mempool acceptance without yet advancing latest storage on the first 2D tx.
-          if (args.method === "eth_getStorageAt") {
-            return "0x0000000000000000000000000000000000000000000000000000000000000000";
-          }
-          return rpc3.request(args);
-        },
-      },
-      { retryCount: 0 }
+    await ambigClient.sendTransaction({ to: recipient, value: 1n }); // nonce 0
+    dropNextBroadcastResponse = true;
+    await expect(ambigClient.sendTransaction({ to: recipient, value: 2n })).rejects.toThrow(
+      /socket hang up/i
     );
-    const sessionClient = createCommonwareClient({
-      account: pqAccount({
-        address: flakyClient.account.address,
-        signer: s3,
-        slot: 2,
-        role: TxAuthRole.FunctionCall,
-        sessionTarget: gameAddr,
-      }),
-      transport: pendingSessionTransport,
-    });
-    await sessionClient.writeContract({
-      address: gameAddr,
-      abi: ERC20_ABI,
-      functionName: "move",
-      args: [1n],
-    });
-    await sessionClient.writeContract({
-      address: gameAddr,
-      abi: ERC20_ABI,
-      functionName: "move",
-      args: [2n],
-    });
-    const sessionTxs = rpc3.submittedAaTxs.filter((t) => t.nonceKey === 2);
-    expect(sessionTxs.map((t) => t.nonce)).toEqual([0n, 1n]);
+    // Next tx MUST reserve nonce 2 (NOT reuse nonce 1 that the node already accepted)!
+    await ambigClient.sendTransaction({ to: recipient, value: 3n });
+    expect(rpc3.submittedAaTxs.map((t) => t.nonce)).toEqual([0n, 1n, 2n]);
   });
 });

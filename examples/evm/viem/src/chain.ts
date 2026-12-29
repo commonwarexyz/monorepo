@@ -24,12 +24,7 @@ import {
 } from "./constants.js";
 import { serializeAaTransaction, type TxAaNative } from "./codec.js";
 import { isPqLocalAccount } from "./account.js";
-import {
-  defaultLaneCoordinator,
-  prepareAaTransactionRequest,
-  readAccountConfig,
-  type RpcRequester,
-} from "./prepare.js";
+import { prepareAaTransactionRequest, readAccountConfig, type RpcRequester } from "./prepare.js";
 
 /** Options for customizing a Commonware EVM chain definition. */
 export interface DefineCommonwareChainOptions {
@@ -173,12 +168,15 @@ export function defineCommonwareChain(options: DefineCommonwareChainOptions = {}
         if (!isPqLocalAccount(candidateAccount)) {
           return undefined;
         }
+        // Chain-level preparation is intentionally pure & side-effect-free (does not mutate local
+        // nonce reservations or bootstrap claims without a post-broadcast rollback hook). For
+        // concurrent `Promise.all` sends and serialized first-tx bootstrap, use
+        // `createCommonwareClient()`.
         const prepared = await prepareAaTransactionRequest({
           client,
           account: candidateAccount,
           request: args as Record<string, unknown>,
-          coordinator: defaultLaneCoordinator,
-          reserveNonce: (args as Record<string, unknown>).nonce === undefined,
+          reserveNonce: false,
         });
         return {
           ...args,

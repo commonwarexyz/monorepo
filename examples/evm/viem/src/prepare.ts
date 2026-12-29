@@ -174,13 +174,14 @@ export async function read2dNonce(
 }
 
 /**
- * Coordinates per-`(chainId, address, nonceKey)` pending nonce reservations and serializes
- * concurrent first-transaction `BootstrapPq` activation so `Promise.all` sends only bootstrap once.
+ * Coordinates per-`(chainId, address, nonceKey)` serialized send lanes and exclusive first-tx
+ * `BootstrapPq` activation so concurrent `Promise.all` sends never double-bootstrap or create
+ * nonce gaps.
  */
 export class AaLaneCoordinator {
   private readonly nextNonce = new Map<string, bigint>();
+  private readonly laneTail = new Map<string, Promise<void>>();
   private readonly bootstrapLocks = new Map<string, Promise<void>>();
-  private readonly bootstrapReserved = new Set<string>();
 
   private laneKey(chainId: number, address: Address, nonceKey: number): string {
     return `${chainId}:${address.toLowerCase()}:${nonceKey}`;
@@ -188,6 +189,36 @@ export class AaLaneCoordinator {
 
   private accountKey(chainId: number, address: Address): string {
     return `${chainId}:${address.toLowerCase()}`;
+  }
+
+  /**
+   * Serializes `fn` on `(chainId, address, nonceKey)` in strict FIFO order while letting
+   * different accounts and different 2D `nonceKey` lanes run concurrently.
+   */
+  async withLaneLock<T>(
+    chainId: number,
+    address: Address,
+    nonceKey: number,
+    fn: () => Promise<T>
+  ): Promise<T> {
+    const key = this.laneKey(chainId, address, nonceKey);
+    const prev = this.laneTail.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const nextTail = prev.then(() => current);
+    this.laneTail.set(key, nextTail);
+
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.laneTail.get(key) === nextTail) {
+        this.laneTail.delete(key);
+      }
+    }
   }
 
   /** Reserves the next monotonic nonce for `(chainId, address, nonceKey)`, advancing past `chainNonce`. */
@@ -200,8 +231,8 @@ export class AaLaneCoordinator {
   }
 
   /**
-   * Rolls back a pre-broadcast reservation if no newer reservation has overtaken it.
-   * Never call after `eth_sendRawTransaction` has already accepted the transaction.
+   * Rolls back a pre-broadcast reservation when preparation or signing failed before touching the
+   * network. Never call after `eth_sendRawTransaction` has been invoked.
    */
   rollbackNonce(chainId: number, address: Address, nonceKey: number, reserved: bigint): void {
     const key = this.laneKey(chainId, address, nonceKey);
@@ -217,26 +248,6 @@ export class AaLaneCoordinator {
   /** Resets local reservation for a lane (e.g. explicit manual reconciliation). */
   resetLane(chainId: number, address: Address, nonceKey: number): void {
     this.nextNonce.delete(this.laneKey(chainId, address, nonceKey));
-  }
-
-  /** Attempts to claim the single in-flight `BootstrapPq` slot for `(chainId, address)`. */
-  tryClaimBootstrap(chainId: number, address: Address): boolean {
-    const key = this.accountKey(chainId, address);
-    if (this.bootstrapReserved.has(key)) {
-      return false;
-    }
-    this.bootstrapReserved.add(key);
-    return true;
-  }
-
-  /** Marks an in-flight `BootstrapPq` claim as finished/cleared. */
-  clearBootstrapClaim(chainId: number, address: Address): void {
-    this.bootstrapReserved.delete(this.accountKey(chainId, address));
-  }
-
-  /** Returns `true` if a `BootstrapPq` transaction has already been claimed for `(chainId, address)`. */
-  isBootstrapClaimed(chainId: number, address: Address): boolean {
-    return this.bootstrapReserved.has(this.accountKey(chainId, address));
   }
 
   /** Waits for any in-flight `BootstrapPq` activation on `(chainId, address)` to finish. */
@@ -265,7 +276,6 @@ export class AaLaneCoordinator {
       if (this.bootstrapLocks.get(key) === lockPromise) {
         this.bootstrapLocks.delete(key);
       }
-      this.bootstrapReserved.delete(key);
       release();
     };
   }
@@ -484,74 +494,18 @@ export async function prepareAaTransactionRequest(params: {
     }
   }
 
-  const waitForPendingBootstrap = async (): Promise<void> => {
-    if (!coordinator) {
-      return;
-    }
-    const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline) {
-      const cfg = await readAccountConfig(client as RpcRequester, account.address);
-      if (cfg.aaEnabled) {
-        coordinator.clearBootstrapClaim(chainId, account.address);
-        return;
-      }
-      await new Promise((r) => setTimeout(r, 15));
-    }
-    coordinator.clearBootstrapClaim(chainId, account.address);
-  };
-
   let authMode: AaAuthModeValue;
   if (typeof req.authMode === "number") {
     authMode = req.authMode as AaAuthModeValue;
   } else {
-    if (reserveNonce && coordinator && coordinator.isBootstrapClaimed(chainId, account.address)) {
-      await waitForPendingBootstrap();
-    }
     const resolved = await resolveAccountAuthMode(client as RpcRequester, account);
-    if (resolved.authMode === AaAuthMode.BootstrapPq && reserveNonce && coordinator) {
-      if (coordinator.tryClaimBootstrap(chainId, account.address)) {
-        authMode = AaAuthMode.BootstrapPq;
-      } else {
-        // Another concurrent caller won the bootstrap claim during our await; wait for activation.
-        await waitForPendingBootstrap();
-        const post = await resolveAccountAuthMode(client as RpcRequester, account);
-        authMode = post.authMode;
-      }
-    } else {
-      authMode = resolved.authMode;
-      if (authMode === AaAuthMode.Registered && coordinator) {
-        coordinator.clearBootstrapClaim(chainId, account.address);
-      }
-    }
+    authMode = resolved.authMode;
   }
 
   const bootstrapSpec: Hex =
     authMode === AaAuthMode.BootstrapPq
       ? ((req.bootstrapSpec as Hex | undefined) ?? account.commonware.bootstrapSpecRlp)
       : "0x";
-
-  // Resolve 1D (`nonceKey === 0`) or 2D (`nonceKey >= 1`) nonce.
-  let nonceBig: bigint;
-  if (req.nonce !== undefined) {
-    nonceBig = typeof req.nonce === "bigint" ? req.nonce : BigInt(req.nonce as number);
-  } else if (authMode === AaAuthMode.BootstrapPq) {
-    nonceBig =
-      reserveNonce && coordinator ? coordinator.reserveNonce(chainId, account.address, 0, 0n) : 0n;
-  } else {
-    const chainNonce =
-      nonceKey === 0
-        ? hexToBigInt(
-            (await (client as RpcRequester).request({
-              method: "eth_getTransactionCount",
-              params: [account.address, "pending"],
-            })) as Hex
-          )
-        : await read2dNonce(client as RpcRequester, account.address, nonceKey);
-    nonceBig =
-      reserveNonce && coordinator
-        ? coordinator.reserveNonce(chainId, account.address, nonceKey, chainNonce)
-        : chainNonce;
-  }
 
   const { maxFeePerGas, maxPriorityFeePerGas } = await resolveFees(client as RpcRequester, req);
 
@@ -567,6 +521,33 @@ export async function prepareAaTransactionRequest(params: {
       value,
       accessList,
     }));
+
+  // Resolve and (optionally) reserve the 1D/2D nonce LAST — after all async fee & gas RPC calls
+  // succeed — so a failed estimate/fee lookup can never leak a reserved nonce.
+  // BootstrapPq always requires nonce === 0n on-chain.
+  let nonceBig: bigint;
+  if (req.nonce !== undefined) {
+    nonceBig = typeof req.nonce === "bigint" ? req.nonce : BigInt(req.nonce as number);
+  } else if (authMode === AaAuthMode.BootstrapPq) {
+    nonceBig = 0n;
+    if (reserveNonce && coordinator) {
+      coordinator.reserveNonce(chainId, account.address, 0, 0n);
+    }
+  } else {
+    const chainNonce =
+      nonceKey === 0
+        ? hexToBigInt(
+            (await (client as RpcRequester).request({
+              method: "eth_getTransactionCount",
+              params: [account.address, "pending"],
+            })) as Hex
+          )
+        : await read2dNonce(client as RpcRequester, account.address, nonceKey);
+    nonceBig =
+      reserveNonce && coordinator
+        ? coordinator.reserveNonce(chainId, account.address, nonceKey, chainNonce)
+        : chainNonce;
+  }
 
   return {
     from: account.address,

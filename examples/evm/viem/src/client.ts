@@ -186,15 +186,17 @@ export function createCommonwareClient(
     throw new Error("Unsupported external account passed to CommonwareClient");
   }
 
-  /** Prepares, signs, and broadcasts a `0x7a` tx with automatic `BootstrapPq` concurrency locking. */
+  /** Prepares, signs, and broadcasts a `0x7a` tx with per-lane FIFO serialization and bootstrap locking. */
   async function sendAaTransaction(args: Record<string, unknown>): Promise<Hex> {
     const activeAccount = resolveManagedAccount(args.account);
     const chainId = (args.chainId as number | undefined) ?? chain.id;
+    const laneNonceKey =
+      typeof args.nonceKey === "number" ? args.nonceKey : activeAccount.commonware.nonceKey;
 
     // Wait if another concurrent call is currently bootstrapping this counterfactual account.
     await coordinator.waitForBootstrap(chainId, activeAccount.address);
 
-    // Check whether this call needs to acquire the exclusive bootstrap lock.
+    // Acquire exclusive bootstrap lock when this counterfactual FullAccess account isn't active yet.
     let releaseBootstrap: (() => void) | undefined;
     if (
       activeAccount.commonware.bootstrapSpec &&
@@ -207,32 +209,55 @@ export function createCommonwareClient(
       }
     }
 
-    let preparedNonceKey = activeAccount.commonware.nonceKey;
-    let reservedNonce: bigint | undefined;
-    let broadcastSucceeded = false;
     try {
-      const prepared = await prepareAaTransactionRequest({
-        client: base,
-        account: activeAccount,
-        request: args as TransactionRequest & Record<string, unknown>,
-        coordinator,
-        reserveNonce: args.nonce === undefined,
-      });
-      preparedNonceKey = prepared.nonceKey;
-      if (args.nonce === undefined) {
-        reservedNonce = BigInt(prepared.nonce);
-      }
+      // Serialize `prepare -> sign -> eth_sendRawTransaction` per `(chainId, address, nonceKey)`
+      // lane so pre-broadcast failures roll back cleanly without leaving nonce gaps, while
+      // separate 2D session-key lanes and separate accounts remain fully concurrent.
+      const { txHash, authMode } = await coordinator.withLaneLock(
+        chainId,
+        activeAccount.address,
+        laneNonceKey,
+        async () => {
+          let reservedNonce: bigint | undefined;
+          let broadcastAttempted = false;
+          try {
+            const prepared = await prepareAaTransactionRequest({
+              client: base,
+              account: activeAccount,
+              request: args as TransactionRequest & Record<string, unknown>,
+              coordinator,
+              reserveNonce: args.nonce === undefined,
+            });
+            if (args.nonce === undefined) {
+              reservedNonce = BigInt(prepared.nonce);
+            }
 
-      const serialized = await activeAccount.signTransaction(
-        prepared as Parameters<PqLocalAccount["signTransaction"]>[0]
+            const serialized = await activeAccount.signTransaction(
+              prepared as Parameters<PqLocalAccount["signTransaction"]>[0]
+            );
+            // Mark broadcast attempted BEFORE network dispatch so an ambiguous timeout/disconnect
+            // after the node may have accepted the tx NEVER rolls back and reuses that nonce.
+            broadcastAttempted = true;
+            const hash = (await base.request({
+              method: "eth_sendRawTransaction",
+              params: [serialized],
+            })) as Hex;
+            return { txHash: hash, authMode: prepared.authMode };
+          } catch (err) {
+            if (!broadcastAttempted && reservedNonce !== undefined) {
+              coordinator.rollbackNonce(
+                chainId,
+                activeAccount.address,
+                laneNonceKey,
+                reservedNonce
+              );
+            }
+            throw err;
+          }
+        }
       );
-      const txHash = (await base.request({
-        method: "eth_sendRawTransaction",
-        params: [serialized],
-      })) as Hex;
-      broadcastSucceeded = true;
 
-      if (releaseBootstrap && prepared.authMode === AaAuthMode.BootstrapPq) {
+      if (releaseBootstrap && authMode === AaAuthMode.BootstrapPq) {
         // Hold bootstrap lock until the activation tx is mined so queued concurrent calls
         // immediately observe `aaEnabled === true` and send as `Registered`!
         await base.waitForTransactionReceipt({
@@ -243,14 +268,6 @@ export function createCommonwareClient(
         });
       }
       return txHash;
-    } catch (err) {
-      if (!broadcastSucceeded && reservedNonce !== undefined) {
-        coordinator.rollbackNonce(chainId, activeAccount.address, preparedNonceKey, reservedNonce);
-      }
-      if (!broadcastSucceeded) {
-        coordinator.clearBootstrapClaim(chainId, activeAccount.address);
-      }
-      throw err;
     } finally {
       if (releaseBootstrap) {
         releaseBootstrap();

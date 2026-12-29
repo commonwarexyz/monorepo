@@ -203,16 +203,18 @@ export function pqAccount(options: PqAccountOptions = {}): PqLocalAccount {
     address = computePqAddress(bootstrapSpec);
   }
 
-  // Whenever a `bootstrapSpec` is attached, every bound signer slot must be a valid 1-based
-  // positional index into `bootstrapSpec.keys` matching its keyType and publicKey.
-  if (bootstrapSpec) {
+  // For counterfactual accounts (no explicit registered `address`), validate that every bound
+  // signer slot is a valid 1-based positional index into `bootstrapSpec.keys` matching its key.
+  // When an explicit registered `address` is provided (e.g. after `rotateKey` or adding slots),
+  // `bootstrapSpec` is informational only and is validated solely if `BootstrapPq` is ever signed.
+  function assertSignersMatchBootstrapSpec(spec: BootstrapSpec): void {
     for (const b of boundSigners) {
-      if (b.slot < 1 || b.slot > bootstrapSpec.keys.length) {
+      if (b.slot < 1 || b.slot > spec.keys.length) {
         throw new Error(
-          `Signer slot ${b.slot} is out of bounds for BootstrapSpec with ${bootstrapSpec.keys.length} key(s) (must be 1..=${bootstrapSpec.keys.length})`
+          `Signer slot ${b.slot} is out of bounds for BootstrapSpec with ${spec.keys.length} key(s) (must be 1..=${spec.keys.length})`
         );
       }
-      const specKey = bootstrapSpec.keys[b.slot - 1]!;
+      const specKey = spec.keys[b.slot - 1]!;
       if (
         specKey.keyType !== b.signer.keyType ||
         specKey.pubkey.toLowerCase() !== b.signer.publicKey.toLowerCase()
@@ -222,6 +224,10 @@ export function pqAccount(options: PqAccountOptions = {}): PqLocalAccount {
         );
       }
     }
+  }
+
+  if (bootstrapSpec && !options.address) {
+    assertSignersMatchBootstrapSpec(bootstrapSpec);
   }
 
   const bootstrapSpecRlp: Hex = bootstrapSpec ? encodeBootstrapSpec(bootstrapSpec) : "0x";
@@ -257,6 +263,9 @@ export function pqAccount(options: PqAccountOptions = {}): PqLocalAccount {
   }
 
   async function signAaTransaction(draft: Omit<TxAaNative, "signers">): Promise<Hex> {
+    if (draft.authMode === AaAuthMode.BootstrapPq && bootstrapSpec) {
+      assertSignersMatchBootstrapSpec(bootstrapSpec);
+    }
     const signerSlots = boundSigners.map((b) => b.slot);
     const digest = computeAaSigningDigest({
       ...draft,
