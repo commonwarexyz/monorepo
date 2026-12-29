@@ -10,7 +10,6 @@ use crate::{
     merkle::{Family, Location},
     qmdb::{
         any::db::{Db, push_position},
-        candidate::READ_WIDTH,
         operation::Key,
         value::ValueEncoding,
     },
@@ -38,6 +37,9 @@ pub mod fixed;
 pub mod variable;
 
 pub use crate::qmdb::any::operation::{Ordered as Operation, update::Ordered as Update};
+
+/// Keep the scan within the small collector used by `try_join_all`.
+const SCAN_WIDTH: usize = 16;
 
 /// Type alias for a location and its associated key data.
 type LocatedKey<F, K, V> = Option<(Location<F>, Update<K, V>)>;
@@ -264,7 +266,7 @@ where
     fn scan<'a, T: Send + 'a>(
         &'a self,
         range: impl RangeBounds<K> + Send + 'a,
-        project: fn(V::Value) -> T,
+        project: impl Fn(V::Value) -> T + Copy + Send + Sync + 'a,
     ) -> impl Stream<Item = Result<(K, T), crate::qmdb::Error<F>>> + Send + 'a {
         let empty = match (range.start_bound(), range.end_bound()) {
             (Included(start), Included(end)) => start > end,
@@ -350,12 +352,18 @@ where
         &self,
         locations: Vec<Location<F>>,
         bounds: (Bound<&K>, Bound<&K>),
-        project: fn(V::Value) -> T,
+        project: impl Fn(V::Value) -> T + Copy + Send + Sync,
     ) -> Result<(Cursor<K>, Vec<(K, T)>), crate::qmdb::Error<F>> {
-        // Discard each unrequested value as its read completes.
+        // Only an unbounded scan is certain to return every item in the bucket.
         let mut largest: Option<(K, K)> = None;
-        let mut items = Vec::new();
-        for chunk in locations.chunks(READ_WIDTH) {
+        let mut items = if matches!(bounds, (Unbounded, Unbounded)) {
+            Vec::with_capacity(locations.len())
+        } else {
+            Vec::new()
+        };
+
+        // Discard each unrequested value as its read completes.
+        for chunk in locations.chunks(SCAN_WIDTH) {
             let reads = chunk.iter().map(|&loc| async move {
                 let Update {
                     key,
@@ -1900,7 +1908,7 @@ mod test {
             assert_eq!(db.keys(..).try_collect::<Vec<_>>().await.unwrap(), keys);
             assert_eq!(LIVE.load(Ordering::Relaxed), 0);
             let peak = PEAK.load(Ordering::Relaxed);
-            assert!(peak <= READ_WIDTH, "peak={peak}");
+            assert!(peak <= crate::qmdb::candidate::READ_WIDTH, "peak={peak}");
         });
     }
 
@@ -2364,15 +2372,15 @@ mod test {
     }
 
     #[rstest::rstest]
-    #[case(30)]
-    #[case(31)]
-    #[case(64)]
+    #[case(SCAN_WIDTH)]
+    #[case(SCAN_WIDTH + 1)]
+    #[case(4 * SCAN_WIDTH)]
     fn test_ordered_concurrent_reads(
         #[case] count: usize,
         #[values(Mode::Error, Mode::Cancel, Mode::Reorder)] mode: Mode,
     ) {
         deterministic::Runner::default().start(|context| async move {
-            // Exercise both collectors and a bucket larger than one read group.
+            // Exercise a full group, a partial tail and several full groups.
             // Error and Reorder must finish before the timeout. Cancel must stay pending.
             let keys: Vec<_> = (0..count).map(|i| bucket_key(0, i as u8)).collect();
             let (db, locs, state) = make_db(context.child("db"), &keys, mode).await;
