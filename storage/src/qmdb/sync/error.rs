@@ -16,6 +16,12 @@ pub enum ServeError<F: Family> {
     MissingSource,
 }
 
+impl<F: Family> crate::Error for ServeError<F> {
+    fn is_closed_or_aborted(&self) -> bool {
+        matches!(self, Self::Database(error) if error.is_closed_or_aborted())
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError<F: Family, D: Digest> {
     /// Hash mismatch after sync
@@ -60,6 +66,21 @@ where
     /// Engine error
     #[error("engine error: {0}")]
     Engine(EngineError<F, D>),
+}
+
+impl<F, U, D> crate::Error for Error<F, U, D>
+where
+    F: Family,
+    U: crate::Error + Send + 'static,
+    D: Digest,
+{
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Database(error) => error.is_closed_or_aborted(),
+            Self::Source(error) => error.is_closed_or_aborted(),
+            Self::Engine(_) => false,
+        }
+    }
 }
 
 impl<F, T, U, D> From<T> for Error<F, U, D>
