@@ -54,6 +54,10 @@ export interface CreateCommonwareClientOptions {
   transport?: Transport;
   /** Optional shared `AaLaneCoordinator` (shared automatically with `.session(...)` children). */
   coordinator?: AaLaneCoordinator;
+  /** Optional RPC polling interval in milliseconds (forwarded to viem `createClient`). */
+  pollingInterval?: number;
+  /** Optional timeout in milliseconds when waiting for the initial `BootstrapPq` receipt. */
+  bootstrapReceiptTimeoutMs?: number;
 }
 
 /** Options for creating a scoped 2D-nonce `FunctionCall` session-key child client. */
@@ -150,6 +154,7 @@ export function createCommonwareClient(
     account,
     chain,
     transport,
+    ...(options.pollingInterval !== undefined ? { pollingInterval: options.pollingInterval } : {}),
   })
     .extend(publicActions)
     .extend(walletActions);
@@ -203,6 +208,8 @@ export function createCommonwareClient(
     }
 
     let preparedNonceKey = activeAccount.commonware.nonceKey;
+    let reservedNonce: bigint | undefined;
+    let broadcastSucceeded = false;
     try {
       const prepared = await prepareAaTransactionRequest({
         client: base,
@@ -212,6 +219,9 @@ export function createCommonwareClient(
         reserveNonce: args.nonce === undefined,
       });
       preparedNonceKey = prepared.nonceKey;
+      if (args.nonce === undefined) {
+        reservedNonce = BigInt(prepared.nonce);
+      }
 
       const serialized = await activeAccount.signTransaction(
         prepared as Parameters<PqLocalAccount["signTransaction"]>[0]
@@ -220,16 +230,25 @@ export function createCommonwareClient(
         method: "eth_sendRawTransaction",
         params: [serialized],
       })) as Hex;
+      broadcastSucceeded = true;
 
       if (releaseBootstrap && prepared.authMode === AaAuthMode.BootstrapPq) {
         // Hold bootstrap lock until the activation tx is mined so queued concurrent calls
         // immediately observe `aaEnabled === true` and send as `Registered`!
-        await base.waitForTransactionReceipt({ hash: txHash });
+        await base.waitForTransactionReceipt({
+          hash: txHash,
+          ...(options.bootstrapReceiptTimeoutMs !== undefined
+            ? { timeout: options.bootstrapReceiptTimeoutMs }
+            : {}),
+        });
       }
       return txHash;
     } catch (err) {
-      if (args.nonce === undefined) {
-        coordinator.resetLane(chainId, activeAccount.address, preparedNonceKey);
+      if (!broadcastSucceeded && reservedNonce !== undefined) {
+        coordinator.rollbackNonce(chainId, activeAccount.address, preparedNonceKey, reservedNonce);
+      }
+      if (!broadcastSucceeded) {
+        coordinator.clearBootstrapClaim(chainId, activeAccount.address);
       }
       throw err;
     } finally {

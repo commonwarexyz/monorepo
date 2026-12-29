@@ -900,4 +900,162 @@ describe("Drop-in viem v2 zero-callsite-change compatibility", () => {
       })
     ).toBe(true);
   });
+
+  it("handles Bugbot edge cases: standard client concurrency, counterfactual slots, multisig freeze guard, and post-broadcast nonce preservation", async () => {
+    // 1. Standard createWalletClient concurrent Promise.all coordinates bootstrap + unique nonces!
+    const rpc = createMockCommonwareRpc();
+    const account = pqAccount({
+      seed: "0x7777777777777777777777777777777777777777777777777777777777777777",
+    });
+    const standardWallet = createWalletClient({
+      account,
+      chain: commonware,
+      transport: rpc.transport,
+    });
+    const recipient: Address = "0x000000000000000000000000000000000000dEaD";
+    await Promise.all([
+      standardWallet.sendTransaction({ to: recipient, value: 1n }),
+      standardWallet.sendTransaction({ to: recipient, value: 2n }),
+      standardWallet.sendTransaction({ to: recipient, value: 3n }),
+    ]);
+    expect(rpc.submittedAaTxs).toHaveLength(3);
+    expect(rpc.submittedAaTxs.filter((t) => t.authMode === AaAuthMode.BootstrapPq)).toHaveLength(1);
+    expect(rpc.submittedAaTxs.map((t) => t.nonce).sort((a, b) => Number(a - b))).toEqual([
+      0n,
+      1n,
+      2n,
+    ]);
+
+    // 2. Counterfactual pqAccount rejects invalid positional slots (slot 2 alone, non-contiguous [1, 3])
+    const s1 = createMlDsa65Signer({
+      seed: "0x1111111111111111111111111111111111111111111111111111111111111111",
+    });
+    const s2 = createMlDsa65Signer({
+      seed: "0x2222222222222222222222222222222222222222222222222222222222222222",
+    });
+    expect(() => pqAccount({ signer: s1, slot: 2 })).toThrow(/positional slots/i);
+    expect(() =>
+      pqAccount({
+        signers: [
+          { slot: 1, signer: s1 },
+          { slot: 3, signer: s2 },
+        ],
+      })
+    ).toThrow(/positional slots/i);
+    // Explicit registered address with non-1 slot is still allowed!
+    expect(pqAccount({ address: recipient, signer: s1, slot: 5 }).address).toBe(recipient);
+
+    // 3. migrateToPq refuses single-signer freezeClassical() when threshold=2 even if aggregate pqWeight=2
+    const rpc2 = createMockCommonwareRpc();
+    const classicalEoa = privateKeyToAccount(
+      "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+    );
+    const st = rpc2.getOrInit(classicalEoa.address);
+    st.aaEnabled = true;
+    st.threshold = 2;
+    st.nextSlot = 2;
+    st.keys.set(1, {
+      active: true,
+      role: TxAuthRole.FullAccess,
+      keyType: s1.keyType,
+      weight: 1,
+      keyId: computeKeyId(s1.keyType, s1.publicKey),
+      publicKey: s1.publicKey,
+      target: "0x0000000000000000000000000000000000000000",
+      selectors: [],
+      allowance: 0n,
+      activatedAtBlock: 1n,
+    });
+    const injected = createWalletClient({
+      account: classicalEoa.address,
+      chain: commonware,
+      transport: rpc2.transport,
+    });
+    await expect(
+      migrateToPq({
+        walletClient: injected,
+        signer: s2,
+        weight: 1,
+        freeze: true,
+        pollIntervalMs: 5,
+      })
+    ).rejects.toThrow(/weight 1 < account threshold 2/i);
+
+    // 4. Post-broadcast receipt-wait failure MUST NOT reset a consumed nonce reservation!
+    const rpc3 = createMockCommonwareRpc();
+    let failReceipt = true;
+    const flakyTransport = custom(
+      {
+        async request(args) {
+          if (args.method === "eth_getTransactionReceipt" && failReceipt) {
+            throw new Error("transient receipt timeout");
+          }
+          return rpc3.request(args);
+        },
+      },
+      { retryCount: 0 }
+    );
+    const flakyClient = createCommonwareClient({
+      seed: "0x8888888888888888888888888888888888888888888888888888888888888888",
+      transport: flakyTransport,
+      pollingInterval: 10,
+      bootstrapReceiptTimeoutMs: 120,
+    });
+    // First tx broadcasts BootstrapPq (nonce 0) cleanly, then times out/throws on receipt poll.
+    await expect(flakyClient.sendTransaction({ to: recipient, value: 1n })).rejects.toThrow();
+    failReceipt = false;
+    // Next tx MUST use nonce 1 (NOT reuse nonce 0)!
+    await flakyClient.sendTransaction({ to: recipient, value: 2n });
+    expect(rpc3.submittedAaTxs.map((t) => t.nonce)).toEqual([0n, 1n]);
+
+    // And if a 2D session tx is pending in mempool (latest storage still shows 0), the next
+    // session send reserves nonce 1 instead of reusing 0!
+    const gameAddr: Address = "0x0000000000000000000000000000000000007777";
+    const s3 = createMlDsa65Signer({
+      seed: "0x9999999999999999999999999999999999999999999999999999999999999999",
+    });
+    await flakyClient.addFunctionCallKey({
+      signer: s3,
+      target: gameAddr,
+      selectors: ["0x4a7b5d8e"],
+      allowance: parseEther("0.05"),
+    });
+    rpc3.advanceBlock();
+    const pendingSessionTransport = custom(
+      {
+        async request(args) {
+          // Simulate mempool acceptance without yet advancing latest storage on the first 2D tx.
+          if (args.method === "eth_getStorageAt") {
+            return "0x0000000000000000000000000000000000000000000000000000000000000000";
+          }
+          return rpc3.request(args);
+        },
+      },
+      { retryCount: 0 }
+    );
+    const sessionClient = createCommonwareClient({
+      account: pqAccount({
+        address: flakyClient.account.address,
+        signer: s3,
+        slot: 2,
+        role: TxAuthRole.FunctionCall,
+        sessionTarget: gameAddr,
+      }),
+      transport: pendingSessionTransport,
+    });
+    await sessionClient.writeContract({
+      address: gameAddr,
+      abi: ERC20_ABI,
+      functionName: "move",
+      args: [1n],
+    });
+    await sessionClient.writeContract({
+      address: gameAddr,
+      abi: ERC20_ABI,
+      functionName: "move",
+      args: [2n],
+    });
+    const sessionTxs = rpc3.submittedAaTxs.filter((t) => t.nonceKey === 2);
+    expect(sessionTxs.map((t) => t.nonce)).toEqual([0n, 1n]);
+  });
 });

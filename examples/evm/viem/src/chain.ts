@@ -178,6 +178,7 @@ export function defineCommonwareChain(options: DefineCommonwareChainOptions = {}
           account: candidateAccount,
           request: args as Record<string, unknown>,
           coordinator: defaultLaneCoordinator,
+          reserveNonce: (args as Record<string, unknown>).nonce === undefined,
         });
         return {
           ...args,

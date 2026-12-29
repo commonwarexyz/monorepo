@@ -180,6 +180,7 @@ export async function read2dNonce(
 export class AaLaneCoordinator {
   private readonly nextNonce = new Map<string, bigint>();
   private readonly bootstrapLocks = new Map<string, Promise<void>>();
+  private readonly bootstrapReserved = new Set<string>();
 
   private laneKey(chainId: number, address: Address, nonceKey: number): string {
     return `${chainId}:${address.toLowerCase()}:${nonceKey}`;
@@ -198,9 +199,44 @@ export class AaLaneCoordinator {
     return chosen;
   }
 
-  /** Resets local reservation for a lane (e.g. after broadcast failure or explicit reconciliation). */
+  /**
+   * Rolls back a pre-broadcast reservation if no newer reservation has overtaken it.
+   * Never call after `eth_sendRawTransaction` has already accepted the transaction.
+   */
+  rollbackNonce(chainId: number, address: Address, nonceKey: number, reserved: bigint): void {
+    const key = this.laneKey(chainId, address, nonceKey);
+    if (this.nextNonce.get(key) === reserved + 1n) {
+      if (reserved === 0n) {
+        this.nextNonce.delete(key);
+      } else {
+        this.nextNonce.set(key, reserved);
+      }
+    }
+  }
+
+  /** Resets local reservation for a lane (e.g. explicit manual reconciliation). */
   resetLane(chainId: number, address: Address, nonceKey: number): void {
     this.nextNonce.delete(this.laneKey(chainId, address, nonceKey));
+  }
+
+  /** Attempts to claim the single in-flight `BootstrapPq` slot for `(chainId, address)`. */
+  tryClaimBootstrap(chainId: number, address: Address): boolean {
+    const key = this.accountKey(chainId, address);
+    if (this.bootstrapReserved.has(key)) {
+      return false;
+    }
+    this.bootstrapReserved.add(key);
+    return true;
+  }
+
+  /** Marks an in-flight `BootstrapPq` claim as finished/cleared. */
+  clearBootstrapClaim(chainId: number, address: Address): void {
+    this.bootstrapReserved.delete(this.accountKey(chainId, address));
+  }
+
+  /** Returns `true` if a `BootstrapPq` transaction has already been claimed for `(chainId, address)`. */
+  isBootstrapClaimed(chainId: number, address: Address): boolean {
+    return this.bootstrapReserved.has(this.accountKey(chainId, address));
   }
 
   /** Waits for any in-flight `BootstrapPq` activation on `(chainId, address)` to finish. */
@@ -229,6 +265,7 @@ export class AaLaneCoordinator {
       if (this.bootstrapLocks.get(key) === lockPromise) {
         this.bootstrapLocks.delete(key);
       }
+      this.bootstrapReserved.delete(key);
       release();
     };
   }
@@ -447,12 +484,45 @@ export async function prepareAaTransactionRequest(params: {
     }
   }
 
+  const waitForPendingBootstrap = async (): Promise<void> => {
+    if (!coordinator) {
+      return;
+    }
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      const cfg = await readAccountConfig(client as RpcRequester, account.address);
+      if (cfg.aaEnabled) {
+        coordinator.clearBootstrapClaim(chainId, account.address);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    coordinator.clearBootstrapClaim(chainId, account.address);
+  };
+
   let authMode: AaAuthModeValue;
   if (typeof req.authMode === "number") {
     authMode = req.authMode as AaAuthModeValue;
   } else {
+    if (reserveNonce && coordinator && coordinator.isBootstrapClaimed(chainId, account.address)) {
+      await waitForPendingBootstrap();
+    }
     const resolved = await resolveAccountAuthMode(client as RpcRequester, account);
-    authMode = resolved.authMode;
+    if (resolved.authMode === AaAuthMode.BootstrapPq && reserveNonce && coordinator) {
+      if (coordinator.tryClaimBootstrap(chainId, account.address)) {
+        authMode = AaAuthMode.BootstrapPq;
+      } else {
+        // Another concurrent caller won the bootstrap claim during our await; wait for activation.
+        await waitForPendingBootstrap();
+        const post = await resolveAccountAuthMode(client as RpcRequester, account);
+        authMode = post.authMode;
+      }
+    } else {
+      authMode = resolved.authMode;
+      if (authMode === AaAuthMode.Registered && coordinator) {
+        coordinator.clearBootstrapClaim(chainId, account.address);
+      }
+    }
   }
 
   const bootstrapSpec: Hex =
@@ -465,7 +535,8 @@ export async function prepareAaTransactionRequest(params: {
   if (req.nonce !== undefined) {
     nonceBig = typeof req.nonce === "bigint" ? req.nonce : BigInt(req.nonce as number);
   } else if (authMode === AaAuthMode.BootstrapPq) {
-    nonceBig = 0n;
+    nonceBig =
+      reserveNonce && coordinator ? coordinator.reserveNonce(chainId, account.address, 0, 0n) : 0n;
   } else {
     const chainNonce =
       nonceKey === 0

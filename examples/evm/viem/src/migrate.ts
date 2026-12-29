@@ -258,9 +258,11 @@ export async function migrateToPq(options: MigrateToPqOptions): Promise<MigrateT
   let frozen = cfg.frozen;
 
   if (freeze && !frozen) {
-    if (cfg.threshold > weight && cfg.pqWeight < cfg.threshold) {
+    const requiredThreshold = Math.max(cfg.threshold, 1);
+    const registeredKey = await readAccountKey(rpc, address, slot);
+    if (!registeredKey.active || registeredKey.weight < requiredThreshold) {
       throw new Error(
-        `Cannot freezeClassical(): account threshold (${cfg.threshold}) exceeds PQ weight (${cfg.pqWeight})`
+        `Cannot freezeClassical() with single signer at slot ${slot} (weight ${registeredKey.weight} < account threshold ${requiredThreshold}); pass freeze: false and freeze with a multisig pqAccount()`
       );
     }
     onProgress?.("freezing_classical", "Freezing classical ECDSA via PQ-signed 0x7a transaction");

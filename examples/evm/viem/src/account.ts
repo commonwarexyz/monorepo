@@ -174,8 +174,14 @@ export function pqAccount(options: PqAccountOptions = {}): PqLocalAccount {
       throw new Error("FunctionCall session account requires an explicit parent account address");
     }
     if (!bootstrapSpec) {
-      // Auto-construct counterfactual PQ BootstrapSpec from the provided signers.
-      for (const b of boundSigners) {
+      // Counterfactual BootstrapPq assigns slots positionally `1..=keys.length`.
+      for (let i = 0; i < boundSigners.length; i++) {
+        const b = boundSigners[i]!;
+        if (b.slot !== i + 1) {
+          throw new Error(
+            `Counterfactual pqAccount() requires contiguous positional slots 1..=${boundSigners.length} (got slot ${b.slot}); pass an explicit registered address or matching bootstrapSpec`
+          );
+        }
         if (!isPostQuantumKeyType(b.signer.keyType)) {
           throw new Error(
             "Counterfactual pqAccount() requires post-quantum signers (or pass an explicit registered address)"
@@ -195,6 +201,27 @@ export function pqAccount(options: PqAccountOptions = {}): PqLocalAccount {
       };
     }
     address = computePqAddress(bootstrapSpec);
+  }
+
+  // Whenever a `bootstrapSpec` is attached, every bound signer slot must be a valid 1-based
+  // positional index into `bootstrapSpec.keys` matching its keyType and publicKey.
+  if (bootstrapSpec) {
+    for (const b of boundSigners) {
+      if (b.slot < 1 || b.slot > bootstrapSpec.keys.length) {
+        throw new Error(
+          `Signer slot ${b.slot} is out of bounds for BootstrapSpec with ${bootstrapSpec.keys.length} key(s) (must be 1..=${bootstrapSpec.keys.length})`
+        );
+      }
+      const specKey = bootstrapSpec.keys[b.slot - 1]!;
+      if (
+        specKey.keyType !== b.signer.keyType ||
+        specKey.pubkey.toLowerCase() !== b.signer.publicKey.toLowerCase()
+      ) {
+        throw new Error(
+          `Signer at slot ${b.slot} does not match BootstrapSpec key at index ${b.slot - 1}`
+        );
+      }
+    }
   }
 
   const bootstrapSpecRlp: Hex = bootstrapSpec ? encodeBootstrapSpec(bootstrapSpec) : "0x";
