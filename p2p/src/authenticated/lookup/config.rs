@@ -120,6 +120,7 @@ pub struct Config<U: Upgrader> {
     /// Quota for handshake attempts originating from a single IP subnet.
     ///
     /// Only attempts within [Config::allowed_handshake_rate_per_ip] count against this quota.
+    /// Attempts rejected by [Config::max_concurrent_handshakes] still consume both quotas.
     pub allowed_handshake_rate_per_subnet: Quota,
 
     /// Frequency at which we send ping messages to peers.
