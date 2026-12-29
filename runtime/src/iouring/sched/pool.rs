@@ -1588,3 +1588,42 @@ pub mod tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "loom"))]
+mod loom_tests {
+    use super::tests::{pool, ready, task};
+    use crate::iouring::sched::{task::tests::refs, tasks::Tasks};
+    use std::sync::Arc;
+
+    /// A take can see an exported pair in the mirror and acquire the lock
+    /// after close drains it. Each runnable's reference is released once.
+    #[test]
+    fn test_close_racing_a_take_of_a_global_pair() {
+        loom::model(|| {
+            let pool = Arc::new(pool(2));
+            let set = Tasks::new(1);
+            let (first, a) = task(&set);
+            let (second, b) = task(&set);
+            pool.inject_pair(a, b);
+            set.close();
+
+            // The race only needs the runnable references. Clear the futures
+            // so they are also gone if the take panics.
+            first.clear();
+            second.clear();
+
+            let mut ready = ready(&pool, 0);
+            let close = loom::thread::spawn({
+                let pool = pool.clone();
+                move || pool.close()
+            });
+            if let Some(runnable) = pool.take(&mut ready) {
+                runnable.discard();
+            }
+            close.join().unwrap();
+
+            assert_eq!(refs(&first), 1);
+            assert_eq!(refs(&second), 1);
+        });
+    }
+}
