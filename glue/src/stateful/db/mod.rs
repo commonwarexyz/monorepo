@@ -1761,11 +1761,13 @@ async fn snapshot<E, T: ManagedDb<E>>(
     Ok((Single { writer }, snapshot))
 }
 
+type FinalizedMember<E, T> = (Single<T>, <T as ManagedDb<E>>::Snapshot, Handle<()>);
+
 #[tracing::instrument(name = "stateful.db.finalize", level = "info", skip_all, fields(index = index))]
 async fn finalize<E, T: ManagedDb<E>>(
     member: Single<T>,
     index: Option<usize>,
-) -> Result<(Single<T>, T::Snapshot, Handle<()>), Closed> {
+) -> Result<FinalizedMember<E, T>, Closed> {
     let (writer, (snapshot, handle)) = member
         .writer
         .mutate(T::finalize)
