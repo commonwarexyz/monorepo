@@ -430,9 +430,9 @@ impl Pool {
     }
 
     /// Take a share of the global queue: one runnable more than an even split
-    /// between the workers, as [`Global::take`] describes. The
-    /// caller owns `ready` for a worker in this pool and must poll or discard
-    /// the returned runnable.
+    /// between the workers, as [`Global::take`] describes. The caller owns
+    /// `ready` for a worker in this pool and must poll or discard the returned
+    /// runnable.
     ///
     /// [`Global::take`]: super::queues::Global::take
     #[inline]
