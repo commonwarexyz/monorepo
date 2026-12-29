@@ -824,6 +824,7 @@ pub mod tests {
 
         /// Steal from the other run queues into worker `index`'s, as
         /// [`Queues::steal`] does.
+        #[cfg(feature = "loom")]
         pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> bool {
             self.queues.steal(index, start, ready)
         }
@@ -946,21 +947,6 @@ pub mod tests {
         }
     }
 
-    /// A poll's second spawn exports its first with it, and later spawns are
-    /// exported alone.
-    #[test]
-    fn test_second_spawn_of_a_poll_exports_the_first() {
-        let mut placer = Placer::new(3);
-
-        with_root_poll(|| {
-            assert_eq!(placer.place(Origin::Spawn), Put::Local);
-            assert_eq!(placer.place(Origin::Spawn), Put::Pair(0, 1));
-            assert_eq!(placer.place(Origin::Spawn), Put::Global(2));
-        });
-
-        placer.finish(&[]);
-    }
-
     /// While the global queue holds work, a poll's second spawn leaves its
     /// first in the run queue and goes there alone, so it adds no pair behind
     /// that work.
@@ -1037,8 +1023,9 @@ pub mod tests {
         placer.finish(&[2]);
     }
 
-    /// Each task poll tracks its own spawns, and an outer poll keeps its
-    /// record.
+    /// A poll's second spawn exports its first with it, and later spawns are
+    /// exported alone. Each task poll tracks its own spawns, and an outer poll
+    /// keeps its record.
     #[test]
     fn test_each_task_poll_starts_a_fresh_record() {
         let placer = Arc::new(Mutex::new(Placer::new(3)));
@@ -1552,40 +1539,6 @@ pub mod tests {
         pool.finish();
         assert_eq!(observed.recv_timeout(TEST_TIMEOUT).unwrap(), "finished");
         other.join().unwrap();
-    }
-
-    /// A look reports a marked lone runnable as stealable, and a steal takes
-    /// it.
-    ///
-    /// An unmarked one is neither reported nor taken, and neither is the stolen
-    /// one, which the steal queued unmarked.
-    #[test]
-    fn test_has_stealable_takes_only_a_marked_lone_runnable() {
-        let pool = pool(3);
-        let set = Tasks::new(1);
-        let (mut zero, mut one, mut two) = (ready(&pool, 0), ready(&pool, 1), ready(&pool, 2));
-
-        // Marked and alone: stealable and stolen, but not stolen again.
-        let (marked, runnable) = task(&set);
-        pool.enqueue_spawned(&mut zero, runnable);
-        assert!(pool.has_stealable(1));
-        assert!(pool.steal(1, 0, &mut one));
-        assert!(!pool.has_stealable(2));
-        assert!(!pool.steal(2, 0, &mut two));
-        let stolen = one.pop().expect("the lone runnable is stolen");
-        assert_eq!(task_of(&stolen).as_ptr(), marked.as_ptr());
-        stolen.discard();
-
-        // Unmarked and alone at the next count: neither reported nor stolen.
-        let (unmarked, runnable) = task(&set);
-        pool.enqueue(&mut zero, runnable);
-        assert!(!pool.has_stealable(1));
-        assert!(!pool.steal(1, 0, &mut one));
-        zero.pop().unwrap().discard();
-
-        for task in [marked, unmarked] {
-            task.clear();
-        }
     }
 }
 

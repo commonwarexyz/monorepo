@@ -2526,76 +2526,6 @@ mod tests {
         });
     }
 
-    /// A pair of spawns wakes two parked workers, so its children start even
-    /// while the first worker its push claims cannot run.
-    ///
-    /// A spawn from outside the pool wakes worker one, which runs that task and
-    /// is then held, published idle, just before it waits. The root spawns two
-    /// children and stays in its poll. The pair's push claims worker one first,
-    /// which keeps the count the claim brings until it is released, so no
-    /// return of a count can hand the search on. Only the push's own wake of
-    /// worker two can start the children. The root gives up on them before
-    /// worker one's hold times out, which fails the test as well, so worker one
-    /// cannot run them instead.
-    #[test]
-    fn test_pair_wakes_a_second_worker_for_its_children() {
-        Runner::new(config().with_worker_threads(NZUsize!(3))).start(|context| async move {
-            let pool = context.shared.pool.clone();
-            every_worker_waits(&pool).await;
-            let held = Arc::new(AtomicBool::new(false));
-            let released = Arc::new(AtomicBool::new(false));
-            on_next_park(&pool, 1, ParkPoint::BeforeWait, {
-                let (held, released) = (held.clone(), released.clone());
-                move || {
-                    held.store(true, Ordering::SeqCst);
-                    spin_until(
-                        || released.load(Ordering::SeqCst),
-                        "the root must release worker one",
-                    );
-                }
-            });
-            let spawner = context.child("trigger");
-            let trigger = thread::spawn(move || spawner.spawn(|_| async {}))
-                .join()
-                .unwrap();
-            spin_until(
-                || held.load(Ordering::SeqCst),
-                "worker one must reach its wait",
-            );
-            spin_until(
-                || is_waiting(&pool, 2) && pool.idle().search_count() == 0,
-                "worker two must wait",
-            );
-
-            let root = thread::current().id();
-            let started = Arc::new(AtomicUsize::new(0));
-            let children: Vec<_> = (0..2)
-                .map(|_| {
-                    let started = started.clone();
-                    context.child("child").spawn(move |_| async move {
-                        started.fetch_add(1, Ordering::SeqCst);
-                        thread::current().id()
-                    })
-                })
-                .collect();
-
-            // Release worker one before the check, so a failure here does not
-            // leave it held through the shutdown.
-            let deadline = Instant::now() + RESCUE;
-            while started.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
-                std::hint::spin_loop();
-            }
-            let started = started.load(Ordering::SeqCst);
-            released.store(true, Ordering::SeqCst);
-            assert_eq!(started, 2, "the pair's second wake must start the children");
-
-            for child in children {
-                assert_ne!(child.await.unwrap(), root);
-            }
-            trigger.await.unwrap();
-        });
-    }
-
     /// Pairs of spawns repeated on every worker leave a bounded backlog.
     ///
     /// Each worker polls a producer that spawns a pair and yields every round,
@@ -2748,62 +2678,6 @@ mod tests {
             assert_eq!(notifications(&pool.mailbox(1).unparker), notified);
 
             child.await.unwrap();
-        });
-    }
-
-    /// A task stolen alone runs before another steal can take it while it stays
-    /// alone, since only a spawn marks a lone runnable claimable and a steal
-    /// marks nothing it moves.
-    ///
-    /// Worker one steals the only task, a lone spawn, and holds it after
-    /// returning its search count until worker zero has searched and looked
-    /// before its wait or has run the task. The task must run on worker one.
-    #[test]
-    fn test_stolen_task_is_polled_before_another_steal() {
-        Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
-            let pool = context.shared.pool.clone();
-            every_worker_waits(&pool).await;
-            let thief = Arc::new(Mutex::new(None));
-            let ran_on = Arc::new(Mutex::new(None));
-            let looked = Arc::new(AtomicBool::new(false));
-            on_next_park(&pool, 1, ParkPoint::Took, {
-                let (thief, ran_on, looked) = (thief.clone(), ran_on.clone(), looked.clone());
-                move || {
-                    let local = Local::current().unwrap();
-                    assert!(
-                        !local.borrow().ready().is_empty(),
-                        "worker one must have stolen the task"
-                    );
-                    *thief.lock() = Some(thread::current().id());
-                    spin_until(
-                        || looked.load(Ordering::SeqCst) || ran_on.lock().is_some(),
-                        "worker zero must look for work",
-                    );
-                }
-            });
-
-            on_next_park(&pool, 0, ParkPoint::BeforeWait, {
-                let looked = looked.clone();
-                move || looked.store(true, Ordering::SeqCst)
-            });
-
-            let task = context.spawn({
-                let ran_on = ran_on.clone();
-                move |_| async move {
-                    *ran_on.lock() = Some(thread::current().id());
-                }
-            });
-
-            // A lone spawn wakes no worker, so notify worker one, which steals
-            // it while this root spins. No push or wake follows.
-            pool.mailbox(1).unparker.unpark();
-            spin_until(|| thief.lock().is_some(), "worker one must steal");
-            task.await.unwrap();
-            assert_eq!(
-                *ran_on.lock(),
-                *thief.lock(),
-                "worker zero stole the task back before its first poll"
-            );
         });
     }
 

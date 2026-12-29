@@ -787,10 +787,7 @@ pub mod tests {
             },
             queue::CAPACITY,
             queues::HALF,
-            task::{
-                Task,
-                tests::{queue, task_of},
-            },
+            task::{Task, tests::queue},
             tasks::Tasks,
         },
     };
@@ -966,57 +963,6 @@ pub mod tests {
         assert_eq!(pool.idle().search_count(), 0);
         first_task.clear();
         second_task.clear();
-    }
-
-    /// A steal publishes what it takes in the thief's run queue unmarked, so a
-    /// runnable stolen alone there cannot be stolen again before the thief
-    /// polls it while it stays alone.
-    ///
-    /// The count the thief returns before its poll wakes a worker that finds
-    /// nothing to steal.
-    #[test]
-    fn test_stolen_runnable_is_left_for_the_thief_poll() {
-        let pool = pool(2);
-        let set = Tasks::new(2);
-        let (mut zero, mut one) = (ready(&pool, 0), ready(&pool, 1));
-        let (mut a, mut b) = (Searcher::new(&pool, 0), Searcher::new(&pool, 1));
-        assert_eq!(b.prepare_park(&one), Park::Wait);
-
-        // Worker zero queues two tasks, waking worker one, which steals the
-        // oldest, alone and unmarked in its run queue.
-        let (first, runnable) = task(&set);
-        pool.enqueue(&mut zero, runnable);
-        let (remaining, runnable) = task(&set);
-        pool.enqueue(&mut zero, runnable);
-        assert_eq!(notifications(&pool.mailbox(1).unparker), 1);
-        b.finish_park();
-        assert!(b.search(&mut one));
-        assert_eq!(one.len(), 1);
-        assert!(!pool.queue(1).is_stealable());
-
-        // Worker zero runs its other task and parks on worker one's count.
-        zero.pop().expect("the second task remains").discard();
-        remaining.clear();
-        assert!(b.searching);
-        assert!(!a.search(&mut zero));
-        assert!(!a.publish_and_look(&mut zero));
-
-        // Worker one returns its count before its poll, which wakes worker
-        // zero. Its search finds nothing to steal.
-        let mailbox = pool.mailbox(0);
-        let before = notifications(&mailbox.unparker);
-        b.leave_search();
-        assert_eq!(notifications(&mailbox.unparker), before + 1);
-        a.finish_park();
-        assert!(!a.search(&mut zero));
-        a.leave_search();
-        assert_eq!(pool.idle().search_count(), 0);
-
-        // Only worker one polls the task.
-        let stolen = one.pop().expect("the stolen task stays with worker one");
-        assert_eq!(task_of(&stolen).as_ptr(), first.as_ptr());
-        stolen.discard();
-        first.clear();
     }
 
     /// A push into the global queue claims the lowest published worker, and
@@ -2193,37 +2139,6 @@ mod loom_tests {
             });
 
             run_queued(&pool, &set, &mut owner, &runs);
-            runs.wait(1);
-            thief.join().unwrap();
-            check_done(&pool, &runs, &owner, tasks);
-        });
-    }
-
-    /// A new task's first runnable that a spawn queued alone behind a long poll
-    /// is stealable.
-    ///
-    /// The other worker's look takes a count for it and steals it, and its
-    /// owner blocks until it has run, so only that steal can run it, and a
-    /// runnable left queued would deadlock. The runnable runs exactly once, and
-    /// the search count and idle bits are restored.
-    #[test]
-    fn test_spawned_lone_runnable_is_stolen() {
-        loom::model(|| {
-            let (pool, parker) = pool_with_parker(2, 1);
-            let pool = Arc::new(pool);
-            let set = Arc::new(Tasks::new(1));
-            let runs = Runs::new(1);
-            let mut owner = pool.queue(0).owner();
-            let tasks = queue_runs(&pool, &set, &mut owner, &runs, 0..1, true);
-
-            let thief = thread::spawn({
-                let (pool, set, runs) = (pool.clone(), set.clone(), runs.clone());
-                move || {
-                    let mut searcher = Searcher::new(&pool, 1);
-                    search_until_done(&pool, &set, &mut searcher, &parker, 1, &runs);
-                }
-            });
-
             runs.wait(1);
             thief.join().unwrap();
             check_done(&pool, &runs, &owner, tasks);

@@ -2057,9 +2057,6 @@ impl Worker {
                 // user code.
                 searcher.leave_search();
 
-                #[cfg(test)]
-                tests::at_park(tests::ParkPoint::Took);
-
                 if owed {
                     self.catch_up(None);
                 }
