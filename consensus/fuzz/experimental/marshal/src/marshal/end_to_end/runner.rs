@@ -2331,7 +2331,7 @@ fn check_ingress_at_end_of<T: std::fmt::Display>(
 /// whose shard engines are still up: with its blind guard when the current
 /// incarnation of one of them got a shard at its shard engine
 /// ([`ingress::end_sample`]), else without it.
-fn end_shard_check<T: std::fmt::Display>(honest: &[T]) -> fn(&str) {
+pub(super) fn end_shard_check<T: std::fmt::Display>(honest: &[T]) -> fn(&str) {
     match ingress::end_sample(honest) {
         Sample::Required => coding_disrupter::check_no_dropped_shards,
         Sample::Optional => coding_disrupter::check_no_dropped_shards_so_far,
@@ -2977,7 +2977,7 @@ pub(super) fn check_labelled_shard_engines<T: std::fmt::Display>(
 /// honest shard engines. `end` holds the nodes judged at the end of a run,
 /// where a shard fault planted at [`ShardSite::End`] applies; `None` for a
 /// check during a run.
-fn check_shard_engines<T: std::fmt::Display>(
+pub(super) fn check_shard_engines<T: std::fmt::Display>(
     #[cfg_attr(not(test), expect(unused_variables, reason = "read by the test trace"))]
     context: &deterministic::Context,
     metrics: String,
@@ -3045,7 +3045,7 @@ fn check_shard_metrics(metrics: &str, engines: usize, no_dropped_shards: fn(&str
 /// a later view and its shard engine held when the vote was logged, as the
 /// incarnation's holds record them. The finalized commitments are queried
 /// before the forged ones.
-async fn check_eviction<P: Simplex>(
+pub(super) async fn check_eviction<P: Simplex>(
     context: &deterministic::Context,
     engine: &Incarnation<ShardsMailbox<P>, CommitmentOf<P>>,
     log: &LeaderLog<P>,
@@ -3086,11 +3086,57 @@ async fn check_eviction<P: Simplex>(
     let _ = (context, incarnation);
 }
 
+/// Starts the held-block probe of RB-2 under `context`: for every finalize
+/// vote `log` records, it asks the voter's installed shard engine in `held`
+/// for the voted block and records a hold when the engine has it.
+pub(super) fn spawn_held_blocks<P: Simplex>(
+    context: &deterministic::Context,
+    log: Arc<Mutex<LeaderLog<P>>>,
+    held: Arc<Mutex<HeldBlocks<ShardsMailbox<P>, CommitmentOf<P>>>>,
+) {
+    context
+        .child("held_blocks")
+        .spawn(move |context| async move {
+            let mut seen = 0;
+            loop {
+                let (first, votes) = {
+                    let log = log.lock();
+                    let votes = log.finalized[seen..].to_vec();
+                    let first = seen;
+                    seen = log.finalized.len();
+                    (first, votes)
+                };
+                for (vote, (view, signer, commitment)) in (first..).zip(votes) {
+                    let Ok(idx) = usize::try_from(signer.get()) else {
+                        continue;
+                    };
+                    let Some((incarnation, engine)) = held.lock().lookup(idx, vote) else {
+                        continue;
+                    };
+                    if engine.get(commitment).await.is_none() {
+                        continue;
+                    }
+                    // The answer counts only for the incarnation that gave it,
+                    // while that incarnation is still installed.
+                    if !held.lock().record(idx, incarnation, view, commitment) {
+                        #[cfg(test)]
+                        seams::push(seams::Event::HoldDiscarded(
+                            context.current().epoch(),
+                            idx,
+                            incarnation,
+                        ));
+                    }
+                }
+                context.sleep(POLL).await;
+            }
+        });
+}
+
 /// One incarnation of a node's shard engine and the holds the held-block probe
 /// recorded for it.
 #[derive(Debug, PartialEq)]
-struct Incarnation<M, C> {
-    node: usize,
+pub(super) struct Incarnation<M, C> {
+    pub(super) node: usize,
     incarnation: u32,
     mailbox: M,
     holds: Vec<(View, C)>,
@@ -3104,7 +3150,7 @@ struct Incarnation<M, C> {
 /// its engine and holds out at once, so they are every hold that incarnation
 /// will have; installing the node's next incarnation starts an empty record
 /// that counts only votes logged from then on.
-struct HeldBlocks<M, C> {
+pub(super) struct HeldBlocks<M, C> {
     engines: Vec<HeldEngine<M, C>>,
 }
 
@@ -3121,7 +3167,7 @@ struct HeldEngine<M, C> {
 
 impl<M: Clone, C> HeldBlocks<M, C> {
     /// Incarnation 0 of every node in `engines`, counting every vote.
-    fn new(engines: Vec<(usize, M)>) -> Self {
+    pub(super) fn new(engines: Vec<(usize, M)>) -> Self {
         Self {
             engines: engines
                 .into_iter()
@@ -3142,7 +3188,7 @@ impl<M: Clone, C> HeldBlocks<M, C> {
 
     /// The installed incarnation of `node` and its engine, when that
     /// incarnation may hold the vote at index `vote` of the leader log.
-    fn lookup(&mut self, node: usize, vote: usize) -> Option<(u32, M)> {
+    pub(super) fn lookup(&mut self, node: usize, vote: usize) -> Option<(u32, M)> {
         let engine = self.engine(node)?;
         let mailbox = engine
             .mailbox
@@ -3154,7 +3200,13 @@ impl<M: Clone, C> HeldBlocks<M, C> {
     /// Records that incarnation `incarnation` of `node` held the block of a
     /// vote; returns false, recording nothing, when that incarnation is no
     /// longer installed.
-    fn record(&mut self, node: usize, incarnation: u32, view: View, commitment: C) -> bool {
+    pub(super) fn record(
+        &mut self,
+        node: usize,
+        incarnation: u32,
+        view: View,
+        commitment: C,
+    ) -> bool {
         match self.engine(node) {
             Some(engine) if engine.incarnation == incarnation && engine.mailbox.is_some() => {
                 engine.holds.push((view, commitment));
@@ -3170,7 +3222,7 @@ impl<M: Clone, C> HeldBlocks<M, C> {
     /// # Panics
     ///
     /// Panics when `node` is not honest or is already frozen.
-    fn freeze(&mut self, node: usize) -> Incarnation<M, C> {
+    pub(super) fn freeze(&mut self, node: usize) -> Incarnation<M, C> {
         let engine = self.engine(node).expect("an honest node");
         let mailbox = engine.mailbox.take().expect("an installed incarnation");
         Incarnation {
@@ -3183,7 +3235,7 @@ impl<M: Clone, C> HeldBlocks<M, C> {
 
     /// Installs the next incarnation of `node` on `mailbox`, which may hold the
     /// votes from index `first_vote` of the leader log on.
-    fn install(&mut self, node: usize, mailbox: M, first_vote: usize) {
+    pub(super) fn install(&mut self, node: usize, mailbox: M, first_vote: usize) {
         let engine = self.engine(node).expect("an honest node");
         assert!(engine.mailbox.is_none(), "the old incarnation is frozen");
         engine.incarnation += 1;
@@ -3194,7 +3246,7 @@ impl<M: Clone, C> HeldBlocks<M, C> {
 
 impl<M: Clone, C: Clone> HeldBlocks<M, C> {
     /// Every installed incarnation, with its holds so far.
-    fn installed(&self) -> Vec<Incarnation<M, C>> {
+    pub(super) fn installed(&self) -> Vec<Incarnation<M, C>> {
         self.engines
             .iter()
             .filter_map(|engine| {
@@ -3664,6 +3716,7 @@ where
                 let (vote, certificate, resolver) =
                     register_engine_networks::<P>(&context, &oracle, validator.clone()).await;
                 let faults = CodingFaults {
+                    epoch: Epoch::zero(),
                     shards: Some((
                         shards,
                         Box::new(byzantine_led::<P>(&scheme, input.term_length)),
@@ -3771,44 +3824,7 @@ where
         let honest = honest_shards.len();
         let held = Arc::new(Mutex::new(HeldBlocks::new(honest_shards)));
         if !poison && input.height_offset != HeightOffset::Zero {
-            let log = leader_log.clone();
-            let held = held.clone();
-            context
-                .child("held_blocks")
-                .spawn(move |context| async move {
-                    let mut seen = 0;
-                    loop {
-                        let (first, votes) = {
-                            let log = log.lock();
-                            let votes = log.finalized[seen..].to_vec();
-                            let first = seen;
-                            seen = log.finalized.len();
-                            (first, votes)
-                        };
-                        for (vote, (view, signer, commitment)) in (first..).zip(votes) {
-                            let Ok(idx) = usize::try_from(signer.get()) else {
-                                continue;
-                            };
-                            let Some((incarnation, engine)) = held.lock().lookup(idx, vote) else {
-                                continue;
-                            };
-                            if engine.get(commitment).await.is_none() {
-                                continue;
-                            }
-                            // The answer counts only for the incarnation that gave it,
-                            // while that incarnation is still installed.
-                            if !held.lock().record(idx, incarnation, view, commitment) {
-                                #[cfg(test)]
-                                seams::push(seams::Event::HoldDiscarded(
-                                    context.current().epoch(),
-                                    idx,
-                                    incarnation,
-                                ));
-                            }
-                        }
-                        context.sleep(POLL).await;
-                    }
-                });
+            spawn_held_blocks::<P>(&context, leader_log.clone(), held.clone());
         }
 
         // The crash: after the lead-in, cut the network; then stop the node's whole

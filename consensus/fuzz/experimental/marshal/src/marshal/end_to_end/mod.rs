@@ -78,6 +78,7 @@ pub mod twins;
 pub use block_disrupter::HeightOffset;
 pub use compound::{
     Report as CompoundReport, fuzz_marshal_coding_compound, fuzz_marshal_standard_compound,
+    fuzz_marshal_standard_inline_compound,
 };
 pub use crash::{
     Crash, Crashed, MAX_ACK_DELAY, MAX_DOWN, MAX_ISOLATE, MAX_START, crashed_with_state,
@@ -100,7 +101,7 @@ pub use invariants::{
 };
 pub use multi_epoch::{
     MarshalMultiEpochInput, MultiEpochSimplex, Report as MultiEpochReport,
-    fuzz_marshal_standard_multi_epoch,
+    fuzz_marshal_coding_multi_epoch, fuzz_marshal_standard_multi_epoch,
 };
 pub use ring::{
     RingDisrupterInput, RingTwinsInput, fuzz_marshal_coding_twins_ring,
@@ -110,7 +111,10 @@ pub use ring::{
     fuzz_marshal_standard_inline_disrupter_ring_compound, fuzz_marshal_standard_twins_ring,
     fuzz_marshal_standard_twins_ring_clog,
 };
-pub use rollback::{fuzz_marshal_coding_rollback, fuzz_marshal_standard_rollback};
+pub use rollback::{
+    fuzz_marshal_coding_rollback, fuzz_marshal_standard_inline_rollback,
+    fuzz_marshal_standard_rollback,
+};
 pub(crate) use runner::node_task;
 pub use runner::{
     fuzz_marshal_coding_block_poison, fuzz_marshal_coding_disrupter,

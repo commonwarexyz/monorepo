@@ -1,9 +1,10 @@
 //! Rollback runs of the end-to-end marshal runners
-//! (`exp_marshal_e2e_standard_deferred_cert_mock_rollback` and
+//! (`exp_marshal_e2e_standard_deferred_cert_mock_rollback`,
+//! `exp_marshal_e2e_standard_inline_cert_mock_rollback` and
 //! `exp_marshal_e2e_coding_cert_mock_rollback`).
 //!
-//! Four honest validators, each with the full marshal stack (standard deferred
-//! or coding), run on a connected, loss-free network under the settings where
+//! Four honest validators, each with the full marshal stack (standard deferred,
+//! standard inline or coding), run on a connected, loss-free network under the settings where
 //! marshal promises progress: single-view terms, no lookahead, handoff `Wait`
 //! and the always-accepting application. The armed [`RollbackPlan`] names the
 //! leader `L` of a target view `v`, a peer `P` and two others ([`rollback`]),
@@ -30,8 +31,9 @@
 //!    ([`TargetPolicy::AdvanceGlobalMax`]), within the same window.
 //!
 //! A phase that misses its window panics with each watched node's state and
-//! the plan. No validator may block another. The runners' safety checks then
-//! run over all four nodes, `L`'s restart included.
+//! the plan. No validator may block another; a run that passes both phases and
+//! this check records `LIVENESS_CHECKED`. The runners' safety checks then run
+//! over all four nodes, `L`'s restart included.
 //!
 //! Every node reports through a `DurabilityTap` that names `L`, so it records
 //! `L`'s votes as it saw them and every certificate it reported. The
@@ -45,11 +47,15 @@ use super::{
     channel_cut, crash,
     gray::NO_PROGRESS,
     input::{LAST_VALIDATOR, MarshalDisrupterInput},
+    modes,
     runner::{
         MARSHAL_LIVENESS_WINDOW, POLL, delivered, highest_delivered, run_coding_disrupter,
-        run_standard_disrupter, signer_of, wait_for_targets,
+        run_standard_disrupter, run_standard_disrupter_with, signer_of, wait_for_targets,
     },
-    twins::{PublicKeyOf, SchemeOf, stack::stall_state},
+    twins::{
+        PublicKeyOf, SchemeOf,
+        stack::{InlineMarshal, MarshalChoice, stall_state},
+    },
 };
 use commonware_consensus::{
     Block, Handoff,
@@ -64,6 +70,7 @@ use commonware_consensus_fuzz_core::{
     durability::ReportedArtifacts,
     fault_log, ingress,
     progress::{self, HealMode, Phase, TargetPolicy},
+    reach,
     rollback::{self, Controller, NODES, Roles, RollbackInput, RollbackPlan, Sighting},
     simplex::Simplex,
     state_bounds,
@@ -169,6 +176,40 @@ pub fn fuzz_marshal_standard_rollback<P: Simplex>(input: RollbackInput) {
             let _ = run_standard_disrupter::<P>(input, None, None, None);
         });
     });
+}
+
+/// Fuzz entry of `exp_marshal_e2e_standard_inline_cert_mock_rollback`: the
+/// standard runner with the inline wrapper on the input of [`decode`], its plan
+/// armed. Crypto: `P`.
+///
+/// RD-2 is checked with the precondition of [`fuzz_marshal_standard_rollback`]:
+/// the inline marshal disseminates blocks through the same buffered broadcast
+/// engine. The runner checks the rounds the honest nodes finalized against
+/// their application's verdicts (`check_inline_rejected_rounds`). The run
+/// records the reach label `marshal_inline_rollback` once its runner returned.
+pub fn fuzz_marshal_standard_inline_rollback<P: Simplex>(input: RollbackInput) {
+    let (input, plan) = decode(&input);
+    let _ = run_inline::<P>(input, plan);
+}
+
+/// The run of [`fuzz_marshal_standard_inline_rollback`] on `input` with `plan`
+/// armed, RD-2 checked: records `marshal_inline_rollback` once its runner
+/// returned, and returns the auditor state.
+fn run_inline<P: Simplex>(input: MarshalDisrupterInput, plan: RollbackPlan) -> String {
+    let state = ingress::checked(|| {
+        run(input, plan, |input| {
+            run_standard_disrupter_with::<P, InlineMarshal>(
+                MarshalChoice::Inline,
+                input,
+                None,
+                None,
+                None,
+            )
+            .0
+        })
+    });
+    reach::record(modes::INLINE_ROLLBACK);
+    state
 }
 
 /// Fuzz entry of `exp_marshal_e2e_coding_cert_mock_rollback`: the coding runner
@@ -317,7 +358,8 @@ impl<K: Array, D: Digest> Driver<K, D> {
     }
 
     /// The rejoin, then phase `rollback-rejoin`, then the check that no
-    /// validator blocked another.
+    /// validator blocked another. A run that passes all three records
+    /// `LIVENESS_CHECKED`, as phase `rollback-supersede` passed before it.
     ///
     /// # Panics
     ///
@@ -377,6 +419,8 @@ impl<K: Array, D: Digest> Driver<K, D> {
             "marshal rollback: a validator blocked another: {blocked:?} stack={{{stack}}} rollback={}",
             rollback::describe().unwrap_or_default()
         );
+        // Both phases met their windows and no validator blocked another.
+        reach::record(reach::labels::oracle::LIVENESS_CHECKED);
     }
 
     /// What the nodes recorded of `L`'s proposal for the target view.
@@ -636,10 +680,11 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     enum Stack {
         Standard,
+        Inline,
         Coding,
     }
 
-    const STACKS: [Stack; 2] = [Stack::Standard, Stack::Coding];
+    const STACKS: [Stack; 3] = [Stack::Standard, Stack::Inline, Stack::Coding];
 
     std::thread_local! {
         /// Whether a [`StallCapture`] on this thread asks the rejoin phase to
@@ -718,6 +763,16 @@ mod tests {
     fn rollback_run(stack: Stack, input: MarshalDisrupterInput, plan: RollbackPlan) -> String {
         run(input, plan, |input| match stack {
             Stack::Standard => run_standard_disrupter::<P>(input, None, None, None).0,
+            Stack::Inline => {
+                run_standard_disrupter_with::<P, InlineMarshal>(
+                    MarshalChoice::Inline,
+                    input,
+                    None,
+                    None,
+                    None,
+                )
+                .0
+            }
             Stack::Coding => run_coding_disrupter::<P>(input, false, None).0,
         })
     }
@@ -726,6 +781,7 @@ mod tests {
     fn entry(stack: Stack, input: RollbackInput) {
         match stack {
             Stack::Standard => fuzz_marshal_standard_rollback::<P>(input),
+            Stack::Inline => fuzz_marshal_standard_inline_rollback::<P>(input),
             Stack::Coding => fuzz_marshal_coding_rollback::<P>(input),
         }
     }
@@ -995,12 +1051,39 @@ mod tests {
         }
     }
 
+    /// The inline entry's run under the plan that crashes `L` and under one
+    /// that keeps `L` apart: each supersedes `L`'s proposal, passes both
+    /// phases and the check that no validator blocked another, and records
+    /// its safety checks, its checked liveness and the inline rollback label
+    /// once.
+    #[test]
+    fn inline_rollbacks_with_and_without_a_crash_record_their_labels() {
+        let [crashing, apart, _] = plans();
+        assert!(crashing.crash && !apart.crash);
+        for (seed, plan) in [crashing, apart].into_iter().enumerate() {
+            let (run, _) = decode(&RollbackInput::new(vec![seed as u8; 8]));
+            reach::reset();
+            let _ = run_inline::<P>(run, plan);
+            check_report(plan);
+            for label in [
+                reach::labels::oracle::SAFETY_MEASURED,
+                reach::labels::oracle::LIVENESS_CHECKED,
+                modes::INLINE_ROLLBACK,
+            ] {
+                assert_eq!(reach::count(label), 1, "{plan}: {label}");
+            }
+        }
+        reach::reset();
+    }
+
     /// A live control of the check that no validator blocked another: on
     /// each stack, one validator blocks another after the rejoin phase of the
-    /// empty input, which passes unplanted.
+    /// empty input, which passes unplanted. The failed run records no checked
+    /// liveness, and on the inline stack no inline rollback label.
     #[test]
     fn a_blocked_peer_fails_the_rollback() {
         for stack in STACKS {
+            reach::reset();
             let _planted = BlockPlanted::new(0, 1);
             let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 entry(stack, RollbackInput::new(Vec::new()))
@@ -1014,6 +1097,13 @@ mod tests {
                 message.starts_with("marshal rollback: a validator blocked another: "),
                 "{stack:?}: {message}"
             );
+            assert_eq!(
+                reach::count(reach::labels::oracle::LIVENESS_CHECKED),
+                0,
+                "{stack:?}"
+            );
+            assert_eq!(reach::count(modes::INLINE_ROLLBACK), 0, "{stack:?}");
         }
+        reach::reset();
     }
 }

@@ -37,6 +37,12 @@ pub(crate) const APPLICATION_ACCEPT: &str = "marshal_application_accept";
 /// A disrupter run whose honest applications may omit proposals, delay
 /// verification or reject blocks before GST.
 pub(crate) const APPLICATION_FAULTY: &str = "marshal_application_faulty";
+/// A compound run of the inline standard marshal that finished, recorded
+/// after its runner returned.
+pub(crate) const INLINE_COMPOUND: &str = "marshal_inline_compound";
+/// A rollback run of the inline standard marshal that finished, recorded
+/// after its runner returned.
+pub(crate) const INLINE_ROLLBACK: &str = "marshal_inline_rollback";
 
 /// The marshal of a disrupter run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

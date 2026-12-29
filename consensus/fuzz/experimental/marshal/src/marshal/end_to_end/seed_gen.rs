@@ -24,22 +24,25 @@ use super::{
         MarshalCrashExt, MarshalFramed, MarshalPlanExt, MarshalSlottedFramed, MarshalSlowExt,
     },
     fuzz_marshal_coding_block_poison, fuzz_marshal_coding_compound, fuzz_marshal_coding_disrupter,
-    fuzz_marshal_coding_gray_failure, fuzz_marshal_coding_rollback, fuzz_marshal_coding_twins,
-    fuzz_marshal_coding_twins_ring, fuzz_marshal_coding_twins_ring_clog,
-    fuzz_marshal_standard_block_dissemination, fuzz_marshal_standard_block_dissemination_ring,
+    fuzz_marshal_coding_gray_failure, fuzz_marshal_coding_multi_epoch,
+    fuzz_marshal_coding_rollback, fuzz_marshal_coding_twins, fuzz_marshal_coding_twins_ring,
+    fuzz_marshal_coding_twins_ring_clog, fuzz_marshal_standard_block_dissemination,
+    fuzz_marshal_standard_block_dissemination_ring,
     fuzz_marshal_standard_block_dissemination_ring_clog, fuzz_marshal_standard_certificate_poison,
     fuzz_marshal_standard_compound, fuzz_marshal_standard_deferred_cert_mock_twins_split_header,
     fuzz_marshal_standard_disrupter, fuzz_marshal_standard_disrupter_ring,
     fuzz_marshal_standard_disrupter_ring_compound, fuzz_marshal_standard_gray_failure,
     fuzz_marshal_standard_inline_cert_mock_twins_split_header,
-    fuzz_marshal_standard_inline_disrupter, fuzz_marshal_standard_inline_disrupter_ring,
-    fuzz_marshal_standard_inline_disrupter_ring_compound, fuzz_marshal_standard_multi_epoch,
-    fuzz_marshal_standard_rollback, fuzz_marshal_standard_scenarios, fuzz_marshal_standard_twins,
-    fuzz_marshal_standard_twins_ring, fuzz_marshal_standard_twins_ring_clog, gray,
+    fuzz_marshal_standard_inline_compound, fuzz_marshal_standard_inline_disrupter,
+    fuzz_marshal_standard_inline_disrupter_ring,
+    fuzz_marshal_standard_inline_disrupter_ring_compound, fuzz_marshal_standard_inline_rollback,
+    fuzz_marshal_standard_multi_epoch, fuzz_marshal_standard_rollback,
+    fuzz_marshal_standard_scenarios, fuzz_marshal_standard_twins, fuzz_marshal_standard_twins_ring,
+    fuzz_marshal_standard_twins_ring_clog, gray,
     input::{MarshalDisrupterExt, MarshalTwinsExt, NotarizationSplitExt},
     modes,
     multi_epoch::{
-        MAX_BOUNDARIES, MAX_EPOCH_LENGTH, MIN_EPOCH_LENGTH, MarshalMultiEpochExt,
+        self, MAX_BOUNDARIES, MAX_EPOCH_LENGTH, MIN_EPOCH_LENGTH, MarshalMultiEpochExt,
         MarshalMultiEpochInput,
     },
     poison_tape, reach_audit, rollback,
@@ -497,7 +500,10 @@ fn inspect_ring_compound(data: &[u8]) -> Result<SeedSummary, String> {
     Ok(SeedSummary { axes, ..summary }.with(disrupter_values(&input, forged(data))))
 }
 
-fn inspect_multi_epoch(data: &[u8]) -> Result<SeedSummary, String> {
+/// The labels of a multi-epoch seed, as the reach audit decoder of the
+/// multi-epoch targets records them; on a runner that forges heights when
+/// `FORGES`, which runs the disrupter input forged ([`multi_epoch::forged`]).
+fn inspect_multi_epoch<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: FramedMultiEpoch = decoded(data)?;
     let envelope = framed.into_inner();
     let input = envelope.inner.clone();
@@ -509,6 +515,11 @@ fn inspect_multi_epoch(data: &[u8]) -> Result<SeedSummary, String> {
         ..input.clone()
     };
     let params = envelope_params(&envelope, format!("{inner:?}"));
+    let envelope = if FORGES {
+        multi_epoch::forged(envelope)
+    } else {
+        envelope
+    };
     let axes = reach_axes(|| {
         let _ = compound::run_with(
             envelope,
@@ -1232,7 +1243,7 @@ fn twins_seeds(name: &str, count: usize) -> Vec<Vec<u8>> {
 }
 
 /// Every marshal fuzz target.
-pub const TARGETS: [SeedTarget; 42] = [
+pub const TARGETS: [SeedTarget; 45] = [
     guided(
         "exp_marshal_actor_standard_store_cert_mock",
         "Store",
@@ -1738,11 +1749,31 @@ pub const TARGETS: [SeedTarget; 42] = [
                 multi_epoch,
             )
         },
-        inspect_multi_epoch,
+        inspect_multi_epoch::<false>,
         |data| {
             run(data, |input: FramedMultiEpoch| {
                 let _ =
                     fuzz_marshal_standard_multi_epoch::<SimplexCertificateMock>(input.into_inner());
+            });
+        },
+    ),
+    constructed(
+        "exp_marshal_e2e_coding_cert_mock_multi_epoch",
+        "MultiEpoch",
+        MULTI_EPOCH_PREFIX,
+        MULTI_EPOCH_AXES,
+        |count| {
+            slotted::<_, MarshalCompoundExt>(
+                "exp_marshal_e2e_coding_cert_mock_multi_epoch",
+                count,
+                multi_epoch,
+            )
+        },
+        inspect_multi_epoch::<true>,
+        |data| {
+            run(data, |input: FramedMultiEpoch| {
+                let _ =
+                    fuzz_marshal_coding_multi_epoch::<SimplexCertificateMock>(input.into_inner());
             });
         },
     ),
@@ -1831,6 +1862,27 @@ pub const TARGETS: [SeedTarget; 42] = [
                 data,
                 fuzz_marshal_standard_deferred_cert_mock_twins_split_header,
             )
+        },
+    ),
+    constructed(
+        "exp_marshal_e2e_standard_inline_cert_mock_compound",
+        "Compound",
+        COMPOUND_PREFIX,
+        COMPOUND_AXES,
+        |count| {
+            slotted::<_, MarshalCompoundExt>(
+                "exp_marshal_e2e_standard_inline_cert_mock_compound",
+                count,
+                |i| (disrupter(i),),
+            )
+        },
+        inspect_compound::<false>,
+        |data| {
+            run(data, |input: FramedCompoundDisrupter| {
+                let _ = fuzz_marshal_standard_inline_compound::<SimplexCertificateMock>(
+                    input.into_inner(),
+                );
+            });
         },
     ),
     constructed(
@@ -1926,6 +1978,27 @@ pub const TARGETS: [SeedTarget; 42] = [
             run(
                 data,
                 fuzz_marshal_standard_inline_disrupter::<SimplexCertificateMock>,
+            )
+        },
+    ),
+    guided(
+        "exp_marshal_e2e_standard_inline_cert_mock_rollback",
+        "Rollback",
+        ROLLBACK_AXES,
+        |count| {
+            select(
+                "exp_marshal_e2e_standard_inline_cert_mock_rollback",
+                count,
+                GUIDED_LENGTHS,
+                ROLLBACK_AXES,
+                rollback_summary,
+            )
+        },
+        |data| found(rollback_summary(data)),
+        |data| {
+            run(
+                data,
+                fuzz_marshal_standard_inline_rollback::<SimplexCertificateMock>,
             )
         },
     ),
@@ -2036,8 +2109,9 @@ fn canonical<P: MarshalPlanExt>(raw: &[u8; PLAN_SLOT_BYTES]) -> [u8; PLAN_SLOT_B
 }
 
 /// The target of `row` and the kind of input it decodes: the target of the
-/// row's variant that runs its fault family. A compound extra runs on the
-/// variant's compound target, and so do the clogs of the inline marshal and
+/// row's variant that runs its fault family. A multi-epoch run runs on the
+/// variant's multi-epoch target, a compound extra on the variant's compound
+/// target, and so do the clogs of the inline marshal and
 /// the slow links of the coding marshal, which no other target runs.
 fn covering_target(row: &[&AxisValue]) -> (&'static str, CoveringKind) {
     use reach_audit::{
@@ -2053,7 +2127,12 @@ fn covering_target(row: &[&AxisValue]) -> (&'static str, CoveringKind) {
     let clogged = CoveringKind::Plan(canonical::<MarshalClogExt>);
     let slowed = CoveringKind::Plan(canonical::<MarshalSlowExt>);
     if takes(row, &CODING) {
-        if extra || slow {
+        if takes(row, &MULTI_EPOCH) {
+            (
+                "exp_marshal_e2e_coding_cert_mock_multi_epoch",
+                CoveringKind::MultiEpoch,
+            )
+        } else if extra || slow {
             (
                 "exp_marshal_e2e_coding_cert_mock_compound",
                 CoveringKind::Compound,
@@ -2071,7 +2150,7 @@ fn covering_target(row: &[&AxisValue]) -> (&'static str, CoveringKind) {
     } else if takes(row, &INLINE) {
         if extra || clog {
             (
-                "exp_marshal_e2e_standard_inline_cert_mock_disrupter_ring_compound",
+                "exp_marshal_e2e_standard_inline_cert_mock_compound",
                 CoveringKind::Compound,
             )
         } else if crash {
