@@ -515,7 +515,10 @@ impl<P: Simplex, C: Copy, D: ConsensusParentDigest> HeaderMismatchInvariant<P, C
         if matches!(self.marshal, MarshalObservation::Inline) {
             return false;
         }
-        let Some(block_context) = self.block_context(&digest) else {
+        let block_context = self.block_context(&digest);
+        #[cfg(test)]
+        let block_context = block_context.filter(|_| !seams::drop_registration());
+        let Some(block_context) = block_context else {
             self.missing_block_contexts.fetch_add(1, Ordering::Relaxed);
             return false;
         };
@@ -555,6 +558,8 @@ impl<P: Simplex, C: Copy, D: ConsensusParentDigest> HeaderMismatchInvariant<P, C
     /// A refusal passes when the honest applications reject the block's embedded
     /// context, or when the block does not follow the parent that context names.
     pub(crate) fn check_certification(&self, round: Round, digest: D, verdict: bool) {
+        #[cfg(test)]
+        let verdict = verdict && !seams::refuse();
         if verdict {
             return;
         }
@@ -566,6 +571,98 @@ impl<P: Simplex, C: Copy, D: ConsensusParentDigest> HeaderMismatchInvariant<P, C
             self.stack,
             self.missing_block_contexts(),
         );
+    }
+}
+
+/// The start of the failure message of [`check_block_contexts_registered`].
+pub(crate) const UNREGISTERED_BLOCK_CONTEXTS: &str =
+    "honest marshal profile observed unregistered block contexts";
+
+/// Invariant: in a run whose validators are all honest, the header-mismatch
+/// observation of every node (`invariants`, one per node) found the registered
+/// context of every block whose certification it judged refused
+/// ([`HeaderMismatchInvariant::missing_block_contexts`]). Every proposer of such
+/// a run registers the context of each block it builds, so a block without one
+/// is a refusal the observation could not judge.
+///
+/// # Panics
+///
+/// With [`UNREGISTERED_BLOCK_CONTEXTS`], the stack and the count of each node
+/// that missed a context.
+pub(crate) fn check_block_contexts_registered<P: Simplex, C: Copy, D: ConsensusParentDigest>(
+    invariants: &[HeaderMismatchInvariant<P, C, D>],
+) {
+    let missing: Vec<(usize, usize)> = invariants
+        .iter()
+        .map(HeaderMismatchInvariant::missing_block_contexts)
+        .enumerate()
+        .filter(|(_, missing)| *missing > 0)
+        .collect();
+    let Some(stack) = invariants.first().map(HeaderMismatchInvariant::stack) else {
+        return;
+    };
+    assert!(
+        missing.is_empty(),
+        "{UNREGISTERED_BLOCK_CONTEXTS}: stack={stack} (node, missing)={missing:?}"
+    );
+}
+
+/// The test seam of the header-mismatch observation's block-context lookup.
+#[cfg(test)]
+pub(crate) mod seams {
+    use std::cell::Cell;
+
+    /// Where the planted refusal of an unregistered block stands.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Stage {
+        /// The next certification judged counts as refused.
+        Armed,
+        /// The block of the refusal just judged has no registered context.
+        Dropping,
+    }
+
+    thread_local! {
+        static UNREGISTERED: Cell<Option<Stage>> = const { Cell::new(None) };
+    }
+
+    /// The guard of [`plant_unregistered_refusal`]: on drop, it clears a plant
+    /// that no check took.
+    #[must_use = "the plant clears when the guard drops"]
+    pub(crate) struct Planted;
+
+    impl Drop for Planted {
+        fn drop(&mut self) {
+            UNREGISTERED.set(None);
+        }
+    }
+
+    /// Plants, on this thread for the life of the guard, a refused
+    /// certification of a block whose context registration was dropped: the
+    /// first certification a header-mismatch observation judges is judged as
+    /// refused, and its block's context is not found. What consensus received
+    /// is unchanged.
+    pub(crate) fn plant_unregistered_refusal() -> Planted {
+        UNREGISTERED.set(Some(Stage::Armed));
+        Planted
+    }
+
+    /// Whether the certification being judged counts as refused, spending the
+    /// armed plant.
+    pub(super) fn refuse() -> bool {
+        if UNREGISTERED.get() == Some(Stage::Armed) {
+            UNREGISTERED.set(Some(Stage::Dropping));
+            return true;
+        }
+        false
+    }
+
+    /// Whether the refused block's context lookup misses, spending the plant.
+    pub(super) fn drop_registration() -> bool {
+        if UNREGISTERED.get() == Some(Stage::Dropping) {
+            UNREGISTERED.set(None);
+            return true;
+        }
+        false
     }
 }
 
@@ -2473,6 +2570,59 @@ mod tests {
         application.report(Update::Block(ready(block), ack));
 
         check_pending_acks(0, &application, Height::new(8), NZUsize!(8), "test");
+    }
+
+    #[test]
+    fn registered_block_contexts_pass_and_a_missing_one_fails_the_honest_check() {
+        let invariant = || {
+            HeaderMismatchInvariant::<SimplexCertificateMock, ()>::new(
+                ApplicationChoice::AlwaysAccept,
+                (),
+                |_, _, _| false,
+                BlockContextRegistry::default(),
+                MarshalChoice::Deferred,
+                "test".into(),
+            )
+        };
+        let nodes = [invariant(), invariant()];
+        check_block_contexts_registered(&nodes);
+        check_block_contexts_registered::<SimplexCertificateMock, (), Sha256Digest>(&[]);
+
+        nodes[1].check_certification(Round::zero(), digest(0xA), false);
+        let message = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            check_block_contexts_registered(&nodes)
+        }))
+        .expect_err("a missing context fails the check");
+        let message = message
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            message.starts_with(UNREGISTERED_BLOCK_CONTEXTS),
+            "{message}"
+        );
+        assert!(message.contains("[(1, 1)]"), "{message}");
+    }
+
+    #[test]
+    fn a_planted_unregistered_refusal_counts_one_missing_context() {
+        let registry = BlockContextRegistry::default();
+        let payload = digest(0xA);
+        registry.record(payload, context(2, digest(0xB)));
+        let invariant = HeaderMismatchInvariant::<SimplexCertificateMock, ()>::new(
+            ApplicationChoice::AlwaysAccept,
+            (),
+            |_, _, _| false,
+            registry,
+            MarshalChoice::Deferred,
+            "test".into(),
+        );
+        invariant.check_certification(round(2), payload, true);
+        assert_eq!(invariant.missing_block_contexts(), 0);
+        let _planted = seams::plant_unregistered_refusal();
+        invariant.check_certification(round(2), payload, true);
+        invariant.check_certification(round(2), payload, true);
+        assert_eq!(invariant.missing_block_contexts(), 1);
     }
 
     #[test]

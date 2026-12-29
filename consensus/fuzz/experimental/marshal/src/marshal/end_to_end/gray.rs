@@ -761,6 +761,23 @@ pub(crate) mod tests {
             .unwrap_or_default()
     }
 
+    /// Planted-fault control of the honest-profile block-context check on both
+    /// stacks: a refused certification whose block has no registered context
+    /// fails the run.
+    #[test]
+    fn an_unregistered_refused_block_fails_the_honest_run() {
+        for stack in [Stack::Standard, Stack::Coding] {
+            let _planted = super::super::invariants::seams::plant_unregistered_refusal();
+            let message = panic_of(|| {
+                gray_run(stack, run_input(4, 3), held(1), PLAIN);
+            });
+            assert!(
+                message.starts_with(super::super::invariants::UNREGISTERED_BLOCK_CONTEXTS),
+                "{message}"
+            );
+        }
+    }
+
     /// A healthy validator cut from the others while the victim is held: no
     /// quorum is left, so the first phase fails, naming the plan and each
     /// healthy node's state.
