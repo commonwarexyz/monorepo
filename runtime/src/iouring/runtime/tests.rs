@@ -2247,7 +2247,11 @@ fn test_runtime_threads_are_named() {
 /// does any work. The runner's own thread never runs it.
 #[test]
 fn test_thread_start_hook_runs_once_on_each_runtime_thread() {
-    // Each start records the name of its thread.
+    thread_local! {
+        static STARTED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    // Dedicated threads share a name. Check each thread's own start as well.
     let starts = Arc::new(Mutex::new(Vec::new()));
     let cfg = config()
         .with_worker_threads(NZUsize!(2))
@@ -2255,7 +2259,10 @@ fn test_thread_start_hook_runs_once_on_each_runtime_thread() {
         .with_max_storage_threads(NZU32!(1))
         .with_thread_start_hook({
             let starts = AssertUnwindSafe(starts.clone());
-            move || starts.lock().push(thread_name().unwrap())
+            move || {
+                assert!(!STARTED.replace(true));
+                starts.lock().push(thread_name().unwrap());
+            }
         });
 
     let observed = starts.clone();
@@ -2268,19 +2275,10 @@ fn test_thread_start_hook_runs_once_on_each_runtime_thread() {
         // A task finds the start of its thread already recorded. The second
         // blocking task reuses the first one's thread, while each dedicated
         // task gets a new one.
-        let on_started_thread = {
-            let started = started.clone();
-            move || started(&thread_name().unwrap())
-        };
         for _ in 0..2 {
             for execution in [Execution::Shared(true), Execution::Dedicated] {
-                let on_started_thread = on_started_thread.clone();
                 let task = placed(context.child("probe"), Some(execution));
-                assert!(
-                    task.spawn(|_| async move { on_started_thread() })
-                        .await
-                        .unwrap()
-                );
+                assert!(task.spawn(|_| async { STARTED.get() }).await.unwrap());
             }
         }
 
@@ -2291,7 +2289,7 @@ fn test_thread_start_hook_runs_once_on_each_runtime_thread() {
         // Wait for both Rayon workers, since either can run the whole join.
         let strategy = context.strategy(NZUsize!(2));
         assert_eq!(
-            strategy.join(&on_started_thread, &on_started_thread),
+            strategy.join(|| STARTED.get(), || STARTED.get()),
             (true, true)
         );
         spin_until(
@@ -2477,10 +2475,22 @@ fn test_worker_launch_failure_aborts() {
     }
 }
 
-/// The thread must initialize its ring before the runner can start work.
+/// A failed start hook or ring setup must abort before destroying the task.
 #[cfg_attr(miri, ignore)]
 #[test]
 fn test_worker_startup_failure_aborts() {
+    // The dedicated thread runs its hook before handing the task to a worker.
+    assert_aborts("dedicated_hook", "dedicated hook failed", || {
+        let cfg = config().with_thread_start_hook(|| {
+            if thread::current().name() == Some("iou-dedicated") {
+                panic!("dedicated hook failed");
+            }
+        });
+        Runner::new(cfg)
+            .start(|ctx| ctx.child("failed").dedicated().spawn(unstarted_task))
+            .unwrap();
+    });
+
     for case in ["worker_zero", "pool_worker", "blocking_io", "dedicated"] {
         assert_aborts(
             case,
