@@ -445,6 +445,11 @@ mod tests {
         }
     }
 
+    /// A poll that outlasts the backlog slice, so one ends a batch while a
+    /// backlog is left, but is short enough that a batch of [`BATCH_TIME`]
+    /// makes several.
+    const LONG_POLL: Duration = BACKLOG_SLICE.saturating_add(Duration::from_micros(10));
+
     /// A task that requeues itself after spinning for a fixed duration on each
     /// poll.
     struct LongPoller<T: Send + 'static> {
@@ -521,16 +526,16 @@ mod tests {
         }
     }
 
-    /// Spawn a poller whose every poll spins for twice the backlog slice, and
-    /// whose final state ends with the longest run of its polls between two
-    /// service passes while `draining` was set.
+    /// Spawn a poller whose every poll spins for [`LONG_POLL`], and whose final
+    /// state ends with the longest run of its polls between two service passes
+    /// while `draining` was set.
     fn spin_while_draining(
         context: &Context,
         draining: Arc<AtomicBool>,
     ) -> LongPoller<(Runs, usize)> {
         LongPoller::spawn_until(
             context,
-            2 * BACKLOG_SLICE,
+            LONG_POLL,
             (Runs::default(), 0),
             move |(runs, longest)| {
                 let (_, run) = runs.count();
@@ -1651,18 +1656,18 @@ mod tests {
         // Restore the service clock, which the test advances.
         let _clock = timers::tests::reset_clock_on_drop();
         Runner::new(config()).start(|context| async move {
-            // A task that requeues itself after polling for twice the slice. It
-            // measures the longest run of its polls that share one service
-            // time, so no pass came between them, while the storm drains and in
-            // the turns that start after it has drained. The storm drains from
-            // the first completion of a sleep until no group is left. It also
-            // advances the service clock to the storm's deadline.
+            // A task that requeues itself after a long poll. It measures the
+            // longest run of its polls that share one service time, so no pass
+            // came between them, while the storm drains and in the turns that
+            // start after it has drained. The storm drains from the first
+            // completion of a sleep until no group is left. It also advances
+            // the service clock to the storm's deadline.
             let draining = Arc::new(AtomicBool::new(false));
             let left = Arc::new(AtomicUsize::new(GROUPS));
             let registered = Arc::new(AtomicUsize::new(0));
             let spinner = LongPoller::spawn_until(
                 &context,
-                2 * BACKLOG_SLICE,
+                LONG_POLL,
                 (Runs::default(), false, None, 0usize, 0usize, 0usize),
                 {
                     let draining = draining.clone();
@@ -1747,7 +1752,7 @@ mod tests {
             // A pass soon after the storm cleared the backlog, so the batches
             // between later passes last about `BATCH_TIME`, not a slice, and no
             // longer.
-            let full = (BATCH_TIME.as_micros() / (2 * BACKLOG_SLICE.as_micros())) as usize;
+            let full = BATCH_TIME.as_micros().div_ceil(LONG_POLL.as_micros()) as usize;
             assert!(
                 (2..=full).contains(&after),
                 "longest run of long polls between passes in {MEASURED} after the storm: {after}"
