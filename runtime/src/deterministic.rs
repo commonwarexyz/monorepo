@@ -5974,8 +5974,15 @@ mod tests {
                 shutdowns.push(ctx.stopped());
                 assert!(shutdowns.next().now_or_never().is_none());
                 let mut listener = ctx.bind(SocketAddr::new(host.ip(), 8080)).await.unwrap();
+                let (blob, _) = ctx.open("pending", b"blob").await.unwrap();
                 let worker = std::thread::spawn(move || host.crash());
                 assert!(canceled.recv().is_err());
+
+                // The active poll can still observe revocation before cancellation drops it.
+                assert!(matches!(
+                    blob.sync().now_or_never(),
+                    Some(Err(Error::Closed))
+                ));
 
                 // A listener that retries accept errors must see shutdown in this poll.
                 let closed = matches!(listener.accept().now_or_never(), Some(Err(Error::Closed)));
