@@ -446,7 +446,8 @@ macro_rules! keyed_state {
                 Some(plant::Workload::SkipReinsert(_)) => {
                     pool = pool.filter(|(_, value)| value.is_none())
                 }
-                Some(plant::Workload::ValueAbove(_)) | None => {}
+                Some(plant::Workload::ValueAbove(_) | plant::Workload::RewriteAccount(_))
+                | None => {}
             }
             let read = async |batches: &Batches<Self>, key: Digest| {
                 Ok::<_, ExecutionError>(
@@ -478,6 +479,12 @@ macro_rules! keyed_state {
                 batches = batches.write(account_key(from), Some(u64_to_digest(debited)));
                 if credit {
                     batches = batches.write(account_key(to), Some(u64_to_digest(credited)));
+                }
+                #[cfg(test)]
+                if let Some(plant::Workload::RewriteAccount(_)) = plant::workload(height) {
+                    let untouched = account_key((from + 2) % ACCOUNTS);
+                    let balance = read(&batches, untouched).await?;
+                    batches = batches.write(untouched, Some(u64_to_digest(balance)));
                 }
             }
             if let Some((slot, value)) = pool {
@@ -846,6 +853,14 @@ impl FoldPlan {
         self.expected().map(|(key, _)| key.digest()).collect()
     }
 
+    /// [`Self::keys`], each with the key it names.
+    #[cfg(test)]
+    pub(super) fn named_keys(&self) -> Vec<(FoldKey, Digest)> {
+        self.expected()
+            .map(|(key, _)| (key, key.digest()))
+            .collect()
+    }
+
     /// Judge the values [`Self::keys`] held, and the verdict of the proofs
     /// the backend took of them, against the closed form: first the read,
     /// then the accounts' total, then each key in order, then the proofs.
@@ -1087,6 +1102,10 @@ pub(super) mod plant {
         SkipReinsert(u64),
         /// Append or set this height's value one above the correct one.
         ValueAbove(u64),
+        /// Rewrite the account this height's transfer leaves alone, two
+        /// above its sender, with its own balance: the state is unchanged,
+        /// and the operation log gains one update, which moves the root.
+        RewriteAccount(u64),
     }
 
     impl Workload {
@@ -1097,7 +1116,8 @@ pub(super) mod plant {
                 | Self::DebitOnly(at)
                 | Self::KeepPooled(at)
                 | Self::SkipReinsert(at)
-                | Self::ValueAbove(at) => at,
+                | Self::ValueAbove(at)
+                | Self::RewriteAccount(at) => at,
             }
         }
     }
@@ -2342,6 +2362,45 @@ mod tests {
         let (height, mismatch) = departures.next().expect("a read-back departs");
         assert_eq!(height, at, "{mismatch}");
         mismatch
+    }
+
+    /// The planted account rewrite keeps the closed form at every height on
+    /// both keyed adapters, and moves the root from its height on.
+    #[test]
+    fn a_planted_account_rewrite_keeps_the_state_and_moves_the_root() {
+        async fn roots<B: Backend>(
+            context: &deterministic::Context,
+            prefix: &str,
+        ) -> Vec<(Digest, Option<FoldMismatch>)> {
+            let mut databases = fresh::<B>(context, prefix).await;
+            let mut roots = Vec::new();
+            for height in 1..=5 {
+                databases = apply_height::<B>(databases, height).await;
+                let reader = databases.reader();
+                let db = reader.read().await.expect("database writer is live");
+                let fold = B::read_back(&db, &FoldPlan::new(height, 5, true))
+                    .await
+                    .expect("the backend reads back");
+                roots.push((B::canonical_root(&db), fold.mismatch));
+            }
+            roots
+        }
+        async fn check<B: Backend>(context: &deterministic::Context) {
+            let clean = roots::<B>(context, "rewrite-clean").await;
+            let planted = {
+                let _planted = plant::arm(plant::Workload::RewriteAccount(3));
+                roots::<B>(context, "rewrite-planted").await
+            };
+            for (height, ((clean, kept), (planted, found))) in (1..).zip(clean.iter().zip(&planted))
+            {
+                assert_eq!((kept, found), (&None, &None), "{} at {height}", B::NAME);
+                assert_eq!(clean == planted, height < 3, "{} at {height}", B::NAME);
+            }
+        }
+        deterministic::Runner::default().start(|context| async move {
+            check::<Any>(&context).await;
+            check::<Current>(&context).await;
+        });
     }
 
     /// The read-back of I14 on every adapter, after every one of nine

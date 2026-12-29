@@ -137,7 +137,7 @@ async fn set_links<M: Marshal>(cluster: &runner::Cluster<M>, node: usize, up: bo
 }
 
 /// Removes every link of the network, so no message reaches any node.
-async fn cut_all<M: Marshal>(cluster: &runner::Cluster<M>) {
+pub(super) async fn cut_all<M: Marshal>(cluster: &runner::Cluster<M>) {
     for sender in cluster.participants.iter() {
         for receiver in cluster.participants.iter() {
             if sender != receiver {
@@ -162,7 +162,7 @@ async fn cut_all<M: Marshal>(cluster: &runner::Cluster<M>) {
 /// them in order, and every delivery is recorded before the engine sees it,
 /// so once this holds, any height a node may still be applying is one it
 /// applied and recorded before.
-async fn settle(context: &deterministic::Context, observations: &[EngineObservations]) {
+pub(super) async fn settle(context: &deterministic::Context, observations: &[EngineObservations]) {
     let quiet = liveness::longest_latency(&LINK) + liveness::PROCESSING_ALLOWANCE;
     let deadline = context.current() + PHASE_WAIT;
     let events = || -> Vec<usize> {

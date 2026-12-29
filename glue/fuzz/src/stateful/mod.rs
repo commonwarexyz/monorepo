@@ -93,6 +93,11 @@
 //! - `soak`, a test module, runs the restart cluster through repeated cycles
 //!   of a network cut, its heal and a restart, then reopens every node's
 //!   database outside its engine and reads it back.
+//! - `clean_faulty_clean`, a test module, runs the restart cluster through a
+//!   clean stage, a middle stage and a clean stage, each on its own runtime
+//!   over the storage the one before left, and compares the roots applied at
+//!   every height and every node's reopened database with those of a clean
+//!   run of the same sequence.
 //! - `db_sync` drives a database set through state sync, pruning, replay,
 //!   and a reopen at the anchor with no consensus above it, against peers
 //!   that are sometimes slow and sometimes serve a divergent history.
@@ -122,6 +127,8 @@
 
 mod app;
 mod backend;
+#[cfg(all(test, feature = "stateful-cert-mock-restarts-db"))]
+mod clean_faulty_clean;
 #[cfg(feature = "stateful-cert-mock-torn-crash-db")]
 mod cluster_torn_crash;
 #[cfg(feature = "stateful-cert-mock-restarts-db")]

@@ -627,6 +627,10 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   database-adapter, torn-crash, and rollback targets.
 - `soak.rs` — the multi-cycle soak test of §10: repeated network cuts, heals and restarts of the
   restart cluster, then a read-back of every node's reopened database.
+- `clean_faulty_clean.rs` — the clean, faulty, clean sequence test of §10: three stages of the
+  restart cluster, each on its own runtime over the storage the one before left, and the
+  cross-stage check of the roots applied at every height and of every node's reopened database
+  against a clean run of the sequence.
 - `liveness.rs` — the unified three-phase GST heal barrier, the mode rules of R8
   (`classify_prune_mode`, `apply_settings`), fresh `Application::finalized` baseline capture,
   target policy, timer-aware post-GST recovery window, the safety-only wait for restarted nodes,
@@ -1851,6 +1855,27 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
    byte, the soak fails I14 on that node; with one node's reopened database read as the
    checkpoint of the lowest height it applied, or with its highest application unrecorded, it
    fails I13 on that node.
+
+   The clean, faulty, clean sequence runs the restart cluster, unpruned, over `any` without the
+   branch key through three stages, each on a runtime of its own over the storage the stage
+   before left: the first to height 8, the middle to a planted height four above the highest
+   height of the first stage plus the acknowledgement window and two more heights, so every node
+   made the planted height durable, and the last four heights past the middle stage's target.
+   Every target follows from the first stage's highest height, so a clean and a faulty run share
+   them. Every stage cuts every link, settles as the soak does and stops every engine. The last
+   stage reopens every node's database before its engines start and again after they stop, and
+   runs the end-of-run checks. The cross-stage check then compares, with a clean run of the same
+   sequence, the roots the correct nodes applied at every height through the last stage's
+   target, naming the first height that differs, the stage that first applied it and both roots,
+   and each node's database as the last stage recovered it and as it left it: the height it
+   reopened at, then the value of every key the keyed read-back reads at that height, naming the
+   first key that differs, then its root. One failure names every divergence it found. The check
+   fails as blind when either run did not apply a height it compares, when the last stage's
+   target is not above both runs' middle stages, or when the runs reopened no database or
+   different numbers of them. Two clean runs apply the same roots and stage heights and reopen
+   the same databases. Its negative control rewrites, in the middle stage at the planted height
+   on every node, one account with its own balance: the state is unchanged and every check of the
+   run holds, and the cross-stage check fails.
 
 6. **The fuzz targets build.**
    `cargo +nightly fuzz build --fuzz-dir glue/fuzz <target>` completes with no warnings and no
