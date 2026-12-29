@@ -3339,8 +3339,10 @@ mod loom_tests {
     /// [`spawn_or_enqueue`], at one preemption.
     ///
     /// A searcher can also steal a lone runnable queued marked into an empty
-    /// run queue, and its count's return must still hand the kick on to the
-    /// parked peer.
+    /// run queue and then return its count. At one preemption the model does
+    /// not reach a wake that this return hands on, which
+    /// `test_lone_wake_races_the_last_return_after_a_steal` in the idle models
+    /// covers.
     #[test]
     fn test_kick_left_to_a_searcher_is_handed_on_with_lone_steals() {
         kick_left_to_a_searcher(spawn_or_enqueue, 1);
