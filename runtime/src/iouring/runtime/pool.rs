@@ -68,8 +68,8 @@ pub(super) const BACKLOG_SLICE: Duration = Duration::from_micros(50);
 /// The threads of the pool workers after worker zero, which runs on the
 /// runner's thread.
 ///
-/// Worker zero must finish its cleanup before these threads are joined or this
-/// value is dropped, so the other workers can pass the shutdown barrier.
+/// Worker zero must finish its cleanup before joining these threads so the
+/// other workers can pass the shutdown barrier.
 #[derive(Default)]
 pub(super) struct Threads {
     /// Join handles in worker order, starting at worker one, each joined once

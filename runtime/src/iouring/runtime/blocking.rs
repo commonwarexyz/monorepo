@@ -896,6 +896,32 @@ mod tests {
             .check();
     }
 
+    /// A blocking root keeps its I/O proxy installed through task destruction.
+    #[test]
+    fn test_blocking_task_can_register_io_in_drop() {
+        struct ReceiveOnDrop;
+
+        impl Drop for ReceiveOnDrop {
+            fn drop(&mut self) {
+                // Without a proxy this receive would immediately report Closed.
+                let _ = pending_recv(Waker::noop().clone());
+            }
+        }
+
+        let parker = Parker::new();
+        let _worker = Scope::install(Rc::new(RefCell::new(Local::ringless(&parker))));
+        let mailbox = Arc::new(Mailbox::new(parker.unparker()));
+        let receive = ReceiveOnDrop;
+        let root = super::Root {
+            task: Box::pin(async move { drop(receive) }),
+            _proxy: super::Scope::install(mailbox.clone()),
+        };
+
+        // Leave the task unpolled so dropping the root runs its destructor.
+        drop(root);
+        assert!(mailbox.has_mail());
+    }
+
     #[test]
     fn test_concurrent_blocking_tasks_perform_storage_io() {
         let cfg = config().with_worker_threads(NZUsize!(2));
