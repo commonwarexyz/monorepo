@@ -265,38 +265,33 @@ where
     ///
     /// Opening an epoch creates its archives on disk, so this opens only the epochs in the metadata
     /// range that already have a partition.
-    pub(crate) async fn load_persisted_epochs(mut self) -> Self {
+    pub(crate) async fn load_persisted_epochs(mut self) -> Result<Self, Interrupted> {
         let (floor, ceiling) = self.get_metadata();
         for e in floor.get()..=ceiling.get() {
             let epoch = Epoch::new(e);
-            if !self.caches.contains_key(&epoch) && self.epoch_persisted(epoch).await {
+            if !self.caches.contains_key(&epoch) && self.epoch_persisted(epoch).await? {
                 self.init_epoch(epoch).await;
             }
         }
-        self
+        Ok(self)
     }
 
     /// Whether any partition of `epoch`'s archives exists on disk.
     ///
-    /// Only a missing partition counts as absent. Any other scan result, including an empty
-    /// partition or an error, counts as present so that opening the archives applies their own
-    /// error handling.
-    ///
-    /// Every partition is checked because an interrupted destroy can leave journals without their
-    /// metadata, or an empty metadata partition. Reopening such an epoch lets the next prune that
-    /// raises the floor past it destroy what remains.
-    async fn epoch_persisted(&self, epoch: Epoch) -> bool {
+    /// An interrupted destroy can leave just one journal or an empty metadata partition.
+    /// Reopen the epoch on the first surviving partition so a later prune can finish removing it.
+    async fn epoch_persisted(&self, epoch: Epoch) -> Result<bool, Interrupted> {
         for name in ARCHIVES {
             for partition in Self::partitions(&self.cfg, epoch, name) {
-                if !matches!(
-                    self.context.scan(&partition).await,
-                    Err(commonware_runtime::Error::PartitionMissing(_))
-                ) {
-                    return true;
+                match self.context.scan(&partition).await {
+                    Ok(_) => return Ok(true),
+                    Err(commonware_runtime::Error::PartitionMissing(_)) => continue,
+                    Err(err) if err.is_closed_or_aborted() => return Err(Interrupted),
+                    Err(err) => panic!("failed to scan {partition}: {err}"),
                 }
             }
         }
-        false
+        Ok(false)
     }
 
     /// Retrieve the epoch range that may have data.

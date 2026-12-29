@@ -569,7 +569,7 @@ where
 
             // Load persisted cache epochs so find_block can discover blocks
             // written before the last shutdown.
-            self.cache = self.cache.load_persisted_epochs().await;
+            self.cache = self.cache.load_persisted_epochs().await?;
 
             // Dispatch stops at the highest stored finalization. Recover a cached finalization
             // for a block stored above it before the first dispatch.

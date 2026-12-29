@@ -6248,7 +6248,8 @@ pub async fn assert_cached_finalization<H: TestHarness>(
     let cache = seed_cache::<H>(context, partition_prefix)
         .await
         .load_persisted_epochs()
-        .await;
+        .await
+        .unwrap();
     assert_eq!(
         cache.get_finalization_for(H::digest(block)).await.as_ref(),
         Some(finalization),
