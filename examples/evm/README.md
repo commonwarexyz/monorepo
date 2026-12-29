@@ -7,6 +7,7 @@ A composable, **post-quantum parallel EVM L1 validator library** built on Common
 ## Launch a Post-Quantum Parallel EVM L1 in ~15 Lines of Rust
 
 ```rust,ignore
+use commonware_cryptography::Signer as _;
 use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey};
 use commonware_evm::{
     EvmConfig, EvmNode, FnDsa512Preset, OrchestratorConfig,
@@ -17,7 +18,7 @@ use commonware_runtime::buffer::paged::CacheRef;
 use commonware_utils::{NZU16, NZUsize};
 
 let signer = PrivateKey::<FnDsa512>::from_seed(1);
-let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(8))?)?;
+let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(8)))?;
 let (node, consensus_handle) = EvmNode::builder(
     EvmConfig::new(initial_validators),
     FnDsa512Preset::new(signer),          // One-line swap -> MlDsa65Preset::new(...) for FIPS 204

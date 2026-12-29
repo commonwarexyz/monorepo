@@ -205,6 +205,39 @@ where
     let handle = context.spawn(move |ctx| async move {
         let mut next_expected: Option<u64> = None;
         let mut reorder_buf: BTreeMap<u64, Arc<FinalizedBlock>> = BTreeMap::new();
+        // Retained retryable gap whenever a sink outage prevents delivery so recovered indexers
+        // NEVER silently miss finalized heights.
+        let mut pending_gap: Option<(u64, u64)> = None;
+
+        let merge_gap = |pending_gap: &mut Option<(u64, u64)>, from: u64, to: u64| {
+            *pending_gap = Some(match *pending_gap {
+                Some((prev_from, prev_to)) => (prev_from.min(from), prev_to.max(to)),
+                None => (from, to),
+            });
+        };
+
+        let flush_pending_gap =
+            async |ctx: &E, sink: &S, pending_gap: &mut Option<(u64, u64)>| -> bool {
+                if let Some((from_height, synced_height)) = *pending_gap {
+                    if deliver_with_backoff(
+                        ctx,
+                        sink,
+                        OutboxEvent::StateSyncedGap {
+                            from_height,
+                            synced_height,
+                        },
+                    )
+                    .await
+                    {
+                        *pending_gap = None;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                }
+            };
 
         while let Some(event) = rx.recv().await {
             match event {
@@ -212,15 +245,8 @@ where
                     from_height,
                     synced_height,
                 } => {
-                    deliver_with_backoff(
-                        &ctx,
-                        &sink,
-                        OutboxEvent::StateSyncedGap {
-                            from_height,
-                            synced_height,
-                        },
-                    )
-                    .await;
+                    merge_gap(&mut pending_gap, from_height, synced_height);
+                    let _ = flush_pending_gap(&ctx, &sink, &mut pending_gap).await;
                     pending_worker.fetch_sub(1, Ordering::Relaxed);
                     let resume = synced_height.saturating_add(1);
                     // Discard stale buffered heights at or below the gap.
@@ -236,7 +262,13 @@ where
                     }
                     let mut cur = resume;
                     while let Some(buffered) = reorder_buf.remove(&cur) {
-                        deliver_with_backoff(&ctx, &sink, OutboxEvent::Block(buffered)).await;
+                        let bh = buffered.number();
+                        if !flush_pending_gap(&ctx, &sink, &mut pending_gap).await
+                            || !deliver_with_backoff(&ctx, &sink, OutboxEvent::Block(buffered))
+                                .await
+                        {
+                            merge_gap(&mut pending_gap, bh, bh);
+                        }
                         pending_worker.fetch_sub(1, Ordering::Relaxed);
                         cur = cur.saturating_add(1);
                     }
@@ -256,15 +288,7 @@ where
                             // Bound reorder memory: emit explicit gap for missing heights and
                             // drain forward so later blocks are never parked forever.
                             let gap_end = h.saturating_sub(1);
-                            deliver_with_backoff(
-                                &ctx,
-                                &sink,
-                                OutboxEvent::StateSyncedGap {
-                                    from_height: expected,
-                                    synced_height: gap_end,
-                                },
-                            )
-                            .await;
+                            merge_gap(&mut pending_gap, expected, gap_end);
                             let stale_keys: Vec<u64> =
                                 reorder_buf.keys().copied().filter(|&k| k < h).collect();
                             for k in stale_keys {
@@ -272,12 +296,26 @@ where
                                     pending_worker.fetch_sub(1, Ordering::Relaxed);
                                 }
                             }
-                            deliver_with_backoff(&ctx, &sink, OutboxEvent::Block(block)).await;
+                            if !flush_pending_gap(&ctx, &sink, &mut pending_gap).await
+                                || !deliver_with_backoff(&ctx, &sink, OutboxEvent::Block(block))
+                                    .await
+                            {
+                                merge_gap(&mut pending_gap, h, h);
+                            }
                             pending_worker.fetch_sub(1, Ordering::Relaxed);
                             let mut cur = h.saturating_add(1);
                             while let Some(buffered) = reorder_buf.remove(&cur) {
-                                deliver_with_backoff(&ctx, &sink, OutboxEvent::Block(buffered))
-                                    .await;
+                                let bh = buffered.number();
+                                if !flush_pending_gap(&ctx, &sink, &mut pending_gap).await
+                                    || !deliver_with_backoff(
+                                        &ctx,
+                                        &sink,
+                                        OutboxEvent::Block(buffered),
+                                    )
+                                    .await
+                                {
+                                    merge_gap(&mut pending_gap, bh, bh);
+                                }
                                 pending_worker.fetch_sub(1, Ordering::Relaxed);
                                 cur = cur.saturating_add(1);
                             }
@@ -287,11 +325,21 @@ where
                         reorder_buf.insert(h, block);
                         continue;
                     }
-                    deliver_with_backoff(&ctx, &sink, OutboxEvent::Block(block)).await;
+                    if !flush_pending_gap(&ctx, &sink, &mut pending_gap).await
+                        || !deliver_with_backoff(&ctx, &sink, OutboxEvent::Block(block)).await
+                    {
+                        merge_gap(&mut pending_gap, h, h);
+                    }
                     pending_worker.fetch_sub(1, Ordering::Relaxed);
                     let mut cur = h.saturating_add(1);
                     while let Some(buffered) = reorder_buf.remove(&cur) {
-                        deliver_with_backoff(&ctx, &sink, OutboxEvent::Block(buffered)).await;
+                        let bh = buffered.number();
+                        if !flush_pending_gap(&ctx, &sink, &mut pending_gap).await
+                            || !deliver_with_backoff(&ctx, &sink, OutboxEvent::Block(buffered))
+                                .await
+                        {
+                            merge_gap(&mut pending_gap, bh, bh);
+                        }
                         pending_worker.fetch_sub(1, Ordering::Relaxed);
                         cur = cur.saturating_add(1);
                     }
@@ -315,12 +363,12 @@ async fn deliver_with_backoff<E: Clock, S: FinalizedBlockSink>(
     clock: &E,
     sink: &S,
     event: OutboxEvent,
-) {
+) -> bool {
     let mut backoff = Duration::from_millis(25);
     let max_backoff = Duration::from_secs(5);
     for attempt in 0..MAX_DELIVERY_RETRIES {
         match sink.publish(event.clone()).await {
-            Ok(()) => return,
+            Ok(()) => return true,
             Err(err) => {
                 warn!(
                     ?err,
@@ -333,5 +381,8 @@ async fn deliver_with_backoff<E: Clock, S: FinalizedBlockSink>(
             }
         }
     }
-    warn!("outbox sink exceeded max delivery retries; dropping event to preserve liveness");
+    warn!(
+        "outbox sink exceeded max delivery retries; recording retryable gap to preserve liveness"
+    );
+    false
 }

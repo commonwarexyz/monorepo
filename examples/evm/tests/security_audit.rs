@@ -1023,3 +1023,157 @@ fn c4_chain_finalizes_cleanly_across_multiple_epoch_boundaries() {
         report.heights
     );
 }
+
+#[test]
+fn astra_admin_validator_50_fndsa_rotation_65_disjoint_and_u256_max_get_validator() {
+    use commonware_codec::Encode as _;
+    use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey as FnDsaKey};
+    use commonware_evm_rules::{
+        AdminValidatorPolicy, IValidatorManager, StakingPolicy as _, VALIDATOR_PRECOMPILE_ADDRESS,
+    };
+
+    let (admin_k, admin) = secp_key(0x77);
+    let policy =
+        AdminValidatorPolicy::<commonware_cryptography_fn_dsa::PublicKey<FnDsa512>>::new(admin);
+
+    // Build a 65-member FN-DSA-512 genesis validator set (> 64, proving CURRENT_IDS_BASE and
+    // PREV_IDS_BASE are completely disjoint) + rotate by adding a 66th FN-DSA-512 validator!
+    let initial: Vec<_> = (1u64..=65)
+        .map(|s| FnDsaKey::<FnDsa512>::from_seed(s).public_key())
+        .collect();
+    let new_val = FnDsaKey::<FnDsa512>::from_seed(999).public_key();
+
+    let mut alloc = base_alloc();
+    fund(&mut alloc, admin);
+    let mut val_storage = BTreeMap::new();
+    for (addr, slot, val) in policy.genesis_storage(&initial) {
+        assert_eq!(addr, VALIDATOR_PRECOMPILE_ADDRESS);
+        val_storage.insert(slot, val);
+    }
+    alloc.insert(
+        VALIDATOR_PRECOMPILE_ADDRESS,
+        GenesisAccount {
+            balance: U256::ZERO,
+            nonce: 1,
+            code: Bytes::new(),
+            storage: val_storage,
+        },
+    );
+    let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+
+    // 1. Add 66th FN-DSA-512 validator in a single tx under Osaka's 16,777,216 per-tx gas cap!
+    let add_call = Bytes::from(
+        IValidatorManager::addValidatorCall {
+            pubkey: Bytes::copy_from_slice(new_val.encode().as_ref()),
+        }
+        .abi_encode(),
+    );
+    let tx_add = eip1559(
+        &admin_k,
+        0,
+        VALIDATOR_PRECOMPILE_ADDRESS,
+        16_000_000,
+        add_call,
+    );
+
+    // 2. Call `getValidator(U256::MAX)` — MUST revert cleanly without panicking!
+    let bad_get =
+        Bytes::from(IValidatorManager::getValidatorCall { index: U256::MAX }.abi_encode());
+    let tx_get_max = eip1559(&admin_k, 1, VALIDATOR_PRECOMPILE_ADDRESS, 200_000, bad_get);
+
+    let out = execute_proposer_with_bal(
+        DEFAULT_CHAIN_ID,
+        &policy,
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        &db,
+        1,
+        B256::repeat_byte(0x01),
+        1_700_000_001,
+        30_000_000,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &[(tx_add, admin), (tx_get_max, admin)],
+        false,
+        decode_cw_tx,
+    )
+    .expect("65->66 FN-DSA-512 rotation + getValidator(U256::MAX) executes cleanly");
+
+    assert!(
+        out.receipts[0].status,
+        "65-member FN-DSA-512 committee rotation must succeed well under Osaka 16.77M tx gas cap"
+    );
+    assert!(
+        out.receipts[0].cumulative_gas_used < 5_000_000,
+        "65-member FN-DSA snapshot + add should use < 5M gas, used {}",
+        out.receipts[0].cumulative_gas_used
+    );
+    assert!(
+        !out.receipts[1].status,
+        "getValidator(U256::MAX) must revert cleanly instead of panicking"
+    );
+}
+
+#[test]
+fn astra_mempool_enforces_max_tx_bytes_and_replacement_byte_cap() {
+    use commonware_evm::{
+        mempool::{Mempool, MempoolConfig, MempoolError, PoolTx},
+        types::MAX_TX_BYTES,
+    };
+
+    let cfg = MempoolConfig {
+        max_txs: 16,
+        max_bytes: 2048,
+        ..MempoolConfig::default()
+    };
+    let pool = Mempool::new(cfg);
+    let sender = address!("0000000000000000000000000000000000001234");
+
+    // 1. Oversized tx (> MAX_TX_BYTES = 1 MiB) is rejected at ingress.
+    let huge = PoolTx {
+        raw: Bytes::from(vec![0xaa; MAX_TX_BYTES + 1]),
+        hash: B256::repeat_byte(0x01),
+        sender,
+        nonce_key: 0,
+        nonce: 0,
+        gas_limit: 21_000,
+        max_fee_per_gas: 10_000_000_000,
+        max_priority_fee_per_gas: 1_000_000_000,
+        tx_type: 2,
+    };
+    assert!(matches!(
+        pool.insert_validated(huge),
+        Err(MempoolError::InvalidEncoding(_))
+    ));
+
+    // 2. Same-nonce replacement that exceeds `max_bytes` is rejected when nothing cheaper exists.
+    let base_tx = PoolTx {
+        raw: Bytes::from(vec![0x11; 1500]),
+        hash: B256::repeat_byte(0x02),
+        sender,
+        nonce_key: 0,
+        nonce: 0,
+        gas_limit: 21_000,
+        max_fee_per_gas: 10_000_000_000,
+        max_priority_fee_per_gas: 1_000_000_000,
+        tx_type: 2,
+    };
+    pool.insert_validated(base_tx).expect("initial insert fits");
+
+    let bloated_replacement = PoolTx {
+        raw: Bytes::from(vec![0x22; 2200]),
+        hash: B256::repeat_byte(0x03),
+        sender,
+        nonce_key: 0,
+        nonce: 0,
+        gas_limit: 21_000,
+        max_fee_per_gas: 20_000_000_000,
+        max_priority_fee_per_gas: 2_000_000_000,
+        tx_type: 2,
+    };
+    assert!(matches!(
+        pool.insert_validated(bloated_replacement),
+        Err(MempoolError::Full)
+    ));
+    assert_eq!(pool.status(), (1, 1500));
+}

@@ -27,7 +27,8 @@ pub use precompile::{
 };
 pub use storage::{
     AccountMeta, KeySlotMeta, MAX_FUNCTION_CALL_SELECTORS, is_account_frozen, pack_selectors,
-    selector_allowed, slot_account_meta, slot_active_key_id, slot_key_escrow, slot_key_id,
-    slot_key_meta, slot_key_selectors, slot_key_target, slot_nonce_2d,
+    selector_allowed, slot_account_meta, slot_active_key_id, slot_key_blob_registered,
+    slot_key_escrow, slot_key_id, slot_key_meta, slot_key_selectors, slot_key_target,
+    slot_nonce_2d,
 };
 pub use tx::{AaAuthMode, AaError, AaSignerWitness, BootstrapKey, BootstrapSpec, TxAaNative};

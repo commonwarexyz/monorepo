@@ -109,6 +109,7 @@ where
     fee_policy: FeePolicy,
     sink: Sink,
     strategy: S,
+    trusted_committees: Vec<(Epoch, Set<SB::PublicKey>)>,
 }
 
 /// Entrypoint for building a composable `commonware-evm` validator node.
@@ -135,6 +136,7 @@ impl EvmNode {
             fee_policy: FeePolicy::Eip1559CoinbaseEndOfBlock,
             sink: NoopSink,
             strategy,
+            trusted_committees: Vec::new(),
         }
     }
 }
@@ -152,6 +154,13 @@ where
         self
     }
 
+    /// Registers a trusted committee for `epoch` in the [`DynamicProvider`] before startup so
+    /// fresh state-syncing nodes joining after epoch 0 can verify later-epoch `Probe` replies.
+    pub fn with_trusted_committee(mut self, epoch: Epoch, committee: Set<SB::PublicKey>) -> Self {
+        self.trusted_committees.push((epoch, committee));
+        self
+    }
+
     /// Attaches a [`FinalizedBlockSink`] (e.g. an `exoware-evm` Format v0 publisher) drained
     /// asynchronously by the local outbox without stalling consensus.
     pub fn with_sink<NewSink: FinalizedBlockSink>(
@@ -165,6 +174,7 @@ where
             fee_policy: self.fee_policy,
             sink,
             strategy: self.strategy,
+            trusted_committees: self.trusted_committees,
         }
     }
 
@@ -186,6 +196,16 @@ where
             return Err(EvmError::Config(
                 "initial_validators must not be empty".to_string(),
             ));
+        }
+        // Under Osaka (EIP-161 + EIP-6780 + EIP-7610), codeless zero-nonce accounts cannot hold
+        // pre-existing storage; reject invalid genesis allocations up front so `StorageQmdb`
+        // can never retain orphaned slots after a same-tx create + selfdestruct.
+        for (&addr, acc) in &self.config.genesis_alloc {
+            if !acc.storage.is_empty() && acc.nonce == 0 && acc.code.is_empty() {
+                return Err(EvmError::Config(format!(
+                    "genesis account {addr} has storage with nonce=0 and empty code (set nonce >= 1 or deploy code)"
+                )));
+            }
         }
         let validators_slice: Vec<SB::PublicKey> =
             self.config.initial_validators.iter().cloned().collect();
@@ -210,6 +230,10 @@ where
         let unbounded_cfg =
             <SB::Scheme as commonware_cryptography::certificate::UnboundedCodec>::certificate_codec_config_unbounded();
         let provider = DynamicProvider::new(Epoch::zero(), initial_scheme, unbounded_cfg);
+        for (epoch, committee) in self.trusted_committees {
+            let scheme = self.scheme_builder.build(committee);
+            provider.register(epoch, scheme);
+        }
 
         let db_config = db_configs::<E, S>(
             &self.config.partition_prefix,

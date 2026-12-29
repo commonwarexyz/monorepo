@@ -6,7 +6,7 @@ pub mod state;
 
 use alloy_consensus::Header;
 use alloy_primitives::{Address, B256, Bytes};
-pub use block::{EvmBlock, MAX_BLOCK_BODY_BYTES, MAX_BLOCK_TXS};
+pub use block::{EvmBlock, MAX_BAL_BYTES, MAX_BLOCK_BODY_BYTES, MAX_BLOCK_TXS, MAX_TX_BYTES};
 use commonware_cryptography::blake3;
 use commonware_evm_rules::CanonicalReceipt;
 use commonware_storage::{merkle::mmr, qmdb::sync};

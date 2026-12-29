@@ -12,6 +12,6 @@ pub mod bal;
 
 pub use bal::{
     BalBlockExecution, decode_bal, encode_bal, execute_follower_parallel_bal,
-    execute_proposer_with_bal, extract_bal_preload_keys, probe_eip2935_for_preload,
-    probe_single_tx_for_preload,
+    execute_proposer_with_bal, execute_proposer_with_bal_limited, extract_bal_preload_keys,
+    probe_eip2935_for_preload, probe_post_block_for_preload, probe_single_tx_for_preload,
 };

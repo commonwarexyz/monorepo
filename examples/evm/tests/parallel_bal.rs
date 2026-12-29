@@ -687,9 +687,14 @@ fn follower_parallel_bal_rejects_omitted_state_on_incomplete_db() {
     );
 }
 
-/// Regression test: parallel follower rejects when a `CodeQmdb` key blob accessed by
-/// `IAccountManager (0x201)` is missing from an incomplete (`complete == false`) follower DB, and
-/// succeeds identically to the proposer once `extract_tx_key_blob_hashes` preloads it.
+/// Regression test:
+/// 1. `stage_key_blob` checks height-versioned `slot_key_blob_registered` in `0x201` storage
+///    rather than unversioned `CodeQmdb`, so first-registration gas is identical across proposer,
+///    parallel BAL follower, and historical `exoware-evm` replay (even when `CodeQmdb` already
+///    holds the blob bytes from a later block).
+/// 2. When a transaction reads an existing key blob from `CodeQmdb` (e.g., `isValidSignature`),
+///    an incomplete (`complete == false`) follower DB rejects if `blob_hash` is missing
+///    (`misses.codes` non-empty) and matches proposer bit-for-bit once preloaded.
 #[test]
 fn follower_parallel_bal_enforces_code_qmdb_key_blob_preloading() {
     use alloy_sol_types::SolCall as _;
@@ -718,7 +723,7 @@ fn follower_parallel_bal_enforces_code_qmdb_key_blob_preloading() {
             .as_ref(),
     );
 
-    let calldata = Bytes::from(
+    let add_calldata = Bytes::from(
         IAccountManager::addFullAccessKeyCall {
             keyType: KeyType::FnDsa512Draft as u8,
             pubkey: pq_pubkey,
@@ -758,11 +763,8 @@ fn follower_parallel_bal_enforces_code_qmdb_key_blob_preloading() {
             storage: BTreeMap::new(),
         },
     );
-    // Simulate `CodeQmdb` already holding this key blob from an earlier block.
-    let mut full_db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
-    full_db.insert_code(blob_hash, blob.clone());
 
-    let raw_tx = sign_eip1559(
+    let raw_add_tx = sign_eip1559(
         &sender_key,
         TxEip1559 {
             chain_id: DEFAULT_CHAIN_ID,
@@ -773,26 +775,104 @@ fn follower_parallel_bal_enforces_code_qmdb_key_blob_preloading() {
             to: TxKind::Call(ACCOUNT_MANAGER_ADDRESS),
             value: U256::ZERO,
             access_list: AccessList::default(),
-            input: calldata,
+            input: add_calldata,
         },
     );
-
-    // Verify `extract_tx_key_blob_hashes` discovers the key blob from standard `0x02` calldata.
-    let decoded = decode_tx(&raw_tx, sender).expect("decode tx");
+    let decoded = decode_tx(&raw_add_tx, sender).expect("decode tx");
     assert_eq!(extract_tx_key_blob_hashes(decoded.inner()), vec![blob_hash]);
 
-    let txs = vec![(raw_tx, sender)];
     let dummy_pk = ed25519::PrivateKey::from_seed(1).public_key();
     let staking = StaticCommitteePolicy::new(Set::try_from(vec![dummy_pk]).unwrap());
+
+    // Block 1: register the PQ key. Even if `CodeQmdb` already has `blob` (simulating historical
+    // Exoware replay where `CODE` is unversioned while `STORAGE` is at N - 1), first registration
+    // STILL sees `slot_key_blob_registered == 0` and charges identical gas!
+    let mut b1_db_clean = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    let mut b1_db_with_future_code = b1_db_clean.clone_isolated();
+    b1_db_with_future_code.insert_code(blob_hash, blob.clone());
+    let b1_clean = execute_proposer_with_bal(
+        DEFAULT_CHAIN_ID,
+        &staking,
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        &b1_db_clean,
+        1,
+        B256::repeat_byte(0x01),
+        1_700_000_001,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &[(raw_add_tx.clone(), sender)],
+        false,
+        decode_tx,
+    )
+    .expect("block 1 clean succeeds");
+    let b1_replay = execute_proposer_with_bal(
+        DEFAULT_CHAIN_ID,
+        &staking,
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        &b1_db_with_future_code,
+        1,
+        B256::repeat_byte(0x01),
+        1_700_000_001,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &[(raw_add_tx, sender)],
+        false,
+        decode_tx,
+    )
+    .expect("block 1 replay with pre-populated global CODE succeeds identically");
+    assert_eq!(
+        b1_clean.gas_used, b1_replay.gas_used,
+        "historical replay with global CODE table must charge identical registration gas"
+    );
+    assert_eq!(b1_clean.diff, b1_replay.diff);
+
+    // Advance state to block 2 and call `IAccountManager.isValidSignature` (reads `CodeQmdb`!).
+    b1_db_clean.apply_diff(&b1_clean.diff);
+    let msg_hash = B256::repeat_byte(0xab);
+    let eip_digest = commonware_evm_rules::eip1271_digest(DEFAULT_CHAIN_ID, sender, msg_hash);
+    let raw_sig = pq_signer.sign(
+        commonware_evm_rules::AA_CRYPTO_NAMESPACE,
+        eip_digest.as_slice(),
+    );
+    let mut eip1271_sig = Vec::with_capacity(2 + raw_sig.as_ref().len());
+    eip1271_sig.extend_from_slice(&1u16.to_be_bytes());
+    eip1271_sig.extend_from_slice(raw_sig.as_ref());
+    let verify_calldata = Bytes::from(
+        IAccountManager::isValidSignatureCall {
+            account: sender,
+            hash: msg_hash,
+            signature: Bytes::from(eip1271_sig),
+        }
+        .abi_encode(),
+    );
+    let raw_verify_tx = sign_eip1559(
+        &sender_key,
+        TxEip1559 {
+            chain_id: DEFAULT_CHAIN_ID,
+            nonce: 1,
+            max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000u128,
+            max_priority_fee_per_gas: 1_000_000_000u128,
+            gas_limit: 500_000,
+            to: TxKind::Call(ACCOUNT_MANAGER_ADDRESS),
+            value: U256::ZERO,
+            access_list: AccessList::default(),
+            input: verify_calldata,
+        },
+    );
+    let txs = vec![(raw_verify_tx, sender)];
 
     let proposer_out = execute_proposer_with_bal(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
-        &full_db,
-        1,
-        B256::repeat_byte(0x01),
-        1_700_000_001,
+        &b1_db_clean,
+        2,
+        B256::repeat_byte(0x02),
+        1_700_000_002,
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
@@ -801,16 +881,14 @@ fn follower_parallel_bal_enforces_code_qmdb_key_blob_preloading() {
         false,
         decode_tx,
     )
-    .expect("proposer succeeds");
+    .expect("block 2 proposer succeeds");
     let bal = decode_bal(&proposer_out.bal_bytes).expect("valid BAL");
 
-    // 1. Without preloading `blob_hash` on an incomplete follower DB, follower MUST reject via
-    //    `misses.codes` instead of silently charging deposit gas / diverging!
-    let mut missing_code_db = full_db.clone_isolated();
+    // 1. Without `blob_hash` loaded on an incomplete follower DB, follower MUST reject via
+    //    `misses.codes`!
+    let mut missing_code_db = b1_db_clean.clone_isolated();
     missing_code_db.complete = false;
     missing_code_db.codes.remove(&blob_hash);
-    missing_code_db.insert_account(BENEFICIARY, None);
-    // Ensure all BAL-touched storage slots on `0x201` and EIP-2935 are present so only `codes` misses.
     for entry in &bal {
         for sc in &entry.storage_changes {
             missing_code_db
@@ -833,9 +911,9 @@ fn follower_parallel_bal_enforces_code_qmdb_key_blob_preloading() {
         FeePolicy::Eip1559CoinbaseEndOfBlock,
         &rayon,
         Arc::new(missing_code_db.clone_isolated()),
-        1,
-        B256::repeat_byte(0x01),
-        1_700_000_001,
+        2,
+        B256::repeat_byte(0x02),
+        1_700_000_002,
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
@@ -852,7 +930,7 @@ fn follower_parallel_bal_enforces_code_qmdb_key_blob_preloading() {
         "follower missing CodeQmdb key blob must be rejected, got: {err:?}"
     );
 
-    // 2. Once preloaded via `extract_tx_key_blob_hashes`, incomplete follower matches proposer!
+    // 2. Once `blob_hash` is preloaded, incomplete follower matches proposer bit-for-bit!
     let mut preloaded_code_db = missing_code_db;
     preloaded_code_db.insert_code(blob_hash, blob);
     let follower_out = execute_follower_parallel_bal(
@@ -861,9 +939,9 @@ fn follower_parallel_bal_enforces_code_qmdb_key_blob_preloading() {
         FeePolicy::Eip1559CoinbaseEndOfBlock,
         &rayon,
         Arc::new(preloaded_code_db),
-        1,
-        B256::repeat_byte(0x01),
-        1_700_000_001,
+        2,
+        B256::repeat_byte(0x02),
+        1_700_000_002,
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,

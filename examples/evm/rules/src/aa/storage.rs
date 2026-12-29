@@ -537,32 +537,46 @@ pub fn load_key_blob(evm: &mut Evm<'_, CwEvmTypes>, key_id: B256) -> DbResult<Op
     load_committed_key_blob(evm, key_id)
 }
 
-/// Stages a content-addressed `0xefaa01` key blob in journaled transient storage + `CwEvmExt` so
-/// it commits to `CodeQmdb` ONLY if the enclosing frame does NOT revert.
+/// Versioned `0x201` storage slot marking whether content-addressed key blob `key_id` has
+/// already been deposited to `CodeQmdb`.
 ///
-/// `is_new` is determined strictly from committed parent `CodeQmdb` AND the live journaled
-/// transient-storage marker — NEVER from unjournaled `staged_key_blobs`! Thus:
-/// - If a sub-call stages a blob and reverts, the tstore marker rolls back to `0`, and a second
-///   call in the same tx re-stages it cleanly (`is_new = true`) and marks tstore `= 1`.
-/// - Two different transactions in the same block registering the same new key both see
-///   `is_new = true` against parent `CodeQmdb` on both sequential proposers and parallel followers!
+/// Storing key-blob existence in height-versioned `0x201` storage (rather than querying unversioned
+/// global `CODE(hash)` alone) guarantees identical first-registration deposit gas across:
+/// - sequential proposers,
+/// - parallel EIP-7928 BAL followers (tracked natively in the BAL), and
+/// - historical `exoware-evm` replay (`debug_traceTransaction`, `debug_traceBlockByNumber`,
+///   `trace_block`) where `STORAGE` is versioned at `N - 1` while `CODE` is global.
+pub fn slot_key_blob_registered(key_id: B256) -> U256 {
+    let mut buf = [0u8; 21 + 32];
+    buf[..21].copy_from_slice(b"CW_AA_KEY_BLOB_REG_V1");
+    buf[21..].copy_from_slice(key_id.as_slice());
+    U256::from_be_bytes(keccak256(buf).0)
+}
+
+/// Stages a content-addressed `0xefaa01` key blob in journaled `0x201` storage + transient storage
+/// + `CwEvmExt` so it commits to `CodeQmdb` ONLY if the enclosing frame does NOT revert.
+///
+/// `is_new` is determined from height-versioned `0x201` storage (`slot_key_blob_registered`)
+/// rather than unversioned `CodeQmdb`, ensuring revert-safe rollback, EIP-7928 BAL tracking across
+/// parallel followers, and exact historical replay in `exoware-evm`.
 pub fn stage_key_blob(evm: &mut Evm<'_, CwEvmTypes>, blob: Bytes) -> DbResult<(B256, bool)> {
     let key_id = key_blob_id(&blob);
-    let committed = load_committed_key_blob(evm, key_id)?.is_some();
-    if committed {
-        return Ok((key_id, false));
-    }
-    let slot = U256::from_be_bytes(key_id.0);
-    let already_live_in_tx = !evm
+    let reg_slot = slot_key_blob_registered(key_id);
+    let already_registered = !evm
         .state_mut()
-        .tload(&KEY_BLOB_TSTORE_ADDR, &slot)
+        .storage_slot(&ACCOUNT_MANAGER_ADDRESS, reg_slot)?
+        .current()
         .is_zero();
-    if already_live_in_tx {
+    if already_registered {
         return Ok((key_id, false));
     }
+    evm.state_mut()
+        .storage_slot(&ACCOUNT_MANAGER_ADDRESS, reg_slot)?
+        .set(U256::ONE);
+    let tslot = U256::from_be_bytes(key_id.0);
     evm.ext_mut().staged_key_blobs.insert(key_id, blob);
     evm.state_mut()
-        .tstore(&KEY_BLOB_TSTORE_ADDR, &slot, &U256::ONE);
+        .tstore(&KEY_BLOB_TSTORE_ADDR, &tslot, &U256::ONE);
     Ok((key_id, true))
 }
 

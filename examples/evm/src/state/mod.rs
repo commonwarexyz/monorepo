@@ -238,6 +238,68 @@ pub struct GenesisAccount {
     pub storage: BTreeMap<U256, U256>,
 }
 
+/// Computes a canonical 32-byte commitment over `(chain_id, genesis_alloc)` so genesis block
+/// hashes commit uniquely to the initialized allocation while remaining independent of any
+/// single validator's local proposal fee recipient.
+pub fn compute_genesis_alloc_commitment(
+    chain_id: u64,
+    alloc: &BTreeMap<Address, GenesisAccount>,
+) -> B256 {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"_COMMONWARE_EVM_GENESIS_ALLOC_V1");
+    buf.extend_from_slice(&chain_id.to_be_bytes());
+    for (&addr, g) in alloc {
+        buf.extend_from_slice(addr.as_slice());
+        buf.extend_from_slice(&g.nonce.to_be_bytes());
+        buf.extend_from_slice(&g.balance.to_be_bytes::<32>());
+        buf.extend_from_slice(&(g.code.len() as u64).to_be_bytes());
+        buf.extend_from_slice(&g.code);
+        buf.extend_from_slice(&(g.storage.len() as u64).to_be_bytes());
+        for (&slot, &val) in &g.storage {
+            buf.extend_from_slice(&slot.to_be_bytes::<32>());
+            buf.extend_from_slice(&val.to_be_bytes::<32>());
+        }
+    }
+    keccak256(&buf)
+}
+
+/// Populates any missing heights in the 256-block `BLOCKHASH` window (`height.saturating_sub(256)..height`)
+/// from the persisted EIP-2935 history ring in `StorageQmdb` in one batched `get_many` call.
+///
+/// Ensures `BLOCKHASH` resolution is identical across warm and freshly restarted nodes without
+/// triggering untracked BAL misses on cold followers.
+pub async fn preload_recent_block_hashes_from_ring<E, S>(
+    batches: &EvmUnmerkleized<E, S>,
+    height: u64,
+    block_hashes: &mut AHashMap<u64, B256>,
+) -> Result<(), ExecutionError>
+where
+    E: StorageContext + Spawner,
+    S: Strategy,
+{
+    if height <= 1 {
+        return Ok(());
+    }
+    let start = height.saturating_sub(256);
+    let missing: Vec<u64> = (start..height)
+        .filter(|n| !block_hashes.contains_key(n))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let (_, stor_batch, _) = batches;
+    let skeys: Vec<blake3::Digest> = missing
+        .iter()
+        .map(|&n| storage_db_key(EIP2935_HISTORY_ADDRESS, U256::from(n % 8191)))
+        .collect();
+    let svals = stor_batch.get_many(&skeys).await.map_err(map_batch_err)?;
+    for (num, maybe_val) in missing.into_iter().zip(svals) {
+        let word = maybe_val.as_ref().map_or(U256::ZERO, storage_value_u256);
+        block_hashes.insert(num, B256::from(word.to_be_bytes::<32>()));
+    }
+    Ok(())
+}
+
 /// Builds the complete genesis allocation including:
 /// - Canonical EIP-2935 history storage contract (`nonce = 1` + runtime bytecode)
 /// - Base system accounts (`0x200`, `0x201`) and policy system accounts initialized with `nonce = 1`
@@ -348,7 +410,7 @@ impl PreloadedDb {
                 balance: g.balance,
                 code_hash,
             };
-            if !rec.is_empty() {
+            if !rec.is_empty() || !g.storage.is_empty() {
                 db.insert_account(addr, Some(rec));
                 for (&slot, &val) in &g.storage {
                     if !val.is_zero() {
@@ -527,7 +589,7 @@ pub fn merge_genesis_and_diff(
             balance: g.balance,
             code_hash,
         };
-        if !rec.is_empty() {
+        if !rec.is_empty() || !g.storage.is_empty() {
             accounts.insert(addr, Some(rec));
             for (&slot, &val) in &g.storage {
                 if !val.is_zero() {

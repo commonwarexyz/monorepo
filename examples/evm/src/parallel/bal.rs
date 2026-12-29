@@ -168,8 +168,11 @@ where
     );
     let mut acc = BlockStateAccumulator::new();
     Ok(evm.transact(&recovered).ok().map(|executed| {
-        let outcome = executed.commit_to(&mut acc);
-        state_diff_from_accumulator(&acc, &outcome.ext.new_key_blobs)
+        let _outcome = executed.commit_to(&mut acc);
+        // Keep newly registered `CodeQmdb` key blobs out of `working_db.codes` during preload
+        // probes so subsequent transactions observe the same parent-committed `CodeQmdb` view
+        // as final execution and parallel followers.
+        state_diff_from_accumulator(&acc, &[])
     }))
 }
 
@@ -219,6 +222,51 @@ where
     Some(state_diff_from_accumulator(&acc, &[]))
 }
 
+/// Probes the post-block staking hook (`on_block_end_system_tx`) and EIP-1559 tip recipient read
+/// against `working_db` so the proposer's preload loop loads every account/slot touched at BAL
+/// index `N + 1` before final execution.
+#[allow(clippy::too_many_arguments)]
+pub fn probe_post_block_for_preload<P, Staking>(
+    chain_id: u64,
+    staking: &Staking,
+    fee_policy: FeePolicy,
+    working_db: &PreloadedDb,
+    height: u64,
+    timestamp: u64,
+    gas_limit: u64,
+    base_fee: u64,
+    beneficiary: Address,
+    epoch: u64,
+) where
+    P: commonware_cryptography::PublicKey,
+    Staking: StakingPolicy<P>,
+{
+    let block_env = BlockEnv::<CwEvmTypes> {
+        number: U256::from(height),
+        beneficiary,
+        timestamp: U256::from(timestamp),
+        gas_limit: U256::from(gas_limit),
+        basefee: U256::from(base_fee),
+        ext: epoch,
+        ..BlockEnv::<CwEvmTypes>::default()
+    };
+    let mut evm = build_evm(
+        chain_id,
+        block_env,
+        DbRef::new(Arc::new(working_db.clone())),
+        staking.precompiles(),
+    );
+    let mut acc = BlockStateAccumulator::new();
+    if let Some(sys_tx) = staking.on_block_end_system_tx(epoch, height)
+        && let Ok(executed) = evm.system_call(sys_tx)
+    {
+        let _ = executed.commit_to(&mut acc);
+    }
+    if let Some(recipient) = fee_policy.tip_recipient(beneficiary) {
+        let _ = evm.read_account_info(&recipient);
+    }
+}
+
 /// Proposer-side execution with `evm2`'s native EIP-7928 BAL builder enabled.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_proposer_with_bal<P, Staking, F>(
@@ -242,6 +290,52 @@ where
     Staking: StakingPolicy<P>,
     F: Fn(&Bytes, Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError>,
 {
+    execute_proposer_with_bal_limited(
+        chain_id,
+        staking,
+        fee_policy,
+        preloaded,
+        height,
+        parent_eth_hash,
+        timestamp,
+        gas_limit,
+        base_fee,
+        beneficiary,
+        epoch,
+        txs,
+        usize::MAX,
+        drop_invalid,
+        decode_tx,
+    )
+}
+
+/// Proposer-side execution with `evm2`'s native EIP-7928 BAL builder enabled, capping included
+/// transactions at `max_txs` so candidate lists with headroom can skip future-nonce transactions
+/// without starving ready senders.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_proposer_with_bal_limited<P, Staking, F>(
+    chain_id: u64,
+    staking: &Staking,
+    fee_policy: FeePolicy,
+    preloaded: &PreloadedDb,
+    height: u64,
+    parent_eth_hash: B256,
+    timestamp: u64,
+    gas_limit: u64,
+    base_fee: u64,
+    beneficiary: Address,
+    epoch: u64,
+    txs: &[(Bytes, Address)],
+    max_txs: usize,
+    drop_invalid: bool,
+    decode_tx: F,
+) -> Result<BalBlockExecution, ExecutionError>
+where
+    P: commonware_cryptography::PublicKey,
+    Staking: StakingPolicy<P>,
+    F: Fn(&Bytes, Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError>,
+{
+    let _ = preloaded.take_misses();
     let block_env = BlockEnv::<CwEvmTypes> {
         number: U256::from(height),
         beneficiary,
@@ -287,6 +381,9 @@ where
     let mut total_priority_fee = U256::ZERO;
 
     for (raw, sender) in txs {
+        if included_raws.len() >= max_txs {
+            break;
+        }
         let recovered = match decode_tx(raw, *sender) {
             Ok(r) => r,
             Err(err) => {
@@ -388,6 +485,13 @@ where
         };
         let _ = evm.overlay_db_mut().account(change);
         let _ = accumulator.account(change);
+    }
+
+    let proposer_misses = preloaded.take_misses();
+    if !proposer_misses.is_empty() {
+        return Err(ExecutionError::Invalid(
+            "proposer execution encountered unresolved state misses after preload".into(),
+        ));
     }
 
     let alloy_bal = evm
@@ -614,38 +718,51 @@ where
     }
 
     // 4. Index N + 1: optional post-block staking system tx + single end-of-block priority tip credit.
-    //    Build a post-tx database snapshot reflecting all transactions `1..=N` so post-block
-    //    hooks and coinbase tip credits observe the EXACT same post-tx state as the proposer
-    //    (e.g., when a transaction in the block transferred ETH to `beneficiary` or modified
-    //    staking state).
+    //    Build a post-tx database snapshot reflecting all transactions `1..=N` (withholding newly
+    //    registered `CodeQmdb` key blobs until block commit so proposer and follower observe the
+    //    exact same parent `CodeQmdb` view during `on_block_end_system_tx`).
     let extra_vec: Vec<(B256, Bytes)> = extra_key_blobs.into_iter().collect();
-    let post_tx_diff = state_diff_from_accumulator(&accumulator, &extra_vec);
+    let post_tx_diff = state_diff_from_accumulator(&accumulator, &[]);
     let mut post_tx_db = preloaded.clone_isolated();
     post_tx_db.apply_diff(&post_tx_diff);
-    let post_tx_db = Arc::new(post_tx_db);
+    let mut post_tx_db = Arc::new(post_tx_db);
 
     let post_bal_idx = (txs.len() + 1) as u64;
-    let mut post_evm = build_evm(
-        chain_id,
-        block_env,
-        DbRef::new(Arc::clone(&post_tx_db)),
-        staking.precompiles(),
-    );
-
     rebuilt_ctx.set_bal_index(BlockAccessIndex::new(post_bal_idx));
     if let Some(sys_tx) = staking.on_block_end_system_tx(epoch, height) {
+        let mut post_evm = build_evm(
+            chain_id,
+            block_env,
+            DbRef::new(Arc::clone(&post_tx_db)),
+            staking.precompiles(),
+        );
         let detached = post_evm
             .system_call(sys_tx)
             .map_err(|e| ExecutionError::Invalid(format!("on_block_end_system_tx failed: {e}")))?
             .detach();
+        drop(post_evm);
+
+        let mut hook_acc = BlockStateAccumulator::new();
+        let _ = detached.pending_state.visit(&mut hook_acc);
         let _ = detached.pending_state.visit(&mut accumulator);
         rebuilt_ctx.commit_pending(&detached.pending_state);
+
+        // Apply post-hook writes onto `post_tx_db` BEFORE reading the tip recipient so priority
+        // tips add cleanly on top of any balance/account changes made by `on_block_end_system_tx`.
+        let hook_diff = state_diff_from_accumulator(&hook_acc, &[]);
+        Arc::make_mut(&mut post_tx_db).apply_diff(&hook_diff);
     }
 
     if !total_priority_fee.is_zero()
         && let Some(recipient) = fee_policy.tip_recipient(beneficiary)
     {
-        let original = post_evm
+        let mut tip_evm = build_evm(
+            chain_id,
+            block_env,
+            DbRef::new(Arc::clone(&post_tx_db)),
+            staking.precompiles(),
+        );
+        let original = tip_evm
             .read_account_info(&recipient)
             .map_err(|e| ExecutionError::Invalid(format!("coinbase read failed: {e}")))?;
         let mut current = original.clone().unwrap_or_default();

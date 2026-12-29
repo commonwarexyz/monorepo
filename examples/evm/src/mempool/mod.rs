@@ -9,7 +9,7 @@
 //!   [`Mempool::submit_raw_tx_with_db`] (or `NodeHandle::submit_raw_tx_authenticated`) so an
 //!   unauthenticated attacker can NEVER squat a victim's nonce with a forged witness.
 
-use crate::state::PreloadedDb;
+use crate::{state::PreloadedDb, types::MAX_TX_BYTES};
 use ahash::{AHashMap, AHashSet};
 use alloy_consensus::Transaction as _;
 use alloy_eips::eip2718::Decodable2718 as _;
@@ -359,13 +359,15 @@ impl Mempool {
     }
 
     /// Attempts to evict the lowest-fee transaction from any shard (strictly lower `max_fee_per_gas`
-    /// than `incoming_fee`) to make room for a higher-paying transaction.
-    fn try_evict_cheaper(&self, incoming_fee: u128) -> bool {
+    /// than `incoming_fee`, excluding `skip` so a replacement never evicts itself) to make room
+    /// for a higher-paying transaction.
+    fn try_evict_cheaper(&self, incoming_fee: u128, skip: Option<((Address, u16), u64)>) -> bool {
         let mut best: Option<(usize, (Address, u16), u64, u128)> = None;
         for (idx, shard) in self.shards.iter().enumerate() {
             let guard = shard.lock();
             for (&key, map) in &guard.by_sender {
                 if let Some((&nonce, tx)) = map.iter().next_back()
+                    && skip != Some((key, nonce))
                     && tx.max_fee_per_gas < incoming_fee
                 {
                     let is_cheaper = match best {
@@ -403,101 +405,140 @@ impl Mempool {
         false
     }
 
+    /// Atomically reserves `(tx_delta, byte_delta)` against global pool limits (`max_txs`,
+    /// `max_bytes`), preventing concurrent cross-shard inserts from overshooting configured caps.
+    fn try_reserve_capacity(&self, tx_delta: usize, byte_delta: usize) -> bool {
+        if tx_delta > 0
+            && self
+                .total_txs
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    let next = cur.checked_add(tx_delta)?;
+                    (next <= self.config.max_txs).then_some(next)
+                })
+                .is_err()
+        {
+            return false;
+        }
+        if byte_delta > 0
+            && self
+                .total_bytes
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    let next = cur.checked_add(byte_delta)?;
+                    (next <= self.config.max_bytes).then_some(next)
+                })
+                .is_err()
+        {
+            if tx_delta > 0 {
+                self.total_txs.fetch_sub(tx_delta, Ordering::AcqRel);
+            }
+            return false;
+        }
+        true
+    }
+
     /// Inserts an already-validated [`PoolTx`] into its sender shard, using fee-based eviction if
     /// the pool is at capacity and the incoming tx pays strictly more than the cheapest queued tx.
     pub fn insert_validated(&self, tx: PoolTx) -> Result<B256, MempoolError> {
         let tx_bytes = tx.raw.len();
+        if tx_bytes > MAX_TX_BYTES {
+            return Err(MempoolError::InvalidEncoding(format!(
+                "tx size {tx_bytes} exceeds MAX_TX_BYTES ({MAX_TX_BYTES})"
+            )));
+        }
+        if tx_bytes > self.config.max_bytes {
+            return Err(MempoolError::Full);
+        }
         let hash = tx.hash;
         let incoming_fee = tx.max_fee_per_gas;
         let shard_idx = Self::shard_index(tx.sender);
-
-        // If the pool is full and this isn't an in-place replacement, try fee-based eviction
-        // outside the target shard lock to avoid lock-ordering deadlocks.
-        let needs_eviction = {
-            let shard = self.shards[shard_idx].lock();
-            if shard.by_hash.contains_key(&hash) {
-                return Err(MempoolError::AlreadyKnown(hash));
-            }
-            let is_replacement = shard
-                .by_sender
-                .get(&(tx.sender, tx.nonce_key))
-                .and_then(|m| m.get(&tx.nonce))
-                .is_some();
-            !is_replacement
-                && (self.total_txs.load(Ordering::Relaxed) >= self.config.max_txs
-                    || self
-                        .total_bytes
-                        .load(Ordering::Relaxed)
-                        .saturating_add(tx_bytes)
-                        > self.config.max_bytes)
-        };
-        if needs_eviction {
-            while self.total_txs.load(Ordering::Relaxed) >= self.config.max_txs
-                || self
-                    .total_bytes
-                    .load(Ordering::Relaxed)
-                    .saturating_add(tx_bytes)
-                    > self.config.max_bytes
-            {
-                if !self.try_evict_cheaper(incoming_fee) {
-                    return Err(MempoolError::Full);
-                }
-            }
-        }
-
-        let mut shard = self.shards[shard_idx].lock();
-        if shard.by_hash.contains_key(&hash) {
-            return Err(MempoolError::AlreadyKnown(hash));
-        }
-
         let key = (tx.sender, tx.nonce_key);
-        let replacing_bytes =
-            if let Some(existing) = shard.by_sender.get(&key).and_then(|m| m.get(&tx.nonce)) {
-                let min_new = existing
-                    .max_fee_per_gas
-                    .saturating_mul(100 + self.config.replacement_bump_percent)
-                    / 100;
-                if tx.max_fee_per_gas < min_new {
-                    return Err(MempoolError::ReplacementUnderpriced);
+
+        loop {
+            let (tx_delta, byte_delta, old_entry) = {
+                let shard = self.shards[shard_idx].lock();
+                if shard.by_hash.contains_key(&hash) {
+                    return Err(MempoolError::AlreadyKnown(hash));
                 }
-                Some((existing.hash, existing.raw.len()))
-            } else {
-                let cur_txs = self.total_txs.load(Ordering::Relaxed);
-                let cur_bytes = self.total_bytes.load(Ordering::Relaxed);
-                if cur_txs >= self.config.max_txs
-                    || cur_bytes.saturating_add(tx_bytes) > self.config.max_bytes
-                {
-                    return Err(MempoolError::Full);
+                if let Some(existing) = shard.by_sender.get(&key).and_then(|m| m.get(&tx.nonce)) {
+                    let min_new = existing
+                        .max_fee_per_gas
+                        .saturating_mul(100 + self.config.replacement_bump_percent)
+                        / 100;
+                    if tx.max_fee_per_gas < min_new {
+                        return Err(MempoolError::ReplacementUnderpriced);
+                    }
+                    let extra_bytes = tx_bytes.saturating_sub(existing.raw.len());
+                    (
+                        0usize,
+                        extra_bytes,
+                        Some((existing.hash, existing.raw.len())),
+                    )
+                } else {
+                    let sender_len = shard.by_sender.get(&key).map_or(0, BTreeMap::len);
+                    if sender_len >= self.config.max_txs_per_sender {
+                        return Err(MempoolError::SenderLimit);
+                    }
+                    (1usize, tx_bytes, None)
                 }
-                let sender_len = shard.by_sender.get(&key).map_or(0, BTreeMap::len);
-                if sender_len >= self.config.max_txs_per_sender {
-                    return Err(MempoolError::SenderLimit);
-                }
-                None
             };
 
-        if let Some((old_hash, old_bytes)) = replacing_bytes {
-            shard.by_hash.remove(&old_hash);
-            self.total_bytes.fetch_sub(old_bytes, Ordering::Relaxed);
-            self.total_bytes.fetch_add(tx_bytes, Ordering::Relaxed);
-        } else {
-            self.total_txs.fetch_add(1, Ordering::Relaxed);
-            self.total_bytes.fetch_add(tx_bytes, Ordering::Relaxed);
+            if !self.try_reserve_capacity(tx_delta, byte_delta) {
+                let skip = old_entry.map(|_| (key, tx.nonce));
+                if !self.try_evict_cheaper(incoming_fee, skip) {
+                    return Err(MempoolError::Full);
+                }
+                continue;
+            }
+
+            let mut shard = self.shards[shard_idx].lock();
+            if shard.by_hash.contains_key(&hash) {
+                if tx_delta > 0 {
+                    self.total_txs.fetch_sub(tx_delta, Ordering::AcqRel);
+                }
+                if byte_delta > 0 {
+                    self.total_bytes.fetch_sub(byte_delta, Ordering::AcqRel);
+                }
+                return Err(MempoolError::AlreadyKnown(hash));
+            }
+
+            let current_existing = shard
+                .by_sender
+                .get(&key)
+                .and_then(|m| m.get(&tx.nonce))
+                .map(|e| (e.hash, e.raw.len()));
+            if current_existing != old_entry {
+                drop(shard);
+                if tx_delta > 0 {
+                    self.total_txs.fetch_sub(tx_delta, Ordering::AcqRel);
+                }
+                if byte_delta > 0 {
+                    self.total_bytes.fetch_sub(byte_delta, Ordering::AcqRel);
+                }
+                continue;
+            }
+
+            if let Some((old_hash, old_bytes)) = old_entry {
+                shard.by_hash.remove(&old_hash);
+                let freed = old_bytes.saturating_sub(tx_bytes);
+                if freed > 0 {
+                    self.total_bytes.fetch_sub(freed, Ordering::AcqRel);
+                }
+            }
+
+            let nonce = tx.nonce;
+            shard.by_hash.insert(hash, (tx.sender, tx.nonce_key, nonce));
+            shard
+                .by_sender
+                .entry(key)
+                .or_default()
+                .insert(nonce, Arc::new(tx));
+            drop(shard);
+
+            self.pending_subscribers
+                .lock()
+                .retain(|sub| sub.send_lossy(hash));
+            return Ok(hash);
         }
-
-        let nonce = tx.nonce;
-        shard.by_hash.insert(hash, (tx.sender, tx.nonce_key, nonce));
-        shard
-            .by_sender
-            .entry(key)
-            .or_default()
-            .insert(nonce, Arc::new(tx));
-        drop(shard);
-
-        self.pending_subscribers
-            .lock()
-            .retain(|sub| sub.send_lossy(hash));
-        Ok(hash)
     }
 
     /// Returns the next pending nonce for `(sender, nonce_key)` if any queued tx exists.

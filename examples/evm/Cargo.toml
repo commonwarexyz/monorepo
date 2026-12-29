@@ -9,7 +9,7 @@ readme = "README.md"
 homepage.workspace = true
 repository = "https://github.com/commonwarexyz/monorepo/tree/main/examples/evm"
 documentation = "https://docs.rs/commonware-evm"
-rust-version.workspace = true
+rust-version = "1.100"
 
 [lints]
 workspace = true

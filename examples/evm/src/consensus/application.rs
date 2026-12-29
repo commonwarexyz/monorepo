@@ -9,15 +9,20 @@ use crate::{
     node::{EvmConfig, EvmContext},
     outbox::OutboxSender,
     parallel::{
-        BalBlockExecution, decode_bal, execute_follower_parallel_bal, execute_proposer_with_bal,
-        extract_bal_preload_keys, probe_eip2935_for_preload, probe_single_tx_for_preload,
+        BalBlockExecution, decode_bal, execute_follower_parallel_bal,
+        execute_proposer_with_bal_limited, extract_bal_preload_keys, probe_eip2935_for_preload,
+        probe_post_block_for_preload, probe_single_tx_for_preload,
     },
     state::{
         EvmDatabases, EvmMerkleized, EvmReaders, EvmUnmerkleized, GenesisAccount, PreloadedDb,
-        QmdbStateSnapshot, StateMisses, commit_diff_to_qmdb, load_misses_into_db,
-        merge_genesis_and_diff, preload_from_batches,
+        QmdbStateSnapshot, StateMisses, commit_diff_to_qmdb, compute_genesis_alloc_commitment,
+        load_misses_into_db, merge_genesis_and_diff, preload_from_batches,
+        preload_recent_block_hashes_from_ring,
     },
-    types::{EvmBlock, FinalizedBlock, MAX_BLOCK_BODY_BYTES, QmdbRoots, StateDiff},
+    types::{
+        EvmBlock, FinalizedBlock, MAX_BAL_BYTES, MAX_BLOCK_BODY_BYTES, MAX_BLOCK_TXS, QmdbRoots,
+        StateDiff,
+    },
 };
 use ahash::AHashMap;
 use alloy_consensus::{Transaction as _, transaction::Recovered};
@@ -74,6 +79,9 @@ const MAX_TX_PRELOAD_ROUNDS: usize = 512;
 
 /// Hard safety ceiling preventing timestamp saturation at `u64::MAX`.
 const MAX_VALID_TIMESTAMP: u64 = u64::MAX - 86_400;
+
+/// Maximum unfinalized execution outcomes cached in memory during finality stalls.
+const MAX_CACHED_OUTCOMES: usize = 64;
 
 /// Notification sent from `EvmApplication::finalized()` to the orchestrator's multi-epoch driver
 /// when the final block of an epoch finalizes.
@@ -195,6 +203,21 @@ where
     /// Installs the orchestrator channel notified when an epoch boundary block finalizes.
     pub fn set_epoch_boundary_sender(&mut self, tx: mpsc::Sender<EpochTransition<SB::PublicKey>>) {
         self.epoch_boundary_tx = Some(tx);
+    }
+
+    /// Returns a reference to the configured staking policy.
+    pub const fn staking(&self) -> &Staking {
+        &self.staking
+    }
+
+    fn insert_cached_outcome(&self, digest: blake3::Digest, outcome: CachedOutcome) {
+        let mut cache = self.cached_outcomes.lock();
+        if cache.len() >= MAX_CACHED_OUTCOMES
+            && let Some(oldest_digest) = cache.iter().min_by_key(|(_, v)| v.height).map(|(&k, _)| k)
+        {
+            cache.remove(&oldest_digest);
+        }
+        cache.insert(digest, outcome);
     }
 
     /// Returns the deterministic genesis allocation (including system accounts and EIP-2935).
@@ -442,6 +465,9 @@ where
         if height > 0 {
             block_hashes.insert(height - 1, parent_eth_hash);
         }
+        if height > 1 {
+            preload_recent_block_hashes_from_ring(batches, height, &mut block_hashes).await?;
+        }
         let mut parent_db = if height == 1 && !self.genesis_alloc.is_empty() {
             PreloadedDb::from_genesis_alloc(&self.genesis_alloc, block_hashes)
         } else {
@@ -450,7 +476,7 @@ where
         };
 
         // 1. Preload EIP-2935 system call & advance working_db.
-        let mut working_db = parent_db.clone();
+        let mut working_db = parent_db.clone_isolated();
         if height > 0 {
             for _ in 0..8 {
                 let _ = working_db.take_misses();
@@ -533,15 +559,40 @@ where
             }
         }
 
+        // 2b. Preload post-block staking hook (`on_block_end_system_tx`) and tip recipient so
+        //     BAL index `N + 1` never observes unresolved misses during final proposer execution.
+        for _ in 0..MAX_TX_PRELOAD_ROUNDS {
+            let _ = working_db.take_misses();
+            probe_post_block_for_preload(
+                self.config.chain_id,
+                &self.staking,
+                self.fee_policy,
+                &working_db,
+                height,
+                timestamp,
+                gas_limit,
+                base_fee,
+                beneficiary,
+                epoch,
+            );
+            let misses = working_db.take_misses();
+            if misses.is_empty() {
+                break;
+            }
+            load_misses_into_db(batches, &mut parent_db, &misses).await?;
+            load_misses_into_db(batches, &mut working_db, &misses).await?;
+        }
+
         // 3. Final single-pass proposer BAL execution offloaded onto `env.shared(true)`.
         let chain_id = self.config.chain_id;
         let staking = self.staking.clone();
         let fee_policy = self.fee_policy;
+        let max_block_txs = self.config.max_block_txs.min(MAX_BLOCK_TXS);
         let mut output = env
             .child("propose_exec")
             .shared(true)
             .spawn(move |_| async move {
-                execute_proposer_with_bal(
+                execute_proposer_with_bal_limited(
                     chain_id,
                     &staking,
                     fee_policy,
@@ -554,6 +605,7 @@ where
                     beneficiary,
                     epoch,
                     &ready_txs,
+                    max_block_txs,
                     true,
                     Self::decode_eth_tx,
                 )
@@ -590,6 +642,9 @@ where
         let mut block_hashes = self.recent_hashes_map();
         if height > 0 {
             block_hashes.insert(height - 1, parent_eth_hash);
+        }
+        if height > 1 {
+            preload_recent_block_hashes_from_ring(batches, height, &mut block_hashes).await?;
         }
 
         let preloaded = if height == 1 && !self.genesis_alloc.is_empty() {
@@ -697,14 +752,18 @@ where
     async fn genesis(&mut self) -> Self::Block {
         let (acc_target, stor_target, code_target) =
             <EvmDatabases<E, S> as DatabaseSet<E>>::initial_sync_targets();
+        let genesis_alloc_root =
+            compute_genesis_alloc_commitment(self.config.chain_id, &self.genesis_alloc);
         let state_root = compute_state_root(
-            B256::from_slice(acc_target.root.as_ref()),
+            genesis_alloc_root,
             B256::from_slice(stor_target.root.as_ref()),
             B256::from_slice(code_target.root.as_ref()),
         );
         let header = build_osaka_header(OsakaHeaderInput {
             parent_hash: B256::ZERO,
-            beneficiary: self.config.beneficiary,
+            // Chain-wide deterministic genesis beneficiary (independent of per-validator
+            // proposal `self.config.beneficiary` so all validators agree on genesis hash).
+            beneficiary: Address::ZERO,
             state_root,
             transactions_root: compute_transactions_root::<Bytes>(&[]),
             receipts_root: compute_receipts_root(&[]).1,
@@ -786,9 +845,15 @@ where
         let epoch = consensus_ctx.round.epoch().get();
         let view = consensus_ctx.round.view().get();
 
-        // Select candidate transactions from mempool.
+        // Select candidate transactions from mempool with headroom so higher-fee future-nonce
+        // transactions cannot starve ready senders even when `max_block_txs` is small.
+        let candidate_limit = self
+            .config
+            .max_block_txs
+            .saturating_mul(4)
+            .clamp(64, MAX_BLOCK_TXS);
         let candidates = self.mempool.select_for_block(
-            self.config.max_block_txs,
+            candidate_limit,
             self.config.block_gas_limit,
             MAX_BLOCK_BODY_BYTES,
             base_fee,
@@ -827,6 +892,11 @@ where
         let bal_bytes = output.bal_bytes;
         let bal_hash = output.bal_hash;
         let committed_nonces = output.committed_nonces;
+        if included_raws.len() > MAX_BLOCK_TXS || bal_bytes.len() > MAX_BAL_BYTES {
+            return Err(ExecutionError::Invalid(
+                "proposed block exceeds wire codec tx/BAL size bounds".into(),
+            ));
+        }
 
         let accounts_root = acc_m.root();
         let storage_root = stor_m.root();
@@ -872,7 +942,7 @@ where
             code_target,
         };
         let digest = block.digest();
-        self.cached_outcomes.lock().insert(
+        self.insert_cached_outcome(
             digest,
             CachedOutcome {
                 height,
@@ -1053,7 +1123,7 @@ where
             ));
         }
 
-        self.cached_outcomes.lock().insert(
+        self.insert_cached_outcome(
             block_digest,
             CachedOutcome {
                 height: expected_height,
@@ -1168,12 +1238,14 @@ where
             {
                 Ok(set) => set,
                 Err(err) => {
-                    warn!(
+                    // Fail closed: NEVER silently fall back to the genesis committee after a
+                    // storage or decoding error, which would diverge from healthy validators.
+                    tracing::error!(
                         epoch = next_epoch.get(),
                         ?err,
-                        "staking committee resolution failed; falling back to initial validators"
+                        "staking committee resolution failed at epoch boundary; halting transition"
                     );
-                    self.config.initial_validators.clone()
+                    return;
                 }
             };
             let (ack_tx, ack_rx) = oneshot::channel();

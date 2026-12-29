@@ -8,7 +8,7 @@
 use crate::{
     consensus::{SchemeBuilder, application::EpochTransition},
     node::{BuiltEvmNode, EvmConfig, NodeHandle, StateReader},
-    state::EvmDatabases,
+    state::{EvmDatabases, QmdbStateSnapshot},
     types::{AccountKey, AccountRecord, EvmBlock, StorageSlotValue},
 };
 use commonware_broadcast::buffered;
@@ -25,7 +25,7 @@ use commonware_consensus::{
             standard::{Deferred, Standard},
         },
     },
-    types::{Epoch, Epocher as _, FixedEpocher, TermLength, ViewDelta},
+    types::{Epoch, Epocher as _, FixedEpocher, Height, TermLength, ViewDelta},
 };
 use commonware_cryptography::{
     Digested, Digestible as _, blake3,
@@ -335,7 +335,10 @@ where
     });
     probe.start(network.probe);
 
-    if should_state_sync && let Ok(finalization) = probe_mailbox.subscribe().await {
+    if should_state_sync
+        && plan.floor().is_none()
+        && let Ok(finalization) = probe_mailbox.subscribe().await
+    {
         plan = plan.set_floor(finalization).await;
     }
 
@@ -429,6 +432,7 @@ where
     );
     code_resolver_actor.start(qmdb_code_net);
 
+    let staking_for_driver = application.staking().clone();
     // Stateful actor bridging Marshal & 3-QMDB.
     let (stateful_actor, stateful_mailbox) = StatefulActor::new(
         context.child("stateful"),
@@ -463,24 +467,75 @@ where
     stateful_actor.start();
 
     let readers_slot = Arc::new(Mutex::new(None));
-    let readers_slot_bg = Arc::clone(&readers_slot);
-    context
-        .child("state_reader_sub")
-        .spawn(move |_| async move {
-            let readers = stateful_mailbox.subscribe_databases().await;
-            *readers_slot_bg.lock() = Some(readers);
-        });
+    let readers_slot_driver = Arc::clone(&readers_slot);
 
     let term = u32::try_from(config.term_length.max(1)).unwrap_or(1);
     let scheme_builder = scheme_builder.clone();
     let blocker = network.blocker;
 
-    // Multi-epoch Simplex driver: muxes votes/certificates/resolver by epoch ID, handles
-    // epoch-boundary transitions resolved by `StakingPolicy::resolve_committee`, and forwards
-    // higher-epoch message hints to Marshal so lagging validators catch up seamlessly.
+    // Multi-epoch Simplex driver: restores the durable startup epoch, committee, and boundary
+    // floor from Marshal + 3-QMDB before opening Simplex (so coordinated restarts after any
+    // epoch boundary resume cleanly), muxes votes/certificates/resolver by epoch ID, handles
+    // live epoch-boundary transitions, and forwards higher-epoch hints to Marshal.
     let consensus_handle = context
         .child("epoch_driver")
         .spawn(move |driver_ctx| async move {
+            // Wait for Stateful to finish durable recovery / state sync before reading durable
+            // Marshal progress and QMDB committee state.
+            let readers = stateful_mailbox.subscribe_databases().await;
+            *readers_slot_driver.lock() = Some(readers.clone());
+
+            let (mut current_epoch, mut current_scheme, mut current_floor) = {
+                let processed = marshal_mailbox.get_processed().await;
+                let next_height = processed.map_or(Height::zero(), |p| p.height().next());
+                let startup_epoch = epocher
+                    .containing(next_height)
+                    .map_or(Epoch::zero(), |info| info.epoch());
+                if startup_epoch > Epoch::zero() {
+                    let prev_epoch = startup_epoch.previous().expect("startup_epoch > 0");
+                    let boundary_height = epocher
+                        .last(prev_epoch)
+                        .expect("epocher covers previous epoch");
+                    let Some(boundary_block) = marshal_mailbox.get_block(boundary_height).await
+                    else {
+                        tracing::error!(
+                            epoch = startup_epoch.get(),
+                            %boundary_height,
+                            "durable epoch boundary block missing from marshal on restart"
+                        );
+                        return;
+                    };
+                    let snapshot = QmdbStateSnapshot::new(readers.1.clone());
+                    let committee = match staking_for_driver
+                        .resolve_committee(startup_epoch.get(), &snapshot)
+                        .await
+                    {
+                        Ok(set) => set,
+                        Err(err) => {
+                            tracing::error!(
+                                epoch = startup_epoch.get(),
+                                ?err,
+                                "failed to resolve startup committee from durable QMDB"
+                            );
+                            return;
+                        }
+                    };
+                    let scheme = scheme_builder.build(committee);
+                    provider.register(startup_epoch, scheme.clone());
+                    (
+                        startup_epoch,
+                        scheme,
+                        Floor::Genesis(boundary_block.digest()),
+                    )
+                } else {
+                    (
+                        Epoch::zero(),
+                        initial_scheme,
+                        Floor::Genesis(genesis_digest),
+                    )
+                }
+            };
+
             let (votes_mux, mut votes_handle, mut vote_backup) = Muxer::builder(
                 driver_ctx.child("votes_mux"),
                 network.votes.0,
@@ -518,9 +573,6 @@ where
                 }
             };
 
-            let mut current_epoch = Epoch::zero();
-            let mut current_scheme = initial_scheme;
-            let mut current_floor = Floor::Genesis(genesis_digest);
             let mut active_engine: Option<Handle<()>> = None;
 
             loop {

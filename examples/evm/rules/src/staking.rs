@@ -2,7 +2,7 @@
 //! precompile (`0x0000...0200`).
 
 use crate::{CwEvmTypes, VALIDATOR_PRECOMPILE_ADDRESS};
-use alloy_primitives::{Address, Bytes, U256};
+use alloy_primitives::{Address, Bytes, U256, keccak256};
 use alloy_sol_types::{SolCall, sol};
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::PublicKey;
@@ -26,8 +26,17 @@ const SLOT_ADMIN: U256 = U256::from_limbs([0, 0, 0, 0]);
 const SLOT_COUNT: U256 = U256::from_limbs([1, 0, 0, 0]);
 const SLOT_MODIFIED_EPOCH_TAG: U256 = U256::from_limbs([2, 0, 0, 0]);
 const SLOT_PREV_COUNT: U256 = U256::from_limbs([3, 0, 0, 0]);
-const CURRENT_KEYS_BASE: u64 = 0x1000;
-const PREV_KEYS_BASE: u64 = 0x2000;
+const SLOT_REGISTRY_COUNT: U256 = U256::from_limbs([4, 0, 0, 0]);
+
+/// Disjoint 1-word-per-member key-ID arrays (256 entries each: `0x1000..0x1100` and
+/// `0x2000..0x2100`) pointing into the immutable key-material registry at [`KEY_REGISTRY_BASE`].
+///
+/// Storing key material once and snapshotting 1-word key IDs ensures epoch-boundary committee
+/// snapshots remain O(N) words (~1M gas for 50 FN-DSA-512 validators, well under Osaka's
+/// 16,777,216 per-tx gas cap) and completely eliminates range overlap across all 256 validators.
+const CURRENT_IDS_BASE: u64 = 0x1000;
+const PREV_IDS_BASE: u64 = 0x2000;
+const KEY_REGISTRY_BASE: u64 = 0x10000;
 
 sol! {
     /// Default admin-gated on-chain validator set manager precompile at `0x0000...0200`.
@@ -158,13 +167,24 @@ impl<P: PublicKey> AdminValidatorPolicy<P> {
     }
 }
 
-const fn key_word_slot(base: u64, index: usize, word: usize) -> U256 {
+const fn member_id_slot(base: u64, index: usize) -> U256 {
+    U256::from_limbs([base + (index as u64), 0, 0, 0])
+}
+
+const fn registry_key_word_slot(key_id: u64, word: usize) -> U256 {
     U256::from_limbs([
-        base + (index as u64) * VALIDATOR_KEY_WORDS + (word as u64),
+        KEY_REGISTRY_BASE + key_id * VALIDATOR_KEY_WORDS + (word as u64),
         0,
         0,
         0,
     ])
+}
+
+fn key_id_lookup_slot(canonical_key: &[u8]) -> U256 {
+    let mut buf = Vec::with_capacity(16 + canonical_key.len());
+    buf.extend_from_slice(b"CW_VAL_KEY_ID_V1");
+    buf.extend_from_slice(canonical_key);
+    U256::from_be_bytes(keccak256(&buf).0)
 }
 
 fn encode_key_words(key_bytes: &[u8]) -> Result<Vec<U256>, PolicyError> {
@@ -227,64 +247,71 @@ fn write_slot(
     Ok(())
 }
 
-fn read_all_keys(
+fn read_key_by_id(
+    evm: &mut Evm<'_, CwEvmTypes>,
+    gas: &mut GasTracker,
+    key_id: u64,
+) -> Result<Vec<u8>, PrecompileError> {
+    let len = read_slot(evm, gas, registry_key_word_slot(key_id, 0))?.to::<usize>();
+    let word_count = len.div_ceil(32);
+    let mut words = Vec::with_capacity(word_count);
+    for w in 0..word_count {
+        words.push(read_slot(evm, gas, registry_key_word_slot(key_id, w + 1))?);
+    }
+    Ok(decode_key_words(len, &words))
+}
+
+fn read_member_ids(
     evm: &mut Evm<'_, CwEvmTypes>,
     gas: &mut GasTracker,
     base: u64,
     count: usize,
-) -> Result<Vec<Vec<u8>>, PrecompileError> {
-    let mut out = Vec::with_capacity(count);
+) -> Result<Vec<u64>, PrecompileError> {
+    let mut ids = Vec::with_capacity(count);
     for i in 0..count {
-        let len = read_slot(evm, gas, key_word_slot(base, i, 0))?.to::<usize>();
-        let word_count = len.div_ceil(32);
-        let mut words = Vec::with_capacity(word_count);
-        for w in 0..word_count {
-            words.push(read_slot(evm, gas, key_word_slot(base, i, w + 1))?);
-        }
-        out.push(decode_key_words(len, &words));
+        ids.push(read_slot(evm, gas, member_id_slot(base, i))?.to::<u64>());
     }
-    Ok(out)
+    Ok(ids)
 }
 
-fn write_all_keys(
+fn write_member_ids(
     evm: &mut Evm<'_, CwEvmTypes>,
     gas: &mut GasTracker,
     base: u64,
     old_count: usize,
-    keys: &[Vec<u8>],
+    ids: &[u64],
 ) -> Result<(), PrecompileError> {
-    for (i, key) in keys.iter().enumerate() {
-        let words = encode_key_words(key)
-            .map_err(|_| PrecompileError::Revert(Bytes::from_static(b"invalid key")))?;
-        let old_len = if i < old_count {
-            read_slot(evm, gas, key_word_slot(base, i, 0))?.to::<usize>()
-        } else {
-            0
-        };
-        let old_words = if old_len == 0 {
-            0
-        } else {
-            1 + old_len.div_ceil(32)
-        };
-        for (w, word) in words.iter().enumerate() {
-            write_slot(evm, gas, key_word_slot(base, i, w), *word)?;
-        }
-        for w in words.len()..old_words {
-            write_slot(evm, gas, key_word_slot(base, i, w), U256::ZERO)?;
-        }
+    for (i, &id) in ids.iter().enumerate() {
+        write_slot(evm, gas, member_id_slot(base, i), U256::from(id))?;
     }
-    for i in keys.len()..old_count {
-        let old_len = read_slot(evm, gas, key_word_slot(base, i, 0))?.to::<usize>();
-        let old_words = if old_len == 0 {
-            0
-        } else {
-            1 + old_len.div_ceil(32)
-        };
-        for w in 0..old_words {
-            write_slot(evm, gas, key_word_slot(base, i, w), U256::ZERO)?;
-        }
+    for i in ids.len()..old_count {
+        write_slot(evm, gas, member_id_slot(base, i), U256::ZERO)?;
     }
     Ok(())
+}
+
+/// Interns `canonical_key` in the immutable validator key registry, returning its 0-based `key_id`.
+///
+/// Key material is written once and reused across all future epoch snapshots and rotations.
+fn intern_validator_key(
+    evm: &mut Evm<'_, CwEvmTypes>,
+    gas: &mut GasTracker,
+    canonical_key: &[u8],
+) -> Result<u64, PrecompileError> {
+    let lookup_slot = key_id_lookup_slot(canonical_key);
+    let existing = read_slot(evm, gas, lookup_slot)?;
+    if !existing.is_zero() {
+        return Ok(existing.to::<u64>() - 1);
+    }
+    let words = encode_key_words(canonical_key)
+        .map_err(|_| PrecompileError::Revert(Bytes::from_static(b"invalid key")))?;
+    let next_id = read_slot(evm, gas, SLOT_REGISTRY_COUNT)?.to::<u64>();
+    for (w, word) in words.iter().enumerate() {
+        write_slot(evm, gas, registry_key_word_slot(next_id, w), *word)?;
+    }
+    write_slot(evm, gas, lookup_slot, U256::from(next_id + 1))?;
+    write_slot(evm, gas, SLOT_REGISTRY_COUNT, U256::from(next_id + 1))?;
+    Ok(next_id)
 }
 
 fn snapshot_before_epoch_mutation(
@@ -298,8 +325,8 @@ fn snapshot_before_epoch_mutation(
     }
     let count = read_slot(evm, gas, SLOT_COUNT)?.to::<usize>();
     let prev_count = read_slot(evm, gas, SLOT_PREV_COUNT)?.to::<usize>();
-    let current_keys = read_all_keys(evm, gas, CURRENT_KEYS_BASE, count)?;
-    write_all_keys(evm, gas, PREV_KEYS_BASE, prev_count, &current_keys)?;
+    let current_ids = read_member_ids(evm, gas, CURRENT_IDS_BASE, count)?;
+    write_member_ids(evm, gas, PREV_IDS_BASE, prev_count, &current_ids)?;
     write_slot(evm, gas, SLOT_PREV_COUNT, U256::from(count))?;
     write_slot(evm, gas, SLOT_MODIFIED_EPOCH_TAG, epoch_tag)?;
     Ok(())
@@ -359,34 +386,26 @@ fn validator_manager_precompile<P: PublicKey>(
         IValidatorManager::getValidatorCall::SELECTOR => {
             let call = IValidatorManager::getValidatorCall::abi_decode(&input)
                 .map_err(|_| PrecompileError::Revert(Bytes::from_static(b"invalid abi")))?;
-            let count = read_slot(evm, gas, SLOT_COUNT)?.to::<usize>();
-            let idx = call.index.to::<usize>();
-            if idx >= count {
+            let count_u256 = read_slot(evm, gas, SLOT_COUNT)?;
+            if call.index >= count_u256 {
                 return Err(PrecompileError::Revert(Bytes::from_static(
                     b"validator index out of bounds",
                 )));
             }
-            let len = read_slot(evm, gas, key_word_slot(CURRENT_KEYS_BASE, idx, 0))?.to::<usize>();
-            let word_count = len.div_ceil(32);
-            let mut words = Vec::with_capacity(word_count);
-            for w in 0..word_count {
-                words.push(read_slot(
-                    evm,
-                    gas,
-                    key_word_slot(CURRENT_KEYS_BASE, idx, w + 1),
-                )?);
-            }
-            let key = Bytes::from(decode_key_words(len, &words));
+            let idx = call.index.to::<usize>();
+            let key_id = read_slot(evm, gas, member_id_slot(CURRENT_IDS_BASE, idx))?.to::<u64>();
+            let key = Bytes::from(read_key_by_id(evm, gas, key_id)?);
             Ok(PrecompileOutput::new(Bytes::from(
                 IValidatorManager::getValidatorCall::abi_encode_returns(&key),
             )))
         }
         IValidatorManager::getValidatorsCall::SELECTOR => {
             let count = read_slot(evm, gas, SLOT_COUNT)?.to::<usize>();
-            let keys: Vec<Bytes> = read_all_keys(evm, gas, CURRENT_KEYS_BASE, count)?
-                .into_iter()
-                .map(Bytes::from)
-                .collect();
+            let ids = read_member_ids(evm, gas, CURRENT_IDS_BASE, count)?;
+            let mut keys = Vec::with_capacity(ids.len());
+            for key_id in ids {
+                keys.push(Bytes::from(read_key_by_id(evm, gas, key_id)?));
+            }
             Ok(PrecompileOutput::new(Bytes::from(
                 IValidatorManager::getValidatorsCall::abi_encode_returns(&keys),
             )))
@@ -394,9 +413,15 @@ fn validator_manager_precompile<P: PublicKey>(
         IValidatorManager::isValidatorCall::SELECTOR => {
             let call = IValidatorManager::isValidatorCall::abi_decode(&input)
                 .map_err(|_| PrecompileError::Revert(Bytes::from_static(b"invalid abi")))?;
-            let count = read_slot(evm, gas, SLOT_COUNT)?.to::<usize>();
-            let keys = read_all_keys(evm, gas, CURRENT_KEYS_BASE, count)?;
-            let found = keys.iter().any(|k| k.as_slice() == call.pubkey.as_ref());
+            let lookup = read_slot(evm, gas, key_id_lookup_slot(call.pubkey.as_ref()))?;
+            let found = if lookup.is_zero() {
+                false
+            } else {
+                let target_id = lookup.to::<u64>() - 1;
+                let count = read_slot(evm, gas, SLOT_COUNT)?.to::<usize>();
+                let ids = read_member_ids(evm, gas, CURRENT_IDS_BASE, count)?;
+                ids.contains(&target_id)
+            };
             Ok(PrecompileOutput::new(Bytes::from(
                 IValidatorManager::isValidatorCall::abi_encode_returns(&found),
             )))
@@ -432,41 +457,52 @@ fn validator_manager_precompile<P: PublicKey>(
                     b"validator manager: max validators reached",
                 )));
             }
-            let mut keys = read_all_keys(evm, gas, CURRENT_KEYS_BASE, count)?;
-            if keys.iter().any(|k| k == &canonical) {
+            let mut ids = read_member_ids(evm, gas, CURRENT_IDS_BASE, count)?;
+            let existing_lookup = read_slot(evm, gas, key_id_lookup_slot(&canonical))?;
+            if !existing_lookup.is_zero() && ids.contains(&(existing_lookup.to::<u64>() - 1)) {
                 return Err(PrecompileError::Revert(Bytes::from_static(
                     b"validator manager: duplicate validator",
                 )));
             }
             snapshot_before_epoch_mutation(evm, gas)?;
-            keys.push(canonical);
-            write_all_keys(evm, gas, CURRENT_KEYS_BASE, count, &keys)?;
-            write_slot(evm, gas, SLOT_COUNT, U256::from(keys.len()))?;
+            let key_id = intern_validator_key(evm, gas, &canonical)?;
+            ids.push(key_id);
+            write_slot(
+                evm,
+                gas,
+                member_id_slot(CURRENT_IDS_BASE, count),
+                U256::from(key_id),
+            )?;
+            write_slot(evm, gas, SLOT_COUNT, U256::from(ids.len()))?;
             Ok(PrecompileOutput::new(Bytes::new()))
         }
         IValidatorManager::removeValidatorCall::SELECTOR => {
             require_admin_and_mutable(evm, message, gas)?;
             let call = IValidatorManager::removeValidatorCall::abi_decode(&input)
                 .map_err(|_| PrecompileError::Revert(Bytes::from_static(b"invalid abi")))?;
+            let lookup = read_slot(evm, gas, key_id_lookup_slot(call.pubkey.as_ref()))?;
+            if lookup.is_zero() {
+                return Err(PrecompileError::Revert(Bytes::from_static(
+                    b"validator manager: validator not found",
+                )));
+            }
+            let target_id = lookup.to::<u64>() - 1;
             let count = read_slot(evm, gas, SLOT_COUNT)?.to::<usize>();
-            let mut keys = read_all_keys(evm, gas, CURRENT_KEYS_BASE, count)?;
-            let Some(pos) = keys
-                .iter()
-                .position(|k| k.as_slice() == call.pubkey.as_ref())
-            else {
+            let mut ids = read_member_ids(evm, gas, CURRENT_IDS_BASE, count)?;
+            let Some(pos) = ids.iter().position(|&id| id == target_id) else {
                 return Err(PrecompileError::Revert(Bytes::from_static(
                     b"validator manager: validator not found",
                 )));
             };
-            if keys.len() <= 1 {
+            if ids.len() <= 1 {
                 return Err(PrecompileError::Revert(Bytes::from_static(
                     b"validator manager: cannot remove last validator",
                 )));
             }
             snapshot_before_epoch_mutation(evm, gas)?;
-            keys.remove(pos);
-            write_all_keys(evm, gas, CURRENT_KEYS_BASE, count, &keys)?;
-            write_slot(evm, gas, SLOT_COUNT, U256::from(keys.len()))?;
+            ids.remove(pos);
+            write_member_ids(evm, gas, CURRENT_IDS_BASE, count, &ids)?;
+            write_slot(evm, gas, SLOT_COUNT, U256::from(ids.len()))?;
             Ok(PrecompileOutput::new(Bytes::new()))
         }
         IValidatorManager::setValidatorsCall::SELECTOR => {
@@ -495,8 +531,12 @@ fn validator_manager_precompile<P: PublicKey>(
             }
             let count = read_slot(evm, gas, SLOT_COUNT)?.to::<usize>();
             snapshot_before_epoch_mutation(evm, gas)?;
-            write_all_keys(evm, gas, CURRENT_KEYS_BASE, count, &next_keys)?;
-            write_slot(evm, gas, SLOT_COUNT, U256::from(next_keys.len()))?;
+            let mut next_ids = Vec::with_capacity(next_keys.len());
+            for key in &next_keys {
+                next_ids.push(intern_validator_key(evm, gas, key)?);
+            }
+            write_member_ids(evm, gas, CURRENT_IDS_BASE, count, &next_ids)?;
+            write_slot(evm, gas, SLOT_COUNT, U256::from(next_ids.len()))?;
             Ok(PrecompileOutput::new(Bytes::new()))
         }
         _ => Err(PrecompileError::Revert(Bytes::from_static(
@@ -530,13 +570,29 @@ impl<P: PublicKey> StakingPolicy<P> for AdminValidatorPolicy<P> {
             SLOT_COUNT,
             U256::from(initial_validators.len()),
         ));
+        entries.push((
+            VALIDATOR_PRECOMPILE_ADDRESS,
+            SLOT_REGISTRY_COUNT,
+            U256::from(initial_validators.len()),
+        ));
         for (i, pk) in initial_validators.iter().enumerate() {
+            let key_id = i as u64;
             let encoded = pk.encode();
+            entries.push((
+                VALIDATOR_PRECOMPILE_ADDRESS,
+                member_id_slot(CURRENT_IDS_BASE, i),
+                U256::from(key_id),
+            ));
+            entries.push((
+                VALIDATOR_PRECOMPILE_ADDRESS,
+                key_id_lookup_slot(encoded.as_ref()),
+                U256::from(key_id + 1),
+            ));
             let words = encode_key_words(encoded.as_ref()).expect("valid genesis validator key");
             for (w, word) in words.into_iter().enumerate() {
                 entries.push((
                     VALIDATOR_PRECOMPILE_ADDRESS,
-                    key_word_slot(CURRENT_KEYS_BASE, i, w),
+                    registry_key_word_slot(key_id, w),
                     word,
                 ));
             }
@@ -554,9 +610,9 @@ impl<P: PublicKey> StakingPolicy<P> for AdminValidatorPolicy<P> {
             .await?;
         let use_prev = tag == U256::from(epoch.saturating_add(1));
         let (base, count_slot) = if use_prev {
-            (PREV_KEYS_BASE, SLOT_PREV_COUNT)
+            (PREV_IDS_BASE, SLOT_PREV_COUNT)
         } else {
-            (CURRENT_KEYS_BASE, SLOT_COUNT)
+            (CURRENT_IDS_BASE, SLOT_COUNT)
         };
         let count = state
             .storage(VALIDATOR_PRECOMPILE_ADDRESS, count_slot)
@@ -569,8 +625,15 @@ impl<P: PublicKey> StakingPolicy<P> for AdminValidatorPolicy<P> {
         }
         let mut keys = Vec::with_capacity(count);
         for i in 0..count {
+            let key_id = state
+                .storage(VALIDATOR_PRECOMPILE_ADDRESS, member_id_slot(base, i))
+                .await?
+                .to::<u64>();
             let len = state
-                .storage(VALIDATOR_PRECOMPILE_ADDRESS, key_word_slot(base, i, 0))
+                .storage(
+                    VALIDATOR_PRECOMPILE_ADDRESS,
+                    registry_key_word_slot(key_id, 0),
+                )
                 .await?
                 .to::<usize>();
             let word_count = len.div_ceil(32);
@@ -578,7 +641,10 @@ impl<P: PublicKey> StakingPolicy<P> for AdminValidatorPolicy<P> {
             for w in 0..word_count {
                 words.push(
                     state
-                        .storage(VALIDATOR_PRECOMPILE_ADDRESS, key_word_slot(base, i, w + 1))
+                        .storage(
+                            VALIDATOR_PRECOMPILE_ADDRESS,
+                            registry_key_word_slot(key_id, w + 1),
+                        )
                         .await?,
                 );
             }
