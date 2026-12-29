@@ -285,6 +285,7 @@ where
             schemes.clone(),
             genesis,
             harness_nodes,
+            marshal,
         );
         let handoff = scenarios::drive::<P, M>(input.scenario, &mut harness).await;
         harness.finish(&handoff).await;
@@ -819,6 +820,44 @@ mod tests {
                 }
             }
         };
+    }
+
+    /// The height-lie scenario binds its verify verdict to the marshal
+    /// variant the harness reports. Planted: each wrapper runs under the other
+    /// variant's name, and the prefix fails with that variant's assertion.
+    #[test]
+    fn the_height_lie_verdicts_bind_the_marshal_variant() {
+        let failure = |run: fn(MarshalScenarioPrefixInput)| {
+            let input = input(
+                ScenarioKind::StandardVerifyHeightLieParentFetchIsRoundBound,
+                N4F0C4,
+            );
+            let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(input)))
+                .expect_err("a wrapper under the other variant's name fails the prefix");
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|text| (*text).to_string())
+                })
+                .unwrap_or_default()
+        };
+        let message = failure(|input| {
+            run::<SimplexCertificateMock, DeferredMarshal>(input, MarshalChoice::Inline);
+        });
+        assert!(
+            message.contains("inline verify must reject non-contiguous ancestry"),
+            "{message}"
+        );
+        let message = failure(|input| {
+            run::<SimplexCertificateMock, InlineMarshal>(input, MarshalChoice::Deferred);
+        });
+        assert!(
+            message.contains("deferred verify must pass optimistically"),
+            "{message}"
+        );
     }
 
     /// The adversarial missing-candidate scenario with honest node D clogged in both

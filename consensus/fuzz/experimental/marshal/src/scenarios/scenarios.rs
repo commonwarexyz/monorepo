@@ -92,7 +92,10 @@ use super::{
     harness::{App, FuzzScenarioStandardHarness},
     input::ScenarioKind,
 };
-use crate::marshal::end_to_end::twins::{B, stack::TwinsMarshal};
+use crate::marshal::end_to_end::twins::{
+    B,
+    stack::{MarshalChoice, TwinsMarshal},
+};
 use commonware_codec::Encode as _;
 use commonware_consensus::{
     Heightable as _,
@@ -397,14 +400,11 @@ impl Scenario for StandardCertifyFirstBlockFetchesGenesisParent {
 ///   source's negative assertions (no digest-keyed and no height-annotated
 ///   fetch).
 /// - The source branches its verdict assertions on the wrapper kind, which
-///   is fixed per fuzz target (R2) but not observable through the scenario
-///   surface. The prefix therefore branches on the observed verify verdict:
-///   an optimistic pass (the Deferred shape) replays the source's `certify`
-///   and asserts it rejects the non-contiguous ancestry; a rejection (the
-///   Inline shape) ends the prefix as the source does. Each variant's
-///   operation sequence and handoff state are preserved; the per-variant
-///   verdict values themselves are not asserted, since binding them to the
-///   variant would require plumbing the marshal choice into scenarios.
+///   is fixed per fuzz target (R2); the prefix reads it from the harness
+///   (`FuzzScenarioStandardHarness::marshal`). Inline must reject at
+///   `verify`, which ends the prefix as the source does; Deferred must pass
+///   `verify` optimistically, and the prefix replays the source's `certify`
+///   and asserts it rejects the non-contiguous ancestry.
 ///
 /// Composition soundness (I5): the prefix fabricates no certificate and the
 /// source leaves nothing for an engine to recover, so the ledger and journal
@@ -474,17 +474,23 @@ impl Scenario for StandardVerifyHeightLieParentFetchIsRoundBound {
         harness.verified(Node::B, 1, &parent).await;
         // Source tail: Inline resolves the in-flight verify against the
         // delivered parent and rejects the non-contiguous ancestry; Deferred
-        // passes verify optimistically and rejects at certify. The optimistic
-        // pass selects the source's Deferred tail (see the S6 divergences
-        // above).
-        if harness.await_wrapper(verify, "height-lie verify").await {
-            let certify = harness
-                .wrapper_certify(Node::B, child_round, child_digest)
-                .await;
-            assert!(
-                !harness.await_wrapper(certify, "height-lie certify").await,
-                "certify must reject non-contiguous ancestry"
-            );
+        // passes verify optimistically and rejects at certify.
+        let verified = harness.await_wrapper(verify, "height-lie verify").await;
+        match harness.marshal() {
+            MarshalChoice::Inline => assert!(
+                !verified,
+                "inline verify must reject non-contiguous ancestry"
+            ),
+            MarshalChoice::Deferred => {
+                assert!(verified, "deferred verify must pass optimistically");
+                let certify = harness
+                    .wrapper_certify(Node::B, child_round, child_digest)
+                    .await;
+                assert!(
+                    !harness.await_wrapper(certify, "height-lie certify").await,
+                    "certify must reject non-contiguous ancestry"
+                );
+            }
         }
 
         ScenarioHandoff {
