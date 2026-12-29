@@ -19,6 +19,7 @@ pub mod mempool;
 pub mod metrics;
 pub mod node;
 pub mod outbox;
+pub mod parallel;
 pub mod state;
 pub mod types;
 

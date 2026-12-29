@@ -7,10 +7,13 @@ use crate::{
     metrics::EvmMetrics,
     node::{EvmConfig, EvmContext},
     outbox::OutboxSender,
+    parallel::{
+        BalBlockExecution, decode_bal, execute_follower_parallel_bal, execute_proposer_with_bal,
+        extract_bal_preload_keys,
+    },
     state::{
         EvmDatabases, EvmMerkleized, EvmReaders, EvmUnmerkleized, GenesisAccount, PreloadedDb,
         commit_diff_to_qmdb, load_misses_into_db, merge_genesis_and_diff, preload_from_batches,
-        state_diff_from_accumulator,
     },
     types::{EvmBlock, FinalizedBlock, MAX_BLOCK_BODY_BYTES, QmdbRoots, StateDiff},
 };
@@ -29,9 +32,9 @@ use commonware_cryptography::{
     certificate::{ScopeCfg, Verifier},
 };
 use commonware_evm_rules::{
-    ACCOUNT_MANAGER_ADDRESS, CanonicalReceipt, CwEvmTypes, CwTxEnvelope, EIP2935_HISTORY_ADDRESS,
-    ExtraData, FeePolicy, StakingPolicy, VALIDATOR_PRECOMPILE_ADDRESS, build_evm,
-    compute_merkle_root, compute_receipts_root, compute_state_root, eip1559_next_base_fee,
+    ACCOUNT_MANAGER_ADDRESS, CanonicalReceipt, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, ExtraData,
+    FeePolicy, StakingPolicy, VALIDATOR_PRECOMPILE_ADDRESS, compute_merkle_root,
+    compute_receipts_root, compute_state_root, eip1559_next_base_fee,
     header::{OsakaHeaderInput, build_osaka_header},
     tx::recover_eth_tx_sender,
 };
@@ -43,29 +46,13 @@ use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Metrics, Spawner};
 use commonware_storage::Context as StorageContext;
 use commonware_utils::sync::Mutex;
-use evm2::{
-    BlockStateAccumulator,
-    env::BlockEnv,
-    ethereum::TxEnvelope,
-    evm::{AccountChangeRef, AccountInfo, DbRef, StateChangeSink as _},
-};
+use evm2::ethereum::TxEnvelope;
 use futures::StreamExt as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
     time::UNIX_EPOCH,
 };
-
-/// Result of executing a block's transactions against a preloaded state snapshot.
-struct BlockExecutionOutput {
-    included_raws: Vec<Bytes>,
-    included_senders: Vec<Address>,
-    receipts: Vec<CanonicalReceipt>,
-    diff: StateDiff,
-    gas_used: u64,
-    rejected_hashes: Vec<B256>,
-    committed_nonces: Vec<((Address, u16), u64)>,
-}
 
 /// Maximum number of dynamic QMDB preload fixpoint rounds per block.
 const MAX_PRELOAD_ROUNDS: usize = 64;
@@ -287,10 +274,10 @@ where
         Ok(())
     }
 
-    /// Executes `txs` against QMDB `batches` using a runtime-agnostic batched fixpoint preload
-    /// loop so arbitrary dynamic contract calls and storage reads always observe exact QMDB state.
+    /// Executes `txs` on the proposer against QMDB `batches` using a runtime-agnostic batched
+    /// fixpoint preload loop and builds the canonical EIP-7928 Block Access List.
     #[allow(clippy::too_many_arguments)]
-    async fn execute_with_preload(
+    async fn execute_proposer_with_preload(
         &self,
         batches: &EvmUnmerkleized<E, S>,
         height: u64,
@@ -302,7 +289,7 @@ where
         epoch: u64,
         txs: &[(Bytes, Address)],
         drop_invalid: bool,
-    ) -> Result<BlockExecutionOutput, ExecutionError> {
+    ) -> Result<BalBlockExecution, ExecutionError> {
         let mut block_hashes = self.recent_hashes_map();
         if height > 0 {
             block_hashes.insert(height - 1, parent_eth_hash);
@@ -316,7 +303,10 @@ where
 
         for _round in 0..MAX_PRELOAD_ROUNDS {
             let _ = preloaded.take_misses();
-            let output = self.execute_txs(
+            let output = execute_proposer_with_bal(
+                self.config.chain_id,
+                &self.staking,
+                self.fee_policy,
                 &preloaded,
                 height,
                 parent_eth_hash,
@@ -327,6 +317,7 @@ where
                 epoch,
                 txs,
                 drop_invalid,
+                Self::decode_eth_tx,
             );
             let misses = preloaded.take_misses();
             if misses.is_empty() {
@@ -340,12 +331,12 @@ where
         ))
     }
 
-    /// Executes a batch of transactions sequentially against `preloaded`, returning receipts,
-    /// deduplicated [`StateDiff`], total gas used, and committed nonces.
+    /// Executes `txs` on a follower in parallel across `self.strategy` using the proposer's
+    /// EIP-7928 Block Access List and strictly verifies the rebuilt BAL matches bit-for-bit.
     #[allow(clippy::too_many_arguments)]
-    fn execute_txs(
+    async fn execute_follower_with_bal(
         &self,
-        preloaded: &PreloadedDb,
+        batches: &EvmUnmerkleized<E, S>,
         height: u64,
         parent_eth_hash: B256,
         timestamp: u64,
@@ -354,134 +345,60 @@ where
         beneficiary: Address,
         epoch: u64,
         txs: &[(Bytes, Address)],
-        drop_invalid: bool,
-    ) -> Result<BlockExecutionOutput, ExecutionError> {
-        let block_env = BlockEnv::<CwEvmTypes> {
-            number: U256::from(height),
-            beneficiary,
-            timestamp: U256::from(timestamp),
-            gas_limit: U256::from(gas_limit),
-            basefee: U256::from(base_fee),
-            ext: epoch,
-            ..BlockEnv::<CwEvmTypes>::default()
+        bal_bytes: &Bytes,
+        bal_hash: B256,
+    ) -> Result<BalBlockExecution, ExecutionError> {
+        let block_bal = decode_bal(bal_bytes)?;
+        let mut block_hashes = self.recent_hashes_map();
+        if height > 0 {
+            block_hashes.insert(height - 1, parent_eth_hash);
+        }
+
+        let mut preloaded = if height == 1 && !self.genesis_alloc.is_empty() {
+            PreloadedDb::from_genesis_alloc(&self.genesis_alloc, block_hashes)
+        } else {
+            let (mut addrs, mut slots) = self.collect_preload_keys(txs, beneficiary);
+            let (bal_addrs, bal_slots) = extract_bal_preload_keys(&block_bal);
+            addrs.extend(bal_addrs);
+            slots.extend(bal_slots);
+            addrs.sort_unstable();
+            addrs.dedup();
+            slots.sort_unstable();
+            slots.dedup();
+            preload_from_batches(batches, &addrs, &slots, &[], block_hashes).await?
         };
 
-        let mut evm = build_evm(
-            self.config.chain_id,
-            block_env,
-            DbRef::new(Arc::new(preloaded.clone())),
-            self.staking.precompiles(),
-        );
-        let mut accumulator = BlockStateAccumulator::new();
-        let mut extra_key_blobs: Vec<(B256, Bytes)> = Vec::new();
-
-        // Pre-block EIP-2935 system call.
-        if height > 0 {
-            let sys_tx = evm2::evm::SystemTx::new(
-                EIP2935_HISTORY_ADDRESS,
-                Bytes::copy_from_slice(parent_eth_hash.as_slice()),
+        for _round in 0..MAX_PRELOAD_ROUNDS {
+            let _ = preloaded.take_misses();
+            let output = execute_follower_parallel_bal(
+                self.config.chain_id,
+                &self.staking,
+                self.fee_policy,
+                &self.strategy,
+                Arc::new(preloaded.clone()),
+                height,
+                parent_eth_hash,
+                timestamp,
+                gas_limit,
+                base_fee,
+                beneficiary,
+                epoch,
+                txs,
+                &block_bal,
+                bal_bytes.clone(),
+                bal_hash,
+                Self::decode_eth_tx,
             );
-            let _ = evm
-                .system_call(sys_tx)
-                .map_err(|e| ExecutionError::Invalid(format!("eip2935 failed: {e}")))?
-                .commit_to(&mut accumulator);
-        }
-
-        let mut included_raws = Vec::with_capacity(txs.len());
-        let mut included_senders = Vec::with_capacity(txs.len());
-        let mut receipts = Vec::with_capacity(txs.len());
-        let mut rejected_hashes = Vec::new();
-        let mut committed_nonces: BTreeMap<(Address, u16), u64> = BTreeMap::new();
-        let mut cumulative_gas = 0u64;
-        let mut total_priority_fee = U256::ZERO;
-
-        for (raw, sender) in txs {
-            let recovered = match Self::decode_eth_tx(raw, *sender) {
-                Ok(r) => r,
-                Err(err) => {
-                    if drop_invalid {
-                        rejected_hashes.push(keccak256(raw));
-                        continue;
-                    }
-                    return Err(err);
-                }
-            };
-            let tx_type = alloy_eips::eip2718::Typed2718::ty(recovered.inner());
-
-            let outcome = {
-                match evm.transact(&recovered) {
-                    Ok(executed) => {
-                        let tx_gas = executed.result().tx_gas_used();
-                        if cumulative_gas.saturating_add(tx_gas) > gas_limit {
-                            let _ = executed.discard();
-                            if drop_invalid {
-                                break;
-                            }
-                            return Err(ExecutionError::Invalid("block gas limit exceeded".into()));
-                        }
-                        executed.commit_to(&mut accumulator)
-                    }
-                    Err(err) => {
-                        if drop_invalid {
-                            rejected_hashes.push(keccak256(raw));
-                            continue;
-                        }
-                        return Err(ExecutionError::Invalid(format!(
-                            "tx execution failed: {err}"
-                        )));
-                    }
-                }
-            };
-            let tx_gas = outcome.tx_gas_used();
-            extra_key_blobs.extend(outcome.ext.new_key_blobs.iter().cloned());
-            total_priority_fee = total_priority_fee.saturating_add(outcome.ext.priority_fee);
-            cumulative_gas = cumulative_gas.saturating_add(tx_gas);
-            let status = outcome.is_success();
-            let logs = outcome.logs;
-            receipts.push(CanonicalReceipt::new(tx_type, status, cumulative_gas, logs));
-            included_raws.push(raw.clone());
-            included_senders.push(*sender);
-
-            if let Ok(Some(info)) = evm.read_account_info(sender) {
-                committed_nonces.insert((*sender, 0), info.nonce);
+            let misses = preloaded.take_misses();
+            if misses.is_empty() {
+                return output;
             }
+            load_misses_into_db(batches, &mut preloaded, &misses).await?;
         }
 
-        // End-of-block staking hook (deterministic inside block execution).
-        self.staking
-            .on_block_end(epoch, height, &mut evm)
-            .map_err(|e| ExecutionError::Invalid(format!("on_block_end failed: {e}")))?;
-
-        // Single end-of-block priority tip credit (eliminates intra-block coinbase WAW).
-        if !total_priority_fee.is_zero()
-            && let Some(recipient) = self.fee_policy.tip_recipient(beneficiary)
-        {
-            let original = evm
-                .read_account_info(&recipient)
-                .map_err(|e| ExecutionError::Invalid(format!("coinbase read failed: {e}")))?;
-            let mut current = original.clone().unwrap_or_else(AccountInfo::default);
-            current.balance = current.balance.saturating_add(total_priority_fee);
-            let change = AccountChangeRef {
-                address: recipient,
-                original: original.as_ref(),
-                current: Some(&current),
-                created: original.is_none(),
-                selfdestructed: false,
-            };
-            let _ = evm.overlay_db_mut().account(change);
-            let _ = accumulator.account(change);
-        }
-
-        let diff = state_diff_from_accumulator(&accumulator, &extra_key_blobs);
-        Ok(BlockExecutionOutput {
-            included_raws,
-            included_senders,
-            receipts,
-            diff,
-            gas_used: cumulative_gas,
-            rejected_hashes,
-            committed_nonces: committed_nonces.into_iter().collect(),
-        })
+        Err(ExecutionError::Invalid(
+            "exceeded maximum follower BAL preload rounds".into(),
+        ))
     }
 }
 
@@ -530,6 +447,7 @@ where
             timestamp: self.config.genesis_timestamp,
             base_fee_per_gas: self.config.min_base_fee,
             extra_data: ExtraData::new(0, 0),
+            block_access_list_hash: None,
         });
         let eth_hash = header.hash_slow();
         self.record_eth_hash(0, eth_hash);
@@ -610,7 +528,7 @@ where
             .collect();
 
         let output = self
-            .execute_with_preload(
+            .execute_proposer_with_preload(
                 &batches,
                 height,
                 parent_eth_hash,
@@ -635,6 +553,8 @@ where
         let included_senders = output.included_senders;
         let receipts = output.receipts;
         let gas_used = output.gas_used;
+        let bal_bytes = output.bal_bytes;
+        let bal_hash = output.bal_hash;
         let committed_nonces = output.committed_nonces;
 
         let accounts_root = acc_m.root();
@@ -665,6 +585,7 @@ where
             timestamp,
             base_fee_per_gas: base_fee,
             extra_data: ExtraData::new(epoch, view),
+            block_access_list_hash: Some(bal_hash),
         });
 
         let block = EvmBlock {
@@ -673,7 +594,7 @@ where
             header,
             transactions: included_raws,
             senders: included_senders,
-            bal_bytes: Bytes::new(),
+            bal_bytes,
             accounts_root,
             storage_root,
             accounts_target,
@@ -753,20 +674,52 @@ where
             .zip(block.senders.iter().copied())
             .collect();
 
-        let output = self
-            .execute_with_preload(
-                &batches,
-                block.number(),
-                block.header.parent_hash,
-                block.header.timestamp,
-                block.header.gas_limit,
-                expected_base_fee,
-                block.header.beneficiary,
-                extra.epoch,
-                &tx_pairs,
-                false,
-            )
-            .await?;
+        let output = match (
+            block.header.block_access_list_hash,
+            block.bal_bytes.is_empty(),
+        ) {
+            (Some(expected_bal_hash), false) => {
+                if keccak256(&block.bal_bytes) != expected_bal_hash {
+                    return Err(ExecutionError::Invalid(
+                        "block_access_list_hash does not match bal_bytes".into(),
+                    ));
+                }
+                self.execute_follower_with_bal(
+                    &batches,
+                    block.number(),
+                    block.header.parent_hash,
+                    block.header.timestamp,
+                    block.header.gas_limit,
+                    expected_base_fee,
+                    block.header.beneficiary,
+                    extra.epoch,
+                    &tx_pairs,
+                    &block.bal_bytes,
+                    expected_bal_hash,
+                )
+                .await?
+            }
+            (None, true) => {
+                self.execute_proposer_with_preload(
+                    &batches,
+                    block.number(),
+                    block.header.parent_hash,
+                    block.header.timestamp,
+                    block.header.gas_limit,
+                    expected_base_fee,
+                    block.header.beneficiary,
+                    extra.epoch,
+                    &tx_pairs,
+                    false,
+                )
+                .await?
+            }
+            _ => {
+                return Err(ExecutionError::Invalid(
+                    "inconsistent bal_bytes and header.block_access_list_hash".into(),
+                ));
+            }
+        };
 
         let gas_used = output.gas_used;
         let receipts = output.receipts;
