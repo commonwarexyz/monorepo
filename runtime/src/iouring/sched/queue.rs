@@ -82,8 +82,9 @@
 //! Shared head updates also release the tail publications they observed, so
 //! acquiring the head before loading the tail keeps that tail from lagging
 //! behind the head. An overflow can still advance the tail after the head
-//! snapshot, so a claim refreshes an apparent backlog larger than capacity.
-//! The owner reads its own tail with relaxed loads, since only it writes it.
+//! snapshot, so a claim that sees a backlog larger than capacity takes
+//! nothing. The owner reads its own tail with relaxed loads, since only it
+//! writes it.
 //!
 //! # Overflow
 //!
@@ -434,11 +435,12 @@ impl<T> Queue<T> {
     /// many values moved: half the backlog, rounded down, or the lone value. If
     /// that one heads a backlog by now, half of it moves.
     ///
-    /// Moves none when the lone value is no longer queued or the backlog is
-    /// down to one value, while another thief holds a claim, or when `into` has
-    /// fewer than half its slots free. The claim is released before the values
-    /// are published unmarked in `into` with one tail store. Panics if `into`
-    /// belongs to this queue or this queue is exclusive.
+    /// Moves none when the lone value is no longer queued, when the backlog
+    /// is down to one value or its head moved during the claim, while another
+    /// thief holds a claim, or when `into` has fewer than half its slots free.
+    /// The claim is released before the values are published unmarked in
+    /// `into` with one tail store. Panics if `into` belongs to this queue or
+    /// this queue is exclusive.
     #[must_use]
     pub fn steal(&self, offer: Offer, into: &mut Owner<T>) -> usize {
         assert!(!self.0.exclusive, "steal source must be a shared queue");
@@ -487,7 +489,16 @@ impl<T> Queue<T> {
     /// an owner that pops and pushes can make it do every time, ends the claim
     /// with nothing.
     fn claim(&self) -> Option<(u64, u32)> {
-        self.claim_at(self.0.head.load(Ordering::Acquire), 0)
+        self.claim_with(|| {})
+    }
+
+    /// Claim as [`Self::claim`] does, running `after_load` after the head
+    /// load, where a test moves the head.
+    #[inline]
+    fn claim_with(&self, after_load: impl FnOnce()) -> Option<(u64, u32)> {
+        let head = self.0.head.load(Ordering::Acquire);
+        after_load();
+        self.claim_at(head, 0)
     }
 
     /// Claim half the values published past `head`, rounded down but at least
@@ -1683,6 +1694,35 @@ pub mod tests {
         assert_eq!(owner.pop(), Some(4));
         assert_eq!(queue.steal(offer, &mut into), 0);
         assert_eq!(drain(&mut owner), [5]);
+    }
+
+    /// A backlog's claim makes one attempt from its head load. If the owner
+    /// pops after that load, or overflows so that the tail runs more than the
+    /// capacity past it, the claim takes nothing, though a backlog is left.
+    #[test]
+    fn test_claim_takes_nothing_once_the_head_moves() {
+        let queue = Queue::shared();
+        let mut owner = queue.owner();
+
+        // The owner pops the oldest of four values after the load.
+        owner.push_batch(0..4);
+        let claim = queue.claim_with(|| assert_eq!(owner.pop(), Some(0)));
+        assert_eq!(claim, None);
+        assert_eq!(drain(&mut owner), [1, 2, 3]);
+
+        // The owner overflows a full queue after the load.
+        owner.push_batch(0..CAPACITY);
+        let mut moved = Vec::new();
+        let claim = queue.claim_with(|| match owner.push(CAPACITY) {
+            Push::Overflow(batch, value) => {
+                moved.extend(batch);
+                moved.push(value);
+            }
+            _ => panic!("full queue must overflow"),
+        });
+        assert_eq!(claim, None);
+        assert_eq!(moved, (CAPACITY / 2..=CAPACITY).collect::<Vec<_>>());
+        assert_eq!(drain(&mut owner), (0..CAPACITY / 2).collect::<Vec<_>>());
     }
 
     /// A steal refuses a destination whose room a held claim pins at zero,
