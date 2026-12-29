@@ -34,8 +34,8 @@ use commonware_evm::{
     ValidatorNetwork, channels, max_p2p_message_size,
     rules::{
         ACCOUNT_MANAGER_ADDRESS, AdminValidatorPolicy, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID,
-        EIP2935_HISTORY_ADDRESS, FeePolicy, StaticCommitteePolicy, VALIDATOR_PRECOMPILE_ADDRESS,
-        staking::IValidatorManager,
+        EIP2935_HISTORY_ADDRESS, EoaPolicy, FeePolicy, MAX_HYBRID_WINDOW_SECS,
+        StaticCommitteePolicy, VALIDATOR_PRECOMPILE_ADDRESS, staking::IValidatorManager,
     },
 };
 use commonware_p2p::{
@@ -197,6 +197,7 @@ fn run_osaka_scenario(
             evm_cfg.partition_prefix = format!("osaka-{idx}");
             evm_cfg.beneficiary = BENEFICIARY;
             evm_cfg.genesis_alloc = alloc.clone();
+            let sunset = evm_cfg.genesis_timestamp + MAX_HYBRID_WINDOW_SECS;
 
             let (sink, rx) = ChannelSink::new();
             let page_cache = CacheRef::new(NZU16!(4096), NZUsize!(128));
@@ -220,6 +221,7 @@ fn run_osaka_scenario(
                 Sequential,
             )
             .with_fee_policy(fee_policy)
+            .with_eoa_policy(EoaPolicy::hybrid_until(sunset))
             .with_sink(sink)
             .start(
                 context.child(LABELS[idx]),
@@ -621,6 +623,7 @@ fn admin_validator_policy_rotation_via_standard_eip1559_tx() {
             let ctrl = oracle.control(pk.clone());
             let mut evm_cfg = EvmConfig::new(participants.clone());
             evm_cfg.partition_prefix = format!("adm-{idx}");
+            let sunset = evm_cfg.genesis_timestamp + MAX_HYBRID_WINDOW_SECS;
             evm_cfg.genesis_alloc = BTreeMap::from([(
                 admin_addr,
                 GenesisAccount {
@@ -649,6 +652,7 @@ fn admin_validator_policy_rotation_via_standard_eip1559_tx() {
                 AdminValidatorPolicy::new(admin_addr),
                 Sequential,
             )
+            .with_eoa_policy(EoaPolicy::hybrid_until(sunset))
             .with_sink(sink)
             .start(
                 context.child(LABELS[idx]),
@@ -716,7 +720,10 @@ fn mempool_rejects_eip2_high_s_malleable_signature() {
     let mut raw = Vec::new();
     env.encode_2718(&mut raw);
 
-    let mempool = Mempool::new(MempoolConfig::default());
+    let mempool = Mempool::new(MempoolConfig {
+        eoa_policy: EoaPolicy::hybrid_until(1_700_000_000 + MAX_HYBRID_WINDOW_SECS),
+        ..MempoolConfig::default()
+    });
     let err = mempool.submit_raw_tx(Bytes::from(raw)).unwrap_err();
     assert!(matches!(err, MempoolError::InvalidSignature(_)));
 }

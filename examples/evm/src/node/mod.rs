@@ -26,7 +26,8 @@ use commonware_consensus::{
 };
 use commonware_cryptography::blake3;
 use commonware_evm_rules::{
-    DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID, FeePolicy, StakingPolicy,
+    DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID, EoaPolicy, FeePolicy,
+    MAX_HYBRID_WINDOW_SECS, StakingPolicy,
 };
 use commonware_p2p::{Blocker, Provider, Receiver, Sender};
 use commonware_parallel::Strategy;
@@ -68,6 +69,9 @@ pub struct EvmConfig<P: commonware_cryptography::PublicKey> {
     pub initial_validators: Set<P>,
     /// Genesis account allocations (prefunded wallets, deployed contracts).
     pub genesis_alloc: BTreeMap<Address, GenesisAccount>,
+    /// Chain-wide EOA transaction-origination policy ([`EoaPolicy::PqOnly`] **default**, or
+    /// [`EoaPolicy::HybridUntil`] for a bounded temporary classical onboarding window).
+    pub eoa_policy: EoaPolicy,
     /// Mempool configuration.
     pub mempool: MempoolConfig,
     /// Partition prefix for QMDB & outbox storage.
@@ -89,6 +93,7 @@ impl<P: commonware_cryptography::PublicKey> EvmConfig<P> {
             max_timestamp_drift_secs: 2,
             initial_validators,
             genesis_alloc: BTreeMap::new(),
+            eoa_policy: EoaPolicy::PqOnly,
             mempool: MempoolConfig::default(),
             partition_prefix: "commonware-evm".to_string(),
         }
@@ -148,6 +153,14 @@ where
     Sink: FinalizedBlockSink,
     S: Strategy,
 {
+    /// Sets the chain-wide EOA transaction-origination policy ([`EoaPolicy::PqOnly`] is the
+    /// default — opt into [`EoaPolicy::HybridUntil`] only when temporary MetaMask/Foundry
+    /// onboarding is required before a hard sunset timestamp).
+    pub const fn with_eoa_policy(mut self, eoa_policy: EoaPolicy) -> Self {
+        self.config.eoa_policy = eoa_policy;
+        self
+    }
+
     /// Sets the fee settlement policy (default: [`FeePolicy::Eip1559CoinbaseEndOfBlock`]).
     pub const fn with_fee_policy(mut self, fee_policy: FeePolicy) -> Self {
         self.fee_policy = fee_policy;
@@ -197,6 +210,18 @@ where
                 "initial_validators must not be empty".to_string(),
             ));
         }
+        self.config
+            .eoa_policy
+            .validate(self.config.genesis_timestamp)
+            .map_err(EvmError::Config)?;
+        if let EoaPolicy::HybridUntil { sunset_timestamp } = self.config.eoa_policy {
+            tracing::warn!(
+                sunset_timestamp,
+                genesis_timestamp = self.config.genesis_timestamp,
+                max_window_secs = MAX_HYBRID_WINDOW_SECS,
+                "WARNING: temporary classical secp256k1 EOA onboarding is enabled via EoaPolicy::HybridUntil; classical transaction origination will automatically stop at sunset_timestamp"
+            );
+        }
         // Under Osaka (EIP-161 + EIP-6780 + EIP-7610), codeless zero-nonce accounts cannot hold
         // pre-existing storage; reject invalid genesis allocations up front so `StorageQmdb`
         // can never retain orphaned slots after a same-tx create + selfdestruct.
@@ -216,8 +241,10 @@ where
 
         let mut mempool_cfg = self.config.mempool.clone();
         mempool_cfg.chain_id = self.config.chain_id;
+        mempool_cfg.eoa_policy = self.config.eoa_policy;
         let mempool = Arc::new(Mempool::new(mempool_cfg));
         mempool.set_base_fee(self.config.min_base_fee);
+        mempool.set_timestamp(self.config.genesis_timestamp);
         let mempool_handle = MempoolHandle::new(Arc::clone(&mempool));
 
         let metrics = EvmMetrics::register(&context.child("evm"));

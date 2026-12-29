@@ -64,7 +64,10 @@ pub use aa::{
     IAccountManager, KeyType, TxAaNative, aa_precompiles, eip1271_digest, encode_key_blob,
     extract_tx_key_blob_hashes, pop_digest,
 };
-pub use evm::{CwHooks, build_evm, cw_precompiles, cw_tx_registry, run_eip2935_system_call};
+pub use evm::{
+    CwHooks, build_evm, build_evm_with_policy, cw_precompiles, cw_tx_registry,
+    run_eip2935_system_call,
+};
 pub use fee::{FeePolicy, eip1559_effective_gas_price, eip1559_next_base_fee};
 pub use header::{
     EMPTY_REQUESTS_HASH, EMPTY_WITHDRAWALS_ROOT, ExtraData, ExtraDataError, build_osaka_header,
@@ -76,6 +79,6 @@ pub use staking::{
     StaticCommitteePolicy,
 };
 pub use tx::{
-    CwEvmExt, CwEvmTypes, CwTxEnvelope, CwTxResultExt, KEY_BLOB_TSTORE_ADDR, TxAuthContext,
-    TxAuthRole,
+    CwEvmExt, CwEvmTypes, CwTxEnvelope, CwTxResultExt, EoaPolicy, KEY_BLOB_TSTORE_ADDR,
+    MAX_HYBRID_WINDOW_SECS, TxAuthContext, TxAuthRole,
 };

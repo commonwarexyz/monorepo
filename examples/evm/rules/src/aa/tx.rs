@@ -617,8 +617,13 @@ pub fn prepare_aa_native(
     let mut escrow_slot: Option<(u16, U256)> = None;
     let auth_ctx: TxAuthContext;
 
+    let pq_only = !req.host.ext().eoa_policy.allows_classical_at(timestamp);
+
     match mode {
         AaAuthMode::ImplicitSecp256k1 => {
+            if pq_only {
+                return Err(AaError::ClassicalFrozen.into_handler_err());
+            }
             let meta = read_account_meta(req.host, caller)?;
             if meta.frozen || meta.threshold > 1 {
                 return Err(AaError::ClassicalFrozen.into_handler_err());
@@ -668,7 +673,7 @@ pub fn prepare_aa_native(
                         )
                         .into_handler_err());
                     }
-                    if meta.frozen && !kmeta.key_type.is_post_quantum() {
+                    if (meta.frozen || pq_only) && !kmeta.key_type.is_post_quantum() {
                         return Err(AaError::ClassicalFrozen.into_handler_err());
                     }
                     let key_id = read_key_id(req.host, caller, witness.key_slot)?;
@@ -732,7 +737,7 @@ pub fn prepare_aa_native(
                     return Err(AaError::Invalid("slot is not a FunctionCall key".into())
                         .into_handler_err());
                 }
-                if meta.frozen && !kmeta.key_type.is_post_quantum() {
+                if (meta.frozen || pq_only) && !kmeta.key_type.is_post_quantum() {
                     return Err(AaError::ClassicalFrozen.into_handler_err());
                 }
                 let TxKind::Call(target) = tx.to else {
@@ -824,6 +829,13 @@ pub fn prepare_aa_native(
             let (validated_keys, total_weight, total_pq_weight, signed_pq_weight, verify_gas) =
                 spec.validate_and_verify_witnesses(digest, &tx.signers)
                     .map_err(|e| AaError::Invalid(e).into_handler_err())?;
+            if pq_only
+                && validated_keys
+                    .iter()
+                    .any(|(kt, _, _, _)| !kt.is_post_quantum())
+            {
+                return Err(AaError::ClassicalFrozen.into_handler_err());
+            }
             aa_extra_gas = aa_extra_gas.saturating_add(verify_gas);
 
             // Stage key blobs and charge deposit gas + SSTORE activation gas.

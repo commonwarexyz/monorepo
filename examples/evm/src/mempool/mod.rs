@@ -15,7 +15,7 @@ use alloy_consensus::Transaction as _;
 use alloy_eips::eip2718::Decodable2718 as _;
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
 use commonware_evm_rules::{
-    ACCOUNT_MANAGER_ADDRESS, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, TxAaNative, TxAuthRole,
+    ACCOUNT_MANAGER_ADDRESS, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, EoaPolicy, TxAaNative, TxAuthRole,
     aa::{
         AccountMeta, KeySlotMeta,
         crypto::{decode_key_blob, verify_signature},
@@ -60,6 +60,9 @@ pub struct MempoolConfig {
     pub replacement_bump_percent: u128,
     /// Maximum gas limit permitted on a single transaction (defaults to EIP-7825 `16,777,216`).
     pub max_tx_gas_limit: u64,
+    /// Chain-wide EOA transaction-origination policy ([`EoaPolicy::PqOnly`] default or
+    /// [`EoaPolicy::HybridUntil`] with a bounded classical onboarding window).
+    pub eoa_policy: EoaPolicy,
     /// Pending notification ring buffer capacity.
     pub pending_channel_capacity: NonZeroUsize,
 }
@@ -73,6 +76,7 @@ impl Default for MempoolConfig {
             max_bytes: 256 * 1024 * 1024,
             replacement_bump_percent: 10,
             max_tx_gas_limit: EIP7825_MAX_TX_GAS_LIMIT,
+            eoa_policy: EoaPolicy::PqOnly,
             pending_channel_capacity: NonZeroUsize::new(16_384).expect("nonzero"),
         }
     }
@@ -163,6 +167,7 @@ pub struct Mempool {
     total_txs: AtomicUsize,
     total_bytes: AtomicUsize,
     base_fee: AtomicU64,
+    current_timestamp: AtomicU64,
     pending_subscribers: Mutex<Vec<ring::Sender<B256>>>,
 }
 
@@ -182,6 +187,7 @@ impl Mempool {
             total_txs: AtomicUsize::new(0),
             total_bytes: AtomicUsize::new(0),
             base_fee: AtomicU64::new(DEFAULT_BASE_FEE),
+            current_timestamp: AtomicU64::new(0),
             pending_subscribers: Mutex::new(Vec::new()),
         }
     }
@@ -194,6 +200,12 @@ impl Mempool {
     /// Updates the current chain base fee used for block selection ordering.
     pub fn set_base_fee(&self, base_fee: u64) {
         self.base_fee.store(base_fee, Ordering::Relaxed);
+    }
+
+    /// Updates the latest consensus block timestamp used to enforce [`EoaPolicy::HybridUntil`]
+    /// sunset cutoffs at mempool ingress.
+    pub fn set_timestamp(&self, timestamp: u64) {
+        self.current_timestamp.store(timestamp, Ordering::Relaxed);
     }
 
     /// Returns the current base fee tracked by the mempool.
@@ -231,6 +243,29 @@ impl Mempool {
             if tx.gas_limit < 21_000 || tx.gas_limit > self.config.max_tx_gas_limit {
                 return Err(MempoolError::InvalidGasLimit(tx.gas_limit));
             }
+            let ts = self.current_timestamp.load(Ordering::Relaxed);
+            if !self.config.eoa_policy.allows_classical_at(ts) {
+                let mode = AaAuthMode::from_u8(tx.auth_mode)
+                    .ok_or_else(|| MempoolError::InvalidSignature("invalid auth_mode".into()))?;
+                if mode == AaAuthMode::ImplicitSecp256k1 {
+                    return Err(MempoolError::InvalidSignature(
+                        "classical transactions disabled under current EoaPolicy".into(),
+                    ));
+                }
+                if mode == AaAuthMode::BootstrapPq {
+                    let spec =
+                        commonware_evm_rules::BootstrapSpec::from_rlp_bytes(&tx.bootstrap_spec)
+                            .map_err(MempoolError::InvalidSignature)?;
+                    if spec.keys.iter().any(|k| {
+                        !commonware_evm_rules::KeyType::from_u8(k.key_type)
+                            .is_some_and(commonware_evm_rules::KeyType::is_post_quantum)
+                    }) {
+                        return Err(MempoolError::InvalidSignature(
+                            "non-PQ bootstrap key disabled under current EoaPolicy".into(),
+                        ));
+                    }
+                }
+            }
             let stateless_ok = tx
                 .authenticate_stateless()
                 .map_err(MempoolError::InvalidSignature)?;
@@ -265,7 +300,7 @@ impl Mempool {
         current_timestamp: u64,
     ) -> Result<B256, MempoolError> {
         if raw.first().copied() != Some(TX_AA_NATIVE_TYPE) {
-            return self.submit_standard_eth_tx(raw);
+            return self.submit_standard_eth_tx_at(raw, current_timestamp);
         }
 
         let tx = TxAaNative::decode_2718(&raw).map_err(MempoolError::InvalidEncoding)?;
@@ -276,13 +311,39 @@ impl Mempool {
         }
         let mode = AaAuthMode::from_u8(tx.auth_mode)
             .ok_or_else(|| MempoolError::InvalidSignature("invalid auth_mode".into()))?;
+        let pq_only = !self
+            .config
+            .eoa_policy
+            .allows_classical_at(current_timestamp);
         match mode {
-            AaAuthMode::ImplicitSecp256k1 | AaAuthMode::BootstrapPq => {
+            AaAuthMode::ImplicitSecp256k1 => {
+                if pq_only {
+                    return Err(MempoolError::InvalidSignature(
+                        "classical transactions disabled under EoaPolicy::PqOnly".into(),
+                    ));
+                }
+                tx.authenticate_stateless()
+                    .map_err(MempoolError::InvalidSignature)?;
+            }
+            AaAuthMode::BootstrapPq => {
+                if pq_only {
+                    let spec =
+                        commonware_evm_rules::BootstrapSpec::from_rlp_bytes(&tx.bootstrap_spec)
+                            .map_err(MempoolError::InvalidSignature)?;
+                    if spec.keys.iter().any(|k| {
+                        !commonware_evm_rules::KeyType::from_u8(k.key_type)
+                            .is_some_and(commonware_evm_rules::KeyType::is_post_quantum)
+                    }) {
+                        return Err(MempoolError::InvalidSignature(
+                            "non-PQ bootstrap key disabled under EoaPolicy::PqOnly".into(),
+                        ));
+                    }
+                }
                 tx.authenticate_stateless()
                     .map_err(MempoolError::InvalidSignature)?;
             }
             AaAuthMode::Registered => {
-                authenticate_registered_aa_against_db(&tx, state, current_timestamp)
+                authenticate_registered_aa_against_db(&tx, state, current_timestamp, pq_only)
                     .map_err(MempoolError::InvalidSignature)?;
             }
         }
@@ -303,6 +364,16 @@ impl Mempool {
     }
 
     fn submit_standard_eth_tx(&self, raw: Bytes) -> Result<B256, MempoolError> {
+        let ts = self.current_timestamp.load(Ordering::Relaxed);
+        self.submit_standard_eth_tx_at(raw, ts)
+    }
+
+    fn submit_standard_eth_tx_at(&self, raw: Bytes, timestamp: u64) -> Result<B256, MempoolError> {
+        if !self.config.eoa_policy.allows_classical_at(timestamp) {
+            return Err(MempoolError::InvalidSignature(
+                "classical transactions disabled under current EoaPolicy".into(),
+            ));
+        }
         let mut slice = raw.as_ref();
         let envelope = alloy_consensus::TxEnvelope::decode_2718(&mut slice)
             .map_err(|e| MempoolError::InvalidEncoding(e.to_string()))?;
@@ -719,6 +790,7 @@ fn authenticate_registered_aa_against_db(
     tx: &TxAaNative,
     db: &PreloadedDb,
     timestamp: u64,
+    pq_only: bool,
 ) -> Result<(), String> {
     let caller = tx.sender;
     let acc = db
@@ -771,7 +843,7 @@ fn authenticate_registered_aa_against_db(
                 .ok_or_else(|| format!("unknown key slot {}", w.key_slot))?;
             if !kmeta.is_valid_at(timestamp)
                 || kmeta.role != TxAuthRole::FullAccess
-                || (meta.frozen && !kmeta.key_type.is_post_quantum())
+                || ((meta.frozen || pq_only) && !kmeta.key_type.is_post_quantum())
             {
                 return Err(format!("key slot {} unauthorized", w.key_slot));
             }
@@ -810,7 +882,7 @@ fn authenticate_registered_aa_against_db(
             .ok_or_else(|| format!("unknown FunctionCall slot {slot}"))?;
         if !kmeta.is_valid_at(timestamp)
             || kmeta.role != TxAuthRole::FunctionCall
-            || (meta.frozen && !kmeta.key_type.is_post_quantum())
+            || ((meta.frozen || pq_only) && !kmeta.key_type.is_post_quantum())
         {
             return Err("FunctionCall slot unauthorized".into());
         }

@@ -35,14 +35,14 @@ use commonware_evm::{
     OrchestratorConfig, OutboxEvent, SchemeBuilder, ValidatorNetwork, channels,
     max_p2p_message_size,
     parallel::{
-        bal::BalBlockExecution, decode_bal, execute_follower_parallel_bal,
-        execute_proposer_with_bal,
+        bal::BalBlockExecution, decode_bal, execute_follower_parallel_bal_with_policy,
+        execute_proposer_with_bal_limited,
     },
     rules::{
         AA_CRYPTO_NAMESPACE, ACCOUNT_MANAGER_ADDRESS, AaAuthMode, AaSignerWitness, BootstrapKey,
         BootstrapSpec, CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID,
-        EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE, FeePolicy, IAccountManager, KeyType,
-        StaticCommitteePolicy, TxAaNative, TxAuthRole,
+        EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE, EoaPolicy, FeePolicy, IAccountManager,
+        KeyType, MAX_HYBRID_WINDOW_SECS, StaticCommitteePolicy, TxAaNative, TxAuthRole,
         aa::{
             eip1271_digest, encode_key_blob, key_blob_id, pop_digest, slot_account_meta,
             verify_signature,
@@ -186,16 +186,20 @@ fn staking() -> StaticCommitteePolicy<ed25519::PublicKey> {
     StaticCommitteePolicy::new(Set::try_from(vec![dummy_pk]).unwrap())
 }
 
+const TEST_HYBRID_POLICY: EoaPolicy =
+    EoaPolicy::hybrid_until(1_700_000_000 + MAX_HYBRID_WINDOW_SECS);
+
 fn propose(
     db: &PreloadedDb,
     height: u64,
     txs: &[(Bytes, Address)],
     drop_invalid: bool,
 ) -> Result<BalBlockExecution, ExecutionError> {
-    execute_proposer_with_bal(
+    execute_proposer_with_bal_limited(
         DEFAULT_CHAIN_ID,
         &staking(),
         FeePolicy::Eip1559CoinbaseEndOfBlock,
+        TEST_HYBRID_POLICY,
         db,
         height,
         B256::repeat_byte(height as u8),
@@ -205,6 +209,7 @@ fn propose(
         BENEFICIARY,
         0,
         txs,
+        usize::MAX,
         drop_invalid,
         decode_cw_tx,
     )
@@ -217,10 +222,11 @@ fn follow(
     bal: &BlockAccessList,
 ) -> Result<BalBlockExecution, ExecutionError> {
     let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
-    execute_follower_parallel_bal(
+    execute_follower_parallel_bal_with_policy(
         DEFAULT_CHAIN_ID,
         &staking(),
         FeePolicy::Eip1559CoinbaseEndOfBlock,
+        TEST_HYBRID_POLICY,
         &rayon,
         Arc::new(db.clone()),
         height,
@@ -639,7 +645,10 @@ fn c2_byzantine_bal_omission_must_not_bypass_frozen_ecrecover() {
 #[test]
 fn h2_mempool_rejects_unauthenticated_0x7a_nonce_squatting() {
     let (victim_k, victim) = secp_key(0x33);
-    let mempool = Mempool::new(MempoolConfig::default());
+    let mempool = Mempool::new(MempoolConfig {
+        eoa_policy: TEST_HYBRID_POLICY,
+        ..MempoolConfig::default()
+    });
 
     let forged = TxAaNative {
         chain_id: DEFAULT_CHAIN_ID,
@@ -924,6 +933,7 @@ fn run_cluster(
                 StaticCommitteePolicy::new(participants.clone()),
                 strategy.clone(),
             )
+            .with_eoa_policy(TEST_HYBRID_POLICY)
             .with_sink(sink)
             .start(
                 context.child(LABELS[idx]),
@@ -1081,10 +1091,11 @@ fn astra_admin_validator_50_fndsa_rotation_65_disjoint_and_u256_max_get_validato
         Bytes::from(IValidatorManager::getValidatorCall { index: U256::MAX }.abi_encode());
     let tx_get_max = eip1559(&admin_k, 1, VALIDATOR_PRECOMPILE_ADDRESS, 200_000, bad_get);
 
-    let out = execute_proposer_with_bal(
+    let out = execute_proposer_with_bal_limited(
         DEFAULT_CHAIN_ID,
         &policy,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
+        TEST_HYBRID_POLICY,
         &db,
         1,
         B256::repeat_byte(0x01),
@@ -1094,6 +1105,7 @@ fn astra_admin_validator_50_fndsa_rotation_65_disjoint_and_u256_max_get_validato
         BENEFICIARY,
         0,
         &[(tx_add, admin), (tx_get_max, admin)],
+        usize::MAX,
         false,
         decode_cw_tx,
     )
@@ -1176,4 +1188,243 @@ fn astra_mempool_enforces_max_tx_bytes_and_replacement_byte_cap() {
         Err(MempoolError::Full)
     ));
     assert_eq!(pool.status(), (1, 1500));
+}
+
+#[test]
+fn eoa_policy_pq_only_default_and_bounded_hybrid_sunset() {
+    use commonware_evm::mempool::{Mempool, MempoolConfig, MempoolError};
+
+    // 0. Default EvmConfig and MempoolConfig enforce strict EoaPolicy::PqOnly out of the box!
+    let dummy_pk = ed25519::PrivateKey::from_seed(1).public_key();
+    let default_cfg = EvmConfig::new(Set::try_from(vec![dummy_pk]).unwrap());
+    assert_eq!(default_cfg.eoa_policy, EoaPolicy::PqOnly);
+    assert_eq!(MempoolConfig::default().eoa_policy, EoaPolicy::PqOnly);
+
+    // 0b. HybridUntil enforces a strict positive sunset window <= MAX_HYBRID_WINDOW_SECS (365d).
+    let genesis_ts = 1_700_000_000u64;
+    assert!(
+        EoaPolicy::hybrid_until(genesis_ts)
+            .validate(genesis_ts)
+            .is_err()
+    );
+    assert!(
+        EoaPolicy::hybrid_until(genesis_ts + MAX_HYBRID_WINDOW_SECS + 1)
+            .validate(genesis_ts)
+            .is_err()
+    );
+    assert!(
+        EoaPolicy::hybrid_until(genesis_ts + MAX_HYBRID_WINDOW_SECS)
+            .validate(genesis_ts)
+            .is_ok()
+    );
+
+    // 1. Default mempool (PqOnly without any config!) immediately rejects classical 0x02 txs.
+    let (classical_k, classical_addr) = secp_key(0x88);
+    let classical_tx = eip1559(
+        &classical_k,
+        0,
+        address!("0000000000000000000000000000000000009999"),
+        21_000,
+        Bytes::new(),
+    );
+    let pq_pool = Mempool::new(MempoolConfig::default());
+    assert!(
+        matches!(
+            pq_pool.submit_raw_tx(classical_tx.clone()),
+            Err(MempoolError::InvalidSignature(_))
+        ),
+        "default PqOnly mempool must reject classical 0x02 transactions"
+    );
+
+    // 2. HybridUntil allows classical 0x02 before sunset and automatically rejects at/after sunset!
+    let sunset = genesis_ts + 10;
+    let hybrid_policy = EoaPolicy::hybrid_until(sunset);
+    let hybrid_pool = Mempool::new(MempoolConfig {
+        eoa_policy: hybrid_policy,
+        ..MempoolConfig::default()
+    });
+    hybrid_pool.set_timestamp(genesis_ts + 5);
+    assert!(hybrid_pool.submit_raw_tx(classical_tx.clone()).is_ok());
+
+    let post_sunset_pool = Mempool::new(MempoolConfig {
+        eoa_policy: hybrid_policy,
+        ..MempoolConfig::default()
+    });
+    post_sunset_pool.set_timestamp(sunset);
+    assert!(
+        matches!(
+            post_sunset_pool.submit_raw_tx(classical_tx.clone()),
+            Err(MempoolError::InvalidSignature(_))
+        ),
+        "HybridUntil mempool must reject classical 0x02 once timestamp >= sunset"
+    );
+
+    // 3. Consensus execution under PqOnly AND post-sunset HybridUntil rejects classical 0x02,
+    //    while pre-sunset HybridUntil accepts classical 0x02.
+    let mut alloc = base_alloc();
+    fund(&mut alloc, classical_addr);
+    let pq_signer = FnDsaPrivateKey::<FnDsa512>::from_seed(777);
+    let pq_pk = Bytes::copy_from_slice(&pq_signer.public_key().encode());
+    let spec = BootstrapSpec {
+        salt: B256::repeat_byte(0x77),
+        threshold: 1,
+        keys: vec![BootstrapKey {
+            key_type: KeyType::FnDsa512Draft as u8,
+            weight: 1,
+            pubkey: pq_pk.clone(),
+        }],
+    };
+    let pq_addr = spec.compute_address();
+    fund(&mut alloc, pq_addr);
+    let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+
+    let pre_sunset_ok = execute_proposer_with_bal_limited(
+        DEFAULT_CHAIN_ID,
+        &staking(),
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        hybrid_policy,
+        &db,
+        1,
+        B256::repeat_byte(0x01),
+        genesis_ts + 5,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &[(classical_tx.clone(), classical_addr)],
+        usize::MAX,
+        false,
+        decode_cw_tx,
+    )
+    .expect("HybridUntil must allow classical 0x02 before sunset");
+    assert!(pre_sunset_ok.receipts[0].status);
+
+    let post_sunset_err = execute_proposer_with_bal_limited(
+        DEFAULT_CHAIN_ID,
+        &staking(),
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        hybrid_policy,
+        &db,
+        1,
+        B256::repeat_byte(0x01),
+        sunset,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &[(classical_tx.clone(), classical_addr)],
+        usize::MAX,
+        false,
+        decode_cw_tx,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(post_sunset_err, ExecutionError::Invalid(_)),
+        "HybridUntil must automatically reject classical 0x02 at sunset, got: {post_sunset_err:?}"
+    );
+
+    let err = execute_proposer_with_bal_limited(
+        DEFAULT_CHAIN_ID,
+        &staking(),
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        EoaPolicy::PqOnly,
+        &db,
+        1,
+        B256::repeat_byte(0x01),
+        genesis_ts + 1,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &[(classical_tx, classical_addr)],
+        usize::MAX,
+        false,
+        decode_cw_tx,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ExecutionError::Invalid(_)),
+        "PqOnly proposer must reject classical 0x02 tx, got: {err:?}"
+    );
+
+    // 4. A pure Block-0 `BootstrapPq` FN-DSA-512 transaction is admitted by default `PqOnly`
+    //    mempool and executes identically on proposer and parallel BAL follower (even post-sunset)!
+    let mut aa_tx = TxAaNative {
+        chain_id: DEFAULT_CHAIN_ID,
+        sender: pq_addr,
+        auth_mode: AaAuthMode::BootstrapPq as u8,
+        nonce_key: 0,
+        nonce: 0,
+        max_priority_fee_per_gas: 1_000_000_000,
+        max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000,
+        gas_limit: 500_000,
+        to: TxKind::Call(address!("0000000000000000000000000000000000009999")),
+        value: U256::from(1234u64),
+        data: Bytes::new(),
+        access_list: AccessList::default(),
+        access_mode: 0,
+        bootstrap_spec: spec.to_rlp_bytes(),
+        signers: vec![AaSignerWitness {
+            key_slot: 1,
+            signature: Bytes::new(),
+        }],
+    };
+    let digest = aa_tx.signing_digest();
+    aa_tx.signers[0].signature = Bytes::copy_from_slice(
+        &pq_signer
+            .sign(commonware_evm_rules::AA_CRYPTO_NAMESPACE, digest.as_slice())
+            .encode(),
+    );
+    let raw_pq_tx = aa_tx.encode_2718();
+    let _ = encode_key_blob(KeyType::FnDsa512Draft, &pq_pk).unwrap();
+
+    pq_pool
+        .submit_raw_tx(raw_pq_tx.clone())
+        .expect("default PqOnly mempool must admit BootstrapPq FN-DSA-512 tx");
+
+    let proposer_out = execute_proposer_with_bal_limited(
+        DEFAULT_CHAIN_ID,
+        &staking(),
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        EoaPolicy::PqOnly,
+        &db,
+        1,
+        B256::repeat_byte(0x01),
+        sunset,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &[(raw_pq_tx.clone(), pq_addr)],
+        usize::MAX,
+        false,
+        decode_cw_tx,
+    )
+    .expect("PqOnly proposer executes BootstrapPq cleanly");
+    assert!(proposer_out.receipts[0].status);
+
+    let bal = decode_bal(&proposer_out.bal_bytes).expect("valid BAL");
+    let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).expect("rayon");
+    let follower_out = execute_follower_parallel_bal_with_policy(
+        DEFAULT_CHAIN_ID,
+        &staking(),
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        EoaPolicy::PqOnly,
+        &rayon,
+        Arc::new(db),
+        1,
+        B256::repeat_byte(0x01),
+        sunset,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &[(raw_pq_tx, pq_addr)],
+        &bal,
+        proposer_out.bal_bytes,
+        proposer_out.bal_hash,
+        decode_cw_tx,
+    )
+    .expect("PqOnly parallel follower matches proposer bit-for-bit");
+    assert_eq!(follower_out.diff, proposer_out.diff);
 }

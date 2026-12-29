@@ -10,8 +10,8 @@ use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256};
 use commonware_codec::RangeCfg;
 use commonware_cryptography::blake3;
 use commonware_evm_rules::{
-    BASE_SYSTEM_ACCOUNTS, EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE, PolicyError,
-    StateSnapshot,
+    BASE_SYSTEM_ACCOUNTS, EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE, EoaPolicy,
+    PolicyError, StateSnapshot,
 };
 use commonware_glue::stateful::{
     ExecutionError,
@@ -238,16 +238,18 @@ pub struct GenesisAccount {
     pub storage: BTreeMap<U256, U256>,
 }
 
-/// Computes a canonical 32-byte commitment over `(chain_id, genesis_alloc)` so genesis block
-/// hashes commit uniquely to the initialized allocation while remaining independent of any
-/// single validator's local proposal fee recipient.
+/// Computes a canonical 32-byte commitment over `(chain_id, eoa_policy, genesis_alloc)` so
+/// genesis block hashes commit uniquely to the initialized allocation and EOA policy while
+/// remaining independent of any single validator's local proposal fee recipient.
 pub fn compute_genesis_alloc_commitment(
     chain_id: u64,
+    eoa_policy: EoaPolicy,
     alloc: &BTreeMap<Address, GenesisAccount>,
 ) -> B256 {
     let mut buf = Vec::new();
     buf.extend_from_slice(b"_COMMONWARE_EVM_GENESIS_ALLOC_V1");
     buf.extend_from_slice(&chain_id.to_be_bytes());
+    buf.extend_from_slice(&eoa_policy.encode_commitment_bytes());
     for (&addr, g) in alloc {
         buf.extend_from_slice(addr.as_slice());
         buf.extend_from_slice(&g.nonce.to_be_bytes());

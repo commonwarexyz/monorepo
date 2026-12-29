@@ -24,8 +24,8 @@ use alloy_eip7928::BlockAccessList;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::{Decodable as _, Encodable as _};
 use commonware_evm_rules::{
-    AaError, CanonicalReceipt, CwEvmTypes, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, FeePolicy,
-    StakingPolicy, build_evm,
+    AaError, CanonicalReceipt, CwEvmTypes, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, EoaPolicy,
+    FeePolicy, StakingPolicy, build_evm, build_evm_with_policy,
 };
 use commonware_glue::stateful::ExecutionError;
 use commonware_parallel::Strategy;
@@ -134,6 +134,7 @@ fn is_permanent_tx_error(err: &HandlerError) -> bool {
 pub fn probe_single_tx_for_preload<P, Staking, F>(
     chain_id: u64,
     staking: &Staking,
+    eoa_policy: EoaPolicy,
     working_db: &PreloadedDb,
     height: u64,
     timestamp: u64,
@@ -160,11 +161,12 @@ where
         ext: epoch,
         ..BlockEnv::<CwEvmTypes>::default()
     };
-    let mut evm = build_evm(
+    let mut evm = build_evm_with_policy(
         chain_id,
         block_env,
         DbRef::new(Arc::new(working_db.clone())),
         staking.precompiles(),
+        eoa_policy,
     );
     let mut acc = BlockStateAccumulator::new();
     Ok(evm.transact(&recovered).ok().map(|executed| {
@@ -294,6 +296,7 @@ where
         chain_id,
         staking,
         fee_policy,
+        EoaPolicy::PqOnly,
         preloaded,
         height,
         parent_eth_hash,
@@ -309,14 +312,15 @@ where
     )
 }
 
-/// Proposer-side execution with `evm2`'s native EIP-7928 BAL builder enabled, capping included
-/// transactions at `max_txs` so candidate lists with headroom can skip future-nonce transactions
-/// without starving ready senders.
+/// Proposer-side execution with `evm2`'s native EIP-7928 BAL builder enabled, enforcing `eoa_policy`
+/// and capping included transactions at `max_txs` so candidate lists with headroom can skip
+/// future-nonce transactions without starving ready senders.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_proposer_with_bal_limited<P, Staking, F>(
     chain_id: u64,
     staking: &Staking,
     fee_policy: FeePolicy,
+    eoa_policy: EoaPolicy,
     preloaded: &PreloadedDb,
     height: u64,
     parent_eth_hash: B256,
@@ -346,11 +350,12 @@ where
         ..BlockEnv::<CwEvmTypes>::default()
     };
 
-    let mut evm = build_evm(
+    let mut evm = build_evm_with_policy(
         chain_id,
         block_env,
         DbRef::new(Arc::new(preloaded.clone())),
         staking.precompiles(),
+        eoa_policy,
     );
     evm.overlay_db_mut().bal_context.enable_bal_builder();
 
@@ -533,6 +538,7 @@ struct ParallelTxOutcome {
 #[allow(clippy::too_many_arguments)]
 fn run_single_bal_tx<F>(
     chain_id: u64,
+    eoa_policy: EoaPolicy,
     block_env: BlockEnv<CwEvmTypes>,
     preloaded: Arc<PreloadedDb>,
     precompiles: Vec<evm2::precompiles::Precompile<CwEvmTypes>>,
@@ -550,7 +556,13 @@ where
     let tx_gas_limit = recovered.inner().gas_limit();
     let bal_idx = (i + 1) as u64;
 
-    let mut evm = build_evm(chain_id, block_env, DbRef::new(preloaded), precompiles);
+    let mut evm = build_evm_with_policy(
+        chain_id,
+        block_env,
+        DbRef::new(preloaded),
+        precompiles,
+        eoa_policy,
+    );
     evm.overlay_db_mut().bal_context.set_bal(parsed_bal);
     evm.overlay_db_mut()
         .bal_context
@@ -599,6 +611,56 @@ pub fn execute_follower_parallel_bal<P, Staking, S, F>(
     chain_id: u64,
     staking: &Staking,
     fee_policy: FeePolicy,
+    strategy: &S,
+    preloaded: Arc<PreloadedDb>,
+    height: u64,
+    parent_eth_hash: B256,
+    timestamp: u64,
+    gas_limit: u64,
+    base_fee: u64,
+    beneficiary: Address,
+    epoch: u64,
+    txs: &[(Bytes, Address)],
+    block_bal: &BlockAccessList,
+    bal_bytes: Bytes,
+    bal_hash: B256,
+    decode_tx: F,
+) -> Result<BalBlockExecution, ExecutionError>
+where
+    P: commonware_cryptography::PublicKey,
+    Staking: StakingPolicy<P>,
+    S: Strategy,
+    F: Fn(&Bytes, Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError> + Sync,
+{
+    execute_follower_parallel_bal_with_policy(
+        chain_id,
+        staking,
+        fee_policy,
+        EoaPolicy::PqOnly,
+        strategy,
+        preloaded,
+        height,
+        parent_eth_hash,
+        timestamp,
+        gas_limit,
+        base_fee,
+        beneficiary,
+        epoch,
+        txs,
+        block_bal,
+        bal_bytes,
+        bal_hash,
+        decode_tx,
+    )
+}
+
+/// Follower-side parallel EIP-7928 BAL execution enforcing an explicit [`EoaPolicy`].
+#[allow(clippy::too_many_arguments)]
+pub fn execute_follower_parallel_bal_with_policy<P, Staking, S, F>(
+    chain_id: u64,
+    staking: &Staking,
+    fee_policy: FeePolicy,
+    eoa_policy: EoaPolicy,
     strategy: &S,
     preloaded: Arc<PreloadedDb>,
     height: u64,
@@ -672,6 +734,7 @@ where
         strategy.map_collect_vec(&indexed_txs, |&(i, raw, sender)| {
             run_single_bal_tx(
                 chain_id,
+                eoa_policy,
                 block_env,
                 Arc::clone(&preloaded),
                 precompiles.clone(),

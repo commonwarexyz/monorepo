@@ -9,7 +9,7 @@ use crate::{
     node::{EvmConfig, EvmContext},
     outbox::OutboxSender,
     parallel::{
-        BalBlockExecution, decode_bal, execute_follower_parallel_bal,
+        BalBlockExecution, decode_bal, execute_follower_parallel_bal_with_policy,
         execute_proposer_with_bal_limited, extract_bal_preload_keys, probe_eip2935_for_preload,
         probe_post_block_for_preload, probe_single_tx_for_preload,
     },
@@ -517,6 +517,7 @@ where
                 match probe_single_tx_for_preload(
                     self.config.chain_id,
                     &self.staking,
+                    self.config.eoa_policy,
                     &working_db,
                     height,
                     timestamp,
@@ -587,6 +588,7 @@ where
         let chain_id = self.config.chain_id;
         let staking = self.staking.clone();
         let fee_policy = self.fee_policy;
+        let eoa_policy = self.config.eoa_policy;
         let max_block_txs = self.config.max_block_txs.min(MAX_BLOCK_TXS);
         let mut output = env
             .child("propose_exec")
@@ -596,6 +598,7 @@ where
                     chain_id,
                     &staking,
                     fee_policy,
+                    eoa_policy,
                     &parent_db,
                     height,
                     parent_eth_hash,
@@ -696,14 +699,16 @@ where
         let chain_id = self.config.chain_id;
         let staking = self.staking.clone();
         let fee_policy = self.fee_policy;
+        let eoa_policy = self.config.eoa_policy;
         let strategy = self.strategy.clone();
         env.child("follow_exec")
             .shared(true)
             .spawn(move |_| async move {
-                execute_follower_parallel_bal(
+                execute_follower_parallel_bal_with_policy(
                     chain_id,
                     &staking,
                     fee_policy,
+                    eoa_policy,
                     &strategy,
                     Arc::new(preloaded),
                     height,
@@ -752,8 +757,11 @@ where
     async fn genesis(&mut self) -> Self::Block {
         let (acc_target, stor_target, code_target) =
             <EvmDatabases<E, S> as DatabaseSet<E>>::initial_sync_targets();
-        let genesis_alloc_root =
-            compute_genesis_alloc_commitment(self.config.chain_id, &self.genesis_alloc);
+        let genesis_alloc_root = compute_genesis_alloc_commitment(
+            self.config.chain_id,
+            self.config.eoa_policy,
+            &self.genesis_alloc,
+        );
         let state_root = compute_state_root(
             genesis_alloc_root,
             B256::from_slice(stor_target.root.as_ref()),
@@ -1166,6 +1174,7 @@ where
 
         let next_base_fee = eip1559_next_base_fee(&block.header, self.config.min_base_fee);
         self.mempool.set_base_fee(next_base_fee);
+        self.mempool.set_timestamp(block.header.timestamp);
 
         // Emit explicit state-sync gap if height jumped over skipped heights.
         {

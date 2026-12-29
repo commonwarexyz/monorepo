@@ -26,6 +26,9 @@ let (node, consensus_handle) = EvmNode::builder(
     strategy,
 )
 .with_fee_policy(FeePolicy::Eip1559CoinbaseEndOfBlock)
+// Default EOA policy is strict `EoaPolicy::PqOnly` (zero classical secp256k1 origination from Block 0).
+// To allow temporary MetaMask/Foundry onboarding with a mandatory sunset (max 365 days + startup warning):
+// .with_eoa_policy(EoaPolicy::hybrid_until(sunset_timestamp))
 .with_sink(exoware_sink)                  // Non-blocking outbox -> exoware-evm Format v0
 .start(context, CacheRef::new(NZU16!(4096), NZUsize!(1024)), network, OrchestratorConfig::default())
 .await?;
@@ -48,9 +51,11 @@ let (node, consensus_handle) = EvmNode::builder(
 
 ---
 
-## Post-Quantum EOA Migration Guide (Day-1 MetaMask Compatibility → PQ-Only)
+## Post-Quantum EOA Policy & Migration Guide (`PqOnly` Default → Opt-In Bounded `HybridUntil`)
 
-Existing wallets (**MetaMask, Rabby, Foundry, Hardware Signers**) work out of the box on Block 0 with standard `0x00`, `0x01`, `0x02`, and `0x04` transactions. Users migrate to full post-quantum security at their own pace without changing addresses:
+By default (`EoaPolicy::PqOnly`), **no classical secp256k1 transactions are accepted from Block 0** — every account is pure post-quantum (`BootstrapPq` + `0x7a` FN-DSA-512 / ML-DSA-65) while `ECRECOVER (0x01)` continues verifying foreign bridge/attestation signatures.
+
+Chains that want Day-1 **MetaMask / Rabby / Foundry / Hardware Signer** onboarding must explicitly opt into a **time-bounded migration window** via `.with_eoa_policy(EoaPolicy::hybrid_until(sunset_timestamp))` (validated at startup to be strictly within `(genesis_timestamp, genesis_timestamp + 365 days]`, emitting a startup warning, and automatically switching to strict `PqOnly` on-chain once `block.timestamp >= sunset_timestamp`). Users migrate to full post-quantum security without changing addresses:
 
 ### Phase 1 — Day-1 Classical Onboarding (Standard Ethereum Osaka)
 - Send standard EIP-1559 (`0x02`), Legacy (`0x00`), EIP-2930 (`0x01`), and EIP-7702 (`0x04`) transactions with standard `KECCAK256`, `BLOCKHASH` / EIP-2935, and EIP-1559 fees.
