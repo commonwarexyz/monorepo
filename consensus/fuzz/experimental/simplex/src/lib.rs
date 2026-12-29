@@ -4012,27 +4012,25 @@ enum TwinsRole {
 }
 
 /// Whether a TwinsMutator run of `input` under scheme `P` checks post-prefix
-/// progress: four nodes with one fault, single-view terms, no optimistic
-/// lookahead, no withheld block, every honest application certifying, liveness-safe
-/// knobs and heterogeneous settings, a handoff other than `Vote`, and a
-/// Disrupter strategy that acts only on the fault views it samples
-/// (`SmallScope` or `FutureScope`). After the prefix both halves address every participant
-/// and the three honest validators form a quorum on loss-free links. A
-/// Disrupter without a fault bound keeps acting for the whole run and can slow
-/// the honest finalizations past the run's window without stopping them.
+/// progress: four nodes with one fault, every honest application certifying,
+/// a Disrupter strategy that acts only on the fault views it samples
+/// (`SmallScope` or `FutureScope`), and a run the shared table checks
+/// ([`should_bound_standard_liveness_for`]). After the prefix both halves
+/// address every participant and the three honest validators form a quorum on
+/// loss-free links. A Disrupter without a fault bound keeps acting for the
+/// whole run and can slow the honest finalizations past the run's window
+/// without stopping them. As in the table, the term length, the lookahead and
+/// the handoff decide nothing under a cyclic or a dynamic elector: a `Vote`
+/// handoff loses at most two consecutive terms to the Byzantine outgoing
+/// leader.
 fn should_check_twins_mutator_liveness<P: simplex::Simplex>(input: &FuzzInput) -> bool {
     input.configuration == N4F1C3
         && matches!(
             input.strategy,
             StrategyChoice::SmallScope { .. } | StrategyChoice::FutureScope { .. }
         )
-        && !matches!(input.handoff, Handoff::Vote(()))
-        && input.optimistic_views.is_zero()
-        && P::effective_term_length(input.term_length) == TermLength::ONE
-        && matches!(input.block_filter, BlockFilterChoice::None)
         && !matches!(input.certify, CertifyChoice::RejectView { .. })
-        && input.knobs.is_liveness_safe()
-        && input.hetero.is_liveness_safe()
+        && should_bound_standard_liveness_for::<P>(input)
 }
 
 fn run_with_twins_mutator<P: simplex::Simplex>(
@@ -9288,9 +9286,8 @@ mod tests {
                 handoff,
                 ..base.clone()
             };
-            let checked = handoff != Handoff::Vote(());
-            assert_eq!(mock(&input), checked, "{handoff:?}");
-            assert_eq!(vrf(&input), checked, "{handoff:?}");
+            assert!(mock(&input), "{handoff:?}");
+            assert!(vrf(&input), "{handoff:?}");
         }
         for configuration in [N4F0C4, N4F3C1, N5F1C4, N6F1C5] {
             let input = FuzzInput {
@@ -9326,18 +9323,12 @@ mod tests {
             assert!(!mock(&unbounded), "{strategy:?}");
             assert!(!vrf(&unbounded), "{strategy:?}");
         }
-        let lookahead = FuzzInput {
-            optimistic_views: ViewDelta::new(1),
-            ..base.clone()
-        };
-        assert!(!mock(&lookahead));
-        assert!(!vrf(&lookahead));
-        // The VRF scheme runs single-view terms whatever the input's length.
         let long_terms = FuzzInput {
             term_length: TermLength::new(NZU32!(3)),
+            optimistic_views: ViewDelta::new(2),
             ..base.clone()
         };
-        assert!(!mock(&long_terms));
+        assert!(mock(&long_terms));
         assert!(vrf(&long_terms));
         let withheld = FuzzInput {
             block_filter: BlockFilterChoice::DropRecipient {
@@ -9367,6 +9358,57 @@ mod tests {
             ..base.clone()
         };
         assert!(!mock(&aggressive_hetero));
+        let congestion = congestion_of(CongestionMode::Persistent, 64, NonZeroUsize::new(1), false);
+        let cut = channel_cut_of(
+            channel_cut::ChannelCutMode::Persistent,
+            channel_cut::ChannelMask::BLOCK_RELAY,
+            channel_cut::Direction::Bidirectional,
+            channel_cut::Scope::All,
+        );
+        let profile = fault_profile::FaultProfilePlan {
+            profile: fault_profile::Profile::PersistentGrayAndClog,
+            seed_salt: 3,
+        };
+        assert!(!congestion.is_liveness_safe());
+        assert!(!cut.is_liveness_safe());
+        assert!(!profile.is_liveness_safe());
+        for (persistent, safe) in [
+            (
+                FuzzInput {
+                    congestion,
+                    ..base.clone()
+                },
+                FuzzInput {
+                    congestion: congestion.liveness_safe(),
+                    ..base.clone()
+                },
+            ),
+            (
+                FuzzInput {
+                    channel_cut: cut,
+                    ..base.clone()
+                },
+                FuzzInput {
+                    channel_cut: cut.liveness_safe(),
+                    ..base.clone()
+                },
+            ),
+            (
+                FuzzInput {
+                    fault_profile: profile,
+                    ..base.clone()
+                },
+                FuzzInput {
+                    fault_profile: profile.liveness_safe(),
+                    ..base.clone()
+                },
+            ),
+        ] {
+            assert!(!mock(&persistent), "{persistent:?}");
+            assert!(!vrf(&persistent), "{persistent:?}");
+            assert!(mock(&safe), "{safe:?}");
+            assert!(vrf(&safe), "{safe:?}");
+        }
         let safe_hetero = FuzzInput {
             hetero: HeteroPlan::new(HeteroMode::LivenessSafe, TIMERS, Pattern::Outlier, 0),
             ..base
@@ -9375,15 +9417,22 @@ mod tests {
     }
 
     /// A checked TwinsMutator run whose honest nodes cannot reach their
-    /// post-prefix count fails with the named post-prefix failure, under the
-    /// `Wait` and the `Stage` handoff.
+    /// post-prefix count fails with the named post-prefix failure, under every
+    /// handoff, and with three-view terms and a lookahead.
     #[test]
     fn twins_mutator_without_progress_names_its_failure() {
-        for handoff in [Handoff::Wait, Handoff::Stage(())] {
-            let input = FuzzInput {
-                handoff,
-                ..checked_mutator_input()
-            };
+        let long_terms = FuzzInput {
+            term_length: TermLength::new(NZU32!(3)),
+            optimistic_views: ViewDelta::new(2),
+            ..checked_mutator_input()
+        };
+        for (base, handoff) in [
+            (checked_mutator_input(), Handoff::Wait),
+            (checked_mutator_input(), Handoff::Stage(())),
+            (checked_mutator_input(), Handoff::Vote(())),
+            (long_terms, Handoff::Vote(())),
+        ] {
+            let input = FuzzInput { handoff, ..base };
             let message = panic_without_progress_after_gst(|| {
                 run_twins::<simplex::SimplexCertificateMock>(
                     input,
@@ -9400,14 +9449,10 @@ mod tests {
     }
 
     /// A TwinsMutator run outside the predicate checks safety only: with no
-    /// reachable post-prefix count, a `Vote` run, a run that withholds a block
-    /// and a run whose Disrupter acts for the whole run pass.
+    /// reachable post-prefix count, a run that withholds a block and a run
+    /// whose Disrupter acts for the whole run pass.
     #[test]
     fn unchecked_twins_mutator_runs_check_safety_only() {
-        let vote = FuzzInput {
-            handoff: Handoff::Vote(()),
-            ..checked_mutator_input()
-        };
         let unbounded = FuzzInput {
             strategy: StrategyChoice::AnyScope,
             ..checked_mutator_input()
@@ -9419,7 +9464,7 @@ mod tests {
             },
             ..checked_mutator_input()
         };
-        for input in [vote, withheld, unbounded] {
+        for input in [withheld, unbounded] {
             reach::reset();
             UNREACHABLE.set(true);
             let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
@@ -9464,6 +9509,85 @@ mod tests {
                     .expect("a Twins run records its end state")
             });
             assert_eq!(ends[0], ends[1]);
+        }
+    }
+
+    /// The window of a checked mutator run grows with its term length: its
+    /// prefix holds `term_length` views per scripted round, and each prefix
+    /// view adds to the window above its floor.
+    #[test]
+    fn twins_mutator_window_scales_with_the_term_length() {
+        let base = FuzzInput {
+            required_containers: 30,
+            ..checked_mutator_input()
+        };
+        let window = |term| {
+            let input = FuzzInput {
+                term_length: TermLength::new(term),
+                ..base.clone()
+            };
+            assert!(should_check_twins_mutator_liveness::<
+                simplex::SimplexCertificateMock,
+            >(&input));
+            twins_window::<simplex::SimplexCertificateMock>(&input, false, false)
+        };
+        let (one_views, one) = window(NZU32!(1));
+        let (five_views, five) = window(NZU32!(5));
+        assert_eq!(five_views, 5 * one_views);
+        assert!(five > one, "term 1: {one:?}, term 5: {five:?}");
+    }
+
+    /// TwinsMutator runs with three-view terms, with a lookahead, and with a
+    /// `Vote` handoff under the round robin check their post-prefix progress,
+    /// pass, and repeat their end state.
+    #[test]
+    fn twins_mutator_checks_long_terms_lookahead_and_vote() {
+        let three = TermLength::new(NZU32!(3));
+        let base = checked_mutator_input();
+        for input in [
+            FuzzInput {
+                term_length: three,
+                ..base.clone()
+            },
+            FuzzInput {
+                term_length: three,
+                optimistic_views: ViewDelta::new(2),
+                handoff: Handoff::Stage(()),
+                ..base.clone()
+            },
+            FuzzInput {
+                handoff: Handoff::Vote(()),
+                ..base.clone()
+            },
+            FuzzInput {
+                term_length: three,
+                optimistic_views: ViewDelta::new(2),
+                handoff: Handoff::Vote(()),
+                ..base
+            },
+        ] {
+            assert!(should_check_twins_mutator_liveness::<
+                simplex::SimplexCertificateMock,
+            >(&input));
+            let ends = [0, 1].map(|_| {
+                reach::reset();
+                twin_config::observe::start();
+                let _ = run_twins::<simplex::SimplexCertificateMock>(
+                    input.clone(),
+                    TwinsRole::Mutator,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                );
+                assert_eq!(reach::count(reach::labels::oracle::LIVENESS_CHECKED), 1);
+                assert_eq!(reach::count(reach::labels::oracle::LIVENESS_SAFETY_ONLY), 0);
+                twin_config::observe::take()
+                    .auditor
+                    .expect("a Twins run records its end state")
+            });
+            assert_eq!(ends[0], ends[1], "{input:?}");
         }
     }
 

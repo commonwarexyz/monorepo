@@ -77,10 +77,7 @@ use commonware_utils::{
 use std::{
     fmt::{self, Write as _},
     num::NonZeroUsize,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
@@ -1098,9 +1095,8 @@ pub(crate) fn post_prefix(
 /// Waits for every honest node to deliver `required` blocks past the prefix,
 /// within [`MARSHAL_TWINS_LIVENESS_WINDOW`], or under `Liveness::SafetyOnly`
 /// within [`progress::SAFETY_TAIL_WINDOW`] ([`progress::effective_window`]); a
-/// window that closes short is a failure only under `Liveness::Checked`, and
-/// not when `excused` is set by then: an excused stall records the run as
-/// safety-only, not as checked. A checked wait counts a node at the epoch
+/// window that closes short is a failure only under `Liveness::Checked`. A
+/// checked wait counts a node at the epoch
 /// ceiling as done, and reports one that ends with every node there and no
 /// block past the prefix as unmeasured (see [`post_prefix`]). The failure
 /// ([`progress::conclude`]) gives each honest node's blocks past the prefix at
@@ -1113,7 +1109,6 @@ pub(crate) async fn wait_for_liveness<B, D, K>(
     required: usize,
     stack: Arc<str>,
     liveness: Liveness,
-    excused: Option<Arc<AtomicBool>>,
 ) where
     B: CertifiableBlock<Context = SimplexContext<D, K>>,
     D: Digest,
@@ -1177,10 +1172,7 @@ pub(crate) async fn wait_for_liveness<B, D, K>(
         report_unmeasured(&saturated);
     }
     let reached = outcome != PostPrefix::Waiting;
-    let passed = progress::conclude(&phase, &watches, reached, past, |_| {
-        if excused.is_some_and(|excused| excused.load(Ordering::Relaxed)) {
-            return None;
-        }
+    progress::conclude(&phase, &watches, reached, past, |_| {
         Some(stall_state(
             context,
             honest,
@@ -1189,11 +1181,7 @@ pub(crate) async fn wait_for_liveness<B, D, K>(
         ))
     });
     if liveness == Liveness::Checked && outcome != PostPrefix::Unmeasured {
-        reach::record(if passed {
-            reach::labels::oracle::LIVENESS_CHECKED
-        } else {
-            reach::labels::oracle::LIVENESS_SAFETY_ONLY
-        });
+        reach::record(reach::labels::oracle::LIVENESS_CHECKED);
     }
 }
 

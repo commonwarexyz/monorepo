@@ -14,6 +14,6 @@ In the standard Twins target the Byzantine identity runs as two instances with o
 - It is a workload target of the list in R17.
 - The input names the marshal mode of a run: Deferred or Inline (R17). In an Inline run the verdict is given at verify, and the comparison at the delivery is the check that sees a wrong verdict (R5): [../design/README.md](../design/README.md), choice 39.
 - A block of an instance is made only during the run, so it appears only in the failure text (R22).
-- A run in which an instance builds a forged operation checks safety only (R15). The input does not fix these blocks, so the run finds this out while it runs.
+- A run in which an instance builds a forged operation keeps the liveness check of the basic target (R15): honest nodes refuse that block and finalize without it.
 - An honest node of this target can start from a floor: [floor-start.md](floor-start.md).
 - Fuzzing and coverage measure reachability of two blocks of one round that differ in validity, each verified by an honest node (R24).

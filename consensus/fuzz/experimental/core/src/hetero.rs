@@ -194,6 +194,17 @@ impl HeteroPlan {
         !matches!(self.mode, HeteroMode::Aggressive)
     }
 
+    /// The plan with an aggressive mode made liveness-safe on the same axes,
+    /// pattern and salt; every other plan unchanged.
+    pub const fn liveness_safe(self) -> Self {
+        match self.mode {
+            HeteroMode::Aggressive => {
+                Self::new(HeteroMode::LivenessSafe, self.axes, self.pattern, self.salt)
+            }
+            _ => self,
+        }
+    }
+
     /// Whether the plan answers every handoff request per request
     /// ([`crate::block_relay::arm_per_request_forced`]) in a runner whose
     /// application draws the answers: a plan that varies the handoff with

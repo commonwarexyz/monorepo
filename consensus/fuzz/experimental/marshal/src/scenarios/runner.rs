@@ -55,6 +55,7 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     NetworkChannels, VIEWS_PER_SECTION,
     progress::{self, HealMode, Phase, TargetPolicy},
+    reach,
     simplex::Simplex,
     state_bounds,
     utils::{BaselineTopology, apply_partition, set_link},
@@ -548,8 +549,10 @@ where
             .into_iter()
             .partition(|(_, baseline, _)| *baseline < MAX_REQUIRED);
         if measurable.is_empty() {
-            // The check is skipped, never silently: report the reason on
-            // stderr so an ordinary `#[test]` run surfaces it.
+            // The check is skipped, never silently: count the run as
+            // unmeasured and report the reason on stderr so an ordinary
+            // `#[test]` run surfaces it.
+            reach::record(reach::labels::oracle::LIVENESS_UNMEASURED);
             let skipped: Vec<(usize, u64)> = at_ceiling
                 .iter()
                 .map(|(idx, baseline, _)| (*idx, *baseline))
@@ -617,7 +620,7 @@ where
                 results = join_all(watchers) => results.iter().all(|reached| *reached),
                 _ = context.sleep(LIVENESS_WINDOW) => false,
             };
-            progress::conclude(
+            let passed = progress::conclude(
                 &phase,
                 &watches,
                 reached,
@@ -636,6 +639,9 @@ where
                     ))
                 },
             );
+            if passed {
+                reach::record(reach::labels::oracle::LIVENESS_CHECKED);
+            }
         }
 
         // === SAFETY (marshal-layer invariants; last observation point) ===
@@ -754,9 +760,11 @@ mod tests {
     /// Run one scenario configuration under one Standard variant. In the
     /// adversarial configuration the Simplex disrupter must act and the
     /// dissemination disrupter must both announce and gossip; nothing may act
-    /// in the honest one.
+    /// in the honest one. The run records its post-GST measurement once, as
+    /// checked or as unmeasured.
     fn run_one(scenario: ScenarioKind, config: Configuration, marshal: MarshalChoice) {
         let input = input(scenario, config);
+        reach::reset();
         let run = || match marshal {
             MarshalChoice::Deferred => {
                 fuzz_marshal_scenario_prefix_deferred::<SimplexCertificateMock>(input)
@@ -777,6 +785,13 @@ mod tests {
         } else {
             assert_adversary_silent(run);
         }
+        assert_eq!(
+            reach::count(reach::labels::oracle::LIVENESS_CHECKED)
+                + reach::count(reach::labels::oracle::LIVENESS_UNMEASURED),
+            1,
+            "{:?}",
+            reach::snapshot()
+        );
     }
 
     // One `#[test]` per configuration (scenario x mode x variant), so a failure

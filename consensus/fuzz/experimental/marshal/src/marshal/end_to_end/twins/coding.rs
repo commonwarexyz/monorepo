@@ -76,7 +76,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     marker::PhantomData,
     num::NonZeroUsize,
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
 };
 
 type PrimaryApp<P> = AlwaysAcceptBlockBuilderApp<CodingCtx<P>, SchemeOf<P>, CodingB<P>>;
@@ -779,7 +779,6 @@ where
             self.input.trailing_blocks.into(),
             self.stack_label.clone(),
             liveness,
-            self.workload.excused(),
         )
         .await;
     }
@@ -1022,15 +1021,10 @@ where
             // sender goes through the network's quota, the clog layer releases
             // one message per poll and each receiver paces each origin to the
             // quota. A run that waited for honest progress under checked
-            // liveness, and was not excused, finalized blocks whose shards the
-            // honest engines decoded, so both checks need a sample; a
-            // continuation, a safety-only or an excused run may end before any.
-            let progress = backend.progress_checked
-                && !backend
-                    .workload
-                    .excused()
-                    .is_some_and(|excused| excused.load(Ordering::Relaxed));
-            let (sample, no_dropped_shards): (Sample, fn(&str)) = if progress {
+            // liveness finalized blocks whose shards the honest engines
+            // decoded, so both checks need a sample; a continuation or a
+            // safety-only run may end before any.
+            let (sample, no_dropped_shards): (Sample, fn(&str)) = if backend.progress_checked {
                 (Sample::Required, coding_disrupter::check_no_dropped_shards)
             } else {
                 (

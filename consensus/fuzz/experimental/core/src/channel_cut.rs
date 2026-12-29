@@ -291,6 +291,18 @@ impl ChannelCutPlan {
         !self.is_persistent()
     }
 
+    /// The plan with a persistent cut made temporary; every other plan
+    /// unchanged.
+    pub const fn liveness_safe(self) -> Self {
+        match self.mode {
+            ChannelCutMode::Persistent => Self {
+                mode: ChannelCutMode::Temporary,
+                ..self
+            },
+            _ => self,
+        }
+    }
+
     /// Whether the plan cuts the block relay.
     pub const fn cuts_block_relay(&self) -> bool {
         self.is_active() && self.channels.contains(Channel::BlockRelay)

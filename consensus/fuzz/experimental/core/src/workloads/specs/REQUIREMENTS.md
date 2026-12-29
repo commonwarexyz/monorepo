@@ -46,7 +46,7 @@ R13. The empty input of the first target MUST keep the baseline of its basic tar
 
 R14. The workload MUST add safety checks only: the comparison and the ring check. It MUST NOT check the progress of a workload.
 
-R15. A workload target MUST keep the liveness check of its basic target, in the runs in which the basic target makes it. One exception: a run in which a Byzantine block carries a forged operation MUST check safety only, as the basic target does for a Byzantine block that the honest nodes refuse. Only a block that honest nodes refuse for its operation counts: a Byzantine block with a header fault, which honest nodes refuse for its header, such as a parent field that names no block, MUST NOT make the run safety-only (decided 2026-12-07).
+R15. A workload target MUST keep the liveness check of its basic target, in the runs in which the basic target makes it. A Byzantine block that honest nodes refuse, for its operation or for its header, MUST NOT make the run safety-only.
 
 ## The targets
 
@@ -110,7 +110,7 @@ R27. The ring together with other fault methods MUST run in fault-composed targe
 | `exp_marshal_e2e_standard_app_cert_mock_twins_ring` | `Clogged`: clogs | `exp_marshal_e2e_standard_app_cert_mock_twins_ring_clog` |
 | `exp_marshal_e2e_coding_app_cert_mock_twins_ring` | `Clogged`: clogs | `exp_marshal_e2e_coding_app_cert_mock_twins_ring_clog` |
 
-R28. The empty input of a fault-composed target MUST give no fault and run the fault-free baseline of its workload target; a compound target, like the basic compound targets, clears the degraded links of an input with no fault axis. Every forged-operation rule (R15) and every invariant of the underlying target MUST remain enforced, including RD-2 on the four standard targets; the coding Twins clog target makes the checks of its basic coding Twins target and reads no ingress-drop counter.
+R28. The empty input of a fault-composed target MUST give no fault and run the fault-free baseline of its workload target; a compound target, like the basic compound targets, clears the degraded links of an input with no fault axis. R15 and every invariant of the underlying target MUST remain enforced, including RD-2 on the four standard targets; the coding Twins clog target makes the checks of its basic coding Twins target and reads no ingress-drop counter.
 
 ## Out of scope
 

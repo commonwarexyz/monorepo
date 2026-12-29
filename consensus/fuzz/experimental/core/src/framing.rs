@@ -256,6 +256,9 @@ pub struct Draft {
     pub(crate) channel_cut: ChannelCutPlan,
     pub(crate) storage_io: StorageIoPlan,
     pub(crate) fault_profile: FaultProfilePlan,
+    /// Whether the input draws from the liveness lane
+    /// ([`crate::knobs::KnobsExt::liveness_lane`]).
+    pub(crate) liveness_lane: bool,
 }
 
 impl Default for Draft {
@@ -288,6 +291,7 @@ impl Default for Draft {
             channel_cut: ChannelCutPlan::OFF,
             storage_io: StorageIoPlan::OFF,
             fault_profile: FaultProfilePlan::OFF,
+            liveness_lane: false,
         }
     }
 }
@@ -295,8 +299,13 @@ impl Default for Draft {
 impl Draft {
     /// Resolves the fields that depend on more than one extension, in order:
     /// the honest degraded victim, the strategy, the withheld block, the
-    /// lookahead (none at term length 1) and, last, the quiet-pair coercion.
-    /// The tape is both the runtime tape and the raw bytes.
+    /// liveness lane, the lookahead (none at term length 1) and, last, the
+    /// quiet-pair coercion. The liveness lane keeps every block and makes
+    /// persistent congestion, a persistent channel cut and a persistent
+    /// fault profile temporary and aggressive heterogeneous settings
+    /// liveness-safe, as `KnobsExt` does for its own plan, so the run keeps
+    /// its liveness check; outside the lane every extension draws as it
+    /// decodes. The tape is both the runtime tape and the raw bytes.
     fn finish(self, tape: Vec<u8>) -> FuzzInput {
         let Self {
             required_containers,
@@ -322,12 +331,27 @@ impl Draft {
             channel_cut,
             storage_io,
             fault_profile,
+            liveness_lane,
         } = self;
 
         let degraded_victim =
             (configuration.faults + u32::from(victim) % configuration.correct) as usize;
         let (strategy, fault_rounds_bound) = strategy.resolve(required_containers);
-        let block_filter = withhold.resolve(fault_rounds_bound, configuration);
+        let block_filter = if liveness_lane {
+            BlockFilterChoice::None
+        } else {
+            withhold.resolve(fault_rounds_bound, configuration)
+        };
+        let (congestion, hetero, channel_cut, fault_profile) = if liveness_lane {
+            (
+                congestion.liveness_safe(),
+                hetero.liveness_safe(),
+                channel_cut.liveness_safe(),
+                fault_profile.liveness_safe(),
+            )
+        } else {
+            (congestion, hetero, channel_cut, fault_profile)
+        };
         let optimistic_views = if term_length.get() == 1 {
             0
         } else {
@@ -629,16 +653,16 @@ mod tests {
     use super::{catalog::*, *};
     use crate::{
         MIN_NUMBER_OF_FAULTS, N4F0C4, N7F0C7,
-        channel_cut::{CHANNEL_CUT_TAG, ChannelCutExt},
-        congestion::{CONGESTION_TAG, CongestionExt},
+        channel_cut::{CHANNEL_CUT_TAG, ChannelCutExt, ChannelCutMode},
+        congestion::{CONGESTION_TAG, CongestionExt, CongestionMode},
         extensions::*,
         fault_envelope::{AXES_TAG, Axes, CLOG_TAG, CRASH_TAG, CUT_TAG, SLOW_TAG},
         fault_profile::{
             FAULT_PROFILE_TAG, FP_CLOG_TAG, FP_CUT_TAG, FP_GRAY_TAG, FP_ROLLBACK_TAG, FP_SLOW_TAG,
-            FaultProfileExt,
+            FaultProfileExt, Profile,
         },
-        hetero::{HETERO_TAG, HeteroExt},
-        knobs::{KNOBS_TAG, KnobsExt},
+        hetero::{HETERO_TAG, HeteroExt, HeteroMode},
+        knobs::{KNOBS_TAG, KnobsExt, LIVENESS_LANE},
         slow::SlowPlan,
         storage_io::{STORAGE_IO_TAG, StorageIoExt},
     };
@@ -1177,6 +1201,81 @@ mod tests {
         resolves_in_order::<N7Audit>(|(_, _, network, ..)| network.configuration().1);
     }
 
+    /// The liveness lane draws every safety-only mode of a Standard input at a
+    /// mode that keeps the liveness check, with the same parameters, and
+    /// leaves a liveness-safe draw unchanged; without the lane bit each
+    /// extension draws as it decodes.
+    #[test]
+    fn the_liveness_lane_keeps_every_liveness_check() {
+        let stress = |lane: u8| {
+            let mut framed = FramedInput::<Standard>::decode(&[]);
+            framed.extensions.4 = WithholdExt {
+                draw: 7,
+                view: 0,
+                target: 0,
+            };
+            framed.extensions.5 = KnobsExt {
+                raw: [14 | lane, 0x21, 0, 0],
+            };
+            framed.extensions.6 = CongestionExt { raw: [7, 0x09] };
+            framed.extensions.7 = HeteroExt { raw: [7, 0x05] };
+            framed.extensions.8 = ChannelCutExt { raw: [7, 0x03] };
+            framed.extensions.9 = FaultProfileExt {
+                raw: [4 | 3 << 3 | 0x80, 0x11],
+            };
+            framed.into_fuzz_input()
+        };
+        let drawn = stress(0);
+        assert_ne!(drawn.block_filter, crate::BlockFilterChoice::None);
+        assert!(!drawn.knobs.is_liveness_safe());
+        assert_eq!(drawn.congestion.mode, CongestionMode::Persistent);
+        assert_eq!(drawn.hetero.mode(), HeteroMode::Aggressive);
+        assert_eq!(drawn.channel_cut.mode, ChannelCutMode::Persistent);
+        assert_eq!(drawn.fault_profile.profile, Profile::PersistentGrayAndClog);
+
+        let lane = stress(LIVENESS_LANE);
+        assert_eq!(lane.block_filter, crate::BlockFilterChoice::None);
+        assert!(lane.knobs.is_liveness_safe() && !lane.knobs.is_default());
+        assert_eq!(
+            lane.congestion,
+            CongestionPlan {
+                mode: CongestionMode::Temporary,
+                ..drawn.congestion
+            }
+        );
+        assert_eq!(lane.hetero.mode(), HeteroMode::LivenessSafe);
+        assert_eq!(lane.hetero.axes(), drawn.hetero.axes());
+        assert_eq!(
+            lane.channel_cut,
+            ChannelCutPlan {
+                mode: ChannelCutMode::Temporary,
+                ..drawn.channel_cut
+            }
+        );
+        assert_eq!(
+            lane.fault_profile,
+            FaultProfilePlan {
+                profile: Profile::GrayAndClog,
+                ..drawn.fault_profile
+            }
+        );
+
+        let mut safe = FramedInput::<Standard>::decode(&[]);
+        safe.extensions.5 = KnobsExt {
+            raw: [10, 0x21, 0, 0],
+        };
+        safe.extensions.6 = CongestionExt { raw: [5, 0x09] };
+        safe.extensions.7 = HeteroExt { raw: [4, 0x05] };
+        safe.extensions.8 = ChannelCutExt { raw: [4, 0x03] };
+        safe.extensions.9 = FaultProfileExt { raw: [4, 0x11] };
+        let mut in_lane = safe.clone();
+        in_lane.extensions.5.raw[0] |= LIVENESS_LANE;
+        assert_eq!(
+            format!("{:?}", in_lane.into_fuzz_input()),
+            format!("{:?}", safe.into_fuzz_input())
+        );
+    }
+
     /// The degraded victim is honest node `faults + selector % correct`, and
     /// the quiet pair keeps neither degraded links nor its own partition.
     #[test]
@@ -1248,15 +1347,22 @@ mod tests {
     }
 
     /// The knobs extension, at its offset in each tuple that has it, gives the
-    /// input its plan, also on a quiet pair; a tuple without it gives the
-    /// default plan.
+    /// input its plan, in the liveness lane when its lane bit is set, also on
+    /// a quiet pair; a tuple without it gives the default plan.
     #[test]
     fn the_knobs_extension_gives_the_input_its_plan() {
         let mut rng = commonware_utils::test_rng();
         let mut changed = 0;
         for _ in 0..1_024 {
             let raw = bytes(&mut rng, 40);
-            let plan = |offset: usize| KnobsExt::decode(&raw[offset..offset + 4]).resolve();
+            let plan = |offset: usize| {
+                let ext = KnobsExt::decode(&raw[offset..offset + 4]);
+                if ext.liveness_lane() {
+                    ext.resolve_in_lane()
+                } else {
+                    ext.resolve()
+                }
+            };
             let standard = FramedInput::<Standard>::decode(&raw).into_fuzz_input();
             assert_eq!(standard.knobs, plan(10));
             assert_eq!(
@@ -1277,28 +1383,35 @@ mod tests {
     }
 
     /// The congestion extension, at its offset in each tuple that has it,
-    /// gives the input its plan, also on a quiet pair; a tuple without it
-    /// gives no congestion.
+    /// gives the input its plan, made liveness-safe in the liveness lane, also
+    /// on a quiet pair; a tuple without it gives no congestion.
     #[test]
     fn the_congestion_extension_gives_the_input_its_plan() {
         let mut rng = commonware_utils::test_rng();
         let mut congested = 0;
         for _ in 0..1_024 {
             let raw = bytes(&mut rng, 40);
-            let plan = |offset: usize| CongestionExt::decode(&raw[offset..offset + 2]).resolve();
+            let plan = |offset: usize, knobs: usize| {
+                let plan = CongestionExt::decode(&raw[offset..offset + 2]).resolve();
+                if raw[knobs] & LIVENESS_LANE != 0 {
+                    plan.liveness_safe()
+                } else {
+                    plan
+                }
+            };
             let standard = FramedInput::<Standard>::decode(&raw).into_fuzz_input();
-            assert_eq!(standard.congestion, plan(14));
+            assert_eq!(standard.congestion, plan(14, 10));
             assert_eq!(
                 FramedInput::<Chaos>::decode(&raw)
                     .into_fuzz_input()
                     .congestion,
-                plan(8)
+                plan(8, 4)
             );
             assert_eq!(
                 FramedInput::<N7Audit>::decode(&raw)
                     .into_fuzz_input()
                     .congestion,
-                plan(15)
+                plan(15, 11)
             );
             for input in [
                 FramedInput::<Campaign>::decode(&raw).into_fuzz_input(),
@@ -1312,26 +1425,34 @@ mod tests {
     }
 
     /// The heterogeneous settings extension, at its offset in each tuple that
-    /// has it, gives the input its plan, also on a quiet pair; a tuple without
-    /// it keeps every node at the run's settings.
+    /// has it, gives the input its plan, made liveness-safe in the liveness
+    /// lane, also on a quiet pair; a tuple without it keeps every node at the
+    /// run's settings.
     #[test]
     fn the_hetero_extension_gives_the_input_its_plan() {
         let mut rng = commonware_utils::test_rng();
         let mut varied = 0;
         for _ in 0..1_024 {
             let raw = bytes(&mut rng, 42);
-            let plan = |offset: usize| HeteroExt::decode(&raw[offset..offset + 2]).resolve();
+            let plan = |offset: usize, knobs: usize| {
+                let plan = HeteroExt::decode(&raw[offset..offset + 2]).resolve();
+                if raw[knobs] & LIVENESS_LANE != 0 {
+                    plan.liveness_safe()
+                } else {
+                    plan
+                }
+            };
             let standard = FramedInput::<Standard>::decode(&raw).into_fuzz_input();
-            assert_eq!(standard.hetero, plan(16));
+            assert_eq!(standard.hetero, plan(16, 10));
             assert_eq!(
                 FramedInput::<Chaos>::decode(&raw).into_fuzz_input().hetero,
-                plan(10)
+                plan(10, 4)
             );
             assert_eq!(
                 FramedInput::<N7Audit>::decode(&raw)
                     .into_fuzz_input()
                     .hetero,
-                plan(17)
+                plan(17, 11)
             );
             for input in [
                 FramedInput::<Campaign>::decode(&raw).into_fuzz_input(),
@@ -1345,28 +1466,35 @@ mod tests {
     }
 
     /// The channel cut extension, at its offset in each tuple that has it,
-    /// gives the input its plan, also on a quiet pair; a tuple without it
-    /// gives no cut.
+    /// gives the input its plan, made liveness-safe in the liveness lane, also
+    /// on a quiet pair; a tuple without it gives no cut.
     #[test]
     fn the_channel_cut_extension_gives_the_input_its_plan() {
         let mut rng = commonware_utils::test_rng();
         let mut cut = 0;
         for _ in 0..1_024 {
             let raw = bytes(&mut rng, 44);
-            let plan = |offset: usize| ChannelCutExt::decode(&raw[offset..offset + 2]).resolve();
+            let plan = |offset: usize, knobs: usize| {
+                let plan = ChannelCutExt::decode(&raw[offset..offset + 2]).resolve();
+                if raw[knobs] & LIVENESS_LANE != 0 {
+                    plan.liveness_safe()
+                } else {
+                    plan
+                }
+            };
             let standard = FramedInput::<Standard>::decode(&raw).into_fuzz_input();
-            assert_eq!(standard.channel_cut, plan(18));
+            assert_eq!(standard.channel_cut, plan(18, 10));
             assert_eq!(
                 FramedInput::<Chaos>::decode(&raw)
                     .into_fuzz_input()
                     .channel_cut,
-                plan(12)
+                plan(12, 4)
             );
             assert_eq!(
                 FramedInput::<N7Audit>::decode(&raw)
                     .into_fuzz_input()
                     .channel_cut,
-                plan(19)
+                plan(19, 11)
             );
             for input in [
                 FramedInput::<Campaign>::decode(&raw).into_fuzz_input(),
@@ -1403,30 +1531,37 @@ mod tests {
     }
 
     /// The fault profile extension, last in each tuple that has it, gives the
-    /// input its plan, also on a quiet pair; a tuple without it gives no
-    /// profile.
+    /// input its plan, made liveness-safe in the liveness lane, also on a
+    /// quiet pair; a tuple without it gives no profile.
     #[test]
     fn the_fault_profile_extension_gives_the_input_its_plan() {
         let mut rng = commonware_utils::test_rng();
         let (mut active, mut quiet) = (0, 0);
         for _ in 0..1_024 {
             let raw = bytes(&mut rng, 40);
-            let plan = |offset: usize| FaultProfileExt::decode(&raw[offset..offset + 2]).resolve();
+            let plan = |offset: usize, knobs: usize| {
+                let plan = FaultProfileExt::decode(&raw[offset..offset + 2]).resolve();
+                if raw[knobs] & LIVENESS_LANE != 0 {
+                    plan.liveness_safe()
+                } else {
+                    plan
+                }
+            };
             let framed = FramedInput::<Standard>::decode(&raw);
             let quiet_pair = framed.extensions.2.configuration().1;
             let standard = framed.into_fuzz_input();
-            assert_eq!(standard.fault_profile, plan(20));
+            assert_eq!(standard.fault_profile, plan(20, 10));
             assert_eq!(
                 FramedInput::<Chaos>::decode(&raw)
                     .into_fuzz_input()
                     .fault_profile,
-                plan(16)
+                plan(16, 4)
             );
             assert_eq!(
                 FramedInput::<N7Audit>::decode(&raw)
                     .into_fuzz_input()
                     .fault_profile,
-                plan(21)
+                plan(21, 11)
             );
             for input in [
                 FramedInput::<Campaign>::decode(&raw).into_fuzz_input(),

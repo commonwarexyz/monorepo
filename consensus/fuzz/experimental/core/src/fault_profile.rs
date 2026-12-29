@@ -363,6 +363,19 @@ impl FaultProfilePlan {
         self.heals_before_gst()
     }
 
+    /// The plan with [`Profile::PersistentGrayAndClog`] made
+    /// [`Profile::GrayAndClog`], with the same salt; every other plan
+    /// unchanged.
+    pub const fn liveness_safe(self) -> Self {
+        match self.profile {
+            Profile::PersistentGrayAndClog => Self {
+                profile: Profile::GrayAndClog,
+                ..self
+            },
+            _ => self,
+        }
+    }
+
     /// The plan `runner` applies ([`Profile::on`]), with the same salt.
     pub fn on(self, runner: ProfileRunner) -> Self {
         Self {

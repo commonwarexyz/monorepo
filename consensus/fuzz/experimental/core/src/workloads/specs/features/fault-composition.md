@@ -38,7 +38,7 @@ This design amends `REQUIREMENTS.md` to bring restart persistence and family-mat
 - No changes to production crates (`consensus/src/`).
 - No changes to the five existing basic Ring targets (`*_ring`) or their input decoders/corpora.
 - No `Crashed` / `FaultEnvelope` composition on `block_dissemination_ring` (incompatible with `broadcast_fault`) or on Twins Ring targets (Twins does not run a crash driver).
-- No new workload-level liveness oracle: R14 and R15 stand unchanged (each new target inherits its underlying fault-composed driver's liveness contract and remains `SafetyOnly` whenever any non-header-faulted Byzantine block carries a forged operation).
+- No new workload-level liveness oracle: each new target inherits its underlying fault-composed driver's liveness contract (R14), and a refused Byzantine block does not make it `SafetyOnly` (R15).
 - No Sideband, Simplex, or Glue workload targets (still out of scope per `REQUIREMENTS.md`).
 
 ---
@@ -64,7 +64,7 @@ Amend `consensus/fuzz/experimental/core/src/workloads/specs/REQUIREMENTS.md`:
      | `exp_marshal_e2e_standard_app_cert_mock_twins_ring` | `Clogged` (clogs) | `exp_marshal_e2e_standard_app_cert_mock_twins_ring_clog` |
      | `exp_marshal_e2e_coding_app_cert_mock_twins_ring` | `Clogged` (clogs) | `exp_marshal_e2e_coding_app_cert_mock_twins_ring_clog` |
 
-   - **R28 -- Baseline equivalence and safety-only preservation.** On the empty input, every fault-composed workload target MUST draw an empty fault plan (`Axes::default()` or empty `ClogPlan`) and match its basic workload target's fault-free baseline (with `degraded_network` cleared when `axes.bits() == 0` in compound targets, matching `compound.rs`). Every forged-operation rule (R15) and every invariant of the underlying target MUST remain enforced, including RD-2 on the four standard targets; the coding Twins clog target makes the checks of its basic coding Twins target and reads no ingress-drop counter.
+   - **R28 -- Baseline equivalence and safety-only preservation.** On the empty input, every fault-composed workload target MUST draw an empty fault plan (`Axes::default()` or empty `ClogPlan`) and match its basic workload target's fault-free baseline (with `degraded_network` cleared when `axes.bits() == 0` in compound targets, matching `compound.rs`). R15 and every invariant of the underlying target MUST remain enforced, including RD-2 on the four standard targets; the coding Twins clog target makes the checks of its basic coding Twins target and reads no ingress-drop counter.
 
 3. **Amend R17:** "and no other workload target" becomes "and no other workload target apart from the fault-composed targets of R27". The acceptance test `r17_exact_five_workload_targets_and_inline_disrupter_basic_target` (`marshal/tests/workloads_acceptance.rs`) then requires the Cargo.toml bins and `fuzz_targets/` files with `_ring` in their names to be exactly the R17 and R27 targets, and a typed entry in each R27 target.
 
@@ -191,7 +191,7 @@ In `ring.rs`, add three thin library entrypoints matching existing Marshal `_clo
    - Input type: `Clogged<RingDisrupterInput>`.
    - Body: `ingress::checked(|| input.run(fuzz_marshal_standard_block_dissemination_ring::<P>));`.
    - No `Crashed` is armed (honoring `runner.rs`'s `broadcast_fault.is_none()` assertion).
-   - Preserves `LateEvict` (`base.degraded_network = false`, all Byzantine ops valid) and forged-operation `SafetyOnly` (`workload.safety_only() == true`).
+   - Preserves `LateEvict` (`base.degraded_network = false`, all Byzantine ops valid) and the basic target's liveness decision (R15).
    - Clogs are attached in `runner.rs` (`setup_network` -> `clog::attach`, `clog::wrap`, `clog::open_when`) and released at GST (`progress::heal` -> `clog::release_all`).
 
 2. **Standard Twins Ring + Clogs (`fuzz_marshal_standard_twins_ring_clog`):**
@@ -246,7 +246,7 @@ mod fuzz {
 | Coding Twins safety and Ring workload checks (no ingress-drop counter) | `_coding_app_cert_mock_twins_ring_clog` | Inherits the basic coding Twins checks plus the Ring checks (RD-1/RB-1/RB-2 run only on the coding disrupter runner); `clog::Receiver` per-origin pacing bounds shard release bursts. |
 | `FaultBudget` admission & heal verification | Deferred/Inline `_disrupter_ring_compound` | Enforced via `compound::run_with` (`prepare_with` + `envelope.run_gated`). |
 | Marshal safety & durability invariants (`check_all_blocks`, `check_local_blocks`, `check_reported_durable`, `CertificationAgreementInvariant`, `HeaderMismatchInvariant`, restart markers) | All 5 new targets | Inherited intact from underlying runners. |
-| Post-GST / post-prefix liveness | All 5 new targets (subject to R15 & `Liveness::sampled`) | No new liveness oracle added (R14); forged non-header-faulted Byzantine blocks stay `SafetyOnly` (R15). |
+| Post-GST / post-prefix liveness | All 5 new targets (subject to R15 & `Liveness::sampled`) | No new liveness oracle added (R14); a refused Byzantine block keeps the basic target's liveness check (R15). |
 
 ---
 

@@ -171,6 +171,18 @@ impl CongestionPlan {
         !self.is_persistent()
     }
 
+    /// The plan with persistent limits made temporary; every other plan
+    /// unchanged.
+    pub const fn liveness_safe(self) -> Self {
+        match self.mode {
+            CongestionMode::Persistent => Self {
+                mode: CongestionMode::Temporary,
+                ..self
+            },
+            _ => self,
+        }
+    }
+
     /// Whether clog releases and receiver drains of the run go out unpaced.
     pub const fn unclog_burst(&self) -> bool {
         self.burst
