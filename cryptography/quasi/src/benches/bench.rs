@@ -1,7 +1,13 @@
 use commonware_allocator::mimalloc;
 use commonware_cryptography_quasi::{
     BatchItem, PreparedKey, QuasiBlake3Q1, QuasiBlake3Q2, QuasiSha3Q1, QuasiSha256Q1, SEED_LEN,
-    Variant, rs, verify_batch,
+    Variant, rs,
+    sugar::{
+        self, BatchItem as SugarBatchItem, PreparedKey as SugarPreparedKey,
+        SugarBlake3S3W512Unstretched, SugarBlake3S3W1024, SugarSha3S3W1024, SugarSha256S3W1024,
+        Variant as SugarVariant,
+    },
+    verify_batch,
 };
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
@@ -101,5 +107,81 @@ fn bench_qots(c: &mut Criterion) {
     bench_qots_variant::<QuasiSha3Q1>(c, "sha3", "Q1", 67);
 }
 
-criterion_group!(benches, bench_rs, bench_qots);
+fn bench_sugar_variant<V: SugarVariant>(
+    c: &mut Criterion,
+    family: &str,
+    profile: &str,
+    signers: usize,
+) {
+    let seed = [0x42u8; SEED_LEN];
+    let label = [0x24u8; 16];
+    let digest = [0x77u8; 32];
+    let stretched = sugar::stretch_digest::<V>(&digest);
+
+    c.bench_function(
+        &format!(
+            "{}::sugar_stretch/family={} profile={}",
+            module_path!(),
+            family,
+            profile
+        ),
+        |b| {
+            b.iter(|| black_box(sugar::stretch_digest::<V>(black_box(&digest))));
+        },
+    );
+
+    c.bench_function(
+        &format!(
+            "{}::sugar_sign_stateless/family={} profile={}",
+            module_path!(),
+            family,
+            profile
+        ),
+        |b| {
+            b.iter(|| {
+                black_box(SugarPreparedKey::<V>::sign_stateless(
+                    &seed,
+                    label,
+                    0,
+                    black_box(&stretched),
+                ))
+            });
+        },
+    );
+
+    let pks = SugarPreparedKey::<V>::public_keys_batch(&seed, label, 0, signers);
+    let sigs: Vec<_> = (0..signers)
+        .map(|i| SugarPreparedKey::<V>::sign_stateless(&seed, label, i as u64, &stretched))
+        .collect();
+    let items: Vec<SugarBatchItem<'_, V>> = (0..signers)
+        .map(|i| SugarBatchItem {
+            label,
+            counter: i as u64,
+            stretched_digest: &stretched,
+            public_key: &pks[i],
+            signature: &sigs[i],
+        })
+        .collect();
+    c.bench_function(
+        &format!(
+            "{}::sugar_verify_batch/family={} profile={} signers={}",
+            module_path!(),
+            family,
+            profile,
+            signers
+        ),
+        |b| {
+            b.iter(|| black_box(sugar::verify_batch(black_box(&items))));
+        },
+    );
+}
+
+fn bench_sugar(c: &mut Criterion) {
+    bench_sugar_variant::<SugarBlake3S3W1024>(c, "blake3", "S3W1024", 65);
+    bench_sugar_variant::<SugarBlake3S3W512Unstretched>(c, "blake3", "S3W512Unstretched", 65);
+    bench_sugar_variant::<SugarSha256S3W1024>(c, "sha256", "S3W1024", 65);
+    bench_sugar_variant::<SugarSha3S3W1024>(c, "sha3", "S3W1024", 65);
+}
+
+criterion_group!(benches, bench_rs, bench_qots, bench_sugar);
 criterion_main!(benches);

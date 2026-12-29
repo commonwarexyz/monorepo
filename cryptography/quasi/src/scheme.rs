@@ -1,5 +1,8 @@
 use crate::{
-    rs,
+    QuorumVariant,
+    consensus::{self, EpochConfig},
+    engine::{ConsensusDomains, MAX_PARAM_BYTES, private as engine_private},
+    rs::{self, DIGEST_LEN},
     simd::chains::{self, ChainJob, MAX_N},
 };
 #[cfg(not(feature = "std"))]
@@ -10,7 +13,7 @@ use commonware_codec::{
     Write,
 };
 use commonware_cryptography::{Digest, Hasher, SecretHasher};
-use commonware_cryptography_blake3::Hasher as Blake3Hasher;
+use commonware_cryptography_blake3::{Hasher as Blake3Hasher, keyed_hash as blake3_keyed_hash};
 use commonware_cryptography_keccak::shake256;
 use commonware_cryptography_sha2::sha256;
 use commonware_formatting::Hex;
@@ -50,6 +53,23 @@ const DOMAIN_CHAIN_START: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_QUASI_CHAIN_START";
 
 /// Commits the chain tips to a public key.
 const DOMAIN_PK: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_QUASI_PK";
+
+/// Domain-separates sequential proposal-digest stretching steps for Salted Sugar-QUASI.
+const DOMAIN_STRETCH: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_QUASI_SUGAR_STRETCH";
+
+/// Consensus domain separators for Deterministic QUASI epoch trees and light-client proofs.
+const QUASI_CONSENSUS_DOMAINS: ConsensusDomains = ConsensusDomains {
+    node: b"_COMMONWARE_CRYPTOGRAPHY_QUASI_CONSENSUS_NODE",
+    registration: b"_COMMONWARE_CRYPTOGRAPHY_QUASI_CONSENSUS_REGISTRATION",
+    vote: b"_COMMONWARE_CRYPTOGRAPHY_QUASI_CONSENSUS_VOTE",
+    empty_root: b"_COMMONWARE_CRYPTOGRAPHY_QUASI_CONSENSUS_EMPTY_ROOT",
+    lc_signer_meta: b"_COMMONWARE_CRYPTOGRAPHY_QUASI_CONSENSUS_SIGNER_META",
+    lc_chunk_leaf: b"_COMMONWARE_CRYPTOGRAPHY_QUASI_CONSENSUS_CHUNK_LEAF",
+    lc_empty_chunk_leaf: b"_COMMONWARE_CRYPTOGRAPHY_QUASI_CONSENSUS_EMPTY_CHUNK_LEAF",
+    lc_chunk_node: b"_COMMONWARE_CRYPTOGRAPHY_QUASI_CONSENSUS_CHUNK_NODE",
+    lc_super_node: b"_COMMONWARE_CRYPTOGRAPHY_QUASI_CONSENSUS_SUPER_NODE",
+    lc_super_root: b"_COMMONWARE_CRYPTOGRAPHY_QUASI_CONSENSUS_SUPER_ROOT",
+};
 
 /// Errors returned by QUASI operations.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -101,18 +121,21 @@ pub trait Parameters:
 ///
 /// Sealed to [Quasi].
 pub trait Variant:
-    Copy + Debug + Default + Hash + Ord + Send + Sync + 'static + private::SealedVariant
+    QuorumVariant<
+        ConsensusDigest = <Self as Variant>::Digest,
+        ConsensusHasher = <Self as Variant>::Hasher,
+    > + private::SealedVariant
 {
-    /// Full 32-byte digest for statements, tweaks and Merkle upper trees.
+    /// Parameter profile ([Q0] through [Q32]).
+    type Params: Parameters;
+
+    /// Full 32-byte digest for tweaks, statements and Merkle upper trees.
     type Digest: Digest + FixedArray<32> + Zeroize;
 
     /// Hasher selected by the [HashFamily].
     type Hasher: SecretHasher<Digest = Self::Digest>;
 
-    /// Parameter profile ([Q0] through [Q32]).
-    type Params: Parameters;
-
-    /// Node width in bytes.
+    /// Chain node and public-key width in bytes (`16`).
     const N: usize = Self::Params::N;
 
     /// Number of GF(2^8) codeword symbols per signer.
@@ -200,7 +223,7 @@ pub(crate) fn encode_positions(d: usize, symbols: &[u8], out: &mut [u16]) {
 }
 
 pub(crate) mod private {
-    use super::{ChainJob, HashFamily, Variant};
+    use super::{ChainJob, DIGEST_LEN, HashFamily, Variant};
     use crate::simd::chains::MAX_N;
     use commonware_cryptography::Hasher as _;
 
@@ -215,6 +238,8 @@ pub(crate) mod private {
         fn expand_chain_starts(parts: &[&[u8]], out: &mut [u8]);
 
         fn run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&mut [u32], usize)>);
+
+        fn stretch_digest(digest: &[u8; DIGEST_LEN], steps: u32) -> [u8; DIGEST_LEN];
     }
 
     pub trait SealedHash {
@@ -248,6 +273,21 @@ impl private::HashSuite for Blake3 {
     fn run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&mut [u32], usize)>) {
         chains::blake3_run_chains(jobs, n, table);
     }
+
+    fn stretch_digest(digest: &[u8; DIGEST_LEN], steps: u32) -> [u8; DIGEST_LEN] {
+        if steps <= 1 {
+            return *digest;
+        }
+        let key: [u8; 32] = <Self as HashFamily>::Hasher::hash(&[DOMAIN_STRETCH, digest]).into();
+        let mut state = *digest;
+        let mut block = [0u8; 36];
+        for step in 1..steps {
+            block[..4].copy_from_slice(&step.to_le_bytes());
+            block[4..].copy_from_slice(&state);
+            state = *blake3_keyed_hash(&key, &block).as_bytes();
+        }
+        state
+    }
 }
 
 impl private::SealedHash for Blake3 {
@@ -277,6 +317,27 @@ impl private::HashSuite for Sha256 {
     fn run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&mut [u32], usize)>) {
         chains::sha256_run_chains(jobs, n, table);
     }
+
+    fn stretch_digest(digest: &[u8; DIGEST_LEN], steps: u32) -> [u8; DIGEST_LEN] {
+        if steps <= 1 {
+            return *digest;
+        }
+        let key: [u8; 32] = <Self as HashFamily>::Hasher::hash(&[DOMAIN_STRETCH, digest]).into();
+        // Absorb one full 64-byte block so each sequential step executes a single compression.
+        let mut base = sha256::Hasher::new();
+        base.update(&key);
+        base.update(&[0u8; 32]);
+        let mut state = *digest;
+        let mut block = [0u8; 36];
+        for step in 1..steps {
+            block[..4].copy_from_slice(&step.to_le_bytes());
+            block[4..].copy_from_slice(&state);
+            let mut h = base.clone();
+            h.update(&block);
+            state = h.finalize();
+        }
+        state
+    }
 }
 
 impl private::SealedHash for Sha256 {
@@ -297,6 +358,21 @@ impl private::HashSuite for Sha3 {
 
     fn run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&mut [u32], usize)>) {
         chains::sha3_run_chains(jobs, n, table);
+    }
+
+    fn stretch_digest(digest: &[u8; DIGEST_LEN], steps: u32) -> [u8; DIGEST_LEN] {
+        if steps <= 1 {
+            return *digest;
+        }
+        let key: [u8; 32] = <Self as HashFamily>::Hasher::hash(&[DOMAIN_STRETCH, digest]).into();
+        let mut state = *digest;
+        let mut block = [0u8; 36];
+        for step in 1..steps {
+            block[..4].copy_from_slice(&step.to_le_bytes());
+            block[4..].copy_from_slice(&state);
+            state = <Self as HashFamily>::Hasher::hash(&[&key, &block]).into();
+        }
+        state
     }
 }
 
@@ -406,12 +482,138 @@ impl<H: HashFamily, P: Parameters> private::SealedVariant for Quasi<H, P> {
     type Suite = H::Suite;
 }
 
+impl<H: HashFamily, P: Parameters> engine_private::SealedQuorum for Quasi<H, P> {
+    type Engine = Self;
+}
+
+impl<H: HashFamily, P: Parameters> QuorumVariant for Quasi<H, P> {
+    type ConsensusDigest = <H::Hasher as Hasher>::Digest;
+    type ConsensusHasher = H::Hasher;
+    type Key = PublicKey<Self>;
+    type Sig = Signature<Self>;
+
+    #[inline(always)]
+    fn supports_committee_for_slots(participants: u32, _slots: usize) -> bool {
+        rs::is_sound(participants, P::D)
+    }
+}
+
 impl<H: HashFamily, P: Parameters> Variant for Quasi<H, P> {
+    type Params = P;
     type Digest = <H::Hasher as Hasher>::Digest;
     type Hasher = H::Hasher;
-    type Params = P;
     type PublicKey = P::PublicKey;
     type Signature = P::Signature;
+}
+
+impl<H: HashFamily, P: Parameters> engine_private::ConsensusEngine for Quasi<H, P> {
+    type PreparedSubject = rs::Codeword;
+
+    const NODE_LEN: usize = P::N;
+    const DOMAINS: ConsensusDomains = QUASI_CONSENSUS_DOMAINS;
+    const VERIFY_WORK_PER_VOTE: usize = match P::D {
+        0 => 1,
+        1 => 255,
+        2 => 510,
+        _ => 128 * (P::D + 1),
+    };
+
+    #[inline]
+    fn hash_n(parts: &[&[u8]], n: usize) -> [u8; MAX_N] {
+        H::Suite::hash_n(parts, n)
+    }
+
+    #[inline]
+    fn zero_key() -> Self::Key {
+        PublicKey::zero()
+    }
+
+    #[inline]
+    fn decode_key(bytes: &[u8]) -> Self::Key {
+        PublicKey::decode(Copying(bytes)).expect("decoded key must match variant width")
+    }
+
+    #[cfg(feature = "arbitrary")]
+    fn arbitrary_key(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self::Key> {
+        u.arbitrary()
+    }
+
+    #[cfg(feature = "arbitrary")]
+    fn arbitrary_sig(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self::Sig> {
+        u.arbitrary()
+    }
+
+    #[inline]
+    fn write_parameters<E: EpochConfig>(out: &mut [u8; MAX_PARAM_BYTES]) -> usize {
+        let params = consensus::parameters::<Self, E>();
+        out[..params.len()].copy_from_slice(&params);
+        params.len()
+    }
+
+    #[inline]
+    fn public_keys_batch(
+        seed: &[u8; SEED_LEN],
+        label: Label,
+        start_counter: u64,
+        count: usize,
+    ) -> Vec<Self::Key> {
+        PreparedKey::<Self>::public_keys_batch(seed, label, start_counter, count)
+    }
+
+    #[inline]
+    fn single_vote_payload(
+        digest: &[u8; DIGEST_LEN],
+        participants: u32,
+        participant: u32,
+    ) -> [u8; DIGEST_LEN] {
+        let mut symbols = [0u8; DIGEST_LEN];
+        rs::encode_party(
+            digest,
+            participants,
+            participant,
+            P::D,
+            &mut symbols[..P::D],
+        );
+        symbols
+    }
+
+    #[inline]
+    fn prepare_subject(digest: &[u8; DIGEST_LEN], participants: u32) -> Self::PreparedSubject {
+        rs::Codeword::encode(digest, participants, P::D)
+    }
+
+    #[inline]
+    fn vote_payload(subject: &Self::PreparedSubject, participant: u32) -> [u8; DIGEST_LEN] {
+        let mut symbols = [0u8; DIGEST_LEN];
+        subject.copy_participant(participant, &mut symbols[..P::D]);
+        symbols
+    }
+
+    #[inline]
+    fn sign_stateless_payload(
+        seed: &[u8; SEED_LEN],
+        label: Label,
+        counter: u64,
+        payload: &[u8; DIGEST_LEN],
+    ) -> Self::Sig {
+        PreparedKey::<Self>::sign_stateless(seed, label, counter, &payload[..P::D])
+            .expect("symbol width matches P::D")
+    }
+
+    #[inline]
+    fn recover_key_single(
+        label: Label,
+        counter: u64,
+        payload: &[u8; DIGEST_LEN],
+        sig: &Self::Sig,
+    ) -> Option<Self::Key> {
+        recover_public_key::<Self>(label, counter, &payload[..P::D], sig)
+    }
+
+    #[inline]
+    fn recover_keys_batch(items: &[(Label, u64, [u8; DIGEST_LEN], &Self::Sig)]) -> Vec<Self::Key> {
+        recover_public_keys_batch_symbols::<Self>(items)
+    }
 }
 
 /// BLAKE3 with `Q0` profile (16-byte signature).
