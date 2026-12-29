@@ -12,10 +12,10 @@ use crate::{
 };
 use commonware_codec::types::lazy::Lazy;
 use commonware_cryptography::{
-    Digest, PublicKey, Signer,
+    Digest, PublicKey, Signer, Verifier as SignatureVerifier,
     certificate::{
         AssemblyError, Attestation, Attester, Membership, Roster, Signer as _, StatefulSigner,
-        UnboundedCodec, Verification, Verifier, individual, verify_then_assemble,
+        Subject as _, UnboundedCodec, Verification, Verifier, individual, verify_then_assemble,
     },
 };
 use commonware_cryptography_quasi::{
@@ -76,7 +76,7 @@ impl<P: PublicKey, S: SugarVariant, ES: EpochConfig, Q: QuasiVariant, EQ: EpochC
     Scheme<P, S, ES, Q, EQ, K>
 {
     /// Builds a signing scheme if all three rosters match in identity order, the committee
-    /// satisfies both `S::supports_committee` and `Q::supports_committee`,
+    /// satisfies both `S::supports_committee_for_slots` and `Q::supports_committee_for_slots`,
     /// `EQ::SLOTS >= 2 * ES::SLOTS`, and all three local keys belong to the same participant.
     #[allow(clippy::too_many_arguments)]
     pub fn signer(
@@ -100,7 +100,7 @@ impl<P: PublicKey, S: SugarVariant, ES: EpochConfig, Q: QuasiVariant, EQ: EpochC
     }
 
     /// Builds a read-only verifier if all three rosters match in identity order, the committee
-    /// satisfies both `S::supports_committee` and `Q::supports_committee`, and
+    /// satisfies both `S::supports_committee_for_slots` and `Q::supports_committee_for_slots`, and
     /// `EQ::SLOTS >= 2 * ES::SLOTS`.
     pub fn verifier(
         base: &[u8],
@@ -127,8 +127,8 @@ impl<P: PublicKey, S: SugarVariant, ES: EpochConfig, Q: QuasiVariant, EQ: EpochC
     ) -> Option<Self> {
         let committee_size = NonZeroU32::new(sugar_roots.len().try_into().ok()?)?;
         if !layouts_compatible::<ES, EQ>()
-            || !S::supports_committee(committee_size.get(), ES::SLOTS)
-            || !Q::supports_committee(committee_size.get())
+            || !S::supports_committee_for_slots(committee_size.get(), ES::SLOTS)
+            || !Q::supports_committee_for_slots(committee_size.get(), EQ::SLOTS)
             || sugar_roots.keys() != quasi_roots.keys()
             || sugar_roots.keys() != roster.keys()
         {
@@ -227,6 +227,8 @@ impl<P: PublicKey, S: SugarVariant, ES: EpochConfig, Q: QuasiVariant, EQ: EpochC
         let mut sugar_batch = Vec::new();
         let mut quasi_indices = Vec::new();
         let mut quasi_batch = Vec::new();
+        let mut fallback_indices = Vec::new();
+        let mut fallback_batch = Vec::new();
 
         for (i, (subject, certificate)) in certificates.iter().enumerate() {
             let Some(route) = Route::new::<ES, EQ, _>(self.epoch, *subject) else {
@@ -251,9 +253,8 @@ impl<P: PublicKey, S: SugarVariant, ES: EpochConfig, Q: QuasiVariant, EQ: EpochC
                         cert.signers().len(),
                     ) =>
                 {
-                    valid[i] = self
-                        .fallback
-                        .verify_certificate(rng, *subject, cert, strategy);
+                    fallback_indices.push(i);
+                    fallback_batch.push((*subject, cert));
                 }
                 _ => {}
             }
@@ -271,17 +272,27 @@ impl<P: PublicKey, S: SugarVariant, ES: EpochConfig, Q: QuasiVariant, EQ: EpochC
                 valid[index] = ok;
             }
         }
+        if !fallback_batch.is_empty() {
+            let roster = self.fallback.roster();
+            let ns = self.fallback.namespace();
+            let results = strategy.map_collect_vec(&fallback_batch, |(subject, cert)| {
+                cert.verify::<N3f1, _>(roster, ns, *subject)
+            });
+            for (index, ok) in fallback_indices.into_iter().zip(results) {
+                valid[index] = ok;
+            }
+        }
         valid
     }
 
     fn max_certificate_size(participants: u32) -> usize {
-        1 + max(
+        1usize.saturating_add(max(
             QuorumScheme::<P, S, ES>::max_certificate_size(participants),
             max(
                 QuorumScheme::<P, Q, EQ>::max_certificate_size(participants),
                 Fallback::<P, K>::max_certificate_size(participants),
             ),
-        )
+        ))
     }
 
     fn certificate_codec_config(&self) -> usize {
@@ -415,6 +426,7 @@ impl<P: PublicKey, S: SugarVariant, ES: EpochConfig, Q: QuasiVariant, EQ: EpochC
         let mut invalid = BTreeSet::new();
         let mut sugar_batch = Vec::new();
         let mut quasi_batch = Vec::new();
+        let mut fallback_batch = Vec::new();
         let mut verified = Vec::new();
         let route = Route::new::<ES, EQ, _>(self.epoch, subject);
 
@@ -432,12 +444,32 @@ impl<P: PublicKey, S: SugarVariant, ES: EpochConfig, Q: QuasiVariant, EQ: EpochC
                         signature: s.clone().into(),
                     });
                 }
-                (Some(Route::Fallback), Some(Proof::Fallback(_)))
-                    if self.verify_attestation(rng, subject, &att, strategy) =>
-                {
-                    verified.push(att);
+                (Some(Route::Fallback), Some(Proof::Fallback(_))) => {
+                    fallback_batch.push(att);
                 }
                 _ => {
+                    invalid.insert(att.signer);
+                }
+            }
+        }
+
+        if !fallback_batch.is_empty() {
+            let ns = subject.namespace(self.fallback.namespace());
+            let msg = subject.message();
+            let roster = self.fallback.roster();
+            let results = strategy.map_collect_vec(&fallback_batch, |att| {
+                let Some(key) = roster.value(att.signer.into()) else {
+                    return false;
+                };
+                let Some(Proof::Fallback(sig)) = att.signature.get() else {
+                    return false;
+                };
+                key.verify(ns, &msg, sig)
+            });
+            for (att, ok) in fallback_batch.into_iter().zip(results) {
+                if ok {
+                    verified.push(att);
+                } else {
                     invalid.insert(att.signer);
                 }
             }

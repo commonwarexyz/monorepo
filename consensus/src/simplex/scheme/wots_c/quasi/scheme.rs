@@ -14,10 +14,10 @@ use crate::{
 };
 use commonware_codec::types::lazy::Lazy;
 use commonware_cryptography::{
-    Digest, PublicKey, Signer,
+    Digest, PublicKey, Signer, Verifier as SignatureVerifier,
     certificate::{
         AssemblyError, Attestation, Attester, Membership, Roster, Signer as _, StatefulSigner,
-        UnboundedCodec, Verification, Verifier, individual, verify_then_assemble,
+        Subject as _, UnboundedCodec, Verification, Verifier, individual, verify_then_assemble,
     },
 };
 use commonware_cryptography_quasi::{
@@ -100,8 +100,8 @@ impl<
 > Scheme<P, V, EW, Q, EQ, K>
 {
     /// Builds a signing scheme if all three rosters match in identity order, the committee
-    /// satisfies `Q::supports_committee`, `EQ::SLOTS >= 2 * EW::SLOTS`, and all three local keys
-    /// belong to the same participant.
+    /// satisfies `Q::supports_committee_for_slots`, `EQ::SLOTS >= 2 * EW::SLOTS`, and all three
+    /// local keys belong to the same participant.
     #[allow(clippy::too_many_arguments)]
     pub fn signer(
         base: &[u8],
@@ -124,7 +124,7 @@ impl<
     }
 
     /// Builds a read-only verifier if all three rosters match in identity order, the committee
-    /// satisfies `Q::supports_committee`, and `EQ::SLOTS >= 2 * EW::SLOTS`.
+    /// satisfies `Q::supports_committee_for_slots`, and `EQ::SLOTS >= 2 * EW::SLOTS`.
     pub fn verifier(
         base: &[u8],
         epoch: Epoch,
@@ -150,7 +150,7 @@ impl<
     ) -> Option<Self> {
         let committee_size = NonZeroU32::new(wots_roots.len().try_into().ok()?)?;
         if !layouts_compatible::<EW, EQ>()
-            || !Q::supports_committee(committee_size.get())
+            || !Q::supports_committee_for_slots(committee_size.get(), EQ::SLOTS)
             || wots_roots.keys() != quasi_roots.keys()
             || wots_roots.keys() != roster.keys()
         {
@@ -267,6 +267,8 @@ impl<
         let mut wots_batch = Vec::new();
         let mut quasi_indices = Vec::new();
         let mut quasi_batch = Vec::new();
+        let mut fallback_indices = Vec::new();
+        let mut fallback_batch = Vec::new();
 
         for (i, (subject, certificate)) in certificates.iter().enumerate() {
             let Some(route) = Route::new::<EW, EQ, _>(self.epoch, *subject) else {
@@ -291,9 +293,8 @@ impl<
                         cert.signers().len(),
                     ) =>
                 {
-                    valid[i] = self
-                        .fallback
-                        .verify_certificate(rng, *subject, cert, strategy);
+                    fallback_indices.push(i);
+                    fallback_batch.push((*subject, cert));
                 }
                 _ => {}
             }
@@ -311,17 +312,27 @@ impl<
                 valid[index] = ok;
             }
         }
+        if !fallback_batch.is_empty() {
+            let roster = self.fallback.roster();
+            let ns = self.fallback.namespace();
+            let results = strategy.map_collect_vec(&fallback_batch, |(subject, cert)| {
+                cert.verify::<N3f1, _>(roster, ns, *subject)
+            });
+            for (index, ok) in fallback_indices.into_iter().zip(results) {
+                valid[index] = ok;
+            }
+        }
         valid
     }
 
     fn max_certificate_size(participants: u32) -> usize {
-        1 + max(
+        1usize.saturating_add(max(
             Wots::<P, V, EW>::max_certificate_size(participants),
             max(
                 QuasiScheme::<P, Q, EQ>::max_certificate_size(participants),
                 Fallback::<P, K>::max_certificate_size(participants),
             ),
-        )
+        ))
     }
 
     fn certificate_codec_config(&self) -> usize {
@@ -467,6 +478,7 @@ impl<
         let mut invalid = BTreeSet::new();
         let mut wots_batch = Vec::new();
         let mut quasi_batch = Vec::new();
+        let mut fallback_batch = Vec::new();
         let mut verified = Vec::new();
         let route = Route::new::<EW, EQ, _>(self.epoch, subject);
 
@@ -484,12 +496,32 @@ impl<
                         signature: s.clone().into(),
                     });
                 }
-                (Some(Route::Fallback), Some(Proof::Fallback(_)))
-                    if self.verify_attestation(rng, subject, &att, strategy) =>
-                {
-                    verified.push(att);
+                (Some(Route::Fallback), Some(Proof::Fallback(_))) => {
+                    fallback_batch.push(att);
                 }
                 _ => {
+                    invalid.insert(att.signer);
+                }
+            }
+        }
+
+        if !fallback_batch.is_empty() {
+            let ns = subject.namespace(self.fallback.namespace());
+            let msg = subject.message();
+            let roster = self.fallback.roster();
+            let results = strategy.map_collect_vec(&fallback_batch, |att| {
+                let Some(key) = roster.value(att.signer.into()) else {
+                    return false;
+                };
+                let Some(Proof::Fallback(sig)) = att.signature.get() else {
+                    return false;
+                };
+                key.verify(ns, &msg, sig)
+            });
+            for (att, ok) in fallback_batch.into_iter().zip(results) {
+                if ok {
+                    verified.push(att);
+                } else {
                     invalid.insert(att.signer);
                 }
             }

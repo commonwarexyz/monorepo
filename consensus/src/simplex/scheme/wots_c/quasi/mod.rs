@@ -34,6 +34,9 @@
 //!
 //! # Epoch Context and Namespaces
 //!
+//! The application namespace identifies the network, hash families and fallback suite. If several
+//! hash families share an identity key, give each a distinct application namespace.
+//!
 //! The WOTS+C hasher commits to the ordered fallback roster and derives three domain-separated
 //! namespaces binding the epoch, both tree parameter sets, the fallback roster commitment and the
 //! application namespace:
@@ -92,6 +95,10 @@ mod stateless {
     impl<P: commonware_utils::Array, K: Signer> Scheme<P, K> {
         pub(super) const fn roster(&self) -> &commonware_utils::ordered::BiMap<P, K::PublicKey> {
             &self.generic.participants
+        }
+
+        pub(super) const fn namespace(&self) -> &Namespace {
+            &self.generic.namespace
         }
     }
 }

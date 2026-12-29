@@ -6,11 +6,12 @@
 //! liveness or of committing a fault:
 //!
 //! - With [`ed25519`], [`bls12381_multisig`], [`secp256r1`], [`ml_dsa`], [`fn_dsa`], [`faest`],
-//!   [`slh_dsa`] and [`wots_c`], a validator's signed vote is **attributable**. A third party can
-//!   verify it as evidence of participation or a fault. Certificates identify the signers. BLS
-//!   multisignatures aggregate their signatures. The other schemes retain each signature.
+//!   [`slh_dsa`], [`wots_c::Scheme`] and [`wots_c::fallback`], a validator's signed vote is
+//!   **attributable**. A third party can verify it as evidence of participation or a fault.
+//!   Certificates identify the signers. BLS multisignatures aggregate their signatures. The other
+//!   schemes retain each signature.
 //!
-//! - **Non-Attributable schemes** ([`bls12381_threshold`], [`quasi`]): Individual signatures cannot be presented
+//! - **Non-Attributable schemes** ([`bls12381_threshold`], [`wots_c::quasi`], [`quasi`]): Individual signatures cannot be presented
 //!   to some third party as evidence of either liveness or of committing a fault because they can be forged
 //!   by other players (often after some quorum of partial signatures are collected). With [`bls12381_threshold`],
 //!   possession of any `t` valid partial signatures can be used to forge a partial signature for any other player.

@@ -21,8 +21,12 @@ use commonware_cryptography::{
     sha256::Digest as Hash,
 };
 use commonware_cryptography_quasi::{
-    QuasiBlake3Q1, QuasiBlake3Q16, QuasiSha3Q16, QuasiSha256Q16, TreeLayout as QuasiTreeLayout,
-    consensus::{EpochTree as QuasiEpochTree, LightClientVerifier as QuasiLightClientVerifier},
+    QuasiBlake3Q0, QuasiBlake3Q1, QuasiBlake3Q16, QuasiSha3Q16, QuasiSha256Q16,
+    TreeLayout as QuasiTreeLayout,
+    consensus::{
+        EpochTree as QuasiEpochTree, LightClientVerifier as QuasiLightClientVerifier,
+        SlotSigner as QuasiSlotSigner,
+    },
 };
 use commonware_cryptography_slh_dsa::{PrivateKey, SlhDsaSha2_128s};
 use commonware_cryptography_wots_c::{
@@ -33,7 +37,6 @@ use commonware_cryptography_wots_c::{
 use commonware_parallel::Sequential;
 use commonware_utils::{TestRng, non_empty, test_rng};
 use core::{marker::PhantomData, num::NonZeroU32};
-
 use rand_core::Rng as _;
 use rstest::rstest;
 use std::sync::{Arc, Mutex};
@@ -367,6 +370,7 @@ fn construction_rejects_unsound_committees_and_incompatible_layouts() {
                 fb,
                 WotsEpochTree::<WotsCBlake3W16, WotsLayout>::build(ws, wl),
                 QuasiEpochTree::<QuasiBlake3Q1, QuasiLayout>::build(qs, ql),
+                QuasiEpochTree::<QuasiBlake3Q0, QuasiLayout>::build(qs, ql),
                 QuasiEpochTree::<QuasiBlake3Q16, WotsTreeLayoutShim>::build(qs, ql),
             )
         })
@@ -378,28 +382,35 @@ fn construction_rejects_unsound_committees_and_incompatible_layouts() {
     let wots_roots = BiMap::try_from(
         entries
             .iter()
-            .map(|(pk, _, wt, _, _)| (pk.clone(), wt.roots()))
+            .map(|(pk, _, wt, _, _, _)| (pk.clone(), wt.roots()))
             .collect::<Vec<_>>(),
     )
     .unwrap();
     let q1_roots = BiMap::try_from(
         entries
             .iter()
-            .map(|(pk, _, _, qt, _)| (pk.clone(), qt.roots()))
+            .map(|(pk, _, _, qt, _, _)| (pk.clone(), qt.roots()))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let q0_roots = BiMap::try_from(
+        entries
+            .iter()
+            .map(|(pk, _, _, _, qt, _)| (pk.clone(), qt.roots()))
             .collect::<Vec<_>>(),
     )
     .unwrap();
     let small_q_roots = BiMap::try_from(
         entries
             .iter()
-            .map(|(pk, _, _, _, qt)| (pk.clone(), qt.roots()))
+            .map(|(pk, _, _, _, _, qt)| (pk.clone(), qt.roots()))
             .collect::<Vec<_>>(),
     )
     .unwrap();
     let roster = BiMap::try_from(
         entries
             .iter()
-            .map(|(pk, fb, _, _, _)| (pk.clone(), fb.public_key()))
+            .map(|(pk, fb, _, _, _, _)| (pk.clone(), fb.public_key()))
             .collect::<Vec<_>>(),
     )
     .unwrap();
@@ -417,6 +428,46 @@ fn construction_rejects_unsound_committees_and_incompatible_layouts() {
         .is_none()
     );
 
+    // Fixed-statement Q0 (D = 0) does not bind proposal payloads and is rejected at every boundary.
+    assert!(
+        Scheme::<
+            ed25519::PublicKey,
+            WotsCBlake3W16,
+            WotsLayout,
+            QuasiBlake3Q0,
+            QuasiLayout,
+            ed25519::PrivateKey,
+        >::verifier(
+            NS,
+            EPOCH,
+            wots_roots.clone(),
+            q0_roots.clone(),
+            roster.clone()
+        )
+        .is_none()
+    );
+    let (_, fb0, wt0, _, q0t0, _) = entries.remove(0);
+    assert!(
+        Scheme::<
+            ed25519::PublicKey,
+            WotsCBlake3W16,
+            WotsLayout,
+            QuasiBlake3Q0,
+            QuasiLayout,
+            ed25519::PrivateKey,
+        >::signer(
+            NS,
+            EPOCH,
+            wots_roots.clone(),
+            q0_roots,
+            roster.clone(),
+            wt0,
+            q0t0,
+            fb0,
+        )
+        .is_none()
+    );
+
     // EQ::SLOTS (8) < 2 * EW::SLOTS (16) is incompatible.
     assert!(
         Scheme::<
@@ -430,9 +481,21 @@ fn construction_rejects_unsound_committees_and_incompatible_layouts() {
         .is_none()
     );
 
-    // LightVerifier rejects mismatched participant counts between WOTS and QUASI commitments.
+    // LightVerifier rejects Q0 and mismatched participant counts between WOTS and QUASI commitments.
     let Fixture { verifier, .. } = committee();
-    let mut bad_cp = verifier.prover(&Sequential).unwrap().checkpoint();
+    let cp = verifier.prover(&Sequential).unwrap().checkpoint();
+    assert!(
+        LightVerifier::<
+            ed25519::PublicKey,
+            WotsCBlake3W16,
+            WotsLayout,
+            QuasiBlake3Q0,
+            QuasiLayout,
+            ed25519::PublicKey,
+        >::new(NS, EPOCH, cp)
+        .is_none()
+    );
+    let mut bad_cp = cp;
     bad_cp.quasi.participants = NonZeroU32::new(5).unwrap();
     assert!(Light::new(NS, EPOCH, bad_cp).is_none());
 }
@@ -592,6 +655,18 @@ fn lazy_framing_unpadded_slh_dsa_fallback_and_unknown_tag_rejection() {
         Nullify::sign::<Hash>(&schemes[1], Round::new(EPOCH, View::new(3))).unwrap(),
     );
     assert!(vote.encode_size() <= Vote::<SlhScheme, Hash>::MAX_ENCODE_SIZE);
+
+    // Certificate size bounds saturate instead of wrapping on wide participant limits.
+    type SlhLight = LightVerifier<
+        ed25519::PublicKey,
+        WotsCBlake3W16,
+        WotsTreeLayout<2, 0>,
+        QuasiBlake3Q16,
+        QuasiTreeLayout<4, 0>,
+        commonware_cryptography_slh_dsa::PublicKey<SlhDsaSha2_128s>,
+    >;
+    assert!(SlhScheme::max_certificate_size(600_000) >= SlhScheme::max_certificate_size(4));
+    assert!(SlhLight::max_certificate_size(600_000) >= SlhLight::max_certificate_size(4));
 }
 
 #[test]
@@ -681,6 +756,8 @@ fn slot_major_100_validators_67_signers_end_to_end_and_exact_sizes() {
     assert_eq!(notarize_cert.encode().len(), 18_514);
     assert_eq!(finalize_cert.encode().len(), 2_434);
     assert_eq!(nullify_cert.encode().len(), 2_434);
+    assert!(notarize_cert.encode().len() <= ProdScheme::max_certificate_size(100));
+    assert!(finalize_cert.encode().len() <= ProdScheme::max_certificate_size(100));
 
     let n_lc = prover.prove(notarize_cert).unwrap();
     let f_lc = prover.prove(finalize_cert).unwrap();
@@ -701,6 +778,8 @@ fn slot_major_100_validators_67_signers_end_to_end_and_exact_sizes() {
     assert_eq!(n_lc.encode().len(), 22_020);
     assert_eq!(f_lc.encode().len(), 5_972);
     assert_eq!(nu_lc.encode().len(), 5_972);
+    assert!(n_lc.encode().len() <= ProdLight::max_certificate_size(100));
+    assert!(f_lc.encode().len() <= ProdLight::max_certificate_size(100));
 
     // Also measure exact 4,096-view (8,192 QUASI slots) pure slot-major sizes for both
     // W256Balanced and W512 using prefix-built trees (fast, identical 4096/8192 tree geometry).
@@ -786,23 +865,24 @@ fn slot_major_100_validators_67_signers_end_to_end_and_exact_sizes() {
     assert_eq!(1 + w_cert.encode().len(), 16_370);
     assert_eq!(1 + w_light.encode().len(), 20_132);
 
-    let q_schemes: Vec<_> = q1_trees
+    let mut q_signers: Vec<_> = q1_trees
         .into_iter()
         .take(67)
         .map(|t| {
-            QuasiScheme::<ed25519::PublicKey, QuasiBlake3Q1, EQ8192>::signer(
-                NS,
-                q1_roots.clone(),
-                t,
+            QuasiSlotSigner::<ed25519::PublicKey, QuasiBlake3Q1, EQ8192, Namespace>::new(
+                NS, &q1_roots, t,
             )
             .unwrap()
         })
         .collect();
     let q_ver =
         QuasiScheme::<ed25519::PublicKey, QuasiBlake3Q1, EQ8192>::verifier(NS, q1_roots).unwrap();
-    let q_atts: Vec<_> = q_schemes
-        .iter()
-        .map(|s| s.sign_after(f_subj, 0).unwrap())
+    let q_atts: Vec<_> = q_signers
+        .iter_mut()
+        .map(|s| Attestation {
+            signer: s.index(),
+            signature: s.sign(0, f_subj).unwrap().into(),
+        })
         .collect();
     let q_cert = q_ver.assemble(non_empty![@q_atts], &Sequential).unwrap();
     let q_super = q_ver.epoch_super_tree(&Sequential).unwrap();

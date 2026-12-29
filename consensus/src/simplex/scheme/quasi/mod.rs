@@ -33,6 +33,9 @@
 //!
 //! # Epoch Context and Namespaces
 //!
+//! The application namespace identifies the network, hash families and fallback suite. If several
+//! hash families share an identity key, give each a distinct application namespace.
+//!
 //! ```text
 //!   ROSTER    + ordered (identity, fallback key) pairs -> roster digest
 //!   SUGAR     + epoch context -> Salted Sugar-QUASI namespace
@@ -87,6 +90,10 @@ mod stateless {
     impl<P: Array, K: Signer> Scheme<P, K> {
         pub(super) const fn roster(&self) -> &BiMap<P, K::PublicKey> {
             &self.generic.participants
+        }
+
+        pub(super) const fn namespace(&self) -> &Namespace {
+            &self.generic.namespace
         }
     }
 }

@@ -3,7 +3,8 @@
 //! [Scheme] spends keys in signing order. [fallback::Scheme] adds a registered
 //! stateless key and can assign one-time keys by view or in signing order.
 //!
-//! Votes are attributable and support batch verification. Each validator registers `E::NUM_ROOTS`
+//! Votes in [Scheme] and [fallback::Scheme] are attributable and support batch verification.
+//! Votes in [quasi::Scheme] are non-attributable. Each validator registers `E::NUM_ROOTS`
 //! Merkle roots for an epoch. The full tree covers `E::SLOTS` one-time keys. A WOTS+C vote
 //! carries a path of `E::SUBTREE_HEIGHT` hashes to one registered root.
 //!

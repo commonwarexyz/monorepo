@@ -27,14 +27,15 @@ use std::marker::PhantomData;
 /// Fallback votes and the ordered keys authenticated by the checkpoint.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct FallbackProof<P: PublicKey, F: PublicKey> {
-    roster: BiMap<P, F>,
-    certificate: individual::Certificate<F::Signature>,
+    pub(crate) roster: BiMap<P, F>,
+    pub(crate) certificate: individual::Certificate<F::Signature>,
 }
 
 impl<P: PublicKey, F: PublicKey> FallbackProof<P, F> {
-    fn max_encode_size(participants: u32) -> usize {
-        Map::<P, F>::max_encode_size(participants as usize, F::SIZE)
-            + individual::Certificate::<F::Signature>::max_encode_size(participants)
+    pub(crate) fn max_encode_size(participants: u32) -> usize {
+        Map::<P, F>::max_encode_size(participants as usize, F::SIZE).saturating_add(
+            individual::Certificate::<F::Signature>::max_encode_size(participants),
+        )
     }
 }
 
@@ -228,7 +229,9 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Verifier
 
     fn max_certificate_size(participants: u32) -> usize {
         let wots = super::super::LightVerifier::<P, V, E>::max_certificate_size(participants);
-        2 + wots + FallbackProof::<P, F>::max_encode_size(participants)
+        2usize
+            .saturating_add(wots)
+            .saturating_add(FallbackProof::<P, F>::max_encode_size(participants))
     }
 
     fn certificate_codec_config(&self) -> usize {

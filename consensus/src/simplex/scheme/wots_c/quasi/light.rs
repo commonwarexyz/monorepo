@@ -8,12 +8,13 @@ use super::{
     Certificate, QuasiLightVerifier, Route, Scheme, layouts_compatible, namespaces,
     roster_commitment,
 };
+pub use crate::simplex::scheme::wots_c::fallback::FallbackProof;
 use crate::{
     simplex::{scheme::Namespace, types::Subject},
     types::Epoch,
 };
 use bytes::BufMut;
-use commonware_codec::{Buf, EncodeSize, Error, FixedSize, Read, ReadExt, Write};
+use commonware_codec::{Buf, Error, FixedSize, Read, ReadExt, Write};
 use commonware_cryptography::{
     Digest, PublicKey, Signer,
     certificate::{UnboundedCodec, Verifier, individual},
@@ -33,10 +34,7 @@ use commonware_cryptography_wots_c::{
     },
 };
 use commonware_parallel::Strategy;
-use commonware_utils::{
-    N3f1, max,
-    ordered::{BiMap, Map},
-};
+use commonware_utils::{N3f1, max, ordered::BiMap};
 use rand_core::CryptoRng;
 use std::marker::PhantomData;
 
@@ -75,61 +73,6 @@ impl<DW: Digest, DQ: Digest> Read for Checkpoint<DW, DQ> {
 impl<DW: Digest, DQ: Digest> FixedSize for Checkpoint<DW, DQ> {
     const SIZE: usize =
         WotsEpochCommitment::<DW>::SIZE + QuasiEpochCommitment::<DQ>::SIZE + DW::SIZE;
-}
-
-/// Fallback votes and the ordered keys authenticated by the checkpoint.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct FallbackProof<P: PublicKey, F: PublicKey> {
-    roster: BiMap<P, F>,
-    certificate: individual::Certificate<F::Signature>,
-}
-
-impl<P: PublicKey, F: PublicKey> FallbackProof<P, F> {
-    fn max_encode_size(participants: u32) -> usize {
-        Map::<P, F>::max_encode_size(participants as usize, F::SIZE)
-            + individual::Certificate::<F::Signature>::max_encode_size(participants)
-    }
-}
-
-impl<P: PublicKey, F: PublicKey> Write for FallbackProof<P, F> {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.roster.write(buf);
-        self.certificate.write(buf);
-    }
-}
-
-impl<P: PublicKey, F: PublicKey> EncodeSize for FallbackProof<P, F> {
-    fn encode_size(&self) -> usize {
-        self.roster.encode_size() + self.certificate.encode_size()
-    }
-}
-
-impl<P: PublicKey, F: PublicKey> Read for FallbackProof<P, F> {
-    type Cfg = usize;
-
-    fn read_cfg(buf: &mut impl Buf, max: &usize) -> Result<Self, Error> {
-        let roster = BiMap::read_cfg(buf, &((..=*max).into(), (), ()))?;
-        let certificate = individual::Certificate::read_cfg(buf, max)?;
-        Ok(Self {
-            roster,
-            certificate,
-        })
-    }
-}
-
-#[cfg(feature = "arbitrary")]
-impl<P: PublicKey, F: PublicKey> arbitrary::Arbitrary<'_> for FallbackProof<P, F>
-where
-    P: for<'a> arbitrary::Arbitrary<'a>,
-    F: for<'a> arbitrary::Arbitrary<'a>,
-    F::Signature: for<'a> arbitrary::Arbitrary<'a>,
-{
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        Ok(Self {
-            roster: u.arbitrary()?,
-            certificate: u.arbitrary()?,
-        })
-    }
 }
 
 type FullCertificate<V, EW, Q, EQ, S> = Certificate<
@@ -258,7 +201,7 @@ impl<
     /// Opens a trusted [Checkpoint] produced by [Prover::checkpoint].
     ///
     /// Returns `None` if the layouts are incompatible, the two commitments disagree on committee
-    /// size, or the committee size fails `Q::supports_committee`.
+    /// size, or the committee size fails `Q::supports_committee_for_slots`.
     pub fn new(
         base: &[u8],
         epoch: Epoch,
@@ -333,6 +276,8 @@ impl<
         let mut wots_batch = Vec::new();
         let mut quasi_indices = Vec::new();
         let mut quasi_batch = Vec::new();
+        let mut fallback_indices = Vec::new();
+        let mut fallback_batch = Vec::new();
 
         for (i, (subject, certificate)) in certificates.iter().enumerate() {
             let Some(route) = Route::new::<EW, EQ, _>(self.epoch, *subject) else {
@@ -357,7 +302,8 @@ impl<
                         proof.certificate.signers().len(),
                     ) =>
                 {
-                    valid[i] = self.verify_fallback(*subject, proof);
+                    fallback_indices.push(i);
+                    fallback_batch.push((*subject, proof));
                 }
                 _ => {}
             }
@@ -375,6 +321,14 @@ impl<
                 valid[index] = ok;
             }
         }
+        if !fallback_batch.is_empty() {
+            let results = strategy.map_collect_vec(&fallback_batch, |(subject, proof)| {
+                self.verify_fallback(*subject, proof)
+            });
+            for (index, ok) in fallback_indices.into_iter().zip(results) {
+                valid[index] = ok;
+            }
+        }
         valid
     }
 
@@ -382,7 +336,7 @@ impl<
         let wots = super::super::LightVerifier::<P, V, EW>::max_certificate_size(participants);
         let quasi = QuasiLightVerifier::<P, Q, EQ>::max_certificate_size(participants);
         let fallback = FallbackProof::<P, F>::max_encode_size(participants);
-        1 + max(wots, max(quasi, fallback))
+        1usize.saturating_add(max(wots, max(quasi, fallback)))
     }
 
     fn certificate_codec_config(&self) -> usize {
