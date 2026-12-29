@@ -55,6 +55,11 @@ const GRACE: Duration = Duration::from_micros(1);
 /// grace, so workers whose polls go on after a wake rarely pay for it.
 const EAGER: u32 = 64;
 
+/// Scans that wait a grace even if they meet nothing, after one whose grace no
+/// lone marked runnable outlasted. Its owner is then often in a poll that wakes
+/// another, and that wake would claim a worker if the thief had given up.
+const EXPECT: u32 = 8;
+
 /// A pool worker's run queue as the pool holds it: the shared end that the
 /// other workers steal through. The worker takes its [`queue::Owner`] when it
 /// starts.
@@ -251,14 +256,30 @@ impl Global {
 /// fraction of the time the move takes. A scan therefore gives the lone marked
 /// runnables it meets one [`GRACE`] together, however many owners queued them,
 /// and takes the first that outlasts it. That one belongs to a busy owner, and
-/// the next [`EAGER`] are taken at once.
+/// the next [`EAGER`] are taken at once. If none outlasts it, the next scans
+/// expect more of them ([`EXPECT`]).
 #[derive(Default)]
 pub struct Patience {
     /// Lone marked runnables left to take without a grace.
     eager: u32,
+    /// Scans left that wait a grace even if they meet nothing.
+    expect: u32,
     /// The victims whose lone marked runnable waits out the scan's grace. Empty
     /// between scans.
     waiting: Vec<(usize, Lone)>,
+}
+
+/// How one scan of the run queues ended, from [`Queues::steal`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Scan {
+    /// It moved a runnable into the thief's run queue.
+    Stole,
+    /// It took nothing after a grace. Each lone marked runnable it waited for
+    /// was gone, polled by its owner or taken by another thief, or it only
+    /// expected one.
+    Deferred,
+    /// It took nothing and waited for nothing.
+    Nothing,
 }
 
 /// Spin for [`GRACE`]. The queues are not read meanwhile, so their cache lines
@@ -316,10 +337,10 @@ impl Queues {
     }
 
     /// Scan every run queue but worker `index`'s once, from `start`, and steal
-    /// half of the first backlog found into `ready`. Returns whether a steal
-    /// moved any runnable. The caller holds a search count and supplies worker
-    /// `index`'s empty run queue, with `start` inside the pool. A pending claim
-    /// can leave insufficient room even in an empty destination.
+    /// half of the first backlog found into `ready`. The caller holds a search
+    /// count and supplies worker `index`'s empty run queue, with `start` inside
+    /// the pool. A pending claim can leave insufficient room even in an empty
+    /// destination.
     ///
     /// A lone runnable is taken only if its push marked it, and `patience`, the
     /// caller's own, may leave it to its owner first. From the first one left
@@ -335,12 +356,14 @@ impl Queues {
         start: usize,
         patience: &mut Patience,
         ready: &mut Ready,
-    ) -> bool {
+    ) -> Scan {
         let workers = self.locals.len();
         let victims = (0..workers)
             .map(|offset| (start + offset) % workers)
             .filter(|&victim| victim != index as usize);
 
+        // A steal, or a scan that waits for nothing, ends the expectation.
+        let expected = mem::take(&mut patience.expect);
         let mut backlog = None;
         for victim in victims {
             let queue = &self.locals[victim];
@@ -359,21 +382,32 @@ impl Queues {
                 }
             }
             if queue.steal(offer, ready) > 0 {
-                return true;
+                return Scan::Stole;
             }
         }
-        if patience.waiting.is_empty() {
-            return false;
-        }
+
+        let expect = if !patience.waiting.is_empty() {
+            EXPECT
+        } else if expected > 0 {
+            expected - 1
+        } else {
+            return Scan::Nothing;
+        };
 
         grace();
         for (victim, lone) in patience.waiting.drain(..) {
             if self.locals[victim].steal(Offer::Lone(lone), ready) > 0 {
                 patience.eager = EAGER;
-                return true;
+                return Scan::Stole;
             }
         }
-        backlog.is_some_and(|victim: usize| self.locals[victim].steal(Offer::Backlog, ready) > 0)
+        if let Some(victim) = backlog
+            && self.locals[victim].steal(Offer::Backlog, ready) > 0
+        {
+            return Scan::Stole;
+        }
+        patience.expect = expect;
+        Scan::Deferred
     }
 
     /// Whether the global queue's mirror is nonzero, or any run queue holds an
@@ -470,18 +504,18 @@ pub mod tests {
         }
 
         /// Scan once from worker zero, running `during` in each grace. Returns
-        /// whether the scan stole and the number of graces, and discards what
-        /// it took.
-        fn scan(&mut self, during: impl Fn() + 'static) -> (bool, usize) {
+        /// how the scan ended and the number of graces, and discards what it
+        /// took.
+        fn scan(&mut self, during: impl Fn() + 'static) -> (Scan, usize) {
             let graces = in_every_grace(during);
             let thief = self.owners.len() as u32;
-            let stole = self
+            let scan = self
                 .queues
                 .steal(thief, 0, &mut self.patience, &mut self.thief);
             clear_wake_hooks();
-            assert_eq!(stole, !self.thief.is_empty());
+            assert_eq!(scan == Scan::Stole, !self.thief.is_empty());
             self.thief.discard();
-            (stole, graces.get())
+            (scan, graces.get())
         }
 
         /// Runnables left with each owner.
@@ -519,27 +553,45 @@ pub mod tests {
     }
 
     /// A thief leaves a lone marked runnable whose owner replaces it during the
-    /// grace. One that outlasts it is taken, and so are the next [`EAGER`]
-    /// without a grace, after which the thief waits again.
+    /// grace, and waits as long in the next [`EXPECT`] scans even if they meet
+    /// nothing. A runnable that outlasts its grace is taken, and so are the
+    /// next [`EAGER`] without one, after which the thief waits again.
     #[test]
     fn test_patience_follows_the_owner() {
         let mut field = Field::new(1);
 
         // An empty queue gets no grace.
-        assert_eq!(field.scan(|| {}), (false, 0));
+        assert_eq!(field.scan(|| {}), (Scan::Nothing, 0));
 
         // The owner polls each runnable and wakes another meanwhile.
         field.push(0, 1);
         for _ in 0..2 {
             let owner = field.owners[0].clone();
-            assert_eq!(field.scan(move || replace(&owner)), (false, 1));
+            assert_eq!(field.scan(move || replace(&owner)), (Scan::Deferred, 1));
         }
 
+        // It is then expected to wake more for a while.
+        field.owners[0].borrow_mut().discard();
+        for _ in 0..EXPECT {
+            assert_eq!(field.scan(|| {}), (Scan::Deferred, 1));
+        }
+        assert_eq!(field.scan(|| {}), (Scan::Nothing, 0));
+
+        // A steal ends that sooner.
+        field.push(0, 1);
+        let owner = field.owners[0].clone();
+        assert_eq!(field.scan(move || replace(&owner)), (Scan::Deferred, 1));
+        field.push(0, 1);
+        assert_eq!(field.scan(|| {}), (Scan::Stole, 0));
+        field.owners[0].borrow_mut().discard();
+        assert_eq!(field.scan(|| {}), (Scan::Nothing, 0));
+
         // A busy owner leaves its runnable queued.
+        field.push(0, 1);
         let mut waits = Vec::new();
         for scan in 0..EAGER + 2 {
-            let (stole, graces) = field.scan(|| {});
-            assert!(stole);
+            let (ended, graces) = field.scan(|| {});
+            assert_eq!(ended, Scan::Stole);
             if graces > 0 {
                 waits.push(scan);
             }
@@ -556,7 +608,7 @@ pub mod tests {
         let mut field = Field::new(3);
         field.push(0, 2);
         field.push(1, 1);
-        assert_eq!(field.scan(|| {}), (true, 0));
+        assert_eq!(field.scan(|| {}), (Scan::Stole, 0));
         assert_eq!(field.left(), [1, 1, 0]);
 
         // Worker one's backlog comes between two lone runnables, and only
@@ -564,16 +616,16 @@ pub mod tests {
         field.push(1, 1);
         field.push(2, 1);
         let owner = field.owners[0].clone();
-        assert_eq!(field.scan(move || replace(&owner)), (true, 1));
+        assert_eq!(field.scan(move || replace(&owner)), (Scan::Stole, 1));
         assert_eq!(field.left(), [1, 2, 0]);
 
         // With worker two's gone, the backlog is what is left to take. It says
         // nothing about its owner, so the next lone runnable waits as well.
         field.patience = Patience::default();
         let owner = field.owners[0].clone();
-        assert_eq!(field.scan(move || replace(&owner)), (true, 1));
+        assert_eq!(field.scan(move || replace(&owner)), (Scan::Stole, 1));
         assert_eq!(field.left(), [1, 1, 0]);
-        assert_eq!(field.scan(|| {}), (true, 1));
+        assert_eq!(field.scan(|| {}), (Scan::Stole, 1));
         assert_eq!(field.left(), [0, 1, 0]);
     }
 }

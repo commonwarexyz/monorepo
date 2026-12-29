@@ -86,6 +86,13 @@
 //! pushes there often come in streams, and a peer that is already up spares the
 //! next push its wake.
 //!
+//! A search whose grace ends with nothing to take ([`Scan::Deferred`]) is
+//! followed by another without a park between them. The owners it watched are
+//! likely to queue more, and with its count returned each of their wakes would
+//! claim a worker. The searcher checks the global queue in between, since a
+//! push there wakes no unpublished worker. After [`LOOKS`] such searches it
+//! serves its own ring, mailbox and timers before the next, count still held.
+//!
 //! A parking worker publishes its idle bit, returns its count without handing
 //! it on, fences, and looks once more. A global runnable sends it back to work.
 //! That look stops before the run queues, so a worker that returned the last
@@ -173,7 +180,7 @@
 //! soft. Workers that check at once can all pass it, and wakes reserve counts
 //! without this cap, so the search count can exceed half the worker count.
 
-use super::queues::{Patience, Queues, Ready};
+use super::queues::{Patience, Queues, Ready, Scan};
 use crate::iouring::engine::park::Unparker;
 use std::{mem, thread, time::Duration};
 
@@ -532,6 +539,9 @@ pub struct Searcher<'a> {
     /// least [`REST`], for the count of the claim that ended it (see
     /// [`Self::waited`]). Cleared when a count is returned.
     look: bool,
+    /// Whether the last search failed after a grace ([`Scan::Deferred`]), so
+    /// another follows before the worker publishes.
+    deferred: bool,
     /// State of the xorshift generator that picks where each search starts.
     rng: u32,
     /// Whether this worker's searches leave lone runnables to their owners
@@ -553,6 +563,7 @@ impl<'a> Searcher<'a> {
             published: false,
             searching: false,
             look: false,
+            deferred: false,
             // Zero is the generator's fixed point.
             rng: index + 1,
             patience: Patience::default(),
@@ -569,6 +580,7 @@ impl<'a> Searcher<'a> {
     #[must_use]
     pub fn search(&mut self, ready: &mut Ready) -> bool {
         let workers = self.idle.workers();
+        self.deferred = false;
 
         // A one-worker pool has no run queue to steal from, and a worker
         // without a count needs one, under the cap, before it searches.
@@ -585,11 +597,12 @@ impl<'a> Searcher<'a> {
         // Scan the other run queues from `start` and steal from the first
         // backlog found.
         let start = self.rng as usize % workers;
-        let stole = self
+        let scan = self
             .queues
             .steal(self.index, start, &mut self.patience, ready);
-        self.look |= stole;
-        stole
+        self.deferred = scan == Scan::Deferred;
+        self.look |= scan == Scan::Stole;
+        scan == Scan::Stole
     }
 
     /// Take a search count unless the total is already at least half the
@@ -773,8 +786,10 @@ impl<'a> Searcher<'a> {
     }
 
     /// Publish the worker idle and look once more, searching again whenever
-    /// the look asks it to. Requires this worker's empty run queue and no live
-    /// publication, as [`Self::prepare_park`] does.
+    /// the look asks it to. A search that failed only after a grace, the one
+    /// before this call included, is made again without publishing. Requires
+    /// this worker's empty run queue and no live publication, as
+    /// [`Self::prepare_park`] does.
     ///
     /// [`Park::Run`] leaves the worker unpublished with work observed or
     /// stolen, and possibly a held count. [`Park::Wait`] leaves it published
@@ -787,17 +802,28 @@ impl<'a> Searcher<'a> {
         // A search that finds nothing keeps its count, and the next publication
         // returns it. Another worker can pop or claim the backlog between the
         // look and the steal, so a failed scan must publish and look again.
-        // Concurrent progress can require more than one retry. Each retry
-        // follows a publication that no wake claimed, so only the last
-        // publication of a call can bring a claim's notification.
+        // Concurrent progress can require more than one retry. No retry follows
+        // a publication that a wake claimed, so only the last publication of a
+        // call can bring a claim's notification.
         for _ in 0..LOOKS {
-            match self.prepare_park(ready) {
-                Park::Search => {
-                    if self.search(ready) {
-                        return Park::Run;
-                    }
-                }
-                park => return park,
+            // After a grace, the owners are likely to queue more lone
+            // runnables. A publication would return the count, so their next
+            // wakes would claim a parked peer, or this worker. Search again
+            // instead, unless a push went into the global queue, which wakes
+            // no unpublished worker.
+            let park = if !self.deferred {
+                self.prepare_park(ready)
+            } else if self.queues.global().is_empty() {
+                Park::Search
+            } else {
+                Park::Run
+            };
+            if park != Park::Search {
+                return park;
+            }
+
+            if self.search(ready) {
+                return Park::Run;
             }
         }
 
@@ -821,12 +847,10 @@ impl<'a> Searcher<'a> {
     /// likely find nothing, and its wake would delay the poll of what this push
     /// queued.
     ///
-    /// A wait that no claim ended brings no count for this to apply to. Before
-    /// the worker returns another, it steals, which looks anyway, or parks,
-    /// which clears what this recorded.
+    /// A wait that no claim ended brings no count for this to apply to.
     #[inline]
     pub fn waited(&mut self, waited: Duration) {
-        self.look = waited >= REST;
+        self.look = self.searching && waited >= REST;
     }
 
     /// Clear the worker's idle bit, ending its publication. Returns whether a
@@ -1080,65 +1104,90 @@ pub mod tests {
         second_task.clear();
     }
 
+    /// Queue a new task's runnable alone with `part`, marked, as an in-poll
+    /// wake does, without a kick.
+    fn queue_lone(part: &Part, set: &Tasks) -> Task {
+        let (task, runnable) = task(set);
+        assert!(matches!(
+            part.borrow_mut().1.push_marked(runnable),
+            Push::Pushed(1)
+        ));
+        task
+    }
+
     /// A thief whose owner replaces its lone marked runnable during every grace
-    /// stops looking after [`LOOKS`] failed searches. It stays unpublished and
-    /// keeps its count, so it can serve its own work and search again, and the
-    /// parked peer is left alone.
+    /// searches again without publishing, so no wake can claim it and its count
+    /// keeps the parked peer asleep. It stops after [`LOOKS`] failed searches,
+    /// count still held, to serve its own work, or once the global queue has
+    /// some. Without a count of its own it publishes as usual.
     #[test]
     fn test_look_stops_after_lone_runnables_keep_moving() {
-        let pool = pool(3);
-        let set = Tasks::new(3);
-        let (mut zero, mut two) = (ready(&pool, 0), ready(&pool, 2));
-        let one = Rc::new(RefCell::new(ready(&pool, 1)));
-        let (mut thief, mut parked) = (Searcher::new(&pool, 0), Searcher::new(&pool, 2));
-        assert_eq!(parked.prepare_park(&two), Park::Wait);
-
-        // Worker one polls its lone runnable and wakes another, marked.
-        let tasks = Rc::new(RefCell::new(Vec::new()));
-        let replace = {
-            let (one, tasks) = (one.clone(), tasks.clone());
-            move || {
-                if let Some(runnable) = one.borrow_mut().pop() {
-                    runnable.discard();
-                }
-                let (task, runnable) = task(&set);
-                tasks.borrow_mut().push(task);
-                assert!(matches!(
-                    one.borrow_mut().push_marked(runnable),
-                    Push::Pushed(1)
-                ));
-            }
-        };
-        replace();
-
-        // It does so during every grace.
-        fn every(graces: Rc<Cell<usize>>, replace: Rc<dyn Fn()>) {
-            on_wake_point(WakePoint::Grace, move || {
-                graces.set(graces.get() + 1);
-                replace();
-                every(graces, replace);
-            });
+        let (pool, parts) = leaked(3);
+        let set = Tasks::new(1);
+        {
+            let (parked, ready, _) = &mut *parts[2].borrow_mut();
+            assert_eq!(parked.prepare_park(ready), Park::Wait);
         }
-        let graces = Rc::new(Cell::new(0));
-        every(graces.clone(), Rc::new(replace));
+
+        // During every grace, worker one polls its lone runnable and wakes
+        // another. The global queue gets one during the first of the second
+        // look.
+        let mut tasks = vec![queue_lone(&parts[1], &set)];
+        let (pushed, runnable) = task(&set);
+        tasks.push(pushed);
+        let global = Cell::new(Some(runnable));
+        let graces = in_every_grace({
+            let part = parts[1].clone();
+            let seen = Cell::new(0);
+            move || {
+                let ready = &mut part.borrow_mut().1;
+                let runnable = ready.pop().unwrap();
+                assert!(matches!(ready.push_marked(runnable), Push::Pushed(1)));
+
+                seen.set(seen.get() + 1);
+                if seen.get() == LOOKS + 2 {
+                    assert!(pool.push(global.take().unwrap()).is_ok());
+                }
+            }
+        });
+
+        // A publication that saw the runnable would reach this hook.
+        let published = Rc::new(Cell::new(false));
+        on_wake_point(WakePoint::BeforeParkSearch, {
+            let published = published.clone();
+            move || published.set(true)
+        });
 
         // The first search and each of the look's leave the runnable.
-        assert!(!thief.search(&mut zero));
-        assert_eq!(thief.publish_and_look(&mut zero), Park::Search);
+        let (thief, ready, _) = &mut *parts[0].borrow_mut();
+        assert!(!thief.search(ready));
+        assert_eq!(thief.publish_and_look(ready), Park::Search);
         assert_eq!(graces.get(), LOOKS + 1);
+        assert!(!published.get());
         assert!(!pool.idle().is_idle(0));
         assert_eq!(pool.idle().search_count(), 1);
-        assert!(!notified(&pool, 2));
+        assert!(!notified(pool, 2));
 
+        // The push ends the second look after its first grace.
+        assert_eq!(thief.publish_and_look(ready), Park::Run);
+        assert_eq!(graces.get(), LOOKS + 2);
+        assert!(thief.searching);
         thief.leave_search();
+        pool.pop().unwrap().discard();
+
+        // Both peers now hold counts, so the cap refuses the thief's search.
+        let (parked, last, _) = &mut *parts[2].borrow_mut();
         parked.finish_park();
+        let (owner, one, _) = &mut *parts[1].borrow_mut();
+        assert!(owner.begin());
+        assert!(!thief.search(ready));
+        assert_eq!(thief.publish_and_look(ready), Park::Wait);
+        thief.finish_park();
+
+        clear_wake_hooks();
+        owner.leave_search();
         parked.leave_search();
-        let tasks = mem::take(&mut *tasks.borrow_mut());
-        release(
-            &pool,
-            &mut [&mut zero, &mut one.borrow_mut(), &mut two],
-            tasks,
-        );
+        release(pool, &mut [ready, one, last], tasks);
     }
 
     /// The last return after a steal wakes a parked worker for a backlog the
