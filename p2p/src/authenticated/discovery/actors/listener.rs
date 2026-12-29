@@ -426,6 +426,27 @@ mod tests {
     }
 
     #[test_traced("DEBUG")]
+    fn rate_limits_ip() {
+        let metrics = dial_listener(
+            true,
+            Quota::per_hour(NZU32!(1)),
+            Quota::per_hour(NZU32!(100)),
+        );
+        assert!(
+            metrics.contains("listener_handshakes_blocked_total 0"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("listener_handshake_ip_rate_limited_total 1"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("listener_handshake_subnet_rate_limited_total 0"),
+            "{metrics}"
+        );
+    }
+
+    #[test_traced("DEBUG")]
     fn rate_limits_subnet() {
         let metrics = dial_listener(
             true,
