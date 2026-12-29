@@ -27,7 +27,9 @@
 //! restart, database-adapter, torn-crash, clogged and multi-epoch targets also assert
 //! post-GST liveness (I16) over all four correct nodes, and the state-sync
 //! target over its three serving nodes and over its joiner when the joiner's
-//! sync finished before GST, whenever periodic pruning is disabled and any
+//! sync finished before GST or, in half of the runs, when the run stops every
+//! proposal at GST until the joiner has synced to that fixed tip, whenever
+//! periodic pruning is disabled and any
 //! clogs and slow links heal at GST. With pruning enabled and no clog or slow
 //! link armed, they assert it over the nodes that never crash when at most one
 //! identity restarts or joins late, and stay safety-only otherwise; the rollback

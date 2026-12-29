@@ -4,7 +4,9 @@
 //! batches it is given: all mutable state lives in the batches, so clones
 //! invoked concurrently agree. It commits to its execution result in the block
 //! it proposes and rejects a block whose committed state disagrees with the
-//! result of executing it.
+//! result of executing it. While a run pauses proposals ([`ProposalPause`]),
+//! it declines every proposal, also one it began building before the pause;
+//! what it builds and how it judges a block do not change.
 //!
 //! The faulty application deviates only where the `Application` trait permits:
 //! it may reject a candidate, delay a candidate's result past the view's
@@ -46,7 +48,7 @@ use commonware_runtime::{BufMut, Clock as _};
 use commonware_utils::FuzzRng;
 use futures::StreamExt;
 use rand::RngExt as _;
-use std::{fmt, marker::PhantomData, sync::Arc, time::Duration};
+use std::{cell::Cell, fmt, marker::PhantomData, sync::Arc, time::Duration};
 
 /// The state transition the correct application applies.
 const CORRECT_BUMP: u64 = 1;
@@ -202,6 +204,39 @@ impl<M: Marshal> Block<M> {
     }
 }
 
+thread_local! {
+    // Thread-local as the size plan: the deterministic runtime runs every task
+    // of a run, and so every correct application, on the thread that started
+    // it.
+    static PROPOSALS_PAUSED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While it lives, every correct application on this thread declines to
+/// propose, also a proposal it began building before the pause started, so
+/// no block proposed from then on is finalized. When it drops, also when the
+/// run unwinds, proposals are paused again only if they were before it
+/// started. Verification and finalization are unchanged.
+#[must_use = "proposals resume when the pause drops"]
+pub(super) struct ProposalPause {
+    /// Whether proposals were paused before this pause started.
+    previous: bool,
+}
+
+impl ProposalPause {
+    /// Pauses every correct application's proposals on this thread.
+    pub(super) fn start() -> Self {
+        Self {
+            previous: PROPOSALS_PAUSED.replace(true),
+        }
+    }
+}
+
+impl Drop for ProposalPause {
+    fn drop(&mut self) {
+        PROPOSALS_PAUSED.set(self.previous);
+    }
+}
+
 /// The application every correct node and the compromised identity's primary
 /// half runs, identically configured.
 pub(super) struct CorrectApp<B: Backend, M: Marshal> {
@@ -290,6 +325,9 @@ impl<B: Backend, M: Marshal> Application<Runtime> for CorrectApp<B, M> {
         batches: Batches<B>,
         _input: Input<Self::Input, Self::Provider>,
     ) -> Result<Option<Proposed<Self, Runtime>>, ExecutionError> {
+        if PROPOSALS_PAUSED.get() {
+            return Ok(None);
+        }
         let mut ancestry = Box::pin(ancestry);
         let Some(parent) = ancestry.next().await else {
             return Ok(None);
@@ -309,6 +347,11 @@ impl<B: Backend, M: Marshal> Application<Runtime> for CorrectApp<B, M> {
             batches,
         )
         .await?;
+        // A pause that started while this proposal was being built declines it
+        // too.
+        if PROPOSALS_PAUSED.get() {
+            return Ok(None);
+        }
         let commitment = B::commitment(&merkleized);
         let block = Block::committing(context.1, parent.inner().digest(), height, commitment);
         Ok(Some(Proposed { block, merkleized }))
@@ -685,6 +728,7 @@ impl<B: Backend, M: Marshal> Application<Runtime> for FaultyApp<B, M> {
     test,
     any(
         feature = "stateful-cert-mock-restarts",
+        feature = "stateful-cert-mock-state-sync",
         feature = "stateful-cert-mock-twins"
     )
 ))]
@@ -703,6 +747,12 @@ mod tests {
     use commonware_glue::stateful::db::{DatabaseSet as _, Single};
     use commonware_runtime::{
         Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    };
+    use futures::Stream;
+    use std::{
+        pin::Pin,
+        sync::atomic::{AtomicBool, Ordering},
+        task::{Context as TaskContext, Poll},
     };
 
     /// The abstention delay of an engine on the default timers.
@@ -900,6 +950,188 @@ mod tests {
                 assert_eq!(obs_none.prepared_handoffs(), 1);
                 assert_eq!(built_none.block, proposed.block);
             }
+        });
+    }
+
+    /// An ancestry whose only block, `parent`, is held back until `open` is
+    /// set, so a proposal built on it stays in flight until then. It never
+    /// wakes its reader: a test polls the proposal by hand.
+    #[derive(Clone)]
+    struct Held {
+        open: Arc<AtomicBool>,
+        parent: Option<Digested<Block<Standard>>>,
+    }
+
+    impl Stream for Held {
+        type Item = Digested<Block<Standard>>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+        ) -> Poll<Option<Self::Item>> {
+            if !self.open.load(Ordering::Relaxed) {
+                return Poll::Pending;
+            }
+            Poll::Ready(self.parent.take())
+        }
+    }
+
+    impl Ancestry<Block<Standard>> for Held {
+        fn peek(&self) -> Option<&Digested<Block<Standard>>> {
+            None
+        }
+    }
+
+    /// While a pause lives, the correct application declines every proposal,
+    /// also one already in flight when the pause starts, and every early
+    /// handoff, and a block it built still verifies. A nested pause that drops
+    /// keeps proposals paused; once the last pause drops, also by unwinding,
+    /// it builds what it built before.
+    #[test]
+    fn a_pause_declines_proposals_and_keeps_verification() {
+        deterministic::Runner::default().start(|context| async move {
+            let runtime = |name: &'static str| {
+                storage_io::passthrough(YieldingSyncContext::new(context.child(name), 0))
+            };
+            let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+            let set = Single::<<Any as Backend>::Db>::init(
+                runtime("db"),
+                Any::config("app-pause-unit", page_cache),
+                None,
+            )
+            .await;
+            let readers = set.readers();
+
+            let leader = ed25519::PrivateKey::from_seed(1).public_key();
+            let genesis = Block::<Standard>::genesis(leader.clone(), Any::initial());
+            let parent = Digested::precomputed(genesis.clone(), genesis.digest());
+            let ctx = Context {
+                round: Round::new(Epoch::zero(), View::new(1)),
+                leader,
+                parent: (View::zero(), parent.digest()),
+            };
+            let input = || Input {
+                upstream: (),
+                provider: (),
+            };
+            let new_batch = || Single::<<Any as Backend>::Db>::new_batches(&readers);
+            let mut app = CorrectApp::<Any, Standard>::new(
+                genesis.clone(),
+                EngineObservations::new(),
+                Handoff::Wait,
+                true,
+            );
+            let proposed = app
+                .propose(
+                    (runtime("unpaused"), ctx.clone()),
+                    ancestry::from_iter([parent.clone()]),
+                    new_batch().await.expect("open"),
+                    input(),
+                )
+                .await
+                .expect("propose succeeds")
+                .expect("propose builds block");
+
+            let pause = ProposalPause::start();
+            assert!(
+                app.propose(
+                    (runtime("paused"), ctx.clone()),
+                    ancestry::from_iter([parent.clone()]),
+                    new_batch().await.expect("open"),
+                    input(),
+                )
+                .await
+                .expect("propose succeeds")
+                .is_none()
+            );
+            for decision in [Handoff::Stage(()), Handoff::Vote(())] {
+                let obs = EngineObservations::new();
+                let mut early =
+                    CorrectApp::<Any, Standard>::new(genesis.clone(), obs.clone(), decision, true);
+                let out = early
+                    .prepare(
+                        (runtime("paused_prepare"), ctx.clone()),
+                        ancestry::from_iter([parent.clone()]),
+                        new_batch().await.expect("open"),
+                        input(),
+                    )
+                    .await
+                    .expect("prepare succeeds");
+                assert!(out.is_wait());
+                assert_eq!(obs.prepared_handoffs(), 0);
+            }
+            let block = Digested::precomputed(proposed.block.clone(), proposed.block.digest());
+            for finality in [Finality::Candidate, Finality::Finalized] {
+                assert!(
+                    app.process(
+                        (runtime("paused_process"), ctx.clone()),
+                        ancestry::from_iter([block.clone(), parent.clone()]),
+                        new_batch().await.expect("open"),
+                        finality,
+                    )
+                    .await
+                    .expect("process succeeds")
+                    .is_some()
+                );
+            }
+            drop(ProposalPause::start());
+            assert!(
+                app.propose(
+                    (runtime("nested"), ctx.clone()),
+                    ancestry::from_iter([parent.clone()]),
+                    new_batch().await.expect("open"),
+                    input(),
+                )
+                .await
+                .expect("propose succeeds")
+                .is_none()
+            );
+            drop(pause);
+            let resumed = app
+                .propose(
+                    (runtime("resumed"), ctx.clone()),
+                    ancestry::from_iter([parent.clone()]),
+                    new_batch().await.expect("open"),
+                    input(),
+                )
+                .await
+                .expect("propose succeeds")
+                .expect("propose builds block");
+            assert_eq!(resumed.block, proposed.block);
+
+            let open = Arc::new(AtomicBool::new(false));
+            let batches = new_batch().await.expect("open");
+            let mut in_flight = Box::pin(app.propose(
+                (runtime("in_flight"), ctx.clone()),
+                Held {
+                    open: open.clone(),
+                    parent: Some(parent.clone()),
+                },
+                batches,
+                input(),
+            ));
+            assert!(futures::poll!(in_flight.as_mut()).is_pending());
+            let pause = ProposalPause::start();
+            open.store(true, Ordering::Relaxed);
+            assert!(in_flight.await.expect("propose succeeds").is_none());
+            drop(pause);
+
+            let unwound = std::panic::catch_unwind(|| {
+                let _pause = ProposalPause::start();
+                panic!("unwinds with the pause held");
+            });
+            assert!(unwound.is_err());
+            let unwound = app
+                .propose(
+                    (runtime("unwound"), ctx.clone()),
+                    ancestry::from_iter([parent.clone()]),
+                    new_batch().await.expect("open"),
+                    input(),
+                )
+                .await
+                .expect("propose succeeds")
+                .expect("propose builds block");
+            assert_eq!(unwound.block, proposed.block);
         });
     }
 }

@@ -22,9 +22,15 @@
 //! runtime starts, as the identities that can fall behind the prune floor:
 //! - unpruned runs assert it over the three serving nodes, and over the
 //!   joiner when its sync finished before GST. A joiner still syncing at GST
-//!   is waited for but judged only by the safety invariants: the target
-//!   bounds neither its block rate nor how long a serving node takes to serve
-//!   a fetch, so no sync settings guarantee the joiner catches up;
+//!   is held to a fixed tip in the runs that draw one ([`draw_fixed_tip`]):
+//!   no node proposes from GST on, the joiner must finish its sync and hold
+//!   the state of the tip within the state-sync allowance, and once it has,
+//!   proposals resume and every node must apply a height above the tip within
+//!   the post-GST window. Under a
+//!   moving tip such a joiner is waited for but judged only by the safety
+//!   invariants: the target bounds neither its block rate nor how long a
+//!   serving node takes to serve a fetch, so no sync settings guarantee the
+//!   joiner catches up;
 //! - pruned runs whose restarts take down no serving node assert it over the
 //!   three serving nodes, which never crash and hold a quorum, and wait for
 //!   the joiner without watching it;
@@ -34,11 +40,14 @@
 
 use super::{
     JOINER_CRASH_STEP, NUM_IDENTITIES,
+    app::ProposalPause,
     backend::Any,
     input::{PruneControls, StatefulStateSyncFuzzInput},
     invariants::{self, EngineObservations},
     knobs::{ClusterSettings, NodeSettings},
-    liveness::{self, HealMode, HealNetwork, LivenessSkip, Phase, TargetPolicy, Watch},
+    liveness::{
+        self, Heal, HealMode, HealNetwork, LivenessSkip, Phase, TargetPolicy, WaitResult, Watch,
+    },
     marshal::Standard,
     runner::{self, CorrectEngine, NodeConfig, RestartEvent, RunReport},
     stack::{PipelineConfig, SYNC_CONFIG},
@@ -64,13 +73,27 @@ const TARGET: &str = "glue-stateful-state-sync";
 /// The engine index of the late joiner.
 const JOINER: usize = NUM_IDENTITIES as usize - 1;
 
+/// The share of the tapes whose run holds a joiner still syncing at GST to a
+/// fixed tip ([`draw_fixed_tip`]).
+const FIXED_TIP_SHARE: f64 = 0.5;
+
+/// How often a run that holds its joiner to a fixed tip reads the joiner's
+/// [`TipState`]: each read encodes every metric of the run.
+const SYNC_POLL: Duration = Duration::from_millis(100);
+
+/// Prefix of the I16 failure of a joiner held to a fixed tip that did not
+/// finish its sync and hold the state of the tip in time.
+const FIXED_TIP_UNSYNCED: &str =
+    "I16 violated: glue: state-sync joiner did not finish its sync to a fixed tip";
+
 /// libFuzzer entry point.
 pub fn fuzz_stateful_cert_mock_state_sync(input: StatefulStateSyncFuzzInput) {
     let raw_bytes = input.raw_bytes.clone();
     let controls = format!(
-        "{input:?} {} {}",
+        "{input:?} {} {} fixed_tip={}",
         input.pipeline(),
-        ClusterSettings::draw(&raw_bytes)
+        ClusterSettings::draw(&raw_bytes),
+        draw_fixed_tip(&raw_bytes)
     );
     runner::report_input(&controls, &raw_bytes, || run_stateful_state_sync(input));
 }
@@ -138,6 +161,7 @@ fn execute_with_schedule(
         joiner,
         events,
         restarted,
+        fixed_tip: draw_fixed_tip(&input.raw_bytes),
     };
     trace_oracle::run_with_oracle(|trace| {
         deterministic::Runner::new(config).start(|context| {
@@ -148,12 +172,27 @@ fn execute_with_schedule(
     })
 }
 
-/// The joiner crash and the restart schedule of a run, and the identities
-/// they take down, the joiner included.
+/// Whether the run of `tape` holds a joiner still syncing at GST to a fixed
+/// tip: in [`FIXED_TIP_SHARE`] of the tapes, from a stream of the tape's own
+/// ([`tags::STATE_SYNC_FIXED_TIP_TAG`]), so no input field and no other draw
+/// moves. It decides nothing on a pruned run, on a safety-only run, or when
+/// the joiner's sync finished before GST.
+fn draw_fixed_tip(tape: &[u8]) -> bool {
+    #[cfg(test)]
+    if let Some(forced) = plant::forced_fixed_tip() {
+        return forced;
+    }
+    tags::tagged(tape, tags::STATE_SYNC_FIXED_TIP_TAG).random_bool(FIXED_TIP_SHARE)
+}
+
+/// The joiner crash and the restart schedule of a run, the identities they
+/// take down, the joiner included, and whether a joiner still syncing at GST
+/// is held to a fixed tip ([`draw_fixed_tip`]).
 struct Schedule {
     joiner: Option<(u8, Duration)>,
     events: Vec<RestartEvent>,
     restarted: BTreeSet<usize>,
+    fixed_tip: bool,
 }
 
 /// Every node's configuration, the serving nodes' and at [`JOINER`] the
@@ -243,6 +282,13 @@ async fn run(
         lead_in.abort();
     }
 
+    #[cfg(test)]
+    let cut = plant::cut_joiner();
+    #[cfg(test)]
+    if matches!(cut, Some(plant::Cut::UntilGst | plant::Cut::Always)) {
+        plant::set_joiner_links(&cluster.oracle, &cluster.participants, false).await;
+    }
+
     // Phase 1 (Fault phase): start the late joiner, run any joiner crash, and
     // run the general restart schedule over every node.
     correct.push(
@@ -259,6 +305,7 @@ async fn run(
         joiner,
         events,
         restarted,
+        fixed_tip,
     } = schedule;
     runner::note_restarts(format!("joiner crash {joiner:?}, events {events:?}"));
     if let Some((steps, downtime)) = joiner {
@@ -280,10 +327,16 @@ async fn run(
     // records before its drain. A pruned run waits for the joiner without
     // watching it, whatever its sync state.
     let gst = context.current();
+    #[cfg(test)]
+    let fetches_at_gst =
+        (cut == Some(plant::Cut::AfterFirstFetch)).then(|| plant::fetches(&context));
     let prune_enabled = input.prune.is_some();
     let judge_sync = mode == HealMode::Progress && !prune_enabled;
     let synced_at_gst =
         judge_sync && joiner_synced(observations[JOINER].start_syncs(), &context.encode());
+    // A joiner still syncing at GST is held to a fixed tip on a run that draws
+    // one: no node proposes until the joiner has finished its sync.
+    let pause = (judge_sync && !synced_at_gst && fixed_tip).then(ProposalPause::start);
     let mut heal = liveness::end_fault_phase(
         &context,
         HealNetwork {
@@ -300,29 +353,71 @@ async fn run(
     )
     .await;
     assert_eq!(heal.at, gst, "the joiner's sync state is read at GST");
+    #[cfg(test)]
+    match cut {
+        Some(plant::Cut::UntilGst) => {
+            plant::set_joiner_links(&cluster.oracle, &cluster.participants, true).await;
+        }
+        Some(plant::Cut::AfterFirstFetch) => {
+            plant::stall_at_first_fetch(
+                &context,
+                &observations[JOINER],
+                fetches_at_gst,
+                &cluster.oracle,
+                &cluster.participants,
+            )
+            .await;
+        }
+        Some(plant::Cut::Always) | None => {}
+    }
     heal.mark_restarted(&restarted, mode, prune_enabled);
     if judge_sync {
         for watch in heal.watches.iter_mut().filter(|watch| watch.node == JOINER) {
-            *watch = joiner_watch(*watch, synced_at_gst);
+            *watch = joiner_watch(*watch, synced_at_gst || pause.is_some());
         }
     }
     let phase = Phase {
         failure: liveness::NO_PROGRESS_AFTER_GST,
-        name: "state-sync-post-gst",
+        name: if pause.is_some() {
+            "state-sync-fixed-tip"
+        } else {
+            "state-sync-post-gst"
+        },
         since: heal.at,
         window,
         mode,
     };
-    let wait = liveness::wait_post_gst(
-        &context,
-        &phase,
-        &heal,
-        &observations,
-        usize::from(input.required_heights),
-        View::zero(),
-        || format!(" {pipeline}"),
-    )
-    .await;
+    let required = usize::from(input.required_heights);
+    let extra = || format!(" {pipeline}");
+    let wait = match pause {
+        Some(pause) => {
+            let bound = settings
+                .window_scale()
+                .scale_window(liveness::state_sync_extra_window());
+            fixed_tip_wait(
+                &context,
+                &phase,
+                &mut heal,
+                &observations,
+                required,
+                (pause, bound),
+                extra,
+            )
+            .await
+        }
+        None => {
+            liveness::wait_post_gst(
+                &context,
+                &phase,
+                &heal,
+                &observations,
+                required,
+                View::zero(),
+                extra,
+            )
+            .await
+        }
+    };
 
     trace_oracle::check(&trace);
     invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
@@ -331,12 +426,141 @@ async fn run(
     runner::build_report::<Any, Standard>(TARGET, pipeline, outcome, liveness, counts)
 }
 
-/// How Phase 2 holds the joiner's `watch`: watched as any other node when its
-/// current start had finished startup state sync or recovery at GST, and
-/// otherwise waited for but not watched.
-fn joiner_watch(watch: Watch, synced: bool) -> Watch {
+/// Phase 2 of a run that holds a joiner still syncing at GST to a fixed tip,
+/// with every proposal paused since GST (`pause`, with the joiner's `bound`):
+/// within `bound` of GST (`phase.since`) the joiner must finish its sync and
+/// hold the state of the tip ([`TipState::reached`]). The tip is read anew at
+/// every check, so a block proposed before GST that finalizes after it raises
+/// the tip the joiner must reach, until such blocks settle. Proposals then
+/// resume, and every node of `heal`, the joiner watched as the others, must
+/// apply a height above the tip, and `required` heights, before the end of the
+/// phase's window ([`liveness::wait_post_gst`]). A joiner that misses `bound`
+/// ends the wait with [`WaitResult::Stalled`] and [`FIXED_TIP_UNSYNCED`], so
+/// the caller runs the end-of-run safety checks first. The joiner's state is
+/// read every [`SYNC_POLL`] and once more at `bound`.
+async fn fixed_tip_wait(
+    context: &deterministic::Context,
+    phase: &Phase<'_>,
+    heal: &mut Heal,
+    observations: &[EngineObservations],
+    required: usize,
+    (pause, bound): (ProposalPause, Duration),
+    extra: impl FnOnce() -> String,
+) -> WaitResult {
+    let remaining = (phase.since + bound)
+        .duration_since(context.current())
+        .unwrap_or(Duration::ZERO);
+    let read = || TipState::read(observations, &context.encode());
+    let mut next_read = context.current();
+    let mut polled = None;
+    let reached = runner::wait_for_progress(context, remaining, || {
+        if context.current() < next_read {
+            return false;
+        }
+        next_read = context.current() + SYNC_POLL;
+        let state = read();
+        polled = Some(state);
+        state.reached()
+    })
+    .await;
+    let state = match polled {
+        Some(state) if reached => state,
+        _ => read(),
+    };
+    let elapsed = context
+        .current()
+        .duration_since(phase.since)
+        .unwrap_or(Duration::ZERO);
+    let TipState { synced, held, tip } = state;
+    if std::env::var_os(runner::REPORT_ENV).is_some() {
+        eprintln!(
+            "[{TARGET}] fixed tip at height {tip}: joiner reached={} synced={synced} \
+             held={held} after {}ms of {}ms",
+            state.reached(),
+            elapsed.as_millis(),
+            bound.as_millis()
+        );
+    }
+    if !state.reached() {
+        return WaitResult::Stalled(format!(
+            "{FIXED_TIP_UNSYNCED} within {bound:?}: tip={tip} joiner={{synced={synced} \
+             held={held} max_applied={}}}{}",
+            observations[JOINER].max_applied(),
+            extra()
+        ));
+    }
+    drop(pause);
+    heal.target = heal.target.max(tip + 1);
+    for watch in &mut heal.watches {
+        watch.target = heal.target;
+    }
+    liveness::wait_post_gst(
+        context,
+        phase,
+        heal,
+        observations,
+        required,
+        View::zero(),
+        extra,
+    )
+    .await
+}
+
+/// The joiner against the tip of a run that holds it to a fixed tip, at one
+/// instant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TipState {
+    /// Whether the joiner's sync has finished ([`joiner_synced`]).
+    synced: bool,
+    /// The height through which the joiner holds state ([`held()`]).
+    held: u64,
+    /// The serving tip: the highest height through which a serving node
+    /// holds state ([`held()`]). Neither a height the joiner applied nor one a
+    /// serving node lost in a crash counts, so the joiner is never held to a
+    /// height no live serving node can serve.
+    tip: u64,
+}
+
+impl TipState {
+    /// Reads the joiner's state from `observations` and `metrics`, an
+    /// encoding of the run's metrics.
+    fn read(observations: &[EngineObservations], metrics: &str) -> Self {
+        let held = |node| held(&observations[node], metrics, node);
+        Self {
+            synced: joiner_synced(observations[JOINER].start_syncs(), metrics),
+            held: held(JOINER),
+            tip: (0..JOINER).map(held).max().unwrap_or(0),
+        }
+    }
+
+    /// Whether the joiner has finished its sync and holds the state of the
+    /// tip.
+    const fn reached(&self) -> bool {
+        self.synced && self.held >= self.tip
+    }
+}
+
+/// The height through which engine `node` (its `observations`) holds state
+/// at the instant `metrics`, an encoding of the run's metrics, was taken: the
+/// higher of the highest height its current start applied
+/// ([`EngineObservations::max_applied_since_start`]) and its current marshal's
+/// processed height ([`PROCESSED_HEIGHT`]), which also counts the heights a
+/// completed sync covered without applying them and the heights a restart
+/// recovered. A height an earlier start applied does not count: that start
+/// may have crashed before the height became durable.
+fn held(observations: &EngineObservations, metrics: &str, node: usize) -> u64 {
+    observations
+        .max_applied_since_start()
+        .max(gauge(metrics, PROCESSED_HEIGHT, node).unwrap_or(0))
+}
+
+/// How Phase 2 holds the joiner's `watch`: watched as any other node when
+/// `watched`, because its current start had finished startup state sync or
+/// recovery at GST or the run holds it to a fixed tip, and otherwise waited
+/// for but not watched.
+fn joiner_watch(watch: Watch, watched: bool) -> Watch {
     Watch {
-        unwatched: (!synced).then_some(LivenessSkip::SyncInProgress),
+        unwatched: (!watched).then_some(LivenessSkip::SyncInProgress),
         ..watch
     }
 }
@@ -360,20 +584,36 @@ fn joiner_synced(start_syncs: Option<bool>, metrics: &str) -> bool {
 /// aborted engine's metrics leave the registry.
 const SYNC_DONE: &str = "correct_stateful_sync_done";
 
+/// Marshal's gauge of the height through which its application holds state,
+/// under the correct engines' metric prefix: the floor marshal started from
+/// or the highest height the application acknowledged. A syncing stateful
+/// actor acknowledges, once its sync converged, every height the synced state
+/// covers or its handoff applied.
+const PROCESSED_HEIGHT: &str = "correct_marshal_processed_height";
+
 /// Whether `metrics`, an encoding of the run's metrics, reports the joiner's
 /// `sync_done` gauge at 1. A joiner that has not registered it, or whose
 /// metrics left with its aborted engine, does not.
 fn joiner_sync_done(metrics: &str) -> bool {
-    let index = format!("index=\"{JOINER}\"");
-    metrics.lines().any(|line| {
-        let Some((series, value)) = line.trim().rsplit_once(' ') else {
-            return false;
-        };
-        series
-            .strip_prefix(SYNC_DONE)
-            .and_then(|rest| rest.strip_prefix('{'))
-            .and_then(|rest| rest.strip_suffix('}'))
-            .is_some_and(|labels| value == "1" && labels.split(',').any(|label| label == index))
+    gauge(metrics, SYNC_DONE, JOINER) == Some(1)
+}
+
+/// Engine `node`'s value of the gauge `name` in `metrics`, an encoding of
+/// the run's metrics: `None` when that engine has not registered it, or its
+/// metrics left with its aborted engine.
+fn gauge(metrics: &str, name: &str, node: usize) -> Option<u64> {
+    let index = format!("index=\"{node}\"");
+    metrics.lines().find_map(|line| {
+        let (series, value) = line.trim().rsplit_once(' ')?;
+        let labels = series
+            .strip_prefix(name)?
+            .strip_prefix('{')?
+            .strip_suffix('}')?;
+        labels
+            .split(',')
+            .any(|label| label == index)
+            .then(|| value.parse().ok())
+            .flatten()
     })
 }
 
@@ -444,6 +684,161 @@ async fn joiner_crash(
     .await;
 }
 
+/// Test-only seams of this driver: a forced fixed-tip decision, and a joiner
+/// cut off from every other node, reachable from tests only, so no fuzz input
+/// changes.
+#[cfg(test)]
+mod plant {
+    use crate::stateful::{
+        PublicKey,
+        invariants::EngineObservations,
+        runner::{self, LINK},
+    };
+    use commonware_p2p::simulated::Oracle;
+    use commonware_runtime::{Metrics as _, deterministic};
+    use std::{cell::Cell, time::Duration};
+
+    /// When the joiner is cut off from every other node, and for how long.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Cut {
+        /// From before its start until the heal barrier at GST has read its
+        /// baselines, when every link of the joiner comes back.
+        UntilGst,
+        /// From before its start for the whole run.
+        Always,
+        /// For the rest of the run, once the heal barrier at GST has read its
+        /// baselines and the joiner has made a database fetch request: its
+        /// sync starts with every link up and stalls after GST.
+        AfterFirstFetch,
+    }
+
+    /// What the joiner had done at GST and when [`Cut::AfterFirstFetch`] cut
+    /// it off.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Stalled {
+        /// Whether its current start chose peer state sync.
+        pub(super) syncing: Option<bool>,
+        /// How many database fetch requests it had made at GST ([`fetches`]),
+        /// if the run read them.
+        pub(super) fetches_at_gst: Option<u64>,
+        /// How many database fetch requests it had made when cut off.
+        pub(super) fetches: u64,
+    }
+
+    /// The joiner's database fetch requests, under the correct engines'
+    /// metric prefix.
+    const FETCH_REQUESTS: &str = "correct_database_resolver_fetch_requests_total";
+
+    /// How long [`Cut::AfterFirstFetch`] waits for the joiner's first fetch.
+    const FIRST_FETCH_WAIT: Duration = Duration::from_secs(5);
+
+    thread_local! {
+        static FIXED_TIP: Cell<Option<bool>> = const { Cell::new(None) };
+        static CUT: Cell<Option<Cut>> = const { Cell::new(None) };
+        static STALLED: Cell<Option<Stalled>> = const { Cell::new(None) };
+    }
+
+    /// Restores what a seam held before when it drops, also when the test
+    /// unwinds.
+    #[must_use = "the seam is removed when the guard drops"]
+    pub(super) struct Planted<T: Copy + 'static> {
+        slot: &'static std::thread::LocalKey<Cell<Option<T>>>,
+        previous: Option<T>,
+    }
+
+    impl<T: Copy + 'static> Drop for Planted<T> {
+        fn drop(&mut self) {
+            self.slot.set(self.previous);
+        }
+    }
+
+    /// Takes `fixed_tip` in place of every draw on this thread until the
+    /// returned guard drops.
+    pub(super) fn force_fixed_tip(fixed_tip: bool) -> Planted<bool> {
+        Planted {
+            slot: &FIXED_TIP,
+            previous: FIXED_TIP.replace(Some(fixed_tip)),
+        }
+    }
+
+    pub(super) fn forced_fixed_tip() -> Option<bool> {
+        FIXED_TIP.get()
+    }
+
+    /// Cuts the joiner of every run on this thread off as `cut` says until
+    /// the returned guard drops. Clears what an earlier
+    /// [`Cut::AfterFirstFetch`] recorded ([`stalled`]).
+    pub(super) fn cut(cut: Cut) -> Planted<Cut> {
+        STALLED.set(None);
+        Planted {
+            slot: &CUT,
+            previous: CUT.replace(Some(cut)),
+        }
+    }
+
+    pub(super) fn cut_joiner() -> Option<Cut> {
+        CUT.get()
+    }
+
+    /// How many database fetch requests the joiner has made, read from the
+    /// metrics of `context`.
+    pub(super) fn fetches(context: &deterministic::Context) -> u64 {
+        super::gauge(&context.encode(), FETCH_REQUESTS, super::JOINER).unwrap_or(0)
+    }
+
+    /// Waits until the joiner (`joiner`, its observations) has made a database
+    /// fetch request, at most [`FIRST_FETCH_WAIT`], polling as
+    /// [`runner::wait_for_progress`] does, then cuts it off from every other
+    /// node and records what it had done ([`stalled`]), with `fetches_at_gst`,
+    /// its requests at GST.
+    pub(super) async fn stall_at_first_fetch(
+        context: &deterministic::Context,
+        joiner: &EngineObservations,
+        fetches_at_gst: Option<u64>,
+        oracle: &Oracle<PublicKey, deterministic::Context>,
+        participants: &[PublicKey],
+    ) {
+        runner::wait_for_progress(context, FIRST_FETCH_WAIT, || fetches(context) > 0).await;
+        STALLED.set(Some(Stalled {
+            syncing: joiner.start_syncs(),
+            fetches_at_gst,
+            fetches: fetches(context),
+        }));
+        set_joiner_links(oracle, participants, false).await;
+    }
+
+    /// What the joiner had done when the last [`Cut::AfterFirstFetch`] on
+    /// this thread cut it off, if one did since the last call.
+    pub(super) fn stalled() -> Option<Stalled> {
+        STALLED.take()
+    }
+
+    /// Removes every link between the joiner and the other participants, or
+    /// installs the baseline link on each again (`up`).
+    pub(super) async fn set_joiner_links(
+        oracle: &Oracle<PublicKey, deterministic::Context>,
+        participants: &[PublicKey],
+        up: bool,
+    ) {
+        let joiner = &participants[super::JOINER];
+        for peer in participants.iter().filter(|peer| *peer != joiner) {
+            for (from, to) in [(joiner, peer), (peer, joiner)] {
+                if up {
+                    oracle
+                        .add_link(from.clone(), to.clone(), LINK)
+                        .await
+                        .expect("link must be installed");
+                } else {
+                    oracle
+                        .remove_link(from.clone(), to.clone())
+                        .await
+                        .expect("link must be removed");
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,9 +897,10 @@ mod tests {
     }
 
     /// The smallest batches make the joiner chase the serving nodes' tip
-    /// while it syncs.
+    /// while it syncs, on a run that keeps the tip moving.
     #[test]
     fn slow_sync_chases_the_tip() {
+        let _fixed_tip = plant::force_fixed_tip(false);
         synced(input(3, 6, 1, 0, None, 1));
     }
 
@@ -757,9 +1153,10 @@ mod tests {
     }
 
     /// The joiner is watched as any other node when its sync had finished at
-    /// GST, and otherwise waited for but not watched.
+    /// GST or its run holds it to a fixed tip, and otherwise waited for but
+    /// not watched.
     #[test]
-    fn joiner_is_watched_only_when_its_sync_finished() {
+    fn joiner_is_watched_only_when_synced_or_held_to_a_fixed_tip() {
         let watch = Watch {
             node: JOINER,
             baseline: 8,
@@ -934,5 +1331,262 @@ mod tests {
             LivenessOutcome::Skipped(LivenessSkip::PruneEnabled),
             "{restarted}"
         );
+    }
+
+    /// A joiner reaches a fixed tip once its sync has finished and the height
+    /// it holds is at least the serving tip. An engine holds the higher of
+    /// what its current start applied and its own marshal's processed height;
+    /// other engines' gauges do not count, and neither does a height an
+    /// earlier start applied before it crashed. The serving tip counts only
+    /// the serving nodes: a joiner that resumes below a height it applied
+    /// before a crash holds only what it synced to, and a joiner is not held
+    /// to a height a serving node lost in a crash.
+    #[test]
+    fn a_joiner_reaches_a_fixed_tip_when_synced_and_holding_it() {
+        use crate::stateful::invariants::Applied;
+        use commonware_consensus::types::Height;
+        use commonware_cryptography::Hasher as _;
+
+        let state = |synced, held| TipState {
+            synced,
+            held,
+            tip: 5,
+        };
+        assert!(state(true, 5).reached());
+        assert!(state(true, 6).reached());
+        assert!(!state(true, 4).reached());
+        assert!(!state(false, 5).reached());
+
+        let apply = |node: &EngineObservations, height: u64| {
+            node.record_applied(Applied {
+                height: Height::new(height),
+                view: View::new(height),
+                root: Sha256::hash(&[&height.to_be_bytes()]),
+                prune_floor: None,
+                oldest_retained: None,
+                fold: None,
+            });
+        };
+        let start = |should_sync, resumed| invariants::Startup {
+            requested: should_sync,
+            should_sync,
+            resumed,
+            sync_height: None,
+            floor_round: None,
+            marshal_processed: None,
+        };
+        let processed =
+            |node: usize, height: u64| format!("{PROCESSED_HEIGHT}{{index=\"{node}\"}} {height}\n");
+        let done = format!("{SYNC_DONE}{{index=\"{JOINER}\"}} 1\n");
+        let observations: Vec<EngineObservations> = (0..NUM_IDENTITIES)
+            .map(|_| EngineObservations::new())
+            .collect();
+        let read = |metrics: &str| TipState::read(&observations, metrics);
+        for height in 1..=5 {
+            apply(&observations[0], height);
+        }
+        let joiner = &observations[JOINER];
+        joiner.note_startup(start(true, false));
+
+        let held = format!("{}{done}", processed(JOINER, 5));
+        assert_eq!(gauge(&held, PROCESSED_HEIGHT, JOINER), Some(5));
+        assert_eq!(
+            read(&held),
+            TipState {
+                synced: true,
+                held: 5,
+                tip: 5
+            }
+        );
+        assert_eq!(gauge(&done, PROCESSED_HEIGHT, JOINER), None);
+        assert_eq!(read(&format!("{}{done}", processed(0, 9))).held, 0);
+        assert!(!read(&processed(JOINER, 5)).synced);
+
+        // The handoff applies height 5, and the joiner crashes before it is
+        // durable: its next start resumes and completes at height 4.
+        apply(joiner, 5);
+        assert!(read(&done).reached());
+        joiner.note_stopped();
+        // The stopped engine's metrics have left the registry.
+        assert_eq!(
+            read(""),
+            TipState {
+                synced: false,
+                held: 0,
+                tip: 5
+            }
+        );
+        joiner.note_startup(start(true, true));
+        let resumed = format!("{}{done}", processed(JOINER, 4));
+        assert_eq!(
+            read(&resumed),
+            TipState {
+                synced: true,
+                held: 4,
+                tip: 5
+            }
+        );
+        apply(joiner, 5);
+        assert!(read(&resumed).reached());
+
+        // Serving node 0 crashes before height 5 is durable and recovers at
+        // height 4: no serving node holds 5, so neither the joiner's own 5
+        // nor node 0's lost one is the tip, and a joiner at 4 reaches it.
+        let serving = &observations[0];
+        serving.note_stopped();
+        serving.note_startup(start(false, false));
+        // The joiner's current start still holds 5, which does not count.
+        assert_eq!(
+            read(&format!("{}{done}", processed(0, 4))),
+            TipState {
+                synced: true,
+                held: 5,
+                tip: 4
+            }
+        );
+        joiner.note_stopped();
+        joiner.note_startup(start(true, true));
+        let recovered = format!("{}{}{done}", processed(0, 4), processed(JOINER, 4));
+        assert_eq!(
+            read(&recovered),
+            TipState {
+                synced: true,
+                held: 4,
+                tip: 4
+            }
+        );
+        assert!(read(&recovered).reached());
+        apply(serving, 5);
+        assert!(!read(&recovered).reached());
+        assert_eq!(read(&recovered).tip, 5);
+    }
+
+    /// Planted-fault control of a sync that stalls after GST: the joiner of
+    /// the unpruned run with a fetch batch of one starts peer state sync with
+    /// every link up and is still syncing at GST with no database fetch
+    /// request made. Uncut, the fixed tip watches it and the run passes. Cut
+    /// off once it has made one after the heal barrier, the moving tip waits
+    /// for it without watching it, so the run passes, and the fixed tip fails
+    /// it with [`FIXED_TIP_UNSYNCED`].
+    #[test]
+    fn a_sync_that_stalls_after_gst_fails_the_fixed_tip() {
+        use crate::stateful::{liveness::LivenessOutcome, sizes};
+
+        let run = |cut: Option<plant::Cut>, fixed_tip| {
+            let _knobs = knobs::force(ClusterSettings::DEFAULT);
+            let _sizes = sizes::force(sizes::Sizes::default());
+            let _cut = cut.map(plant::cut);
+            let _fixed_tip = plant::force_fixed_tip(fixed_tip);
+            run_stateful_state_sync(input(3, 4, 1, 0, None, 0))
+        };
+        let stall = |fixed_tip| run(Some(plant::Cut::AfterFirstFetch), fixed_tip);
+
+        let healed = run(None, true);
+        println!("{healed}");
+        assert!(
+            matches!(
+                healed.liveness,
+                LivenessOutcome::Checked {
+                    watched: 4,
+                    excluded: None,
+                    ..
+                }
+            ),
+            "{healed}"
+        );
+
+        let started = |stalled: Option<plant::Stalled>| {
+            assert!(
+                matches!(
+                    stalled,
+                    Some(plant::Stalled {
+                        syncing: Some(true),
+                        fetches_at_gst: Some(0),
+                        fetches: 1..
+                    })
+                ),
+                "{stalled:?}"
+            );
+        };
+
+        let moving = stall(false);
+        println!("{moving}");
+        started(plant::stalled());
+        assert!(
+            matches!(
+                moving.liveness,
+                LivenessOutcome::Checked {
+                    watched: 3,
+                    excluded: Some(LivenessSkip::SyncInProgress),
+                    ..
+                }
+            ),
+            "{moving}"
+        );
+
+        let message = runner::failure(|| stall(true));
+        started(plant::stalled());
+        assert!(message.starts_with(FIXED_TIP_UNSYNCED), "{message}");
+    }
+
+    /// A forced fixed-tip decision replaces the draw.
+    #[test]
+    fn a_forced_fixed_tip_replaces_the_draw() {
+        let tape = tape(7);
+        for forced in [false, true] {
+            let _forced = plant::force_fixed_tip(forced);
+            assert_eq!(draw_fixed_tip(&tape), forced);
+        }
+    }
+
+    /// The unpruned run of [`late_joiner_syncs_and_hands_off`] with its
+    /// joiner cut off from every other node as `cut` says, from before its
+    /// start, under the fixed-tip decision `fixed_tip`.
+    fn cut_joiner(cut: plant::Cut, fixed_tip: bool) -> RunReport {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
+        let _cut = plant::cut(cut);
+        let _fixed_tip = plant::force_fixed_tip(fixed_tip);
+        let report = run_stateful_state_sync(input(3, 4, 16, 0, None, 0));
+        println!("{report}");
+        report
+    }
+
+    /// Planted-fault control of the fixed tip. A joiner cut off until GST is
+    /// still syncing at GST; held to a fixed tip, it syncs and is watched
+    /// with the three serving nodes. A joiner cut off for the whole run never
+    /// syncs: the moving tip waits for it without watching it, so the run
+    /// passes, and the fixed tip fails it with [`FIXED_TIP_UNSYNCED`].
+    #[test]
+    fn a_joiner_that_never_syncs_fails_the_fixed_tip() {
+        use crate::stateful::liveness::LivenessOutcome;
+
+        let healed = cut_joiner(plant::Cut::UntilGst, true);
+        assert!(
+            matches!(
+                healed.liveness,
+                LivenessOutcome::Checked {
+                    watched: 4,
+                    excluded: None,
+                    ..
+                }
+            ),
+            "{healed}"
+        );
+
+        let moving = cut_joiner(plant::Cut::Always, false);
+        assert!(
+            matches!(
+                moving.liveness,
+                LivenessOutcome::Checked {
+                    watched: 3,
+                    excluded: Some(LivenessSkip::SyncInProgress),
+                    ..
+                }
+            ),
+            "{moving}"
+        );
+
+        let message = runner::failure(|| cut_joiner(plant::Cut::Always, true));
+        assert!(message.starts_with(FIXED_TIP_UNSYNCED), "{message}");
     }
 }

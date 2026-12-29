@@ -193,7 +193,8 @@ produces, and on whether a block verifies.
     with one armed is safety-only.
   - Under `HealMode::Progress` with `prune == None`, `restarts`, `restarts_db` and
     `restarts_db_clog` assert I16 over all four nodes, and `state_sync` over its three serving
-    nodes and over its joiner when the joiner's sync finished before GST (§7.4). With
+    nodes and over its joiner when the joiner's sync finished before GST or the run holds the
+    joiner to a fixed tip (§7.4). With
     `prune == Some(_)`, they assert it over the nodes that never crash, and wait for the
     prune-vulnerable identity without watching it (`excluded: Some(PruneEnabled)`); on
     `state_sync` that identity is the joiner, and no serving node restarts.
@@ -599,7 +600,8 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   `GLUE_FUZZ_KNOB_OVERRIDE` replay override.
 - `marshal.rs` — the standard and coding marshal variants (payload, dissemination, wrapper, and
   dissemination-channel routing) and the type-erased application and reporter of R23.
-- `app.rs` — the correct application and the faulty application.
+- `app.rs` — the correct application, the proposal pause of a fixed tip (§7.4), and the faulty
+  application.
 - `backend.rs` — statically dispatched database types, configurations, valid workload operations,
   the shared commitment with its conversion to each adapter's sync target, and the closed form of
   the workloads with their read-backs (I14).
@@ -1022,18 +1024,35 @@ and the tape after them, completed to 8 bytes when fewer remain.
    per-node `max_applied` baselines, and requires every watched node to reach
    `max(global_max + 1, required_heights)` and apply `required_heights` heights itself within the
    timer-aware sync recovery window (I16). The three serving nodes are always watched. The joiner
-   is watched only if its sync finished before GST. At GST, the instant `heal.at` records before
-   the drain, either its current start recorded a plan that did not choose peer state sync, which
-   follows a completed sync, or that start chose it and its stateful actor's `sync_done` gauge
-   reads 1, which a syncing start sets only after persisting its completed sync. A joiner stopped
-   for a restart whose new start has not recorded its plan has not finished. A joiner still
-   syncing at GST is not watched, because the target bounds neither its block rate nor how long a
-   serving node takes to serve a fetch (a fetch for operations past a serving node's latest
-   published snapshot waits for at most one publication while an apply is pending, and otherwise
-   fails and is retried), so no sync settings guarantee that the joiner catches up. Such a joiner
-   is waited for, after the watched nodes reach the target, until `SAFETY_TAIL_WINDOW` (15 s) after
-   GST or the end of the window, whichever comes first; missing it fails no I16 check, every safety
-   invariant still applies to it, and the run records
+   is watched if its sync finished before GST, or if its run holds it to a fixed tip (below). Its
+   sync has finished when, at GST, the instant `heal.at` records before the drain, either its
+   current start recorded a plan that did not choose peer state sync, which follows a completed
+   sync, or that start chose it and its stateful actor's `sync_done` gauge reads 1, which a syncing
+   start sets only after persisting its completed sync. A joiner stopped for a restart whose new
+   start has not recorded its plan has not finished. A joiner still syncing at GST is held to a
+   fixed tip on a run whose tape draws one: half of the tapes, from a stream with every byte XORed
+   with `STATE_SYNC_FIXED_TIP_TAG` (0x6f), drawn before the runtime starts, so no input field
+   moves. From GST on, no correct application returns a proposal, also one it was building at GST,
+   so the finalized tip stops moving once the blocks proposed before GST settle. The joiner is
+   watched: within the state-sync allowance of I16 stretched by the run's window scale (15 s at the
+   default settings), counted from GST, it must finish its sync, as above, and hold the state of
+   the serving tip. A node holds state through the higher of the highest height its current start
+   applied and its marshal's `processed_height` gauge, which also counts the heights a completed
+   sync covered without applying them and the heights a restart recovered; a height an earlier
+   start applied before a crash does not count. The height the joiner holds must reach the serving
+   tip, the highest height a serving node holds, read anew at every check, so the joiner is never
+   held to a height no live serving node holds. A joiner that misses it fails the run with
+   `I16 violated: glue: state-sync joiner did not finish its sync to a fixed tip`, raised after the
+   end-of-run safety checks. Once it holds the tip, proposals resume, and every node must reach the
+   higher of the target above and one height above the serving tip by then, and apply
+   `required_heights` heights, before the end of the window. On a run that keeps the tip moving, a
+   joiner still syncing at GST is not watched, because the target bounds neither its block rate nor
+   how long a serving node takes to serve a fetch (a fetch for operations past a serving node's
+   latest published snapshot waits for at most one publication while an apply is pending, and
+   otherwise fails and is retried), so no sync settings guarantee that the joiner catches up. Such
+   a joiner is waited for, after the watched nodes reach the target, until `SAFETY_TAIL_WINDOW`
+   (15 s) after GST or the end of the window, whichever comes first; missing it fails no I16 check,
+   every safety invariant still applies to it, and the run records
    `LivenessOutcome::Checked { excluded: Some(SyncInProgress), .. }` (`excluded=sync-in-progress`
    in the run record). When `prune == Some(_)`, the joiner is prune-vulnerable (R8): a joiner whose
    sync or backfill stalls because the serving nodes pruned what it needed is a healthy timeout.
@@ -1315,7 +1334,8 @@ applies to the Twins runs whose prefix has a bound and whose engines run neither
 nor an aggressive engine setting (§7.1), over the three correct identities, and to the runs of
 the restart, database-adapter, clogged database-adapter, state-sync and multi-epoch targets in
 `HealMode::Progress` (R8): over all four correct nodes, except the state-sync joiner when its
-sync had not finished at GST (§7.4), when `prune == None`, and over the nodes that never crash
+sync had not finished at GST and its run keeps the tip moving (§7.4), when `prune == None`, and
+over the nodes that never crash
 when `prune == Some(_)`; and to the `rollback_db` runs in `HealMode::Progress`, every run with
 liveness-safe engine settings (all four nodes when `prune ==
 None` or `!plan.crash`; the surviving 3-node quorum `P`, `O1`, `O2` when `prune == Some(_)` and
@@ -1525,7 +1545,8 @@ liveness-safe engine settings), over all four correct nodes.
   settings are liveness-safe, no clog or slow link persists past GST, and on a pruned run none is
   armed and at most one identity is prune-vulnerable), over all four nodes when `prune == None`,
   except that the state-sync target
-  watches its joiner only when the joiner's sync finished before GST (§7.4), and over the nodes
+  watches its joiner only when the joiner's sync finished before GST or its run holds it to a
+  fixed tip (§7.4), and over the nodes
   that never crash when `prune == Some(_)` (the multi-epoch target with the capped target and
   window of §7.8), and in the rollback target
   on every run in `HealMode::Progress`, one with liveness-safe engine settings (all four nodes
@@ -1557,7 +1578,9 @@ liveness-safe engine settings), over all four correct nodes.
     - rollback term-tail allowance: `term_length * (LEADER_TIMEOUT + TIMEOUT_RETRY)` = 0.5 s to
       2.0 s, covering nullification of any remaining target-term views when Phase 1 exits on its
       cap;
-    - state-sync extra allowance: `6 * PROBE_RETRY + 24 * RESOLVER_TIMEOUT` = 15 s.
+    - state-sync extra allowance: `6 * PROBE_RETRY + 24 * RESOLVER_TIMEOUT` = 15 s; stretched by
+      the window scale, it is also how long after GST a joiner held to a fixed tip has to finish
+      its sync and hold the state of the tip (§7.4).
     Unlike the Simplex unified GST model's 300 s floor (which covers multi-second slow links and
     partition recovery with longer timeouts), Glue runs a 10 ms / 1 ms full-mesh healthy network
     after GST with a 3 s maximum timer (`TERM_STALL_TIMEOUT`); deriving the window from those
@@ -1573,9 +1596,13 @@ liveness-safe engine settings), over all four correct nodes.
     watched node's `node<i>={baseline=.. target=.. current=..}` and the run's pipeline (and
     rollback) configuration. A heal at GST that leaves a node blind (R28) panics with
     `I16 violated: glue: blind after GST:` followed by the drain bound and the run's pipeline
-    configuration. The panic is raised only after end-of-run safety checks (I9, I10,
-    I13, I1-I3, I14, I15 where armed, and I17) complete, so any safety violation on a stalled run
-    fails with its own invariant ID first. Passing runs record
+    configuration. A joiner held to a fixed tip that does not finish its sync and hold the state
+    of the tip in time (§7.4) panics with `I16 violated: glue: state-sync joiner did not finish
+    its sync to a fixed tip within <bound>: tip=..` followed by whether the joiner's sync
+    finished, the height it holds, its highest applied height, and the run's pipeline
+    configuration. The panic is raised only after end-of-run safety checks (I9, I10, I13, I1-I3,
+    I14, I15 where armed, and I17) complete, so any safety violation on a stalled run fails with its
+    own invariant ID first. Passing runs record
     `LivenessOutcome::Checked { watched, target, elapsed, excluded }`, where `watched` counts the
     watched nodes and `excluded` names why a node that was waited for was not watched, if one was
     not. Runs excluded by contract (safety-only targets, runs R8 puts in `HealMode::SafetyOnly`,
@@ -1687,7 +1714,8 @@ no exclusion may be introduced in code.
   with clogs or slow links armed or with more than one prune-vulnerable identity (`PruneControls`
   can legally prune blocks or QMDB operations a restarted or late-joining node needs), the one
   prune-vulnerable identity of a pruned run, the crashed leader `L` in a pruned crashing rollback
-  run, and a state-sync joiner still syncing at GST (§7.4) remain excluded from I16 per R8;
+  run, and a state-sync joiner still syncing at GST on a run that keeps the tip moving (§7.4)
+  remain excluded from I16 per R8;
   stalled runs there are healthy.
 - **Contract-violating application faults.** Proposals whose commitments disagree with their
   merkleized result, and replays that disagree with the block replayed, are excluded by A3.
@@ -1720,7 +1748,8 @@ no exclusion may be introduced in code.
   the run is safety-only (`LivenessOutcome::Skipped(PruneEnabled)`) when a serving node also
   restarts. When `prune == None`, the serving nodes are
   held to I16, and the late joiner when its sync finished before GST. A joiner still syncing at
-  GST is not: a post-GST stall of its sync is not detected, while its safety invariants are still
+  GST is held to I16 on a run that fixes the tip at GST (§7.4), so a stall of its sync there is
+  detected; on a run that keeps the tip moving it is not, while its safety invariants are still
   checked. The database-set target's bounded convergence check (§7.5) continues to assert
   progress without consensus.
 - **Real cryptography and non-deterministic runtimes.** Excluded by R9 and R14.
@@ -1900,7 +1929,17 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
      restart run, `I14 violated` fires before `I16 violated`. On the state-sync target, the
      isolated node is a joiner whose sync finished before GST; `JOINER_SYNCING_AT_GST`
      (`state_sync.rs`), whose joiner is still syncing at GST, runs without panicking and records
-     `excluded=sync-in-progress`. On a pruned restart run whose restarts take down one identity,
+     `excluded=sync-in-progress`. A joiner cut off from every other node from before its start
+     until the heal barrier has read its baselines is still syncing at GST: under a fixed tip it
+     finishes its sync and the run checks I16 over all four nodes. Cut off for the whole run, the
+     same run passes under a moving tip, the joiner waited for and not watched, and panics with
+     `I16 violated: glue: state-sync joiner did not finish its sync to a fixed tip` under a fixed
+     tip. A joiner whose peer sync starts with every link up is still syncing at GST, with no
+     database fetch request made: uncut, the run checks I16 over all four nodes under a fixed tip;
+     cut off from every other node for the rest of the run once the heal barrier has read its
+     baselines and it has made one, the same run passes under a moving tip, recording
+     `excluded=sync-in-progress`, and panics with the same message under a fixed tip.
+     On a pruned restart run whose restarts take down one identity,
      on a pruned state-sync run that restarts no serving node, and on a pruned multi-epoch run
      with one restart, isolating the prune-vulnerable identity at GST passes with
      `LivenessOutcome::Checked { excluded: Some(PruneEnabled), .. }` while isolating a node that
@@ -1956,7 +1995,10 @@ reference implementation and may change without amending this document.
   it. Its `prepare` decision MUST be a deterministic `Handoff<()>` value fixed for the run and
   shared across all correct nodes (P1, R29), except a node the engine settings give its own. R5's
   agreement property then holds by construction of the harness, which is what makes a violation of
-  I3 a glue defect rather than a harness defect.
+  I3 a glue defect rather than a harness defect. While a state-sync run holds a joiner to a fixed
+  tip (§7.4), its `propose`, and so its `prepare`, decline every proposal, also one begun before the
+  pause started; what it builds otherwise and how it judges a block do not change, so every correct
+  node stays configured alike (P1).
 - **Faulty application.** Its fault decisions MUST derive solely from the run's input tape, never
   from wall-clock time, task scheduling order, addresses, or iteration order over an unordered
   collection. Its `prepare` MUST reuse its `propose` under the run's handoff decision so every
