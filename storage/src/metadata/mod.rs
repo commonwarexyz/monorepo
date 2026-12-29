@@ -29,6 +29,11 @@
 //! (otherwise, we would not be guaranteed to recover the latest complete state from disk on
 //! restart as half of a blob could be old data and half new data).
 //!
+//! [Metadata::sync] writes the latest state to one copy, leaving the previous state in the other
+//! copy until a later sync overwrites it. Callers that must not fall back to an earlier generation
+//! on single-copy corruption can use [Metadata::sync_both], which writes pending changes to the
+//! older copy first and then mirrors them to the other copy.
+//!
 //! # Overwrites and Rewrites
 //!
 //! When keys and encoded value sizes are stable, [Metadata] overwrites the target blob in place. A
@@ -118,6 +123,7 @@ mod tests {
     use commonware_utils::{Probability, Widen, probability, sequence::U64};
     use futures::FutureExt as _;
     use rand::{Rng, RngExt as _};
+    use std::collections::BTreeMap;
 
     fn assert_options(recordings: &Recordings, reads: &[ReadOptions], writes: &[WriteOptions]) {
         let snapshot = recordings.snapshot();
@@ -1074,6 +1080,105 @@ mod tests {
                 .await
                 .unwrap();
             assert!(metadata.get(&key).is_none());
+            metadata.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
+    fn test_init_resets_invalid_copy_to_stub_until_sync() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = Config {
+                partition: "test".into(),
+                codec_config: ((0..).into(), ()),
+            };
+            let mut metadata =
+                Metadata::<_, U64, Vec<u8>>::init(context.child("first"), cfg.clone())
+                    .await
+                    .unwrap();
+            let key = U64::new(42);
+            let first = b"hello".to_vec();
+            let second = b"world".to_vec();
+            metadata.put(key.clone(), first.clone());
+            metadata = metadata.sync().await.unwrap();
+            metadata.put(key.clone(), second);
+            metadata.sync().await.unwrap();
+
+            // Corrupt one byte of the newer copy, reopen to recover the older copy, and verify
+            // that init durably truncated the invalid copy to a 1-byte stub so its payload cannot
+            // be restored into a valid generation.
+            let (blob, _) = context.open("test", b"left").await.unwrap();
+            let orig = blob
+                .read_at(0, 1, ReadOptions::default())
+                .await
+                .unwrap()
+                .coalesce()
+                .as_ref()[0];
+            blob.write_at(0, vec![orig ^ 0x01], WriteOptions::SYNC)
+                .await
+                .unwrap();
+            drop(blob);
+
+            let metadata = Metadata::<_, U64, Vec<u8>>::init(context.child("second"), cfg.clone())
+                .await
+                .unwrap();
+            assert_eq!(metadata.get(&key).unwrap(), &first);
+            drop(metadata);
+
+            let (blob, len) = context.open("test", b"left").await.unwrap();
+            assert_eq!(len, 1);
+            blob.write_at(0, vec![orig], WriteOptions::SYNC)
+                .await
+                .unwrap();
+            drop(blob);
+
+            let metadata = Metadata::<_, U64, Vec<u8>>::init(context.child("third"), cfg.clone())
+                .await
+                .unwrap();
+            assert_eq!(metadata.get(&key).unwrap(), &first);
+            drop(metadata);
+
+            // Corrupting the surviving copy before a sync repairs the stub must fail closed with
+            // corruption instead of treating the stub as an empty store.
+            let (blob, _) = context.open("test", b"right").await.unwrap();
+            let right_byte = blob
+                .read_at(0, 1, ReadOptions::default())
+                .await
+                .unwrap()
+                .coalesce()
+                .as_ref()[0];
+            blob.write_at(0, vec![right_byte ^ 0x01], WriteOptions::SYNC)
+                .await
+                .unwrap();
+            drop(blob);
+
+            let result =
+                Metadata::<_, U64, Vec<u8>>::init(context.child("fourth"), cfg.clone()).await;
+            assert!(matches!(result, Err(Error::Corruption(_))));
+
+            // Restoring the surviving copy and syncing repairs the stub copy cleanly.
+            let (blob, _) = context.open("test", b"right").await.unwrap();
+            blob.write_at(0, vec![right_byte], WriteOptions::SYNC)
+                .await
+                .unwrap();
+            drop(blob);
+
+            let metadata = Metadata::<_, U64, Vec<u8>>::init(context.child("fifth"), cfg.clone())
+                .await
+                .unwrap();
+            metadata.sync().await.unwrap();
+
+            // Corrupting the original copy now recovers from the repaired stub copy.
+            let (blob, _) = context.open("test", b"right").await.unwrap();
+            blob.write_at(0, vec![right_byte ^ 0x01], WriteOptions::SYNC)
+                .await
+                .unwrap();
+            drop(blob);
+
+            let metadata = Metadata::<_, U64, Vec<u8>>::init(context.child("sixth"), cfg)
+                .await
+                .unwrap();
+            assert_eq!(metadata.get(&key).unwrap(), &first);
             metadata.destroy().await.unwrap();
         });
     }
@@ -2102,6 +2207,527 @@ mod tests {
 
             let result = Metadata::<_, U64, Vec<u8>>::init(context.child("second"), cfg(8)).await;
             assert!(matches!(result, Err(Error::Corruption(_))));
+        });
+    }
+
+    #[test_traced]
+    fn test_sync_both_mirrors_and_skips_clean_reopen() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = Config {
+                partition: "test".into(),
+                codec_config: ((0..).into(), ()),
+            };
+            let key = U64::new(1);
+            let first = b"first".to_vec();
+            let second = b"second".to_vec();
+            let third = b"third".to_vec();
+
+            // First commit writes both copies.
+            let mut metadata =
+                Metadata::<_, U64, Vec<u8>>::init(context.child("first"), cfg.clone())
+                    .await
+                    .unwrap();
+            metadata.put(key.clone(), first);
+            metadata = metadata.sync_both().await.unwrap();
+            let buffer = context.encode();
+            assert!(buffer.contains("first_sync_rewrites_total 2"), "{buffer}");
+            assert!(buffer.contains("first_sync_overwrites_total 0"), "{buffer}");
+
+            // A repeat call when already mirrored performs no writes.
+            metadata = metadata.sync_both().await.unwrap();
+            let buffer = context.encode();
+            assert!(buffer.contains("first_sync_rewrites_total 2"), "{buffer}");
+            assert!(buffer.contains("first_sync_overwrites_total 0"), "{buffer}");
+            drop(metadata);
+
+            // Clean reopen with matching copies performs no writes on sync_both.
+            let faults = WriteFaults::default();
+            faults.arm();
+            let metadata = Metadata::<_, U64, Vec<u8>>::init(
+                WriteFaultContext {
+                    inner: context.child("clean_reopen"),
+                    faults: faults.clone(),
+                },
+                cfg.clone(),
+            )
+            .await
+            .unwrap();
+            let mut metadata = metadata.sync_both().await.unwrap();
+            let buffer = context.encode();
+            assert!(
+                buffer.contains("clean_reopen_sync_rewrites_total 0"),
+                "{buffer}"
+            );
+            assert!(
+                buffer.contains("clean_reopen_sync_overwrites_total 0"),
+                "{buffer}"
+            );
+            faults.disarm();
+
+            // Updating an existing key and syncing both updates both copies.
+            metadata.put(key.clone(), second.clone());
+            drop(metadata.sync_both().await.unwrap());
+
+            for (name, recover_label, reopen_label) in [
+                (b"left".as_slice(), "recover_stub_left", "reopen_stub_left"),
+                (
+                    b"right".as_slice(),
+                    "recover_stub_right",
+                    "reopen_stub_right",
+                ),
+            ] {
+                let (blob, _) = context.open("test", name).await.unwrap();
+                let orig = blob
+                    .read_at(0, 1, ReadOptions::default())
+                    .await
+                    .unwrap()
+                    .coalesce()
+                    .as_ref()[0];
+                blob.write_at(0, vec![orig ^ 0x01], WriteOptions::SYNC)
+                    .await
+                    .unwrap();
+                drop(blob);
+
+                // Reopen resets the damaged copy to a 1-byte stub, and sync_both repairs it in a
+                // single write.
+                let recovered =
+                    Metadata::<_, U64, Vec<u8>>::init(context.child(recover_label), cfg.clone())
+                        .await
+                        .unwrap();
+                assert_eq!(recovered.get(&key).unwrap(), &second);
+                drop(recovered);
+
+                let (_, stub_len) = context.open("test", name).await.unwrap();
+                assert_eq!(stub_len, 1);
+
+                let reopened =
+                    Metadata::<_, U64, Vec<u8>>::init(context.child(reopen_label), cfg.clone())
+                        .await
+                        .unwrap();
+                let repaired = reopened.sync_both().await.unwrap();
+                let buffer = context.encode();
+                assert!(
+                    buffer.contains(&format!("{reopen_label}_sync_rewrites_total 1")),
+                    "{buffer}"
+                );
+                // Second call after repair is a no-op.
+                let repaired = repaired.sync_both().await.unwrap();
+                let buffer = context.encode();
+                assert!(
+                    buffer.contains(&format!("{reopen_label}_sync_rewrites_total 1")),
+                    "{buffer}"
+                );
+                drop(repaired);
+            }
+
+            // A single-copy sync leaves the backup stale; reopening and calling sync_both mirrors
+            // it in one write.
+            let metadata =
+                Metadata::<_, U64, Vec<u8>>::init(context.child("single_write"), cfg.clone())
+                    .await
+                    .unwrap();
+            drop(metadata.put_sync(key.clone(), third.clone()).await.unwrap());
+
+            let metadata =
+                Metadata::<_, U64, Vec<u8>>::init(context.child("mirror_stale"), cfg.clone())
+                    .await
+                    .unwrap();
+            let metadata = metadata.sync_both().await.unwrap();
+            let buffer = context.encode();
+            assert!(
+                buffer.contains("mirror_stale_sync_rewrites_total 1"),
+                "{buffer}"
+            );
+            drop(metadata);
+
+            // Corrupting either copy independently recovers the mirrored value.
+            let (left_blob, left_len) = context.open("test", b"left").await.unwrap();
+            let left_bytes = left_blob
+                .read_at(0, left_len as usize, ReadOptions::default())
+                .await
+                .unwrap()
+                .coalesce()
+                .as_ref()
+                .to_vec();
+            left_blob
+                .write_at(0, vec![left_bytes[0] ^ 0x01], WriteOptions::SYNC)
+                .await
+                .unwrap();
+            drop(left_blob);
+
+            let metadata =
+                Metadata::<_, U64, Vec<u8>>::init(context.child("final_right"), cfg.clone())
+                    .await
+                    .unwrap();
+            assert_eq!(metadata.get(&key).unwrap(), &third);
+            drop(metadata);
+
+            // Restore left, then corrupt right to verify left also holds the mirrored value.
+            let (left_blob, _) = context.open("test", b"left").await.unwrap();
+            left_blob
+                .write_at(0, left_bytes, WriteOptions::SYNC)
+                .await
+                .unwrap();
+            drop(left_blob);
+
+            let (right_blob, _) = context.open("test", b"right").await.unwrap();
+            let right_byte = right_blob
+                .read_at(0, 1, ReadOptions::default())
+                .await
+                .unwrap()
+                .coalesce()
+                .as_ref()[0];
+            right_blob
+                .write_at(0, vec![right_byte ^ 0x01], WriteOptions::SYNC)
+                .await
+                .unwrap();
+            drop(right_blob);
+
+            let metadata = Metadata::<_, U64, Vec<u8>>::init(context.child("final_left"), cfg)
+                .await
+                .unwrap();
+            assert_eq!(metadata.get(&key).unwrap(), &third);
+            metadata.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
+    fn test_sync_both_drains_start_sync() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = Config {
+                partition: "test".into(),
+                codec_config: ((0..).into(), ()),
+            };
+            let key = U64::new(7);
+            let first = b"first".to_vec();
+            let second = b"second".to_vec();
+
+            // Seed both copies with the initial value.
+            let mut metadata =
+                Metadata::<_, U64, Vec<u8>>::init(context.child("seed"), cfg.clone())
+                    .await
+                    .unwrap();
+            metadata.put(key.clone(), first.clone());
+            drop(metadata.sync_both().await.unwrap());
+
+            // Start a pipelined sync for the updated value, then call sync_both while it is in
+            // flight.
+            let pending = PendingSyncs::default();
+            pending.arm();
+            let mut metadata = Metadata::<_, U64, Vec<u8>>::init(
+                DelayedSyncContext {
+                    inner: context.child("pipelined"),
+                    pending: pending.clone(),
+                },
+                cfg.clone(),
+            )
+            .await
+            .unwrap();
+            metadata.put(key.clone(), second.clone());
+            let (metadata, _handle) = metadata.start_sync().await.unwrap();
+            let metadata = drive_pending_syncs(&pending, metadata.sync_both())
+                .await
+                .unwrap();
+            let buffer = context.encode();
+            assert!(
+                buffer.contains("pipelined_sync_rewrites_total 2"),
+                "{buffer}"
+            );
+            drop(metadata);
+
+            // Both copies must already hold the updated value without any further repair.
+            let (right_blob, right_len) = context.open("test", b"right").await.unwrap();
+            let right_bytes = right_blob
+                .read_at(0, right_len as usize, ReadOptions::default())
+                .await
+                .unwrap()
+                .coalesce()
+                .as_ref()
+                .to_vec();
+            right_blob
+                .write_at(0, vec![right_bytes[0] ^ 0x01], WriteOptions::SYNC)
+                .await
+                .unwrap();
+            drop(right_blob);
+
+            let recovered =
+                Metadata::<_, U64, Vec<u8>>::init(context.child("check_left"), cfg.clone())
+                    .await
+                    .unwrap();
+            assert_eq!(recovered.get(&key).unwrap(), &second);
+            drop(recovered);
+
+            // Restore right and corrupt left to verify right also holds the updated value.
+            let (right_blob, _) = context.open("test", b"right").await.unwrap();
+            right_blob
+                .write_at(0, right_bytes, WriteOptions::SYNC)
+                .await
+                .unwrap();
+            drop(right_blob);
+
+            let (left_blob, _) = context.open("test", b"left").await.unwrap();
+            let left_byte = left_blob
+                .read_at(0, 1, ReadOptions::default())
+                .await
+                .unwrap()
+                .coalesce()
+                .as_ref()[0];
+            left_blob
+                .write_at(0, vec![left_byte ^ 0x01], WriteOptions::SYNC)
+                .await
+                .unwrap();
+            drop(left_blob);
+
+            let recovered =
+                Metadata::<_, U64, Vec<u8>>::init(context.child("check_right"), cfg.clone())
+                    .await
+                    .unwrap();
+            assert_eq!(recovered.get(&key).unwrap(), &second);
+            drop(recovered.sync_both().await.unwrap());
+
+            // If an in-flight start_sync fails, sync_both surfaces the error without touching the
+            // surviving copy.
+            let pending = PendingSyncs::default();
+            pending.arm();
+            let mut metadata = Metadata::<_, U64, Vec<u8>>::init(
+                DelayedSyncContext {
+                    inner: context.child("fail_pipelined"),
+                    pending: pending.clone(),
+                },
+                cfg.clone(),
+            )
+            .await
+            .unwrap();
+            metadata.put(key.clone(), first);
+            let (metadata, handle) = metadata.start_sync().await.unwrap();
+            drop(handle);
+            fail_pending_syncs(&pending);
+            assert!(metadata.sync_both().await.is_err());
+
+            let metadata = Metadata::<_, U64, Vec<u8>>::init(context.child("after_fail"), cfg)
+                .await
+                .unwrap();
+            assert_eq!(metadata.get(&key).unwrap(), &second);
+            metadata.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
+    fn test_sync_both_randomized_interleavings() {
+        let executor = deterministic::Runner::default();
+        executor.start(|mut context| async move {
+            let cfg = Config {
+                partition: "sync-both-interleavings".into(),
+                codec_config: ((0..).into(), ()),
+            };
+            let mut expected = BTreeMap::<U64, Vec<u8>>::new();
+            let pending = PendingSyncs::default();
+            pending.arm();
+            let mut metadata = Metadata::<_, U64, Vec<u8>>::init(
+                DelayedSyncContext {
+                    inner: context.child("run"),
+                    pending: pending.clone(),
+                },
+                cfg.clone(),
+            )
+            .await
+            .unwrap();
+            let mut sync_both_checks = 0usize;
+
+            for step in 0..200usize {
+                let key = U64::new(context.random_range(0..8));
+                match context.random_range(0..10) {
+                    0..=2 => {
+                        let len = context.random_range(0..40);
+                        let mut value = vec![0u8; len];
+                        context.fill_bytes(&mut value);
+                        expected.insert(key.clone(), value.clone());
+                        metadata.put(key, value);
+                    }
+                    3 => {
+                        let delta = context.random::<u8>();
+                        if let Some(value) = metadata.get_mut(&key) {
+                            let expected_value = expected.get_mut(&key).unwrap();
+                            if value.is_empty() {
+                                value.push(delta);
+                                expected_value.push(delta);
+                            } else {
+                                value[0] = value[0].wrapping_add(delta);
+                                expected_value[0] = expected_value[0].wrapping_add(delta);
+                            }
+                        } else {
+                            assert!(!expected.contains_key(&key));
+                        }
+                    }
+                    4 => {
+                        let byte = context.random::<u8>();
+                        metadata.upsert(key.clone(), |v| v.push(byte));
+                        expected.entry(key).or_default().push(byte);
+                    }
+                    5 => {
+                        assert_eq!(metadata.remove(&key), expected.remove(&key));
+                    }
+                    6 => {
+                        let keep_mod = context.random_range(1..=4);
+                        metadata.retain(|k, _| u64::from(k).is_multiple_of(keep_mod));
+                        expected.retain(|k, _| u64::from(k).is_multiple_of(keep_mod));
+                    }
+                    7 => {
+                        if context.random_bool(0.25) {
+                            metadata.clear();
+                            expected.clear();
+                        } else {
+                            metadata = drive_pending_syncs(&pending, metadata.sync())
+                                .await
+                                .unwrap();
+                        }
+                    }
+                    8 => {
+                        let (next, _handle) = drive_pending_syncs(&pending, metadata.start_sync())
+                            .await
+                            .unwrap();
+                        metadata = next;
+                    }
+                    _ => {
+                        metadata = drive_pending_syncs(&pending, metadata.sync_both())
+                            .await
+                            .unwrap();
+                        // Repeat sync_both must be a no-op with zero durability calls.
+                        let calls_before = pending.calls();
+                        metadata = drive_pending_syncs(&pending, metadata.sync_both())
+                            .await
+                            .unwrap();
+                        assert_eq!(pending.calls(), calls_before, "step {step}");
+                        drop(metadata);
+
+                        // Clean reopen under armed write faults must perform no writes and match
+                        // the expected map.
+                        let faults = WriteFaults::default();
+                        faults.arm();
+                        let reopened = Metadata::<_, U64, Vec<u8>>::init(
+                            WriteFaultContext {
+                                inner: context.child("clean"),
+                                faults,
+                            },
+                            cfg.clone(),
+                        )
+                        .await
+                        .unwrap();
+                        let reopened = reopened.sync_both().await.unwrap();
+                        assert_eq!(reopened.keys().count(), expected.len(), "step {step}");
+                        for (k, v) in &expected {
+                            assert_eq!(reopened.get(k), Some(v), "step {step}");
+                        }
+                        drop(reopened);
+
+                        // Periodically verify both copies independently hold the exact expected
+                        // map by corrupting each blob in turn without repairing between checks.
+                        sync_both_checks += 1;
+                        if sync_both_checks.is_multiple_of(3) {
+                            let (left_blob, left_len) =
+                                context.open(&cfg.partition, b"left").await.unwrap();
+                            let left_bytes = left_blob
+                                .read_at(0, left_len as usize, ReadOptions::default())
+                                .await
+                                .unwrap()
+                                .coalesce()
+                                .as_ref()
+                                .to_vec();
+                            let (right_blob, right_len) =
+                                context.open(&cfg.partition, b"right").await.unwrap();
+                            let right_bytes = right_blob
+                                .read_at(0, right_len as usize, ReadOptions::default())
+                                .await
+                                .unwrap()
+                                .coalesce()
+                                .as_ref()
+                                .to_vec();
+                            drop(left_blob);
+                            drop(right_blob);
+
+                            if !left_bytes.is_empty() && !right_bytes.is_empty() {
+                                // Corrupt left -> must recover exact map from right.
+                                let (left_blob, _) =
+                                    context.open(&cfg.partition, b"left").await.unwrap();
+                                left_blob
+                                    .write_at(0, vec![left_bytes[0] ^ 0x01], WriteOptions::SYNC)
+                                    .await
+                                    .unwrap();
+                                drop(left_blob);
+                                let from_right = Metadata::<_, U64, Vec<u8>>::init(
+                                    context.child("from_right"),
+                                    cfg.clone(),
+                                )
+                                .await
+                                .unwrap();
+                                assert_eq!(from_right.keys().count(), expected.len());
+                                for (k, v) in &expected {
+                                    assert_eq!(from_right.get(k), Some(v));
+                                }
+                                drop(from_right);
+
+                                // Restore left, corrupt right -> must recover exact map from left.
+                                let (left_blob, _) =
+                                    context.open(&cfg.partition, b"left").await.unwrap();
+                                left_blob
+                                    .write_at(0, left_bytes.clone(), WriteOptions::SYNC)
+                                    .await
+                                    .unwrap();
+                                drop(left_blob);
+
+                                let (right_blob, _) =
+                                    context.open(&cfg.partition, b"right").await.unwrap();
+                                right_blob
+                                    .write_at(0, vec![right_bytes[0] ^ 0x01], WriteOptions::SYNC)
+                                    .await
+                                    .unwrap();
+                                drop(right_blob);
+                                let from_left = Metadata::<_, U64, Vec<u8>>::init(
+                                    context.child("from_left"),
+                                    cfg.clone(),
+                                )
+                                .await
+                                .unwrap();
+                                assert_eq!(from_left.keys().count(), expected.len());
+                                for (k, v) in &expected {
+                                    assert_eq!(from_left.get(k), Some(v));
+                                }
+                                drop(from_left);
+
+                                // Restore right so the next iteration resumes cleanly.
+                                let (right_blob, _) =
+                                    context.open(&cfg.partition, b"right").await.unwrap();
+                                right_blob
+                                    .write_at(0, right_bytes, WriteOptions::SYNC)
+                                    .await
+                                    .unwrap();
+                                drop(right_blob);
+                            }
+                        }
+
+                        metadata = Metadata::<_, U64, Vec<u8>>::init(
+                            DelayedSyncContext {
+                                inner: context.child("run"),
+                                pending: pending.clone(),
+                            },
+                            cfg.clone(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+            }
+
+            let metadata = drive_pending_syncs(&pending, metadata.sync_both())
+                .await
+                .unwrap();
+            assert_eq!(metadata.keys().count(), expected.len());
+            for (k, v) in &expected {
+                assert_eq!(metadata.get(k), Some(v));
+            }
+            metadata.destroy().await.unwrap();
         });
     }
 }

@@ -565,9 +565,10 @@ mod tests {
             config::{Role, Tuning},
             machine::{
                 Capability, CoreTurn, DomainEventCodecConfig, Input, MAX_BATCH_BYTES,
-                MAX_BATCH_EVENTS, PersistDirective,
+                MAX_BATCH_EVENTS, PersistDirective, PersistJob,
             },
             mocks::{Committee, FnDsa, MockApplication},
+            storage::snapshot::tests::flip_byte,
             types::{ArtifactId, ChainId},
         },
         types::{Epoch, Height, View},
@@ -577,10 +578,15 @@ mod tests {
     use commonware_macros::{select, test_traced};
     use commonware_parallel::Sequential;
     use commonware_runtime::{
-        Clock as _, Runner as _, Spawner as _, Supervisor as _,
+        Clock as _, Runner as _, Spawner as _, Storage as _, Supervisor as _,
         buffer::paged,
         deterministic::{Context as DeterministicContext, Runner as DeterministicRunner},
+        mocks::{
+            DeferredSync, DelayedSyncContext, PendingSyncs, WriteFaultContext, WriteFaults,
+            next_pending_sync,
+        },
     };
+    use commonware_storage::metadata::Error as MetadataError;
     use commonware_utils::{NZU64, NZUsize};
     use std::{collections::BTreeSet, time::Duration};
 
@@ -604,12 +610,12 @@ mod tests {
     }
 
     /// Drives `core` until it is idle, acknowledging every barrier and verifying every job, after
-    /// observing `artifacts` once it is live.
+    /// observing `artifacts` once it is live. Returns the acknowledged persistence barriers.
     fn drive(
         core: &mut CoreState<Sha256, FnDsa>,
         committee: &Committee<FnDsa>,
         artifacts: Vec<Artifact<FnDsa, Sha256Digest>>,
-    ) {
+    ) -> Vec<PersistJob<FnDsa, Sha256Digest>> {
         let observed = artifacts
             .into_iter()
             .map(|artifact| artifact.identify::<Sha256>(&mut Vec::new()))
@@ -619,7 +625,13 @@ mod tests {
             .map(|identified| identified.id.encode_size() + identified.artifact.encode_size())
             .sum();
         let mut observed = Some((observed, resident_bytes));
+        let mut jobs = Vec::new();
         loop {
+            if core.machine().inspect().is_live()
+                && let Some((observed, resident_bytes)) = observed.take()
+            {
+                core.observe(observed, resident_bytes).unwrap();
+            }
             let capabilities = match core.next_action(|_| {}).unwrap() {
                 CoreTurn::Input(serviced) => serviced.transition.into_parts().0,
                 CoreTurn::Work(work) => work.capabilities,
@@ -634,6 +646,7 @@ mod tests {
                 match capability {
                     Capability::Journal(PersistDirective { job, .. }) => {
                         core.enqueue(Input::Persisted(job.ack())).unwrap();
+                        jobs.push(job);
                     }
                     Capability::Verify(job) => {
                         let completion = verify::<Sha256, _>(
@@ -647,12 +660,8 @@ mod tests {
                     _ => {}
                 }
             }
-            if core.machine().inspect().is_live()
-                && let Some((observed, resident_bytes)) = observed.take()
-            {
-                core.observe(observed, resident_bytes).unwrap();
-            }
         }
+        jobs
     }
 
     fn snapshot_with_exit(
@@ -669,6 +678,50 @@ mod tests {
             .checkpoint_cut()
             .expect("the driven core must be quiescent");
         (snapshot, id)
+    }
+
+    fn snapshot_pair(
+        committee: &Committee<FnDsa>,
+    ) -> (Snapshot<FnDsa, Sha256Digest>, Snapshot<FnDsa, Sha256Digest>) {
+        let mut core = CoreState::fresh(observer(committee)).unwrap();
+        core.enqueue(Input::Start).unwrap();
+        drive(
+            &mut core,
+            committee,
+            vec![Artifact::Nullification(
+                committee.nullification(View::new(1)),
+            )],
+        );
+        let first = core
+            .machine()
+            .checkpoint_cut()
+            .expect("the driven core must be quiescent");
+        drive(
+            &mut core,
+            committee,
+            vec![Artifact::Nullification(
+                committee.nullification(View::new(2)),
+            )],
+        );
+        let second = core
+            .machine()
+            .checkpoint_cut()
+            .expect("the driven core must be quiescent");
+        assert!(second.cursor() > first.cursor());
+        (first, second)
+    }
+
+    /// Persists `jobs` sequentially into `journal`, awaiting each sync.
+    async fn persist_jobs(
+        mut journal: SafetyJournal<DeterministicContext, FnDsa, Sha256Digest>,
+        jobs: &[PersistJob<FnDsa, Sha256Digest>],
+    ) -> SafetyJournal<DeterministicContext, FnDsa, Sha256Digest> {
+        for job in jobs {
+            let (next, _, sync) = journal.start_persist(job).await.unwrap();
+            sync.await.unwrap();
+            journal = next;
+        }
+        journal
     }
 
     #[test]
@@ -739,6 +792,245 @@ mod tests {
             ))
             .await;
             assert!(matches!(result, Err(OpenError::InvalidArtifact)));
+        });
+    }
+
+    #[test]
+    fn checkpoint_bit_flip_after_prune_preserves_latest_checkpoint_and_heals_mirror() {
+        DeterministicRunner::default().start(|context| async move {
+            let committee = Committee::<FnDsa>::builder(89, 6).build();
+            let (first, second) = snapshot_pair(&committee);
+            let prefix = "bitflip";
+            let config = observer_config(&committee, prefix);
+            let checkpoint_partition = partitions(prefix).checkpoints;
+
+            // Store two successive checkpoints, leaving an empty journal as after pruning.
+            let (store, _) = SnapshotStore::open(
+                context.child("write"),
+                checkpoint_partition.clone(),
+                SnapshotCodecConfig::from_profile(&config.profile),
+                config.profile.protocol().epoch(),
+            )
+            .await
+            .unwrap();
+            let store = store.store(first).await.unwrap();
+            drop(store.store(second.clone()).await.unwrap());
+
+            // Corrupt the newer copy and recover. Recovery must retain the second checkpoint and
+            // heal the damaged copy so a later bit flip in the other copy also recovers it.
+            let application = MockApplication::new();
+            for name in ["left", "right"] {
+                flip_byte(&context, &checkpoint_partition, name.as_bytes()).await;
+                let mut stores = context.child(name);
+                let recovered = Box::pin(recover(
+                    &mut stores,
+                    observer_config(&committee, prefix),
+                    &application,
+                ))
+                .await
+                .unwrap();
+                assert_eq!(recovered.replayed, Some(0));
+                assert_eq!(
+                    recovered.core.machine().checkpoint_cut(),
+                    Some(second.clone())
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn recovery_mirrors_interrupted_second_copy_before_pruning() {
+        let committee = Committee::<FnDsa>::builder(91, 6).build();
+        for name in ["left", "right"] {
+            let damaged = name.as_bytes();
+            let committee = committee.clone();
+            DeterministicRunner::default().start(|context| async move {
+                let prefix = format!("interrupted_mirror_{name}");
+                let parts = partitions(&prefix);
+                let config = observer_config(&committee, &prefix);
+                let profile = config.profile.clone();
+
+                // Persist real barriers into the safety journal across two checkpoint cuts.
+                let mut core = CoreState::fresh(profile.clone()).unwrap();
+                core.enqueue(Input::Start).unwrap();
+                let journal = SafetyJournal::open(
+                    context.child("journal_open"),
+                    JournalConfig::from_profile(
+                        &profile,
+                        parts.journal.clone(),
+                        config.page_cache.clone(),
+                    ),
+                    Cursor::zero(),
+                )
+                .await
+                .unwrap()
+                .finish()
+                .unwrap();
+                let first_jobs = drive(
+                    &mut core,
+                    &committee,
+                    vec![Artifact::Nullification(
+                        committee.nullification(View::new(1)),
+                    )],
+                );
+                let journal = persist_jobs(journal, &first_jobs).await;
+                let first = core.machine().checkpoint_cut().unwrap();
+                let second_jobs = drive(
+                    &mut core,
+                    &committee,
+                    vec![Artifact::Nullification(
+                        committee.nullification(View::new(2)),
+                    )],
+                );
+                let journal = persist_jobs(journal.roll(), &second_jobs).await;
+                let second = core.machine().checkpoint_cut().unwrap();
+                assert!(second.cursor() > first.cursor());
+                drop(journal);
+
+                let pending = PendingSyncs::default();
+                let faults = WriteFaults::default();
+                let storage = WriteFaultContext {
+                    inner: DelayedSyncContext {
+                        inner: context.child("cp_open"),
+                        pending: pending.clone(),
+                    },
+                    faults: faults.clone(),
+                };
+                let (store, _) = SnapshotStore::open(
+                    storage,
+                    parts.checkpoints.clone(),
+                    SnapshotCodecConfig::from_profile(&profile),
+                    profile.protocol().epoch(),
+                )
+                .await
+                .unwrap();
+                let store = store.store(first).await.unwrap();
+
+                // Sync the first copy of the replacement checkpoint, then fail the second copy's
+                // write so the older copy still holds the previous checkpoint.
+                pending.arm();
+                let DeferredSync { release, blocked } = next_pending_sync(&pending);
+                let swap_second = second.clone();
+                let swap = context
+                    .child("swap")
+                    .spawn(move |_| async move { store.store(swap_second).await });
+                blocked.await.unwrap();
+                faults.arm();
+                release.send(Ok(())).unwrap();
+                assert!(matches!(
+                    swap.await.unwrap(),
+                    Err(SnapshotError::Storage(_))
+                ));
+
+                // A mirror write failure during recovery must fail before pruning any covered
+                // journal section.
+                let application = MockApplication::new();
+                let mut failing = WriteFaultContext {
+                    inner: context.child("recover_fail"),
+                    faults: faults.clone(),
+                };
+                let err = Box::pin(recover(
+                    &mut failing,
+                    observer_config(&committee, &prefix),
+                    &application,
+                ))
+                .await
+                .err()
+                .expect("mirror write failure must abort recovery");
+                assert!(matches!(err, OpenError::Checkpoint(_)));
+                assert!(
+                    !context.scan(&parts.journal).await.unwrap().is_empty(),
+                    "covered journal sections must remain intact when mirroring fails"
+                );
+
+                // Once mirroring succeeds, recovery prunes covered sections and restores both
+                // copies so flipping either copy on a later restart still recovers the replacement.
+                faults.disarm();
+                let mut stores = context.child("recover");
+                let recovered = Box::pin(recover(
+                    &mut stores,
+                    observer_config(&committee, &prefix),
+                    &application,
+                ))
+                .await
+                .unwrap();
+                assert_eq!(
+                    recovered.core.machine().checkpoint_cut(),
+                    Some(second.clone())
+                );
+                assert!(context.scan(&parts.journal).await.unwrap().is_empty());
+                drop(recovered);
+
+                flip_byte(&context, &parts.checkpoints, damaged).await;
+                let mut stores = context.child("reopen");
+                let recovered = Box::pin(recover(
+                    &mut stores,
+                    observer_config(&committee, &prefix),
+                    &application,
+                ))
+                .await
+                .unwrap();
+                assert_eq!(recovered.core.machine().checkpoint_cut(), Some(second));
+            });
+        }
+    }
+
+    #[test]
+    fn recovery_fails_closed_when_surviving_copy_flips_after_interrupted_mirror() {
+        DeterministicRunner::default().start(|context| async move {
+            let committee = Committee::<FnDsa>::builder(93, 6).build();
+            let (first, second) = snapshot_pair(&committee);
+            let prefix = "interrupted_flip";
+            let parts = partitions(prefix);
+            let config = observer_config(&committee, prefix);
+
+            let (store, _) = SnapshotStore::open(
+                context.child("write"),
+                parts.checkpoints.clone(),
+                SnapshotCodecConfig::from_profile(&config.profile),
+                config.profile.protocol().epoch(),
+            )
+            .await
+            .unwrap();
+            let store = store.store(first).await.unwrap();
+            drop(store.store(second).await.unwrap());
+
+            // Corrupt one copy and abort recovery before the mirror write completes, leaving the
+            // damaged copy reduced to an invalid stub on disk.
+            flip_byte(&context, &parts.checkpoints, b"left").await;
+            let faults = WriteFaults::default();
+            faults.arm();
+            let application = MockApplication::new();
+            let mut failing = WriteFaultContext {
+                inner: context.child("recover_fail"),
+                faults,
+            };
+            let err = Box::pin(recover(
+                &mut failing,
+                observer_config(&committee, prefix),
+                &application,
+            ))
+            .await
+            .err()
+            .expect("armed write fault must abort recovery mirror");
+            assert!(matches!(err, OpenError::Checkpoint(_)));
+
+            // A subsequent flip in the surviving copy must fail closed with corruption instead of
+            // falling back to a fresh start.
+            flip_byte(&context, &parts.checkpoints, b"right").await;
+            let mut stores = context.child("reopen");
+            let err = Box::pin(recover(
+                &mut stores,
+                observer_config(&committee, prefix),
+                &application,
+            ))
+            .await
+            .err()
+            .expect("corrupting both copies must fail closed");
+            assert!(matches!(
+                err,
+                OpenError::Checkpoint(SnapshotError::Storage(MetadataError::Corruption(_)))
+            ));
         });
     }
 

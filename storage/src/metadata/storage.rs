@@ -14,6 +14,12 @@ use tracing::{debug, warn};
 /// The names of the two blobs that store metadata.
 const BLOB_NAMES: [&[u8]; 2] = [b"left", b"right"];
 
+/// Byte length left on an invalid copy during [Metadata::init].
+///
+/// Short enough to fail the minimum version-plus-checksum length check on reopen while discarding
+/// all bytes beyond the first so a torn generation cannot be reconstituted.
+const INVALID_STUB_LEN: u64 = 1;
+
 /// Information about a value in a [Wrapper].
 struct Info {
     start: usize,
@@ -58,6 +64,16 @@ impl<B: Blob, K: Span> Wrapper<B, K> {
             data: IoBufMut::default(),
         }
     }
+
+    /// Encoded key-value payload slice (excluding the leading version and trailing checksum).
+    fn payload(&self) -> &[u8] {
+        let bytes = self.data.as_ref();
+        if bytes.is_empty() {
+            &[]
+        } else {
+            &bytes[u64::SIZE..bytes.len() - crc32::Digest::SIZE]
+        }
+    }
 }
 
 /// State used during [Metadata::sync] operations.
@@ -65,12 +81,33 @@ struct State<B: Blob, K: Span> {
     cursor: usize,
     next_version: u64,
     key_order_changed: u64,
+    /// Whether in-memory mutations have not yet been written to `blobs[cursor]`.
+    dirty: bool,
+    /// Whether both blobs hold the current in-memory state (once `pending`, if any, completes).
+    mirrored: bool,
     blobs: [Wrapper<B, K>; 2],
     /// The completion of the last started sync, until observed.
     ///
     /// At most one sync is ever in flight: a new sync always targets the copy the pending sync
     /// left as last-known-durable, so it must first prove the pending sync completed.
     pending: Option<SyncCompletion>,
+}
+
+impl<B: Blob, K: Span> State<B, K> {
+    /// Record that in-memory state has diverged from both backing copies.
+    const fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.mirrored = false;
+    }
+
+    /// Update `dirty` and `mirrored` after a write to one backing copy succeeds.
+    const fn record_write(&mut self) {
+        if self.dirty {
+            self.dirty = false;
+        } else {
+            self.mirrored = true;
+        }
+    }
 }
 
 /// The store's state, boxed so the public [Metadata] handle stays pointer-sized.
@@ -101,28 +138,51 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
         let (left_blob, left_len) = context.open(&cfg.partition, BLOB_NAMES[0]).await?;
         let (right_blob, right_len) = context.open(&cfg.partition, BLOB_NAMES[1]).await?;
 
-        // Find latest blob (the one with the higher version). Syncs alternate copies
-        // and drain the previous sync first, so at most one copy is ever mid-write: both copies
-        // failing validation is corruption, and adopting a fresh store would mask it.
+        // Find latest blob (the one with the higher version). Syncs alternate copies and drain the
+        // previous sync first, so at most one copy is ever mid-write: both copies failing
+        // validation is corruption, and adopting a fresh store would mask it. Keep the valid copy
+        // as `cursor` so the next sync overwrites the reset stub copy first.
         let left = Self::load(&cfg.codec_config, 0, left_blob, left_len).await?;
         let right = Self::load(&cfg.codec_config, 1, right_blob, right_len).await?;
-        if matches!((&left, &right), (Loaded::Invalid(_), Loaded::Invalid(_))) {
-            return Err(Error::Corruption(
-                "both metadata copies failed validation".into(),
-            ));
-        }
-        let (left_map, left_wrapper) = Self::normalize(left).await?;
-        let (right_map, right_wrapper) = Self::normalize(right).await?;
-
-        // Choose latest blob
-        let mut map = left_map;
-        let mut cursor = 0;
-        let mut version = left_wrapper.version;
-        if right_wrapper.version > left_wrapper.version {
-            cursor = 1;
-            map = right_map;
-            version = right_wrapper.version;
-        }
+        let (cursor, version, map, mirrored, left_wrapper, right_wrapper) = match (left, right) {
+            (Loaded::Invalid(_), Loaded::Invalid(_)) => {
+                return Err(Error::Corruption(
+                    "both metadata copies failed validation".into(),
+                ));
+            }
+            (Loaded::Valid(left_map, left_wrapper), Loaded::Invalid(right_blob)) => {
+                let version = left_wrapper.version;
+                let right_wrapper = Self::reset_invalid(right_blob).await?;
+                (0, version, left_map, false, left_wrapper, right_wrapper)
+            }
+            (Loaded::Invalid(left_blob), Loaded::Valid(right_map, right_wrapper)) => {
+                let version = right_wrapper.version;
+                let left_wrapper = Self::reset_invalid(left_blob).await?;
+                (1, version, right_map, false, left_wrapper, right_wrapper)
+            }
+            (Loaded::Valid(left_map, left_wrapper), Loaded::Valid(right_map, right_wrapper)) => {
+                let mirrored = left_wrapper.payload() == right_wrapper.payload();
+                if right_wrapper.version > left_wrapper.version {
+                    (
+                        1,
+                        right_wrapper.version,
+                        right_map,
+                        mirrored,
+                        left_wrapper,
+                        right_wrapper,
+                    )
+                } else {
+                    (
+                        0,
+                        left_wrapper.version,
+                        left_map,
+                        mirrored,
+                        left_wrapper,
+                        right_wrapper,
+                    )
+                }
+            }
+        };
         let next_version = version.checked_add(1).expect("version overflow");
 
         // Create metrics
@@ -145,6 +205,8 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
                 cursor,
                 next_version,
                 key_order_changed: next_version, // rewrite on startup because we don't have a diff record
+                dirty: false,
+                mirrored,
                 blobs: [left_wrapper, right_wrapper],
                 pending: None,
             },
@@ -229,18 +291,15 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
         ))
     }
 
-    /// Adopt a valid copy, or durably reset the one copy a crash left mid-write.
-    async fn normalize(
-        copy: Loaded<E::Blob, K, V>,
-    ) -> Result<(BTreeMap<K, V>, Wrapper<E::Blob, K>), Error> {
-        match copy {
-            Loaded::Valid(map, wrapper) => Ok((map, wrapper)),
-            Loaded::Invalid(blob) => {
-                blob.resize(0).await?;
-                blob.sync().await?;
-                Ok((BTreeMap::new(), Wrapper::empty(blob)))
-            }
-        }
+    /// Durably reduces an invalid copy to a non-empty stub that still fails validation on reopen.
+    ///
+    /// Every valid rewrite is at least 12 bytes, so the stub never needs a shrinking resize and
+    /// retains no payload pages from an incomplete write. Always resizes and syncs so an earlier
+    /// unsynced truncation in the same process is made durable before a subsequent `SYNC` write.
+    async fn reset_invalid(blob: E::Blob) -> Result<Wrapper<E::Blob, K>, Error> {
+        blob.resize(INVALID_STUB_LEN).await?;
+        blob.sync().await?;
+        Ok(Wrapper::empty(blob))
     }
 
     /// See [Metadata::get].
@@ -259,6 +318,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
         let cursor = self.state.cursor;
         self.state.blobs[cursor].modified.insert(key.clone());
         self.state.blobs[1 - cursor].modified.insert(key.clone());
+        self.state.mark_dirty();
 
         Some(value)
     }
@@ -270,6 +330,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
 
         // Mark key order as changed
         self.state.key_order_changed = self.state.next_version;
+        self.state.mark_dirty();
         self.keys.set(0);
     }
 
@@ -288,6 +349,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
         } else {
             self.state.key_order_changed = self.state.next_version;
         }
+        self.state.mark_dirty();
         let _ = self.keys.try_set(self.map.len());
         previous
     }
@@ -316,6 +378,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
         // Mark key as modified.
         if past.is_some() {
             self.state.key_order_changed = self.state.next_version;
+            self.state.mark_dirty();
         }
         let _ = self.keys.try_set(self.map.len());
 
@@ -337,6 +400,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
         // If the number of keys has changed, mark the key order as changed
         if new_len != old_len {
             self.state.key_order_changed = self.state.next_version;
+            self.state.mark_dirty();
             let _ = self.keys.try_set(self.map.len());
         }
     }
@@ -358,6 +422,24 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
     async fn sync(&mut self) -> Result<(), RError> {
         self.wait_for_pending().await?;
         self.write_next_version(false).await?;
+        Ok(())
+    }
+
+    /// See [Metadata::sync_both].
+    async fn sync_both(&mut self) -> Result<(), RError> {
+        self.wait_for_pending().await?;
+        // Whenever `dirty` or `!mirrored` holds, `write_next_version` cannot take its no-op
+        // early return, so each guarded call writes one backing copy and advances the flags.
+        if self.state.dirty {
+            self.write_next_version(false).await?;
+        }
+        if !self.state.mirrored {
+            self.write_next_version(false).await?;
+        }
+        assert!(
+            !self.state.dirty && self.state.mirrored,
+            "sync_both must leave both metadata copies mirrored"
+        );
         Ok(())
     }
 
@@ -495,6 +577,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
             // Update state
             target.version = next_version;
             target.data = IoBufMut::from(data);
+            self.state.record_write();
             self.sync_overwrites.inc();
             return Ok(self.record_pending(sync));
         }
@@ -576,6 +659,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
         target.version = next_version;
         target.lengths = lengths;
         target.data = IoBufMut::from(next_data);
+        self.state.record_write();
 
         self.sync_rewrites.inc();
         Ok(self.record_pending(sync))
@@ -708,8 +792,23 @@ impl<E: Context, K: Span, V: Codec> Metadata<E, K, V> {
     }
 
     /// Atomically commit the current state of [Metadata].
+    ///
+    /// Writes to the older of the two backing copies when it has pending changes, and is a no-op
+    /// once it has written the latest state to both copies. Use [Self::sync_both] when both copies
+    /// must hold the current state before returning (and to skip writes on clean reopens).
     pub async fn sync(mut self) -> Result<Self, Error> {
         self.0.sync().await?;
+        Ok(self)
+    }
+
+    /// Atomically commit the current state of [Metadata] to both backing copies.
+    ///
+    /// Writes pending changes to the older copy first and mirrors them to the other copy once
+    /// synced, leaving no older generation on disk. When both copies already hold the current
+    /// state (including after [Self::init] loads two matching copies), this performs no writes
+    /// after draining any pending sync.
+    pub async fn sync_both(mut self) -> Result<Self, Error> {
+        self.0.sync_both().await?;
         Ok(self)
     }
 
