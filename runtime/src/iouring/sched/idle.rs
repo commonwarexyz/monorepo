@@ -546,6 +546,10 @@ pub struct Searcher<'a> {
     /// Whether the last search failed after a grace ([`Scan::Deferred`]), so
     /// another follows before the worker publishes.
     deferred: bool,
+    /// Whether another worker held a search count when this one took its own.
+    /// That holder already waits on the owners, so this one publishes and
+    /// parks behind it after a grace, rather than search again.
+    second: bool,
     /// State of the xorshift generator that picks where each search starts.
     rng: u32,
     /// Whether this worker's searches leave lone runnables to their owners
@@ -568,6 +572,7 @@ impl<'a> Searcher<'a> {
             searching: false,
             look: false,
             deferred: false,
+            second: false,
             // Zero is the generator's fixed point.
             rng: index + 1,
             patience: Patience::default(),
@@ -604,7 +609,11 @@ impl<'a> Searcher<'a> {
         let scan = self
             .queues
             .steal(self.index, start, &mut self.patience, ready);
-        self.deferred = scan == Scan::Deferred;
+        let deferred = scan == Scan::Deferred;
+        if deferred && self.second {
+            self.patience.calm();
+        }
+        self.deferred = deferred && !self.second;
         self.look |= scan == Scan::Stole;
         scan == Scan::Stole
     }
@@ -625,6 +634,7 @@ impl<'a> Searcher<'a> {
         // Hold the count until the worker leaves searching or parks.
         self.idle.searching.fetch_add(1, Ordering::Relaxed);
         self.searching = true;
+        self.second = searching != 0;
         true
     }
 
@@ -784,8 +794,9 @@ impl<'a> Searcher<'a> {
             return Park::Run;
         }
 
-        // Search with the count taken above.
+        // Search with the count taken above, the only one held.
         self.searching = true;
+        self.second = false;
         Park::Search
     }
 
@@ -886,6 +897,7 @@ impl<'a> Searcher<'a> {
                 "a claimed worker must not already hold a search count"
             );
             self.searching = true;
+            self.second = self.idle.searching.load(Ordering::Relaxed) > 1;
         }
 
         claimed
@@ -1197,6 +1209,49 @@ pub mod tests {
         clear_wake_hooks();
         owner.leave_search();
         parked.leave_search();
+        release(pool, &mut [ready, one, last], tasks);
+    }
+
+    /// A worker that takes a count beside a thief waiting on owners does not
+    /// wait on them too. After its grace it publishes and parks behind that
+    /// thief's count.
+    #[test]
+    fn test_second_searcher_parks_behind_a_waiting_thief() {
+        let (pool, parts) = leaked(3);
+        let set = Tasks::new(1);
+
+        // During every grace, worker one polls its lone runnable and wakes
+        // another.
+        let tasks = vec![queue_lone(&parts[1], &set)];
+        let graces = in_every_grace({
+            let part = parts[1].clone();
+            move || {
+                let ready = &mut part.borrow_mut().1;
+                let runnable = ready.pop().unwrap();
+                assert!(matches!(ready.push_marked(runnable), Push::Pushed(1)));
+            }
+        });
+
+        // Worker zero waits on worker one between its looks and keeps its
+        // count.
+        let (thief, ready, _) = &mut *parts[0].borrow_mut();
+        assert!(!thief.search(ready));
+        assert_eq!(thief.publish_and_look(ready), Park::Search);
+        assert!(!pool.idle().is_idle(0));
+
+        // Worker two takes a second count, waits one grace, and parks.
+        let seen = graces.get();
+        let (second, last, _) = &mut *parts[2].borrow_mut();
+        assert!(!second.search(last));
+        assert_eq!(second.publish_and_look(last), Park::Wait);
+        assert_eq!(graces.get(), seen + 1);
+        assert!(pool.idle().is_idle(2));
+        assert_eq!(pool.idle().search_count(), 1);
+
+        clear_wake_hooks();
+        second.finish_park();
+        thief.leave_search();
+        let (_, one, _) = &mut *parts[1].borrow_mut();
         release(pool, &mut [ready, one, last], tasks);
     }
 

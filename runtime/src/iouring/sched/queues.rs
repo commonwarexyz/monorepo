@@ -275,6 +275,13 @@ impl Patience {
     pub const fn reset(&mut self) {
         self.eager = 0;
     }
+
+    /// Forget that owners were active, so the next scan that meets nothing
+    /// waits for nothing. A searcher that another watches starts from no
+    /// expectation.
+    pub const fn calm(&mut self) {
+        self.expect = 0;
+    }
 }
 
 /// How one scan of the run queues ended, from [`Queues::steal`].
