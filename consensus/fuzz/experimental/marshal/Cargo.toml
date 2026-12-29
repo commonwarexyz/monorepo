@@ -332,6 +332,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "exp_marshal_e2e_coding_cert_mock_multi_epoch"
+path = "fuzz_targets/exp_marshal_e2e_coding_cert_mock_multi_epoch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "exp_marshal_e2e_coding_cert_mock_gray_failure"
 path = "fuzz_targets/exp_marshal_e2e_coding_cert_mock_gray_failure.rs"
 test = false

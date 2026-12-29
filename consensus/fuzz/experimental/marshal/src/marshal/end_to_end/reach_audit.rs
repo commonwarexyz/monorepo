@@ -189,7 +189,7 @@ const INLINE_ROLLBACK_EXECUTE: &[&str] = &[
     modes::INLINE_ROLLBACK,
 ];
 
-/// [`EXECUTE`] and the epoch events of the multi-epoch target.
+/// [`EXECUTE`] and the epoch events of the multi-epoch targets.
 const MULTI_EPOCH_EXECUTE: &[&str] = &[
     oracle::SAFETY_MEASURED,
     oracle::LIVENESS_CHECKED,
@@ -353,20 +353,28 @@ fn decode_rollback(data: &[u8], variant: Variant) {
 }
 
 /// Records the decode-time labels of a multi-epoch input, decoded as its
-/// target decodes it ([`FramedMultiEpoch`]). Its entry also moves a pruning
+/// target decodes it ([`FramedMultiEpoch`]), on the runner of `variant`; the
+/// coding entry forges the disrupter input first ([`multi_epoch::forged`]).
+/// Its entry also moves a pruning
 /// run's budget to safety only after the preparation, before it asks for the
 /// congestion plan. That arms no other plan, and the budget grants a
 /// temporary congestion plan in either phase.
-fn decode_multi_epoch(data: &[u8]) {
+fn decode_multi_epoch(data: &[u8], variant: Variant) {
     if let Some(framed) = decode_input::<FramedMultiEpoch>(data) {
+        let envelope = framed.into_inner();
+        let envelope = if variant == Variant::Coding {
+            multi_epoch::forged(envelope)
+        } else {
+            envelope
+        };
         let _ = compound::run_with(
-            framed.into_inner(),
+            envelope,
             |input| &mut input.base,
             |input| {
                 let _sizes = sizes::arm(&input.base.raw_bytes);
                 let _storage_io = storage_io::arm(&input.base.raw_bytes);
                 modes::record_marshal_disrupter_modes(&input.base);
-                modes::record_disrupter_stack::<SimplexCertificateMock>(Variant::Deferred);
+                modes::record_disrupter_stack::<SimplexCertificateMock>(variant);
                 modes::record_multi_epoch(&input);
                 modes::record_armed_faults();
             },
@@ -384,7 +392,7 @@ fn decode_twins(data: &[u8]) {
 }
 
 /// Every target the marshal `reach_audit` tool knows.
-pub const TARGETS: [Target; 19] = [
+pub const TARGETS: [Target; 20] = [
     Target {
         profile: profile(
             "exp_marshal_e2e_standard_deferred_cert_mock_disrupter",
@@ -422,10 +430,26 @@ pub const TARGETS: [Target; 19] = [
             COMPOUND_DECODE,
             MULTI_EPOCH_EXECUTE,
         ),
-        decode: decode_multi_epoch,
+        decode: |data| decode_multi_epoch(data, Variant::Deferred),
         execute: |data| {
             if let Some(framed) = decode_input::<FramedMultiEpoch>(data) {
                 let _ = multi_epoch::fuzz_marshal_standard_multi_epoch::<SimplexCertificateMock>(
+                    framed.into_inner(),
+                );
+            }
+        },
+    },
+    Target {
+        profile: profile(
+            "exp_marshal_e2e_coding_cert_mock_multi_epoch",
+            MULTI_EPOCH_PREFIX,
+            COMPOUND_DECODE,
+            MULTI_EPOCH_EXECUTE,
+        ),
+        decode: |data| decode_multi_epoch(data, Variant::Coding),
+        execute: |data| {
+            if let Some(framed) = decode_input::<FramedMultiEpoch>(data) {
+                let _ = multi_epoch::fuzz_marshal_coding_multi_epoch::<SimplexCertificateMock>(
                     framed.into_inner(),
                 );
             }
@@ -941,18 +965,11 @@ const HANDOFF: JointAxis = JointAxis {
 };
 
 /// The fault families no Marshal target runs on a variant.
-const NO_TARGET_EXCLUSIONS: &[Exclusion] = &[
-    exclusion(
-        &INLINE,
-        &MULTI_EPOCH,
-        "only the deferred marshal runs multi-epoch",
-    ),
-    exclusion(
-        &CODING,
-        &MULTI_EPOCH,
-        "only the deferred marshal runs multi-epoch",
-    ),
-];
+const NO_TARGET_EXCLUSIONS: &[Exclusion] = &[exclusion(
+    &INLINE,
+    &MULTI_EPOCH,
+    "only the deferred and coding marshals run multi-epoch",
+)];
 
 /// The fault families of a compound run: its plans alone or one compound
 /// extra over them.
@@ -1025,8 +1042,8 @@ macro_rules! marshal_modes {
 /// runs), the fault families (a connected network, a static partition,
 /// degraded links, clogs, slow links, a crash, a crash with storage faults,
 /// congestion, heterogeneous settings, a channel cut and a multi-epoch run),
-/// single-view and longer terms, and the three handoff decisions. Only the
-/// deferred marshal runs multi-epoch. A faulty application makes a run
+/// single-view and longer terms, and the three handoff decisions. The inline
+/// marshal runs no multi-epoch target. A faulty application makes a run
 /// safety-only, so its cells take safety-only witnesses and every other cell
 /// a run that checked progress. Gray-failure and rollback runs are not in the
 /// space: their four validators are honest, so they take no committee value,
@@ -1116,6 +1133,12 @@ pub static INLINE_RING_COMPOUND_MODES: JointProfile = marshal_modes!(
 );
 pub static MULTI_EPOCH_MODES: JointProfile =
     marshal_modes!("marshal_modes_multi_epoch", [DEFERRED], [MULTI_EPOCH], &[]);
+pub static CODING_MULTI_EPOCH_MODES: JointProfile = marshal_modes!(
+    "marshal_modes_coding_multi_epoch",
+    [CODING],
+    [MULTI_EPOCH],
+    &[]
+);
 pub static DEFERRED_CLOG_MODES: JointProfile =
     marshal_modes!("marshal_modes_deferred_clog", [DEFERRED], [CLOG], &[]);
 pub static CODING_CLOG_MODES: JointProfile =
@@ -1126,7 +1149,7 @@ pub static INLINE_SLOW_MODES: JointProfile =
     marshal_modes!("marshal_modes_inline_slow", [INLINE], [SLOW], &[]);
 
 /// The joint profile of each target that has one, for `--joint`.
-pub const JOINTS: [Joint; 15] = [
+pub const JOINTS: [Joint; 16] = [
     Joint {
         target: "exp_marshal_e2e_standard_deferred_cert_mock_disrupter",
         profile: &DEFERRED_MODES,
@@ -1186,6 +1209,10 @@ pub const JOINTS: [Joint; 15] = [
     Joint {
         target: "exp_marshal_e2e_standard_deferred_cert_mock_multi_epoch",
         profile: &MULTI_EPOCH_MODES,
+    },
+    Joint {
+        target: "exp_marshal_e2e_coding_cert_mock_multi_epoch",
+        profile: &CODING_MULTI_EPOCH_MODES,
     },
 ];
 
@@ -1743,10 +1770,7 @@ mod tests {
             .filter(|cell| cell.excluded.is_some())
             .map(|cell| cell.values)
             .collect();
-        assert_eq!(
-            excluded,
-            vec![vec!["inline", "multi_epoch"], vec!["coding", "multi_epoch"]]
-        );
+        assert_eq!(excluded, vec![vec!["inline", "multi_epoch"]]);
     }
 
     /// The labels a runner records before its run are those decode mode

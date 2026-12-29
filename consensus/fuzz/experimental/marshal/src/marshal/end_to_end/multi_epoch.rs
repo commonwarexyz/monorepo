@@ -1,7 +1,9 @@
 //! Multi-epoch end-to-end runs of the standard deferred marshal
 //! (`exp_marshal_e2e_standard_deferred_cert_mock_multi_epoch`): `N4F1C3` with
 //! short epochs, crossing one to three epoch boundaries under the clogs, slow
-//! links and crash of [`FaultEnvelope`].
+//! links and crash of [`FaultEnvelope`]. The coding marshal's runs
+//! (`exp_marshal_e2e_coding_cert_mock_multi_epoch`) share the input, the
+//! epochs, the orchestration and the checks ([`fuzz_marshal_coding_multi_epoch`]).
 //!
 //! The input is a [`FaultEnvelope`] around [`MarshalMultiEpochInput`]: an epoch
 //! length of 2 to 4 heights, 1 to 3 boundaries to cross, the number of heights
@@ -176,6 +178,9 @@ use std::{
     },
     time::{Duration, SystemTime},
 };
+
+mod coding;
+pub use coding::fuzz_marshal_coding_multi_epoch;
 
 /// The highest epoch a validator holds a scheme for. A target height lies in
 /// epoch 3 at most; epoch 4 is the headroom a cluster may enter past it.
@@ -568,6 +573,19 @@ fn run_envelope(
         delivered: outcome.delivered,
         state: outcome.state,
     }
+}
+
+/// `envelope` with its disrupter input as the coding runner runs it, which
+/// forges heights ([`MarshalDisrupterInput::forge`]), keeping the target
+/// height as its required containers: its faults are admitted for the run
+/// that runs.
+pub(crate) fn forged(
+    mut envelope: FaultEnvelope<MarshalMultiEpochInput>,
+) -> FaultEnvelope<MarshalMultiEpochInput> {
+    let required = envelope.inner.base.required_containers;
+    envelope.inner.base = envelope.inner.base.forge();
+    envelope.inner.base.required_containers = required;
+    envelope
 }
 
 /// The liveness contract of a run: as the basic disrupter target decides it
@@ -2594,6 +2612,42 @@ pub(super) mod seams {
         static ANCHORS_LOST: Cell<bool> = const { Cell::new(false) };
         static GATE: Cell<Option<bool>> = const { Cell::new(None) };
         static CURRENT: Cell<bool> = const { Cell::new(false) };
+        static LATE: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// How long [`late_boundaries`] holds each boundary delivery.
+    pub(super) const LATE_BOUNDARY: Duration = Duration::from_secs(5);
+
+    /// Plants an honest node `idx` whose orchestrator gets each boundary
+    /// delivery [`LATE_BOUNDARY`] late, on this thread's later coding runs.
+    pub(crate) fn late_boundaries_of(idx: usize) -> Planted {
+        LATE.set(Some(idx));
+        Planted(|| LATE.set(None))
+    }
+
+    /// The boundary deliveries `boundaries` of node `idx`, each forwarded
+    /// [`LATE_BOUNDARY`] late by a task under `context` while
+    /// [`late_boundaries_of`] names the node; else `boundaries`.
+    pub(super) fn late_boundaries(
+        context: &deterministic::Context,
+        idx: usize,
+        mut boundaries: mpsc::UnboundedReceiver<(Epoch, Sha256Digest, Exact)>,
+    ) -> mpsc::UnboundedReceiver<(Epoch, Sha256Digest, Exact)> {
+        if LATE.get() != Some(idx) {
+            return boundaries;
+        }
+        let (sender, late) = mpsc::unbounded_channel();
+        context
+            .child("late_boundaries")
+            .spawn(move |context| async move {
+                while let Some(delivery) = boundaries.recv().await {
+                    context.sleep(LATE_BOUNDARY).await;
+                    if sender.send(delivery).is_err() {
+                        return;
+                    }
+                }
+            });
+        late
     }
 
     /// Makes the disrupter of every epoch current on this thread's later runs.

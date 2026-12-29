@@ -101,7 +101,7 @@ pub use invariants::{
 };
 pub use multi_epoch::{
     MarshalMultiEpochInput, MultiEpochSimplex, Report as MultiEpochReport,
-    fuzz_marshal_standard_multi_epoch,
+    fuzz_marshal_coding_multi_epoch, fuzz_marshal_standard_multi_epoch,
 };
 pub use ring::{
     RingDisrupterInput, RingTwinsInput, fuzz_marshal_coding_twins_ring,
