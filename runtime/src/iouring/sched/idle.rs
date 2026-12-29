@@ -2289,6 +2289,51 @@ mod loom_tests {
         });
     }
 
+    /// A look that reads the length the takes left in the global queue's mirror
+    /// also sees the share a take queued. Worker zero holds a lone unmarked
+    /// runnable, which is no work for a peer. Its first take queues one
+    /// runnable behind that one, which leaves a backlog, and its second empties
+    /// the global queue. A look racing them must find the global queue nonempty
+    /// or that backlog.
+    ///
+    /// The look reads the mirror before the run queues, a take stores it after
+    /// its pushes with a release, and the look loads it with an acquire.
+    /// Reading the run queues first, or relaxing that store or that load, lets
+    /// the look read zero and worker zero's run queue as it was before the
+    /// takes.
+    #[test]
+    fn test_takes_race_a_look_for_work() {
+        loom::model(|| {
+            let pool = Arc::new(pool(3));
+            let set = Tasks::new(1);
+            let mut owner = pool.queue(0).owner();
+            let new_task = || Task::new(std::future::pending::<()>(), &set, Arc::downgrade(&pool));
+
+            let (lone, runnable) = new_task();
+            pool.enqueue(&mut owner, runnable);
+            let (tasks, runnables): (Vec<_>, Vec<_>) = (0..3).map(|_| new_task()).unzip();
+            let queues = Searcher::new(&pool, 0).queues;
+            assert!(queues.global().push(runnables.into_iter()).is_ok());
+
+            let look = thread::spawn({
+                let pool = pool.clone();
+                move || Searcher::new(&pool, 1).queues.has_work()
+            });
+            for _ in 0..2 {
+                pool.take(&mut owner).unwrap().discard();
+            }
+            let found = look.join().unwrap();
+
+            // Checked once no task holds its future, since freeing one that
+            // does would panic again and abort the run.
+            owner.discard();
+            for task in tasks.into_iter().chain([lone]) {
+                task.clear();
+            }
+            assert!(found, "the look must find the global queue or the share");
+        });
+    }
+
     /// A worker's last look before parking finds a lone runnable that a spawn
     /// queued, which a claim can take, while its owner pops it.
     ///
