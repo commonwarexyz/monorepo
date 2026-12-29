@@ -69,7 +69,11 @@
 //!   the standard marshal and, as its own targets, over the coding marshal and
 //!   over a database backend the input selects under either marshal.
 //! - `restarts` is the environment driver: four correct engines, crashed and
-//!   restarted on a schedule.
+//!   restarted on a schedule, each on a host of its own unless a storage fault
+//!   plan is armed.
+//! - `hosts` runs each node of a restart run on a simulated machine of its own,
+//!   so a node's crash stops every task of it and tears its unsynced writes
+//!   while the other nodes keep running.
 //! - `db_restarts` runs the restart driver over every database backend, with
 //!   a storage fault plan drawn from the tape.
 //! - `cluster_torn_crash` runs the database-adapter restart cluster through one
@@ -123,6 +127,7 @@ mod db_restarts;
 #[cfg(feature = "stateful-db-sync")]
 mod db_sync;
 pub(crate) mod framing;
+mod hosts;
 pub(crate) mod input;
 mod invariants;
 mod knobs;

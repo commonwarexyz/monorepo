@@ -45,8 +45,8 @@ Used throughout this document with exactly these meanings.
   representing the speculative state of one fork.
 - **Lazy recovery** — Stateful's reconstruction of a missing pending tip by walking back the block
   DAG through marshal and replaying forward through `Application::apply`.
-- **Restart** — abort of a correct node's engine followed by re-initialisation under the same
-  identity against its retained storage.
+- **Restart** — a crash of a correct node, by an abort of its engine or a crash of its host,
+  followed by re-initialisation under the same identity against its retained storage.
 - **Rollback** — the environment fault of §7.6 on four correct identities. The **target term** is
   one leader term; `L` is its leader, `P` one other identity, and `O1` and `O2` the remaining two.
   `L`'s proposal for the target term reaches `P` alone; `P`, `O1` and `O2` supersede the term
@@ -274,9 +274,10 @@ produces, and on whether a block verifies.
   storage, so lazy recovery is exercised. All four identities MUST be correct in any run that
   exercises restarts, and at most one identity may be down at a time. The Twins target MUST NOT
   restart either half of the compromised identity.
-  The whole-cluster torn-crash target crashes the whole runtime instead (§7.9): every identity
-  goes down and restarts at once on what its storage kept, since a restart inside one runtime
-  never tears a write.
+  A restart run with no storage fault plan runs each identity on a host of its own (§7.2), so a
+  restart crashes the victim's host and tears its unsynced writes while the other identities keep
+  running. The whole-cluster torn-crash target crashes the whole runtime instead (§7.9): every
+  identity goes down and restarts at once on what its storage kept.
 - **R13 — Bounded runs.** Every target MUST bound its node count, input consumption, event count,
   simulated duration, and allocated storage so execution remains suitable for continuous fuzzing
   and meets any applicable throughput floor in §10. Within a target, each bound MUST be fixed
@@ -609,6 +610,8 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   the peer wrapper, and the convergence, prune, replay, crash, reopen, and read-back checks.
 - `torn_crash.rs` — the runtime crash with torn writes of §7.5 and §7.9: the crash plan, its
   fault configuration, and the phase loop that crashes and recovers the runtime.
+- `hosts.rs` — the hosts of a restart run with no storage fault plan (§7.2): one host per node,
+  the host plans, the crash barrier, and the rejoin that tracks the validators again.
 - `cluster_torn_crash.rs` — the whole-cluster torn-crash driver of §7.9: the crash phases, each
   arming its crash plan, pacing its crash and crashing the runtime, and the final phase.
 - `rollback.rs` — the rollback driver of §7.6: the plan and its decoding, the leader lookup, the
@@ -859,7 +862,7 @@ byte 6.
    restarts its victim once the victim has applied one to four heights (one per 200 ms of the
    delay past 50 ms) above the highest it had applied, across restarts, when the event before it
    ended, or after 3 s when it has not, so a stalled node never hangs the run. The victim stays
-   stopped between its abort and its restart for a downtime the event draws from eight values,
+   stopped between its crash and its restart for a downtime the event draws from eight values,
    each for one byte value in eight: 0 ms (an instant reboot), 50 ms and 100 ms (within one
    leader timeout), 250 ms (one leader timeout), 500 ms (one certification timeout), 1000 ms
    (several views), 2000 ms (one skip timeout) and 3000 ms (one term-stall timeout). The
@@ -885,8 +888,21 @@ byte 6.
    cap expires, reporting `LivenessOutcome::Skipped` with its reason and never failing on timeout.
    I1-I4, I9 and I14 are checked using the same observations and predicates as before.
 4. **Durability.** Every storage sync of an engine waits 16 scheduler turns before it reaches
-   storage, so a crash can land while one is in flight; a restart aborts the engine and awaits its
-   task before the partitions reopen; I13 is checked.
+   storage, so a crash can land while one is in flight; I13 is checked. A run with a storage fault
+   plan restarts a victim inside one runtime: the restart aborts the engine and awaits its task
+   before the partitions reopen, and each reopened blob keeps or discards its dropped open's
+   unsynced writes whole, never torn (`reopen_flush_rate`). A run with no plan runs the
+   network and the driver on a simulator host and each identity on a host of its own of one
+   orchestrated runtime (`hosts`). Each identity's host draws a crash plan from the tape when it
+   starts and again at each restart: clean (keeps no unsynced byte) in one of four, whole (keeps
+   every unsynced write) in one of four, and torn (keeps the subset of each unsynced write the
+   runtime draws at 0 to 100 percent) otherwise, with a wait of 0 to 16 ms. A restart waits the
+   plan's wait, crashes the victim's host, which stops every task of it at once and settles its
+   storage under the plan, and in the same step resets the victim's peer sets in the network, so
+   the traffic in flight to and from it is discarded and it tracks no peer set while it is down.
+   The restarted host registers the victim's channels again, the victim tracks the validators
+   again through its own manager, and its engine then starts on what the crash kept. The other
+   hosts' storage does not change.
 5. **Storage faults (database-adapter target).** Each run draws a storage fault plan from two
    bytes of its tape's own stream (`storage_io`); the empty input and the restart target have
    none. The plan picks one of the four identities as its victim and one event of the restart
@@ -1476,7 +1492,7 @@ liveness-safe engine settings), over all four correct nodes.
   ingress mailbox of the p2p codec's background receiver holds as many decoded messages as its
   network receiver reports through `capacity`, drops one that arrives when it is full, and counts
   it under a counter whose name ends with `ingress_decode_total`, with the status `Dropped`. The
-  sum of the `Dropped` samples of the correct nodes MUST be 0 before each restart aborts a node,
+  sum of the `Dropped` samples of the correct nodes MUST be 0 before each restart stops a node,
   for that node, and at the measurement point, for every correct node. At the measurement point
   at least one sample of that counter of a correct node MUST exist; a run without one fails as
   blind, because a renamed counter or a wrong node filter would hide every drop.
@@ -1675,9 +1691,10 @@ no exclusion may be introduced in code.
   message to deliver it at the rejoin: that would route by time rather than by the message's
   view (§11). The consensus rollback targets in `consensus/fuzz/experimental` cover held stale
   messages.
-- **Torn writes at the rollback's leader.** `L`'s crash is an in-runtime abort, which loses every
-  unsynced write. Tearing one node's writes would need a crash of the whole runtime, which
-  crashes all four identities.
+- **Torn writes at the rollback's leader.** The rollback target keeps an in-runtime abort for
+  `L`'s crash, after which each reopened blob keeps or discards `L`'s unsynced writes whole and
+  never tears one. The restart targets' runs with no storage fault plan crash the victim's own
+  host instead (§7.2), which tears the victim's writes alone.
 - **Peer state sync in the Twins, restart, database-adapter, and rollback targets.** Those nodes
   never attach a finalized floor; the state-sync target (R25) and the database-set target (R26)
   cover the sync path.

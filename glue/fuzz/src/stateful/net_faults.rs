@@ -47,7 +47,7 @@ use commonware_consensus_fuzz_core::{
     slow::{self, Delta, SlowPlan, Slowed},
 };
 use commonware_p2p::simulated::{Link, Oracle, Receiver};
-use commonware_runtime::{Clock as _, Metrics as _, Supervisor as _, deterministic};
+use commonware_runtime::{Clock as _, Supervisor as _, deterministic};
 use std::{cell::Cell, fmt, ops::Range, time::Duration};
 
 /// Every drawn clog starts and lasts this many times sooner and shorter, so
@@ -317,16 +317,17 @@ impl<I> NetFaults<I> {
 
 /// I15, when the run checks it ([`ingress::checked`]): no correct engine of
 /// `engines` dropped a decoded message at a full ingress mailbox, as the
-/// current metrics of `context` count it. A snapshot before an engine's abort
-/// takes [`Sample::Optional`], since its counters go with its tasks; the
+/// encoded metrics `metrics` returns count it. It encodes them only when the
+/// run checks I15. A snapshot before an engine's crash takes
+/// [`Sample::Optional`], since its counters go with its tasks; the
 /// measurement point takes [`Sample::Required`].
-pub(super) fn check_ingress(context: &deterministic::Context, engines: &[usize], sample: Sample) {
+pub(super) fn check_ingress(metrics: impl FnOnce() -> String, engines: &[usize], sample: Sample) {
     if !ingress::armed() {
         return;
     }
     ingress::check_no_dropped(
         "I15",
-        &context.encode(),
+        &metrics(),
         sample,
         ingress::labelled("index", engines),
     );
@@ -594,6 +595,12 @@ pub(super) mod tests {
     use commonware_utils::{NZU32, NZUsize, TestRng};
     use rand::RngExt as _;
     use std::collections::BTreeSet;
+
+    /// A run that does not check I15 encodes no metrics for it.
+    #[test]
+    fn an_unchecked_run_encodes_no_metrics() {
+        check_ingress(|| panic!("metrics encoded"), &[0], Sample::Required);
+    }
 
     fn tape(seed: u8) -> Vec<u8> {
         (0..96u8)
