@@ -71,8 +71,8 @@ where
     /// Request timeout.
     pub fetch_timeout: NonZeroDuration,
 
-    /// Delay after an unresolved attempt before retrying its fetch.
-    /// Zero permits immediate retries, subject to the sender's rate limit.
+    /// Minimum delay after an unresolved attempt before retrying its fetch.
+    /// Zero allows an immediate retry when the retry window and sender quota permit it.
     pub fetch_retry_delay: Duration,
 
     /// Largest `max_ops` served in a peer's operations request. Larger requests get an error

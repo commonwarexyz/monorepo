@@ -276,8 +276,8 @@ where
     /// Timeout to wait for a peer to respond to a request.
     pub fetch_timeout: NonZeroDuration,
 
-    /// Delay after an unresolved attempt before retrying its fetch.
-    /// Zero permits immediate retries, subject to the sender's rate limit.
+    /// Minimum delay after an unresolved attempt before retrying its fetch.
+    /// Zero allows an immediate retry when the retry window and sender quota permit it.
     pub fetch_retry_delay: Duration,
 
     /// Policy for proactively forwarding blocks when entering the next view.

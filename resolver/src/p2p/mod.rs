@@ -95,6 +95,20 @@
 //! All pending fresh keys are attempted before any pending retries. Fresh keys and retries are
 //! each ordered by their next attempt time.
 //!
+//! ## Retry concurrency
+//!
+//! When replies queue behind a slow link, retrying every expired request at once can keep
+//! the queue full. Retries share a window across peers because their replies can compete
+//! for the same download bandwidth. Fresh requests bypass the window.
+//!
+//! The window starts unrestricted. When a retry times out, the limit falls to half the
+//! smaller of the current limit and the number of retries in flight, with a minimum of one.
+//! Each response the consumer judges useful raises the limit by one. A retry occupies a slot
+//! until a reply arrives, the request times out or the fetch is canceled.
+//!
+//! This gives queued replies time to drain. A single reply on an idle link still needs to
+//! arrive within [`Config::fetch_timeout`].
+//!
 //! ## Peer Selection
 //!
 //! Inbound requests are served for every connected peer, but fetches go only to peers in the latest
@@ -748,6 +762,51 @@ mod tests {
             }
             context.sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/6841.
+    /// A finite backlog drains when one response fits the timeout but the whole burst does not.
+    #[test_traced]
+    fn issue_6841_regression() {
+        deterministic::Runner::default().start(|context| async move {
+            // Each 64 KiB reply takes 125 ms to send. Only three fit in the 400 ms timeout.
+            let (mut oracle, schemes, peers, connections) =
+                setup_network_and_peers(&context, &[1, 2]).await;
+            add_link(&mut oracle, LINK.clone(), &peers, 0, 1).await;
+            oracle.limit_bandwidth(peers[0].clone(), None, Some(512 * 1024)).await.unwrap();
+            oracle.limit_backlog(peers[1].clone(), Some(NZUsize!(16))).await.unwrap();
+
+            // Queue more data than the link can deliver before the first retry.
+            let mut producer = Producer::default();
+            let mut expected = HashMap::new();
+            for i in 0..12 {
+                let value = Bytes::from(vec![i; 64 * 1024]);
+                producer.insert(Key(i), value.clone());
+                expected.insert(Key(i), value);
+            }
+            let (consumer, mut delivered) = consumer();
+            let (mut mailboxes, _handles) = spawn_actors_with_handles(
+                &context,
+                &oracle,
+                schemes,
+                connections,
+                vec![consumer, dummy_consumer()],
+                vec![Producer::default(), producer],
+            );
+            mailboxes[0].fetch_all((0..12).map(Key));
+
+            // Require every distinct value, including those that initially arrived too late.
+            let deadline = context.current() + Duration::from_secs(15);
+            while !expected.is_empty() {
+                select! {
+                    result = delivered.recv() => {
+                        let (key, value) = result.unwrap();
+                        assert_eq!(expected.remove(&key).unwrap(), value);
+                    },
+                    _ = context.sleep_until(deadline) => panic!("{} keys still missing", expected.len()),
+                }
+            }
+        });
     }
 
     /// Tests that fetching a key from another peer succeeds when data is available.
