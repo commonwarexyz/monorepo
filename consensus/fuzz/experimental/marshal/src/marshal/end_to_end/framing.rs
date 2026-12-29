@@ -1281,6 +1281,39 @@ mod tests {
         );
     }
 
+    /// The forged-run band decodes as a connected band with its drawn
+    /// containers and degraded links, which a runner that forges no height
+    /// runs; only `forge` pins the forged run, and it changes no other input.
+    #[test]
+    fn a_forged_band_keeps_its_drawn_fields_until_forged() {
+        // Band 3, degraded draw 7, victim selector 0; 5 containers.
+        let mut raw = [0u8; 14];
+        raw[0] = 3 | (7 << 3);
+        raw[2] = 4;
+        let input = MarshalDisrupterInput::decode(&raw);
+        assert_eq!(input.height_offset, HeightOffset::ForgedRun);
+        assert_eq!(input.partition, Partition::Connected);
+        assert!(input.degraded_network);
+        assert_eq!(input.required_containers, 5);
+        let forged = input.clone().forge();
+        assert_eq!(forged.required_containers, super::super::MAX_REQUIRED);
+        assert_eq!(forged.height_offset, HeightOffset::Two);
+        assert!(!forged.degraded_network);
+        assert_eq!(debug(&forged.strategy), debug(&input.strategy));
+        // The same bytes on band 0 are an ordinary connected run that `forge`
+        // leaves alone.
+        raw[0] = 7 << 3;
+        let plain = MarshalDisrupterInput::decode(&raw);
+        assert_eq!(plain.height_offset, HeightOffset::Zero);
+        assert!(plain.degraded_network);
+        assert_eq!(debug(&plain.clone().forge()), debug(&plain));
+        // Both encode back to themselves.
+        for input in [input, plain] {
+            let bytes = input.encode();
+            assert_eq!(debug(&MarshalDisrupterInput::decode(&bytes)), debug(&input));
+        }
+    }
+
     #[test]
     fn disrupter_fields_reach_every_value() {
         let mut required = BTreeSet::new();
@@ -1295,8 +1328,15 @@ mod tests {
             let forged = byte & 0x07 == 3;
             assert_eq!(
                 forged,
-                input.required_containers == super::super::MAX_REQUIRED
-                    && input.height_offset == HeightOffset::Two,
+                input.height_offset == HeightOffset::ForgedRun,
+                "{byte}"
+            );
+            let run = input.clone().forge();
+            assert_eq!(
+                forged,
+                run.required_containers == super::super::MAX_REQUIRED
+                    && run.height_offset == HeightOffset::Two
+                    && !run.degraded_network,
                 "{byte}"
             );
             victims.insert(input.degraded_victim);

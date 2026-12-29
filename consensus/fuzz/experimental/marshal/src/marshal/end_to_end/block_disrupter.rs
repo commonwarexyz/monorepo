@@ -141,6 +141,11 @@ pub enum HeightOffset {
     Zero,
     One,
     Two,
+    /// The offset of a forged run, as decoded: a runner that forges heights
+    /// runs the input as a connected, lossless run to the epoch's last height
+    /// with offset [`Self::Two`] (`MarshalDisrupterInput::forge`). A runner
+    /// that forges no height ignores it, as it ignores every offset.
+    ForgedRun,
 }
 
 impl HeightOffset {
@@ -148,7 +153,7 @@ impl HeightOffset {
         let offset = match self {
             Self::Zero => 0,
             Self::One => 1,
-            Self::Two => 2,
+            Self::Two | Self::ForgedRun => 2,
         };
         Height::new(height.get() + offset)
     }

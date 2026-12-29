@@ -314,6 +314,16 @@ fn record_disrupter(input: &MarshalDisrupterInput) {
     modes::record_armed_faults();
 }
 
+/// [`record_disrupter`] of the run of `input` on a runner that forges heights
+/// when `FORGES`, which runs it forged ([`MarshalDisrupterInput::forge`]).
+fn record_run<const FORGES: bool>(input: &MarshalDisrupterInput) {
+    if FORGES {
+        record_disrupter(&input.clone().forge());
+    } else {
+        record_disrupter(input);
+    }
+}
+
 fn record_twins(input: &MarshalTwinsInput) {
     let _sizes = sizes::arm(&input.raw_bytes);
     modes::record_marshal_twins_modes(input);
@@ -359,19 +369,19 @@ fn forged(data: &[u8]) -> bool {
         .forged_run()
 }
 
-fn inspect_disrupter(data: &[u8]) -> Result<SeedSummary, String> {
+fn inspect_disrupter<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, String> {
     let input: MarshalDisrupterInput = decoded(data)?;
     Ok(SeedSummary {
-        axes: reach_axes(|| record_disrupter(&input)),
+        axes: reach_axes(|| record_run::<FORGES>(&input)),
         ..resolved(params_of(&input), (), frame_tape::<DisrupterConfig>(data))
     }
     .with(disrupter_values(&input, forged(data))))
 }
 
-fn inspect_ring_disrupter(data: &[u8]) -> Result<SeedSummary, String> {
+fn inspect_ring_disrupter<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, String> {
     let input: RingDisrupterInput = decoded(data)?;
     Ok(SeedSummary {
-        axes: reach_axes(|| record_disrupter(&input.base)),
+        axes: reach_axes(|| record_run::<FORGES>(&input.base)),
         ..resolved(
             params_of(&input.base),
             (),
@@ -395,7 +405,7 @@ fn inspect_poison_tape(data: &[u8]) -> Result<SeedSummary, String> {
     .with(disrupter_values(&base, forged(data))))
 }
 
-fn inspect_clog(data: &[u8]) -> Result<SeedSummary, String> {
+fn inspect_clog<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, String> {
     let clogged = decoded::<FramedCloggedDisrupter>(data)?.into_inner();
     let summary = resolved(
         params_of(&clogged.inner),
@@ -403,7 +413,7 @@ fn inspect_clog(data: &[u8]) -> Result<SeedSummary, String> {
         slotted_tape::<DisrupterConfig, MarshalClogExt>(data),
     );
     let input = clogged.inner.clone();
-    let axes = reach_axes(|| clogged.run(|input| record_disrupter(&input)));
+    let axes = reach_axes(|| clogged.run(|input| record_run::<FORGES>(&input)));
     Ok(SeedSummary { axes, ..summary }.with(disrupter_values(&input, forged(data))))
 }
 
@@ -419,7 +429,7 @@ fn inspect_slow(data: &[u8]) -> Result<SeedSummary, String> {
     Ok(SeedSummary { axes, ..summary }.with(disrupter_values(&input, forged(data))))
 }
 
-fn inspect_crash(data: &[u8]) -> Result<SeedSummary, String> {
+fn inspect_crash<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, String> {
     let crashed = decoded::<FramedCrashedDisrupter>(data)?.into_inner();
     let summary = resolved(
         params_of(&crashed.inner),
@@ -427,13 +437,13 @@ fn inspect_crash(data: &[u8]) -> Result<SeedSummary, String> {
         slotted_tape::<DisrupterConfig, MarshalCrashExt>(data),
     );
     let input = crashed.inner.clone();
-    let axes = reach_axes(|| crashed.run(|input| record_disrupter(&input)));
+    let axes = reach_axes(|| crashed.run(|input| record_run::<FORGES>(&input)));
     Ok(SeedSummary { axes, ..summary }.with(disrupter_values(&input, forged(data))))
 }
 
 /// The labels of a compound seed, as the reach audit decoder of the compound
 /// targets records them.
-fn inspect_compound(data: &[u8]) -> Result<SeedSummary, String> {
+fn inspect_compound<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, String> {
     let envelope = decoded::<FramedCompoundDisrupter>(data)?.into_inner();
     let summary = resolved(
         envelope_params(&envelope, params_of(&envelope.inner)),
@@ -441,15 +451,20 @@ fn inspect_compound(data: &[u8]) -> Result<SeedSummary, String> {
         slotted_tape::<DisrupterConfig, MarshalCompoundExt>(data),
     );
     let input = envelope.inner.clone();
+    let envelope = if FORGES {
+        compound::forged(envelope)
+    } else {
+        envelope
+    };
     let axes = reach_axes(|| {
         let _ = compound::run(envelope, |input| {
-            record_disrupter(&input);
+            record_run::<FORGES>(&input);
         });
     });
     Ok(SeedSummary { axes, ..summary }.with(disrupter_values(&input, forged(data))))
 }
 
-fn inspect_ring_clog(data: &[u8]) -> Result<SeedSummary, String> {
+fn inspect_ring_clog<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, String> {
     let clogged = decoded::<FramedRingCloggedDisrupter>(data)?.into_inner();
     let summary = resolved(
         params_of(&clogged.inner.base),
@@ -457,7 +472,7 @@ fn inspect_ring_clog(data: &[u8]) -> Result<SeedSummary, String> {
         slotted_tape::<DisrupterConfig, MarshalClogExt>(data),
     );
     let input = clogged.inner.base.clone();
-    let axes = reach_axes(|| clogged.run(|input| record_disrupter(&input.base)));
+    let axes = reach_axes(|| clogged.run(|input| record_run::<FORGES>(&input.base)));
     Ok(SeedSummary { axes, ..summary }.with(disrupter_values(&input, forged(data))))
 }
 
@@ -1301,7 +1316,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 |i| (disrupter(i),),
             )
         },
-        inspect_compound,
+        inspect_compound::<true>,
         |data| {
             run(data, |input: FramedCompoundDisrupter| {
                 let _ = fuzz_marshal_coding_compound::<SimplexCertificateMock>(input.into_inner());
@@ -1320,7 +1335,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 |i| (disrupter(i),),
             )
         },
-        inspect_clog,
+        inspect_clog::<true>,
         |data| {
             run(data, |input: FramedCloggedDisrupter| {
                 input
@@ -1341,7 +1356,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 |i| (disrupter(i),),
             )
         },
-        inspect_crash,
+        inspect_crash::<true>,
         |data| {
             run(data, |input: FramedCrashedDisrupter| {
                 input
@@ -1356,7 +1371,7 @@ pub const TARGETS: [SeedTarget; 42] = [
         DISRUPTER_PREFIX,
         DISRUPTER_AXES,
         |count| disrupter_seeds("exp_marshal_e2e_coding_cert_mock_disrupter", count),
-        inspect_disrupter,
+        inspect_disrupter::<true>,
         |data| {
             run(
                 data,
@@ -1400,7 +1415,7 @@ pub const TARGETS: [SeedTarget; 42] = [
         DISRUPTER_PREFIX,
         DISRUPTER_AXES,
         |count| disrupter_seeds("exp_marshal_e2e_coding_cert_mock_poison", count),
-        inspect_disrupter,
+        inspect_disrupter::<false>,
         |data| {
             run(
                 data,
@@ -1492,7 +1507,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 |i| (disrupter(i),),
             )
         },
-        inspect_ring_clog,
+        inspect_ring_clog::<true>,
         |data| {
             run(data, |input: FramedRingCloggedDisrupter| {
                 fuzz_marshal_standard_block_dissemination_ring_clog::<
@@ -1512,7 +1527,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 count,
             )
         },
-        inspect_ring_disrupter,
+        inspect_ring_disrupter::<true>,
         |data| {
             run(
                 data,
@@ -1533,7 +1548,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 count,
             )
         },
-        inspect_disrupter,
+        inspect_disrupter::<true>,
         |data| {
             run(
                 data,
@@ -1555,7 +1570,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 |i| (disrupter(i),),
             )
         },
-        inspect_compound,
+        inspect_compound::<false>,
         |data| {
             run(data, |input: FramedCompoundDisrupter| {
                 let _ =
@@ -1575,7 +1590,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 |i| (disrupter(i),),
             )
         },
-        inspect_clog,
+        inspect_clog::<false>,
         |data| {
             run(data, |input: FramedCloggedDisrupter| {
                 ingress::checked(|| {
@@ -1598,7 +1613,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 |i| (disrupter(i),),
             )
         },
-        inspect_crash,
+        inspect_crash::<false>,
         |data| {
             run(data, |input: FramedCrashedDisrupter| {
                 input
@@ -1639,7 +1654,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 count,
             )
         },
-        inspect_ring_disrupter,
+        inspect_ring_disrupter::<false>,
         |data| {
             run(
                 data,
@@ -1679,7 +1694,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 count,
             )
         },
-        inspect_disrupter,
+        inspect_disrupter::<false>,
         |data| {
             run(
                 data,
@@ -1748,7 +1763,7 @@ pub const TARGETS: [SeedTarget; 42] = [
         DISRUPTER_PREFIX,
         DISRUPTER_AXES,
         |count| disrupter_seeds("exp_marshal_e2e_standard_deferred_cert_mock_poison", count),
-        inspect_disrupter,
+        inspect_disrupter::<false>,
         |data| {
             run(
                 data,
@@ -1827,7 +1842,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 |i| (disrupter(i),),
             )
         },
-        inspect_crash,
+        inspect_crash::<false>,
         |data| {
             run(data, |input: FramedCrashedDisrupter| {
                 input
@@ -1868,7 +1883,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 count,
             )
         },
-        inspect_ring_disrupter,
+        inspect_ring_disrupter::<false>,
         |data| {
             run(
                 data,
@@ -1903,7 +1918,7 @@ pub const TARGETS: [SeedTarget; 42] = [
         DISRUPTER_PREFIX,
         DISRUPTER_AXES,
         |count| disrupter_seeds("exp_marshal_e2e_standard_inline_cert_mock_disrupter", count),
-        inspect_disrupter,
+        inspect_disrupter::<false>,
         |data| {
             run(
                 data,

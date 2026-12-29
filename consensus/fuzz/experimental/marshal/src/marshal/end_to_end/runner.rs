@@ -1099,11 +1099,13 @@ pub fn fuzz_marshal_standard_block_dissemination<P: Simplex>(input: MarshalDisru
 }
 
 /// The input and the mode [fuzz_marshal_standard_block_dissemination] runs for
-/// `input`: a `LateEvict` run pins the always-accepting application and a zero
-/// height offset.
+/// `input`: the input as a forging runner runs it
+/// ([`MarshalDisrupterInput::forge`]), whose `LateEvict` run pins the
+/// always-accepting application and a zero height offset.
 pub(super) fn dissemination_input(
-    mut input: MarshalDisrupterInput,
+    input: MarshalDisrupterInput,
 ) -> (MarshalDisrupterInput, MarshalBroadcastFault) {
+    let mut input = input.forge();
     let fault = dissemination_fault(&input);
     if fault == MarshalBroadcastFault::LateEvict {
         input.height_offset = HeightOffset::Zero;
@@ -3047,6 +3049,8 @@ where
     P: Simplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
+    // A poison run forges no height; any other forges a forged run's.
+    let input = if poison { input } else { input.forge() };
     // With the fuzz log on, the run prints the counts it reached.
     let _reach = reach::RunLog::start();
     coding_disrupter::reset_records();

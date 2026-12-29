@@ -152,11 +152,28 @@ fn record_disrupter(input: &MarshalDisrupterInput) {
     modes::record_armed_faults();
 }
 
+/// Records the decode-time labels of a disrupter input of a runner that
+/// forges heights, which runs it forged ([`MarshalDisrupterInput::forge`]).
+fn decode_forging_disrupter(data: &[u8]) {
+    if let Some(input) = decode_input::<MarshalDisrupterInput>(data) {
+        record_disrupter(&input.forge());
+    }
+}
+
 /// Records the decode-time labels of a compound input, decoded as its target
 /// decodes it ([`FramedCompoundDisrupter`]).
 fn decode_compound(data: &[u8]) {
     if let Some(framed) = decode_input::<FramedCompoundDisrupter>(data) {
         let _ = compound::run(framed.into_inner(), |input| record_disrupter(&input));
+    }
+}
+
+/// [`decode_compound`] on a runner that forges heights.
+fn decode_forging_compound(data: &[u8]) {
+    if let Some(framed) = decode_input::<FramedCompoundDisrupter>(data) {
+        let _ = compound::run(framed.into_inner(), |input| {
+            record_disrupter(&input.forge());
+        });
     }
 }
 
@@ -239,7 +256,7 @@ pub const TARGETS: [Target; 6] = [
             DECODE,
             DISRUPTER_EXECUTE,
         ),
-        decode: decode_disrupter,
+        decode: decode_forging_disrupter,
         execute: |data| {
             if let Some(input) = decode_input(data) {
                 fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(input);
@@ -253,7 +270,7 @@ pub const TARGETS: [Target; 6] = [
             COMPOUND_DECODE,
             DISRUPTER_EXECUTE,
         ),
-        decode: decode_compound,
+        decode: decode_forging_compound,
         execute: |data| {
             if let Some(framed) = decode_input::<FramedCompoundDisrupter>(data) {
                 let _ = compound::fuzz_marshal_coding_compound::<SimplexCertificateMock>(

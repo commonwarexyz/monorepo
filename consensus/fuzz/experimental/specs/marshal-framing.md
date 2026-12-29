@@ -51,8 +51,8 @@ Byte 4: strategy (0-3) | fault_bound (4-5) | fault_rounds (6-7)
 Byte 5: handoff
 ```
 
-- `part_band`: `0..=2` connected, `3` a forged run, `4..=7` `Partition::Static(SetPartition::n4(1 + static_seed % 14))`. A forged run is connected and lossless with `required_containers = MAX_REQUIRED` and `HeightOffset::Two`; the strategy keeps the fault rounds of the drawn containers.
-- `degraded_draw`: `7` gives degraded links, on a connected run that is not forged.
+- `part_band`: `0..=2` connected, `3` a forged run, `4..=7` `Partition::Static(SetPartition::n4(1 + static_seed % 14))`. A forged run decodes as a connected band with `HeightOffset::ForgedRun` and every other field as drawn. Only a runner that forges heights pins it (`MarshalDisrupterInput::forge`): a connected, lossless run with `required_containers = MAX_REQUIRED` and `HeightOffset::Two`, whose strategy keeps the fault rounds of the drawn containers. Any other runner runs it as the other connected bands.
+- `degraded_draw`: `7` gives degraded links, on a connected band, the forged run's included; a runner that forges heights drops them from a forged run.
 - `degraded_victim`: `3 - bits % 3`, an honest validator.
 - `term_length`: `1 + bits`.
 - `forwarding`: `[Disabled, SilentVoters, SilentLeader, SilentVoters]`.

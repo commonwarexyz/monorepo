@@ -177,9 +177,9 @@ fn strategy_selectors(
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MarshalDisrupterExt {
-    /// `0..=2` connected, `3` a forged run, `4..=7` a static partition.
+    /// `0..=3` connected, `3` also a forged run, `4..=7` a static partition.
     pub part_band: u8,
-    /// `7` draws degraded links on a connected run that is not forged.
+    /// `7` draws degraded links on a connected run.
     pub degraded_draw: u8,
     /// Selects the honest validator a degraded network slows.
     pub degraded_victim: u8,
@@ -209,8 +209,11 @@ pub(crate) struct MarshalDisrupterExt {
     pub handoff: u8,
 }
 
-/// The partition band of a forged run: a connected, lossless run to the last
-/// height of the epoch whose Byzantine leader forges block heights.
+/// The partition band of a forged run, a connected band whose height offset
+/// is [`HeightOffset::ForgedRun`]: a runner that forges heights runs it as a
+/// connected, lossless run to the last height of the epoch whose Byzantine
+/// leader forges block heights ([`MarshalDisrupterInput::forge`]); any other
+/// runner runs it as the other connected bands.
 const FORGED_RUN_BAND: u8 = 3;
 
 impl MarshalDisrupterExt {
@@ -234,13 +237,17 @@ impl MarshalDisrupterExt {
         (NUM_VALIDATORS as u8 - 1 - self.degraded_victim % HONEST_VALIDATORS) as usize
     }
 
-    /// The containers the run requires, before a forged run's coercion.
+    /// The containers the run requires, before a forging runner pins a forged
+    /// run's.
     pub const fn required_containers(&self) -> u64 {
         1 + self.containers as u64 % MAX_REQUIRED
     }
 
-    /// The height offset, before a forged run's coercion.
+    /// The height offset: [`HeightOffset::ForgedRun`] on a forged run.
     pub const fn height_offset(&self) -> HeightOffset {
+        if self.forged_run() {
+            return HeightOffset::ForgedRun;
+        }
         match self.height_offset & 0x03 {
             1 => HeightOffset::One,
             2 => HeightOffset::Two,
@@ -284,32 +291,22 @@ impl MarshalDisrupterExt {
         }
     }
 
-    /// The disrupter input of this extension with the runtime tape `tape`. A
-    /// forged run's coercion comes last: the required containers, height
-    /// offset and degraded links it pins replace the drawn ones, and the
-    /// strategy keeps the fault rounds of the drawn containers.
+    /// The disrupter input of this extension with the runtime tape `tape`.
+    /// A forged run keeps its drawn fields here; a forging runner pins its
+    /// own ([`MarshalDisrupterInput::forge`]).
     pub fn into_disrupter_input(self, tape: Vec<u8>) -> MarshalDisrupterInput {
         let required = self.required_containers();
         let term_length = term_length(self.term);
-        let connected = self.part_band < FORGED_RUN_BAND;
-        let (required_containers, height_offset, degraded_network) = if self.forged_run() {
-            (MAX_REQUIRED, HeightOffset::Two, false)
-        } else {
-            (
-                required,
-                self.height_offset(),
-                connected && self.degraded_draw & 0x07 == 7,
-            )
-        };
+        let connected = self.part_band <= FORGED_RUN_BAND;
         MarshalDisrupterInput {
             raw_bytes: tape,
-            required_containers,
+            required_containers: required,
             term_length,
             optimistic_views: lookahead(self.lookahead, term_length),
             handoff: handoff(self.handoff),
-            height_offset,
+            height_offset: self.height_offset(),
             application: self.application(),
-            degraded_network,
+            degraded_network: connected && self.degraded_draw & 0x07 == 7,
             degraded_victim: self.degraded_victim(),
             partition: self.partition(),
             strategy: self.strategy(required),
@@ -330,8 +327,8 @@ impl MarshalDisrupterExt {
         }
     }
 
-    /// The canonical extension of `input`'s fields: a forged run only when
-    /// nothing else decodes to them. With `free_containers` the run replaces
+    /// The canonical extension of `input`'s fields: the forged-run band
+    /// exactly for [`HeightOffset::ForgedRun`]. With `free_containers` the run replaces
     /// the required containers, so the extension takes the first containers
     /// that give the strategy.
     ///
@@ -358,7 +355,14 @@ impl MarshalDisrupterExt {
             },
             _ => 0,
         };
+        let forged = input.height_offset == HeightOffset::ForgedRun;
+        assert!(
+            !forged || input.partition == Partition::Connected,
+            "a forged run on {:?}",
+            input.partition
+        );
         let (part_band, static_seed) = match &input.partition {
+            Partition::Connected if forged => (FORGED_RUN_BAND, 0),
             Partition::Connected => (0, 0),
             Partition::Static(partition) => {
                 let index = (1..SetPartition::N4.len())
@@ -377,7 +381,7 @@ impl MarshalDisrupterExt {
             forwarding: forwarding_selector(input.forwarding),
             containers: 0,
             height_offset: match input.height_offset {
-                HeightOffset::Zero => 0,
+                HeightOffset::Zero | HeightOffset::ForgedRun => 0,
                 HeightOffset::One => 1,
                 HeightOffset::Two => 2,
             },
@@ -406,27 +410,17 @@ impl MarshalDisrupterExt {
                 input.required_containers
             );
         }
-        let (containers, (strategy, fault_bound, fault_rounds)) =
-            match selectors(input.required_containers).filter(|_| !free_containers) {
-                Some(selectors) => ((input.required_containers - 1) as u8, selectors),
-                None if free_containers => any_containers(),
-                None => {
-                    // Only a forged run decodes to this strategy: its fault
-                    // rounds are those of the drawn containers, not of the
-                    // ones it pins.
-                    assert!(
-                        input.required_containers == MAX_REQUIRED
-                            && input.height_offset == HeightOffset::Two
-                            && !input.degraded_network
-                            && input.partition == Partition::Connected,
-                        "strategy {:?} over {} containers",
-                        input.strategy,
-                        input.required_containers
-                    );
-                    ext.part_band = FORGED_RUN_BAND;
-                    any_containers()
-                }
-            };
+        let (containers, (strategy, fault_bound, fault_rounds)) = if free_containers {
+            any_containers()
+        } else {
+            let selectors = selectors(input.required_containers).unwrap_or_else(|| {
+                panic!(
+                    "strategy {:?} over {} containers",
+                    input.strategy, input.required_containers
+                )
+            });
+            ((input.required_containers - 1) as u8, selectors)
+        };
         ext.containers = containers;
         ext.strategy = strategy;
         ext.fault_bound = fault_bound;
@@ -496,9 +490,10 @@ pub struct MarshalDisrupterInput {
     /// Handoff decision every honest application returns for a term-start
     /// proposal whose parent is not yet certified.
     pub handoff: Handoff<()>,
-    /// Height the block-dissemination target's byzantine leader claims for its
-    /// block, relative to the contiguous child height; the other targets
-    /// ignore it.
+    /// Height the byzantine leader of the block-dissemination and coding
+    /// disrupter targets claims for its block, relative to the contiguous
+    /// child height; the other targets ignore it. Those two runners pin a
+    /// forged run's other fields ([`Self::forge`]).
     pub height_offset: HeightOffset,
     /// The honest application. Under `Faulty` the block-dissemination
     /// target's rejects the byzantine leader's first view, so the block that
@@ -513,6 +508,23 @@ pub struct MarshalDisrupterInput {
     pub partition: Partition,
     pub strategy: StrategyChoice,
     pub forwarding: ForwardPolicy,
+}
+
+impl MarshalDisrupterInput {
+    /// The input a runner that forges heights runs: a forged run
+    /// ([`HeightOffset::ForgedRun`]) becomes a connected, lossless run to the
+    /// epoch's last height whose Byzantine leader forges two heights, and the
+    /// strategy keeps the fault rounds of the drawn containers. Any other
+    /// input is unchanged.
+    pub(crate) fn forge(mut self) -> Self {
+        if self.height_offset == HeightOffset::ForgedRun {
+            self.required_containers = MAX_REQUIRED;
+            self.height_offset = HeightOffset::Two;
+            self.degraded_network = false;
+            self.partition = Partition::Connected;
+        }
+        self
+    }
 }
 
 impl FramedInput for MarshalDisrupterInput {
