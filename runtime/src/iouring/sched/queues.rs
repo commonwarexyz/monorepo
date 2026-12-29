@@ -19,7 +19,7 @@
 //! keeps and what a take may fill a run queue to.
 
 use super::{
-    queue::{self, CAPACITY},
+    queue::{self, CAPACITY, Lone, Offer},
     task::Runnable,
 };
 use crossbeam_utils::CachePadded;
@@ -255,49 +255,42 @@ impl Global {
 pub struct Patience {
     /// Lone marked runnables left to take without a grace.
     eager: u32,
-    /// The victims whose lone marked runnable waits out this scan's grace,
-    /// with the snapshot each showed.
-    waiting: Vec<(usize, (u64, u64))>,
+    /// The victims whose lone marked runnable waits out this scan's grace.
+    waiting: Vec<(usize, Lone)>,
 }
 
 impl Patience {
-    /// Whether to give the lone marked runnable of `queue`, victim `victim`,
-    /// the scan's grace instead of stealing from the queue now. Any other
-    /// backlog gets no grace.
+    /// Whether to steal what `offer`, victim `victim`'s, shows now. A lone
+    /// marked runnable waits for the scan's grace instead, unless one recently
+    /// outlasted its own. Any other backlog gets no grace.
     #[inline]
-    fn defers(&mut self, victim: usize, queue: &LocalQueue) -> bool {
-        let Some(seen) = queue.lone_marked() else {
-            return false;
-        };
-        if self.eager > 0 {
-            self.eager -= 1;
-            return false;
+    fn takes(&mut self, victim: usize, offer: Offer) -> bool {
+        match offer {
+            Offer::Nothing => false,
+            Offer::Lone(_) if self.eager > 0 => {
+                self.eager -= 1;
+                true
+            }
+            Offer::Lone(lone) => {
+                self.waiting.push((victim, lone));
+                false
+            }
+            Offer::Backlog => true,
         }
-
-        self.waiting.push((victim, seen));
-        true
     }
 
     /// Wait out `grace` once for every runnable this scan deferred, then steal
-    /// from `locals` into `ready` the first still queued, or from a backlog
-    /// that formed meanwhile. A runnable whose owner polled or replaced it, or
-    /// that another thief claims, is left.
+    /// from `locals` into `ready` the first still queued. A runnable whose
+    /// owner polled or replaced it, or that another thief claims, is left.
     fn settle(&mut self, locals: &[LocalQueue], ready: &mut Ready, grace: impl FnOnce()) -> bool {
         if self.waiting.is_empty() {
             return false;
         }
 
         grace();
-        for (victim, seen) in self.waiting.drain(..) {
-            let queue = &locals[victim];
-            // An owner polled or replaced a runnable that changed, but a
-            // backlog that formed meanwhile gets no grace.
-            let now = queue.lone_marked();
-            let take = now.map_or_else(|| queue.is_stealable(), |now| now == seen);
-            if take && queue.steal_into(ready) > 0 {
-                if now.is_some() {
-                    self.eager = EAGER;
-                }
+        for (victim, lone) in self.waiting.drain(..) {
+            if locals[victim].steal(Offer::Lone(lone), ready) > 0 {
+                self.eager = EAGER;
                 return true;
             }
         }
@@ -335,11 +328,12 @@ fn scan(
         .filter(|&victim| victim != index as usize);
     for victim in victims {
         let queue = &locals[victim];
+        let offer = queue.offer();
 
         // Loom models no time, and a grace only delays the claim or leaves it
         // to the next look.
-        let defer = cfg!(not(feature = "loom")) && patience.defers(victim, queue);
-        if !defer && queue.steal_into(ready) > 0 {
+        let take = cfg!(feature = "loom") || patience.takes(victim, offer);
+        if take && queue.steal(offer, ready) > 0 {
             return true;
         }
     }
@@ -492,11 +486,13 @@ pub mod tests {
             }));
         }
 
-        // A second wake during the grace makes a backlog, which is taken.
+        // A second wake during the grace makes a backlog, which is taken since
+        // the first runnable outlasted it.
         assert!(scan(&locals, 1, 0, &mut patience, &mut thief, || {
             push(&set, &mut owner, &mut tasks)
         }));
         thief.pop().unwrap().discard();
+        patience = Patience::default();
 
         // A busy owner leaves its runnable queued.
         let mut waits = 0;
