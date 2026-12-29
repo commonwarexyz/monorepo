@@ -785,12 +785,13 @@ const BAD_PIN: &str = "leadr_timeout=250ms";
 
 /// The disrupter targets: the targets whose runs draw the knob plan and pin
 /// the override on it.
-const KNOB_TARGETS: [&str; 19] = [
+const KNOB_TARGETS: [&str; 21] = [
     "exp_marshal_e2e_coding_cert_mock_compound",
     "exp_marshal_e2e_coding_cert_mock_disrupter",
     "exp_marshal_e2e_coding_cert_mock_disrupter_clog",
     "exp_marshal_e2e_coding_cert_mock_disrupter_crash",
     "exp_marshal_e2e_coding_cert_mock_multi_epoch",
+    "exp_marshal_e2e_standard_deferred_bls12381_vrf_disrupter",
     "exp_marshal_e2e_standard_deferred_cert_mock_compound",
     "exp_marshal_e2e_standard_deferred_cert_mock_disrupter",
     "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_clog",
@@ -799,6 +800,7 @@ const KNOB_TARGETS: [&str; 19] = [
     "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_ring_compound",
     "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_slow",
     "exp_marshal_e2e_standard_deferred_cert_mock_multi_epoch",
+    "exp_marshal_e2e_standard_deferred_ed25519_disrupter",
     "exp_marshal_e2e_standard_inline_cert_mock_compound",
     "exp_marshal_e2e_standard_inline_cert_mock_disrupter",
     "exp_marshal_e2e_standard_inline_cert_mock_disrupter_crash",

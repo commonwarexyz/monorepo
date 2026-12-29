@@ -63,7 +63,8 @@ use crate::{
 };
 use commonware_consensus::simplex::ForwardPolicy;
 use commonware_consensus_fuzz_core::{
-    N4F1C3, SimplexCertificateMock, SimplexCertificateMockByzantineFirstLeader,
+    N4F1C3, SimplexBls12381ThresholdVrf, SimplexCertificateMock,
+    SimplexCertificateMockByzantineFirstLeader,
     fault_envelope::{CRASH_TAG, FaultEnvelope, PLAN_SLOT_BYTES},
     framing::MIN_TAPE_LEN,
     gray_failure::{Direction, GrayFailureInput, GrayKind, StartTrigger},
@@ -78,6 +79,7 @@ use commonware_consensus_fuzz_core::{
         CONSTRUCTED_MAX_BYTES, MAX_SEED_BYTES, MIN_SEED_BYTES, SeedRng, SeedSummary, SeedTarget,
         axes::joined, framed_tape, pick, reach_axes, select, spread,
     },
+    simplex::SimplexEd25519,
     sizes,
     strategy::{HeaderMutation, StrategyChoice},
 };
@@ -384,6 +386,19 @@ fn inspect_disrupter<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, Str
         ..resolved(params_of(&input), (), frame_tape::<DisrupterConfig>(data))
     }
     .with(disrupter_values(&input, forged(data))))
+}
+
+/// The seed summary of a disrupter input on the BLS12-381 VRF target: its
+/// parameters as the target decodes them, and the axes of the input its
+/// engines run ([`MarshalDisrupterInput::for_engines`]).
+fn inspect_vrf_disrupter(data: &[u8]) -> Result<SeedSummary, String> {
+    let input: MarshalDisrupterInput = decoded(data)?;
+    let engines = input.clone().for_engines::<SimplexBls12381ThresholdVrf>();
+    Ok(SeedSummary {
+        axes: reach_axes(|| record_disrupter(&engines)),
+        ..resolved(params_of(&input), (), frame_tape::<DisrupterConfig>(data))
+    }
+    .with(disrupter_values(&engines, forged(data))))
 }
 
 fn inspect_ring_disrupter<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, String> {
@@ -967,6 +982,35 @@ const DISRUPTER_LIST: [&str; 29] = [
 
 const DISRUPTER_AXES: &[&str] = &DISRUPTER_LIST;
 
+/// [`DISRUPTER_LIST`] without the multi-view terms, their lookaheads and the
+/// pipelined handoffs, which the engines of a dynamic elector never run
+/// ([`MarshalDisrupterInput::for_engines`]).
+const VRF_DISRUPTER_AXES: &[&str] = &[
+    mode::HANDOFF_WAIT,
+    mode::TERM_1,
+    mode::LOOKAHEAD_ZERO,
+    mode::FORWARDING_DISABLED,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::FORWARDING_SILENT_LEADER,
+    mode::STRATEGY_SMALL,
+    mode::STRATEGY_HEADER,
+    mode::STRATEGY_FUTURE,
+    mode::STRATEGY_ANY,
+    mode::PARTITION_CONNECTED,
+    mode::PARTITION_STATIC,
+    mode::DEGRADED_ACTIVE,
+    "marshal_application_accept",
+    "marshal_application_faulty",
+    "marshal_height_offset_zero",
+    "marshal_height_offset_nonzero",
+    "marshal_forged_run",
+    "marshal_honest_run",
+    "marshal_header_mutation_previous_parent",
+    "marshal_header_mutation_last_finalized_parent",
+    "marshal_header_mutation_before_last_notarized_parent",
+    "marshal_header_mutation_none",
+];
+
 const CLOG_AXES: &[&str] = &joined::<29, 1, 30>(DISRUPTER_LIST, [fault::CLOG_ACTIVE]);
 
 const SLOW_AXES: &[&str] = &joined::<29, 1, 30>(DISRUPTER_LIST, [fault::SLOW_ACTIVE]);
@@ -1245,7 +1289,7 @@ fn twins_seeds(name: &str, count: usize) -> Vec<Vec<u8>> {
 }
 
 /// Every marshal fuzz target.
-pub const TARGETS: [SeedTarget; 45] = [
+pub const TARGETS: [SeedTarget; 47] = [
     guided(
         "exp_marshal_actor_standard_store_cert_mock",
         "Store",
@@ -1717,6 +1761,34 @@ pub const TARGETS: [SeedTarget; 45] = [
                 fuzz_marshal_standard_disrupter::<SimplexCertificateMock>,
             )
         },
+    ),
+    constructed(
+        "exp_marshal_e2e_standard_deferred_bls12381_vrf_disrupter",
+        "Disrupter",
+        DISRUPTER_PREFIX,
+        VRF_DISRUPTER_AXES,
+        |count| {
+            disrupter_seeds(
+                "exp_marshal_e2e_standard_deferred_bls12381_vrf_disrupter",
+                count,
+            )
+        },
+        inspect_vrf_disrupter,
+        |data| {
+            run(
+                data,
+                fuzz_marshal_standard_disrupter::<SimplexBls12381ThresholdVrf>,
+            )
+        },
+    ),
+    constructed(
+        "exp_marshal_e2e_standard_deferred_ed25519_disrupter",
+        "Disrupter",
+        DISRUPTER_PREFIX,
+        DISRUPTER_AXES,
+        |count| disrupter_seeds("exp_marshal_e2e_standard_deferred_ed25519_disrupter", count),
+        inspect_disrupter::<false>,
+        |data| run(data, fuzz_marshal_standard_disrupter::<SimplexEd25519>),
     ),
     guided(
         "exp_marshal_e2e_standard_deferred_cert_mock_gray_failure",
