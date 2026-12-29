@@ -115,33 +115,35 @@
 //! or when nothing else is queued there and it is the first spawn of the poll
 //! running there, or a spawn outside any poll. While the pool's global queue
 //! looks empty, a later spawn of a poll, normally the second, takes back a
-//! spawn still queued alone, normally the first, and pushes both into that
-//! queue as a pair, which wakes up to two parked workers. Takes return the pair
-//! one task at a time if its push still found the queue empty. Every other
-//! spawn, including one from a busy pool worker, goes to the global queue
-//! alone, which wakes a parked worker.
+//! marked task still queued alone, normally the first, and pushes both into
+//! that queue as a pair, which wakes up to two parked workers. A lone spawn is
+//! marked, and so is a task that a poll woke. Takes return the pair one task at
+//! a time if its push still found the queue empty. Every other spawn, including
+//! one from a busy pool worker, goes to the global queue alone, which wakes a
+//! parked worker.
 //!
 //! A wake queues the task in the run queue of the pool worker that wakes it. A
 //! wake from outside the pool or on a closing worker pushes it into the global
-//! queue, which any pool worker takes from. A wake during a poll requeues the
-//! task on its poller. A queued task can still move, to the global queue when
-//! its run queue overflows or to a worker that steals it, as the
+//! queue, which any pool worker takes from. A wake of a running task leaves
+//! requeueing to its poller. A queued task can still move, to the global queue
+//! when its run queue overflows or to a worker that steals it, as the
 //! [pool](super::sched::pool) describes.
 //!
 //! A push that leaves two or more queued runnables offers them to a parked
 //! worker unless an existing search count covers finding or handing on that
-//! work. A lone runnable wakes no one, and a worker looking for work takes it
-//! only if a spawn queued it. Its owner usually polls a lone woken runnable
-//! next, so this keeps tasks that work together on one worker from splitting,
-//! and one stuck behind its owner's long poll waits for its owner. A count
-//! can belong to a searching worker or to a wake that has reserved it but has
-//! not yet claimed a worker.
+//! work. A wake from inside a task or root poll marks the runnable and offers
+//! it even while alone, so it can run while the waking poll continues. Once a
+//! spawned future has returned ready, no later wake of its poll does either,
+//! such as those its final destruction makes and that of its joiner, which the
+//! worker usually polls next. A lone spawn is marked for peers already looking
+//! for work. A count can belong to a searching worker or to a wake that has
+//! reserved it but has yet to claim a worker.
 //!
 //! ```text
 //! ordinary spawn:
 //!   check Tasks --> factory --> Task::register
 //!     +-- pool worker alone, or quiet on its poll's first spawn --> run queue
-//!     +-- later spawn of a poll, a spawn still queued alone, and the
+//!     +-- later spawn of a poll, a marked task still queued alone, and the
 //!     |     global queue looks empty --> both, as a pair --> global queue
 //!     `-- otherwise --> global queue --> any pool worker
 //!                                          +-- first: poll
@@ -347,7 +349,7 @@ use super::{
         idle::{MAX_WORKERS, Searcher},
         local::{Local, Role, RootWaker, Scope, Service, Snapshot},
         pool::{Pool, Shift},
-        task::{Task, with_root_poll},
+        task::{Finishing, Task, with_root_poll},
         tasks::Tasks,
         timers::Sleep,
     },
@@ -1143,8 +1145,11 @@ impl crate::Spawner for Context {
         let future = f(self);
 
         // The execution wrapper takes over cleanup once the factory returns.
+        // The user's future is wrapped inside it, so the wakes that its
+        // destruction makes and the one its result sends to a joiner come after
+        // the future has recorded its end.
         let (future, handle) = Handle::init(
-            future,
+            Finishing::new(future),
             guard.disarm(),
             shared.panicker.clone(),
             parent.clone(),
@@ -1951,7 +1956,8 @@ impl Worker {
                 // A local wake during this poll sets root_ready again, and a
                 // foreign wake queues a message that sets it when applied.
                 // Pending must not clear a wake caused by the root itself. The
-                // poll's record tracks the root's spawns, as a task's does.
+                // poll's record classifies the root's spawns and its wakes of
+                // tasks for placement, as a task's does.
                 if let Poll::Ready(output) = with_root_poll(|| root.as_mut().poll(&mut cx)) {
                     return Some(output);
                 }
@@ -2087,9 +2093,13 @@ impl Worker {
                 // Withdraw before callbacks so their kicks cannot spend a wake
                 // on this already running worker. A claim's count stays held
                 // until the worker returns it before user code, when it goes
-                // round again, or at its next park.
+                // round again, or at its next park. A worker claimed from a
+                // long wait looks before it hands its duty on, so the wait is
+                // recorded before callbacks can return that count. The time
+                // since `now` includes the search before the wait.
                 if let Some(searcher) = &mut searcher {
                     searcher.finish_park();
+                    searcher.waited(now.elapsed());
                 }
 
                 if !result.expect("io_uring kernel wait failed") {
@@ -2114,9 +2124,11 @@ impl Worker {
                 }
 
                 // End this publication even when spinning or a notification
-                // avoided blocking. The next park needs a fresh publication.
+                // avoided blocking, and record the wait as above. The next park
+                // needs a fresh publication.
                 if let Some(searcher) = &mut searcher {
                     searcher.finish_park();
+                    searcher.waited(now.elapsed());
                 }
             }
 

@@ -5,10 +5,10 @@
 //! store the mirror under the queue's lock. After a successful push, the
 //! [pool](super::pool) calls
 //! [`Idle::notify_global`](super::idle::Idle::notify_global), or
-//! [`Idle::notify_global_n`](super::idle::Idle::notify_global_n) for a pair of
-//! spawns, which fences before looking for a published worker to wake. The
-//! pool discards what a closed queue refuses or a close takes. See the pool's
-//! Global queue section for the protocol.
+//! [`Idle::notify_global_n`](super::idle::Idle::notify_global_n) for a pair,
+//! which fences before looking for a published worker to wake. The pool
+//! discards what a closed queue refuses or a close takes. See the pool's Global
+//! queue section for the protocol.
 //!
 //! [`Queues`] holds the global queue with the shared end of every worker's run
 //! queue, a [`LocalQueue`]. Each worker takes the owner's end of its own, its
@@ -143,11 +143,11 @@ impl Global {
         Ok(())
     }
 
-    /// Append two new tasks' first runnables, oldest first, as [`Self::push`]
-    /// does. If the queue was empty, takes return them one at a time, so a
-    /// worker that takes the first does not queue the second behind it, and
-    /// two workers can start them. Behind other runnables they join the queue
-    /// as any push does.
+    /// Append a spawn's runnable, `second`, behind the lone runnable it took
+    /// back from its worker's run queue, `first`, as [`Self::push`] does. If
+    /// the queue was empty, takes return them one at a time, so a worker that
+    /// takes the first does not queue the second behind it, and two workers can
+    /// run them. Behind other runnables they join the queue as any push does.
     pub fn push_pair(&self, first: Runnable, second: Runnable) -> Result<(), [Runnable; 2]> {
         let mut queue = self.lock();
         if !queue.open {
@@ -276,7 +276,7 @@ impl Queues {
     /// `index`'s empty run queue, with `start` inside the pool. A pending claim
     /// can leave insufficient room even in an empty destination.
     ///
-    /// A lone runnable is taken only if a spawn queued it.
+    /// A lone runnable is taken only if its push marked it.
     #[inline]
     pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> bool {
         let workers = self.locals.len();
@@ -284,6 +284,14 @@ impl Queues {
             .map(|offset| (start + offset) % workers)
             .filter(|&victim| victim != index as usize)
             .any(|victim| self.locals[victim].steal_into(ready) > 0)
+    }
+
+    /// Whether the global queue's mirror is nonzero, or any run queue holds an
+    /// unclaimed backlog that a steal would take from. Reads the mirror first,
+    /// so a caller that sees the length a take left also sees the share that
+    /// take queued. The answer is a snapshot, as with [`Self::has_stealable`].
+    pub fn has_work(&self) -> bool {
+        !self.global.is_empty() || self.locals.iter().any(LocalQueue::is_stealable)
     }
 
     /// Whether a run queue other than worker `index`'s holds an unclaimed
