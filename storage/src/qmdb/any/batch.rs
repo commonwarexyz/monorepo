@@ -7707,7 +7707,7 @@ pub(crate) mod tests {
             #[should_panic(expected = "slots must hold one entry per staged read")]
             fn $name() {
                 let runner = deterministic::Runner::default();
-                runner.start(|context| async move {
+                runner.test(|context| async move {
                     type TestDb = $db;
                     let config = fixed_db_config::<OneCap>("staged-bad-slot-count");
                     let db = TestDb::init(context, config, None).await.unwrap();

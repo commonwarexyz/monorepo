@@ -381,7 +381,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "load target must be empty")]
     fn test_load_into_nonempty_index_panics() {
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             crate::index::tests::load_twice::<Index<OneCap, u64>>(context);
         });
     }

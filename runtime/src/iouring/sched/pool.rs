@@ -104,7 +104,7 @@
 //! # Lifecycle
 //!
 //! Worker zero runs on the runner's thread. It starts the others one at a time,
-//! each creating its io_uring ring and joining the shutdown barrier before the
+//! each creating its io_uring ring and reporting readiness before the
 //! next starts, and builds the root only once all of them run. The root of
 //! every other worker ends when worker zero stops the pool.
 //!
@@ -112,7 +112,7 @@
 //! worker zero                            worker i (1..n)
 //!   Pool::new (mailboxes, run queues,
 //!     timers, parkers)
-//!   enter, start worker i ------------->   enter, report ready
+//!   start worker i -------------------->   report ready
 //!   build and drive the root               drive tasks
 //!   root ends: close the task set,
 //!     then the global queue
@@ -125,7 +125,6 @@
 //!     close timers,                          close timers,
 //!     destroy io_uring ring                  destroy io_uring ring
 //!   join <------------------------------   exit
-//!   take a failure reported late
 //! ```
 //!
 //! Shutdown closes the task set before the global queue, so a runnable the
@@ -135,12 +134,8 @@
 //! up. It polls what it took, or discards it in its own cleanup, before it
 //! reaches the barrier.
 //!
-//! On the runner's normal path the pool stops after the supervision tree is
-//! aborted, so the other workers destroy only cancelled tasks and the runner's
-//! metrics task. A worker that failed earlier is the exception. It drains the
-//! set as soon as the pool closes. Worker zero stops the pool from its own
-//! cleanup, so an unwind that skips the runner's shutdown still releases the
-//! barrier.
+//! Worker zero stops the pool after aborting the supervision tree, so other
+//! workers destroy only cancelled tasks and the runner's metrics task.
 //!
 //! No pool worker closes its mailbox or its timers, drops the messages it took
 //! from its mailbox, or destroys its io_uring ring until every pool worker has
@@ -148,11 +143,9 @@
 //! worker can hold registrations on another, whose mailbox forwards their
 //! results and whose timers its sleeps poll.
 //!
-//! The barrier's state is [`Closing`], under a lock of its own: `closed`
-//! releases the workers waiting in [`Pool::wait_closed`], `stopped` ends the
-//! roots of the workers after worker zero, and `active` counts the workers
-//! [`Pool::finish`] waits for. One condition variable signals both the close
-//! and the last finish.
+//! Startup either starts every worker or aborts. Worker zero closes the task
+//! set and global queue before stopping its peers. Only the last worker to
+//! finish draining releases the barrier.
 
 use super::{
     idle::{Idle, MAX_WORKERS, Searcher},
@@ -188,14 +181,10 @@ pub enum Origin {
 /// Progress of the pool's shutdown, guarded by its own lock and signaled
 /// through the pool's `progress` condition variable.
 struct Closing {
-    /// Whether worker zero has closed the task set and the global queue. Pool
-    /// workers wait for it before they drain the set.
-    closed: bool,
     /// Whether worker zero has stopped the pool, which ends the root of every
     /// other worker.
     stopped: bool,
-    /// Pool workers that have entered the barrier and not yet finished, which
-    /// may still poll a task or clear one from the set.
+    /// Workers that may still poll tasks or clear them from the set.
     active: usize,
 }
 
@@ -214,8 +203,7 @@ pub struct Pool {
     timers: Box<[Arc<Timers>]>,
     /// Shutdown progress, which workers wait on through `progress`.
     closing: Mutex<Closing>,
-    /// Signaled when the pool closes and when the last active worker
-    /// finishes.
+    /// Signaled when the last active worker finishes.
     progress: Condvar,
 }
 
@@ -248,9 +236,8 @@ impl Pool {
                 .map(|_| Arc::new(Timers::new(origin)))
                 .collect(),
             closing: Mutex::new(Closing {
-                closed: false,
                 stopped: false,
-                active: 0,
+                active: workers,
             }),
             progress: Condvar::new(),
         };
@@ -413,17 +400,7 @@ impl Pool {
         self.inject_batch(batch.chain(iter::once(runnable)));
     }
 
-    /// Count one more pool worker that shutdown waits for. Each worker enters
-    /// before it reports itself ready, so [`Self::finish`] waits for every
-    /// worker that started. Each worker calls this once and must later call
-    /// `finish` once. Startup must end before any worker can finish.
-    pub fn enter(&self) {
-        self.closing().active += 1;
-    }
-
-    /// Close the global queue, discarding its runnables, and release the
-    /// workers waiting for the pool to close. The caller has closed the task
-    /// set, so teardown clears each discarded runnable's task or already has.
+    /// Close the global queue after closing the task set, discarding its runnables.
     pub fn close(&self) {
         // Refuse later pushes and take what is queued under one lock, so every
         // runnable is either discarded here or handed back to its pusher.
@@ -434,10 +411,6 @@ impl Pool {
         for runnable in runnables {
             runnable.discard();
         }
-
-        // Release every worker waiting in `wait_closed`.
-        self.closing().closed = true;
-        self.progress.notify_all();
     }
 
     /// End the root of every pool worker other than worker zero. Worker zero
@@ -469,25 +442,11 @@ impl Pool {
         self.closing().stopped
     }
 
-    /// Block until the pool has closed. A pool worker must wait here before it
-    /// drains the task set, so one that stopped early after a failure drains
-    /// only a closed set.
-    pub fn wait_closed(&self) {
-        let mut closing = self.closing();
-
-        // Recheck after every wakeup, since one can be spurious.
-        while !closing.closed {
-            closing = self.wait(closing);
-        }
-    }
-
     /// Record that the calling worker polls and clears no more tasks, then
     /// block until every other pool worker has done the same.
     ///
-    /// Each worker calls this exactly once after [`Self::enter`], after the
-    /// pool has closed, its run queue is discarded, and its task-set drain has
-    /// finished. Startup must have ended. Mailboxes and io_uring rings remain
-    /// open until this returns.
+    /// Each worker calls this once after discarding its run queue and draining
+    /// the closed task set. Mailboxes and rings remain open until this returns.
     pub fn finish(&self) {
         let mut closing = self.closing();
         closing.active -= 1;
@@ -684,8 +643,7 @@ pub mod tests {
             self.queues.global().pop()
         }
 
-        /// Workers that have entered the pool and still need to finish polling
-        /// and draining.
+        /// Workers that still need to finish polling and draining.
         pub fn active(&self) -> usize {
             self.closing().active
         }
@@ -1107,26 +1065,22 @@ pub mod tests {
         }
     }
 
-    /// Close releases the first wait, and only the last finish releases the barrier.
+    /// Only the last worker releases the barrier.
     #[test]
-    fn test_workers_wait_for_the_close_and_for_every_finish() {
+    fn test_workers_wait_for_every_finish() {
         let pool = Arc::new(pool(2));
-        pool.enter();
-        pool.enter();
+        pool.close();
         let (progress, observed) = mpsc::channel();
         let other = thread::spawn({
             let pool = pool.clone();
             move || {
-                pool.wait_closed();
-                progress.send("closed").unwrap();
+                progress.send("draining").unwrap();
                 pool.finish();
                 progress.send("finished").unwrap();
             }
         });
 
-        assert!(observed.recv_timeout(BLOCKED).is_err());
-        pool.close();
-        assert_eq!(observed.recv_timeout(TEST_TIMEOUT).unwrap(), "closed");
+        assert_eq!(observed.recv_timeout(TEST_TIMEOUT).unwrap(), "draining");
 
         // The other worker waits until this one finishes too.
         assert!(observed.recv_timeout(BLOCKED).is_err());

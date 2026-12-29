@@ -672,7 +672,11 @@ commonware_macros::stability_scope!(BETA {
         /// pending work) may be executed inline on that thread rather than waited on. Synchronous
         /// code waits for the result with [`Self::block_on`].
         ///
-        /// If the job panics, the panic is propagated to the caller; it never aborts the process.
+        /// With unwinding enabled, a panic in an inline job can unwind the call to
+        /// [`Self::spawn`]. An offloaded job forwards the panic through its result
+        /// future. Dropping the future can discard the panic. The caller's panic
+        /// policy applies when the panic reaches it. With `panic = "abort"`, any
+        /// panic terminates the process.
         #[track_caller]
         fn spawn<F, T>(
             &self,

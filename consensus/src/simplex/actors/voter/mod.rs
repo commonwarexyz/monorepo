@@ -1056,7 +1056,7 @@ mod tests {
         });
 
         // The resolver must receive the certificates in view order before live work starts.
-        deterministic::Runner::from(checkpoint).start(async |context| {
+        deterministic::Runner::from(checkpoint).test(async |context| {
             let (mut mailbox, mut batcher, mut resolver, _, _) =
                 start(&context, restart_width).await;
             let mut records = Vec::new();
@@ -14187,12 +14187,11 @@ mod tests {
     #[case::aborted(Err(Error::Aborted))]
     #[case::failed(Err(Error::WriteFailed))]
     fn shutdown_during_vote_sync(#[case] result: Result<(), Error>) {
-        let runner = deterministic::Runner::new(
-            deterministic::Config::new()
-                .with_catch_panics(true)
-                .with_timeout(Some(Duration::from_secs(15))),
-        );
-        runner.start(|mut context| async move {
+        let runner = deterministic::Runner::timed(Duration::from_secs(15));
+        runner.orchestrate(|world| async move {
+            let host = world.host([127, 0, 0, 1].into());
+            let mut context = host.context();
+
             // Hold the first view open until the voter can sign its timeout.
             let Fixture {
                 participants,
@@ -14235,12 +14234,15 @@ mod tests {
             sync.blocked.await.unwrap();
             let _ = context.child("stop").stop(0, None).now_or_never();
             let durable = result.is_ok();
-            let failed = matches!(result, Err(Error::WriteFailed));
+            let failure = matches!(result, Err(Error::WriteFailed)).then(|| {
+                world.expect_panic(&host, "unable to sync journal: runtime error: write failed")
+            });
             sync.release.send(result).unwrap();
 
-            // Check the batcher after the voter can no longer publish.
-            if failed {
-                assert!(matches!(handle.await, Err(Error::Exited)));
+            // Only a write failure crashes the voter. In either case, inspect the
+            // batcher from the controller after the voter can no longer publish.
+            if let Some(failure) = failure {
+                failure.await.unwrap();
             } else {
                 handle.await.unwrap();
             }

@@ -1289,9 +1289,8 @@ impl Sleeper {
         None
     }
 
-    /// Destroy `waker`, if any, in the current worker's next callback batch,
-    /// whose failures that worker retains, or at once on a thread without a
-    /// worker. The caller holds no worker borrow and no timers' lock.
+    /// Destroy `waker` in the current worker's next callback batch, or immediately
+    /// on a thread without a worker. The caller holds no worker borrow or timer lock.
     #[inline]
     fn release(waker: Option<Waker>) {
         let Some(waker) = waker else {
@@ -1918,37 +1917,6 @@ pub mod tests {
         assert!(deferred.is_empty());
         assert!(timers.waits_with(current.id, &waker));
         assert_eq!(timers.resident(), 1);
-    }
-
-    #[test]
-    fn test_clone_panic_keeps_the_registration_cancellable() {
-        // A registration waits with one waker, and a poll brings a changed
-        // one whose clone panics.
-        let timers = Arc::new(Timers::new(Instant::now()));
-        let (count, installed) = counter();
-        let mut sleep = registered(&timers, later(), &installed);
-        let id = registration(&sleep).id;
-        let replacement = Arc::new(Reentrant::default());
-        let replacement_waker = replacement.waker();
-        replacement
-            .panic_callback
-            .store(Reentrant::CLONE, Ordering::Relaxed);
-
-        // The clone runs outside the lock, so its panic leaves the
-        // registration waiting with the waker it had.
-        let panic = catch_unwind(AssertUnwindSafe(|| {
-            sleep.poll_unpin(&mut Context::from_waker(&replacement_waker))
-        }))
-        .expect_err("a changed waker was stored without a clone");
-
-        assert_eq!(extract_panic_message(&*panic), "waker callback panic 1");
-        assert!(timers.waits_with(id, &installed));
-
-        // Its drop still removes it and releases that waker.
-        drop(sleep);
-
-        assert_eq!((timers.live(), timers.resident()), (0, 0));
-        assert_eq!(Arc::strong_count(&count), 2);
     }
 
     #[test]

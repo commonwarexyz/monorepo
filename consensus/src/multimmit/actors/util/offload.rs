@@ -31,8 +31,8 @@ pub(crate) struct Timing {
 ///
 /// Submission happens before this returns, so an inline strategy runs `op` immediately. Call it
 /// from an `async` block to defer submission until the future is first polled. `op` runs inside
-/// `span`, and the returned future is instrumented with `span` and hands it back. A panic during
-/// submission or inside `op` resolves to [`WorkerPanicked`].
+/// `span`, and the returned future is instrumented with `span` and hands it back. In unwind
+/// builds, a panic during submission or inside `op` resolves to [`WorkerPanicked`].
 pub(crate) fn offload<S, T, O>(
     strategy: S,
     weight: usize,

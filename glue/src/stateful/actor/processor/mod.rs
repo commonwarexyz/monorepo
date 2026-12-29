@@ -471,6 +471,32 @@ pub(super) struct BuildFailure {
 }
 
 impl BuildFailure {
+    /// Wake the actor before unwinding can block on the application clone's destructor.
+    async fn watch<F: Future>(&self, call: F) -> F::Output {
+        // The actor can acknowledge a block or start the next one on another
+        // thread. Report the panic here, while the build task still owns the clone.
+        struct FailedPoll<'a>(&'a BuildFailure);
+
+        impl Drop for FailedPoll<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .record("application panicked while building a proposal".into());
+            }
+        }
+
+        let mut call = pin!(call);
+        poll_fn(|cx| {
+            // Only an unwind out of this poll should drop the guard.
+            let failed = FailedPoll(self);
+            let poll = call.as_mut().poll(cx);
+
+            // Disarm on Pending too. The caller can cancel between polls.
+            std::mem::forget(failed);
+            poll
+        })
+        .await
+    }
+
     fn record(&self, message: String) {
         if self.message.set(message).is_ok() {
             self.ready.notify_one();
@@ -3946,7 +3972,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "received conflicting finalized block at anchor height")]
     fn execution_finalize_panics_on_conflicting_duplicate_height() {
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             let mut harness = Harness::new(context).await;
             let genesis = Block::genesis();
 
@@ -3965,7 +3991,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "finalized block does not extend the applied tip")]
     fn execution_finalize_panics_on_unlinked_successor() {
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             let mut harness = Harness::new(context).await;
             let genesis = Block::genesis();
 
@@ -4089,7 +4115,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "finalize reconstruction must match block commitments")]
     fn execution_finalize_reconstruction_rejects_state_root_mismatch() {
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             let mut harness = Harness::new(context).await;
             let genesis = Block::genesis();
             let mut block1 = harness.stage_pending_child(&genesis, View::new(1)).await;
@@ -4690,7 +4716,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "proposed block must build on the parent it was given")]
     fn build_on_another_parent_panics() {
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             let mut harness = Harness::new(context).await;
             harness.processor.app.misbuild = Some(Misbuild::Parent);
             let _ = harness.build(&Block::genesis(), View::new(1), false).await;
@@ -4701,7 +4727,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "proposed block must carry the round it was requested for")]
     fn build_for_another_round_panics() {
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             let mut harness = Harness::new(context).await;
             harness.processor.app.misbuild = Some(Misbuild::Round);
             let _ = harness.build(&Block::genesis(), View::new(1), false).await;
@@ -4712,7 +4738,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "injected build panic")]
     fn build_panic_propagates() {
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             let mut harness = Harness::new(context).await;
             harness.processor.app.misbuild = Some(Misbuild::Panic);
             let _ = harness.build(&Block::genesis(), View::new(1), false).await;

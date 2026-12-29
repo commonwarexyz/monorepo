@@ -1,5 +1,34 @@
 # Release Notes
 
+## Unreleased
+
+### Runtime panics
+
+`Runner::start` aborts the process when a panic escapes the root or an admitted
+task on any backend. Remove calls to `with_catch_panics` and `catch_panics`, and
+matches on `Error::Exited`. Return a `Result` for recoverable errors. In unwind
+builds, use `deterministic::Runner::test` for expected poll panics or
+`World::expect_panic` to simulate a host crash and continue the test.
+
+Deterministic `start` and `start_and_recover` also abort on a stall, a timeout,
+or a context that outlives the run. Move `#[should_panic]` tests for these
+failures to `Runner::test` or `Runner::orchestrate` in unwind builds.
+
+The workspace release profile sets `panic = "abort"`. Applications that depend
+on Commonware choose their own profile. Catching a panic inside a task requires
+unwinding. Check platform support before starting io_uring if you need a
+fallback, since a failure to create a worker's ring aborts the process.
+
+Glue simulation plans run validators on one host under `Runner::test`. A panic
+escaping a validator task's poll ends the simulation before any scheduled restart.
+In unwind builds the panic propagates to the caller. With `panic = "abort"`, the
+process aborts. To test recovery in an unwind build, use `Runner::orchestrate`
+with one host per validator, register a panic watch before injecting the fault,
+then restart the crashed host.
+
+The runtime now always uses `pin-project`. Remove `pin-project` from any
+explicit list of `commonware-runtime` features. The `external` feature is unchanged.
+
 ## v2026.12.0
 
 <details>

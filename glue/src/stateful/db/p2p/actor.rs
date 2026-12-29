@@ -2070,7 +2070,7 @@ mod tests {
     #[should_panic(expected = "data corrupted: invalid commit")]
     #[case::corrupt(|| QmdbError::DataCorrupted("invalid commit"))]
     fn interrupted_snapshot_read(#[case] error: fn() -> QmdbError<mmr::Family>) {
-        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+        deterministic::Runner::timed(Duration::from_secs(5)).test(|context| async move {
             // Leave the apply pending so waiting for another snapshot would stall.
             let sources = [
                 GatedSource::new("server", FailedSnapshot(error)),

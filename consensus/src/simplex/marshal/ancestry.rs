@@ -724,7 +724,7 @@ mod test {
     #[test]
     #[should_panic = "initial blocks must be contiguous in height"]
     fn test_panics_on_non_contiguous_initial_blocks_height() {
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             stream(
                 &context,
                 MockProvider::default(),
@@ -739,7 +739,7 @@ mod test {
     #[test]
     #[should_panic = "initial blocks must be contiguous in ancestry"]
     fn test_panics_on_non_contiguous_initial_blocks_digest() {
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             stream(
                 &context,
                 MockProvider::default(),
@@ -1043,7 +1043,7 @@ mod test {
     #[test]
     #[should_panic = "blocks must be contiguous in height"]
     fn test_with_prefix_panics_when_pending_tail_breaks_height() {
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             let parent = TestBlock::new(Sha256Digest::EMPTY, Height::new(1), 1);
             let consumed = TestBlock::new(parent.digest(), Height::new(2), 2);
             let provider = PendingProvider::default();

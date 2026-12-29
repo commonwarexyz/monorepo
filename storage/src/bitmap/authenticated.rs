@@ -1004,7 +1004,7 @@ mod tests {
     #[should_panic(expected = "cannot add chunk")]
     fn test_bitmap_build_chunked_panic() {
         let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
+        executor.test(|context| async move {
             let hasher: StandardHasher<Sha256> = StandardHasher::new(ForwardFold);
             let bitmap: TestMerkleizedBitMap<SHA256_SIZE> =
                 TestMerkleizedBitMap::init(context.child("bitmap"), "test", Sequential, &hasher)
@@ -1021,7 +1021,7 @@ mod tests {
     #[should_panic(expected = "cannot add byte")]
     fn test_bitmap_build_byte_panic() {
         let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
+        executor.test(|context| async move {
             let hasher: StandardHasher<Sha256> = StandardHasher::new(ForwardFold);
             let bitmap: TestMerkleizedBitMap<SHA256_SIZE> =
                 TestMerkleizedBitMap::init(context.child("bitmap"), "test", Sequential, &hasher)
@@ -1038,7 +1038,7 @@ mod tests {
     #[should_panic(expected = "out of bounds")]
     fn test_bitmap_get_out_of_bounds_bit_panic() {
         let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
+        executor.test(|context| async move {
             let hasher: StandardHasher<Sha256> = StandardHasher::new(ForwardFold);
             let bitmap: TestMerkleizedBitMap<SHA256_SIZE> =
                 TestMerkleizedBitMap::init(context.child("bitmap"), "test", Sequential, &hasher)
@@ -1051,10 +1051,10 @@ mod tests {
     }
 
     #[test_traced]
-    #[should_panic(expected = "pruned")]
+    #[should_panic(expected = "bit pruned: 255")]
     fn test_bitmap_get_pruned_bit_panic() {
         let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
+        executor.test(|context| async move {
             let hasher: StandardHasher<Sha256> = StandardHasher::new(ForwardFold);
             let bitmap: TestMerkleizedBitMap<SHA256_SIZE> =
                 TestMerkleizedBitMap::init(context.child("bitmap"), "test", Sequential, &hasher)

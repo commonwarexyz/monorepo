@@ -527,7 +527,7 @@ mod tests {
     #[should_panic(expected = "bytes peer discovery needs")]
     fn test_payload_limit_below_min(#[case] capacity: NonZeroUsize) {
         let limit = min_message_size::<PublicKey>(capacity, Signature::SIZE) - 1;
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             let _ = Network::new(context.child("network"), sized(capacity, limit));
         });
     }

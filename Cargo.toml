@@ -289,6 +289,7 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 
 [profile.release]
+panic = "abort"
 # To guard against unexpected behavior in production, we enable overflow checks in
 # "release" although they incur some performance penalty.
 overflow-checks = true

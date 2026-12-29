@@ -781,7 +781,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "load target must be empty")]
     fn test_range_load_into_loaded_partition_panics() {
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             let index = Index::<OneCap, u64, 1>::new(context, OneCap);
             let mut range = index.new_range(0x80, 1);
             let entries: [(&[u8], u64); 1] = [(&[0x80, 0x01], 1)];
@@ -829,7 +829,7 @@ mod tests {
     #[test_traced]
     #[should_panic(expected = "must call Cursor::next()")]
     fn test_split_cursor_delete_before_next_panics() {
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             let mut index = new_split_index(context);
             for key in 1..=3 {
                 index.insert(&[1, key], u64::from(key));

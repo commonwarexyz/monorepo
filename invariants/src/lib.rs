@@ -10,3 +10,8 @@
 )]
 
 commonware_macros::stability_mod!(ALPHA, pub mod minifuzz);
+
+commonware_macros::stability_scope!(ALPHA, cfg(unix) {
+    mod abort;
+    pub use abort::assert_aborts;
+});

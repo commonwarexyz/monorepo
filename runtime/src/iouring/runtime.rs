@@ -32,17 +32,16 @@
 //!   its idle protocol, sleep timers, and the state each worker thread owns.
 //!
 //! In production the scheduler depends on the engine. Both use the
-//! [slab](super::slab) and [wheel](super::wheel) containers and the panic
-//! boundary in [panics](super::panics). [spinner](super::spinner) sets the spin
-//! policy of an idle worker. The runner calibrates one spinner at startup, and
-//! each worker drives with a clone.
+//! [slab](super::slab) and [wheel](super::wheel) containers.
+//! [spinner](super::spinner) sets the spin policy of an idle worker. The runner
+//! calibrates one spinner at startup, and each worker drives with a clone.
 //!
 //! ## State and ownership
 //!
 //! ```text
 //! Context
 //!   +-- Shared (Arc) <-------------------------- Worker.shared
-//!   |     +-- Config, metrics, stop/panic signals
+//!   |     +-- Config, metrics, stop signal
 //!   |     +-- Spinner (calibrated at startup, cloned by each worker)
 //!   |     +-- Network, Storage
 //!   |     +-- Pool <--------------------------- task headers (Weak)
@@ -53,7 +52,7 @@
 //!   |     +-- Tasks (every live ordinary task, for teardown)
 //!   |     +-- dedicated::Gate <---------- dedicated::Reservation
 //!   |     |     `-- State (closed flag, live dedicated task count)
-//!   |     +-- blocking::Pool <----------- blocking::Reservation, ThreadGuard
+//!   |     +-- blocking::Pool <----------- blocking::Reservation, blocking threads
 //!   |     |     `-- State (closed flag, reservation, slot and thread counts,
 //!   |     |           idle blocking threads, queued blocking tasks,
 //!   |     |           thread name numbers)
@@ -85,8 +84,7 @@
 //!   +-- Shared (Arc)
 //!   +-- parker (the only handle that waits on the worker's word)
 //!   +-- inbox (batch taken from Mailbox)
-//!   +-- deferred (batch detached from Local)
-//!   `-- panics (first failure retained through cleanup)
+//!   `-- deferred (batch detached from Local)
 //! ```
 //!
 //! A pool worker's [`Shift`] keeps the pick cadence for one call to
@@ -165,8 +163,8 @@
 //!
 //! A dedicated or blocking spawn's reservation ([`dedicated::Reservation`] or
 //! [`blocking::Reservation`]) keeps its launch counted from before factory
-//! construction until worker cleanup and failure reporting finish. It retains
-//! only its own barrier ([`dedicated::Gate`] or [`blocking::Pool`]), allowing
+//! construction until worker cleanup finishes. It retains only its own
+//! barrier ([`dedicated::Gate`] or [`blocking::Pool`]), allowing
 //! the launch's [`Shared`] owners to be released first. A blocking thread keeps
 //! its own reference to [`Shared`] until it exits, and [`blocking::Pool`]
 //! counts the thread until then.
@@ -176,8 +174,7 @@
 //! ends, as a dedicated worker does. Before the thread waits for another task,
 //! [`Worker::renew`] gives the worker a new [`Local`], so each task has its own
 //! mailbox, timers and root waker, and the I/O handles, sleeps and wakers that
-//! a task left behind find theirs closed. A worker that fails is replaced by a
-//! new one. [`blocking`] describes how blocking threads wait for tasks.
+//! a task left behind find theirs closed. [`blocking`] describes how blocking threads wait for tasks.
 //!
 //! An uncached read can wait for its direct descriptor before registering
 //! with the worker that resumes it. Other I/O and sleeps register directly
@@ -220,16 +217,15 @@
 //! See [`super::sched::idle`] for parking order.
 //!
 //! A held search count suppresses kicks, so a worker returns it before user
-//! code and before another turn without parking. Every drive-loop exit,
-//! including unwinding, withdraws any live idle publication and returns a held
-//! count before root destruction.
+//! code and before another turn without parking. Leaving the drive loop
+//! withdraws any live idle publication and returns a held count.
 //!
 //! ## Shutdown
 //!
-//! Once worker zero is running, runner exit follows this order:
+//! Normal shutdown follows this order:
 //!
 //! ```text
-//! root completes or fails
+//! root completes
 //!   |
 //!   v
 //! destroy root (TLS and mailbox still available)
@@ -250,9 +246,6 @@
 //! pool workers close mailbox, timers,           --> join the pool workers
 //!   and io_uring ring                                |
 //!                                                    v
-//!                                  take a worker failure the root missed
-//!                                                    |
-//!                                                    v
 //!                                  wait for dedicated gate (no live tasks)
 //!                                  and blocking pool (no reservations or threads)
 //!                                                    |
@@ -261,14 +254,11 @@
 //!                                  and destroys itself, and join it
 //!                                                    |
 //!                                                    v
-//!                                  take a worker failure sent meanwhile
-//!                                                    |
-//!                                                    v
 //!                                  stop new storage jobs and drain the
 //!                                  storage pool, including queued closes
 //!                                                    |
 //!                                                    v
-//!                                        return result or resume panic
+//!                                        return result
 //! ```
 //!
 //! No pool worker closes its mailbox, its timers or its io_uring ring until
@@ -301,26 +291,8 @@
 //!
 //! ## Failures
 //!
-//! A pool worker that fails sends the failure to the runner's worker failure
-//! channel (see [`fail_runner`]), then wakes worker zero's root, which takes
-//! the failure before its next poll and unwinds with it, whether or not task
-//! panics are caught. A worker that fails while the pool runs reports before
-//! its cleanup, since cleanup waits for the pool to close, which needs the root
-//! to end. The channel outlives the root. The runner takes a failure sent
-//! after the root completes once it has joined the pool workers, or, if the
-//! failure comes later, once it has stopped and joined the blocking I/O
-//! worker. Only the first failure is delivered.
-//!
-//! The blocking I/O worker reports its failures the same way, since blocking
-//! tasks cannot perform I/O without it, and none replaces it. It starts with
-//! the pool workers, and a failure to start it fails the runner the same way. A
-//! failed blocking I/O worker closes its mailbox, so I/O that blocking tasks
-//! still running register from then on fails at once. Its operation resolves to
-//! [`Error::Closed`], which the storage and network adapters report as their
-//! operation's error, such as [`Error::WriteFailed`] for a write. It admits the
-//! writes, syncs, and resizes still queued in its mailbox in send order, since
-//! their tasks registered them, and finishes them with the requests it already
-//! holds.
+//! A drive panic aborts before root destruction. Only a completed root
+//! enters shutdown, so every pool worker participates in the final barrier.
 
 use super::{
     engine::{
@@ -328,7 +300,6 @@ use super::{
         mailbox::{Mailbox, Message},
         park::Parker,
     },
-    panics::{Panic, Panics},
     sched::{
         idle::{MAX_WORKERS, Searcher},
         local::{Local, Role, RootWaker, Scope, Service, Snapshot},
@@ -361,8 +332,7 @@ use crate::{
         add_attribute, raw, task::Label, validate_label,
     },
     utils::{
-        self, FactoryGuard, MetricHandle, Panicker, signal::Stopper, supervision::Tree,
-        thread::ThreadStartHook,
+        self, MetricHandle, guard, signal::Stopper, supervision::Tree, thread::ThreadStartHook,
     },
 };
 use commonware_macros::select;
@@ -374,11 +344,10 @@ use std::{
     convert::Infallible,
     env,
     future::{Future, poll_fn},
-    mem,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     num::{NonZeroU32, NonZeroUsize},
     ops::RangeInclusive,
-    panic::{AssertUnwindSafe, RefUnwindSafe, catch_unwind, resume_unwind},
+    panic::RefUnwindSafe,
     path::PathBuf,
     pin::{Pin, pin},
     rc::Rc,
@@ -449,10 +418,6 @@ pub struct Config {
     /// Hook that each thread the runtime creates runs as it starts, unset by
     /// default.
     thread_start_hook: ThreadStartHook,
-    /// Whether spawned-task panics and the failures of dedicated and blocking
-    /// workers are caught. Task-disposal panics during worker execution
-    /// are contained with either setting.
-    catch_panics: bool,
     /// Base directory held while storage resources or requests remain alive.
     storage_directory: PathBuf,
     /// Accepted blob layouts, defaulting to the complete supported range.
@@ -491,7 +456,6 @@ impl Config {
             idle_spinner: SpinnerConfig::default(),
             thread_stack_size: utils::thread::system_thread_stack_size(),
             thread_start_hook: ThreadStartHook::default(),
-            catch_panics: false,
             storage_directory: env::temp_dir().join(format!("commonware_iouring_runtime_{suffix}")),
             storage_blob_layouts: BlobLayout::ALL,
             tcp_nodelay: Some(true),
@@ -530,10 +494,8 @@ impl Config {
     /// I/O worker that performs the ring-backed I/O of blocking tasks (see
     /// [`Config`]), run on threads of their own outside this limit.
     ///
-    /// A spawn panics in its caller if the thread it needs cannot be created,
-    /// as a dedicated spawn does. It does so even while other blocking threads
-    /// run, rather than leave the task to wait for one of them, since their
-    /// tasks may never end or may wait for this one.
+    /// Failure to create a required thread aborts the process, even while other
+    /// blocking threads run. Those threads may depend on the new task.
     pub const fn with_max_blocking_threads(mut self, threads: NonZeroU32) -> Self {
         self.max_blocking_threads = threads;
         self
@@ -666,35 +628,6 @@ impl Config {
         self
     }
 
-    /// Set whether spawned-task panics and the failures of dedicated and
-    /// blocking workers are caught.
-    ///
-    /// Caught failures are logged without interrupting the root. Propagated
-    /// failures are observed only while the root is executing. A failure of a
-    /// pool worker or of the blocking I/O worker itself, such as an io_uring
-    /// error, fails the runner with either setting. It interrupts the root
-    /// while the root runs, and otherwise the runner resumes it after shutdown.
-    /// Such failures include a panic in a waker or buffer destructor that a
-    /// blocking task's I/O runs on the blocking I/O worker.
-    ///
-    /// A worker that fails to start, for example because its io_uring ring
-    /// cannot be created, reports the error through the panic hook. With
-    /// `panic = "abort"`, such a failure aborts the process with either
-    /// setting, like a failure to spawn the worker's thread. Otherwise, a pool
-    /// worker or the blocking I/O worker that fails to start fails the runner,
-    /// and a dedicated worker that fails to start is reported like a task panic
-    /// and closes the task's handle.
-    ///
-    /// During worker execution, cancellation-time and task-disposal panics
-    /// escaping the user-poll wrapper are contained with either setting. An
-    /// unpublished result may resolve to [`Error::Closed`], while an
-    /// already-published result remains available.
-    /// Task factories execute synchronously and propagate panics to their caller.
-    pub const fn with_catch_panics(mut self, catch: bool) -> Self {
-        self.catch_panics = catch;
-        self
-    }
-
     /// Set the outbound connection timeout, including queueing and retries.
     ///
     /// Must be no greater than 30 years. Expiry requires the owning worker to
@@ -811,12 +744,6 @@ impl Config {
     /// thread stack size.
     pub const fn thread_stack_size(&self) -> usize {
         self.thread_stack_size
-    }
-
-    /// Return whether spawned-task panics and the failures of dedicated and
-    /// blocking workers are caught.
-    pub const fn catch_panics(&self) -> bool {
-        self.catch_panics
     }
 
     /// Return the whole-call outbound connection timeout.
@@ -937,8 +864,6 @@ pub struct Shared {
     pending_operations: Gauge,
     /// Stop signal and acknowledgement state.
     shutdown: Mutex<Stopper>,
-    /// User task panic policy and root notification.
-    panicker: Panicker,
     /// Registration and cleanup barrier for dedicated tasks.
     dedicated: Arc<dedicated::Gate>,
     /// Registration, dispatch, and cleanup barrier for blocking tasks and
@@ -964,53 +889,22 @@ pub struct Shared {
 /// A reserved dedicated or blocking task, with the runtime services and
 /// reservation that go with it to the thread that runs it.
 ///
-/// Field order destroys a refused task, or one whose thread cannot be created,
-/// and Shared before the reservation is released.
+/// Field order destroys a refused task and Shared before releasing the reservation.
 struct Launch<R> {
-    /// Task to execute, or destroy if refused or thread creation fails.
+    /// Task to execute, or destroy if refused.
     task: BoxedTask,
     /// Runtime services retained until execution and cleanup finish.
     shared: Arc<Shared>,
     /// Reservation released after the preceding owners are destroyed.
-    reservation: R,
+    _reservation: R,
 }
 
 impl<R> Launch<R> {
-    /// Execute a reserved dedicated or blocking task on this thread through
-    /// `run`, which runs the task as the root of a worker and cleans the
-    /// worker up, and report a failure. Returns what `run` returns, or `None`
-    /// after a failure. A worker that `run` returns keeps its own reference
-    /// to [`Shared`].
-    fn run<T>(self, run: impl FnOnce(&Arc<Shared>, TaskRoot) -> Result<T, Panic>) -> Option<T> {
-        // Bind the reservation first so unwinding releases it last.
-        let Self {
-            reservation,
-            shared,
-            task,
-        } = self;
-
-        // Startup may reject the builder without invoking it. Its captured
-        // root keeps the same disposal boundary as an executing spawned task.
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            run(&shared, TaskRoot { task: Some(task) })
-        }));
-
-        // A startup failure, a retained worker failure, and an escaped panic
-        // are all reported like a task panic, so the catch_panics setting
-        // decides whether they interrupt the runner's root.
-        let output = match result {
-            Ok(Ok(output)) => Some(output),
-            Ok(Err(panic)) | Err(panic) => {
-                shared.panicker.notify(panic);
-                None
-            }
-        };
-
-        // Runtime cleanup, Shared destruction, and failure publication precede
-        // counter release. Native TLS destruction remains outside this boundary.
-        drop(shared);
-        drop(reservation);
-        output
+    /// Unmoved fields drop in declaration order after the worker returns.
+    fn run(self, run: impl FnOnce(&Arc<Shared>, BoxedTask)) {
+        // Keep the reservation outside the guard. Releasing it on unwind
+        // could let the runner return before the worker aborts.
+        guard::run(|| run(&self.shared, self.task));
     }
 }
 
@@ -1117,63 +1011,52 @@ impl crate::Spawner for Context {
         };
 
         // User construction runs on the caller with no runtime borrow or lock.
-        // A reserved task remains counted through construction and launch or
-        // disposal after closure, including when the factory unwinds.
-        let guard = FactoryGuard::new(&parent, metric);
-        let future = f(self);
-
-        // The execution wrapper takes over cleanup once the factory returns.
-        let (future, handle) = Handle::init(
-            future,
-            guard.disarm(),
-            shared.panicker.clone(),
-            parent.clone(),
-        );
-
-        // A dedicated or blocking worker polls the future as its root. An
-        // ordinary spawn becomes a task of the pool.
-        match reserved {
-            Reserved::Dedicated(reservation) => {
-                let launch = Launch {
-                    task: Box::pin(future),
-                    shared,
-                    reservation,
-                };
-                if let Err(launch) = dedicated::launch(launch) {
-                    // A refusal after closure follows the caller's panic
-                    // boundary. The unpolled task cancels descendants and
-                    // finishes metrics before it destroys its captures.
-                    drop(launch);
+        // A factory panic must abort before it can release the reservation
+        // that shutdown is waiting on.
+        let (future, handle) = guard::run(|| Handle::init(f(self), metric, parent));
+        guard::run(|| {
+            // A dedicated or blocking worker polls the future as its root. An
+            // ordinary spawn becomes a task of the pool.
+            match reserved {
+                Reserved::Dedicated(reservation) => {
+                    let launch = Launch {
+                        task: Box::pin(future),
+                        shared,
+                        _reservation: reservation,
+                    };
+                    if let Err(launch) = dedicated::launch(launch) {
+                        // The unpolled task cancels descendants and
+                        // finishes metrics before it destroys its captures.
+                        drop(launch);
+                    }
+                }
+                Reserved::Blocking(reservation) => {
+                    // Keep a handle to the blocking pool, since `shared` moves into
+                    // the launch that the pool receives.
+                    let blocking = shared.blocking.clone();
+                    let launch = Launch {
+                        task: Box::pin(future),
+                        shared,
+                        _reservation: reservation,
+                    };
+                    if let Err(launch) = blocking.submit(launch) {
+                        // The unpolled task cancels descendants and
+                        // finishes metrics before it destroys its captures.
+                        drop(launch);
+                    }
+                }
+                Reserved::Ordinary => {
+                    if let Err(task) =
+                        Task::register(future, &shared.tasks, Arc::downgrade(&shared.pool))
+                    {
+                        // The unpolled task cancels descendants and
+                        // finishes metrics before it destroys its captures.
+                        task.clear();
+                    }
                 }
             }
-            Reserved::Blocking(reservation) => {
-                // Keep a handle to the blocking pool, since `shared` moves into
-                // the launch that the pool receives.
-                let blocking = shared.blocking.clone();
-                let launch = Launch {
-                    task: Box::pin(future),
-                    shared,
-                    reservation,
-                };
-                if let Err(launch) = blocking.submit(launch) {
-                    // A refusal after closure follows the caller's panic
-                    // boundary. The unpolled task cancels descendants and
-                    // finishes metrics before it destroys its captures.
-                    drop(launch);
-                }
-            }
-            Reserved::Ordinary => {
-                if let Err(task) =
-                    Task::register(future, &shared.tasks, Arc::downgrade(&shared.pool))
-                {
-                    // A refusal after closure follows the caller's panic
-                    // boundary. The unpolled task cancels descendants and
-                    // finishes metrics before it destroys its captures.
-                    task.clear();
-                }
-            }
-        }
-        handle
+            handle
+        })
     }
 
     async fn stop(self, value: i32, timeout: Option<Duration>) -> Result<(), Error> {
@@ -1379,35 +1262,21 @@ impl crate::Storage for Context {
     }
 }
 
-/// Abort if cleanup exits before kernel-visible resources can be released.
-/// Forget this guard only after all outstanding operations have retired.
-struct RetirementGuard;
-
-impl Drop for RetirementGuard {
-    fn drop(&mut self) {
-        std::process::abort();
-    }
-}
-
 /// Execute one thread's tasks and own its state through shutdown.
 ///
-/// Constructed before installing TLS so unwinding always has a cleanup owner.
-/// Keeps callback execution outside [`Local`] borrows and retains failures until
+/// Keeps callbacks outside [`Local`] borrows and retains the driver until
 /// all kernel-visible work has retired.
 pub struct Worker {
     /// Local state retained until its driver has drained and been destroyed,
     /// then replaced if [`Self::renew`] prepares the worker for another root.
     local: Rc<RefCell<Local>>,
-    /// Installed when a root starts, and cleared only after local cleanup,
-    /// including during an unexpected unwind.
+    /// Installed when a root starts and cleared after local cleanup.
     scope: Option<Scope>,
     /// Runner configuration, metrics, and shared adapters, released after the
     /// worker's TLS is cleared.
     shared: Arc<Shared>,
     /// Callback batch detached from Local and reused after draining.
     deferred: Deferred,
-    /// First poll, infrastructure, or callback failure.
-    panics: Panics,
     /// Retained mailbox batch, reversed once so bounded pops remain FIFO.
     inbox: Vec<Message>,
     /// The parker of this worker's word, the only handle that can wait on it.
@@ -1436,32 +1305,21 @@ pub struct Worker {
     /// the requests its driver tracked after its latest service pass or its
     /// closure.
     reported_pending: usize,
-    /// False until kernel retirement and callback cleanup have finished.
-    finished: bool,
 }
 
 impl Worker {
-    /// Construct the cleanup owner of `local`, which the worker installs in TLS
-    /// only once it starts a root. A pool worker counts itself in the pool's
-    /// shutdown barrier, and its cleanup leaves it. The worker keeps `parker`,
-    /// the parker of the word its `local` driver and mailbox notify, and
-    /// `shared`, the runner's state.
+    /// Create a worker. Each root installs its local state in TLS until cleanup.
     fn new(shared: Arc<Shared>, local: Local, parker: Parker) -> Self {
-        if local.role().is_pool() {
-            shared.pool.enter();
-        }
         Self {
             local: Rc::new(RefCell::new(local)),
             scope: None,
             shared,
             deferred: Deferred::default(),
-            panics: Panics::default(),
             inbox: Vec::new(),
             parker,
             seen_seq: 0,
             backlog: false,
             reported_pending: 0,
-            finished: false,
         }
     }
 
@@ -1476,11 +1334,6 @@ impl Worker {
     /// The optional service task runs alongside the root. Only worker zero,
     /// which owns the runner, closes the dedicated gate, the blocking pool, the
     /// task set and the global queue when its root exits.
-    ///
-    /// Root construction, execution, and destruction share a panic boundary.
-    /// A startup error goes through the panic hook once and returns as that
-    /// panic's payload. Later failures are retained in the worker so the caller
-    /// can cancel accepted tasks and clean up with TLS still installed.
     pub fn run<F, Fut>(
         shared: Arc<Shared>,
         role: Role,
@@ -1488,7 +1341,7 @@ impl Worker {
         mailbox: Option<Arc<Mailbox>>,
         build: F,
         service: Option<BoxedTask>,
-    ) -> Result<(Self, Option<Fut::Output>), Panic>
+    ) -> (Self, Fut::Output)
     where
         F: FnOnce() -> Fut,
         Fut: Future,
@@ -1507,41 +1360,32 @@ impl Worker {
             Role::Solo => None,
         };
 
-        // Raise a startup error as a panic and catch it at once, so the panic
-        // hook reports it here. Callers propagate the payload with
-        // resume_unwind, which skips the hook, or hand it to the panicker like
-        // a task panic, so the hook reports it exactly once. Returning the
-        // payload instead of unwinding drops `build` and `service` outside any
-        // unwind, since their destructors may panic.
-        let local = fault
-            .and_then(|()| {
-                Local::new(
-                    &parker,
-                    shared.cfg.ring_size,
-                    shared.cfg.storage_queue_depth,
-                    seat,
-                    mailbox,
-                )
-            })
-            .map_err(|error| {
-                catch_unwind(AssertUnwindSafe(|| {
-                    panic!(
-                        "failed to create native io_uring worker: {error} (the runtime requires Linux 7.0 or newer)"
+        // Abort setup failures before the uncalled root factory can drop
+        // a task whose destructor waits for another worker.
+        let local = guard::run(|| {
+            fault
+                .and_then(|()| {
+                    Local::new(
+                        &parker,
+                        shared.cfg.ring_size,
+                        shared.cfg.storage_queue_depth,
+                        seat,
+                        mailbox,
                     )
-                }))
-                .expect_err("a startup error must panic")
-            })?;
+                })
+                .unwrap_or_else(|error| {
+                    panic!("failed to create native io_uring worker: {error} (the runtime requires Linux 7.0 or newer)")
+                })
+        });
         let mut worker = Self::new(shared, local, parker);
-        let output = worker.run_root(build, service);
-        Ok((worker, output))
+        let output = guard::run(|| worker.run_root(build, service));
+        (worker, output)
     }
 
     /// Install this worker in TLS and drive a stack-pinned root, built by
     /// `build`, beside the optional service task, then close registration (see
-    /// [`Self::run`]). Returns the root output, or `None` with the failure
-    /// retained in the worker. Panics if this thread already has a worker
-    /// installed.
-    fn run_root<F, Fut>(&mut self, build: F, service: Option<BoxedTask>) -> Option<Fut::Output>
+    /// [`Self::run`]). Panics if this thread already has a worker installed.
+    fn run_root<F, Fut>(&mut self, build: F, service: Option<BoxedTask>) -> Fut::Output
     where
         F: FnOnce() -> Fut,
         Fut: Future,
@@ -1567,23 +1411,16 @@ impl Worker {
 
         let root_waker = RootWaker::new(Arc::downgrade(&mailbox)).into();
 
-        // The catch owns the root, including when interrupted. Worker and TLS stay
-        // outside it so root destruction can orphan operations or spawn more work.
-        let result = catch_unwind(AssertUnwindSafe(|| {
+        // Drop the root with TLS installed, before closing admission. Abort a
+        // drive failure before root destruction or cleanup can wait on a peer.
+        let output = {
             let root = pin!(build());
 
             // A pool worker's pick cadence, for the whole drive loop.
             let mut shift = role
                 .is_pool()
                 .then(|| Shift::new(&shared.pool, shared.cfg.global_queue_interval.get()));
-            self.drive(root, &root_waker, shift.as_mut())
-        }));
-        let output = match result {
-            Ok(output) => output,
-            Err(panic) => {
-                self.panics.retain(panic);
-                None
-            }
+            guard::run(|| self.drive(root, &root_waker, shift.as_mut()))
         };
 
         // Include work spawned by root destruction in the shutdown barrier.
@@ -1616,30 +1453,20 @@ impl Worker {
 
         // Reuse the emptied batch while callbacks collect more work in Local.
         self.local.borrow_mut().swap_deferred(&mut self.deferred);
-        self.deferred.run(&mut self.panics);
-    }
-
-    /// Take the first failure retained so far.
-    pub fn take_panic(&mut self) -> Option<Panic> {
-        self.panics.take()
+        self.deferred.run();
     }
 
     /// Close local registration. Worker zero also closes the task set and the
     /// pool's global queue. A solo worker closes its mailbox, retaining queued
     /// messages, while a pool worker keeps its mailbox open until every pool
     /// worker has finished its last poll, and [`Self::cleanup`] then closes it.
-    /// Repeated calls leave the worker closed and preserve its existing inbox.
     fn begin_close(&mut self) {
         let mailbox = {
             let mut local = self.local.borrow_mut();
             let role = local.role();
 
-            // Worker zero shuts the runner down. It first closes the task set,
-            // so a spawn from then on is refused and disposed of on its caller.
-            // It then closes the global queue, which releases workers waiting
-            // for the pool to close. Because the set closed first, it retains
-            // the task of every runnable the closed queue discards. Cleanup
-            // drains the set. Closing again does nothing.
+            // Close the task set first so it retains every task whose runnable
+            // the global queue discards. Worker zero stops peers after tree abort.
             if role.owns_runner() {
                 self.shared.tasks.close();
 
@@ -1674,25 +1501,22 @@ impl Worker {
     }
 
     /// Cancel observers and finish all kernel-visible work before releasing TLS.
-    /// Retains callback failures until cleanup finishes. An infrastructure
-    /// failure before kernel retirement aborts the process through
-    /// [`RetirementGuard`].
+    /// Abort before a failed drain can release live buffers.
     ///
-    /// A pool worker first waits for the pool to close, discards its run queue,
-    /// and drains the task set, then waits for every other pool worker to
-    /// finish polling and draining. Worker zero stops the other pool workers
-    /// before it drains, so they reach that barrier too.
+    /// A pool worker discards its run queue and drains the task set, then
+    /// waits for every other pool worker to finish polling and draining.
+    /// Worker zero stops its peers before it drains so they reach that barrier too.
     pub fn cleanup(&mut self) {
-        if self.finished {
-            return;
-        }
+        guard::run(|| {
+            self.retire();
+            // Check retirement and destroy the driver outside the borrow, with TLS installed.
+            let driver = self.local.borrow_mut().take_driver();
+            drop(driver);
+        });
+        self.scope.take();
+    }
 
-        // Protect every retirement transition, including observer removal
-        // before the first drain turn, against unexpected infrastructure unwind.
-        // A blocking worker has no driver, so no kernel resources.
-        let retirement = self.local.borrow().has_driver().then(|| RetirementGuard);
-        self.begin_close();
-
+    fn retire(&mut self) {
         // A pool worker drains the task set and passes the pool's shutdown
         // barrier before it closes its mailbox, whose queued messages then join
         // the inbox drained below.
@@ -1705,9 +1529,7 @@ impl Worker {
         // queued forwarding messages so their receivers observe closure, and
         // close queued proxy messages in send order. Senders and discarded
         // requests or observers can run callbacks on drop, so destroy them
-        // outside the local borrow, and retain a panic like any deferred
-        // callback's. Destroy a discarded request and its observer separately,
-        // so a panic in one does not destroy the other during its unwind.
+        // outside the local borrow.
         while let Some(message) = self.inbox.pop() {
             match message {
                 Message::Proxy(message) => {
@@ -1717,12 +1539,9 @@ impl Worker {
                         message.close(driver, now, deferred)
                     };
 
-                    if let Some((request, observer)) = discarded {
-                        self.panics.run(|| drop(request));
-                        self.panics.run(|| drop(observer));
-                    }
+                    drop(discarded);
                 }
-                message => self.panics.run(|| drop(message)),
+                message => drop(message),
             }
         }
 
@@ -1762,33 +1581,10 @@ impl Worker {
             let deadline = local.next_deadline();
 
             // Parking only enters the kernel and invokes no user callbacks.
-            // Keeping the driver in Local preserves the cleanup owner on unwind.
             let parked = local.park(&self.parker, self.seen_seq, deadline);
             drop(local);
             parked.expect("io_uring shutdown wait failed");
         }
-
-        // No SQE can reference request resources now. Taking the driver checks
-        // that while the guard is still armed, so a failed check aborts rather
-        // than unwinding into a second cleanup. Driver destruction can unwind
-        // normally, and TLS remains available until that destruction ends.
-        let driver = self.local.borrow_mut().take_driver();
-        mem::forget(retirement);
-        self.panics.run(|| drop(driver));
-        self.finished = true;
-        self.scope.take();
-    }
-
-    /// Select the root result after cleanup.
-    fn result<T>(&mut self, output: Option<T>) -> Result<T, Panic> {
-        if let Some(panic) = self.panics.take() {
-            // A failure may arrive after a successful root poll. Its output can
-            // own arbitrary destructors, so preserve the first panic on disposal.
-            self.panics.run(|| drop(output));
-            return Err(panic);
-        }
-
-        Ok(output.expect("worker root ended without an output or failure"))
     }
 
     /// Apply a bounded batch of messages, taking another mailbox batch when needed.
@@ -1854,16 +1650,13 @@ impl Worker {
     }
 
     /// Drive tasks and one separately pinned root through bounded service
-    /// turns. Returns the root output, or `None` with the first failure
-    /// retained in the worker through root destruction. The caller then closes
-    /// registration and cleans up the worker. A pool worker passes its pick
-    /// cadence as `shift`.
+    /// turns. A pool worker passes its pick cadence as `shift`.
     fn drive<Fut: Future>(
         &mut self,
         mut root: Pin<&mut Fut>,
         root_waker: &Waker,
         mut shift: Option<&mut Shift<'_>>,
-    ) -> Option<Fut::Output> {
+    ) -> Fut::Output {
         let (mailbox, role) = {
             let local = self.local.borrow();
             (local.mailbox().clone(), local.role())
@@ -1875,9 +1668,8 @@ impl Worker {
         };
         let owner = shared.tasks.id();
 
-        // A pool worker's part in searching and waking. Dropped on every
-        // return and unwind of this loop, it withdraws a live idle publication
-        // and returns a held search count before the caller destroys the root.
+        // Leaving the loop withdraws a live idle publication and returns
+        // any held search count before the caller drops a completed root.
         let mut searcher = index.map(|index| shared.pool.searcher(index));
 
         // The runner calibrated its spinner at startup, so a clone spins at
@@ -1899,15 +1691,10 @@ impl Worker {
 
         // A sleep polled with the root's waker on this thread may skip its
         // timers' lock, as with a task's waker (see the timers module). The
-        // record ends with this loop, on return or unwind, since only this loop
-        // polls the root for the wakes that such a poll relies on.
+        // record lasts only for this loop, which polls the root on those wakes.
         let _root = RootWaker::install(root_waker);
 
         loop {
-            if self.panics.failed() {
-                return None;
-            }
-
             // Pool workers poll a bounded batch of ordinary tasks. A solo
             // worker polls only its root.
             if let (Some(pool), Some(searcher), Some(shift)) = (pool, &mut searcher, &mut shift) {
@@ -1931,7 +1718,7 @@ impl Worker {
                 // foreign wake queues a message that sets it when applied.
                 // Pending must not clear a wake caused by the root itself.
                 if let Poll::Ready(output) = root.as_mut().poll(&mut cx) {
-                    return Some(output);
+                    return output;
                 }
             }
 
@@ -1945,9 +1732,6 @@ impl Worker {
             // deciding whether kernel service can wait until parking. Reentrant
             // work remains visible to the complete readiness checks below.
             self.callbacks(searcher.as_mut());
-            if self.panics.failed() {
-                return None;
-            }
 
             // An apparently idle turn can combine kernel service with the wait.
             // The result records whether that enter was actually deferred. A
@@ -1967,9 +1751,6 @@ impl Worker {
             // through them. The callback batch returns it before running.
             self.messages(&mailbox);
             self.callbacks(searcher.as_mut());
-            if self.panics.failed() {
-                return None;
-            }
 
             #[cfg(test)]
             tests::at_park(tests::ParkPoint::AfterMessages);
@@ -2108,37 +1889,6 @@ impl Worker {
     }
 }
 
-impl Drop for Worker {
-    fn drop(&mut self) {
-        // Cleanup still runs during unwinding. Panics leaks any unclaimed
-        // payload so its destruction cannot replace the original failure.
-        self.cleanup();
-    }
-}
-
-/// Run a dedicated or blocking task as its worker's root, containing poll and
-/// disposal panics.
-struct TaskRoot {
-    /// Task retained until the root is destroyed.
-    task: Option<BoxedTask>,
-}
-
-impl Future for TaskRoot {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        // A contained cancellation or disposal panic ends the task so the worker
-        // can proceed with I/O cleanup.
-        Panics::contain(|| self.task.as_mut().unwrap().as_mut().poll(cx)).unwrap_or(Poll::Ready(()))
-    }
-}
-
-impl Drop for TaskRoot {
-    fn drop(&mut self) {
-        Panics::contain(|| drop(self.task.take()));
-    }
-}
-
 /// A worker on a thread of its own from startup until shutdown. Its root ends
 /// once its stop flag is set, and the stop wakes that root through the worker's
 /// mailbox.
@@ -2153,8 +1903,8 @@ enum Resident {
 
 impl Resident {
     /// Start the worker on its own thread and wait until its ring and TLS
-    /// exist. Join a worker that failed to start before resuming its panic.
-    fn start(self, shared: &Arc<Shared>, failures: &Panicker, parker: Parker) -> JoinHandle<()> {
+    /// exist so work can be registered as soon as the runner starts.
+    fn start(self, shared: &Arc<Shared>, parker: Parker) -> JoinHandle<()> {
         let name = match &self {
             Self::Pool(index) => format!("iou-pool-{index}"),
             Self::BlockingIo(_) => "iou-block-io".into(),
@@ -2162,123 +1912,50 @@ impl Resident {
 
         let (ready, started) = mpsc::channel();
         let shared = shared.clone();
-        let failures = failures.clone();
         let handle = thread::Builder::new()
             .name(name)
             .stack_size(shared.cfg.thread_stack_size())
-            .spawn(move || self.run(shared, failures, parker, ready))
+            .spawn(move || guard::run(|| self.run(shared, parker, ready)))
             .expect("resident worker thread must spawn");
 
-        // A worker that failed to start returns no handle to keep, so join its
-        // thread here rather than leave it detached, then resume its panic in
-        // the starter.
-        match started.recv() {
-            Ok(Ok(())) => handle,
-            result => {
-                handle
-                    .join()
-                    .expect("resident worker catches startup failures");
-
-                let panic = result
-                    .expect("resident worker must report its startup before exiting")
-                    .unwrap_err();
-                resume_unwind(panic)
-            }
-        }
+        started
+            .recv()
+            .expect("worker exited before reporting readiness");
+        handle
     }
 
-    /// Run the worker on this thread and report its startup to the caller. A
-    /// failure before startup completes goes to the caller. A later drive
-    /// failure goes to the runner before cleanup, which may wait for worker
-    /// zero to close the pool, and a failure during cleanup also reaches the
-    /// runner.
-    fn run(
-        self,
-        shared: Arc<Shared>,
-        failures: Panicker,
-        parker: Parker,
-        ready: mpsc::Sender<Result<(), Panic>>,
-    ) {
-        // Run the hook before the worker starts and reports that it is ready.
+    fn run(self, shared: Arc<Shared>, parker: Parker, ready: mpsc::Sender<()>) {
+        // Run the hook before the worker reports that it is ready.
         shared.cfg.thread_start_hook.run();
 
-        // Keep the pool so a failure during cleanup can still wake worker zero.
         let pool = shared.pool.clone();
         let (role, mailbox) = match &self {
             Self::Pool(index) => (Role::Pool(*index), None),
             Self::BlockingIo(_) => (Role::Solo, Some(shared.blocking_io.clone())),
         };
 
-        // Readiness is sent only once the worker exists with its io_uring ring
-        // and TLS, which is when its root is built. The sender is kept until
-        // then, so a startup failure can be returned to the starter instead.
-        let mut ready = Some(ready);
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let (mut worker, _) = Worker::run(
-                shared,
-                role,
-                parker,
-                mailbox,
-                || {
-                    let _ = ready.take().unwrap().send(Ok(()));
+        // Report readiness only after the ring and TLS are installed.
+        let (mut worker, _) = Worker::run(
+            shared,
+            role,
+            parker,
+            mailbox,
+            || {
+                ready.send(()).expect("worker starter exited");
 
-                    // The root only waits for its stop flag. Each stop sets the
-                    // flag before it sends this worker's mailbox a root wake,
-                    // so the poll after that wake sees the flag.
-                    poll_fn(|_| match &self {
-                        Self::Pool(_) if pool.is_stopped() => Poll::Ready(()),
-                        Self::BlockingIo(stop) if stop.load(Ordering::Acquire) => Poll::Ready(()),
-                        _ => Poll::Pending,
-                    })
-                },
-                None,
-            )?;
-
-            // Report a failure that ended the drive loop before cleanup, since
-            // a pool worker's cleanup waits for the pool to close, which
-            // happens only once worker zero's root ends.
-            if let Some(panic) = worker.take_panic() {
-                fail_runner(&failures, &pool, panic);
-            }
-
-            worker.cleanup();
-            Ok::<_, Panic>(worker.take_panic())
-        }));
-
-        let panic = match result {
-            Ok(Ok(None)) => return,
-            Ok(Ok(Some(panic))) | Ok(Err(panic)) | Err(panic) => panic,
-        };
-
-        match ready {
-            // A worker that never started must keep worker zero's root from
-            // being built, so its failure goes to the starter, which resumes
-            // it. If the starter is gone, the unsent payload may panic on drop.
-            Some(ready) => {
-                if let Err(error) = ready.send(Err(panic)) {
-                    mem::forget(error);
-                }
-            }
-
-            // A failure during cleanup, or one that escaped the worker, reaches
-            // the runner the same way as one that ended the drive loop.
-            None => fail_runner(&failures, &pool, panic),
-        }
+                // The root only waits for its stop flag. Each stop sets the
+                // flag before it sends this worker's mailbox a root wake,
+                // so the poll after that wake sees the flag.
+                poll_fn(|_| match &self {
+                    Self::Pool(_) if pool.is_stopped() => Poll::Ready(()),
+                    Self::BlockingIo(stop) if stop.load(Ordering::Acquire) => Poll::Ready(()),
+                    _ => Poll::Pending,
+                })
+            },
+            None,
+        );
+        worker.cleanup();
     }
-}
-
-/// Send `panic`, a failure of a worker the runner cannot run without, to
-/// `failures`, the runner's worker failure channel, and wake worker zero's
-/// root, which takes the failure before its next poll. Only the first failure
-/// is delivered, and destroying a later one cannot unwind out of the worker's
-/// thread.
-fn fail_runner(failures: &Panicker, pool: &Pool, panic: Panic) {
-    Panics::contain(|| failures.notify(panic));
-
-    // Worker zero closes its mailbox only in its cleanup, after its root has
-    // ended, and the runner then takes the failure from the channel once it has
-    // joined this worker, so a failed send loses nothing.
-    let _ = pool.mailbox(0).send(Message::WakeRoot);
 }
 
 /// Native io_uring runner executing ordinary tasks on a pool of workers, the
@@ -2295,8 +1972,8 @@ fn fail_runner(failures: &Panicker, pool: &Pool, panic: Panic) {
 /// threads. The runner waits for every pool worker, the cleanup of dedicated
 /// and blocking tasks, every blocking thread, the blocking I/O worker, and
 /// retained writes, syncs, and resizes. It then drains admitted storage work
-/// before returning or resuming a panic. Blobs held beyond shutdown keep a
-/// storage thread for their final close. Native thread-local destruction may follow.
+/// before returning. Blobs held beyond shutdown keep a storage thread for
+/// their final close. Native thread-local destruction may follow.
 pub struct Runner {
     /// Settings validated before any runtime resources are created.
     cfg: Config,
@@ -2365,15 +2042,6 @@ impl crate::Runner for Runner {
             }),
             &mut runtime_registry,
         );
-        let (panicker, tasks) = Panicker::new(self.cfg.catch_panics);
-
-        // A pool worker or the blocking I/O worker that fails interrupts the
-        // root even when task panics are caught, since the runner cannot run
-        // without it. The worker wakes the root, which takes the failure before
-        // each poll. The receiver outlives the root, so a failure after the
-        // root completes still fails the runner.
-        let (failures, mut worker_failures) = Panicker::new(false);
-
         // Pool::new creates every pool worker's parker, its mailbox, and the
         // unparker the idle state wakes it through before any worker starts, so
         // a push can wake any of them from the first spawn on. Each worker
@@ -2405,7 +2073,6 @@ impl crate::Runner for Runner {
             metrics,
             pending_operations,
             shutdown: Mutex::new(Stopper::default()),
-            panicker,
             dedicated: Arc::new(dedicated::Gate::default()),
             blocking: Arc::new(blocking::Pool::default()),
             blocking_io,
@@ -2423,60 +2090,44 @@ impl crate::Runner for Runner {
         let context_shared = shared.clone();
         let context_tree = tree.clone();
 
-        // Both are filled by worker zero's root builder. The blocking I/O
-        // worker stays unset if startup fails before it starts.
+        // Worker zero starts these threads and joins them at shutdown.
         let mut threads = pool::Threads::default();
         let mut io = None;
 
         // The root factory needs TLS installed so it can synchronously spawn or
         // register work, and it runs only once every pool worker, the blocking
-        // I/O worker, and the minimum blocking threads have started. Task
-        // panics interrupt the root inside the worker failure check, so they
-        // are observed only until the root completes, before its state is
-        // destroyed.
-        let output = Worker::run(
-            shared.clone(),
-            Role::Pool(0),
-            parker,
-            None,
-            || {
-                // A startup failure destroys the unbuilt root outside the
-                // unwind, since its destructor may panic, and then resumes.
-                if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
-                    for (index, parker) in (1..).zip(parkers) {
-                        threads.start(&shared, &failures, index, parker);
-                    }
-
-                    io = Some(blocking::IoWorker::start(&shared, &failures, io_parker));
-                    shared.blocking.start_minimum(&shared);
-                })) {
-                    Panics::contain(|| drop(f));
-                    resume_unwind(panic);
-                }
-
-                let root = tasks.interrupt(f(Context {
-                    name: label.name().to_string(),
-                    attributes: Vec::new(),
-                    shared: context_shared,
-                    tree: context_tree,
-                    execution: Execution::default(),
-                }));
-
-                let failures = &mut worker_failures;
-                async move {
-                    let mut root = pin!(root);
-                    poll_fn(|cx| {
-                        if let Some(panic) = failures.try_take() {
-                            resume_unwind(panic);
+        // I/O worker, and the minimum blocking threads have started.
+        let (mut worker, output) = guard::run(|| {
+            Worker::run(
+                shared.clone(),
+                Role::Pool(0),
+                parker,
+                None,
+                || {
+                    // Abort a failed launch before dropping the uncalled
+                    // factory, whose captures may wait for those workers.
+                    guard::run(|| {
+                        for (index, parker) in (1..).zip(parkers) {
+                            threads.start(&shared, index, parker);
                         }
-                        root.as_mut().poll(cx)
+
+                        io = Some(blocking::IoWorker::start(&shared, io_parker));
+                        shared.blocking.start_minimum(&shared);
+                    });
+
+                    f(Context {
+                        name: label.name().to_string(),
+                        attributes: Vec::new(),
+                        shared: context_shared,
+                        tree: context_tree,
+                        execution: Execution::default(),
                     })
-                    .await
-                }
-            },
-            Some(Box::pin(process.collect(Sleep::new))),
-        )
-        .and_then(|(mut worker, output)| {
+                },
+                Some(Box::pin(process.collect(Sleep::new))),
+            )
+        });
+        // Stop the pool only after the root has closed admission.
+        guard::run(|| {
             #[cfg(test)]
             tests::before_abort();
 
@@ -2484,9 +2135,9 @@ impl crate::Runner for Runner {
             // dedicated, and blocking tasks, then clean up this worker, which
             // stops the other pool workers and waits for them to drain the
             // task set.
-            worker.panics.run(|| tree.abort());
+            tree.abort();
             worker.cleanup();
-            worker.panics.run(|| threads.join());
+            threads.join();
 
             // Dedicated and blocking task cleanup may depend on resources
             // released by pool task disposal or I/O retirement, so drain the
@@ -2496,30 +2147,16 @@ impl crate::Runner for Runner {
             shared.blocking.wait();
 
             // No blocking thread remains to hand the blocking I/O worker a
-            // request. It finishes those it holds, reports any failure, and
-            // exits.
-            if let Some(io) = io.take() {
-                worker.panics.run(|| io.stop());
-            }
+            // request. Stop it only after every blocking thread has exited.
+            io.expect("blocking I/O worker started").stop();
 
-            // Every pool worker and the blocking I/O worker have been joined,
-            // so a failure any of them sent after the root ended is in the
-            // channel now.
-            if let Some(panic) = worker_failures.try_take() {
-                worker.panics.retain(panic);
-            }
-            worker.result(output)
+            // The last ring retirement may have released a file. Drain all
+            // admitted storage work even if a context escapes the runner.
+            shared.storage.inner().shutdown();
         });
-
-        // The last ring retirement may have released a file. Drain all
-        // admitted storage work even if a context escapes the runner.
-        shared.storage.inner().shutdown();
         metric.finish();
 
-        match output {
-            Ok(output) => output,
-            Err(panic) => resume_unwind(panic),
-        }
+        output
     }
 }
 

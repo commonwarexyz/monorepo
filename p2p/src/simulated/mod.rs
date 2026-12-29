@@ -389,7 +389,7 @@ mod tests {
     #[should_panic(expected = "message too large")]
     fn test_message_too_big() {
         let executor = deterministic::Runner::default();
-        executor.start(|mut context| async move {
+        executor.test(|mut context| async move {
             // Create simulated network
             let (network, oracle) = Network::new(
                 context.child("network"),

@@ -8297,12 +8297,11 @@ pub fn dispatch_while_next_finalization_syncs<H: TestHarness>() {
 
 /// An interrupted archive sync or failed certificate sync stops delivery while the other waits.
 pub fn archive_shutdown_during_finalization_sync<H: TestHarness>(failed: bool) {
-    let runner = deterministic::Runner::new(
-        deterministic::Config::new()
-            .with_catch_panics(true)
-            .with_timeout(Some(Duration::from_secs(15))),
-    );
-    runner.start(|mut context| async move {
+    let runner = deterministic::Runner::timed(Duration::from_secs(15));
+    runner.orchestrate(|world| async move {
+        let host = world.host([127, 0, 0, 1].into());
+        let mut context = host.context();
+
         // Hold the first block's archive write and the next certificate's cache write.
         let (mut run, [one, two]) =
             HeldSyncRun::<H>::start::<2>(&mut context, "archive-shutdown").await;
@@ -8310,20 +8309,18 @@ pub fn archive_shutdown_during_finalization_sync<H: TestHarness>(failed: bool) {
 
         // Finish only the write that stops the actor.
         if failed {
+            let failure =
+                world.expect_panic(&host, "failed to sync finalization at (0, 2): write failed");
             cache
                 .send(Err(commonware_runtime::Error::WriteFailed))
                 .unwrap();
+            failure.await.unwrap();
         } else {
             drop(archive);
+            run.marshal.handle.await.unwrap();
         }
 
         // Neither block can be delivered.
-        let result = run.marshal.handle.await;
-        if failed {
-            assert!(matches!(result, Err(commonware_runtime::Error::Exited)));
-        } else {
-            result.expect("a pending cache write must not prevent shutdown");
-        }
         assert!(run.application.pending_ack_heights().is_empty());
         assert_eq!(run.application.tip().unwrap().0, H::height(&one.0));
     });
@@ -8364,12 +8361,11 @@ pub fn shutdown_during_blocking_sync<H: TestHarness>(
     point: SyncPoint,
     error: commonware_runtime::Error,
 ) {
-    let runner = deterministic::Runner::new(
-        deterministic::Config::new()
-            .with_catch_panics(true)
-            .with_timeout(Some(Duration::from_secs(15))),
-    );
-    runner.start(|mut context| async move {
+    let runner = deterministic::Runner::timed(Duration::from_secs(15));
+    runner.orchestrate(|world| async move {
+        let host = world.host([127, 0, 0, 1].into());
+        let mut context = host.context();
+
         // Wait for genesis to be durable before arming any write.
         let (mut run, [(one, proof), (two, second)]) =
             HeldSyncRun::<H>::start::<2>(&mut context, "blocking-sync").await;
@@ -8438,13 +8434,19 @@ pub fn shutdown_during_blocking_sync<H: TestHarness>(
 
         // Keep ingress open so only the interrupted write can stop the actor.
         sync.blocked.await.unwrap();
-        let failed = matches!(error, commonware_runtime::Error::WriteFailed);
+        let failure = matches!(error, commonware_runtime::Error::WriteFailed).then(|| {
+            let message = match point {
+                SyncPoint::Progress | SyncPoint::FloorMetadata => {
+                    "failed to sync stream metadata: runtime error: write failed"
+                }
+                SyncPoint::PeerBlock => "certified block sync must succeed: write failed",
+            };
+            world.expect_panic(&host, message)
+        });
         sync.release.send(Err(error)).unwrap();
-        if failed {
-            assert!(matches!(
-                run.marshal.handle.await,
-                Err(commonware_runtime::Error::Exited)
-            ));
+
+        if let Some(failure) = failure {
+            failure.await.unwrap();
         } else {
             run.marshal.handle.await.unwrap();
         }
