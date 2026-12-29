@@ -3,11 +3,11 @@
 #[cfg(feature = "mocks")]
 mod fuzz {
     use commonware_consensus_fuzz_simplex::{
-        SimplexCertificateMock, fuzz_chaos_hosts, inputs::CampaignInput,
+        SimplexCertificateMock, fuzz_chaos_hosts, inputs::ChaosInput,
     };
     use libfuzzer_sys::fuzz_target;
 
-    fuzz_target!(|input: CampaignInput| {
+    fuzz_target!(|input: ChaosInput| {
         fuzz_chaos_hosts::<SimplexCertificateMock>(input.into_fuzz_input());
     });
 }

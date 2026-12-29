@@ -85,7 +85,8 @@ use super::{
         coding_genesis, coding_marshaled, sample_shards_mailbox_size,
         setup_validator_coding_recorded, start_engine_coding_with_networks,
     },
-    congestion, crash,
+    congestion,
+    crash::{self, VictimHost},
     finalized_log::FinalizedLog,
     gray, hetero,
     input::{MAX_ANCESTRY_DEPTH, MAX_TWINS_ROUNDS, MarshalDisrupterInput},
@@ -140,6 +141,7 @@ use commonware_consensus_fuzz_core::{
     durability::{DurabilityTap, ReportedArtifacts, check_reported_durable},
     fault_budget::{self, Fault},
     gray_failure::{self, GrayController},
+    hosts::{SIMULATOR, join_metrics},
     ingress::{self, Sample},
     journaled_votes, journaled_votes_with_digest,
     mode_liveness::ModeLivenessInput,
@@ -165,7 +167,9 @@ use commonware_resolver::p2p::mocks::{Message as ResolverMessage, Payload as Res
 #[cfg(test)]
 use commonware_runtime::Runner;
 use commonware_runtime::{
-    Clock, Handle, IoBufs, Metrics as _, Spawner as _, Supervisor as _, deterministic, reschedule,
+    Clock, Handle, IoBufs, Metrics as _, Spawner as _, Supervisor as _,
+    deterministic::{self, World},
+    reschedule,
 };
 use commonware_utils::{
     FuzzRng, NZUsize, SystemTimeExt as _,
@@ -481,6 +485,9 @@ struct DisrupterDriver<'a, BL: Block, KEY: commonware_utils::Array, F> {
     ledger: Option<&'a CertificatePoison<KEY>>,
     /// The run's stack label.
     stack: &'a str,
+    /// On hosts, the crash victim's host, whose metrics the stall state also
+    /// reads ([`run_metrics`]).
+    victim_host: Option<&'a VictimHost>,
     /// The end-of-run checks.
     finish: F,
 }
@@ -642,8 +649,8 @@ where
         }
         #[cfg(test)]
         seams::push(seams::Event::StallPanic);
-        Some(super::twins::stack::stall_state(
-            context,
+        Some(super::twins::stack::stall_state_of(
+            run_metrics(context, self.victim_host),
             &self.honest_apps,
             |node| state_bounds::Node::public_key(&self.participants[node]),
             self.stack,
@@ -695,6 +702,90 @@ pub(crate) async fn node_task(
     });
     let parent = receiver.await.expect("the node task sends its context");
     (task, parent)
+}
+
+/// The context a crash victim's incarnation runs under: the root context of its
+/// running host on a run on hosts ([`VictimHost`]), else `context`.
+fn host_or<'a>(
+    context: &'a deterministic::Context,
+    host: Option<&'a VictimHost>,
+) -> &'a deterministic::Context {
+    host.map_or(context, VictimHost::context)
+}
+
+/// The current metrics of the run of `context`: on a run on hosts, those of the
+/// simulator host joined with those of the crash victim's running host, where
+/// the victim's engines register theirs ([`join_metrics`]); else those of
+/// `context`.
+fn run_metrics(context: &deterministic::Context, host: Option<&VictimHost>) -> String {
+    match host.and_then(VictimHost::running) {
+        Some(victim) => join_metrics([context.encode(), victim.encode()]),
+        None => context.encode(),
+    }
+}
+
+/// Crashes `participants[victim]`, the victim of a crash run, whose
+/// incarnation runs under `node`. On hosts it crashes the victim's host after
+/// its plan's wait, behind the reset of its peer sets ([`VictimHost::crash`]),
+/// and the host stays down until [`restart_victim_host`]; else it aborts `node`
+/// and awaits it. Returns the time up to which the crash claims the syncs it
+/// started as finished ([`crashed_at`]), and, when not on hosts, a context on
+/// the victim's storage.
+async fn crash_victim<K: commonware_utils::Array>(
+    context: &deterministic::Context,
+    oracle: &commonware_p2p::simulated::Oracle<K, deterministic::Context>,
+    participants: &[K],
+    victim: usize,
+    faults: &Option<Faults>,
+    node: Handle<()>,
+    host: &mut Option<VictimHost>,
+) -> (SystemTime, Option<deterministic::Context>) {
+    match host {
+        Some(host) => {
+            host.crash(context, oracle, &participants[victim]).await;
+            let at = crashed_at(faults, context);
+            drop(node);
+            (at, None)
+        }
+        None => {
+            let at = crashed_at(faults, context);
+            node.abort();
+            let _ = node.await;
+            (at, Some(context.child("crash")))
+        }
+    }
+}
+
+/// On hosts, after the crash victim's downtime: restarts its host with no task
+/// and no peer set ([`VictimHost::restart`]) and returns a context on its
+/// storage; `None` when not on hosts.
+fn restart_victim_host(host: &mut Option<VictimHost>) -> Option<deterministic::Context> {
+    host.as_mut().map(|host| host.restart().child("crash"))
+}
+
+/// Runs `run` on `executor` under the trace oracle of `profile`: on hosts as
+/// the orchestration future of the world, on the simulator host's root
+/// context, else on the runtime's root context.
+fn run_on<F, Fut>(
+    hosts: bool,
+    profile: TraceProfile,
+    executor: deterministic::Runner,
+    run: F,
+) -> Fut::Output
+where
+    F: FnOnce(deterministic::Context, Option<World>) -> Fut,
+    Fut: Future,
+{
+    if hosts {
+        trace_oracle::run_checked(profile, || {
+            executor.orchestrate(|world| {
+                let context = world.host(SIMULATOR).context();
+                run(context, Some(world))
+            })
+        })
+    } else {
+        trace_oracle::start(profile, executor, |context| run(context, None))
+    }
 }
 
 /// The signer index of an honest node's `scheme`.
@@ -1099,11 +1190,13 @@ pub fn fuzz_marshal_standard_block_dissemination<P: Simplex>(input: MarshalDisru
 }
 
 /// The input and the mode [fuzz_marshal_standard_block_dissemination] runs for
-/// `input`: a `LateEvict` run pins the always-accepting application and a zero
-/// height offset.
+/// `input`: the input as a forging runner runs it
+/// ([`MarshalDisrupterInput::forge`]), whose `LateEvict` run pins the
+/// always-accepting application and a zero height offset.
 pub(super) fn dissemination_input(
-    mut input: MarshalDisrupterInput,
+    input: MarshalDisrupterInput,
 ) -> (MarshalDisrupterInput, MarshalBroadcastFault) {
+    let mut input = input.forge();
     let fault = dissemination_fault(&input);
     if fault == MarshalBroadcastFault::LateEvict {
         input.height_offset = HeightOffset::Zero;
@@ -1238,8 +1331,10 @@ where
     // With the fuzz log on, the run prints the counts it reached.
     let _reach = reach::RunLog::start();
     let rng = FuzzRng::new(input.raw_bytes.clone());
-    // A crash run takes a storage plan; one that is not off catches task panics.
-    let _storage_io = storage_io::arm(&input.raw_bytes);
+    // A crash run takes a storage plan, but not on hosts; one that is not off
+    // catches task panics.
+    let hosts = crash::on_hosts();
+    let _storage_io = (!hosts).then(|| storage_io::arm(&input.raw_bytes));
     let cfg = deterministic::Config::new()
         .with_rng(rng)
         .with_catch_panics(!storage_io::armed().is_mild())
@@ -1247,6 +1342,7 @@ where
     // Every run without a continuation takes a size plan.
     let _sizes = hook.is_none().then(|| sizes::arm(&input.raw_bytes));
     modes::record_marshal_disrupter_modes(&input);
+    modes::record_disrupter_stack::<P>(modes::Variant::standard(marshal));
     modes::record_armed_faults();
     let _disrupter = hook
         .is_none()
@@ -1282,7 +1378,7 @@ where
         .then(|| yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS));
     let trace_profile = disrupter_trace_profile(hook.is_some(), true);
 
-    trace_oracle::start(trace_profile, executor, |mut context| async move {
+    let run = move |mut context: deterministic::Context, world: Option<World>| async move {
         if let Some(poison) = poison.as_ref().filter(|poison| poison.has_ledger()) {
             poison.start_ledger(context.child("poison_ledger"));
         }
@@ -1612,11 +1708,34 @@ where
         };
 
         // The crashed node, once built: its task, its sink and its header check.
+        // On hosts its host starts first, so that it holds every channel the
+        // node registers.
         let mut crashed = None;
+        let mut victim_host =
+            world
+                .as_ref()
+                .zip(schedule.as_ref())
+                .and_then(|(world, schedule)| {
+                    let idx = schedule.victim();
+                    schedule
+                        .crashes(idx)
+                        .then(|| VictimHost::start(world, idx, &input.raw_bytes))
+                });
+        // Whether validator `idx` is the crash victim, which registers its
+        // channels on its host.
+        let crashes = |idx: usize| {
+            schedule
+                .as_ref()
+                .is_some_and(|schedule| schedule.crashes(idx))
+        };
         for (idx, validator) in participants.iter().enumerate() {
             let scheme = schemes[idx].clone();
-            let (vote, certificate, resolver) =
-                register_engine_networks::<P>(&context, &oracle, validator.clone()).await;
+            let (vote, certificate, resolver) = register_engine_networks::<P>(
+                host_or(&context, victim_host.as_ref().filter(|_| crashes(idx))),
+                &oracle,
+                validator.clone(),
+            )
+            .await;
 
             if idx == BYZANTINE_IDX && gray.is_none() && !rollback {
                 if let Some(runner) = runner.as_mut() {
@@ -1702,7 +1821,7 @@ where
             let channels = (vote, certificate, resolver);
             let application = match schedule.as_ref().filter(|schedule| schedule.crashes(idx)) {
                 Some(schedule) => {
-                    let (node, parent) = node_task(&context).await;
+                    let (node, parent) = node_task(host_or(&context, victim_host.as_ref())).await;
                     let header_mismatch = header_mismatch();
                     let (signer, reported) = schedule.record(idx).unwrap_or_else(|| {
                         (
@@ -1789,36 +1908,57 @@ where
             drop(mailbox);
             congestion::apply_armed(&oracle, &participants).await;
             schedule.cut(&context, &oracle, &participants).await;
-            // The crashed node's counters go with its tasks.
-            check_ingress(
-                &context,
-                "public_key",
-                &honest_keys::<P>(&participants, &honest_apps),
-                Sample::Optional,
-            );
+            // The crashed node's counters go with its tasks. On hosts they are
+            // on its host, so the check reads the run's joined metrics.
+            let honest = honest_keys::<P>(&participants, &honest_apps);
+            let metrics = || {
+                let metrics = run_metrics(&context, victim_host.as_ref());
+                #[cfg(test)]
+                seams::push(seams::Event::IngressChecked {
+                    judged: decode_sampled(&metrics, "public_key", &honest),
+                    simulator: decode_sampled(&context.encode(), "public_key", &honest),
+                });
+                metrics
+            };
+            check_ingress_of(metrics, "public_key", &honest, Sample::Optional);
             #[cfg(test)]
             storage_io::seams::stray_panic(&context).await;
             if let Some(faults) = &faults {
                 faults.before_crash(&context).await;
             }
-            let crashed_at = crashed_at(&faults, &context);
-            node.abort();
-            let _ = node.await;
             // Every task of the node was aborted at once, so the executor drops them
             // all in one pass. The read waits, a pass at a time, until the voter
             // journal is free; one more pass then frees the rest of the node's storage.
-            let journaled = journaled_votes::<P>(
-                context.child("crash"),
-                &schemes[idx],
-                &storage_io::standard_journal(idx),
-                0,
+            let (crashed_at, storage) = crash_victim(
+                &context,
+                &oracle,
+                &participants,
+                idx,
+                &faults,
+                node,
+                &mut victim_host,
             )
             .await;
             #[cfg(test)]
             let plant = seams::take_crash_plant();
             #[cfg(test)]
             plant_reported(&reported, plant);
-            check_reported_durable(&participants[idx], &reported.lock(), &journaled);
+            // The voter journal must hold every vote the node reported. It is
+            // read at once, or on hosts on the restarted host after the
+            // downtime, during which the crashed host keeps its storage.
+            let durable = async |storage: deterministic::Context| {
+                let journaled = journaled_votes::<P>(
+                    storage,
+                    &schemes[idx],
+                    &storage_io::standard_journal(idx),
+                    0,
+                )
+                .await;
+                check_reported_durable(&participants[idx], &reported.lock(), &journaled);
+            };
+            if let Some(storage) = storage {
+                durable(storage).await;
+            }
             reschedule().await;
             if let Some(faults) = faults.as_mut() {
                 let journal = storage_io::standard_journal(idx);
@@ -1852,6 +1992,9 @@ where
             #[cfg(test)]
             crashed.plant(plant);
             schedule.down(&context, &honest_apps, &stack_label).await;
+            if let Some(storage) = restart_victim_host(&mut victim_host) {
+                durable(storage).await;
+            }
             // Every incarnation that starts, also one that a storage plan
             // stops again, continues the delivery log.
             let mut incarnations = Vec::new();
@@ -1873,9 +2016,12 @@ where
                         bracket,
                     });
                 }
-                let channels =
-                    register_engine_networks::<P>(&context, &oracle, participants[idx].clone())
-                        .await;
+                let channels = register_engine_networks::<P>(
+                    host_or(&context, victim_host.as_ref()),
+                    &oracle,
+                    participants[idx].clone(),
+                )
+                .await;
                 let (_, (from, processed), mailbox, tasks) = start_honest(
                     &mut oracle,
                     parent,
@@ -1888,6 +2034,11 @@ where
                     None,
                 )
                 .await;
+                // On hosts the victim joins the network only now that every
+                // channel of the new incarnation is registered.
+                if victim_host.is_some() {
+                    crash::track(&oracle, &participants, idx).await;
+                }
                 #[cfg(test)]
                 let from = seams::recovered(plant, &incarnations, from);
                 incarnations.push(Recovery {
@@ -1901,7 +2052,7 @@ where
                 Some(faults) if faults.down() => Restarted::Down,
                 Some(faults) => faults.restart(&context, start).await,
                 None => {
-                    let (_node, parent) = node_task(&context).await;
+                    let (_node, parent) = node_task(host_or(&context, victim_host.as_ref())).await;
                     Restarted::Up(start(&parent).await.0)
                 }
             };
@@ -2004,8 +2155,8 @@ where
                 .filter(|(idx, _)| down() != Some(*idx))
                 .cloned()
                 .collect();
-            check_ingress_at_end(
-                &context,
+            check_ingress_at_end_of(
+                || run_metrics(&context, victim_host.as_ref()),
                 "public_key",
                 &honest_keys::<P>(&participants, &up),
             );
@@ -2075,13 +2226,15 @@ where
                 on_stall: Some(&on_stall),
                 ledger: ledger.as_ref(),
                 stack: &stack_label,
+                victim_host: victim_host.as_ref(),
                 finish,
             };
             progress::run_three_phase(&context, &oracle, &participants, driver).await
         } else {
             finish(honest_apps).await
         }
-    })
+    };
+    run_on(hosts, trace_profile, executor, run)
 }
 
 /// The public keys of the nodes of `honest_apps`.
@@ -2111,15 +2264,37 @@ pub(super) fn check_ingress<T: std::fmt::Display>(
     honest: &[T],
     sample: Sample,
 ) {
+    check_ingress_of(|| context.encode(), label, honest, sample);
+}
+
+/// [`check_ingress`] over the current metrics of a run that `metrics` reads
+/// ([`run_metrics`]), only when the check runs.
+fn check_ingress_of<T: std::fmt::Display>(
+    metrics: impl FnOnce() -> String,
+    label: &str,
+    honest: &[T],
+    sample: Sample,
+) {
     if !ingress::armed() || congestion::bursts() {
         return;
     }
-    ingress::check_no_dropped(
-        "RD-2",
-        &context.encode(),
-        sample,
-        ingress::labelled(label, honest),
-    );
+    ingress::check_no_dropped("RD-2", &metrics(), sample, ingress::labelled(label, honest));
+}
+
+/// The nodes of `honest`, values of `label`, with a sample of the decode
+/// counter in `metrics`.
+#[cfg(test)]
+fn decode_sampled<T: std::fmt::Display>(metrics: &str, label: &str, honest: &[T]) -> Vec<String> {
+    honest
+        .iter()
+        .map(ToString::to_string)
+        .filter(|node| {
+            let counted = ingress::labelled(label, std::slice::from_ref(node));
+            metrics
+                .lines()
+                .any(|line| line.contains("ingress_decode_total") && counted(line))
+        })
+        .collect()
 }
 
 /// RD-2 at the end of a run ([`check_ingress`]) over `honest`, the honest
@@ -2131,11 +2306,21 @@ pub(super) fn check_ingress_at_end<T: std::fmt::Display>(
     label: &str,
     honest: &[T],
 ) {
+    check_ingress_at_end_of(|| context.encode(), label, honest);
+}
+
+/// [`check_ingress_at_end`] over the current metrics of a run that `metrics`
+/// reads ([`run_metrics`]), only when the check runs.
+fn check_ingress_at_end_of<T: std::fmt::Display>(
+    metrics: impl FnOnce() -> String,
+    label: &str,
+    honest: &[T],
+) {
     if !ingress::armed() || congestion::bursts() {
         return;
     }
     let sample = ingress::end_sample(honest);
-    let metrics = context.encode();
+    let metrics = metrics();
     let judged: Vec<String> = honest.iter().map(ToString::to_string).collect();
     #[cfg(test)]
     let (metrics, judged) = seams::plant_ingress(label, metrics, judged);
@@ -2443,6 +2628,13 @@ pub(crate) mod seams {
         /// The shard checks ran at the given simulated time over these cache
         /// gauge samples.
         ShardsChecked(Duration, Vec<String>),
+        /// RD-2 ran just before the crash of a Standard crash run. `judged`
+        /// holds the honest nodes with a decode sample in the metrics it read,
+        /// `simulator` those with one in the simulator host's metrics alone.
+        IngressChecked {
+            judged: Vec<String>,
+            simulator: Vec<String>,
+        },
         /// RB-2 judged an incarnation of a node at the given simulated time over
         /// these `(view, still cached)` votes.
         EvictionJudged(Duration, usize, u32, Vec<(super::View, bool)>),
@@ -2780,12 +2972,15 @@ pub(super) fn check_labelled_shard_engines<T: std::fmt::Display>(
     check_shard_metrics(&metrics.join("\n"), honest.len(), no_dropped_shards);
 }
 
-/// RD-1, as `no_dropped_shards` judges it, and RB-1 over the current metrics of
-/// `context`, which hold `engines` honest shard engines. `end` holds the nodes
-/// judged at the end of a run, where a shard fault planted at
-/// [`ShardSite::End`] applies; `None` for a check during a run.
+/// RD-1, as `no_dropped_shards` judges it, and RB-1 over `metrics`, the current
+/// metrics of the run of `context` ([`run_metrics`]), which hold `engines`
+/// honest shard engines. `end` holds the nodes judged at the end of a run,
+/// where a shard fault planted at [`ShardSite::End`] applies; `None` for a
+/// check during a run.
 fn check_shard_engines<T: std::fmt::Display>(
+    #[cfg_attr(not(test), expect(unused_variables, reason = "read by the test trace"))]
     context: &deterministic::Context,
+    metrics: String,
     engines: usize,
     no_dropped_shards: fn(&str),
     #[cfg_attr(
@@ -2794,7 +2989,6 @@ fn check_shard_engines<T: std::fmt::Display>(
     )]
     end: Option<&[T]>,
 ) {
-    let metrics = context.encode();
     #[cfg(test)]
     let metrics = match end {
         Some(judged) => seams::plant_shards(
@@ -3047,6 +3241,8 @@ where
     P: Simplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
+    // A poison run forges no height; any other forges a forged run's.
+    let input = if poison { input } else { input.forge() };
     // With the fuzz log on, the run prints the counts it reached.
     let _reach = reach::RunLog::start();
     coding_disrupter::reset_records();
@@ -3060,8 +3256,10 @@ where
     let claims_rng = extended.as_ref().map(ExtendedPoison::rng);
 
     let rng = FuzzRng::new(input.raw_bytes.clone());
-    // A crash run takes a storage plan; one that is not off catches task panics.
-    let _storage_io = storage_io::arm(&input.raw_bytes);
+    // A crash run takes a storage plan, but not on hosts; one that is not off
+    // catches task panics.
+    let hosts = crash::on_hosts();
+    let _storage_io = (!hosts).then(|| storage_io::arm(&input.raw_bytes));
     let cfg = deterministic::Config::new()
         .with_rng(rng)
         .with_catch_panics(!storage_io::armed().is_mild())
@@ -3069,6 +3267,7 @@ where
     // Every run without a continuation takes a size plan.
     let _sizes = hook.is_none().then(|| sizes::arm(&input.raw_bytes));
     modes::record_marshal_disrupter_modes(&input);
+    modes::record_disrupter_stack::<P>(modes::Variant::Coding);
     modes::record_armed_faults();
     let executor = deterministic::Runner::new(cfg);
     // In a crash or rollback run the syncs of every node suspend, as in the
@@ -3077,7 +3276,7 @@ where
         .then(|| yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS));
     let trace_profile = disrupter_trace_profile(hook.is_some(), !poison);
 
-    trace_oracle::start(trace_profile, executor, |mut context| async move {
+    let run = move |mut context: deterministic::Context, world: Option<World>| async move {
         let (participants, schemes) = P::setup(
             &mut context,
             commonware_consensus_fuzz_core::NAMESPACE,
@@ -3392,7 +3591,26 @@ where
             };
 
         // The crashed node, once built: its task, its sink and its header check.
+        // On hosts its host starts first, so that it holds every channel the
+        // node registers.
         let mut crashed = None;
+        let mut victim_host =
+            world
+                .as_ref()
+                .zip(schedule.as_ref())
+                .and_then(|(world, schedule)| {
+                    let idx = schedule.victim();
+                    schedule
+                        .crashes(idx)
+                        .then(|| VictimHost::start(world, idx, &input.raw_bytes))
+                });
+        // Whether validator `idx` is the crash victim, which registers its
+        // channels on its host.
+        let crashes = |idx: usize| {
+            schedule
+                .as_ref()
+                .is_some_and(|schedule| schedule.crashes(idx))
+        };
         for (idx, validator) in participants.iter().enumerate() {
             let scheme = schemes[idx].clone();
             let validator_ctx = context
@@ -3472,12 +3690,17 @@ where
 
             // Honest validator, behind the runner's taps under a continuation.
             let tap = runner.as_ref().and_then(|runner| runner.tap(idx));
-            let channels =
-                register_engine_networks::<P>(&context, &oracle, validator.clone()).await;
+            let channels = register_engine_networks::<P>(
+                host_or(&context, victim_host.as_ref().filter(|_| crashes(idx))),
+                &oracle,
+                validator.clone(),
+            )
+            .await;
             let (application, shards) =
                 match schedule.as_ref().filter(|schedule| schedule.crashes(idx)) {
                     Some(schedule) => {
-                        let (node, parent) = node_task(&context).await;
+                        let (node, parent) =
+                            node_task(host_or(&context, victim_host.as_ref())).await;
                         let header_mismatch = header_mismatch();
                         let (signer, reported) = schedule.record(idx).unwrap_or_else(|| {
                             (
@@ -3625,6 +3848,7 @@ where
             check_eviction::<P>(&context, &frozen, &log).await;
             check_shard_engines::<String>(
                 &context,
+                run_metrics(&context, victim_host.as_ref()),
                 honest,
                 coding_disrupter::check_no_dropped_shards_so_far,
                 None,
@@ -3634,24 +3858,39 @@ where
             if let Some(faults) = &faults {
                 faults.before_crash(&context).await;
             }
-            let crashed_at = crashed_at(&faults, &context);
-            node.abort();
-            let _ = node.await;
             // Every task of the node was aborted at once, so the executor drops them
             // all in one pass. The wait goes a pass at a time until the voter
             // journal is free; one more pass then frees the rest of the node's storage.
-            let journaled = journaled_votes_with_digest::<SchemeOf<P>, CommitmentOf<P>>(
-                context.child("crash"),
-                &schemes[idx],
-                &storage_io::coding_journal(&participants[idx]),
-                0,
+            let (crashed_at, storage) = crash_victim(
+                &context,
+                &oracle,
+                &participants,
+                idx,
+                &faults,
+                node,
+                &mut victim_host,
             )
             .await;
             #[cfg(test)]
             let plant = seams::take_crash_plant();
             #[cfg(test)]
             plant_reported(&reported, plant);
-            check_reported_durable(&participants[idx], &reported.lock(), &journaled);
+            // The voter journal must hold every vote the node reported. It is
+            // read at once, or on hosts on the restarted host after the
+            // downtime, during which the crashed host keeps its storage.
+            let durable = async |storage: deterministic::Context| {
+                let journaled = journaled_votes_with_digest::<SchemeOf<P>, CommitmentOf<P>>(
+                    storage,
+                    &schemes[idx],
+                    &storage_io::coding_journal(&participants[idx]),
+                    0,
+                )
+                .await;
+                check_reported_durable(&participants[idx], &reported.lock(), &journaled);
+            };
+            if let Some(storage) = storage {
+                durable(storage).await;
+            }
             reschedule().await;
             if let Some(faults) = faults.as_mut() {
                 let journal = storage_io::coding_journal(&participants[idx]);
@@ -3686,6 +3925,9 @@ where
             #[cfg(test)]
             crashed.plant(plant);
             schedule.down(&context, &honest_apps, &stack_label).await;
+            if let Some(storage) = restart_victim_host(&mut victim_host) {
+                durable(storage).await;
+            }
             // Every incarnation that starts, also one that a storage plan
             // stops again, continues the delivery log.
             let mut incarnations = Vec::new();
@@ -3693,9 +3935,12 @@ where
                 let delivered = application.delivered();
                 let at = delivered.len();
                 let bracket = crashed.bracket_after(incarnations.last(), &delivered);
-                let channels =
-                    register_engine_networks::<P>(&context, &oracle, participants[idx].clone())
-                        .await;
+                let channels = register_engine_networks::<P>(
+                    host_or(&context, victim_host.as_ref()),
+                    &oracle,
+                    participants[idx].clone(),
+                )
+                .await;
                 let (_, shards, (from, processed), mailbox, tasks) = start_honest(
                     &mut oracle,
                     parent,
@@ -3708,6 +3953,11 @@ where
                     None,
                 )
                 .await;
+                // On hosts the victim joins the network only now that every
+                // channel of the new incarnation is registered.
+                if victim_host.is_some() {
+                    crash::track(&oracle, &participants, idx).await;
+                }
                 #[cfg(test)]
                 let from = seams::recovered(plant, &incarnations, from);
                 incarnations.push(Recovery {
@@ -3721,7 +3971,7 @@ where
                 Some(faults) if faults.down() => Restarted::Down,
                 Some(faults) => faults.restart(&context, start).await,
                 None => {
-                    let (_node, parent) = node_task(&context).await;
+                    let (_node, parent) = node_task(host_or(&context, victim_host.as_ref())).await;
                     Restarted::Up(start(&parent).await.0)
                 }
             };
@@ -3822,6 +4072,7 @@ where
                 .collect();
             check_shard_engines(
                 &context,
+                run_metrics(&context, victim_host.as_ref()),
                 honest - usize::from(down.is_some()),
                 end_shard_check(&up),
                 Some(&up),
@@ -3902,13 +4153,15 @@ where
                 on_stall: None,
                 ledger: None,
                 stack: &stack_label,
+                victim_host: victim_host.as_ref(),
                 finish,
             };
             progress::run_three_phase(&context, &oracle, &participants, driver).await
         } else {
             finish(honest_apps).await
         }
-    })
+    };
+    run_on(hosts, trace_profile, executor, run)
 }
 
 #[cfg(test)]
@@ -3925,12 +4178,13 @@ mod tests {
         hetero::{HeteroMode, HeteroPlan, Pattern, TIMERS},
         storage_io::StorageIoPlan,
         strategy::StrategyChoice,
+        torn_crash::TornCrash,
         utils::Partition,
     };
     use commonware_cryptography::{Signer as _, ed25519};
     use commonware_macros::test_group;
     use commonware_p2p::{Message, Receiver};
-    use commonware_runtime::IoBuf;
+    use commonware_runtime::{IoBuf, deterministic::PartialWriteMode};
 
     fn smoke_input(raw_bytes: Vec<u8>, required_containers: u64) -> MarshalDisrupterInput {
         MarshalDisrupterInput {
@@ -4949,6 +5203,283 @@ mod tests {
         (run, restarts, checks)
     }
 
+    /// The planted faults of the crash checks and the failure each causes.
+    const CRASH_PLANTS: [(seams::CrashPlant, &str); 3] = [
+        (
+            seams::CrashPlant::LostBlock,
+            "lost the block it delivered at height 4294967295 across its crash",
+        ),
+        (
+            seams::CrashPlant::LostFinalization,
+            "lost the finalization it returned at height 4294967295 before its crash",
+        ),
+        (
+            seams::CrashPlant::UnjournaledVote,
+            "reported its own notarize vote in view",
+        ),
+    ];
+
+    /// The message `run` fails with.
+    fn failure(run: impl FnOnce() + std::panic::UnwindSafe) -> String {
+        let panic = std::panic::catch_unwind(run).expect_err("a planted fault fails the run");
+        panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default()
+    }
+
+    /// [`crash_run`] over the deferred wrapper with the victim on a host of its
+    /// own ([`Crashed::run_on_hosts`]) and `plant` planted into its crash, and
+    /// the torn crashes it recorded.
+    fn hosts_crash_run(
+        input: MarshalDisrupterInput,
+        crash: Crash,
+        plant: Option<seams::CrashPlant>,
+    ) -> (
+        HonestApps<SimplexCertificateMock>,
+        Duration,
+        Vec<seams::Event>,
+        u64,
+    ) {
+        seams::reset();
+        if let Some(plant) = plant {
+            seams::plant_crash(plant);
+        }
+        let (_, end, honest) = Crashed {
+            inner: input,
+            crash: Some(crash),
+        }
+        .run_on_hosts(|input| {
+            run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None)
+        });
+        let torn = reach::count(reach::labels::fault::TORN_CRASH_ACTIVE);
+        let restarts = seams::take_trace()
+            .into_iter()
+            .filter(|event| matches!(event, seams::Event::Restarted(..)))
+            .collect();
+        (honest, end, restarts, torn)
+    }
+
+    /// The input and crash of the crash runs on hosts: a cut that isolates one
+    /// honest node, which crashes with state.
+    fn hosts_crash_input() -> (MarshalDisrupterInput, Crash) {
+        let input = MarshalDisrupterInput {
+            partition: Partition::Static(SetPartition::n4(5)),
+            ..smoke_input(vec![0], 5)
+        };
+        let crash = crash(
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+        );
+        (input, crash)
+    }
+
+    /// A crash on hosts stops every task of the victim's host at once and lets
+    /// the runtime settle its unsynced writes; the victim tracks no peer set
+    /// until its new incarnation has registered its channels after the
+    /// downtime; it restarts on its host's storage behind the cut, recovers
+    /// inside its bracket, keeps every block and finalization it had (the
+    /// durability checks of the crash block), and after GST delivers past the
+    /// tip it held when it crashed.
+    /// The voter journal it reads back holds every vote it reported, which a
+    /// read of another host's storage would not. The run replays exactly.
+    #[test]
+    fn a_crash_on_hosts_restarts_and_catches_up() {
+        let (input, crash) = hosts_crash_input();
+        let plan = crash.plan(&input.partition);
+        super::crash::seams::TRACKED_AT_REJOIN.set(None);
+        let (honest, end, restarts, _) = hosts_crash_run(input.clone(), crash, None);
+        assert_eq!(
+            super::crash::seams::TRACKED_AT_REJOIN.get(),
+            Some(false),
+            "the victim tracks no peer set from its crash to its rejoin"
+        );
+        let (node, _, restart, delivered) = restarted(&honest, &restarts);
+        assert_eq!(node, plan.victim);
+        assert!(end > FAULT_PHASE, "{end:?}");
+        let before = tip(&delivered[..restart.at]);
+        let after = tip(&delivered[restart.at..]);
+        assert!(before.get() > 0, "no state before the crash: {delivered:?}");
+        assert!(after > before && after.get() >= 5, "{delivered:?}");
+        let (again, again_end, again_restarts, _) = hosts_crash_run(input, crash, None);
+        assert_eq!(end, again_end);
+        assert_eq!(restarts, again_restarts);
+        let logs = |apps: &HonestApps<SimplexCertificateMock>| -> Vec<_> {
+            apps.iter()
+                .map(|(idx, app)| (*idx, app.delivered()))
+                .collect()
+        };
+        assert_eq!(logs(&honest), logs(&again));
+    }
+
+    /// RD-2 just before the crash of a standard crash run on hosts reads the
+    /// victim's host too: every honest node, the victim included, whose
+    /// broadcast engine counts its decodes on its own host, has a decode
+    /// sample in the metrics it judges, and the simulator host's metrics
+    /// alone, which a check of the simulator host would read, miss exactly
+    /// the victim.
+    #[test]
+    fn the_ingress_check_before_a_crash_on_hosts_reads_the_victim_host() {
+        let (input, crash) = hosts_crash_input();
+        seams::reset();
+        ingress::checked(|| {
+            Crashed {
+                inner: input,
+                crash: Some(crash),
+            }
+            .run_on_hosts(|input| {
+                run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None)
+            })
+        });
+        let checked: Vec<_> = seams::take_trace()
+            .into_iter()
+            .filter_map(|event| match event {
+                seams::Event::IngressChecked { judged, simulator } => Some((judged, simulator)),
+                _ => None,
+            })
+            .collect();
+        let [(judged, simulator)] = &checked[..] else {
+            panic!("one check before the crash: {checked:?}");
+        };
+        assert_eq!(
+            judged.len(),
+            NUM_VALIDATORS as usize - 1,
+            "every honest node has a decode sample: {judged:?}"
+        );
+        let missed: Vec<_> = judged
+            .iter()
+            .filter(|node| !simulator.contains(node))
+            .collect();
+        assert_eq!(
+            missed.len(),
+            1,
+            "the simulator host misses the victim: {simulator:?}"
+        );
+    }
+
+    /// The controls of the crash checks on hosts: each planted fault fails the
+    /// standard and the coding crash run on hosts with its check's message.
+    #[test]
+    fn the_crash_checks_fail_planted_faults_on_hosts() {
+        let (input, crash) = hosts_crash_input();
+        for (plant, expected) in CRASH_PLANTS {
+            let standard = input.clone();
+            let message = failure(move || {
+                let _ = hosts_crash_run(standard, crash, Some(plant));
+            });
+            assert!(message.contains(expected), "standard {plant:?}: {message}");
+            let coding = MarshalDisrupterInput {
+                height_offset: HeightOffset::One,
+                ..smoke_input(vec![9], 3)
+            };
+            let message = failure(move || {
+                let _ = hosts_coding_crash_run(coding, coding_crash(), Some(plant));
+            });
+            assert!(message.contains(expected), "coding {plant:?}: {message}");
+        }
+        seams::reset();
+    }
+
+    /// A crash on hosts under a torn plan, which keeps part of the writes it
+    /// finds unsynced, passes the crash checks and records a torn crash; a
+    /// clean plan records none.
+    #[test]
+    fn a_torn_crash_on_hosts_keeps_what_was_synced() {
+        let (input, crash) = hosts_crash_input();
+        for (torn, retention) in [(true, 0), (true, 50), (false, 0)] {
+            let _plan = super::crash::seams::force_host_plan(TornCrash {
+                torn,
+                mode: PartialWriteMode::Subset,
+                retention,
+                wait: Duration::from_millis(3),
+            });
+            let (honest, _, restarts, recorded) = hosts_crash_run(input.clone(), crash, None);
+            let (_, _, restart, delivered) = restarted(&honest, &restarts);
+            assert!(tip(&delivered[restart.at..]) > tip(&delivered[..restart.at]));
+            assert_eq!(
+                recorded,
+                u64::from(torn),
+                "torn={torn} retention={retention}"
+            );
+        }
+    }
+
+    /// The crash of the coding crash runs on hosts.
+    fn coding_crash() -> Crash {
+        crash(
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        )
+    }
+
+    /// [`coding_crash_run`] with the victim on a host of its own and `plant`
+    /// planted into its crash.
+    fn hosts_coding_crash_run(
+        input: MarshalDisrupterInput,
+        crash: Crash,
+        plant: Option<seams::CrashPlant>,
+    ) -> (CodingRun, Vec<seams::Event>, ShardChecks) {
+        seams::reset();
+        if let Some(plant) = plant {
+            seams::plant_crash(plant);
+        }
+        let run = Crashed {
+            inner: input,
+            crash: Some(crash),
+        }
+        .run_on_hosts(|input| {
+            run_coding_disrupter_observed::<SimplexCertificateMock>(input, false, None)
+        });
+        let (mut restarts, mut checks) = (Vec::new(), Vec::new());
+        for event in seams::take_trace() {
+            match event {
+                seams::Event::Restarted(..) => restarts.push(event),
+                seams::Event::ShardsChecked(at, gauges) => checks.push((at, gauges)),
+                _ => {}
+            }
+        }
+        (run, restarts, checks)
+    }
+
+    /// A crashed coding node on hosts restarts, shard engine included, on its
+    /// host's storage behind the cut, delivers from its recovered height and
+    /// after GST past the tip it held when it crashed. The shard checks read
+    /// the metrics of the simulator host and of the victim's host: just before
+    /// the crash they judge every honest engine, the victim's first
+    /// incarnation included, and at the end its new incarnation, on its
+    /// restarted host. The run replays exactly.
+    #[test]
+    fn a_coding_crash_on_hosts_restarts_and_catches_up() {
+        let input = smoke_input(vec![0], 3);
+        let crash = coding_crash();
+        let plan = crash.plan(&input.partition);
+        let (run, restarts, checks) = hosts_coding_crash_run(input.clone(), crash, None);
+        let (node, restarted_at, restart, delivered) = coding_restarted(&run, &restarts);
+        assert_eq!(node, plan.victim);
+        assert!(restarted_at < FAULT_PHASE, "{restarted_at:?}");
+        assert!(run.end > FAULT_PHASE, "{:?}", run.end);
+        assert!(tip(&delivered[..restart.at]).get() > 0, "{delivered:?}");
+        assert_eq!(delivered[restart.at].0, restart.from, "{delivered:?}");
+        assert!(
+            tip(&delivered[restart.at..]) > tip(&delivered[..restart.at]),
+            "{delivered:?}"
+        );
+        let [(_, before), (_, after)] = &checks[..] else {
+            panic!("two shard checks: {checks:?}");
+        };
+        for gauges in [before, after] {
+            assert_eq!(gauges.len(), NUM_VALIDATORS as usize - 1, "{gauges:?}");
+        }
+        let (again, again_restarts, again_checks) = hosts_coding_crash_run(input, crash, None);
+        assert_eq!(run.end, again.end);
+        assert_eq!(run.delivered, again.delivered);
+        assert_eq!(restarts, again_restarts);
+        assert_eq!(checks, again_checks);
+    }
+
     /// [`restarted`] over the delivery histories of a coding run.
     fn coding_restarted(
         run: &CodingRun,
@@ -5133,12 +5664,14 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             check_shard_engines::<String>(
                 &context,
+                context.encode(),
                 0,
                 coding_disrupter::check_no_dropped_shards_so_far,
                 None,
             );
             check_shard_engines::<String>(
                 &context,
+                context.encode(),
                 0,
                 coding_disrupter::check_no_dropped_shards,
                 None,

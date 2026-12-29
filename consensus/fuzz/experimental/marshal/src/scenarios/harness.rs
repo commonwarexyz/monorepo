@@ -22,7 +22,10 @@ use super::{
 };
 use crate::marshal::end_to_end::{
     app::AlwaysAcceptBlockBuilderApp,
-    twins::{B, Ctx, PublicKeyOf, SchemeOf, stack::TwinsMarshal},
+    twins::{
+        B, Ctx, PublicKeyOf, SchemeOf,
+        stack::{MarshalChoice, TwinsMarshal},
+    },
 };
 use bytes::Bytes;
 use commonware_broadcast::{Broadcaster as _, buffered};
@@ -171,6 +174,8 @@ pub struct FuzzScenarioStandardHarness<P: Simplex, M: TwinsMarshal<P, App<P>>> {
     ledger: Vec<PrefixCertificate>,
     /// The source test a prefix is porting, for ledger provenance.
     scenario: &'static str,
+    /// The marshal wrapper every honest node runs.
+    marshal: MarshalChoice,
 }
 
 // Some verbs (the subscribe/report/hint/get_info surface) are unused by the
@@ -184,6 +189,7 @@ impl<P: Simplex, M: TwinsMarshal<P, App<P>>> FuzzScenarioStandardHarness<P, M> {
         schemes: Vec<SchemeOf<P>>,
         genesis: B<P>,
         nodes: Vec<Option<HarnessNode<P, M>>>,
+        marshal: MarshalChoice,
     ) -> Self {
         Self {
             context,
@@ -194,7 +200,13 @@ impl<P: Simplex, M: TwinsMarshal<P, App<P>>> FuzzScenarioStandardHarness<P, M> {
             canonical: Vec::new(),
             ledger: Vec::new(),
             scenario: "",
+            marshal,
         }
+    }
+
+    /// The marshal wrapper every honest node runs.
+    pub const fn marshal(&self) -> MarshalChoice {
+        self.marshal
     }
 
     /// Set the source test a prefix is porting (ledger provenance).
@@ -992,6 +1004,7 @@ mod tests {
                 schemes,
                 genesis,
                 nodes,
+                MarshalChoice::Deferred,
             );
             harness.begin("construction_test");
             test(&mut harness);

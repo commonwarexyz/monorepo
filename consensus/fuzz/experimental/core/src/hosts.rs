@@ -54,7 +54,11 @@
 //! [`Cluster::image`] reads a blob's durable contents on a crashed host and on a running one, and
 //! [`Cluster::journaled_votes`] reads a voter journal on the restarted host before the engine opens
 //! it. [`Cluster::metrics`] joins the encoded metrics of every running host: each host has a
-//! registry of its own, and a crashed host has none until it restarts.
+//! registry of its own, and a crashed host has none until it restarts. A harness that reads or
+//! changes a crashed validator's storage through the storage API visits it:
+//! [`Cluster::open_storage`] restarts the host with no channel, no peer set and a clean plan, and
+//! [`Cluster::close_storage`] crashes it again behind the barrier, so the validator stays
+//! unreachable throughout.
 
 use crate::{
     JournaledVotes, NAMESPACE, NetworkChannels, PublicKeyOf, default_link,
@@ -85,6 +89,15 @@ pub const SIMULATOR: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
 
 /// The largest committee a [`Cluster`] lays out: one host per validator in `10.0.1.0/24`.
 pub const MAX_VALIDATORS: usize = 254;
+
+/// The plan of a visit to a crashed validator's storage ([`Cluster::open_storage`]): clean, so the
+/// crash that ends the visit keeps only what it synced, with no wait.
+pub const VISIT_PLAN: TornCrash = TornCrash {
+    torn: false,
+    mode: PartialWriteMode::Subset,
+    retention: 0,
+    wait: Duration::ZERO,
+};
 
 /// The address of validator `index`'s host.
 ///
@@ -437,6 +450,36 @@ impl<P: Simplex> Cluster<P> {
             "hosts: validator {index} does not track the validators after its restart"
         );
         channels
+    }
+
+    /// Restarts the host of the crashed validator `index` on its durable storage for a visit
+    /// to that storage only: no channel is registered and no peer set tracked, so the network
+    /// reaches nothing through the validator, and the host runs no task. The visit arms a clean
+    /// plan ([`VISIT_PLAN`]) and draws none from the plan stream, so [`Self::close_storage`]
+    /// keeps only what the visit synced. Returns the host's root context. The incarnation does
+    /// not change.
+    ///
+    /// # Panics
+    ///
+    /// Panics while the host runs.
+    pub fn open_storage(&mut self, index: usize) -> &deterministic::Context {
+        let machine = &mut self.machines[index];
+        assert!(
+            machine.context.is_none(),
+            "hosts: validator {index} runs, so its storage is its engine's"
+        );
+        machine.context = Some(machine.host.restart());
+        self.arm(index, VISIT_PLAN);
+        self.node(index)
+    }
+
+    /// Ends a visit of validator `index`'s storage ([`Self::open_storage`]): crashes its host
+    /// behind the crash barrier under the visit's clean plan, so the validator is down again
+    /// until [`Self::restart`]. Returns false when the host was down already.
+    ///
+    /// Call it from the orchestration future or from a task on the simulator host.
+    pub fn close_storage(&mut self, index: usize) -> bool {
+        self.crash_now(index)
     }
 
     /// The durable contents of blob `name` in `partition` on validator `index`'s host: the image
@@ -1838,6 +1881,53 @@ mod tests {
                 cluster.plan(1).fault_config().write_rate,
                 "a restart arms the new plan"
             );
+        });
+    }
+
+    /// A visit to a crashed validator's storage restarts its host under the
+    /// clean visit plan with no peer set, so the network reaches nothing
+    /// through the validator; the crash that ends the visit keeps what the
+    /// visit synced and drops the rest; the visit draws no plan and leaves the
+    /// incarnation as it was, and the validator's next restart draws its plan.
+    #[test]
+    fn a_storage_visit_keeps_the_validator_unreachable_and_down() {
+        runner(5).orchestrate(|world| async move {
+            let (mut cluster, _, _channels) =
+                Cluster::<P>::start(world, VALIDATORS, plans(5)).await;
+            assert!(cluster.crash_now(1));
+            let (blob, _) = cluster
+                .open_storage(1)
+                .open(PARTITION, BLOB)
+                .await
+                .expect("open the blob");
+            blob.write_at(0, vec![0xaa; SYNCED], WriteOptions::default())
+                .await
+                .expect("write the synced block");
+            blob.sync().await.expect("sync the synced block");
+            blob.write_at(SYNCED as u64, vec![0xbb; UNSYNCED], WriteOptions::default())
+                .await
+                .expect("write the unsynced block");
+            assert_eq!(cluster.plan(1), VISIT_PLAN);
+            let validator = cluster.participants()[1].clone();
+            let tracked = cluster
+                .oracle()
+                .control(validator)
+                .manager()
+                .peer_set(0)
+                .await;
+            assert!(tracked.is_none(), "a visited validator tracks no peer set");
+            assert!(cluster.close_storage(1));
+            assert!(!cluster.is_up(1));
+            assert!(!cluster.close_storage(1), "the visit is over");
+            assert_eq!(
+                cluster.image(1, PARTITION, BLOB),
+                Some(vec![0xaa; SYNCED]),
+                "the visit keeps what it synced and nothing else"
+            );
+            assert_eq!(cluster.incarnation(1), 0);
+            cluster.restart(1).await;
+            assert_eq!(cluster.incarnation(1), 1);
+            assert_ne!(cluster.plan(1), VISIT_PLAN, "a restart draws its plan");
         });
     }
 

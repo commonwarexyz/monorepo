@@ -25,7 +25,7 @@ use crate::{
     Byzzfuzz, Chaos, CodeCoverage, FloorFuzzInput, FuzzInput, N7AuditInput,
     SimplexBls12381ThresholdVrf, SimplexCertificateMock, SimplexCertificateMockAttributable,
     Standard, TwinsMutator, chaos, compound, fuzz, fuzz_audit_with, fuzz_cert_mock,
-    fuzz_floor_audit, fuzz_n7_audit, gray,
+    fuzz_chaos_hosts, fuzz_floor_audit, fuzz_n7_audit, gray,
     inputs::{
         CampaignInput, ChaosInput, ClogInput, CompoundInput, SlowInput, TwinsMutatorInput,
         VrfAuditInput, VrfChaosInput, clogged, enveloped, slowed,
@@ -207,6 +207,10 @@ const VRF_AUDIT_DECODE: &[&str] = &[
     mode::DEGRADED_ACTIVE,
     mode::WITHHOLD_ACTIVE,
     exact::ELECTOR_DYNAMIC,
+    fault::KNOBS_SAFE,
+    fault::CONGESTION_TEMP,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
 ];
 
 /// The runtime labels of the BLS12-381 VRF audit target.
@@ -226,6 +230,11 @@ const VRF_CHAOS_DECODE: &[&str] = &[
     mode::FORWARDING_SILENT_LEADER,
     mode::SIZES_ARMED,
     mode::REPORTING_NON_SOLO,
+    fault::KNOBS_SAFE,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
+    fault::STORAGE_IO_ACTIVE,
+    fault::STORAGE_IO_BITFLIP,
 ];
 
 /// The decode-time labels of the gray-failure target: those of the
@@ -416,8 +425,6 @@ const NO_LOOKAHEAD: &str = "a single-view term has no lookahead";
 const SINGLE_VIEW: &str = "a dynamic elector runs single-view terms";
 const NO_DYNAMIC_LOOKAHEAD: &str = "a dynamic elector runs single-view terms, with no lookahead";
 const NO_PIPELINE: &str = "a dynamic elector never pipelines a handoff";
-const NO_VRF_KNOBS: &str = "not decodable on this base: no VRF catalog carries knobs";
-const NO_VRF_CUT: &str = "not decodable on this base: no VRF catalog carries a channel cut";
 
 const fn exclusion(first: &AxisValue, second: &AxisValue, reason: &'static str) -> Exclusion {
     Exclusion {
@@ -446,9 +453,6 @@ const SIMPLEX_EXCLUSIONS: &[Exclusion] = &[
     exclusion(&LOOKAHEAD_ABOVE, &ELECTOR_DYNAMIC, NO_DYNAMIC_LOOKAHEAD),
     exclusion(&HANDOFF_STAGE_MODE, &ELECTOR_DYNAMIC, NO_PIPELINE),
     exclusion(&HANDOFF_VOTE_MODE, &ELECTOR_DYNAMIC, NO_PIPELINE),
-    exclusion(&ELECTOR_DYNAMIC, &PERSISTENT_CUT, NO_VRF_CUT),
-    exclusion(&ELECTOR_DYNAMIC, &KNOBS_LIVENESS_SAFE, NO_VRF_KNOBS),
-    exclusion(&ELECTOR_DYNAMIC, &KNOBS_AGGRESSIVE, NO_VRF_KNOBS),
 ];
 
 /// The handoffs at both edges of a three-view term: a vote handoff with the
@@ -527,10 +531,10 @@ const KNOBS: JointAxis = JointAxis {
 /// classes, the handoffs, the cyclic and the dynamic elector, a connected
 /// network, a partition that heals and a persistent channel cut, and the knob
 /// classes. A single-view term has no lookahead, and a dynamic elector runs
-/// single-view terms that never pipeline a handoff; no VRF target decodes
-/// knobs or a channel cut. A persistent cut and an aggressive knob make a run
-/// safety-only, so their cells take safety-only witnesses and every other cell
-/// a run that checked progress. The two three-view handoff cells complete it.
+/// single-view terms that never pipeline a handoff. A persistent cut and an
+/// aggressive knob make a run safety-only, so their cells take safety-only
+/// witnesses and every other cell a run that checked progress. The two
+/// three-view handoff cells complete it.
 pub static SIMPLEX_MODES: JointProfile = JointProfile {
     name: "simplex_modes",
     axes: &[
@@ -594,14 +598,8 @@ pub static DYNAMIC_MODES: JointProfile = JointProfile {
             name: "elector",
             values: &[ELECTOR_DYNAMIC],
         },
-        JointAxis {
-            name: "fault_schedule",
-            values: &[CONNECTED, PARTITION_THEN_HEAL],
-        },
-        JointAxis {
-            name: "knobs",
-            values: &[KNOBS_DEFAULT],
-        },
+        FAULT_SCHEDULE,
+        KNOBS,
     ],
     excluded: &[],
     extra: &[],
@@ -718,7 +716,7 @@ fn decode_compound(data: &[u8]) {
 fn record_chaos<P: Simplex>(mut input: FuzzInput) {
     chaos::runner::pin_input(&mut input);
     let steps = chaos::runner::episode_steps(&input);
-    let (admitted, budget) = chaos::runner::admit_profile(&mut input, steps);
+    let (admitted, budget) = chaos::runner::admit_profile::<P>(&mut input, steps);
     fault_profile::run(admitted, budget, || {
         let _sizes = arm_sizes(&input);
         crate::record_run_modes(&input, P::effective_term_length(input.term_length));
@@ -751,7 +749,7 @@ fn decode_gray(data: &[u8]) {
 }
 
 /// Every target the Simplex `reach_audit` tool knows.
-pub const TARGETS: [Target; 13] = [
+pub const TARGETS: [Target; 14] = [
     Target {
         profile: RequiredProfile {
             target: "exp_simplex_cert_mock_attributable_n7_audit",
@@ -829,6 +827,20 @@ pub const TARGETS: [Target; 13] = [
         execute: |data| {
             if let Some(input) = decode_input::<ChaosInput>(data) {
                 fuzz_cert_mock::<Chaos, CodeCoverage>(input.into_fuzz_input());
+            }
+        },
+    },
+    Target {
+        profile: RequiredProfile {
+            target: "exp_simplex_cert_mock_chaos_hosts",
+            prefix_len: Some(ChaosInput::PREFIX_LEN),
+            decode_required: CHAOS_DECODE,
+            execute_required: CHAOS_EXECUTE,
+        },
+        decode: decode_chaos,
+        execute: |data| {
+            if let Some(input) = decode_input::<ChaosInput>(data) {
+                fuzz_chaos_hosts::<SimplexCertificateMock>(input.into_fuzz_input());
             }
         },
     },
@@ -1173,9 +1185,41 @@ mod tests {
                     tape: tape(i),
                 }
                 .encode(),
-                "exp_simplex_cert_mock_chaos" => FramedInput {
+                "exp_simplex_cert_mock_chaos" | "exp_simplex_cert_mock_chaos_hosts" => {
+                    FramedInput {
+                        extensions: (
+                            base::<StandardN4>(i),
+                            term(i),
+                            knobs(i),
+                            congestion(i),
+                            hetero(i),
+                            channel_cut(i),
+                            storage_io(i),
+                            fault_profile(i),
+                        ),
+                        tape: tape(i),
+                    }
+                    .encode()
+                }
+                "exp_simplex_bls12381_vrf_audit" => FramedInput {
                     extensions: (
-                        base::<StandardN4>(i),
+                        base::<LowCapVrfN4>(i),
+                        term(i),
+                        network::<LowCapVrfN4>(i, VRF_CONFIGURATIONS),
+                        strategy(i),
+                        withhold(i),
+                        knobs(i),
+                        congestion(i),
+                        hetero(i),
+                        channel_cut(i),
+                        fault_profile(i),
+                    ),
+                    tape: tape(i),
+                }
+                .encode(),
+                "exp_simplex_bls12381_vrf_chaos" => FramedInput {
+                    extensions: (
+                        base::<LowCapVrfN4>(i),
                         term(i),
                         knobs(i),
                         congestion(i),
@@ -1184,22 +1228,6 @@ mod tests {
                         storage_io(i),
                         fault_profile(i),
                     ),
-                    tape: tape(i),
-                }
-                .encode(),
-                "exp_simplex_bls12381_vrf_audit" => FramedInput {
-                    extensions: (
-                        base::<LowCapVrfN4>(i),
-                        term(i),
-                        network::<LowCapVrfN4>(i, VRF_CONFIGURATIONS),
-                        strategy(i),
-                        withhold(i),
-                    ),
-                    tape: tape(i),
-                }
-                .encode(),
-                "exp_simplex_bls12381_vrf_chaos" => FramedInput {
-                    extensions: (base::<LowCapVrfN4>(i), term(i)),
                     tape: tape(i),
                 }
                 .encode(),

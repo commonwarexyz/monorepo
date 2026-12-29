@@ -183,9 +183,19 @@ where
     P: Simplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
-    run(envelope, |input| {
+    run(forged(envelope), |input| {
         let _ = run_coding_disrupter::<P>(input, false, None);
     })
+}
+
+/// `envelope` with its input as the coding runner runs it, which forges
+/// heights ([`MarshalDisrupterInput::forge`]): its faults are admitted for the
+/// run that runs, so a forged run's dropped degraded links take no fault.
+pub(crate) fn forged(
+    mut envelope: FaultEnvelope<MarshalDisrupterInput>,
+) -> FaultEnvelope<MarshalDisrupterInput> {
+    envelope.inner = envelope.inner.forge();
+    envelope
 }
 
 /// The run `f` of the prepared input.
@@ -691,6 +701,35 @@ pub(crate) mod tests {
             assert_eq!(reach::count(oracle::SAFETY_MEASURED), 1, "coding={coding}");
         }
         reach::reset();
+    }
+
+    /// A forged run of the coding compound target is admitted as the coding
+    /// runner runs it ([`forged`]): its degraded links are dropped before the
+    /// budget is drawn, so its victim takes no slow-link fault that no link
+    /// carries. Unforged, the same envelope grants that fault.
+    #[test]
+    fn a_forged_coding_compound_run_grants_no_unused_slow_fault() {
+        let data = bytes(7, 64);
+        let input = MarshalDisrupterInput {
+            height_offset: HeightOffset::ForgedRun,
+            degraded_network: true,
+            ..checked(Vec::new(), 3)
+        };
+        let envelope = FaultEnvelope::new(input, Plans::of(&data, 0));
+        assert_ne!(
+            envelope.axes.bits(),
+            0,
+            "an envelope with no axis drops them"
+        );
+        let slowed = |envelope| {
+            let (_, _, budget, _, _) = prepare(envelope);
+            budget.faults(LAST_VALIDATOR).contains(&Fault::Slowed)
+        };
+        assert!(
+            slowed(envelope.clone()),
+            "the unforged run degrades its victim"
+        );
+        assert!(!slowed(forged(envelope)));
     }
 
     /// The healthy side of [`a_faulty_compound_run_checks_safety_only`]: on the

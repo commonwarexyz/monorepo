@@ -5,21 +5,86 @@
 //! from the same input and the same armed plans without running the cluster.
 
 use super::{
+    app::ApplicationChoice,
     channel_cut, congestion, crash, hetero,
-    input::{MarshalDisrupterInput, MarshalTwinsInput},
+    input::{MarshalDisrupterInput, MarshalTwinsInput, NotarizationBlockSplitScenarioInput},
+    multi_epoch::MarshalMultiEpochInput,
+    scenario::ScenarioTemplate,
     storage_io,
+    twins::stack::MarshalChoice,
+};
+use commonware_consensus::simplex::elector::{
+    Config as ElectorConfig, Elector, Mode as ElectorMode,
 };
 use commonware_consensus_fuzz_core::{
     clog, gray_failure,
+    mode_liveness::ElectorKind,
     reach::{self, labels},
-    rollback, sizes, slow,
+    rollback,
+    simplex::Simplex,
+    sizes, slow,
     storage_io::StorageIoMode,
 };
 
+/// A disrupter run on the deferred standard marshal.
+pub(crate) const VARIANT_DEFERRED: &str = "marshal_variant_deferred";
+/// A disrupter run on the inline standard marshal.
+pub(crate) const VARIANT_INLINE: &str = "marshal_variant_inline";
+/// A disrupter run on the coding marshal.
+pub(crate) const VARIANT_CODING: &str = "marshal_variant_coding";
+/// A disrupter run whose honest applications accept every block.
+pub(crate) const APPLICATION_ACCEPT: &str = "marshal_application_accept";
+/// A disrupter run whose honest applications may omit proposals, delay
+/// verification or reject blocks before GST.
+pub(crate) const APPLICATION_FAULTY: &str = "marshal_application_faulty";
+
+/// The marshal of a disrupter run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Variant {
+    Deferred,
+    Inline,
+    Coding,
+}
+
+impl Variant {
+    /// The variant of a standard run on `choice`.
+    pub(crate) const fn standard(choice: MarshalChoice) -> Self {
+        match choice {
+            MarshalChoice::Deferred => Self::Deferred,
+            MarshalChoice::Inline => Self::Inline,
+        }
+    }
+
+    /// The label of the variant.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Deferred => VARIANT_DEFERRED,
+            Self::Inline => VARIANT_INLINE,
+            Self::Coding => VARIANT_CODING,
+        }
+    }
+}
+
+/// The elector the engines of `P` build.
+type EngineElector<P> = <<P as Simplex>::Elector as ElectorConfig<<P as Simplex>::Scheme>>::Elector;
+
+/// Records the marshal and the elector of a disrupter run on the engines of
+/// `P`: the elector is cyclic when it may let consensus pipeline a handoff
+/// (`ElectorMode::early`), as a round robin does, and dynamic otherwise.
+pub(crate) fn record_disrupter_stack<P: Simplex>(variant: Variant) {
+    reach::record(variant.label());
+    let early = <<EngineElector<P> as Elector<P::Scheme>>::Mode as ElectorMode>::early::<()>();
+    reach::record(labels::audit::elector(if early.is_some() {
+        ElectorKind::Cyclic
+    } else {
+        ElectorKind::Dynamic
+    }));
+}
+
 /// Records the modes of a disrupter run of `input`: four validators, the first
 /// of them a Byzantine one that runs the input's strategy, except in a
-/// gray-failure or rollback run, whose four validators are honest. The
-/// degraded links are those of the input's degraded victim.
+/// gray-failure or rollback run, whose four validators are honest; the
+/// application. The degraded links are those of the input's degraded victim.
 pub(crate) fn record_marshal_disrupter_modes(input: &MarshalDisrupterInput) {
     let all_honest = gray_failure::armed().is_some() || rollback::armed().is_some();
     reach::record(labels::mode::N4);
@@ -41,6 +106,49 @@ pub(crate) fn record_marshal_disrupter_modes(input: &MarshalDisrupterInput) {
     if !all_honest {
         reach::record_strategy(&input.strategy);
     }
+    reach::record(match input.application {
+        ApplicationChoice::AlwaysAccept => APPLICATION_ACCEPT,
+        ApplicationChoice::Faulty => APPLICATION_FAULTY,
+    });
+}
+
+/// A run of the multi-epoch runner.
+pub(crate) const MULTI_EPOCH_RUN: &str = "marshal_multi_epoch_run";
+/// A multi-epoch run whose honest nodes prune the epochs they completed,
+/// which makes it safety-only.
+pub(crate) const MULTI_EPOCH_PRUNING: &str = "marshal_multi_epoch_pruning";
+/// Heterogeneous engine settings with an aggressive value, which make the run
+/// safety-only.
+pub(crate) const HETERO_AGGRESSIVE: &str = "marshal_hetero_aggressive";
+
+/// Records the modes of a multi-epoch run of `input` beside those of its
+/// disrupter input: the run, and whether it prunes completed epochs.
+pub(crate) fn record_multi_epoch(input: &MarshalMultiEpochInput) {
+    reach::record(MULTI_EPOCH_RUN);
+    if input.prune_completed_epochs {
+        reach::record(MULTI_EPOCH_PRUNING);
+    }
+}
+
+/// A scenario run from the split notarization/block wedge.
+pub(crate) const SCENARIO_SPLIT: &str = "marshal_scenario_split_notarization";
+/// A scenario run from a full mesh with no correct-message rule armed.
+pub(crate) const SCENARIO_CONNECTED: &str = "marshal_scenario_connected";
+/// A scenario run from a quorum-breaking split held across both pre-GST
+/// stages.
+pub(crate) const SCENARIO_PARTITIONED: &str = "marshal_scenario_partitioned";
+
+/// Records the modes of a scenario run of `input`: four validators, one of
+/// them Byzantine, the scenario's template and its forwarding policy.
+pub(crate) fn record_marshal_scenario_modes(input: &NotarizationBlockSplitScenarioInput) {
+    reach::record(labels::mode::N4);
+    reach::record(labels::mode::F1);
+    reach::record(match input.template {
+        ScenarioTemplate::SplitNotarization => SCENARIO_SPLIT,
+        ScenarioTemplate::Connected => SCENARIO_CONNECTED,
+        ScenarioTemplate::Partitioned => SCENARIO_PARTITIONED,
+    });
+    reach::record_forwarding(input.forwarding);
 }
 
 /// Records the modes of a Twins run of `input`: four validators, one of them a
@@ -85,6 +193,9 @@ pub(crate) fn record_armed_faults() {
     }
     let settings = hetero::armed();
     reach::record_hetero(&settings.hetero);
+    if !settings.hetero.is_liveness_safe() {
+        reach::record(HETERO_AGGRESSIVE);
+    }
     if !settings.verify_delay.is_off() {
         reach::record(fault::VERIFY_DELAY_ACTIVE);
     }

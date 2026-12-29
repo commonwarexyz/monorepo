@@ -565,22 +565,31 @@ pub mod catalog {
         storage_io::StorageIoExt,
     };
 
-    /// The VRF chaos target (4 bytes). The VRF scheme ignores the term
-    /// length and the lookahead, not the handoff decision.
-    pub type VrfChaos = (BaseExt<LowCapVrfN4>, TermExt);
+    /// The VRF chaos target (18 bytes): the extensions of [`Chaos`] on the
+    /// VRF base. The VRF scheme ignores the term length and the lookahead,
+    /// not the handoff decision.
+    pub type VrfChaos = (
+        BaseExt<LowCapVrfN4>,
+        TermExt,
+        KnobsExt,
+        CongestionExt,
+        HeteroExt,
+        ChannelCutExt,
+        StorageIoExt,
+        FaultProfileExt,
+    );
     /// The VRF Twins mutator target (5 bytes).
     pub type VrfTwinsMutator = (BaseExt<LowCapVrfN4>, TermExt, StrategyExt);
     /// The notarize-omission audit target (3 bytes).
     pub type NotarizeOmission = (BaseExt<StandardN4>, NotarizeOmissionExt);
     /// The fast target (4 bytes).
     pub type Fast = (BaseExt<FastN4>, TermExt);
-    /// The ByzzFuzz, Twins, chaos-on-hosts and chaos Twins campaign targets
-    /// and the Mallory header (4 bytes): their runners pin the network and run
-    /// no Disrupter.
+    /// The ByzzFuzz, Twins and chaos Twins campaign targets and the Mallory
+    /// header (4 bytes): their runners pin the network and run no Disrupter.
     pub type Campaign = (BaseExt<StandardN4>, TermExt);
-    /// The chaos target (18 bytes): the campaign tuple, the engine knobs, the
-    /// congestion, the heterogeneous settings, the channel cut, the storage
-    /// faults and the fault profile.
+    /// The chaos targets, on one runtime and on hosts (18 bytes): the
+    /// campaign tuple, the engine knobs, the congestion, the heterogeneous
+    /// settings, the channel cut, the storage faults and the fault profile.
     pub type Chaos = (
         BaseExt<StandardN4>,
         TermExt,
@@ -595,13 +604,19 @@ pub mod catalog {
     pub type TwinsMutator = (BaseExt<StandardN4>, TermExt, StrategyExt);
     /// The storage copy targets (5 bytes).
     pub type StorageCopy = (BaseExt<StandardN4>, TermExt, StorageCopyExt);
-    /// The VRF audit target (10 bytes).
+    /// The VRF audit target (22 bytes): the extensions of [`Standard`] on the
+    /// VRF base.
     pub type VrfAudit = (
         BaseExt<LowCapVrfN4>,
         TermExt,
         NetworkExt<LowCapVrfN4>,
         StrategyExt,
         WithholdExt,
+        KnobsExt,
+        CongestionExt,
+        HeteroExt,
+        ChannelCutExt,
+        FaultProfileExt,
     );
     /// The ghost cluster target (8 bytes).
     pub type Ghost = (BaseExt<StandardN4>, TermExt, GhostNetExt, GhostExt);
@@ -706,7 +721,7 @@ mod tests {
     /// The prefix lengths of the catalog.
     #[test]
     fn the_catalog_tuples_have_their_prefix_lengths() {
-        assert_eq!(FramedInput::<VrfChaos>::PREFIX_LEN, 4);
+        assert_eq!(FramedInput::<VrfChaos>::PREFIX_LEN, 18);
         assert_eq!(FramedInput::<VrfTwinsMutator>::PREFIX_LEN, 5);
         assert_eq!(FramedInput::<NotarizeOmission>::PREFIX_LEN, 3);
         assert_eq!(FramedInput::<Fast>::PREFIX_LEN, 4);
@@ -714,7 +729,7 @@ mod tests {
         assert_eq!(FramedInput::<Chaos>::PREFIX_LEN, 18);
         assert_eq!(FramedInput::<TwinsMutator>::PREFIX_LEN, 5);
         assert_eq!(FramedInput::<StorageCopy>::PREFIX_LEN, 5);
-        assert_eq!(FramedInput::<VrfAudit>::PREFIX_LEN, 10);
+        assert_eq!(FramedInput::<VrfAudit>::PREFIX_LEN, 22);
         assert_eq!(FramedInput::<Ghost>::PREFIX_LEN, 8);
         assert_eq!(FramedInput::<TwinConfig>::PREFIX_LEN, 10);
         assert_eq!(FramedInput::<Standard>::PREFIX_LEN, 22);
@@ -1365,9 +1380,19 @@ mod tests {
             };
             let standard = FramedInput::<Standard>::decode(&raw).into_fuzz_input();
             assert_eq!(standard.knobs, plan(10));
-            assert_eq!(
+            for knobs in [
                 FramedInput::<Chaos>::decode(&raw).into_fuzz_input().knobs,
-                plan(4)
+                FramedInput::<VrfChaos>::decode(&raw)
+                    .into_fuzz_input()
+                    .knobs,
+            ] {
+                assert_eq!(knobs, plan(4));
+            }
+            assert_eq!(
+                FramedInput::<VrfAudit>::decode(&raw)
+                    .into_fuzz_input()
+                    .knobs,
+                plan(10)
             );
             assert_eq!(
                 FramedInput::<N7Audit>::decode(&raw).into_fuzz_input().knobs,
@@ -1401,11 +1426,21 @@ mod tests {
             };
             let standard = FramedInput::<Standard>::decode(&raw).into_fuzz_input();
             assert_eq!(standard.congestion, plan(14, 10));
-            assert_eq!(
+            for congestion in [
                 FramedInput::<Chaos>::decode(&raw)
                     .into_fuzz_input()
                     .congestion,
-                plan(8, 4)
+                FramedInput::<VrfChaos>::decode(&raw)
+                    .into_fuzz_input()
+                    .congestion,
+            ] {
+                assert_eq!(congestion, plan(8, 4));
+            }
+            assert_eq!(
+                FramedInput::<VrfAudit>::decode(&raw)
+                    .into_fuzz_input()
+                    .congestion,
+                plan(14, 10)
             );
             assert_eq!(
                 FramedInput::<N7Audit>::decode(&raw)
@@ -1444,9 +1479,19 @@ mod tests {
             };
             let standard = FramedInput::<Standard>::decode(&raw).into_fuzz_input();
             assert_eq!(standard.hetero, plan(16, 10));
-            assert_eq!(
+            for hetero in [
                 FramedInput::<Chaos>::decode(&raw).into_fuzz_input().hetero,
-                plan(10, 4)
+                FramedInput::<VrfChaos>::decode(&raw)
+                    .into_fuzz_input()
+                    .hetero,
+            ] {
+                assert_eq!(hetero, plan(10, 4));
+            }
+            assert_eq!(
+                FramedInput::<VrfAudit>::decode(&raw)
+                    .into_fuzz_input()
+                    .hetero,
+                plan(16, 10)
             );
             assert_eq!(
                 FramedInput::<N7Audit>::decode(&raw)
@@ -1484,11 +1529,21 @@ mod tests {
             };
             let standard = FramedInput::<Standard>::decode(&raw).into_fuzz_input();
             assert_eq!(standard.channel_cut, plan(18, 10));
-            assert_eq!(
+            for channel_cut in [
                 FramedInput::<Chaos>::decode(&raw)
                     .into_fuzz_input()
                     .channel_cut,
-                plan(12, 4)
+                FramedInput::<VrfChaos>::decode(&raw)
+                    .into_fuzz_input()
+                    .channel_cut,
+            ] {
+                assert_eq!(channel_cut, plan(12, 4));
+            }
+            assert_eq!(
+                FramedInput::<VrfAudit>::decode(&raw)
+                    .into_fuzz_input()
+                    .channel_cut,
+                plan(18, 10)
             );
             assert_eq!(
                 FramedInput::<N7Audit>::decode(&raw)
@@ -1518,8 +1573,11 @@ mod tests {
             let plan = StorageIoExt::decode(&raw[14..16]).resolve();
             let chaos = FramedInput::<Chaos>::decode(&raw).into_fuzz_input();
             assert_eq!(chaos.storage_io, plan);
+            let vrf_chaos = FramedInput::<VrfChaos>::decode(&raw).into_fuzz_input();
+            assert_eq!(vrf_chaos.storage_io, plan);
             for input in [
                 FramedInput::<Standard>::decode(&raw).into_fuzz_input(),
+                FramedInput::<VrfAudit>::decode(&raw).into_fuzz_input(),
                 FramedInput::<Campaign>::decode(&raw).into_fuzz_input(),
                 FramedInput::<N7Audit>::decode(&raw).into_fuzz_input(),
             ] {
@@ -1551,11 +1609,21 @@ mod tests {
             let quiet_pair = framed.extensions.2.configuration().1;
             let standard = framed.into_fuzz_input();
             assert_eq!(standard.fault_profile, plan(20, 10));
-            assert_eq!(
+            for fault_profile in [
                 FramedInput::<Chaos>::decode(&raw)
                     .into_fuzz_input()
                     .fault_profile,
-                plan(16, 4)
+                FramedInput::<VrfChaos>::decode(&raw)
+                    .into_fuzz_input()
+                    .fault_profile,
+            ] {
+                assert_eq!(fault_profile, plan(16, 4));
+            }
+            assert_eq!(
+                FramedInput::<VrfAudit>::decode(&raw)
+                    .into_fuzz_input()
+                    .fault_profile,
+                plan(20, 10)
             );
             assert_eq!(
                 FramedInput::<N7Audit>::decode(&raw)

@@ -42,7 +42,7 @@ use super::{
         MAX_BOUNDARIES, MAX_EPOCH_LENGTH, MIN_EPOCH_LENGTH, MarshalMultiEpochExt,
         MarshalMultiEpochInput,
     },
-    poison_tape, rollback,
+    poison_tape, reach_audit, rollback,
     scenario::{
         DropRule, MAX_ACTIONS, MAX_ADVANCE_MILLIS, MAX_LATENCY_MILLIS, PreGstAction, Role,
         ScenarioTemplate,
@@ -67,7 +67,7 @@ use commonware_consensus_fuzz_core::{
     ingress,
     network::ByzantinePolicy,
     reach::{
-        self, decode_input,
+        self, AxisValue, decode_input,
         labels::{fault, mode},
     },
     rollback::RollbackInput,
@@ -314,13 +314,26 @@ fn record_disrupter(input: &MarshalDisrupterInput) {
     modes::record_armed_faults();
 }
 
+/// [`record_disrupter`] of the run of `input` on a runner that forges heights
+/// when `FORGES`, which runs it forged ([`MarshalDisrupterInput::forge`]).
+fn record_run<const FORGES: bool>(input: &MarshalDisrupterInput) {
+    if FORGES {
+        record_disrupter(&input.clone().forge());
+    } else {
+        record_disrupter(input);
+    }
+}
+
 fn record_twins(input: &MarshalTwinsInput) {
     let _sizes = sizes::arm(&input.raw_bytes);
     modes::record_marshal_twins_modes(input);
     modes::record_armed_faults();
 }
 
-/// The decoded values of a disrupter input no label names.
+/// The decoded values of a disrupter input for the seed axes: the application,
+/// which the runner also records (`marshal_application_*`), and the height
+/// offset, whether the run forges and the strategy's header mutation, which
+/// no label names.
 fn disrupter_values(input: &MarshalDisrupterInput, forged: bool) -> [&'static str; 4] {
     [
         match input.application {
@@ -359,19 +372,19 @@ fn forged(data: &[u8]) -> bool {
         .forged_run()
 }
 
-fn inspect_disrupter(data: &[u8]) -> Result<SeedSummary, String> {
+fn inspect_disrupter<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, String> {
     let input: MarshalDisrupterInput = decoded(data)?;
     Ok(SeedSummary {
-        axes: reach_axes(|| record_disrupter(&input)),
+        axes: reach_axes(|| record_run::<FORGES>(&input)),
         ..resolved(params_of(&input), (), frame_tape::<DisrupterConfig>(data))
     }
     .with(disrupter_values(&input, forged(data))))
 }
 
-fn inspect_ring_disrupter(data: &[u8]) -> Result<SeedSummary, String> {
+fn inspect_ring_disrupter<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, String> {
     let input: RingDisrupterInput = decoded(data)?;
     Ok(SeedSummary {
-        axes: reach_axes(|| record_disrupter(&input.base)),
+        axes: reach_axes(|| record_run::<FORGES>(&input.base)),
         ..resolved(
             params_of(&input.base),
             (),
@@ -395,7 +408,7 @@ fn inspect_poison_tape(data: &[u8]) -> Result<SeedSummary, String> {
     .with(disrupter_values(&base, forged(data))))
 }
 
-fn inspect_clog(data: &[u8]) -> Result<SeedSummary, String> {
+fn inspect_clog<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, String> {
     let clogged = decoded::<FramedCloggedDisrupter>(data)?.into_inner();
     let summary = resolved(
         params_of(&clogged.inner),
@@ -403,7 +416,7 @@ fn inspect_clog(data: &[u8]) -> Result<SeedSummary, String> {
         slotted_tape::<DisrupterConfig, MarshalClogExt>(data),
     );
     let input = clogged.inner.clone();
-    let axes = reach_axes(|| clogged.run(|input| record_disrupter(&input)));
+    let axes = reach_axes(|| clogged.run(|input| record_run::<FORGES>(&input)));
     Ok(SeedSummary { axes, ..summary }.with(disrupter_values(&input, forged(data))))
 }
 
@@ -419,7 +432,7 @@ fn inspect_slow(data: &[u8]) -> Result<SeedSummary, String> {
     Ok(SeedSummary { axes, ..summary }.with(disrupter_values(&input, forged(data))))
 }
 
-fn inspect_crash(data: &[u8]) -> Result<SeedSummary, String> {
+fn inspect_crash<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, String> {
     let crashed = decoded::<FramedCrashedDisrupter>(data)?.into_inner();
     let summary = resolved(
         params_of(&crashed.inner),
@@ -427,13 +440,13 @@ fn inspect_crash(data: &[u8]) -> Result<SeedSummary, String> {
         slotted_tape::<DisrupterConfig, MarshalCrashExt>(data),
     );
     let input = crashed.inner.clone();
-    let axes = reach_axes(|| crashed.run(|input| record_disrupter(&input)));
+    let axes = reach_axes(|| crashed.run(|input| record_run::<FORGES>(&input)));
     Ok(SeedSummary { axes, ..summary }.with(disrupter_values(&input, forged(data))))
 }
 
 /// The labels of a compound seed, as the reach audit decoder of the compound
 /// targets records them.
-fn inspect_compound(data: &[u8]) -> Result<SeedSummary, String> {
+fn inspect_compound<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, String> {
     let envelope = decoded::<FramedCompoundDisrupter>(data)?.into_inner();
     let summary = resolved(
         envelope_params(&envelope, params_of(&envelope.inner)),
@@ -441,15 +454,20 @@ fn inspect_compound(data: &[u8]) -> Result<SeedSummary, String> {
         slotted_tape::<DisrupterConfig, MarshalCompoundExt>(data),
     );
     let input = envelope.inner.clone();
+    let envelope = if FORGES {
+        compound::forged(envelope)
+    } else {
+        envelope
+    };
     let axes = reach_axes(|| {
         let _ = compound::run(envelope, |input| {
-            record_disrupter(&input);
+            record_run::<FORGES>(&input);
         });
     });
     Ok(SeedSummary { axes, ..summary }.with(disrupter_values(&input, forged(data))))
 }
 
-fn inspect_ring_clog(data: &[u8]) -> Result<SeedSummary, String> {
+fn inspect_ring_clog<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, String> {
     let clogged = decoded::<FramedRingCloggedDisrupter>(data)?.into_inner();
     let summary = resolved(
         params_of(&clogged.inner.base),
@@ -457,7 +475,7 @@ fn inspect_ring_clog(data: &[u8]) -> Result<SeedSummary, String> {
         slotted_tape::<DisrupterConfig, MarshalClogExt>(data),
     );
     let input = clogged.inner.base.clone();
-    let axes = reach_axes(|| clogged.run(|input| record_disrupter(&input.base)));
+    let axes = reach_axes(|| clogged.run(|input| record_run::<FORGES>(&input.base)));
     Ok(SeedSummary { axes, ..summary }.with(disrupter_values(&input, forged(data))))
 }
 
@@ -1301,7 +1319,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 |i| (disrupter(i),),
             )
         },
-        inspect_compound,
+        inspect_compound::<true>,
         |data| {
             run(data, |input: FramedCompoundDisrupter| {
                 let _ = fuzz_marshal_coding_compound::<SimplexCertificateMock>(input.into_inner());
@@ -1320,7 +1338,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 |i| (disrupter(i),),
             )
         },
-        inspect_clog,
+        inspect_clog::<true>,
         |data| {
             run(data, |input: FramedCloggedDisrupter| {
                 input
@@ -1341,7 +1359,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 |i| (disrupter(i),),
             )
         },
-        inspect_crash,
+        inspect_crash::<true>,
         |data| {
             run(data, |input: FramedCrashedDisrupter| {
                 input
@@ -1356,7 +1374,7 @@ pub const TARGETS: [SeedTarget; 42] = [
         DISRUPTER_PREFIX,
         DISRUPTER_AXES,
         |count| disrupter_seeds("exp_marshal_e2e_coding_cert_mock_disrupter", count),
-        inspect_disrupter,
+        inspect_disrupter::<true>,
         |data| {
             run(
                 data,
@@ -1400,7 +1418,7 @@ pub const TARGETS: [SeedTarget; 42] = [
         DISRUPTER_PREFIX,
         DISRUPTER_AXES,
         |count| disrupter_seeds("exp_marshal_e2e_coding_cert_mock_poison", count),
-        inspect_disrupter,
+        inspect_disrupter::<false>,
         |data| {
             run(
                 data,
@@ -1492,7 +1510,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 |i| (disrupter(i),),
             )
         },
-        inspect_ring_clog,
+        inspect_ring_clog::<true>,
         |data| {
             run(data, |input: FramedRingCloggedDisrupter| {
                 fuzz_marshal_standard_block_dissemination_ring_clog::<
@@ -1512,7 +1530,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 count,
             )
         },
-        inspect_ring_disrupter,
+        inspect_ring_disrupter::<true>,
         |data| {
             run(
                 data,
@@ -1533,7 +1551,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 count,
             )
         },
-        inspect_disrupter,
+        inspect_disrupter::<true>,
         |data| {
             run(
                 data,
@@ -1555,7 +1573,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 |i| (disrupter(i),),
             )
         },
-        inspect_compound,
+        inspect_compound::<false>,
         |data| {
             run(data, |input: FramedCompoundDisrupter| {
                 let _ =
@@ -1575,7 +1593,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 |i| (disrupter(i),),
             )
         },
-        inspect_clog,
+        inspect_clog::<false>,
         |data| {
             run(data, |input: FramedCloggedDisrupter| {
                 ingress::checked(|| {
@@ -1598,7 +1616,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 |i| (disrupter(i),),
             )
         },
-        inspect_crash,
+        inspect_crash::<false>,
         |data| {
             run(data, |input: FramedCrashedDisrupter| {
                 input
@@ -1639,7 +1657,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 count,
             )
         },
-        inspect_ring_disrupter,
+        inspect_ring_disrupter::<false>,
         |data| {
             run(
                 data,
@@ -1679,7 +1697,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 count,
             )
         },
-        inspect_disrupter,
+        inspect_disrupter::<false>,
         |data| {
             run(
                 data,
@@ -1748,7 +1766,7 @@ pub const TARGETS: [SeedTarget; 42] = [
         DISRUPTER_PREFIX,
         DISRUPTER_AXES,
         |count| disrupter_seeds("exp_marshal_e2e_standard_deferred_cert_mock_poison", count),
-        inspect_disrupter,
+        inspect_disrupter::<false>,
         |data| {
             run(
                 data,
@@ -1827,7 +1845,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 |i| (disrupter(i),),
             )
         },
-        inspect_crash,
+        inspect_crash::<false>,
         |data| {
             run(data, |input: FramedCrashedDisrupter| {
                 input
@@ -1868,7 +1886,7 @@ pub const TARGETS: [SeedTarget; 42] = [
                 count,
             )
         },
-        inspect_ring_disrupter,
+        inspect_ring_disrupter::<false>,
         |data| {
             run(
                 data,
@@ -1903,7 +1921,7 @@ pub const TARGETS: [SeedTarget; 42] = [
         DISRUPTER_PREFIX,
         DISRUPTER_AXES,
         |count| disrupter_seeds("exp_marshal_e2e_standard_inline_cert_mock_disrupter", count),
-        inspect_disrupter,
+        inspect_disrupter::<false>,
         |data| {
             run(
                 data,
@@ -1972,6 +1990,251 @@ pub const TARGETS: [SeedTarget; 42] = [
     ),
 ];
 
+/// One row of the covering array of the Marshal mode space
+/// ([`reach_audit::MARSHAL_MODES`]) and its framed seed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoveringSeed {
+    /// The target that runs the seed: the row's variant's target of its fault
+    /// family.
+    pub target: &'static str,
+    /// The row: one value of each axis.
+    pub values: Vec<&'static AxisValue>,
+    pub data: Vec<u8>,
+}
+
+/// The rows of the covering array: the 2-wise covering rows of
+/// [`reach_audit::MARSHAL_MODES`] ([`reach::JointProfile::covering_rows`]),
+/// so every valid cell has a row of its class.
+pub fn covering_rows() -> Vec<Vec<&'static AxisValue>> {
+    reach_audit::MARSHAL_MODES.covering_rows()
+}
+
+/// Whether `row` takes `value`.
+fn takes(row: &[&AxisValue], value: &AxisValue) -> bool {
+    row.iter().any(|taken| taken.name == value.name)
+}
+
+/// The kind of framed input a covering target decodes.
+#[derive(Clone, Copy)]
+enum CoveringKind {
+    /// The disrupter extension and the tape.
+    Plain,
+    /// The disrupter extension, the canonical slot of a crash, clog or slow
+    /// plan, and the tape.
+    Plan(fn(&[u8; PLAN_SLOT_BYTES]) -> [u8; PLAN_SLOT_BYTES]),
+    /// The disrupter extension, a compound slot and the tape.
+    Compound,
+    /// The epoch and disrupter extensions, a compound slot and the tape.
+    MultiEpoch,
+}
+
+/// The canonical slot of the plan extension `P` drawn from `raw`.
+fn canonical<P: MarshalPlanExt>(raw: &[u8; PLAN_SLOT_BYTES]) -> [u8; PLAN_SLOT_BYTES] {
+    let mut out = [0u8; PLAN_SLOT_BYTES];
+    P::decode_slot(raw).encode_slot(&mut out);
+    out
+}
+
+/// The target of `row` and the kind of input it decodes: the target of the
+/// row's variant that runs its fault family. A compound extra runs on the
+/// variant's compound target, and so do the clogs of the inline marshal and
+/// the slow links of the coding marshal, which no other target runs.
+fn covering_target(row: &[&AxisValue]) -> (&'static str, CoveringKind) {
+    use reach_audit::{
+        CHANNEL_CUT, CLOG, CODING, CONGESTION, CRASH, HETERO, INLINE, MULTI_EPOCH, SLOW, STORAGE_IO,
+    };
+    let extra = [CONGESTION, HETERO, CHANNEL_CUT]
+        .iter()
+        .any(|value| takes(row, value));
+    let crash = takes(row, &CRASH) || takes(row, &STORAGE_IO);
+    let clog = takes(row, &CLOG);
+    let slow = takes(row, &SLOW);
+    let crashed = CoveringKind::Plan(canonical::<MarshalCrashExt>);
+    let clogged = CoveringKind::Plan(canonical::<MarshalClogExt>);
+    let slowed = CoveringKind::Plan(canonical::<MarshalSlowExt>);
+    if takes(row, &CODING) {
+        if extra || slow {
+            (
+                "exp_marshal_e2e_coding_cert_mock_compound",
+                CoveringKind::Compound,
+            )
+        } else if crash {
+            ("exp_marshal_e2e_coding_cert_mock_disrupter_crash", crashed)
+        } else if clog {
+            ("exp_marshal_e2e_coding_cert_mock_disrupter_clog", clogged)
+        } else {
+            (
+                "exp_marshal_e2e_coding_cert_mock_disrupter",
+                CoveringKind::Plain,
+            )
+        }
+    } else if takes(row, &INLINE) {
+        if extra || clog {
+            (
+                "exp_marshal_e2e_standard_inline_cert_mock_disrupter_ring_compound",
+                CoveringKind::Compound,
+            )
+        } else if crash {
+            (
+                "exp_marshal_e2e_standard_inline_cert_mock_disrupter_crash",
+                crashed,
+            )
+        } else if slow {
+            (
+                "exp_marshal_e2e_standard_inline_cert_mock_disrupter_slow",
+                slowed,
+            )
+        } else {
+            (
+                "exp_marshal_e2e_standard_inline_cert_mock_disrupter",
+                CoveringKind::Plain,
+            )
+        }
+    } else if takes(row, &MULTI_EPOCH) {
+        (
+            "exp_marshal_e2e_standard_deferred_cert_mock_multi_epoch",
+            CoveringKind::MultiEpoch,
+        )
+    } else if extra {
+        (
+            "exp_marshal_e2e_standard_deferred_cert_mock_compound",
+            CoveringKind::Compound,
+        )
+    } else if crash {
+        (
+            "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_crash",
+            crashed,
+        )
+    } else if clog {
+        (
+            "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_clog",
+            clogged,
+        )
+    } else if slow {
+        (
+            "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_slow",
+            slowed,
+        )
+    } else {
+        (
+            "exp_marshal_e2e_standard_deferred_cert_mock_disrupter",
+            CoveringKind::Plain,
+        )
+    }
+}
+
+/// The disrupter extension of `row`: a connected network, a static partition
+/// or degraded links, its application, two-view or single-view terms without
+/// a lookahead, its handoff, three containers and the any-scope strategy.
+fn covering_disrupter(row: &[&AxisValue]) -> MarshalDisrupterExt {
+    MarshalDisrupterExt {
+        part_band: if takes(row, &reach_audit::STATIC_PARTITION) {
+            4
+        } else {
+            0
+        },
+        degraded_draw: if takes(row, &reach_audit::DEGRADED) {
+            7
+        } else {
+            0
+        },
+        term: u8::from(takes(row, &reach_audit::TERM_MULTI)),
+        containers: 2,
+        application: u8::from(takes(row, &reach_audit::FAULTY)),
+        handoff: if takes(row, &reach_audit::HANDOFF_STAGE) {
+            128
+        } else if takes(row, &reach_audit::HANDOFF_VOTE) {
+            255
+        } else {
+            0
+        },
+        ..MarshalDisrupterExt::default()
+    }
+}
+
+/// The most candidates [`covering_seed`] tries for one row.
+const MAX_COVERING_CANDIDATES: usize = 4096;
+
+/// Whether the decode-time labels `counts` take exactly the values of `row`,
+/// one on each axis of the Marshal mode space.
+fn takes_row(counts: &std::collections::BTreeMap<&'static str, u64>, row: &[&AxisValue]) -> bool {
+    let reached = |label: &str| counts.get(label).is_some_and(|hits| *hits > 0);
+    reach_audit::MARSHAL_MODES.axes.iter().all(|axis| {
+        let mut held = axis.values.iter().filter(|value| value.holds(reached));
+        matches!(
+            (held.next(), held.next()),
+            (Some(value), None) if takes(row, value)
+        )
+    })
+}
+
+/// The seed of row `row_index` of `rows`, `row`, on its target: the row's
+/// extensions (with the epoch knobs of a single run that keeps its epochs on
+/// the multi-epoch target), then a keyed plan slot on a slotted target, then
+/// a keyed tape. The fault plans the slot and the tape draw decide which
+/// family a run takes, so the seed is the first keyed candidate whose
+/// decode-time labels take exactly the row's values.
+///
+/// # Panics
+///
+/// Panics if none of `MAX_COVERING_CANDIDATES` candidates takes the row.
+pub fn covering_seed(row_index: usize, rows: usize, row: Vec<&'static AxisValue>) -> CoveringSeed {
+    let (target, kind) = covering_target(&row);
+    let audited = reach_audit::TARGETS
+        .iter()
+        .find(|audited| audited.profile.target == target)
+        .expect("a profiled target");
+    let disrupter = covering_disrupter(&row);
+    let extensions = match kind {
+        CoveringKind::MultiEpoch => {
+            let mut out = vec![0u8; MarshalFramed::<MultiEpochConfig>::PREFIX_LEN];
+            (MarshalMultiEpochExt::default(), disrupter).encode_into(&mut out);
+            out
+        }
+        _ => {
+            let mut out = vec![0u8; DISRUPTER_PREFIX];
+            (disrupter,).encode_into(&mut out);
+            out
+        }
+    };
+    for candidate in 0..MAX_COVERING_CANDIDATES {
+        let key = format!("{target}/covering/{row_index}/{candidate}");
+        let raw: [u8; PLAN_SLOT_BYTES] = SeedRng::new(&key, 0)
+            .bytes(PLAN_SLOT_BYTES)
+            .try_into()
+            .expect("a slot");
+        let mut data = extensions.clone();
+        match kind {
+            CoveringKind::Plain => {}
+            CoveringKind::Plan(canonical) => data.extend_from_slice(&canonical(&raw)),
+            CoveringKind::Compound | CoveringKind::MultiEpoch => {
+                data.extend_from_slice(&canonical::<MarshalCompoundExt>(&raw));
+            }
+        }
+        let prefix = data.len();
+        data.extend(framed_tape(&key, prefix, row_index, rows));
+        let (counts, _) = reach::audit::run_one(audited, reach::audit::Mode::Decode, &data);
+        if takes_row(&counts, &row) {
+            return CoveringSeed {
+                target,
+                values: row,
+                data,
+            };
+        }
+    }
+    panic!("no candidate of {target} takes covering row {row_index}");
+}
+
+/// The seeds of every row of [`covering_rows`], in row order.
+pub fn covering_seeds() -> Vec<CoveringSeed> {
+    let rows = covering_rows();
+    let count = rows.len();
+    rows.into_iter()
+        .enumerate()
+        .map(|(index, row)| covering_seed(index, count, row))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{super::reach_audit, *};
@@ -1981,7 +2244,7 @@ mod tests {
             BATCH_COUNTS, DEFAULT_COUNT, MAX_COUNT, Verify, check_batch, fuzz_target_names,
         },
     };
-    use std::path::PathBuf;
+    use std::{collections::BTreeMap, path::PathBuf};
 
     fn target(name: &str) -> &'static SeedTarget {
         TARGETS
@@ -2141,6 +2404,238 @@ mod tests {
                 "{name}: {}",
                 report.format_text(profiled.profile.decode_required)
             );
+        }
+    }
+
+    /// The decode-mode labels of `seed` on `profiled` that its execute-mode
+    /// run does not record.
+    fn dropped_labels(profiled: &audit::Target, seed: &[u8]) -> Vec<&'static str> {
+        let (decoded, _) = audit::run_one(profiled, audit::Mode::Decode, seed);
+        let (executed, _) = audit::run_one(profiled, audit::Mode::Execute, seed);
+        assert!(
+            executed.contains_key(reach::labels::oracle::SAFETY_MEASURED),
+            "{}: {executed:?}",
+            profiled.profile.target
+        );
+        decoded
+            .keys()
+            .copied()
+            .filter(|label| !executed.contains_key(label))
+            .collect()
+    }
+
+    /// Every decoder records what its runner records before the run: on the
+    /// first seed of each profiled target, every decode-mode label is an
+    /// execute-mode label too, and the run measured safety. No label is
+    /// dropped. Planted control: a decoder that records one label its runner
+    /// does not drops exactly that label.
+    #[test]
+    fn every_decoder_records_what_its_runner_records() {
+        const PLANTED: &str = "planted_decode_only_label";
+        for profiled in &reach_audit::TARGETS {
+            let name = profiled.profile.target;
+            let seed = &(target(name).generate)(DEFAULT_COUNT)[0];
+            assert_eq!(dropped_labels(profiled, seed), Vec::<&str>::new(), "{name}");
+        }
+        let planted = audit::Target {
+            decode: |data| {
+                (reach_audit::TARGETS[0].decode)(data);
+                reach::record(PLANTED);
+            },
+            ..reach_audit::TARGETS[0]
+        };
+        let seed = &(target(planted.profile.target).generate)(DEFAULT_COUNT)[0];
+        assert_eq!(dropped_labels(&planted, seed), vec![PLANTED]);
+    }
+
+    /// The reach and Byzantine counts of one run of a covering seed.
+    type Counts = (BTreeMap<&'static str, u64>, BTreeMap<&'static str, u64>);
+
+    /// The reach audit target of `seed`.
+    fn audit_target(seed: &CoveringSeed) -> &'static audit::Target {
+        reach_audit::TARGETS
+            .iter()
+            .find(|target| target.profile.target == seed.target)
+            .expect("a profiled target")
+    }
+
+    /// The joint witnesses of the runs `runs` of the covering seeds.
+    fn witnesses(runs: &[Counts]) -> reach::CampaignReport {
+        let mut report = reach::CampaignReport::with_joint("covering", &reach_audit::MARSHAL_MODES);
+        for (counts, byzantine) in runs {
+            report.record_run(0, None, counts, byzantine);
+        }
+        report
+    }
+
+    /// The valid cells of the Marshal mode space, as the names of their values.
+    fn valid_cells() -> BTreeSet<Vec<&'static str>> {
+        reach::JointWitnesses::new(&reach_audit::MARSHAL_MODES)
+            .cells()
+            .into_iter()
+            .filter(|cell| cell.excluded.is_none())
+            .map(|cell| cell.values)
+            .collect()
+    }
+
+    /// Each covering seed decodes, through its target's decoder, to a run
+    /// that takes exactly the values of its row, one on each axis of the
+    /// Marshal mode space. The seeds are the same on every call.
+    #[test]
+    fn every_marshal_covering_seed_decodes_to_its_row() {
+        let seeds = covering_seeds();
+        assert_eq!(seeds, covering_seeds());
+        for seed in &seeds {
+            let (counts, _) = audit::run_one(audit_target(seed), audit::Mode::Decode, &seed.data);
+            let reached = |label: &str| counts.get(label).is_some_and(|hits| *hits > 0);
+            for axis in reach_audit::MARSHAL_MODES.axes {
+                let held: Vec<&str> = axis
+                    .values
+                    .iter()
+                    .filter(|value| value.holds(reached))
+                    .map(|value| value.name)
+                    .collect();
+                let expected: Vec<&str> = seed
+                    .values
+                    .iter()
+                    .filter(|value| axis.values.contains(value))
+                    .map(|value| value.name)
+                    .collect();
+                assert_eq!(held, expected, "{}: {}", seed.target, axis.name);
+            }
+        }
+    }
+
+    /// A decode audit of the covering seeds reaches every valid cell of the
+    /// Marshal mode space and witnesses none: a decoded run reaches no oracle.
+    #[test]
+    fn a_decode_audit_of_the_marshal_covering_seeds_witnesses_no_cell() {
+        let runs: Vec<Counts> = covering_seeds()
+            .iter()
+            .map(|seed| audit::run_one(audit_target(seed), audit::Mode::Decode, &seed.data))
+            .collect();
+        let missing = witnesses(&runs).missing_pairs().expect("a joint report");
+        assert!(
+            missing
+                .iter()
+                .all(|cell| cell.gap == reach::Gap::DecodedOnly),
+            "{missing:?}"
+        );
+        let missing: BTreeSet<Vec<&str>> = missing.into_iter().map(|cell| cell.values).collect();
+        assert_eq!(missing, valid_cells());
+    }
+
+    /// Every covering seed runs through its target's entry, and each valid
+    /// cell of the Marshal mode space has a run that took it and reached its
+    /// oracle: the end-of-run safety checks and the liveness verdict of its
+    /// class. The report prints the pair matrix.
+    ///
+    /// Planted controls on a liveness-checked row and a safety-only row, each
+    /// witnessing cells of its class no other row witnesses: without the
+    /// row's run the audit names exactly those cells, not reached, or
+    /// unwitnessed when a row of the other class takes one; with the row's
+    /// liveness verdict swapped for the other class's, or its safety label
+    /// suppressed, it names exactly those cells as unwitnessed.
+    #[test]
+    fn every_valid_marshal_cell_has_an_oracle_witness() {
+        use reach::{
+            Gap,
+            labels::oracle::{LIVENESS_CHECKED, LIVENESS_SAFETY_ONLY, SAFETY_MEASURED},
+        };
+        let seeds = covering_seeds();
+        let runs: Vec<Counts> = seeds
+            .iter()
+            .map(|seed| audit::run_one(audit_target(seed), audit::Mode::Execute, &seed.data))
+            .collect();
+        let report = witnesses(&runs);
+        let joint = report.joint.as_ref().expect("a joint report");
+        println!("{} covering rows\n{}", seeds.len(), joint.format_text());
+        assert_eq!(report.missing_pairs(), Some(Vec::new()));
+
+        let safety_only = |row: &[&AxisValue]| row.iter().any(|value| value.safety_only);
+        let pairs = |row: &[&'static AxisValue]| -> Vec<Vec<&'static str>> {
+            let mut pairs = Vec::new();
+            for (a, first) in row.iter().enumerate() {
+                for second in &row[a + 1..] {
+                    pairs.push(vec![first.name, second.name]);
+                }
+            }
+            pairs
+        };
+        let takes_cell = |row: &[&AxisValue], cell: &[&str]| {
+            cell.iter()
+                .all(|name| row.iter().any(|value| value.name == *name))
+        };
+        let safety_only_cell = |cell: &[&str]| cell.contains(&reach_audit::FAULTY.name);
+        // The cells row `row` witnesses and no other row does, and their gaps
+        // without the row's run. A row witnesses the cells it takes whose
+        // class (safety-only or liveness-checked) is its own.
+        let alone = |row: usize| -> Vec<(Vec<&'static str>, Gap)> {
+            let class = safety_only(&seeds[row].values);
+            pairs(&seeds[row].values)
+                .into_iter()
+                .filter(|cell| valid_cells().contains(cell) && safety_only_cell(cell) == class)
+                .filter_map(|cell| {
+                    let mut witnessed = false;
+                    let mut reached = false;
+                    for (other, seed) in seeds.iter().enumerate() {
+                        if other != row && takes_cell(&seed.values, &cell) {
+                            reached = true;
+                            witnessed |= safety_only(&seed.values) == class;
+                        }
+                    }
+                    let gap = if reached {
+                        Gap::Unwitnessed
+                    } else {
+                        Gap::NotReached
+                    };
+                    (!witnessed).then_some((cell, gap))
+                })
+                .collect()
+        };
+        let missing = |runs: &[Counts]| -> BTreeMap<Vec<&'static str>, Gap> {
+            witnesses(runs)
+                .missing_pairs()
+                .expect("a joint report")
+                .into_iter()
+                .map(|cell| (cell.values, cell.gap))
+                .collect()
+        };
+        for class in [false, true] {
+            let row = (0..seeds.len())
+                .find(|row| safety_only(&seeds[*row].values) == class && !alone(*row).is_empty())
+                .expect("a row that takes a cell alone in its class");
+            let cells = alone(row);
+            let without: Vec<Counts> = runs
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != row)
+                .map(|(_, run)| run.clone())
+                .collect();
+            assert_eq!(
+                missing(&without),
+                cells.iter().cloned().collect(),
+                "row {row}"
+            );
+            let unwitnessed: BTreeMap<_, _> = cells
+                .iter()
+                .map(|(cell, _)| (cell.clone(), Gap::Unwitnessed))
+                .collect();
+            let (verdict, other) = if class {
+                (LIVENESS_SAFETY_ONLY, LIVENESS_CHECKED)
+            } else {
+                (LIVENESS_CHECKED, LIVENESS_SAFETY_ONLY)
+            };
+            let mut swapped = runs.clone();
+            assert!(swapped[row].0.remove(verdict).is_some(), "row {row}");
+            swapped[row].0.insert(other, 1);
+            assert_eq!(missing(&swapped), unwitnessed, "row {row}");
+            let mut unsafe_run = runs.clone();
+            assert!(
+                unsafe_run[row].0.remove(SAFETY_MEASURED).is_some(),
+                "row {row}"
+            );
+            assert_eq!(missing(&unsafe_run), unwitnessed, "row {row}");
         }
     }
 

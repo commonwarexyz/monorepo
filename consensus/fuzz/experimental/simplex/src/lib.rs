@@ -308,7 +308,7 @@ pub(crate) fn slow_pair(input: &FuzzInput, trusted: bool) -> bool {
 /// for the threshold VRF's `Random`), so consensus never pipelines its
 /// handoffs; cyclic otherwise, as every scheduled elector of these harnesses
 /// is a round robin.
-fn elector_kind<P: simplex::Simplex>() -> ElectorKind {
+pub(crate) fn elector_kind<P: simplex::Simplex>() -> ElectorKind {
     let early = <<<P::Elector as ElectorConfig<P::Scheme>>::Elector as Elector<P::Scheme>>::Mode as ElectorMode>::early::<()>();
     if early.is_some() {
         ElectorKind::Cyclic
@@ -5786,12 +5786,19 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
 /// its own: Kill and Reload crash the validator's host behind a crash barrier
 /// that cuts its traffic in the simulated network, the runtime keeps all, part
 /// or none of each write the crash finds unsynced under a torn plan drawn per
-/// crash, and Start and Reload restart the host on that storage. The schedule
-/// and every check are those of [`Chaos`]. See `chaos::hosts`.
+/// crash, and Start and Reload restart the host on that storage. The input,
+/// the schedule, every fault the input arms and every check are those of
+/// [`Chaos`]. See `chaos::hosts`.
 pub fn fuzz_chaos_hosts<P: simplex::Simplex>(input: FuzzInput) {
     let _reach = reach::RunLog::start();
     install_chaos_panic_hook();
     let raw_bytes = input.raw_bytes.clone();
+    let knobs = input.knobs;
+    let congestion = input.congestion;
+    let hetero = input.hetero;
+    let channel_cut = input.channel_cut;
+    let storage_io = input.storage_io;
+    let fault_profile = input.fault_profile;
     // Test binaries run chaos episodes on parallel threads, and each writes
     // the process-global chaos log until the drain below.
     #[cfg(test)]
@@ -5802,7 +5809,9 @@ pub fn fuzz_chaos_hosts<P: simplex::Simplex>(input: FuzzInput) {
             let _ = chaos::log::take();
         }
         Err(payload) => {
-            eprintln!("Panicked with raw_bytes: {:?}", raw_bytes);
+            eprintln!(
+                "Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {hetero} {channel_cut} {storage_io} {fault_profile}"
+            );
             panic::resume_unwind(payload);
         }
     }

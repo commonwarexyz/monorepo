@@ -67,7 +67,7 @@ pub enum ProfileRunner {
     Standard,
     /// The seven-node audited runner.
     N7Audit,
-    /// The Chaos episode in one runtime.
+    /// The Chaos episode, in one runtime or on hosts.
     Chaos,
 }
 
