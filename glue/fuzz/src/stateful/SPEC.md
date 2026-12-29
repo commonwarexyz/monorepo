@@ -926,27 +926,32 @@ byte 6.
      it held, each at the same offset with the same bytes, so only appended records and pruned
      oldest sections differ. The victim then restarts without faults, and no panic of that
      incarnation is excused.
-   - **Bit flip.** At the victim's crash at the event, one bit of a non-final page of one of its
-     closed blobs flips, so recovery cannot take it for a torn tail. The flip slices a blob in
-     the pages its partition is opened with: 128 data bytes in the database's partitions, 1024 in
-     the voter journal and marshal's archive keys. Marshal's archive values are framed blobs
-     without pages, sliced at the same 1036-byte stride with the last stride excluded. A closed
-     blob of every adapter's operation log (its witness journal in a compact adapter) spans more
-     than one page and can flip. A metadata partition's blobs are unpaged, each a whole copy of
-     its store under one checksum a read falls back from to the other copy, and never flip.
-     After a flip in the voter
-     journal, the journal's replay MUST fail, or return the records it held before the flip in
-     their order, with every other section unchanged and the flipped section a prefix of what it
-     held; the victim stays down for the rest of the run. After any other flip the victim
+   - **Bit flip.** At the victim's crash at the event, one bit of one of its non-empty closed
+     blobs flips. The flip draws a kind of blob first, among the kinds the victim holds (a blob
+     of more than one page, a blob of one page or less, a metadata copy), then a blob of that
+     kind. The flip slices a blob in the pages its partition is opened with: 128 data
+     bytes in the database's partitions, 1024 in the voter journal and marshal's archive keys.
+     Marshal's archive values are framed blobs without pages, sliced at the same 1036-byte
+     stride. In a blob of more than one page the flip lands in a non-final page, so recovery
+     cannot take it for a torn tail; a closed blob of every adapter's operation log (its witness
+     journal in a compact adapter) spans more than one page. In a blob of one page or less it
+     lands in any byte, and recovery currently can truncate that page as a torn tail. A metadata
+     partition's blobs are unpaged, each a whole copy of its store under one checksum: the flip
+     lands in any byte of one copy, and the store's open falls back to the other copy, which
+     may be one sync older or empty (I13 exempts the victim's next start from its lower
+     bounds), or fails when both copies fail validation. After a flip in
+     the voter journal, the journal's replay MUST fail, or return the records it held before the
+     flip in their order, with every other section unchanged and the flipped section a prefix of
+     what it held; the victim stays down for the rest of the run. After any other flip the victim
      restarts, and from then to the end of the run a panic of any of its tasks is accepted when
      its message holds a corruption error (a journal's checksum mismatch or corruption, a failed
      page checksum, an archive record that fails its check, a variable journal whose offsets and
-     data disagree, a database or Merkle structure that fails a consistency check, or a database
-     that recovers to another target than the one it synced) or equals a fixed stop message that
-     drops one (an epoch-cache archive that fails to initialize); a victim that stops on one
-     stays down. A victim down after a flip is outside R12's bound of
-     one identity down at a time: the schedule's restarts of the other identities go on. On a run
-     with a flip, I16 watches the other three nodes (R8).
+     data disagree, a database or Merkle structure that fails a consistency check, a database
+     that recovers to another target than the one it synced, or a metadata store whose two
+     copies both fail validation) or equals a fixed stop message that drops one (an epoch-cache
+     archive that fails to initialize); a victim that stops on one stays down. A victim down
+     after a flip is outside R12's bound of one identity down at a time: the schedule's restarts
+     of the other identities go on. On a run with a flip, I16 watches the other three nodes (R8).
 
    A panic outside the victim, a victim panic before any delivered failure or flip, a victim
    panic outside a poll that received a failure (such as a failed assertion) whose message
@@ -1413,7 +1418,11 @@ liveness-safe engine settings), over all four correct nodes.
   start, and 0; the marshal processed height and the sync height MUST be at most `max_inflight`.
   The first delivery after the start MUST be at least `marshal_durable + 1`, or 0 when
   `marshal_durable` is absent, and at most `max_inflight + 1`, or 0 when there is no
-  `max_inflight`.
+  `max_inflight`. The single start that immediately follows a bit flip in one of the node's
+  metadata copies (§7.2), whose open may recover the other copy, one sync older, or an empty
+  store, is exempt from the two lower bounds and from the first delivery's lower bound, which
+  is then 0; every upper bound still binds it, and the node's next start takes its lower bounds
+  from what that start recovered and what its incarnation was delivered.
 - **I14 — Applied-state fold.** The keyed workload of `any` and `current` writes, at height `k`:
   the counter key with the counter's value plus the transition's bump; the height key of `k`
   with `k`; at height 1, every one of four account keys with a fixed opening balance, and above
@@ -1965,7 +1974,9 @@ reference implementation and may change without amending this document.
   carries a delivered failure's exact error nor, after a flip, holds a corruption error or equals a
   fixed stop message that drops one, and an end of any other engine fail the run,
   because a storage failure is fatal and never a miss. A bit flip lands only between a crash and a restart, in a
-  non-final page of a closed blob, so recovery may not truncate it. After a flip in the voter
+  closed blob: in a non-final page of a blob of more than one page, where recovery may not truncate
+  it, or in any byte of a blob of one page or less or of a metadata copy, where recovery
+  currently can truncate that page or fall back to the other copy. After a flip in the voter
   journal, the journal's replay MUST fail, or return the records it held before the flip in their
   order, with every other section unchanged and the flipped section a prefix of what it held; the
   victim stays down for the rest of the run. A plan that fails a restart MUST crash the faulty

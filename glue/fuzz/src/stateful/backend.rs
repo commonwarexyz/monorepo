@@ -3170,7 +3170,8 @@ mod tests {
     /// For every adapter, the live flip selector over an engine's partitions
     /// and page sizes ([`stack::partitions`]) offers at least one closed blob
     /// of the adapter's operation log of two or more physical pages of
-    /// [`QMDB_PAGE_SIZE`]. Under [`PAGE_SIZE`], it offers none.
+    /// [`QMDB_PAGE_SIZE`] as a multi-page blob. Under [`PAGE_SIZE`], it offers
+    /// none as one.
     #[test]
     fn every_adapter_offers_an_operation_log_blob_to_a_flip() {
         deterministic::Runner::default().start(|context| async move {
@@ -3189,7 +3190,7 @@ mod tests {
                 let candidates = storage_io::flip_candidates(context, &partitions).await;
                 assert!(
                     candidates.iter().any(|candidate| candidate.partition == log
-                        && candidate.physical == physical
+                        && candidate.kind == storage_io::CandidateKind::MultiPage { physical }
                         && candidate.len >= 2 * physical),
                     "{}: {candidates:?}",
                     B::NAME
@@ -3203,9 +3204,8 @@ mod tests {
                     .collect();
                 let candidates = storage_io::flip_candidates(context, &engine_sized).await;
                 assert!(
-                    candidates
-                        .iter()
-                        .all(|candidate| candidate.partition != log),
+                    candidates.iter().all(|candidate| candidate.partition != log
+                        || candidate.kind == storage_io::CandidateKind::SinglePage),
                     "{}: {candidates:?}",
                     B::NAME
                 );
