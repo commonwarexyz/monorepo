@@ -485,9 +485,10 @@ produces, and on whether a block verifies.
      the messages in flight and replaces any class or spell link;
   3. it releases every clog, paced, so a held message is delivered in arrival order;
   4. under `HealMode::Progress`, it waits for every message sent before GST to cross its link
-     (the longest latency of the slowest link before the heal) and for every node to read what the
-     network delivered to it (`clog::drain`), within `CLOG_DRAIN_BOUND` (10 s). A node that has
-     not read it by then fails the run with `I16 violated: glue: blind after GST`, because no
+     (the longest latency of the slowest link before the heal) and for every node held to I16 to
+     read what the network delivered to it (`clog::drain`), within `CLOG_DRAIN_BOUND` (10 s); on
+     `restarts_db_clog` a storage fault victim left out of I16 (R8) is not waited for. A node that
+     has not read it by then fails the run with `I16 violated: glue: blind after GST`, because no
      fresh baseline can be read: the run skips the heal barrier and the post-GST wait, runs its
      end-of-run safety checks (I15, I17, and I1-I14 as they apply), and raises that failure only
      after them, so a safety violation fails with its own invariant ID first.

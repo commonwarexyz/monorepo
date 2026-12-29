@@ -997,6 +997,7 @@ async fn run(
             &context,
             &cluster.oracle,
             &cluster.participants,
+            &cluster.participants,
             &runner::LINK,
             mode,
         )
