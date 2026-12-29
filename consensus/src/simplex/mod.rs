@@ -1054,7 +1054,7 @@ mod tests {
                     standard as bls12381_threshold_std,
                     vrf::{self as bls12381_threshold_vrf, Seedable},
                 },
-                ed25519, faest, fn_dsa, ml_dsa, secp256r1, slh_dsa, wots_c,
+                ed25519, faest, fn_dsa, ml_dsa, quasi, secp256r1, slh_dsa, wots_c,
             },
             types::{
                 Certificate, Finalization as TFinalization, Finalize as TFinalize,
@@ -1075,7 +1075,9 @@ mod tests {
     use commonware_cryptography_faest::FaestEm128f;
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
-    use commonware_cryptography_quasi::{QuasiBlake3Q16, TreeLayout as QuasiTreeLayout};
+    use commonware_cryptography_quasi::{
+        QuasiBlake3Q16, TreeLayout as QuasiTreeLayout, sugar::SugarBlake3S2W1024Compact,
+    };
     use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
     use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16, WotsCBlake3W512};
     use commonware_macros::{select, test_group, test_traced};
@@ -1857,6 +1859,63 @@ mod tests {
             },
             RoundRobin::default(),
         );
+    }
+
+    /// Checks that an online committee reaches consensus using pure slot-major Salted Sugar-QUASI
+    /// notarizations, Deterministic QUASI finalizations/nullifications, and transitions cleanly
+    /// to fallback beyond the 32-view one-time horizon.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_online_quasi() {
+        all_online::<_, _, RoundRobin, _>(
+            |ctx, ns, n| {
+                quasi::fixture::<
+                    SugarBlake3S2W1024Compact,
+                    QuasiTreeLayout<32, 0>,
+                    QuasiBlake3Q16,
+                    QuasiTreeLayout<64, 0>,
+                    PrivateKey,
+                    _,
+                >(ctx, ns, Epoch::new(333), n)
+            },
+            RoundRobin::default(),
+            |_| Sequential,
+        );
+    }
+
+    /// Checks view timeouts, nullifications and continued progress under Salted Sugar-QUASI + QUASI.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_one_offline_quasi() {
+        one_offline::<_, _, RoundRobin>(
+            |ctx, ns, n| {
+                quasi::fixture::<
+                    SugarBlake3S2W1024Compact,
+                    QuasiTreeLayout<32, 0>,
+                    QuasiBlake3Q16,
+                    QuasiTreeLayout<64, 0>,
+                    PrivateKey,
+                    _,
+                >(ctx, ns, Epoch::new(333), n)
+            },
+            RoundRobin::default(),
+        );
+    }
+
+    /// Checks dishonest leader rejection and fallback safety under Salted Sugar-QUASI + QUASI.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_dishonest_leader_quasi() {
+        dishonest_leader_certification_rejected(|ctx, ns, n| {
+            quasi::fixture::<
+                SugarBlake3S2W1024Compact,
+                QuasiTreeLayout<32, 0>,
+                QuasiBlake3Q16,
+                QuasiTreeLayout<64, 0>,
+                PrivateKey,
+                _,
+            >(ctx, ns, Epoch::new(333), n)
+        });
     }
 
     #[test_group("slow")]
