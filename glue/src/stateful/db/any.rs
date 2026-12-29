@@ -198,7 +198,7 @@ where
             let guard = db.read().await?;
             staged.merkleize(slots, unstaged, &guard).await?
         };
-        Ok(Merkleized { inner, db })
+        Ok(Merkleized::new(inner, db))
     }
 }
 
@@ -236,7 +236,7 @@ where
             let guard = db.read().await?;
             staged.merkleize(slots, unstaged, &guard).await?
         };
-        Ok(Merkleized { inner, db })
+        Ok(Merkleized::new(inner, db))
     }
 }
 
