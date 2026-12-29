@@ -29,6 +29,14 @@ then restart the crashed host.
 The runtime now always uses `pin-project`. Remove `pin-project` from any
 explicit list of `commonware-runtime` features. The `external` feature is unchanged.
 
+### Parallel jobs
+
+A panic escaping `Strategy::spawn` or `Strategy::try_spawn` aborts the process,
+even for inline jobs, dropped result futures and deterministic World tests.
+Return a `Result` for recoverable errors. In unwind builds, catch isolated
+failures inside the job. Scoped operations such as `join` can still propagate
+a panic to the caller once all borrowed work has finished.
+
 ## v2026.12.0
 
 <details>

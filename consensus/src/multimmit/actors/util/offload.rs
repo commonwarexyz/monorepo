@@ -1,4 +1,4 @@
-//! Offloads CPU-bound work to a strategy's worker pool and catches worker panics.
+//! Offloads CPU-bound work to a strategy and reports submission or polling failures.
 
 use commonware_parallel::Strategy;
 use commonware_runtime::{
@@ -13,7 +13,7 @@ use std::{
 };
 use tracing::{Instrument as _, Span};
 
-/// Offloaded work panicked while it was submitted or while it ran.
+/// Submission or polling of the result future panicked.
 #[derive(Debug)]
 pub(crate) struct WorkerPanicked;
 
@@ -32,7 +32,8 @@ pub(crate) struct Timing {
 /// Submission happens before this returns, so an inline strategy runs `op` immediately. Call it
 /// from an `async` block to defer submission until the future is first polled. `op` runs inside
 /// `span`, and the returned future is instrumented with `span` and hands it back. In unwind
-/// builds, a panic during submission or inside `op` resolves to [`WorkerPanicked`].
+/// builds, an unwind from submission or polling resolves to [`WorkerPanicked`].
+/// A panic escaping `op` itself aborts inside the strategy.
 pub(crate) fn offload<S, T, O>(
     strategy: S,
     weight: usize,
@@ -235,22 +236,6 @@ mod tests {
                 .expect("worker must complete");
             service.await.expect("async service must complete");
             observer.join().expect("observer must complete");
-        });
-    }
-
-    // The tokio runner lets the rayon cases panic on their own threads. The deterministic runtime
-    // would report a stall while its only task waits on a rayon thread.
-    #[rstest::rstest]
-    #[case(Sequential)]
-    #[case(Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::MIN)).unwrap())]
-    #[case(Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::new(2).unwrap())).unwrap())]
-    fn worker_panic_is_reconciled(#[case] strategy: impl Strategy) {
-        tokio::Runner::default().start(|_| async move {
-            let (_, outcome) = offload(strategy, 1, Span::none(), |_| -> () {
-                panic!("worker panic")
-            })
-            .await;
-            assert!(matches!(outcome, Err(WorkerPanicked)));
         });
     }
 }

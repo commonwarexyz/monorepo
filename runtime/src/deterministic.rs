@@ -9,6 +9,8 @@
 //! a controller or task poll to the test harness. A stall or timeout also fails the test.
 //! Use [World::expect_panic] to let one host crash while its peers keep running.
 //! Panics escaping a synchronous factory, cancellation or teardown still abort.
+//! The same applies to [spawned strategy jobs](commonware_parallel::Strategy::spawn),
+//! even when the job runs inline during a watched poll.
 //!
 //! # Hosts
 //!
@@ -990,7 +992,8 @@ impl Runner {
     /// The test runs as the controller with a context for the loopback host.
     /// As in [Self::orchestrate], sockets bind to that host or a wildcard address,
     /// and teardown revokes the host before cancelling its tasks. Use
-    /// [crate::Runner::start] to exercise process aborts.
+    /// [crate::Runner::start] to exercise process aborts. A panic escaping a
+    /// [strategy job](commonware_parallel::Strategy::spawn) still aborts the process.
     pub fn test<F, Fut>(self, f: F) -> Fut::Output
     where
         F: FnOnce(Context) -> Fut,

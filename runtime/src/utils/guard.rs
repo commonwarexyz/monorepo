@@ -114,10 +114,12 @@ pub(crate) fn spawn_blocking<T: Send + 'static>(
 #[cfg(all(test, unix))]
 mod tests {
     use crate::{
-        Clock, Execution, Runner, Spawner, Supervisor as _, deterministic, reschedule, tokio,
+        Clock, Execution, Runner, Spawner, Strategizer as _, Supervisor as _, deterministic,
+        reschedule, tokio,
     };
     use commonware_invariants::assert_aborts;
-    use commonware_utils::channel::oneshot;
+    use commonware_parallel::Strategy as _;
+    use commonware_utils::{NZUsize, channel::oneshot};
     use futures::FutureExt as _;
     use std::{
         future::{Ready, pending, poll_fn},
@@ -396,6 +398,27 @@ mod tests {
     fn deterministic_local_catch() {
         local_catch::<deterministic::Runner>();
         reentry::<deterministic::Runner>();
+    }
+
+    /// A strategy job has its own panic boundary, even inside a World poll.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn strategy_job_panics_abort() {
+        assert_aborts("inline", "inline job failed", || {
+            deterministic::Runner::default().orchestrate(|world| async move {
+                let host = world.host([127, 0, 0, 1].into());
+                let crashed = world.expect_panic(&host, "inline job failed");
+                drop(host.context().spawn(|context| async move {
+                    context
+                        .strategy(NZUsize!(1))
+                        .spawn(1, |_| panic!("inline job failed"))
+                        .await
+                }));
+
+                // Reaching the watch would mean the panic escaped the job.
+                crashed.await.unwrap();
+            });
+        });
     }
 
     #[test]

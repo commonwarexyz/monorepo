@@ -629,62 +629,6 @@ fn closed_ingress_drains_owned_completion_after_cancellation() {
     });
 }
 
-#[derive(Default)]
-struct PanickingHasher;
-
-impl Hasher for PanickingHasher {
-    type Digest = <Sha256 as Hasher>::Digest;
-    fn hash(_: &[&[u8]]) -> Self::Digest {
-        panic!("identification panic")
-    }
-    fn hash_pair(_: &[&[u8]], _: &[&[u8]], _: &impl Strategy) -> (Self::Digest, Self::Digest) {
-        panic!("identification panic")
-    }
-    fn update(&mut self, _: &[u8]) -> &mut Self {
-        panic!("identification panic")
-    }
-    fn finalize(self) -> (Self, Self::Digest) {
-        panic!("identification panic")
-    }
-}
-
-#[test]
-fn ingress_catches_inline_and_offloaded_identification_panics() {
-    for (strategy, pooled) in [(mocks::inline(NonZeroUsize::MIN), false), (rayon(), true)] {
-        deterministic::Runner::default().start(move |context| async move {
-            let committee = Committee::<FnDsa>::builder(40, 6).build();
-            let actor = ingress_actor::<PanickingHasher, _>(
-                context.child("batcher"),
-                &committee,
-                strategy.clone(),
-            );
-            let frame = Envelope::new(
-                committee.config.epoch(),
-                ConsensusMessage::<FnDsa, <Sha256 as Hasher>::Digest>::NoVote(
-                    committee.novote(Participant::new(1), View::new(1)),
-                ),
-            )
-            .encode();
-            let raw = RawReceiver(VecDeque::from([(
-                committee.identities[1].clone(),
-                IoBuf::from(frame),
-            )]));
-            let mut receiver = actor.receiver(raw, Plane::Consensus, actor.strategy.clone());
-            let result = if pooled {
-                // Driving from a pool member lets Rayon execute the job without an external wake.
-                // Only a multi-worker pool can hand off, so the inline strategy is driven directly.
-                futures::executor::block_on(
-                    mocks::Explorer::parallel(&strategy)
-                        .spawn(1, move |_| futures::executor::block_on(receiver.recv())),
-                )
-            } else {
-                futures::executor::block_on(receiver.recv())
-            };
-            assert!(matches!(result, Some(IngressOutcome::Panicked)));
-        });
-    }
-}
-
 fn rayon() -> Rayon {
     Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::new(2).unwrap()))
         .expect("compute pool must start")

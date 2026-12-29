@@ -9,6 +9,9 @@
 //! The core abstraction is the [`Strategy`] trait, which provides several operations:
 //!
 //! **Core Operations:**
+//! - [`spawn`](Strategy::spawn) and [`try_spawn`](Strategy::try_spawn) run owned jobs inline
+//!   or on a worker. A panic escaping a job aborts the process even if its caller has
+//!   dropped the result future.
 //! - [`run`](Strategy::run): Chooses between serial and parallel operation bodies
 //! - [`run_batches`](Strategy::run_batches): Runs an operation over batches of its input
 //! - [`run_tiles`](Strategy::run_tiles): Runs an operation over tiles of several passes over
@@ -85,9 +88,9 @@ commonware_macros::stability_scope!(BETA {
                 future::{self, Either},
                 FutureExt as _,
             };
-            use self::rayon::{ThreadPoolBuildError, ThreadPoolBuilder};
+            use self::rayon::{ThreadPoolBuildError, ThreadPoolBuilder, run_job};
             use std::{
-                panic::{self, AssertUnwindSafe, Location},
+                panic::Location,
                 pin::Pin,
                 sync::{
                     Arc,
@@ -103,6 +106,23 @@ commonware_macros::stability_scope!(BETA {
         } else {
             extern crate alloc;
             use alloc::vec::Vec;
+
+            #[inline]
+            fn run_job<F: FnOnce() -> T, T>(job: F) -> T {
+                // The C ABI aborts on unwind without requiring std. Only pass references
+                // across it, since arbitrary Rust job and result types may lack a C ABI.
+                #[inline]
+                extern "C" fn invoke<F: FnOnce() -> T, T>(
+                    job: &mut Option<F>,
+                    result: &mut Option<T>,
+                ) {
+                    *result = Some(job.take().unwrap()());
+                }
+
+                let mut result = None;
+                invoke(&mut Some(job), &mut result);
+                result.unwrap()
+            }
         }
     }
 
@@ -672,11 +692,10 @@ commonware_macros::stability_scope!(BETA {
         /// pending work) may be executed inline on that thread rather than waited on. Synchronous
         /// code waits for the result with [`Self::block_on`].
         ///
-        /// With unwinding enabled, a panic in an inline job can unwind the call to
-        /// [`Self::spawn`]. An offloaded job forwards the panic through its result
-        /// future. Dropping the future can discard the panic. The caller's panic
-        /// policy applies when the panic reaches it. With `panic = "abort"`, any
-        /// panic terminates the process.
+        /// A panic escaping `f` aborts the process, whether the job runs inline or on
+        /// a worker, even if the result future has been dropped. To report a recoverable
+        /// error, return a `Result` from `f`. In unwind builds, a catch inside `f` can
+        /// handle a panic before it escapes.
         #[track_caller]
         fn spawn<F, T>(
             &self,
@@ -692,6 +711,7 @@ commonware_macros::stability_scope!(BETA {
         /// `len` groups successful jobs. Elapsed time is only recorded on success, so inputs that
         /// fail early cannot teach the adaptive policy that a job is cheap. A job whose future is
         /// dropped before it starts never runs, so abandoned jobs do not hold up later ones.
+        /// As with [`spawn`](Self::spawn), a panic escaping `f` aborts the process.
         #[track_caller]
         fn try_spawn<F, R, E>(
             &self,
@@ -1388,7 +1408,7 @@ commonware_macros::stability_scope!(BETA {
             F: FnOnce(Self) -> T + Send + 'static,
             T: Send + 'static,
         {
-            let result = f(self.clone());
+            let result = run_job(|| f(self.clone()));
             async move { result }
         }
 
@@ -1956,15 +1976,18 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                 )
             };
 
+            // Abort at the job itself, before unwinding can drop its result sender
+            // or reach a caller that happened to run the job inline.
+            let run = move |strategy| run_job(|| f(strategy));
             match plan.execution {
                 policy::SpawnExecution::Inline => {
                     // Inline: run on the calling task and hand back a ready future. A job that
                     // the outside budget timed may leave an overlap token on that future until
                     // its first poll or drop, so an unpolled burst engages the caller's budget
                     // on its second call.
-                    let (result, in_flight) = if let Some(guard) = outside_inline {
-                        let result = f(self.clone());
-                        let (elapsed, in_flight) = guard.finish();
+                    let (result, in_flight) = if let Some(inline) = outside_inline {
+                        let result = run(self.clone());
+                        let (elapsed, in_flight) = inline.finish();
                         if plan.measure
                             && complete(&result)
                             && let Some(policy) = policy
@@ -1974,7 +1997,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                         (result, in_flight)
                     } else {
                         let start = plan.measure.then(Instant::now);
-                        let result = f(self.clone());
+                        let result = run(self.clone());
                         if let (Some(start), Some(policy)) = (start, policy)
                             && complete(&result)
                         {
@@ -2090,25 +2113,19 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                             placement
                         };
 
-                        // The pool aborts on an uncaught panic in a spawned job, so catch the
-                        // panic and propagate it to the awaiting task. The job measures its own
-                        // busy time for the run that awaits it.
                         let (result, busy) = rayon::measure_with(clock, || {
-                            panic::catch_unwind(AssertUnwindSafe(|| {
-                                worker_pool.install_in(placement, || f(s))
-                            }))
+                            worker_pool.install_in(placement, || run(s))
                         });
                         let job = job_start.map(|start| start.elapsed());
-                        let ok = result.as_ref().is_ok_and(complete);
+                        let ok = complete(&result);
 
                         // The caller's overlap token travels with the result, so the spawn counts
                         // as outstanding until its future takes the result or is dropped. A send
                         // to a future that is already gone drops the token here.
                         let _ = tx.send((result, job, busy, outside_guard));
 
-                        // A panic or an early error can skip work and bias the estimate down, so
-                        // record only complete jobs. Sending the result first lets the caller resume
-                        // without waiting for this bookkeeping.
+                        // An early error can skip work and bias the estimate down. Send the
+                        // result before recording a successful job so the caller need not wait.
                         if ok
                             && let (Some((policy, caller, len, threads)), Some(job)) =
                                 (worker_recorder, job)
@@ -2147,24 +2164,17 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                         if pool.current_placement().is_some() || rayon::is_waiting() {
                             rayon::charge(busy);
                         }
-                        match result {
-                            Ok(value) => {
-                                // The round trip starts after placement and lease acquisition. It
-                                // includes channel setup, queueing, the job, and receiving the
-                                // result.
-                                //
-                                // A late poll adds the delay after job completion to the sample.
-                                // That biases the choice toward inline, within the policy's budget.
-                                if complete(&value)
-                                    && let (Some(recorder), Some(job), Some(start)) =
-                                        (recorder, job, spawn_start)
-                                {
-                                    recorder.record_round_trip(start.elapsed(), job);
-                                }
-                                value
-                            }
-                            Err(payload) => panic::resume_unwind(payload),
+
+                        // The round trip includes channel setup, queueing, execution and receipt.
+                        // A late poll adds delay after completion, biasing the choice toward
+                        // inline execution within the policy's budget.
+                        if complete(&result)
+                            && let (Some(recorder), Some(job), Some(start)) =
+                                (recorder, job, spawn_start)
+                        {
+                            recorder.record_round_trip(start.elapsed(), job);
                         }
+                        result
                     })
                 }
             }
@@ -3470,14 +3480,11 @@ mod test {
                 });
             let occupied = occupied_rx.recv_timeout(Duration::from_secs(10)).is_ok();
             let _ = join_tx.send(());
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                futures::executor::block_on(job)
-            }));
+            let (before, (left, right), after) = futures::executor::block_on(job);
             release.store(1, Ordering::Release);
             let released = released_rx.recv_timeout(Duration::from_secs(10)).ok();
             assert!(occupied);
             assert_eq!(released, Some(true));
-            let (before, (left, right), after) = outcome.unwrap();
             assert_eq!(before, after);
             assert_eq!(left.group, group);
             if wide {
@@ -3814,30 +3821,13 @@ mod test {
     /// Call `spawn` with this helper so the policy entry is keyed by the helper's call
     /// site (both `track_caller` locations resolve to the same line).
     #[track_caller]
-    fn spawn_flagged(
+    fn submit_cold(
         strategy: &Rayon,
-        panics: bool,
     ) -> (
-        &'static std::panic::Location<'static>,
+        &'static Location<'static>,
         impl core::future::Future<Output = usize> + Send + 'static,
     ) {
-        (
-            std::panic::Location::caller(),
-            strategy.spawn(64, move |_| {
-                if panics {
-                    panic!("job panic");
-                }
-                7
-            }),
-        )
-    }
-
-    fn spawn_recorded(strategy: &Rayon, loc: &'static std::panic::Location<'static>) -> bool {
-        let parallelism = strategy.parallelism;
-        strategy
-            .policy
-            .as_ref()
-            .is_some_and(|policy| policy.spawn_recorded(loc, 64, parallelism))
+        (Location::caller(), strategy.spawn(64, |_| 7))
     }
 
     /// Only a successful run records its wall time. An error aborts early, so it creates the
@@ -3875,27 +3865,6 @@ mod test {
             let (loc, _) = run(true);
             assert_eq!(policy.run_estimates(loc, 10, 10, 4), Some(established));
         }
-    }
-
-    /// A panicking offloaded job must not update the spawn policy: its wall time says
-    /// nothing about the job size and would train the policy toward inlining.
-    #[test]
-    fn spawn_panic_records_nothing() {
-        let strategy = parallel_strategy();
-
-        let (loc, job) = spawn_flagged(&strategy, true);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            futures::executor::block_on(job)
-        }));
-        assert!(result.is_err());
-
-        // The worker sends the result before it records the job, so wait for the job to finish.
-        wait_until_asleep(strategy.groups.pool());
-        assert!(!spawn_recorded(&strategy, loc));
-
-        let (loc, job) = spawn_flagged(&strategy, false);
-        assert_eq!(futures::executor::block_on(job), 7);
-        assert!(spawn_recorded(&strategy, loc));
     }
 
     /// A failed job leaves no estimate, on a worker or on the calling thread. An established
@@ -4022,7 +3991,7 @@ mod test {
             .groups
             .pool()
             .install_in(Placement::Wide { near: 0 }, || {
-                let (loc, job) = spawn_flagged(&strategy, false);
+                let (loc, job) = submit_cold(&strategy);
                 (loc, futures::executor::block_on(job))
             });
         assert_eq!(value, 7);
@@ -4046,7 +4015,7 @@ mod test {
         let strategy = parallel_strategy();
         let policy = strategy.policy.as_ref().unwrap();
         let parallelism = strategy.parallelism;
-        let (loc, job) = spawn_flagged(&strategy, false);
+        let (loc, job) = submit_cold(&strategy);
         assert_eq!(futures::executor::block_on(job), 7);
         let deadline = Instant::now() + Duration::from_secs(10);
         while policy.spawn_job_estimate(loc, 64, parallelism).is_none() {
@@ -4070,7 +4039,7 @@ mod test {
         assert!(roots.iter().all(|(_, admitted)| *admitted));
 
         // A third root records its job without consulting or training descendant placement.
-        let (loc, job) = spawn_flagged(&strategy, false);
+        let (loc, job) = submit_cold(&strategy);
         assert_eq!(futures::executor::block_on(job), 7);
         let policy = strategy.policy.as_ref().unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -4190,26 +4159,14 @@ mod test {
         );
     }
 
-    /// Dropping an unpolled cold-start seed future or observing its job's panic re-arms the next
-    /// call, a concurrent cold burst on a multi-group pool seeds hand-off overhead from the single
-    /// lead call alone, and a follower's descendant-placement probe times its worker job without
-    /// recording a round trip.
+    /// Dropping an unpolled seed future re-arms the next call. During a cold burst, only
+    /// the lead call seeds hand-off overhead. A follower can still time its worker job.
     #[test]
     fn spawn_cold_burst_and_dropped_seed_keep_overhead_unpoisoned() {
-        #[track_caller]
-        fn submit_cold(
-            strategy: &Rayon,
-        ) -> (
-            &'static Location<'static>,
-            impl core::future::Future<Output = usize> + Send + 'static,
-        ) {
-            (Location::caller(), strategy.spawn(64, |_| 7))
-        }
-
         // Dropping the initial seed future leaves hand-off overhead empty and re-arms the next call
         // at the same call site.
         let strategy = parallel_strategy();
-        let call_same_site = || spawn_flagged(&strategy, false);
+        let call_same_site = || submit_cold(&strategy);
         let (drop_loc, dropped) = call_same_site();
         drop(dropped);
         wait_until_asleep(strategy.groups.pool());
@@ -4225,24 +4182,6 @@ mod test {
             .spawn_overhead_estimates(drop_loc, 64, strategy.parallelism)
             .unwrap();
         assert!(rearmed_overhead.is_some());
-
-        // A seed whose job panics releases its slot once the panic reaches its awaiter, so the
-        // next call at the same call site measures the hand-off.
-        let unwind_strategy = parallel_strategy();
-        let call_unwind_site = |panics| spawn_flagged(&unwind_strategy, panics);
-        let (unwind_loc, panicking) = call_unwind_site(true);
-        let unwound =
-            panic::catch_unwind(AssertUnwindSafe(|| futures::executor::block_on(panicking)));
-        assert!(unwound.is_err());
-        let (_, completed) = call_unwind_site(false);
-        assert_eq!(futures::executor::block_on(completed), 7);
-        let (unwound_overhead, _) = unwind_strategy
-            .policy
-            .as_ref()
-            .unwrap()
-            .spawn_overhead_estimates(unwind_loc, 64, unwind_strategy.parallelism)
-            .unwrap();
-        assert!(unwound_overhead.is_some());
 
         // Submit 32 concurrent cold spawns on a 2-group pool and poll the lead seed, which alone
         // records the hand-off overhead. Harvesting the 31 followers must leave it unchanged.
@@ -4272,27 +4211,24 @@ mod test {
             "cold burst followers must not record a hand-off overhead sample"
         );
 
-        // A follower of an unfinished seed probes descendant placement, so its worker times the
-        // job, and it records no round trip. The lead's job panics and records nothing, and its
-        // unpolled future keeps the seed slot.
+        // Leave the Wide seed unpolled. The follower must record its own Local placement
+        // sample without recording a hand-off round trip.
         let probed = synthetic(&[2, 2]);
         probed.groups.pool().broadcast(|_| {});
         crate::topology::Groups::fake_domain(Some(0));
-        let call_probe_site = |panics| spawn_flagged(&probed, panics);
-        let (probe_loc, lead) = call_probe_site(true);
+        let call_probe_site = || submit_cold(&probed);
+        let probed_policy = probed.policy.as_ref().unwrap();
+        let (probe_loc, lead) = call_probe_site();
         wait_until_asleep(probed.groups.pool());
-        assert!(!spawn_recorded(&probed, probe_loc));
-        let (_, follower) = call_probe_site(false);
+        let placements =
+            || probed_policy.spawn_placement_estimates(probe_loc, 64, probed.parallelism);
+        assert!(matches!(placements(), Some((Some(_), None))));
+
+        let (_, follower) = call_probe_site();
         assert_eq!(futures::executor::block_on(follower), 7);
         wait_until_asleep(probed.groups.pool());
         crate::topology::Groups::fake_domain(None);
-        let probed_policy = probed.policy.as_ref().unwrap();
-        assert!(
-            probed_policy
-                .spawn_job_estimate(probe_loc, 64, probed.parallelism)
-                .is_some(),
-            "a follower's placement probe must record its worker job time"
-        );
+        assert!(matches!(placements(), Some((Some(_), Some(_)))));
         assert_eq!(
             probed_policy.spawn_overhead_estimates(probe_loc, 64, probed.parallelism),
             Some((None, None)),
@@ -4506,8 +4442,7 @@ mod test {
     /// An offloaded job's overlap token travels with its result, so the spawn counts as
     /// outstanding until its future takes the result or is dropped and a sequential awaiter never
     /// overlaps its own previous call. An inline job's ready future holds its token until first
-    /// poll so an unpolled burst engages the per-thread budget on item 2, and an unwinding inline
-    /// job restores the budget's nesting depth and leaves no token.
+    /// poll so an unpolled burst engages the per-thread budget on item 2.
     #[test]
     fn spawn_overlap_token_follows_result_and_unpolled_burst_offloads() {
         fn submit_seq(
@@ -4632,65 +4567,6 @@ mod test {
             pooled >= 16,
             "burst after quiet high-overhead seed must offload past 1ms budget: pooled {pooled}/32"
         );
-
-        // One call site that seeds its entry (no `panics`) or spawns a job there that reports the
-        // budget state it runs under and then panics, or that just completes.
-        #[track_caller]
-        fn unwind_site(
-            strategy: &Rayon,
-            observed: &Arc<Mutex<Option<(u32, bool)>>>,
-            panics: Option<bool>,
-        ) -> Option<impl core::future::Future<Output = bool> + Send + 'static> {
-            let Some(panics) = panics else {
-                seed_site(
-                    strategy,
-                    Location::caller(),
-                    16,
-                    Duration::from_micros(950),
-                    Duration::from_millis(2),
-                );
-                return None;
-            };
-            let observed = Arc::clone(observed);
-            Some(strategy.spawn(16, move |_| {
-                if panics {
-                    *observed.lock() = Some((
-                        crate::policy::outside_inline_depth(),
-                        crate::policy::outside_has_in_flight(),
-                    ));
-                    panic!("expected inline panic");
-                }
-                crate::rayon::current_thread_index().is_some()
-            }))
-        }
-
-        // An unwinding inline outside closure must restore budget depth and leave no overlap token
-        // so a non-overlapping follow-up call retains the 1ms cap. The checks on the depth and
-        // the token below cover both, and the follow-up call shows that the site's 950us
-        // estimate still runs inline.
-        let unwind_strategy = Rayon::with_pool(Arc::new(
-            ThreadPoolBuilder::new(NZUsize!(2)).build().unwrap(),
-        ));
-        let observed = Arc::new(Mutex::new(None));
-        let unwind_call = |panics| unwind_site(&unwind_strategy, &observed, panics);
-        assert!(unwind_call(None).is_none());
-
-        // The thread has no spawn unpolled or unfinished, so the panicking call plans with the
-        // full cap and runs inline. A running inline job holds no token of its own.
-        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(unwind_call(Some(true)));
-        }));
-        assert!(unwound.is_err());
-        assert_eq!(
-            *observed.lock(),
-            Some((1, false)),
-            "panicking call must run inline under the budget guard without an overlap token"
-        );
-        assert_eq!(crate::policy::outside_inline_depth(), 0);
-        assert!(!crate::policy::outside_has_in_flight());
-        assert!(!futures::executor::block_on(
-            unwind_call(Some(false)).unwrap()
-        ));
     }
 
     /// Spawns made from a thread-local destructor after the thread destroyed its inline budget
@@ -5072,39 +4948,6 @@ mod test {
         assert_eq!(recorded(&strategy, caller, 1), Duration::from_millis(80));
     }
 
-    /// A spawned job that panics is still measured, so the run on a worker that awaits it is
-    /// charged the job's 20ms spin before the panic reaches it.
-    #[test]
-    fn panicking_spawns_are_charged_before_they_propagate() {
-        #[track_caller]
-        fn spawn_and_catch(
-            strategy: &Rayon,
-            clock: &rayon::TestClock,
-        ) -> &'static Location<'static> {
-            let body = || {
-                let clock = clock.clone();
-                let future = strategy.spawn(1, move |_| {
-                    clock.spin(Duration::from_millis(20));
-                    panic!("spawned job");
-                });
-                let result = panic::catch_unwind(AssertUnwindSafe(|| block_on_nested(future)));
-                assert!(
-                    result.is_err(),
-                    "the job's panic must reach the awaiting run"
-                );
-            };
-            strategy.run(1, body, body);
-            Location::caller()
-        }
-
-        let (strategy, clock) = virtual_strategy();
-        let caller = strategy
-            .groups
-            .pool()
-            .install(|| spawn_and_catch(&strategy, &clock));
-        assert_eq!(recorded(&strategy, caller, 1), Duration::from_millis(20));
-    }
-
     /// A `Strategy::run` body that spins for 2ms and then maps 16 items that each spin for 1ms is
     /// charged its own 2ms plus the nested run's 16ms once.
     #[test]
@@ -5215,7 +5058,7 @@ mod test {
     }
 
     /// A single-worker strategy runs every spawn inline. Inline jobs on a thread waiting in
-    /// `block_on`, including one that panics, are charged as the run's own work.
+    /// `block_on` are charged as the run's own work.
     #[test]
     fn inline_spawns_while_waiting_are_charged() {
         let clock = rayon::TestClock::default();
@@ -5228,21 +5071,9 @@ mod test {
                     .spawn(1, move |_| spin.spin(Duration::from_millis(20)))
                     .await
             });
-            let spin = clock.clone();
-            let panicked = panic::catch_unwind(AssertUnwindSafe(|| {
-                strategy.block_on(async {
-                    strategy
-                        .spawn(1, move |_| {
-                            spin.spin(Duration::from_millis(5));
-                            panic!("spawned job");
-                        })
-                        .await
-                })
-            }));
-            assert!(panicked.is_err());
             clock.spin(Duration::from_millis(3));
         });
-        assert_eq!(busy, Duration::from_millis(28));
+        assert_eq!(busy, Duration::from_millis(23));
     }
 
     /// A run on a worker that waits through `block_on` services the pool while it waits and is
@@ -6163,19 +5994,139 @@ mod test {
         assert_eq!(policy_len(&strategy), 0);
     }
 
-    #[test]
-    #[should_panic(expected = "boom")]
-    fn rayon_spawn_propagates_job_panic() {
-        // A panic on a pool worker must surface at the await point, not abort the process.
-        let strategy = parallel_strategy();
+    #[cfg(unix)]
+    mod abort {
+        use super::*;
+        use commonware_invariants::assert_aborts;
+        use std::{
+            sync::mpsc,
+            task::{Context, Wake, Waker},
+            thread,
+        };
 
-        let _: () = futures::executor::block_on(strategy.spawn(1, |_| panic!("boom")));
+        // The parent enforces the timeout. Keep the worker and its pool alive.
+        fn wait_for_abort() -> ! {
+            loop {
+                thread::park();
+            }
+        }
+
+        /// A job panic is fatal on the caller, on a worker, and after its waiter leaves.
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn strategy_job_panics_abort() {
+            assert_aborts("sequential", "sequential job failed", || {
+                drop(Sequential.spawn(1, |_| panic!("sequential job failed")));
+            });
+            assert_aborts("try_spawn", "fallible job failed", || {
+                drop(Sequential.try_spawn::<_, (), ()>(1, |_| panic!("fallible job failed")));
+            });
+            assert_aborts("pool", "pooled job failed", || {
+                // Unwinding past the result sender would wake its waiter before aborting.
+                struct Waiter;
+
+                impl Wake for Waiter {
+                    fn wake(self: Arc<Self>) {
+                        std::process::exit(86);
+                    }
+                }
+
+                let strategy = Explorer::parallel(&parallel_strategy());
+                let (release, wait) = mpsc::channel();
+                let mut job = std::pin::pin!(strategy.spawn(1, move |_| {
+                    wait.recv().unwrap();
+                    panic!("pooled job failed")
+                }));
+
+                let waker = Waker::from(Arc::new(Waiter));
+                assert!(
+                    job.as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                release.send(()).unwrap();
+                wait_for_abort();
+            });
+            assert_aborts("detached", "detached job failed", || {
+                let strategy = Explorer::parallel(&parallel_strategy());
+                let (release, wait) = mpsc::channel();
+
+                // Drop the receiver before the job fails. No waiter can propagate its panic.
+                drop(strategy.spawn(1, move |_| {
+                    wait.recv().unwrap();
+                    panic!("detached job failed")
+                }));
+                release.send(()).unwrap();
+                wait_for_abort();
+            });
+            assert_aborts("started", "started job failed", || {
+                let strategy = Explorer::parallel(&parallel_strategy());
+                let (started, running) = mpsc::channel();
+                let (release, wait) = mpsc::channel();
+                let job = strategy.try_spawn::<_, (), ()>(1, move |_| {
+                    started.send(()).unwrap();
+                    wait.recv().unwrap();
+                    panic!("started job failed")
+                });
+
+                // A queued try_spawn can be cancelled. Once it starts, dropping
+                // the waiter must not hide an escaping panic.
+                running.recv().unwrap();
+                drop(job);
+                release.send(()).unwrap();
+                wait_for_abort();
+            });
+        }
+
+        /// A detached job must abort even when a scoped caller runs it while yielding.
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn detached_pool_jobs_abort_inside_install() {
+            let run = |broadcast| {
+                let pool = ThreadPoolBuilder::new(NZUsize!(1)).build().unwrap();
+                pool.install(|| {
+                    if broadcast {
+                        pool.spawn_broadcast(|_| panic!("broadcast failed"));
+                    } else {
+                        pool.spawn(|| panic!("detached job failed"));
+                    }
+                    let _ = pool.yield_now();
+                });
+            };
+
+            assert_aborts("spawn", "detached job failed", || run(false));
+            assert_aborts("broadcast", "broadcast failed", || run(true));
+        }
+
+        /// A panic during pool startup cannot silently leave a missing worker.
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn pool_start_handler_panic_aborts() {
+            assert_aborts("start", "worker startup failed", || {
+                let _pool = ThreadPoolBuilder::new(NZUsize!(1))
+                    .start_handler(|_| panic!("worker startup failed"))
+                    .build()
+                    .unwrap();
+                wait_for_abort();
+            });
+        }
     }
 
+    /// A job can recover locally before a panic escapes to the strategy.
     #[test]
-    #[should_panic(expected = "boom")]
-    fn sequential_spawn_propagates_job_panic() {
-        let _: () = futures::executor::block_on(Sequential.spawn(1, |_| panic!("boom")));
+    fn spawn_allows_a_local_catch() {
+        fn check(strategy: impl Strategy) {
+            let job = strategy.spawn(1, |strategy| {
+                panic::catch_unwind(AssertUnwindSafe(|| {
+                    strategy.join(|| (), || panic!("local"));
+                }))
+                .is_err()
+            });
+            assert!(futures::executor::block_on(job));
+        }
+
+        check(Sequential);
+        check(Explorer::parallel(&parallel_strategy()));
     }
 
     fn check_fold_inputs(mut check: impl FnMut(&Plan)) {
