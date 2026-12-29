@@ -1,11 +1,13 @@
 //! Thin CLI example demonstrating the composable `commonware-evm` library API.
 
+use alloy_primitives::{B256, Bytes};
 use clap::Parser;
+use commonware_codec::Encode as _;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey};
 use commonware_evm::{
     EvmConfig, EvmNode, FnDsa512Preset, NoopSink,
-    rules::{AdminValidatorPolicy, FeePolicy},
+    rules::{AdminValidatorPolicy, BootstrapKey, BootstrapSpec, FeePolicy, KeyType},
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::{Runner as _, buffer::paged::CacheRef, tokio as cw_tokio};
@@ -33,6 +35,17 @@ fn main() {
     runner.start(|context| async move {
         let signer = PrivateKey::<FnDsa512>::from_seed(args.seed);
         let pk = signer.public_key();
+        // Derive a counterfactual PQ admin address so validator rotation works under the default
+        // strict `EoaPolicy::PqOnly` policy via `0x7a` (`BootstrapPq`) from block 0.
+        let admin_spec = BootstrapSpec {
+            salt: B256::ZERO,
+            threshold: 1,
+            keys: vec![BootstrapKey {
+                key_type: KeyType::FnDsa512Draft as u8,
+                weight: 1,
+                pubkey: Bytes::copy_from_slice(&pk.encode()),
+            }],
+        };
         let validators = Set::try_from(vec![pk]).expect("single validator set");
         let mut config = EvmConfig::new(validators);
         config.chain_id = args.chain_id;
@@ -42,7 +55,7 @@ fn main() {
         let built = EvmNode::builder(
             config,
             FnDsa512Preset::new(signer),
-            AdminValidatorPolicy::new(alloy_primitives::Address::ZERO),
+            AdminValidatorPolicy::from_bootstrap_spec(&admin_spec),
             Sequential,
         )
         .with_fee_policy(FeePolicy::Eip1559CoinbaseEndOfBlock)
@@ -52,6 +65,7 @@ fn main() {
 
         tracing::info!(
             chain_id = args.chain_id,
+            pq_admin = %admin_spec.compute_address(),
             pending_txs = built.mempool.pool_status().0,
             "commonware-evm validator components initialized (FN-DSA-512 + ML-KEM-768 + 3-QMDB)"
         );

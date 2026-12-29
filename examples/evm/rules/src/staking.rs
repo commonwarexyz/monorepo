@@ -154,11 +154,27 @@ pub struct AdminValidatorPolicy<P: PublicKey> {
 
 impl<P: PublicKey> AdminValidatorPolicy<P> {
     /// Creates a new admin-gated validator policy with initial `admin`.
+    ///
+    /// Under the default [`EoaPolicy::PqOnly`](crate::EoaPolicy::PqOnly) policy, `admin` should be
+    /// a counterfactual post-quantum address derived from
+    /// [`BootstrapSpec::compute_address`](crate::BootstrapSpec::compute_address) (see
+    /// [`Self::from_bootstrap_spec`]) or a contract controlled by PQ accounts so validator
+    /// rotations execute natively via `0x7a` without enabling classical secp256k1 origination.
     pub const fn new(admin: Address) -> Self {
         Self {
             admin,
             _marker: PhantomData,
         }
+    }
+
+    /// Creates a new admin-gated validator policy whose genesis admin is the counterfactual
+    /// post-quantum address derived from `spec` (`spec.compute_address()`).
+    ///
+    /// Works out of the box under the default [`EoaPolicy::PqOnly`](crate::EoaPolicy::PqOnly)
+    /// policy: the admin submits its first `0x7a` (`BootstrapPq`) transaction directly to `0x0200`
+    /// to atomically activate its PQ keys and rotate the validator set in one shot.
+    pub fn from_bootstrap_spec(spec: &crate::BootstrapSpec) -> Self {
+        Self::new(spec.compute_address())
     }
 
     /// Returns the initial genesis admin address.

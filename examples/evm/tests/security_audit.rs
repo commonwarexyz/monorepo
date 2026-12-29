@@ -1152,6 +1152,7 @@ fn astra_mempool_enforces_max_tx_bytes_and_replacement_byte_cap() {
         max_fee_per_gas: 10_000_000_000,
         max_priority_fee_per_gas: 1_000_000_000,
         tx_type: 2,
+        is_post_quantum: true,
     };
     assert!(matches!(
         pool.insert_validated(huge),
@@ -1169,6 +1170,7 @@ fn astra_mempool_enforces_max_tx_bytes_and_replacement_byte_cap() {
         max_fee_per_gas: 10_000_000_000,
         max_priority_fee_per_gas: 1_000_000_000,
         tx_type: 2,
+        is_post_quantum: true,
     };
     pool.insert_validated(base_tx).expect("initial insert fits");
 
@@ -1182,6 +1184,7 @@ fn astra_mempool_enforces_max_tx_bytes_and_replacement_byte_cap() {
         max_fee_per_gas: 20_000_000_000,
         max_priority_fee_per_gas: 2_000_000_000,
         tx_type: 2,
+        is_post_quantum: true,
     };
     assert!(matches!(
         pool.insert_validated(bloated_replacement),
@@ -1426,5 +1429,277 @@ fn eoa_policy_pq_only_default_and_bounded_hybrid_sunset() {
         decode_cw_tx,
     )
     .expect("PqOnly parallel follower matches proposer bit-for-bit");
+    assert_eq!(follower_out.diff, proposer_out.diff);
+}
+
+#[test]
+fn bugbot_mempool_per_sender_limit_and_hybrid_sunset_eviction() {
+    use commonware_evm::mempool::{Mempool, MempoolConfig, MempoolError, PoolTx};
+    use std::sync::Barrier;
+
+    // 1. Concurrent same-sender inserts must never overshoot `max_txs_per_sender` or leak quota.
+    let pool = Arc::new(Mempool::new(MempoolConfig {
+        max_txs: 64,
+        max_txs_per_sender: 4,
+        max_bytes: 64 * 1024,
+        ..MempoolConfig::default()
+    }));
+    let sender = address!("000000000000000000000000000000000000beef");
+    let threads = 8usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::new();
+    for tid in 0..threads {
+        let pool = Arc::clone(&pool);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            let mut accepted = 0usize;
+            for step in 0..8usize {
+                let nonce = (tid * 8 + step) as u64;
+                let mut hash = [0u8; 32];
+                hash[0] = tid as u8;
+                hash[1] = step as u8;
+                let tx = PoolTx {
+                    raw: Bytes::from(vec![0x7a; 100]),
+                    hash: B256::from(hash),
+                    sender,
+                    nonce_key: 0,
+                    nonce,
+                    gas_limit: 21_000,
+                    max_fee_per_gas: 10_000_000_000,
+                    max_priority_fee_per_gas: 1_000_000_000,
+                    tx_type: 0x7a,
+                    is_post_quantum: true,
+                };
+                match pool.insert_validated(tx) {
+                    Ok(_) => accepted += 1,
+                    Err(MempoolError::SenderLimit) => {}
+                    Err(other) => panic!("unexpected mempool error: {other:?}"),
+                }
+            }
+            accepted
+        }));
+    }
+    let total_accepted: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+    assert_eq!(total_accepted, 4);
+    assert_eq!(pool.status(), (4, 400));
+
+    // 2. HybridUntil sunset filters candidate selection AND actively evicts classical txs.
+    let genesis_ts = 1_700_000_000u64;
+    let sunset = genesis_ts + 60;
+    let hybrid_pool = Mempool::new(MempoolConfig {
+        eoa_policy: EoaPolicy::hybrid_until(sunset),
+        ..MempoolConfig::default()
+    });
+    hybrid_pool.set_timestamp(genesis_ts + 10);
+
+    let (classical_k, _) = secp_key(0x91);
+    let classical_raw = eip1559(
+        &classical_k,
+        0,
+        address!("0000000000000000000000000000000000009999"),
+        21_000,
+        Bytes::new(),
+    );
+    let classical_hash = hybrid_pool
+        .submit_raw_tx(classical_raw)
+        .expect("pre-sunset classical tx admitted");
+
+    let pq_signer = FnDsaPrivateKey::<FnDsa512>::from_seed(888);
+    let pq_pk = Bytes::copy_from_slice(&pq_signer.public_key().encode());
+    let spec = BootstrapSpec {
+        salt: B256::repeat_byte(0x88),
+        threshold: 1,
+        keys: vec![BootstrapKey {
+            key_type: KeyType::FnDsa512Draft as u8,
+            weight: 1,
+            pubkey: pq_pk,
+        }],
+    };
+    let pq_addr = spec.compute_address();
+    let mut aa_tx = TxAaNative {
+        chain_id: DEFAULT_CHAIN_ID,
+        sender: pq_addr,
+        auth_mode: AaAuthMode::BootstrapPq as u8,
+        nonce_key: 0,
+        nonce: 0,
+        max_priority_fee_per_gas: 1_000_000_000,
+        max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000,
+        gas_limit: 500_000,
+        to: TxKind::Call(address!("0000000000000000000000000000000000009999")),
+        value: U256::ZERO,
+        data: Bytes::new(),
+        access_list: AccessList::default(),
+        access_mode: 0,
+        bootstrap_spec: spec.to_rlp_bytes(),
+        signers: vec![AaSignerWitness {
+            key_slot: 1,
+            signature: Bytes::new(),
+        }],
+    };
+    let digest = aa_tx.signing_digest();
+    aa_tx.signers[0].signature = Bytes::copy_from_slice(
+        &pq_signer
+            .sign(commonware_evm_rules::AA_CRYPTO_NAMESPACE, digest.as_slice())
+            .encode(),
+    );
+    let pq_hash = hybrid_pool
+        .submit_raw_tx(aa_tx.encode_2718())
+        .expect("PQ tx admitted");
+    assert_eq!(hybrid_pool.status().0, 2);
+
+    // Before sunset, both txs are selectable.
+    let pre_sel = hybrid_pool.select_for_block(
+        16,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        1024 * 1024,
+        DEFAULT_BASE_FEE,
+        sunset - 1,
+    );
+    assert_eq!(pre_sel.len(), 2);
+
+    // A candidate block crossing sunset skips the classical tx even BEFORE `set_timestamp(sunset)`.
+    let boundary_sel = hybrid_pool.select_for_block(
+        16,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        1024 * 1024,
+        DEFAULT_BASE_FEE,
+        sunset,
+    );
+    assert_eq!(boundary_sel.len(), 1);
+    assert_eq!(boundary_sel[0].hash, pq_hash);
+
+    // Once `set_timestamp(sunset)` runs on finalization, the stale classical tx is evicted.
+    hybrid_pool.set_timestamp(sunset);
+    assert_eq!(hybrid_pool.status().0, 1);
+    assert!(hybrid_pool.get_tx(classical_hash).is_none());
+    assert!(hybrid_pool.get_tx(pq_hash).is_some());
+}
+
+#[test]
+fn bugbot_pq_only_bootstrap_admin_rotates_validators_without_classical_tx() {
+    use commonware_evm_rules::{
+        AdminValidatorPolicy, IValidatorManager, StakingPolicy as _, VALIDATOR_PRECOMPILE_ADDRESS,
+    };
+
+    let admin_signer = FnDsaPrivateKey::<FnDsa512>::from_seed(555);
+    let admin_pk = Bytes::copy_from_slice(&admin_signer.public_key().encode());
+    let admin_spec = BootstrapSpec {
+        salt: B256::repeat_byte(0x55),
+        threshold: 1,
+        keys: vec![BootstrapKey {
+            key_type: KeyType::FnDsa512Draft as u8,
+            weight: 1,
+            pubkey: admin_pk,
+        }],
+    };
+    let admin_addr = admin_spec.compute_address();
+    let policy = AdminValidatorPolicy::<
+        commonware_cryptography_fn_dsa::PublicKey<FnDsa512>,
+    >::from_bootstrap_spec(&admin_spec);
+
+    let initial_val = FnDsaPrivateKey::<FnDsa512>::from_seed(1).public_key();
+    let new_val = FnDsaPrivateKey::<FnDsa512>::from_seed(2).public_key();
+
+    let mut alloc = base_alloc();
+    fund(&mut alloc, admin_addr);
+    let mut val_storage = BTreeMap::new();
+    for (addr, slot, val) in policy.genesis_storage(std::slice::from_ref(&initial_val)) {
+        assert_eq!(addr, VALIDATOR_PRECOMPILE_ADDRESS);
+        val_storage.insert(slot, val);
+    }
+    alloc.insert(
+        VALIDATOR_PRECOMPILE_ADDRESS,
+        GenesisAccount {
+            balance: U256::ZERO,
+            nonce: 1,
+            code: Bytes::new(),
+            storage: val_storage,
+        },
+    );
+    let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+
+    let add_call = Bytes::from(
+        IValidatorManager::addValidatorCall {
+            pubkey: Bytes::copy_from_slice(new_val.encode().as_ref()),
+        }
+        .abi_encode(),
+    );
+    let mut aa_tx = TxAaNative {
+        chain_id: DEFAULT_CHAIN_ID,
+        sender: admin_addr,
+        auth_mode: AaAuthMode::BootstrapPq as u8,
+        nonce_key: 0,
+        nonce: 0,
+        max_priority_fee_per_gas: 1_000_000_000,
+        max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000,
+        gas_limit: 2_000_000,
+        to: TxKind::Call(VALIDATOR_PRECOMPILE_ADDRESS),
+        value: U256::ZERO,
+        data: add_call,
+        access_list: AccessList::default(),
+        access_mode: 0,
+        bootstrap_spec: admin_spec.to_rlp_bytes(),
+        signers: vec![AaSignerWitness {
+            key_slot: 1,
+            signature: Bytes::new(),
+        }],
+    };
+    let digest = aa_tx.signing_digest();
+    aa_tx.signers[0].signature = Bytes::copy_from_slice(
+        &admin_signer
+            .sign(commonware_evm_rules::AA_CRYPTO_NAMESPACE, digest.as_slice())
+            .encode(),
+    );
+    let raw_tx = aa_tx.encode_2718();
+
+    // Executes under default strict `EoaPolicy::PqOnly` on both proposer and parallel BAL follower!
+    let proposer_out = execute_proposer_with_bal_limited(
+        DEFAULT_CHAIN_ID,
+        &policy,
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        EoaPolicy::PqOnly,
+        &db,
+        1,
+        B256::repeat_byte(0x01),
+        1_700_000_001,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &[(raw_tx.clone(), admin_addr)],
+        usize::MAX,
+        false,
+        decode_cw_tx,
+    )
+    .expect("BootstrapPq admin rotates validators under strict PqOnly");
+    assert!(
+        proposer_out.receipts[0].status,
+        "addValidator via 0x7a BootstrapPq must succeed under default PqOnly"
+    );
+
+    let bal = decode_bal(&proposer_out.bal_bytes).expect("valid BAL");
+    let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).expect("rayon");
+    let follower_out = execute_follower_parallel_bal_with_policy(
+        DEFAULT_CHAIN_ID,
+        &policy,
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        EoaPolicy::PqOnly,
+        &rayon,
+        Arc::new(db),
+        1,
+        B256::repeat_byte(0x01),
+        1_700_000_001,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &[(raw_tx, admin_addr)],
+        &bal,
+        proposer_out.bal_bytes,
+        proposer_out.bal_hash,
+        decode_cw_tx,
+    )
+    .expect("parallel BAL follower matches proposer bit-for-bit");
     assert_eq!(follower_out.diff, proposer_out.diff);
 }

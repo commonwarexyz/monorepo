@@ -865,6 +865,7 @@ where
             self.config.block_gas_limit,
             MAX_BLOCK_BODY_BYTES,
             base_fee,
+            timestamp,
         );
         let candidate_pairs: Vec<(Bytes, Address)> = candidates
             .iter()

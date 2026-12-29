@@ -35,7 +35,7 @@ use std::{
     num::NonZeroUsize,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -141,6 +141,10 @@ pub struct PoolTx {
     pub max_priority_fee_per_gas: u128,
     /// EIP-2718 type byte.
     pub tx_type: u8,
+    /// `true` iff this transaction is authenticated solely by post-quantum keys (`0x7a`
+    /// `BootstrapPq` with PQ-only keys, or `0x7a` `Registered` signed by PQ keys), so it remains
+    /// valid under [`EoaPolicy::PqOnly`] and past an [`EoaPolicy::HybridUntil`] sunset.
+    pub is_post_quantum: bool,
 }
 
 impl PoolTx {
@@ -168,6 +172,7 @@ pub struct Mempool {
     total_bytes: AtomicUsize,
     base_fee: AtomicU64,
     current_timestamp: AtomicU64,
+    has_classical: AtomicBool,
     pending_subscribers: Mutex<Vec<ring::Sender<B256>>>,
 }
 
@@ -188,6 +193,7 @@ impl Mempool {
             total_bytes: AtomicUsize::new(0),
             base_fee: AtomicU64::new(DEFAULT_BASE_FEE),
             current_timestamp: AtomicU64::new(0),
+            has_classical: AtomicBool::new(false),
             pending_subscribers: Mutex::new(Vec::new()),
         }
     }
@@ -203,9 +209,46 @@ impl Mempool {
     }
 
     /// Updates the latest consensus block timestamp used to enforce [`EoaPolicy::HybridUntil`]
-    /// sunset cutoffs at mempool ingress.
+    /// sunset cutoffs at mempool ingress, and actively evicts any queued classical transactions
+    /// once `timestamp` crosses sunset.
     pub fn set_timestamp(&self, timestamp: u64) {
-        self.current_timestamp.store(timestamp, Ordering::Relaxed);
+        self.current_timestamp.store(timestamp, Ordering::Release);
+        if !self.config.eoa_policy.allows_classical_at(timestamp) {
+            self.evict_classical_txs();
+        }
+    }
+
+    /// Evicts all queued non-post-quantum transactions across all shards (called once an
+    /// [`EoaPolicy::HybridUntil`] sunset timestamp is reached).
+    pub fn evict_classical_txs(&self) {
+        if !self.has_classical.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        for shard in self.shards.iter() {
+            let mut guard = shard.lock();
+            let mut removed_hashes = Vec::new();
+            let mut removed_bytes = 0usize;
+            guard.by_sender.retain(|_, map| {
+                map.retain(|_, tx| {
+                    if tx.is_post_quantum {
+                        true
+                    } else {
+                        removed_hashes.push(tx.hash);
+                        removed_bytes += tx.raw.len();
+                        false
+                    }
+                });
+                !map.is_empty()
+            });
+            let count = removed_hashes.len();
+            for h in removed_hashes {
+                guard.by_hash.remove(&h);
+            }
+            if count > 0 {
+                self.total_txs.fetch_sub(count, Ordering::Relaxed);
+                self.total_bytes.fetch_sub(removed_bytes, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Returns the current base fee tracked by the mempool.
@@ -243,28 +286,26 @@ impl Mempool {
             if tx.gas_limit < 21_000 || tx.gas_limit > self.config.max_tx_gas_limit {
                 return Err(MempoolError::InvalidGasLimit(tx.gas_limit));
             }
-            let ts = self.current_timestamp.load(Ordering::Relaxed);
-            if !self.config.eoa_policy.allows_classical_at(ts) {
-                let mode = AaAuthMode::from_u8(tx.auth_mode)
-                    .ok_or_else(|| MempoolError::InvalidSignature("invalid auth_mode".into()))?;
-                if mode == AaAuthMode::ImplicitSecp256k1 {
-                    return Err(MempoolError::InvalidSignature(
-                        "classical transactions disabled under current EoaPolicy".into(),
-                    ));
-                }
-                if mode == AaAuthMode::BootstrapPq {
+            let ts = self.current_timestamp.load(Ordering::Acquire);
+            let mode = AaAuthMode::from_u8(tx.auth_mode)
+                .ok_or_else(|| MempoolError::InvalidSignature("invalid auth_mode".into()))?;
+            let is_post_quantum = match mode {
+                AaAuthMode::ImplicitSecp256k1 => false,
+                AaAuthMode::BootstrapPq => {
                     let spec =
                         commonware_evm_rules::BootstrapSpec::from_rlp_bytes(&tx.bootstrap_spec)
                             .map_err(MempoolError::InvalidSignature)?;
-                    if spec.keys.iter().any(|k| {
-                        !commonware_evm_rules::KeyType::from_u8(k.key_type)
+                    spec.keys.iter().all(|k| {
+                        commonware_evm_rules::KeyType::from_u8(k.key_type)
                             .is_some_and(commonware_evm_rules::KeyType::is_post_quantum)
-                    }) {
-                        return Err(MempoolError::InvalidSignature(
-                            "non-PQ bootstrap key disabled under current EoaPolicy".into(),
-                        ));
-                    }
+                    })
                 }
+                AaAuthMode::Registered => return Err(MempoolError::StateAuthenticationRequired),
+            };
+            if !self.config.eoa_policy.allows_classical_at(ts) && !is_post_quantum {
+                return Err(MempoolError::InvalidSignature(
+                    "classical transactions disabled under current EoaPolicy".into(),
+                ));
             }
             let stateless_ok = tx
                 .authenticate_stateless()
@@ -283,6 +324,7 @@ impl Mempool {
                 max_fee_per_gas: tx.max_fee_per_gas,
                 max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
                 tx_type: TX_AA_NATIVE_TYPE,
+                is_post_quantum,
             };
             return self.insert_validated(pool_tx);
         }
@@ -315,7 +357,7 @@ impl Mempool {
             .config
             .eoa_policy
             .allows_classical_at(current_timestamp);
-        match mode {
+        let is_post_quantum = match mode {
             AaAuthMode::ImplicitSecp256k1 => {
                 if pq_only {
                     return Err(MempoolError::InvalidSignature(
@@ -324,29 +366,29 @@ impl Mempool {
                 }
                 tx.authenticate_stateless()
                     .map_err(MempoolError::InvalidSignature)?;
+                false
             }
             AaAuthMode::BootstrapPq => {
-                if pq_only {
-                    let spec =
-                        commonware_evm_rules::BootstrapSpec::from_rlp_bytes(&tx.bootstrap_spec)
-                            .map_err(MempoolError::InvalidSignature)?;
-                    if spec.keys.iter().any(|k| {
-                        !commonware_evm_rules::KeyType::from_u8(k.key_type)
-                            .is_some_and(commonware_evm_rules::KeyType::is_post_quantum)
-                    }) {
-                        return Err(MempoolError::InvalidSignature(
-                            "non-PQ bootstrap key disabled under EoaPolicy::PqOnly".into(),
-                        ));
-                    }
+                let spec = commonware_evm_rules::BootstrapSpec::from_rlp_bytes(&tx.bootstrap_spec)
+                    .map_err(MempoolError::InvalidSignature)?;
+                let all_pq = spec.keys.iter().all(|k| {
+                    commonware_evm_rules::KeyType::from_u8(k.key_type)
+                        .is_some_and(commonware_evm_rules::KeyType::is_post_quantum)
+                });
+                if pq_only && !all_pq {
+                    return Err(MempoolError::InvalidSignature(
+                        "non-PQ bootstrap key disabled under EoaPolicy::PqOnly".into(),
+                    ));
                 }
                 tx.authenticate_stateless()
                     .map_err(MempoolError::InvalidSignature)?;
+                all_pq
             }
             AaAuthMode::Registered => {
                 authenticate_registered_aa_against_db(&tx, state, current_timestamp, pq_only)
-                    .map_err(MempoolError::InvalidSignature)?;
+                    .map_err(MempoolError::InvalidSignature)?
             }
-        }
+        };
 
         let hash = keccak256(&raw);
         let pool_tx = PoolTx {
@@ -359,12 +401,13 @@ impl Mempool {
             max_fee_per_gas: tx.max_fee_per_gas,
             max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
             tx_type: TX_AA_NATIVE_TYPE,
+            is_post_quantum,
         };
         self.insert_validated(pool_tx)
     }
 
     fn submit_standard_eth_tx(&self, raw: Bytes) -> Result<B256, MempoolError> {
-        let ts = self.current_timestamp.load(Ordering::Relaxed);
+        let ts = self.current_timestamp.load(Ordering::Acquire);
         self.submit_standard_eth_tx_at(raw, ts)
     }
 
@@ -425,6 +468,7 @@ impl Mempool {
             max_fee_per_gas: max_fee,
             max_priority_fee_per_gas: max_priority,
             tx_type,
+            is_post_quantum: false,
         };
         self.insert_validated(pool_tx)
     }
@@ -587,6 +631,19 @@ impl Mempool {
                 }
                 continue;
             }
+            if old_entry.is_none() {
+                let sender_len = shard.by_sender.get(&key).map_or(0, BTreeMap::len);
+                if sender_len >= self.config.max_txs_per_sender {
+                    drop(shard);
+                    if tx_delta > 0 {
+                        self.total_txs.fetch_sub(tx_delta, Ordering::AcqRel);
+                    }
+                    if byte_delta > 0 {
+                        self.total_bytes.fetch_sub(byte_delta, Ordering::AcqRel);
+                    }
+                    return Err(MempoolError::SenderLimit);
+                }
+            }
 
             if let Some((old_hash, old_bytes)) = old_entry {
                 shard.by_hash.remove(&old_hash);
@@ -596,6 +653,7 @@ impl Mempool {
                 }
             }
 
+            let is_pq = tx.is_post_quantum;
             let nonce = tx.nonce;
             shard.by_hash.insert(hash, (tx.sender, tx.nonce_key, nonce));
             shard
@@ -604,6 +662,9 @@ impl Mempool {
                 .or_default()
                 .insert(nonce, Arc::new(tx));
             drop(shard);
+            if !is_pq {
+                self.has_classical.store(true, Ordering::Release);
+            }
 
             self.pending_subscribers
                 .lock()
@@ -635,17 +696,20 @@ impl Mempool {
         None
     }
 
-    /// Selects candidate transactions for a new block ordered by effective fee descending while
-    /// preserving strict contiguous per-`(sender, nonce_key)` nonce chains and block gas/byte caps.
+    /// Selects candidate transactions for a new block at `block_timestamp`, ordered by effective
+    /// fee descending while preserving strict contiguous per-`(sender, nonce_key)` nonce chains,
+    /// enforcing [`EoaPolicy`] at `block_timestamp`, and respecting block gas/byte caps.
     pub fn select_for_block(
         &self,
         max_txs: usize,
         max_gas: u64,
         max_bytes: usize,
         base_fee: u64,
+        block_timestamp: u64,
     ) -> Vec<Arc<PoolTx>> {
+        let allow_classical = self.config.eoa_policy.allows_classical_at(block_timestamp);
         // Extract contiguous nonce prefixes per `(sender, nonce_key)` lane so we never emit
-        // nonce `k + 2` after skipping a missing or underpriced nonce `k + 1`.
+        // nonce `k + 2` after skipping a missing, underpriced, or post-sunset classical tx.
         let mut sender_queues: Vec<Vec<Arc<PoolTx>>> = Vec::new();
         for shard in self.shards.iter() {
             let guard = shard.lock();
@@ -662,6 +726,9 @@ impl Mempool {
                         break;
                     }
                     if tx.max_fee_per_gas < u128::from(base_fee) {
+                        break;
+                    }
+                    if !allow_classical && !tx.is_post_quantum {
                         break;
                     }
                     contiguous.push(Arc::clone(tx));
@@ -786,12 +853,13 @@ impl Mempool {
 
 /// Verifies a `0x7a` `Registered` transaction against a committed [`PreloadedDb`] snapshot
 /// (nonce, balance, `0x201` key metadata, `CodeQmdb` key blobs, and full PQ/classical signatures).
+/// Returns `Ok(true)` iff every authorizing signer key is post-quantum.
 fn authenticate_registered_aa_against_db(
     tx: &TxAaNative,
     db: &PreloadedDb,
     timestamp: u64,
     pq_only: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let caller = tx.sender;
     let acc = db
         .accounts
@@ -833,6 +901,7 @@ fn authenticate_registered_aa_against_db(
     let digest = tx.signing_digest();
     if tx.nonce_key == 0 {
         let mut total_weight: u16 = 0;
+        let mut all_pq = true;
         for w in &tx.signers {
             let kword = db
                 .storage
@@ -847,6 +916,7 @@ fn authenticate_registered_aa_against_db(
             {
                 return Err(format!("key slot {} unauthorized", w.key_slot));
             }
+            all_pq &= kmeta.key_type.is_post_quantum();
             let kid_word = db
                 .storage
                 .get(&(ACCOUNT_MANAGER_ADDRESS, slot_key_id(caller, w.key_slot)))
@@ -870,7 +940,7 @@ fn authenticate_registered_aa_against_db(
         if total_weight < meta.threshold.max(1) {
             return Err("insufficient multisig weight".into());
         }
-        Ok(())
+        Ok(all_pq)
     } else {
         let slot = tx.nonce_key;
         let kword = db
@@ -933,7 +1003,7 @@ fn authenticate_registered_aa_against_db(
             return Err("key blob type mismatch".into());
         }
         verify_signature(kt, pk, digest, &tx.signers[0].signature).map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(kmeta.key_type.is_post_quantum())
     }
 }
 

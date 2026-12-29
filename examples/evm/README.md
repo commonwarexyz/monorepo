@@ -21,8 +21,8 @@ let signer = PrivateKey::<FnDsa512>::from_seed(1);
 let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(8)))?;
 let (node, consensus_handle) = EvmNode::builder(
     EvmConfig::new(initial_validators),
-    FnDsa512Preset::new(signer),          // One-line swap -> MlDsa65Preset::new(...) for FIPS 204
-    AdminValidatorPolicy::new(admin_addr),// Or plug any custom StakingPolicy<P>
+    FnDsa512Preset::new(signer),                            // One-line swap -> MlDsa65Preset::new(...) for FIPS 204
+    AdminValidatorPolicy::from_bootstrap_spec(&admin_spec), // Counterfactual PQ admin (or any custom StakingPolicy<P>)
     strategy,
 )
 .with_fee_policy(FeePolicy::Eip1559CoinbaseEndOfBlock)
