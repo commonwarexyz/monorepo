@@ -291,9 +291,10 @@ impl Patience {
 pub enum Scan {
     /// It moved a runnable into the thief's run queue.
     Stole,
-    /// It took nothing after a grace. Each lone marked runnable it waited for
-    /// was gone, polled by its owner or taken by another thief, or it only
-    /// expected one.
+    /// It took nothing after a grace, which it waited because it met lone
+    /// marked runnables or only expected one. Each it met was gone by then,
+    /// polled by its owner or taken by another thief, or the thief's run queue
+    /// had no room for it.
     Deferred,
     /// It took nothing and waited for nothing.
     Nothing,
