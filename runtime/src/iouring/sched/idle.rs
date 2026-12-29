@@ -962,9 +962,24 @@ pub mod tests {
         }
     }
 
+    /// Run `during` in every grace this thread waits, until
+    /// [`clear_wake_hooks`], and count those graces in the returned cell.
+    pub fn in_every_grace(during: impl Fn() + 'static) -> Rc<Cell<usize>> {
+        fn arm(graces: Rc<Cell<usize>>, during: Rc<dyn Fn()>) {
+            on_wake_point(WakePoint::Grace, move || {
+                graces.set(graces.get() + 1);
+                during();
+                arm(graces, during);
+            });
+        }
+
+        let graces = Rc::new(Cell::new(0));
+        arm(graces.clone(), Rc::new(during));
+        graces
+    }
+
     /// Drop every hook this thread installed and has not run. Loom runs every
     /// thread of a model on one thread, across executions.
-    #[cfg(feature = "loom")]
     pub fn clear_wake_hooks() {
         // Drop the hooks outside the borrow, as `at_wake_point` runs them.
         let hooks = WAKE_HOOKS.with(|hooks| mem::take(&mut *hooks.borrow_mut()));
