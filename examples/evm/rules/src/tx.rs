@@ -87,7 +87,7 @@ pub const MAX_HYBRID_WINDOW_SECS: u64 = 365 * 86_400;
 ///   classical secp256k1 `0x00..=0x04` and non-PQ `0x7a` transactions at both mempool ingress and
 ///   consensus execution. `ECRECOVER (0x01)` continues verifying foreign secp256k1 signatures
 ///   (e.g., cross-chain bridges and attestations) while honoring per-account freezes.
-/// - [`Self::HybridUntil`]: opt-in temporary classical MetaMask / Foundry onboarding window that
+/// - [`Self::HybridUntil`]: opt-in temporary classical EOA / Foundry onboarding window that
 ///   **automatically** transitions to strict `PqOnly` once `block.timestamp >= sunset_timestamp`.
 ///   Node startup enforces `genesis_timestamp < sunset_timestamp <= genesis_timestamp +
 ///   MAX_HYBRID_WINDOW_SECS` and logs a warning so classical ECDSA can never remain open
@@ -97,7 +97,7 @@ pub enum EoaPolicy {
     /// Strict post-quantum-only transaction origination from Block 0 (**default**).
     #[default]
     PqOnly,
-    /// Temporary classical MetaMask/Foundry onboarding window ending automatically at
+    /// Temporary classical EOA / Foundry onboarding window ending automatically at
     /// `sunset_timestamp` (Unix seconds, bounded by [`MAX_HYBRID_WINDOW_SECS`]).
     HybridUntil {
         /// Consensus block timestamp (Unix seconds) at which classical origination stops.

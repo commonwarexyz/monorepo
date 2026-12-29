@@ -1,6 +1,6 @@
 //! Native Account Abstraction & Post-Quantum EOA migration rules.
 //!
-//! Enables a zero-friction 3-phase migration path with Day-1 MetaMask/Foundry compatibility:
+//! Enables a zero-friction 3-phase migration path with Day-1 classical EOA/Foundry compatibility:
 //! 1. **Pre-Q Onboarding**: Existing Ethereum EOAs sign standard `0x00`/`0x01`/`0x02`/`0x04` txs.
 //! 2. **Hybrid PQ Multisig**: Register FN-DSA-512 or ML-DSA-65 `FullAccess` keys (and optional
 //!    scoped `FunctionCall` session keys) via `IAccountManager (0x201)`.

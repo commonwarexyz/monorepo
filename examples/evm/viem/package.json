@@ -1,0 +1,65 @@
+{
+  "name": "@commonware/evm-viem",
+  "version": "0.1.0",
+  "description": "Drop-in viem v2 SDK and Wagmi EIP-1193 connector for Commonware post-quantum parallel EVM L1s (0x7a Native AA, ML-DSA / FN-DSA, 2D session keys, and 1-call EOA migration).",
+  "type": "module",
+  "license": "(MIT OR Apache-2.0)",
+  "homepage": "https://commonware.xyz",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/commonwarexyz/monorepo.git",
+    "directory": "examples/evm/viem"
+  },
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./wagmi": {
+      "types": "./dist/wagmi.d.ts",
+      "import": "./dist/wagmi.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "lint": "eslint src/ test/",
+    "lint:fix": "eslint src/ test/ --fix",
+    "format": "prettier --write src/ test/",
+    "format:check": "prettier --check src/ test/",
+    "ci": "npm run format:check && npm run lint && npm run typecheck && npm run build && npm run test"
+  },
+  "dependencies": {
+    "@noble/curves": "^1.9.7",
+    "@noble/post-quantum": "^0.5.4"
+  },
+  "peerDependencies": {
+    "viem": ">=2.40.0 <3",
+    "wagmi": ">=2.0.0 <3"
+  },
+  "peerDependenciesMeta": {
+    "wagmi": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.0",
+    "@types/node": "^22.15.0",
+    "@typescript-eslint/eslint-plugin": "^8.46.0",
+    "@typescript-eslint/parser": "^8.46.0",
+    "eslint": "^9.39.0",
+    "prettier": "^3.6.2",
+    "typescript": "^5.9.3",
+    "viem": "^2.47.0",
+    "vitest": "^4.1.0"
+  }
+}

@@ -154,7 +154,7 @@ where
     S: Strategy,
 {
     /// Sets the chain-wide EOA transaction-origination policy ([`EoaPolicy::PqOnly`] is the
-    /// default — opt into [`EoaPolicy::HybridUntil`] only when temporary MetaMask/Foundry
+    /// default — opt into [`EoaPolicy::HybridUntil`] only when temporary classical EOA/Foundry
     /// onboarding is required before a hard sunset timestamp).
     pub const fn with_eoa_policy(mut self, eoa_policy: EoaPolicy) -> Self {
         self.config.eoa_policy = eoa_policy;

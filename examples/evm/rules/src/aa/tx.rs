@@ -76,7 +76,7 @@ pub enum AaAuthMode {
     /// Registered `IAccountManager (0x201)` key slot(s): single key, M-of-N multisig, or
     /// `FunctionCall` session key.
     Registered = 0x00,
-    /// Implicit classical secp256k1 key (same EOA key as MetaMask/Foundry; rejected once frozen
+    /// Implicit classical secp256k1 key (standard Ethereum EOA key; rejected once frozen
     /// or once `threshold > 1`).
     ImplicitSecp256k1 = 0x01,
     /// Counterfactual PQ-from-Block-0 atomic account activation + first execution.

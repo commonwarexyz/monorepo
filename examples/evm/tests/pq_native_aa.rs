@@ -2,7 +2,7 @@
 //!
 //! Covers every security invariant and migration phase across 4-validator consensus + `Rayon`
 //! parallel EIP-7928 BAL verification:
-//! 1. 3-phase migration (Pre-Q MetaMask/Foundry -> Hybrid FN-DSA-512 + ML-DSA-65 -> PQ-Frozen)
+//! 1. 3-phase migration (Pre-Q classical EOA/Foundry -> Hybrid FN-DSA-512 + ML-DSA-65 -> PQ-Frozen)
 //!    including EIP-7702 atomic delegation clearing, EIP-7702 freeze veto, classical tx rejection,
 //!    and frozen-aware `ECRECOVER (0x01)`.
 //! 2. Counterfactual PQ-from-Block-0 (`BootstrapPq` 2-of-2 FN-DSA-512 + ML-DSA-65) + nonce=1.
@@ -369,7 +369,7 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
         },
     );
 
-    // Tx 1: Alice registers FN-DSA-512 FullAccess key (slot 1) via standard MetaMask 0x02 tx!
+    // Tx 1: Alice registers FN-DSA-512 FullAccess key (slot 1) via standard classical 0x02 tx!
     let fndsa_blob = encode_key_blob(KeyType::FnDsa512Draft, &alice_fndsa_pk).unwrap();
     let fndsa_id = key_blob_id(&fndsa_blob);
     let fndsa_pop = pop_digest(
@@ -408,7 +408,7 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
         },
     );
 
-    // Tx 2: Alice registers ML-DSA-65 FullAccess key (slot 2) via standard MetaMask 0x02 tx!
+    // Tx 2: Alice registers ML-DSA-65 FullAccess key (slot 2) via standard classical 0x02 tx!
     let mldsa_blob = encode_key_blob(KeyType::MlDsa65, &alice_mldsa_pk).unwrap();
     let mldsa_id = key_blob_id(&mldsa_blob);
     let mldsa_pop = pop_digest(
