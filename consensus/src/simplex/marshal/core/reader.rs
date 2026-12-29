@@ -1131,8 +1131,8 @@ mod tests {
                 ConstantProvider::new(schemes[0].clone()),
                 NZUsize!(1),
             );
-            let (certificates, blocks) =
-                <Prunable as Stores<H>>::open(&context.child("stores"), "anchor").await;
+            let stores = context.child("stores");
+            let (certificates, blocks) = <Prunable as Stores<H>>::open(&stores, "anchor").await;
             let blocks = Held::new(blocks);
             let controls = blocks.controls();
             *controls.fault.lock() = Some((call, error));
@@ -1160,7 +1160,8 @@ mod tests {
             let Fixture { schemes, .. } =
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
             let [one] = finalized_chain::<H, 1>(&schemes);
-            seed_stores::<H, Prunable>(&context.child("seed"), "cutoff", &[&one.0], &[&one]).await;
+            let seed = context.child("seed");
+            seed_stores::<H, Prunable>(&seed, "cutoff", &[&one.0], &[&one]).await;
             let mut config = actor_config::<H>(
                 "cutoff",
                 ConstantProvider::new(schemes[0].clone()),
@@ -1173,8 +1174,8 @@ mod tests {
             });
 
             // Closing the certificate store must stop startup before the floor is available.
-            let (certificates, blocks) =
-                <Prunable as Stores<H>>::open(&context.child("stores"), "cutoff").await;
+            let stores = context.child("stores");
+            let (certificates, blocks) = <Prunable as Stores<H>>::open(&stores, "cutoff").await;
             let certificates = Held::new(certificates);
             let controls = certificates.controls();
             *controls.fault.lock() = Some((ActorCall::Get, Error::Closed));
