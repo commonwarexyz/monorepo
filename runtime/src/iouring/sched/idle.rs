@@ -88,11 +88,14 @@
 //! next push its wake.
 //!
 //! A search whose grace ends with nothing to take ([`Scan::Deferred`]) is
-//! followed by another without a park between them. The owners it watched are
-//! likely to queue more, and with its count returned each of their wakes would
-//! claim a worker. The searcher checks the global queue in between, since a
-//! push there wakes no unpublished worker. After [`LOOKS`] such searches it
-//! serves its own ring, mailbox and timers before the next, count still held.
+//! followed by another without a park between them, if no other count was held
+//! when the searcher took its own. The owners it watched are likely to queue
+//! more, and with its count returned each of their wakes would claim a worker.
+//! The searcher checks the global queue in between, since a push there wakes
+//! no unpublished worker. After [`LOOKS`] such searches it serves its own ring,
+//! mailbox and timers before the next, count still held. A searcher that took
+//! its count beside another publishes after its grace instead, and parks
+//! behind that count if it is still held.
 //!
 //! A parking worker publishes its idle bit, returns its count without handing
 //! it on, fences, and looks once more. A global runnable sends it back to work.
@@ -543,12 +546,14 @@ pub struct Searcher<'a> {
     /// least [`REST`], for the count of the claim that ended it (see
     /// [`Self::waited`]). Cleared when a count is returned.
     look: bool,
-    /// Whether the last search failed after a grace ([`Scan::Deferred`]), so
-    /// another follows before the worker publishes.
+    /// Whether the last search failed after a grace ([`Scan::Deferred`]), and
+    /// the worker is not [`Self::second`], so another follows before the worker
+    /// publishes.
     deferred: bool,
     /// Whether another worker held a search count when this one took its own.
-    /// That holder already waits on the owners, so this one publishes and
-    /// parks behind it after a grace, rather than search again.
+    /// That holder already waits on the owners, so this one publishes after a
+    /// grace, rather than search again. A hint: the park that follows rechecks
+    /// the count and searches again if the other holder has left.
     second: bool,
     /// State of the xorshift generator that picks where each search starts.
     rng: u32,
@@ -631,10 +636,10 @@ impl<'a> Searcher<'a> {
             return false;
         }
 
-        // Hold the count until the worker leaves searching or parks.
-        self.idle.searching.fetch_add(1, Ordering::Relaxed);
+        // Hold the count until the worker leaves searching or parks. Of workers
+        // that pass the cap at once, only the first to add finds no other.
+        self.second = self.idle.searching.fetch_add(1, Ordering::Relaxed) != 0;
         self.searching = true;
-        self.second = searching != 0;
         true
     }
 
@@ -803,7 +808,8 @@ impl<'a> Searcher<'a> {
 
     /// Publish the worker idle and look once more, searching again whenever
     /// the look asks it to. A search that failed only after a grace, the one
-    /// before this call included, is made again without publishing. Requires
+    /// before this call included, is made again without publishing, unless
+    /// another count was held when this worker took its own. Requires
     /// this worker's empty run queue and no live publication, as
     /// [`Self::prepare_park`] does.
     ///
@@ -1215,7 +1221,8 @@ pub mod tests {
 
     /// A worker that takes a count beside a thief waiting on owners does not
     /// wait on them too. After its grace it publishes and parks behind that
-    /// thief's count.
+    /// thief's count. The thief's return hands the count on to it, and with the
+    /// only count it then waits on the owners itself.
     #[test]
     fn test_second_searcher_parks_behind_a_waiting_thief() {
         let (pool, parts) = leaked(3);
@@ -1234,26 +1241,36 @@ pub mod tests {
         });
 
         // Worker zero waits on worker one between its looks and keeps its
-        // count.
+        // count. Worker two takes a second count, waits one grace, and parks.
+        // Observations are checked after cleanup, so a failure reports instead
+        // of aborting in the teardown of the grace hook.
         let (thief, ready, _) = &mut *parts[0].borrow_mut();
-        assert!(!thief.search(ready));
-        assert_eq!(thief.publish_and_look(ready), Park::Search);
-        assert!(!pool.idle().is_idle(0));
-
-        // Worker two takes a second count, waits one grace, and parks.
-        let seen = graces.get();
         let (second, last, _) = &mut *parts[2].borrow_mut();
-        assert!(!second.search(last));
-        assert_eq!(second.publish_and_look(last), Park::Wait);
-        assert_eq!(graces.get(), seen + 1);
-        assert!(pool.idle().is_idle(2));
-        assert_eq!(pool.idle().search_count(), 1);
+        let first = (thief.search(ready), thief.publish_and_look(ready));
+        let seen = graces.get();
+        let parked = (second.search(last), second.publish_and_look(last));
+        let behind = (
+            graces.get() - seen,
+            pool.idle().is_idle(2),
+            pool.idle().search_count(),
+        );
+
+        // The thief's return claims worker two for the last count.
+        thief.leave_search();
+        second.finish_park();
+        let took = second.searching;
+        let promoted = (second.search(last), second.deferred);
 
         clear_wake_hooks();
-        second.finish_park();
-        thief.leave_search();
+        second.leave_search();
         let (_, one, _) = &mut *parts[1].borrow_mut();
         release(pool, &mut [ready, one, last], tasks);
+
+        assert_eq!(first, (false, Park::Search));
+        assert_eq!(parked, (false, Park::Wait));
+        assert_eq!(behind, (1, true, 1));
+        assert!(took);
+        assert_eq!(promoted, (false, true));
     }
 
     /// A thief takes the lone runnables after one that outlasted its grace at
