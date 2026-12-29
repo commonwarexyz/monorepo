@@ -899,7 +899,7 @@ pub mod tests {
         /// In a withdrawal that found its bit claimed, before the worker takes
         /// over the claim's count.
         AfterClaimedWithdrawal,
-        /// In a search's return of the last count, before it kicks.
+        /// In a search's return of the last count, before it looks or kicks.
         LastSearchReturn,
     }
 

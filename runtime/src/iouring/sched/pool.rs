@@ -41,14 +41,16 @@
 //!
 //! A poll that spawns twice usually spawns more or goes on running, so its
 //! children would wait behind it. While the global queue's mirror reads zero,
-//! any later spawn of a poll therefore takes back a lone runnable with the
-//! spawn mark (see [Stealing](#stealing)) from the run queue and queues both in
-//! the global queue under one lock ([`Pool::inject_pair`]). Normally that is
-//! the second spawn taking back the first. The push wakes up to two parked
-//! workers. If a steal took the first spawn, a wake has queued another runnable
-//! beside it, or the mirror shows work, the later spawn goes to the global
-//! queue alone. The poll's record on the worker's thread holds whether it has
-//! spawned, so the placement adds no state to the run queue.
+//! any later spawn of a poll therefore takes back a lone marked runnable (see
+//! [Stealing](#stealing)) from the run queue and queues both in the global
+//! queue under one lock ([`Pool::inject_pair`]). Normally that is the second
+//! spawn taking back the first. It can also be a task the poll woke, queued
+//! before the first spawn or after a steal took that spawn. The push wakes up
+//! to two parked workers. A later spawn that finds no such runnable, as when a
+//! steal emptied the run queue or a wake is queued beside the first spawn, or
+//! that reads work in the mirror, goes to the global queue alone. The poll's
+//! record on the worker's thread holds whether it has spawned, so the placement
+//! adds no state to the run queue.
 //!
 //! The mirror is only a hint. If the global queue is still empty under the
 //! lock, takes return the pair one runnable at a time, so neither waits in a
@@ -954,7 +956,8 @@ pub mod tests {
         Local,
         /// Handed back for the global queue alone.
         Global(usize),
-        /// Handed back for the global queue behind an earlier spawn.
+        /// Handed back for the global queue behind the lone marked runnable its
+        /// spawn took back.
         Pair(usize, usize),
     }
 
