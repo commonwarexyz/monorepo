@@ -31,11 +31,12 @@
 //! `Strategy::spawn` can run the work inline instead, as `Sequential` and a
 //! single-threaded Rayon pool do. A task queued alone can still wait behind a
 //! longer poll when no other worker may steal it. That holds for a task woken
-//! by a callback, by the completion of a task it awaits, or by the destruction
-//! of a spawned future that returned ready, for one that woke itself, and for
-//! one that a steal, a take from the global queue, or an overflow left in the
-//! run queue. For example, a worker that steals two tasks can leave the second
-//! waiting alone while it polls the first.
+//! by a callback, by a task it awaits that returned ready rather than
+//! panicked, or by the destruction of a spawned future that returned ready, for
+//! one that woke itself, and for one that a steal, a take from the global
+//! queue, or an overflow left in the run queue. For example, a worker that
+//! steals two tasks can leave the second waiting alone while it polls the
+//! first.
 //!
 //! Each dedicated task runs as the root of a dedicated worker, on a thread with
 //! an io_uring ring of its own. Blocking tasks run on up to
