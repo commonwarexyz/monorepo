@@ -292,9 +292,10 @@ pub enum Scan {
     /// It moved a runnable into the thief's run queue.
     Stole,
     /// It took nothing after a grace, which it waited because it met lone
-    /// marked runnables or only expected one. Each it met was gone by then,
-    /// polled by its owner or taken by another thief, or the thief's run queue
-    /// had no room for it.
+    /// marked runnables or only expected one. Each it met was gone by then, or
+    /// the thief's run queue had no room for it. A runnable is gone once its
+    /// owner polls it, another thief takes it, or an export or an overflow
+    /// moves it to the global queue.
     Deferred,
     /// It took nothing and waited for nothing.
     Nothing,
