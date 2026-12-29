@@ -145,7 +145,9 @@ impl Worker {
     /// its polls so far. Short polls cost few reads, and polls of a steady
     /// length overrun the end by at most about one of them. While a backlog is
     /// left, the batch reads the clock after every poll, so polls of any length
-    /// overrun the slice by at most one.
+    /// overrun the slice by at most one. Each read after a poll, and one more
+    /// at the end of a full batch, also paces the forced looks at the global
+    /// queue ([`Shift::pace`]), so the picks themselves read no clock.
     ///
     /// A batch past its end goes on until the run queue has room. A pass into a
     /// full queue still fires one due sleep, whose wake would overflow the
@@ -207,11 +209,16 @@ impl Worker {
 
             polled += 1;
             if polled == BATCH_SIZE {
+                // The polls since the last reading pace the next forced look
+                // too, so slow ones at the end of a full batch bring it
+                // forward.
+                shift.pace(polled, start.elapsed());
                 break;
             }
 
             if polled == check {
                 let now = Instant::now();
+                shift.pace(polled, now - start);
                 if now < end {
                     check = if self.backlog {
                         polled + 1
@@ -233,8 +240,9 @@ impl Worker {
     }
 
     /// Take the next runnable to poll, as `shift` picks it: a share of the
-    /// pool's global queue every [`super::Config::with_global_queue_interval`]
-    /// calls, otherwise the oldest runnable in this worker's run queue,
+    /// pool's global queue on a forced pick, at most
+    /// [`super::Config::with_global_queue_interval`] calls apart (see
+    /// [`Shift`]), otherwise the oldest runnable in this worker's run queue,
     /// otherwise a share of the global queue. An empty global take falls back
     /// to the run queue. `shift` must be this pool worker's, and the caller
     /// must hold no Local borrow.
@@ -350,7 +358,7 @@ mod tests {
             runtime::{tests::*, *},
             sched::{
                 idle::tests::{WakePoint, on_wake_point},
-                pool::tests::on_next_overflow,
+                pool::{MIN_SPAN, tests::on_next_overflow},
                 queue::CAPACITY,
                 task::tests::{AFTER_INSERT, cancelled},
                 timers,
@@ -412,6 +420,49 @@ mod tests {
         .unwrap();
     }
 
+    /// Run a chain of `count` foreign spawns of the pool's tasks, each
+    /// requested by its predecessor's poll, and return the polls counted at
+    /// each task's poll, oldest first. A helper thread spins for each request
+    /// and spawns the next task, so a poll of the chain lasts about as long as
+    /// a short poll, not as long as starting a thread, and never waits for the
+    /// helper. Each task lands in the global queue after its predecessor's
+    /// poll, so it waits at least until the next forced look of a worker whose
+    /// run queue stays busy.
+    async fn chain_quick_foreign_spawns(
+        context: Context,
+        polls: Arc<AtomicUsize>,
+        count: usize,
+    ) -> Vec<usize> {
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let requested = Arc::new(AtomicUsize::new(1));
+        let (done, finished) = oneshot::channel();
+        let helper = thread::spawn({
+            let records = records.clone();
+            move || {
+                let mut done = Some(done);
+                for link in 0..count {
+                    spin_until(
+                        || requested.load(Ordering::Acquire) > link,
+                        "the chain must request its next task",
+                    );
+                    let (records, polls, asked) =
+                        (records.clone(), polls.clone(), requested.clone());
+                    let done = if link + 1 == count { done.take() } else { None };
+                    context.child("foreign").spawn(move |_| async move {
+                        records.lock().push(polls.load(Ordering::Relaxed));
+                        match done {
+                            Some(done) => drop(done.send(())),
+                            None => drop(asked.fetch_add(1, Ordering::Release)),
+                        }
+                    });
+                }
+            }
+        });
+        finished.await.unwrap();
+        helper.join().unwrap();
+        records.lock().clone()
+    }
+
     /// Wakes a stored task waker, then panics. The wake queues the task on the
     /// current worker, so the failing worker still holds the task's runnable.
     struct WakeThenPanic(Mutex<Option<Waker>>);
@@ -451,26 +502,38 @@ mod tests {
     const LONG_POLL: Duration = BACKLOG_SLICE.saturating_add(Duration::from_micros(10));
 
     /// A task that requeues itself after spinning for a fixed duration on each
-    /// poll.
-    struct LongPoller<T: Send + 'static> {
+    /// poll, counting its completed polls.
+    struct LongPoller<T: Send + 'static = ()> {
+        /// Polls completed so far.
+        polls: Arc<AtomicUsize>,
         /// Signal telling the task to exit on its next poll.
         stop: Arc<AtomicBool>,
         /// Handle to the spawned task.
         task: Handle<T>,
     }
 
+    impl LongPoller<()> {
+        /// Spawn a poller on `context` whose every poll spins for `work` until
+        /// [`Self::stop`] is called.
+        fn spawn(context: &Context, work: Duration) -> Self {
+            Self::spawn_until(context, work, (), |()| false)
+        }
+    }
+
     impl<T: Send + 'static> LongPoller<T> {
-        /// Spawn a poller on `context` whose every poll spins for `work` and
-        /// runs `on_poll` on `state`, stopping once [`Self::stop`] is called or
-        /// `on_poll` returns `true`.
+        /// Spawn a poller on `context` whose every poll spins for `work`,
+        /// counts the poll, and runs `on_poll` on `state`, stopping once
+        /// [`Self::stop`] is called or `on_poll` returns `true`.
         fn spawn_until(
             context: &Context,
             work: Duration,
             mut state: T,
             mut on_poll: impl FnMut(&mut T) -> bool + Send + 'static,
         ) -> Self {
+            let polls = Arc::new(AtomicUsize::new(0));
             let stop = Arc::new(AtomicBool::new(false));
             let task = context.child("spinner").spawn({
+                let polls = polls.clone();
                 let stop = stop.clone();
                 move |_| async move {
                     while !stop.load(Ordering::Relaxed) {
@@ -479,6 +542,7 @@ mod tests {
                             std::hint::spin_loop();
                         }
 
+                        polls.fetch_add(1, Ordering::Relaxed);
                         if on_poll(&mut state) {
                             break;
                         }
@@ -490,7 +554,12 @@ mod tests {
                 }
             });
 
-            Self { stop, task }
+            Self { polls, stop, task }
+        }
+
+        /// Clone of the poll counter for tasks that sample it directly.
+        fn counter(&self) -> Arc<AtomicUsize> {
+            self.polls.clone()
         }
 
         /// Tell the poller to finish and await its final state.
@@ -1358,9 +1427,11 @@ mod tests {
         }
     }
 
-    /// A busy worker takes from the global queue on exactly every configured
-    /// interval. A task queued there just after one take runs after the
-    /// interval's other polls, none of them at 1.
+    /// A busy worker takes from the global queue at least every configured
+    /// interval. A task queued there just after one take runs after at most the
+    /// interval's other polls, none of them at 1. The chain's polls spawn
+    /// threads, so they are long enough for pacing to bring the looks forward,
+    /// but never closer than every other poll.
     #[test]
     fn test_busy_worker_checks_the_global_queue_every_interval() {
         /// Tasks in the chain of foreign spawns.
@@ -1394,19 +1465,101 @@ mod tests {
 
                 // The first task waits for wherever the countdown stood. Each
                 // later one is queued while its predecessor polls, so it waits
-                // exactly one interval. The runner's metrics task sleeps for
-                // ten seconds after its first poll, so it takes none of those
-                // polls.
+                // at most one interval, and at least the shortest paced
+                // countdown. The runner's metrics task sleeps for ten seconds
+                // after its first poll, so it takes none of those polls.
                 assert_eq!(records.len(), CHAIN);
+                let shortest = interval.min(MIN_SPAN) as usize - 1;
                 for pair in records.windows(2) {
-                    assert_eq!(
-                        pair[1] - pair[0],
-                        interval as usize - 1,
-                        "interval {interval}"
+                    let waited = pair[1] - pair[0];
+                    assert!(
+                        (shortest..interval as usize).contains(&waited),
+                        "interval {interval}: waited {waited}"
                     );
                 }
             });
         }
+    }
+
+    /// A busy worker whose polls are long looks at the global queue sooner than
+    /// the interval. Each poll of the yielder spins for a millisecond, so it
+    /// ends its batch, and the batch's one reading after it brings the forced
+    /// looks to every [`MIN_SPAN`] picks. Each task of a chain of foreign
+    /// spawns, queued while its predecessor polls, then waits for at most that
+    /// many of the yielder's polls.
+    #[test]
+    fn test_long_polls_bring_the_global_look_forward() {
+        /// Tasks in the chain of foreign spawns.
+        const CHAIN: usize = 6;
+        /// How long each poll of the yielder runs.
+        const POLL: Duration = Duration::from_millis(1);
+        Runner::new(config()).start(|context| async move {
+            let yielder = LongPoller::spawn(&context, POLL);
+            let (done, records) = oneshot::channel();
+            chain_foreign_spawns(
+                context.child("chain"),
+                yielder.counter(),
+                Vec::new(),
+                CHAIN,
+                done,
+            );
+            let records = records.await.unwrap();
+            yielder.stop().await;
+
+            // The first task waits for wherever the countdown stood. The
+            // reading after the yielder's next poll already paces the wait of
+            // the second.
+            assert_eq!(records.len(), CHAIN);
+            for (index, pair) in records.windows(2).enumerate() {
+                let waited = pair[1] - pair[0];
+                assert!(
+                    waited <= MIN_SPAN as usize,
+                    "task {} waited {waited} polls",
+                    index + 1
+                );
+            }
+        });
+    }
+
+    /// A busy worker whose polls are short keeps the configured interval. After
+    /// a first chain of foreign spawns, each task of a later chain waits for
+    /// about an interval of the yielder's polls. A host that preempts the
+    /// worker reads as a long poll and cuts the next few gaps, until a batch of
+    /// short polls restores the span, so half the gaps, not all, must keep the
+    /// interval. A busy host can cut more than that in one chain, so one of a
+    /// few chains must keep them.
+    #[test]
+    fn test_short_polls_keep_the_global_look_at_the_interval() {
+        /// Tasks in each chain of foreign spawns.
+        const CHAIN: usize = 13;
+        /// Chains after the first that may keep the interval.
+        const TRIES: usize = 4;
+        let interval = config().global_queue_interval().get();
+        Runner::new(config()).start(|context| async move {
+            let yielder = LongPoller::spawn(&context, Duration::ZERO);
+            chain_quick_foreign_spawns(context.child("chain"), yielder.counter(), CHAIN).await;
+
+            // A kept gap waits out the other polls of a whole interval, or of
+            // several if the helper spawned the next task late. Paced looks
+            // would come every few polls in every chain.
+            let mut cut = Vec::new();
+            for _ in 0..TRIES {
+                let records =
+                    chain_quick_foreign_spawns(context.child("chain"), yielder.counter(), CHAIN)
+                        .await;
+                assert_eq!(records.len(), CHAIN);
+                let gaps: Vec<usize> = records.windows(2).map(|pair| pair[1] - pair[0]).collect();
+                let kept = gaps
+                    .iter()
+                    .filter(|&&waited| waited >= interval as usize - 1);
+                if kept.count() >= gaps.len() / 2 {
+                    break;
+                }
+                cut.push(gaps);
+            }
+            yielder.stop().await;
+            assert!(cut.len() < TRIES, "interval {interval}: waited {cut:?}");
+        });
     }
 
     /// A batch reads the clock again after half of the polls that still fit at
