@@ -1288,7 +1288,8 @@ async fn build_chain(context: &deterministic::Context, blocks: u64) -> (Block, V
         qmdb_config("certify-chain-builder", page_cache),
         None,
     )
-    .await;
+    .await
+    .unwrap();
     let mut batches = <SingleDatabaseSet<deterministic::Context> as DatabaseSet<
         deterministic::Context,
     >>::new_batches(&databases.readers())
@@ -1348,7 +1349,8 @@ async fn build_multi_chain(
         multi_qmdb_config("certify-multi-chain-builder", page_cache),
         None,
     )
-    .await;
+    .await
+    .unwrap();
     let mut batches = <MultiDatabaseSet<deterministic::Context> as DatabaseSet<
         deterministic::Context,
     >>::new_batches(&databases.readers())

@@ -999,13 +999,13 @@ mod tests {
                 let merkleized = batch(&reader, 3, writes).await;
                 let (_writer, applied) = writer
                     .mutate(|database| async move {
-                        let database = <FixedDb as ManagedDb<_>>::apply(database, merkleized)
-                            .await
-                            .unwrap();
+                        let database =
+                            <FixedDb as ManagedDb<_>>::apply(database, merkleized).await?;
                         let applied = <FixedDb as ManagedDb<_>>::sync_target(&database);
-                        (database, applied)
+                        Ok::<_, <FixedDb as ManagedDb<_>>::Error>((database, applied))
                     })
-                    .await;
+                    .await
+                    .unwrap();
                 assert_ne!(applied, first);
                 assert!(applied.range.end() < second.range.end());
                 let ops = *(applied.range.end() - first.range.end());
@@ -1073,7 +1073,9 @@ mod tests {
             type DbSet = Single<FixedDb>;
             let config = fixed_config("current-prune-recovery-window");
             let mut databases =
-                <DbSet as DatabaseSet<_>>::init(context.child("db"), config.clone(), None).await;
+                <DbSet as DatabaseSet<_>>::init(context.child("db"), config.clone(), None)
+                    .await
+                    .unwrap();
 
             // Four generations rewrite the same keys. H1 through H3 are durable, and H4 is
             // applied without a barrier of its own when the prune to H2 runs.
@@ -1087,22 +1089,29 @@ mod tests {
                     );
                 }
                 let batch = Unmerkleized::merkleize(batch).await.unwrap();
-                databases = <DbSet as DatabaseSet<_>>::apply(databases, batch).await;
+                databases = <DbSet as DatabaseSet<_>>::apply(databases, batch)
+                    .await
+                    .unwrap();
                 if generation < 3 {
                     let barrier;
-                    (databases, _, barrier) = <DbSet as DatabaseSet<_>>::finalize(databases).await;
+                    (databases, _, barrier) = <DbSet as DatabaseSet<_>>::finalize(databases)
+                        .await
+                        .unwrap();
                     assert!(barrier.durable().await);
                 }
                 targets.push(<DbSet as DatabaseSet<_>>::committed_targets(&databases).await);
             }
             assert!(*targets[1].range.start() > Location::<mmr::Family>::new(0));
-            let databases = <DbSet as DatabaseSet<_>>::prune(databases, &targets[1]).await;
+            let databases = <DbSet as DatabaseSet<_>>::prune(databases, &targets[1])
+                .await
+                .unwrap();
             drop(databases);
 
             // An unbounded reopen recovers H4, which the prune committed.
             let reopened =
                 <DbSet as DatabaseSet<_>>::init(context.child("reopen"), config.clone(), None)
-                    .await;
+                    .await
+                    .unwrap();
             assert_eq!(
                 <DbSet as DatabaseSet<_>>::committed_targets(&reopened).await,
                 targets[3]

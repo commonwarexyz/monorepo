@@ -103,7 +103,19 @@ impl CallGate {
     }
 }
 
+/// A database call that can be interrupted before returning to Stateful.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DbCall {
+    Init,
+    Apply,
+    Snapshot,
+    Finalize,
+    Prune,
+}
+
 thread_local! {
+    static DB_FAULT: RefCell<Option<(DbCall, RuntimeError)>> = const { RefCell::new(None) };
+
     /// Single-use gate consumed as the next batch enters the database.
     static APPLY_GATE: RefCell<Option<CallGate>> = const { RefCell::new(None) };
 
@@ -177,6 +189,17 @@ pub(crate) struct TestDb {
 }
 
 impl TestDb {
+    pub(crate) fn fail_next(call: DbCall, error: RuntimeError) {
+        DB_FAULT.with(|fault| assert!(fault.replace(Some((call, error))).is_none()));
+    }
+
+    pub(crate) fn check(call: DbCall) -> Result<(), RuntimeError> {
+        match DB_FAULT.with(|fault| fault.borrow_mut().take_if(|(next, _)| *next == call)) {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     pub(crate) fn with_sync(handle: Handle<()>) -> Self {
         Self {
             sync: Mutex::new(Some(handle)),
@@ -215,7 +238,7 @@ impl TestDb {
 impl<E: Send> ManagedDb<E> for TestDb {
     type Unmerkleized = TestUnmerkleized;
     type Merkleized = TestMerkleized;
-    type Error = Infallible;
+    type Error = RuntimeError;
     type Config = ();
     type SyncTarget = u64;
 
@@ -223,6 +246,7 @@ impl<E: Send> ManagedDb<E> for TestDb {
     type Snapshot = (u64, Option<u64>);
 
     async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
+        Self::check(DbCall::Snapshot)?;
         CallGate::pass(&SNAPSHOT_GATE).await;
         let snapshot = (self.applied, self.pruned);
         Ok((self, snapshot))
@@ -237,6 +261,7 @@ impl<E: Send> ManagedDb<E> for TestDb {
         _config: Self::Config,
         _expected: Option<Self::SyncTarget>,
     ) -> Result<Self, InitError<Self::Error, Self::SyncTarget>> {
+        Self::check(DbCall::Init).map_err(InitError::Database)?;
         Ok(Self::default())
     }
 
@@ -250,6 +275,7 @@ impl<E: Send> ManagedDb<E> for TestDb {
     }
 
     async fn apply(mut self, _batch: Self::Merkleized) -> Result<Self, Self::Error> {
+        Self::check(DbCall::Apply)?;
         CallGate::pass(&APPLY_GATE).await;
         self.applied += 1;
         if let Some(control) = &self.control {
@@ -260,6 +286,7 @@ impl<E: Send> ManagedDb<E> for TestDb {
     }
 
     async fn finalize(self) -> Result<(Self, Self::Snapshot, Handle<()>), Self::Error> {
+        Self::check(DbCall::Finalize)?;
         let (db, snapshot) = <Self as ManagedDb<E>>::snapshot(self).await?;
         let handle = if let Some(control) = &db.control {
             let (release, released) = oneshot::channel();
@@ -276,6 +303,7 @@ impl<E: Send> ManagedDb<E> for TestDb {
     }
 
     async fn prune(mut self, target: &Self::SyncTarget) -> Result<Self, Self::Error> {
+        Self::check(DbCall::Prune)?;
         if let Some(control) = &self.control {
             control.pruned.lock().push(*target);
             control.progress.wake();
@@ -731,14 +759,7 @@ pub(crate) async fn apply_batch<E, D: ManagedDb<E>>(
     writer: Writer<D>,
     batch: D::Merkleized,
 ) -> Writer<D> {
-    let (writer, ()) = writer
-        .mutate(|db| async move {
-            let db = D::apply(db, batch)
-                .await
-                .unwrap_or_else(|err| panic!("apply must succeed: {err:?}"));
-            (db, ())
-        })
-        .await;
+    let (writer, ()) = writer.mutate(|db| D::apply(db, batch)).await.unwrap();
     writer
 }
 
@@ -747,17 +768,13 @@ pub(crate) async fn apply_durably<E, D: ManagedDb<E>>(
     writer: Writer<D>,
     batch: D::Merkleized,
 ) -> Writer<D> {
-    let (writer, sync) = writer
+    let (writer, (_, sync)) = writer
         .mutate(|db| async move {
-            let db = D::apply(db, batch)
-                .await
-                .unwrap_or_else(|err| panic!("apply must succeed: {err:?}"));
-            let (db, _, sync) = D::finalize(db)
-                .await
-                .unwrap_or_else(|err| panic!("finalization must succeed: {err:?}"));
-            (db, sync)
+            let db = D::apply(db, batch).await?;
+            D::finalize(db).await
         })
-        .await;
+        .await
+        .unwrap();
     sync.await.expect("database sync must succeed");
     writer
 }

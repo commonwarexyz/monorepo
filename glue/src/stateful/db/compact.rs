@@ -749,9 +749,9 @@ mod tests {
             let batch = mutate_managed::<O>(ManagedDb::new_batch(db.reader()).await.unwrap(), 1)
                 .with_metadata(O::commit_metadata(1));
             let batch = UnmerkleizedTrait::merkleize(batch).await.unwrap();
-            let db = DatabaseSet::apply(db, batch).await;
+            let db = DatabaseSet::apply(db, batch).await.unwrap();
             let target = DatabaseSet::committed_targets(&db).await;
-            let (db, _, barrier) = DatabaseSet::finalize(db).await;
+            let (db, _, barrier) = DatabaseSet::finalize(db).await.unwrap();
             assert!(barrier.durable().await);
             drop(db);
             let db = <Single<AdapterDb<O>> as DatabaseSet<_>>::init(
@@ -759,7 +759,8 @@ mod tests {
                 config.clone(),
                 Some(target.clone()),
             )
-            .await;
+            .await
+            .unwrap();
             drop(db);
 
             let database = AdapterDb::<O>::init(context.child("reopen"), config, None)

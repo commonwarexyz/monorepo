@@ -157,7 +157,8 @@ impl Durability {
 /// Publishes snapshots of all applied state and starts a barrier covering it.
 ///
 /// Speculative work keeps running while the barrier waits for database access. Returns `false` if
-/// the actor stops before the barrier starts. Panics unless [`Durability::needs_barrier`] holds.
+/// the actor stops or storage interrupts the operation. Panics unless
+/// [`Durability::needs_barrier`] holds.
 async fn start_barrier<E, A, V, T, N>(
     context: &E,
     durability: &mut Durability,
@@ -178,9 +179,10 @@ where
     );
 
     let height = durability.applied();
-    let barrier = select! {
-        _ = context.stopped() => return false,
-        barrier = verifications.drive(processor.start_sync()) => barrier,
+    let Some(Ok(barrier)) =
+        until_stopped(context, verifications.drive(processor.start_sync())).await
+    else {
+        return false;
     };
     durability.set_barrier(height, barrier);
     true
@@ -395,17 +397,17 @@ where
                         "prune must wait for a completed barrier covering its target",
                     );
                     let pruned = verifications.drive(self.processor.prune(prune, &self.marshal));
-                    if until_stopped(self.context.as_present(), pruned).await.is_none() {
+                    let Some(Ok(())) = until_stopped(self.context.as_present(), pruned).await else {
                         return;
-                    }
+                    };
 
                     // Publish the pruned view to release old snapshots. If a barrier is due, it
                     // publishes the view when it starts.
                     if !durability.needs_barrier() {
                         let published = verifications.drive(self.processor.publish_snapshot());
-                        if until_stopped(self.context.as_present(), published).await.is_none() {
+                        let Some(Ok(())) = until_stopped(self.context.as_present(), published).await else {
                             return;
-                        }
+                        };
                     }
                 }
                 Step::Barrier(completion) => {
@@ -433,7 +435,7 @@ mod tests {
         tests::{
             fixtures,
             mocks::{
-                FlushControl, GatedStrategy, TestApp, TestBlock, TestDatabases, TestDb,
+                DbCall, FlushControl, GatedStrategy, TestApp, TestBlock, TestDatabases, TestDb,
                 TestMerkleized, TestScheme, TestUnmerkleized, TestVariant, anchor, digested,
                 test_databases,
             },
@@ -1007,7 +1009,7 @@ mod tests {
             publisher,
         );
         let (sender, receiver) = actor_mailbox::new(context.child("mailbox"), NZUsize!(8));
-        processor.publish_snapshot().await;
+        processor.publish_snapshot().await.unwrap();
         let mut processing = Processing {
             context: ContextCell::new(context.child("processing")),
             mailbox: receiver,
@@ -5317,11 +5319,13 @@ mod tests {
 
     /// A prune publishes fresh snapshots, so serving stops pinning the pruned
     /// state.
-    #[test]
-    fn prune_publishes_fresh_snapshots() {
+    #[rstest::rstest]
+    #[case::ready(false)]
+    #[case::aborted(true)]
+    fn prune_publishes_fresh_snapshots(#[case] aborted: bool) {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
             // Marshal holds up to two unacknowledged blocks, so the retention window is three.
-            let (mut mailbox, control, subscriber, _marshal, _actor) = spawn_processing_with_gates(
+            let (mut mailbox, control, subscriber, _marshal, actor) = spawn_processing_with_gates(
                 &context,
                 "gated-prune-snapshots",
                 Some(PruneConfig {
@@ -5356,8 +5360,20 @@ mod tests {
             let (acknowledgement, waiter3) = Exact::handle();
             let _ = mailbox.report(Update::Block(digested(block3), acknowledgement));
             control.applied_at_least(3).await;
+            if aborted {
+                TestDb::fail_next(DbCall::Prune, RuntimeError::Aborted);
+            }
             let _ = release.send(Ok(()));
             waiter2.await.expect("block 2 must be acknowledged");
+
+            // The last block is still outside the completed barrier.
+            if aborted {
+                actor.await.unwrap();
+                assert!(waiter3.await.is_err());
+                assert!(control.pruned.lock().is_empty());
+                assert_eq!(publications(&context), 3);
+                return;
+            }
             control.pruned_at_least(1).await;
             assert_eq!(control.pruned.lock().clone(), vec![1]);
 
@@ -5433,10 +5449,12 @@ mod tests {
 
     /// Snapshots serve at apply, ahead of their flushes. Acknowledgements still
     /// release only as flushes complete.
-    #[test]
-    fn snapshots_serve_before_their_flushes_complete() {
+    #[rstest::rstest]
+    #[case::durable(false)]
+    #[case::interrupted(true)]
+    fn snapshots_serve_before_their_flushes_complete(#[case] interrupted: bool) {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
-            let (mut mailbox, control, subscriber, _marshal, _actor) = spawn_processing_with_gates(
+            let (mut mailbox, control, subscriber, _marshal, actor) = spawn_processing_with_gates(
                 &context,
                 "gated-out-of-order",
                 None,
@@ -5483,12 +5501,22 @@ mod tests {
             assert!(poll!(&mut next).is_pending());
             assert!(poll!(&mut waiter1).is_pending());
 
-            // Completing the first sync acknowledges block 1. The successor sync
-            // publishes block 2's snapshots when it starts, ahead of its own flush.
+            // Completing the first sync acknowledges only block 1.
+            if interrupted {
+                TestDb::fail_next(DbCall::Finalize, RuntimeError::Closed);
+            }
             let release = control.next_flush().await;
             let _ = release.send(Ok(()));
             waiter1.await.expect("block 1 must be acknowledged");
 
+            // Block 2 needs its own sync before serving can see the new snapshots.
+            if interrupted {
+                actor.await.unwrap();
+                assert!(waiter2.await.is_err());
+                assert!(next.await.is_none());
+                assert_eq!(publications(&context), 2);
+                return;
+            }
             let release = control.next_flush().await;
             assert_eq!(
                 next.await,
