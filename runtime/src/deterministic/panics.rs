@@ -1,4 +1,18 @@
-//! Panic handling for tests running under a world controller.
+//! Let a test observe a simulated host crash while its peers keep running.
+//!
+//! In unwind builds, [`Runner::test`](super::Runner::test) and
+//! [`Runner::orchestrate`](super::Runner::orchestrate) catch panics that escape
+//! a task or controller poll. By default the runner tears down the simulation
+//! and resumes the panic on the caller, even if the task's handle was dropped.
+//!
+//! A controller can use [`World::expect_panic`] or [`World::watch_panic`] to
+//! identify a failure it wants to simulate. When a host task panics with the
+//! matching message, the executor crashes that incarnation before polling any
+//! other task. The controller can then restart the host from its durable state.
+//!
+//! The executor catches panics only while polling the user future. Panics
+//! escaping task construction, cancellation or destruction still abort the
+//! process. [`crate::Runner::start`] also aborts on a poll panic.
 
 use super::{Executor, Host, HostSlot, HostState, Label, World};
 use crate::{
@@ -18,11 +32,16 @@ use std::{
     task::{Context, Poll},
 };
 
+/// Keep the original panic payload, including non-string values from `panic_any`.
 type Payload = Box<dyn Any + Send>;
 
+/// A failure the runner carries through teardown before reporting it to the caller.
 pub(super) enum Failure {
+    /// The executor stalled, timed out or could not produce a checkpoint.
     Message(&'static str),
+    /// A host retired before its required panic occurred.
     MissingPanic(IpAddr, &'static str),
+    /// A controller panic or a task panic that no watch accepted.
     Panic(Payload),
 }
 
@@ -33,6 +52,8 @@ impl From<&'static str> for Failure {
 }
 
 impl Failure {
+    /// Resume the original panic without running its hook a second time.
+    /// Failures detected by the executor get a new diagnostic instead.
     pub(super) fn raise(self) -> ! {
         match self {
             Self::Message(reason) => panic!("{reason}"),
@@ -44,18 +65,24 @@ impl Failure {
     }
 }
 
+/// One watch belongs to one running incarnation of a host.
 pub(super) struct Watch {
+    /// Substring that the panic message must contain.
     pub(super) message: &'static str,
+    /// If set, retiring the host with this watch still installed fails the run.
     pub(super) required: bool,
+    /// Delivers the task label once the host has finished crashing.
     sender: oneshot::Sender<String>,
 }
 
 impl World {
-    /// Require a task poll on this host to panic with a message containing
-    /// `message`. The test fails if the controller returns before the crash.
+    /// Require a panic containing `message` to escape a task poll on this host.
+    /// The test fails if the controller crashes or restarts the host, or ends
+    /// the run, before the expected panic occurs.
     ///
-    /// Like [Self::watch_panic], the receiver yields the task label after the
-    /// crash. The expectation applies only to the host's current incarnation.
+    /// In an unwind build, the receiver yields the task label once the host
+    /// has crashed and can be restarted. Keep the receiver alive until then.
+    /// See [Self::watch_panic] for the matching rules.
     ///
     /// ```
     /// use commonware_runtime::{Spawner, Supervisor, deterministic::Runner};
@@ -63,9 +90,11 @@ impl World {
     /// Runner::default().orchestrate(|world| async move {
     ///     let node = world.host([10, 0, 0, 1].into());
     ///     let crashed = world.expect_panic(&node, "invalid state");
+    ///
     ///     drop(node.context().child("worker").spawn(|_| async {
     ///         panic!("invalid state");
     ///     }));
+    ///
     ///     assert_eq!(crashed.await.unwrap(), "worker");
     ///     let fresh = node.restart();
     ///     assert_eq!(fresh.ip(), node.ip());
@@ -79,15 +108,17 @@ impl World {
         self.watch(host, message, true)
     }
 
-    /// Allow a task poll to panic with a message containing `message`. In an
-    /// unwind build, the world crashes the host before polling another task,
-    /// then sends the task label. Use this when the fault might not occur.
+    /// Watch for a panic that might never occur, such as a randomly injected
+    /// storage fault. Use [Self::expect_panic] if the test requires a crash.
     ///
-    /// An unmatched panic fails the run, as does a matching panic after the
-    /// receiver was dropped. An explicit crash or restart closes the receiver
-    /// and clears the watch. If another thread has already claimed the host
-    /// for a crash, a panic from the last poll fails the run. Futures polled
-    /// directly by the controller cannot trigger a host watch.
+    /// In unwind builds, a panic matches if it escapes a task poll on this
+    /// host and its string payload contains `message`. The world crashes the
+    /// host before polling another task, then sends the task label. A future
+    /// awaited directly by the controller cannot trigger a host watch.
+    ///
+    /// An explicit crash or restart closes the receiver and clears the watch.
+    /// An unmatched panic fails the run. A matching panic also fails the run
+    /// if the receiver was dropped or another thread already claimed the crash.
     ///
     /// # Panics
     ///
@@ -111,15 +142,17 @@ impl World {
             self.executor.ptr_eq(&host.executor),
             "host belongs to another world"
         );
+
         let executor = self.executor();
         let (sender, receiver) = oneshot::channel();
 
-        // A panic hook may inspect the world. Report errors only after releasing
-        // the host table and the watch lock.
+        // Keep the host table locked from lookup through installation so a
+        // restart cannot move the watch to a different incarnation.
         let reason = {
             let hosts = executor.hosts_for_admission();
             if let Some(HostSlot::Running(state)) = hosts.get(&host.ip) {
                 let mut watch = state.watch.lock();
+
                 if !state.is_alive() {
                     "is crashing"
                 } else if watch.is_some() {
@@ -136,22 +169,32 @@ impl World {
                 "is down"
             }
         };
+
+        // A panic hook may inspect the world and reacquire either lock.
         panic!("host {} {reason}", host.ip);
     }
 }
 
 impl HostState {
+    /// Crash the host for an observed match or return the panic to the runner.
     pub(super) fn handle_panic(
         self: &Arc<Self>,
         executor: &Executor,
         label: &Label,
         payload: Payload,
     ) -> Result<(), Failure> {
+        // Take the watch before crashing. Teardown treats a required watch
+        // still on the host as an unmet expectation.
         let watch = self.watch.lock().take();
+
+        // Borrow the message so an unexpected panic keeps its original payload.
         let message = payload
             .downcast_ref::<String>()
             .map(String::as_str)
             .or_else(|| payload.downcast_ref::<&str>().copied());
+
+        // The receiver can close during the crash. If the controller cannot
+        // observe the crash, fail the run with the original panic.
         if let Some(watch) = watch
             && message.is_some_and(|text| text.contains(watch.message))
             && !watch.sender.is_closed()
@@ -160,28 +203,34 @@ impl HostState {
         {
             return Ok(());
         }
+
         Err(Failure::Panic(payload))
     }
 }
 
-/// Keep the failed future pinned until the world can revoke its host. An owning
-/// await would drop it as soon as the poll reported the panic.
+/// Send successful results to the task handle and panics to the executor.
+///
+/// An owning `await` would drop the future as soon as it reported a panic.
+/// Keep it pinned so the executor can revoke the host before the task's
+/// remaining captures are destroyed. Locals inside the poll can still unwind.
 #[pin_project(PinnedDrop)]
 struct WorldTask<F, T> {
-    // Close supervision before dropping an unpolled task's captures.
+    // Field order closes supervision first if the task was never polled.
     _guard: TaskGuard,
     #[pin]
     future: Option<F>,
     sender: Option<oneshot::Sender<T>>,
+    // After the first poll, the future may need its subtree during cleanup.
     polled: bool,
 }
 
 #[pinned_drop]
 impl<F, T> PinnedDrop for WorldTask<F, T> {
     fn drop(self: Pin<&mut Self>) {
-        // Once polled, the future owns live work. Keep supervision open through
-        // its destruction, including when a host crash drops it between polls.
         let mut this = self.project();
+
+        // A host crash can cancel a suspended task without polling it again.
+        // Drop its future in place while the supervision guard is still live.
         if *this.polled {
             this.future.set(None);
         }
@@ -198,19 +247,25 @@ where
         let mut this = self.project();
         *this.polled = true;
         let future = this.future.as_mut().as_pin_mut().unwrap();
-        // Retain a failed poll for host revocation. On success or cancellation,
-        // destroy the future before publishing the result or closing supervision.
+
+        // The outer Result reports cancellation, which yields no output.
+        // The inner Result carries a panic. Return it with the future still
+        // in place so the executor can revoke the host first.
         let result = std::task::ready!(future.poll(cx)).ok().transpose()?;
+
+        // On success or cancellation, release the future's resources before
+        // the caller can observe completion.
         this.future.set(None);
         if let Some(output) = result {
             let _ = this.sender.take().unwrap().send(output);
         }
+
         Poll::Ready(Ok(()))
     }
 }
 
-/// Only an unwind from a host's user poll can reach its controller. The
-/// executor still aborts on a panic in cancellation, delivery or destruction.
+/// Register a host task with the same supervision and cancellation as a
+/// regular task, but let the executor inspect a panic from the user poll.
 pub(super) fn task<F, T>(
     future: F,
     metric: MetricHandle,
@@ -220,14 +275,18 @@ where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
+    // A panicking future is never polled again. Install the catch inside
+    // cancellation and result delivery so neither can satisfy a watch.
     let future = AssertUnwindSafe(future).catch_unwind();
     let (guard, future, sender, handle) = Handle::register(future, metric, tree);
+
     let task = WorldTask {
         _guard: guard,
         future: Some(future),
         sender: Some(sender),
         polled: false,
     };
+
     (task, handle)
 }
 
@@ -280,6 +339,8 @@ mod tests {
             tree.clone(),
         );
         let mut task = Box::pin(task);
+
+        // Leave the task unpolled, suspend it, or let it observe cancellation.
         if polled {
             assert!(task.as_mut().now_or_never().is_none());
         }
@@ -288,6 +349,8 @@ mod tests {
             task.as_mut().now_or_never().unwrap().unwrap();
         }
         drop(task);
+
+        // The probe records whether supervision had closed when it ran.
         assert_eq!(closed.load(Ordering::Relaxed), !polled);
         assert!(Tree::child(&tree).1);
     }
@@ -300,6 +363,7 @@ mod tests {
                 pending::<()>().await;
             });
         });
+
         assert_eq!(error.unwrap_err().downcast_ref::<u32>(), Some(&42));
     }
 
@@ -321,6 +385,8 @@ mod tests {
         Runner::default().orchestrate(|world| async move {
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let failure = world.expect_panic(&host, "missing");
+
+            // Restart closes the receiver but cannot erase the failed expectation.
             host.restart();
             assert!(failure.await.is_err());
         });
@@ -360,11 +426,14 @@ mod tests {
         Runner::default().orchestrate(|world| async move {
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let mut watch = world.watch_panic(&host, "optional");
+
             host.context()
                 .child("worker")
                 .spawn(|_| async {})
                 .await
                 .unwrap();
+
+            // A clean task exit leaves the watch active until the host retires.
             assert!((&mut watch).now_or_never().is_none());
             host.crash();
             assert!(watch.await.is_err());
@@ -392,6 +461,8 @@ mod tests {
                 "unexpected bug"
             };
             let watch = world.watch_panic(&host, message);
+
+            // Only a live receiver for this incarnation can accept the panic.
             let ctx = match scenario {
                 "peer" => world.host([10, 0, 0, 1].into()).context(),
                 "restart" => host.restart(),
@@ -401,6 +472,7 @@ mod tests {
                 }
                 _ => host.context(),
             };
+
             let task = ctx
                 .child("worker")
                 .spawn(|_| async { panic!("unexpected bug") });
@@ -416,11 +488,16 @@ mod tests {
                 let host = world.host(Ipv4Addr::LOCALHOST.into());
                 let _watch = world.expect_panic(&host, "last poll failed");
                 let ctx = host.context();
+
+                // Wait until the task is inside its poll before claiming the crash.
                 let (start, ready) = commonware_utils::channel::oneshot::channel();
                 scope.spawn(move || {
                     ready.blocking_recv().unwrap();
                     host.crash();
                 });
+
+                // Shutdown wakes this poll before the crashing thread can drop
+                // the task. The watch cannot claim the same crash a second time.
                 drop(ctx.child("worker").spawn(move |ctx| async move {
                     let stopped = ctx.stopped();
                     start.send(()).unwrap();
@@ -437,6 +514,7 @@ mod tests {
         // Observe revocation from the failed future's destructor, without
         // panicking during cleanup if the ordering regresses.
         struct Probe(Signal, Arc<AtomicBool>);
+
         impl Drop for Probe {
             fn drop(&mut self) {
                 self.1
@@ -452,6 +530,8 @@ mod tests {
                 let host = world.host(Ipv4Addr::LOCALHOST.into());
                 let peer = world.host([10, 0, 0, 1].into());
                 let ctx = host.context();
+
+                // Only the first write should survive the crash.
                 let (blob, _) = ctx.open("data", b"key").await.unwrap();
                 blob.write_at(0, b"saved", WriteOptions::SYNC)
                     .await
@@ -461,6 +541,8 @@ mod tests {
                     .unwrap();
 
                 let failure = world.expect_panic(&host, "fault");
+
+                // Keep a sibling ready so even one extra poll after the panic fails.
                 let failed = Arc::new(AtomicBool::new(false));
                 let seen = failed.clone();
                 let sibling = ctx.child("sibling").spawn(move |_| {
@@ -470,6 +552,9 @@ mod tests {
                         Poll::<()>::Pending
                     })
                 });
+
+                // Keep the probe in the future so it runs when the executor
+                // drops the failed task, after the panicking poll has returned.
                 let revoked = Arc::new(AtomicBool::new(false));
                 let probe = Probe(ctx.stopped(), revoked.clone());
                 drop(ctx.child("victim").spawn(move |_| {
@@ -480,6 +565,7 @@ mod tests {
                     })
                 }));
 
+                // The notification identifies the failed task and follows revocation.
                 assert_eq!(failure.await.unwrap(), "victim");
                 assert!(revoked.load(Ordering::Relaxed));
                 assert!(matches!(sibling.await, Err(Error::Closed)));
@@ -487,6 +573,8 @@ mod tests {
                     blob.read_at(0, 5, ReadOptions::default()).await,
                     Err(Error::Closed)
                 ));
+
+                // The peer can still run while the failed host is down.
                 assert_eq!(
                     peer.context()
                         .child("peer")
@@ -509,6 +597,8 @@ mod tests {
             });
             checkpoint.auditor().state()
         };
+
+        // Changing the poll order must still give a repeatable run for each seed.
         for seed in 0..4 {
             assert_eq!(run(seed), run(seed));
         }
