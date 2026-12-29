@@ -211,6 +211,83 @@ fn cancellations_rollbacks_and_charging() {
 }
 
 #[test]
+fn missing_read_renews_the_span_once_on_the_normal_schedule() {
+    let (mut db, archive) = cold();
+    let misses = [tx(vec![Read(k(21)), Read(k(25))]), tx(vec![Read(k(29))])];
+    let proof = db.build(&misses, &archive).unwrap();
+    assert_eq!(proof.len(), 1);
+    assert!(proof[0].location < db.log_start());
+    let batch = db.prepare(&misses, &proof).unwrap();
+    let direct = db.prepare(&[tx(vec![Read(k(20))])], &proof).unwrap();
+    assert_eq!(batch.operations(), direct.operations());
+    assert_eq!(batch.receipts()[0].reads, [None, None]);
+    assert_eq!(batch.receipts()[1].reads, [None]);
+    for receipt in batch.receipts() {
+        assert_eq!(receipt.cold, [k(20)]);
+        assert_eq!(receipt.charged_bytes, proof[0].size());
+    }
+    db.apply(batch).unwrap();
+    assert!(!db.verify(&proof[0]));
+    assert_eq!(db.live(&k(20)).unwrap().1.next_key, k(30));
+    assert!(db.live(&k(25)).is_none());
+
+    // Age one needs neither a witness nor a rewrite. Age two renews the span.
+    let young = db.prepare(&misses, &[]).unwrap();
+    assert_eq!(young.operations().len(), 1);
+    db.apply(young).unwrap();
+    let due = db.prepare(&misses, &[]).unwrap();
+    assert_eq!(due.operations().len(), 2);
+    assert_eq!(
+        due.header(),
+        db.prepare(&[tx(vec![Read(k(20))])], &[]).unwrap().header()
+    );
+}
+
+#[test]
+fn missing_read_preserves_pending_changes_and_rolls_back() {
+    let (db, archive) = cold();
+    let miss = Read(k(25));
+    let mut reverted = tx(vec![miss.clone()]);
+    reverted.revert = true;
+    let proof = [archive.witness(&k(20)).unwrap()];
+    let batch = db.prepare(&[reverted], &proof).unwrap();
+    assert_eq!(batch.header(), db.prepare(&[], &[]).unwrap().header());
+    assert_eq!(batch.receipts()[0].cold, [k(20)]);
+
+    // A miss must never overwrite a new value or resurrect a deleted span owner.
+    for mutation in [Put(k(20), Bytes::from_static(b"new")), Delete(k(20))] {
+        let expected = db.prepare(&[tx(vec![mutation.clone()])], &proof).unwrap();
+        for txs in [
+            vec![tx(vec![mutation.clone(), miss.clone()])],
+            vec![tx(vec![mutation.clone()]), tx(vec![miss.clone()])],
+            vec![tx(vec![miss.clone()]), tx(vec![mutation])],
+        ] {
+            assert_eq!(
+                db.prepare(&txs, &proof).unwrap().header(),
+                expected.header()
+            );
+        }
+    }
+
+    // A cancelled create alone has no effect. A later miss uses the parent span.
+    let txs = [tx(vec![put(25), Delete(k(25))]), tx(vec![miss])];
+    let batch = db.prepare(&txs, &proof).unwrap();
+    assert_eq!(
+        batch.header(),
+        db.prepare(&[tx(vec![Read(k(20))])], &proof)
+            .unwrap()
+            .header()
+    );
+    assert_eq!(
+        db.prepare(&[tx(vec![Delete(k(25))])], &proof)
+            .unwrap()
+            .operations()
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn repeated_absence_proofs_are_charged_after_cancellation() {
     let (db, archive) = cold();
     let txs = [
@@ -412,15 +489,24 @@ fn oracle<const N: usize>(
                             local.insert(*key, Some(v.clone()));
                         }
                         Read(key) => {
-                            if let Some(value) = local.get(key).or_else(|| changes.get(key)) {
-                                observed.push(value.clone());
-                            } else if let Some((v, last)) = model.get(key) {
+                            let pending = local.get(key).or_else(|| changes.get(key));
+                            if let Some(Some(v)) = pending {
                                 observed.push(Some(v.clone()));
-                                if h - last >= policy.renewal {
-                                    local.insert(*key, Some(v.clone()));
-                                }
-                            } else {
+                                continue;
+                            }
+                            // The full parent ring gives the owner of [key, next_key)
+                            // directly, including the wraparound span.
+                            let Some((&owner, (v, last))) = model
+                                .range(..=*key)
+                                .next_back()
+                                .or_else(|| model.last_key_value())
+                            else {
                                 observed.push(None);
+                                continue;
+                            };
+                            observed.push((pending.is_none() && owner == *key).then(|| v.clone()));
+                            if h - last >= policy.renewal && !changes.contains_key(&owner) {
+                                local.entry(owner).or_insert_with(|| Some(v.clone()));
                             }
                         }
                     }
@@ -634,10 +720,13 @@ fn default_lifetime_without_an_archive() {
         }
         if [499_999, 500_000, 999_999, 1_000_000].contains(&age) {
             let txs = [tx(vec![Read(k(1))])];
+            // The only key also owns the span wrapping around zero.
+            let miss = [tx(vec![Read(k(0))])];
             let saved = proof.as_ref().unwrap();
             assert!(db.verify(saved));
             if age < policy.lifetime {
                 let batch = db.prepare(&txs, &[]).unwrap();
+                assert_eq!(db.prepare(&miss, &[]).unwrap().header(), batch.header());
                 assert_eq!(
                     batch.operations().len(),
                     1 + usize::from(age >= policy.renewal)
@@ -645,7 +734,11 @@ fn default_lifetime_without_an_archive() {
             } else {
                 assert!(db.live(&k(1)).is_none());
                 assert!(matches!(db.prepare(&txs, &[]), Err(Error::Missing(_))));
-                let revived = db.prepare(&txs, std::slice::from_ref(saved)).unwrap();
+                assert!(matches!(db.prepare(&miss, &[]), Err(Error::Missing(_))));
+                let proof = std::slice::from_ref(saved);
+                let revived = db.prepare(&miss, proof).unwrap();
+                assert_eq!(revived.header(), db.prepare(&txs, proof).unwrap().header());
+                assert_eq!(revived.receipts()[0].reads, [None]);
                 db.apply(revived).unwrap();
                 assert!(!db.verify(saved));
                 assert!(db.live(&k(1)).is_some());

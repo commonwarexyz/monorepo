@@ -1,4 +1,4 @@
-//! Replay identical stagedump or deterministic synthetic blocks at either chunk width.
+//! Replay identical statedump or deterministic synthetic blocks at either chunk width.
 //! See README.md in this directory for the data model and measurement boundaries.
 
 mod input;
@@ -92,6 +92,32 @@ impl Control {
                 }
             }
         }
+        // Before applying the batch, sizes reflects parent membership and
+        // direct includes pending writes. Only a miss in both needs a span.
+        for tx in txs.iter().filter(|tx| !tx.revert) {
+            for action in &tx.actions {
+                match action {
+                    Action::Put(k, _) => {
+                        self.direct.insert(*k, header.height);
+                    }
+                    Action::Delete(k) => {
+                        self.direct.remove(k);
+                    }
+                    Action::Read(k) => {
+                        let owner = if self.sizes.contains_key(k) || self.direct.contains_key(k) {
+                            Some(*k)
+                        } else {
+                            archive.predecessor(k)
+                        };
+                        if let Some(h) = owner.and_then(|owner| self.direct.get_mut(&owner))
+                            && header.height - *h >= header.policy.renewal
+                        {
+                            *h = header.height;
+                        }
+                    }
+                }
+            }
+        }
         for (loc, op) in (db.header().size..).zip(batch.operations()) {
             let changed = match op {
                 Operation::Update(r) => {
@@ -115,25 +141,6 @@ impl Control {
                 .is_some_and(|prev| db.live(&prev).is_none())
             {
                 totals.cold_predecessors += 1;
-            }
-        }
-        for tx in txs.iter().filter(|tx| !tx.revert) {
-            for action in &tx.actions {
-                match action {
-                    Action::Put(k, _) => {
-                        self.direct.insert(*k, header.height);
-                    }
-                    Action::Delete(k) => {
-                        self.direct.remove(k);
-                    }
-                    Action::Read(k) => {
-                        if let Some(h) = self.direct.get_mut(k)
-                            && header.height - *h >= header.policy.renewal
-                        {
-                            *h = header.height;
-                        }
-                    }
-                }
             }
         }
         // Time the same boundary on an independent live index, outside the

@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// One application access. Values larger than [MAX_VALUE] must be stored by hash.
 #[derive(Clone, Debug)]
 pub enum Action {
-    /// Return a value or proven absence, renewing an old record if necessary.
+    /// Return a value or proven absence. Renew the record that proves the
+    /// result when due, including the owner of a missing key's span.
     Read(Digest),
     /// Create or replace a value. Identical writes still change its age.
     Put(Digest, Bytes),
@@ -70,11 +71,16 @@ struct Resolver<'a, const N: usize> {
 }
 
 impl<const N: usize> Resolver<'_, N> {
+    fn remember(&mut self, found: Located) -> Located {
+        self.used
+            .entry(found.1.key)
+            .or_insert_with(|| found.clone());
+        found
+    }
+
     fn exact(&mut self, key: Digest) -> Option<Located> {
         if let Some((loc, record)) = self.db.live(&key) {
-            let found = (loc, record.clone());
-            self.used.entry(key).or_insert_with(|| found.clone());
-            return Some(found);
+            return Some(self.remember((loc, record.clone())));
         }
         if let Some(archive) = self.archive
             && let std::collections::btree_map::Entry::Vacant(slot) = self.witnesses.entry(key)
@@ -83,12 +89,10 @@ impl<const N: usize> Resolver<'_, N> {
         }
         let witness = self.witnesses.get(&key)?;
         self.charged.insert(key);
-        let found = (witness.location, witness.record.clone());
-        self.used.entry(key).or_insert_with(|| found.clone());
-        Some(found)
+        Some(self.remember((witness.location, witness.record.clone())))
     }
 
-    fn predecessor(&mut self, key: Digest, delete: bool) -> Result<(), Error> {
+    fn predecessor(&mut self, key: Digest, delete: bool) -> Result<Located, Error> {
         let covers = |record: &Record| {
             if delete {
                 record.next_key == key
@@ -101,13 +105,10 @@ impl<const N: usize> Resolver<'_, N> {
             .range(..key)
             .next_back()
             .or_else(|| live.last_key_value())
-            && self
-                .db
-                .live(&prev)
-                .is_some_and(|(_, record)| covers(record))
+            && let Some((loc, record)) = self.db.live(&prev)
+            && covers(record)
         {
-            self.exact(prev);
-            return Ok(());
+            return Ok(self.remember((loc, record.clone())));
         }
         let prev = if let Some(archive) = self.archive {
             archive.predecessor(&key)
@@ -118,17 +119,13 @@ impl<const N: usize> Resolver<'_, N> {
                 .or_else(|| self.witnesses.last_key_value())
                 .map(|(&k, _)| k)
         };
-        if prev
-            .and_then(|k| self.exact(k))
-            .is_some_and(|(_, record)| covers(&record))
-        {
-            return Ok(());
-        }
-        Err(if delete {
-            Error::Predecessor(key)
-        } else {
-            Error::Missing(key)
-        })
+        prev.and_then(|k| self.exact(k))
+            .filter(|(_, record)| covers(record))
+            .ok_or(if delete {
+                Error::Predecessor(key)
+            } else {
+                Error::Missing(key)
+            })
     }
 
     fn transaction(&mut self, tx: &Transaction, writes: &mut Writes) -> Result<Receipt, Error> {
@@ -140,18 +137,23 @@ impl<const N: usize> Resolver<'_, N> {
             // A prior use changes the application value, but fees are based on
             // the record's age in the parent. New in-block keys have no such record.
             let parent = self.exact(key);
-            if !matches!(overlay, Some(Some(_))) && parent.is_none() && self.db.active != 0 {
-                self.predecessor(key, false)?;
-            }
             let value = overlay
                 .cloned()
                 .unwrap_or_else(|| parent.as_ref().map(|(_, record)| record.value.clone()));
+            let span = if value.is_none() && parent.is_none() && self.db.active != 0 {
+                Some(self.predecessor(key, false)?)
+            } else {
+                None
+            };
             match action {
                 Action::Read(_) => {
-                    if overlay.is_none()
-                        && parent.is_some_and(|(loc, _)| loc < self.db.renewal_boundary())
+                    // Renew the parent record that answered the read. Its owner
+                    // may have been updated or deleted earlier in the block.
+                    if let Some((loc, record)) = parent.or(span)
+                        && loc < self.db.renewal_boundary()
+                        && !writes.contains_key(&record.key)
                     {
-                        local.insert(key, value.clone());
+                        local.entry(record.key).or_insert(Some(record.value));
                     }
                     receipt.reads.push(value);
                 }

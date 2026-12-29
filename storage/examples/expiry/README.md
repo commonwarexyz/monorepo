@@ -81,8 +81,8 @@ error summarizes the blocks starting when the initial block first expires and
 gives the final state and root. Any two replays at **the same width** must agree
 on the root. Width changes the grafted tree and the root.
 
-- `live` includes ordered predecessor repairs. `direct_only` independently
-  tracks writes and read renewals for the same application trace without repairs.
+- `live` includes ordered predecessor repairs. `direct_only` tracks the same
+  writes and read renewals, including renewals on misses, without link repairs.
 - Creates and deletes are gross membership changes after in-block cancellation.
   A cold predecessor is the strict cyclic predecessor in the parent ring below
   the live boundary. A shared predecessor can count for several changes.
@@ -120,6 +120,12 @@ A revert undoes writes and renewals. Each transaction pays for each distinct
 cold parent record it uses, even if another transaction used it first. Receipts
 express charges in encoded bytes. Fee transfers and transaction signatures are
 the application's responsibility.
+
+A read renews the record that answers it once that record reaches the renewal
+age. If a read of a missing key needs a parent span to prove absence, it returns
+no value and renews the span owner on the same schedule. Several misses in one
+span share a single rewrite. A pending update or delete of the owner takes
+precedence. Deleting an absent key alone never renews the span.
 
 Validate absence and deletion edges against the parent before filtering deleted
 keys. Derive final links only after rollback and last-write resolution. A
