@@ -17,9 +17,13 @@
 //!   non-final page of one of its closed journal blobs flips. A read of the journal must then
 //!   fail or return the records it held before the flip as [`judge_journal_replay`] allows, and
 //!   the victim stays down.
-//! - [`StorageIoMode::IoErrorOnRestart`]: at the victim's first restart from a drawn step on, its
-//!   opens, reads and scans fail at a drawn rate. The victim must stop if one failed; the driver
-//!   then restarts it without faults.
+//! - [`StorageIoMode::IoErrorOnRestart`]: at the victim's first restart from a drawn step on, the
+//!   driver runs three incarnations on its storage. It reads the crashed victim's voter journal
+//!   as the ground truth ([`read_raw_journal`]), then restarts the victim with its opens, reads
+//!   and scans failing at a drawn rate: the victim must stop if one failed, and the driver
+//!   crashes it at the end of the stop window either way. A read of the journal after that crash
+//!   must fail, and the victim then stays down, or keep the ground truth as
+//!   [`judge_journal_readback`] allows; the driver then restarts the victim without faults.
 //!
 //! # Victim tasks and panics
 //!
@@ -55,21 +59,27 @@
 //! stack without the tear shadow, for each storage-owning part of a Marshal node.
 
 use crate::{
-    JOURNAL_RELEASE_PASSES, JournalRecord, PAGE_SIZE,
+    JOURNAL_RELEASE_PASSES, JournalRecord, PAGE_CACHE_SIZE, PAGE_SIZE,
     framing::{ConfigExtension, Draft},
     single_node_tear::TornShadowContext,
     yielding_sync::YieldingSyncContext,
 };
+use bytes::BufMut;
+use commonware_codec::{Buf as CodecBuf, EncodeSize, Error as CodecError, Read, Write};
 use commonware_runtime::{
     Blob, BlobVersion, Clock, Error, Handle, IoBufs, IoBufsMut, Metrics, Name, ReadOptions,
     Spawner, Storage, Supervisor, WriteOptions,
-    buffer::paged::CHECKSUM_SIZE,
+    buffer::paged::{CHECKSUM_SIZE, CacheRef},
     deterministic, reschedule,
     signal::Signal,
     telemetry::metrics::{Metric, Registered},
 };
+use commonware_storage::journal::{
+    Error as JournalError,
+    segmented::variable::{Config as JournalConfig, Journal},
+};
 use commonware_utils::{
-    FuzzRng,
+    FuzzRng, NZUsize,
     sync::{Mutex, Once},
 };
 use rand::{RngExt as _, TryCryptoRng, TryRng};
@@ -1529,6 +1539,226 @@ fn by_section(records: &[JournalRecord]) -> BTreeMap<u64, Vec<&JournalRecord>> {
     sections
 }
 
+/// The stored bytes of one journal record, whatever it encodes.
+struct RawRecord(Vec<u8>);
+
+impl Write for RawRecord {
+    fn write(&self, buf: &mut impl BufMut) {
+        buf.put_slice(&self.0);
+    }
+}
+
+impl EncodeSize for RawRecord {
+    fn encode_size(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl Read for RawRecord {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl CodecBuf, _: &()) -> Result<Self, CodecError> {
+        let mut bytes = vec![0; buf.remaining()];
+        buf.copy_to_slice(&mut bytes);
+        Ok(Self(bytes))
+    }
+}
+
+/// Replays the segmented journal in `partition` with the page layout of the voter journals
+/// ([`PAGE_SIZE`]), on a child of `context` with the attribute `read = read`, and returns the
+/// stored bytes of every record in replay order, or the error that stopped the open or the
+/// replay. The replay is the journal's recovery, which truncates a torn tail; it needs no scheme
+/// and decodes no record. While the runtime reports one of the journal's blobs as open, it waits
+/// one executor pass and opens it again.
+///
+/// # Panics
+///
+/// Panics when a blob of the journal is still open after [`JOURNAL_RELEASE_PASSES`] executor
+/// passes.
+pub async fn read_raw_journal(
+    context: &deterministic::Context,
+    partition: &str,
+    read: u64,
+) -> Result<Vec<JournalRecord>, JournalError> {
+    let context = context.child("storage_io").with_attribute("read", read);
+    let mut passes = 0;
+    let mut replay = loop {
+        let opened = Journal::<_, RawRecord>::init(
+            context.child("journal"),
+            JournalConfig {
+                partition: partition.to_string(),
+                compression: None,
+                codec_config: (),
+                page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                write_buffer: NZUsize!(1024 * 1024),
+                replay_buffer: NZUsize!(1024 * 1024),
+            },
+            ReadOptions::DONT_CACHE,
+        )
+        .await;
+        match opened {
+            Ok(replay) => break replay,
+            Err(JournalError::Runtime(Error::BlobAlreadyOpen(_, blob))) => {
+                assert!(
+                    passes < JOURNAL_RELEASE_PASSES,
+                    "journal still open after {passes} executor passes: blob {blob} of \
+                     partition {partition} has an owner that no abort reached",
+                );
+                passes += 1;
+                reschedule().await;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let mut records = Vec::new();
+    while let Some(item) = replay.next().await {
+        let (section, offset, _, RawRecord(bytes)) = item?;
+        records.push((section, offset, bytes));
+    }
+    Ok(records)
+}
+
+/// A read-back of a journal that [`judge_journal_readback`] accepts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalReadback {
+    /// The count of records the ground truth held.
+    pub held: usize,
+    /// The count of records the read-back returned.
+    pub returned: usize,
+    /// The count of sections of the ground truth that the read-back no longer returns.
+    pub pruned: usize,
+}
+
+impl fmt::Display for JournalReadback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "held={} returned={} pruned={}",
+            self.held, self.returned, self.pruned
+        )
+    }
+}
+
+/// A read-back of a journal that [`judge_journal_readback`] rejects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JournalReadbackDivergence {
+    /// The record at `section` and `offset` returns after the record at `previous`, which does
+    /// not come before it.
+    OutOfOrder {
+        section: u64,
+        offset: u64,
+        previous: (u64, u64),
+    },
+    /// No record returns in section `newest` or above, the highest section the ground truth held
+    /// a record in; `returned` is the highest section that returns records, if any.
+    LostNewest { newest: u64, returned: Option<u64> },
+    /// Section `section` held records and returns none, while the lower section `oldest`
+    /// returns records: only the oldest sections may be pruned.
+    Hole { section: u64, oldest: u64 },
+    /// Section `section` returns `returned` records that do not start with the `held` records
+    /// it held.
+    Changed {
+        section: u64,
+        returned: usize,
+        held: usize,
+    },
+}
+
+impl fmt::Display for JournalReadbackDivergence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutOfOrder {
+                section,
+                offset,
+                previous: (previous_section, previous_offset),
+            } => write!(
+                f,
+                "the record at section {section} offset {offset} returns after section \
+                 {previous_section} offset {previous_offset}"
+            ),
+            Self::LostNewest { newest, returned } => write!(
+                f,
+                "no record returns in section {newest}, the newest the ground truth held, or \
+                 above; the newest that returns records is {returned:?}"
+            ),
+            Self::Hole { section, oldest } => write!(
+                f,
+                "section {section} held records and returns none above the oldest section \
+                 {oldest} that returns records"
+            ),
+            Self::Changed {
+                section,
+                returned,
+                held,
+            } => write!(
+                f,
+                "section {section} returns {returned} records that do not start with the \
+                 {held} it held"
+            ),
+        }
+    }
+}
+
+/// Judges `after`, a read of a segmented journal after a later incarnation of its owner ran on
+/// it and crashed, against `truth`, the read of the same journal before that incarnation
+/// started. The incarnation may append records and prune the oldest sections, and nothing
+/// else. `after` passes when its records come in strictly increasing (section, offset) order
+/// and, unless `truth` is empty, when it returns records in the newest section `truth` held a
+/// record in or above, every section of `truth` that returns no record is below the oldest that
+/// returns records, and every section of `truth` that returns records starts with the records
+/// it held, each at the same offset with the same bytes.
+pub fn judge_journal_readback(
+    truth: &[JournalRecord],
+    after: &[JournalRecord],
+) -> Result<JournalReadback, JournalReadbackDivergence> {
+    if let Some(pair) = after
+        .windows(2)
+        .find(|pair| (pair[0].0, pair[0].1) >= (pair[1].0, pair[1].1))
+    {
+        return Err(JournalReadbackDivergence::OutOfOrder {
+            section: pair[1].0,
+            offset: pair[1].1,
+            previous: (pair[0].0, pair[0].1),
+        });
+    }
+    let (held, returned) = (by_section(truth), by_section(after));
+    let mut pruned = 0;
+    if let Some(&newest) = held.keys().next_back() {
+        let returned_newest = returned.keys().next_back().copied();
+        if returned_newest.is_none_or(|section| section < newest) {
+            return Err(JournalReadbackDivergence::LostNewest {
+                newest,
+                returned: returned_newest,
+            });
+        }
+        let oldest = *returned
+            .keys()
+            .next()
+            .expect("the read-back returns records");
+        for (&section, records) in &held {
+            let Some(again) = returned.get(&section) else {
+                if section > oldest {
+                    return Err(JournalReadbackDivergence::Hole { section, oldest });
+                }
+                pruned += 1;
+                continue;
+            };
+            if !again.starts_with(records) {
+                return Err(JournalReadbackDivergence::Changed {
+                    section,
+                    returned: again.len(),
+                    held: records.len(),
+                });
+            }
+        }
+    }
+    Ok(JournalReadback {
+        held: truth.len(),
+        returned: after.len(),
+        pruned,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2882,5 +3112,163 @@ mod tests {
         for policy in POLICIES {
             assert_eq!(judge(2, held_at(&[0, 1, 2, 3, 4]), policy), kept(5, true));
         }
+    }
+
+    fn readback(after: &[JournalRecord]) -> Result<JournalReadback, JournalReadbackDivergence> {
+        judge_journal_readback(&held(), after)
+    }
+
+    /// A read-back that keeps the ground truth, appends to its newest section and in later
+    /// sections, or prunes its oldest sections, passes; an empty ground truth takes any read-back
+    /// in order.
+    #[test]
+    fn a_readback_may_append_and_prune_the_oldest_sections() {
+        let mut appended = held();
+        appended.extend([record(2, 8), record(3, 0), record(5, 0)]);
+        for (after, pruned) in [
+            (held(), 0),
+            (appended.clone(), 0),
+            (held_at(&[3, 4, 5]), 1),
+            (appended[3..].to_vec(), 1),
+            (appended[5..].to_vec(), 2),
+        ] {
+            assert_eq!(
+                readback(&after),
+                Ok(JournalReadback {
+                    held: 6,
+                    returned: after.len(),
+                    pruned,
+                })
+            );
+        }
+        for after in [Vec::new(), held()] {
+            assert_eq!(
+                judge_journal_readback(&[], &after),
+                Ok(JournalReadback {
+                    held: 0,
+                    returned: after.len(),
+                    pruned: 0,
+                })
+            );
+        }
+    }
+
+    /// A read-back that returns nothing in the newest section the ground truth held or above
+    /// diverges: a lost journal, a lost newest section, or every section pruned with nothing
+    /// written after them.
+    #[test]
+    fn a_readback_without_the_newest_section_diverges() {
+        assert_eq!(
+            readback(&[]),
+            Err(JournalReadbackDivergence::LostNewest {
+                newest: 2,
+                returned: None,
+            })
+        );
+        assert_eq!(
+            readback(&held_at(&[0, 1, 2, 3, 4])),
+            Err(JournalReadbackDivergence::LostNewest {
+                newest: 2,
+                returned: Some(1),
+            })
+        );
+    }
+
+    /// A section of the ground truth missing above the oldest section the read-back returns
+    /// diverges: pruning drops only the oldest sections.
+    #[test]
+    fn a_readback_with_a_hole_diverges() {
+        assert_eq!(
+            readback(&held_at(&[0, 1, 2, 5])),
+            Err(JournalReadbackDivergence::Hole {
+                section: 1,
+                oldest: 0,
+            })
+        );
+    }
+
+    /// A section of the ground truth that returns a changed, moved or missing record diverges,
+    /// also when later records follow it; records out of order diverge.
+    #[test]
+    fn a_readback_that_changes_a_held_record_diverges() {
+        let mut changed = held();
+        changed[1].2[0] ^= 1;
+        let mut moved = held();
+        moved[1].1 = 9;
+        let mut truncated = held_at(&[0, 3, 4, 5]);
+        truncated.insert(1, record(0, 24));
+        for (after, returned) in [(changed, 3), (moved, 3), (held_at(&[0, 2, 3, 4, 5]), 2)] {
+            assert_eq!(
+                readback(&after),
+                Err(JournalReadbackDivergence::Changed {
+                    section: 0,
+                    returned,
+                    held: 3,
+                })
+            );
+        }
+        assert_eq!(
+            readback(&truncated),
+            Err(JournalReadbackDivergence::Changed {
+                section: 0,
+                returned: 2,
+                held: 3,
+            })
+        );
+        assert_eq!(
+            readback(&held_at(&[0, 2, 1, 3, 4, 5])),
+            Err(JournalReadbackDivergence::OutOfOrder {
+                section: 0,
+                offset: 8,
+                previous: (0, 16),
+            })
+        );
+    }
+
+    /// The raw read of a journal returns each record's stored bytes at its section and offset,
+    /// whatever type wrote it; a partition without blobs reads as empty.
+    #[test]
+    fn a_raw_read_returns_the_stored_bytes_of_every_record() {
+        deterministic::Runner::default().start(|context| async move {
+            let config = JournalConfig {
+                partition: "journal".to_string(),
+                compression: None,
+                codec_config: ((0..=64).into(), ()),
+                page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            };
+            let mut replay = Journal::<_, Vec<u8>>::init(
+                context.child("writer"),
+                config.clone(),
+                ReadOptions::DONT_CACHE,
+            )
+            .await
+            .expect("an empty journal opens");
+            while replay.next().await.is_some() {}
+            let mut journal = replay.finish().expect("an empty journal recovers");
+            let mut written = Vec::new();
+            for (section, item) in [(1, vec![1, 2, 3]), (1, vec![4]), (3, vec![5; 40])] {
+                let (appended, offset, _) = journal
+                    .append(section, &item)
+                    .await
+                    .expect("the append succeeds");
+                journal = appended;
+                written.push((
+                    section,
+                    offset,
+                    commonware_codec::Encode::encode(&item).to_vec(),
+                ));
+            }
+            drop(journal.sync_all().await.expect("the sync succeeds"));
+            assert_eq!(
+                read_raw_journal(&context, "journal", 0).await.unwrap(),
+                written
+            );
+            assert_eq!(
+                read_raw_journal(&context, "missing", 1).await.unwrap(),
+                Vec::new()
+            );
+        });
     }
 }

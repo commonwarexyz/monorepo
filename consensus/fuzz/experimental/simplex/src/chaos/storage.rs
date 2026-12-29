@@ -14,10 +14,19 @@
 //!   aborted and, unless the schedule has it killed, it restarts on its
 //!   durable storage with the restart's durability checks.
 //! - A restart plan turns the victim's first restart from its trigger step on
-//!   into a faulty one: the first open, read or scan its draw at the plan's
-//!   rate hits fails, and then the victim's engine must return within
-//!   [`STOP_WINDOW`]. The
-//!   victim then restarts without faults.
+//!   into three incarnations. The episode reads the crashed victim's voter
+//!   journal as the ground truth, then restarts it faulty: the first open,
+//!   read or scan its draw at the plan's rate hits fails, and then the
+//!   victim's engine must return within [`STOP_WINDOW`]. At the end of the
+//!   window the episode crashes it through the backend, which may tear its
+//!   unsynced writes, whether or not a failure was injected. A read of the
+//!   journal after that crash that fails leaves the victim down for the rest
+//!   of the episode, and the terminal liveness gate judges the other
+//!   validators; one that returns records must keep the ground truth: only
+//!   appended records and pruned oldest sections may differ
+//!   ([`judge_journal_readback`], else [`READBACK_DIVERGED`]). The victim then
+//!   restarts without faults, with the restart's durability checks and no
+//!   panic excused.
 //! - A bit flip plan flips one bit in a non-final page of one of the victim's
 //!   closed journal blobs at its first crash from the trigger step on. A read
 //!   of the journal must then fail or replay the records it held before the
@@ -58,17 +67,18 @@ use commonware_consensus::simplex::mocks::relay;
 use commonware_consensus_fuzz_core::{
     FUZZ_LOG_ENV, FuzzInput, JournalRecord, PublicKeyOf,
     simplex::Simplex,
+    single_node_tear,
     storage_io::{
         self, JournalFlipPolicy, RESTART_OPS, StorageFaultController, StorageIoMode, StorageIoPlan,
-        flip_closed_blob, judge_journal_replay,
+        flip_closed_blob, judge_journal_readback, judge_journal_replay, read_raw_journal,
     },
     try_journaled_votes,
 };
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_p2p::simulated::Oracle;
-#[cfg(test)]
-use commonware_runtime::Spawner as _;
 use commonware_runtime::{Clock, Supervisor, deterministic};
+#[cfg(test)]
+use commonware_runtime::{Spawner as _, Storage as _};
 use std::{sync::Arc, time::Duration};
 
 /// How long the victim's engine may take to return after a failure was
@@ -81,12 +91,14 @@ pub(super) const STOP_WINDOW: Duration = Duration::from_secs(1);
 const STOP_POLL: Duration = Duration::from_millis(10);
 
 /// The simulated time a plan's faults add to an episode at most: one stop
-/// window and its last wait, and one restart downtime. A plan waits for one
+/// window and its last wait, one restart downtime, and the tear's wait for
+/// unsynced writes at the crash of a faulty restart. A plan waits for one
 /// stop at most: the first stop or faulty restart spends it.
 pub(super) const STORAGE_IO_EXTRA: Duration = Duration::from_millis(
     STOP_WINDOW.as_millis() as u64
         + 2 * STOP_POLL.as_millis() as u64
-        + CHAOS_RESTART_DOWNTIME.as_millis() as u64,
+        + CHAOS_RESTART_DOWNTIME.as_millis() as u64
+        + single_node_tear::UNSYNCED_WAIT.as_millis() as u64,
 );
 
 /// How long [`seams::Plant::SwallowBeforeCrash`] swallows the victim's
@@ -113,6 +125,17 @@ pub(super) const FLIP_DIVERGED: &str =
 /// unwind.
 pub(super) const STRAY_PANIC: &str = "storage_io: a panic outside the victim's storage failure";
 
+/// The prefix of the failure of a read-back of the victim's voter journal,
+/// after the faulty incarnation of a restart plan crashed, that does not keep
+/// the records the journal held before that incarnation.
+pub(super) const READBACK_DIVERGED: &str =
+    "storage_io: a read-back after the faulty incarnation lost durable records";
+
+/// The message of the assertion of
+/// [`seams::Plant::UnrelatedInFaultyWindow`].
+#[cfg(test)]
+pub(super) const UNRELATED_ASSERTION: &str = "a planted assertion unrelated to storage";
+
 /// The storage faults of one episode (see the module documentation).
 pub(super) struct StorageFaults {
     plan: StorageIoPlan,
@@ -121,7 +144,7 @@ pub(super) struct StorageFaults {
     step: usize,
     finishing: bool,
     spent: bool,
-    corrupted: bool,
+    down: bool,
 }
 
 impl StorageFaults {
@@ -135,7 +158,7 @@ impl StorageFaults {
             step: 0,
             finishing: false,
             spent: true,
-            corrupted: false,
+            down: false,
         }
     }
 
@@ -163,15 +186,15 @@ impl StorageFaults {
             step: 0,
             finishing: false,
             spent: false,
-            corrupted: false,
+            down: false,
         };
         (faults, Some(scope))
     }
 
     /// The validator that stays down for the rest of the episode, if a flip
-    /// took it.
+    /// or a failed read-back of a restart plan took it.
     pub(super) fn down_for_good(&self) -> Option<usize> {
-        self.corrupted.then_some(self.victim)
+        self.down.then_some(self.victim)
     }
 
     /// Starts episode step `step`: an I/O error plan arms the controller from
@@ -448,10 +471,16 @@ impl StorageFaults {
         self.planted_return(mv, context, oracle).await;
     }
 
-    /// Restarts the crashed victim `mv` with its opens, reads and scans
-    /// failing at the plan's rate. When a failure was injected, its engine
-    /// must return within [`STOP_WINDOW`] after a panic the hook accepted;
-    /// the victim is then crashed and restarted without faults.
+    /// Runs the three incarnations of a due restart plan from the crashed
+    /// victim `mv`. Reads its voter journal as the ground truth
+    /// ([`read_raw_journal`]), then restarts it with its opens, reads and
+    /// scans failing at the plan's rate and crashes it ([`Crashes::kill`]) at
+    /// the end of [`STOP_WINDOW`]: when a failure was injected, its engine
+    /// must have returned by then after a panic the hook accepted. A read of
+    /// the journal after that crash that fails leaves the victim down for
+    /// good; one that returns records must keep the ground truth
+    /// ([`judge_journal_readback`], else [`READBACK_DIVERGED`]), and the
+    /// victim then restarts without faults and with no panic excused.
     #[allow(clippy::too_many_arguments)]
     async fn faulty_restart<P: Simplex, C: Crashes<P>>(
         &mut self,
@@ -468,15 +497,32 @@ impl StorageFaults {
             .controller
             .clone()
             .expect("a due plan has a controller");
+        let truth = read_raw_journal(context, mv.partition(), 0)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "storage_io: the voter journal of validator {} does not replay after its \
+                     crash: {error:?}",
+                    mv.idx()
+                )
+            });
         controller.begin_incarnation();
         controller.arm_once(RESTART_OPS, self.plan.rate);
         #[cfg(test)]
         if seams::take(|plant| plant == seams::Plant::SwallowRestartFailure).is_some() {
             controller.set_swallow(true);
         }
+        #[cfg(test)]
+        if seams::take(|plant| plant == seams::Plant::NoRestartFailure).is_some() {
+            controller.disarm();
+        }
         crashes
             .start(mv, context, oracle, participants, relay, input)
             .await;
+        #[cfg(test)]
+        if seams::take(|plant| plant == seams::Plant::UnrelatedInFaultyWindow).is_some() {
+            plant_unrelated_victim_panic(context, &controller).await;
+        }
         let deadline = context.current() + STOP_WINDOW;
         while !mv.engine_returned() && context.current() < deadline {
             context.sleep(STOP_POLL).await;
@@ -492,19 +538,59 @@ impl StorageFaults {
             mv.idx(),
             controller.failed_ops(),
         ));
-        if injected == 0 {
-            self.judge_return(mv, &controller);
-            return;
-        }
         assert!(
-            returned,
+            injected == 0 || returned,
             "{RESTART_FAILURE_SWALLOWED}: validator {} kept running {STOP_WINDOW:?} after \
              {injected} injected failures of its opens, reads and scans",
             mv.idx(),
         );
         self.judge_return(mv, &controller);
-        lifecycle::crash_stop(mv).await;
+        crashes.kill(mv, context).await;
         controller.begin_incarnation();
+        #[cfg(test)]
+        if seams::take(|plant| plant == seams::Plant::ReadbackLosesJournal).is_some() {
+            context
+                .remove(mv.partition(), None)
+                .await
+                .expect("the planted removal of the journal succeeds");
+        }
+        #[allow(unused_mut, reason = "planted into by tests")]
+        let mut after = read_raw_journal(context, mv.partition(), 1)
+            .await
+            .map_err(|error| format!("{error:?}"));
+        #[cfg(test)]
+        if seams::take(|plant| plant == seams::Plant::ReadbackFails).is_some() {
+            after = Err("a planted read failure".to_string());
+        }
+        #[cfg(test)]
+        if let Ok(after) = &mut after
+            && seams::take(|plant| plant == seams::Plant::ReadbackChangesRecord).is_some()
+        {
+            let held = after
+                .iter_mut()
+                .find(|(section, offset, _)| {
+                    truth
+                        .iter()
+                        .any(|(held, at, _)| held == section && at == offset)
+                })
+                .expect("the read-back keeps a record of the ground truth");
+            held.2[0] ^= 1;
+        }
+        let after = match after {
+            Ok(after) => after,
+            Err(error) => {
+                note(format!(
+                    "storage_io readback node={} failed: {error}",
+                    mv.idx()
+                ));
+                self.down = true;
+                return;
+            }
+        };
+        let readback = judge_journal_readback(&truth, &after).unwrap_or_else(|divergence| {
+            panic!("{READBACK_DIVERGED}: validator {}: {divergence}", mv.idx())
+        });
+        note(format!("storage_io readback node={} {readback}", mv.idx()));
         crashes
             .start(mv, context, oracle, participants, relay, input)
             .await;
@@ -581,7 +667,7 @@ impl StorageFaults {
             flip.offset,
             flip.mask,
         ));
-        self.corrupted = true;
+        self.down = true;
         true
     }
 
@@ -646,6 +732,24 @@ impl StorageFaults {
             }
         }
     }
+}
+
+/// Spawns a task of the victim, through a context under `controller`, that
+/// panics on an unrelated assertion, and waits for its end.
+#[cfg(test)]
+async fn plant_unrelated_victim_panic(
+    context: &deterministic::Context,
+    controller: &Arc<StorageFaultController>,
+) {
+    let victim =
+        storage_io::StorageFaultContext::new(context.child("unrelated"), Some(controller.clone()));
+    let planted = victim.spawn(|_| async move {
+        panic!("{UNRELATED_ASSERTION}");
+    });
+    assert!(
+        planted.await.is_err(),
+        "the runtime catches the planted panic"
+    );
 }
 
 /// The records of the voter journal of the crashed validator `mv`, in read

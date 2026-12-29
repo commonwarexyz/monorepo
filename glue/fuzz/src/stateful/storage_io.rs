@@ -28,9 +28,15 @@
 //!   may ([`flip_judged`]); any other victim restarts, and must stop on the
 //!   flipped page or keep state the checks accept.
 //! - [`StorageIoMode::IoErrorOnRestart`]: at the victim's first restart from a
-//!   drawn step on, the first of its opens, reads and scans that its draw at a
-//!   drawn rate hits fails. The victim must stop if one failed; the driver then
-//!   restarts it without faults.
+//!   drawn step on, the driver runs three incarnations on its storage. It reads
+//!   the crashed victim's voter journal as the ground truth
+//!   ([`read_raw_journal`]), then restarts the victim with the first of its
+//!   opens, reads and scans that its draw at a drawn rate hits failing: the
+//!   victim must stop if one failed, and the driver crashes it at the end of
+//!   the stop window either way. A read of the journal after that crash must
+//!   fail, and the victim then stays down, or keep the ground truth as
+//!   [`judge_journal_readback`] allows; the driver then restarts the victim
+//!   without faults.
 //!
 //! # Victim tasks and panics
 //!
@@ -76,7 +82,11 @@ use super::{
     stack::ElectorConfig,
     yielding_sync::{self, YieldingSyncContext},
 };
-use commonware_codec::Encode as _;
+use bytes::BufMut;
+use commonware_codec::{
+    Buf as CodecBuf, Encode as _, EncodeSize, Error as CodecError, Read as CodecRead,
+    Write as CodecWrite,
+};
 use commonware_consensus::simplex::{
     marshal::{ancestry::BlockProvider, core::Mailbox as MarshalMailbox},
     types::Artifact,
@@ -1587,6 +1597,232 @@ fn by_section(records: &[JournalRecord]) -> BTreeMap<u64, Vec<&JournalRecord>> {
     sections
 }
 
+/// The stored bytes of one journal record, whatever it encodes.
+struct RawRecord(Vec<u8>);
+
+impl CodecWrite for RawRecord {
+    fn write(&self, buf: &mut impl BufMut) {
+        buf.put_slice(&self.0);
+    }
+}
+
+impl EncodeSize for RawRecord {
+    fn encode_size(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl CodecRead for RawRecord {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl CodecBuf, _: &()) -> Result<Self, CodecError> {
+        let mut bytes = vec![0; buf.remaining()];
+        buf.copy_to_slice(&mut bytes);
+        Ok(Self(bytes))
+    }
+}
+
+/// Replays the segmented journal in `partition` with the page layout of the
+/// voter journal ([`open_journal`]), on a child of `context` with the
+/// attribute `read = read`, and returns the stored bytes of every record in
+/// replay order, or the error that stopped the open or the replay. The replay
+/// is the journal's recovery, which truncates a torn tail; it needs no scheme
+/// and decodes no record. While the runtime reports one of the journal's blobs
+/// as open, it waits one executor turn and opens it again.
+///
+/// # Panics
+///
+/// Panics when a blob of the journal is still open after [`RELEASE_PASSES`]
+/// executor turns.
+pub(crate) async fn read_raw_journal(
+    context: &deterministic::Context,
+    partition: &str,
+    read: u64,
+) -> Result<Vec<JournalRecord>, String> {
+    let context = context.child("storage_io").with_attribute("read", read);
+    let mut passes = 0;
+    let mut replay = loop {
+        let opened = Journal::<_, RawRecord>::init(
+            context.child("journal"),
+            JournalConfig {
+                partition: partition.to_string(),
+                compression: None,
+                codec_config: (),
+                page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                write_buffer: IO_BUFFER_SIZE,
+                replay_buffer: IO_BUFFER_SIZE,
+            },
+            ReadOptions::DONT_CACHE,
+        )
+        .await;
+        match opened {
+            Ok(replay) => break replay,
+            Err(JournalError::Runtime(Error::BlobAlreadyOpen(..))) => {
+                assert!(
+                    passes < RELEASE_PASSES,
+                    "storage_io: the journal {partition} is still open after {passes} \
+                     executor passes: it has an owner that no abort reached",
+                );
+                passes += 1;
+                reschedule().await;
+            }
+            Err(error) => return Err(format!("{error:?}")),
+        }
+    };
+    let mut records = Vec::new();
+    while let Some(item) = replay.next().await {
+        let (section, offset, _, RawRecord(bytes)) = item.map_err(|error| format!("{error:?}"))?;
+        records.push((section, offset, bytes));
+    }
+    Ok(records)
+}
+
+/// A read-back of a journal that [`judge_journal_readback`] accepts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct JournalReadback {
+    /// The count of records the ground truth held.
+    pub(crate) held: usize,
+    /// The count of records the read-back returned.
+    pub(crate) returned: usize,
+    /// The count of sections of the ground truth that the read-back no longer
+    /// returns.
+    pub(crate) pruned: usize,
+}
+
+impl fmt::Display for JournalReadback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "held={} returned={} pruned={}",
+            self.held, self.returned, self.pruned
+        )
+    }
+}
+
+/// A read-back of a journal that [`judge_journal_readback`] rejects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum JournalReadbackDivergence {
+    /// The record at `section` and `offset` returns after the record at
+    /// `previous`, which does not come before it.
+    OutOfOrder {
+        section: u64,
+        offset: u64,
+        previous: (u64, u64),
+    },
+    /// No record returns in section `newest` or above, the highest section the
+    /// ground truth held a record in; `returned` is the highest section that
+    /// returns records, if any.
+    LostNewest { newest: u64, returned: Option<u64> },
+    /// Section `section` held records and returns none, while the lower
+    /// section `oldest` returns records: only the oldest sections may be
+    /// pruned.
+    Hole { section: u64, oldest: u64 },
+    /// Section `section` returns `returned` records that do not start with
+    /// the `held` records it held.
+    Changed {
+        section: u64,
+        returned: usize,
+        held: usize,
+    },
+}
+
+impl fmt::Display for JournalReadbackDivergence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutOfOrder {
+                section,
+                offset,
+                previous: (previous_section, previous_offset),
+            } => write!(
+                f,
+                "the record at section {section} offset {offset} returns after section \
+                 {previous_section} offset {previous_offset}"
+            ),
+            Self::LostNewest { newest, returned } => write!(
+                f,
+                "no record returns in section {newest}, the newest the ground truth held, or \
+                 above; the newest that returns records is {returned:?}"
+            ),
+            Self::Hole { section, oldest } => write!(
+                f,
+                "section {section} held records and returns none above the oldest section \
+                 {oldest} that returns records"
+            ),
+            Self::Changed {
+                section,
+                returned,
+                held,
+            } => write!(
+                f,
+                "section {section} returns {returned} records that do not start with the \
+                 {held} it held"
+            ),
+        }
+    }
+}
+
+/// Judges `after`, a read of a segmented journal after a later incarnation of
+/// its owner ran on it and crashed, against `truth`, the read of the same
+/// journal before that incarnation started. The incarnation may append records
+/// and prune the oldest sections, and nothing else. `after` passes when its
+/// records come in strictly increasing (section, offset) order and, unless
+/// `truth` is empty, when it returns records in the newest section `truth`
+/// held a record in or above, every section of `truth` that returns no record
+/// is below the oldest that returns records, and every section of `truth` that
+/// returns records starts with the records it held, each at the same offset
+/// with the same bytes.
+pub(crate) fn judge_journal_readback(
+    truth: &[JournalRecord],
+    after: &[JournalRecord],
+) -> Result<JournalReadback, JournalReadbackDivergence> {
+    if let Some(pair) = after
+        .windows(2)
+        .find(|pair| (pair[0].0, pair[0].1) >= (pair[1].0, pair[1].1))
+    {
+        return Err(JournalReadbackDivergence::OutOfOrder {
+            section: pair[1].0,
+            offset: pair[1].1,
+            previous: (pair[0].0, pair[0].1),
+        });
+    }
+    let (held, returned) = (by_section(truth), by_section(after));
+    let mut pruned = 0;
+    if let Some(&newest) = held.keys().next_back() {
+        let returned_newest = returned.keys().next_back().copied();
+        if returned_newest.is_none_or(|section| section < newest) {
+            return Err(JournalReadbackDivergence::LostNewest {
+                newest,
+                returned: returned_newest,
+            });
+        }
+        let oldest = *returned
+            .keys()
+            .next()
+            .expect("the read-back returns records");
+        for (&section, records) in &held {
+            let Some(again) = returned.get(&section) else {
+                if section > oldest {
+                    return Err(JournalReadbackDivergence::Hole { section, oldest });
+                }
+                pruned += 1;
+                continue;
+            };
+            if !again.starts_with(records) {
+                return Err(JournalReadbackDivergence::Changed {
+                    section,
+                    returned: again.len(),
+                    held: records.len(),
+                });
+            }
+        }
+    }
+    Ok(JournalReadback {
+        held: truth.len(),
+        returned: after.len(),
+        pruned,
+    })
+}
+
 /// Reads the voter journal in `partition` ([`open_journal`]) on a child of
 /// `context` with the attribute `read = read`, and returns every record it
 /// replays, in replay order, or the error that stopped the open or the
@@ -1767,6 +2003,11 @@ pub(crate) const UNEXPECTED_EXIT: &str = "STORAGE-IO violated: unexpected engine
 /// one its recovery may return.
 pub(crate) const FLIP_DIVERGED: &str = "STORAGE-IO violated: flip diverged";
 
+/// The prefix of the failure of a read-back of the victim's voter journal,
+/// after the faulty incarnation of a restart plan crashed, that does not keep
+/// the records the journal held before that incarnation.
+pub(crate) const READBACK_DIVERGED: &str = "STORAGE-IO violated: read-back diverged";
+
 /// The storage faults of one run of the database-adapter restart driver, on
 /// one victim identity's partitions:
 ///
@@ -1784,10 +2025,14 @@ pub(crate) const FLIP_DIVERGED: &str = "STORAGE-IO violated: flip diverged";
 ///   disarmed, and the victim restarts on its durable storage after a downtime
 ///   drawn from the controller's stream; a crash of the victim due at that
 ///   event then restarts it once more.
-/// - A restart plan turns the victim's crash at that event into a faulty
-///   restart: the first open, read or scan its draw at the plan's rate hits
-///   fails, and then the victim's engine must stop within [`STOP_WINDOW`]. The
-///   victim then restarts without faults.
+/// - A restart plan turns the victim's restart at that event into three
+///   incarnations ([`Self::faulty_restart`]): its voter journal read after the
+///   crash is the ground truth; the faulty restart fails the first open, read
+///   or scan its draw at the plan's rate hits, the victim's engine must then
+///   stop within [`STOP_WINDOW`], and the victim is crashed at the end of the
+///   window either way; the read-back of the journal must fail, and the
+///   victim then stays down and unwatched under I16, or keep the ground truth
+///   ([`judge_journal_readback`]); the victim then restarts without faults.
 /// - A bit flip plan flips one bit in a non-final page of one of the victim's
 ///   closed blobs at that crash. A victim whose Simplex voter journal flipped
 ///   stays down for the rest of the run, so a journal that lost votes cannot
@@ -1881,8 +2126,8 @@ impl StorageFaults {
         self.plan
     }
 
-    /// The identity that stays down for the rest of the run, if a flip took
-    /// it.
+    /// The identity that stays down for the rest of the run, if a flip or a
+    /// failed read-back of a restart plan took it.
     pub(crate) fn down_for_good(&self) -> Option<usize> {
         self.down.then_some(self.victim)
     }
@@ -1895,9 +2140,9 @@ impl StorageFaults {
     }
 
     /// The identity I16 does not watch: the victim of a plan that flipped a
-    /// bit of its storage.
+    /// bit of its storage, or that left it down for good.
     pub(crate) fn unwatched(&self) -> Option<usize> {
-        self.flipped.as_ref().map(|_| self.victim)
+        (self.flipped.is_some() || self.down).then_some(self.victim)
     }
 
     /// The identities of `nodes` that I16 watches: all but [`Self::unwatched`].
@@ -2102,7 +2347,8 @@ impl StorageFaults {
         }
     }
 
-    /// Leaves the victim, stopped on a flipped blob, down for good.
+    /// Leaves the victim down for good: stopped on a flipped blob, or after a
+    /// failed read-back of a restart plan.
     fn go_down(&mut self) {
         self.down = true;
         note(format!("down node={}", self.victim));
@@ -2247,12 +2493,13 @@ impl StorageFaults {
         if faulty {
             // A faulty incarnation may record its start before it fails; the
             // wait below is for the clean one that replaced it.
-            if let Some(clean) = self
+            let Some(clean) = self
                 .faulty_restart(context, cluster, node, &controller)
                 .await
-            {
-                starts = clean;
-            }
+            else {
+                return;
+            };
+            starts = clean;
         } else {
             if armed && !self.spent {
                 controller.arm_once(self.plan.ops, self.plan.rate);
@@ -2269,11 +2516,17 @@ impl StorageFaults {
         .await;
     }
 
-    /// Restarts the crashed victim `node` with its opens, reads and scans
-    /// failing at the plan's rate. When a failure was injected, its engine
-    /// must end within [`STOP_WINDOW`] after a panic the hook accepted; the
-    /// victim is then crashed and restarted without faults, and the count of
-    /// its starts before that clean restart is returned.
+    /// Runs the three incarnations of a due restart plan from the crashed
+    /// victim `node`. Reads its voter journal as the ground truth
+    /// ([`read_raw_journal`]), then restarts it with its opens, reads and
+    /// scans failing at the plan's rate and crashes it at the end of
+    /// [`STOP_WINDOW`]: when a failure was injected, its engine must have
+    /// ended by then after a panic the hook accepted. A read of the journal
+    /// after that crash that fails leaves the victim down for good, and the
+    /// call returns `None`; one that returns records must keep the ground
+    /// truth ([`judge_journal_readback`], else [`READBACK_DIVERGED`]), and the
+    /// victim restarts without faults and with no panic excused. Returns the
+    /// count of its starts before that clean restart.
     async fn faulty_restart<B, M, EC>(
         &mut self,
         context: &deterministic::Context,
@@ -2288,13 +2541,40 @@ impl StorageFaults {
         EC: ElectorConfig,
     {
         self.spent = true;
+        let journal = format!("{}-simplex", controller.prefix());
+        let truth = read_raw_journal(context, &journal, 0)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "storage_io: the voter journal {journal} does not replay after its crash: \
+                     {error}"
+                )
+            });
         controller.begin_incarnation();
         controller.arm_once(RESTART_OPS, self.plan.rate);
         #[cfg(test)]
         if seams::take(seams::Plant::SwallowRestartFailure) {
             controller.set_swallow(true);
         }
+        #[cfg(test)]
+        if seams::take(seams::Plant::NoRestartFailure) {
+            controller.disarm();
+        }
         node.resume(context, cluster).await;
+        #[cfg(test)]
+        if seams::take(seams::Plant::UnrelatedInFaultyWindow) {
+            let planted = Spawner::spawn(
+                task(context.child("unrelated"), controller.prefix()),
+                |_| async move {
+                    let holds = std::hint::black_box(false);
+                    assert!(holds, "{}", seams::UNRELATED_ASSERTION);
+                },
+            );
+            assert!(
+                planted.await.is_err(),
+                "the runtime catches the planted panic"
+            );
+        }
         let deadline = context.current() + STOP_WINDOW;
         while !node.is_finished() && context.current() < deadline {
             context.sleep(STOP_POLL).await;
@@ -2310,19 +2590,68 @@ impl StorageFaults {
             node.engine,
             controller.failed_ops(),
         ));
-        if injected == 0 {
-            self.judge_return(node, controller);
-            return None;
-        }
         assert!(
-            finished,
+            injected == 0 || finished,
             "{RESTART_FAILURE_SWALLOWED}: engine{} kept running {STOP_WINDOW:?} after \
              {injected} injected failures of its opens, reads and scans ({})",
-            node.engine, self.plan,
+            node.engine,
+            self.plan,
         );
         self.judge_return(node, controller);
         node.stop(context).await;
         controller.begin_incarnation();
+        #[cfg(test)]
+        if seams::take(seams::Plant::ReadbackLosesJournal) {
+            context
+                .remove(&journal, None)
+                .await
+                .expect("the planted removal of the journal succeeds");
+        }
+        #[allow(unused_mut, reason = "planted into by tests")]
+        let mut after = read_raw_journal(context, &journal, 1).await;
+        #[cfg(test)]
+        if seams::take(seams::Plant::ReadbackFails) {
+            after = Err("a planted read failure".to_string());
+        }
+        #[cfg(test)]
+        if let Ok(after) = &mut after
+            && seams::take(seams::Plant::ReadbackChangesRecord)
+        {
+            let kept = after
+                .iter_mut()
+                .find(|(section, offset, _)| {
+                    truth
+                        .iter()
+                        .any(|(held, at, _)| held == section && at == offset)
+                })
+                .expect("the read-back keeps a record of the ground truth");
+            kept.2[0] ^= 1;
+        }
+        let after = match after {
+            Ok(after) => after,
+            Err(error) => {
+                note(format!(
+                    "readback node={} partition={journal} failed: {error}",
+                    node.engine
+                ));
+                #[cfg(test)]
+                seams::record_readback(format!("failed: {error}"));
+                self.go_down();
+                return None;
+            }
+        };
+        let readback = judge_journal_readback(&truth, &after).unwrap_or_else(|divergence| {
+            panic!(
+                "{READBACK_DIVERGED}: engine{}, partition {journal}: {divergence}",
+                node.engine
+            )
+        });
+        note(format!(
+            "readback node={} partition={journal} {readback}",
+            node.engine
+        ));
+        #[cfg(test)]
+        seams::record_readback(readback.to_string());
         let starts = node.observations.starts();
         node.resume(context, cluster).await;
         Some(starts)
@@ -2415,10 +2744,25 @@ pub(crate) mod seams {
         /// victim's current incarnation, or after its restart on a flipped
         /// blob, a task of the victim panics on an unrelated assertion.
         UnrelatedVictimPanic,
+        /// The restart plan's controller is disarmed as soon as it is armed,
+        /// so the faulty incarnation meets no failure and runs until its
+        /// crash.
+        NoRestartFailure,
+        /// Right after the faulty restart of a restart plan, a task of the
+        /// victim panics on an unrelated assertion.
+        UnrelatedInFaultyWindow,
+        /// Every blob of the victim's voter journal is removed after the
+        /// faulty incarnation's crash, before the read-back.
+        ReadbackLosesJournal,
+        /// The read-back after the faulty incarnation's crash returns a record
+        /// of the ground truth with one bit of its first byte flipped.
+        ReadbackChangesRecord,
+        /// The read-back after the faulty incarnation's crash fails.
+        ReadbackFails,
     }
 
     /// The message of the unrelated assertion of
-    /// [`Plant::UnrelatedVictimPanic`].
+    /// [`Plant::UnrelatedVictimPanic`] and [`Plant::UnrelatedInFaultyWindow`].
     pub(crate) const UNRELATED_ASSERTION: &str = "a planted unrelated assertion of the victim";
 
     /// What the plan of a run did.
@@ -2439,6 +2783,7 @@ pub(crate) mod seams {
         static CONFINED: RefCell<Option<String>> = const { RefCell::new(None) };
         static RESOLVER_READ: Cell<bool> = const { Cell::new(false) };
         static JOURNAL_FLIP: Cell<bool> = const { Cell::new(false) };
+        static READBACKS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     }
 
     /// Plants `plant` into the next run on this thread; the guard restores
@@ -2663,9 +3008,24 @@ pub(crate) mod seams {
         LAST.set(Some(summary));
     }
 
-    /// Clears what [`last`] would take, at the start of each run.
+    /// Clears what [`last`] and [`take_readbacks`] would take, at the start
+    /// of each run.
     pub(super) fn clear() {
         LAST.set(None);
+        READBACKS.with(|readbacks| readbacks.borrow_mut().clear());
+    }
+
+    /// Records the outcome of the read-back of the voter journal of a restart
+    /// plan: what [`judge_journal_readback`] accepted, or the error of the
+    /// read.
+    pub(super) fn record_readback(outcome: String) {
+        READBACKS.with(|readbacks| readbacks.borrow_mut().push(outcome));
+    }
+
+    /// Takes the read-back outcomes of the runs on this thread since the
+    /// start of the last one.
+    pub(crate) fn take_readbacks() -> Vec<String> {
+        READBACKS.with(|readbacks| std::mem::take(&mut *readbacks.borrow_mut()))
     }
 
     /// Takes what the plan of the last run on this thread that reached its
@@ -3698,6 +4058,26 @@ mod tests {
         assert_eq!(faults.watched(0..4), [0, 1, 3]);
     }
 
+    /// A victim that a failed read-back of a restart plan left down, without a
+    /// flip, is left out of the watched nodes too.
+    #[test]
+    fn the_victim_left_down_by_a_failed_readback_is_left_out_of_the_watched_nodes() {
+        let mut restart_events = events();
+        let (mut faults, _scope) = StorageFaults::arm(
+            plan(first(7, 0, 2), second(0, 4, 0)),
+            &[1, 2, 3],
+            &mut restart_events,
+            |_| Vec::new(),
+        );
+        assert_eq!(faults.unwatched(), None);
+        assert_eq!(faults.watched(0..4), [0, 1, 2, 3]);
+        faults.go_down();
+        assert!(faults.flipped.is_none());
+        assert_eq!(faults.down_for_good(), Some(2));
+        assert_eq!(faults.unwatched(), Some(2));
+        assert_eq!(faults.watched(0..4), [0, 1, 3]);
+    }
+
     /// A plant a run never takes is gone once its guard drops, even when the
     /// run unwinds first.
     #[test]
@@ -4041,5 +4421,275 @@ mod tests {
         let _planted = seams::plant(seams::Plant::FlipLosesUnflippedRecord);
         let message = runner::failure(flip_synthetic_journal);
         assert!(message.starts_with(FLIP_DIVERGED), "{message}");
+    }
+
+    fn readback(after: &[JournalRecord]) -> Result<JournalReadback, JournalReadbackDivergence> {
+        judge_journal_readback(&held(), after)
+    }
+
+    /// A read-back that keeps the ground truth, appends to its newest section
+    /// and in later sections, or prunes its oldest sections, passes; an empty
+    /// ground truth takes any read-back in order.
+    #[test]
+    fn a_readback_may_append_and_prune_the_oldest_sections() {
+        let mut appended = held();
+        appended.extend([record(2, 8), record(3, 0), record(5, 0)]);
+        for (after, pruned) in [
+            (held(), 0),
+            (appended.clone(), 0),
+            (held_at(&[3, 4, 5]), 1),
+            (appended[3..].to_vec(), 1),
+            (appended[5..].to_vec(), 2),
+        ] {
+            assert_eq!(
+                readback(&after),
+                Ok(JournalReadback {
+                    held: 6,
+                    returned: after.len(),
+                    pruned,
+                })
+            );
+        }
+        for after in [Vec::new(), held()] {
+            assert_eq!(
+                judge_journal_readback(&[], &after),
+                Ok(JournalReadback {
+                    held: 0,
+                    returned: after.len(),
+                    pruned: 0,
+                })
+            );
+        }
+    }
+
+    /// A read-back that returns nothing in the newest section the ground
+    /// truth held or above diverges, as does one with a hole above its oldest
+    /// section.
+    #[test]
+    fn a_readback_without_the_newest_section_or_with_a_hole_diverges() {
+        assert_eq!(
+            readback(&[]),
+            Err(JournalReadbackDivergence::LostNewest {
+                newest: 2,
+                returned: None,
+            })
+        );
+        assert_eq!(
+            readback(&held_at(&[0, 1, 2, 3, 4])),
+            Err(JournalReadbackDivergence::LostNewest {
+                newest: 2,
+                returned: Some(1),
+            })
+        );
+        assert_eq!(
+            readback(&held_at(&[0, 1, 2, 5])),
+            Err(JournalReadbackDivergence::Hole {
+                section: 1,
+                oldest: 0,
+            })
+        );
+    }
+
+    /// A section of the ground truth that returns a changed, moved or missing
+    /// record diverges; records out of order diverge.
+    #[test]
+    fn a_readback_that_changes_a_held_record_diverges() {
+        let mut changed = held();
+        changed[1].2[0] ^= 1;
+        let mut moved = held();
+        moved[1].1 = 9;
+        for (after, returned) in [(changed, 3), (moved, 3), (held_at(&[0, 2, 3, 4, 5]), 2)] {
+            assert_eq!(
+                readback(&after),
+                Err(JournalReadbackDivergence::Changed {
+                    section: 0,
+                    returned,
+                    held: 3,
+                })
+            );
+        }
+        assert_eq!(
+            readback(&held_at(&[0, 2, 1, 3, 4, 5])),
+            Err(JournalReadbackDivergence::OutOfOrder {
+                section: 0,
+                offset: 8,
+                previous: (0, 16),
+            })
+        );
+    }
+
+    /// The raw read of a journal returns each record's stored bytes at its
+    /// section and offset, whatever type wrote it; a partition without blobs
+    /// reads as empty.
+    #[test]
+    fn a_raw_read_returns_the_stored_bytes_of_every_record() {
+        deterministic::Runner::default().start(|context| async move {
+            let config = JournalConfig {
+                partition: "journal".to_string(),
+                compression: None,
+                codec_config: ((0..=64).into(), ()),
+                page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                write_buffer: IO_BUFFER_SIZE,
+                replay_buffer: IO_BUFFER_SIZE,
+            };
+            let mut replay = Journal::<_, Vec<u8>>::init(
+                context.child("writer"),
+                config.clone(),
+                ReadOptions::DONT_CACHE,
+            )
+            .await
+            .expect("an empty journal opens");
+            while replay.next().await.is_some() {}
+            let mut journal = replay.finish().expect("an empty journal recovers");
+            let mut written = Vec::new();
+            for (section, item) in [(1, vec![1, 2, 3]), (1, vec![4]), (3, vec![5; 40])] {
+                let (appended, offset, _) = journal
+                    .append(section, &item)
+                    .await
+                    .expect("the append succeeds");
+                journal = appended;
+                written.push((section, offset, item.encode().to_vec()));
+            }
+            drop(journal.sync_all().await.expect("the sync succeeds"));
+            assert_eq!(
+                read_raw_journal(&context, "journal", 0).await.unwrap(),
+                written
+            );
+            assert_eq!(
+                read_raw_journal(&context, "missing", 1).await.unwrap(),
+                Vec::new()
+            );
+        });
+    }
+
+    /// A run of the database-restart target on `database`, pruned when
+    /// `pruned`, under a restart plan on identity 2 at the first restart, at a
+    /// rate of 100%, with `plant` planted: what it measured and the read-back
+    /// outcomes it recorded.
+    fn restart_plan_run(
+        database: crate::stateful::DatabaseKind,
+        pruned: bool,
+        plant: Option<seams::Plant>,
+    ) -> (runner::RunReport, Vec<String>) {
+        use crate::stateful::{
+            PruneControls, StatefulDbRestartsFuzzInput, db_restarts,
+            knobs::{self, ClusterSettings},
+        };
+        use commonware_consensus::types::TermLength;
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
+        let _planted = plant.map(seams::plant);
+        let input = StatefulDbRestartsFuzzInput {
+            database,
+            required_heights: 3,
+            term_length: TermLength::new(commonware_utils::NZU32!(1)),
+            restarts: 2,
+            prune: pruned.then_some(PruneControls {
+                maintenance_interval: 1,
+                retained_marshal_blocks: 1,
+                retained_qmdb_blocks: 0,
+            }),
+            raw_bytes: (0..96u8)
+                .map(|byte| byte.wrapping_mul(31).wrapping_add(5))
+                .collect(),
+        };
+        let plan = StorageIoPlan::from_bytes([first(7, 0, 2), 6]);
+        let report = db_restarts::run_with_plan(input, plan);
+        (report, seams::take_readbacks())
+    }
+
+    /// A restart plan's run reads the victim's voter journal back once after
+    /// the faulty incarnation's crash, keeps a ground truth that holds
+    /// records, measures every check and repeats, on the `any`, immutable
+    /// standard and immutable compact databases, with the faulty incarnation
+    /// stopped by a failure or meeting none.
+    #[test]
+    fn restart_plans_read_the_journal_back_and_repeat() {
+        use crate::stateful::DatabaseKind;
+        for database in [
+            DatabaseKind::Any,
+            DatabaseKind::ImmutableStandard,
+            DatabaseKind::ImmutableCompact,
+        ] {
+            for plant in [None, Some(seams::Plant::NoRestartFailure)] {
+                let (report, readbacks) = restart_plan_run(database, true, plant);
+                assert!(report.measured(), "{database:?} {plant:?}: {report}");
+                assert!(
+                    readbacks.len() == 1
+                        && readbacks[0].starts_with("held=")
+                        && !readbacks[0].starts_with("held=0 "),
+                    "{database:?} {plant:?}: {readbacks:?}"
+                );
+                assert_eq!(
+                    (report, readbacks),
+                    restart_plan_run(database, true, plant),
+                    "{database:?} {plant:?}"
+                );
+            }
+        }
+    }
+
+    /// A read-back that fails after the faulty incarnation's crash leaves the
+    /// victim down and unwatched, and the other three nodes pass every check:
+    /// on an unpruned run, I16 watches them.
+    #[test]
+    fn a_failed_readback_leaves_the_victim_down() {
+        let run = || {
+            restart_plan_run(
+                crate::stateful::DatabaseKind::Any,
+                false,
+                Some(seams::Plant::ReadbackFails),
+            )
+        };
+        let (report, readbacks) = run();
+        assert_eq!(readbacks, ["failed: a planted read failure"]);
+        assert_eq!(
+            seams::last().and_then(|summary| summary.down),
+            Some(2),
+            "{report}"
+        );
+        assert!(report.measured(), "{report}");
+        assert!(
+            matches!(
+                report.liveness,
+                crate::stateful::liveness::LivenessOutcome::Checked { watched: 3, .. }
+            ),
+            "{report}"
+        );
+        assert_eq!(run(), (report, readbacks));
+    }
+
+    /// The message of the run of [`restart_plan_run`] with `plant`, which
+    /// must fail.
+    fn restart_plan_failure(plant: seams::Plant) -> String {
+        runner::failure(|| restart_plan_run(crate::stateful::DatabaseKind::Any, true, Some(plant)))
+    }
+
+    /// The control of the read-back check: a record of the ground truth that
+    /// returns changed fails the run.
+    #[test]
+    fn a_readback_that_changes_a_held_record_fails_the_run() {
+        let message = restart_plan_failure(seams::Plant::ReadbackChangesRecord);
+        assert!(message.starts_with(READBACK_DIVERGED), "{message}");
+    }
+
+    /// The control of the read-back check on storage: a voter journal whose
+    /// blobs are all removed after the faulty incarnation's crash reads back
+    /// as empty, and the run fails.
+    #[test]
+    fn a_readback_of_a_removed_journal_fails_the_run() {
+        let message = restart_plan_failure(seams::Plant::ReadbackLosesJournal);
+        assert!(message.starts_with(READBACK_DIVERGED), "{message}");
+    }
+
+    /// The control of the panic filter in the faulty incarnation: a task of
+    /// the victim that panics on an unrelated assertion inside the restart
+    /// window fails the run.
+    #[test]
+    fn an_unrelated_victim_panic_in_the_faulty_window_fails_the_run() {
+        let message = restart_plan_failure(seams::Plant::UnrelatedInFaultyWindow);
+        assert!(
+            message.starts_with(STRAY_PANIC) && message.contains(seams::UNRELATED_ASSERTION),
+            "{message}"
+        );
     }
 }

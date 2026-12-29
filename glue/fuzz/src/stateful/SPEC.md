@@ -211,10 +211,10 @@ produces, and on whether a block verifies.
     restart. Missing it fails nothing.
   - On `restarts_db` and `restarts_db_clog`, the victim of the storage fault plan (§7.2) takes
     over one event of the restart schedule before the mode is decided, so it is prune-vulnerable
-    as every restarted identity is. When the plan flipped a bit of the victim's storage, the
-    victim is left out of I16 from GST and out of the safety-only wait for restarted nodes, and
-    the other three, a quorum, are watched; every end-of-run check still covers all four nodes'
-    records.
+    as every restarted identity is. When the plan flipped a bit of the victim's storage, or a
+    failed read-back after a faulty restart left the victim down, the victim is left out of I16
+    from GST and out of the safety-only wait for restarted nodes, and the other three, a quorum,
+    are watched; every end-of-run check still covers all four nodes' records.
   - Every cluster target draws engine settings from its tape (§11, Engine settings). After the
     target's own mode rules, `liveness::apply_settings` moves a `HealMode::Progress` run whose
     settings are not liveness-safe to `HealMode::SafetyOnly(AggressiveKnobs)`, on every target
@@ -900,8 +900,18 @@ byte 6.
      a panic of one of its tasks: the panic in the poll that received the failure, or a panic of
      any of its tasks whose message carries the delivered failure's exact error, since one task's
      failure can stop the engine through another; it then restarts on its durable storage.
-   - **Failure at a restart.** The victim's restart at the event fails the first open, read or
-     scan the draw hits, and its engine MUST stop within 1 s; it then restarts without faults.
+   - **Failure at a restart.** The victim's restart at the event runs three incarnations. Its
+     voter journal, read after its crash, is the ground truth. The restart then fails the first
+     open, read or scan the draw hits, and the victim's engine MUST stop within 1 s when one
+     failed; at the end of that window the victim is crashed, stopped or not. The journal is then
+     read back. A read that fails leaves the victim down for the rest of the run, outside R12's
+     bound as after a flip, and I16 watches the other three nodes (R8). A read that returns
+     records MUST keep the ground truth: its records in strictly increasing order, records in the
+     newest section the ground truth held or above, no held section missing above the oldest
+     section it returns, and every held section that returns records starting with the records
+     it held, each at the same offset with the same bytes, so only appended records and pruned
+     oldest sections differ. The victim then restarts without faults, and no panic of that
+     incarnation is excused.
    - **Bit flip.** At the victim's crash at the event, one bit of a non-final page of one of its
      closed blobs flips, so recovery cannot take it for a torn tail. The flip slices a blob in
      the pages its partition is opened with: 128 data bytes in the database's partitions, 1024 in
@@ -1944,8 +1954,12 @@ reference implementation and may change without amending this document.
   non-final page of a closed blob, so recovery may not truncate it. After a flip in the voter
   journal, the journal's replay MUST fail, or return the records it held before the flip in their
   order, with every other section unchanged and the flipped section a prefix of what it held; the
-  victim stays down for the rest of the run. The storage wrapper sits in every target's engine
-  stack and does nothing unless the run armed a plan on its thread.
+  victim stays down for the rest of the run. A plan that fails a restart MUST crash the faulty
+  incarnation at the end of its 1 s window, stopped or not; the read-back of the voter journal
+  after that crash MUST fail, and the victim then stays down for the rest of the run, or keep the
+  records the journal held before the faulty incarnation, with only appended records and pruned
+  oldest sections differing; the clean incarnation after it excuses no panic. The storage wrapper
+  sits in every target's engine stack and does nothing unless the run armed a plan on its thread.
 - **Whole-runtime crashes.** In the whole-cluster torn-crash target the runtime crash replaces
   R12's bound of one identity down at a time. A crash plan MUST be armed before its runtime's
   engines start, and no context, task handle, channel, or waker of a crashed runtime may reach the
