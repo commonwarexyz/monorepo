@@ -79,7 +79,7 @@ use commonware_p2p::{
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::{
-    Clock as _, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    Clock as _, Metrics as _, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
     telemetry::traces::collector::TraceStorage,
 };
 use commonware_utils::{
@@ -1097,7 +1097,7 @@ async fn run(
             context.sleep(ENTRY_POLL).await;
         }
     }
-    net_faults::check_ingress(&context, &watched, Sample::Required);
+    net_faults::check_ingress(|| context.encode(), &watched, Sample::Required);
     trace_oracle::check(&trace);
     invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
     let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);

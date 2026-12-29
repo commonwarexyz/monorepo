@@ -31,10 +31,18 @@
 //! three nodes are held to I16 without it, and the heal at GST does not wait
 //! for it to read its messages. An off plan, the restart target's always,
 //! changes nothing.
+//!
+//! A run with an off plan lays its nodes out over the hosts of one
+//! orchestrated runtime ([`hosts`]): each node runs on a host of its own, and
+//! a restart crashes the victim's host behind the crash barrier, which tears
+//! the victim's unsynced writes under its host's plan while the other nodes
+//! keep running. A run with a plan restarts a victim by aborting its engine
+//! inside one runtime, where its storage fault plan decides what fails.
 
 use super::{
     NUM_IDENTITIES,
     backend::{Any, Backend},
+    hosts::{self, Hosts},
     input::{PruneControls, StatefulRestartsFuzzInput},
     invariants::{self, EngineObservations},
     knobs::ClusterSettings,
@@ -46,7 +54,11 @@ use super::{
     trace_oracle, yielding_sync,
 };
 use commonware_consensus::types::View;
-use commonware_runtime::{Runner as _, deterministic, telemetry::traces::collector::TraceStorage};
+use commonware_runtime::{
+    Runner as _,
+    deterministic::{self, World},
+    telemetry::traces::collector::TraceStorage,
+};
 use commonware_utils::FuzzRng;
 use std::{collections::BTreeSet, time::Duration};
 
@@ -174,10 +186,29 @@ fn execute_planned<B: Backend>(
         fault_window,
     };
     trace_oracle::run_with_oracle(|trace| {
-        deterministic::Runner::new(config).start(|context| {
+        let runner = deterministic::Runner::new(config);
+        if planned {
+            return runner.start(|context| {
+                run::<B>(
+                    context, None, target, input, schedule, pipeline, settings, mode, window, trace,
+                )
+            });
+        }
+        runner.orchestrate(|world| async move {
+            let context = world.host(hosts::SIMULATOR).context();
             run::<B>(
-                context, target, input, schedule, pipeline, settings, mode, window, trace,
+                context,
+                Some(world),
+                target,
+                input,
+                schedule,
+                pipeline,
+                settings,
+                mode,
+                window,
+                trace,
             )
+            .await
         })
     })
 }
@@ -238,9 +269,13 @@ struct Schedule {
     fault_window: Duration,
 }
 
+/// The restart run in `context`: on the hosts of `world` when it is given,
+/// the network and the driver on the simulator host that `context` belongs
+/// to, or else every node in `context`'s runtime.
 #[allow(clippy::too_many_arguments)]
 async fn run<B: Backend>(
     mut context: deterministic::Context,
+    world: Option<World>,
     target: &'static str,
     input: StatefulRestartsFuzzInput,
     schedule: Schedule,
@@ -257,18 +292,39 @@ async fn run<B: Backend>(
     let observations: Vec<EngineObservations> = (0..NUM_IDENTITIES as usize)
         .map(|_| EngineObservations::new())
         .collect();
+    let hosts = world.map(|world| {
+        Hosts::start(
+            &world,
+            cluster.oracle.clone(),
+            cluster.participants.clone(),
+            &input.raw_bytes,
+        )
+    });
     let mut correct = Vec::with_capacity(observations.len());
     for (index, node) in observations.iter().enumerate() {
-        correct.push(
-            CorrectEngine::<B, Standard, _>::start(
-                &context,
-                &cluster,
-                index,
-                NodeConfig::round_robin(input.term_length, prune, pipeline, nodes[index]),
-                node.clone(),
-            )
-            .await,
-        );
+        let config = NodeConfig::round_robin(input.term_length, prune, pipeline, nodes[index]);
+        correct.push(match &hosts {
+            Some(hosts) => {
+                CorrectEngine::<B, Standard, _>::start_on(
+                    hosts,
+                    &cluster,
+                    index,
+                    config,
+                    node.clone(),
+                )
+                .await
+            }
+            None => {
+                CorrectEngine::<B, Standard, _>::start(
+                    &context,
+                    &cluster,
+                    index,
+                    config,
+                    node.clone(),
+                )
+                .await
+            }
+        });
     }
 
     // The clogs of a clogged run start at its first applied height.
@@ -393,7 +449,12 @@ async fn run<B: Backend>(
     faults.check_settled(&mut correct);
     #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
     super::net_faults::check_ingress(
-        &context,
+        || {
+            hosts.as_ref().map_or_else(
+                || commonware_runtime::Metrics::encode(&context),
+                |hosts| hosts.metrics(&context),
+            )
+        },
         &watched,
         commonware_consensus_fuzz_core::ingress::Sample::Required,
     );

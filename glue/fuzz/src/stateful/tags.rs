@@ -26,6 +26,10 @@ pub(crate) const TWINS_FAULT_TAG: u8 = 0x6c;
 /// schedules, live announcements and tip channel are drawn from.
 pub(crate) const DB_SYNC_TAG: u8 = 0x6d;
 
+/// Mixed into every byte of the stream a restart run's node hosts draw their
+/// crash plans from (`hosts::draw_plan`).
+pub(crate) const HOST_PLAN_TAG: u8 = 0x6e;
+
 /// The stream of `tape` with every byte XORed with `tag`.
 pub(crate) fn tagged(tape: &[u8], tag: u8) -> FuzzRng {
     FuzzRng::new(tape.iter().map(|byte| byte ^ tag).collect())
@@ -53,6 +57,7 @@ pub(crate) fn all() -> Vec<(&'static str, u8)> {
         ("twins scenario", TWINS_SCENARIO_TAG),
         ("twins faults", TWINS_FAULT_TAG),
         ("database-set sync", DB_SYNC_TAG),
+        ("host crash plans", HOST_PLAN_TAG),
         ("storage faults", GLUE_STORAGE_IO_TAG),
         ("engine knobs", GLUE_KNOBS_TAG),
         ("per-node settings", GLUE_HETERO_TAG),

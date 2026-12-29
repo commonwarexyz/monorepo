@@ -197,6 +197,50 @@ mod tests {
         measured(input(DatabaseKind::Current, 4, 2, 3, 5));
     }
 
+    /// Every adapter runs a restart schedule on the hosts of an off storage
+    /// plan, where each restart crashes its victim's host.
+    #[test]
+    fn every_backend_survives_host_crashes_smoke() {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
+        for (index, database) in DatabaseKind::ALL.into_iter().enumerate() {
+            run_with_plan(
+                input(database, 3, 1, 3, 60 + index as u8),
+                StorageIoPlan::OFF,
+            );
+        }
+    }
+
+    /// A live control of the crash barrier on the hosts of an off storage
+    /// plan: the run passes with the barrier, and a restart that crashes its
+    /// victim's host without resetting the victim's peer sets fails the
+    /// rejoin's check.
+    #[test]
+    fn a_host_crash_without_the_barrier_fails_the_rejoin() {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
+        let control = || input(DatabaseKind::Any, 3, 1, 2, 0);
+        let _ = run_with_plan(control(), StorageIoPlan::OFF);
+        let _unguarded = crate::stateful::hosts::seams::skip_barrier();
+        let message = runner::failure(|| run_with_plan(control(), StorageIoPlan::OFF));
+        assert!(
+            message.starts_with(crate::stateful::hosts::BARRIER_BROKEN),
+            "{message}"
+        );
+    }
+
+    /// A live control of I13 on the hosts of an off storage plan: the run
+    /// passes unplanted, and fails once an engine restarted on its host after
+    /// processing heights recovers no marshal processed height.
+    #[test]
+    fn a_processed_height_lost_across_a_host_crash_fails_the_bracket() {
+        use crate::stateful::backend::plant::{self, Reported};
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
+        let control = || input(DatabaseKind::Current, 3, 1, 3, 5);
+        let _ = run_with_plan(control(), StorageIoPlan::OFF);
+        let _planted = plant::report(Reported::LostProcessed);
+        let message = runner::failure(|| run_with_plan(control(), StorageIoPlan::OFF));
+        assert!(message.starts_with("I13 violated"), "{message}");
+    }
+
     /// Forks and restarts over the immutable adapters, whose workload never
     /// writes a key twice.
     #[test]

@@ -16,6 +16,7 @@ use super::{
     NAMESPACE, NUM_IDENTITIES, PublicKey, Scheme,
     app::{Block, CorrectApp},
     backend::Backend,
+    hosts::Hosts,
     invariants::{self, Counts, EngineObservations, RetentionWindow},
     knobs::{self, NodeSettings},
     liveness::LivenessOutcome,
@@ -38,6 +39,8 @@ use commonware_glue::stateful::{PruneConfig, db::SyncEngineConfig};
 use commonware_p2p::simulated::{
     Config as NetworkConfig, Link, Network as SimulatedNetwork, Oracle,
 };
+#[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+use commonware_runtime::Metrics as _;
 use commonware_runtime::{Clock as _, Handle, Spawner as _, Supervisor as _, deterministic};
 use commonware_utils::{
     FuzzRng, NZUsize, probability,
@@ -487,6 +490,10 @@ impl NodeConfig<RoundRobin<Sha256>> {
 
 /// One correct identity's engine, retained so a restart can rebuild it on the
 /// same storage partitions under the same key.
+///
+/// An engine started in the runtime stops by an abort of its task; one
+/// started on its node's host ([`Self::start_on`]) stops by a crash of that
+/// host behind the crash barrier ([`Hosts::crash_now`]).
 pub(super) struct CorrectEngine<B: Backend, M: Marshal, EC> {
     pub(super) engine: usize,
     identity: PublicKey,
@@ -500,6 +507,8 @@ pub(super) struct CorrectEngine<B: Backend, M: Marshal, EC> {
     /// Whether the node had state from its current start when it last
     /// stopped ([`EngineObservations::live`]).
     live: bool,
+    /// The hosts of the run, when the engine runs on its node's host.
+    hosts: Option<Hosts>,
     backend: PhantomData<(B, M)>,
 }
 
@@ -530,6 +539,7 @@ where
             &partition,
             &config,
             &observations,
+            None,
         )
         .await;
         Self {
@@ -542,8 +552,24 @@ where
             handle,
             finished: false,
             live: false,
+            hosts: None,
             backend: PhantomData,
         }
+    }
+
+    /// [`Self::start`] on the host of node `engine` in `hosts`, so that the
+    /// engine's stops crash its host.
+    pub(super) async fn start_on(
+        hosts: &Hosts,
+        cluster: &Cluster<M>,
+        engine: usize,
+        config: NodeConfig<EC>,
+        observations: EngineObservations,
+    ) -> Self {
+        let mut node =
+            Self::start(&hosts.node(engine), cluster, engine, config, observations).await;
+        node.hosts = Some(hosts.clone());
+        node
     }
 
     /// The engine's signing scheme.
@@ -562,21 +588,33 @@ where
         self.finished
     }
 
-    /// Crash this engine without bringing it back: abort its task, unless it
-    /// has ended, and wait until every task of it is gone, and with it every
-    /// sync it started, so its partitions can reopen.
+    /// Crash this engine without bringing it back. In the runtime: abort its
+    /// task, unless it has ended, and wait until every task of it is gone, and
+    /// with it every sync it started, so its partitions can reopen. On its
+    /// host: wait out the host's plan on `context`'s clock, then crash the
+    /// host behind the crash barrier, which stops every task of it at once and
+    /// settles its storage under the plan.
     pub(super) async fn stop(&mut self, context: &deterministic::Context) {
+        if let Some(hosts) = &self.hosts {
+            hosts.plan(self.engine).wait(context).await;
+        }
         self.live = self.observations.live();
         #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
         net_faults::check_ingress(
-            context,
+            || {
+                self.hosts.as_ref().map_or_else(
+                    || context.encode(),
+                    |hosts| hosts.node(self.engine).encode(),
+                )
+            },
             &[self.engine],
             commonware_consensus_fuzz_core::ingress::Sample::Optional,
         );
-        #[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
-        let _ = context;
         self.observations.note_stopped();
-        if !self.finished {
+        if let Some(hosts) = &self.hosts {
+            hosts.crash_now(self.engine);
+            self.finished = true;
+        } else if !self.finished {
             self.handle.abort();
             let _ = (&mut self.handle).await;
             self.finished = true;
@@ -584,9 +622,13 @@ where
     }
 
     /// Bring this engine back on its retained storage after [`Self::stop`].
+    /// On its host: restart the host on what its crash kept, under the next
+    /// plan, start the engine on it, and track the validators again once its
+    /// channels are registered ([`Hosts::track`]).
     pub(super) async fn resume(&mut self, context: &deterministic::Context, cluster: &Cluster<M>) {
+        let restarted = self.hosts.as_ref().map(|hosts| hosts.restart(self.engine));
         self.handle = spawn::<B, M, EC>(
-            context,
+            restarted.as_ref().unwrap_or(context),
             cluster,
             self.engine,
             &self.identity,
@@ -594,6 +636,7 @@ where
             &self.partition,
             &self.config,
             &self.observations,
+            self.hosts.as_ref(),
         )
         .await;
         self.finished = false;
@@ -618,6 +661,9 @@ where
     }
 }
 
+/// Registers the channels of node `engine` and spawns its engine on `context`.
+/// A node restarted on its host of `rejoin` tracks the validators again
+/// between the two ([`Hosts::track`]).
 #[allow(clippy::too_many_arguments)]
 async fn spawn<B, M, EC>(
     context: &deterministic::Context,
@@ -628,6 +674,7 @@ async fn spawn<B, M, EC>(
     partition: &str,
     config: &NodeConfig<EC>,
     observations: &EngineObservations,
+    rejoin: Option<&Hosts>,
 ) -> Handle<()>
 where
     B: Backend,
@@ -636,6 +683,9 @@ where
     EC: ElectorConfig,
 {
     let channels = register_channels(context, &cluster.oracle, identity).await;
+    if let Some(hosts) = rejoin {
+        hosts.track(engine).await;
+    }
     let context = context.child("correct").with_attribute("index", engine);
     let engine_config = EngineConfig {
         identity: identity.clone(),
