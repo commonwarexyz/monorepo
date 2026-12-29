@@ -954,7 +954,11 @@ macro_rules! marshal_modes {
 /// single-view and longer terms, and the three handoff decisions. Only the
 /// deferred marshal runs multi-epoch. A faulty application makes a run
 /// safety-only, so its cells take safety-only witnesses and every other cell
-/// a run that checked progress.
+/// a run that checked progress. Gray-failure and rollback runs are not in the
+/// space: their four validators are honest, so they take no committee value,
+/// and their decoders fix the application; the rollback decoder also fixes
+/// single-view terms, no lookahead and handoff `Wait`, which the gray-failure
+/// decoder draws.
 pub static MARSHAL_MODES: JointProfile = marshal_modes!(
     "marshal_modes",
     [DEFERRED, INLINE, CODING],
