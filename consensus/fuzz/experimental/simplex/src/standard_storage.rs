@@ -171,8 +171,6 @@ struct Victim<P: Simplex, R> {
     mv: ManagedValidator<P, R>,
     controller: Arc<StorageFaultController>,
     plan: StorageIoPlan,
-    /// Whether the victim was stopped at least once.
-    stopped: bool,
     /// Whether the victim stays down for the rest of the run.
     down: bool,
 }
@@ -279,7 +277,6 @@ where
             mv,
             controller: self.controllers[order].clone(),
             plan: self.plans[order].1,
-            stopped: false,
             down: false,
         });
         reporter
@@ -329,16 +326,6 @@ where
         self.victims
             .iter()
             .filter(|victim| victim.down)
-            .map(|victim| victim.mv.idx())
-            .collect()
-    }
-
-    /// The victims stopped at least once, whose engines did not run for the
-    /// whole run.
-    pub(crate) fn stopped(&self) -> Vec<usize> {
-        self.victims
-            .iter()
-            .filter(|victim| victim.stopped)
             .map(|victim| victim.mv.idx())
             .collect()
     }
@@ -564,7 +551,6 @@ where
 
     /// Aborts both handles of `victim` and awaits them.
     async fn stop(&self, victim: &mut Victim<P, R>) {
-        victim.stopped = true;
         lifecycle::abort_tasks(&mut victim.mv).await;
     }
 
@@ -1088,6 +1074,28 @@ mod tests {
                     .map(|message| message.to_string())
             })
             .expect("a message")
+    }
+
+    /// A planted control of the state bounds of a restarted victim: a victim
+    /// that restarts and runs to the end is measured over its last
+    /// incarnation, on the Standard and on the audited runner. With that
+    /// incarnation's tracked-rounds gauge read above any bound
+    /// ([`invariants::Plant::TrackedBeyondRetention`]) each run fails `C6-I3`.
+    #[test]
+    fn a_restarted_victim_tracking_beyond_its_retention_fails_c6_i3() {
+        fn planted(runner: &str, run: impl FnOnce()) {
+            let _plant =
+                crate::invariants::plant(crate::invariants::Plant::TrackedBeyondRetention, 0);
+            let message = panic_of(run);
+            assert!(message.starts_with("C6-I3: "), "{runner}: {message}");
+        }
+        planted("standard", || {
+            run_standard(standard(RESTART));
+        });
+        let (audited_input, _) = audited(RESTART, None);
+        planted("audited", move || {
+            run_audited(audited_input);
+        });
     }
 
     /// The control of the faulty-restart check of the second victim: when

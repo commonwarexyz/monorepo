@@ -1183,7 +1183,9 @@ impl<P: Simplex> ReplicaTap<P> {
         self.gate.lock().open() + self.marshal_gate.lock().open()
     }
 
-    fn crashed(&self) -> bool {
+    /// Whether this replica is crashed now: no restart has brought it back
+    /// since its last crash.
+    pub fn crashed(&self) -> bool {
         let incarnation = self.incarnation.lock();
         incarnation.engine.is_none() && incarnation.respawn.is_some()
     }
@@ -2285,6 +2287,12 @@ impl<P: Simplex> Runner<P> {
     /// Whether honest replica `index` was ever crashed.
     pub fn was_crashed(&self, index: usize) -> bool {
         self.tap(index).is_some_and(|tap| tap.was_crashed())
+    }
+
+    /// Whether honest replica `index` is crashed now: no restart has brought
+    /// it back since its last crash.
+    pub fn crashed(&self, index: usize) -> bool {
+        self.tap(index).is_some_and(|tap| tap.crashed())
     }
 
     /// The honest replicas an engine of which returned on its own (see

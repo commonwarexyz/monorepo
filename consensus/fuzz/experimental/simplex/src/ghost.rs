@@ -22,9 +22,9 @@
 
 use crate::{
     Gst, Heal, NO_PROGRESS, NO_PROGRESS_AFTER_GST, POST_HEAL_SAFETY_TAIL, check_state_bounds,
-    connected_window, gst_of, invariants, post_gst_window, race_finalizers, reach_gst,
-    reporter_view, runtime_config, safety_tail, should_bound_standard_liveness, spawn_finalizers,
-    spawn_tail_finalizers, watched_stall_state, whole_run_engines, with_fault_summary,
+    connected_window, gst_of, invariants, measured_engines, post_gst_window, race_finalizers,
+    reach_gst, reporter_view, runtime_config, safety_tail, should_bound_standard_liveness,
+    spawn_finalizers, spawn_tail_finalizers, watched_stall_state, with_fault_summary,
 };
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_actor::{Feedback, Unreliable};
@@ -861,7 +861,7 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
                         commonware_consensus_fuzz_core::state_bounds::VIEW_RETENTION,
                     )
                 },
-                &whole_run_engines(
+                &measured_engines(
                     None::<&continuation::Runner<P>>,
                     config.faults as usize,
                     &reporters,

@@ -182,7 +182,8 @@ const STANDARD_EXECUTE: &[&str] = &[
 
 /// The runtime labels of the clog and slow-link targets: those of
 /// [`STANDARD_EXECUTE`] but the progress-gap check, which a clogged or slowed
-/// run skips.
+/// run reaches only when it checks progress, judging the advances from the end
+/// of its heal's settle, and which this audit does not require of them.
 const FAULT_WRAPPED_EXECUTE: &[&str] = &[
     oracle::SAFETY_MEASURED,
     oracle::LIVENESS_CHECKED,
