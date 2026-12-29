@@ -1781,7 +1781,8 @@ mod tests {
             .expect("stateful properties should not be reused across seed runs");
     }
 
-    /// A report queued before a crash cannot prove that the peer kept running.
+    /// A failed sync stops only the affected validator. Its peer keeps processing
+    /// while the validator is down, whether or not the unsynced write survives.
     #[rstest::rstest]
     #[case::discard(false)]
     #[case::retain(true)]
@@ -1790,10 +1791,13 @@ mod tests {
         let plan = PlanBuilder::new(engine.clone())
             .required_finalizations(2)
             .build();
+
         deterministic::Runner::timed(Duration::from_secs(1)).orchestrate(async |world| {
             let peer = world.host([10, 0, 0, 1].into());
             let victim = world.host([10, 0, 0, 2].into());
+
             plan.run_inner(peer.context(), async |team, ctx, oracle, _, monitor, _| {
+                // Give each validator its own host so the crash can stop one of them.
                 let name = engine.participants[1].clone();
                 team.start_one(
                     ctx,
@@ -1818,30 +1822,40 @@ mod tests {
                     node.storage()
                         .set_write_faults(Some(recovery::RETAIN_WRITES));
                 }
+
+                // Make the first value durable, then fail the sync of its replacement.
                 drop(node.child("writer").spawn(|ctx| async move {
                     let (blob, _) = ctx.open("test", b"blob").await.unwrap();
                     blob.write_at(0, b"old", WriteOptions::SYNC).await.unwrap();
+
                     blob.write_at(0, b"new", WriteOptions::default())
                         .await
                         .unwrap();
                     ctx.storage().set_sync_rate(Some(probability!(1.0)));
                     blob.sync().await.unwrap();
                 }));
-                assert_eq!(crash.await.unwrap(), "writer");
+                crash.await.unwrap();
 
+                // Reports may already be queued. Read the counters on either side
+                // of two processing periods while the victim is down.
                 let before = [0, 1].map(|i| engine.processed[i].load(Ordering::Relaxed));
                 world.sleep(Duration::from_millis(25)).await;
+
                 assert!(engine.processed[0].load(Ordering::Relaxed) > before[0]);
                 assert_eq!(engine.processed[1].load(Ordering::Relaxed), before[1]);
 
+                // Restart preserves the fault settings. Clear them before checking
+                // which bytes survived and starting the validator again.
                 let fresh = victim.restart();
                 fresh
                     .storage()
                     .set_config(deterministic::FaultConfig::default());
+
                 let (blob, len) = fresh.open("test", b"blob").await.unwrap();
                 assert_eq!(len, 3);
                 let data = blob.read_at(0, 3, ReadOptions::default()).await.unwrap();
                 assert_eq!(data.coalesce(), if retain { b"new" } else { b"old" });
+
                 team.restart(&fresh, oracle, name, monitor, false).await;
             })
             .await

@@ -473,6 +473,8 @@ pub(super) struct BuildFailure {
 impl BuildFailure {
     /// Wake the actor before unwinding can block on the application clone's destructor.
     async fn watch<F: Future>(&self, call: F) -> F::Output {
+        // The actor can acknowledge a block or start the next one on another
+        // thread. Report the panic here, while the build task still owns the clone.
         struct FailedPoll<'a>(&'a BuildFailure);
 
         impl Drop for FailedPoll<'_> {
@@ -484,9 +486,11 @@ impl BuildFailure {
 
         let mut call = pin!(call);
         poll_fn(|cx| {
-            // Disarm on Pending too. Cancellation between polls is ordinary.
+            // Only an unwind out of this poll should drop the guard.
             let failed = FailedPoll(self);
             let poll = call.as_mut().poll(cx);
+
+            // Disarm on Pending too. The caller can cancel between polls.
             std::mem::forget(failed);
             poll
         })

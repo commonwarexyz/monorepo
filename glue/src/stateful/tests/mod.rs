@@ -440,6 +440,8 @@ where
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
+    // Use 10% for this one-second window. At 1%, the multi-database fixture
+    // with stable leaders can finish all five seeds without a single crash.
     finalize_plan(engine)
         .timeout(Duration::from_secs(45))
         .run_with_sync_failures(Duration::from_secs(1), probability!(0.1));

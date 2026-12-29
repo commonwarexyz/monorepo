@@ -3132,11 +3132,14 @@ mod tests {
         check_build_failure(race, false);
     }
 
-    /// Even a panic must stop processing before the runtime can abort the failed task.
+    /// While the panicking build is stuck dropping its clone, the actor must
+    /// cancel the first block's receipt and leave the second block unapplied.
     #[cfg(unix)]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn build_panic_during_clone_cleanup() {
+        // Releasing the clone lets the panic reach the runtime's abort guard.
+        // Require the child to finish its checks before that happens.
         commonware_invariants::assert_aborts("proposal", "actor stopped before cleanup", || {
             check_build_failure(BuildRace::NextBlock, true);
         });
