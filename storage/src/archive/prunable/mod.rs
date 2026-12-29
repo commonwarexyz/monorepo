@@ -4446,18 +4446,22 @@ mod tests {
                 1
             ));
 
-            // A second candidate makes both selections ambiguous.
-            archive = archive
-                .put_multi(1, SECOND, &11)
-                .await
-                .unwrap()
-                .sync()
-                .await
-                .unwrap();
+            // A second candidate shares the prefix. Each key still selects its own value.
+            archive = archive.put_multi(1, SECOND, &11).await.unwrap();
             assert!(matches!(
                 archive.prepare_read_by_key(FIRST),
                 Lookup::Fallback
             ));
+            archive = archive.sync().await.unwrap();
+            let Lookup::Read(first) = archive.prepare_read_by_key(FIRST) else {
+                panic!("flushed candidates must leave the writer free");
+            };
+            let Lookup::Read(second) = archive.prepare_read_by_key(SECOND) else {
+                panic!("both keys must be readable");
+            };
+            let Lookup::Read(absent) = archive.prepare_read_by_key(U64::new(3)) else {
+                panic!("only the full keys can establish a miss");
+            };
             assert!(archive.prepare_read_by_index(1).is_none());
             assert_eq!(
                 archive.get(Identifier::Key(&SECOND)).await.unwrap(),
@@ -4478,6 +4482,9 @@ mod tests {
             };
             drop(archive);
             assert_eq!(new.await.unwrap(), Some(40));
+            assert_eq!(first.await.unwrap(), Some(10));
+            assert_eq!(second.await.unwrap(), Some(11));
+            assert_eq!(absent.await.unwrap(), None);
             assert_eq!(by_key.await.unwrap(), Some(10));
             assert_eq!(by_index.await.unwrap(), 10);
         });

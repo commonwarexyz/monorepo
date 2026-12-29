@@ -239,7 +239,7 @@
 //!
 //! ```text
 //! peer asks for       actor selects                     reader checks
-//! block, prunable     one flushed candidate    ------>  key and full commitment
+//! block, prunable     flushed candidates       ------>  key and full commitment
 //! block, immutable    bucket head and sections ------>  key chain and full commitment
 //! notarized round     proof and block by view  ------>  round and full commitment
 //! ```

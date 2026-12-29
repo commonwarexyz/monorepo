@@ -1077,47 +1077,57 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
         finish_removals(self.0.removal.clone()).await
     }
 
-    /// Select a single flushed candidate for `key` without I/O. The read checks the full key
-    /// and can return a miss. Multiple candidates or unflushed writes in the candidate's
-    /// section require [get](crate::archive::Archive::get) on the archive.
+    /// Pin the flushed candidates for `key` without I/O. The read checks full keys
+    /// in lookup order. Buffered writes in a candidate section require a live lookup.
     ///
-    /// The read keeps its section open across prune and archive drop.
+    /// The read keeps its sections open across prune and archive drop.
     pub fn prepare_read_by_key(
         &self,
         key: K,
     ) -> Lookup<impl Future<Output = Result<Option<V>, Error>> + Send + use<T, E, K, V>> {
-        // The live index excludes pruned records but can include buffered writes.
+        // Hold section handles, since pruning can reuse a slot before the read starts.
         let inner = &self.0;
+        let pin = |(start, position)| {
+            if inner.pending.contains(&start) {
+                return None;
+            }
+            let section = inner
+                .publisher
+                .view()
+                .sections
+                .get(start / inner.items_per_section)
+                .expect("a flushed candidate must have a published section");
+            Some((section.clone(), position))
+        };
+
+        // The usual single candidate needs no vector allocation.
         let mut candidates = inner.candidates(&key);
-        let Some((start, position)) = candidates.next() else {
+        let Some(first) = candidates.next() else {
             return Lookup::Missing;
         };
-        if inner.pending.contains(&start) || candidates.next().is_some() {
+        let Some(first) = pin(first) else {
             return Lookup::Fallback;
-        }
+        };
+        let Some(rest) = candidates.map(pin).collect::<Option<Vec<_>>>() else {
+            return Lookup::Fallback;
+        };
 
-        // Keep the section alive. A prune can reuse its slot before the read starts.
-        let section = inner
-            .publisher
-            .view()
-            .sections
-            .get(start / inner.items_per_section)
-            .expect("a flushed candidate must have a published section")
-            .clone();
-
-        // The caller can discard a candidate before starting the read.
+        // Stop on the first full match or error, just as a live lookup would.
         let gets = inner.gets.metric().clone();
         let unnecessary_reads = inner.unnecessary_reads.metric().clone();
         Lookup::Read(async move {
             gets.inc();
-            let value = section
-                .records
-                .get(position, |entry| entry.key.as_ref() == key.as_ref())
-                .await?;
-            if value.is_none() {
+            for (section, position) in std::iter::once(first).chain(rest) {
+                let value = section
+                    .records
+                    .get(position, |entry| entry.key.as_ref() == key.as_ref())
+                    .await?;
+                if value.is_some() {
+                    return Ok(value);
+                }
                 unnecessary_reads.inc();
             }
-            Ok(value)
+            Ok(None)
         })
     }
 
