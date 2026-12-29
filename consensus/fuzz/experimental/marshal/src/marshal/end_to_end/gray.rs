@@ -45,6 +45,7 @@ use commonware_consensus_fuzz_core::{
     gray_failure::{self, GrayController, GrayFailureInput, GrayFailurePlan, StartTrigger},
     ingress,
     progress::{self, HealMode, Phase, TargetPolicy},
+    reach,
     simplex::Simplex,
     state_bounds,
     strategy::StrategyChoice,
@@ -278,6 +279,7 @@ pub(super) async fn phases<BL, K>(
         },
     );
     check(context, "gray-2", &watches, apps, stall).await;
+    reach::record(reach::labels::oracle::LIVENESS_CHECKED);
 
     let blocked = oracle.blocked().await.expect("the network runs");
     assert!(
@@ -324,6 +326,7 @@ pub(crate) mod tests {
     use commonware_consensus_fuzz_core::{
         SimplexCertificateMock, clog,
         gray_failure::{Direction, Event, GrayKind, Pattern},
+        reach::labels::mode,
     };
     use commonware_macros::test_group;
     use commonware_utils::NZU32;
@@ -449,9 +452,10 @@ pub(crate) mod tests {
 
     /// Checks the report of a passing run of `plan`: the pairs were degraded
     /// before the first phase passed, only pairs of the victim were touched,
-    /// and the second phase watched all four nodes, the victim below its
-    /// target at the start.
+    /// the second phase watched all four nodes, the victim below its target
+    /// at the start, and the run counted one checked liveness oracle.
     fn check_report(plan: GrayFailurePlan) {
+        assert_eq!(reach::count(reach::labels::oracle::LIVENESS_CHECKED), 1);
         let report = gray_failure::report();
         assert_eq!(report.plan, Some(plan));
         assert_eq!(report.phases.len(), 2, "{report:?}");
@@ -551,16 +555,23 @@ pub(crate) mod tests {
 
     /// A held victim on both stacks at the longest term the decoder draws,
     /// with the longest lookahead, the largest target and each early handoff:
-    /// both phases pass within their windows.
+    /// the runner records those modes, and both phases pass within their
+    /// windows.
     #[test]
     fn multi_view_terms_with_lookahead_and_early_handoffs_pass() {
         for stack in [Stack::Standard, Stack::Coding] {
-            for handoff in [Handoff::Stage(()), Handoff::Vote(())] {
+            for (handoff, label) in [
+                (Handoff::Stage(()), mode::HANDOFF_STAGE),
+                (Handoff::Vote(()), mode::HANDOFF_VOTE),
+            ] {
                 let mut input = run_input(*TARGETS.end(), 7);
                 input.term_length = TermLength::new(NZU32!(MARSHAL_MAX_TERM_LENGTH));
                 input.optimistic_views = ViewDelta::new(input.term_length.get() + 2);
                 input.handoff = handoff;
                 gray_run(stack, input, held(1), PLAIN);
+                for label in [mode::TERM_MULTI, mode::LOOKAHEAD_ABOVE, label] {
+                    assert_eq!(reach::count(label), 1, "{label}");
+                }
                 check_report(held(1));
             }
         }
