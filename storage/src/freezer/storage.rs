@@ -16,9 +16,15 @@ use commonware_runtime::{
     Blob, BufMut, IoBuf, IoBufMut, ReadOptions, WriteOptions, buffer,
     telemetry::metrics::{Counter, MetricsExt as _, raw},
 };
-use commonware_utils::{Array, Span, radix::Map};
+use commonware_utils::{Array, Span, cache::Cache, radix::Map, sync::RwLock};
 use futures::future::try_join;
-use std::{cmp::Ordering, collections::BTreeSet, num::NonZeroUsize, ops::Deref, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::BTreeSet,
+    num::NonZeroUsize,
+    ops::Deref,
+    sync::{Arc, OnceLock},
+};
 use tracing::debug;
 
 /// Location of an item in the [Freezer].
@@ -397,30 +403,104 @@ where
 /// The fixed prefix of one section containing the keys and their links.
 pub(crate) struct KeyReader<B: Blob, K: Array>(fixed::Reader<B, Record<K>>);
 
-/// Walk immutable links from a head selected by the table owner.
+type Position = (u64, u64);
+
+/// A run of immutable records in one open freezer. Every covered key points to its
+/// newest occurrence in the run. A miss continues at the first record after it.
 ///
 /// ```text
-/// head -> (key, cursor, next) -> (key, cursor, next) -> ...
+/// records      a1 -> b -> a0 -> c -> d -> e
+/// first run    [a -> a1, b, c]       ^
+///              next -----------------+
 /// ```
-async fn find<K: Array, F: Future<Output = Result<Record<K>, crate::journal::Error>>>(
-    key: &K,
-    mut next: Option<(u64, u64)>,
-    unnecessary_reads: &raw::Counter,
-    read: impl Fn(u64, u64) -> F,
-) -> Result<Option<Cursor>, Error> {
-    while let Some((section, position)) = next {
-        let record = read(section, position).await?;
-        if record.key.as_ref() == key.as_ref() {
-            return Ok(Some(Cursor::new(
-                section,
-                record.value_offset,
-                record.value_size,
-            )));
+struct Segment<K> {
+    entries: Box<[(K, Cursor)]>,
+    next: Option<Position>,
+}
+
+/// Cache complete runs by journal address. A put only prepends records and a
+/// resize can make two buckets share a tail. Reopening starts with an empty cache.
+struct Chains<K> {
+    runs: OnceLock<RwLock<Cache<Position, Segment<K>>>>,
+}
+
+impl<K: Array> Chains<K> {
+    /// At most 131,072 key and cursor pairs per freezer. Each walk builds one run at a time.
+    const RUN: usize = 128;
+    const RUNS: NonZeroUsize = commonware_utils::NZUsize!(1024);
+
+    const fn new() -> Self {
+        Self {
+            runs: OnceLock::new(),
         }
-        unnecessary_reads.inc();
-        next = record.next();
     }
-    Ok(None)
+
+    fn insert(&self, start: Position, mut entries: Vec<(K, Cursor)>, next: Option<Position>) {
+        // Stable sorting keeps the first occurrence in newest-to-oldest order.
+        entries.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+        entries.dedup_by(|a, b| a.0.as_ref() == b.0.as_ref());
+        let run = Segment {
+            entries: entries.into_boxed_slice(),
+            next,
+        };
+
+        // A concurrent walk can have populated the same immutable run.
+        self.runs
+            .get_or_init(|| RwLock::new(Cache::new(Self::RUNS)))
+            .write()
+            .put(start, run);
+    }
+
+    /// Follow the live or captured records until the first full-key match.
+    async fn find<F: Future<Output = Result<Record<K>, crate::journal::Error>>>(
+        &self,
+        key: &K,
+        mut next: Option<Position>,
+        unnecessary_reads: &raw::Counter,
+        read: impl Fn(u64, u64) -> F,
+    ) -> Result<Option<Cursor>, Error> {
+        let mut entries = Vec::new();
+        let mut start = next;
+        let mut long = false;
+        while let Some((section, position)) = next {
+            // New heads must be checked before a cached tail. No lock spans I/O.
+            if let Some(runs) = self.runs.get()
+                && let Some(run) = runs.read().get(&(section, position))
+            {
+                if let Ok(i) = run
+                    .entries
+                    .binary_search_by(|(k, _)| k.as_ref().cmp(key.as_ref()))
+                {
+                    return Ok(Some(run.entries[i].1));
+                }
+                next = run.next;
+                entries.clear();
+                start = next;
+                continue;
+            }
+
+            // Read only the key record. A head hit or singleton miss needs no scratch space.
+            let record = read(section, position).await?;
+            let cursor = Cursor::new(section, record.value_offset, record.value_size);
+            if record.key.as_ref() == key.as_ref() {
+                return Ok(Some(cursor));
+            }
+            unnecessary_reads.inc();
+            next = record.next();
+            if next.is_none() && !long && entries.len() < Self::RUN - 1 {
+                break;
+            }
+
+            // Publish only complete runs. A short final run finishes a long chain.
+            entries.push((record.key, cursor));
+            if entries.len() == Self::RUN || next.is_none() {
+                self.insert(start.unwrap(), std::mem::take(&mut entries), next);
+                start = next;
+                long = true;
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// The freezer's state, boxed so the public [Freezer] handle stays pointer-sized.
@@ -436,6 +516,9 @@ struct Inner<E: Context, K: Array, V: CodecShared> {
 
     // Table blob that maps slots to key index chain heads
     table: E::Blob,
+
+    // Shared by live lookups and reads pinned at an earlier head.
+    chains: Arc<Chains<K>>,
 
     // Combined key index + value storage with crash recovery
     oversized: Oversized<E, Record<K>, V>,
@@ -776,6 +859,7 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
             current_value_size,
             next_epoch: checkpoint.epoch.checked_add(1).expect("epoch overflow"),
             modified_sections: BTreeSet::new(),
+            chains: Arc::new(Chains::new()),
             resizable,
             resize_progress: None,
             puts,
@@ -906,13 +990,14 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
     }
 
     async fn find_key(&self, key: &K) -> Result<Option<Cursor>, Error> {
-        find(
-            key,
-            self.head(key).await?,
-            self.unnecessary_reads.metric(),
-            |section, position| self.oversized.get(section, position),
-        )
-        .await
+        self.chains
+            .find(
+                key,
+                self.head(key).await?,
+                self.unnecessary_reads.metric(),
+                |section, position| self.oversized.get(section, position),
+            )
+            .await
     }
 
     /// Get the first value for a given key.
@@ -1215,21 +1300,23 @@ impl<E: Context, K: Array, V: CodecShared> Freezer<E, K, V> {
 
         // Cloning the radix map pins all sections the chain can cross.
         let keys = keys.clone();
+        let chains = self.0.chains.clone();
         let unnecessary_reads = self.0.unnecessary_reads.metric().clone();
         Ok(Some(async move {
             let keys = &keys;
-            find(
-                &key,
-                Some(head),
-                &unnecessary_reads,
-                |section, position| async move {
-                    let reader = keys
-                        .get(section)
-                        .ok_or(crate::journal::Error::SectionOutOfRange(section))?;
-                    reader.0.get(position).await
-                },
-            )
-            .await
+            chains
+                .find(
+                    &key,
+                    Some(head),
+                    &unnecessary_reads,
+                    |section, position| async move {
+                        let reader = keys
+                            .get(section)
+                            .ok_or(crate::journal::Error::SectionOutOfRange(section))?;
+                        reader.0.get(position).await
+                    },
+                )
+                .await
         }))
     }
 
@@ -1348,6 +1435,94 @@ mod tests {
             table_replay_buffer: NZUsize!(1024),
             codec_config: (),
         }
+    }
+
+    #[test]
+    fn completed_walk_reuses_the_chain_for_other_keys() {
+        deterministic::Runner::default().start(|context| async move {
+            // The same key can occur twice. A lookup must return its newest value.
+            let mut freezer = TestFreezer::init(context, resize_config(1), None)
+                .await
+                .unwrap();
+            for i in 0..128 {
+                (freezer, _) = freezer.put(U64::new(i), &i).await.unwrap();
+            }
+            let first = U64::new(0);
+            (freezer, _) = freezer.put(first.clone(), &200).await.unwrap();
+
+            // One complete miss covers the chain for a different miss and an old hit.
+            assert!(!freezer.has(&U64::new(500)).await.unwrap());
+            let reads = freezer.0.unnecessary_reads.get();
+            assert_eq!(reads, 129);
+            assert!(!freezer.has(&U64::new(501)).await.unwrap());
+            assert_eq!(
+                freezer.get(Identifier::Key(&U64::new(1))).await.unwrap(),
+                Some(1)
+            );
+            assert_eq!(
+                freezer.get(Identifier::Key(&first)).await.unwrap(),
+                Some(200)
+            );
+            assert_eq!(freezer.0.unnecessary_reads.get(), reads);
+
+            // A new record takes precedence over the cached chain.
+            (freezer, _) = freezer.put(first.clone(), &300).await.unwrap();
+            assert_eq!(
+                freezer.get(Identifier::Key(&first)).await.unwrap(),
+                Some(300)
+            );
+            assert!(!freezer.has(&U64::new(502)).await.unwrap());
+            assert_eq!(freezer.0.unnecessary_reads.get(), reads + 1);
+        });
+    }
+
+    #[test]
+    fn prepared_walk_shares_runs_across_resize() {
+        deterministic::Runner::default().start(|context| async move {
+            // Two complete runs and a tail span several journal sections.
+            let mut cfg = resize_config(1);
+            cfg.value_target_size = 256;
+            let mut freezer = TestFreezer::init(context.child("write"), cfg.clone(), None)
+                .await
+                .unwrap();
+            for i in 0..257 {
+                (freezer, _) = freezer.put(U64::new(i), &i).await.unwrap();
+            }
+            let (freezer, checkpoint) = freezer.sync().await.unwrap();
+            assert_eq!(freezer.table_size(), 2);
+            let mut keys = Map::new();
+            for section in freezer.sections() {
+                freezer.capture(section, &mut keys).unwrap();
+            }
+
+            // A prepared miss fills all three runs. Both buckets share the old head.
+            let read = freezer
+                .prepare_key(U64::new(500), &keys)
+                .await
+                .unwrap()
+                .unwrap();
+            drop(keys);
+            assert!(read.await.unwrap().is_none());
+            assert_eq!(freezer.0.unnecessary_reads.get(), 257);
+            for i in [0, 1, 128, 255, 256] {
+                assert_eq!(
+                    freezer.get(Identifier::Key(&U64::new(i))).await.unwrap(),
+                    Some(i)
+                );
+            }
+            assert_eq!(freezer.0.unnecessary_reads.get(), 257);
+            drop(freezer);
+
+            // Recovery starts cold and retains the same answers.
+            let freezer = TestFreezer::init(context.child("reopen"), cfg, Some(checkpoint))
+                .await
+                .unwrap();
+            assert_eq!(
+                freezer.get(Identifier::Key(&U64::new(0))).await.unwrap(),
+                Some(0)
+            );
+            assert_eq!(freezer.0.unnecessary_reads.get(), 256);
+        });
     }
 
     #[test]

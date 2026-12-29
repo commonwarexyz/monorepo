@@ -1,12 +1,12 @@
 //! An immutable key-value store optimized for minimal memory usage and write amplification.
 //!
-//! [Freezer] is a key-value store designed for permanent storage where data is written once and never
-//! modified. Meant for resource-constrained environments, [Freezer] exclusively employs disk-resident
-//! data structures to serve queries and avoids ever rewriting (i.e. compacting) inserted data.
+//! [Freezer] appends keys and values to disk and never compacts them. A table on disk
+//! points to the newest record in each bucket. Lookups start there and can reuse
+//! a bounded in-memory index of long chains.
 //!
-//! As a byproduct of the mechanisms used to satisfy these constraints, [Freezer] consistently provides
-//! low latency access to recently added data (regardless of how much data has been stored) at the expense
-//! of a logarithmic increase in latency for old data (increasing with the number of items stored).
+//! With evenly distributed keys, old records accumulate a few more links at each
+//! table doubling. A cold lookup can walk the whole bucket. Keys that concentrate
+//! in one bucket can make this linear in the number of records.
 //!
 //! # Format
 //!
@@ -125,6 +125,17 @@
 //! insertions since the last resize, triggering table growth when 50% of entries have had
 //! `table_resize_frequency` items added (since the last resize).
 //!
+//! A walk caches runs of 128 key records and the final partial run of a long chain.
+//! Each run indexes the newest occurrence of each full key and points to the next
+//! record. At most 1,024 runs are kept per open freezer. Eviction and restart
+//! only affect how many links the next lookup must read.
+//!
+//! ```text
+//! first miss    A -> B -> ... -> Z
+//! next miss     [cached run A..Z] -> end
+//! after put     X -> [cached run A..Z] -> end
+//! ```
+//!
 //! # Extendible Hashing
 //!
 //! The [Freezer] uses bit-based indexing to grow the on-disk hash table without rehashing existing entries:
@@ -150,10 +161,7 @@
 //! 2. The existing chain head is copied to both locations with `added=0`
 //! 3. Future insertions will naturally distribute between the two entries based on their hash
 //!
-//! This approach ensures that entries inserted before a resize remain discoverable after the resize,
-//! as the lookup algorithm checks the appropriate entry based on the current table size. As more and more
-//! items are added (and resizes occur), the latency for fetching old data will increase logarithmically
-//! (with the number of items stored).
+//! Both buckets can still reach every older record through the shared chain.
 //!
 //! To prevent a "stall" during a single resize, the table is resized incrementally across multiple sync calls.
 //! Each sync will process up to `table_resize_chunk_size` entries until the resize is complete. If there is
