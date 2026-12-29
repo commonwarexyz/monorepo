@@ -8,13 +8,16 @@ use super::{
     super::{
         engine::{
             driver::tests::{fail_after_completion, make_file, on_service_while_acquiring},
-            park::{Unparker, tests::waiting},
+            park::{
+                Unparker,
+                tests::{notifications, waiting},
+            },
             proxy::tests::tickets_admitted,
             request::{RecvRequest, Request, RequestOutput, SyncRequest},
             waiter::{Observer, WaiterId},
         },
         operation::{Operation, start_sync},
-        sched::{task::Task, timers},
+        sched::{idle::tests::in_every_grace, queue::Push, task::Task, timers},
         slab::Id,
     },
     *,
@@ -1095,6 +1098,9 @@ enum CatchUp {
     Deadline,
     /// Running again after the search before parking took work.
     AfterSearch,
+    /// Going round again between two searches, after every search of a look
+    /// failed.
+    BetweenSearches,
 }
 
 /// A worker that goes round again at `catch_up` runs the kernel service its
@@ -1235,6 +1241,59 @@ fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
                     || searching.load(Ordering::SeqCst),
                     "worker one must search",
                 );
+                backlog.wake();
+            }
+            CatchUp::BetweenSearches => {
+                // A lone wake claims worker one, and the root replaces that
+                // runnable during each of its graces, so every search fails.
+                // The first turn owes a catch-up with no callback to run, after
+                // which the next one starts with the count held and worker two
+                // left alone. That turn registers the timer before its look.
+                let graces = Arc::new(AtomicUsize::new(0));
+                let replaced = Arc::new(AtomicUsize::new(0));
+                let notified = notifications(&pool.mailbox(2).unparker);
+                on_next_park(&pool, 1, ParkPoint::AfterMessages, {
+                    let pool = pool.clone();
+                    let (graces, replaced) = (graces.clone(), replaced.clone());
+                    let trigger = trigger.clone();
+                    move || {
+                        in_every_grace(move || {
+                            let grace = graces.fetch_add(1, Ordering::SeqCst) + 1;
+                            spin_until(
+                                || replaced.load(Ordering::SeqCst) >= grace || trigger.is_done(),
+                                "the root must replace its runnable",
+                            );
+                        });
+                        on_next_park(&pool.clone(), 1, ParkPoint::AfterMessages, move || {
+                            assert_eq!(pool.idle().search_count(), 1);
+                            assert_eq!(
+                                notifications(&pool.mailbox(2).unparker),
+                                notified,
+                                "worker one must keep its count between searches"
+                            );
+                            on_next_park(&pool, 1, ParkPoint::BeforeIdle, register);
+                        });
+                    }
+                });
+                backlog.wakers.lock().pop().unwrap().wake();
+
+                let deadline = Instant::now() + TEST_TIMEOUT;
+                while !trigger.is_done() {
+                    assert!(Instant::now() < deadline, "the callback must finish");
+                    if graces.load(Ordering::SeqCst) == replaced.load(Ordering::SeqCst) {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+
+                    // Worker two can have taken it to reach the callback's.
+                    let local = Local::current().unwrap();
+                    let mut local = local.borrow_mut();
+                    if let Some(runnable) = local.ready_mut().pop() {
+                        let push = local.ready_mut().push_marked(runnable);
+                        assert!(matches!(push, Push::Pushed(1)));
+                    }
+                    replaced.fetch_add(1, Ordering::SeqCst);
+                }
                 backlog.wake();
             }
         }
@@ -4920,6 +4979,15 @@ fn test_catch_up_callbacks_after_an_expired_deadline_run_with_no_search_count() 
 #[test]
 fn test_catch_up_callbacks_after_a_search_finds_work_run_with_no_search_count() {
     catch_up_callback_after_the_count_returns(CatchUp::AfterSearch);
+}
+
+/// A worker beside an owner that replaces its lone runnable during every grace
+/// goes round between two looks and runs the catch-up service its turn owes. It
+/// keeps its search count meanwhile, but returns it before that service's
+/// callbacks run.
+#[test]
+fn test_catch_up_callbacks_between_searches_run_with_no_search_count() {
+    catch_up_callback_after_the_count_returns(CatchUp::BetweenSearches);
 }
 
 /// A worker whose io_uring wait a notification refuses runs the kernel service
