@@ -3,9 +3,10 @@
 //! `exp_marshal_e2e_coding_cert_mock_gray_failure`).
 //!
 //! Four honest validators, each with the full marshal stack (standard deferred
-//! or coding), run on a connected, loss-free network, and one of them, the
-//! victim, is degraded as its [`GrayFailurePlan`] says ([`gray_failure`]). The
-//! run has two phases, each checked on every run:
+//! or coding) and the term length, lookahead and handoff the input draws, run
+//! on a connected, loss-free network, and one of them, the victim, is degraded
+//! as its [`GrayFailurePlan`] says ([`gray_failure`]). The run has two phases,
+//! each checked on every run:
 //!
 //! 1. Under the gray failure, the three other validators must deliver the run's
 //!    target height within the marshal liveness window
@@ -32,14 +33,15 @@ use super::{
     twins::stack::{DEFAULT_MAX_PENDING_ACKS, stall_state},
 };
 use commonware_consensus::{
-    Block, Handoff,
+    Block,
     simplex::{ForwardPolicy, marshal::mocks::application::Application},
-    types::{TermLength, ViewDelta},
+    types::TermLength,
 };
 use commonware_consensus_fuzz_core::{
     FUZZ_LOG_ENV,
     clog::CLOG_STEP,
-    fault_log,
+    continuation::MARSHAL_MAX_TERM_LENGTH,
+    draw_lookahead_and_handoff, fault_log,
     gray_failure::{self, GrayController, GrayFailureInput, GrayFailurePlan, StartTrigger},
     ingress,
     progress::{self, HealMode, Phase, TargetPolicy},
@@ -52,11 +54,20 @@ use commonware_p2p::simulated::Oracle;
 use commonware_runtime::{Clock as _, Supervisor as _, deterministic};
 use commonware_utils::{Array, NZUsize};
 use rand::RngExt as _;
-use std::{cell::Cell, num::NonZeroUsize, ops::RangeInclusive, time::Duration};
+use std::{
+    cell::Cell,
+    num::{NonZeroU32, NonZeroUsize},
+    ops::RangeInclusive,
+    time::Duration,
+};
 
 /// The progress target of a gray-failure run: at most 12, so the second phase
 /// keeps headroom below the epoch boundary (`MAX_REQUIRED`).
 pub const TARGETS: RangeInclusive<u64> = 2..=12;
+
+/// The term lengths a gray-failure run draws from: those the other marshal
+/// targets explore.
+pub const TERM_LENGTHS: RangeInclusive<u32> = 1..=MARSHAL_MAX_TERM_LENGTH;
 
 /// The pending-acknowledgement bounds a gray-failure run draws from.
 pub const PENDING_ACKS: [NonZeroUsize; 4] = [
@@ -101,10 +112,11 @@ impl Drop for Armed {
 /// The runner input, the plan and the knobs of a gray-failure input.
 ///
 /// The base stream gives the target ([`TARGETS`]), the forwarding policy, the
-/// knobs ([`PENDING_ACKS`], an acknowledgement delay of 0 to [`MAX_ACK_DELAY`])
-/// and the seed of the runtime's tape. The rest is fixed to the settings under
-/// which marshal promises progress: a connected network without degraded
-/// links, single-view terms, no lookahead, handoff `Wait`, the
+/// knobs ([`PENDING_ACKS`], an acknowledgement delay of 0 to [`MAX_ACK_DELAY`]),
+/// the seed of the runtime's tape, the term length ([`TERM_LENGTHS`]) and the
+/// lookahead and handoff ([`draw_lookahead_and_handoff`]). The rest is fixed to
+/// settings under which marshal promises progress for every term length,
+/// lookahead and handoff: a connected network without degraded links, the
 /// always-accepting application and no forged heights. The gray stream gives
 /// the plan.
 pub fn decode(input: &GrayFailureInput) -> (MarshalDisrupterInput, GrayFailurePlan, Knobs) {
@@ -119,12 +131,16 @@ pub fn decode(input: &GrayFailureInput) -> (MarshalDisrupterInput, GrayFailurePl
     let steps = (MAX_ACK_DELAY.as_millis() / CLOG_STEP.as_millis()) as u32;
     let ack_delay = CLOG_STEP * base.random_range(0..=steps);
     let raw_bytes = base.random_range(0..=u64::MAX).to_le_bytes().to_vec();
+    let term_length = TermLength::new(
+        NonZeroU32::new(base.random_range(TERM_LENGTHS)).expect("at least one view"),
+    );
+    let (optimistic_views, handoff) = draw_lookahead_and_handoff(&mut base, term_length);
     let run = MarshalDisrupterInput {
         raw_bytes,
         required_containers,
-        term_length: TermLength::ONE,
-        optimistic_views: ViewDelta::zero(),
-        handoff: Handoff::Wait,
+        term_length,
+        optimistic_views,
+        handoff,
         height_offset: HeightOffset::Zero,
         application: ApplicationChoice::AlwaysAccept,
         degraded_network: false,
@@ -303,13 +319,18 @@ async fn check<BL: Block>(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::*;
+    use super::{super::invariants::Liveness, *};
+    use commonware_consensus::{Handoff, types::ViewDelta};
     use commonware_consensus_fuzz_core::{
         SimplexCertificateMock, clog,
         gray_failure::{Direction, Event, GrayKind, Pattern},
     };
     use commonware_macros::test_group;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use commonware_utils::NZU32;
+    use std::{
+        collections::BTreeSet,
+        panic::{AssertUnwindSafe, catch_unwind},
+    };
 
     thread_local! {
         /// A healthy participant that the next run on this thread cuts from
@@ -365,11 +386,15 @@ pub(crate) mod tests {
         Coding,
     }
 
-    /// The input of a run with the given target, knobs and runtime seed.
+    /// The input of a run with the given target and runtime seed, single-view
+    /// terms, no lookahead and handoff `Wait`.
     fn run_input(target: u64, seed: u64) -> MarshalDisrupterInput {
         let (mut run, _, _) = decode(&GrayFailureInput::new(Vec::new()));
         run.required_containers = target;
         run.raw_bytes = seed.to_le_bytes().to_vec();
+        run.term_length = TermLength::ONE;
+        run.optimistic_views = ViewDelta::zero();
+        run.handoff = Handoff::Wait;
         run
     }
 
@@ -480,14 +505,26 @@ pub(crate) mod tests {
 
     #[test]
     fn decoding_keeps_the_run_on_marshal_liveness_settings() {
-        let mut pending = std::collections::BTreeSet::new();
-        let mut delays = std::collections::BTreeSet::new();
+        let mut pending = BTreeSet::new();
+        let mut delays = BTreeSet::new();
+        let mut terms = BTreeSet::new();
+        let mut lookaheads = BTreeSet::new();
+        let mut handoffs = BTreeSet::new();
         for seed in 0u16..400 {
             let (run, plan, knobs) = decode(&GrayFailureInput::new(seed.to_le_bytes().to_vec()));
             assert!(TARGETS.contains(&run.required_containers));
-            assert_eq!(run.term_length, TermLength::ONE);
-            assert_eq!(run.optimistic_views, ViewDelta::zero());
-            assert_eq!(run.handoff, Handoff::Wait);
+            let term = u32::try_from(run.term_length.get()).expect("a small term length");
+            assert!(TERM_LENGTHS.contains(&term), "{run:?}");
+            let views = run.optimistic_views.get();
+            assert!(views <= run.term_length.get() + 2, "{run:?}");
+            assert_eq!(
+                Liveness::sampled(run.handoff, run.optimistic_views, run.term_length),
+                Liveness::Checked,
+                "{run:?}"
+            );
+            terms.insert(term);
+            lookaheads.insert((term, views));
+            handoffs.insert(format!("{:?}", run.handoff));
             assert_eq!(run.application, ApplicationChoice::AlwaysAccept);
             assert_eq!(run.height_offset, HeightOffset::Zero);
             assert_eq!(run.partition, Partition::Connected);
@@ -501,6 +538,32 @@ pub(crate) mod tests {
         }
         assert_eq!(pending.len(), PENDING_ACKS.len());
         assert!(delays.contains(&Duration::ZERO) && delays.contains(&MAX_ACK_DELAY));
+        assert_eq!(terms, TERM_LENGTHS.collect::<BTreeSet<_>>());
+        for term in TERM_LENGTHS {
+            assert!(lookaheads.contains(&(term, 0)), "{lookaheads:?}");
+            assert!(
+                lookaheads.contains(&(term, u64::from(term) + 2)),
+                "{lookaheads:?}"
+            );
+        }
+        assert_eq!(handoffs.len(), 3, "{handoffs:?}");
+    }
+
+    /// A held victim on both stacks at the longest term the decoder draws,
+    /// with the longest lookahead, the largest target and each early handoff:
+    /// both phases pass within their windows.
+    #[test]
+    fn multi_view_terms_with_lookahead_and_early_handoffs_pass() {
+        for stack in [Stack::Standard, Stack::Coding] {
+            for handoff in [Handoff::Stage(()), Handoff::Vote(())] {
+                let mut input = run_input(*TARGETS.end(), 7);
+                input.term_length = TermLength::new(NZU32!(MARSHAL_MAX_TERM_LENGTH));
+                input.optimistic_views = ViewDelta::new(input.term_length.get() + 2);
+                input.handoff = handoff;
+                gray_run(stack, input, held(1), PLAIN);
+                check_report(held(1));
+            }
+        }
     }
 
     /// Every value of every plan dimension, each in a passing run of both
