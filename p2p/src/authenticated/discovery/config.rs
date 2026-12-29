@@ -171,6 +171,9 @@ where
     pub allowed_handshake_rate_per_ip: Quota,
 
     /// Quota for handshake attempts originating from a single IP subnet.
+    ///
+    /// Only attempts within [Config::allowed_handshake_rate_per_ip] count against this quota.
+    /// Attempts rejected by [Config::max_concurrent_handshakes] still consume both quotas.
     pub allowed_handshake_rate_per_subnet: Quota,
 
     /// Average frequency at which we make a single dial attempt across all peers.
