@@ -382,7 +382,7 @@ impl Queues {
                     patience.waiting.push((victim, lone));
                     continue;
                 }
-                Offer::Lone(_) => patience.eager -= 1,
+                Offer::Lone(_) => {}
                 Offer::Backlog if patience.waiting.is_empty() => {}
                 Offer::Backlog => {
                     backlog.get_or_insert(victim);
@@ -390,6 +390,10 @@ impl Queues {
                 }
             }
             if queue.steal(offer, ready) > 0 {
+                // Only a lone runnable taken spends the budget.
+                if matches!(offer, Offer::Lone(_)) {
+                    patience.eager -= 1;
+                }
                 return Scan::Stole;
             }
         }
