@@ -1,6 +1,14 @@
-//! Helpers for resolving the configured thread stack size.
+//! Helpers for the threads a runtime creates: their stack size and the hook
+//! they run as they start.
 
-use std::{env, sync::OnceLock, thread};
+use commonware_macros::stability;
+use std::{
+    env,
+    panic::{RefUnwindSafe, catch_unwind},
+    process,
+    sync::{Arc, OnceLock},
+    thread,
+};
 
 /// Cached configured thread stack size.
 static SYSTEM_THREAD_STACK_SIZE: OnceLock<usize> = OnceLock::new();
@@ -95,6 +103,32 @@ fn system_thread_stack_size_impl() -> Option<usize> {
     Some(limit)
 }
 
+/// Hook that each thread a runtime creates runs once, before any work.
+///
+/// Threads that start together can run it concurrently.
+#[derive(Clone, Default)]
+pub(crate) struct ThreadStartHook(Option<Arc<dyn Fn() + Send + Sync + RefUnwindSafe>>);
+
+impl ThreadStartHook {
+    /// Wraps the hook set in a runtime's configuration.
+    #[stability(ALPHA)]
+    pub(crate) fn new(hook: impl Fn() + Send + Sync + RefUnwindSafe + 'static) -> Self {
+        Self(Some(Arc::new(hook)))
+    }
+
+    /// Runs the hook, if one is set, on the calling thread, which has just
+    /// started.
+    ///
+    /// Aborts the process if the hook panics.
+    pub(crate) fn run(&self) {
+        if let Some(hook) = &self.0
+            && catch_unwind(|| hook()).is_err()
+        {
+            process::abort();
+        }
+    }
+}
+
 /// Spawns a thread with an explicit stack size.
 pub(crate) fn spawn<F, T>(stack_size: usize, f: F) -> thread::JoinHandle<T>
 where
@@ -105,4 +139,37 @@ where
         .stack_size(stack_size)
         .spawn(f)
         .expect("failed to spawn thread")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::process::ExitStatusExt as _, process::Command};
+
+    /// A panicking thread start hook aborts the process. The abort needs a
+    /// process of its own, so the test runs itself again as a child process.
+    #[test]
+    fn test_thread_start_hook_panic_aborts() {
+        const CHILD: &str = "COMMONWARE_RUNTIME_THREAD_START_HOOK_PANIC";
+
+        // In the child process, catch any unwind, so without an abort the child
+        // passes.
+        if env::var_os(CHILD).is_some() {
+            let hook = ThreadStartHook::new(|| panic!("hook failed"));
+            let _ = catch_unwind(|| hook.run());
+            return;
+        }
+
+        // Test names omit the crate from the module path.
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let name = format!("{module}::test_thread_start_hook_panic_aborts");
+        let output = Command::new(env::current_exe().unwrap())
+            .args([name.as_str(), "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{stderr}");
+        assert!(stderr.contains("hook failed"), "{stderr}");
+    }
 }
