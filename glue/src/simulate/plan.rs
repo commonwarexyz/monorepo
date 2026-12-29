@@ -218,10 +218,14 @@ impl<D: EngineDefinition> PlanBuilder<D> {
 
     /// Enable deterministic storage fault injection for the simulation.
     ///
-    /// Validators share a single host. An escaping panic aborts the process,
-    /// even if a restart is scheduled. To test recovery from a fatal error,
-    /// use [deterministic::Runner::orchestrate] directly and register
-    /// [deterministic::World::expect_panic] on the affected validator's host.
+    /// Validators share one host under [deterministic::Runner::test]. If a panic
+    /// escapes a validator task's poll, the simulation ends before any scheduled
+    /// restart. In unwind builds the panic propagates to the caller. With
+    /// `panic = "abort"`, the process aborts.
+    ///
+    /// To test recovery in an unwind build, use [deterministic::Runner::orchestrate]
+    /// with one host per validator and register [deterministic::World::expect_panic]
+    /// on the affected host.
     pub const fn with_storage_fault(mut self, faults: deterministic::FaultConfig) -> Self {
         self.storage_fault = Some(faults);
         self

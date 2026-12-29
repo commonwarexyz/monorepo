@@ -88,8 +88,8 @@ impl<N: Array> Default for Schedule<N> {
 /// A single simulation action to apply at a specific time.
 #[derive(Clone)]
 pub enum Action<N: Array> {
-    /// Change the storage fault policy for all validators. A panic escaping
-    /// a validator aborts the process before any scheduled restart.
+    /// Change the storage fault policy for all validators. If a panic escapes
+    /// a validator task's poll, the simulation ends before any scheduled restart.
     SetStorageFault(deterministic::FaultConfig),
 
     /// Set every directed link to the given link, restoring full connectivity. Links that exist

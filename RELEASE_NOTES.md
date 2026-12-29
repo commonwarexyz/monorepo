@@ -15,10 +15,12 @@ on Commonware choose their own profile. Catching a panic inside a task requires
 unwinding. Check platform support before starting io_uring if you need a
 fallback, since a failure to create a worker's ring aborts the process.
 
-Glue simulation plans run validators on one host. If a storage fault makes a
-validator panic, the process aborts before a scheduled restart. To exercise
-recovery, use `Runner::orchestrate` with a host per validator, register a panic
-watch before injecting the fault, then restart the crashed host.
+Glue simulation plans run validators on one host under `Runner::test`. A panic
+escaping a validator task's poll ends the simulation before any scheduled restart.
+In unwind builds the panic propagates to the caller. With `panic = "abort"`, the
+process aborts. To test recovery in an unwind build, use `Runner::orchestrate`
+with one host per validator, register a panic watch before injecting the fault,
+then restart the crashed host.
 
 The runtime now always uses `pin-project`. Remove `pin-project` from any
 explicit list of `commonware-runtime` features. The `external` feature is unchanged.
