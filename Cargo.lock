@@ -2859,6 +2859,7 @@ dependencies = [
  "commonware-utils",
  "evm2",
  "futures",
+ "k256 0.14.0",
  "prometheus-client",
  "rand 0.10.2",
  "rand_core 0.10.1",

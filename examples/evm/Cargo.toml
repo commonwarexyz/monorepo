@@ -67,4 +67,5 @@ tracing-subscriber = { workspace = true, optional = true }
 [dev-dependencies]
 commonware-glue = { workspace = true, features = ["test-utils"] }
 commonware-macros.workspace = true
+k256 = { workspace = true, features = ["ecdsa", "std"] }
 rand.workspace = true

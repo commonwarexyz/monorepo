@@ -262,7 +262,7 @@ where
         let scheme_builder = self.scheme_builder.clone();
         let strategy = self.strategy.clone();
         let built = self.build_components(&context, page_cache.clone())?;
-        Ok(start_validator(
+        Ok(Box::pin(start_validator(
             context,
             &config,
             &scheme_builder,
@@ -271,7 +271,7 @@ where
             network,
             orchestrator,
             strategy,
-        )
+        ))
         .await)
     }
 }

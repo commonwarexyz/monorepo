@@ -303,11 +303,15 @@ where
         txs: &[(Bytes, Address)],
         drop_invalid: bool,
     ) -> Result<BlockExecutionOutput, ExecutionError> {
+        let mut block_hashes = self.recent_hashes_map();
+        if height > 0 {
+            block_hashes.insert(height - 1, parent_eth_hash);
+        }
         let mut preloaded = if height == 1 && !self.genesis_alloc.is_empty() {
-            PreloadedDb::from_genesis_alloc(&self.genesis_alloc, self.recent_hashes_map())
+            PreloadedDb::from_genesis_alloc(&self.genesis_alloc, block_hashes)
         } else {
             let (addrs, slots) = self.collect_preload_keys(txs, beneficiary);
-            preload_from_batches(batches, &addrs, &slots, &[], self.recent_hashes_map()).await?
+            preload_from_batches(batches, &addrs, &slots, &[], block_hashes).await?
         };
 
         for _round in 0..MAX_PRELOAD_ROUNDS {
@@ -717,6 +721,14 @@ where
         }
         if block.header.parent_hash != parent.eth_hash() {
             return Err(ExecutionError::Invalid("parent_hash mismatch".into()));
+        }
+        if block.header.timestamp <= parent.header.timestamp {
+            return Err(ExecutionError::Invalid(
+                "block timestamp must strictly advance".into(),
+            ));
+        }
+        if block.header.gas_limit != self.config.block_gas_limit {
+            return Err(ExecutionError::Invalid("gas_limit mismatch".into()));
         }
         if block.transactions.len() != block.senders.len() {
             return Err(ExecutionError::Invalid("tx/sender length mismatch".into()));

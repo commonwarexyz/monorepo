@@ -500,7 +500,14 @@ impl DatabaseRef for PreloadedDb {
 
     fn get_block_hash(&self, number: &U256) -> Result<B256, Self::Error> {
         let num = number.to::<u64>();
-        Ok(self.block_hashes.get(&num).copied().unwrap_or(B256::ZERO))
+        if let Some(&hash) = self.block_hashes.get(&num) {
+            return Ok(hash);
+        }
+        // Fallback to the EIP-2935 historical block hash ring buffer (`slot = num % 8191`) so
+        // `BLOCKHASH` remains deterministic immediately after restart or state sync.
+        let slot = U256::from(num % 8191);
+        let word = self.get_storage(&EIP2935_HISTORY_ADDRESS, &slot)?;
+        Ok(B256::from(word.to_be_bytes::<32>()))
     }
 }
 
