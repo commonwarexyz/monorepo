@@ -664,6 +664,7 @@ impl<'a> Searcher<'a> {
         );
 
         self.searching = false;
+        self.patience.calm();
         let look = mem::take(&mut self.look);
         let idle = self.idle;
 

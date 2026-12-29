@@ -271,14 +271,16 @@ pub struct Patience {
 
 impl Patience {
     /// Forget that an owner was busy, so the next lone marked runnable gets a
-    /// grace.
+    /// grace, and that owners were active, so the next scan that meets nothing
+    /// waits for nothing.
     pub const fn reset(&mut self) {
         self.eager = 0;
+        self.calm();
     }
 
     /// Forget that owners were active, so the next scan that meets nothing
-    /// waits for nothing. A searcher that another watches starts from no
-    /// expectation.
+    /// waits for nothing. Each search that ends, and each searcher that another
+    /// watches, starts from no expectation.
     pub const fn calm(&mut self) {
         self.expect = 0;
     }
