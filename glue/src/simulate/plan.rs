@@ -1873,4 +1873,29 @@ mod tests {
             .run()
             .expect("storage fault should be configured before engine init");
     }
+
+    /// A fault scheduled while a validator is down applies to its next startup.
+    #[test]
+    fn scheduled_storage_fault_is_visible_on_restart() {
+        let engine = FaultObservingEngine::new(1);
+        let name = engine.participants[0].clone();
+        let fault = deterministic::FaultConfig::default().open(probability!(1.0));
+        let schedule = Schedule::new()
+            .at(Duration::from_millis(1), Action::Crash(name.clone()))
+            .at(Duration::from_millis(2), Action::SetStorageFault(fault))
+            .at(Duration::from_millis(3), Action::Restart(name));
+
+        // Only the restarted validator can report a finalization and it must
+        // have seen the new open rate during initialization.
+        let results = PlanBuilder::new(engine)
+            .crash(Crash::Schedule(schedule))
+            .timeout(Duration::from_secs(1))
+            .required_finalizations(1)
+            .property(AllStatesSawFault)
+            .run()
+            .unwrap();
+
+        assert_eq!(results[0].crashes, 1);
+        assert_eq!(results[0].scheduled_actions, 3);
+    }
 }
