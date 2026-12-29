@@ -72,7 +72,8 @@
 //!
 //! A worker returns its count before it runs user code: before every poll, the
 //! root's included, before every nonempty batch of callbacks, and whenever it
-//! goes round its loop again without parking. The last count returned this way
+//! goes round its loop again without parking, except to serve its own work
+//! between two searches ([`Park::Search`]). The last count returned this way
 //! hands the duty on. It fences and wakes a parked worker, as a kick does. A
 //! worker whose search stole first looks at the global queue and then at every
 //! run queue, its own included, and wakes nobody if none holds work a peer
@@ -504,8 +505,10 @@ pub enum Park {
     /// work. A last count returned in the park was handed on, unless a claim
     /// brought one.
     Run,
-    /// A stealable backlog was observed, this worker holds a count to search,
-    /// and no wake claimed its publication.
+    /// This worker is unpublished and holds a count to search. Its look
+    /// observed a stealable backlog, or, from [`Searcher::publish_and_look`],
+    /// every search failed. It then serves its own work and searches again,
+    /// and keeps the count meanwhile unless a callback runs.
     Search,
 }
 
@@ -517,7 +520,8 @@ pub enum Park {
 /// It searches only while unpublished and with no runnable of its own. A wait
 /// must end through [`Self::finish_park`] before user code runs, and a held
 /// count must be returned through [`Self::leave_search`] before user code or
-/// another drive turn without parking.
+/// another drive turn without parking, unless [`Park::Search`] asked for that
+/// turn.
 ///
 /// Dropping it withdraws a live publication, then returns a held count, so a
 /// worker that drops it on any exit, unwinding included, leaves the idle state

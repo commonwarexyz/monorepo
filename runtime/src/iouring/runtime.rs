@@ -236,9 +236,9 @@
 //! See [`super::sched::idle`] for parking order.
 //!
 //! A held search count suppresses kicks, so a worker returns it before user
-//! code and before another turn without parking. Every drive-loop exit,
-//! including unwinding, withdraws any live idle publication and returns a held
-//! count before root destruction.
+//! code and before another turn without parking, except to serve its own work
+//! between two searches. Every drive-loop exit, including unwinding, withdraws
+//! any live idle publication and returns a held count before root destruction.
 //!
 //! ## Shutdown
 //!
@@ -2109,9 +2109,10 @@ impl Worker {
                 // Withdraw before callbacks so their kicks cannot spend a wake
                 // on this already running worker. A claim's count stays held
                 // until the worker returns it before user code, when it goes
-                // round again, or at its next park. A worker claimed from a
-                // long wait looks before it hands its duty on, so the wait is
-                // recorded before callbacks can return that count.
+                // round again without searching, or at its next park. A worker
+                // claimed from a long wait looks before it hands its duty on,
+                // so the wait is recorded before callbacks can return that
+                // count.
                 if let Some(searcher) = &mut searcher {
                     searcher.finish_park();
                     searcher.waited(now.elapsed());
