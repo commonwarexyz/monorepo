@@ -2112,7 +2112,8 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                             policy.record_spawn_job(caller, len, threads, plan, job);
                         }
                     };
-                    self.groups.pool().spawn_in(queued, move || {
+                    let submitter = pool.current_job();
+                    pool.spawn_in(queued, move || {
                         let _lease = lease;
                         job();
                     });
@@ -2127,7 +2128,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                             if let Poll::Ready(payload) = rx.poll_unpin(cx) {
                                 return Poll::Ready(payload);
                             }
-                            pool.block_on_worker(Pin::new(&mut rx))
+                            pool.block_on_spawn(Pin::new(&mut rx), submitter)
                                 .map_or(Poll::Pending, Poll::Ready)
                         })
                         .await;
@@ -3187,6 +3188,46 @@ mod test {
             report.contains("group 1: width 2 home Some(1) in_flight 0"),
             "{report}"
         );
+    }
+
+    #[test]
+    fn independent_waits_do_not_nest_by_queue_length() {
+        // Only the submitting worker may run this group's jobs.
+        //
+        //   Queued producers    P0 P1 ... P15 C0 C1 ... C15
+        //   Child producers     C0 C1 ... C15 -> spawn P15
+        //
+        // Each consumer waits for its own producer.
+        let strategy = synthetic(&[1, 1]).without_policy();
+        for children in [false, true] {
+            let active = Arc::new(AtomicUsize::new(0));
+            let consumers = strategy.groups.pool().install_in(Placement::Local(0), || {
+                let producers: Vec<_> = (0..16)
+                    .map(|i| (!children).then(|| strategy.spawn(1, move |_| i)))
+                    .collect();
+                producers
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, producer)| {
+                        let active = Arc::clone(&active);
+                        strategy.spawn(1, move |worker| {
+                            let depth = active.fetch_add(1, Ordering::Relaxed) + 1;
+                            let value = match producer {
+                                Some(job) => worker.block_on(job),
+                                None => worker.block_on(worker.spawn(1, move |_| i)),
+                            };
+                            active.fetch_sub(1, Ordering::Relaxed);
+                            (value, depth)
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            });
+
+            // No consumer needs to enter another to obtain its input.
+            for (i, consumer) in consumers.into_iter().enumerate() {
+                assert_eq!(strategy.block_on(consumer), (i, 1), "children={children}");
+            }
+        }
     }
 
     /// Job A waits on job B in the other group, and B waits for job C, queued on A's group. A's
