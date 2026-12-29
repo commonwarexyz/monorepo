@@ -1552,7 +1552,8 @@ mod tests {
                 finalized,
                 config,
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(
                 floor.cutoff(),
                 Cutoff::Round(Round::new(Epoch::zero(), View::new(10)))
@@ -1598,7 +1599,8 @@ mod tests {
                 finalized,
                 config,
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(
                 floor.cutoff(),
                 Cutoff::Round(Round::new(Epoch::zero(), View::new(20))),
@@ -1669,7 +1671,8 @@ mod tests {
                     NZUsize!(2),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::manual_ack();
             let _handle =
@@ -8477,7 +8480,8 @@ mod tests {
             finalized_blocks,
             config,
         )
-        .await;
+        .await
+        .unwrap();
         let (resolver_rx, resolver) = RecordingResolver::holding(context.child("mailbox"));
         let actor_handle = if let Some(buffer) = buffer.clone() {
             actor.start(application, buffer, (resolver_rx, resolver.clone()))
@@ -9135,7 +9139,8 @@ mod tests {
                 blocks,
                 config,
             )
-            .await;
+            .await
+            .unwrap();
             let (rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let _actor_handle = actor.start_unbuffered(application.clone(), (rx, resolver.clone()));
             assert_eq!(application.acknowledged().await, Height::zero());
@@ -10830,7 +10835,8 @@ mod tests {
                     strategy: strategy.clone(),
                 },
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::manual_ack();
             let actor_handle =
@@ -12071,7 +12077,8 @@ mod tests {
                 finalized_blocks,
                 config,
             )
-            .await;
+            .await
+            .unwrap();
             actor.start(
                 Application::<B>::default(),
                 buffer,
@@ -12391,7 +12398,8 @@ mod tests {
                     strategy: Sequential,
                 },
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let _actor_handle = actor.start_unbuffered(
                 Application::<CountedBlock>::default(),
@@ -12502,7 +12510,8 @@ mod tests {
                     strategy: strategy.clone(),
                 },
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let _actor_handle = actor.start_unbuffered(
                 Application::<CountedBlock>::default(),
@@ -12582,7 +12591,8 @@ mod tests {
                 finalized_blocks,
                 config,
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::default();
             let _actor_handle =
@@ -12732,7 +12742,8 @@ mod tests {
                 finalized_blocks,
                 config,
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::default();
             let _actor_handle =
@@ -12931,7 +12942,8 @@ mod tests {
                 finalized_blocks,
                 config,
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::default();
             let _actor_handle =
@@ -13053,7 +13065,9 @@ mod tests {
                 NZUsize!(4),
             );
             let (actor, mut mailbox, _) =
-                Actor::init(context.child("actor"), certificates, blocks, config).await;
+                Actor::init(context.child("actor"), certificates, blocks, config)
+                    .await
+                    .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::default();
             let actor = actor.start_unbuffered(application.clone(), (resolver_rx, resolver));
@@ -13155,7 +13169,9 @@ mod tests {
         );
         config.prunable_items_per_section = NZU64!(1);
         let (actor, mailbox, _) =
-            drive_pending_syncs(&pending, Actor::init(cache, certificates, blocks, config)).await;
+            drive_pending_syncs(&pending, Actor::init(cache, certificates, blocks, config))
+                .await
+                .unwrap();
         let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
         let actor = actor.start(Application::<B>::default(), buffer, (resolver_rx, resolver));
         drive_pending_syncs(&pending, async {
@@ -13441,7 +13457,8 @@ mod tests {
                     NZUsize!(1),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::default();
             let buffer = RecordingBuffer::default();
@@ -13529,7 +13546,8 @@ mod tests {
                     NZUsize!(1),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::manual_ack();
             let buffer = RecordingBuffer::default();
@@ -13628,7 +13646,8 @@ mod tests {
                     NZUsize!(1),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::manual_ack();
             let buffer = RecordingBuffer::default();
@@ -13753,7 +13772,8 @@ mod tests {
                     NZUsize!(1),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::manual_ack();
             let buffer = RecordingBuffer::default();
@@ -15289,7 +15309,8 @@ mod tests {
                     floor.clone(),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let buffer = RecordingBuffer::default();
             for block in &blocks[9..] {
@@ -15335,7 +15356,8 @@ mod tests {
                 finalized,
                 configured_floor_config(partition_prefix, EmptyProvider, floor),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) =
                 RecordingResolver::holding(context.child("restarted_resolver"));
             let application = Application::<B>::manual_ack();
@@ -15535,7 +15557,8 @@ mod tests {
                 finalize(10, 10),
             ),
         )
-        .await;
+        .await
+        .unwrap();
         let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
         let buffer = RecordingBuffer::default();
         for block in &blocks[9..] {
@@ -15583,7 +15606,8 @@ mod tests {
             finalized,
             reproposal_floor_config(partition_prefix, EmptyProvider, floor),
         )
-        .await;
+        .await
+        .unwrap();
         assert!(
             restored.cutoff().covers(round),
             "restart must restore a round floor covering the finalization: {:?} misses {round:?}",
@@ -15627,7 +15651,8 @@ mod tests {
                     reproposal.clone(),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) =
                 RecordingResolver::holding(context.child("reproposal_resolver"));
             let application = Application::<B>::manual_ack();
@@ -15793,7 +15818,8 @@ mod tests {
                 finalized,
                 reproposal_floor_config(partition_prefix, ConstantProvider::new(scheme), first),
             )
-            .await;
+            .await
+            .unwrap();
             assert!(
                 restored
                     .cutoff()
@@ -15902,7 +15928,8 @@ mod tests {
                     pending.clone(),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::manual_ack();
             let handle =
@@ -15962,7 +15989,8 @@ mod tests {
                 finalized,
                 reproposal_floor_config(partition_prefix, EmptyProvider, reproposal.clone()),
             )
-            .await;
+            .await
+            .unwrap();
             assert!(restored.cutoff().covers(reproposal.round()));
             let (resolver_rx, resolver) =
                 RecordingResolver::holding(context.child("restarted_resolver"));
@@ -15999,7 +16027,8 @@ mod tests {
                 finalized,
                 reproposal_floor_config(partition_prefix, ConstantProvider::new(scheme), first),
             )
-            .await;
+            .await
+            .unwrap();
             assert!(restored.cutoff().covers(reproposal.round()));
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::manual_ack();
@@ -16068,7 +16097,8 @@ mod tests {
                     first,
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let buffer = RecordingBuffer::default();
             buffer.insert(boundary.block.clone());
@@ -16122,7 +16152,8 @@ mod tests {
             finalized,
             reproposal_floor_config(partition_prefix, EmptyProvider, reproposal.clone()),
         )
-        .await;
+        .await
+        .unwrap();
         assert!(restored.cutoff().covers(reproposal.round()));
         drop((actor, mailbox));
 
@@ -16142,7 +16173,8 @@ mod tests {
                 },
             ),
         )
-        .await;
+        .await
+        .unwrap();
         assert!(
             restored.cutoff().covers(reproposal.round()),
             "the epoch cutoff derived on the first start must be persisted: {}",
@@ -16268,7 +16300,8 @@ mod tests {
                     first.clone(),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             assert!(!restored.cutoff().covers(first.round()));
 
             // The floor is above the restored round floor, so it verifies and fetches its block.
@@ -16321,7 +16354,8 @@ mod tests {
                     first,
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let buffer = RecordingBuffer::default();
             buffer.insert(boundary.block.clone());
@@ -16356,7 +16390,8 @@ mod tests {
                 finalized,
                 reproposal_floor_config(partition_prefix, EmptyProvider, reproposal.clone()),
             )
-            .await;
+            .await
+            .unwrap();
             assert!(restored.cutoff().covers(reproposal.round()));
             let (resolver_rx, resolver) =
                 RecordingResolver::holding(context.child("restarted_resolver"));
@@ -16391,7 +16426,8 @@ mod tests {
                 finalized,
                 reproposal_floor_config(partition_prefix, ConstantProvider::new(scheme), first),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::manual_ack();
             let handle = actor.start_unbuffered(application, (resolver_rx, resolver));
@@ -16473,7 +16509,8 @@ mod tests {
                 finalized,
                 reproposal_floor_config(partition_prefix, ConstantProvider::new(scheme), first),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::manual_ack();
             let handle = actor.start_unbuffered(application, (resolver_rx, resolver));
@@ -16550,7 +16587,8 @@ mod tests {
                 )
             },
         )
-        .await;
+        .await
+        .unwrap();
         let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
         let application = Application::<B>::manual_ack();
         let _handle = actor.start_unbuffered(application.clone(), (resolver_rx, resolver));
@@ -16797,7 +16835,8 @@ mod tests {
                     first,
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let buffer = RecordingBuffer::default();
             buffer.insert(boundary.block.clone());
@@ -16850,7 +16889,8 @@ mod tests {
                 finalized,
                 reproposal_floor_config(partition_prefix, EmptyProvider, reproposal.clone()),
             )
-            .await;
+            .await
+            .unwrap();
             assert!(
                 restored.cutoff().covers(reproposal.round()),
                 "restart must restore a round floor covering the re-proposal: {:?}",
@@ -16896,7 +16936,8 @@ mod tests {
                     first,
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let buffer = RecordingBuffer::default();
             buffer.insert(boundary.block.clone());
@@ -16928,7 +16969,8 @@ mod tests {
                     reproposal.clone(),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             assert!(restored.cutoff().covers(reproposal.round()));
             let (resolver_rx, resolver) =
                 RecordingResolver::holding(context.child("reproposal_resolver"));
@@ -16956,7 +16998,8 @@ mod tests {
                 finalized,
                 reproposal_floor_config(partition_prefix, EmptyProvider, reproposal),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) =
                 RecordingResolver::holding(context.child("restarted_resolver"));
             let application = Application::<B>::manual_ack();

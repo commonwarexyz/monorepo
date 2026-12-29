@@ -1138,7 +1138,7 @@ mod tests {
             *controls.fault.lock() = Some((call, error));
 
             // The caller can stop before handing out a mailbox.
-            let result = Actor::<_, Standard<B>, _, _, _, _, _>::try_init(
+            let result = Actor::<_, Standard<B>, _, _, _, _, _>::init(
                 context.child("actor"),
                 certificates,
                 blocks,
@@ -1179,7 +1179,7 @@ mod tests {
             let certificates = Held::new(certificates);
             let controls = certificates.controls();
             *controls.fault.lock() = Some((ActorCall::Get, Error::Closed));
-            let result = Actor::<_, Standard<B>, _, _, _, _, _>::try_init(
+            let result = Actor::<_, Standard<B>, _, _, _, _, _>::init(
                 context.child("actor"),
                 certificates,
                 blocks,

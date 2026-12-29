@@ -686,7 +686,8 @@ impl EngineDefinition for MultiDbEngine {
                 finalized_blocks,
                 marshal_config,
             )
-            .await;
+            .await
+            .unwrap();
         let sync_floor = plan.floor().cloned();
 
         // Snapshot publication channel and the QMDB state-sync resolvers (one per

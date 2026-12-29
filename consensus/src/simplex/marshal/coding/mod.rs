@@ -547,7 +547,8 @@ mod tests {
             finalized_blocks,
             config,
         )
-        .await;
+        .await
+        .unwrap();
         let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
         let actor_handle = actor.start(
             Application::<CodingB>::default(),
@@ -2169,7 +2170,8 @@ mod tests {
                 blocks,
                 config,
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<CodingB>::manual_ack();
             let _handle = actor.start_unbuffered(application.clone(), (resolver_rx, resolver));
@@ -2208,7 +2210,8 @@ mod tests {
                 finalized_blocks,
                 config,
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<CodingB>::manual_ack();
             let _actor_handle = actor.start(
@@ -5143,7 +5146,8 @@ mod tests {
                 finalized_blocks,
                 config,
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<CodingB>::manual_ack();
             let _actor_handle = actor.start(

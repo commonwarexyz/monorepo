@@ -144,7 +144,8 @@ fn live_floor_preserves_application_recovery(#[case] floor_height: u64) {
                         strategy: Sequential,
                     },
                 )
-                .await;
+                .await
+                .unwrap();
             let publication_context = context.child("publication");
             let (stateful, mut application) = Stateful::new(
                 context.child("stateful"),

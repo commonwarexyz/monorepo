@@ -599,7 +599,8 @@ mod test {
                         finalized_blocks,
                         marshal_config,
                     )
-                    .await;
+                    .await
+                    .unwrap();
                 let marshal_handle = marshal_actor.start_unbuffered(NoopReporter, resolver);
 
                 // Probe.

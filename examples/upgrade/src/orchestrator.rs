@@ -64,7 +64,7 @@ use commonware_consensus::{
     simplex::{
         self, Floor, ForwardPolicy, Plan as RelayPlan, SkipBudget, SkipPolicy,
         elector::RoundRobin,
-        marshal::{Update, coding::Marshaled, standard::Inline},
+        marshal::{Update, coding::Marshaled, core::Interrupted, standard::Inline},
         types::CertificateActivity,
     },
     types::{Epoch, Epocher as _, FixedEpocher, Height, ViewDelta},
@@ -315,7 +315,9 @@ where
     where
         S: Sender<Name = PublicKey>,
         R: Receiver<Name = PublicKey>,
-        F: Future<Output = (CodingMarshal, CodingAutomaton<E>, Handle<()>)> + Send + 'static,
+        F: Future<Output = Result<(CodingMarshal, CodingAutomaton<E>, Handle<()>), Interrupted>>
+            + Send
+            + 'static,
     {
         spawn_cell!(
             self.context,
@@ -332,7 +334,8 @@ where
     ) where
         S: Sender<Name = PublicKey>,
         R: Receiver<Name = PublicKey>,
-        F: Future<Output = (CodingMarshal, CodingAutomaton<E>, Handle<()>)> + Send,
+        F: Future<Output = Result<(CodingMarshal, CodingAutomaton<E>, Handle<()>), Interrupted>>
+            + Send,
     {
         // Resume at the first height the standard marshal has yet to process.
         let mut channels = self.channels(votes, certificates, resolver);
@@ -368,7 +371,9 @@ where
                     .await;
                 #[cfg(test)]
                 self.pause_at(Cut::BeforeAnchor).await;
-                let (marshal, application, handle) = start(anchor).await;
+                let Ok((marshal, application, handle)) = start(anchor).await else {
+                    return;
+                };
                 #[cfg(test)]
                 self.pause_at(Cut::AfterAnchor).await;
                 let Some(processed) = marshal.get_processed().await else {
