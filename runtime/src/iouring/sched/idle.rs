@@ -1273,6 +1273,52 @@ pub mod tests {
         assert_eq!(promoted, (false, true));
     }
 
+    /// Only a first searcher whose search goes on still expects lone runnables
+    /// after a grace that ended with none, and waits another grace in a scan
+    /// that meets nothing. A second searcher's next scan waits none, and
+    /// neither does a new search.
+    #[test]
+    fn test_only_a_first_search_that_goes_on_expects_more() {
+        let (pool, parts) = leaked(3);
+        let set = Tasks::new(1);
+
+        // During every grace, worker one polls its lone runnable and queues
+        // nothing more.
+        let mut tasks = vec![queue_lone(&parts[1], &set)];
+        let graces = in_every_grace({
+            let part = parts[1].clone();
+            move || part.borrow_mut().1.discard()
+        });
+
+        // Worker zero takes the first count and worker two the second, and
+        // each waits out a grace for a lone runnable of worker one.
+        let (first, zero, _) = &mut *parts[0].borrow_mut();
+        let (second, two, _) = &mut *parts[2].borrow_mut();
+        let mut found = first.search(zero);
+        tasks.push(queue_lone(&parts[1], &set));
+        found |= second.search(two);
+        let mut counts = vec![graces.get()];
+
+        // Nothing is queued from here on. Worker zero's search goes on and
+        // waits a grace, worker two's does not, and nor does a new search of
+        // worker zero.
+        found |= first.search(zero);
+        counts.push(graces.get());
+        found |= second.search(two);
+        first.leave_search();
+        found |= first.search(zero);
+        counts.push(graces.get());
+
+        clear_wake_hooks();
+        first.leave_search();
+        second.leave_search();
+        let (_, one, _) = &mut *parts[1].borrow_mut();
+        release(pool, &mut [zero, one, two], tasks);
+
+        assert!(!found);
+        assert_eq!(counts, [2, 3, 3]);
+    }
+
     /// A thief takes the lone runnables after one that outlasted its grace at
     /// once, even after a short wait, but after a long one the next gets a
     /// grace again.
@@ -1438,8 +1484,9 @@ pub mod tests {
 
     /// A push into the global queue claims the lowest published worker, and
     /// that worker inherits a search count. A second push claims the next even
-    /// while that count is held. A kick claims nobody while a count is held,
-    /// and the last count returned hands the duty on to the worker left parked.
+    /// while that count is held, and each resumes as a second searcher. A kick
+    /// claims nobody while a count is held, and the last count returned hands
+    /// the duty on to the worker left parked.
     #[test]
     fn test_global_pushes_each_wake_a_worker_lowest_first() {
         let pool = pool(4);
@@ -1472,12 +1519,12 @@ pub mod tests {
         assert!(pool.idle().is_idle(3));
         assert!(!notified(&pool, 3));
 
-        // Each claimed worker resumes with its count. The first return is not
-        // the last, and the last wakes worker three.
+        // Each claimed worker resumes with its count, beside the other's. The
+        // first return is not the last, and the last wakes worker three.
         parked[0].finish_park();
         parked[1].finish_park();
-        assert!(parked[0].searching);
-        assert!(parked[1].searching);
+        assert!(parked[0].searching && parked[0].second);
+        assert!(parked[1].searching && parked[1].second);
 
         parked[0].leave_search();
         assert!(pool.idle().is_idle(3));
@@ -1674,7 +1721,9 @@ pub mod tests {
 
     /// A parking worker that sees a stealable backlog searches itself when no
     /// worker holds a search count. Otherwise it leaves the backlog to the
-    /// worker holding a count, and that worker's return wakes it.
+    /// worker holding a count, and that worker's return wakes it. Either way it
+    /// then holds the only count, so it searches as a first searcher, though
+    /// its earlier search was a second.
     #[test]
     fn test_parker_seeing_a_backlog_delegates_or_searches() {
         for held in [true, false] {
@@ -1684,10 +1733,14 @@ pub mod tests {
             let mut holder = Searcher::new(&pool, 0);
             let mut searcher = Searcher::new(&pool, 1);
 
-            // In the first round, worker zero keeps the count of a search that
-            // found nothing.
-            if held {
-                assert!(!holder.search(&mut zero));
+            // Worker zero keeps the count of a search that found nothing, and
+            // worker one searches beside it as a second. In the second round,
+            // worker zero then returns its count.
+            assert!(!holder.search(&mut zero));
+            assert!(!searcher.search(&mut one));
+            assert!(searcher.second);
+            if !held {
+                holder.leave_search();
             }
 
             // A backlog queued without a kick, as a take leaves it.
@@ -1717,8 +1770,9 @@ pub mod tests {
                 assert!(!pool.idle().is_idle(1));
             }
 
-            // Either way, worker one holds a count and steals the backlog.
-            assert!(searcher.searching);
+            // Either way, worker one holds the only count and steals the
+            // backlog.
+            assert!(searcher.searching && !searcher.second);
             assert!(searcher.search(&mut one));
             searcher.leave_search();
             assert_eq!(pool.idle().search_count(), 0);
