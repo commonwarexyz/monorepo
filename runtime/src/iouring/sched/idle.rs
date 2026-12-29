@@ -2273,19 +2273,25 @@ mod loom_tests {
             thief.leave_search();
             let mut owner = taker.join().unwrap();
 
-            assert!(!pool.has_global());
-            assert_eq!(pool.idle().set.load(Ordering::Relaxed), 0);
+            let global = pool.has_global();
+            let idle = pool.idle().set.load(Ordering::Relaxed);
             parked.finish_park();
-            assert!(parked.search(&mut two));
+            let stole = parked.search(&mut two);
             parked.leave_search();
-            assert_eq!(pool.idle().searching.load(Ordering::Relaxed), 0);
+            let searching = pool.idle().searching.load(Ordering::Relaxed);
 
+            // Checked once no task holds its future, since freeing one that
+            // does would panic again and abort the run.
             for ready in [&mut owner, &mut one, &mut two] {
                 ready.discard();
             }
             for task in tasks.into_iter().chain([stolen, lone]) {
                 task.clear();
             }
+            assert!(!global);
+            assert_eq!(idle, 0, "the return must wake the parked worker");
+            assert!(stole);
+            assert_eq!(searching, 0);
         });
     }
 
