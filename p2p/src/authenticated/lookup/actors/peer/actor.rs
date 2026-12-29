@@ -5,15 +5,13 @@ use crate::authenticated::{
     data::EncodedData,
     lookup::{metrics, types},
     relay::{Receivers, Relay},
-    throttle::Throttle,
+    throttle::{Throttle, control_quota},
 };
 use commonware_codec::Decode;
 use commonware_macros::select_loop;
-use commonware_runtime::{
-    Clock, Metrics, Quota, RateLimiter, Spawner, telemetry::metrics::CounterFamily,
-};
+use commonware_runtime::{Clock, Metrics, RateLimiter, Spawner, telemetry::metrics::CounterFamily};
 use commonware_stream::{Receiver, Sender};
-use commonware_utils::{Array, NZU32, Widen, channel::oneshot, time::SYSTEM_TIME_PRECISION};
+use commonware_utils::{Array, Widen, channel::oneshot};
 use rand_core::CryptoRng;
 use std::{future, time::Duration};
 use tracing::debug;
@@ -85,10 +83,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
             rate_limited,
         );
 
-        // A delay can make two pings arrive together. To recover its spare cell,
-        // the quota must refill faster than the peer sends.
-        let half = (self.ping_frequency / 2).max(SYSTEM_TIME_PRECISION);
-        let ping_rate = Quota::with_period(half).unwrap().allow_burst(NZU32!(2));
+        let ping_rate = control_quota(self.ping_frequency);
         let limiter = RateLimiter::new(ping_rate, self.context.child("ping_rate_limiter"));
         let label = metrics::Message::new_ping(&peer);
         let mut ping_throttle = Throttle::new(limiter, received, rate_limited, &label);
@@ -183,8 +178,8 @@ mod tests {
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_runtime::{
-        Error as RuntimeError, IoBuf, IoBufs, Runner, Spawner, Supervisor as _, deterministic,
-        mocks, reschedule, telemetry::metrics::MetricsExt as _,
+        Error as RuntimeError, IoBuf, IoBufs, Quota, Runner, Spawner, Supervisor as _,
+        deterministic, mocks, reschedule, telemetry::metrics::MetricsExt as _,
     };
     use commonware_stream::{SakeCups, SakeCupsSuite, Upgrader as _, cups, sake, utils::Timeout};
     use commonware_utils::{NZDuration, NZUsize, channel::mpsc};

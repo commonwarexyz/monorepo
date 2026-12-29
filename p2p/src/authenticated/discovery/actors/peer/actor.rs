@@ -11,17 +11,17 @@ use crate::authenticated::{
         types::{self, InfoVerifier},
     },
     relay::{Receivers, Relay},
-    throttle::Throttle,
+    throttle::{Throttle, control_quota},
 };
 use commonware_actor::mailbox;
 use commonware_codec::Decode;
 use commonware_macros::select_loop;
 use commonware_runtime::{
-    Clock, Metrics, Quota, RateLimiter, Spawner,
+    Clock, Metrics, RateLimiter, Spawner,
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
 use commonware_stream::{Receiver, Sender};
-use commonware_utils::{Array, NZU32, Widen, time::SYSTEM_TIME_PRECISION};
+use commonware_utils::{Array, Widen};
 use rand_core::CryptoRng;
 use std::{
     sync::{Arc, OnceLock},
@@ -152,10 +152,7 @@ where
             self.send_batch_size,
         );
 
-        // A delay can make two messages arrive together. To recover its spare cell,
-        // the quota must refill faster than the peer sends.
-        let half = (self.gossip_bit_vec_frequency / 2).max(SYSTEM_TIME_PRECISION);
-        let rate = Quota::with_period(half).unwrap().allow_burst(NZU32!(2));
+        let rate = control_quota(self.gossip_bit_vec_frequency);
         let limiter = RateLimiter::new(rate, self.context.child("bit_vec_rate_limiter"));
         let label = metrics::Message::new_bit_vec(&peer);
         let mut bit_vec_throttle = Throttle::new(limiter, received, rate_limited, &label);
@@ -353,7 +350,7 @@ mod tests {
     use commonware_macros::select;
     use commonware_parallel::Sequential;
     use commonware_runtime::{
-        Handle, IoBuf, Runner, Spawner, Supervisor as _, deterministic, mocks, reschedule,
+        Handle, IoBuf, Quota, Runner, Spawner, Supervisor as _, deterministic, mocks, reschedule,
         telemetry::metrics::MetricsExt as _,
     };
     use commonware_stream::{
@@ -1839,7 +1836,8 @@ mod tests {
             )
             .await;
             let cfg = default_peer_config(context.child("config"), local.clone(), 10);
-            let rate_limited = cfg.rate_limited.clone();
+            let (received, rate_limited) =
+                (cfg.received_messages.clone(), cfg.rate_limited.clone());
             let (_actor, _known, mut tracker, _handle) = start_with(
                 &context,
                 cfg,
@@ -1866,6 +1864,16 @@ mod tests {
 
             let named_peers = metrics::Message::new_named_peers(&remote_pk);
             let peers = metrics::Message::new_peers(&remote_pk);
+            assert_eq!(rate_limited.get(&named_peers).map(|c| c.get()), Some(1));
+            assert_eq!(rate_limited.get(&peers).map_or(0, |c| c.get()), 0);
+
+            // After both cells refill, neither message has to wait.
+            context.sleep(Duration::from_secs(45)).await;
+            send(&mut remote, types::Payload::Peers(Vec::new())).await;
+            send(&mut remote, named_frame()).await;
+            context.sleep(Duration::from_secs(1)).await;
+            assert_eq!(received.get(&named_peers).map(|c| c.get()), Some(3));
+            assert_eq!(received.get(&peers).map(|c| c.get()), Some(2));
             assert_eq!(rate_limited.get(&named_peers).map(|c| c.get()), Some(1));
             assert_eq!(rate_limited.get(&peers).map_or(0, |c| c.get()), 0);
         });

@@ -1,10 +1,20 @@
 //! Per-connection rate limiting and metrics for inbound messages.
 
 use commonware_runtime::{
-    Clock, RateLimiter,
+    Clock, Quota, RateLimiter,
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
-use std::hash::Hash;
+use commonware_utils::{NZU32, time::SYSTEM_TIME_PRECISION};
+use std::{hash::Hash, time::Duration};
+
+/// Returns the inbound quota for control messages sent once per `interval`.
+///
+/// A delay can make two messages arrive together. To recover its spare cell, the quota must
+/// refill faster than the peer sends.
+pub(crate) fn control_quota(interval: Duration) -> Quota {
+    let half = (interval / 2).max(SYSTEM_TIME_PRECISION);
+    Quota::with_period(half).unwrap().allow_burst(NZU32!(2))
+}
 
 /// Rate limiter and counters for one inbound message type on one connection.
 pub(crate) struct Throttle<E: Clock> {
