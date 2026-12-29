@@ -1342,6 +1342,7 @@ where
     // Every run without a continuation takes a size plan.
     let _sizes = hook.is_none().then(|| sizes::arm(&input.raw_bytes));
     modes::record_marshal_disrupter_modes(&input);
+    modes::record_disrupter_stack::<P>(modes::Variant::standard(marshal));
     modes::record_armed_faults();
     let _disrupter = hook
         .is_none()
@@ -3266,6 +3267,7 @@ where
     // Every run without a continuation takes a size plan.
     let _sizes = hook.is_none().then(|| sizes::arm(&input.raw_bytes));
     modes::record_marshal_disrupter_modes(&input);
+    modes::record_disrupter_stack::<P>(modes::Variant::Coding);
     modes::record_armed_faults();
     let executor = deterministic::Runner::new(cfg);
     // In a crash or rollback run the syncs of every node suspend, as in the

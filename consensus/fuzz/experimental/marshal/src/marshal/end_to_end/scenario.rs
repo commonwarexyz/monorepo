@@ -35,6 +35,7 @@ use super::{
     finalized_log::FinalizedLog,
     input::NotarizationBlockSplitScenarioInput,
     invariants::{self, CertificationAgreementInvariant, HeaderMismatchInvariant},
+    modes,
     runner::{highest_delivered, wait_for_targets},
     trace_oracle::{self, TraceProfile},
     twins::{
@@ -67,6 +68,7 @@ use commonware_consensus_fuzz_core::{
         ByzantineFirstReceiver, ByzantinePolicy, Router, Wedge, WedgeChannel, WedgeDrop,
         WedgeEvent, WedgeNode, WedgePhase, WedgeReceiver, WedgeRequest, WedgeRole,
     },
+    reach,
     simplex::Simplex,
     utils::{apply_partition, set_link},
 };
@@ -748,6 +750,7 @@ pub fn run_scenario<P: Simplex>(
 
         // Safety runs on every execution, before any liveness verdict, so a
         // stalled run still reports an ordering, linkage or agreement failure.
+        reach::record(reach::labels::oracle::SAFETY_MEASURED);
         invariants::check_all_blocks(
             &correct,
             genesis_commitment,
@@ -907,6 +910,9 @@ async fn apply_action<K: Array, D: commonware_cryptography::Digest>(
 /// Safety invariants run inside every execution. The crash oracle is post-GST
 /// liveness measured from each correct node's height at GST.
 pub fn fuzz_marshal_standard_scenarios<P: Simplex>(input: NotarizationBlockSplitScenarioInput) {
+    // With the fuzz log on, the run prints the counts it reached.
+    let _reach = reach::RunLog::start();
+    modes::record_marshal_scenario_modes(&input);
     let _ = run_checked_scenario::<P>(&input);
 }
 

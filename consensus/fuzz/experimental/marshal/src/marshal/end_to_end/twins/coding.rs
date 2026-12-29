@@ -24,6 +24,7 @@ use super::{
         finalized_log::FinalizedLog,
         input::{FloorStart, MarshalMode, MarshalTwinsInput},
         invariants::{self, CertificationAgreementInvariant, HeaderMismatchInvariant, Liveness},
+        modes,
         ring::{CodingTwinsWorkload, NoWorkload},
         trace_oracle::{self, TraceProfile},
         trusted::CodingReads,
@@ -990,6 +991,8 @@ where
     let _sizes = hook
         .is_none()
         .then(|| commonware_consensus_fuzz_core::sizes::arm(&input.raw_bytes));
+    modes::record_marshal_twins_modes(&input);
+    modes::record_armed_faults();
     // A Twins run splits one compromised identity in two, and stays in epoch
     // zero.
     let trace_profile = TraceProfile {

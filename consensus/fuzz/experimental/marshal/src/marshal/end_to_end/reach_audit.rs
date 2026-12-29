@@ -5,36 +5,52 @@
 //! the run, and the entry that runs it.
 //!
 //! Each target decodes its framed input as its fuzz target does: the
-//! configuration extensions, the 16-byte fault-plan slot of a compound or
-//! multi-epoch target, then the runtime tape. Its profile's `prefix_len` is
+//! configuration extensions, the 16-byte fault-plan slot of a compound, crash,
+//! clog, slow-link or multi-epoch target, then the runtime tape. Its profile's `prefix_len` is
 //! that prefix, so a nonempty input shorter than the prefix and
 //! `MIN_TAPE_LEN`, whose missing bytes the decoder fills, counts as short. A
 //! decoded input records its modes, the size plan a run without a
 //! continuation arms and the fault plans its compound preparation arms, with
 //! the runners' own recorders
-//! (`record_marshal_disrupter_modes`, `record_marshal_twins_modes`,
+//! (`record_marshal_disrupter_modes`, `record_disrupter_stack`,
+//! `record_marshal_twins_modes`, `record_marshal_scenario_modes`,
 //! `record_armed_faults`) in place of the run.
+//!
+//! The disrupter targets carry a joint profile ([`JOINTS`]): a run of one
+//! witnesses the cells of the Marshal mode space ([`MARSHAL_MODES`]) it took,
+//! with its oracles.
 
 use super::{
     compound,
     framing::{
-        FramedCompoundDisrupter, FramedInput, FramedMultiEpoch, MarshalCompoundExt, MarshalFramed,
-        MarshalSlottedFramed,
+        FramedCloggedDisrupter, FramedCompoundDisrupter, FramedCrashedDisrupter, FramedInput,
+        FramedMultiEpoch, FramedRingCompoundDisrupter, FramedSlowedDisrupter, MarshalClogExt,
+        MarshalCompoundExt, MarshalConfigExt, MarshalCrashExt, MarshalFramed, MarshalSlottedFramed,
+        MarshalSlowExt,
     },
-    input::{MarshalDisrupterInput, MarshalTwinsInput},
+    input::{
+        MarshalDisrupterInput, MarshalTwinsInput, NotarizationBlockSplitScenarioInput,
+        NotarizationSplitExt,
+    },
     invariants::{PREPARE_STAGE, PREPARE_VOTE, PREPARE_WAIT},
-    modes,
+    modes::{self, Variant},
     multi_epoch::{self, MarshalMultiEpochInput},
-    runner::{POST_GST_MEASURED, fuzz_marshal_coding_disrupter, fuzz_marshal_standard_disrupter},
-    twins::fuzz_marshal_standard_twins,
+    ring::fuzz_marshal_standard_inline_disrupter_ring_compound,
+    runner::{
+        POST_GST_MEASURED, fuzz_marshal_coding_disrupter, fuzz_marshal_standard_disrupter,
+        fuzz_marshal_standard_inline_disrupter,
+    },
+    scenario::fuzz_marshal_standard_scenarios,
+    storage_io,
+    twins::{fuzz_marshal_coding_twins, fuzz_marshal_standard_twins},
 };
 use commonware_consensus_fuzz_core::{
-    SimplexCertificateMock,
+    SimplexCertificateMock, ingress,
     reach::{
-        RequiredProfile,
-        audit::Target,
+        AxisValue, Exclusion, JointAxis, JointProfile, RequiredProfile,
+        audit::{Joint, Target},
         decode_input,
-        labels::{fault, mode, oracle},
+        labels::{audit, fault, mode, oracle},
     },
     sizes,
 };
@@ -68,6 +84,55 @@ const COMPOUND_DECODE: &[&str] = &[
     fault::HETERO_ACTIVE,
     fault::VERIFY_DELAY_ACTIVE,
     fault::CONGESTION_TEMP,
+];
+
+/// [`DECODE`] and a crash, which every nonempty input of a crash target arms.
+const CRASH_DECODE: &[&str] = &[
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::TERM_MULTI,
+    mode::LOOKAHEAD_INSIDE,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::STRATEGY_HEADER,
+    mode::STRATEGY_SMALL,
+    fault::CRASH_ACTIVE,
+];
+
+/// [`DECODE`] and clogs.
+const CLOG_DECODE: &[&str] = &[
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::TERM_MULTI,
+    mode::LOOKAHEAD_INSIDE,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::STRATEGY_HEADER,
+    mode::STRATEGY_SMALL,
+    fault::CLOG_ACTIVE,
+];
+
+/// [`DECODE`] and slow links.
+const SLOW_DECODE: &[&str] = &[
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::TERM_MULTI,
+    mode::LOOKAHEAD_INSIDE,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::STRATEGY_HEADER,
+    mode::STRATEGY_SMALL,
+    fault::SLOW_ACTIVE,
+];
+
+/// The decode-time labels of the scenario target: its three templates and the
+/// two forwarding policies at least one input in ten draws.
+const SCENARIO_DECODE: &[&str] = &[
+    modes::SCENARIO_SPLIT,
+    modes::SCENARIO_CONNECTED,
+    modes::SCENARIO_PARTITIONED,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::FORWARDING_SILENT_LEADER,
 ];
 
 /// The runtime labels of every profiled target.
@@ -123,6 +188,24 @@ const MULTI_EPOCH_PREFIX: usize = MarshalSlottedFramed::<
 /// The prefix of a framed Twins input: its configuration extension.
 const TWINS_PREFIX: usize = MarshalFramed::<<MarshalTwinsInput as FramedInput>::Config>::PREFIX_LEN;
 
+/// The prefixes of a framed crash, clog and slow-link disrupter input: its
+/// configuration extension and its fault-plan slot.
+const CRASH_PREFIX: usize = MarshalSlottedFramed::<
+    <MarshalDisrupterInput as FramedInput>::Config,
+    MarshalCrashExt,
+>::PREFIX_LEN;
+const CLOG_PREFIX: usize = MarshalSlottedFramed::<
+    <MarshalDisrupterInput as FramedInput>::Config,
+    MarshalClogExt,
+>::PREFIX_LEN;
+const SLOW_PREFIX: usize = MarshalSlottedFramed::<
+    <MarshalDisrupterInput as FramedInput>::Config,
+    MarshalSlowExt,
+>::PREFIX_LEN;
+
+/// The prefix of a scenario input: its configuration extension.
+const SCENARIO_PREFIX: usize = NotarizationSplitExt::LEN;
+
 const fn profile(
     target: &'static str,
     prefix_len: usize,
@@ -137,43 +220,92 @@ const fn profile(
     }
 }
 
-/// Records the decode-time labels of a disrupter input.
-fn decode_disrupter(data: &[u8]) {
+/// Records the decode-time labels of a disrupter input on the runner of
+/// `variant`.
+fn decode_disrupter(data: &[u8], variant: Variant) {
     if let Some(input) = decode_input::<MarshalDisrupterInput>(data) {
-        record_disrupter(&input);
+        record_run(input, variant);
     }
 }
 
-/// Records the decode-time labels of a disrupter run of `input`, with the
-/// size plan a run without a continuation arms over its runtime tape.
-fn record_disrupter(input: &MarshalDisrupterInput) {
+/// Records the decode-time labels of a disrupter run of `input` on
+/// `variant`, with the size plan a run without a continuation arms over its
+/// runtime tape and the storage plan a run off hosts arms over its bytes.
+fn record_disrupter(input: &MarshalDisrupterInput, variant: Variant) {
     let _sizes = sizes::arm(&input.raw_bytes);
+    let _storage_io = storage_io::arm(&input.raw_bytes);
     modes::record_marshal_disrupter_modes(input);
+    modes::record_disrupter_stack::<SimplexCertificateMock>(variant);
     modes::record_armed_faults();
 }
 
-/// Records the decode-time labels of a disrupter input of a runner that
-/// forges heights, which runs it forged ([`MarshalDisrupterInput::forge`]).
-fn decode_forging_disrupter(data: &[u8]) {
-    if let Some(input) = decode_input::<MarshalDisrupterInput>(data) {
-        record_disrupter(&input.forge());
-    }
+/// [`record_disrupter`] of `input` as the runner of `variant` runs it: the
+/// coding runner forges heights, so it runs the input forged
+/// ([`MarshalDisrupterInput::forge`]).
+fn record_run(input: MarshalDisrupterInput, variant: Variant) {
+    let input = if variant == Variant::Coding {
+        input.forge()
+    } else {
+        input
+    };
+    record_disrupter(&input, variant);
 }
 
 /// Records the decode-time labels of a compound input, decoded as its target
-/// decodes it ([`FramedCompoundDisrupter`]).
-fn decode_compound(data: &[u8]) {
+/// decodes it ([`FramedCompoundDisrupter`]), on the runner of `variant`.
+fn decode_compound(data: &[u8], variant: Variant) {
     if let Some(framed) = decode_input::<FramedCompoundDisrupter>(data) {
-        let _ = compound::run(framed.into_inner(), |input| record_disrupter(&input));
+        let envelope = framed.into_inner();
+        let envelope = if variant == Variant::Coding {
+            compound::forged(envelope)
+        } else {
+            envelope
+        };
+        let _ = compound::run(envelope, |input| record_run(input, variant));
     }
 }
 
-/// [`decode_compound`] on a runner that forges heights.
-fn decode_forging_compound(data: &[u8]) {
-    if let Some(framed) = decode_input::<FramedCompoundDisrupter>(data) {
-        let _ = compound::run(framed.into_inner(), |input| {
-            record_disrupter(&input.forge());
-        });
+/// Records the decode-time labels of a ring compound input, decoded as its
+/// target decodes it ([`FramedRingCompoundDisrupter`]), on the runner of
+/// `variant`: the ring runner runs the input's disrupter input.
+fn decode_ring_compound(data: &[u8], variant: Variant) {
+    if let Some(framed) = decode_input::<FramedRingCompoundDisrupter>(data) {
+        let _ = compound::run_with(
+            framed.into_inner(),
+            |input| &mut input.base,
+            |input| record_run(input.base, variant),
+        );
+    }
+}
+
+/// Records the decode-time labels of a crash input under its crash, on the
+/// runner of `variant`.
+fn decode_crash(data: &[u8], variant: Variant) {
+    if let Some(framed) = decode_input::<FramedCrashedDisrupter>(data) {
+        framed.into_inner().run(|input| record_run(input, variant));
+    }
+}
+
+/// Records the decode-time labels of a clogged input under its clogs, on the
+/// runner of `variant`.
+fn decode_clog(data: &[u8], variant: Variant) {
+    if let Some(framed) = decode_input::<FramedCloggedDisrupter>(data) {
+        framed.into_inner().run(|input| record_run(input, variant));
+    }
+}
+
+/// Records the decode-time labels of a slowed input under its slow links, on
+/// the runner of `variant`.
+fn decode_slow(data: &[u8], variant: Variant) {
+    if let Some(framed) = decode_input::<FramedSlowedDisrupter>(data) {
+        framed.into_inner().run(|input| record_run(input, variant));
+    }
+}
+
+/// Records the decode-time labels of a scenario input.
+fn decode_scenario(data: &[u8]) {
+    if let Some(input) = decode_input::<NotarizationBlockSplitScenarioInput>(data) {
+        modes::record_marshal_scenario_modes(&input);
     }
 }
 
@@ -187,7 +319,14 @@ fn decode_multi_epoch(data: &[u8]) {
         let _ = compound::run_with(
             framed.into_inner(),
             |input| &mut input.base,
-            |input| record_disrupter(&input.base),
+            |input| {
+                let _sizes = sizes::arm(&input.base.raw_bytes);
+                let _storage_io = storage_io::arm(&input.base.raw_bytes);
+                modes::record_marshal_disrupter_modes(&input.base);
+                modes::record_disrupter_stack::<SimplexCertificateMock>(Variant::Deferred);
+                modes::record_multi_epoch(&input);
+                modes::record_armed_faults();
+            },
         );
     }
 }
@@ -202,7 +341,7 @@ fn decode_twins(data: &[u8]) {
 }
 
 /// Every target the marshal `reach_audit` tool knows.
-pub const TARGETS: [Target; 6] = [
+pub const TARGETS: [Target; 17] = [
     Target {
         profile: profile(
             "exp_marshal_e2e_standard_deferred_cert_mock_disrupter",
@@ -210,7 +349,7 @@ pub const TARGETS: [Target; 6] = [
             DECODE,
             DISRUPTER_EXECUTE,
         ),
-        decode: decode_disrupter,
+        decode: |data| decode_disrupter(data, Variant::Deferred),
         execute: |data| {
             if let Some(input) = decode_input(data) {
                 fuzz_marshal_standard_disrupter::<SimplexCertificateMock>(input);
@@ -224,7 +363,7 @@ pub const TARGETS: [Target; 6] = [
             COMPOUND_DECODE,
             DISRUPTER_EXECUTE,
         ),
-        decode: decode_compound,
+        decode: |data| decode_compound(data, Variant::Deferred),
         execute: |data| {
             if let Some(framed) = decode_input::<FramedCompoundDisrupter>(data) {
                 let _ = compound::fuzz_marshal_standard_compound::<SimplexCertificateMock>(
@@ -256,7 +395,7 @@ pub const TARGETS: [Target; 6] = [
             DECODE,
             DISRUPTER_EXECUTE,
         ),
-        decode: decode_forging_disrupter,
+        decode: |data| decode_disrupter(data, Variant::Coding),
         execute: |data| {
             if let Some(input) = decode_input(data) {
                 fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(input);
@@ -270,7 +409,7 @@ pub const TARGETS: [Target; 6] = [
             COMPOUND_DECODE,
             DISRUPTER_EXECUTE,
         ),
-        decode: decode_forging_compound,
+        decode: |data| decode_compound(data, Variant::Coding),
         execute: |data| {
             if let Some(framed) = decode_input::<FramedCompoundDisrupter>(data) {
                 let _ = compound::fuzz_marshal_coding_compound::<SimplexCertificateMock>(
@@ -293,6 +432,673 @@ pub const TARGETS: [Target; 6] = [
             }
         },
     },
+    Target {
+        profile: profile(
+            "exp_marshal_e2e_standard_inline_cert_mock_disrupter",
+            DISRUPTER_PREFIX,
+            DECODE,
+            DISRUPTER_EXECUTE,
+        ),
+        decode: |data| decode_disrupter(data, Variant::Inline),
+        execute: |data| {
+            if let Some(input) = decode_input(data) {
+                fuzz_marshal_standard_inline_disrupter::<SimplexCertificateMock>(input);
+            }
+        },
+    },
+    Target {
+        profile: profile(
+            "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_crash",
+            CRASH_PREFIX,
+            CRASH_DECODE,
+            DISRUPTER_EXECUTE,
+        ),
+        decode: |data| decode_crash(data, Variant::Deferred),
+        execute: |data| {
+            if let Some(framed) = decode_input::<FramedCrashedDisrupter>(data) {
+                framed
+                    .into_inner()
+                    .run(fuzz_marshal_standard_disrupter::<SimplexCertificateMock>);
+            }
+        },
+    },
+    Target {
+        profile: profile(
+            "exp_marshal_e2e_standard_inline_cert_mock_disrupter_crash",
+            CRASH_PREFIX,
+            CRASH_DECODE,
+            DISRUPTER_EXECUTE,
+        ),
+        decode: |data| decode_crash(data, Variant::Inline),
+        execute: |data| {
+            if let Some(framed) = decode_input::<FramedCrashedDisrupter>(data) {
+                framed
+                    .into_inner()
+                    .run(fuzz_marshal_standard_inline_disrupter::<SimplexCertificateMock>);
+            }
+        },
+    },
+    Target {
+        profile: profile(
+            "exp_marshal_e2e_coding_cert_mock_disrupter_crash",
+            CRASH_PREFIX,
+            CRASH_DECODE,
+            DISRUPTER_EXECUTE,
+        ),
+        decode: |data| decode_crash(data, Variant::Coding),
+        execute: |data| {
+            if let Some(framed) = decode_input::<FramedCrashedDisrupter>(data) {
+                framed
+                    .into_inner()
+                    .run(fuzz_marshal_coding_disrupter::<SimplexCertificateMock>);
+            }
+        },
+    },
+    Target {
+        profile: profile(
+            "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_clog",
+            CLOG_PREFIX,
+            CLOG_DECODE,
+            DISRUPTER_EXECUTE,
+        ),
+        decode: |data| decode_clog(data, Variant::Deferred),
+        // As its fuzz target, the run checks RD-2 (`ingress::checked`).
+        execute: |data| {
+            if let Some(framed) = decode_input::<FramedCloggedDisrupter>(data) {
+                ingress::checked(|| {
+                    framed
+                        .into_inner()
+                        .run(fuzz_marshal_standard_disrupter::<SimplexCertificateMock>);
+                });
+            }
+        },
+    },
+    Target {
+        profile: profile(
+            "exp_marshal_e2e_coding_cert_mock_disrupter_clog",
+            CLOG_PREFIX,
+            CLOG_DECODE,
+            DISRUPTER_EXECUTE,
+        ),
+        decode: |data| decode_clog(data, Variant::Coding),
+        execute: |data| {
+            if let Some(framed) = decode_input::<FramedCloggedDisrupter>(data) {
+                framed
+                    .into_inner()
+                    .run(fuzz_marshal_coding_disrupter::<SimplexCertificateMock>);
+            }
+        },
+    },
+    Target {
+        profile: profile(
+            "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_slow",
+            SLOW_PREFIX,
+            SLOW_DECODE,
+            DISRUPTER_EXECUTE,
+        ),
+        decode: |data| decode_slow(data, Variant::Deferred),
+        execute: |data| {
+            if let Some(framed) = decode_input::<FramedSlowedDisrupter>(data) {
+                framed
+                    .into_inner()
+                    .run(fuzz_marshal_standard_disrupter::<SimplexCertificateMock>);
+            }
+        },
+    },
+    Target {
+        profile: profile(
+            "exp_marshal_e2e_standard_inline_cert_mock_disrupter_slow",
+            SLOW_PREFIX,
+            SLOW_DECODE,
+            DISRUPTER_EXECUTE,
+        ),
+        decode: |data| decode_slow(data, Variant::Inline),
+        execute: |data| {
+            if let Some(framed) = decode_input::<FramedSlowedDisrupter>(data) {
+                framed
+                    .into_inner()
+                    .run(fuzz_marshal_standard_inline_disrupter::<SimplexCertificateMock>);
+            }
+        },
+    },
+    Target {
+        profile: profile(
+            "exp_marshal_e2e_standard_inline_cert_mock_disrupter_ring_compound",
+            COMPOUND_PREFIX,
+            COMPOUND_DECODE,
+            DISRUPTER_EXECUTE,
+        ),
+        decode: |data| decode_ring_compound(data, Variant::Inline),
+        execute: |data| {
+            if let Some(framed) = decode_input::<FramedRingCompoundDisrupter>(data) {
+                let _ = fuzz_marshal_standard_inline_disrupter_ring_compound::<
+                    SimplexCertificateMock,
+                >(framed.into_inner());
+            }
+        },
+    },
+    Target {
+        profile: profile(
+            "exp_marshal_e2e_coding_app_cert_mock_twins",
+            TWINS_PREFIX,
+            DECODE,
+            EXECUTE,
+        ),
+        decode: decode_twins,
+        execute: |data| {
+            if let Some(input) = decode_input(data) {
+                fuzz_marshal_coding_twins::<SimplexCertificateMock>(input);
+            }
+        },
+    },
+    Target {
+        profile: profile(
+            "exp_marshal_e2e_standard_deferred_cert_mock_scenarios",
+            SCENARIO_PREFIX,
+            SCENARIO_DECODE,
+            &[oracle::SAFETY_MEASURED, oracle::LIVENESS_CHECKED],
+        ),
+        decode: decode_scenario,
+        execute: |data| {
+            if let Some(input) = decode_input(data) {
+                fuzz_marshal_standard_scenarios::<SimplexCertificateMock>(input);
+            }
+        },
+    },
+];
+
+const fn when(name: &'static str, all: &'static [&'static str]) -> AxisValue {
+    AxisValue {
+        name,
+        all,
+        any: &[],
+        none: &[],
+        safety_only: false,
+    }
+}
+
+/// A fault family: a run takes it when it reached `all` and none of the
+/// labels of the other families it may not run with.
+const fn family(
+    name: &'static str,
+    all: &'static [&'static str],
+    none: &'static [&'static str],
+) -> AxisValue {
+    AxisValue {
+        name,
+        all,
+        any: &[],
+        none,
+        safety_only: false,
+    }
+}
+
+const fn exclusion(first: &AxisValue, second: &AxisValue, reason: &'static str) -> Exclusion {
+    Exclusion {
+        first: first.name,
+        second: second.name,
+        reason,
+    }
+}
+
+/// The deferred standard marshal.
+pub const DEFERRED: AxisValue = when("deferred", &[modes::VARIANT_DEFERRED]);
+/// The inline standard marshal.
+pub const INLINE: AxisValue = when("inline", &[modes::VARIANT_INLINE]);
+/// The coding marshal.
+pub const CODING: AxisValue = when("coding", &[modes::VARIANT_CODING]);
+/// Honest applications that accept every block.
+pub const ALWAYS_ACCEPT: AxisValue = when("always_accept", &[modes::APPLICATION_ACCEPT]);
+/// Honest applications that may omit proposals, delay verification or reject
+/// blocks before GST. Every such run checks safety only.
+pub const FAULTY: AxisValue = AxisValue {
+    name: "faulty",
+    all: &[modes::APPLICATION_FAULTY],
+    any: &[],
+    none: &[],
+    safety_only: true,
+};
+/// Four validators, one of them Byzantine: the only Marshal committee.
+pub const N4F1C3: AxisValue = when("n4f1c3", &[mode::N4, mode::F1]);
+/// A cyclic elector, the round robin of every Marshal run.
+pub const ROUND_ROBIN: AxisValue = when("round_robin", &[audit::ELECTOR_CYCLIC]);
+/// The labels of the fault plans a compound preparation draws beside its
+/// clogs, slow links and crash.
+const COMPOUND_EXTRAS: [&str; 6] = [
+    fault::CONGESTION_TEMP,
+    fault::CONGESTION_PERSIST,
+    fault::HETERO_ACTIVE,
+    fault::VERIFY_DELAY_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
+    fault::CHANNEL_CUT_PERSIST,
+];
+
+/// The labels a run of a network family takes none of: the fault plans, the
+/// compound extras and a multi-epoch run.
+const NOT_NETWORK: [&str; 10] = [
+    fault::CLOG_ACTIVE,
+    fault::SLOW_ACTIVE,
+    fault::CRASH_ACTIVE,
+    COMPOUND_EXTRAS[0],
+    COMPOUND_EXTRAS[1],
+    COMPOUND_EXTRAS[2],
+    COMPOUND_EXTRAS[3],
+    COMPOUND_EXTRAS[4],
+    COMPOUND_EXTRAS[5],
+    modes::MULTI_EPOCH_RUN,
+];
+
+/// The labels a run of a connected network takes none of: degraded links
+/// and [`NOT_NETWORK`].
+const NOT_CONNECTED: [&str; 11] = [
+    mode::DEGRADED_ACTIVE,
+    NOT_NETWORK[0],
+    NOT_NETWORK[1],
+    NOT_NETWORK[2],
+    NOT_NETWORK[3],
+    NOT_NETWORK[4],
+    NOT_NETWORK[5],
+    NOT_NETWORK[6],
+    NOT_NETWORK[7],
+    NOT_NETWORK[8],
+    NOT_NETWORK[9],
+];
+
+/// A connected network without another fault of the axis.
+pub const CONNECTED: AxisValue = family("connected", &[mode::PARTITION_CONNECTED], &NOT_CONNECTED);
+/// A static partition that heals at GST.
+pub const STATIC_PARTITION: AxisValue =
+    family("static_partition", &[mode::PARTITION_STATIC], &NOT_NETWORK);
+/// Degraded links to one honest validator.
+pub const DEGRADED: AxisValue = family("degraded", &[mode::DEGRADED_ACTIVE], &NOT_NETWORK);
+/// Clogs alone.
+pub const CLOG: AxisValue = family(
+    "clog",
+    &[fault::CLOG_ACTIVE],
+    &[
+        fault::SLOW_ACTIVE,
+        fault::CRASH_ACTIVE,
+        COMPOUND_EXTRAS[0],
+        COMPOUND_EXTRAS[1],
+        COMPOUND_EXTRAS[2],
+        COMPOUND_EXTRAS[3],
+        COMPOUND_EXTRAS[4],
+        COMPOUND_EXTRAS[5],
+        modes::MULTI_EPOCH_RUN,
+    ],
+);
+/// Slow links alone.
+pub const SLOW: AxisValue = family(
+    "slow",
+    &[fault::SLOW_ACTIVE],
+    &[
+        fault::CLOG_ACTIVE,
+        fault::CRASH_ACTIVE,
+        COMPOUND_EXTRAS[0],
+        COMPOUND_EXTRAS[1],
+        COMPOUND_EXTRAS[2],
+        COMPOUND_EXTRAS[3],
+        COMPOUND_EXTRAS[4],
+        COMPOUND_EXTRAS[5],
+        modes::MULTI_EPOCH_RUN,
+    ],
+);
+/// A crash of one honest node behind a cut, and its restart, on storage
+/// without faults.
+pub const CRASH: AxisValue = family(
+    "crash",
+    &[fault::CRASH_ACTIVE],
+    &[
+        fault::CLOG_ACTIVE,
+        fault::SLOW_ACTIVE,
+        fault::STORAGE_IO_ACTIVE,
+        COMPOUND_EXTRAS[0],
+        COMPOUND_EXTRAS[1],
+        COMPOUND_EXTRAS[2],
+        COMPOUND_EXTRAS[3],
+        COMPOUND_EXTRAS[4],
+        COMPOUND_EXTRAS[5],
+        modes::MULTI_EPOCH_RUN,
+    ],
+);
+/// A crash with storage faults on the victim's storage, which Marshal runs
+/// only with a crash. A flip checks safety only when it changed the victim's
+/// storage, which the run decides, so a run with one takes no family.
+pub const STORAGE_IO: AxisValue = family(
+    "storage_io",
+    &[fault::CRASH_ACTIVE, fault::STORAGE_IO_ACTIVE],
+    &[
+        fault::STORAGE_IO_BITFLIP,
+        fault::CLOG_ACTIVE,
+        fault::SLOW_ACTIVE,
+        COMPOUND_EXTRAS[0],
+        COMPOUND_EXTRAS[1],
+        COMPOUND_EXTRAS[2],
+        COMPOUND_EXTRAS[3],
+        COMPOUND_EXTRAS[4],
+        COMPOUND_EXTRAS[5],
+        modes::MULTI_EPOCH_RUN,
+    ],
+);
+/// Temporary congestion on a compound run, without another compound extra.
+pub const CONGESTION: AxisValue = family(
+    "congestion",
+    &[fault::CONGESTION_TEMP],
+    &[
+        fault::STORAGE_IO_BITFLIP,
+        fault::HETERO_ACTIVE,
+        fault::VERIFY_DELAY_ACTIVE,
+        fault::CHANNEL_CUT_TEMP,
+        fault::CHANNEL_CUT_PERSIST,
+        modes::MULTI_EPOCH_RUN,
+    ],
+);
+/// Liveness-safe heterogeneous engine settings or a slow verification on a
+/// compound run, without another compound extra.
+pub const HETERO: AxisValue = AxisValue {
+    name: "hetero",
+    all: &[],
+    any: &[fault::HETERO_ACTIVE, fault::VERIFY_DELAY_ACTIVE],
+    none: &[
+        fault::STORAGE_IO_BITFLIP,
+        modes::HETERO_AGGRESSIVE,
+        fault::CONGESTION_TEMP,
+        fault::CONGESTION_PERSIST,
+        fault::CHANNEL_CUT_TEMP,
+        fault::CHANNEL_CUT_PERSIST,
+        modes::MULTI_EPOCH_RUN,
+    ],
+    safety_only: false,
+};
+/// A temporary channel cut on a compound run, without another compound extra.
+pub const CHANNEL_CUT: AxisValue = family(
+    "channel_cut",
+    &[fault::CHANNEL_CUT_TEMP],
+    &[
+        fault::STORAGE_IO_BITFLIP,
+        fault::CONGESTION_TEMP,
+        fault::CONGESTION_PERSIST,
+        fault::HETERO_ACTIVE,
+        fault::VERIFY_DELAY_ACTIVE,
+        modes::MULTI_EPOCH_RUN,
+    ],
+);
+/// A multi-epoch run that keeps its completed epochs, without a fault that
+/// makes it safety-only.
+pub const MULTI_EPOCH: AxisValue = family(
+    "multi_epoch",
+    &[modes::MULTI_EPOCH_RUN],
+    &[
+        fault::STORAGE_IO_BITFLIP,
+        modes::MULTI_EPOCH_PRUNING,
+        modes::HETERO_AGGRESSIVE,
+        fault::CONGESTION_PERSIST,
+        fault::CHANNEL_CUT_PERSIST,
+    ],
+);
+/// Single-view terms.
+pub const TERM_1: AxisValue = when("term_1", &[mode::TERM_1]);
+/// Terms of more than one view.
+pub const TERM_MULTI: AxisValue = when("term_multi", &[mode::TERM_MULTI]);
+/// The handoff decisions.
+pub const HANDOFF_WAIT: AxisValue = when("handoff_wait", &[mode::HANDOFF_WAIT]);
+pub const HANDOFF_STAGE: AxisValue = when("handoff_stage", &[mode::HANDOFF_STAGE]);
+pub const HANDOFF_VOTE: AxisValue = when("handoff_vote", &[mode::HANDOFF_VOTE]);
+
+const APPLICATION: JointAxis = JointAxis {
+    name: "application",
+    values: &[ALWAYS_ACCEPT, FAULTY],
+};
+const COMMITTEE: JointAxis = JointAxis {
+    name: "committee",
+    values: &[N4F1C3],
+};
+const ELECTOR: JointAxis = JointAxis {
+    name: "elector",
+    values: &[ROUND_ROBIN],
+};
+const TERM: JointAxis = JointAxis {
+    name: "term",
+    values: &[TERM_1, TERM_MULTI],
+};
+const HANDOFF: JointAxis = JointAxis {
+    name: "handoff",
+    values: &[HANDOFF_WAIT, HANDOFF_STAGE, HANDOFF_VOTE],
+};
+
+/// The fault families no Marshal target runs on a variant.
+const NO_TARGET_EXCLUSIONS: &[Exclusion] = &[
+    exclusion(
+        &INLINE,
+        &MULTI_EPOCH,
+        "only the deferred marshal runs multi-epoch",
+    ),
+    exclusion(
+        &CODING,
+        &MULTI_EPOCH,
+        "only the deferred marshal runs multi-epoch",
+    ),
+];
+
+/// The fault families of a compound run: its plans alone or one compound
+/// extra over them.
+macro_rules! compound_families {
+    () => {
+        [
+            CLOG,
+            SLOW,
+            CRASH,
+            STORAGE_IO,
+            CONGESTION,
+            HETERO,
+            CHANNEL_CUT,
+        ]
+    };
+}
+
+/// A witness of a cell of liveness-checked values ran the end-of-run safety
+/// checks and checked progress after GST.
+const WITNESS: &[&str] = &[oracle::SAFETY_MEASURED, oracle::LIVENESS_CHECKED];
+
+/// A witness of a cell with a safety-only value ([`FAULTY`]) ran the
+/// end-of-run safety checks under a safety-only heal.
+const SAFETY_ONLY_WITNESS: &[&str] = &[oracle::SAFETY_MEASURED, oracle::LIVENESS_SAFETY_ONLY];
+
+/// The runs of each cell by liveness verdict, those whose honest applications
+/// answered a handoff request with `Stage` or `Vote`, and those with a
+/// measured post-GST phase.
+const SHOWN: &[&str] = &[
+    oracle::LIVENESS_CHECKED,
+    oracle::LIVENESS_SAFETY_ONLY,
+    PREPARE_STAGE,
+    PREPARE_VOTE,
+    POST_GST_MEASURED,
+];
+
+/// The joint profile of the variants `variants` and the array of fault
+/// families `faults`, with the exclusions `excluded`, named `name`.
+macro_rules! marshal_modes {
+    ($name:literal, [$($variant:expr),+], $faults:expr, $excluded:expr) => {
+        JointProfile {
+            name: $name,
+            axes: &[
+                JointAxis {
+                    name: "variant",
+                    values: &[$($variant),+],
+                },
+                APPLICATION,
+                COMMITTEE,
+                ELECTOR,
+                JointAxis {
+                    name: "fault",
+                    values: &$faults,
+                },
+                TERM,
+                HANDOFF,
+            ],
+            excluded: $excluded,
+            extra: &[],
+            oracle: WITNESS,
+            safety_only_oracle: SAFETY_ONLY_WITNESS,
+            shown: SHOWN,
+        }
+    };
+}
+
+/// The Marshal mode space of the disrupter runs: the deferred, inline and
+/// coding marshals, the always-accepting and the faulty application, the
+/// N4F1C3 committee and the round-robin elector (each the only one Marshal
+/// runs), the fault families (a connected network, a static partition,
+/// degraded links, clogs, slow links, a crash, a crash with storage faults,
+/// congestion, heterogeneous settings, a channel cut and a multi-epoch run),
+/// single-view and longer terms, and the three handoff decisions. Only the
+/// deferred marshal runs multi-epoch. A faulty application makes a run
+/// safety-only, so its cells take safety-only witnesses and every other cell
+/// a run that checked progress.
+pub static MARSHAL_MODES: JointProfile = marshal_modes!(
+    "marshal_modes",
+    [DEFERRED, INLINE, CODING],
+    [
+        CONNECTED,
+        STATIC_PARTITION,
+        DEGRADED,
+        CLOG,
+        SLOW,
+        CRASH,
+        STORAGE_IO,
+        CONGESTION,
+        HETERO,
+        CHANNEL_CUT,
+        MULTI_EPOCH
+    ],
+    NO_TARGET_EXCLUSIONS
+);
+
+/// The cells of [`MARSHAL_MODES`] each disrupter target takes: its variant
+/// and the fault families it runs.
+pub static DEFERRED_MODES: JointProfile = marshal_modes!(
+    "marshal_modes_deferred",
+    [DEFERRED],
+    [CONNECTED, STATIC_PARTITION, DEGRADED],
+    &[]
+);
+pub static INLINE_MODES: JointProfile = marshal_modes!(
+    "marshal_modes_inline",
+    [INLINE],
+    [CONNECTED, STATIC_PARTITION, DEGRADED],
+    &[]
+);
+pub static CODING_MODES: JointProfile = marshal_modes!(
+    "marshal_modes_coding",
+    [CODING],
+    [CONNECTED, STATIC_PARTITION, DEGRADED],
+    &[]
+);
+pub static DEFERRED_CRASH_MODES: JointProfile = marshal_modes!(
+    "marshal_modes_deferred_crash",
+    [DEFERRED],
+    [CRASH, STORAGE_IO],
+    &[]
+);
+pub static INLINE_CRASH_MODES: JointProfile = marshal_modes!(
+    "marshal_modes_inline_crash",
+    [INLINE],
+    [CRASH, STORAGE_IO],
+    &[]
+);
+pub static CODING_CRASH_MODES: JointProfile = marshal_modes!(
+    "marshal_modes_coding_crash",
+    [CODING],
+    [CRASH, STORAGE_IO],
+    &[]
+);
+pub static DEFERRED_COMPOUND_MODES: JointProfile = marshal_modes!(
+    "marshal_modes_deferred_compound",
+    [DEFERRED],
+    compound_families!(),
+    &[]
+);
+pub static CODING_COMPOUND_MODES: JointProfile = marshal_modes!(
+    "marshal_modes_coding_compound",
+    [CODING],
+    compound_families!(),
+    &[]
+);
+pub static INLINE_RING_COMPOUND_MODES: JointProfile = marshal_modes!(
+    "marshal_modes_inline_ring_compound",
+    [INLINE],
+    compound_families!(),
+    &[]
+);
+pub static MULTI_EPOCH_MODES: JointProfile =
+    marshal_modes!("marshal_modes_multi_epoch", [DEFERRED], [MULTI_EPOCH], &[]);
+pub static DEFERRED_CLOG_MODES: JointProfile =
+    marshal_modes!("marshal_modes_deferred_clog", [DEFERRED], [CLOG], &[]);
+pub static CODING_CLOG_MODES: JointProfile =
+    marshal_modes!("marshal_modes_coding_clog", [CODING], [CLOG], &[]);
+pub static DEFERRED_SLOW_MODES: JointProfile =
+    marshal_modes!("marshal_modes_deferred_slow", [DEFERRED], [SLOW], &[]);
+pub static INLINE_SLOW_MODES: JointProfile =
+    marshal_modes!("marshal_modes_inline_slow", [INLINE], [SLOW], &[]);
+
+/// The joint profile of each target that has one, for `--joint`.
+pub const JOINTS: [Joint; 14] = [
+    Joint {
+        target: "exp_marshal_e2e_standard_deferred_cert_mock_disrupter",
+        profile: &DEFERRED_MODES,
+    },
+    Joint {
+        target: "exp_marshal_e2e_standard_inline_cert_mock_disrupter",
+        profile: &INLINE_MODES,
+    },
+    Joint {
+        target: "exp_marshal_e2e_coding_cert_mock_disrupter",
+        profile: &CODING_MODES,
+    },
+    Joint {
+        target: "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_crash",
+        profile: &DEFERRED_CRASH_MODES,
+    },
+    Joint {
+        target: "exp_marshal_e2e_standard_inline_cert_mock_disrupter_crash",
+        profile: &INLINE_CRASH_MODES,
+    },
+    Joint {
+        target: "exp_marshal_e2e_coding_cert_mock_disrupter_crash",
+        profile: &CODING_CRASH_MODES,
+    },
+    Joint {
+        target: "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_clog",
+        profile: &DEFERRED_CLOG_MODES,
+    },
+    Joint {
+        target: "exp_marshal_e2e_coding_cert_mock_disrupter_clog",
+        profile: &CODING_CLOG_MODES,
+    },
+    Joint {
+        target: "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_slow",
+        profile: &DEFERRED_SLOW_MODES,
+    },
+    Joint {
+        target: "exp_marshal_e2e_standard_inline_cert_mock_disrupter_slow",
+        profile: &INLINE_SLOW_MODES,
+    },
+    Joint {
+        target: "exp_marshal_e2e_standard_deferred_cert_mock_compound",
+        profile: &DEFERRED_COMPOUND_MODES,
+    },
+    Joint {
+        target: "exp_marshal_e2e_coding_cert_mock_compound",
+        profile: &CODING_COMPOUND_MODES,
+    },
+    Joint {
+        target: "exp_marshal_e2e_standard_inline_cert_mock_disrupter_ring_compound",
+        profile: &INLINE_RING_COMPOUND_MODES,
+    },
+    Joint {
+        target: "exp_marshal_e2e_standard_deferred_cert_mock_multi_epoch",
+        profile: &MULTI_EPOCH_MODES,
+    },
 ];
 
 #[cfg(test)]
@@ -301,7 +1107,7 @@ mod tests {
     use crate::marshal::end_to_end::hetero;
     use commonware_consensus_fuzz_core::{
         fault_envelope::FaultEnvelope,
-        reach::{CampaignReport, audit, labels::input},
+        reach::{self, CampaignReport, audit, labels::input},
     };
     use commonware_utils::TestRng;
     use rand::Rng as _;
@@ -378,17 +1184,23 @@ mod tests {
 
     /// Each profile's prefix is that of its target's framed decoder: the
     /// configuration extensions (6 bytes on the disrupter and Twins targets,
-    /// 8 on the multi-epoch one) and the 16-byte fault-plan slot of a compound
-    /// or multi-epoch target. A 1-byte input is short on every target, and
-    /// the short share counts it.
+    /// 8 on the multi-epoch one, 3 on the scenario one) and the 16-byte
+    /// fault-plan slot of a compound, crash, clog, slow-link or multi-epoch
+    /// target. A 1-byte input is short on every target, and the short share
+    /// counts it.
     #[test]
     fn a_one_byte_input_is_short_on_every_target() {
         for target in &TARGETS {
             let name = target.profile.target;
             let expected = if name.ends_with("_multi_epoch") {
                 24
-            } else if name.ends_with("_compound") {
+            } else if ["_compound", "_crash", "_clog", "_slow"]
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
+            {
                 22
+            } else if name.ends_with("_scenarios") {
+                3
             } else {
                 6
             };
@@ -411,12 +1223,27 @@ mod tests {
     /// `Vote`, silent voters and the header scope; on the Twins extension
     /// `Stage`, no forwarding and the header scope. A compound or multi-epoch
     /// input arms the fault plans its preparation draws from that byte, and
-    /// misses the others.
+    /// misses the others; a crash, clog or slow-link input arms the plan its
+    /// slot draws. On the scenario extension the byte draws the
+    /// split-notarization template and silent voters.
     #[test]
     fn a_one_byte_input_misses_every_mode_beyond_the_lower_bounds() {
         let data = [0u8];
         for target in &TARGETS {
             let name = target.profile.target;
+            if name.ends_with("_scenarios") {
+                let report = decode_report(target, &[data.to_vec()]);
+                assert_eq!(
+                    report.check_gate(target.profile.decode_required),
+                    Err(vec![
+                        modes::SCENARIO_CONNECTED,
+                        modes::SCENARIO_PARTITIONED,
+                        mode::FORWARDING_SILENT_LEADER,
+                    ]),
+                    "{name}"
+                );
+                continue;
+            }
             let reached: &[&str] = if name.ends_with("_twins") {
                 &[mode::HANDOFF_STAGE, mode::STRATEGY_HEADER]
             } else {
@@ -433,10 +1260,14 @@ mod tests {
                 .copied()
                 .filter(|label| !reached.contains(label))
                 .collect();
-            if target.profile.decode_required == COMPOUND_DECODE {
-                let armed = armed_faults(name, &data);
+            if target.profile.decode_required.len() > DECODE.len() {
+                let armed = if target.profile.decode_required == COMPOUND_DECODE {
+                    armed_faults(name, &data)
+                } else {
+                    armed_plan(name, &data)
+                };
                 missing.extend(
-                    COMPOUND_DECODE[DECODE.len()..]
+                    target.profile.decode_required[DECODE.len()..]
                         .iter()
                         .copied()
                         .filter(|label| !armed.contains(label)),
@@ -495,6 +1326,32 @@ mod tests {
         } else {
             compound_faults(FramedCompoundDisrupter::decode(data).into_inner())
         }
+    }
+
+    /// The fault label of the plan the slot of `data` arms on the crash, clog
+    /// or slow-link target `name`, decoded as the target decodes it.
+    fn armed_plan(name: &str, data: &[u8]) -> BTreeSet<&'static str> {
+        let armed = if name.ends_with("_crash") {
+            FramedCrashedDisrupter::decode(data)
+                .into_inner()
+                .crash
+                .is_some()
+                .then_some(fault::CRASH_ACTIVE)
+        } else if name.ends_with("_clog") {
+            (!FramedCloggedDisrupter::decode(data)
+                .into_inner()
+                .plan
+                .clogs()
+                .is_empty())
+            .then_some(fault::CLOG_ACTIVE)
+        } else {
+            (!FramedSlowedDisrupter::decode(data)
+                .into_inner()
+                .plan
+                .is_empty())
+            .then_some(fault::SLOW_ACTIVE)
+        };
+        armed.into_iter().collect()
     }
 
     /// The fault labels the multi-epoch preparation of `envelope` arms.
@@ -633,22 +1490,127 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn run_joint(args: &[&str]) -> (i32, String, String) {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = audit::run_with(&args, &TARGETS, &JOINTS, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    /// A decode audit of the deferred disrupter's covering seeds with
+    /// `--joint` prints its pair matrix and fails the gate on the cells it
+    /// only decoded; a target without a joint profile refuses the flag.
+    #[test]
+    fn the_joint_gate_fails_on_a_decoded_only_corpus() {
+        let name = "exp_marshal_e2e_standard_deferred_cert_mock_disrupter";
+        let seeds: Vec<Vec<u8>> = super::super::seed_gen::covering_seeds()
+            .into_iter()
+            .filter(|seed| seed.target == name)
+            .map(|seed| seed.data)
+            .collect();
+        assert!(!seeds.is_empty());
+        let dir = corpus("joint", &seeds);
+        let path = dir.to_str().unwrap();
+        let (code, out, err) = run_joint(&[
+            "--target",
+            name,
+            "--corpus",
+            path,
+            "--joint",
+            "--check-gate",
+        ]);
+        assert_eq!(code, audit::EXIT_GATE, "{out}{err}");
+        assert!(out.contains("joint: marshal_modes_deferred\n"), "{out}");
+        assert!(out.contains("pair fault x handoff:\n"), "{out}");
+        assert!(out.contains(" DECODED-ONLY"), "{out}");
+        assert!(
+            err.contains("joint gate failed, missing deferred x always_accept (decoded only), "),
+            "{err}"
+        );
+        let (code, _, err) = run_joint(&[
+            "--target",
+            "exp_marshal_e2e_standard_app_cert_mock_twins",
+            "--corpus",
+            path,
+            "--joint",
+        ]);
+        assert_eq!(code, audit::EXIT_USAGE);
+        assert!(err.contains("has no joint profile"), "{err}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Every profiled entry restarts the counts of its run, so a run's labels
-    /// never carry over to the next input on the thread.
+    /// never carry over to the next input on the thread, and records every
+    /// label its decoder records, on a 1-byte input: the decoders drop no
+    /// label of their runners.
     #[test]
     fn every_entry_starts_its_own_counts() {
         const STALE: &str = "stale_label_of_an_earlier_run";
         for target in &TARGETS {
+            let name = target.profile.target;
+            let (decoded, _) = audit::run_one(target, audit::Mode::Decode, &[0]);
             commonware_consensus_fuzz_core::reach::reset();
             commonware_consensus_fuzz_core::reach::record(STALE);
             (target.execute)(&[0]);
             assert_eq!(
                 commonware_consensus_fuzz_core::reach::count(STALE),
                 0,
-                "{}",
-                target.profile.target
+                "{name}"
             );
+            let executed = commonware_consensus_fuzz_core::reach::snapshot();
+            for label in decoded.keys() {
+                assert!(
+                    executed.contains_key(label),
+                    "{name}: {label}: {executed:?}"
+                );
+            }
         }
+    }
+
+    /// The valid cells of `profile`, as the names of their values.
+    fn valid_cells(profile: &'static JointProfile) -> BTreeSet<Vec<&'static str>> {
+        reach::JointWitnesses::new(profile)
+            .cells()
+            .into_iter()
+            .filter(|cell| cell.excluded.is_none())
+            .map(|cell| cell.values)
+            .collect()
+    }
+
+    /// Every Marshal profile is valid, the profiles of the targets together
+    /// have the valid cells of the Marshal mode space, and each joint names a
+    /// profiled target. The excluded cells are the variants without a target
+    /// of a fault family.
+    #[test]
+    fn the_target_profiles_cover_the_marshal_modes() {
+        let mut union = BTreeSet::new();
+        assert_eq!(MARSHAL_MODES.validate(), Ok(()));
+        for joint in &JOINTS {
+            assert_eq!(joint.profile.validate(), Ok(()), "{}", joint.profile.name);
+            assert!(
+                TARGETS
+                    .iter()
+                    .any(|target| target.profile.target == joint.target),
+                "{}",
+                joint.target
+            );
+            union.extend(valid_cells(joint.profile));
+        }
+        assert_eq!(valid_cells(&MARSHAL_MODES), union);
+        let excluded: Vec<Vec<&str>> = reach::JointWitnesses::new(&MARSHAL_MODES)
+            .cells()
+            .into_iter()
+            .filter(|cell| cell.excluded.is_some())
+            .map(|cell| cell.values)
+            .collect();
+        assert_eq!(
+            excluded,
+            vec![vec!["inline", "multi_epoch"], vec!["coding", "multi_epoch"]]
+        );
     }
 
     /// The labels a runner records before its run are those decode mode

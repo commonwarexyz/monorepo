@@ -1898,6 +1898,8 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
                 },
         ));
     modes::record_marshal_disrupter_modes(&input.base);
+    modes::record_disrupter_stack::<P>(modes::Variant::Deferred);
+    modes::record_multi_epoch(&input);
     modes::record_armed_faults();
     let _disrupter = disrupter::arm(&base.raw_bytes, base.term_length);
     let crash = crash::armed().map(|crash| {
