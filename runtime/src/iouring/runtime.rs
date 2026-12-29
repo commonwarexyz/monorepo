@@ -2136,7 +2136,7 @@ impl Worker {
             // A worker claimed from a long wait looks before it hands its duty
             // on. The time since `now` includes the search before the wait.
             if let Some(searcher) = &mut searcher {
-                searcher.rested(now.elapsed());
+                searcher.waited(now.elapsed());
             }
         }
     }
