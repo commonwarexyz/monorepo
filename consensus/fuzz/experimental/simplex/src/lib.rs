@@ -1170,7 +1170,8 @@ impl<K: Array> Healing<K> {
     /// # Panics
     ///
     /// With [`BLIND_AFTER_GST`] when an honest node leaves those messages
-    /// unread for [`progress::CLOG_DRAIN_BOUND`].
+    /// unread past the drain's limit: [`progress::CLOG_DRAIN_BOUND`] plus the
+    /// time the marked backlog needs at its paced rate.
     pub(crate) async fn settle(
         &self,
         context: &deterministic::Context,

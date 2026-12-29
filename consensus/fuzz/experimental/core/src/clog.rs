@@ -625,9 +625,56 @@ type Taken<P, E> = Result<(u64, Message<P>), E>;
 
 struct TapShared<P, R> {
     state: Mutex<TapState<P, R>>,
-    /// The read number of the earliest message the receiver took and has not
-    /// returned, or `u64::MAX` when it has none.
-    kept: Arc<AtomicU64>,
+    /// What the receiver took and has not returned.
+    kept: Arc<Kept<P>>,
+}
+
+/// What a wrapped receiver took from its [`Tap`] and has not returned, as
+/// [`drain`] reads it.
+struct Kept<P> {
+    /// The read number of the earliest message, or `u64::MAX` when there is
+    /// none.
+    oldest: AtomicU64,
+    /// How many messages of each origin; an origin with none has no entry.
+    origins: Mutex<BTreeMap<P, usize>>,
+}
+
+impl<P: Array> Kept<P> {
+    const fn new() -> Self {
+        Self {
+            oldest: AtomicU64::new(u64::MAX),
+            origins: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn oldest(&self) -> u64 {
+        self.oldest.load(Ordering::Relaxed)
+    }
+
+    /// Shows the earliest message of `queue`, the receiver's messages by
+    /// origin, and how many of them come from `origin`, whose count just
+    /// changed.
+    fn show(&self, queue: &BTreeMap<P, VecDeque<(u64, IoBuf)>>, origin: &P) {
+        let oldest = queue
+            .values()
+            .filter_map(|queue| queue.front().map(|(at, _)| *at))
+            .min()
+            .unwrap_or(u64::MAX);
+        self.oldest.store(oldest, Ordering::Relaxed);
+        let origins = &mut *self.origins.lock();
+        match (
+            queue.get(origin).map(VecDeque::len),
+            origins.get_mut(origin),
+        ) {
+            (Some(len), Some(count)) => *count = len,
+            (Some(len), None) => {
+                origins.insert(origin.clone(), len);
+            }
+            (None, _) => {
+                origins.remove(origin);
+            }
+        }
+    }
 }
 
 struct TapState<P, R> {
@@ -652,15 +699,14 @@ impl<P: Array, R> Tap<P, R> {
                     next: 0,
                     waker: None,
                 }),
-                kept: Arc::new(AtomicU64::new(u64::MAX)),
+                kept: Arc::new(Kept::new()),
             }),
             registration: None,
         }
     }
 
-    /// Where the receiver shows the earliest message it took and has not
-    /// returned.
-    fn kept(&self) -> Arc<AtomicU64> {
+    /// Where the receiver shows what it took and has not returned.
+    fn kept(&self) -> Arc<Kept<P>> {
         self.shared.kept.clone()
     }
 }
@@ -798,6 +844,10 @@ trait Drainable: Send + Sync {
     /// The read number of the earliest message read and not yet returned, or
     /// `u64::MAX` when there is none.
     fn oldest(&self) -> u64;
+
+    /// How many messages read and not yet returned come from each origin
+    /// that has any, in no particular order.
+    fn backlog(&self) -> Vec<usize>;
 }
 
 impl<P: Array, R: commonware_p2p::Receiver<Name = P>> Drainable for TapShared<P, R> {
@@ -825,7 +875,15 @@ impl<P: Array, R: commonware_p2p::Receiver<Name = P>> Drainable for TapShared<P,
             .read
             .front()
             .map_or(u64::MAX, |(at, _)| *at);
-        read.min(self.kept.load(Ordering::Relaxed))
+        read.min(self.kept.oldest())
+    }
+
+    fn backlog(&self) -> Vec<usize> {
+        let mut origins = self.kept.origins.lock().clone();
+        for (_, (origin, _)) in &self.state.lock().read {
+            *origins.entry(origin.clone()).or_default() += 1;
+        }
+        origins.into_values().collect()
     }
 }
 
@@ -840,6 +898,10 @@ struct Taps<P> {
 /// tap.
 type Registration<P> = (P, Option<usize>, Weak<dyn Drainable>);
 
+/// A receiver's tap and the read number of the first message a [`drain`] does
+/// not wait for.
+type Mark = (Weak<dyn Drainable>, u64);
+
 impl<P: Array> Taps<P> {
     /// The receivers of key type `P` on this thread, if any were registered.
     fn current() -> Option<Arc<Self>> {
@@ -849,23 +911,56 @@ impl<P: Array> Taps<P> {
 
     /// Reads all that the network delivered to each live receiver of `nodes`
     /// that is plain or behind the hold at `released`, and returns each with
-    /// its mark: the read number of the next message.
-    fn marks(&self, nodes: &[P], released: Option<usize>) -> Vec<(Weak<dyn Drainable>, u64)> {
+    /// its mark, the read number of the next message, and the longest
+    /// [`release_time`] of what those receivers then hold, on a runtime whose
+    /// clock advances `cycle` per round of polls.
+    fn marks(
+        &self,
+        nodes: &[P],
+        released: Option<usize>,
+        cycle: Duration,
+    ) -> (Vec<Mark>, Duration) {
         let receivers: Vec<_> = self
             .receivers
             .lock()
             .iter()
             .filter(|(node, hold, _)| nodes.contains(node) && (hold.is_none() || *hold == released))
-            .map(|(_, _, tap)| tap.clone())
+            .map(|(_, hold, tap)| (tap.clone(), hold.is_some()))
             .collect();
-        receivers
+        let mut longest = Duration::ZERO;
+        let marks = receivers
             .into_iter()
-            .filter_map(|tap| {
-                let mark = tap.upgrade()?.read_all();
+            .filter_map(|(tap, held)| {
+                let shared = tap.upgrade()?;
+                let mark = shared.read_all();
+                longest = longest.max(release_time(&shared.backlog(), held, cycle));
                 Some((tap, mark))
             })
-            .collect()
+            .collect();
+        (marks, longest)
     }
+}
+
+/// The time a wrapped receiver, behind a released hold when `held`, needs to
+/// return `backlog`, what it holds of each origin, on a runtime whose clock
+/// advances `cycle` per round of polls, as [`drain`] states for its limit:
+/// plain, `largest * INTERVAL` with at most `SENDERS` origins and
+/// `largest * INTERVAL + (count - largest) * INTERVAL / SENDERS` with more;
+/// held, `count * cycle`.
+fn release_time(backlog: &[usize], held: bool, cycle: Duration) -> Duration {
+    let times = |interval: Duration, count: usize| {
+        interval.saturating_mul(u32::try_from(count).unwrap_or(u32::MAX))
+    };
+    let count: usize = backlog.iter().sum();
+    if held {
+        return times(cycle, count);
+    }
+    let largest = backlog.iter().copied().max().unwrap_or(0);
+    let own = times(INTERVAL, largest);
+    if backlog.len() <= SENDERS {
+        return own;
+    }
+    own.saturating_add(times(INTERVAL / SENDERS as u32, count - largest))
 }
 
 /// The address of `hold`, which identifies it in [`Taps`].
@@ -1242,28 +1337,60 @@ const DRAIN_POLL: Duration = Duration::from_millis(1);
 /// Waits until the wrapped receivers of every node of `nodes` that are plain
 /// or behind the hold the last [`release_all`] released have returned every
 /// message the network had delivered to them when it was called, and those
-/// behind that hold every message they queued, or until `bound` passes;
-/// returns whether they did. It reads first what the network delivered and
-/// no receiver read yet, so a message still in the network's receiver counts
-/// as one in a receiver's queue does. A message delivered after the call
-/// does not extend the wait for the first set, but a receiver behind the
-/// released hold must also end with an empty queue, so a message it queues
-/// after the call does. A receiver returns a message only when its consumer
-/// reads it, so a node that reads nothing keeps its messages and the wait
-/// ends at `bound`; a dropped receiver's messages no longer count.
+/// behind that hold every message they queued, or until its limit passes;
+/// returns whether they did. It reads first what the network
+/// delivered and no receiver read yet, so a message still in the network's
+/// receiver counts as one in a receiver's queue does. A message delivered
+/// after the call does not extend the wait for the first set, but a receiver
+/// behind the released hold must also end with an empty queue, so a message
+/// it queues after the call does. A receiver returns a message only when its
+/// consumer reads it, so a node that reads nothing keeps its messages and the
+/// wait ends at the limit; a dropped receiver's messages no longer count.
+///
+/// The limit is `base` plus the longest one of those receivers needs to
+/// return what it holds when the call starts, what it read from the network
+/// then included, while its consumer keeps reading. A plain receiver paces
+/// each origin at one message per quota interval (1/1,024 s) and all origins
+/// together at four per interval, and returns the earliest-read message whose
+/// origin has room. With at most four origins holding messages, the
+/// receiver-wide pace leaves each of them its own, so it needs its largest
+/// origin backlog times the interval. With more, earlier-read messages of the
+/// other origins can take every receiver-wide turn first, so it needs at most
+/// its largest origin backlog times the interval plus the rest of its backlog
+/// times a quarter of the interval. A receiver behind the released hold
+/// yields before each message it returns from its queue, and the
+/// deterministic runtime polls a task that yields in its next round of polls,
+/// one cycle later, so it needs at most its whole backlog times the cycle:
+/// the runtime's default ([`deterministic::Config::cycle`]), which every
+/// runtime that wraps its receivers here keeps. The runtime polls a task once
+/// for each wake, so a task that reads several such receivers together reads
+/// none of them slower. Waits on the runtime's clock add at most a few
+/// milliseconds, well within `base`. Under [`unpaced`] the receivers return
+/// what they hold at once, and the limit is `base`. Nothing that happens
+/// after the call changes the limit, and with nothing to return it is `base`.
 ///
 /// With nothing delivered and not returned at those nodes it returns true at
 /// once, with no await point.
 pub async fn drain<P: Array>(
     context: &deterministic::Context,
     nodes: &[P],
-    bound: Duration,
+    base: Duration,
 ) -> bool {
+    drain_within(context, nodes, base).await.is_ok()
+}
+
+/// [`drain`], returning its limit when the limit passes.
+pub(crate) async fn drain_within<P: Array>(
+    context: &deterministic::Context,
+    nodes: &[P],
+    base: Duration,
+) -> Result<(), Duration> {
     let hold = RELEASED
         .with_borrow(Clone::clone)
         .and_then(|hold| hold.downcast::<Hold<P>>().ok());
-    let marks = Taps::<P>::current()
-        .map(|taps| taps.marks(nodes, hold.as_ref().map(address)))
+    let cycle = deterministic::Config::default().cycle().get();
+    let (marks, release) = Taps::<P>::current()
+        .map(|taps| taps.marks(nodes, hold.as_ref().map(address), cycle))
         .unwrap_or_default();
     let pending = || {
         hold.as_ref().is_some_and(|hold| hold.queued_at(nodes) > 0)
@@ -1272,17 +1399,35 @@ pub async fn drain<P: Array>(
                 .any(|(tap, mark)| tap.upgrade().is_some_and(|tap| tap.oldest() < *mark))
     };
     if !pending() {
-        return true;
+        return Ok(());
     }
+    let limit = if paced() {
+        base.saturating_add(release)
+    } else {
+        base
+    };
     let _waiting = Waiting::start();
-    let deadline = context.current() + bound;
-    while pending() {
-        if context.current() >= deadline {
-            return false;
+    let started = context.current();
+    let elapsed = || {
+        context
+            .current()
+            .duration_since(started)
+            .unwrap_or_default()
+    };
+    let drained = loop {
+        if !pending() {
+            break true;
+        }
+        if elapsed() >= limit {
+            break false;
         }
         context.sleep(DRAIN_POLL).await;
+    };
+    if std::env::var_os(FUZZ_LOG_ENV).is_some() {
+        let waited = elapsed();
+        eprintln!("clog: drain limit={limit:?} waited={waited:?} drained={drained}");
     }
-    true
+    if drained { Ok(()) } else { Err(limit) }
 }
 
 /// Waits until the clogger of this run has applied its last event and released
@@ -1805,9 +1950,8 @@ struct Paced<P: Array, R> {
     /// its read number.
     queue: BTreeMap<P, VecDeque<(u64, IoBuf)>>,
     pace: Pace<P>,
-    /// Where it shows [`drain`] the earliest message it took and has not
-    /// returned.
-    kept: Arc<AtomicU64>,
+    /// Where it shows [`drain`] what it took and has not returned.
+    kept: Arc<Kept<P>>,
 }
 
 impl<P: Array, R> Paced<P, R> {
@@ -1830,11 +1974,8 @@ impl<P: Array, R: commonware_p2p::Receiver<Name = P>> Paced<P, R> {
     }
 
     fn enqueue(&mut self, at: u64, origin: P, payload: IoBuf) {
-        self.queue
-            .entry(origin)
-            .or_default()
-            .push_back((at, payload));
-        keep(&self.kept, &self.queue);
+        push_back(&mut self.queue, &origin, at, payload);
+        self.kept.show(&self.queue, &origin);
     }
 
     /// The earliest-read queued message whose origin has room, which it
@@ -1858,7 +1999,7 @@ impl<P: Array, R: commonware_p2p::Receiver<Name = P>> Paced<P, R> {
         if !all {
             self.pace.spend(&origin, now);
         }
-        keep(&self.kept, &self.queue);
+        self.kept.show(&self.queue, &origin);
         Some((origin, payload))
     }
 }
@@ -1909,14 +2050,20 @@ impl<P: Array, R: commonware_p2p::Receiver<Name = P>> commonware_p2p::Receiver f
     }
 }
 
-/// Shows [`drain`] at `kept` the earliest message of `queue`.
-fn keep<P>(kept: &AtomicU64, queue: &BTreeMap<P, VecDeque<(u64, IoBuf)>>) {
-    let oldest = queue
-        .values()
-        .filter_map(|queue| queue.front().map(|(at, _)| *at))
-        .min()
-        .unwrap_or(u64::MAX);
-    kept.store(oldest, Ordering::Relaxed);
+/// Queues `payload` from `origin`, read with number `at`, behind the earlier
+/// messages of `origin` in `queue`.
+fn push_back<P: Array>(
+    queue: &mut BTreeMap<P, VecDeque<(u64, IoBuf)>>,
+    origin: &P,
+    at: u64,
+    payload: IoBuf,
+) {
+    match queue.get_mut(origin) {
+        Some(queue) => queue.push_back((at, payload)),
+        None => {
+            queue.insert(origin.clone(), VecDeque::from([(at, payload)]));
+        }
+    }
 }
 
 impl<P: Array, R: fmt::Debug> fmt::Debug for Paced<P, R> {
@@ -1939,12 +2086,12 @@ struct Queue<P: Array> {
     /// Queued messages by origin, each with its read number.
     queue: BTreeMap<P, VecDeque<(u64, IoBuf)>>,
     len: usize,
-    /// Where it shows [`drain`] its earliest queued message.
-    kept: Arc<AtomicU64>,
+    /// Where it shows [`drain`] what it queued.
+    kept: Arc<Kept<P>>,
 }
 
 impl<P: Array> Queue<P> {
-    fn new(me: P, hold: Arc<Hold<P>>, kept: Arc<AtomicU64>) -> Self {
+    fn new(me: P, hold: Arc<Hold<P>>, kept: Arc<Kept<P>>) -> Self {
         Self {
             wake: hold.waker(),
             me,
@@ -1983,7 +2130,7 @@ impl<P: Array> Queue<P> {
         }
         self.len -= 1;
         self.hold.count(&self.me, -1);
-        keep(&self.kept, &self.queue);
+        self.kept.show(&self.queue, &origin);
         Some((origin, payload))
     }
 
@@ -2025,13 +2172,10 @@ impl<P: Array> Queue<P> {
         if held {
             HELD.set(HELD.get() + 1);
         }
-        self.queue
-            .entry(origin)
-            .or_default()
-            .push_back((at, payload));
+        push_back(&mut self.queue, &origin, at, payload);
         self.len += 1;
         self.hold.count(&self.me, 1);
-        keep(&self.kept, &self.queue);
+        self.kept.show(&self.queue, &origin);
     }
 }
 
@@ -2806,6 +2950,344 @@ pub(crate) mod tests {
                 RELEASED.set(None);
             });
         }
+    }
+
+    /// The base of the limit of the drains below, as at a heal.
+    const DRAIN_BASE: Duration = Duration::from_secs(10);
+
+    /// Messages each of two origins has queued at a plain receiver when a
+    /// drain starts, as many as a lifted ingress limit leaves at the heal of
+    /// a run flooded by two Byzantine nodes.
+    const FLOODED_BACKLOG: u32 = 16_000;
+
+    /// Messages a receiver behind a released hold has queued when a drain
+    /// starts: more than [`DRAIN_BASE`] lets it return at one per cycle.
+    const HELD_BACKLOG: u32 = 12_000;
+
+    /// [`release_time`]: a plain receiver with at most `SENDERS` origins needs
+    /// its largest origin backlog at one message per `INTERVAL`, and with more
+    /// also the other origins' messages at `SENDERS` per `INTERVAL`; a
+    /// receiver behind a released hold needs its whole backlog at one message
+    /// per cycle; an empty backlog needs no time.
+    #[test]
+    fn release_time_follows_each_receivers_pace() {
+        let cycle = Duration::from_millis(1);
+        for held in [false, true] {
+            assert_eq!(release_time(&[], held, cycle), Duration::ZERO);
+        }
+        assert_eq!(
+            release_time(&[16_096, 16_305], false, cycle),
+            INTERVAL * 16_305
+        );
+        assert_eq!(release_time(&[100; 4], false, cycle), INTERVAL * 100);
+        assert_eq!(
+            release_time(&[100; 8], false, cycle),
+            INTERVAL * 100 + INTERVAL / SENDERS as u32 * 700
+        );
+        assert_eq!(release_time(&[16_096, 16_305], true, cycle), cycle * 32_401);
+    }
+
+    /// Spawns the consumer of `receiver`: it reads until `stop` passes, if
+    /// given, and then keeps the receiver without reading, so what the
+    /// receiver holds still counts for [`drain`].
+    fn consume<R>(
+        context: &deterministic::Context,
+        mut receiver: Receiver<Key, R>,
+        stop: Option<Duration>,
+    ) where
+        R: commonware_p2p::Receiver<Name = Key, Error = Error>,
+    {
+        context.child("consumer").spawn(move |context| async move {
+            let Some(stop) = stop else {
+                loop {
+                    receiver.recv().await.unwrap();
+                }
+            };
+            let until = context.current() + stop;
+            while context.current() < until {
+                select! {
+                    message = receiver.recv() => {
+                        message.unwrap();
+                    },
+                    _ = context.sleep_until(until) => {},
+                }
+            }
+            future::pending::<()>().await;
+            drop(receiver);
+        });
+    }
+
+    /// A plain receiver of node 0 holds `backlog`, the index of each
+    /// message's origin among `origins` origins in read order, when a
+    /// [`drain`] with base [`DRAIN_BASE`] starts; with `flood`, every origin
+    /// goes on sending at the quota's rate. Its consumer reads as [`consume`]
+    /// says. Returns how the drain ended and how long it waited.
+    fn drain_plain_backlog(
+        origins: usize,
+        backlog: impl IntoIterator<Item = usize>,
+        flood: bool,
+        stop: Option<Duration>,
+    ) -> (Result<(), Duration>, Duration) {
+        let backlog: Vec<_> = backlog.into_iter().collect();
+        deterministic::Runner::default().start(|context| async move {
+            let keys = keys(origins + 1);
+            let (node, origins) = (keys[0].clone(), keys[1..].to_vec());
+            let (feed, rx) = mpsc::unbounded_channel();
+            // One more message, which the first read below returns.
+            for origin in [0].into_iter().chain(backlog) {
+                feed.send((origins[origin].clone(), IoBuf::from(vec![0])))
+                    .unwrap();
+            }
+            let mut receiver = wrap_any(&context, &node, Feed(rx, NZUsize!(1_024)));
+            // The first read queues the whole backlog in the receiver.
+            receiver.recv().await.unwrap();
+            if flood {
+                context.child("feeder").spawn(move |context| async move {
+                    let start = context.current();
+                    let mut sent = 0u128;
+                    loop {
+                        let elapsed = context.current().duration_since(start).unwrap();
+                        while sent < elapsed.as_nanos() * 1_024 / 1_000_000_000 {
+                            for origin in &origins {
+                                if feed.send((origin.clone(), IoBuf::from(vec![1]))).is_err() {
+                                    return;
+                                }
+                            }
+                            sent += 1;
+                        }
+                        context.sleep(Duration::from_millis(1)).await;
+                    }
+                });
+            }
+            consume(&context, receiver, stop);
+            let started = context.current();
+            let drained =
+                super::drain_within(&context, std::slice::from_ref(&node), DRAIN_BASE).await;
+            (drained, context.current().duration_since(started).unwrap())
+        })
+    }
+
+    /// [`drain_plain_backlog`] with [`FLOODED_BACKLOG`] messages from each of
+    /// two origins, read alternately, both of which go on sending.
+    fn drain_flooded_backlog(stop: Option<Duration>) -> (Result<(), Duration>, Duration) {
+        let backlog = (0..FLOODED_BACKLOG).flat_map(|_| 0..2);
+        drain_plain_backlog(2, backlog, true, stop)
+    }
+
+    /// A receiver of node 0 behind a hold queues [`HELD_BACKLOG`] messages
+    /// from one origin while the hold holds its receives; the hold is lifted
+    /// and released, and a [`drain`] with base [`DRAIN_BASE`] starts while
+    /// its consumer reads as [`consume`] says. Returns how the drain ended and
+    /// how long it waited.
+    fn drain_held_backlog(stop: Option<Duration>) -> (Result<(), Duration>, Duration) {
+        deterministic::Runner::default().start(|context| async move {
+            let keys = keys(2);
+            let (node, origin) = (keys[0].clone(), keys[1].clone());
+            let hold = Arc::new(Hold::<Key>::new());
+            hold.set(&node, false, true);
+            let shared: Arc<dyn Any + Send + Sync> = hold.clone();
+            PAIRS.set(Some((shared.clone(), lift_any::<Key>)));
+            let (feed, rx) = mpsc::unbounded_channel();
+            let mut receiver = wrap_any(&context, &node, Feed(rx, NZUsize!(1_024)));
+            PAIRS.set(None);
+            for _ in 0..HELD_BACKLOG {
+                feed.send((origin.clone(), IoBuf::from(vec![0]))).unwrap();
+            }
+            // A read while the node's receives are held queues the backlog.
+            assert!(receiver.recv().now_or_never().is_none());
+            hold.lift();
+            RELEASED.set(Some(shared));
+            consume(&context, receiver, stop);
+            let started = context.current();
+            let drained =
+                super::drain_within(&context, std::slice::from_ref(&node), DRAIN_BASE).await;
+            RELEASED.set(None);
+            (drained, context.current().duration_since(started).unwrap())
+        })
+    }
+
+    /// A backlog of the size a lifted ingress limit leaves at a plain
+    /// receiver of a flooded run drains after more than [`DRAIN_BASE`] and
+    /// within its limit: the base plus the largest origin backlog at one
+    /// message per `INTERVAL`, while both origins go on sending.
+    #[test]
+    fn a_flooded_backlog_drains_within_its_limit() {
+        let (drained, waited) = drain_flooded_backlog(None);
+        assert_eq!(drained, Ok(()));
+        assert!(waited > DRAIN_BASE, "{waited:?}");
+        assert!(
+            waited <= DRAIN_BASE + INTERVAL * FLOODED_BACKLOG,
+            "{waited:?}"
+        );
+    }
+
+    /// Planted fault: the consumer of the flooded backlog stops reading after
+    /// 5 s and keeps its receiver, so the receiver stops releasing the
+    /// messages the drain waits for. The drain fails at the limit computed
+    /// from the backlog at its start, within one look at the queues.
+    #[test]
+    fn a_receiver_that_stops_releasing_fails_at_its_limit() {
+        let limit = DRAIN_BASE + INTERVAL * FLOODED_BACKLOG;
+        let (drained, waited) = drain_flooded_backlog(Some(SECOND * 5));
+        assert_eq!(drained, Err(limit));
+        assert!(
+            waited >= limit && waited <= limit + DRAIN_POLL,
+            "{waited:?}"
+        );
+    }
+
+    /// More origins than `SENDERS` can keep the receiver-wide allowance busy
+    /// with earlier-read messages: four origins read first hold 15,000
+    /// messages each, and a fifth read after them holds 20,000, which wait
+    /// behind theirs. The drain takes longer than the base plus the largest
+    /// origin backlog at one message per `INTERVAL`, and ends within the limit
+    /// that adds the other origins' messages at `SENDERS` per `INTERVAL`.
+    #[test]
+    fn a_late_read_origin_drains_within_its_limit() {
+        const EARLY: u32 = 15_000;
+        const LATE: u32 = 20_000;
+        let backlog = (0..EARLY)
+            .flat_map(|_| 1..=SENDERS)
+            .chain((0..LATE).map(|_| 0));
+        let (drained, waited) = drain_plain_backlog(SENDERS + 1, backlog, false, None);
+        assert_eq!(drained, Ok(()), "{waited:?}");
+        assert!(waited > DRAIN_BASE + INTERVAL * LATE, "{waited:?}");
+        let others = EARLY * SENDERS as u32;
+        assert!(
+            waited <= DRAIN_BASE + INTERVAL * LATE + INTERVAL / SENDERS as u32 * others,
+            "{waited:?}"
+        );
+    }
+
+    /// A receiver behind a released hold returns its queue one message per
+    /// cycle, so [`HELD_BACKLOG`] messages drain after more than [`DRAIN_BASE`]
+    /// and within the base plus one cycle per message. Planted: its consumer
+    /// stops reading after 3 s, and the drain fails at that limit, within one
+    /// look at the queues.
+    #[test]
+    fn a_held_backlog_drains_within_its_limit() {
+        let cycle = deterministic::Config::default().cycle().get();
+        let limit = DRAIN_BASE + cycle * HELD_BACKLOG;
+        let (drained, waited) = drain_held_backlog(None);
+        assert_eq!(drained, Ok(()));
+        assert!(waited > DRAIN_BASE && waited <= limit, "{waited:?}");
+
+        let (drained, waited) = drain_held_backlog(Some(SECOND * 3));
+        assert_eq!(drained, Err(limit));
+        assert!(
+            waited >= limit && waited <= limit + DRAIN_POLL,
+            "{waited:?}"
+        );
+    }
+
+    /// Two receivers of node 0 behind one released hold, each with
+    /// [`HELD_BACKLOG`] messages, read by one task that polls both together,
+    /// as an engine's select loop does. Each yields before each message and
+    /// wakes the task, and the deterministic runtime polls a task once for
+    /// each wake, so the two together drain in less time than one of them
+    /// needs at one message per cycle: the limit [`drain`] takes from the
+    /// larger backlog holds for them.
+    #[test]
+    fn held_receivers_read_together_drain_within_their_limit() {
+        let cycle = deterministic::Config::default().cycle().get();
+        let (drained, waited) = deterministic::Runner::default().start(|context| async move {
+            let keys = keys(2);
+            let (node, origin) = (keys[0].clone(), keys[1].clone());
+            let hold = Arc::new(Hold::<Key>::new());
+            hold.set(&node, false, true);
+            let shared: Arc<dyn Any + Send + Sync> = hold.clone();
+            PAIRS.set(Some((shared.clone(), lift_any::<Key>)));
+            let mut receivers = Vec::new();
+            for _ in 0..2 {
+                let (feed, rx) = mpsc::unbounded_channel();
+                for _ in 0..HELD_BACKLOG {
+                    feed.send((origin.clone(), IoBuf::from(vec![0]))).unwrap();
+                }
+                let mut receiver = wrap_any(&context, &node, Feed(rx, NZUsize!(1_024)));
+                // A read while the node's receives are held queues the backlog.
+                assert!(receiver.recv().now_or_never().is_none());
+                receivers.push((receiver, feed));
+            }
+            PAIRS.set(None);
+            hold.lift();
+            RELEASED.set(Some(shared));
+            let [(mut first, first_feed), (mut second, second_feed)]: [_; 2] =
+                receivers.try_into().unwrap();
+            context.child("consumer").spawn(move |_| async move {
+                let _feeds = (first_feed, second_feed);
+                loop {
+                    select! {
+                        message = first.recv() => {
+                            message.unwrap();
+                        },
+                        message = second.recv() => {
+                            message.unwrap();
+                        },
+                    }
+                }
+            });
+            let started = context.current();
+            let drained =
+                super::drain_within(&context, std::slice::from_ref(&node), DRAIN_BASE).await;
+            RELEASED.set(None);
+            (drained, context.current().duration_since(started).unwrap())
+        });
+        assert_eq!(drained, Ok(()), "{waited:?}");
+        assert!(waited < cycle * HELD_BACKLOG, "{waited:?}");
+    }
+
+    /// Under [`unpaced`] a receiver behind a released hold returns its whole
+    /// queue at once, so the limit of a drain is its base: the backlog drains
+    /// at once, and a consumer that reads nothing fails the drain at the base.
+    #[test]
+    fn an_unpaced_drain_has_its_base_as_limit() {
+        let (drained, waited) = unpaced(|| drain_held_backlog(None));
+        assert_eq!(drained, Ok(()));
+        assert!(waited < SECOND, "{waited:?}");
+
+        let (drained, waited) = unpaced(|| drain_held_backlog(Some(Duration::ZERO)));
+        assert_eq!(drained, Err(DRAIN_BASE));
+        assert!(
+            waited >= DRAIN_BASE && waited <= DRAIN_BASE + DRAIN_POLL,
+            "{waited:?}"
+        );
+    }
+
+    /// The limit of a [`drain`] is fixed at its start and bounded by the
+    /// senders' quota. Node 1 sends to node 0 as fast as the quota lets, from
+    /// the network's start and on through the drain, and node 0 reads
+    /// nothing. When the drain starts node 0 holds at most the quota's 1,024
+    /// messages per second of the time since then plus one second's burst,
+    /// so the limit exceeds the base by at most that time plus a second,
+    /// although the backlog grows all through the wait.
+    #[test]
+    fn a_growing_backlog_has_a_limit_bounded_by_the_quota() {
+        const FLOOD: Duration = Duration::from_secs(12);
+        deterministic::Runner::seeded(1).start(|context| async move {
+            let mut world = World::with(context, LINK, |_, _| {}).await;
+            let mut sender = world.senders.remove(1);
+            let to = world.peers[0].clone();
+            world
+                .context
+                .child("flood")
+                .spawn(move |context| async move {
+                    loop {
+                        while !sender
+                            .send(Recipients::One(to.clone()), vec![0u8], false)
+                            .is_empty()
+                        {}
+                        context.sleep(Duration::from_millis(1)).await;
+                    }
+                });
+            world.sleep_to(FLOOD).await;
+            let started = world.now();
+            let node = std::slice::from_ref(&world.peers[0]);
+            let Err(limit) = super::drain_within(&world.context, node, DRAIN_BASE).await else {
+                panic!("node 0 reads nothing");
+            };
+            assert!(limit > DRAIN_BASE, "{limit:?}");
+            assert!(limit <= DRAIN_BASE + started + SECOND, "{limit:?}");
+        });
     }
 
     /// A plan armed inside an empty one's run, as a fault profile's inside a

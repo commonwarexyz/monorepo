@@ -55,9 +55,13 @@ pub const DEADLINE_MARGIN: Duration = Duration::from_secs(60);
 /// multi-epoch Marshal runner.
 pub const SAFETY_TAIL_WINDOW: Duration = Duration::from_secs(15);
 
-/// How long [`await_pre_heal_messages`] waits for the honest nodes to read
-/// every message the network delivered to them before the heal
-/// ([`clog::drain`]) before it fails the run as blind.
+/// The base of the limit of the wait in [`await_pre_heal_messages`] for the
+/// honest nodes to read every message the network delivered to them before
+/// the heal ([`clog::drain`]). The limit is this plus the longest one of
+/// their receivers takes to return what it holds when the wait starts, at its
+/// paced rate (as [`clog::drain`] states), so with nothing queued it is this.
+/// A node that has not read those messages by the limit fails the run as
+/// blind.
 pub const CLOG_DRAIN_BOUND: Duration = Duration::from_secs(10);
 
 /// How long [`await_pre_heal_messages`] waits, once the honest nodes have read
@@ -90,8 +94,9 @@ pub fn effective_window(
 ///
 /// # Panics
 ///
-/// With `failure_prefix` when a node has not read those messages within
-/// [`CLOG_DRAIN_BOUND`]: the run cannot read fresh baselines.
+/// With `failure_prefix` when a node has not read those messages within the
+/// drain's limit ([`CLOG_DRAIN_BOUND`] plus the release time of the backlog):
+/// the run cannot read fresh baselines.
 pub async fn await_pre_heal_messages<K: Array>(
     context: &deterministic::Context,
     honest: &[K],
@@ -99,9 +104,9 @@ pub async fn await_pre_heal_messages<K: Array>(
     failure_prefix: &str,
 ) {
     context.sleep(in_flight).await;
-    if !clog::drain(context, honest, CLOG_DRAIN_BOUND).await {
+    if let Err(limit) = clog::drain_within(context, honest, CLOG_DRAIN_BOUND).await {
         panic!(
-            "{failure_prefix}: an honest node left messages delivered before the heal unread for {CLOG_DRAIN_BOUND:?}"
+            "{failure_prefix}: an honest node left messages delivered before the heal unread for {limit:?}"
         );
     }
     context.sleep(PROCESSING_ALLOWANCE).await;
@@ -715,11 +720,16 @@ mod tests {
         setup_degraded_network, setup_network,
         simplex::SimplexCertificateMock,
         slow::{SIMPLEX_CLASSES, SlowPlan, Slowed, Spell},
-        utils::{Partition, SetPartition},
+        utils::{Action, Partition, SetPartition, link_peers},
     };
     use arbitrary::{Arbitrary as _, Unstructured};
-    use commonware_p2p::simulated::Link;
-    use commonware_runtime::{Runner as _, Supervisor as _};
+    use commonware_cryptography::{Signer as _, ed25519};
+    use commonware_p2p::{
+        Receiver as _, Recipients, Sender as _,
+        simulated::{Config as NetworkConfig, Link, Network},
+    };
+    use commonware_runtime::{Quota, Runner as _, Spawner as _, Supervisor as _};
+    use commonware_utils::{NZU32, NZUsize};
     use std::{
         cell::RefCell,
         panic::{AssertUnwindSafe, catch_unwind},
@@ -1719,5 +1729,94 @@ engine_voter_state_tracked_views{public_key=\"a\"} 4
                 );
             }
         }
+    }
+
+    /// Node 1 sends to node 0 as fast as its quota lets for 12 s while node 0
+    /// reads nothing, then stops, and [`await_pre_heal_messages`] waits for
+    /// node 0, which starts reading at the wait's start when `reads`. Returns
+    /// how long the wait took.
+    fn wait_after_a_flood(reads: bool) -> Duration {
+        const FLOOD: Duration = Duration::from_secs(12);
+        deterministic::Runner::seeded(1).start(|context| async move {
+            let peers: Vec<_> = (0..2u64)
+                .map(|seed| ed25519::PrivateKey::from_seed(seed).public_key())
+                .collect();
+            let (network, mut oracle) = Network::new_with_peers(
+                context.child("network"),
+                NetworkConfig {
+                    max_size: 1_024,
+                    max_peers_per_set: NZUsize!(2),
+                    disconnect_on_block: false,
+                    tracked_peer_sets: NZUsize!(1),
+                },
+                peers.clone(),
+            )
+            .await;
+            network.start();
+            let quota = Quota::per_second(NZU32!(1_024));
+            let (mut sender, _) = oracle
+                .control(peers[1].clone())
+                .register(0, quota)
+                .await
+                .unwrap();
+            let (_, receiver) = oracle
+                .control(peers[0].clone())
+                .register(0, quota)
+                .await
+                .unwrap();
+            let mut receiver = clog::wrap(&context, &peers[0], receiver);
+            link_peers(&mut oracle, &peers, Action::Link(default_link()), None).await;
+            let to = peers[0].clone();
+            let flood = context.child("flood").spawn(move |context| async move {
+                loop {
+                    while !sender
+                        .send(Recipients::One(to.clone()), vec![0u8], false)
+                        .is_empty()
+                    {}
+                    context.sleep(Duration::from_millis(1)).await;
+                }
+            });
+            context.sleep(FLOOD).await;
+            flood.abort();
+            let _unread = if reads {
+                context.child("consumer").spawn(move |_| async move {
+                    loop {
+                        receiver.recv().await.unwrap();
+                    }
+                });
+                None
+            } else {
+                Some(receiver)
+            };
+            let started = context.current();
+            await_pre_heal_messages(&context, &peers[..1], Duration::ZERO, "planted").await;
+            context.current().duration_since(started).unwrap()
+        })
+    }
+
+    /// [`await_pre_heal_messages`] waits as long as the backlog a flood left
+    /// at a node needs at its paced rate, longer than [`CLOG_DRAIN_BOUND`]
+    /// alone, and the wait passes. Planted: the node never reads, so the wait
+    /// fails with the caller's prefix and the limit computed from the same
+    /// backlog, which the healthy wait stays within.
+    #[test]
+    fn the_pre_heal_wait_scales_with_the_backlog() {
+        let waited = wait_after_a_flood(true);
+        assert!(waited > CLOG_DRAIN_BOUND, "{waited:?}");
+
+        let panic = catch_unwind(AssertUnwindSafe(|| wait_after_a_flood(false)))
+            .expect_err("an unread backlog must fail the wait");
+        let message = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .expect("a formatted panic");
+        let limit = message
+            .strip_prefix(
+                "planted: an honest node left messages delivered before the heal unread for ",
+            )
+            .and_then(|limit| limit.strip_suffix('s'))
+            .and_then(|limit| limit.parse::<f64>().ok())
+            .unwrap_or_else(|| panic!("a limit in seconds: {message}"));
+        assert!(limit >= waited.as_secs_f64(), "{message}");
     }
 }
