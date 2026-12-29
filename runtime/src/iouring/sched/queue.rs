@@ -499,8 +499,8 @@ impl<T> Queue<T> {
     /// Every bound is checked before the exchange, so the caller can move and
     /// release the claimed values without further bound checks.
     ///
-    /// A `least` of one takes a lone value, so the caller must have seen that
-    /// value marked under `head`.
+    /// A `least` of one takes a lone value, but only one still queued under
+    /// `head` and marked while it is alone.
     fn claim_at(&self, head: u64, least: u32) -> Result<Option<(u64, u32)>, u64> {
         let (real, gap) = unpack(head);
         if gap != 0 {
@@ -509,8 +509,8 @@ impl<T> Queue<T> {
 
         // Acquire the owner's release publication before reading any slot that
         // a successful claim grants us.
-        let tail = self.0.tail.load(Ordering::Acquire) as u32;
-        let available = tail.wrapping_sub(real as u32);
+        let word = self.0.tail.load(Ordering::Acquire);
+        let available = (word as u32).wrapping_sub(real as u32);
 
         // An overflow can pair an old head with the republished tail. That
         // head cannot be claimed, so refresh it before checking bounds.
@@ -518,6 +518,12 @@ impl<T> Queue<T> {
             return Err(self.0.head.load(Ordering::Acquire));
         }
 
+        // The tail just loaded decides what a lone claim may take, not the
+        // offer the caller saw, so it never claims a free slot or a value that
+        // the owner may pop with a store.
+        if available < least || (available == 1 && word & MARKED == 0) {
+            return Ok(None);
+        }
         let count = (available / 2).max(least);
         if count == 0 {
             return Ok(None);
@@ -1638,19 +1644,28 @@ pub mod tests {
 
     /// A lone value's offer names that value. A steal by it takes half of what
     /// is queued from it on, but nothing once the owner has replaced it, even
-    /// by another lone marked value. A backlog's offer takes no value the owner
-    /// has left alone since, marked or not.
+    /// by another lone marked value, and nothing from another queue at the same
+    /// head that is empty or holds a value left alone unmarked. A backlog's
+    /// offer takes no value the owner has left alone since, marked or not.
     #[test]
     fn test_steal_takes_what_its_offer_showed() {
         let queue = Queue::shared();
         let destination = Queue::shared();
+        let other = Queue::shared();
         let mut owner = queue.owner();
         let mut into = destination.owner();
+        let mut left = other.owner();
 
-        // The owner replaces the value it offered.
+        // Another queue at the same head offers no slot to the offer's claim.
         assert!(matches!(owner.push_marked(0), Push::Pushed(1)));
         let offer = queue.offer();
         assert!(matches!(offer, Offer::Lone(_)));
+        assert_eq!(other.steal(offer, &mut into), 0);
+        assert!(matches!(left.push(9), Push::Pushed(1)));
+        assert_eq!(other.steal(offer, &mut into), 0);
+        assert_eq!(drain(&mut left), [9]);
+
+        // The owner replaces the value it offered.
         assert_eq!(owner.pop(), Some(0));
         assert!(matches!(owner.push_marked(1), Push::Pushed(1)));
         assert_eq!(queue.steal(offer, &mut into), 0);
