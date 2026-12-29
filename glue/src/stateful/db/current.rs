@@ -719,6 +719,8 @@ mod tests {
     #[case::in_order(true)]
     #[case::together(false)]
     fn prepared_batches_survive_cache_clones(#[case] apply_parent_first: bool) {
+        fn assert_send<T: Send>(_: &T) {}
+
         type Set = Single<
             ordered_variable::partitioned::p256::Db<
                 mmb::Family,
@@ -758,11 +760,10 @@ mod tests {
                 .merkleize(slots.clone(), vec![])
                 .await
                 .unwrap();
-            let parent = staged()
-                .await
-                .merkleize_prepared(slots, vec![])
-                .await
-                .unwrap();
+            let prepared = staged().await.merkleize_prepared(slots, vec![]);
+            // Application::process must be able to await this future in a Send task.
+            assert_send(&prepared);
+            let parent = prepared.await.unwrap();
             assert_eq!(parent.root(), reference.root());
             assert!(Set::matches_sync_targets(&parent, &reference.target()));
 
