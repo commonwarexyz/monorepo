@@ -51,6 +51,7 @@ use super::{
         KeylessStandard, Runtime, StateFold, Transition, u64_to_digest,
     },
     input::{DatabaseKind, SetShape, StatefulDbSyncFuzzInput},
+    knobs,
     runner::{self, Reportable},
     storage_io, tags,
     torn_crash::{self, Phase, TornCrash},
@@ -791,6 +792,7 @@ impl Reportable for DbSyncReport {
 
 /// libFuzzer entry point.
 pub fn fuzz_stateful_db_sync(input: StatefulDbSyncFuzzInput) {
+    knobs::reject_override("fuzz_stateful_db_sync");
     let raw_bytes = input.raw_bytes.clone();
     runner::report(&raw_bytes, || run_stateful_db_sync(input));
 }

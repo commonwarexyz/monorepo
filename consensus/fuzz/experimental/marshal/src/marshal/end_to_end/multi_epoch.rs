@@ -77,6 +77,7 @@ use super::{
         self, CertificationAgreementInvariant, FinalizationTap, HeaderMismatchInvariant,
         HonestFinalizations, Liveness, Restart,
     },
+    knobs::{self, Stack},
     modes,
     processed_tap::{ProcessedTap, TappedContext},
     runner::{
@@ -161,9 +162,8 @@ use commonware_storage::{
     translator::TwoCap,
 };
 use commonware_utils::{
-    Acknowledgement as _, FuzzRng, NZDuration, NZU64, NZUsize, NonZeroDuration, Participant,
-    TryCollect as _, acknowledgement::Exact, channel::mpsc, ordered::Set, sync::Mutex, test_rng,
-    vec::NonEmptyVec,
+    Acknowledgement as _, FuzzRng, NZU64, NZUsize, NonZeroDuration, Participant, TryCollect as _,
+    acknowledgement::Exact, channel::mpsc, ordered::Set, sync::Mutex, test_rng, vec::NonEmptyVec,
 };
 use rand::RngExt as _;
 use std::{
@@ -534,6 +534,7 @@ struct Outcome {
 pub fn fuzz_marshal_standard_multi_epoch<P: MultiEpochSimplex>(
     envelope: FaultEnvelope<MarshalMultiEpochInput>,
 ) -> Report {
+    let _knobs = knobs::arm(&envelope.inner.base, Stack::Standard);
     ingress::checked(|| run_envelope(envelope, run_multi_epoch::<P>))
 }
 
@@ -1218,18 +1219,19 @@ impl<P: MultiEpochSimplex> Cluster<P> {
             CutChannel::MarshalBackfill,
             clog::wrap(&context, &validator, backfill_receiver),
         );
+        let production = knobs::armed().production;
         let backfill = resolver::init(
             context.child("resolver"),
-            resolver::Config {
+            knobs::resolver_config(resolver::Config {
                 name: validator.clone(),
                 peer_provider: oracle.manager(),
                 blocker: oracle.control(validator.clone()),
                 mailbox_size: config.mailbox_size,
-                fetch_timeout: NZDuration!(Duration::from_secs(2)),
-                fetch_retry_delay: Duration::from_millis(100),
-                priority_requests: false,
-                priority_responses: false,
-            },
+                fetch_timeout: NonZeroDuration::new_panic(production.fetch_timeout()),
+                fetch_retry_delay: production.fetch_retry_delay(),
+                priority_requests: production.priority_requests(),
+                priority_responses: production.priority_responses(),
+            }),
             (backfill_sender, backfill_receiver),
         );
         let (broadcast_engine, buffer) = buffered::Engine::new(
@@ -1561,7 +1563,9 @@ impl<P: MultiEpochSimplex> Orchestrator<P> {
                 mailbox_size: sizes::mailbox(NZUsize!(1024)),
                 epoch,
                 floor: Floor::Genesis(floor),
-                leader_timeout: NonZeroDuration::new_panic(self.knobs.leader_timeout()),
+                leader_timeout: knobs::leader_timeout(NonZeroDuration::new_panic(
+                    self.knobs.leader_timeout(),
+                )),
                 certification_timeout: self.knobs.certification_timeout(),
                 timeout_retry: NonZeroDuration::new_panic(settings.timeout_retry),
                 fetch_timeout: settings.fetch_timeout,

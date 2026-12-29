@@ -32,19 +32,21 @@ use commonware_consensus_fuzz_core::{
     congestion::CongestionPlan,
     fault_profile::FaultProfilePlan,
     hetero::HeteroPlan,
-    knobs::{Knob, KnobPlan, MAX_CHANGED, Pick},
+    knobs::{KNOB_OVERRIDE_ENV, Knob, KnobPlan, MAX_CHANGED, Pick},
     reach::{self, labels},
+    sizes::{self, MAILBOX_SIZES, Sizes, VIEWS_PER_SECTION},
     storage_io::StorageIoPlan,
     strategy::StrategyChoice,
     utils::{Partition, SetPartition},
 };
 use commonware_consensus_fuzz_simplex::{
-    CodeCoverage, FuzzInput, SimplexCertificateMock, Standard, fuzz,
+    CodeCoverage, FuzzInput, SimplexCertificateMock, Standard, fuzz, seed_gen,
 };
 use commonware_utils::NZU32;
 use std::{
     collections::{BTreeSet, HashSet},
     fmt,
+    num::NonZeroUsize,
     panic::{self, AssertUnwindSafe},
     process::Command,
 };
@@ -156,23 +158,61 @@ impl Case {
     /// vector and why the run fails the class: its panic, or a check it
     /// passed without reaching.
     fn run(&self, plan: KnobPlan) -> Result<(), String> {
-        let input = self.input(plan);
+        self.run_sized(plan, Sizes::default())
+    }
+
+    /// [`Self::run`] with the size plan `sizes` in place ([`sizes::force`]);
+    /// a case with sizes also names them, and its run must have armed them.
+    fn run_sized(&self, plan: KnobPlan, sizes: Sizes) -> Result<(), String> {
+        self.check_sized(plan, sizes).map_err(|why| {
+            if sizes != Sizes::default() {
+                format!("{self} {plan} sizes={sizes:?}: {why}")
+            } else {
+                format!("{self} {plan}: {why}")
+            }
+        })
+    }
+
+    /// The input of the case under `plan` and `sizes`: the input's mailbox
+    /// capacity is the size plan's mailbox, which the Simplex runs read from
+    /// the input alone.
+    fn sized_input(&self, plan: KnobPlan, sizes: Sizes) -> FuzzInput {
+        let mut input = self.input(plan);
+        input.sizes_enable = sizes != Sizes::default();
+        input.mailbox_size = sizes.mailbox.unwrap_or(DEFAULT_MAILBOX_SIZE);
+        input
+    }
+
+    /// Runs `plan` on the case with `sizes` in place ([`sizes::force`]). The
+    /// error is why the run fails the class: a run that answered handoff
+    /// requests per request is blind whatever its outcome; else its panic, or
+    /// a check it passed without reaching (`blind:`); a run with sizes must
+    /// have armed them.
+    fn check_sized(&self, plan: KnobPlan, sizes: Sizes) -> Result<(), String> {
+        let sized = sizes != Sizes::default();
+        let input = self.sized_input(plan, sizes);
+        let _sizes = sized.then(|| sizes::force(sizes));
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
             fuzz::<SimplexCertificateMock, Standard, CodeCoverage>(input)
         }));
-        let failure = |why: String| format!("{self} {plan}: {why}");
         if reach::count(labels::mode::HANDOFF_PER_REQUEST) != 0 {
-            return Err(failure(format!(
+            return Err(format!(
                 "blind: the run answered handoff requests per request, not with {}",
                 name(self.handoff)
-            )));
+            ));
         }
         if let Err(payload) = result {
-            return Err(failure(panic_text(payload)));
+            return Err(panic_text(payload));
+        }
+        if sized && reach::count(labels::mode::SIZES_ARMED) == 0 {
+            return Err(format!(
+                "blind: the run passed without {}",
+                labels::mode::SIZES_ARMED
+            ));
         }
         for label in self.witnesses() {
             if reach::count(label) == 0 {
-                return Err(failure(format!("blind: the run passed without {label}")));
+                return Err(format!("blind: the run passed without {label}"));
             }
         }
         Ok(())
@@ -560,5 +600,409 @@ fn every_case_keeps_its_handoff() {
                 "{case}"
             );
         }
+    }
+}
+
+/// A size of the Simplex runs the sizes pairwise set varies: the engines'
+/// stores ([`Sizes`]) and the mailbox capacity, which a Simplex run reads
+/// from its input ([`Case::sized_input`]); the other sizes are Marshal's and
+/// glue's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Size {
+    ViewsPerSection,
+    SmallBuffers,
+    OnePageCache,
+    Mailbox,
+}
+
+/// The sizes of the sizes pairwise set.
+const SIZES: [Size; 4] = [
+    Size::ViewsPerSection,
+    Size::SmallBuffers,
+    Size::OnePageCache,
+    Size::Mailbox,
+];
+
+/// The smallest mailbox capacity of a size plan, the smallest a Simplex
+/// input draws too.
+const SMALLEST_MAILBOX: NonZeroUsize = MAILBOX_SIZES[0];
+
+/// A knob or a size of the sizes pairwise set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Factor {
+    Knob(Knob),
+    Size(Size),
+}
+
+impl Factor {
+    /// `plan` and `sizes` with the factor at its end `end`: a knob at its
+    /// smallest (0) or largest (1) liveness-safe value, a size at its default
+    /// (0) or its smallest value (1).
+    fn set(self, (plan, sizes): (KnobPlan, Sizes), end: usize) -> (KnobPlan, Sizes) {
+        let small = end == 1;
+        match self {
+            Self::Knob(knob) => (plan.with(knob, extremes(knob)[end]), sizes),
+            Self::Size(Size::ViewsPerSection) => (
+                plan,
+                Sizes {
+                    views_per_section: small.then_some(VIEWS_PER_SECTION[0]),
+                    ..sizes
+                },
+            ),
+            Self::Size(Size::SmallBuffers) => (
+                plan,
+                Sizes {
+                    small_buffers: small,
+                    ..sizes
+                },
+            ),
+            Self::Size(Size::OnePageCache) => (
+                plan,
+                Sizes {
+                    one_page_cache: small,
+                    ..sizes
+                },
+            ),
+            Self::Size(Size::Mailbox) => (
+                plan,
+                Sizes {
+                    mailbox: small.then_some(SMALLEST_MAILBOX),
+                    ..sizes
+                },
+            ),
+        }
+    }
+
+    /// The end the factor holds in `plan` and `sizes`, if it holds one.
+    fn end(self, plan: &KnobPlan, sizes: &Sizes) -> Option<usize> {
+        match self {
+            Self::Knob(knob) => extremes(knob)
+                .iter()
+                .position(|pick| *pick == plan.pick(knob)),
+            Self::Size(Size::ViewsPerSection) => match sizes.views_per_section {
+                None => Some(0),
+                Some(views) if views == VIEWS_PER_SECTION[0] => Some(1),
+                Some(_) => None,
+            },
+            Self::Size(Size::SmallBuffers) => Some(usize::from(sizes.small_buffers)),
+            Self::Size(Size::OnePageCache) => Some(usize::from(sizes.one_page_cache)),
+            Self::Size(Size::Mailbox) => match sizes.mailbox {
+                None => Some(0),
+                Some(mailbox) if mailbox == SMALLEST_MAILBOX => Some(1),
+                Some(_) => None,
+            },
+        }
+    }
+}
+
+/// The factors of the sizes pairwise set: the [`PAIRWISE`] knobs, then the
+/// [`SIZES`].
+fn size_factors() -> Vec<Factor> {
+    PAIRWISE
+        .into_iter()
+        .map(Factor::Knob)
+        .chain(SIZES.into_iter().map(Factor::Size))
+        .collect()
+}
+
+/// The sizes pairwise set: plans and sizes of three factors at their ends,
+/// at least one of them a size at its smallest value, that together hold
+/// every pair of ends of two factors of which one is a size. Built greedily: each row is the first
+/// that holds the most pairs no earlier row holds.
+fn sizes_pairwise_set() -> Vec<(KnobPlan, Sizes)> {
+    let factors = size_factors();
+    let count = factors.len();
+    let is_size = |at: usize| matches!(factors[at], Factor::Size(_));
+    let mut open = BTreeSet::new();
+    for a in 0..count {
+        for b in a + 1..count {
+            if is_size(a) || is_size(b) {
+                for ends in 0..4 {
+                    open.insert((a, b, ends & 1, ends >> 1));
+                }
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    while !open.is_empty() {
+        let mut best: Option<(usize, [(usize, usize); 3])> = None;
+        for a in 0..count {
+            for b in a + 1..count {
+                for c in b + 1..count {
+                    if !(is_size(a) || is_size(b) || is_size(c)) {
+                        continue;
+                    }
+                    for ends in 0..8 {
+                        let row = [(a, ends & 1), (b, (ends >> 1) & 1), (c, ends >> 2)];
+                        if !row.iter().any(|(at, end)| is_size(*at) && *end == 1) {
+                            continue;
+                        }
+                        let held = pairs(&row).filter(|pair| open.contains(pair)).count();
+                        if best.is_none_or(|(most, _)| held > most) {
+                            best = Some((held, row));
+                        }
+                    }
+                }
+            }
+        }
+        let (_, row) = best.expect("a row");
+        for pair in pairs(&row) {
+            open.remove(&pair);
+        }
+        rows.push(row.iter().fold(
+            (KnobPlan::DEFAULT, Sizes::default()),
+            |state, (factor, end)| factors[*factor].set(state, *end),
+        ));
+    }
+    rows
+}
+
+/// Every row of `rows` in every mode of [`MODES`], each case on the next of
+/// [`static_handoff_seeds`].
+fn sized_cases(rows: &[(KnobPlan, Sizes)], network: Network) -> Vec<(KnobPlan, Sizes, Case)> {
+    rows.iter()
+        .flat_map(|row| MODES.map(|mode| (*row, mode)))
+        .zip(static_handoff_seeds())
+        .map(|(((plan, sizes), (handoff, term)), seed)| {
+            let case = Case {
+                network,
+                handoff,
+                term,
+                seed,
+            };
+            (plan, sizes, case)
+        })
+        .collect()
+}
+
+/// Runs every case of `rows` on `network` ([`sized_cases`]) and panics with
+/// every failed one.
+fn sized_sweep(rows: &[(KnobPlan, Sizes)], network: Network) {
+    let cases = sized_cases(rows, network);
+    assert!(!cases.is_empty());
+    let failures: Vec<String> = cases
+        .iter()
+        .filter_map(|(plan, sizes, case)| case.run_sized(*plan, *sizes).err())
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} of {} cases fail the liveness-safe class:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
+}
+
+/// The sizes pairwise cases hold every pair of ends of a size and another
+/// factor in every handoff at every term length of [`MODES`], each row
+/// changes some size and at most [`MAX_CHANGED`] knobs to liveness-safe
+/// values, and every case keeps its handoff.
+#[test]
+fn the_sizes_pairwise_cases_hold_every_pair_with_a_size_in_every_mode() {
+    let factors = size_factors();
+    let mut held = HashSet::new();
+    for network in [Network::Quiet, Network::SplitThenHeal] {
+        for (plan, sizes, case) in sized_cases(&sizes_pairwise_set(), network) {
+            assert!(plan.is_liveness_safe(), "{plan}");
+            assert!(plan.changed().count() <= MAX_CHANGED, "{plan}");
+            assert_ne!(sizes, Sizes::default(), "{plan}");
+            assert!(
+                block_relay::arm_per_request(&case.seed.to_be_bytes()).is_none(),
+                "{case}"
+            );
+            let input = case.sized_input(plan, sizes);
+            assert!(input.sizes_enable, "{case}");
+            assert_eq!(
+                input.mailbox_size,
+                match Factor::Size(Size::Mailbox).end(&plan, &sizes) {
+                    Some(1) => SMALLEST_MAILBOX,
+                    _ => DEFAULT_MAILBOX_SIZE,
+                },
+                "{case}"
+            );
+            for (i, a) in factors.iter().enumerate() {
+                for b in &factors[i + 1..] {
+                    if let (Some(x), Some(y)) = (a.end(&plan, &sizes), b.end(&plan, &sizes)) {
+                        held.insert((*a, x, *b, y, name(case.handoff), case.term));
+                    }
+                }
+            }
+        }
+    }
+    for (i, a) in factors.iter().enumerate() {
+        for b in &factors[i + 1..] {
+            if !matches!(a, Factor::Size(_)) && !matches!(b, Factor::Size(_)) {
+                continue;
+            }
+            for x in 0..2 {
+                for y in 0..2 {
+                    for (handoff, term) in MODES {
+                        assert!(
+                            held.contains(&(*a, x, *b, y, name(handoff), term)),
+                            "{a:?}={x} {b:?}={y} {handoff:?} {term}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[commonware_macros::test_group("slow")]
+#[test]
+fn the_sizes_pairwise_set_keeps_a_quiet_run_quiet() {
+    sized_sweep(&sizes_pairwise_set(), Network::Quiet);
+}
+
+#[commonware_macros::test_group("slow")]
+#[test]
+fn the_sizes_pairwise_set_makes_progress_after_a_heal() {
+    sized_sweep(&sizes_pairwise_set(), Network::SplitThenHeal);
+}
+
+/// Planted fault under the smallest sizes: every size takes its smallest
+/// value, which the production configuration accepts, and the planted leader
+/// timeout of [`planted_case`] fails the quiet case. The sizes have no
+/// unsafe value, so the planted knob is the unsafe part of the combination.
+/// The healthy side is the same case and sizes at the default plan.
+#[test]
+fn the_smallest_sizes_with_a_planted_leader_timeout_fail_the_quiet_case() {
+    let (plan, case) = planted_case();
+    let smallest = Sizes::SMALLEST;
+    assert_eq!(smallest.mailbox, Some(SMALLEST_MAILBOX));
+    case.check_sized(KnobPlan::DEFAULT, smallest)
+        .expect("the default plan passes the quiet case under the smallest sizes");
+    let failure = case
+        .check_sized(plan, smallest)
+        .expect_err("the planted timeout must fail");
+    assert!(failure.starts_with("quiet run: reporter "), "{failure}");
+    assert!(
+        reach::count(labels::mode::SIZES_ARMED) > 0,
+        "the planted run armed no sizes"
+    );
+}
+
+/// The override every target of the classification child reads: a name no
+/// knob has, so a target that parses the variable fails on it.
+const BAD_PIN: &str = "leadr_timeout=250ms";
+
+/// The [`CHILD_ENV`] value that starts only the targets that reject the
+/// override.
+const REJECTING: &str = "rejecting";
+
+/// The targets whose input carries the knob extension: their decoders pin
+/// the override on the plan they draw.
+const KNOB_TARGETS: [&str; 14] = [
+    "exp_simplex_bls12381_vrf_audit",
+    "exp_simplex_bls12381_vrf_chaos",
+    "exp_simplex_cert_mock",
+    "exp_simplex_cert_mock_attributable_n7_audit",
+    "exp_simplex_cert_mock_byzantine_first_leader",
+    "exp_simplex_cert_mock_chaos",
+    "exp_simplex_cert_mock_chaos_hosts",
+    "exp_simplex_cert_mock_clog",
+    "exp_simplex_cert_mock_compound",
+    "exp_simplex_cert_mock_faulty_net",
+    "exp_simplex_cert_mock_hb",
+    "exp_simplex_cert_mock_hb_state_cov",
+    "exp_simplex_cert_mock_slow",
+    "exp_simplex_cert_mock_state_cov",
+];
+
+/// The entry of the classification child, a no-op outside it: the empty
+/// input of every target of the crate's seed registry under the override,
+/// each printing `target <name> <first line of its panic>`. With
+/// [`CHILD_ENV`] set to [`REJECTING`] it starts only the targets outside
+/// [`KNOB_TARGETS`].
+#[test]
+fn a_child_process_starts_every_target_under_the_override() {
+    let Some(child) = std::env::var_os(CHILD_ENV) else {
+        return;
+    };
+    panic::set_hook(Box::new(|_| {}));
+    for target in &seed_gen::TARGETS {
+        if child == REJECTING && KNOB_TARGETS.contains(&target.name) {
+            continue;
+        }
+        let outcome = panic::catch_unwind(|| (target.execute)(&[]));
+        let line = match outcome {
+            Ok(()) => "ran".to_owned(),
+            Err(payload) => panic_text(payload).lines().next().unwrap_or("").to_owned(),
+        };
+        println!("target {} {line}", target.name);
+    }
+}
+
+/// The stdout of the classification child started with [`CHILD_ENV`] set
+/// to `child` under the override `text`, which must exit successfully.
+fn classify(child: &str, text: &str) -> String {
+    let output = Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "--exact",
+            "a_child_process_starts_every_target_under_the_override",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD_ENV, child)
+        .env(KNOB_OVERRIDE_ENV, text)
+        .output()
+        .expect("the child process runs");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success(),
+        "{child} {text:?}: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    stdout
+}
+
+/// The first panic line the classification child printed for `name`.
+fn outcome<'a>(stdout: &'a str, name: &str) -> &'a str {
+    let prefix = format!("target {name} ");
+    stdout
+        .lines()
+        .find_map(|line| line.split_once(&prefix).map(|(_, outcome)| outcome))
+        .unwrap_or_else(|| panic!("{name} printed nothing: {stdout}"))
+}
+
+/// Whether `outcome` is the rejection of an override by a target that
+/// applies none.
+fn rejects(outcome: &str) -> bool {
+    outcome.starts_with(&format!("{KNOB_OVERRIDE_ENV} is set, but target `"))
+        && outcome.ends_with("` does not apply knob overrides")
+}
+
+/// Under an override, every target of the crate fails at its start: a
+/// target whose input carries the knob extension on the override's text as
+/// it decodes, every other target with the message naming the variable and
+/// the target. No target runs. Every other target also rejects the
+/// override set to the empty text.
+#[test]
+fn every_target_applies_or_rejects_the_override() {
+    let stdout = classify("all", BAD_PIN);
+    for target in &seed_gen::TARGETS {
+        let outcome = outcome(&stdout, target.name);
+        if KNOB_TARGETS.contains(&target.name) {
+            assert!(
+                outcome.starts_with(&format!("{KNOB_OVERRIDE_ENV}={BAD_PIN:?}: ")),
+                "{}: {outcome}",
+                target.name
+            );
+        } else {
+            assert!(rejects(outcome), "{}: {outcome}", target.name);
+        }
+    }
+    let stdout = classify(REJECTING, "");
+    for target in &seed_gen::TARGETS {
+        if !KNOB_TARGETS.contains(&target.name) {
+            let outcome = outcome(&stdout, target.name);
+            assert!(rejects(outcome), "{} \"\": {outcome}", target.name);
+        }
+    }
+    for name in KNOB_TARGETS {
+        assert!(
+            seed_gen::TARGETS.iter().any(|target| target.name == name),
+            "{name} is not a target"
+        );
     }
 }

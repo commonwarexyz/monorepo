@@ -37,6 +37,7 @@ use commonware_consensus::{
 };
 use commonware_consensus_fuzz_core::{
     SimplexCertificateMock,
+    knobs::reject_override,
     simplex::Simplex as _,
     torn_crash::{self, Phase, TornCrash},
     yielding_sync::{self, YieldingSyncContext},
@@ -1643,6 +1644,7 @@ impl StoreTrace {
 /// byte selects a cold start, a start from a processed anchor and the actor's
 /// pending acknowledgements (see [`MarshalActorStoreInput`]).
 pub fn fuzz_marshal_actor_store(input: MarshalActorStoreInput) {
+    reject_override("fuzz_marshal_actor_store");
     let _ = run_store(input, &StoreHooks::default());
 }
 

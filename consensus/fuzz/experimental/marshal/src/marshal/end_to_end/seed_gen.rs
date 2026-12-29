@@ -310,7 +310,9 @@ type MultiEpochConfig = <MarshalMultiEpochInput as FramedInput>::Config;
 type ScenarioPrefixConfig = <MarshalScenarioPrefixInput as FramedInput>::Config;
 
 /// Records the modes and armed faults of a disrupter run of `input`, as the
-/// reach audit decoders do.
+/// reach audit decoders do, without a knob plan: targets that draw none share
+/// it, so seed inspection reports no knob label, and the reach audit decoders
+/// record the knob labels of the targets that draw a plan.
 fn record_disrupter(input: &MarshalDisrupterInput) {
     let _sizes = sizes::arm(&input.raw_bytes);
     modes::record_marshal_disrupter_modes(input);

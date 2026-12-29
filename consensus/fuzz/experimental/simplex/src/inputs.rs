@@ -19,6 +19,7 @@ use commonware_consensus_fuzz_core::{
     extensions::{ClogExt, CompoundExt, SlowExt},
     fault_envelope::FaultEnvelope,
     framing::{ConfigTuple, FramedInput, SlottedFramedInput, catalog},
+    knobs::reject_override,
     simplex,
     slow::Slowed,
     utils::Partition,
@@ -72,6 +73,7 @@ pub type CompoundInput = SlottedFramedInput<catalog::Standard, CompoundExt>;
 /// certifying and no withheld block. The slow-certifier bit is the fast input's
 /// own.
 pub fn fast(input: FastInput) -> FuzzInput {
+    reject_override("fast");
     let mut input = input.into_fuzz_input();
     pin_fast(&mut input);
     input
@@ -111,6 +113,7 @@ pub fn enveloped(input: CompoundInput) -> FaultEnvelope<FuzzInput> {
 /// [`fuzz_audit_with`] on an audit input, with the rejected
 /// certification its `RejectCertExt` asks for.
 pub fn fuzz_audit_input<P: simplex::Simplex>(input: AuditInput) {
+    reject_override("fuzz_audit_input");
     let reject_cert = input.extensions.5.reject_cert;
     fuzz_audit_with::<P>(input.into_fuzz_input(), reject_cert);
 }
@@ -119,6 +122,7 @@ pub fn fuzz_audit_input<P: simplex::Simplex>(input: AuditInput) {
 /// victim its `NotarizeOmissionExt` names omits, and the shared input carries
 /// that extension's handoff.
 pub fn fuzz_notarize_omission_input<P: simplex::Simplex>(input: NotarizeOmissionInput) {
+    reject_override("fuzz_notarize_omission_input");
     let victim = usize::from(input.extensions.1.victim);
     fuzz_audit_notarize_omission_with::<P>(input.into_fuzz_input(), victim);
 }

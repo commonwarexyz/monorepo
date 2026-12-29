@@ -47,7 +47,9 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     BlockFilterChoice, CertifyChoice, EPOCH, FUZZ_LOG_ENV, FuzzInput, MAX_TERM_LENGTH, Mode,
     PublicKeyOf, ReporterWiring, build_validator_with_reporter, default_link,
-    draw_lookahead_and_handoff, fault_log, fuzz_mailbox_size, print_fuzz_input,
+    draw_lookahead_and_handoff, fault_log, fuzz_mailbox_size,
+    knobs::reject_override,
+    print_fuzz_input,
     progress::{self, HealMode, Phase, TargetPolicy},
     rollback::{self, Controller, Roles, RollbackInput, RollbackPlan, Sighting},
     run_digest::RecordedRunner as _,
@@ -124,6 +126,7 @@ pub fn decode(input: &RollbackInput) -> (FuzzInput, RollbackPlan) {
 /// with its plan armed and the fault summary armed (printed on a panic). With
 /// `CONSENSUS_FUZZ_LOG` set it prints the input and the plan first.
 pub fn fuzz<P: Simplex>(input: RollbackInput) {
+    reject_override("rollback::fuzz");
     let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     let (run, plan) = decode(&input);
     print_fuzz_input::<P>(Mode::Chaos, &run);

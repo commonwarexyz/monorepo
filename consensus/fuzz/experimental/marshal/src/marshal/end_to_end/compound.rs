@@ -61,6 +61,7 @@ use super::{
     congestion,
     hetero::{self, Settings, VerifyDelayPlan},
     invariants::Liveness,
+    knobs::{self, Stack},
     modes,
     runner::{run_coding_disrupter, run_standard_disrupter, run_standard_disrupter_with},
     twins::{
@@ -166,6 +167,7 @@ impl fmt::Display for Report {
 pub fn fuzz_marshal_standard_compound<P: Simplex>(
     envelope: FaultEnvelope<MarshalDisrupterInput>,
 ) -> Report {
+    let _knobs = knobs::arm(&envelope.inner, Stack::Standard);
     ingress::checked(|| {
         run(envelope, |input| {
             let _ = run_standard_disrupter::<P>(input, None, None, None);
@@ -187,6 +189,7 @@ pub fn fuzz_marshal_standard_compound<P: Simplex>(
 pub fn fuzz_marshal_standard_inline_compound<P: Simplex>(
     envelope: FaultEnvelope<MarshalDisrupterInput>,
 ) -> Report {
+    let _knobs = knobs::arm(&envelope.inner, Stack::Standard);
     let report = ingress::checked(|| {
         run(envelope, |input| {
             let _ = run_standard_disrupter_with::<P, InlineMarshal>(
@@ -218,6 +221,7 @@ where
     P: Simplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
+    let _knobs = knobs::arm(&envelope.inner, Stack::Coding);
     run(forged(envelope), |input| {
         let _ = run_coding_disrupter::<P>(input, false, None);
     })

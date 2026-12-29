@@ -787,6 +787,23 @@ impl KnobOverride {
     }
 }
 
+/// Fails a run of `target`, a target that applies no knob plan, when
+/// [`KNOB_OVERRIDE_ENV`] is set, to any text: the run would ignore the knobs
+/// the variable pins, so a replay under it would not test what it claims.
+/// Read once per process; unset, it does nothing.
+///
+/// # Panics
+///
+/// Panics, naming the variable and `target`, when the variable is set.
+pub fn reject_override(target: &str) {
+    static SET: OnceLock<bool> = OnceLock::new();
+    let set = *SET.get_or_init(|| std::env::var_os(KNOB_OVERRIDE_ENV).is_some());
+    assert!(
+        !set,
+        "{KNOB_OVERRIDE_ENV} is set, but target `{target}` does not apply knob overrides"
+    );
+}
+
 /// The pinned knobs as `name=value` pairs in registry order, the text
 /// [`KnobOverride::parse`] reads.
 impl fmt::Display for KnobOverride {

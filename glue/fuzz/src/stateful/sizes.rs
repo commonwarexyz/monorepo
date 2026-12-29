@@ -113,6 +113,70 @@ impl Sizes {
         fetch_batch: Some(SMALL_FETCH_BATCHES[0]),
         one_apply: true,
     };
+
+    /// The names of the sizes, in the order [`Self::with_smallest`] indexes
+    /// them.
+    pub(crate) const NAMES: [&str; 8] = [
+        "views_per_section",
+        "one_page_cache",
+        "section_items",
+        "one_repair",
+        "mailbox",
+        "max_pending_acks",
+        "fetch_batch",
+        "one_apply",
+    ];
+
+    /// This plan with the size `index` of [`Self::NAMES`] at its value in
+    /// [`Self::SMALLEST`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index` names no size.
+    pub(crate) const fn with_smallest(self, index: usize) -> Self {
+        let smallest = Self::SMALLEST;
+        match index {
+            0 => Self {
+                views_per_section: smallest.views_per_section,
+                ..self
+            },
+            1 => Self {
+                one_page_cache: smallest.one_page_cache,
+                ..self
+            },
+            2 => Self {
+                section_items: smallest.section_items,
+                ..self
+            },
+            3 => Self {
+                one_repair: smallest.one_repair,
+                ..self
+            },
+            4 => Self {
+                mailbox: smallest.mailbox,
+                ..self
+            },
+            5 => Self {
+                max_pending_acks: smallest.max_pending_acks,
+                ..self
+            },
+            6 => Self {
+                fetch_batch: smallest.fetch_batch,
+                ..self
+            },
+            7 => Self {
+                one_apply: smallest.one_apply,
+                ..self
+            },
+            _ => panic!("no size of that index"),
+        }
+    }
+
+    /// Whether the size `index` of [`Self::NAMES`] holds its value in
+    /// [`Self::SMALLEST`].
+    pub(crate) fn is_smallest(&self, index: usize) -> bool {
+        self.with_smallest(index) == *self
+    }
 }
 
 thread_local! {

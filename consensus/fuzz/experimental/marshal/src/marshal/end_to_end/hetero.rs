@@ -28,15 +28,16 @@
 //! [`armed`]), as it reads the crash and the clogs; a run nothing armed keeps
 //! the run's own settings on every node.
 
-use super::{MarshalDisrupterInput, invariants::Liveness};
+use super::{MarshalDisrupterInput, invariants::Liveness, knobs};
 use commonware_consensus::{
-    Handoff, simplex::marshal::mocks::harness::NUM_VALIDATORS, types::TermLength,
+    Handoff,
+    simplex::marshal::mocks::harness::NUM_VALIDATORS,
+    types::{TermLength, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX, FUZZ_LOG_ENV, N4F1C3,
     fault_envelope::Axes,
     hetero::{HeteroExt, HeteroPlan, NodeConfig, WindowScale},
-    knobs::KnobPlan,
     mode_liveness::ModeLivenessInput,
 };
 use commonware_runtime::{Clock as _, deterministic};
@@ -238,10 +239,19 @@ impl Settings {
         HONEST.map(move |node| self.node(node, term_length, base))
     }
 
+    /// The largest lookahead of `base` and of any honest engine under these
+    /// settings.
+    pub(crate) fn largest_lookahead(&self, term_length: TermLength, base: NodeConfig) -> ViewDelta {
+        self.honest(term_length, base)
+            .map(|node| node.optimistic_views)
+            .fold(base.optimistic_views, ViewDelta::max)
+    }
+
     /// The liveness contract of a run whose own modes are `mode`, under these
     /// settings ([`Liveness::decide`]): also safety-only under an aggressive
-    /// plan; the handoffs of the honest engines' own settings tell whether
-    /// one votes early.
+    /// plan, and under aggressive run-wide knobs (`base`'s, or the armed
+    /// production knobs, [`knobs::armed`]); the handoffs of the honest
+    /// engines' own settings tell whether one votes early.
     pub(crate) fn liveness(
         &self,
         mode: ModeLivenessInput,
@@ -252,6 +262,9 @@ impl Settings {
             .honest(term_length, base)
             .any(|node| node.handoff == Handoff::Vote(()));
         Liveness::decide(ModeLivenessInput {
+            knobs_liveness_safe: mode.knobs_liveness_safe
+                && base.knobs.is_liveness_safe()
+                && knobs::armed().production.is_liveness_safe(),
             hetero_liveness_safe: mode.hetero_liveness_safe && self.hetero.is_liveness_safe(),
             any_honest_votes_early: vote,
             ..mode
@@ -259,14 +272,22 @@ impl Settings {
     }
 
     /// How the honest engines stretch the run's progress windows: by the
-    /// largest [`KnobPlan::liveness_scale_pct`] of any honest engine on a
-    /// liveness-safe plan.
+    /// largest [`liveness_scale_pct`] of any honest engine and the
+    /// armed production knobs' factor
+    /// ([`knobs::ProductionPlan::liveness_scale_pct`]), when the plan, `base`'s
+    /// knobs and the production knobs are liveness-safe.
+    ///
+    /// [`liveness_scale_pct`]: commonware_consensus_fuzz_core::knobs::KnobPlan::liveness_scale_pct
     pub fn window_scale(&self, term_length: TermLength, base: NodeConfig) -> WindowScale {
+        let production = knobs::armed().production;
         let pct = self
             .honest(term_length, base)
             .map(|node| node.knobs.liveness_scale_pct())
-            .fold(100, u32::max);
-        WindowScale::new(self.hetero.is_liveness_safe(), pct)
+            .fold(production.liveness_scale_pct(), u32::max);
+        let liveness_safe = self.hetero.is_liveness_safe()
+            && base.knobs.is_liveness_safe()
+            && production.is_liveness_safe();
+        WindowScale::new(liveness_safe, pct)
     }
 
     /// Runs `f` with these settings armed on this thread, and the slow
@@ -288,11 +309,12 @@ impl fmt::Display for Settings {
     }
 }
 
-/// The run's own settings of a disrupter input: the default knobs, its
+/// The run's own settings of a disrupter input: the armed engine knobs
+/// ([`knobs::armed`], the defaults in a run that applies none), its
 /// lookahead, forwarding policy and handoff decision.
 pub(crate) fn base(input: &MarshalDisrupterInput) -> NodeConfig {
     NodeConfig {
-        knobs: KnobPlan::DEFAULT,
+        knobs: knobs::armed().knobs,
         optimistic_views: input.optimistic_views,
         forwarding: input.forwarding,
         handoff: input.handoff,
@@ -438,6 +460,7 @@ mod tests {
     use commonware_consensus_fuzz_core::{
         continuation::MARSHAL_MAX_TERM_LENGTH,
         hetero::{HeteroMode, LOOKAHEAD, Pattern, RETENTION, TIMERS},
+        knobs::KnobPlan,
         mode_liveness::ElectorKind,
     };
     use commonware_runtime::Runner as _;
@@ -514,10 +537,11 @@ mod tests {
             sizes::SIZES_TAG,
             disrupter::PLAN_TAG,
         ]);
-        use super::super::{framing, input, multi_epoch};
+        use super::super::{framing, input, knobs, multi_epoch};
         let ours = [
             MARSHAL_HETERO_TAG,
             MARSHAL_VERIFY_DELAY_TAG,
+            knobs::MARSHAL_KNOBS_TAG,
             super::super::channel_cut::MARSHAL_CHANNEL_CUT_TAG,
             super::super::storage_io::MARSHAL_STORAGE_IO_TAG,
             input::MARSHAL_DISRUPTER_TAG,

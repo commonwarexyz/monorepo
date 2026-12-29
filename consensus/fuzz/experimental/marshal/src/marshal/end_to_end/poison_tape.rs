@@ -46,7 +46,7 @@ pub mod coding {
         super::runner::{force_poison, run_coding_disrupter},
         FuzzInput, MarshalDisrupterInput,
     };
-    use commonware_consensus_fuzz_core::SimplexCertificateMock;
+    use commonware_consensus_fuzz_core::{SimplexCertificateMock, knobs::reject_override};
     use std::time::Duration;
 
     /// Runs one case; returns the runtime's auditor state and the simulated
@@ -62,6 +62,7 @@ pub mod coding {
 
     /// Runs one case for the fuzz target.
     pub fn fuzz(input: FuzzInput) {
+        reject_override("poison_tape::coding::fuzz");
         let _ = run(input);
     }
 }
@@ -212,7 +213,9 @@ pub mod standard {
         },
         FuzzInput, MarshalDisrupterInput, Report,
     };
-    use commonware_consensus_fuzz_core::{SimplexCertificateMock, network::CertificatePoison};
+    use commonware_consensus_fuzz_core::{
+        SimplexCertificateMock, knobs::reject_override, network::CertificatePoison,
+    };
 
     /// Runs one case and returns its report.
     pub fn run(input: FuzzInput) -> Report {
@@ -239,6 +242,7 @@ pub mod standard {
 
     /// Runs one case for the fuzz target.
     pub fn fuzz(input: FuzzInput) {
+        reject_override("poison_tape::standard::fuzz");
         let _ = run(input);
     }
 }

@@ -13,7 +13,9 @@ use commonware_consensus::{
     },
     types::{Epoch, Height, Round, View},
 };
-use commonware_consensus_fuzz_core::{MAX_RAW_BYTES, run_digest::RecordedRunner as _};
+use commonware_consensus_fuzz_core::{
+    MAX_RAW_BYTES, knobs::reject_override, run_digest::RecordedRunner as _,
+};
 use commonware_cryptography::{Digest as _, Digested, Digestible as _, Sha256, sha256};
 use commonware_runtime::{Supervisor as _, deterministic, telemetry::metrics::histogram::Timed};
 use commonware_utils::{FuzzRng, channel::oneshot, sync::Mutex};
@@ -524,6 +526,7 @@ fn check_clone_sequence(original: &[Height], original_ended: bool, clone: &[Heig
 /// over a scripted block provider. Cluster: none. Liveness: not checked. App:
 /// none.
 pub fn fuzz_marshal_ancestry_stream(input: AncestryStreamInput) {
+    reject_override("fuzz_marshal_ancestry_stream");
     let _ = run_ancestry_stream(input);
 }
 

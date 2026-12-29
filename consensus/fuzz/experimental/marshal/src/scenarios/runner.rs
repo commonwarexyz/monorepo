@@ -54,6 +54,7 @@ use commonware_consensus::{
 };
 use commonware_consensus_fuzz_core::{
     NetworkChannels, VIEWS_PER_SECTION,
+    knobs::reject_override,
     progress::{self, HealMode, Phase, TargetPolicy},
     reach,
     simplex::Simplex,
@@ -134,11 +135,13 @@ async fn apply_degraded_network<P: Simplex>(
 
 /// Deferred-variant entry point.
 pub fn fuzz_marshal_scenario_prefix_deferred<P: Simplex>(input: MarshalScenarioPrefixInput) {
+    reject_override("fuzz_marshal_scenario_prefix_deferred");
     run::<P, DeferredMarshal>(input, MarshalChoice::Deferred);
 }
 
 /// Inline-variant entry point.
 pub fn fuzz_marshal_scenario_prefix_inline<P: Simplex>(input: MarshalScenarioPrefixInput) {
+    reject_override("fuzz_marshal_scenario_prefix_inline");
     run::<P, InlineMarshal>(input, MarshalChoice::Inline);
 }
 

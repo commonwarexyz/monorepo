@@ -24,6 +24,7 @@ Every framed input type has `decode(raw)`, an `encode` that writes the canonical
 | `0x41` | `MARSHAL_CHANNEL_CUT_TAG` | `marshal/end_to_end/channel_cut.rs` |
 | `0x42` | `MARSHAL_HETERO_TAG` | `marshal/end_to_end/hetero.rs` |
 | `0x43` | `MARSHAL_VERIFY_DELAY_TAG` | `marshal/end_to_end/hetero.rs` |
+| `0x44` | `MARSHAL_KNOBS_TAG` (`MarshalKnobPlan`) | `marshal/end_to_end/knobs.rs` |
 | `0x45` | `MARSHAL_DISRUPTER_TAG` (`MarshalDisrupterExt`) | `marshal/end_to_end/input.rs` |
 | `0x46` | `MARSHAL_MULTI_EPOCH_TAG` (`MarshalMultiEpochExt`) | `marshal/end_to_end/multi_epoch.rs` |
 | `0x47` | `MARSHAL_TWINS_TAG` (`MarshalTwinsExt`) | `marshal/end_to_end/input.rs` |

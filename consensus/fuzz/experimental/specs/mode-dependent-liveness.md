@@ -354,7 +354,7 @@ Simplex Standard (`simplex/src/lib.rs`, `should_bound_standard_liveness_for`, `s
 | 2 | a Byzantine node withholds its blocks (Simplex `BlockFilterChoice::DropRecipient`) | `WithheldBlock` |
 | 3 | the honest application rejects blocks (Marshal `ApplicationChoice::Faulty` on the standard and coding disrupter and compound stacks and on the multi-epoch stack) | `RejectingApplication` |
 | 4 | a forged height (block dissemination, nonzero `HeightOffset`) or a workload that makes its run safety-only (`workload.safety_only()`; no Ring target does) | `ForgedWorkload` |
-| 5 | an aggressive engine knob (Simplex `KnobPlan`) | `AggressiveKnobs` |
+| 5 | an aggressive engine knob (`KnobPlan`), or an aggressive Marshal resolver or shard knob (`MarshalKnobPlan`) | `AggressiveKnobs` |
 | 6 | an aggressive heterogeneous plan (`HeteroPlan`) | `AggressiveHetero` |
 | 7 | congestion past GST (Simplex `CongestionPlan`) | `PersistentCongestion` |
 | 8 | a channel cut past GST (`ChannelCutPlan`, Marshal `channel_cut::is_persistent`) | `PersistentChannelCut` |

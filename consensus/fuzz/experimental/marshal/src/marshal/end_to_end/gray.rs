@@ -44,6 +44,7 @@ use commonware_consensus_fuzz_core::{
     draw_lookahead_and_handoff, fault_log,
     gray_failure::{self, GrayController, GrayFailureInput, GrayFailurePlan, StartTrigger},
     ingress,
+    knobs::reject_override,
     progress::{self, HealMode, Phase, TargetPolicy},
     reach,
     simplex::Simplex,
@@ -189,6 +190,7 @@ fn run<R>(
 /// past one quota burst per origin; a slow acknowledgement holds marshal, not
 /// the engine.
 pub fn fuzz_marshal_standard_gray_failure<P: Simplex>(input: GrayFailureInput) {
+    reject_override("fuzz_marshal_standard_gray_failure");
     let (input, plan, knobs) = decode(&input);
     ingress::checked(|| {
         run(&input.clone(), plan, knobs, move || {
@@ -206,6 +208,7 @@ where
     super::twins::SchemeOf<P>:
         commonware_consensus::simplex::scheme::Scheme<super::coding_stack::CommitmentOf<P>>,
 {
+    reject_override("fuzz_marshal_coding_gray_failure");
     let (input, plan, knobs) = decode(&input);
     run(&input.clone(), plan, knobs, move || {
         let _ = run_coding_disrupter::<P>(input, false, None);

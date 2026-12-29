@@ -209,11 +209,14 @@ fn node_configs(
     sync_batch: NonZeroU64,
     settings: [NodeSettings; NUM_IDENTITIES as usize],
 ) -> Vec<NodeConfig<RoundRobin<Sha256>>> {
-    let sync = super::sizes::sync_config(SyncEngineConfig {
+    let tuning = SyncEngineConfig {
         fetch_batch_size: sync_batch,
         apply_batch_size: sync_batch,
         ..SYNC_CONFIG
-    });
+    };
+    #[cfg(test)]
+    let tuning = tests::FORCED_SYNC.get().unwrap_or(tuning);
+    let sync = super::sizes::sync_config(tuning);
     settings
         .into_iter()
         .enumerate()
@@ -995,6 +998,104 @@ mod tests {
     fn the_smallest_sizes_smoke() {
         let _sizes = super::super::sizes::force(super::super::sizes::Sizes::SMALLEST);
         let _ = run_stateful_state_sync(input(3, 4, 16, 0, None, 0));
+    }
+
+    thread_local! {
+        /// The sync engine settings every node of a run on this thread takes
+        /// in place of its input's ([`force_sync`]).
+        pub(super) static FORCED_SYNC: std::cell::Cell<Option<SyncEngineConfig>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Restores the settings forced before its [`force_sync`] when dropped.
+    struct ForcedSync(Option<SyncEngineConfig>);
+
+    impl Drop for ForcedSync {
+        fn drop(&mut self) {
+            FORCED_SYNC.set(self.0);
+        }
+    }
+
+    /// Gives every node of a run on this thread the sync engine settings
+    /// `sync` before the size plan applies, until the guard drops.
+    fn force_sync(sync: SyncEngineConfig) -> ForcedSync {
+        ForcedSync(FORCED_SYNC.replace(Some(sync)))
+    }
+
+    /// The fields of a sync engine configuration.
+    fn sync_fields(sync: &SyncEngineConfig) -> (u64, u64, usize) {
+        (
+            sync.fetch_batch_size.get(),
+            sync.apply_batch_size.get(),
+            sync.max_outstanding_requests.get(),
+        )
+    }
+
+    /// Every factor of a pairwise row reaches the configuration the
+    /// state-sync driver builds: every node takes the row's sync engine
+    /// settings and knobs, and the run its size plan.
+    #[test]
+    fn every_knobs_pairwise_row_reaches_the_node_configurations() {
+        use crate::stateful::sizes;
+        for row in knobs::pairwise_rows() {
+            let _knobs = knobs::force(row.settings());
+            let _sizes = sizes::force(row.sizes);
+            let _sync = force_sync(row.sync);
+            let input = input(4, 3, 16, 0, None, 0);
+            let settings = ClusterSettings::draw(&input.raw_bytes);
+            let _armed = sizes::arm(&input.raw_bytes);
+            let pipeline = input.pipeline();
+            let nodes = settings.nodes(pipeline, input.term_length);
+            let configs = node_configs(input.term_length, None, pipeline, input.sync_batch, nodes);
+            assert_eq!(sizes::current(), row.sizes, "{row}");
+            for (config, node) in configs.iter().zip(nodes) {
+                assert_eq!(sync_fields(&config.sync), sync_fields(&row.sync), "{row}");
+                assert_eq!(config.settings, node, "{row}");
+                assert_eq!(node.knobs, row.knobs, "{row}");
+            }
+        }
+    }
+
+    /// One unpruned state-sync run under `row`: its knobs on every node, its
+    /// size plan and its sync engine settings. Asserts the joiner synced and
+    /// applied on its own and post-GST liveness was checked and held.
+    fn pairwise_run(row: knobs::PairwiseRow) {
+        use crate::stateful::{liveness::LivenessOutcome, sizes};
+        let _knobs = knobs::force(row.settings());
+        let _sizes = sizes::force(row.sizes);
+        let _sync = force_sync(row.sync);
+        let report =
+            run_stateful_state_sync(input(4, 3, row.sync.fetch_batch_size.get(), 0, None, 0));
+        println!("{row}: {report}");
+        assert!(report.measured(), "{row}: {report}");
+        assert_eq!(report.counts.synced_nodes, 1, "{row}: {report}");
+        assert!(
+            matches!(report.liveness, LivenessOutcome::Checked { .. }),
+            "{row}: {report}"
+        );
+    }
+
+    /// The joiner syncs and post-GST liveness holds under every row of the
+    /// knobs pairwise set, which also pairs each sync engine setting with
+    /// every knob, size and other setting.
+    #[test_group("slow")]
+    #[test]
+    fn the_knobs_pairwise_rows_keep_the_joiner_syncing() {
+        for row in knobs::pairwise_rows() {
+            pairwise_run(row);
+        }
+    }
+
+    /// The joiner syncs and post-GST liveness holds with each factor of the
+    /// knobs pairwise set alone at each of its ends.
+    #[test_group("slow")]
+    #[test]
+    fn every_knobs_pairwise_factor_alone_keeps_the_joiner_syncing() {
+        for factor in knobs::pairwise_factors() {
+            for level in 0..factor.levels() {
+                pairwise_run(knobs::PairwiseRow::alone(factor, level));
+            }
+        }
     }
 
     /// Serving nodes that prune still let the joiner sync when they retain

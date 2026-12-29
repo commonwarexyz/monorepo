@@ -33,6 +33,7 @@ use commonware_consensus_fuzz_core::{
     gray_failure::{
         self, GrayController, GrayFailureInput, GrayFailurePlan, Reached, StartTrigger,
     },
+    knobs::reject_override,
     print_fuzz_input,
     progress::{HealMode, Phase, TargetPolicy},
     simplex,
@@ -100,6 +101,7 @@ pub fn decode(input: &GrayFailureInput) -> (FuzzInput, GrayFailurePlan) {
 /// armed (printed on a panic). With `CONSENSUS_FUZZ_LOG` set it prints the
 /// input and the plan first.
 pub fn fuzz<P: simplex::Simplex>(input: GrayFailureInput) {
+    reject_override("gray::fuzz");
     let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     let (run, plan) = decode(&input);
     print_fuzz_input::<P>(Mode::Standard, &run);

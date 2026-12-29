@@ -81,9 +81,9 @@ use super::{
     channel_cut,
     coding_disrupter::{self, CodingFaults, ExtendedPoison, LeaderLog, PoisonRecords, ShardBurst},
     coding_stack::{
-        self, CodingB, CodingCtx, CommitmentOf, DigestLookups, SHARD_RECORDS, ShardsMailbox,
-        coding_genesis, coding_marshaled, sample_shards_mailbox_size,
-        setup_validator_coding_recorded, start_engine_coding_with_networks,
+        self, CodingB, CodingCtx, CommitmentOf, DigestLookups, ShardsMailbox, coding_genesis,
+        coding_marshaled, sample_shards_mailbox_size, setup_validator_coding_recorded,
+        start_engine_coding_with_networks,
     },
     congestion,
     crash::{self, VictimHost},
@@ -94,6 +94,7 @@ use super::{
         self, CertificationAgreementInvariant, HeaderMismatchInvariant, Liveness, RecoveryBracket,
         Restart,
     },
+    knobs::{self, Stack},
     modes, poison_tape,
     processed_tap::{ProcessedTap, Reading},
     ring::{NoWorkload, StandardWorkload},
@@ -144,6 +145,7 @@ use commonware_consensus_fuzz_core::{
     hosts::{SIMULATOR, join_metrics},
     ingress::{self, Sample},
     journaled_votes, journaled_votes_with_digest,
+    knobs::reject_override,
     mode_liveness::ModeLivenessInput,
     network::{ActivityKind, CertificatePoison, CertificatePoisonReceiver},
     progress::{
@@ -1146,6 +1148,7 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
 /// deferred. Cluster: `N4F1C3`, disrupter only (no Twins). Liveness: checked
 /// except under a faulty application. App: from fuzz input.
 pub fn fuzz_marshal_standard_disrupter<P: Simplex>(input: MarshalDisrupterInput) {
+    let _knobs = knobs::arm(&input, Stack::Standard);
     let _ = run_standard_disrupter::<P>(input, None, None, None);
 }
 
@@ -1153,6 +1156,7 @@ pub fn fuzz_marshal_standard_disrupter<P: Simplex>(input: MarshalDisrupterInput)
 /// deferred one: the same input, cluster, faults and checks. Crypto: `P`.
 /// Marshal: standard, inline.
 pub fn fuzz_marshal_standard_inline_disrupter<P: Simplex>(input: MarshalDisrupterInput) {
+    let _knobs = knobs::arm(&input, Stack::Standard);
     let _ = run_standard_disrupter_with::<P, InlineMarshal>(
         MarshalChoice::Inline,
         input,
@@ -1186,6 +1190,7 @@ pub fn fuzz_marshal_standard_inline_disrupter<P: Simplex>(input: MarshalDisrupte
 /// draw) runs `MarshalBroadcastFault::LateEvict` under the always-accepting
 /// application and a zero height offset; every other input runs a sampled mode.
 pub fn fuzz_marshal_standard_block_dissemination<P: Simplex>(input: MarshalDisrupterInput) {
+    reject_override("fuzz_marshal_standard_block_dissemination");
     let (input, fault) = dissemination_input(input);
     let _ = run_standard_disrupter::<P>(input, None, Some(fault), None);
 }
@@ -1232,6 +1237,7 @@ fn dissemination_fault(input: &MarshalDisrupterInput) -> MarshalBroadcastFault {
 /// against that view's leader, so poisoning an honest-led view would get an
 /// honest node blocked and break the fault budget the liveness check assumes.
 pub fn fuzz_marshal_standard_certificate_poison<P: Simplex>(mut input: MarshalDisrupterInput) {
+    reject_override("fuzz_marshal_standard_certificate_poison");
     force_poison(&mut input);
     let _ = run_standard_disrupter::<P>(input, Some(CertificatePoison::new()), None, None);
 }
@@ -2357,6 +2363,7 @@ where
     P: Simplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
+    let _knobs = knobs::arm(&input, Stack::Coding);
     let _ = run_coding_disrupter::<P>(input, false, None);
 }
 
@@ -2376,6 +2383,7 @@ where
     P: Simplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
+    reject_override("fuzz_marshal_coding_block_poison");
     force_poison(&mut input);
     let _ = run_coding_disrupter::<P>(input, true, None);
 }
@@ -3037,7 +3045,7 @@ fn check_shard_metrics(metrics: &str, engines: usize, no_dropped_shards: fn(&str
         "RB-1: expected {engines} cache gauges, found {}",
         gauges.len()
     );
-    coding_disrupter::check_cache_bound(&gauges, SHARD_RECORDS.get());
+    coding_disrupter::check_cache_bound(&gauges, knobs::shard_records().get());
     lines
 }
 

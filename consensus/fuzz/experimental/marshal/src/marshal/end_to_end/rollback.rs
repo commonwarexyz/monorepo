@@ -69,6 +69,7 @@ use commonware_consensus_fuzz_core::{
     FUZZ_LOG_ENV,
     durability::ReportedArtifacts,
     fault_log, ingress,
+    knobs::reject_override,
     progress::{self, HealMode, Phase, TargetPolicy},
     reach,
     rollback::{self, Controller, NODES, Roles, RollbackInput, RollbackPlan, Sighting},
@@ -170,6 +171,7 @@ fn run<R>(
 /// paced, one message per poll; a cut changes only the simulated network's
 /// links; the crashed leader is checked before its abort.
 pub fn fuzz_marshal_standard_rollback<P: Simplex>(input: RollbackInput) {
+    reject_override("fuzz_marshal_standard_rollback");
     let (input, plan) = decode(&input);
     ingress::checked(|| {
         run(input, plan, |input| {
@@ -188,6 +190,7 @@ pub fn fuzz_marshal_standard_rollback<P: Simplex>(input: RollbackInput) {
 /// their application's verdicts (`check_inline_rejected_rounds`). The run
 /// records the reach label `marshal_inline_rollback` once its runner returned.
 pub fn fuzz_marshal_standard_inline_rollback<P: Simplex>(input: RollbackInput) {
+    reject_override("fuzz_marshal_standard_inline_rollback");
     let (input, plan) = decode(&input);
     let _ = run_inline::<P>(input, plan);
 }
@@ -220,6 +223,7 @@ where
     SchemeOf<P>:
         commonware_consensus::simplex::scheme::Scheme<super::coding_stack::CommitmentOf<P>>,
 {
+    reject_override("fuzz_marshal_coding_rollback");
     let (input, plan) = decode(&input);
     run(input, plan, |input| {
         let _ = run_coding_disrupter::<P>(input, false, None);

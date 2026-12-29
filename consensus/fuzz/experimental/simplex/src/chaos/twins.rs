@@ -73,6 +73,7 @@ use commonware_consensus::{
 };
 use commonware_consensus_fuzz_core::{
     ManagedValidator, N4F1C3, PublicKeyOf, build_validator_with_reporter, byzantine, clog,
+    knobs::reject_override,
     progress,
     run_digest::RecordedRunner as _,
     simplex::Simplex,
@@ -681,6 +682,7 @@ async fn paced_step<P: Simplex>(
 /// Run one chaos-twins episode. Seeded solely from the input's runtime tape;
 /// no cross-input state, so a saved input replays exactly.
 pub(crate) fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInput) {
+    reject_override("ChaosTwins");
     // Syncs of every engine suspend, so a restart can land while one is in flight.
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     // The crash tears the crashed node's unsynced writes, as a Chaos crash does.

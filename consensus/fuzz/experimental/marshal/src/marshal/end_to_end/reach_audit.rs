@@ -9,8 +9,9 @@
 //! clog, slow-link or multi-epoch target, then the runtime tape. Its profile's `prefix_len` is
 //! that prefix, so a nonempty input shorter than the prefix and
 //! `MIN_TAPE_LEN`, whose missing bytes the decoder fills, counts as short. A
-//! decoded input records its modes, the size plan a run without a
-//! continuation arms and the fault plans its compound preparation arms, with
+//! decoded input records its modes, the knob plan its entry arms, the size
+//! plan a run without a continuation arms and the fault plans its compound
+//! preparation arms, with
 //! the runners' own recorders
 //! (`record_marshal_disrupter_modes`, `record_disrupter_stack`,
 //! `record_marshal_twins_modes`, `record_marshal_scenario_modes`,
@@ -33,6 +34,7 @@ use super::{
         NotarizationSplitExt,
     },
     invariants::{PREPARE_STAGE, PREPARE_VOTE, PREPARE_WAIT},
+    knobs::{self, Stack},
     modes::{self, Variant},
     multi_epoch::{self, MarshalMultiEpochInput},
     ring::fuzz_marshal_standard_inline_disrupter_ring_compound,
@@ -126,6 +128,55 @@ const SLOW_DECODE: &[&str] = &[
     mode::STRATEGY_SMALL,
     fault::SLOW_ACTIVE,
 ];
+
+/// The knob labels a batch of a standard-stack target that draws a knob plan
+/// reaches: liveness-safe engine and production knobs and a changed resolver
+/// knob.
+const STANDARD_KNOBS: [&str; 3] = [
+    fault::KNOBS_SAFE,
+    knobs::PRODUCTION_SAFE,
+    knobs::RESOLVER_KNOBS,
+];
+
+/// [`STANDARD_KNOBS`] and a changed shard knob, on the coding stack.
+const CODING_KNOBS: [&str; 4] = [
+    fault::KNOBS_SAFE,
+    knobs::PRODUCTION_SAFE,
+    knobs::RESOLVER_KNOBS,
+    knobs::SHARD_KNOBS,
+];
+
+/// The labels of `base`, then those of `knobs`.
+const fn with_knobs<const N: usize>(
+    base: &[&'static str],
+    knobs: &[&'static str],
+) -> [&'static str; N] {
+    assert!(base.len() + knobs.len() == N);
+    let mut labels = [""; N];
+    let mut at = 0;
+    while at < base.len() {
+        labels[at] = base[at];
+        at += 1;
+    }
+    while at < N {
+        labels[at] = knobs[at - base.len()];
+        at += 1;
+    }
+    labels
+}
+
+/// The decode-time labels of the disrupter, compound, multi-epoch, crash,
+/// clog and slow-link targets: those of their fault plans and the knob labels
+/// of their stack.
+const STANDARD_DISRUPTER_DECODE: [&str; 11] = with_knobs(DECODE, &STANDARD_KNOBS);
+const CODING_DISRUPTER_DECODE: [&str; 12] = with_knobs(DECODE, &CODING_KNOBS);
+const STANDARD_COMPOUND_DECODE: [&str; 18] = with_knobs(COMPOUND_DECODE, &STANDARD_KNOBS);
+const CODING_COMPOUND_DECODE: [&str; 19] = with_knobs(COMPOUND_DECODE, &CODING_KNOBS);
+const STANDARD_CRASH_DECODE: [&str; 12] = with_knobs(CRASH_DECODE, &STANDARD_KNOBS);
+const CODING_CRASH_DECODE: [&str; 13] = with_knobs(CRASH_DECODE, &CODING_KNOBS);
+const STANDARD_CLOG_DECODE: [&str; 12] = with_knobs(CLOG_DECODE, &STANDARD_KNOBS);
+const CODING_CLOG_DECODE: [&str; 13] = with_knobs(CLOG_DECODE, &CODING_KNOBS);
+const STANDARD_SLOW_DECODE: [&str; 12] = with_knobs(SLOW_DECODE, &STANDARD_KNOBS);
 
 /// The decode-time labels of the scenario target: its three templates and the
 /// two forwarding policies at least one input in ten draws.
@@ -257,8 +308,23 @@ const fn profile(
 /// `variant`.
 fn decode_disrupter(data: &[u8], variant: Variant) {
     if let Some(input) = decode_input::<MarshalDisrupterInput>(data) {
-        record_run(input, variant);
+        record_entry(input, variant);
     }
+}
+
+/// The knob stack of the runner of `variant`.
+const fn stack(variant: Variant) -> Stack {
+    match variant {
+        Variant::Deferred | Variant::Inline => Stack::Standard,
+        Variant::Coding => Stack::Coding,
+    }
+}
+
+/// [`record_run`] of `input` under the knob plan the entry of `variant` arms
+/// over it ([`knobs::arm`]).
+fn record_entry(input: MarshalDisrupterInput, variant: Variant) {
+    let _knobs = knobs::arm(&input, stack(variant));
+    record_run(input, variant);
 }
 
 /// Records the decode-time labels of a disrupter run of `input` on
@@ -289,6 +355,7 @@ fn record_run(input: MarshalDisrupterInput, variant: Variant) {
 fn decode_compound(data: &[u8], variant: Variant) {
     if let Some(framed) = decode_input::<FramedCompoundDisrupter>(data) {
         let envelope = framed.into_inner();
+        let _knobs = knobs::arm(&envelope.inner, stack(variant));
         let envelope = if variant == Variant::Coding {
             compound::forged(envelope)
         } else {
@@ -303,8 +370,10 @@ fn decode_compound(data: &[u8], variant: Variant) {
 /// `variant`: the ring runner runs the input's disrupter input.
 fn decode_ring_compound(data: &[u8], variant: Variant) {
     if let Some(framed) = decode_input::<FramedRingCompoundDisrupter>(data) {
+        let envelope = framed.into_inner();
+        let _knobs = knobs::arm(&envelope.inner.base, stack(variant));
         let _ = compound::run_with(
-            framed.into_inner(),
+            envelope,
             |input| &mut input.base,
             |input| record_run(input.base, variant),
         );
@@ -315,7 +384,9 @@ fn decode_ring_compound(data: &[u8], variant: Variant) {
 /// runner of `variant`.
 fn decode_crash(data: &[u8], variant: Variant) {
     if let Some(framed) = decode_input::<FramedCrashedDisrupter>(data) {
-        framed.into_inner().run(|input| record_run(input, variant));
+        framed
+            .into_inner()
+            .run(|input| record_entry(input, variant));
     }
 }
 
@@ -323,7 +394,9 @@ fn decode_crash(data: &[u8], variant: Variant) {
 /// runner of `variant`.
 fn decode_clog(data: &[u8], variant: Variant) {
     if let Some(framed) = decode_input::<FramedCloggedDisrupter>(data) {
-        framed.into_inner().run(|input| record_run(input, variant));
+        framed
+            .into_inner()
+            .run(|input| record_entry(input, variant));
     }
 }
 
@@ -331,7 +404,9 @@ fn decode_clog(data: &[u8], variant: Variant) {
 /// the runner of `variant`.
 fn decode_slow(data: &[u8], variant: Variant) {
     if let Some(framed) = decode_input::<FramedSlowedDisrupter>(data) {
-        framed.into_inner().run(|input| record_run(input, variant));
+        framed
+            .into_inner()
+            .run(|input| record_entry(input, variant));
     }
 }
 
@@ -362,6 +437,7 @@ fn decode_rollback(data: &[u8], variant: Variant) {
 fn decode_multi_epoch(data: &[u8], variant: Variant) {
     if let Some(framed) = decode_input::<FramedMultiEpoch>(data) {
         let envelope = framed.into_inner();
+        let _knobs = knobs::arm(&envelope.inner.base, stack(variant));
         let envelope = if variant == Variant::Coding {
             multi_epoch::forged(envelope)
         } else {
@@ -397,7 +473,7 @@ pub const TARGETS: [Target; 20] = [
         profile: profile(
             "exp_marshal_e2e_standard_deferred_cert_mock_disrupter",
             DISRUPTER_PREFIX,
-            DECODE,
+            &STANDARD_DISRUPTER_DECODE,
             DISRUPTER_EXECUTE,
         ),
         decode: |data| decode_disrupter(data, Variant::Deferred),
@@ -411,7 +487,7 @@ pub const TARGETS: [Target; 20] = [
         profile: profile(
             "exp_marshal_e2e_standard_deferred_cert_mock_compound",
             COMPOUND_PREFIX,
-            COMPOUND_DECODE,
+            &STANDARD_COMPOUND_DECODE,
             DISRUPTER_EXECUTE,
         ),
         decode: |data| decode_compound(data, Variant::Deferred),
@@ -427,7 +503,7 @@ pub const TARGETS: [Target; 20] = [
         profile: profile(
             "exp_marshal_e2e_standard_deferred_cert_mock_multi_epoch",
             MULTI_EPOCH_PREFIX,
-            COMPOUND_DECODE,
+            &STANDARD_COMPOUND_DECODE,
             MULTI_EPOCH_EXECUTE,
         ),
         decode: |data| decode_multi_epoch(data, Variant::Deferred),
@@ -443,7 +519,7 @@ pub const TARGETS: [Target; 20] = [
         profile: profile(
             "exp_marshal_e2e_coding_cert_mock_multi_epoch",
             MULTI_EPOCH_PREFIX,
-            COMPOUND_DECODE,
+            &CODING_COMPOUND_DECODE,
             MULTI_EPOCH_EXECUTE,
         ),
         decode: |data| decode_multi_epoch(data, Variant::Coding),
@@ -459,7 +535,7 @@ pub const TARGETS: [Target; 20] = [
         profile: profile(
             "exp_marshal_e2e_coding_cert_mock_disrupter",
             DISRUPTER_PREFIX,
-            DECODE,
+            &CODING_DISRUPTER_DECODE,
             DISRUPTER_EXECUTE,
         ),
         decode: |data| decode_disrupter(data, Variant::Coding),
@@ -473,7 +549,7 @@ pub const TARGETS: [Target; 20] = [
         profile: profile(
             "exp_marshal_e2e_coding_cert_mock_compound",
             COMPOUND_PREFIX,
-            COMPOUND_DECODE,
+            &CODING_COMPOUND_DECODE,
             DISRUPTER_EXECUTE,
         ),
         decode: |data| decode_compound(data, Variant::Coding),
@@ -503,7 +579,7 @@ pub const TARGETS: [Target; 20] = [
         profile: profile(
             "exp_marshal_e2e_standard_inline_cert_mock_disrupter",
             DISRUPTER_PREFIX,
-            DECODE,
+            &STANDARD_DISRUPTER_DECODE,
             DISRUPTER_EXECUTE,
         ),
         decode: |data| decode_disrupter(data, Variant::Inline),
@@ -517,7 +593,7 @@ pub const TARGETS: [Target; 20] = [
         profile: profile(
             "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_crash",
             CRASH_PREFIX,
-            CRASH_DECODE,
+            &STANDARD_CRASH_DECODE,
             DISRUPTER_EXECUTE,
         ),
         decode: |data| decode_crash(data, Variant::Deferred),
@@ -533,7 +609,7 @@ pub const TARGETS: [Target; 20] = [
         profile: profile(
             "exp_marshal_e2e_standard_inline_cert_mock_disrupter_crash",
             CRASH_PREFIX,
-            CRASH_DECODE,
+            &STANDARD_CRASH_DECODE,
             DISRUPTER_EXECUTE,
         ),
         decode: |data| decode_crash(data, Variant::Inline),
@@ -549,7 +625,7 @@ pub const TARGETS: [Target; 20] = [
         profile: profile(
             "exp_marshal_e2e_coding_cert_mock_disrupter_crash",
             CRASH_PREFIX,
-            CRASH_DECODE,
+            &CODING_CRASH_DECODE,
             DISRUPTER_EXECUTE,
         ),
         decode: |data| decode_crash(data, Variant::Coding),
@@ -565,7 +641,7 @@ pub const TARGETS: [Target; 20] = [
         profile: profile(
             "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_clog",
             CLOG_PREFIX,
-            CLOG_DECODE,
+            &STANDARD_CLOG_DECODE,
             DISRUPTER_EXECUTE,
         ),
         decode: |data| decode_clog(data, Variant::Deferred),
@@ -584,7 +660,7 @@ pub const TARGETS: [Target; 20] = [
         profile: profile(
             "exp_marshal_e2e_coding_cert_mock_disrupter_clog",
             CLOG_PREFIX,
-            CLOG_DECODE,
+            &CODING_CLOG_DECODE,
             DISRUPTER_EXECUTE,
         ),
         decode: |data| decode_clog(data, Variant::Coding),
@@ -600,7 +676,7 @@ pub const TARGETS: [Target; 20] = [
         profile: profile(
             "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_slow",
             SLOW_PREFIX,
-            SLOW_DECODE,
+            &STANDARD_SLOW_DECODE,
             DISRUPTER_EXECUTE,
         ),
         decode: |data| decode_slow(data, Variant::Deferred),
@@ -616,7 +692,7 @@ pub const TARGETS: [Target; 20] = [
         profile: profile(
             "exp_marshal_e2e_standard_inline_cert_mock_disrupter_slow",
             SLOW_PREFIX,
-            SLOW_DECODE,
+            &STANDARD_SLOW_DECODE,
             DISRUPTER_EXECUTE,
         ),
         decode: |data| decode_slow(data, Variant::Inline),
@@ -632,7 +708,7 @@ pub const TARGETS: [Target; 20] = [
         profile: profile(
             "exp_marshal_e2e_standard_inline_cert_mock_disrupter_ring_compound",
             COMPOUND_PREFIX,
-            COMPOUND_DECODE,
+            &STANDARD_COMPOUND_DECODE,
             DISRUPTER_EXECUTE,
         ),
         decode: |data| decode_ring_compound(data, Variant::Inline),
@@ -648,7 +724,7 @@ pub const TARGETS: [Target; 20] = [
         profile: profile(
             "exp_marshal_e2e_standard_inline_cert_mock_compound",
             COMPOUND_PREFIX,
-            COMPOUND_DECODE,
+            &STANDARD_COMPOUND_DECODE,
             INLINE_COMPOUND_EXECUTE,
         ),
         decode: |data| decode_compound(data, Variant::Inline),
@@ -771,9 +847,13 @@ const COMPOUND_EXTRAS: [&str; 6] = [
     fault::CHANNEL_CUT_PERSIST,
 ];
 
+/// The labels of a run whose engine or production knobs are aggressive: it
+/// checks safety only, so it takes no fault family.
+const AGGRESSIVE_KNOBS: [&str; 2] = [fault::KNOBS_AGGRESSIVE, knobs::PRODUCTION_AGGRESSIVE];
+
 /// The labels a run of a network family takes none of: the fault plans, the
-/// compound extras and a multi-epoch run.
-const NOT_NETWORK: [&str; 10] = [
+/// compound extras, a multi-epoch run and aggressive knobs.
+const NOT_NETWORK: [&str; 12] = [
     fault::CLOG_ACTIVE,
     fault::SLOW_ACTIVE,
     fault::CRASH_ACTIVE,
@@ -784,11 +864,13 @@ const NOT_NETWORK: [&str; 10] = [
     COMPOUND_EXTRAS[4],
     COMPOUND_EXTRAS[5],
     modes::MULTI_EPOCH_RUN,
+    AGGRESSIVE_KNOBS[0],
+    AGGRESSIVE_KNOBS[1],
 ];
 
 /// The labels a run of a connected network takes none of: degraded links
 /// and [`NOT_NETWORK`].
-const NOT_CONNECTED: [&str; 11] = [
+const NOT_CONNECTED: [&str; 13] = [
     mode::DEGRADED_ACTIVE,
     NOT_NETWORK[0],
     NOT_NETWORK[1],
@@ -800,6 +882,8 @@ const NOT_CONNECTED: [&str; 11] = [
     NOT_NETWORK[7],
     NOT_NETWORK[8],
     NOT_NETWORK[9],
+    NOT_NETWORK[10],
+    NOT_NETWORK[11],
 ];
 
 /// A connected network without another fault of the axis.
@@ -823,6 +907,8 @@ pub const CLOG: AxisValue = family(
         COMPOUND_EXTRAS[4],
         COMPOUND_EXTRAS[5],
         modes::MULTI_EPOCH_RUN,
+        AGGRESSIVE_KNOBS[0],
+        AGGRESSIVE_KNOBS[1],
     ],
 );
 /// Slow links alone.
@@ -839,6 +925,8 @@ pub const SLOW: AxisValue = family(
         COMPOUND_EXTRAS[4],
         COMPOUND_EXTRAS[5],
         modes::MULTI_EPOCH_RUN,
+        AGGRESSIVE_KNOBS[0],
+        AGGRESSIVE_KNOBS[1],
     ],
 );
 /// A crash of one honest node behind a cut, and its restart, on storage
@@ -857,6 +945,8 @@ pub const CRASH: AxisValue = family(
         COMPOUND_EXTRAS[4],
         COMPOUND_EXTRAS[5],
         modes::MULTI_EPOCH_RUN,
+        AGGRESSIVE_KNOBS[0],
+        AGGRESSIVE_KNOBS[1],
     ],
 );
 /// A crash with storage faults on the victim's storage, which Marshal runs
@@ -876,6 +966,8 @@ pub const STORAGE_IO: AxisValue = family(
         COMPOUND_EXTRAS[4],
         COMPOUND_EXTRAS[5],
         modes::MULTI_EPOCH_RUN,
+        AGGRESSIVE_KNOBS[0],
+        AGGRESSIVE_KNOBS[1],
     ],
 );
 /// Temporary congestion on a compound run, without another compound extra.
@@ -889,6 +981,8 @@ pub const CONGESTION: AxisValue = family(
         fault::CHANNEL_CUT_TEMP,
         fault::CHANNEL_CUT_PERSIST,
         modes::MULTI_EPOCH_RUN,
+        AGGRESSIVE_KNOBS[0],
+        AGGRESSIVE_KNOBS[1],
     ],
 );
 /// Liveness-safe heterogeneous engine settings or a slow verification on a
@@ -905,6 +999,8 @@ pub const HETERO: AxisValue = AxisValue {
         fault::CHANNEL_CUT_TEMP,
         fault::CHANNEL_CUT_PERSIST,
         modes::MULTI_EPOCH_RUN,
+        AGGRESSIVE_KNOBS[0],
+        AGGRESSIVE_KNOBS[1],
     ],
     safety_only: false,
 };
@@ -919,6 +1015,8 @@ pub const CHANNEL_CUT: AxisValue = family(
         fault::HETERO_ACTIVE,
         fault::VERIFY_DELAY_ACTIVE,
         modes::MULTI_EPOCH_RUN,
+        AGGRESSIVE_KNOBS[0],
+        AGGRESSIVE_KNOBS[1],
     ],
 );
 /// A multi-epoch run that keeps its completed epochs, without a fault that
@@ -932,6 +1030,8 @@ pub const MULTI_EPOCH: AxisValue = family(
         modes::HETERO_AGGRESSIVE,
         fault::CONGESTION_PERSIST,
         fault::CHANNEL_CUT_PERSIST,
+        AGGRESSIVE_KNOBS[0],
+        AGGRESSIVE_KNOBS[1],
     ],
 );
 /// Single-view terms.
@@ -1420,11 +1520,17 @@ mod tests {
                 .filter(|label| !reached.contains(label))
                 .collect();
             if target.profile.decode_required.len() > DECODE.len() {
-                let armed = if target.profile.decode_required == COMPOUND_DECODE {
+                let mut armed = if target.profile.decode_required.starts_with(COMPOUND_DECODE) {
                     armed_faults(name, &data)
-                } else {
+                } else if ["_crash", "_clog", "_slow"]
+                    .iter()
+                    .any(|end| name.ends_with(end))
+                {
                     armed_plan(name, &data)
+                } else {
+                    BTreeSet::new()
                 };
+                armed.extend(armed_knobs(name, &data));
                 missing.extend(
                     target.profile.decode_required[DECODE.len()..]
                         .iter()
@@ -1451,7 +1557,7 @@ mod tests {
         let inputs = batch();
         for target in &TARGETS {
             let name = target.profile.target;
-            if target.profile.decode_required != COMPOUND_DECODE {
+            if !target.profile.decode_required.starts_with(COMPOUND_DECODE) {
                 continue;
             }
             let mut tail_differs = false;
@@ -1511,6 +1617,41 @@ mod tests {
             .then_some(fault::SLOW_ACTIVE)
         };
         armed.into_iter().collect()
+    }
+
+    /// The knob labels of the plan the target `name` arms over the disrupter
+    /// input of `data`, decoded as the target decodes it: the plan
+    /// [`knobs::MarshalKnobPlan::draw`] gives over its runtime tape on the target's
+    /// stack.
+    fn armed_knobs(name: &str, data: &[u8]) -> BTreeSet<&'static str> {
+        let base = if name.ends_with("_ring_compound") {
+            FramedRingCompoundDisrupter::decode(data)
+                .into_inner()
+                .inner
+                .base
+        } else if name.ends_with("multi_epoch") {
+            FramedMultiEpoch::decode(data).into_inner().inner.base
+        } else if name.ends_with("_compound") {
+            FramedCompoundDisrupter::decode(data).into_inner().inner
+        } else if name.ends_with("_crash") {
+            FramedCrashedDisrupter::decode(data).into_inner().inner
+        } else if name.ends_with("_clog") {
+            FramedCloggedDisrupter::decode(data).into_inner().inner
+        } else if name.ends_with("_slow") {
+            FramedSlowedDisrupter::decode(data).into_inner().inner
+        } else {
+            decode_input::<MarshalDisrupterInput>(data).expect("a disrupter input")
+        };
+        let stack = if name.contains("_coding_") {
+            Stack::Coding
+        } else {
+            Stack::Standard
+        };
+        reach::reset();
+        knobs::MarshalKnobPlan::draw(&base.raw_bytes, stack).record();
+        let armed = reach::snapshot().into_keys().collect();
+        reach::reset();
+        armed
     }
 
     /// The fault labels the multi-epoch preparation of `envelope` arms.

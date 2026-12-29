@@ -59,6 +59,7 @@ pub mod gray;
 mod hetero;
 mod input;
 pub(crate) mod invariants;
+pub mod knobs;
 mod modes;
 pub mod multi_epoch;
 pub mod poison_tape;

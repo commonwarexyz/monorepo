@@ -8,6 +8,7 @@ use super::{
     app::ApplicationChoice,
     channel_cut, congestion, crash, hetero,
     input::{MarshalDisrupterInput, MarshalTwinsInput, NotarizationBlockSplitScenarioInput},
+    knobs,
     multi_epoch::MarshalMultiEpochInput,
     scenario::ScenarioTemplate,
     storage_io,
@@ -168,7 +169,8 @@ pub(crate) fn record_marshal_twins_modes(input: &MarshalTwinsInput) {
     reach::record_strategy(&input.strategy);
 }
 
-/// Records the plans armed on this thread: a size plan with a fuzzed size,
+/// Records the plans armed on this thread: the changed engine and production
+/// knobs ([`knobs::MarshalKnobPlan::record`]), a size plan with a fuzzed size,
 /// clogs, slow links, a crash, a channel cut, temporary or persistent
 /// congestion and unclog bursts, heterogeneous settings, slow verification, a
 /// gray failure, a rollback and a storage fault plan, and whether that plan
@@ -197,6 +199,7 @@ pub(crate) fn record_armed_faults() {
     if congestion.unclog_burst() {
         reach::record(fault::UNCLOG_BURST);
     }
+    knobs::armed().record();
     let settings = hetero::armed();
     reach::record_hetero(&settings.hetero);
     if !settings.hetero.is_liveness_safe() {

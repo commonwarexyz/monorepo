@@ -45,6 +45,8 @@ use commonware_consensus::{
     types::View,
 };
 #[cfg(any(feature = "mocks", test))]
+use commonware_consensus_fuzz_core::knobs::reject_override;
+#[cfg(any(feature = "mocks", test))]
 use commonware_consensus_fuzz_core::{FUZZ_LOG_ENV, N4F1C3};
 use commonware_consensus_fuzz_core::{
     JournaledVotes, PublicKeyOf, TwinsElector,
@@ -959,6 +961,7 @@ pub fn run<M: Method>(input: &FuzzInput) -> Report {
 /// When `CONSENSUS_FUZZ_LOG` is set, a run that returns prints one line
 /// `storage_copy: {report:?}` to stderr.
 pub fn fuzz<M: Method>(input: FuzzInput) {
+    reject_override("storage_copy::fuzz");
     let result = panic::catch_unwind(panic::AssertUnwindSafe(|| run::<M>(&input)));
     match result {
         Ok(report) => {

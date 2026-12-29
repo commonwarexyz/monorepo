@@ -58,7 +58,7 @@ use commonware_consensus_fuzz_core::{
     TwinsTopology,
     continuation::{Channel, Hook, ReplicaTap, Role, gate, tap_elector, tap_finalized},
     ingress::Sample,
-    knobs::KnobPlan,
+    knobs::{KnobPlan, reject_override},
     reach, run_twins_with_backend_and_hook,
     simplex::Simplex,
 };
@@ -936,6 +936,7 @@ where
     P: Simplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
+    reject_override("fuzz_marshal_coding_twins");
     input.marshal = MarshalMode::Coding;
     let _ = run_coding_twins::<P>(input, None);
 }

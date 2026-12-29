@@ -27,6 +27,7 @@ use commonware_consensus::{
 };
 use commonware_consensus_fuzz_core::{
     CertifyChoice, EPOCH, FAULT_INJECTION_RATIO, FAULT_PHASE, N4F0C4, PublicKeyOf, block_relay,
+    knobs::reject_override,
     progress,
     run_digest::RecordedRunner as _,
     simplex::Simplex,
@@ -537,6 +538,7 @@ async fn reach_gst_and_check_liveness<P: Simplex>(
 
 /// Run a single ByzzFuzz iteration.
 pub fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInput) {
+    reject_override("Byzzfuzz");
     input.configuration = N4F0C4;
     input.partition = Partition::Connected;
     input.degraded_network = false;
