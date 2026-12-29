@@ -240,10 +240,6 @@ impl ArmGuard<'_> {
     /// so that the ring holds at most one live wait, and keeps an [`Unparker`]
     /// of the word until the wait completes or is cancelled, so that no wait
     /// stays queued at a freed word's address.
-    ///
-    /// On kernels without fix 3eff68bce255, private waits need the process's
-    /// private futex hash. [`Runner`](crate::iouring::Runner) starts the resident
-    /// storage thread before any worker can queue a wait, installing that hash.
     #[cfg(not(feature = "loom"))]
     pub fn ring_target(&self) -> RingTarget<'_> {
         assert!(
