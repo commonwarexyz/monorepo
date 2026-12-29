@@ -136,9 +136,9 @@ impl Worker {
     /// [`Worker::backlog`]). It ends sooner if the worker's next sleep or
     /// request deadline comes due in between, since only a pass fires it, and
     /// after one poll if that deadline came due between the latest pass and the
-    /// start, unless a backlog was left, which keeps its bound due. The
-    /// deadline is the cached bound at the start, which can be early, costing
-    /// an extra pass, and misses registrations made during the batch.
+    /// start, unless a backlog was left. The deadline is the cached bound at
+    /// the start, which can be early, costing an extra pass, and misses
+    /// registrations made during the batch.
     ///
     /// The batch times itself. It reads the clock at its start, after its first
     /// poll, and then where [`recheck`] places the next read from the rate of
