@@ -32,7 +32,7 @@
 //!   of the journal must then fail or replay the records it held before the
 //!   flip as its recovery may: in order, the flipped section a prefix of what
 //!   it held, and every other section unchanged ([`judge_journal_replay`]
-//!   under [`JournalFlipPolicy::AllowFlippedPrefix`]). The victim stays down
+//!   under [`VOTER_JOURNAL_FLIP_POLICY`]). The victim stays down
 //!   for the rest of the episode, and the terminal liveness gate judges the
 //!   other validators.
 //!
@@ -69,8 +69,9 @@ use commonware_consensus_fuzz_core::{
     simplex::Simplex,
     single_node_tear,
     storage_io::{
-        self, JournalFlipPolicy, RESTART_OPS, StorageFaultController, StorageIoMode, StorageIoPlan,
-        flip_closed_blob, judge_journal_readback, judge_journal_replay, read_raw_journal,
+        self, RESTART_OPS, StorageFaultController, StorageIoMode, StorageIoPlan,
+        VOTER_JOURNAL_FLIP_POLICY, flip_closed_blob, judge_journal_readback, judge_journal_replay,
+        read_raw_journal,
     },
     try_journaled_votes,
 };
@@ -653,7 +654,7 @@ impl StorageFaults {
             &held,
             section,
             read_journal(context, mv, 1).await,
-            JournalFlipPolicy::AllowFlippedPrefix,
+            VOTER_JOURNAL_FLIP_POLICY,
         )
         .unwrap_or_else(|divergence| {
             panic!(

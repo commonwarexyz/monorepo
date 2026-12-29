@@ -77,7 +77,7 @@ mod tests {
         knobs,
         liveness::LivenessOutcome,
         stack,
-        storage_io::{self, seams, seams::Summary},
+        storage_io::{self, CandidateKind, seams, seams::Summary},
     };
     use commonware_consensus::types::TermLength;
     use commonware_macros::test_group;
@@ -828,18 +828,20 @@ mod tests {
         }
     }
 
-    /// A flip confined to the victim's operation log, at the last of three
-    /// restarts of an unpruned run, on every backend: it lands in a non-final
-    /// page of [`QMDB_PAGE_SIZE`] of a closed blob of the log, the victim
-    /// restarts on it, and the run passes every check: the victim stops on
-    /// the flipped page and stays down, or runs on with records the checks of
-    /// every node accept, and the other three nodes are held to I16.
+    /// A flip confined to multi-page blobs of the victim's operation log, at
+    /// the last of three restarts of an unpruned run, on every backend: it
+    /// lands in a non-final page of [`QMDB_PAGE_SIZE`] of a closed blob of the
+    /// log, the victim restarts on it, and the run passes every check: the
+    /// victim stops on the flipped page and stays down, or runs on with
+    /// records the checks of every node accept, and the other three nodes are
+    /// held to I16.
     #[test]
     fn a_flip_in_the_operation_log_restarts_the_victim_on_every_backend() {
         let physical = storage_io::physical_page_size(QMDB_PAGE_SIZE);
         for (index, database) in DatabaseKind::ALL.into_iter().enumerate() {
             let log = operation_log(database);
             let _confined = seams::confine(log.clone());
+            let _multi_page = seams::confine_kind(storage_io::FLIP_MULTI_PAGE);
             let unpruned = StatefulDbRestartsFuzzInput {
                 prune: None,
                 ..input(database, 6, 1, 3, index as u8)
@@ -850,9 +852,48 @@ mod tests {
                 .flipped
                 .expect("the operation log has a blob of two pages");
             assert_eq!(flip.partition, log, "{database:?}");
+            assert_eq!(
+                flip.kind,
+                CandidateKind::MultiPage { physical },
+                "{database:?}: {flip:?}"
+            );
             assert_eq!(flip.len % physical, 0, "{database:?}: {flip:?}");
             assert!(
                 flip.offset < (flip.len - 1) / physical * physical,
+                "{database:?}: {flip:?}"
+            );
+            assert_eq!(summary.metadata_flip_starts, 0, "{database:?}");
+            assert!(report.measured(), "{report}");
+            assert!(
+                matches!(report.liveness, LivenessOutcome::Checked { watched: 3, .. }),
+                "{report}"
+            );
+        }
+    }
+
+    /// Runs a flip plan at the last of three restarts of an unpruned run on
+    /// every backend, with the flip confined to blobs of the kind labelled
+    /// `label`: the flip lands in such a blob, only a metadata flip marks the
+    /// victim's next start, the run passes every check, and the other three
+    /// nodes are held to I16. Returns each run's flip.
+    fn assert_confined_flips_pass(label: &'static str) -> Vec<storage_io::Flip> {
+        let _kind = seams::confine_kind(label);
+        let mut flips = Vec::new();
+        for (index, database) in DatabaseKind::ALL.into_iter().enumerate() {
+            let unpruned = StatefulDbRestartsFuzzInput {
+                prune: None,
+                ..input(database, 6, 1, 3, index as u8)
+            };
+            let (report, summary) = planned(unpruned, storage(6, 0, 2));
+            println!("{report} {summary:?}");
+            let flip = summary
+                .flipped
+                .expect("the victim holds a blob of the kind");
+            assert_eq!(flip.kind.label(), label, "{database:?}: {flip:?}");
+            assert!(flip.offset < flip.len, "{database:?}: {flip:?}");
+            assert_eq!(
+                summary.metadata_flip_starts,
+                usize::from(flip.kind == CandidateKind::Metadata),
                 "{database:?}: {flip:?}"
             );
             assert!(report.measured(), "{report}");
@@ -860,6 +901,30 @@ mod tests {
                 matches!(report.liveness, LivenessOutcome::Checked { watched: 3, .. }),
                 "{report}"
             );
+            flips.push(flip);
+        }
+        flips
+    }
+
+    /// A flip confined to copies of the victim's metadata stores, on every
+    /// backend: the store's open falls back to its other copy, the victim
+    /// restarts on it with that start marked for I13, and the run passes
+    /// every check.
+    #[test]
+    fn a_flip_in_a_metadata_copy_restarts_the_victim_on_every_backend() {
+        for flip in assert_confined_flips_pass(storage_io::FLIP_METADATA) {
+            assert_eq!(flip.kind, CandidateKind::Metadata, "{flip:?}");
+        }
+    }
+
+    /// A flip confined to the victim's blobs of one page or less, on every
+    /// backend: it lands in the blob's only page, which recovery may truncate,
+    /// and the run passes every check: a flip in the voter journal keeps the
+    /// victim down after its judged replay, and any other restarts it.
+    #[test]
+    fn a_flip_in_a_single_page_blob_passes_on_every_backend() {
+        for flip in assert_confined_flips_pass(storage_io::FLIP_SINGLE_PAGE) {
+            assert_eq!(flip.kind, CandidateKind::SinglePage, "{flip:?}");
         }
     }
 

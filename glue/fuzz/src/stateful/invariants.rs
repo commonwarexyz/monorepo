@@ -70,6 +70,12 @@ struct Records {
     max_applied: Option<Height>,
     /// Every start of this engine and every height it applied, in order.
     timeline: Vec<Event>,
+    /// One of this engine's metadata copies flipped while it was down, and
+    /// its next start has not recorded its plan yet.
+    metadata_flipped: bool,
+    /// The positions in `timeline` of the starts that followed a flip of one
+    /// of this engine's metadata copies.
+    after_metadata_flip: Vec<usize>,
     /// Every height applied so far, in order, so a subscriber that arrives
     /// after the fact still sees what it missed.
     applied: Vec<(Height, View)>,
@@ -352,11 +358,35 @@ impl EngineObservations {
     pub(super) fn note_startup(&self, startup: Startup) {
         let mut records = self.0.lock();
         records.restarting = false;
+        if std::mem::take(&mut records.metadata_flipped) {
+            let position = records.timeline.len();
+            records.after_metadata_flip.push(position);
+        }
         records.timeline.push(Event::Startup(startup));
+    }
+
+    /// Record that one bit of one of this engine's metadata copies flipped
+    /// while it is down, so its next start may recover the other copy, one
+    /// sync older, or an empty store ([`check_durability_bracket`]).
+    pub(super) fn note_metadata_flip(&self) {
+        self.0.lock().metadata_flipped = true;
     }
 
     fn timeline(&self) -> Vec<Event> {
         self.0.lock().timeline.clone()
+    }
+
+    /// The positions in [`Self::timeline`] of the starts that followed a flip
+    /// of one of this engine's metadata copies.
+    fn after_metadata_flip(&self) -> Vec<usize> {
+        self.0.lock().after_metadata_flip.clone()
+    }
+
+    /// How many of this engine's starts followed a flip of one of its
+    /// metadata copies.
+    #[cfg(test)]
+    pub(super) fn metadata_flip_starts(&self) -> usize {
+        self.0.lock().after_metadata_flip.len()
     }
 
     /// Whether any start of this engine chose peer state sync.
@@ -1166,13 +1196,29 @@ pub(super) fn check_state_sync(nodes: &[CorrectNode<'_>]) -> (usize, usize) {
 /// and holds at most the genesis sync height.
 /// Both bounds also hold the first delivery after the start: one above
 /// marshal's durable height at least, one above the in-flight height at most.
+/// A start right after a flip of one of the engine's metadata copies may
+/// recover the other copy, one sync older, or an empty store, so it is held
+/// to the upper bounds alone, and the start after it takes its lower bounds
+/// from what it recovered.
 pub(super) fn check_durability_bracket(nodes: &[CorrectNode<'_>], window: usize) {
     for (engine, observations) in nodes {
-        check_restart_bracket(*engine, &observations.timeline(), window);
+        check_restart_bracket(
+            *engine,
+            &observations.timeline(),
+            &observations.after_metadata_flip(),
+            window,
+        );
     }
 }
 
-fn check_restart_bracket(engine: usize, timeline: &[Event], window: usize) {
+/// Checks I13 over one engine's `timeline`; the starts at the positions
+/// `after_metadata_flip` are held to the upper bounds alone.
+fn check_restart_bracket(
+    engine: usize,
+    timeline: &[Event],
+    after_metadata_flip: &[usize],
+    window: usize,
+) {
     let shown = |height: Option<Height>| height.map(Height::get);
     let mut previous: Option<Startup> = None;
     let mut incarnation: BTreeSet<Height> = BTreeSet::new();
@@ -1189,8 +1235,10 @@ fn check_restart_bracket(engine: usize, timeline: &[Event], window: usize) {
                         .flatten();
                     let marshal_durable = previous.marshal_processed.max(backpressure);
                     let durable = previous.sync_height.max(marshal_durable);
+                    let rolled_back = after_metadata_flip.contains(&index);
                     assert!(
-                        startup.sync_height.max(startup.marshal_processed) >= durable,
+                        rolled_back
+                            || startup.sync_height.max(startup.marshal_processed) >= durable,
                         "I13 violated: engine{engine} started at event {index} from sync height \
                          {:?} and marshal processed height {:?}, below its durable height {:?}",
                         shown(startup.sync_height),
@@ -1198,7 +1246,7 @@ fn check_restart_bracket(engine: usize, timeline: &[Event], window: usize) {
                         shown(durable),
                     );
                     assert!(
-                        startup.marshal_processed >= marshal_durable,
+                        rolled_back || startup.marshal_processed >= marshal_durable,
                         "I13 violated: engine{engine} started at event {index} from marshal \
                          processed height {:?}, below its durable marshal height {:?}",
                         shown(startup.marshal_processed),
@@ -1237,10 +1285,10 @@ fn check_restart_bracket(engine: usize, timeline: &[Event], window: usize) {
                         );
                         Some(ceiling)
                     };
-                    first = Some((
-                        marshal_durable.map_or_else(Height::zero, Height::next),
-                        in_flight.map_or_else(Height::zero, Height::next),
-                    ));
+                    let lowest = marshal_durable
+                        .filter(|_| !rolled_back)
+                        .map_or_else(Height::zero, Height::next);
+                    first = Some((lowest, in_flight.map_or_else(Height::zero, Height::next)));
                 }
                 previous = Some(*startup);
                 incarnation.clear();
@@ -1469,9 +1517,9 @@ mod tests {
 
     #[test]
     fn durability_bracket_accepts_a_recorded_restart() {
-        check_restart_bracket(0, &bracket((Some(0), Some(4)), 5), 2);
+        check_restart_bracket(0, &bracket((Some(0), Some(4)), 5), &[], 2);
         // The backpressure floor is height 2, two below the highest delivery.
-        check_restart_bracket(0, &bracket((Some(0), Some(2)), 3), 2);
+        check_restart_bracket(0, &bracket((Some(0), Some(2)), 3), &[], 2);
     }
 
     #[test]
@@ -1480,7 +1528,7 @@ mod tests {
                                marshal processed height Some(1), below its durable height Some(2)"
     )]
     fn durability_bracket_rejects_a_height_below_backpressure() {
-        check_restart_bracket(0, &bracket((Some(0), Some(1)), 2), 2);
+        check_restart_bracket(0, &bracket((Some(0), Some(1)), 2), &[], 2);
     }
 
     /// Marshal's own durable height binds marshal alone, so a sync height at
@@ -1491,19 +1539,19 @@ mod tests {
                                Some(1), below its durable marshal height Some(2)"
     )]
     fn durability_bracket_rejects_a_marshal_height_below_the_floor() {
-        check_restart_bracket(0, &bracket((Some(2), Some(1)), 2), 2);
+        check_restart_bracket(0, &bracket((Some(2), Some(1)), 2), &[], 2);
     }
 
     #[test]
     #[should_panic(expected = "below its durable height Some(2)")]
     fn durability_bracket_rejects_a_lost_processed_height() {
-        check_restart_bracket(0, &bracket((None, None), 0), 2);
+        check_restart_bracket(0, &bracket((None, None), 0), &[], 2);
     }
 
     #[test]
     #[should_panic(expected = "above its in-flight height 4")]
     fn durability_bracket_rejects_an_unapplied_processed_height() {
-        check_restart_bracket(0, &bracket((Some(0), Some(5)), 6), 2);
+        check_restart_bracket(0, &bracket((Some(0), Some(5)), 6), &[], 2);
     }
 
     #[test]
@@ -1512,19 +1560,19 @@ mod tests {
                                [3, 5]"
     )]
     fn durability_bracket_rejects_a_first_delivery_below_the_floor() {
-        check_restart_bracket(0, &bracket((Some(0), Some(4)), 2), 2);
+        check_restart_bracket(0, &bracket((Some(0), Some(4)), 2), &[], 2);
     }
 
     #[test]
     #[should_panic(expected = "is height 6, outside [3, 5]")]
     fn durability_bracket_rejects_a_first_delivery_past_the_applied_heights() {
-        check_restart_bracket(0, &bracket((Some(0), Some(4)), 6), 2);
+        check_restart_bracket(0, &bracket((Some(0), Some(4)), 6), &[], 2);
     }
 
     #[test]
     #[should_panic(expected = "marshal processed height Some(0) but was never handed a block")]
     fn durability_bracket_rejects_processing_without_a_delivery() {
-        check_restart_bracket(0, &[start(None, None), start(None, Some(0))], 2);
+        check_restart_bracket(0, &[start(None, None), start(None, Some(0))], &[], 2);
     }
 
     /// The genesis sync height the first start records does not stand for a
@@ -1539,7 +1587,7 @@ mod tests {
             start(Some(0), Some(0)),
             handed(1),
         ];
-        check_restart_bracket(0, &timeline, 2);
+        check_restart_bracket(0, &timeline, &[], 2);
     }
 
     #[test]
@@ -1548,7 +1596,7 @@ mod tests {
                                was never handed a block"
     )]
     fn durability_bracket_rejects_a_sync_height_without_a_delivery() {
-        check_restart_bracket(0, &[start(None, None), start(Some(3), None)], 2);
+        check_restart_bracket(0, &[start(None, None), start(Some(3), None)], &[], 2);
     }
 
     /// The first start records genesis as its sync height at once, while
@@ -1566,14 +1614,14 @@ mod tests {
             handed(0),
             handed(1),
         ];
-        check_restart_bracket(0, &timeline, 2);
+        check_restart_bracket(0, &timeline, &[], 2);
         let undelivered = [
             start(None, None),
             start(Some(0), None),
             start(Some(0), None),
             handed(0),
         ];
-        check_restart_bracket(0, &undelivered, 2);
+        check_restart_bracket(0, &undelivered, &[], 2);
     }
 
     /// A completed peer sync records its height before marshal syncs the
@@ -1594,15 +1642,15 @@ mod tests {
             handed(6),
             handed(7),
         ];
-        check_restart_bracket(0, &timeline, 2);
+        check_restart_bracket(0, &timeline, &[], 2);
     }
 
     /// A sync can complete at its anchor before marshal hands that block out,
     /// and marshal may or may not have synced the floor below it.
     #[test]
     fn durability_bracket_accepts_a_sync_completed_before_any_delivery() {
-        check_restart_bracket(0, &[synced(9), start(Some(8), Some(7)), handed(8)], 2);
-        check_restart_bracket(0, &[synced(9), start(Some(8), None), handed(8)], 2);
+        check_restart_bracket(0, &[synced(9), start(Some(8), Some(7)), handed(8)], &[], 2);
+        check_restart_bracket(0, &[synced(9), start(Some(8), None), handed(8)], &[], 2);
     }
 
     /// Marshal's own durable height binds a node that peer synced too.
@@ -1617,7 +1665,7 @@ mod tests {
             handed(9),
             start(Some(8), Some(7)),
         ];
-        check_restart_bracket(0, &timeline, 2);
+        check_restart_bracket(0, &timeline, &[], 2);
     }
 
     /// Genesis is acknowledged without being applied, so after a delivery of
@@ -1630,8 +1678,13 @@ mod tests {
             start(Some(0), Some(0)),
             handed(1),
         ];
-        check_restart_bracket(0, &timeline, 2);
-        check_restart_bracket(0, &[start(None, None), start(None, None), handed(0)], 2);
+        check_restart_bracket(0, &timeline, &[], 2);
+        check_restart_bracket(
+            0,
+            &[start(None, None), start(None, None), handed(0)],
+            &[],
+            2,
+        );
     }
 
     /// A joiner whose sync completed at its anchor, with every pending block
@@ -1645,13 +1698,112 @@ mod tests {
             start(Some(8), Some(8)),
             handed(9),
         ];
-        check_restart_bracket(0, &timeline, 2);
+        check_restart_bracket(0, &timeline, &[], 2);
     }
 
     #[test]
     #[should_panic(expected = "above its in-flight height 8")]
     fn durability_bracket_rejects_a_height_past_a_covering_sync() {
-        check_restart_bracket(0, &[synced(9), handed(8), start(Some(8), Some(9))], 2);
+        check_restart_bracket(0, &[synced(9), handed(8), start(Some(8), Some(9))], &[], 2);
+    }
+
+    /// The start right after a metadata flip may recover one sync less, or
+    /// nothing, and its first delivery may start from genesis; the start
+    /// after it takes its lower bounds from what it recovered.
+    #[test]
+    fn durability_bracket_exempts_the_lower_bounds_of_a_start_after_a_metadata_flip() {
+        check_restart_bracket(0, &bracket((Some(0), Some(1)), 2), &[10], 2);
+        check_restart_bracket(0, &bracket((Some(0), None), 0), &[10], 2);
+        let mut timeline = bracket((Some(0), Some(1)), 2);
+        timeline.extend([start(Some(0), Some(1)), handed(2)]);
+        check_restart_bracket(0, &timeline, &[10], 2);
+    }
+
+    /// The exemption is the marked start's alone: the same start below the
+    /// floor fails when another start carries the mark.
+    #[test]
+    #[should_panic(
+        expected = "I13 violated: engine0 started at event 10 from sync height Some(0) and \
+                               marshal processed height Some(1), below its durable height Some(2)"
+    )]
+    fn durability_bracket_rejects_a_start_below_the_floor_when_another_start_follows_the_flip() {
+        check_restart_bracket(0, &bracket((Some(0), Some(1)), 2), &[0], 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "below its durable marshal height Some(2)")]
+    fn durability_bracket_rejects_a_low_marshal_height_when_another_start_follows_the_flip() {
+        check_restart_bracket(0, &bracket((Some(2), Some(1)), 2), &[0], 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "above its in-flight height 4")]
+    fn durability_bracket_rejects_an_unapplied_processed_height_after_a_metadata_flip() {
+        check_restart_bracket(0, &bracket((Some(0), Some(5)), 6), &[10], 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "is height 6, outside [0, 5]")]
+    fn durability_bracket_rejects_a_first_delivery_past_the_applied_heights_after_a_flip() {
+        check_restart_bracket(0, &bracket((Some(0), Some(1)), 6), &[10], 2);
+    }
+
+    /// The start after the exempt one is held to the height the exempt one
+    /// recovered.
+    #[test]
+    #[should_panic(
+        expected = "I13 violated: engine0 started at event 12 from sync height Some(0) and \
+                               marshal processed height Some(0), below its durable height Some(1)"
+    )]
+    fn durability_bracket_rejects_a_start_below_what_the_flipped_start_recovered() {
+        let mut timeline = bracket((Some(0), Some(1)), 2);
+        timeline.extend([start(Some(0), Some(0)), handed(1)]);
+        check_restart_bracket(0, &timeline, &[10], 2);
+    }
+
+    /// The records of [`bracket`] with one start more at processed height 2,
+    /// written through the engine's hooks, with a metadata flip before the
+    /// start below the floor when `flipped`.
+    fn recorded_bracket(flipped: bool) -> EngineObservations {
+        let startup = |event| match event {
+            Event::Startup(startup) => startup,
+            Event::Delivered(..) | Event::Applied(_) => unreachable!("a start"),
+        };
+        let node = EngineObservations::new();
+        for (position, event) in bracket((Some(0), Some(1)), 2).into_iter().enumerate() {
+            match event {
+                Event::Startup(_) => {
+                    if flipped && position == 10 {
+                        node.note_metadata_flip();
+                    }
+                    node.note_startup(startup(event));
+                }
+                event => node.0.lock().timeline.push(event),
+            }
+        }
+        node.note_startup(startup(start(Some(0), Some(2))));
+        node
+    }
+
+    /// A metadata flip marks the engine's next start alone, and the
+    /// end-of-run check exempts that start.
+    #[test]
+    fn a_metadata_flip_exempts_the_next_start_alone() {
+        let node = recorded_bracket(true);
+        assert_eq!(node.after_metadata_flip(), vec![10]);
+        check_durability_bracket(&[(0, &node)], 2);
+    }
+
+    /// The same records without the flip fail I13.
+    #[test]
+    #[should_panic(
+        expected = "I13 violated: engine0 started at event 10 from sync height Some(0) and \
+                               marshal processed height Some(1), below its durable height Some(2)"
+    )]
+    fn a_start_below_the_floor_without_a_metadata_flip_fails() {
+        let node = recorded_bracket(false);
+        assert!(node.after_metadata_flip().is_empty());
+        check_durability_bracket(&[(0, &node)], 2);
     }
 
     #[test]
