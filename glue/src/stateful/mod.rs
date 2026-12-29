@@ -140,7 +140,8 @@
 //!
 //! State sync, storage and metadata failures are fatal, as is a missing block during local
 //! recovery. If floor resolution or database sync is interrupted, the actor stops with the plan
-//! still in progress. Interrupted mutations leave the affected blocks unacknowledged.
+//! still in progress. An interruption during a mutation or application hook leaves the affected
+//! block unacknowledged.
 //! See [database failures](db#failures).
 //!
 //! # Compatibility
@@ -185,9 +186,12 @@ fn storage_error<E: StorageError>(operation: impl Display) -> impl FnOnce(E) -> 
 
 /// Why an [`Application`] call failed to execute a block.
 ///
-/// [`Closed`](Self::Closed) interrupts finalized reconstruction. Every other reconstruction error
-/// is fatal, even during shutdown. The table covers [`process`](Application::process) on
-/// candidates and [`prepare`](Application::prepare) or [`propose`](Application::propose) on proposals.
+/// During finalized reconstruction, [`capture`](Application::capture) and
+/// [`finalized`](Application::finalized), [`Closed`](Self::Closed) stops the actor without
+/// acknowledging the block. Every other error is fatal, even during shutdown.
+///
+/// The table covers [`process`](Application::process) on candidates and
+/// [`prepare`](Application::prepare) or [`propose`](Application::propose) on proposals.
 ///
 /// | Error | Candidate | Proposal |
 /// | --- | --- | --- |
@@ -216,6 +220,12 @@ pub enum ExecutionError {
     /// Any other storage failure.
     #[error("storage failure: {0}")]
     Fatal(#[source] BoxedError),
+}
+
+impl StorageError for ExecutionError {
+    fn is_closed_or_aborted(&self) -> bool {
+        matches!(self, Self::Closed)
+    }
 }
 
 impl From<db::Closed> for ExecutionError {
@@ -466,16 +476,16 @@ pub trait Application<E>: Clone + Send + 'static {
     /// Active requests and builds can still progress. Keep capture short and spawn expensive work
     /// from `finalized`.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Implementations should panic if capturing pre-apply state fails.
+    /// Return [`ExecutionError::Closed`] to stop before applying the block. Any other error is fatal.
     fn capture(
         &mut self,
         context: (E, Self::Context),
         block: &Self::Block,
         batches: &<Self::Databases as DatabaseSet<E>>::Merkleized,
         readers: <Self::Databases as DatabaseSet<E>>::Readers,
-    ) -> impl Future<Output = Self::Captured> + Send;
+    ) -> impl Future<Output = Result<Self::Captured, ExecutionError>> + Send;
 
     /// Observes a finalized block after its state is applied.
     ///
@@ -493,14 +503,15 @@ pub trait Application<E>: Clone + Send + 'static {
     /// Capture, application, and this hook may repeat after a crash until both the block's state
     /// and marshal's processed position are durable.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Implementations should panic if observing finalized state fails.
+    /// Return [`ExecutionError::Closed`] to stop without acknowledging the applied block.
+    /// Any other error is fatal.
     fn finalized(
         &mut self,
         context: (E, Self::Context),
         block: &Self::Block,
         captured: Self::Captured,
         readers: <Self::Databases as DatabaseSet<E>>::Readers,
-    ) -> impl Future<Output = ()> + Send;
+    ) -> impl Future<Output = Result<(), ExecutionError>> + Send;
 }

@@ -532,7 +532,8 @@ impl<L: Layout> Application<Ctx> for ServingApp<L> {
         _block: &Self::Block,
         _batches: &<Self::Databases as DatabaseSet<Ctx>>::Merkleized,
         _readers: <Self::Databases as DatabaseSet<Ctx>>::Readers,
-    ) {
+    ) -> Result<Self::Captured, ExecutionError> {
+        Ok(())
     }
 
     async fn finalized(
@@ -541,7 +542,8 @@ impl<L: Layout> Application<Ctx> for ServingApp<L> {
         _block: &Self::Block,
         _captured: Self::Captured,
         _readers: <Self::Databases as DatabaseSet<Ctx>>::Readers,
-    ) {
+    ) -> Result<(), ExecutionError> {
+        Ok(())
     }
 
     fn sync_targets(block: &Self::Block) -> <Self::Databases as DatabaseSet<Ctx>>::SyncTargets {

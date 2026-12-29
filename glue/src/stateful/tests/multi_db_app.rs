@@ -404,7 +404,8 @@ impl<E: Spawner + StorageContext> Application<E> for App {
         _block: &Self::Block,
         _batches: &<Self::Databases as DatabaseSet<E>>::Merkleized,
         _readers: <Self::Databases as DatabaseSet<E>>::Readers,
-    ) {
+    ) -> Result<Self::Captured, ExecutionError> {
+        Ok(())
     }
 
     async fn finalized(
@@ -413,8 +414,9 @@ impl<E: Spawner + StorageContext> Application<E> for App {
         block: &Self::Block,
         _captured: Self::Captured,
         _readers: <Self::Databases as DatabaseSet<E>>::Readers,
-    ) {
+    ) -> Result<(), ExecutionError> {
         self.handoff.finalized(block.height);
+        Ok(())
     }
 
     fn sync_targets(block: &Self::Block) -> <Self::Databases as DatabaseSet<E>>::SyncTargets {

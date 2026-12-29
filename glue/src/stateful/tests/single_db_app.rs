@@ -307,7 +307,8 @@ where
         _block: &Self::Block,
         _batches: &<Self::Databases as DatabaseSet<E>>::Merkleized,
         _readers: <Self::Databases as DatabaseSet<E>>::Readers,
-    ) {
+    ) -> Result<Self::Captured, ExecutionError> {
+        Ok(())
     }
 
     async fn finalized(
@@ -316,13 +317,14 @@ where
         block: &Self::Block,
         _captured: Self::Captured,
         readers: <Self::Databases as DatabaseSet<E>>::Readers,
-    ) {
+    ) -> Result<(), ExecutionError> {
         self.handoff.finalized(block.height);
         if let Some(observations) = &self.observations {
-            let applied = readers.read().await.unwrap().sync_target();
+            let applied = readers.read().await?.sync_target();
             assert_eq!(applied, <Self as Application<E>>::sync_targets(block));
             observations.lock().applied.insert(block.height);
         }
+        Ok(())
     }
 
     fn sync_targets(block: &Self::Block) -> <Self::Databases as DatabaseSet<E>>::SyncTargets {

@@ -428,8 +428,8 @@ mod tests {
         tests::{
             fixtures::{self, MarshalFixture},
             mocks::{
-                DbCall, FlushControl, TestApp, TestBlock, TestDb, TestScheme, TestVariant, anchor,
-                digested,
+                AppCall, DbCall, FlushControl, TestApp, TestBlock, TestDb, TestScheme, TestVariant,
+                anchor, digested,
             },
         },
     };
@@ -880,13 +880,15 @@ mod tests {
     }
 
     enum HandoffStop {
-        Read,
+        Read(AppCall),
         Database(DbCall),
         Flush,
     }
 
     #[rstest::rstest]
-    #[case::read(HandoffStop::Read)]
+    #[case::read(HandoffStop::Read(AppCall::Process))]
+    #[case::capture(HandoffStop::Read(AppCall::Capture))]
+    #[case::finalized(HandoffStop::Read(AppCall::Finalized))]
     #[case::snapshot(HandoffStop::Database(DbCall::Snapshot))]
     #[case::apply(HandoffStop::Database(DbCall::Apply))]
     #[case::finalize(HandoffStop::Database(DbCall::Finalize))]
@@ -896,9 +898,9 @@ mod tests {
             // Interrupt one step from snapshot capture through the durability wait.
             let mut harness = TestHarness::new(context.child("harness")).await;
             let database = match stop {
-                HandoffStop::Read => {
+                HandoffStop::Read(call) => {
                     harness.syncing.application =
-                        TestApp::default().with_process_hook(|| Err(ExecutionError::Closed));
+                        TestApp::default().with_hook(call, || Err(ExecutionError::Closed));
                     TestDb::default()
                 }
                 HandoffStop::Database(call) => {

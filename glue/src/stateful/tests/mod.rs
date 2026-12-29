@@ -1219,7 +1219,7 @@ impl Application<deterministic::Context> for GatedMultiApp {
         block: &Self::Block,
         batches: &<Self::Databases as DatabaseSet<deterministic::Context>>::Merkleized,
         readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
-    ) -> Self::Captured {
+    ) -> Result<Self::Captured, ExecutionError> {
         <MultiApp as Application<deterministic::Context>>::capture(
             &mut self.inner,
             context,
@@ -1236,7 +1236,7 @@ impl Application<deterministic::Context> for GatedMultiApp {
         block: &Self::Block,
         captured: Self::Captured,
         readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
-    ) {
+    ) -> Result<(), ExecutionError> {
         <MultiApp as Application<deterministic::Context>>::finalized(
             &mut self.inner,
             context,
@@ -1244,12 +1244,13 @@ impl Application<deterministic::Context> for GatedMultiApp {
             captured,
             readers,
         )
-        .await;
+        .await?;
         let gate = self.finalize_gate.lock().take();
         if let Some(mut gate) = gate {
             let _ = gate.started.send(());
             let _ = (&mut gate.release).await;
         }
+        Ok(())
     }
 
     fn sync_targets(
@@ -2309,7 +2310,7 @@ impl Application<deterministic::Context> for GatedSingleApp {
         block: &Self::Block,
         batches: &<Self::Databases as DatabaseSet<deterministic::Context>>::Merkleized,
         readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
-    ) -> Self::Captured {
+    ) -> Result<Self::Captured, ExecutionError> {
         <App as Application<deterministic::Context>>::capture(
             &mut self.inner,
             context,
@@ -2326,7 +2327,7 @@ impl Application<deterministic::Context> for GatedSingleApp {
         block: &Self::Block,
         captured: Self::Captured,
         readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
-    ) {
+    ) -> Result<(), ExecutionError> {
         <App as Application<deterministic::Context>>::finalized(
             &mut self.inner,
             context,
@@ -2334,7 +2335,7 @@ impl Application<deterministic::Context> for GatedSingleApp {
             captured,
             readers,
         )
-        .await;
+        .await
     }
 
     fn sync_targets(

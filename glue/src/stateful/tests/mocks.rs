@@ -454,6 +454,14 @@ impl Drop for BuildCleanup {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppCall {
+    Propose,
+    Process,
+    Capture,
+    Finalized,
+}
+
 type ExecutionHook = Arc<dyn Fn() -> Result<(), ExecutionError> + Send + Sync>;
 
 #[derive(Clone)]
@@ -462,8 +470,7 @@ pub(crate) struct TestApp {
     finalization_hooks: Option<Arc<AtomicUsize>>,
     handoff: Handoff<()>,
     proposal: Option<TestBlock>,
-    build_hook: Option<ExecutionHook>,
-    process_hook: Option<ExecutionHook>,
+    hook: Option<(AppCall, ExecutionHook)>,
 }
 
 impl Default for TestApp {
@@ -473,8 +480,7 @@ impl Default for TestApp {
             finalization_hooks: None,
             handoff: Handoff::Wait,
             proposal: None,
-            build_hook: None,
-            process_hook: None,
+            hook: None,
         }
     }
 }
@@ -510,22 +516,23 @@ impl TestApp {
         self
     }
 
-    /// Makes `propose` call `hook` first, without yielding, on whichever thread polls it.
-    pub(crate) fn with_build_hook(
+    /// Runs the hook in the poll that returns the selected application result.
+    pub(crate) fn with_hook(
         mut self,
+        call: AppCall,
         hook: impl Fn() -> Result<(), ExecutionError> + Send + Sync + 'static,
     ) -> Self {
-        self.build_hook = Some(Arc::new(hook));
+        self.hook = Some((call, Arc::new(hook)));
         self
     }
 
-    /// Runs the hook inside the poll that returns the processing result.
-    pub(crate) fn with_process_hook(
-        mut self,
-        hook: impl Fn() -> Result<(), ExecutionError> + Send + Sync + 'static,
-    ) -> Self {
-        self.process_hook = Some(Arc::new(hook));
-        self
+    fn check(&self, call: AppCall) -> Result<(), ExecutionError> {
+        if let Some((target, hook)) = &self.hook
+            && *target == call
+        {
+            hook()?;
+        }
+        Ok(())
     }
 }
 
@@ -571,9 +578,7 @@ impl<E: Send + Sync> Application<E> for TestApp {
         _input: Input<Self::Input, Self::Provider>,
     ) -> Result<Option<Proposed<Self, E>>, ExecutionError> {
         self.cleanup.called = true;
-        if let Some(hook) = &self.build_hook {
-            hook()?;
-        }
+        self.check(AppCall::Propose)?;
         Ok(self.proposal.clone().map(|block| Proposed {
             block,
             merkleized: TestMerkleized,
@@ -588,9 +593,7 @@ impl<E: Send + Sync> Application<E> for TestApp {
         _batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         finality: Finality,
     ) -> Result<Option<<Self::Databases as DatabaseSet<E>>::Merkleized>, ExecutionError> {
-        if let Some(hook) = &self.process_hook {
-            hook()?;
-        }
+        self.check(AppCall::Process)?;
         Ok(match finality {
             Finality::Candidate => None,
             Finality::Finalized => Some(TestMerkleized),
@@ -603,10 +606,12 @@ impl<E: Send + Sync> Application<E> for TestApp {
         _block: &Self::Block,
         _batches: &<Self::Databases as DatabaseSet<E>>::Merkleized,
         _readers: <Self::Databases as DatabaseSet<E>>::Readers,
-    ) {
+    ) -> Result<Self::Captured, ExecutionError> {
+        self.check(AppCall::Capture)?;
         if let Some(hooks) = &self.finalization_hooks {
             hooks.fetch_add(1, Ordering::SeqCst);
         }
+        Ok(())
     }
 
     async fn finalized(
@@ -615,10 +620,12 @@ impl<E: Send + Sync> Application<E> for TestApp {
         _block: &Self::Block,
         _captured: Self::Captured,
         _readers: <Self::Databases as DatabaseSet<E>>::Readers,
-    ) {
+    ) -> Result<(), ExecutionError> {
+        self.check(AppCall::Finalized)?;
         if let Some(hooks) = &self.finalization_hooks {
             hooks.fetch_add(1, Ordering::SeqCst);
         }
+        Ok(())
     }
 }
 

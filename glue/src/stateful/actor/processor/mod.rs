@@ -22,6 +22,7 @@ use crate::stateful::{
     Application, ExecutionError, Finality, Proposed, PruneConfig,
     actor::{BlockDigest, SyncTargets, core::Proposal, metrics::Metrics as StatefulMetrics},
     db::{Anchor, Barrier, Closed, DatabaseSet, Publisher, SnapshotsOf},
+    storage_error,
 };
 use commonware_consensus::{
     Block, CertifiableBlock, Handoff, Heightable, Roundable,
@@ -663,7 +664,8 @@ where
     /// the block.
     ///
     /// Panics if `block` does not have the next height and the branch anchor as its parent, or if
-    /// an uncached block fails to process or match its commitments.
+    /// an uncached block fails to process or match its commitments. A hook error other than
+    /// [`ExecutionError::Closed`] is fatal.
     #[boxed]
     pub(super) async fn finalize<P>(
         &mut self,
@@ -745,7 +747,7 @@ where
                 [block.clone()],
                 block_context.round(),
             );
-            match self
+            let batch = self
                 .app
                 .process(
                     (context.child("finalize_reconstruct"), block_context),
@@ -754,16 +756,14 @@ where
                     Finality::Finalized,
                 )
                 .await
-            {
-                Ok(Some(batch)) if A::Databases::matches_sync_targets(&batch, &sync_targets) => {
-                    self.execution.prefetch_floors(&batch);
-                    batch
-                }
-                Ok(Some(_)) => panic!("finalize reconstruction must match block commitments"),
-                Ok(None) => panic!("finalize reconstruction must process the block"),
-                Err(ExecutionError::Closed) => return Err(Closed),
-                Err(err) => panic!("finalize reconstruction failed: {err}"),
-            }
+                .map_err(storage_error("finalize reconstruction failed"))?
+                .expect("finalize reconstruction must process the block");
+            assert!(
+                A::Databases::matches_sync_targets(&batch, &sync_targets),
+                "finalize reconstruction must match block commitments"
+            );
+            self.execution.prefetch_floors(&batch);
+            batch
         };
 
         self.execution.seal(finalized, block.parent(), &batch);
@@ -775,7 +775,8 @@ where
                 &batch,
                 self.execution.readers.clone(),
             )
-            .await;
+            .await
+            .map_err(storage_error("capture failed"))?;
 
         // A build can fail during reconstruction or capture. Check before any member mutates.
         self.build_failure.check();
@@ -795,7 +796,8 @@ where
                 captured,
                 self.execution.readers.clone(),
             )
-            .await;
+            .await
+            .map_err(storage_error("finalized hook failed"))?;
 
         let prune = self
             .pruning
@@ -1962,36 +1964,32 @@ mod tests {
             block: &Self::Block,
             batches: &TestMerkleized,
             readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
-        ) -> Self::Captured {
+        ) -> Result<Self::Captured, ExecutionError> {
             if let Some(probe) = &self.capture_probe {
                 probe.call(block.digest()).await;
             }
             let prior_counter = readers
                 .read()
-                .await
-                .unwrap()
+                .await?
                 .get(&counter_key())
-                .await
-                .expect("database read should succeed")
+                .await?
                 .map(|value| digest_to_u64(&value));
             let pending = batches.new_batch();
             let batch_counter = pending
                 .get(&counter_key())
-                .await
-                .expect("batch read should succeed")
+                .await?
                 .map(|value| digest_to_u64(&value))
                 .expect("winning batch should contain a counter");
             let batch_view = pending
                 .get(&height_key(block.height()))
-                .await
-                .expect("batch read should succeed")
+                .await?
                 .map(|value| digest_to_u64(&value))
                 .expect("winning batch should contain its view");
-            Captured {
+            Ok(Captured {
                 prior_counter,
                 batch_counter,
                 batch_view,
-            }
+            })
         }
 
         async fn finalized(
@@ -2000,24 +1998,22 @@ mod tests {
             block: &Self::Block,
             captured: Self::Captured,
             readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
-        ) {
+        ) -> Result<(), ExecutionError> {
             if let Some(probe) = &self.finalized_probe {
                 probe.call(block.digest()).await;
             }
             let Some(observer) = &self.finalized_observer else {
-                return;
+                return Ok(());
             };
-            let db = readers.read().await.unwrap();
+            let db = readers.read().await?;
             let post_view = db
                 .get(&height_key(block.height()))
-                .await
-                .expect("database read should succeed")
+                .await?
                 .map(|value| digest_to_u64(&value))
                 .expect("finalized view should be reflected in the database set");
             let post_counter = db
                 .get(&counter_key())
-                .await
-                .expect("database read should succeed")
+                .await?
                 .map(|value| digest_to_u64(&value))
                 .expect("finalized counter should be reflected in the database set");
             drop(db);
@@ -2027,6 +2023,7 @@ mod tests {
                 post_view,
             };
             observer.lock().push(observation);
+            Ok(())
         }
 
         fn sync_targets(
