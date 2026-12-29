@@ -1214,8 +1214,11 @@ impl Runner {
         create: impl FnOnce() -> Fut,
     ) -> (Fut::Output, Checkpoint) {
         guard::run(|| {
-            let mut root: LocalBoxFuture<'_, _> = Box::pin(create());
+            // The factory can spawn tasks. Abort before unwinding drops the
+            // executor and runs their destructors.
+            let mut root: LocalBoxFuture<'_, _> = Box::pin(guard::run(create));
             executor.register_task(Label::root(), host, Mode::Root);
+
             // Abort a failed start before dropping its root. A world can instead
             // revoke its hosts, tear down under the guard and fail the calling test.
             let result = guard::run(|| match Self::drive(&executor, root.as_mut()) {
@@ -1245,7 +1248,8 @@ impl Runner {
         // Drop the completed root before any children that may depend on its resources.
         // Multi-host runs first revoke the hosts and wake their shutdown waiters.
         let cancel = || {
-            drop(root);
+            // A failed destructor must not unwind through the root's output.
+            guard::run(|| drop(root));
             executor.retiring.store(true, Ordering::Release);
             let alarms = take(&mut *executor.sleeping.lock());
             drop(alarms);
@@ -1290,17 +1294,15 @@ impl Runner {
         executor: Arc<Executor>,
         network: NetworkCheckpoint,
     ) -> Result<Checkpoint, &'static str> {
-        // A worker claimed before retirement must have finished by the end of cancellation.
+        // A worker that claimed a crash before retirement owns the host's
+        // image. It must publish that image by the end of cancellation.
         let hosts = take(&mut *executor.hosts.lock())
             .into_iter()
-            .map(|(ip, slot)| {
-                let cp = match slot {
-                    HostSlot::Crashed(cp) | HostSlot::Dormant(cp) => cp,
-                    HostSlot::Running(_) => unreachable!("all running hosts were frozen"),
-                };
-                (ip, cp)
+            .map(|(ip, slot)| match slot {
+                HostSlot::Crashed(cp) | HostSlot::Dormant(cp) => Ok((ip, cp)),
+                HostSlot::Running(_) => Err("host crash still in progress at checkpoint"),
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
 
         // A context or controller cannot escape the run.
         if Arc::weak_count(&executor) != 0 {
@@ -5881,6 +5883,40 @@ mod tests {
             assert!(matches!(victim.stopped().now_or_never(), Some(Err(_))));
         });
         assert!(closed.try_recv().unwrap());
+    }
+
+    /// A worker still publishing a crash image prevents checkpointing, but
+    /// the World must report that failure to the test harness.
+    #[test]
+    fn test_checkpoint_during_worker_crash_fails_the_test() {
+        std::thread::scope(|scope| {
+            let (entered, entering) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let pause = Pause {
+                entered,
+                release: released,
+            };
+
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                Runner::default().orchestrate(|world| async move {
+                    let host = world.host(Ipv4Addr::LOCALHOST.into());
+                    let _task = host.context().spawn(move |_| async move {
+                        let _pause = pause;
+                        pending::<()>().await;
+                    });
+
+                    // Return while the worker is destroying the task.
+                    scope.spawn(move || host.crash());
+                    entering.recv().unwrap();
+                });
+            }));
+
+            release.send(()).unwrap();
+            assert_eq!(
+                crate::utils::extract_panic_message(&*result.unwrap_err()),
+                "host crash still in progress at checkpoint"
+            );
+        });
     }
 
     #[rstest::rstest]

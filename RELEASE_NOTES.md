@@ -10,6 +10,10 @@ matches on `Error::Exited`. Return a `Result` for recoverable errors. In unwind
 builds, use `deterministic::Runner::test` for expected poll panics or
 `World::expect_panic` to simulate a host crash and continue the test.
 
+Deterministic `start` and `start_and_recover` also abort on a stall, a timeout,
+or a context that outlives the run. Move `#[should_panic]` tests for these
+failures to `Runner::test` or `Runner::orchestrate` in unwind builds.
+
 The workspace release profile sets `panic = "abort"`. Applications that depend
 on Commonware choose their own profile. Catching a panic inside a task requires
 unwinding. Check platform support before starting io_uring if you need a

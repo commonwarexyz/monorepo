@@ -17,7 +17,7 @@
 use super::{Executor, Host, HostSlot, HostState, Label, World};
 use crate::{
     Handle,
-    utils::{MetricHandle, abort::Aborted, handle::TaskGuard, supervision::Tree},
+    utils::{MetricHandle, abort::Aborted, guard, handle::TaskGuard, supervision::Tree},
 };
 use commonware_utils::channel::oneshot;
 use futures::FutureExt as _;
@@ -253,9 +253,9 @@ where
         // in place so the executor can revoke the host first.
         let result = std::task::ready!(future.poll(cx)).ok().transpose()?;
 
-        // On success or cancellation, release the future's resources before
-        // the caller can observe completion.
-        this.future.set(None);
+        // Destroy the future before delivering its output. If destruction
+        // panics, abort before unwinding can drop that output.
+        guard::run(|| this.future.set(None));
         if let Some(output) = result {
             let _ = this.sender.take().unwrap().send(output);
         }
@@ -370,7 +370,12 @@ mod tests {
     #[test]
     #[should_panic(expected = "controller failed")]
     fn controller_panics_fail_the_test() {
-        Runner::default().orchestrate(|_| async { panic!("controller failed") });
+        Runner::default().orchestrate(|world| async move {
+            // An unmet expectation must not hide the controller's panic.
+            let host = world.host(Ipv4Addr::LOCALHOST.into());
+            let _watch = world.expect_panic(&host, "missing");
+            panic!("controller failed");
+        });
     }
 
     #[test]

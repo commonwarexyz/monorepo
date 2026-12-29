@@ -153,6 +153,35 @@ mod tests {
         }
     }
 
+    // Stand in for a sibling or undelivered output whose destructor could
+    // block the failing thread before it reaches the abort guard.
+    struct ExitOnUnwind;
+
+    impl Drop for ExitOnUnwind {
+        fn drop(&mut self) {
+            if thread::panicking() {
+                std::process::exit(86);
+            }
+        }
+    }
+
+    fn failing_factory(ctx: impl Spawner) -> Ready<()> {
+        let sibling = ExitOnUnwind;
+        drop(ctx.child("sibling").spawn(move |_| async move {
+            let _sibling = sibling;
+            pending::<()>().await;
+        }));
+        panic!("escaped root factory")
+    }
+
+    fn failing_destructor() -> impl Future<Output = ExitOnUnwind> {
+        let guard = FailOnDrop;
+        poll_fn(move |_| {
+            let _ = &guard;
+            Poll::Ready(ExitOnUnwind)
+        })
+    }
+
     fn placed<C: Spawner>(context: C, execution: Execution) -> C {
         let child = context.child("child");
         match execution {
@@ -220,7 +249,7 @@ mod tests {
         R::Context: Spawner + Clock,
     {
         assert_aborts("root_factory", "escaped root factory", || {
-            R::default().start(|_| -> Ready<()> { panic!("escaped root factory") });
+            R::default().start(failing_factory);
         });
         assert_aborts("root_poll", "escaped root poll", || {
             R::default().start(|_| async { panic!("escaped root poll") });
@@ -229,13 +258,7 @@ mod tests {
             R::default().start(|_| FailedPoll);
         });
         assert_aborts("root_drop", "escaped destructor panic", || {
-            R::default().start(|_| {
-                let guard = FailOnDrop;
-                poll_fn(move |_| {
-                    let _ = &guard;
-                    Poll::Ready(())
-                })
-            });
+            R::default().start(|_| failing_destructor());
         });
         for execution in PLACEMENTS {
             let run = |case: &str, marker: &str, f: fn(R::Context)| {
@@ -268,13 +291,7 @@ mod tests {
                 drop(child.spawn(|_| async { panic!("escaped detached poll") }));
             });
             run("ready", "escaped destructor panic", |child| {
-                drop(child.spawn(|_| {
-                    let guard = FailOnDrop;
-                    poll_fn(move |_| {
-                        let _ = &guard;
-                        Poll::Ready(())
-                    })
-                }));
+                drop(child.spawn(|_| failing_destructor()));
             });
 
             for case in ["cancel", "shutdown", "output"] {
@@ -390,9 +407,13 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn world_aborts_outside_user_polls() {
-        assert_aborts("controller", "escaped controller factory", || {
-            deterministic::Runner::default()
-                .test(|_| -> Ready<()> { panic!("escaped controller factory") });
+        assert_aborts("controller", "escaped root factory", || {
+            deterministic::Runner::default().test(failing_factory);
+        });
+        assert_aborts("ready", "escaped destructor panic", || {
+            deterministic::Runner::default().test(|ctx| async move {
+                let _ = ctx.child("worker").spawn(|_| failing_destructor()).await;
+            });
         });
         assert_aborts("factory", "escaped child factory", || {
             deterministic::Runner::default().test(|ctx| async move {
@@ -422,17 +443,6 @@ mod tests {
             });
         });
         assert_aborts("shutdown", "escaped destructor panic", || {
-            // If the first panic unwinds through the sweep, dropping the rest
-            // of the task table can block before the outer guard gets control.
-            struct Sibling;
-            impl Drop for Sibling {
-                fn drop(&mut self) {
-                    if thread::panicking() {
-                        std::process::exit(86);
-                    }
-                }
-            }
-
             deterministic::Runner::default().test(|ctx| async move {
                 let (started, live) = oneshot::channel();
                 drop(ctx.child("worker").spawn(move |_| async move {
@@ -441,7 +451,9 @@ mod tests {
                     pending::<()>().await;
                 }));
                 live.await.unwrap();
-                let sibling = Sibling;
+
+                // The first destructor must abort before the sweep drops the rest.
+                let sibling = ExitOnUnwind;
                 drop(ctx.child("sibling").spawn(move |_| async move {
                     let _sibling = sibling;
                     pending::<()>().await;
@@ -453,6 +465,13 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn unpolled_task_drop_aborts() {
+        assert_aborts("discarded_job", "escaped destructor panic", || {
+            let guard = FailOnDrop;
+            drop(super::job(move || {
+                let _guard = guard;
+                std::process::exit(86);
+            }));
+        });
         assert_aborts("tokio_queued", "escaped destructor panic", || {
             queued_drop(tokio::Runner::new(
                 tokio::Config::new().with_max_blocking_threads(std::num::NonZeroUsize::MIN),
