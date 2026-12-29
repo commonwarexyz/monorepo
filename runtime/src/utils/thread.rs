@@ -1,12 +1,12 @@
 //! Helpers for the threads a runtime creates: their stack size and the hook
 //! they run as they start.
 
+use super::guard;
 use commonware_macros::stability;
 use std::{
     env,
     mem::ManuallyDrop,
-    panic::{RefUnwindSafe, catch_unwind},
-    process,
+    panic::RefUnwindSafe,
     sync::{Arc, OnceLock},
     thread,
 };
@@ -117,15 +117,10 @@ impl ThreadStartHook {
         Self(Some(Arc::new(hook)))
     }
 
-    /// Runs the hook, if one is set, on the calling thread, which has just
-    /// started.
-    ///
-    /// Aborts the process if the hook panics.
+    /// Run the hook before the thread starts work. Abort if a panic escapes it.
     pub(crate) fn run(&self) {
-        if let Some(hook) = &self.0
-            && catch_unwind(|| hook()).is_err()
-        {
-            process::abort();
+        if let Some(hook) = &self.0 {
+            guard::run(hook.as_ref());
         }
     }
 }
@@ -143,37 +138,4 @@ where
         .stack_size(stack_size)
         .spawn(move || ManuallyDrop::into_inner(task)())
         .expect("failed to spawn thread")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{os::unix::process::ExitStatusExt as _, process::Command};
-
-    /// A panicking thread start hook aborts the process. The abort needs a
-    /// process of its own, so the test runs itself again as a child process.
-    #[test]
-    fn test_thread_start_hook_panic_aborts() {
-        const CHILD: &str = "COMMONWARE_RUNTIME_THREAD_START_HOOK_PANIC";
-
-        // In the child process, catch any unwind, so without an abort the child
-        // passes.
-        if env::var_os(CHILD).is_some() {
-            let hook = ThreadStartHook::new(|| panic!("hook failed"));
-            let _ = catch_unwind(|| hook.run());
-            return;
-        }
-
-        // Test names omit the crate from the module path.
-        let (_, module) = module_path!().split_once("::").unwrap();
-        let name = format!("{module}::test_thread_start_hook_panic_aborts");
-        let output = Command::new(env::current_exe().unwrap())
-            .args([name.as_str(), "--exact", "--nocapture"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{stderr}");
-        assert!(stderr.contains("hook failed"), "{stderr}");
-    }
 }

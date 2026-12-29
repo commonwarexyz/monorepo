@@ -1556,7 +1556,7 @@ mod tests {
             Runner::new(config).start(|_| std::future::pending::<()>());
         });
 
-        // A failed hook must abort before unwinding can destroy the unpolled task.
+        // Abort before dropping either the panic payload or the unpolled task.
         commonware_invariants::assert_aborts("dedicated_start", "dedicated start failed", || {
             struct ExitOnDrop;
             impl Drop for ExitOnDrop {
@@ -1568,7 +1568,8 @@ mod tests {
             let config = Config::new().with_thread_start_hook(|| {
                 // The dedicated thread is unnamed. Tokio names its workers.
                 if std::thread::current().name().is_none() {
-                    panic!("dedicated start failed");
+                    eprintln!("dedicated start failed");
+                    std::panic::panic_any(ExitOnDrop);
                 }
             });
             Runner::new(config).start(|ctx| async move {
