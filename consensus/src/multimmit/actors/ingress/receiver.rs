@@ -2,7 +2,6 @@
 
 use super::lanes::{Group, LaneId};
 use crate::multimmit::{
-    actors::util::offload,
     scheme::Scheme,
     types::{Artifact, CodecConfig},
     wire::{CertificateMessage, ConsensusMessage, DataMessage, Envelope, EnvelopeConfig, Plane},
@@ -16,7 +15,6 @@ use commonware_runtime::{Clock, IoBuf};
 use commonware_utils::futures::Pool;
 use futures::FutureExt as _;
 use std::{ops::ControlFlow, time::SystemTime};
-use tracing::Span;
 
 /// Why one received frame was dropped before reaching a lane.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -41,8 +39,6 @@ pub(super) enum IngressOutcome<P, S: Scheme, D: Digest> {
     },
     /// A frame dropped before reaching a lane.
     Invalid { reason: InvalidIngress },
-    /// The decode worker panicked.
-    Panicked,
 }
 
 /// Decode-and-identify jobs of one plane, completed in any order.
@@ -117,11 +113,10 @@ impl<E: Clock, R: Receiver, H: Hasher, S: Scheme, St: Strategy> IngressReceiver<
                 let plane = self.plane;
                 let strategy = self.strategy.clone();
                 self.jobs.push(async move {
-                    let (_, outcome) = offload(strategy, weight, Span::none(), move |_| {
+                    strategy.spawn(weight, move |_| {
                         prepare::<H, S, _>(plane, peer, bytes, &config, received_at)
                     })
-                    .await;
-                    outcome.unwrap_or(IngressOutcome::Panicked)
+                    .await
                 });
                 ControlFlow::Continue(())
             },

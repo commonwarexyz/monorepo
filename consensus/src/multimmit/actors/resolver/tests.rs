@@ -29,7 +29,7 @@ use commonware_codec::{
 use commonware_cryptography::{
     Hasher as _, Sha256, ed25519::PublicKey as Ed25519PublicKey, sha256::Digest,
 };
-use commonware_macros::select;
+use commonware_macros::{select, test_traced};
 use commonware_p2p::{CheckedSender, LimitedSender, Receiver as _, Recipients, Sender as _};
 use commonware_parallel::{Rayon, Sequential, Strategy, mocks, rayon::ThreadPoolBuilder};
 use commonware_runtime::{
@@ -97,31 +97,6 @@ impl CodecGate {
 
 fn committee() -> Committee<FnDsa> {
     Committee::builder(7, 6).build()
-}
-
-/// Answers a resolver request for `requested` with `proof`, checking the request.
-fn resolver_response(
-    request: impl AsRef<[u8]>,
-    requested: View,
-    proof: ViewProof<FnDsa, Digest>,
-) -> Bytes {
-    let mut request = Copying(request.as_ref());
-    let id = u64::read(&mut request).expect("a resolver request must carry an id");
-    assert_eq!(
-        u8::read(&mut request).expect("a resolver request must carry a tag"),
-        0
-    );
-    assert_eq!(
-        ResolverKey::read(&mut request).expect("a resolver request must carry a key"),
-        ResolverKey::View(requested)
-    );
-    assert!(request.0.is_empty());
-
-    let mut response = BytesMut::new();
-    id.write(&mut response);
-    1u8.write(&mut response);
-    proof.encode().write(&mut response);
-    response.freeze()
 }
 
 /// Records the priority of every message the wrapped sender sends.
@@ -317,7 +292,9 @@ fn state_prunes_exact_exits_but_keeps_floor() {
     assert!(state.proof(View::new(3)).is_none());
 }
 
-#[test]
+// Another test can reach the resolver's span first on an untraced thread.
+// Initialize tracing before installing the thread-local recorder.
+#[test_traced]
 fn local_cache_materialization_keeps_request_trace_parent_and_root_until_cancel() {
     let spans = SpanRecorder::default();
     tracing::subscriber::with_default(tracing_subscriber::registry().with(spans.clone()), || {
@@ -682,19 +659,21 @@ fn stalled_codec_worker_keeps_control_and_queries_live() {
     });
 }
 
-#[test]
-fn wrong_view_response_is_rejected_without_blocking_its_peer() {
-    check_peer_retry(ViewRequirement::Exit);
+#[rstest::rstest]
+#[case::wrong_view(false)]
+#[case::truncated(true)]
+fn invalid_response_is_rejected_without_blocking_its_peer(#[case] truncate: bool) {
+    check_peer_retry(ViewRequirement::Exit, truncate);
 }
 
 #[test]
 fn floor_probe_bypasses_local_exits_and_fetches_a_covering_lqc() {
-    check_peer_retry(ViewRequirement::FloorProbe);
+    check_peer_retry(ViewRequirement::FloorProbe, false);
 }
 
-/// Checks that a wrong-view response is counted without blocking its peer, and that a correct
+/// Checks that an invalid response is counted without blocking its peer, and that a correct
 /// peer's answer to the retry completes a `requirement` job.
-fn check_peer_retry(requirement: ViewRequirement) {
+fn check_peer_retry(requirement: ViewRequirement, truncate: bool) {
     Runner::timed(Duration::from_secs(10)).start(|context| async move {
         let committee = committee();
         let local = committee.identities[0].clone();
@@ -771,17 +750,26 @@ fn check_peer_retry(requirement: ViewRequirement) {
                 .accepted()
         );
 
-        // The malicious peer answers with a nullification of the wrong view.
+        // The malicious peer sends a truncated proof or a valid proof for the wrong view.
         let (sender, request) = malicious_receiver
             .recv()
             .await
             .expect("the malicious peer must receive the request");
         assert_eq!(sender, local);
-        let wrong: ViewProof<FnDsa, Digest> =
-            ViewProof::Nullification(Box::new(committee.nullification(requested.next())));
+        let view = if truncate {
+            requested
+        } else {
+            requested.next()
+        };
+        let proof: ViewProof<FnDsa, Digest> =
+            ViewProof::Nullification(Box::new(committee.nullification(view)));
+        let mut value = proof.encode();
+        if truncate {
+            value.truncate(value.len() - 1);
+        }
         let _ = malicious_sender.send(
             Recipients::One(local.clone()),
-            resolver_response(request, requested, wrong),
+            resolver_value_response(request, ResolverKey::View(requested), value),
             true,
         );
 
@@ -809,7 +797,7 @@ fn check_peer_retry(requirement: ViewRequirement) {
         };
         let _ = correct_sender.send(
             Recipients::One(local),
-            resolver_response(request, requested, expected.clone()),
+            resolver_value_response(request, ResolverKey::View(requested), expected.encode()),
             true,
         );
         let Some(VoterMessage::Resolution { completion, .. }) = voter_receiver.recv().await else {
@@ -1060,25 +1048,27 @@ fn header_at(
     .unwrap()
 }
 
-#[test]
-fn a_fetched_certificate_must_lie_above_the_requested_height() {
+#[rstest::rstest]
+#[case::at_requested_height(false)]
+#[case::truncated(true)]
+fn invalid_certificate_is_rejected_without_blocking_its_peer(#[case] truncate: bool) {
     Runner::timed(Duration::from_secs(10)).start(|context| async move {
         let committee = committee();
         let local = committee.identities[0].clone();
-        let stale = committee.identities[1].clone();
+        let first = committee.identities[1].clone();
         let correct = committee.identities[2].clone();
         let oracle = start_network(&context, committee.identities.clone(), 2 * 1024 * 1024).await;
-        link_all(&oracle, &[local.clone(), stale.clone()]).await;
+        link_all(&oracle, &[local.clone(), first.clone()]).await;
         let local_network = oracle
             .control(local.clone())
             .register(3, QUOTA)
             .await
             .expect("the local resolver network must register");
-        let (mut stale_sender, mut stale_receiver) = oracle
-            .control(stale.clone())
+        let (mut first_sender, mut first_receiver) = oracle
+            .control(first.clone())
             .register(3, QUOTA)
             .await
-            .expect("the stale resolver network must register");
+            .expect("the first resolver network must register");
         let (mut correct_sender, mut correct_receiver) = oracle
             .control(correct.clone())
             .register(3, QUOTA)
@@ -1125,23 +1115,29 @@ fn a_fetched_certificate_must_lie_above_the_requested_height() {
                 .accepted()
         );
 
-        // A certificate at the requested height is counted as mismatched, and its peer stays
-        // unblocked.
-        let (_, request) = stale_receiver
+        // Reject both an intact certificate at the requested height and a
+        // truncated certificate that would otherwise satisfy the request.
+        let (_, request) = first_receiver
             .recv()
             .await
-            .expect("the stale peer must be asked");
-        let stale_certificate = committee.da_certificate(header_at(&committee, chain, 3));
-        let _ = stale_sender.send(
+            .expect("the first peer must be asked");
+        let height = if truncate { 4 } else { 3 };
+        let mut value = committee
+            .da_certificate(header_at(&committee, chain, height))
+            .encode();
+        if truncate {
+            value.truncate(value.len() - 1);
+        }
+        let _ = first_sender.send(
             Recipients::One(local.clone()),
-            resolver_value_response(request, key, stale_certificate.encode()),
+            resolver_value_response(request, key, value),
             true,
         );
         context.sleep(Duration::from_millis(10)).await;
         assert!(blocker.blocked().is_empty());
         assert!(context.encode().contains("resolver_mismatched_total 1\n"));
 
-        // A certificate above it reaches the voter.
+        // The retry must deliver the complete certificate to the same job.
         link_all(&oracle, &[local.clone(), correct.clone()]).await;
         let (_, request) = correct_receiver
             .recv()

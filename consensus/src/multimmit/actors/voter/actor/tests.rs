@@ -379,7 +379,7 @@ fn released_signing_is_submitted_before_completion_poll() {
                 .any(|line| line == "metrics_crypto_submit_wait_aggregation_count 0"),
             "no aggregation must be submitted: {encoded}"
         );
-        let (id, generation) = match finished.outcome.unwrap().unwrap() {
+        let (id, generation) = match finished.outcome.unwrap() {
             CryptoOutcome::Signed { id, generation, .. }
             | CryptoOutcome::SignedBatch { id, generation, .. } => (id, generation),
             _ => panic!("the released job must return its signed artifacts"),
@@ -1855,11 +1855,7 @@ fn crypto_strategy_keeps_async_executor_serviceable() {
             .await
             .expect("the runtime must shut down after crypto returns");
 
-        crypto
-            .await
-            .expect("the crypto task must complete")
-            .1
-            .expect("the crypto worker must complete");
+        crypto.await.expect("the crypto task must complete");
         control.await.expect("the control task must complete");
         resolver.await.expect("the resolver task must complete");
         journal.await.expect("the journal task must complete");
