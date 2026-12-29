@@ -233,13 +233,15 @@ where
             let (_guard, future) = unpolled;
             let result = future.await;
 
-            // A rejected output can panic on drop. Abort before unwinding
-            // into the caller can release its shutdown reservation.
-            guard::run(|| {
-                if let Ok(output) = result {
+            // On cancellation, leave the sender in the task so _guard closes
+            // the subtree before dropping the sender wakes the handle.
+            if let Ok(output) = result {
+                // A rejected output can panic on drop. Abort before unwinding
+                // into the caller can release its shutdown reservation.
+                guard::run(|| {
                     let _ = sender.send(output);
-                }
-            });
+                });
+            }
         };
 
         (task, handle)
@@ -876,6 +878,61 @@ mod tests {
             handle.abort();
             assert!(released.await.is_err());
             assert!(matches!(handle.await, Err(Error::Closed)));
+        });
+    }
+
+    /// A cancelled parent's handle can wake a caller that immediately tries
+    /// to spawn through a retained descendant. Its factory must not run.
+    #[rstest]
+    #[case::deterministic(deterministic::Runner::default())]
+    #[case::tokio(crate::tokio::Runner::default())]
+    #[cfg_attr(target_os = "linux", case::iouring(crate::iouring::Runner::default()))]
+    fn cancellation_closes_descendants_before_waking_handle<R: Runner>(#[case] runner: R)
+    where
+        R::Context: Spawner,
+    {
+        struct SpawnOnWake<C>(Mutex<Option<(C, oneshot::Sender<()>)>>);
+
+        impl<C: Spawner> Wake for SpawnOnWake<C> {
+            fn wake(self: Arc<Self>) {
+                let Some((child, invoked)) = self.0.lock().take() else {
+                    return;
+                };
+                drop(child.spawn(move |_| {
+                    let _ = invoked.send(());
+                    async {}
+                }));
+            }
+        }
+
+        runner.start(|context| async move {
+            for parent in [
+                context.child("ordinary"),
+                context.child("dedicated").dedicated(),
+                context.child("blocking").shared(true),
+            ] {
+                let (started, ready) = oneshot::channel();
+                let mut handle = parent.spawn(|ctx| async move {
+                    assert!(started.send(ctx.child("retained")).is_ok());
+                    future::pending::<()>().await;
+                });
+                let retained = ready.await.unwrap();
+
+                // Spawn synchronously on the wake. Awaiting the handle first
+                // would give the parent time to finish closing its subtree.
+                let (invoked, observed) = oneshot::channel();
+                let wake = SpawnOnWake(Mutex::new(Some((retained, invoked))));
+                let waker = Waker::from(Arc::new(wake));
+                assert!(
+                    handle
+                        .poll_unpin(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                handle.abort();
+
+                assert!(observed.await.is_err());
+                assert!(matches!(handle.await, Err(Error::Closed)));
+            }
         });
     }
 
