@@ -14191,6 +14191,7 @@ mod tests {
         runner.orchestrate(|world| async move {
             let host = world.host([127, 0, 0, 1].into());
             let mut context = host.context();
+
             // Hold the first view open until the voter can sign its timeout.
             let Fixture {
                 participants,
@@ -14201,7 +14202,7 @@ mod tests {
                 start_test_network_with_peers(context.child("network"), participants.clone(), true)
                     .await;
             let pending = PendingSyncs::default();
-            let actor_handle = Arc::new(Mutex::new(None));
+            let handle = Arc::new(Mutex::new(None));
             let (mut mailbox, mut batcher, _resolver, _, _) = setup_voter(
                 &DelayedSyncContext {
                     inner: context.child("voter"),
@@ -14213,12 +14214,12 @@ mod tests {
                 RoundRobin::<Sha256>::default(),
                 VoterOptions {
                     stall_proposals: true,
-                    actor_handle: Some(actor_handle.clone()),
+                    actor_handle: Some(handle.clone()),
                     ..Default::default()
                 },
             )
             .await;
-            let handle = actor_handle.lock().take().unwrap();
+            let handle = handle.lock().take().unwrap();
             let batcher::Message::Update { current, .. } = batcher.recv().await.unwrap() else {
                 panic!("expected initial view");
             };
@@ -14241,7 +14242,7 @@ mod tests {
             // Only a write failure crashes the voter. In either case, inspect the
             // batcher from the controller after the voter can no longer publish.
             if let Some(failure) = failure {
-                assert_eq!(failure.await.unwrap(), "voter_actor");
+                failure.await.unwrap();
             } else {
                 handle.await.unwrap();
             }

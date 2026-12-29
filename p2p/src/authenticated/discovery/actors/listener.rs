@@ -309,6 +309,7 @@ mod tests {
     use futures::FutureExt as _;
     use std::{
         net::{IpAddr, Ipv4Addr},
+        panic::AssertUnwindSafe,
         time::Duration,
     };
 
@@ -375,7 +376,7 @@ mod tests {
                         std::thread::yield_now();
                     }
                 }
-                std::panic::AssertUnwindSafe(actor.run(tracker::Mailbox::new(tracker), supervisor))
+                AssertUnwindSafe(actor.run(tracker::Mailbox::new(tracker), supervisor))
                     .catch_unwind()
                     .await
             });

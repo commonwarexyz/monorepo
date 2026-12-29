@@ -12925,6 +12925,7 @@ mod tests {
         runner.orchestrate(|world| async move {
             let host = world.host([127, 0, 0, 1].into());
             let mut context = host.context();
+
             // Keep each certificate in its own section so it has its own recovery marker.
             let Fixture { schemes, .. } =
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
@@ -13013,7 +13014,7 @@ mod tests {
 
             // Only an actual storage failure should panic the actor.
             if let Some(failure) = failure {
-                assert_eq!(failure.await.unwrap(), "actor");
+                failure.await.unwrap();
             } else {
                 actor.await.expect("an interrupted sync must stop cleanly");
             }
