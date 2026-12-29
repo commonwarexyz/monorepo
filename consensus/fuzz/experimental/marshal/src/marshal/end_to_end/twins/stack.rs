@@ -1195,7 +1195,16 @@ pub(crate) fn stall_state<B: Block>(
     engine: impl Fn(usize) -> state_bounds::Node,
     stack: &str,
 ) -> String {
-    let metrics = context.encode();
+    stall_state_of(context.encode(), honest, engine, stack)
+}
+
+/// [`stall_state`] over `metrics`, the current metrics of the run.
+pub(crate) fn stall_state_of<B: Block>(
+    metrics: String,
+    honest: &[(usize, Application<B>)],
+    engine: impl Fn(usize) -> state_bounds::Node,
+    stack: &str,
+) -> String {
     let mut pending = String::new();
     let mut voter = String::new();
     for (index, (idx, application)) in honest.iter().enumerate() {

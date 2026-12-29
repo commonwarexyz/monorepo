@@ -15,15 +15,27 @@
 //! crash meets a node with state, or at [`MAX_START`] when it has not. Before the crash that
 //! node's application may be slow to acknowledge, so that the node crashes with
 //! deliveries its marshal has not processed and replays them after the restart.
+//!
+//! [`Crashed::run_on_hosts`] runs the same schedule with the victim on a
+//! simulated machine of its own ([`VictimHost`]): its crash is `Host::crash`,
+//! which stops every task of the host at once, and the runtime keeps all,
+//! part or none of each write the crash finds unsynced under a torn plan
+//! drawn per crash.
 
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_consensus::simplex::marshal::mocks::harness::NUM_VALIDATORS;
 use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX, FAULT_PHASE,
     clog::{CLOG_STEP, PLAN_TAIL_BYTES},
+    hosts::{draw_plan, validator_ip},
+    reach,
+    torn_crash::TornCrash,
     utils::{Partition, SetPartition},
+    yielding_sync,
 };
-use commonware_utils::{Faults as _, FuzzRng, N3f1};
+use commonware_p2p::{Manager as _, Provider as _, simulated::Oracle};
+use commonware_runtime::deterministic::{self, Host, World};
+use commonware_utils::{Array, Faults as _, FuzzRng, N3f1, ordered::Set};
 use rand::RngExt as _;
 use std::{cell::Cell, time::Duration};
 
@@ -61,6 +73,11 @@ const _: () = assert!(
 /// Mixed into every byte of the crash stream, so that the stream differs from
 /// the clog plan's and the runtime's streams over the same bytes.
 const PLAN_TAG: u8 = 0xc5;
+
+/// Mixed into every byte of the stream of a victim host's torn plans
+/// ([`VictimHost`]), so that it differs from the crash stream and the
+/// runtime's stream over the same bytes.
+const HOST_PLAN_TAG: u8 = 0x7b;
 
 /// One crash, as drawn: the run is connected after its setup until the victim
 /// has delivered the heights `start` names, one per five clog steps, or for
@@ -245,10 +262,20 @@ impl<I> Crashed<I> {
         let _armed = Armed::new(self.crash);
         f(self.inner)
     }
+
+    /// [`Self::run`] with the victim of the crash on a host of its own
+    /// ([`VictimHost`]), which [`on_hosts`] tells the runner.
+    pub fn run_on_hosts<R>(self, f: impl FnOnce(I) -> R) -> R {
+        let _armed = Armed::new(self.crash);
+        let _hosts = OnHosts::new();
+        f(self.inner)
+    }
 }
 
 thread_local! {
     static ARMED: Cell<Option<Crash>> = const { Cell::new(None) };
+    /// Whether the armed crash runs its victim on a host of its own.
+    static ON_HOSTS: Cell<bool> = const { Cell::new(false) };
     /// Whether the crash of the last [`Crashed::run`] on this thread met a
     /// victim with state; `None` until it crashes.
     static WITH_STATE: Cell<Option<bool>> = const { Cell::new(None) };
@@ -274,6 +301,177 @@ impl Drop for Armed {
 /// The crash armed on this thread, if any.
 pub(crate) fn armed() -> Option<Crash> {
     ARMED.get()
+}
+
+/// Runs the victim on a host of its own for the life of the guard, which
+/// restores the setting it found.
+struct OnHosts(bool);
+
+impl OnHosts {
+    fn new() -> Self {
+        Self(ON_HOSTS.replace(true))
+    }
+}
+
+impl Drop for OnHosts {
+    fn drop(&mut self) {
+        ON_HOSTS.set(self.0);
+    }
+}
+
+/// Whether the crash armed on this thread runs its victim on a host of its
+/// own ([`Crashed::run_on_hosts`]).
+pub(crate) fn on_hosts() -> bool {
+    armed().is_some() && ON_HOSTS.get()
+}
+
+/// The host of a crash victim on a run on hosts: every incarnation of the
+/// victim runs on it. Its crash is `Host::crash`, which stops every task of
+/// the host at once and settles its storage under the host's torn plan, and
+/// the network resets the victim's peer sets in the same step, so the traffic
+/// in flight to and from it is discarded. The plans come from the input's
+/// bytes, each XOR [`HOST_PLAN_TAG`], one drawn and armed when the host starts
+/// and at each restart ([`draw_plan`]), as on the core host layer.
+pub(crate) struct VictimHost {
+    host: Host,
+    /// The root context of the running incarnation; `None` while it is down.
+    context: Option<deterministic::Context>,
+    plans: FuzzRng,
+    plan: TornCrash,
+}
+
+impl VictimHost {
+    /// Starts the host of validator `victim` in `world`, with the first plan
+    /// drawn from `raw` armed.
+    pub(crate) fn start(world: &World, victim: usize, raw: &[u8]) -> Self {
+        let host = world.host(validator_ip(victim));
+        let context = host.context();
+        let mut plans = FuzzRng::new(raw.iter().map(|byte| byte ^ HOST_PLAN_TAG).collect());
+        let plan = next_plan(&mut plans);
+        plan.arm(&context);
+        Self {
+            host,
+            context: Some(context),
+            plans,
+            plan,
+        }
+    }
+
+    /// The root context of the running incarnation, `None` while the host is
+    /// down.
+    pub(crate) fn running(&self) -> Option<&deterministic::Context> {
+        self.context.as_ref()
+    }
+
+    /// The root context of the running incarnation.
+    ///
+    /// # Panics
+    ///
+    /// Panics while the host is down.
+    pub(crate) fn context(&self) -> &deterministic::Context {
+        self.context.as_ref().expect("the crash victim's host runs")
+    }
+
+    /// Waits the plan's wait on `clock`, then crashes the host of `victim`
+    /// behind the reset of its peer sets in `oracle`, and records a torn
+    /// crash. Returns the plan the crash ran under. Call it from the
+    /// orchestration future or from a task of another host.
+    pub(crate) async fn crash<K: Array>(
+        &mut self,
+        clock: &deterministic::Context,
+        oracle: &Oracle<K, deterministic::Context>,
+        victim: &K,
+    ) -> TornCrash {
+        self.plan.wait(clock).await;
+        assert!(
+            self.context.take().is_some(),
+            "the crash victim's host crashed while down"
+        );
+        self.host.crash();
+        oracle.control(victim.clone()).reset_peer_sets();
+        if self.plan.torn {
+            reach::record(reach::labels::fault::TORN_CRASH_ACTIVE);
+        }
+        self.plan
+    }
+
+    /// Restarts the crashed host on the storage its crash settled, with the
+    /// next plan drawn and armed, and returns the host's new root context. The
+    /// victim still tracks no peer set, so the network reaches nothing through
+    /// it until [`track`].
+    pub(crate) fn restart(&mut self) -> &deterministic::Context {
+        let context = self.host.restart();
+        self.plan = next_plan(&mut self.plans);
+        self.plan.arm(&context);
+        self.context.insert(context)
+    }
+}
+
+/// Tracks the validators' peer set again through the own manager of
+/// `participants[victim]` in `oracle`, once its restarted incarnation has
+/// registered every channel, which revokes every sender of the previous one.
+///
+/// # Panics
+///
+/// Panics when the network has stopped, or when the victim does not track the
+/// validators' peer set afterwards.
+pub(crate) async fn track<K: Array>(
+    oracle: &Oracle<K, deterministic::Context>,
+    participants: &[K],
+    victim: usize,
+) {
+    let peers = Set::from_iter_dedup(participants.iter().cloned());
+    let mut manager = oracle.control(participants[victim].clone()).manager();
+    #[cfg(test)]
+    seams::TRACKED_AT_REJOIN.set(Some(manager.peer_set(0).await.is_some()));
+    assert!(
+        manager.track(0, peers.clone()).accepted(),
+        "the network stopped before the crash victim restarted"
+    );
+    // The network handles commands in order, so the read sees the track above.
+    let tracked = manager.peer_set(0).await;
+    assert!(
+        tracked.is_some_and(|tracked| tracked.primary == peers),
+        "the crash victim does not track the validators after its restart"
+    );
+}
+
+/// The next torn plan of a victim host from `plans` ([`draw_plan`]), or the
+/// plan [`seams::force_host_plan`] forces.
+fn next_plan(plans: &mut FuzzRng) -> TornCrash {
+    #[cfg(test)]
+    if let Some(plan) = seams::FORCED_HOST_PLAN.get() {
+        return plan;
+    }
+    draw_plan(plans, yielding_sync::turns())
+}
+
+/// Test seams: the torn plan of every victim host, and what a victim tracked
+/// when it rejoined.
+#[cfg(test)]
+pub(crate) mod seams {
+    use commonware_consensus_fuzz_core::torn_crash::TornCrash;
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static FORCED_HOST_PLAN: Cell<Option<TornCrash>> = const { Cell::new(None) };
+        /// Whether the last crash victim to rejoin on this thread tracked a
+        /// peer set right before it did; `None` until one rejoins.
+        pub(crate) static TRACKED_AT_REJOIN: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    /// Forces `plan` on every victim host this thread starts or restarts
+    /// while the guard lives.
+    pub(crate) fn force_host_plan(plan: TornCrash) -> impl Drop {
+        struct Forced;
+        impl Drop for Forced {
+            fn drop(&mut self) {
+                FORCED_HOST_PLAN.set(None);
+            }
+        }
+        FORCED_HOST_PLAN.set(Some(plan));
+        Forced
+    }
 }
 
 /// Records, at the crash, whether its victim had delivered a block above
