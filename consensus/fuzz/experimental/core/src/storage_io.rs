@@ -5,7 +5,9 @@
 //! [`StorageFaultContext`] fails the victim's storage operations while the controller is
 //! armed. A controller's victim is one partition, the Simplex voter journal
 //! ([`StorageFaultController::new`]), or every partition under a set of prefixes, the
-//! storage of a Marshal node ([`StorageFaultController::new_prefixes`]).
+//! storage of a Marshal node ([`StorageFaultController::new_prefixes`]). A committee of seven
+//! with two Byzantine validators can take a second victim with a plan of its own
+//! ([`StorageIoPlan::draw_second`]); each victim has its own controller.
 //!
 //! A plan has one of four modes:
 //!
@@ -49,6 +51,13 @@
 //! incarnation, a panic of any task whose message carries a delivered failure's exact error.
 //! Outside a [`scope`] the hook only forwards.
 //!
+//! [`scope_many`] puts several controllers in force at once, one per victim. Each judges only
+//! the panics of its own victim: a panic in a victim poll counts against the controller whose
+//! injected failure that poll received; without one, only the controller of the victim context
+//! that spawned the task may accept it as a later stop. A carried failure counts against the
+//! controller that delivered it. So a failure one victim received never excuses a panic of the
+//! other.
+//!
 //! # The engine's storage stack
 //!
 //! [`engine_storage`] puts [`StorageFaultContext`] outermost, over the suspended syncs of
@@ -82,7 +91,7 @@ use commonware_utils::{
     FuzzRng, NZUsize,
     sync::{Mutex, Once},
 };
-use rand::{RngExt as _, TryCryptoRng, TryRng};
+use rand::{Rng as _, RngExt as _, TryCryptoRng, TryRng};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
@@ -103,6 +112,10 @@ use std::{
 /// The fallback tag of [`StorageIoExt`], also XORed into the bytes that seed a controller's
 /// stream.
 pub const STORAGE_IO_TAG: u8 = 0x22;
+
+/// XORed into the bytes of the runtime tape that draw a second victim's plan
+/// ([`StorageIoPlan::draw_second`]), and into those that seed its controller's stream.
+pub const STORAGE_IO_SECOND_TAG: u8 = 0x5f;
 
 /// The failure rates a plan picks from, in percent.
 pub const RATES: [u8; 8] = [5, 10, 20, 35, 50, 75, 100, 100];
@@ -260,6 +273,37 @@ impl StorageIoPlan {
         }
         faults + self.victim_select as usize % correct
     }
+
+    /// The second victim of a run whose first victim has this plan, in a committee of `n` whose
+    /// first `faults` are Byzantine, and its plan: `None` for an off plan, fewer than seven
+    /// validators, fewer than two Byzantine ones, fewer than two correct ones or an empty
+    /// `tape`. The plan is the one [`StorageIoExt`] resolves from two bytes of a [`FuzzRng`]
+    /// over `tape`, each byte XORed with [`STORAGE_IO_SECOND_TAG`], so the input decodes as
+    /// before; an off plan gives `None`. Its victim is correct validator `victim_select %
+    /// (correct - 1)` of those other than the first victim.
+    pub fn draw_second(&self, n: usize, faults: usize, tape: &[u8]) -> Option<(usize, Self)> {
+        let correct = n.saturating_sub(faults);
+        if self.is_mild() || n < 7 || faults < 2 || correct < 2 || tape.is_empty() {
+            return None;
+        }
+        let mut raw = [0u8; 2];
+        FuzzRng::new(
+            tape.iter()
+                .map(|byte| byte ^ STORAGE_IO_SECOND_TAG)
+                .collect(),
+        )
+        .fill_bytes(&mut raw);
+        let plan = StorageIoExt { raw }.resolve();
+        if plan.is_mild() {
+            return None;
+        }
+        let first = self.victim(n, faults);
+        let mut second = faults + plan.victim_select as usize % (correct - 1);
+        if second >= first {
+            second += 1;
+        }
+        Some((second, plan))
+    }
 }
 
 /// The storage fault vector, without spaces: `storage_io=default`,
@@ -387,6 +431,7 @@ enum VictimPartitions {
 /// the stream the failures are drawn from, and what was injected into the victim's current
 /// incarnation.
 pub struct StorageFaultController {
+    id: usize,
     victim: VictimPartitions,
     armed: AtomicBool,
     ops: AtomicU8,
@@ -426,7 +471,9 @@ impl StorageFaultController {
     }
 
     fn with_victim(victim: VictimPartitions, tape: &[u8]) -> Self {
+        static IDS: AtomicUsize = AtomicUsize::new(0);
         Self {
+            id: IDS.fetch_add(1, Ordering::Relaxed),
             victim,
             armed: AtomicBool::new(false),
             ops: AtomicU8::new(0),
@@ -732,7 +779,7 @@ impl StorageFaultController {
     }
 
     /// Delivers `error` to the victim poll running on this thread, if any, so the hook accepts
-    /// a panic before that poll ends, records its error for
+    /// a panic before that poll ends against this controller, records its error for
     /// [`Self::set_accept_after_delivery`] and [`Self::set_accept_carried_failures`], and returns
     /// it.
     fn deliver(&self, error: Error) -> Error {
@@ -741,8 +788,11 @@ impl StorageFaultController {
             self.carried.lock().push(io.to_string());
         }
         VICTIM_POLL.with(|poll| {
-            if poll.get().is_some() {
-                poll.set(Some(true));
+            if let Some(mark) = poll.get() {
+                poll.set(Some(PollMark {
+                    received: Some(self.id),
+                    ..mark
+                }));
             }
         });
         error
@@ -780,47 +830,62 @@ pub fn wrap_context<E>(inner: E, partition: &str) -> StorageFaultContext<Yieldin
 }
 
 thread_local! {
-    static CURRENT: RefCell<Option<Arc<StorageFaultController>>> = const { RefCell::new(None) };
-    static VICTIM_POLL: Cell<Option<bool>> = const { Cell::new(None) };
+    static CURRENT: RefCell<Vec<Arc<StorageFaultController>>> = const { RefCell::new(Vec::new()) };
+    static VICTIM_POLL: Cell<Option<PollMark>> = const { Cell::new(None) };
     static STRAY: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// The controller of the [`scope`] in force on this thread, if any.
-pub fn current() -> Option<Arc<StorageFaultController>> {
+/// The controllers of the [`scope`] or [`scope_many`] in force on this thread, in order.
+pub fn controllers() -> Vec<Arc<StorageFaultController>> {
     CURRENT.with(|current| current.borrow().clone())
 }
 
-/// The controller of the [`scope`] in force on this thread when `partition` is one of its
-/// victim's ([`StorageFaultController::matches_partition`]).
+/// The first controller of the scope in force on this thread whose victim `partition` belongs
+/// to ([`StorageFaultController::matches_partition`]).
 pub fn victim(partition: &str) -> Option<Arc<StorageFaultController>> {
-    current().filter(|controller| controller.matches_partition(partition))
+    CURRENT.with(|current| {
+        current
+            .borrow()
+            .iter()
+            .find(|controller| controller.matches_partition(partition))
+            .cloned()
+    })
 }
 
-/// The first panic since the [`scope`] began that the hook did not let unwind, with its
-/// message; taking it clears it.
+/// The first panic since the scope began that the hook did not let unwind, with its message;
+/// taking it clears it.
 pub fn take_stray_panic() -> Option<String> {
     STRAY.with(|stray| stray.borrow_mut().take())
 }
 
-/// Puts `controller` in force on this thread until the returned guard drops, and installs the
-/// panic hook of the module documentation if this process has none yet. The guard restores the
-/// previous controller, also when the thread unwinds.
+/// [`scope_many`] with one controller.
 #[must_use = "the controller is in force until the guard drops"]
 pub fn scope(controller: Arc<StorageFaultController>) -> Scope {
+    scope_many(vec![controller])
+}
+
+/// Puts `controllers` in force on this thread until the returned guard drops, and installs the
+/// panic hook of the module documentation if this process has none yet. Each controller judges
+/// the panics of its own victim: the hook counts a panic against the controller whose failure
+/// the panicking poll received, or else the one whose victim task panicked. The guard restores
+/// the controllers in force before, also when the thread unwinds.
+#[must_use = "the controllers are in force until the guard drops"]
+pub fn scope_many(controllers: Vec<Arc<StorageFaultController>>) -> Scope {
     install_hook();
     STRAY.with(|stray| stray.borrow_mut().take());
-    let previous = CURRENT.with(|current| current.borrow_mut().replace(controller));
+    let previous =
+        CURRENT.with(|current| std::mem::replace(&mut *current.borrow_mut(), controllers));
     Scope { previous }
 }
 
-/// Guard of [`scope`]: restores the previous controller on drop.
+/// Guard of [`scope`] and [`scope_many`]: restores the previous controllers on drop.
 pub struct Scope {
-    previous: Option<Arc<StorageFaultController>>,
+    previous: Vec<Arc<StorageFaultController>>,
 }
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        let previous = self.previous.take();
+        let previous = std::mem::take(&mut self.previous);
         CURRENT.with(|current| *current.borrow_mut() = previous);
     }
 }
@@ -832,47 +897,85 @@ fn install_hook() {
     HOOK.call_once(|| {
         let previous = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
-            let controller = CURRENT
-                .try_with(|current| current.try_borrow().ok().and_then(|c| c.clone()))
-                .ok()
-                .flatten();
-            let Some(controller) = controller else {
+            let controllers = CURRENT
+                .try_with(|current| current.try_borrow().map(|c| c.clone()).unwrap_or_default())
+                .unwrap_or_default();
+            if controllers.is_empty() {
                 return previous(info);
-            };
-            let message = panic_message(info);
-            let victim = match VICTIM_POLL.try_with(Cell::get).ok().flatten() {
-                Some(received) => received || controller.accepts_later_stop(message),
-                None => false,
-            };
-            let carried = !victim
-                && controller.accept_carried.load(Ordering::Relaxed)
-                && message.is_some_and(|message| controller.carries_delivered(message));
-            if victim || carried {
-                let (count, what) = if victim {
-                    (
-                        &controller.accepted_panics,
-                        "victim stopped on an injected failure",
-                    )
-                } else {
-                    (
-                        &controller.carried_panics,
-                        "a delivered failure stopped a task",
-                    )
-                };
-                count.fetch_add(1, Ordering::Relaxed);
-                if std::env::var_os(crate::FUZZ_LOG_ENV).is_some() {
-                    eprintln!("storage_io: {what}: {info}");
-                }
-                return;
             }
-            let _ = STRAY.try_with(|stray| {
-                if let Ok(mut stray) = stray.try_borrow_mut() {
-                    stray.get_or_insert_with(|| info.to_string());
+            let message = panic_message(info);
+            let mark = VICTIM_POLL.try_with(Cell::get).ok().flatten();
+            match judge_panic(&controllers, mark, message) {
+                Some((controller, Accepted::Victim)) => {
+                    controller.accepted_panics.fetch_add(1, Ordering::Relaxed);
+                    log_accepted("victim stopped on an injected failure", info);
                 }
-            });
-            previous(info);
+                Some((controller, Accepted::Carried)) => {
+                    controller.carried_panics.fetch_add(1, Ordering::Relaxed);
+                    log_accepted("a delivered failure stopped a task", info);
+                }
+                None => {
+                    let _ = STRAY.try_with(|stray| {
+                        if let Ok(mut stray) = stray.try_borrow_mut() {
+                            stray.get_or_insert_with(|| info.to_string());
+                        }
+                    });
+                    previous(info);
+                }
+            }
         }));
     });
+}
+
+/// How the hook let a panic unwind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Accepted {
+    /// In a victim poll ([`StorageFaultController::accepted_panics`]).
+    Victim,
+    /// Outside one, carrying a delivered failure
+    /// ([`StorageFaultController::carried_panics`]).
+    Carried,
+}
+
+/// The controller of `controllers` that lets a panic with `message` unwind, and how, or `None`
+/// for a stray panic. In a victim poll (`mark`), the controller whose injected failure the poll
+/// received accepts it. Without one, the poll's own controller judges a later stop
+/// ([`StorageFaultController::accepts_later_stop`]); a poll that no victim context spawned
+/// ([`victim_poll`]) asks every controller. Otherwise the first controller that accepts carried
+/// failures and whose delivered failure the message carries accepts it as carried.
+fn judge_panic<'a>(
+    controllers: &'a [Arc<StorageFaultController>],
+    mark: Option<PollMark>,
+    message: Option<&str>,
+) -> Option<(&'a Arc<StorageFaultController>, Accepted)> {
+    let by_id = |id: usize| controllers.iter().find(|controller| controller.id == id);
+    let victim = mark.and_then(|mark| match mark.received.and_then(by_id) {
+        Some(controller) => Some(controller),
+        None => match mark.owner {
+            Some(owner) => by_id(owner).filter(|controller| controller.accepts_later_stop(message)),
+            None => controllers
+                .iter()
+                .find(|controller| controller.accepts_later_stop(message)),
+        },
+    });
+    if let Some(controller) = victim {
+        return Some((controller, Accepted::Victim));
+    }
+    let message = message?;
+    controllers
+        .iter()
+        .find(|controller| {
+            controller.accept_carried.load(Ordering::Relaxed)
+                && controller.carries_delivered(message)
+        })
+        .map(|controller| (controller, Accepted::Carried))
+}
+
+/// Writes an accepted panic to standard error when the fuzz log is on.
+fn log_accepted(what: &str, info: &panic::PanicHookInfo<'_>) {
+    if std::env::var_os(crate::FUZZ_LOG_ENV).is_some() {
+        eprintln!("storage_io: {what}: {info}");
+    }
 }
 
 /// The message of the panic `info` describes, when it has one.
@@ -884,16 +987,28 @@ fn panic_message<'a>(info: &'a panic::PanicHookInfo<'_>) -> Option<&'a str> {
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
 }
 
-/// Marks this thread as running a victim poll that has received no injected failure yet, until
-/// dropped; restores the previous mark, also when the poll unwinds.
+/// The victim poll running on this thread: the controller of the victim context that spawned
+/// its task, if one did, and the controller whose injected failure it received, if any.
+#[derive(Clone, Copy, Debug)]
+struct PollMark {
+    owner: Option<usize>,
+    received: Option<usize>,
+}
+
+/// Marks this thread as running a victim poll of `owner` that has received no injected failure
+/// yet, until dropped; restores the previous mark, also when the poll unwinds.
 struct VictimPoll {
-    previous: Option<bool>,
+    previous: Option<PollMark>,
 }
 
 impl VictimPoll {
-    fn enter() -> Self {
+    fn enter(owner: Option<usize>) -> Self {
+        let mark = PollMark {
+            owner,
+            received: None,
+        };
         Self {
-            previous: VICTIM_POLL.with(|poll| poll.replace(Some(false))),
+            previous: VICTIM_POLL.with(|poll| poll.replace(Some(mark))),
         }
     }
 }
@@ -904,10 +1019,11 @@ impl Drop for VictimPoll {
     }
 }
 
-/// A task spawned through a victim's [`StorageFaultContext`]: each poll runs under
-/// [`VictimPoll`].
+/// A task spawned through a victim's [`StorageFaultContext`], of the controller `owner`: each
+/// poll runs under [`VictimPoll`].
 struct VictimTask<F> {
     inner: Pin<Box<F>>,
+    owner: Option<usize>,
 }
 
 /// `future` with each of its polls run as the poll of a victim task: the [`scope`] hook lets a
@@ -917,13 +1033,14 @@ struct VictimTask<F> {
 /// ([`StorageFaultController::set_accept_after_delivery`]), or holds one of the errors of
 /// [`StorageFaultController::set_corruption_errors`] or is one of the stops of
 /// [`StorageFaultController::set_corruption_stops`]
-/// ([`StorageFaultController::set_accept_victim_panics`]). Await the part
-/// of a victim's start that runs in the caller's task under it, inside
+/// ([`StorageFaultController::set_accept_victim_panics`]), for any controller in force. Await
+/// the part of a victim's start that runs in the caller's task under it, inside
 /// [`std::panic::catch_unwind`] or an equivalent, to treat the victim stopping there as a stop
 /// and not as a stray panic.
 pub fn victim_poll<F: Future>(future: F) -> impl Future<Output = F::Output> {
     VictimTask {
         inner: Box::pin(future),
+        owner: None,
     }
 }
 
@@ -931,7 +1048,7 @@ impl<F: Future> Future for VictimTask<F> {
     type Output = F::Output;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-        let _poll = VictimPoll::enter();
+        let _poll = VictimPoll::enter(self.owner);
         self.inner.as_mut().poll(cx)
     }
 }
@@ -1053,11 +1170,13 @@ impl<E: Spawner> Spawner for StorageFaultContext<E> {
                 })
             });
         };
+        let owner = Some(controller.id);
         self.inner.spawn(move |inner| VictimTask {
             inner: Box::pin(f(Self {
                 inner,
                 controller: Some(controller),
             })),
+            owner,
         })
     }
 
@@ -1898,6 +2017,49 @@ mod tests {
         assert_eq!(plan(3).victim(2, 2), 2);
     }
 
+    /// A second victim exists only for a plan that is not off, seven or more validators, two or
+    /// more Byzantine ones and a non-empty tape; it is a correct validator other than the first
+    /// victim, and each of those is drawn.
+    #[test]
+    fn the_second_victim_is_another_correct_validator() {
+        let io = ext(first(4, 0, 0), 0).resolve();
+        let tape =
+            |seed: usize| -> Vec<u8> { (0..16).map(|i| (seed * 31 + i * 7) as u8).collect() };
+        assert_eq!(StorageIoPlan::OFF.draw_second(7, 2, &tape(1)), None);
+        assert_eq!(io.draw_second(6, 2, &tape(1)), None);
+        assert_eq!(io.draw_second(7, 1, &tape(1)), None);
+        assert_eq!(io.draw_second(4, 1, &tape(1)), None);
+        assert_eq!(io.draw_second(7, 2, &[]), None);
+        for select in 0..4 {
+            let plan = StorageIoPlan {
+                victim_select: select,
+                ..io
+            };
+            let victim = plan.victim(7, 2);
+            let mut seconds = BTreeSet::new();
+            let mut modes = BTreeSet::new();
+            let mut off = 0;
+            for seed in 0..512 {
+                let tape = tape(seed);
+                match plan.draw_second(7, 2, &tape) {
+                    Some((second, drawn)) => {
+                        assert!((2..7).contains(&second), "{second}");
+                        assert_ne!(second, victim);
+                        assert!(!drawn.is_mild());
+                        assert_eq!(plan.draw_second(7, 2, &tape), Some((second, drawn)));
+                        seconds.insert(second);
+                        modes.insert(format!("{:?}", drawn.mode));
+                    }
+                    None => off += 1,
+                }
+            }
+            let others: BTreeSet<usize> = (2..7).filter(|v| *v != victim).collect();
+            assert_eq!(seconds, others, "select {select}");
+            assert_eq!(modes.len(), 3, "{modes:?}");
+            assert!(off > 0);
+        }
+    }
+
     #[test]
     fn the_vector_names_every_field_without_spaces() {
         let io = ext(first(4, 3, 2), second(2, 3, 0)).resolve();
@@ -2164,6 +2326,82 @@ mod tests {
 
             controller.begin_incarnation();
             assert_eq!(controller.accepted_panics(), 0);
+        });
+    }
+
+    /// Under two controllers in force, each counts the failures injected into its own victim and
+    /// the panics of its own victim's polls that received them. A failure one victim received
+    /// excuses no panic of the other's tasks, also under the later-stop and carried allowances; a
+    /// panic that carries one victim's delivered failure counts against that victim's controller.
+    #[test]
+    fn two_controllers_judge_the_panics_of_their_own_victims() {
+        const FIRST: &str = "validator-a";
+        const SECOND: &str = "validator-b";
+        let first = Arc::new(StorageFaultController::new(FIRST.to_string(), &[]));
+        let second = Arc::new(StorageFaultController::new(SECOND.to_string(), &[]));
+        let _scope = scope_many(vec![first.clone(), second.clone()]);
+        assert!(victim(FIRST).is_some_and(|c| Arc::ptr_eq(&c, &first)));
+        assert!(victim(SECOND).is_some_and(|c| Arc::ptr_eq(&c, &second)));
+        let cfg = deterministic::Config::new().with_catch_panics(true);
+        deterministic::Runner::new(cfg).start(|context| async move {
+            let one = StorageFaultContext::new(context.child("first"), Some(first.clone()));
+            let two = StorageFaultContext::new(context.child("second"), Some(second.clone()));
+
+            // The first victim stops on its failure, and a storage call of the second's
+            // succeeds beside it.
+            first.arm(Ops::OPEN.union(Ops::SCAN), 100);
+            let stopped = one.child("task").spawn(|context| async move {
+                context.scan(FIRST).await.expect("unable to scan");
+            });
+            let running = two
+                .child("task")
+                .spawn(|context| async move { context.open(SECOND, b"blob").await.map(|_| ()) });
+            assert!(stopped.await.is_err());
+            assert!(running.await.expect("the second victim runs").is_ok());
+            assert_eq!((first.injected(), second.injected()), (1, 0));
+            assert_eq!((first.accepted_panics(), second.accepted_panics()), (1, 0));
+            assert_eq!(take_stray_panic(), None);
+
+            // With the first victim's failure delivered, a panic of the second victim's task
+            // is stray, also when the first controller accepts later stops and carried
+            // failures.
+            first.set_accept_after_delivery(true);
+            first.set_accept_carried_failures(true);
+            let stray = two.child("task").spawn(|_| async move {
+                panic!("a panic of the second victim beside the first one's failure");
+            });
+            assert!(stray.await.is_err());
+            assert_eq!((first.accepted_panics(), second.accepted_panics()), (1, 0));
+            assert_eq!((first.carried_panics(), second.carried_panics()), (0, 0));
+            let message = take_stray_panic().expect("a stray panic");
+            assert!(message.contains("second victim beside"), "{message}");
+
+            // A panic of the second victim's task that carries the first victim's delivered
+            // failure counts as carried against the first controller.
+            let carried = format!("storage_io: injected {} failure on {FIRST}", Ops::SCAN);
+            let carrier = two.child("task").spawn(move |_| async move {
+                panic!("stopped on {carried}");
+            });
+            assert!(carrier.await.is_err());
+            assert_eq!((first.carried_panics(), second.carried_panics()), (1, 0));
+            assert_eq!((first.accepted_panics(), second.accepted_panics()), (1, 0));
+            assert_eq!(take_stray_panic(), None);
+
+            // The second victim stops on its own failure, counted by its controller only.
+            first.disarm();
+            second.arm(Ops::SCAN, 100);
+            let stopped = two.child("task").spawn(|context| async move {
+                context.scan(SECOND).await.expect("unable to scan");
+            });
+            assert!(stopped.await.is_err());
+            assert_eq!((first.injected(), second.injected()), (1, 1));
+            assert_eq!((first.accepted_panics(), second.accepted_panics()), (1, 1));
+            assert_eq!(take_stray_panic(), None);
+
+            // A new incarnation of one victim forgets only its own counts.
+            second.begin_incarnation();
+            assert_eq!((first.injected(), second.injected()), (1, 0));
+            assert_eq!((first.accepted_panics(), second.accepted_panics()), (1, 0));
         });
     }
 
@@ -2881,7 +3119,7 @@ mod tests {
 
     #[test]
     fn a_scope_puts_its_controller_in_force_until_it_drops() {
-        assert!(current().is_none());
+        assert!(controllers().is_empty());
         let outer = controller(&[]);
         {
             let _outer = scope(outer.clone());
@@ -2893,9 +3131,9 @@ mod tests {
                 assert!(victim("inner").is_some());
                 assert!(victim(VICTIM).is_none());
             }
-            assert!(current().is_some_and(|c| Arc::ptr_eq(&c, &outer)));
+            assert!(matches!(&controllers()[..], [c] if Arc::ptr_eq(c, &outer)));
         }
-        assert!(current().is_none());
+        assert!(controllers().is_empty());
     }
 
     /// Both policies of the journal replay judge.

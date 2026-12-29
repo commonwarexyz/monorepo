@@ -6847,12 +6847,15 @@ mod tests {
     /// Every tag mixed into a stream of the input's bytes is pairwise distinct:
     /// the lead-in, GST and GST band tags, each wrapper's and target's own tag, each
     /// fault-envelope axis as its plan's decoder reads it (the axis tag XOR the
-    /// plan's tag), and no tag (the inner decoder and the runtime tape).
+    /// plan's tag), the storage controllers' streams (a second victim's plan and
+    /// its controller's draws), and no tag (the inner decoder and the runtime
+    /// tape).
     #[test]
     fn stream_tags_are_pairwise_distinct() {
         use commonware_consensus_fuzz_core::{
             fault_envelope::{AXES_TAG, CLOG_TAG, CRASH_TAG, CUT_TAG, SLOW_TAG},
             fault_profile::{FP_CLOG_TAG, FP_CUT_TAG, FP_GRAY_TAG, FP_ROLLBACK_TAG, FP_SLOW_TAG},
+            storage_io::{STORAGE_IO_SECOND_TAG, STORAGE_IO_TAG},
         };
         // The tag of the marshal crash plan, which this crate cannot name.
         const CRASH_PLAN_TAG: u8 = 0xc5;
@@ -6888,6 +6891,9 @@ mod tests {
             FP_CUT_TAG,
             FP_CLOG_TAG ^ clog::PLAN_TAG,
             FP_SLOW_TAG ^ slow::PLAN_TAG,
+            STORAGE_IO_TAG,
+            STORAGE_IO_SECOND_TAG,
+            STORAGE_IO_SECOND_TAG ^ STORAGE_IO_TAG,
         ];
         let unique: std::collections::BTreeSet<u8> = tags.into_iter().collect();
         assert_eq!(
