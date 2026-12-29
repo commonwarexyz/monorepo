@@ -1,5 +1,5 @@
 //! Native AA & Post-Quantum precompiles:
-//! - [`ACCOUNT_MANAGER_ADDRESS`] (`0x201`): NEAR-inspired `IAccountManager` with depth-0
+//! - [`ACCOUNT_MANAGER_ADDRESS`] (`0x201`): Native `IAccountManager` with depth-0
 //!   confused-deputy guard, mandatory Proof-of-Possession (PoP), PQ-only `freezeClassical()`
 //!   (atomically clearing EIP-7702 delegations), storage-only `FunctionCall` gas allowance,
 //!   informational `txAuth()`, and single/multi-signer EIP-1271 `isValidSignature()`.
@@ -59,7 +59,7 @@ const SSTORE_SET_GAS: u64 = 20_000;
 const SSTORE_RESET_GAS: u64 = 5_000;
 
 sol! {
-    /// NEAR-inspired Native Account Abstraction & Post-Quantum Key Manager precompile (`0x201`).
+    /// Native Account Abstraction & Post-Quantum Key Manager precompile (`0x201`).
     interface IAccountManager {
         function addFullAccessKey(
             uint8 keyType,

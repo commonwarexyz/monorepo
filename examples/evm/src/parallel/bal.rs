@@ -620,9 +620,8 @@ where
     //    staking state).
     let extra_vec: Vec<(B256, Bytes)> = extra_key_blobs.into_iter().collect();
     let post_tx_diff = state_diff_from_accumulator(&accumulator, &extra_vec);
-    let mut post_tx_db = (*preloaded).clone();
+    let mut post_tx_db = preloaded.clone_isolated();
     post_tx_db.apply_diff(&post_tx_diff);
-    let _ = post_tx_db.take_misses();
     let post_tx_db = Arc::new(post_tx_db);
 
     let post_bal_idx = (txs.len() + 1) as u64;

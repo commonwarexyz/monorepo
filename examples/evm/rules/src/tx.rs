@@ -56,7 +56,7 @@ pub enum TxAuthRole {
     /// Full-access key (or implicit classical secp256k1 key).
     #[default]
     FullAccess = 0,
-    /// Scoped NEAR-style `FunctionCall` session key.
+    /// Scoped `FunctionCall` session key.
     FunctionCall = 1,
 }
 

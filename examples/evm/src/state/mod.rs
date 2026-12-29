@@ -5,7 +5,7 @@ use crate::types::{
     AccountKey, AccountRecord, CodeBytes, CodeHashKey, MAX_CODE_SIZE, StateDiff, StorageSlotValue,
     state::{account_key, code_hash_key, storage_db_key, storage_slot_value, storage_value_u256},
 };
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256};
 use commonware_codec::RangeCfg;
 use commonware_cryptography::blake3;
@@ -294,6 +294,8 @@ pub struct PreloadedDb {
     pub accounts: AHashMap<Address, Option<AccountRecord>>,
     /// Loaded storage slots (present key = confirmed loaded).
     pub storage: AHashMap<(Address, U256), U256>,
+    /// Accounts whose entire storage was wiped by an applied diff (so absent slots are known zero).
+    pub cleared_storage: AHashSet<Address>,
     /// Loaded bytecodes / PQ key blobs keyed by Keccak-256 hash.
     pub codes: AHashMap<B256, Bytecode>,
     /// Recent block hashes (last 256 blocks) for `BLOCKHASH`.
@@ -356,6 +358,20 @@ impl PreloadedDb {
         db
     }
 
+    /// Returns a cloned snapshot with an isolated, empty miss tracker so callers can apply
+    /// post-transaction diffs without mutating or clearing the parent snapshot's recorded misses.
+    pub fn clone_isolated(&self) -> Self {
+        Self {
+            accounts: self.accounts.clone(),
+            storage: self.storage.clone(),
+            cleared_storage: self.cleared_storage.clone(),
+            codes: self.codes.clone(),
+            block_hashes: self.block_hashes.clone(),
+            complete: self.complete,
+            misses: Arc::new(commonware_utils::sync::Mutex::new(StateMisses::default())),
+        }
+    }
+
     /// Takes and clears any recorded misses from the last execution pass.
     pub fn take_misses(&self) -> StateMisses {
         std::mem::take(&mut *self.misses.lock())
@@ -391,6 +407,9 @@ impl PreloadedDb {
     pub fn apply_diff(&mut self, diff: &StateDiff) {
         for &cleared in &diff.cleared_storage {
             self.storage.retain(|(addr, _), _| *addr != cleared);
+            if !self.complete {
+                self.cleared_storage.insert(cleared);
+            }
         }
         for acc in &diff.accounts {
             if acc.exists {
@@ -405,11 +424,20 @@ impl PreloadedDb {
             } else {
                 self.accounts.insert(acc.address, None);
                 self.storage.retain(|(addr, _), _| *addr != acc.address);
+                if !self.complete {
+                    self.cleared_storage.insert(acc.address);
+                }
             }
         }
         for slot in &diff.storage {
             if slot.value.is_zero() {
-                self.storage.remove(&(slot.address, slot.slot));
+                if self.complete {
+                    self.storage.remove(&(slot.address, slot.slot));
+                } else {
+                    // Keep the zeroed slot marked as loaded so incomplete (`complete == false`)
+                    // snapshots do not misreport subsequent reads of the slot as cache misses.
+                    self.storage.insert((slot.address, slot.slot), U256::ZERO);
+                }
             } else {
                 self.storage.insert((slot.address, slot.slot), slot.value);
             }
@@ -450,6 +478,9 @@ impl DatabaseRef for PreloadedDb {
     fn get_storage(&self, address: &Address, index: &U256) -> Result<U256, Self::Error> {
         if let Some(&val) = self.storage.get(&(*address, *index)) {
             return Ok(val);
+        }
+        if self.cleared_storage.contains(address) {
+            return Ok(U256::ZERO);
         }
         if !self.complete {
             self.misses.lock().storage.insert((*address, *index));

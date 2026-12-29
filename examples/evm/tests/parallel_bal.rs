@@ -518,3 +518,171 @@ fn beneficiary_modified_in_block_matches_proposer_and_parallel_follower() {
         .balance;
     assert_eq!(final_bal, expected_bal);
 }
+
+/// Regression tests for `PreloadedDb::clone_isolated` and incomplete-DB `apply_diff`:
+/// 1. `clone_isolated()` keeps the parent miss tracker intact so post-block execution never clears
+///    parallel-phase BAL misses.
+/// 2. Zeroed and wiped storage slots applied via `apply_diff` onto an incomplete (`complete ==
+///    false`) follower DB remain known-zero instead of recording false misses on post-block reads.
+#[test]
+fn incomplete_db_preserves_parent_misses_and_known_zero_slots() {
+    use commonware_evm::types::{StateDiff, StorageDiff};
+    use evm2::evm::DatabaseRef;
+
+    let contract = address!("000000000000000000000000000000000000c0de");
+    let wiped = address!("000000000000000000000000000000000000beef");
+    let missing_addr = address!("000000000000000000000000000000000000dead");
+
+    let mut parent = PreloadedDb::default();
+    assert!(!parent.complete);
+    parent.insert_storage(contract, U256::from(1u64), U256::from(77u64));
+    parent.insert_storage(wiped, U256::from(2u64), U256::from(99u64));
+
+    // Simulate a parallel-phase miss recorded on `parent`.
+    let _ = parent.get_account(&missing_addr).unwrap();
+    assert!(parent.misses.lock().accounts.contains(&missing_addr));
+
+    // Clone isolated for post-block execution and apply a diff that zeroes `(contract, 1)` and
+    // wipes all storage of `wiped`.
+    let mut post_tx_db = parent.clone_isolated();
+    let diff = StateDiff {
+        accounts: Vec::new(),
+        storage: vec![StorageDiff {
+            address: contract,
+            slot: U256::from(1u64),
+            value: U256::ZERO,
+        }],
+        code: Vec::new(),
+        cleared_storage: vec![wiped],
+    };
+    post_tx_db.apply_diff(&diff);
+
+    // 1. Clearing `post_tx_db` misses must NOT discard `parent` misses!
+    assert!(post_tx_db.take_misses().is_empty());
+    let parent_misses = parent.take_misses();
+    assert!(
+        parent_misses.accounts.contains(&missing_addr),
+        "parent miss tracker must remain isolated from post_tx_db"
+    );
+
+    // 2. Reading the zeroed slot or any slot on the wiped account must return ZERO with ZERO misses!
+    assert_eq!(
+        post_tx_db
+            .get_storage(&contract, &U256::from(1u64))
+            .unwrap(),
+        U256::ZERO
+    );
+    assert_eq!(
+        post_tx_db.get_storage(&wiped, &U256::from(2u64)).unwrap(),
+        U256::ZERO
+    );
+    assert_eq!(
+        post_tx_db.get_storage(&wiped, &U256::from(999u64)).unwrap(),
+        U256::ZERO
+    );
+    assert!(
+        post_tx_db.take_misses().is_empty(),
+        "known-zero and cleared slots must not record false misses on incomplete DB"
+    );
+}
+
+/// End-to-end regression test: on an incomplete (`complete == false`) follower DB, if a parallel
+/// tx reads an account missing from the preloaded snapshot, `execute_follower_parallel_bal` MUST
+/// still reject the block even after the post-block phase runs with `post_tx_db`.
+#[test]
+fn follower_parallel_bal_rejects_omitted_state_on_incomplete_db() {
+    let (sender_key, sender) = key_from_seed(0x55);
+    let recipient = address!("0000000000000000000000000000000000009999");
+
+    let mut alloc = BTreeMap::new();
+    alloc.insert(
+        EIP2935_HISTORY_ADDRESS,
+        GenesisAccount {
+            balance: U256::ZERO,
+            nonce: 1,
+            code: EIP2935_HISTORY_BYTECODE,
+            storage: BTreeMap::new(),
+        },
+    );
+    alloc.insert(
+        sender,
+        GenesisAccount {
+            balance: U256::from(10_000_000_000_000_000_000u128),
+            nonce: 0,
+            code: Bytes::new(),
+            storage: BTreeMap::new(),
+        },
+    );
+    let full_db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    let tx = sign_eip1559(
+        &sender_key,
+        TxEip1559 {
+            chain_id: DEFAULT_CHAIN_ID,
+            nonce: 0,
+            max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000u128,
+            max_priority_fee_per_gas: 1_000_000_000u128,
+            gas_limit: 21_000,
+            to: TxKind::Call(recipient),
+            value: U256::from(1_000u64),
+            access_list: AccessList::default(),
+            input: Bytes::new(),
+        },
+    );
+    let txs = vec![(tx, sender)];
+
+    let dummy_pk = ed25519::PrivateKey::from_seed(1).public_key();
+    let staking = StaticCommitteePolicy::new(Set::try_from(vec![dummy_pk]).unwrap());
+
+    let proposer_out = execute_proposer_with_bal(
+        DEFAULT_CHAIN_ID,
+        &staking,
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        &full_db,
+        1,
+        B256::repeat_byte(0x01),
+        1_700_000_001,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &txs,
+        false,
+        decode_tx,
+    )
+    .expect("proposer succeeds");
+    let bal = decode_bal(&proposer_out.bal_bytes).expect("valid BAL");
+
+    // Mark the DB incomplete (`complete = false`) and remove `recipient` so parallel tx 1 records
+    // a miss on `recipient` even though `recipient` is absent (empty) in genesis.
+    let mut incomplete_db = full_db.clone_isolated();
+    incomplete_db.complete = false;
+    incomplete_db.accounts.remove(&recipient);
+    // Ensure beneficiary and EIP-2935 are loaded so only `recipient` misses during parallel phase.
+    incomplete_db.insert_account(BENEFICIARY, None);
+
+    let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).expect("rayon pool");
+    let err = execute_follower_parallel_bal(
+        DEFAULT_CHAIN_ID,
+        &staking,
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        &rayon,
+        Arc::new(incomplete_db),
+        1,
+        B256::repeat_byte(0x01),
+        1_700_000_001,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &txs,
+        &bal,
+        proposer_out.bal_bytes,
+        proposer_out.bal_hash,
+        decode_tx,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ExecutionError::Invalid(ref msg) if msg.contains("BAL incomplete")),
+        "expected BAL incomplete rejection on parallel-phase miss, got: {err:?}"
+    );
+}

@@ -1,6 +1,6 @@
 # `commonware-evm`
 
-A composable, **post-quantum parallel EVM L1 validator library** built on Commonware (`glue`, `qmdb`, `simplex`, `marshal`, `p2p`, `stream`, `cryptography`) and `evm2`, with **NEAR-inspired Native Account Abstraction & Post-Quantum EOA migration** and zero-friction integration with [`exoware-evm`](https://github.com/exowarexyz/monorepo/pull/348).
+A composable, **post-quantum parallel EVM L1 validator library** built on Commonware (`glue`, `qmdb`, `simplex`, `marshal`, `p2p`, `stream`, `cryptography`) and `evm2`, with **Native Account Abstraction & Post-Quantum EOA migration** and zero-friction integration with [`exoware-evm`](https://github.com/exowarexyz/monorepo/pull/348).
 
 ---
 
@@ -57,7 +57,7 @@ Existing wallets (**MetaMask, Rabby, Foundry, Hardware Signers**) work out of th
 ### Phase 2 — Hybrid Post-Quantum Multisig & Session Keys
 - From your existing MetaMask wallet, send a single top-level `0x02` transaction to `IAccountManager (0x0000...0201)`:
   - `addFullAccessKey(keyType = 0x10 /* FN-DSA-512 */ | 0x21 /* ML-DSA-65 */, pubkey, weight, validAfter, validUntil, popSig)`
-  - Optionally add scoped NEAR-style `FunctionCall` session keys via `addFunctionCallKey(...)` (pinned to 1 target contract, 1..=8 explicit 4-byte selectors, `value == 0`, storage-only gas allowance where `0x201.balance == 0` always, and independent 2D parallel nonces `nonce_key == key_slot`).
+  - Optionally add scoped `FunctionCall` session keys via `addFunctionCallKey(...)` (pinned to 1 target contract, 1..=8 explicit 4-byte selectors, `value == 0`, storage-only gas allowance where `0x201.balance == 0` always, and independent 2D parallel nonces `nonce_key == key_slot`).
   - Public keys are stored content-addressed in `CodeQmdb` under the `0xefaa01` prefix (EIP-3541 non-executable magic) with revert-safe transient-storage staging; newly registered or rotated keys become active on the next block (`N + 1`).
   - Raising `threshold > 1` immediately disables single-key classical secp256k1 bypasses (`0x00..=0x04`, EIP-7702, and `ECRECOVER`) so M-of-N multisig thresholds are strictly enforced even before full PQ freeze.
 

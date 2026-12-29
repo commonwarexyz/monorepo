@@ -1,5 +1,5 @@
 //! Cryptographic primitives, domain separators, content-addressed `0xefaa01` key blobs, and
-//! canonical multi-algorithm signature verification for NEAR-inspired Native AA & Post-Quantum EOAs.
+//! canonical multi-algorithm signature verification for Native AA & Post-Quantum EOAs.
 //!
 //! Supported algorithms:
 //! - Classical: `Secp256k1` (`0x01`), `Ed25519` (`0x02`), `Secp256r1` (`0x03`),

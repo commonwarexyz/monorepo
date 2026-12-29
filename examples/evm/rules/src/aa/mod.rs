@@ -1,4 +1,4 @@
-//! NEAR-inspired Native Account Abstraction & Post-Quantum EOA migration rules.
+//! Native Account Abstraction & Post-Quantum EOA migration rules.
 //!
 //! Enables a zero-friction 3-phase migration path with Day-1 MetaMask/Foundry compatibility:
 //! 1. **Pre-Q Onboarding**: Existing Ethereum EOAs sign standard `0x00`/`0x01`/`0x02`/`0x04` txs.

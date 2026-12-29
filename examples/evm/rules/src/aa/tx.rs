@@ -716,7 +716,7 @@ pub fn prepare_aa_native(
                     pq_verified_weight: pq_weight,
                 };
             } else {
-                // Scoped NEAR-style FunctionCall session key (`nonce_key == key_slot >= 1`).
+                // Scoped FunctionCall session key (`nonce_key == key_slot >= 1`).
                 let slot = tx.nonce_key;
                 let witness = &tx.signers[0];
                 let kmeta = read_key_meta(req.host, caller, slot)?.ok_or_else(|| {

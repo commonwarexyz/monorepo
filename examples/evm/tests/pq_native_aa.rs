@@ -1,4 +1,4 @@
-//! Comprehensive Post-Quantum & NEAR-inspired Native Account Abstraction E2E test suite.
+//! Comprehensive Post-Quantum & Native Account Abstraction E2E test suite.
 //!
 //! Covers every security invariant and migration phase across 4-validator consensus + `Rayon`
 //! parallel EIP-7928 BAL verification:
@@ -6,7 +6,7 @@
 //!    including EIP-7702 atomic delegation clearing, EIP-7702 freeze veto, classical tx rejection,
 //!    and frozen-aware `ECRECOVER (0x01)`.
 //! 2. Counterfactual PQ-from-Block-0 (`BootstrapPq` 2-of-2 FN-DSA-512 + ML-DSA-65) + nonce=1.
-//! 3. NEAR-style scoped `FunctionCall` session keys with 2D parallel nonces & storage-only escrow
+//! 3. Scoped `FunctionCall` session keys with 2D parallel nonces & storage-only escrow
 //!    (`0x201.balance == 0` always).
 //! 4. Confused-deputy depth-0 guard & revert-safe `CodeQmdb` key blob rollback.
 //! 5. Intra-block `rotateKey` warm-proposer vs `Rayon` parallel BAL follower bit-for-bit agreement.
