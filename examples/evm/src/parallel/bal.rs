@@ -614,21 +614,24 @@ where
     }
 
     // 4. Index N + 1: optional post-block staking system tx + single end-of-block priority tip credit.
+    //    Build a post-tx database snapshot reflecting all transactions `1..=N` so post-block
+    //    hooks and coinbase tip credits observe the EXACT same post-tx state as the proposer
+    //    (e.g., when a transaction in the block transferred ETH to `beneficiary` or modified
+    //    staking state).
+    let extra_vec: Vec<(B256, Bytes)> = extra_key_blobs.into_iter().collect();
+    let post_tx_diff = state_diff_from_accumulator(&accumulator, &extra_vec);
+    let mut post_tx_db = (*preloaded).clone();
+    post_tx_db.apply_diff(&post_tx_diff);
+    let _ = post_tx_db.take_misses();
+    let post_tx_db = Arc::new(post_tx_db);
+
     let post_bal_idx = (txs.len() + 1) as u64;
     let mut post_evm = build_evm(
         chain_id,
         block_env,
-        DbRef::new(Arc::clone(&preloaded)),
+        DbRef::new(Arc::clone(&post_tx_db)),
         staking.precompiles(),
     );
-    post_evm
-        .overlay_db_mut()
-        .bal_context
-        .set_bal(Arc::clone(&parsed_bal));
-    post_evm
-        .overlay_db_mut()
-        .bal_context
-        .set_bal_index(BlockAccessIndex::new(post_bal_idx));
 
     rebuilt_ctx.set_bal_index(BlockAccessIndex::new(post_bal_idx));
     if let Some(sys_tx) = staking.on_block_end_system_tx(epoch, height) {
@@ -661,7 +664,12 @@ where
 
     // Defense-in-depth: reject any block that read accounts or storage slots absent from the BAL.
     let misses = preloaded.take_misses();
-    if !misses.accounts.is_empty() || !misses.storage.is_empty() {
+    let post_misses = post_tx_db.take_misses();
+    if !misses.accounts.is_empty()
+        || !misses.storage.is_empty()
+        || !post_misses.accounts.is_empty()
+        || !post_misses.storage.is_empty()
+    {
         return Err(ExecutionError::Invalid(
             "EIP-7928 BAL incomplete: follower missed state outside BAL".into(),
         ));
@@ -675,7 +683,6 @@ where
         ));
     }
 
-    let extra_vec: Vec<(B256, Bytes)> = extra_key_blobs.into_iter().collect();
     let diff = state_diff_from_accumulator(&accumulator, &extra_vec);
     Ok(BalBlockExecution {
         included_raws: txs.iter().map(|(r, _)| r.clone()).collect(),

@@ -409,3 +409,112 @@ fn four_validator_rayon_parallel_consensus_agrees_on_bal_hash_and_roots() {
         }
     });
 }
+
+/// Regression test: a transaction transfers ETH directly to `BENEFICIARY` AND pays EIP-1559 tips
+/// to `BENEFICIARY` in the same block. Follower post-block state must observe the in-block
+/// transfer so proposer and Rayon parallel follower produce bit-for-bit identical BAL and diff.
+#[test]
+fn beneficiary_modified_in_block_matches_proposer_and_parallel_follower() {
+    let (sender_key, sender) = key_from_seed(0x42);
+    let transfer_value = U256::from(1_234_567_890u64);
+    let mut alloc = BTreeMap::new();
+    alloc.insert(
+        EIP2935_HISTORY_ADDRESS,
+        GenesisAccount {
+            balance: U256::ZERO,
+            nonce: 1,
+            code: EIP2935_HISTORY_BYTECODE,
+            storage: BTreeMap::new(),
+        },
+    );
+    alloc.insert(
+        sender,
+        GenesisAccount {
+            balance: U256::from(10_000_000_000_000_000_000u128),
+            nonce: 0,
+            code: Bytes::new(),
+            storage: BTreeMap::new(),
+        },
+    );
+    alloc.insert(
+        BENEFICIARY,
+        GenesisAccount {
+            balance: U256::from(500u64),
+            nonce: 0,
+            code: Bytes::new(),
+            storage: BTreeMap::new(),
+        },
+    );
+    let preloaded = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    let tx = sign_eip1559(
+        &sender_key,
+        TxEip1559 {
+            chain_id: DEFAULT_CHAIN_ID,
+            nonce: 0,
+            max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 2_000_000_000u128,
+            max_priority_fee_per_gas: 2_000_000_000u128,
+            gas_limit: 21_000,
+            to: TxKind::Call(BENEFICIARY),
+            value: transfer_value,
+            access_list: AccessList::default(),
+            input: Bytes::new(),
+        },
+    );
+    let txs = vec![(tx, sender)];
+
+    let dummy_pk = ed25519::PrivateKey::from_seed(1).public_key();
+    let staking = StaticCommitteePolicy::new(Set::try_from(vec![dummy_pk]).unwrap());
+
+    let proposer_out = execute_proposer_with_bal(
+        DEFAULT_CHAIN_ID,
+        &staking,
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        &preloaded,
+        1,
+        B256::repeat_byte(0x01),
+        1_700_000_001,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &txs,
+        false,
+        decode_tx,
+    )
+    .expect("proposer executes cleanly");
+
+    let bal = decode_bal(&proposer_out.bal_bytes).expect("valid BAL");
+    let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).expect("rayon pool");
+    let follower_out = execute_follower_parallel_bal(
+        DEFAULT_CHAIN_ID,
+        &staking,
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        &rayon,
+        Arc::new(preloaded),
+        1,
+        B256::repeat_byte(0x01),
+        1_700_000_001,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &txs,
+        &bal,
+        proposer_out.bal_bytes.clone(),
+        proposer_out.bal_hash,
+        decode_tx,
+    )
+    .expect("follower must match proposer when beneficiary is modified in-block");
+
+    assert_eq!(follower_out.diff, proposer_out.diff);
+    let expected_tip = U256::from(21_000u64) * U256::from(2_000_000_000u64);
+    let expected_bal = U256::from(500u64) + transfer_value + expected_tip;
+    let final_bal = follower_out
+        .diff
+        .accounts
+        .iter()
+        .find(|a| a.address == BENEFICIARY)
+        .expect("beneficiary updated")
+        .balance;
+    assert_eq!(final_bal, expected_bal);
+}
