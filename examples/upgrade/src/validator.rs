@@ -50,7 +50,7 @@ use commonware_utils::{
     channel::{fallible::OneshotExt as _, oneshot},
     union,
 };
-use futures::{FutureExt as _, future::Shared};
+use futures::{FutureExt as _, TryFutureExt as _, future::Shared};
 use rand_core::CryptoRng;
 use std::{net::SocketAddr, num::NonZeroUsize, time::Duration};
 use tracing::{info, warn};
@@ -100,11 +100,8 @@ where
     E: Strategizer + Clock + CryptoRng + RNetwork + Resolver + Metrics + Storage,
 {
     let (started, receiver) = oneshot::channel();
-    let handle = context.spawn(move |context| async move {
-        run(context, config, started)
-            .await
-            .unwrap_or_else(|Interrupted| ());
-    });
+    let handle = context
+        .spawn(move |context| run(context, config, started).unwrap_or_else(|Interrupted| ()));
     (handle, receiver)
 }
 
