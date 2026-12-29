@@ -269,6 +269,14 @@ pub struct Patience {
     waiting: Vec<(usize, Lone)>,
 }
 
+impl Patience {
+    /// Forget that an owner was busy, so the next lone marked runnable gets a
+    /// grace.
+    pub const fn reset(&mut self) {
+        self.eager = 0;
+    }
+}
+
 /// How one scan of the run queues ended, from [`Queues::steal`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scan {
@@ -621,7 +629,7 @@ pub mod tests {
 
         // With worker two's gone, the backlog is what is left to take. It says
         // nothing about its owner, so the next lone runnable waits as well.
-        field.patience = Patience::default();
+        field.patience.reset();
         let owner = field.owners[0].clone();
         assert_eq!(field.scan(move || replace(&owner)), (Scan::Stole, 1));
         assert_eq!(field.left(), [1, 1, 0]);

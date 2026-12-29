@@ -851,6 +851,12 @@ impl<'a> Searcher<'a> {
     #[inline]
     pub fn waited(&mut self, waited: Duration) {
         self.look = self.searching && waited >= REST;
+
+        // An owner that was busy before so long a wait may not be by now. Short
+        // waits keep the record, since the workers of a busy pool park often.
+        if waited >= REST {
+            self.patience.reset();
+        }
     }
 
     /// Clear the worker's idle bit, ending its publication. Returns whether a
@@ -1188,6 +1194,39 @@ pub mod tests {
         owner.leave_search();
         parked.leave_search();
         release(pool, &mut [ready, one, last], tasks);
+    }
+
+    /// A thief takes the lone runnables after one that outlasted its grace at
+    /// once, even after a short wait, but after a long one the next gets a
+    /// grace again.
+    #[test]
+    fn test_long_wait_brings_the_grace_back() {
+        let (pool, parts) = leaked(2);
+        let set = Tasks::new(1);
+        let (thief, ready, _) = &mut *parts[0].borrow_mut();
+        let graces = in_every_grace(|| {});
+        let mut tasks = Vec::new();
+        for (waited, expected) in [
+            (None, 1),
+            (None, 0),
+            (Some(REST - Duration::from_nanos(1)), 0),
+            (Some(REST), 1),
+        ] {
+            if let Some(waited) = waited {
+                assert_eq!(thief.prepare_park(ready), Park::Wait);
+                thief.finish_park();
+                thief.waited(waited);
+            }
+
+            tasks.push(queue_lone(&parts[1], &set));
+            assert!(thief.search(ready));
+            thief.leave_search();
+            ready.discard();
+            assert_eq!(graces.take(), expected, "after a wait of {waited:?}");
+        }
+
+        clear_wake_hooks();
+        release(pool, &mut [], tasks);
     }
 
     /// The last return after a steal wakes a parked worker for a backlog the
