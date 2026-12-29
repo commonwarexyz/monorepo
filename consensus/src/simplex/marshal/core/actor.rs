@@ -737,7 +737,7 @@ where
                 break;
             } => {
                 let Some(message) = step else {
-                    self = self.flush_notarizations(&mut syncs).await;
+                    self = self.flush_notarizations(&mut syncs).await?;
 
                     // A batch of deliveries ends with a flush that also covers the pass.
                     if let Ok(message) = resolver_rx.deliveries.try_recv() {
@@ -885,21 +885,24 @@ where
     ///
     /// The pool waits for the flushes. A certify acknowledgement does not depend on them, because
     /// [`Message::Certified`] starts its own.
-    async fn flush_notarizations(mut self: Box<Self>, syncs: &mut SyncPool) -> Box<Self> {
+    async fn flush_notarizations(
+        mut self: Box<Self>,
+        syncs: &mut SyncPool,
+    ) -> Result<Box<Self>, Interrupted> {
         for writes in std::mem::take(&mut self.notarized).into_values() {
             let round = writes.round;
             let mut started = Vec::with_capacity(3);
             let sync;
-            (self.cache, sync) = self.cache.start_sync_notarizations(round).await;
+            (self.cache, sync) = self.cache.start_sync_notarizations(round).await?;
             started.push((sync, "notarization"));
             if writes.verified {
                 let sync;
-                (self.cache, sync) = self.cache.start_sync_verified(round).await;
+                (self.cache, sync) = self.cache.start_sync_verified(round).await?;
                 started.push((sync, "verified"));
             }
             if writes.notarized {
                 let sync;
-                (self.cache, sync) = self.cache.start_sync_notarized(round).await;
+                (self.cache, sync) = self.cache.start_sync_notarized(round).await?;
                 started.push((sync, "notarized"));
             }
             for receipt in started {
@@ -910,7 +913,7 @@ where
                 );
             }
         }
-        self
+        Ok(self)
     }
 
     /// Makes `first` and the finalizations behind it in the pass durable in the cache with one
@@ -944,7 +947,7 @@ where
         let mut started = Vec::with_capacity(last.len());
         for round in last.into_values() {
             let sync;
-            (self.cache, sync) = self.cache.start_sync_finalizations(round).await;
+            (self.cache, sync) = self.cache.start_sync_finalizations(round).await?;
             started.push(durability::wait(sync, Some(round), "finalization"));
         }
         self.wait_for_finalizations(try_join_all(started), syncs, application)
@@ -997,7 +1000,7 @@ where
                 round, response, ..
             } => {
                 let actor = self;
-                let block = match actor.cache.get_verified(round).await {
+                let block = match actor.cache.get_verified(round).await? {
                     Some(stored) => Some(V::restore_across(stored, &actor.strategy).await),
                     None => None,
                 };
@@ -1073,7 +1076,8 @@ where
                 // certificate (when one was accepted before this message) is
                 // durable alongside the block.
                 let notarization_sync;
-                (self.cache, notarization_sync) = self.cache.start_sync_notarizations(round).await;
+                (self.cache, notarization_sync) =
+                    self.cache.start_sync_notarizations(round).await?;
                 let handle = Handle::from_future(async move {
                     let (notarization, block) = join(notarization_sync, block_sync).await;
 
@@ -1124,7 +1128,7 @@ where
                     (self, _) = self
                         .ingest(block.clone(), buffer, application, resolver)
                         .await?;
-                    if self.cache.has_verified(round, &digest).await {
+                    if self.cache.has_verified(round, &digest).await? {
                         debug!(?round, "notarized block covered by verified write");
                     } else {
                         // Ingest can wake the verifier before it has queued its store. Keep the
@@ -1499,7 +1503,7 @@ where
                 }
 
                 // A cold index or competing proposals require the proof first.
-                let Some(proof) = self.cache.get_notarization(round).await else {
+                let Some(proof) = self.cache.get_notarization(round).await? else {
                     debug!(?round, "notarization missing on request");
                     return Ok(());
                 };
@@ -1836,9 +1840,9 @@ where
         // can also be pruned while this round still needs the block.
         let digest = block.digest();
         let sync;
-        if self.cache.has_verified(round, &digest).await {
+        if self.cache.has_verified(round, &digest).await? {
             debug!(?round, "notarized block covered by verified write");
-            (self.cache, sync) = self.cache.start_sync_verified(round).await;
+            (self.cache, sync) = self.cache.start_sync_verified(round).await?;
             return Ok((self, (sync, "verified")));
         }
 
@@ -2072,7 +2076,7 @@ where
                 // Round-bound proposal-parent fetches are `Key::Notarized`
                 // deliveries and are handled below. In this block-keyed path,
                 // `Finalized` means the block belongs in the finalized chain.
-                let finalization = self.cache.get_finalization_for(digest).await;
+                let finalization = self.cache.get_finalization_for(digest).await?;
                 if let Some(finalization) = &finalization {
                     self = self
                         .witness_round(height, finalization.round(), buffer, application, resolver)
@@ -2366,7 +2370,7 @@ where
                     // should finalize it. This could finalize the block faster when
                     // a notarization then a finalization are received via consensus
                     // and we resolve the notarization request before the block request.
-                    if let Some(finalization) = self.cache.get_finalization_for(digest).await {
+                    if let Some(finalization) = self.cache.get_finalization_for(digest).await? {
                         self = self
                             .witness_round(
                                 height,
@@ -2720,7 +2724,7 @@ where
         Ok(self
             .cache
             .get_finalization_for(block.digest())
-            .await
+            .await?
             .filter(|proof| proof.proposal.payload == V::commitment(&block)))
     }
 
@@ -2900,7 +2904,7 @@ where
         digest: <V::Block as Digestible>::Digest,
     ) -> Result<Option<V::Block>, Interrupted> {
         // Check verified / notarized blocks via cache manager.
-        if let Some(block) = self.cache.find_block_matching(digest, |_| true).await {
+        if let Some(block) = self.cache.find_block_matching(digest, |_| true).await? {
             return Ok(Some(block));
         }
         // Check finalized blocks.
@@ -2921,7 +2925,7 @@ where
         if let Some(block) = self
             .cache
             .find_block_matching(digest, |block| V::commitment(block) == commitment)
-            .await
+            .await?
         {
             return Ok(Some(block));
         }
@@ -3057,7 +3061,7 @@ where
                     .find_block_by_commitment(buffer, parent_commitment)
                     .await?
                 {
-                    let finalization = self.cache.get_finalization_for(parent_digest).await;
+                    let finalization = self.cache.get_finalization_for(parent_digest).await?;
                     let next = (block.height(), block.parent(), V::parent_commitment(&block));
                     let stored;
                     (self, stored) = self
@@ -3163,7 +3167,7 @@ where
             let Some(finalization) = self
                 .cache
                 .get_finalization_for(digest)
-                .await
+                .await?
                 .filter(|finalization| finalization.proposal.payload == V::commitment(&block))
             else {
                 continue;
@@ -3375,7 +3379,7 @@ where
         // epochs are counted as one per block height.
         if let Some(previous) = self.floor.witness(round) {
             let retained = retained_from(&self.epocher, previous, self.view_retention);
-            self.cache = self.cache.prune_by_view(retained).await;
+            self.cache = self.cache.prune_by_view(retained).await?;
             self.certificate_strategies = self.certificate_strategies.split_off(&retained.epoch());
 
             // The caller syncs the stream for the round floor, which also covers this.
@@ -3487,7 +3491,7 @@ where
             self.finalized_blocks,
             self.finalizations_by_height,
         ) = try_join!(
-            self.cache.prune_by_height(height).map(Ok::<_, Interrupted>),
+            self.cache.prune_by_height(height),
             self.finalized_blocks
                 .prune(height)
                 .map_err(storage_error("failed to prune data below floor")),
