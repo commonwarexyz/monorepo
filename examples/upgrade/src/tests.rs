@@ -18,6 +18,7 @@ use crate::{
     config::{Dissemination, Era, Plan},
     handshake::{Completed, Connections, Observed, Role},
     keys::{Identity, Keys, Network, Suite},
+    orchestrator::next_standard_height,
     types::{Certificate, CodingMarshal, Committee, Digest, Provider, PublicKey, Verifier},
     validator::{self, Started},
 };
@@ -727,6 +728,20 @@ pub(crate) enum Cut {
     BeforeAnchor,
     AfterAnchor,
     AfterName,
+}
+
+#[test]
+fn stopped_marshal_has_no_restart_height() {
+    runner(0).start(|context| async move {
+        let mut world = World::new(context, UPGRADE_PLAN);
+        world.launch(RESTARTED, Reach::Both).await;
+        let marshal = world.node(RESTARTED).standard.clone();
+        assert!(next_standard_height(&marshal).await.is_some());
+
+        // A lost reply cannot authorize a new engine at genesis.
+        world.stop(RESTARTED).await;
+        assert_eq!(next_standard_height(&marshal).await, None);
+    });
 }
 
 /// Recovery replays the standard boundary only while its acknowledgement is outstanding.

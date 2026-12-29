@@ -40,11 +40,7 @@ use commonware_runtime::{
     Clock, Handle, Metrics, Network as RNetwork, Resolver, Storage, Strategizer,
     buffer::paged::CacheRef,
 };
-use commonware_storage::{
-    Error as _,
-    archive::{self, prunable},
-    translator::TwoCap,
-};
+use commonware_storage::{Error as StorageError, archive::prunable, translator::TwoCap};
 use commonware_utils::{
     NZDuration, NZUsize,
     channel::{fallible::OneshotExt as _, oneshot},
@@ -105,13 +101,13 @@ where
     (handle, receiver)
 }
 
-/// Opening an archive can be interrupted before marshal takes ownership.
-fn archive_error(name: &'static str) -> impl FnOnce(archive::Error) -> Interrupted {
+/// The validator owns these stores until it hands them to the actors.
+fn open_error<E: StorageError>(name: &'static str) -> impl FnOnce(E) -> Interrupted {
     move |error| {
         if error.is_closed_or_aborted() {
             return Interrupted;
         }
-        panic!("{name} archive must open: {error}");
+        panic!("{name} must open: {error}");
     }
 }
 
@@ -230,7 +226,8 @@ where
         format!("{partition_prefix}-epochs"),
         page_cache.clone(),
     )
-    .await;
+    .await
+    .map_err(open_error("epoch journal"))?;
 
     // Start the standard marshal's resolver and buffered broadcast engine.
     let standard_resolver = marshal_resolver::init(
@@ -306,13 +303,13 @@ where
         ),
     )
     .await
-    .map_err(archive_error("standard finalizations"))?;
+    .map_err(open_error("standard finalizations archive"))?;
     let std_blocks = prunable::Archive::init(
         context.child("finalized_blocks"),
         archive_config(&partition_prefix, "blocks", page_cache.clone(), ()),
     )
     .await
-    .map_err(archive_error("standard blocks"))?;
+    .map_err(open_error("standard blocks archive"))?;
     let genesis = Digested::compute(Block::genesis(), &Sequential).await;
     let (standard_actor, standard_marshal, _) = MarshalActor::init(
         context.child("standard_marshal"),
@@ -384,13 +381,13 @@ where
             ),
         )
         .await
-        .map_err(archive_error("coding finalizations"))?;
+        .map_err(open_error("coding finalizations archive"))?;
         let coding_blocks = prunable::Archive::init(
             context.child("coding_finalized_blocks"),
             archive_config(&partition_prefix, "coding-blocks", page_cache.clone(), ()),
         )
         .await
-        .map_err(archive_error("coding blocks"))?;
+        .map_err(open_error("coding blocks archive"))?;
         let (coding_actor, coding_marshal, _) = MarshalActor::init(
             context.child("coding_marshal"),
             coding_finalizations,
