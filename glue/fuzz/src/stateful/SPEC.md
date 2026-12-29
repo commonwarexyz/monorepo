@@ -211,10 +211,11 @@ produces, and on whether a block verifies.
     restart. Missing it fails nothing.
   - On `restarts_db` and `restarts_db_clog`, the victim of the storage fault plan (§7.2) takes
     over one event of the restart schedule before the mode is decided, so it is prune-vulnerable
-    as every restarted identity is. When the plan flipped a bit of the victim's storage, or a
-    failed read-back after a faulty restart left the victim down, the victim is left out of I16
-    from GST and out of the safety-only wait for restarted nodes, and the other three, a quorum,
-    are watched; every end-of-run check still covers all four nodes' records.
+    as every restarted identity is. When the plan flipped a bit of the victim's storage, a
+    failed read-back after a faulty restart left the victim down, or a failure of an I/O error
+    plan had not reached the victim's code at GST, the victim is left out of I16 from GST and out
+    of the safety-only wait for restarted nodes, and the other three, a quorum, are watched;
+    every end-of-run check still covers all four nodes' records.
   - Every cluster target draws engine settings from its tape (§11, Engine settings). After the
     target's own mode rules, `liveness::apply_settings` moves a `HealMode::Progress` run whose
     settings are not liveness-safe to `HealMode::SafetyOnly(AggressiveKnobs)`, on every target
@@ -896,10 +897,22 @@ byte 6.
    of the plans are off, a quarter fail the victim's storage operations of one of eight classes,
    an eighth flip one bit, and an eighth fail its opens, reads and scans at a restart:
    - **I/O error.** From the event on, the first operation of the class that the plan's draw
-     at its rate (5 to 100 percent) hits fails. The victim's engine MUST stop within 1 s through
-     a panic of one of its tasks: the panic in the poll that received the failure, or a panic of
-     any of its tasks whose message carries the delivered failure's exact error, since one task's
-     failure can stop the engine through another; it then restarts on its durable storage.
+     at its rate (5 to 100 percent) hits fails. The failure reaches the victim's code when its
+     error is delivered: at the call, or for a started sync when its handle is first polled. The
+     victim's engine MUST stop within 1 s of that moment through a panic of one of its tasks: the
+     panic in the poll that received the failure, or a panic of any of its tasks whose message
+     carries the delivered failure's exact error, since one task's failure can stop the engine
+     through another. The first such panic is the engine's stop, as on a runtime that does not
+     catch panics, where the first task panic ends the node; the driver then crashes the victim,
+     and it restarts on its durable storage. A failure drawn and not yet delivered asks no stop;
+     a crash of the victim drops it undelivered. A failure undelivered at GST may still reach the
+     victim: the victim is then left out of I16 from GST (R8), its stop after a later delivery is
+     judged at the end of the run, and it then stays down; a failure that no code received by the
+     end of the run asks no stop, and the victim is then crashed and stays down, so no code
+     receives it later. The storage judgment at the end of the run comes before the run's last
+     checks, which see every stop, panic, block and event of the run. A started sync whose handle
+     is dropped unpolled delivers nothing: the plan does not tell it from one still parked, and
+     its failure counts as never delivered.
    - **Failure at a restart.** The victim's restart at the event runs three incarnations. Its
      voter journal, read after its crash, is the ground truth. The restart then fails the first
      open, read or scan the draw hits, and the victim's engine MUST stop within 1 s when one
@@ -938,9 +951,9 @@ byte 6.
    panic outside a poll that received a failure (such as a failed assertion) whose message
    neither carries a delivered failure's exact error nor, after a flip, holds a corruption error
    or equals a fixed stop message that drops one, a failure the victim survives, and any other
-   end of an engine fail the run. Nothing fails while another
+   end of an engine fail the run. Nothing is drawn while another
    identity is down for a restart, and the engines are judged after every restart. GST ends the
-   plan's failures. The plan is printed beside the input and in the restart record of a failing run; an
+   plan's draws. The plan is printed beside the input and in the restart record of a failing run; an
    off plan leaves the run unchanged.
 
 Input: the restart target reads `RunBaseExt`, `RestartsExt` and `PruneExt`, a 4-byte prefix with
@@ -1944,12 +1957,12 @@ reference implementation and may change without amending this document.
   respect it. In the rollback target the leader's restart is the run's only one, and the
   harness asserts that no identity was restarted before it.
 - **Storage faults.** A storage fault plan MUST come from the input tape and MUST hit the storage
-  of one identity only, matched by its partition prefix. Every failure it injects MUST stop the
-  victim's engine through a panic of one of its tasks; a failure the victim survives, a panic of
-  any task outside the victim, a victim panic before any delivered failure or flip, a victim panic
-  outside a poll that received a failure whose message neither carries a delivered failure's exact
-  error nor, after a flip, holds a corruption error or equals a fixed stop message that drops one,
-  and an end of any other engine fail the run,
+  of one identity only, matched by its partition prefix. Every failure it injects that reaches the
+  victim's code MUST stop the victim's engine through a panic of one of its tasks; a failure the
+  victim survives, a panic of any task outside the victim, a victim panic before any delivered
+  failure or flip, a victim panic outside a poll that received a failure whose message neither
+  carries a delivered failure's exact error nor, after a flip, holds a corruption error or equals a
+  fixed stop message that drops one, and an end of any other engine fail the run,
   because a storage failure is fatal and never a miss. A bit flip lands only between a crash and a restart, in a
   non-final page of a closed blob, so recovery may not truncate it. After a flip in the voter
   journal, the journal's replay MUST fail, or return the records it held before the flip in their

@@ -380,6 +380,14 @@ mod tests {
         }
     }
 
+    /// The input of the stop-window tests: unpruned, so the run checks I16.
+    fn checked_input() -> StatefulDbRestartsFuzzInput {
+        StatefulDbRestartsFuzzInput {
+            prune: None,
+            ..input(DatabaseKind::Any, 3, 1, 2, 5)
+        }
+    }
+
     /// A plan of `mode` selector, `class` selector, victim 2, rate 100% and
     /// trigger step `step`.
     fn storage(mode: u8, class: u8, step: u8) -> StorageIoPlan {
@@ -507,6 +515,200 @@ mod tests {
             storage_io::STRAY_PANIC,
         );
         assert!(message.contains(seams::UNRELATED_ASSERTION), "{message}");
+    }
+
+    /// Runs `plant`, a failed sync drawn before GST that reaches the victim
+    /// later and stops it at once, and asserts the run passed with the victim
+    /// left out of I16 from GST, stopped on the failure and down, and the
+    /// failure reaching it more than [`storage_io::STOP_WINDOW`] after its
+    /// draw.
+    fn assert_late_delivery_stops_the_victim(plant: seams::Plant) {
+        let _planted = seams::plant(plant);
+        let (report, summary) = planned(checked_input(), storage(4, 7, 0));
+        assert!(report.measured(), "{report}");
+        assert!(
+            matches!(report.liveness, LivenessOutcome::Checked { watched: 3, .. }),
+            "{report}"
+        );
+        assert_eq!(summary.injected_total, 1, "{summary:?}");
+        assert!(summary.pending && summary.spent, "{summary:?}");
+        assert_eq!(summary.down, Some(2), "{summary:?}");
+        let held = seams::take_held().expect("the planted sync was polled");
+        assert!(held > storage_io::STOP_WINDOW, "{held:?}");
+    }
+
+    /// The stop window opens when the failure reaches the victim's code. A
+    /// sync failed [`seams::PAST_WINDOW`] before GST reaches the database
+    /// resolver only after GST, which panics on it at once: the victim is
+    /// left out of I16 from GST, the window is judged at the end of the run,
+    /// and the victim stays down. Counted from the draw, the window closes
+    /// at GST with the victim running.
+    #[test]
+    fn a_failure_that_reaches_the_victim_after_gst_stops_it_in_time() {
+        assert_late_delivery_stops_the_victim(seams::Plant::DeliverAfterGst);
+    }
+
+    /// A failure undelivered at GST that reaches a task the database
+    /// resolver spawns after GST, which panics on it while the engine's root
+    /// task runs on, stops the victim: the driver crashes it at the end of
+    /// the run, and it stays down.
+    #[test]
+    fn a_task_panic_on_a_failure_that_reaches_the_victim_after_gst_stops_it() {
+        assert_late_delivery_stops_the_victim(seams::Plant::ChildPanicsAfterGst);
+    }
+
+    /// A failure undelivered at GST that reaches the database resolver
+    /// right before the driver judges the storage faults at the end of the
+    /// run, which panics on it
+    /// at once, is judged at the end of the run like one delivered after
+    /// GST.
+    #[test]
+    fn a_failure_that_reaches_the_victim_at_the_end_stops_it_in_time() {
+        assert_late_delivery_stops_the_victim(seams::Plant::DeliverAtEnd);
+    }
+
+    /// A planted control of the end-of-run judgment: the failure reaches the
+    /// database resolver right before the driver judges the storage faults
+    /// at the end of the run,
+    /// and the resolver serves on.
+    #[test]
+    fn a_victim_that_runs_on_after_a_failure_reached_it_at_the_end_fails_the_run() {
+        planted_failure(
+            checked_input(),
+            storage(4, 7, 0),
+            seams::Plant::RunOnAtEnd,
+            storage_io::LIVE_FAILURE_SWALLOWED,
+        );
+    }
+
+    /// A planted control of the stop check after GST: the failure reaches the
+    /// database resolver after GST, and the resolver serves on.
+    #[test]
+    fn a_victim_that_runs_on_after_a_failure_reached_it_after_gst_fails_the_run() {
+        planted_failure(
+            checked_input(),
+            storage(4, 7, 0),
+            seams::Plant::RunOnAfterGst,
+            storage_io::LIVE_FAILURE_SWALLOWED,
+        );
+    }
+
+    /// A failure drawn before GST that no code received when the driver
+    /// judges the storage faults at the end of the run owes no stop: the run
+    /// passes with the victim left out of I16 from GST and the plan not
+    /// spent. The driver crashes the victim then, so the database resolver,
+    /// which would poll the handle right after and panic on it, never does.
+    #[test]
+    fn a_failure_that_never_reaches_the_victim_owes_no_stop() {
+        let _planted = seams::plant(seams::Plant::NeverDeliver);
+        let (report, summary) = planned(checked_input(), storage(4, 7, 0));
+        assert!(report.measured(), "{report}");
+        assert!(
+            matches!(report.liveness, LivenessOutcome::Checked { watched: 3, .. }),
+            "{report}"
+        );
+        assert_eq!(summary.injected_total, 1, "{summary:?}");
+        assert!(summary.pending && !summary.spent, "{summary:?}");
+        assert_eq!(summary.down, Some(2), "{summary:?}");
+        assert_eq!(seams::take_held(), None, "the failed sync was polled");
+    }
+
+    /// A panic the hook did not let unwind after the driver's storage
+    /// judgment at the end of the run fails the run: the driver judges the
+    /// engines once more after its last await.
+    #[test]
+    fn a_stray_panic_after_the_final_storage_judgment_fails_the_run() {
+        planted_failure(
+            checked_input(),
+            storage(4, 7, 0),
+            seams::Plant::StrayAfterEnd,
+            storage_io::STRAY_PANIC,
+        );
+    }
+
+    /// I17 covers the events of the driver's storage judgment at the end of
+    /// the run: a task of the victim emits a forbidden processor event while
+    /// the driver waits for the victim to stop on a failure that reached it
+    /// right before, and then stops it in time.
+    #[test]
+    fn a_forbidden_event_in_the_final_stop_window_fails_i17() {
+        planted_failure(
+            checked_input(),
+            storage(4, 7, 0),
+            seams::Plant::ForbiddenEventAtEnd,
+            "I17 violated",
+        );
+    }
+
+    /// I20 covers the blocks of the driver's storage judgment at the end of
+    /// the run: one correct identity blocks another while the driver waits
+    /// for the victim to stop on a failure that reached it right before.
+    #[test]
+    fn a_block_in_the_final_stop_window_fails_i20() {
+        planted_failure(
+            checked_input(),
+            storage(4, 7, 0),
+            seams::Plant::BlockAtEnd,
+            "I20 violated",
+        );
+    }
+
+    /// The first panic the hook accepts from a task of the victim is its
+    /// engine's stop: a task the database resolver spawns panics on the
+    /// failure while the engine's root task runs on, and the driver crashes
+    /// and restarts the victim at GST. Waiting for the root task to end, the
+    /// window closes with the victim running.
+    #[test]
+    fn a_task_panic_on_a_failure_stops_the_victim() {
+        let _planted = seams::plant(seams::Plant::ChildPanics);
+        let (report, summary) = planned(checked_input(), storage(4, 7, 0));
+        assert!(report.measured(), "{report}");
+        assert!(
+            matches!(report.liveness, LivenessOutcome::Checked { watched: 4, .. }),
+            "{report}"
+        );
+        assert_eq!(summary.injected_total, 1, "{summary:?}");
+        assert!(!summary.pending && summary.spent, "{summary:?}");
+        assert_eq!(summary.down, None, "{summary:?}");
+    }
+
+    /// A planted control of the window's start: a task the database resolver
+    /// spawns panics on the failure 2 s after it received it, before the
+    /// engines are judged at GST, which is past the window.
+    #[test]
+    fn a_task_panic_past_the_window_fails_the_run() {
+        planted_failure(
+            checked_input(),
+            storage(4, 7, 0),
+            seams::Plant::ChildPanicsLate,
+            storage_io::LIVE_FAILURE_SWALLOWED,
+        );
+    }
+
+    /// A planted control of the stray-panic check during the stop window: a
+    /// task the database resolver spawns receives the failure and then
+    /// panics on an unrelated assertion inside the window, and the victim
+    /// runs on; the stray panic fails the run, not the missing stop.
+    #[test]
+    fn an_unrelated_task_panic_in_the_stop_window_fails_the_run() {
+        planted_failure(
+            checked_input(),
+            storage(4, 7, 0),
+            seams::Plant::ChildPanicsUnrelated,
+            storage_io::STRAY_PANIC,
+        );
+    }
+
+    /// A planted control of the task-panic stop: a task the database resolver
+    /// spawns receives the failure and returns, and the victim runs on.
+    #[test]
+    fn a_victim_that_runs_on_after_a_task_received_a_failure_fails_the_run() {
+        planted_failure(
+            checked_input(),
+            storage(4, 7, 0),
+            seams::Plant::ChildRunsOn,
+            storage_io::LIVE_FAILURE_SWALLOWED,
+        );
     }
 
     /// A planted control of the stray-panic check on a flipped blob: a flip

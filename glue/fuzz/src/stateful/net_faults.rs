@@ -1153,11 +1153,13 @@ pub(super) mod tests {
                 });
                 assert_eq!(report.run, run_stateful_db_restarts(base), "{report}");
                 assert_eq!((report.held, report.slowed), (0, 0), "{report}");
-                // A storage plan that flipped a bit of its victim's storage
-                // leaves the victim out of I16.
-                let flipped = crate::stateful::storage_io::seams::last()
-                    .is_some_and(|summary| summary.flipped.is_some());
-                let expected = if flipped { 3 } else { 4 };
+                // A storage plan that flipped a bit of its victim's storage,
+                // left it down, or had a failure undelivered at GST leaves the
+                // victim out of I16.
+                let unwatched = crate::stateful::storage_io::seams::last().is_some_and(|summary| {
+                    summary.flipped.is_some() || summary.down.is_some() || summary.pending
+                });
+                let expected = if unwatched { 3 } else { 4 };
                 if prune_disabled {
                     assert!(
                         matches!(
