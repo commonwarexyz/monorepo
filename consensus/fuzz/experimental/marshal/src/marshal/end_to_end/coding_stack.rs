@@ -52,6 +52,7 @@ use commonware_consensus_fuzz_core::{
     channel_cut::Channel as CutChannel,
     clog,
     continuation::{MarshalChannel, ReplicaTap, marshal_gate, tap_blocker},
+    ingress,
     knobs::KnobPlan,
     simplex::Simplex,
     sizes, storage_io,
@@ -595,7 +596,10 @@ where
     );
     let shard_task = shard_engine.start((
         shard_sender,
-        marshal_gate(tap, shard_receiver, MarshalChannel::Broadcast),
+        ingress::counted(
+            &validator,
+            marshal_gate(tap, shard_receiver, MarshalChannel::Broadcast),
+        ),
     ));
 
     let finalizations_by_height = immutable::Archive::init(

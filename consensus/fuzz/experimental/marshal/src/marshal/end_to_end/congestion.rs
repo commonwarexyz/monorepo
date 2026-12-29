@@ -24,14 +24,12 @@
 //! transfer it held at once, so what the limits held arrives within its
 //! link's latency. A persistent plan holds for the whole run.
 
-use super::{channel_cut, invariants::Liveness};
 use commonware_consensus::simplex::marshal::mocks::harness::NUM_VALIDATORS;
 use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX, FAULT_PHASE, FUZZ_LOG_ENV, N4F1C3,
     congestion::{self, CongestionExt, CongestionPlan},
     fault_budget::{Decision, Fault, FaultBudget, Lifetime, Phase},
     fault_envelope::Axes,
-    ingress::Sample,
 };
 use commonware_p2p::simulated::Oracle;
 use commonware_runtime::deterministic;
@@ -164,31 +162,12 @@ pub(crate) fn is_persistent() -> bool {
     armed().is_persistent()
 }
 
-/// Whether the armed plan can keep every block or shard from every honest
-/// node for the whole run: a persistent plan, whose limits may hold a
-/// broadcast engine's every message until the run ends.
-pub(crate) fn may_starve_ingress() -> bool {
-    is_persistent()
-}
-
 /// Whether the armed plan releases clogs and drains receivers unpaced
 /// ([`CongestionPlan::unclog_burst`]). One such release can hand a broadcast
 /// or shard engine's bounded codec mailbox a clog's whole backlog at once, so
 /// RD-1 and RD-2 lose their precondition and the run checks neither.
 pub(crate) fn bursts() -> bool {
     armed().unclog_burst()
-}
-
-/// The sample RD-2 needs at the end of a run whose liveness is `liveness`:
-/// none when the armed plan may starve every honest broadcast engine
-/// ([`may_starve_ingress`]), else the sample of the armed channel cut
-/// (`channel_cut::end_sample`).
-pub(crate) fn end_sample(liveness: Liveness) -> Sample {
-    if may_starve_ingress() {
-        Sample::Optional
-    } else {
-        channel_cut::end_sample(liveness)
-    }
 }
 
 /// Puts the limits of the armed plan on the network of `participants`, the
@@ -453,13 +432,13 @@ mod tests {
         }
     }
 
-    /// Only a persistent plan may starve every broadcast engine; the armed
-    /// plan is off outside a guard, and a guard restores the plan before it.
+    /// Only a persistent plan holds for the whole run; the armed plan is off
+    /// outside a guard, and a guard restores the plan before it.
     #[test]
-    fn only_a_persistent_plan_may_starve_ingress() {
+    fn only_a_persistent_plan_holds_for_the_run() {
         assert_eq!(armed(), CongestionPlan::OFF);
-        assert!(!may_starve_ingress());
-        for (plan, starves) in [
+        assert!(!is_persistent());
+        for (plan, persistent) in [
             (CongestionPlan::OFF, false),
             (CongestionPlan::BURST_ONLY, false),
             (plan(CongestionMode::Temporary, Scope::All, true), false),
@@ -470,11 +449,10 @@ mod tests {
         ] {
             let _armed = arm(plan);
             assert_eq!(armed(), plan);
-            assert_eq!(may_starve_ingress(), starves, "{plan}");
-            assert_eq!(is_persistent(), starves, "{plan}");
+            assert_eq!(is_persistent(), persistent, "{plan}");
             {
                 let _inner = arm(CongestionPlan::OFF);
-                assert!(!may_starve_ingress());
+                assert!(!is_persistent());
             }
             assert_eq!(armed(), plan);
         }

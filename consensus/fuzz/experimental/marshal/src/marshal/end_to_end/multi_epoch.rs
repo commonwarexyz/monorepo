@@ -1220,10 +1220,13 @@ impl<P: MultiEpochSimplex> Cluster<P> {
         let (broadcast_sender, broadcast_receiver) = control.register(2, TEST_QUOTA).await.unwrap();
         broadcast_engine.start((
             broadcast_sender,
-            channel_cut::wrap(
+            ingress::counted(
                 &validator,
-                CutChannel::BlockRelay,
-                clog::wrap(&context, &validator, broadcast_receiver),
+                channel_cut::wrap(
+                    &validator,
+                    CutChannel::BlockRelay,
+                    clog::wrap(&context, &validator, broadcast_receiver),
+                ),
             ),
         ));
 
@@ -2291,7 +2294,6 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
                 &context,
                 "public_key",
                 &honest_keys::<P>(&participants, &up),
-                liveness,
             );
             Outcome {
                 target,
@@ -3305,8 +3307,8 @@ mod tests {
     }
 
     /// A run under persistent congestion, zero bandwidth on every node,
-    /// checks safety only and ends without a panic, RD-2 checked with no
-    /// decoded message needed at the end.
+    /// checks safety only and ends without a panic, RD-2 checked as in the
+    /// target.
     #[test]
     fn a_persistent_congestion_run_checks_safety_only() {
         use commonware_consensus_fuzz_core::congestion::{CongestionMode, Scope};
