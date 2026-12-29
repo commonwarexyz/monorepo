@@ -210,12 +210,11 @@
 //! Each turn polls a bounded batch of tasks and checks the root's wake flag,
 //! services I/O and timers, and applies a bounded batch of mailbox messages.
 //! Deferred callbacks run between these phases. A turn observes its worker's
-//! word after the polls and before it checks any source of work. While the
-//! latest service pass left due sleeps, request deadlines, cancellations, or
-//! kernel task work behind, a pool worker ends its batch once it has polled for
-//! [`pool::BACKLOG_SLICE`] and its run queue has room. A pool worker's service
-//! also expires the due timers of a peer stalled in a long poll (see
-//! [`super::sched::timers`]).
+//! word after the polls and before it checks any source of work. A pool
+//! worker's batch lasts about [`pool::BATCH_TIME`] and at most 64 polls, and
+//! less if a deadline comes due or the latest service pass left work behind
+//! (see [`Worker::poll_pool`]). Its service also expires the due timers of a
+//! peer stalled in a long poll (see [`super::sched::timers`]).
 //!
 //! A pool worker looks at the global queue first every
 //! [`Config::with_global_queue_interval`] picks. On other picks it tries the
@@ -1432,15 +1431,16 @@ pub struct Worker {
     /// behind because its expiry ran out of budget or of fires, left
     /// cancellations queued because its flushes ran out, or stopped draining
     /// the kernel's task work at its budget. While set, the next polling batch
-    /// also ends once it has polled for [`pool::BACKLOG_SLICE`] and the run
-    /// queue has room, so the remaining due timers get their next budgeted pass
-    /// without waiting for a full batch of long polls. A pool worker limits its
-    /// own sleep fires to its run queue's room, with a cap of one when the
-    /// queue is full. Refiles and request deadlines still draw from the full
-    /// expiry budgets. Cleared by a pass that leaves none of these behind. A
-    /// pass that runs out of budget while draining a detached wheel bucket can
-    /// leave its bound at or below its time with only later deadlines left to
-    /// refile (see [`Wheel::bound`]), which sets this for a few more passes.
+    /// aims to last [`pool::BACKLOG_SLICE`], so the remaining due timers get
+    /// their next budgeted pass without waiting for a full batch. It runs
+    /// longer while the run queue is full, and [`BATCH_SIZE`] polls end it
+    /// regardless (see [`Worker::poll_pool`]). A pool worker limits its own
+    /// sleep fires to its run queue's room, with a cap of one when the queue is
+    /// full. Refiles and request deadlines still draw from the full expiry
+    /// budgets. Cleared by a pass that leaves none of these behind. A pass that
+    /// runs out of budget while draining a detached wheel bucket can leave its
+    /// bound at or below its time with only later deadlines left to refile (see
+    /// [`Wheel::bound`]), which sets this for a few more passes.
     ///
     /// [`Wheel::bound`]: super::wheel::Wheel::bound
     backlog: bool,
@@ -2029,8 +2029,8 @@ impl Worker {
                 continue;
             }
 
-            // Busy turns use only service's time sample. Take a fresh sample
-            // at this actual idle boundary after any elapsed callback time.
+            // Take a fresh time sample at this actual idle boundary, after any
+            // elapsed callback time. Busy turns do not reach this clock read.
             // Waiting for an expired deadline would not block, so this ends a
             // search as well, and the catch-up's callbacks run user code.
             let deadline = self.local.borrow_mut().park_deadline();
