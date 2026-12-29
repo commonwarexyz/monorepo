@@ -53,13 +53,29 @@ struct ActiveRequest<N, Key> {
     key: Key,
     peer: N,
     start: SystemTime,
-    retry: bool,
 }
 
-/// Throughput scores for the latest tracked peer set, sorted by peer name.
+/// Retry history belongs to the logical fetch, even when its targets change.
+#[derive(Default)]
+struct Retry {
+    /// Unresolved attempts used to select the next peer.
+    count: u32,
+    /// Maximum extra wait in units of the fetch timeout.
+    backoff: u32,
+}
+
+/// Observations kept while a peer remains in the tracked set.
+#[derive(Default)]
+struct PeerState {
+    score: Score,
+    /// Last reply to an outstanding request, including a missing-data reply.
+    last_reply: Option<SystemTime>,
+}
+
+/// The latest tracked peer set, sorted by peer name.
 /// Local and blocked peers have zero sampling weight.
 struct Participants<N> {
-    peers: Vec<(N, Score)>,
+    peers: Vec<(N, PeerState)>,
     weights: WeightedIndex,
 }
 
@@ -151,7 +167,8 @@ pub struct Config<N: Array> {
     /// Maximum wait for a response.
     pub fetch_timeout: NonZeroDuration,
 
-    /// Delay before retrying an unresolved fetch or a failed send.
+    /// Minimum delay before retrying an unresolved fetch or a failed send.
+    /// Zero permits immediate retries, subject to timeout backoff and the sender's rate limit.
     pub retry_delay: Duration,
 
     /// Whether requests are sent with priority over other network messages.
@@ -164,7 +181,7 @@ pub struct Config<N: Array> {
 /// - Active: Sent to a peer and waiting for a response until the request deadline.
 /// - Pending: Waiting to be sent, either immediately or after the retry delay.
 ///
-/// An unresolved attempt returns to the pending queue after the retry delay.
+/// An unresolved attempt returns to the pending queue with its own retry deadline.
 ///
 /// # Peer Selection
 ///
@@ -212,10 +229,6 @@ where
     active: PrioritySet<ID, SystemTime>,
     /// Request data for active requests (ID -> request details)
     requests: AHashMap<ID, ActiveRequest<N, Key>>,
-    /// Retries awaiting a network response. Fresh requests do not occupy retry slots.
-    active_retries: usize,
-    /// Concurrent retries allowed after timeouts, shared across the receiver's links.
-    retry_limit: usize,
 
     // Config
     /// Maximum wait for a response.
@@ -232,7 +245,7 @@ where
     /// to the next time to try the request.
     waiter: Option<SystemTime>,
 
-    /// Delay before retrying an unresolved fetch or a failed send.
+    /// Minimum delay before retrying an unresolved fetch or a failed send.
     retry_delay: Duration,
 
     /// Whether requests are sent with priority over other network messages
@@ -244,8 +257,8 @@ where
     /// cleared when the fetch ends. Blocked targets are skipped until unblocked.
     targets: AHashMap<Key, AHashSet<N>>,
 
-    /// Number of dispatched requests that left each key unresolved, saturating at `u32::MAX`.
-    retries: AHashMap<Key, u32>,
+    /// Selection and scheduling state for each key that has needed a retry.
+    retries: AHashMap<Key, Retry>,
 
     /// Sampling weight from the throughput score of each peer in the latest tracked peer set.
     /// A peer appears once its performance is recorded after it joins the set.
@@ -295,8 +308,6 @@ where
             request_id: None,
             active: PrioritySet::new(),
             requests: AHashMap::new(),
-            active_retries: 0,
-            retry_limit: usize::MAX,
             fetch_timeout: config.fetch_timeout,
             pending: PrioritySet::new(),
             pending_sequence: 0,
@@ -317,7 +328,7 @@ where
         let Some(index) = self.participants.index(participant) else {
             return;
         };
-        let score = &mut self.participants.peers[index].1;
+        let score = &mut self.participants.peers[index].1.score;
         score.record(elapsed, bytes);
         let next = score.weight();
 
@@ -353,7 +364,7 @@ where
             }
             Candidates::All
         };
-        let retries = self.retries.get(key).copied().unwrap_or(0);
+        let retries = self.retries.get(key).map_or(0, |retry| retry.count);
         Some((candidates, retries))
     }
 
@@ -396,18 +407,12 @@ where
         // Detach the queue to leave skipped entries untouched and remove only the sent key.
         let pending = mem::replace(&mut self.pending, PrioritySet::new());
         let mut sent = None;
-        for (key, order) in pending.iter() {
-            // Fresh keys sort first. Once the retry window is full, every remaining key
-            // must wait for a response, timeout or cancellation to free a slot.
-            if order.retry && self.active_retries >= self.retry_limit {
-                break;
-            }
-
+        for (key, Order { deadline, .. }) in pending.iter() {
             // Each key must wait for its own deadline. Preserve the earliest future
             // wakeup and keep scanning: fresh keys precede retries, so later keys
             // may already be due.
-            if order.deadline > now {
-                next_deadline = next_deadline.min(order.deadline);
+            if *deadline > now {
+                next_deadline = next_deadline.min(*deadline);
                 continue;
             }
 
@@ -448,13 +453,8 @@ where
                     Unreliable::Outcome(Feedback::Ok | Feedback::Backoff) => {
                         // Success, so move from pending to active
                         self.requests_sent.inc(Status::Success);
-                        let request = ActiveRequest {
-                            key: key.clone(),
-                            peer,
-                            start: self.context.current(),
-                            retry: order.retry,
-                        };
-                        sent = Some((id, request));
+                        let now = self.context.current();
+                        sent = Some((key.clone(), id, peer, now));
                         break;
                     }
                     feedback @ (Unreliable::Rejected | Unreliable::Outcome(Feedback::Closed)) => {
@@ -471,15 +471,13 @@ where
 
         // Restore the pending queue before moving a successful request to active tracking.
         self.pending = pending;
-        if let Some((id, request)) = sent {
-            assert!(self.pending.remove(&request.key));
-            let deadline = request
-                .start
+        if let Some((key, id, peer, start)) = sent {
+            assert!(self.pending.remove(&key));
+            let deadline = start
                 .checked_add(self.fetch_timeout.get())
                 .expect("time overflowed");
             self.active.put(id, deadline);
-            self.active_retries += usize::from(request.retry);
-            self.requests.insert(id, request);
+            self.requests.insert(id, ActiveRequest { key, peer, start });
             return;
         }
 
@@ -494,9 +492,8 @@ where
 
     /// Retains only the fetches whose keys satisfy the predicate.
     pub fn retain(&mut self, predicate: impl Fn(&Key) -> bool) {
-        for (id, req) in self.requests.extract_if(|_, req| !predicate(&req.key)) {
+        for (id, _) in self.requests.extract_if(|_, req| !predicate(&req.key)) {
             self.active.remove(&id);
-            self.active_retries -= usize::from(req.retry);
         }
         self.pending.retain(&predicate);
         self.targets.retain(|k, _| predicate(k));
@@ -548,9 +545,15 @@ where
     /// Panics if the key is already pending.
     pub fn add_retry(&mut self, key: Key) {
         assert!(!self.pending.contains(&key));
-        let retries = self.retries.entry(key.clone()).or_default();
-        *retries = retries.saturating_add(1);
-        let deadline = self.context.current() + self.retry_delay;
+        let retry = self.retries.entry(key.clone()).or_default();
+        retry.count = retry.count.saturating_add(1);
+
+        // Stagger retries so a burst of timeouts does not recreate the same queue.
+        let mut deadline = self.context.current().saturating_add_ext(self.retry_delay);
+        if retry.backoff > 0 {
+            let spread = self.fetch_timeout.get().saturating_mul(retry.backoff);
+            deadline = deadline.add_jittered(&mut self.context, spread / 2);
+        }
         self.add_pending(key, true, deadline);
     }
 
@@ -578,11 +581,28 @@ where
         // Pop the next deadline
         let (id, _) = self.active.pop()?;
 
-        // A timed-out retry signals that the link may still be draining the previous burst.
+        // Allow one lost round on a working link. Even a missing-data reply shows
+        // that this peer's queue is draining.
+        //
+        //   start - timeout         start               expiry
+        //          |------------------|--------------------|
+        //          <---- any reply from this peer -------->  keep retry cadence
         let req = self.requests.remove(&id)?;
-        if req.retry {
-            self.retry_limit = (self.retry_limit.min(self.active_retries) / 2).max(1);
-            self.active_retries -= 1;
+        let others = self.retries.len().saturating_sub(1);
+        if let Some(retry) = self.retries.get_mut(&req.key) {
+            let last_reply = self
+                .participants
+                .index(&req.peer)
+                .and_then(|index| self.participants.peers[index].1.last_reply);
+            if last_reply
+                .is_some_and(|last| last.saturating_add_ext(self.fetch_timeout.get()) >= req.start)
+            {
+                retry.backoff = 0;
+            } else {
+                // At the cap, N keys each wait an average of N - 1 extra timeouts.
+                let cap = u32::try_from(others).unwrap_or(u32::MAX).saturating_mul(2);
+                retry.backoff = retry.backoff.max(1).saturating_mul(2).min(cap);
+            }
         }
 
         // Charge the peer for failing to serve the request.
@@ -614,17 +634,20 @@ where
             _ => return None,
         };
         self.active.remove(&id);
-        if req.retry {
-            if self.active_retries == self.retry_limit {
-                self.waiter = None;
-            }
-            self.active_retries -= 1;
+
+        // Distinguish a working link from a useful payload. Only the consumer can
+        // judge the payload, and validation may outlive other request deadlines.
+        let now = self.context.current();
+        if let Some(index) = self.participants.index(peer) {
+            self.participants.peers[index].1.last_reply = Some(now);
         }
-        let elapsed = self
-            .context
-            .current()
-            .duration_since(req.start)
-            .unwrap_or_default();
+
+        // Retain some jitter so repeated misses do not always coincide with the
+        // same peer's quota refill.
+        if let Some(retry) = self.retries.get_mut(&req.key) {
+            retry.backoff = retry.backoff.min(1);
+        }
+        let elapsed = now.duration_since(req.start).unwrap_or_default();
         Some((req.key, elapsed))
     }
 
@@ -633,11 +656,18 @@ where
     /// Record only responses the consumer judged complete or partially useful, and record each
     /// network response once, even when local subscribers reuse it.
     pub fn record_response(&mut self, peer: &N, elapsed: Duration, bytes: usize) {
-        // Each useful response lets one more retry test the available bandwidth.
-        if self.active_retries == self.retry_limit {
-            self.waiter = None;
+        // Each useful reply makes room for another request. Bring the next retry
+        // forward without skipping its configured minimum delay.
+        let now = self.context.current();
+        if let Some((key, order)) = self.pending.peek() {
+            let deadline = now.saturating_add_ext(self.retry_delay);
+            if order.retry && order.deadline > deadline {
+                self.pending.put(key.clone(), Order { deadline, ..*order });
+                self.waiter = None;
+            }
         }
-        self.retry_limit = self.retry_limit.saturating_add(1);
+
+        // Credit the peer once per useful network response.
         self.update_performance(peer, elapsed, bytes);
         self.resolves.observe(elapsed.as_secs_f64());
     }
@@ -659,7 +689,7 @@ where
         peers.dedup();
 
         // One pass over both sorted rosters classifies every peer. Retained peers keep their
-        // throughput history. New or rejoining peers start without observations, at the
+        // reply times and scores. New or rejoining peers start without observations, at the
         // minimum weight. Departed peers leave the performance metric.
         let mut previous = mem::take(&mut self.participants.peers)
             .into_iter()
@@ -669,10 +699,10 @@ where
             while let Some((departed, _)) = previous.next_if(|(p, _)| *p < peer) {
                 self.performance.remove_by(&departed);
             }
-            let score = previous
+            let state = previous
                 .next_if(|(p, _)| *p == peer)
-                .map_or_else(Score::default, |(_, score)| score);
-            merged.push((peer, score));
+                .map_or_else(PeerState::default, |(_, state)| state);
+            merged.push((peer, state));
         }
         for (departed, _) in previous {
             self.performance.remove_by(&departed);
@@ -681,11 +711,11 @@ where
 
         // Local and blocked peers retain their roster entries but are excluded from
         // both sampling modes. Unblocking can restore their current weights in place.
-        let weights = WeightedIndex::new(peers.iter().map(|(peer, score)| {
+        let weights = WeightedIndex::new(peers.iter().map(|(peer, state)| {
             if self.me.as_ref() == Some(peer) || self.blocked.contains(peer) {
                 0
             } else {
-                score.weight()
+                state.score.weight()
             }
         }));
         self.participants = Participants { peers, weights };
@@ -709,7 +739,7 @@ where
                 let weight = if blocked.contains(peer) {
                     0
                 } else {
-                    self.participants.peers[index].1.weight()
+                    self.participants.peers[index].1.score.weight()
                 };
                 self.participants.weights.set(index, weight);
             }
@@ -743,7 +773,7 @@ where
         self.waiter = None;
     }
 
-    /// Drops the targets and peer-selection history of a key whose fetch has ended.
+    /// Drops the targets and retry history of a key whose fetch has ended.
     pub fn clear(&mut self, key: &Key) {
         self.targets.remove(key);
         self.retries.remove(key);
@@ -981,7 +1011,6 @@ mod tests {
                 key,
                 peer,
                 start: now,
-                retry: false,
             },
         );
     }
@@ -991,7 +1020,7 @@ mod tests {
 
     fn peer_weight(fetcher: &Fetcher<Context, PublicKey, MockKey>, peer: &PublicKey) -> u64 {
         let index = fetcher.participants.index(peer).unwrap();
-        fetcher.participants.peers[index].1.weight()
+        fetcher.participants.peers[index].1.score.weight()
     }
 
     /// Counts how often each peer is drawn first for `key` over [`DRAWS`] selections.
@@ -1969,63 +1998,92 @@ mod tests {
         });
     }
 
-    /// A full retry window leaves fresh keys eligible. Canceling or answering the active
-    /// retry lets the next one proceed even when the pending queue has gone to sleep.
+    /// A silent target must not delay a retry to a peer that answers promptly.
     #[test]
-    fn retry_slots_follow_outstanding_requests() {
+    fn silent_target_does_not_block_other_retries() {
         Runner::default().start(|context| async move {
-            // Time out a retry so only one retry can be outstanding.
+            // One target lets a retry expire.
             let mut fetcher = create_test_fetcher(context.child("fetcher"));
-            let peer = PrivateKey::from_seed(1).public_key();
-            fetcher.reconcile(slice::from_ref(&peer));
+            fetcher.retry_delay = Duration::ZERO;
+            let silent = PrivateKey::from_seed(1).public_key();
+            let live = PrivateKey::from_seed(2).public_key();
+            fetcher.reconcile(&[silent.clone(), live.clone()]);
             let mut sender = WrappedSender::new(SuccessMockSender::default());
+            fetcher.add_targets(MockKey(1), [silent.clone()]);
             fetcher.add_retry(MockKey(1));
-            context.sleep(fetcher.retry_delay).await;
             let (expired, _) = send_next(&mut fetcher, &mut sender);
             context.sleep(fetcher.fetch_timeout.get()).await;
-            assert_eq!(fetcher.pop_active(), Some(MockKey(1)));
+            let key = fetcher.pop_active().unwrap();
+            fetcher.add_retry(key);
 
-            // Park the other retries behind the first. A late reply cannot free its slot.
-            for i in 1..=4 {
-                fetcher.add_retry(MockKey(i));
-            }
-            context.sleep(fetcher.retry_delay).await;
+            // A fresh key reaches the other peer, which reports a miss.
+            fetcher.add_targets(MockKey(2), [live.clone()]);
+            fetcher.add_ready(MockKey(2));
             fetcher.fetch(&mut sender);
-            fetcher.fetch(&mut sender);
-            assert!(fetcher.pop_response(expired, &peer).is_none());
-            assert_eq!(fetcher.len_active(), 1);
-            assert!(fetcher.get_pending_deadline().unwrap() > context.current());
+            let id = *fetcher.requests.keys().next().unwrap();
+            let key = fetcher.pop_missing(id, &live).unwrap();
+            fetcher.add_retry(key);
 
-            // Fresh work can pass the retries, and does not consume the slot freed by pruning.
-            fetcher.add_ready(MockKey(5));
-            fetcher.fetch(&mut sender);
-            assert!(fetcher.requests.values().any(|req| req.key == MockKey(5)));
-            fetcher.fetch(&mut sender);
-            assert!(fetcher.get_pending_deadline().unwrap() > context.current());
-            fetcher.retain(|key| *key != MockKey(1));
-            assert!(fetcher.get_pending_deadline().unwrap() <= context.current());
+            // Both retries can leave immediately, even if the first peer stays silent.
             fetcher.fetch(&mut sender);
             fetcher.fetch(&mut sender);
-            assert!(fetcher.pending.contains(&MockKey(3)));
-
-            // Receipt alone frees the slot, before the consumer sends a verdict.
-            let (&id, _) = fetcher
-                .requests
-                .iter()
-                .find(|(_, r)| r.key == MockKey(2))
-                .unwrap();
-            let (_, elapsed) = fetcher.pop_response(id, &peer).unwrap();
-            assert!(fetcher.get_pending_deadline().unwrap() <= context.current());
-            fetcher.fetch(&mut sender);
-            fetcher.fetch(&mut sender);
-            assert!(fetcher.pending.contains(&MockKey(4)));
-
-            // Useful data opens another slot without waiting for the third retry's reply.
-            fetcher.record_response(&peer, elapsed, 1024);
-            assert!(fetcher.get_pending_deadline().unwrap() <= context.current());
-            fetcher.fetch(&mut sender);
-            assert!(fetcher.pending.is_empty());
+            assert!(fetcher.pop_response(expired, &silent).is_none());
+            assert_eq!(fetcher.len_active(), 2);
+            assert!(fetcher.requests.values().any(|req| req.peer == live));
         });
+    }
+
+    /// A reply shows progress only on its own link. Once validated, it can also bring
+    /// the next retry forward without skipping its minimum delay.
+    #[test]
+    fn retry_backoff_tracks_the_responding_peer() {
+        for (same_peer, stale) in [(true, false), (true, true), (false, false)] {
+            Runner::default().start(|context| async move {
+                // Hold key 2 in validation while another request times out.
+                let mut fetcher = create_test_fetcher(context.child("fetcher"));
+                let first = PrivateKey::from_seed(1).public_key();
+                let second = PrivateKey::from_seed(2).public_key();
+                let responder = if same_peer { &first } else { &second };
+                fetcher.reconcile(&[first.clone(), second.clone()]);
+                let mut sender = WrappedSender::new(SuccessMockSender::default());
+                fetcher.add_targets(MockKey(2), [responder.clone()]);
+                fetcher.add_retry(MockKey(2));
+                context.sleep(fetcher.retry_delay).await;
+                let (id, _) = send_next(&mut fetcher, &mut sender);
+                if !same_peer {
+                    assert!(fetcher.pop_response(id, &first).is_none());
+                }
+                let (_, elapsed) = fetcher.pop_response(id, responder).unwrap();
+
+                // Vary whether that reply fell inside the timeout interval before this send.
+                if stale {
+                    context.sleep(fetcher.fetch_timeout.get()).await;
+                }
+                fetcher.add_targets(MockKey(1), [first.clone()]);
+                fetcher.add_retry(MockKey(1));
+                context.sleep(fetcher.retry_delay).await;
+                let (expired, _) = send_next(&mut fetcher, &mut sender);
+                context
+                    .sleep_until(fetcher.get_active_deadline().unwrap())
+                    .await;
+                let key = fetcher.pop_active().unwrap();
+                fetcher.add_retry(key);
+                let earliest = context.current() + fetcher.retry_delay;
+                assert!(fetcher.pop_response(expired, &first).is_none());
+
+                // Only silence on the first link adds backoff. Useful data shortens it.
+                if !same_peer || stale {
+                    let scheduled = fetcher.get_pending_deadline().unwrap();
+                    assert!(scheduled > earliest);
+                    assert!(scheduled <= earliest + 2 * fetcher.fetch_timeout.get());
+                    fetcher.record_response(responder, elapsed, 1024);
+                }
+                assert_eq!(fetcher.get_pending_deadline(), Some(earliest));
+                context.sleep_until(earliest).await;
+                let (id, _) = send_next(&mut fetcher, &mut sender);
+                assert_eq!(fetcher.requests[&id].key, MockKey(1));
+            });
+        }
     }
 
     /// An expired request waits for its retry delay even when another pending key
@@ -2740,7 +2798,7 @@ mod tests {
                 // nearly uniform distribution at the largest retry count.
                 let mut previous = DRAWS + 1;
                 for (retries, weighted_share) in [(0, 1.0), (1, 0.8), (4, 0.5), (u32::MAX, 0.0)] {
-                    fetcher.retries.insert(key.clone(), retries);
+                    fetcher.retries.entry(key.clone()).or_default().count = retries;
                     let picks = first_picks(&mut fetcher, &key);
                     assert_eq!(picks.len(), 3, "{picks:?}");
                     for peer in &peers[1..=3] {
@@ -2803,7 +2861,7 @@ mod tests {
                         _ => unreachable!(),
                     }
                     fetcher.add_retry(key.clone());
-                    assert_eq!(fetcher.retries[&key], 1);
+                    assert_eq!(fetcher.retries[&key].count, 1);
 
                     // Every eligible peer, including the one just tried, remains available.
                     let candidates: AHashSet<_> =
@@ -2863,13 +2921,13 @@ mod tests {
             let (id, peer) = send_next(&mut fetcher, &mut sender);
             assert_eq!(fetcher.pop_missing(id, &peer), Some(key.clone()));
             fetcher.add_retry(key.clone());
-            assert_eq!(fetcher.retries[&key], 1);
+            assert_eq!(fetcher.retries[&key].count, 1);
 
             // Changing the target and removing the old peer preserve that history.
             fetcher.clear_targets(&key);
             fetcher.add_targets(key.clone(), [peers[1].clone()]);
             fetcher.reconcile(&peers[1..]);
-            assert_eq!(fetcher.retries[&key], 1);
+            assert_eq!(fetcher.retries[&key].count, 1);
             context
                 .sleep_until(fetcher.get_pending_deadline().unwrap())
                 .await;
@@ -2888,17 +2946,17 @@ mod tests {
                 .await;
             assert_eq!(fetcher.pop_active(), Some(key.clone()));
             fetcher.add_retry(key.clone());
-            assert_eq!(fetcher.retries[&key], 1);
+            assert_eq!(fetcher.retries[&key].count, 1);
 
             // Saturating the counter must leave the key retryable and independently prunable.
-            fetcher.retries.insert(key.clone(), u32::MAX);
+            fetcher.retries.get_mut(&key).unwrap().count = u32::MAX;
             assert!(fetcher.pending.remove(&key));
             fetcher.add_retry(key.clone());
-            assert_eq!(fetcher.retries[&key], u32::MAX);
+            assert_eq!(fetcher.retries[&key].count, u32::MAX);
             fetcher.add_retry(MockKey(2));
             fetcher.retain(|key| *key == MockKey(2));
             assert!(!fetcher.retries.contains_key(&key));
-            assert_eq!(fetcher.retries[&MockKey(2)], 1);
+            assert_eq!(fetcher.retries[&MockKey(2)].count, 1);
         });
     }
 
@@ -2906,11 +2964,11 @@ mod tests {
     /// so a completed selection cannot leave a temporary exclusion behind.
     fn assert_cached_weights(fetcher: &Fetcher<Context, PublicKey, MockKey>) {
         let mut total = 0;
-        for (index, (peer, score)) in fetcher.participants.peers.iter().enumerate() {
+        for (index, (peer, state)) in fetcher.participants.peers.iter().enumerate() {
             let expected = if fetcher.me.as_ref() == Some(peer) || fetcher.blocked.contains(peer) {
                 0
             } else {
-                score.weight()
+                state.score.weight()
             };
             assert_eq!(fetcher.participants.weights.weight(index), expected);
             total += u128::from(expected);
@@ -3140,7 +3198,7 @@ mod tests {
                         }
                     );
                 }
-                assert_eq!(fetcher.retries[&MockKey(1)], 1);
+                assert_eq!(fetcher.retries[&MockKey(1)].count, 1);
                 assert_eq!(
                     [peer_weight(&fetcher, &a), peer_weight(&fetcher, &b)],
                     weights
@@ -3248,7 +3306,7 @@ mod tests {
                             fetcher.add_targets(key.clone(), eligible.iter().cloned());
                         }
                         if let Some(retries) = retries {
-                            fetcher.retries.insert(key.clone(), retries);
+                            fetcher.retries.entry(key.clone()).or_default().count = retries;
                         }
                         fetcher.add_ready(key.clone());
                         fetcher.fetch(&mut sender);
@@ -3268,7 +3326,7 @@ mod tests {
                             eligible.iter().cloned().collect()
                         );
                         assert_eq!(peer_weight(&fetcher, &peer), before);
-                        assert_eq!(fetcher.retries.get(&key).copied(), retries);
+                        assert_eq!(fetcher.retries.get(&key).map(|retry| retry.count), retries);
                         assert_eq!(
                             fetcher.get_pending_deadline(),
                             Some(context.current() + fetcher.retry_delay)
@@ -3286,7 +3344,7 @@ mod tests {
                         assert_eq!(retried, peer);
                         assert!(state.read().attempts.len() <= eligible.len());
                         assert_eq!(peer_weight(&fetcher, &peer), before);
-                        assert_eq!(fetcher.retries.get(&key).copied(), retries);
+                        assert_eq!(fetcher.retries.get(&key).map(|retry| retry.count), retries);
                         assert_cached_weights(&fetcher);
                     });
                 }

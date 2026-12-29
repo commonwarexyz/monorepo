@@ -411,8 +411,7 @@ where
                 mailbox_size,
                 me,
                 fetch_timeout,
-                // A timed-out or unusable response already cost a fetch, so the next peer is
-                // tried at once, paced by the channel's rate limit.
+                // Retry as soon as timeout backoff and the channel's rate limit allow.
                 fetch_retry_delay: Duration::ZERO,
                 priority_requests: true,
                 priority_responses: true,

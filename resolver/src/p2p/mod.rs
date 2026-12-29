@@ -95,19 +95,24 @@
 //! All pending fresh keys are attempted before any pending retries. Fresh keys and retries are
 //! each ordered by their next attempt time.
 //!
-//! ## Retry concurrency
+//! ## Retry timing
 //!
-//! When replies queue behind a slow link, retrying every expired request at once can keep
-//! the queue full. Retries share a window across peers because their replies can compete
-//! for the same download bandwidth. Fresh requests bypass the window.
+//! On a slow link, retrying a whole burst at once can keep the queue full of late replies.
+//! Each key waits at least [`Config::fetch_retry_delay`] after an unresolved attempt. If a
+//! retry times out while other keys are retrying, the resolver checks for replies from
+//! that peer during the attempt and the preceding timeout interval. Even a missing-data
+//! reply shows the peer's queue is moving. If the peer was silent, the resolver adds an
+//! independent random delay to the expired key. Fresh requests and the first retry keep
+//! their usual timing.
 //!
-//! The window starts unrestricted. When a retry times out, the limit falls to half the
-//! smaller of the current limit and the number of retries in flight, with a minimum of one.
-//! Each response the consumer judges useful raises the limit by one. A retry occupies a slot
-//! until a reply arrives, the request times out or the fetch is canceled.
+//! The delay is uniform from zero to a maximum that starts at twice [`Config::fetch_timeout`]
+//! and doubles on successive timeouts. The maximum is capped at two timeouts per other
+//! retrying key. A matching reply reduces the maximum to at most one timeout. This keeps
+//! repeated misses from lining up with the same peer's quota refill after an outage.
 //!
-//! This gives queued replies time to drain. A single reply on an idle link still needs to
-//! arrive within [`Config::fetch_timeout`].
+//! Each useful response can bring the next pending retry forward, so a long delay need
+//! not outlast congestion. A single reply still needs to fit within the timeout at the
+//! available download bandwidth.
 //!
 //! ## Peer Selection
 //!
@@ -164,10 +169,10 @@
 //! no duration. Subscribers added during validation may still need work.
 //!
 //! Missing-data replies and timeouts contribute zero bytes. Their charged time is the elapsed
-//! wait (the full [`Config::fetch_timeout`] for a timeout) plus [`Config::fetch_retry_delay`], the
-//! delay before another attempt. This delay starts when the request ends. Prompt failures cost
-//! less than timeouts, but even an immediate miss is charged the retry delay. No zero-byte
-//! observation can improve a peer's weight.
+//! wait (the full [`Config::fetch_timeout`] for a timeout) plus [`Config::fetch_retry_delay`].
+//! The charge excludes any random delay. Prompt failures cost less than timeouts, but even
+//! an immediate miss is charged the configured delay. No zero-byte observation can improve
+//! a peer's weight.
 //!
 //! These observations update separate averages: `B` for payload bytes and `T` for charged seconds.
 //!
@@ -773,8 +778,14 @@ mod tests {
             let (mut oracle, schemes, peers, connections) =
                 setup_network_and_peers(&context, &[1, 2]).await;
             add_link(&mut oracle, LINK.clone(), &peers, 0, 1).await;
-            oracle.limit_bandwidth(peers[0].clone(), None, Some(512 * 1024)).await.unwrap();
-            oracle.limit_backlog(peers[1].clone(), Some(NZUsize!(16))).await.unwrap();
+            oracle
+                .limit_bandwidth(peers[0].clone(), None, Some(512 * 1024))
+                .await
+                .unwrap();
+            oracle
+                .limit_backlog(peers[1].clone(), Some(NZUsize!(16)))
+                .await
+                .unwrap();
 
             // Queue more data than the link can deliver before the first retry.
             let mut producer = Producer::default();
@@ -803,9 +814,74 @@ mod tests {
                         let (key, value) = result.unwrap();
                         assert_eq!(expected.remove(&key).unwrap(), value);
                     },
-                    _ = context.sleep_until(deadline) => panic!("{} keys still missing", expected.len()),
+                    _ = context.sleep_until(deadline) => {
+                        panic!("{} keys still missing", expected.len());
+                    },
                 }
             }
+        });
+    }
+
+    /// Regression test for https://github.com/commonwarexyz/monorepo/pull/6893.
+    #[test_traced]
+    fn pr_6893_regression() {
+        deterministic::Runner::timed(Duration::from_secs(20)).start(|context| async move {
+            // Each peer has the other key. The first two attempts go out during an outage.
+            let quota = Quota::with_period(Duration::from_millis(250)).unwrap();
+            let (mut oracle, schemes, peers, connections) =
+                setup_network_and_peers_with_rate_limit(&context, &[1, 2, 3], quota).await;
+            let mut first = Producer::default();
+            first.insert(Key(2), Bytes::from_static(b"B"));
+            let mut second = Producer::default();
+            second.insert(Key(1), Bytes::from_static(b"A"));
+            let (consumer, mut delivered) = consumer();
+            let (mut mailboxes, _handles) = spawn_actors_with_handles(
+                &context,
+                &oracle,
+                schemes,
+                connections,
+                vec![consumer, dummy_consumer(), dummy_consumer()],
+                vec![Producer::default(), first, second],
+            );
+            let start = context.current();
+            mailboxes[0].fetch_all_targeted([
+                (Key(1), non_empty_vec![peers[1].clone()]),
+                (Key(2), non_empty_vec![peers[2].clone()]),
+            ]);
+
+            // Restore both links. Replies take 200 ms, but a peer's quota refills in 250 ms.
+            // If requests alternate at the reply cadence, each key keeps finding the wrong peer.
+            //
+            //   time      available peer     request     reply
+            //      0 ms        P, Q           A -> P     miss at 200 ms
+            //    200 ms         Q             B -> Q     miss at 400 ms
+            //    400 ms         P             A -> P     miss at 600 ms
+            context
+                .sleep_until(start + Duration::from_millis(750))
+                .await;
+            let link = Link {
+                latency: Duration::from_millis(100),
+                jitter: Duration::ZERO,
+                success_rate: probability!(1.0),
+            };
+            add_link(&mut oracle, link.clone(), &peers, 0, 1).await;
+            add_link(&mut oracle, link, &peers, 0, 2).await;
+            context.sleep_until(start + Duration::from_secs(2)).await;
+
+            // Clear targeting so each key can reach the peer that holds it.
+            mailboxes[0].fetch_all([Key(1), Key(2)]);
+            let mut values = [
+                delivered.recv().await.unwrap(),
+                delivered.recv().await.unwrap(),
+            ];
+            values.sort();
+            assert_eq!(
+                values,
+                [
+                    (Key(1), Bytes::from_static(b"A")),
+                    (Key(2), Bytes::from_static(b"B"))
+                ]
+            );
         });
     }
 
