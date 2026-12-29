@@ -399,30 +399,26 @@ impl Sha256StretchOp {
         ];
         let mid = compress(&[iv], [key_block])[0];
 
-        let mut block = [0u32; 16];
-        for (dst, bytes) in block[1..9].iter_mut().zip(self.digest.as_chunks::<4>().0) {
-            *dst = u32::from_be_bytes(*bytes);
-        }
-        block[9] = 0x8000_0000;
-        block[15] = ((64 + 36) * 8) as u32;
+        // Keep the state in 128-bit lanes so the SHA-NI loop stays free of upper-YMM dirt.
+        let mut abcd = simd.u32x4_load_be(&self.digest);
+        let mut efgh = simd.u32x4_load_be(&self.digest[16..]);
+        let pad = simd.u32x4_load(&[0x8000_0000, 0, 0, 0]);
+        let len = simd.u32x4_load(&[0, 0, 0, ((64 + 36) * 8) as u32]);
 
         for step in 1..self.steps {
-            block[0] = step.swap_bytes();
+            let step_tail = simd.u32x4_load(&[0, 0, 0, step.swap_bytes()]);
             let input = [
-                simd.u32x4_load(&block[0..]),
-                simd.u32x4_load(&block[4..]),
-                simd.u32x4_load(&block[8..]),
-                simd.u32x4_load(&block[12..]),
+                simd.u32x4_align::<3>(step_tail, abcd),
+                simd.u32x4_align::<3>(abcd, efgh),
+                simd.u32x4_align::<3>(efgh, pad),
+                len,
             ];
-            let [abcd, efgh] = compress(&[mid], [input])[0];
-            simd.u32x4_store(abcd, &mut block[1..5]);
-            simd.u32x4_store(efgh, &mut block[5..9]);
+            [abcd, efgh] = compress(&[mid], [input])[0];
         }
 
         let mut out = [0u8; DIGEST_LEN];
-        for (dst, &word) in out.as_chunks_mut::<4>().0.iter_mut().zip(&block[1..9]) {
-            *dst = word.to_be_bytes();
-        }
+        simd.u32x4_store_be(abcd, &mut out);
+        simd.u32x4_store_be(efgh, &mut out[16..]);
         out
     }
 }
