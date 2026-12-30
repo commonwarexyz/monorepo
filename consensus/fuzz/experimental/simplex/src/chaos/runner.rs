@@ -86,6 +86,13 @@
 //! late, also after a restart, so a crash can abort an engine while one of its
 //! operations is delayed.
 //!
+//! The engines' timers wake late on one episode in four ([`late_timers`]): a
+//! plan drawn from the input's runtime tape, each byte XORed with
+//! [`late_timers::LATE_TIMER_TAG`], makes a share of them wake up to
+//! [`late_timers::LATE_TIMER_MAX_DELAY`] after their deadlines, also after a
+//! restart. The harness's own waits stay exact, so the step, liveness and
+//! settle windows keep their lengths.
+//!
 //! The loop itself ([`episode`]) does not know how a validator crashes: it
 //! enacts Kill, Start and Reload through a [`Crashes`] backend. [`run`] crashes
 //! a validator inside the episode's one runtime with [`Tears`];
@@ -123,6 +130,7 @@ use commonware_consensus_fuzz_core::{
     gray_failure::{self, GrayController},
     hetero::WindowScale,
     journaled_votes,
+    late_timers::{self, LateTimerController},
     mode_liveness::ElectorKind,
     progress::{self, HealMode},
     reach,
@@ -1207,6 +1215,7 @@ pub(crate) fn run<P: Simplex>(input: commonware_consensus_fuzz_core::FuzzInput) 
     let _tear = single_node_tear::scope();
     let _latency =
         storage_latency::scope(StorageLatencyController::from_tape(input.runtime_tape()));
+    let _late = late_timers::scope(LateTimerController::from_tape(input.runtime_tape()));
     let steps = episode_steps(&input);
     run_with::<P>(input, steps);
 }

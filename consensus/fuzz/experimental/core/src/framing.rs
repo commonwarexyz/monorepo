@@ -782,6 +782,7 @@ mod tests {
             crate::clog::PLAN_TAG,
             crate::disrupter::PLAN_TAG,
             crate::gray_failure::GRAY_TAG,
+            crate::late_timers::LATE_TIMER_TAG,
             crate::rollback::ROLLBACK_TAG,
             crate::simplex::STALL_TAG,
             crate::single_node_tear::TEAR_TAG,
