@@ -3,8 +3,8 @@
 use crate::{
     BLOCK_LEN,
     compress::{
-        CHUNK_END, CHUNK_START, CompressBlockOp, HashSingleChunkOp, IV, PARENT, compress_cv_scalar,
-        le_bytes_from_words_32, words_from_le_bytes_32,
+        CHUNK_END, CHUNK_START, CompressBlockOp, HashSingleChunkOp, IV, PARENT, ROOT,
+        compress_cv_scalar, le_bytes_from_words_32, words_from_le_bytes_32,
     },
     simd::{fill_xof_blocks, hash_slice_single_dispatch},
 };
@@ -40,16 +40,12 @@ impl Output {
     #[inline]
     pub(crate) fn root_hash_bytes(&self) -> [u8; 32] {
         debug_assert_eq!(self.counter, 0);
-        let mut out = [0u8; 64];
-        fill_xof_blocks(
-            &self.input_cv,
-            &self.block,
-            self.block_len as u32,
-            self.flags,
-            0,
-            &mut out,
-        );
-        out[..32].try_into().unwrap()
+        dispatch(CompressBlockOp {
+            key: &self.input_cv,
+            block: &self.block,
+            block_len: self.block_len as u32,
+            flags: self.flags | ROOT,
+        })
     }
 
     pub(crate) fn root_output_bytes(
@@ -247,13 +243,11 @@ impl ChunkState {
     }
 
     #[inline]
-    pub(crate) fn output(&self) -> Output {
-        let mut block = [0u8; BLOCK_LEN];
-        let len = usize::from(self.buf_len);
-        block[..len].copy_from_slice(&self.buf[..len]);
+    pub(crate) const fn output(&self) -> Output {
+        // The buffer starts clear and is cleared whenever a block is consumed.
         Output {
             input_cv: self.cv,
-            block,
+            block: self.buf,
             block_len: self.buf_len,
             counter: self.chunk_counter,
             flags: self.flags | self.start_flag() | CHUNK_END,

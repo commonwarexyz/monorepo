@@ -480,14 +480,29 @@ commonware_macros::stability_scope!(ALPHA {
         hash_chains_64_16(prefix, adrs, vals, start_step, steps);
     }
 
+    // A message that fits one chunk never initializes the left-child stack.
+    #[derive(Clone, Zeroize)]
+    struct Stack {
+        values: [[u8; 32]; MAX_STACK_DEPTH],
+        len: u8,
+    }
+
+    impl Default for Stack {
+        fn default() -> Self {
+            Self {
+                values: [[0; 32]; MAX_STACK_DEPTH],
+                len: 0,
+            }
+        }
+    }
+
     /// Incremental BLAKE3 hasher supporting standard, keyed, and derive-key modes as well as
     /// extendable output (XOF).
     #[derive(Clone, Zeroize)]
     pub struct Hasher {
         chunk_state: ChunkState,
         key: [u32; 8],
-        cv_stack: [[u8; 32]; MAX_STACK_DEPTH],
-        cv_stack_len: u8,
+        cv_stack: Option<Stack>,
         initial_chunk_counter: u64,
     }
 
@@ -532,8 +547,7 @@ commonware_macros::stability_scope!(ALPHA {
             Self {
                 chunk_state: ChunkState::new(key, 0, flags),
                 key,
-                cv_stack: [[0u8; 32]; MAX_STACK_DEPTH],
-                cv_stack_len: 0,
+                cv_stack: None,
                 initial_chunk_counter: 0,
             }
         }
@@ -542,7 +556,7 @@ commonware_macros::stability_scope!(ALPHA {
         #[inline]
         pub const fn reset(&mut self) -> &mut Self {
             self.chunk_state = ChunkState::new(self.key, 0, self.chunk_state.flags);
-            self.cv_stack_len = 0;
+            self.cv_stack = None;
             self.initial_chunk_counter = 0;
             self
         }
@@ -556,25 +570,24 @@ commonware_macros::stability_scope!(ALPHA {
 
         #[inline]
         fn push_stack(&mut self, cv: [u8; 32]) {
-            self.cv_stack[usize::from(self.cv_stack_len)] = cv;
-            self.cv_stack_len += 1;
+            let stack = self.cv_stack.get_or_insert_default();
+            stack.values[usize::from(stack.len)] = cv;
+            stack.len += 1;
         }
 
         #[inline]
-        fn pop_stack(&mut self) -> [u8; 32] {
-            self.cv_stack_len -= 1;
-            self.cv_stack[usize::from(self.cv_stack_len)]
-        }
-
-        #[inline]
-        fn add_subtree(&mut self, mut cv: [u8; 32], mut count: u64) {
-            // Each trailing zero in the subtree count closes a pair at the next level.
-            while count & 1 == 0 {
-                let left = self.pop_stack();
-                cv = parent_cv(&left, &cv, &self.key, self.chunk_state.flags);
-                count >>= 1;
+        fn merge_stack(&mut self) {
+            // Each set bit in the completed chunk count represents one subtree.
+            let Some(stack) = &mut self.cv_stack else { return };
+            let chunks = self.chunk_state.chunk_counter - self.initial_chunk_counter;
+            let wanted = chunks.count_ones() as u8;
+            while stack.len > wanted {
+                let i = usize::from(stack.len) - 2;
+                stack.values[i] = parent_cv(
+                    &stack.values[i], &stack.values[i + 1], &self.key, self.chunk_state.flags,
+                );
+                stack.len -= 1;
             }
-            self.push_stack(cv);
         }
 
         /// Absorbs input into the hasher.
@@ -604,20 +617,50 @@ commonware_macros::stability_scope!(ALPHA {
                 let take = want.min(input.len());
                 self.chunk_state.update(&input[..take]);
                 input = &input[take..];
-                if !input.is_empty() {
-                    let chunk_cv = self.chunk_state.output().chaining_value();
-                    let next_counter = self.chunk_state.chunk_counter + 1;
-                    self.add_subtree(chunk_cv, next_counter - self.initial_chunk_counter);
-                    self.chunk_state =
-                        ChunkState::new(self.key, next_counter, self.chunk_state.flags);
-                } else {
+                if input.is_empty() {
                     return self;
                 }
+                self.push_stack(self.chunk_state.output().chaining_value());
+                let next_counter = self.chunk_state.chunk_counter + 1;
+                self.chunk_state = ChunkState::new(self.key, next_counter, self.chunk_state.flags);
             }
 
-            // Take the largest aligned subtree that leaves at least one byte for the final chunk.
-            while input.len() > CHUNK_LEN {
-                let remaining_full = (input.len() - 1) / CHUNK_LEN;
+            // Save both children only if neither needs to split on the next update.
+            //
+            //   chunks   root children   subtrees needed to resume
+            //      6         4 + 2               4 + 2
+            //      7         4 + 3               4 + 2 + 1
+            //      8         4 + 4               4 + 4
+            if self.cv_stack.is_none()
+                && matches!(input.len() / CHUNK_LEN, 2..=6 | 8)
+                && input.len().is_multiple_of(CHUNK_LEN)
+                && let Some([left, right]) = commonware_simd::dispatch(simd::ShortChildren {
+                    key: &self.key,
+                    input,
+                    base: self.chunk_state.chunk_counter,
+                    flags: self.chunk_state.flags,
+                })
+            {
+                self.push_stack(left);
+                self.push_stack(right);
+                self.chunk_state.chunk_counter += (input.len() / CHUNK_LEN) as u64;
+                return self;
+            }
+
+            // With a pending left child, a full subtree can end the update.
+            // Keep the final pair separate until more input rules out a root compression.
+            //
+            //   update(64 KiB)   [32, 32]        -> finalize as a parent
+            //   update(64 KiB)   [64, 64]        -> finalize as a parent
+            //   update(1 byte)   [128] + 1 byte  -> finalize the open chunk first
+            while !input.is_empty() {
+                self.merge_stack();
+                if input.len() <= CHUNK_LEN {
+                    self.chunk_state.update(input);
+                    break;
+                }
+                let reserve = usize::from(self.cv_stack.is_none());
+                let remaining_full = (input.len() - reserve) / CHUNK_LEN;
                 let ctr = self.chunk_state.chunk_counter;
                 let height = remaining_full.ilog2().min(ctr.trailing_zeros());
                 let aligned = 1usize << height;
@@ -630,25 +673,37 @@ commonware_macros::stability_scope!(ALPHA {
                 );
                 input = &input[subtree_bytes..];
                 self.chunk_state.chunk_counter += aligned as u64;
-
-                // Count complete subtrees at this height relative to the input offset.
-                let rel_after = self.chunk_state.chunk_counter - self.initial_chunk_counter;
-                self.add_subtree(subtree_cv, rel_after >> height);
-            }
-
-            // Keep the last chunk, even when full, until we know whether it is the root.
-            if !input.is_empty() {
-                self.chunk_state.update(input);
+                self.push_stack(subtree_cv);
             }
             self
         }
 
+        #[inline]
         fn final_output(&self) -> Output {
-            let mut output = self.chunk_state.output();
-            let mut parent_nodes_remaining = usize::from(self.cv_stack_len);
+            self.cv_stack
+                .as_ref()
+                .map_or_else(|| self.chunk_state.output(), |stack| self.fold_stack(stack))
+        }
+
+        fn fold_stack(&self, stack: &Stack) -> Output {
+            // A full final subtree has already supplied both children of a parent.
+            let mut parent_nodes_remaining = usize::from(stack.len);
+            let mut output = if self.chunk_state.len() == 0 {
+                parent_nodes_remaining -= 2;
+                parent_output(
+                    &stack.values[parent_nodes_remaining],
+                    &stack.values[parent_nodes_remaining + 1],
+                    &self.key,
+                    self.chunk_state.flags,
+                )
+            } else {
+                self.chunk_state.output()
+            };
+
+            // Fold the remaining left children into the rightmost subtree.
             while parent_nodes_remaining > 0 {
                 parent_nodes_remaining -= 1;
-                let left = &self.cv_stack[parent_nodes_remaining];
+                let left = &stack.values[parent_nodes_remaining];
                 let right = output.chaining_value();
                 output = parent_output(left, &right, &self.key, self.chunk_state.flags);
             }
@@ -1029,6 +1084,52 @@ commonware_macros::stability_scope!(ALPHA {
         }
 
         #[test]
+        fn streaming_finalizes_and_resumes_at_subtree_boundaries() {
+            // A full first update leaves two possible root children. The next fills a sibling.
+            const STEP: usize = 64 * CHUNK_LEN;
+            let data = pattern(2 * STEP + 1);
+            let key = array::from_fn(|i| i as u8);
+            let calls = kernels(1, |_| {
+                let mut state = Hasher::new_keyed(&key);
+                let mut reference = blake3::Hasher::new_keyed(&key);
+                for part in data.chunks(STEP) {
+                    state.update(part).update(&[]);
+                    reference.update(part);
+                    assert_eq!(state.count(), reference.count());
+                    assert_eq!(state.finalize().as_bytes(), reference.finalize().as_bytes());
+
+                    // A snapshot can produce more than one output block without consuming input.
+                    let mut actual = [0; 97];
+                    let mut expected = [0; 97];
+                    state.finalize_xof().fill(&mut actual);
+                    reference.finalize_xof().fill(&mut expected);
+                    assert_eq!(actual, expected);
+                }
+            });
+            assert_eq!(calls, [Subtree(0, STEP / 2), Subtree(32, STEP / 2), Subtree(64, STEP)]);
+        }
+
+        #[test]
+        fn streaming_resumes_after_short_groups() {
+            // Seven chunks need three subtrees to resume. The other groups fit in two.
+            let data = pattern(9 * CHUNK_LEN + 1);
+            for chunks in 2..=8 {
+                let (group, rest) = data.split_at(chunks * CHUNK_LEN);
+                let key = [0x47; KEY_LEN];
+                let mut state = Hasher::new_keyed(&key);
+                let mut reference = blake3::Hasher::new_keyed(&key);
+
+                // Snapshot the group, then add enough input to merge its right edge.
+                for part in [group, &[], &rest[..1], &rest[1..]] {
+                    state.update(part);
+                    reference.update(part);
+                    assert_eq!(state.count(), reference.count());
+                    assert_eq!(state.finalize().as_bytes(), reference.finalize().as_bytes());
+                }
+            }
+        }
+
+        #[test]
         fn one_shot_and_streaming_match_reference_across_lengths() {
             // Include both sides of block, chunk, and subtree boundaries.
             let mut lengths: Vec<usize> = (0..=260).collect();
@@ -1402,6 +1503,7 @@ commonware_macros::stability_scope!(ALPHA {
                 (32, 32 * CHUNK_LEN),
                 (64, 48 * CHUNK_LEN + 99),
                 (256, 256 * CHUNK_LEN),
+                (1 << 32, 6 * CHUNK_LEN),
                 (1 << 32, 128 * CHUNK_LEN + 8),
             ] {
                 let offset = offset_chunks * CHUNK_LEN as u64;
