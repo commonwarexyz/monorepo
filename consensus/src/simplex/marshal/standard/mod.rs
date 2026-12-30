@@ -5837,6 +5837,7 @@ mod tests {
                 let certify_rx =
                     case.wrapper
                         .certify(round, digest, History::anchored(commitments));
+                assert!(case.wrapper.gates().take(round, digest).is_none());
                 select! {
                     result = verify_rx => {
                         assert!(
@@ -5854,7 +5855,7 @@ mod tests {
                     result = certify_rx => {
                         assert!(
                             result.expect("certify resolves"),
-                            "{kind:?}: certify must succeed via the verification gate"
+                            "{kind:?}: certification must accept the fetched candidate"
                         );
                     },
                     _ = context.sleep(Duration::from_secs(5)) => {
@@ -6010,14 +6011,13 @@ mod tests {
 
     /// Regression test for https://github.com/commonwarexyz/monorepo/issues/5718.
     ///
-    /// `Deferred` votes for a block before the block is stored, so a validator can restart with
-    /// its vote for a block and without the block, and then verify that block's descendants. The
-    /// walk below an unchecked descendant requests the missing block by digest. The request lives
-    /// as long as a verification gate waits on it. A finalization below a gate's round keeps the
-    /// gate and its wait, and a finalization at or above that round ends both. The request ends
-    /// with the last gate that waits on it.
+    /// A replayed vote on genesis lets the descendant detect a misplaced anchor. A
+    /// parent-only suffix instead needs the missing body. Finalization retires each
+    /// verification gate at its own round, so only the suffix keeps the request alive
+    /// after the first gate retires.
+    #[rstest]
     #[test_traced("WARN")]
-    fn issue_5718_regression() {
+    fn issue_5718_regression(#[values(true, false)] anchored: bool) {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
             let Fixture {
@@ -6071,21 +6071,29 @@ mod tests {
                 marshal.clone(),
                 FixedEpocher::new(BLOCKS_PER_EPOCH),
             );
-            for block in [&parent, &candidate] {
-                let vote = deferred.verify(
-                    block.context.clone(),
-                    block.digest(),
-                    History::suffix([block.context.parent.1]),
-                );
+            let gates = deferred.gates().clone();
+            let histories = if anchored {
+                [
+                    History::anchored([genesis.digest(), lost.digest()]),
+                    History::anchored([genesis.digest(), lost.digest(), parent.digest()]),
+                ]
+            } else {
+                [
+                    History::suffix([lost.digest()]),
+                    History::suffix([parent.digest()]),
+                ]
+            };
+            for (block, history) in [&parent, &candidate].into_iter().zip(histories) {
+                let vote = deferred.verify(block.context.clone(), block.digest(), history);
                 assert!(
                     vote.await.expect("verify must answer"),
                     "a block that follows its context's parent must get the vote"
                 );
             }
 
-            // Verification of the parent requests the lost block by digest. The application
-            // reads the candidate's ancestry from genesis, and the walk below the parent joins
-            // that request. The read yields nothing while the walk waits.
+            // A replayed vote on genesis anchors the history. The unchecked height puts
+            // genesis at height 13, so the walk fails there. With only a suffix the walk
+            // has to join the parent's wait for the lost body.
             let active = |resolver: &RecordingResolver| {
                 let mut active: Vec<_> = resolver
                     .active_fetches()
@@ -6105,6 +6113,10 @@ mod tests {
             context.sleep(Duration::from_millis(100)).await;
             assert_eq!(active(&resolver), [lost_request]);
             assert!(application.blocks.lock().is_empty());
+            assert_eq!(
+                *application.error.lock(),
+                anchored.then_some(crate::simplex::marshal::blocks::Error::InvalidHeight)
+            );
 
             // Reports a finalization through the wrapper. The wrapper discards the gates at or
             // below its round and forwards the finalization to marshal. Marshal then processes
@@ -6128,16 +6140,17 @@ mod tests {
                 prune_canceled(&marshal).await;
             };
 
-            // Another block of view 2 finalizes at height 1. The parent's gate is for that round,
-            // so the wrapper discards it and with it the parent's wait on the lost block. The
-            // candidate's gate is for a later round, so the wrapper keeps it, and the request
-            // stays for the candidate's read alone.
+            // Only the suffix still needs the lost block after the parent's gate retires.
             let (_, winner) = block(2, (0, genesis.digest()), 1, 150);
             finalize(&winner, parent_round, View::zero()).await;
+            assert!(gates.take(parent_round, parent.digest()).is_none());
             assert_eq!(
                 active(&resolver),
-                [lost_request],
-                "a gate above the finalized round must keep its request"
+                if anchored {
+                    Vec::new()
+                } else {
+                    vec![lost_request]
+                }
             );
 
             // A block built on the winner finalizes in view 4. The candidate was proposed in
@@ -6145,6 +6158,7 @@ mod tests {
             // request ends with the read that waited on it.
             let (finalized_round, finalized) = block(4, (2, winner.digest()), 2, 400);
             finalize(&finalized, finalized_round, parent_round.view()).await;
+            assert!(gates.take(round, candidate.digest()).is_none());
             assert_eq!(
                 active(&resolver),
                 [],
@@ -13550,15 +13564,7 @@ mod tests {
             let gates = gates.clone();
             move |_| async move {
                 gates
-                    .stage(
-                        round,
-                        digest,
-                        ready(block),
-                        |digest| {
-                            tx.send_lossy(digest);
-                        },
-                        "test",
-                    )
+                    .stage(round, digest, ready(block), (tx, digest), "test")
                     .await;
             }
         });

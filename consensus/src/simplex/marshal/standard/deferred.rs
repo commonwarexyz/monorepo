@@ -2054,7 +2054,9 @@ mod tests {
         });
     }
 
-    impl Deferred<deterministic::Context, S, MockVerifyingApp<B, S>, B, FixedEpocher> {
+    impl<A: crate::Application<deterministic::Context>>
+        Deferred<deterministic::Context, S, A, B, FixedEpocher>
+    {
         /// Exposes the gates this wrapper prunes to the wrapper tests shared by the standard
         /// variants.
         pub(in crate::simplex::marshal::standard) const fn gates(&self) -> &Gates<D, Digested<B>> {

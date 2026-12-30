@@ -110,13 +110,11 @@
 //!
 //! When a parent has no pending or applied state, [`Stateful`] searches the commitments of the
 //! selected branch for the nearest cached state and recovers from there, or from the applied
-//! state when it finds none. The search also stops where the branch supplies no commitment
-//! because the history below is finalized, and recovery then starts from the applied state. It
-//! reads the blocks above its start in forward order, including any whose state is already
-//! cached, and processes those without a cached state with [`Application::process`] as
-//! [`Finality::Candidate`] blocks. Each recovered state is retained once its processing
-//! completes, even if the request is later canceled, and it answers the block's own
-//! verification.
+//! state when it finds none. Recovery reads forward from that state. If another request
+//! supplies a missing state, replay can resume above it without waiting for the body.
+//! [`Application::process`] runs on uncached blocks with [`Finality::Candidate`]. Each
+//! recovered state is retained once processing completes, even if the request is later
+//! canceled, and it answers the block's own verification.
 //!
 //! Recovery processes one block at a time. If finalization overtakes replay, the request checks its
 //! path against the new anchor. A conflict rules the branch out. Verification can compare older
@@ -407,10 +405,13 @@ pub trait Application<E>: Clone + Send + 'static {
     /// only when polled.
     ///
     /// A range can fail with a [`blocks::Error`](commonware_consensus::simplex::marshal::blocks::Error).
-    /// `Unavailable` means the history could not be acquired and is not a verdict, so keep the
-    /// call pending. `InvalidParent`, `InvalidHeight`, and `InvalidDigest` are verdicts. The
-    /// supplied history is inconsistent or, for `InvalidDigest`, conflicts with a finalized
-    /// block, so a candidate is invalid under it.
+    /// `Unavailable` alone cannot invalidate a block. Use retained data for the selected
+    /// branch when it suffices. If a candidate's verdict still depends on missing history,
+    /// keep the call pending.
+    ///
+    /// For a range within `blocks.tip()`, `InvalidParent`, `InvalidHeight`, and
+    /// `InvalidDigest` rule out a candidate under the supplied history. The selected
+    /// history is inconsistent or conflicts with a finalized block.
     ///
     /// For a [`Finality::Candidate`], check every rule a vote depends on: signatures, the
     /// context, the ancestry, and the parent's state. Return [`None`] only for permanent

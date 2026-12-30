@@ -84,6 +84,7 @@ mod tests {
             Plan,
             marshal::{
                 Identifier,
+                blocks::{Ancestry, Blocks},
                 coding::{
                     Coding, Marshaled, MarshaledConfig, shards,
                     types::{
@@ -105,6 +106,7 @@ mod tests {
                         setup_network_links, setup_network_with_participants, take_proposed,
                     },
                     store::{Op, Recording},
+                    strategy::GatedStrategy,
                     verifying::{
                         GatedVerifyingApp, MockVerifyingApp, RecordingVerifyingApp, Verification,
                         WalkingVerifyingApp,
@@ -814,6 +816,10 @@ mod tests {
                 // A linked parent leads the walk to genesis, and the application reads the branch
                 // from there. A mismatched one ends the walk at the parent, so the read fails
                 // before it yields a block. Nothing is requested from peers in either case.
+                assert_eq!(
+                    *application.error.lock(),
+                    (!linked).then_some(crate::simplex::marshal::blocks::Error::InvalidParent)
+                );
                 let walked = if linked {
                     vec![genesis.digest(), parent.digest(), candidate.digest()]
                 } else {
@@ -1038,6 +1044,141 @@ mod tests {
                     .accepted()
             );
             assert_eq!(rx.await.unwrap(), (proof, b).encode());
+        });
+    }
+
+    /// Missing history leaves a verification open even after the range has ended.
+    #[test]
+    fn walking_verifier_waits_on_unavailable_history() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut chain = coding_chain(default_leader(), 2).into_iter();
+            let (_, parent) = chain.next().unwrap();
+            let (_, child) = chain.next().unwrap();
+            let mut application = WalkingVerifyingApp::<CodingB, S>::default();
+            let blocks = Blocks::new(parent.height(), NZUsize!(1), |_| None, |_| async { None });
+            let ancestry = Ancestry {
+                parent: parent.inner_digested(),
+                blocks,
+            };
+
+            // The first read completes with Unavailable without yielding a body.
+            let verdict = crate::Application::verify(
+                &mut application,
+                (context, child.context()),
+                child.inner_digested(),
+                ancestry,
+            );
+            assert_eq!(verdict.now_or_never(), None);
+            assert_eq!(
+                *application.error.lock(),
+                Some(crate::simplex::marshal::blocks::Error::Unavailable)
+            );
+        });
+    }
+
+    /// The child write survives gate cancellation. Its missing parent has no other owner.
+    #[test_traced("WARN")]
+    fn test_coding_cancel_releases_parent_before_child_sync() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // Leave both the local candidate and its peer-fetched parent outstanding.
+            let Fixture {
+                schemes,
+                participants,
+                ..
+            } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let (marshal, mut held) = held_marshal::<TestCodingVariant>(context.child("marshal"));
+            let mut wrapper = child_proposer(context.child("wrapper"), marshal, schemes[0].clone());
+            let (_, child) = coding_chain(participants[1].clone(), 2).pop().unwrap();
+            let ctx = child.context();
+            let _vote = wrapper.verify(
+                ctx.clone(),
+                child.commitment(),
+                History::suffix([ctx.parent.1]),
+            );
+            let Some(core::Message::Acquire {
+                response: candidate,
+                fetch: false,
+                ..
+            }) = held.recv().await
+            else {
+                panic!("missing candidate subscription")
+            };
+            let Some(core::Message::Acquire {
+                response: parent,
+                fetch: true,
+                commitment,
+                ..
+            }) = held.recv().await
+            else {
+                panic!("missing parent acquisition")
+            };
+            assert_eq!(commitment, ctx.parent.1);
+
+            // Supply the child but keep its write outstanding through finalization.
+            assert!(candidate.send(Arc::new(child)).is_ok());
+            let Some(core::Message::Verified { ack, .. }) = held.recv().await else {
+                panic!("missing child write")
+            };
+            assert!(!parent.is_closed());
+            wrapper.gates().retain_after(ctx.round);
+            context.sleep(Duration::from_millis(10)).await;
+            assert!(
+                parent.is_closed(),
+                "the child write kept the parent request open"
+            );
+            assert!(!ack.is_closed());
+            assert!(ack.send(commonware_runtime::Handle::ready(Ok(()))).is_ok());
+        });
+    }
+
+    /// A canceled prepare or proposal releases its queued encoding job.
+    #[rstest]
+    #[test_traced("WARN")]
+    fn test_coding_cancel_during_seal(#[values(false, true)] prepare: bool) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // Hold the encoding after the application has supplied its block.
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let (marshal, mut held) = held_marshal::<TestCodingVariant>(context.child("marshal"));
+            let (sender, _) = mailbox::new(context.child("shards"), NZUsize!(1));
+            let strategy = GatedStrategy::new(context.child("strategy"));
+            let mut wrapper = Marshaled::new(
+                context.child("wrapper"),
+                MarshaledConfig {
+                    application: MockVerifyingApp::<CodingB, S>::new()
+                        .with_build(build_child)
+                        .with_handoff(Handoff::Stage(())),
+                    marshal,
+                    shards: shards::Mailbox::new(sender),
+                    verifier_provider: ConstantProvider::new(schemes[0].clone()),
+                    epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
+                    strategy: strategy.clone(),
+                },
+            );
+            let config = coding_config_for_participants(NUM_VALIDATORS as u16);
+            let genesis: Arc<TestCodedBlock> = Arc::new(encode_block(genesis_block(), config));
+            let round = Round::new(Epoch::zero(), View::new(1));
+            let ctx = CodingCtx {
+                round,
+                leader: default_leader(),
+                parent: (View::zero(), genesis.commitment()),
+            };
+            let mut gate = strategy.arm();
+            let history = History::anchored([genesis.commitment()]);
+            let request = if prepare {
+                wrapper.prepare(ctx, history).map(|_| ()).boxed()
+            } else {
+                wrapper.propose(ctx, history).map(|_| ()).boxed()
+            };
+            let Some(core::Message::Acquire { response, .. }) = held.recv().await else {
+                panic!("missing genesis request")
+            };
+            assert!(response.send(genesis).is_ok());
+            gate.started.await.unwrap();
+
+            // A canceled request must leave the queue before the worker starts encoding.
+            drop(request);
+            gate.release.closed().await;
         });
     }
 
@@ -6058,14 +6199,12 @@ mod tests {
 
     /// Regression test for https://github.com/commonwarexyz/monorepo/issues/5716.
     ///
-    /// A coding validator votes on its assigned shard, so with optimistic validation it verifies
-    /// a block whose parent has not been checked against a grandparent the validator does not
-    /// hold. The walk below the parent requests the grandparent by commitment. The request lives
-    /// as long as a verification gate waits on it. A finalization below a gate's round keeps the
-    /// gate and its wait, and a finalization at or above that round ends both. The request ends
-    /// with the last gate that waits on it.
+    /// The voter can supply a path to genesis before checking the heights of
+    /// optimistic ancestors. A misplaced genesis rules out a lower read. With
+    /// just the parent commitment, both gates wait on the withheld block.
+    #[rstest]
     #[test_traced("WARN")]
-    fn issue_5716_regression() {
+    fn issue_5716_regression(#[values(true, false)] anchored: bool) {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
             let Fixture {
@@ -6133,20 +6272,25 @@ mod tests {
                     strategy: Sequential,
                 },
             );
-            let _parent_shard_verdict = marshaled.verify(
-                parent.context(),
-                parent.commitment(),
-                History::suffix([parent.context().parent.1]),
-            );
-            let _shard_verdict = marshaled.verify(
-                candidate.context(),
-                candidate.commitment(),
-                History::suffix([candidate.context().parent.1]),
-            );
+            let gates = marshaled.gates().clone();
+            let (first, second) = if anchored {
+                (
+                    History::anchored([genesis, withheld.commitment()]),
+                    History::anchored([genesis, withheld.commitment(), parent.commitment()]),
+                )
+            } else {
+                (
+                    History::suffix([withheld.commitment()]),
+                    History::suffix([parent.commitment()]),
+                )
+            };
+            let _parent_shard_verdict =
+                marshaled.verify(parent.context(), parent.commitment(), first);
+            let _shard_verdict =
+                marshaled.verify(candidate.context(), candidate.commitment(), second);
 
-            // Verification of the parent requests the withheld block by commitment. The
-            // application reads the candidate's ancestry from genesis, and the walk below the
-            // parent joins that request. The read yields nothing while the walk waits.
+            // Verification of the parent needs the withheld block in both cases.
+            // Only the suffix also needs it for the candidate's ancestry.
             let active = |resolver: &RecordingResolver| {
                 let mut active: Vec<_> = resolver
                     .active_fetches()
@@ -6166,6 +6310,10 @@ mod tests {
             context.sleep(Duration::from_millis(100)).await;
             assert_eq!(active(&resolver), [withheld_request]);
             assert!(application.blocks.lock().is_empty());
+            assert_eq!(
+                *application.error.lock(),
+                anchored.then_some(crate::simplex::marshal::blocks::Error::InvalidHeight)
+            );
 
             // Reports a finalization through the wrapper. The wrapper discards the gates at or
             // below its round and forwards the finalization to marshal. Marshal then processes
@@ -6190,23 +6338,23 @@ mod tests {
                 let _ = mailbox.get_processed().await;
             };
 
-            // Another block of view 2 finalizes at height 1. The parent's gate is for that round,
-            // so the wrapper discards it and with it the parent's wait on the withheld block. The
-            // candidate's gate is for a later round, so the wrapper keeps it, and the request
-            // stays for the candidate's read alone.
+            // Finalizing view 2 retires its gate and preserves the gate at view 3.
             let (_, winner) = block(2, (0, genesis), 1, 150);
             finalize(&winner, parent_round, View::zero()).await;
-            assert_eq!(
-                active(&resolver),
-                [withheld_request],
-                "a gate above the finalized round must keep its request"
-            );
+            assert!(gates.take(parent_round, parent.commitment()).is_none());
+            let expected = if anchored {
+                Vec::new()
+            } else {
+                vec![withheld_request]
+            };
+            assert_eq!(active(&resolver), expected);
 
             // A block built on the winner finalizes in view 4. The candidate was proposed in
             // view 3, so it can never be finalized. The wrapper discards its gate, and the
             // request ends with the read that waited on it.
             let (finalized_round, finalized) = block(4, (2, winner.commitment()), 2, 400);
             finalize(&finalized, finalized_round, parent_round.view()).await;
+            assert!(gates.take(round, candidate.commitment()).is_none());
             assert_eq!(
                 active(&resolver),
                 [],

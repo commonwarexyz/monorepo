@@ -5,7 +5,8 @@
 //! both standard and coding variants.
 
 use crate::{
-    Block, CertifiableBlock, Epochable, Handoff, Heightable, simplex::marshal::blocks::Ancestry,
+    Block, CertifiableBlock, Epochable, Handoff, Heightable,
+    simplex::marshal::blocks::{Ancestry, Error},
     types::Height,
 };
 use commonware_cryptography::{Digested, Digestible};
@@ -338,6 +339,8 @@ pub struct WalkingVerifyingApp<B: Digestible, S> {
     /// The digest of each block the application and its clones have read, in order. A verified
     /// block follows the branch it was verified on.
     pub blocks: Arc<Mutex<Vec<B::Digest>>>,
+    /// The last range error this application observed.
+    pub error: Arc<Mutex<Option<Error>>>,
     _phantom: PhantomData<S>,
 }
 
@@ -345,6 +348,7 @@ impl<B: Digestible, S> Default for WalkingVerifyingApp<B, S> {
     fn default() -> Self {
         Self {
             blocks: Arc::default(),
+            error: Arc::default(),
             _phantom: PhantomData,
         }
     }
@@ -353,17 +357,15 @@ impl<B: Digestible, S> Default for WalkingVerifyingApp<B, S> {
 impl<B: Block, S> WalkingVerifyingApp<B, S> {
     /// Reads the branch from the height-zero block through `ancestry.parent` and returns whether
     /// the read reached the parent.
-    async fn walk(&self, Ancestry { parent, blocks }: Ancestry<B>) -> bool {
+    async fn walk(&self, Ancestry { parent, blocks }: Ancestry<B>) -> Result<bool, Error> {
         let mut range = blocks.range(Height::zero()..=parent.height());
         let mut last = None;
         while let Some(block) = range.next().await {
-            let Ok(block) = block else {
-                return false;
-            };
+            let block = block.inspect_err(|err| *self.error.lock() = Some(*err))?;
             self.blocks.lock().push(block.digest());
             last = Some(block.digest());
         }
-        last == Some(parent.digest())
+        Ok(last == Some(parent.digest()))
     }
 }
 
@@ -384,7 +386,7 @@ where
         ancestry: Ancestry<Self::Block>,
         _input: Self::Input,
     ) -> Option<Digested<Self::Block>> {
-        self.walk(ancestry).await;
+        let _ = self.walk(ancestry).await;
         None
     }
 
@@ -395,8 +397,10 @@ where
         ancestry: Ancestry<Self::Block>,
     ) -> bool {
         let parent = ancestry.parent.digest();
-        if !self.walk(ancestry).await {
-            return false;
+        match self.walk(ancestry).await {
+            Ok(true) => {}
+            Err(Error::Unavailable) => return pending().await,
+            Ok(false) | Err(_) => return false,
         }
         self.blocks.lock().push(block.digest());
         block.parent() == parent

@@ -1221,31 +1221,28 @@ mod tests {
         simplex::marshal::{
             application::gates::Gates,
             coding::types::CodedBlock,
-            mocks::{
-                harness::{CodingB, P, S},
-                verifying::MockVerifyingApp,
-            },
+            mocks::harness::{CodingB, P},
         },
         types::{FixedEpocher, coding::Commitment},
     };
     use commonware_coding::ReedSolomon;
     use commonware_cryptography::sha256::Sha256;
-    use commonware_parallel::Sequential;
+    use commonware_parallel::Strategy;
     use commonware_runtime::deterministic;
     use std::sync::Arc;
 
     type TestCommitment = Commitment<CodingB, ReedSolomon<Sha256>, Sha256>;
     type TestCodedBlock = CodedBlock<CodingB, ReedSolomon<Sha256>, Sha256>;
 
-    impl
+    impl<A: crate::Application<deterministic::Context>, Z: Strategy>
         Marshaled<
             deterministic::Context,
-            MockVerifyingApp<CodingB, S>,
+            A,
             CodingB,
             ReedSolomon<Sha256>,
             Sha256,
             P,
-            Sequential,
+            Z,
             FixedEpocher,
         >
     {

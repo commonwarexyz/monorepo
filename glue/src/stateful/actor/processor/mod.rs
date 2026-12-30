@@ -50,7 +50,7 @@ use futures::{
 };
 use rand_core::Rng;
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque, btree_map::Entry},
     future::{Future, poll_fn},
     pin::pin,
     sync::{
@@ -100,8 +100,6 @@ struct RegisteredFlight {
 
 /// Where forward recovery of a target starts.
 enum ReplayStart<D: Digest> {
-    /// The target's state is cached or is the branch anchor.
-    Known,
     /// Recovery starts above this cached ancestor or the branch anchor.
     Above(Anchor<D>),
     /// The selected commitment at this height is not resident.
@@ -173,12 +171,14 @@ impl<B: Block> ReplayPath<B> {
         }
         self.extend(&block)?;
 
-        // The range ends at the target's parent, so its last block releases the range.
-        if self
-            .target
-            .as_ref()
-            .is_some_and(|target| target.height().previous() == Some(block.height()))
+        // Before handing out the last body, check its link to the held target.
+        // The range may have had no digest for this height.
+        if let Some(target) = &self.target
+            && target.height().previous() == Some(block.height())
         {
+            if block.digest() != target.parent() {
+                return Err(PrepareBatchesError::Invalid);
+            }
             self.range = None;
         }
         self.next = Some(block);
@@ -249,17 +249,50 @@ where
     discarded: Discarded,
 }
 
-/// Acquisitions that hold this block or need it as a parent.
+/// Acquisitions that hold this block or have selected its digest.
 /// A confirmed loss remains decisive until the last of them leaves.
 #[derive(Default)]
 struct Interest {
     waiters: usize,
+    /// Searches can select this digest at different inferred heights.
+    samples: Vec<(Height, Arc<Notify>)>,
     /// Only acquisitions waiting on this digest need to reconsider their starting state.
     cached: Arc<Notify>,
     /// A second request or finalization can establish the missing block's position.
     position: Option<(Height, Round)>,
+    /// Every observed seal above this height chose another digest.
+    /// None includes the genesis height in the comparison.
+    compare_after: Option<Height>,
     /// The block's own loss or the flag of the parent it used for processing.
     discarded: Option<Discarded>,
+}
+
+impl Interest {
+    fn new<D: Digest>(branch: Anchor<D>, digest: D) -> Self {
+        // The first poll may come after this anchor has left the cache.
+        let at_anchor = branch.digest == digest;
+        Self {
+            position: at_anchor.then_some((branch.height, branch.round)),
+            compare_after: if at_anchor {
+                Some(branch.height)
+            } else {
+                branch.height.previous()
+            },
+            ..Self::default()
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.waiters == 0 && self.samples.is_empty()
+    }
+}
+
+/// Wake after unlocking. Each request has one reader and the signal survives
+/// a gap between polls, including while the request is queued.
+fn notify_rejected(readers: Vec<Arc<Notify>>) {
+    for invalid in readers {
+        invalid.notify_one();
+    }
 }
 
 /// Speculative state shared by the processor and its verifiers.
@@ -281,6 +314,8 @@ where
     /// still supply the batches needed to process it.
     incoming: Option<Anchor<BlockDigest<A, E>>>,
     advanced: Arc<Notify>,
+    /// Sources without a known suffix can match a cache fill only after seeing its height.
+    sparse: Arc<Notify>,
 }
 
 impl<A, E> ExecutionState<A, E>
@@ -291,6 +326,156 @@ where
         self.pending.len() - usize::from(self.pending.contains_key(&self.branch.digest))
     }
 
+    /// The anchor fixes both which block won at its height and where its digest belongs.
+    fn conflicts_with_anchor(&self, digest: &BlockDigest<A, E>, height: Height) -> bool {
+        (height == self.branch.height) != (*digest == self.branch.digest)
+    }
+
+    /// Return the selected state, rejecting a position or branch already ruled out
+    /// by an execution, a retained observation or the applied chain.
+    fn cached_at(
+        &self,
+        digest: &BlockDigest<A, E>,
+        height: Height,
+    ) -> Result<Option<Anchor<BlockDigest<A, E>>>, PrepareBatchesError> {
+        let cached = self.pending.get(digest);
+        let saved = self.interests.get(digest);
+        let active = self.flights.get(digest);
+        let discarded = saved
+            .and_then(|interest| interest.discarded.as_ref())
+            .into_iter()
+            .chain(active.and_then(|flight| flight.parent.as_ref()))
+            .any(|flag| flag.load(Ordering::Relaxed));
+        let position = cached
+            .map(|entry| (entry.height, entry.round))
+            .or_else(|| active.map(|flight| (flight.height, flight.round)))
+            .or_else(|| saved.and_then(|interest| interest.position));
+
+        // The anchor at registration and each later seal settle one height.
+        // An older height needs a separate canonical comparison.
+        let lost = saved.is_some_and(|interest| {
+            interest.compare_after < Some(height) && height <= self.branch.height
+        });
+        if discarded
+            || lost
+            || self.conflicts_with_anchor(digest, height)
+            || position.is_some_and(|(actual, round)| {
+                actual != height || (actual > self.branch.height && round <= self.branch.round)
+            })
+        {
+            return Err(PrepareBatchesError::Invalid);
+        }
+        Ok(cached.map(|entry| Anchor {
+            height: entry.height,
+            digest: *digest,
+            round: entry.round,
+        }))
+    }
+
+    /// Finds where recovery of `target` starts from the resident commitments in `blocks`, without
+    /// reading bodies.
+    ///
+    /// The search descends from `resume`, a height whose digest `blocks` discovered, or else from
+    /// `target`'s parent. `target` names its parent's digest even when that commitment is not
+    /// resident. The search stops at the nearest cached ancestor, the branch anchor, or the first
+    /// height whose digest it cannot read.
+    fn replay_start(
+        &mut self,
+        blocks: &Blocks<A::Block>,
+        target: &Digested<A::Block>,
+        resume: Option<Height>,
+        watch: &mut ReplayWatch<A, E>,
+    ) -> Result<ReplayStart<BlockDigest<A, E>>, PrepareBatchesError> {
+        let (target_height, target_digest) = (target.height(), target.digest());
+
+        // Recovery needs a target that `blocks` selects above the branch anchor.
+        if target_height <= self.branch.height
+            || target_height > blocks.tip()
+            || blocks
+                .digest(target_height)
+                .is_some_and(|digest| digest != target_digest)
+        {
+            warn!(
+                target = ?target_digest,
+                target_height = target_height.get(),
+                branch_height = self.branch.height.get(),
+                branch_anchor = ?self.branch.digest,
+                "recovery target is not selected above the branch anchor"
+            );
+            return Err(PrepareBatchesError::Invalid);
+        }
+
+        // Descend toward the anchor looking for a cached ancestor. With nothing cached, recovery
+        // starts above the anchor.
+        let mut height = resume.unwrap_or_else(|| {
+            target_height
+                .previous()
+                .expect("target above the branch anchor must have a parent")
+        });
+        while !self.pending.is_empty() && height > self.branch.height {
+            let Some(digest) = blocks
+                .digest(height)
+                .or_else(|| (height.next() == target_height).then(|| target.parent()))
+            else {
+                return Ok(ReplayStart::Missing(height));
+            };
+
+            // A known contradiction rules out the branch before any lower read.
+            if let Some(anchor) = self.cached_at(&digest, height)? {
+                return Ok(ReplayStart::Above(anchor));
+            }
+            watch.sample(&mut self.interests, self.branch, digest, height);
+            height = height
+                .previous()
+                .expect("height above the branch anchor must have a parent");
+        }
+        Ok(ReplayStart::Above(self.branch))
+    }
+
+    /// Search resident states across holes in a callback source's metadata.
+    /// Work is bounded by the cache even when the missing interval is large.
+    fn cached_in(
+        &mut self,
+        blocks: &Blocks<A::Block>,
+        first: Height,
+        end: Height,
+        watch: &mut ReplayWatch<A, E>,
+    ) -> Result<Option<Anchor<BlockDigest<A, E>>>, PrepareBatchesError> {
+        let mut highest: Option<Anchor<_>> = None;
+        for entry in self.pending.values() {
+            let height = entry.height;
+            if !(first..end).contains(&height) {
+                continue;
+            }
+            let Some(digest) = blocks.digest(height) else {
+                continue;
+            };
+            if let Some(anchor) = self.cached_at(&digest, height)? {
+                if highest.is_none_or(|prior| prior.height < height) {
+                    highest = Some(anchor);
+                }
+            } else {
+                watch.sample(&mut self.interests, self.branch, digest, height);
+            }
+        }
+        Ok(highest)
+    }
+
+    /// A newly located block can be out of position for some readers.
+    /// A losing parent or a stale round rules it out for all of them.
+    fn rejected_samples(&self, digest: &BlockDigest<A, E>, height: Height) -> Vec<Arc<Notify>> {
+        let Some(interest) = self.interests.get(digest).filter(|i| !i.samples.is_empty()) else {
+            return Vec::new();
+        };
+        let lost = self.cached_at(digest, height).is_err();
+        interest
+            .samples
+            .iter()
+            .filter(|(expected, _)| lost || *expected != height)
+            .map(|(_, invalid)| invalid.clone())
+            .collect()
+    }
+
     fn register(
         &mut self,
         digest: BlockDigest<A, E>,
@@ -298,7 +483,7 @@ where
         round: Round,
         parent: BlockDigest<A, E>,
         flight: &Flight,
-    ) {
+    ) -> Vec<Arc<Notify>> {
         let work = flight
             .downgrade()
             .expect("a new flight must not have completed");
@@ -315,6 +500,7 @@ where
                 parent,
             },
         );
+        self.rejected_samples(&digest, height)
     }
 
     /// Returns `digest` and its pending descendants in later rounds.
@@ -383,16 +569,111 @@ where
     }
 }
 
-/// A blocked read keeps evidence for each digest it watches until it resumes or is cancelled.
-struct CacheWait<'a, A, E>
+/// Each request tracks the positions its search sampled. A newly established
+/// height can rule out the branch while the request waits for an earlier body.
+///
+/// ```text
+///     search     X at 4 --> queue read at 1 --> reject before polling it
+///     execution                   X at 2 ---------^
+/// ```
+struct ReplayWatch<A: Application<E>, E> {
+    state: Arc<Mutex<ExecutionState<A, E>>>,
+    current: Option<CacheWait<A, E>>,
+    sampled: BTreeMap<Height, BlockDigest<A, E>>,
+    checked: Option<(Height, bool)>,
+    invalid: Arc<Notify>,
+}
+
+impl<A: Application<E>, E> ReplayWatch<A, E> {
+    fn new(state: Arc<Mutex<ExecutionState<A, E>>>) -> Self {
+        Self {
+            state,
+            current: None,
+            sampled: BTreeMap::new(),
+            checked: None,
+            invalid: Arc::default(),
+        }
+    }
+
+    fn sample(
+        &mut self,
+        interests: &mut BTreeMap<BlockDigest<A, E>, Interest>,
+        branch: Anchor<BlockDigest<A, E>>,
+        digest: BlockDigest<A, E>,
+        height: Height,
+    ) {
+        if let Entry::Vacant(entry) = self.sampled.entry(height) {
+            entry.insert(digest);
+            interests
+                .entry(digest)
+                .or_insert_with(|| Interest::new(branch, digest))
+                .samples
+                .push((height, self.invalid.clone()));
+        }
+    }
+
+    /// Finalization can discard a sampled block or the parent used to process it.
+    /// Recheck the sampled positions only when the winner changes or seals.
+    fn check_seals(&mut self) -> Result<(), PrepareBatchesError> {
+        if self.sampled.is_empty() {
+            return Ok(());
+        }
+        let state = self.state.lock();
+        let phase = (state.branch.height, state.incoming.is_some());
+        if self.checked != Some(phase) {
+            for (&height, digest) in &self.sampled {
+                state.cached_at(digest, height)?;
+            }
+            self.checked = Some(phase);
+        }
+        Ok(())
+    }
+}
+
+impl<A: Application<E>, E> Drop for ReplayWatch<A, E> {
+    fn drop(&mut self) {
+        if self.sampled.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock();
+        for (&height, digest) in &self.sampled {
+            let interest = state
+                .interests
+                .get_mut(digest)
+                .expect("sample must be registered");
+            interest
+                .samples
+                .retain(|(at, signal)| *at != height || !Arc::ptr_eq(signal, &self.invalid));
+            if interest.is_empty() {
+                state.interests.remove(digest);
+            }
+        }
+    }
+}
+
+/// A request keeps evidence for a selected digest across retries and execution steps.
+struct CacheWait<A, E>
 where
     A: Application<E>,
 {
-    state: &'a Mutex<ExecutionState<A, E>>,
+    state: Arc<Mutex<ExecutionState<A, E>>>,
+    cached: Arc<Notify>,
     digest: BlockDigest<A, E>,
+    height: Option<Height>,
 }
 
-impl<A, E> Drop for CacheWait<'_, A, E>
+impl<A, E> CacheWait<A, E>
+where
+    A: Application<E>,
+{
+    /// The dependency may have been cached and evicted before the wake ran.
+    fn lost(&self) -> bool {
+        self.height
+            .is_some_and(|height| self.state.lock().cached_at(&self.digest, height).is_err())
+    }
+}
+
+impl<A, E> Drop for CacheWait<A, E>
 where
     A: Application<E>,
 {
@@ -403,7 +684,7 @@ where
             .get_mut(&self.digest)
             .expect("waiting acquisition must be registered");
         interest.waiters -= 1;
-        if interest.waiters == 0 {
+        if interest.is_empty() {
             state.interests.remove(&self.digest);
         }
     }
@@ -655,6 +936,7 @@ where
                     branch: anchor,
                     incoming: None,
                     advanced: Arc::new(Notify::new()),
+                    sparse: Arc::new(Notify::new()),
                 })),
                 metrics,
                 warmer: Arc::default(),
@@ -705,7 +987,7 @@ where
         let databases = self.take_databases();
         self.databases = Some(prune.run(databases, marshal).await);
 
-        // Recheck requests that could not acquire their selected history.
+        // An overtaken verification can retry a canonical lookup dropped during pruning.
         let advanced = self.execution.state.lock().advanced.clone();
         advanced.notify_waiters();
     }
@@ -847,13 +1129,14 @@ where
                 state: self.execution.state.clone(),
                 digest,
             };
-            self.execution.state.lock().register(
+            let rejected = self.execution.state.lock().register(
                 digest,
                 height,
                 block_context.round(),
                 block.parent(),
                 &flight,
             );
+            notify_rejected(rejected);
 
             let batches = A::Databases::new_batches(&self.execution.readers).await?;
 
@@ -998,15 +1281,23 @@ where
             });
 
         // A waiter can miss the wake at this height and run after a later seal.
-        if let Some(interest) = state.interests.get_mut(&anchor.digest) {
+        let cached = state.interests.get_mut(&anchor.digest).map(|interest| {
             interest.position = Some((anchor.height, anchor.round));
-        }
+            interest.compare_after = Some(anchor.height);
+            interest.cached.clone()
+        });
         state.branch = anchor;
         state.incoming = None;
         let pending = state.speculative_len();
         let advanced = state.advanced.clone();
         drop(state);
         advanced.notify_waiters();
+
+        // A historical lookup can still be waiting for its first reply.
+        // The sealed block's position can settle it without that reply.
+        if let Some(cached) = cached {
+            cached.notify_waiters();
+        }
         let _ = self.metrics.pending_blocks.try_set(pending);
     }
 
@@ -1109,7 +1400,11 @@ where
         );
         let pending = state.speculative_len();
         let cached = state.interests.get(&digest).map(|i| i.cached.clone());
+        let sparse = state.sparse.clone();
+        let rejected = state.rejected_samples(&digest, height);
         drop(state);
+        notify_rejected(rejected);
+        sparse.notify_waiters();
         if let Some(cached) = cached {
             cached.notify_waiters();
         }
@@ -1232,7 +1527,9 @@ where
         ))
         .boxed()
         .shared();
-        state.register(digest, height, round, parent, &flight);
+        let rejected = state.register(digest, height, round, parent, &flight);
+        drop(state);
+        notify_rejected(rejected);
         Either::Right(flight)
     }
 
@@ -1336,20 +1633,63 @@ where
             .map_err(|_| PrepareBatchesError::Invalid)
     }
 
-    /// Register before the first poll so a cooperative yield cannot lose an eviction.
-    fn watch_cache(&self, digest: BlockDigest<A, E>) -> impl Future<Output = ()> + Send {
+    /// Watch the two digests the held block identifies before queuing the request.
+    fn watch_block(&self, block: &Digested<A::Block>) -> [CacheWait<A, E>; 2] {
+        let height = block.height();
+        [
+            self.watch_cache(block.digest(), Some(height)),
+            self.watch_cache(block.parent(), height.previous()),
+        ]
+    }
+
+    fn watch_cache(&self, digest: BlockDigest<A, E>, height: Option<Height>) -> CacheWait<A, E> {
         let mut state = self.state.lock();
-        let interest = state.interests.entry(digest).or_default();
+        let branch = state.branch;
+        let interest = state
+            .interests
+            .entry(digest)
+            .or_insert_with(|| Interest::new(branch, digest));
         interest.waiters += 1;
-        let cached = interest.cached.clone().notified_owned();
-        let guard = CacheWait {
-            state: &self.state,
+        CacheWait {
+            state: self.state.clone(),
+            cached: interest.cached.clone(),
             digest,
-        };
-        async move {
-            let _guard = guard;
-            cached.await;
+            height,
         }
+    }
+
+    /// A known block needs no acquisition. A block below the anchor needs a
+    /// canonical comparison unless retained evidence already proves it lost.
+    fn needs_acquisition(
+        &self,
+        child: &Digested<A::Block>,
+        earliest: Round,
+        previous: Option<&(Height, Discarded)>,
+    ) -> Result<bool, PrepareBatchesError> {
+        let height = child.height();
+        let state = self.state.lock();
+
+        // A losing prefix is decisive even if the source has no resident digests.
+        if previous.is_some_and(|(_, discarded)| discarded.load(Ordering::Relaxed)) {
+            return Err(PrepareBatchesError::Invalid);
+        }
+
+        // Both positions are fixed even when the child is already historical.
+        let cached = state.cached_at(&child.digest(), height)?;
+        if let Some(parent) = height.previous() {
+            state.cached_at(&child.parent(), parent)?;
+        }
+        if height < state.branch.height {
+            return Err(PrepareBatchesError::Stale);
+        }
+        if height == state.branch.height {
+            return Ok(false);
+        }
+
+        if earliest <= state.branch.round {
+            return Err(PrepareBatchesError::Invalid);
+        }
+        Ok(cached.is_none())
     }
 
     /// Waits for a step on the selected branch while tracking the target and its parent.
@@ -1361,113 +1701,49 @@ where
     ///            |                 |
     ///      either discarded -> reject
     /// ```
-    async fn acquire_missing<T>(
+    async fn acquire_watched<T>(
         &self,
         child: &Digested<A::Block>,
+        held: &[CacheWait<A, E>; 2],
         earliest: Round,
+        previous: Option<&(Height, Discarded)>,
         fetch: impl Future<Output = Result<T, PrepareBatchesError>>,
-        verify: bool,
     ) -> Result<Option<T>, PrepareBatchesError> {
-        // A seal can move the replay start. Cache fills wake only their own waiters.
-        let (advanced, anchor) = {
+        // A seal below an already processed prefix leaves its next read in
+        // place. A seal past that prefix changes the first missing height.
+        let (advanced, through) = {
             let state = self.state.lock();
-            (state.advanced.clone(), state.branch.height)
+            let through = previous.map_or(state.branch.height, |(height, _)| {
+                (*height).max(state.branch.height)
+            });
+            (state.advanced.clone(), through)
         };
         let mut fetched = pin!(async {
             let mut fetch = pin!(fetch);
-            let result = loop {
+            loop {
                 select! {
                     _ = advanced.notified() => {
-                        let state = self.state.lock();
-                        if state.branch.height != anchor
-                            || state.pending.contains_key(&child.parent())
-                        {
+                        if self.state.lock().branch.height > through {
                             return Err(PrepareBatchesError::Stale);
                         }
                     },
-                    result = &mut fetch => break result,
+                    result = &mut fetch => return result.map(Some),
                 }
-            };
-
-            // An exhausted source has no wakeup of its own. Verification can
-            // retry after the next change to applied or cached state.
-            if verify && matches!(result, Err(PrepareBatchesError::Incomplete)) {
-                advanced.notified().await;
-                return Err(PrepareBatchesError::Stale);
             }
-            result.map(Some)
         });
 
-        // Check the digests before polling the fetch and register them on every
-        // path to Pending. A cooperative yield can precede both select branches.
-        let height = child.height();
-        let digests = [child.digest(), child.parent()];
+        // A retry needs a fresh notification but keeps the same branch evidence.
         let mut cached = pin!(async {
-            let [child, parent] = digests.map(|digest| self.watch_cache(digest));
             select! {
-                _ = child => (),
-                _ = parent => (),
+                _ = held[0].cached.notified() => (),
+                _ = held[1].cached.notified() => (),
             }
         });
         poll_fn(|cx| {
-            let state = self.state.lock();
-
-            // A digest commits to the block's height. Its round must follow
-            // the anchor's only for steps still above the anchor.
-            for (digest, step) in digests.iter().zip([Some(height), height.previous()]) {
-                let saved = state.interests.get(digest);
-                let active = state.flights.get(digest);
-                let discarded = saved
-                    .and_then(|i| i.discarded.as_ref())
-                    .into_iter()
-                    .chain(active.and_then(|f| f.parent.as_ref()))
-                    .any(|flag| flag.load(Ordering::Relaxed));
-                let position = active
-                    .map(|f| (f.height, f.round))
-                    .or_else(|| saved.and_then(|i| i.position));
-                let incompatible = step
-                    .zip(position)
-                    .is_some_and(|(expected, (actual, round))| {
-                        actual != expected
-                            || (actual > state.branch.height && round <= state.branch.round)
-                    });
-                if discarded || incompatible {
-                    return Poll::Ready(Err(PrepareBatchesError::Invalid));
-                }
-            }
-            if height < state.branch.height {
-                return Poll::Ready(Err(PrepareBatchesError::Stale));
-            }
-            if height == state.branch.height {
-                return Poll::Ready(if child.digest() == state.branch.digest {
-                    Ok(None)
-                } else {
-                    Err(PrepareBatchesError::Invalid)
-                });
-            }
-
-            // A direct child must name the anchor. Conversely, a known parent
-            // fixes the child's height even while its body is unavailable.
-            let parent = digests[1];
-            let required = height.previous();
-            let known = if parent == state.branch.digest {
-                Some(state.branch.height)
-            } else {
-                state.pending.get(&parent).map(|entry| entry.height)
-            };
-            if earliest <= state.branch.round
-                || (required == Some(state.branch.height) && parent != state.branch.digest)
-                || known.is_some_and(|actual| Some(actual) != required)
-            {
-                return Poll::Ready(Err(PrepareBatchesError::Invalid));
-            }
-            if state.pending.contains_key(&child.digest()) {
+            if !self.needs_acquisition(child, earliest, previous)? {
                 return Poll::Ready(Ok(None));
             }
-            drop(state);
 
-            // The actor alone drives acquisition and finalization. No eviction can
-            // interleave between this poll and registration, even on cancellation.
             if let Poll::Ready(result) = fetched.as_mut().poll(cx) {
                 return Poll::Ready(result);
             }
@@ -1482,6 +1758,22 @@ where
         .await
     }
 
+    /// The range may first reveal the predecessor after the starting state was selected.
+    fn check_replay_parent(
+        blocks: &Blocks<A::Block>,
+        target: &Digested<A::Block>,
+    ) -> Result<(), PrepareBatchesError> {
+        if target
+            .height()
+            .previous()
+            .and_then(|height| blocks.digest(height))
+            .is_some_and(|digest| digest != target.parent())
+        {
+            return Err(PrepareBatchesError::Invalid);
+        }
+        Ok(())
+    }
+
     /// A queued read can miss a cache fill before its first poll. While it waits,
     /// follow the lowest known link as marshal discovers the missing prefix.
     async fn read_before_cache<T>(
@@ -1489,38 +1781,89 @@ where
         blocks: &Blocks<A::Block>,
         first: Height,
         target: &Digested<A::Block>,
+        verify: bool,
+        watched: &mut ReplayWatch<A, E>,
         read: impl Future<Output = Result<T, PrepareBatchesError>>,
     ) -> Result<T, PrepareBatchesError> {
         // A state higher on this branch also requires the lowest selected state.
-        // The held target names its parent even before the walk reads that link.
+        // A held block identifies its immediate parent even without resident metadata.
         let dependency = || {
-            blocks
-                .digest(first)
-                .or_else(|| {
-                    let (height, digest) = blocks.lowest_known()?;
-                    (height >= first && height < target.height()).then_some(digest)
-                })
-                .unwrap_or_else(|| target.parent())
+            if let Some(digest) = blocks.digest(first) {
+                return Some((first, digest));
+            }
+            let parent = target.height().previous()?;
+            if first == parent {
+                return Some((parent, target.parent()));
+            }
+            blocks.lowest_known().map(|(height, digest)| {
+                if first <= height && height <= parent {
+                    (height, digest)
+                } else {
+                    (parent, target.parent())
+                }
+            })
         };
-        let mut read = pin!(read);
+
+        // An exhausted read cannot wake itself. Keep watching its exact dependency
+        // until the state changes or the caller cancels verification.
+        let mut read = pin!(async {
+            let result = read.await;
+            if verify && matches!(result, Err(PrepareBatchesError::Incomplete)) {
+                return std::future::pending().await;
+            }
+            result
+        });
         let mut watching = None;
         let mut cached = pin!(None);
+        let mut changed = pin!(None);
         poll_fn(|cx| {
-            // Check before issuing the read and again if the read discovers a new link.
+            // A seal below a processed prefix can still rule out a later link.
+            watched.check_seals()?;
+
+            // Check the old dependency before switching to a newly discovered one.
             let before = dependency();
-            if self.state.lock().pending.contains_key(&before) {
-                return Poll::Ready(Err(PrepareBatchesError::Stale));
+            if (watching.is_none() || watching != before)
+                && watched.current.as_ref().is_some_and(CacheWait::lost)
+            {
+                return Poll::Ready(Err(PrepareBatchesError::Invalid));
             }
+            let mut check = |link| {
+                if let Some((height, digest)) = link {
+                    if self.state.lock().cached_at(&digest, height)?.is_some() {
+                        return Err(PrepareBatchesError::Stale);
+                    }
+                } else {
+                    // The held target identifies its parent even across a gap.
+                    // Other fills matter only at known positions on this branch.
+                    let mut state = self.state.lock();
+                    if state.pending.contains_key(&target.parent())
+                        || state
+                            .cached_in(blocks, first, target.height(), watched)?
+                            .is_some()
+                    {
+                        return Err(PrepareBatchesError::Stale);
+                    }
+                    changed.set(Some(state.sparse.clone().notified_owned()));
+                }
+                Self::check_replay_parent(blocks, target)
+            };
+            check(before)?;
             if let Poll::Ready(result) = read.as_mut().poll(cx) {
                 return Poll::Ready(result);
             }
-            let digest = dependency();
-            if watching != Some(digest) {
-                if before != digest && self.state.lock().pending.contains_key(&digest) {
-                    return Poll::Ready(Err(PrepareBatchesError::Stale));
-                }
-                watching = Some(digest);
-                cached.set(Some(self.watch_cache(digest)));
+            let after = dependency();
+            if before != after {
+                check(after)?;
+            }
+            let Some((height, digest)) = after else {
+                let _ = changed.as_mut().as_pin_mut().unwrap().poll(cx);
+                return Poll::Pending;
+            };
+            if watching != after {
+                watching = after;
+                let guard = self.watch_cache(digest, Some(height));
+                cached.set(Some(guard.cached.clone().notified_owned()));
+                watched.current = Some(guard);
             }
             cached
                 .as_mut()
@@ -1532,80 +1875,8 @@ where
         .await
     }
 
-    /// Finds where recovery of `target` starts from the resident commitments in `blocks`, without
-    /// reading bodies.
-    ///
-    /// The search descends from `resume`, a height whose digest `blocks` discovered, or else from
-    /// `target`'s parent. `target` names its parent's digest even when that commitment is not
-    /// resident. The search stops at the nearest cached ancestor, the branch anchor, or the first
-    /// height whose digest it cannot read.
-    fn replay_start(
-        &self,
-        blocks: &Blocks<A::Block>,
-        target: &Digested<A::Block>,
-        resume: Option<Height>,
-    ) -> Result<ReplayStart<BlockDigest<A, E>>, PrepareBatchesError> {
-        let (target_height, target_digest) = (target.height(), target.digest());
-        let state = self.state.lock();
-
-        // A cached target or the branch anchor needs no recovery.
-        if target_digest == state.branch.digest || state.pending.contains_key(&target_digest) {
-            return Ok(ReplayStart::Known);
-        }
-
-        // Recovery needs a target that `blocks` selects above the branch anchor.
-        if target_height <= state.branch.height
-            || target_height > blocks.tip()
-            || blocks
-                .digest(target_height)
-                .is_some_and(|digest| digest != target_digest)
-        {
-            warn!(
-                target = ?target_digest,
-                target_height = target_height.get(),
-                branch_height = state.branch.height.get(),
-                branch_anchor = ?state.branch.digest,
-                "recovery target is not selected above the branch anchor"
-            );
-            return Err(PrepareBatchesError::Invalid);
-        }
-
-        // Descend toward the anchor looking for a cached ancestor. With nothing cached, recovery
-        // starts above the anchor.
-        let mut height = resume.unwrap_or_else(|| {
-            target_height
-                .previous()
-                .expect("target above the branch anchor must have a parent")
-        });
-        while !state.pending.is_empty() && height > state.branch.height {
-            let Some(digest) = blocks
-                .digest(height)
-                .or_else(|| (height.next() == target_height).then(|| target.parent()))
-            else {
-                return Ok(ReplayStart::Missing(height));
-            };
-
-            // A digest names one block, so a cached entry at another height means the selected
-            // history is inconsistent.
-            if let Some(entry) = state.pending.get(&digest) {
-                if entry.height != height {
-                    return Err(PrepareBatchesError::Invalid);
-                }
-                return Ok(ReplayStart::Above(Anchor {
-                    height,
-                    digest,
-                    round: entry.round,
-                }));
-            }
-            height = height
-                .previous()
-                .expect("height above the branch anchor must have a parent");
-        }
-        Ok(ReplayStart::Above(state.branch))
-    }
-
     /// Selects the missing path above the nearest cached ancestor or the applied state.
-    /// A known target needs no replay. The range stops below the held target.
+    /// The caller handles a known target. The range stops below the held target.
     ///
     /// A contradictory link or position is invalid. Unavailable history is incomplete.
     /// A cache fill during discovery can make the starting point stale.
@@ -1614,34 +1885,47 @@ where
         context: &E,
         blocks: &Blocks<A::Block>,
         target: Digested<A::Block>,
-    ) -> Result<Option<ReplayPath<A::Block>>, PrepareBatchesError> {
+        verify: bool,
+        watched: &mut ReplayWatch<A, E>,
+    ) -> Result<ReplayPath<A::Block>, PrepareBatchesError> {
         // A cache hit can skip the walk that checks the target's parent commitment.
         if !V::has_consistent_parent(target.inner()) {
             return Err(PrepareBatchesError::Invalid);
         }
+        Self::check_replay_parent(blocks, &target)?;
 
-        // A target whose state is known needs no recovery. Only a recovery is timed, from the
-        // search that first finds the state missing.
-        let mut start = self.replay_start(blocks, &target, None)?;
-        if matches!(start, ReplayStart::Known) {
-            return Ok(None);
-        }
+        // Resume the search at each gap after discovering the missing link.
         let timer = self.metrics.rebuild_pending_duration.timer(context);
-
-        // Resume at the first height whose commitment was missing.
+        let mut start = self
+            .state
+            .lock()
+            .replay_start(blocks, &target, None, watched)?;
         let anchor = loop {
             match start {
-                ReplayStart::Known => return Ok(None),
                 ReplayStart::Above(anchor) => break anchor,
                 ReplayStart::Missing(height) => {
                     let discovered = self
-                        .read_before_cache(blocks, height.next(), &target, async {
+                        .read_before_cache(blocks, height.next(), &target, verify, watched, async {
                             Ok(blocks.resolve_digest(height).await?)
                         })
                         .await?;
                     match discovered {
-                        Some(_) => start = self.replay_start(blocks, &target, Some(height))?,
-                        None => break self.branch_anchor(),
+                        Some(_) => {
+                            start = self.state.lock().replay_start(
+                                blocks,
+                                &target,
+                                Some(height),
+                                watched,
+                            )?;
+                        }
+                        None => {
+                            let mut state = self.state.lock();
+                            let first = state.branch.height.next();
+                            let anchor = state
+                                .cached_in(blocks, first, height, watched)?
+                                .unwrap_or(state.branch);
+                            break anchor;
+                        }
                     }
                 }
             }
@@ -1660,13 +1944,13 @@ where
 
         // The range covers the heights above the start through the target's parent, so there is
         // none when the start is the parent.
-        Ok(Some(ReplayPath {
+        Ok(ReplayPath {
             range: (anchor.height < end).then(|| blocks.range(anchor.height.next()..=end)),
             target: Some(target),
             previous: (anchor.height, anchor.digest),
             next: None,
             measurement: (timer, depth),
-        }))
+        })
     }
 
     /// Records the recovery latency and depth of an exhausted `path`.
@@ -1679,7 +1963,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{Applied, Execution, Flight, PrepareBatchesError, Processor, Prune, Pruning};
+    use super::{
+        Applied, Execution, Flight, PrepareBatchesError, Processor, Prune, Pruning, ReplayWatch,
+    };
     use crate::stateful::{
         Application, ExecutionError, Finality, Input, Proposed, PruneConfig,
         actor::{core::Proposal, metrics::Metrics as StatefulMetrics},
@@ -2369,6 +2655,16 @@ mod tests {
     }
 
     impl Execution<deterministic::Context, ExecutionApp> {
+        async fn acquire_missing<T>(
+            &self,
+            child: &Digested<Block>,
+            fetch: impl Future<Output = Result<T, PrepareBatchesError>>,
+        ) -> Result<Option<T>, PrepareBatchesError> {
+            let held = self.watch_block(child);
+            self.acquire_watched(child, &held, child.context().round, None, fetch)
+                .await
+        }
+
         async fn rebuild_pending(
             &self,
             app: &ExecutionApp,
@@ -2376,12 +2672,15 @@ mod tests {
             blocks: Blocks<Block>,
             target: Digested<Block>,
         ) -> Result<(), PrepareBatchesError> {
-            let Some(mut path) = self
-                .prepare_replay::<TestVariant>(context, &blocks, target)
-                .await?
-            else {
-                return Ok(());
-            };
+            let mut path = self
+                .prepare_replay::<TestVariant>(
+                    context,
+                    &blocks,
+                    target,
+                    false,
+                    &mut ReplayWatch::new(self.state.clone()),
+                )
+                .await?;
 
             // Process in height order so each block can fork from its predecessor.
             while !path.exhausted() {
@@ -4377,35 +4676,6 @@ mod tests {
     }
 
     #[test]
-    fn execution_rebuild_pending_returns_incomplete_when_range_source_ends() {
-        deterministic::Runner::default().start(|context| async move {
-            // Finalize block1 and leave block2 and block3 uncached.
-            let mut harness = Harness::new(context.child("harness")).await;
-            let genesis = Block::genesis();
-            let block1 = harness.stage_pending_child(&genesis, View::new(1)).await;
-            assert!(harness.finalize(block1.clone()).await);
-            let block2 = harness.stage_pending_child(&block1, View::new(2)).await;
-            let block3 = harness.stage_pending_child(&block2, View::new(3)).await;
-            harness.processor.clear_pending();
-
-            // The source reports block2 unavailable.
-            let provider = ScriptedSource::default();
-            provider.push([None]);
-
-            // Unavailable history is not a verdict, so recovering block3 reports it as incomplete.
-            let result = harness
-                .processor
-                .rebuild_pending(
-                    harness.context_cell.as_present(),
-                    provider.source(&block3),
-                    digested(block3),
-                )
-                .await;
-            assert_eq!(result, Err(PrepareBatchesError::Incomplete));
-        });
-    }
-
-    #[test]
     fn execution_rebuild_pending_does_not_retry_closed_provider_forever() {
         deterministic::Runner::default().start(|context| async move {
             // Finalize block1 and leave block2 and block3 uncached.
@@ -4435,6 +4705,52 @@ mod tests {
         });
     }
 
+    /// Canceling a search removes only its own observations of a missing block.
+    #[test]
+    fn cancelling_replay_releases_its_sampled_positions() {
+        deterministic::Runner::default().start(|context| async move {
+            // The cached sibling makes both searches inspect the missing branch.
+            let mut harness = Harness::new(context).await;
+            let genesis = Block::genesis();
+            let one = harness.stage_pending_child(&genesis, View::new(1)).await;
+            let two = harness.stage_pending_child(&one, View::new(2)).await;
+            let three = harness.stage_pending_child(&two, View::new(3)).await;
+            harness.processor.clear_pending();
+            harness.stage_pending_child(&genesis, View::new(4)).await;
+
+            // Both searches finish before either range starts reading bodies.
+            let execution = &harness.processor.execution;
+            let blocks = harness.provider.source(&three);
+            let search = async || {
+                let mut watch = ReplayWatch::new(execution.state.clone());
+                let path = execution
+                    .prepare_replay::<TestVariant>(
+                        harness.context_cell.as_present(),
+                        &blocks,
+                        digested(three.clone()),
+                        true,
+                        &mut watch,
+                    )
+                    .await
+                    .unwrap();
+                (watch, path)
+            };
+            let first = search().await;
+            let second = search().await;
+
+            // The surviving request keeps its subscription through the first cancellation.
+            drop(first);
+            assert_eq!(
+                execution.state.lock().interests[&one.digest()]
+                    .samples
+                    .len(),
+                1
+            );
+            drop(second);
+            assert!(execution.state.lock().interests.is_empty());
+        });
+    }
+
     /// An acquisition can miss the wake at the exact height of a discarded child.
     #[test]
     fn replay_remembers_its_discarded_cursor_after_a_second_seal() {
@@ -4446,12 +4762,8 @@ mod tests {
             let execution = harness.processor.execution.clone();
 
             // Park on a body that the ancestry never supplies.
-            let mut request = Box::pin(execution.acquire_missing::<()>(
-                &child,
-                child.context().round,
-                std::future::pending(),
-                true,
-            ));
+            let mut request =
+                Box::pin(execution.acquire_missing::<()>(&child, std::future::pending()));
             assert!(futures::poll!(&mut request).is_pending());
             let cached = harness.stage_pending_child(&genesis, View::new(1)).await;
             assert_eq!(cached.digest(), child.digest());
@@ -4484,12 +4796,8 @@ mod tests {
             let winner = harness.stage_pending_child(&genesis, View::new(4)).await;
             let execution = harness.processor.execution.clone();
             let child = digested(three);
-            let mut request = std::pin::pin!(execution.acquire_missing::<()>(
-                &child,
-                child.context().round,
-                std::future::pending(),
-                true
-            ));
+            let mut request =
+                std::pin::pin!(execution.acquire_missing::<()>(&child, std::future::pending(),));
 
             // Poll just the acquisition with no Tokio budget left. On this poll
             // select! can yield without visiting either branch.
@@ -4530,22 +4838,13 @@ mod tests {
             let (send, gate) = oneshot::channel();
             let four = digested(four);
             let execution = harness.processor.execution.clone();
-            let mut walk = Box::pin(execution.acquire_missing(
-                &four,
-                four.context().round,
-                async {
-                    gate.await.unwrap();
-                    Ok(())
-                },
-                true,
-            ));
+            let mut walk = Box::pin(execution.acquire_missing(&four, async {
+                gate.await.unwrap();
+                Ok(())
+            }));
             assert!(futures::poll!(&mut walk).is_pending());
-            let mut other = Box::pin(execution.acquire_missing::<()>(
-                &four,
-                four.context().round,
-                std::future::pending(),
-                true,
-            ));
+            let mut other =
+                Box::pin(execution.acquire_missing::<()>(&four, std::future::pending()));
             assert!(futures::poll!(&mut other).is_pending());
             drop(other);
             assert_eq!(execution.state.lock().interests.len(), 2);
@@ -4605,12 +4904,8 @@ mod tests {
 
             // The caller gets only the child. A second request supplies its parent.
             let execution = harness.processor.execution.clone();
-            let mut request = Box::pin(execution.acquire_missing::<()>(
-                &child,
-                child.context().round,
-                std::future::pending(),
-                true,
-            ));
+            let mut request =
+                Box::pin(execution.acquire_missing::<()>(&child, std::future::pending()));
             assert!(futures::poll!(&mut request).is_pending());
             let mut tip = harness.stage_pending_child(&one, View::new(2)).await;
             assert_eq!(tip.digest(), two.digest());
@@ -4678,12 +4973,8 @@ mod tests {
             // The first caller has only the child. Another caller supplies
             // block 2 and starts processing it on block 1.
             let execution = harness.processor.execution.clone();
-            let mut request = Box::pin(execution.acquire_missing::<()>(
-                &child,
-                child.context().round,
-                std::future::pending(),
-                true,
-            ));
+            let mut request =
+                Box::pin(execution.acquire_missing::<()>(&child, std::future::pending()));
             assert!(futures::poll!(&mut request).is_pending());
             let (gate, started, release) = apply_gate();
             let mut app = harness.processor.app.clone();
@@ -4755,12 +5046,7 @@ mod tests {
             // constrains the earliest round on the branch.
             let execution = harness.processor.execution.clone();
             let four = digested(four);
-            let mut walk = Box::pin(execution.acquire_missing::<()>(
-                &four,
-                four.context().round,
-                std::future::pending(),
-                true,
-            ));
+            let mut walk = Box::pin(execution.acquire_missing::<()>(&four, std::future::pending()));
             assert!(futures::poll!(&mut walk).is_pending());
 
             // View 1 is decided. The body at height 2 is still unavailable.
@@ -4800,15 +5086,10 @@ mod tests {
             let (release, gate) = oneshot::channel();
             let execution = harness.processor.execution.clone();
             let target = digested(target);
-            let mut walk = Box::pin(execution.acquire_missing(
-                &target,
-                target.context().round,
-                async {
-                    gate.await.unwrap();
-                    Ok(())
-                },
-                false,
-            ));
+            let mut walk = Box::pin(execution.acquire_missing(&target, async {
+                gate.await.unwrap();
+                Ok(())
+            }));
             assert!(futures::poll!(&mut walk).is_pending());
             assert!(harness.finalize(parent.clone()).await);
             if overtaken {
@@ -4816,31 +5097,35 @@ mod tests {
             }
             release.send(()).unwrap();
 
-            // A known target needs no replay. Otherwise recompute from the new anchor.
+            // Only a request still above the anchor needs to recompute its path.
             if overtaken {
                 assert_eq!(walk.await, Ok(None));
-            } else {
-                assert_eq!(walk.await, Err(PrepareBatchesError::Stale));
+
+                // A fresh acquisition at the anchor also needs no replay.
+                let fresh = execution.acquire_missing(
+                    &target,
+                    std::future::pending::<Result<(), PrepareBatchesError>>(),
+                );
+                assert_eq!(fresh.await, Ok(None));
+                return;
             }
+            assert_eq!(walk.await, Err(PrepareBatchesError::Stale));
             let selected = harness.provider.source(target.inner());
-            let path = execution
+            let mut path = execution
                 .prepare_replay::<TestVariant>(
                     harness.context_cell.as_present(),
                     &selected,
                     target.clone(),
+                    false,
+                    &mut ReplayWatch::new(execution.state.clone()),
                 )
                 .await
                 .unwrap();
-            if overtaken {
-                assert!(path.is_none());
-            } else {
-                let mut path = path.unwrap();
-                assert_eq!(
-                    path.take(&selected).unwrap().unwrap().0.digest(),
-                    target.digest()
-                );
-                assert!(path.exhausted());
-            }
+            assert_eq!(
+                path.take(&selected).unwrap().unwrap().0.digest(),
+                target.digest()
+            );
+            assert!(path.exhausted());
         });
     }
 

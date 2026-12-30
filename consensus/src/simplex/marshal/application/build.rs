@@ -125,9 +125,7 @@ where
                             round,
                             digest,
                             block,
-                            |digest| {
-                                tx.send_lossy(Handoff::Stage(digest));
-                            },
+                            (tx, Handoff::Stage(digest)),
                             "prepared boundary block",
                         )
                         .await;
@@ -170,15 +168,16 @@ where
 
             // The block is staged under the application's decision, and its digest reaches
             // consensus only once the relay broadcast and certification can find the block.
-            let (digest, block) = seal(block, metadata).await;
+            let (digest, block) = select! {
+                _ = tx.closed() => return,
+                sealed = seal(block, metadata) => sealed,
+            };
             gates
                 .stage(
                     round,
                     digest,
                     block,
-                    |digest| {
-                        tx.send_lossy(decision.map(|()| digest));
-                    },
+                    (tx, decision.map(|()| digest)),
                     "prepared block",
                 )
                 .await;
@@ -242,9 +241,7 @@ where
                             round,
                             digest,
                             block,
-                            |digest| {
-                                tx.send_lossy(digest);
-                            },
+                            (tx, digest),
                             "proposed boundary block",
                         )
                         .await;
@@ -289,17 +286,12 @@ where
 
             // The digest reaches consensus only once the relay broadcast and certification can
             // find the staged block.
-            let (digest, block) = seal(built_block, metadata).await;
+            let (digest, block) = select! {
+                _ = tx.closed() => return,
+                sealed = seal(built_block, metadata) => sealed,
+            };
             gates
-                .stage(
-                    round,
-                    digest,
-                    block,
-                    |digest| {
-                        tx.send_lossy(digest);
-                    },
-                    "proposed block",
-                )
+                .stage(round, digest, block, (tx, digest), "proposed block")
                 .await;
         }
         .instrument(span)

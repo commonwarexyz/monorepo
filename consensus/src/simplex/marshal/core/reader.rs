@@ -450,18 +450,20 @@ async fn serve(
 mod tests {
     use super::Message;
     use crate::{
-        Reporter as _,
+        History, Reporter as _,
         simplex::{
             marshal::{
                 Identifier, Start,
+                blocks::Error as BlocksError,
                 core::{Mailbox, Processed},
                 mocks::{
                     application::Application,
+                    block::encode_block,
                     harness::{
-                        ActorConfig, B, CodingHarness, Finalized, HeldBlocks, Marshal, NAMESPACE,
-                        NUM_VALIDATORS, Prunable, QUORUM, S, StandardHarness, Stores, TestHarness,
-                        V, actor_config, finalized_chain, finalized_response, has_block,
-                        seed_cache, seed_stores, start_actor,
+                        ActorConfig, B, CodingHarness, Finalized, HeldBlocks, Immutable, Marshal,
+                        NAMESPACE, NUM_VALIDATORS, Prunable, QUORUM, S, StandardHarness, Stores,
+                        TestHarness, V, actor_config, finalized_chain, finalized_response,
+                        has_block, seed_cache, seed_stores, start_actor,
                     },
                     store::{Controls, Gate, Held},
                 },
@@ -1165,6 +1167,34 @@ mod tests {
                 Lookup::Finalization => assert!(mailbox.get_finalization(one).await.is_none()),
             }
             assert_eq!(controls.readers.load(Ordering::Acquire), 0);
+        });
+    }
+
+    /// An interrupted finality sample cannot authorize a new link from a held parent.
+    #[test]
+    fn interrupted_sample_stops_held_parent_walk() {
+        runner().start(|mut context| async move {
+            let run = Run::<2>::start(
+                &mut context,
+                "held-parent-read",
+                0,
+                Application::default(),
+                |_, _, _, _| {},
+            )
+            .await;
+            run.processed(0).await;
+            let parent = run.chain[1].0.clone();
+            let ancestry = run.mailbox().ancestry(parent, History::suffix([]));
+
+            // Only a confirmed miss can let the walk follow the held block.
+            run.certificates.close_read.store(true, Ordering::Release);
+            let height = Height::new(1);
+            assert_eq!(
+                ancestry.blocks.resolve_digest(height).await,
+                Err(BlocksError::Unavailable)
+            );
+            assert_eq!(ancestry.blocks.digest(height), None);
+            assert!(!run.certificates.close_read.load(Ordering::Acquire));
         });
     }
 
