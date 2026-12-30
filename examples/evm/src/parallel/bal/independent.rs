@@ -59,7 +59,7 @@ impl Database for Reads<'_> {
 /// Join the transitive set of senders and hinted slots before assigning
 /// workers. Scanning by position at the end preserves the order of every group.
 fn groups(txs: &[Recovered<CwTxEnvelope>]) -> Vec<Vec<usize>> {
-    fn root(parents: &mut [usize], mut i: usize) -> usize {
+    const fn root(parents: &mut [usize], mut i: usize) -> usize {
         while parents[i] != i {
             parents[i] = parents[parents[i]];
             i = parents[i];

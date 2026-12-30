@@ -4,6 +4,9 @@
 //! `commonware_p2p::simulated`, exercising Simplex, Marshal, `glue::stateful`, 3-QMDB, and the
 //! non-blocking outbox with real post-quantum (`FnDsa512Preset` and `MlDsa65Preset`) consensus.
 
+// Checking Send for the validator traverses three QMDBs and the simulated network.
+#![recursion_limit = "256"]
+
 use alloy_primitives::{Address, B256, U256, address};
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::{Secret, Signer as _, ed25519};

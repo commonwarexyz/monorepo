@@ -126,7 +126,7 @@ pub fn wallet(seed: &Secret<[u8; 32]>, index: usize) -> Wallet {
 impl Generate {
     pub fn write(self) {
         let (wallets, block_txs) = match self.workload {
-            Workload::Transfer => (12_500, 14_500),
+            Workload::Transfer => (12_500, 13_800),
             Workload::Clob => (6_250, 9_000),
         };
         let wallets = self.wallets.unwrap_or(wallets);

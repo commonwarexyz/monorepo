@@ -629,55 +629,53 @@ pub fn state_diff_from_accumulator(
     acc: &EvmBlockStateAccumulator,
     extra_code: &[(B256, Bytes)],
 ) -> StateDiff {
-    let mut accounts = BTreeMap::new();
-    let mut storage = BTreeMap::new();
+    // evm2 already deduplicates the block and exposes both key sets in
+    // canonical order. Preserve this order without building a second index.
     let mut code = BTreeMap::new();
-    let mut cleared_storage = BTreeSet::new();
-
-    for addr in acc.storage_wipes_sorted() {
-        cleared_storage.insert(addr);
-    }
-
-    for (address, delta) in acc.accounts_sorted() {
-        match &delta.current {
-            Some(info) => {
-                let rec = AccountRecord {
-                    nonce: info.nonce,
-                    balance: info.balance,
-                    code_hash: info.code_hash,
-                };
-                if rec.is_empty() {
-                    accounts.insert(address, None);
-                    cleared_storage.insert(address);
-                } else {
+    let mut cleared_storage: BTreeSet<_> = acc.storage_wipes().collect();
+    let mut deleted = AHashSet::new();
+    let accounts = acc
+        .accounts_sorted()
+        .into_iter()
+        .map(|(address, delta)| {
+            let record = delta
+                .current
+                .as_ref()
+                .filter(|info| !info.is_empty())
+                .map(|info| {
                     if let Some(bc) = &info.code {
                         let raw = bc.original_bytes();
                         if !raw.is_empty() {
                             code.entry(info.code_hash).or_insert(raw);
                         }
                     }
-                    accounts.insert(address, Some(rec));
-                }
-            }
-            None => {
-                accounts.insert(address, None);
+                    AccountRecord {
+                        nonce: info.nonce,
+                        balance: info.balance,
+                        code_hash: info.code_hash,
+                    }
+                });
+            if record.is_none() {
                 cleared_storage.insert(address);
+                deleted.insert(address);
             }
-        }
-    }
+            (address, record)
+        })
+        .collect::<Vec<_>>();
 
-    for (key, delta) in acc.storage_sorted() {
-        let addr = key.address();
-        // If an account ends the block deleted (e.g., same-tx CREATE + SELFDESTRUCT under
-        // EIP-6780), ensure no orphaned non-zero storage slot is written to `StorageQmdb`.
-        let value = if matches!(accounts.get(&addr), Some(None)) {
+    // An account recreated after a wipe keeps its new slots. Only a final
+    // deletion suppresses all nonzero writes to the address.
+    let storage = acc.storage_sorted().into_iter().map(|(key, delta)| {
+        let address = key.address();
+        let value = if deleted.contains(&address) {
             U256::ZERO
         } else {
             delta.current
         };
-        storage.insert((addr, key.key()), value);
-    }
+        ((address, key.key()), value)
+    });
 
+    // Include contract creations and any surviving key deposits.
     for (&hash, bc) in acc.code() {
         let raw = bc.original_bytes();
         if hash != KECCAK256_EMPTY && !raw.is_empty() {
@@ -691,7 +689,7 @@ pub fn state_diff_from_accumulator(
         }
     }
 
-    StateDiff::from_maps(accounts, storage, code, cleared_storage)
+    StateDiff::from_sorted(accounts, storage, code, cleared_storage)
 }
 
 /// Codec config helper for `CodeQmdb` variable-length operations.

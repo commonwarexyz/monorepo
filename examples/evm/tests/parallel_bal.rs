@@ -12,6 +12,9 @@
 //! 4. 4-validator deterministic consensus running with multi-threaded `commonware_parallel::Rayon`
 //!    finalizes blocks with non-empty `block_access_list_hash` and agrees bit-for-bit on all roots.
 
+// Checking Send for the validator traverses three QMDBs and the simulated network.
+#![recursion_limit = "256"]
+
 use alloy_consensus::{
     SignableTransaction as _, Signed, TxEip1559, TxEnvelope, transaction::Recovered,
 };
@@ -26,8 +29,9 @@ use commonware_evm::{
     OutboxEvent, SchemeBuilder, ValidatorNetwork, channels, max_p2p_message_size,
     parallel::{decode_bal, execute_follower_parallel_bal, execute_proposer_with_bal},
     rules::{
-        CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID,
-        EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE, FeePolicy, StaticCommitteePolicy,
+        CwEvmTypes, CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID,
+        EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE, FeePolicy, PolicyError, StakingPolicy,
+        StateSnapshot, StaticCommitteePolicy,
     },
     state::PreloadedDb,
 };
@@ -42,7 +46,7 @@ use commonware_runtime::{
     deterministic,
 };
 use commonware_utils::{NZU16, NZU32, NZUsize, ordered::Set, probability::Probability};
-use evm2::ethereum::TxEnvelope as Evm2TxEnvelope;
+use evm2::{ethereum::TxEnvelope as Evm2TxEnvelope, evm::SystemTx, precompiles::Precompile};
 use k256::ecdsa::SigningKey;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -411,11 +415,51 @@ fn four_validator_rayon_parallel_consensus_agrees_on_bal_hash_and_roots() {
     });
 }
 
-/// Regression test: a transaction transfers ETH directly to `BENEFICIARY` AND pays EIP-1559 tips
-/// to `BENEFICIARY` in the same block. Follower post-block state must observe the in-block
-/// transfer so proposer and Rayon parallel follower produce bit-for-bit identical BAL and diff.
+#[derive(Clone)]
+struct Payout;
+
+impl StakingPolicy<ed25519::PublicKey> for Payout {
+    fn precompiles(&self) -> Vec<Precompile<CwEvmTypes>> {
+        Vec::new()
+    }
+
+    fn system_accounts(&self) -> Vec<Address> {
+        Vec::new()
+    }
+
+    fn genesis_storage(&self, _: &[ed25519::PublicKey], _: usize) -> Vec<(Address, U256, U256)> {
+        Vec::new()
+    }
+
+    async fn resolve_committee<R: StateSnapshot>(
+        &self,
+        _: u64,
+        _: &R,
+    ) -> Result<Set<ed25519::PublicKey>, PolicyError> {
+        unreachable!("block execution does not change the committee")
+    }
+
+    fn on_block_end_system_tx(&self, _: u64, _: u64) -> Option<SystemTx> {
+        Some(SystemTx::new(COUNTER_CONTRACT, Bytes::new()))
+    }
+}
+
 #[test]
 fn beneficiary_modified_in_block_matches_proposer_and_parallel_follower() {
+    let key = ed25519::PrivateKey::from_seed(1).public_key();
+    check_beneficiary(
+        &StaticCommitteePolicy::new(Set::try_from(vec![key]).unwrap()),
+        0,
+    );
+}
+
+#[test]
+fn beneficiary_receives_system_payout_before_tips() {
+    check_beneficiary(&Payout, 700);
+}
+
+fn check_beneficiary(staking: &impl StakingPolicy<ed25519::PublicKey>, payout: u64) {
+    // The user transfer, optional system payment and tips all credit the same account.
     let (sender_key, sender) = key_from_seed(0x42);
     let transfer_value = U256::from(1_234_567_890u64);
     let mut alloc = BTreeMap::new();
@@ -446,6 +490,18 @@ fn beneficiary_modified_in_block_matches_proposer_and_parallel_follower() {
             storage: BTreeMap::new(),
         },
     );
+    if payout > 0 {
+        // COINBASE SELFDESTRUCT transfers the entire contract balance.
+        alloc.insert(
+            COUNTER_CONTRACT,
+            GenesisAccount {
+                balance: U256::from(payout),
+                nonce: 1,
+                code: Bytes::from_static(&[0x41, 0xff]),
+                ..Default::default()
+            },
+        );
+    }
     let preloaded = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
     let tx = sign_eip1559(
         &sender_key,
@@ -463,12 +519,10 @@ fn beneficiary_modified_in_block_matches_proposer_and_parallel_follower() {
     );
     let txs = vec![(tx, sender)];
 
-    let dummy_pk = ed25519::PrivateKey::from_seed(1).public_key();
-    let staking = StaticCommitteePolicy::new(Set::try_from(vec![dummy_pk]).unwrap());
-
+    // Replay the proposed block against the same parent and compare the complete diff.
     let proposer_out = execute_proposer_with_bal(
         DEFAULT_CHAIN_ID,
-        &staking,
+        staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
         &preloaded,
         1,
@@ -488,7 +542,7 @@ fn beneficiary_modified_in_block_matches_proposer_and_parallel_follower() {
     let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).expect("rayon pool");
     let follower_out = execute_follower_parallel_bal(
         DEFAULT_CHAIN_ID,
-        &staking,
+        staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
         &rayon,
         Arc::new(preloaded),
@@ -507,9 +561,10 @@ fn beneficiary_modified_in_block_matches_proposer_and_parallel_follower() {
     )
     .expect("follower must match proposer when beneficiary is modified in-block");
 
+    // Check the final balance independently of both execution paths.
     assert_eq!(follower_out.diff, proposer_out.diff);
     let expected_tip = U256::from(21_000u64) * U256::from(2_000_000_000u64);
-    let expected_bal = U256::from(500u64) + transfer_value + expected_tip;
+    let expected_bal = U256::from(500u64 + payout) + transfer_value + expected_tip;
     let final_bal = follower_out
         .diff
         .accounts

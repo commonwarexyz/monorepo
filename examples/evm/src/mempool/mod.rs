@@ -28,7 +28,7 @@ use commonware_evm_rules::{
     eip1559_effective_gas_price,
     tx::{TX_AA_NATIVE_TYPE, recover_eth_tx_sender},
 };
-use commonware_parallel::Strategy;
+use commonware_parallel::{Sequential, Strategy};
 use commonware_utils::{channel::ring, sync::Mutex};
 use evm2::ethereum::TxEnvelope;
 use std::{
@@ -638,88 +638,86 @@ impl Mempool {
         max_bytes: usize,
         base_fee: u64,
     ) -> Vec<Arc<PoolTx>> {
-        self.select_after(&AHashMap::new(), max_txs, max_gas, max_bytes, base_fee)
+        self.select_after(
+            &Sequential,
+            &AHashMap::new(),
+            max_txs,
+            max_gas,
+            max_bytes,
+            base_fee,
+        )
     }
 
     /// Ignore a speculative parent's consumed nonces only for this proposal.
     /// Finalization owns removal from the shared pool.
     pub(crate) fn select_after(
         &self,
+        strategy: &impl Strategy,
         consumed: &AHashMap<(Address, u32), u64>,
         max_txs: usize,
         max_gas: u64,
         max_bytes: usize,
         base_fee: u64,
     ) -> Vec<Arc<PoolTx>> {
-        // A missing or underpriced transaction blocks the rest of its lane.
-        let mut sender_queues: Vec<Vec<Arc<PoolTx>>> = Vec::new();
-        for shard in self.shards.iter() {
+        // Snapshot each shard under its own lock. A single flat buffer holds
+        // all its contiguous lane prefixes, including single-payment lanes.
+        let shards = strategy.map_collect_vec(self.shards.as_slice(), |shard| {
             let guard = shard.lock();
+            let mut entries = Vec::with_capacity(guard.by_sender.len());
+            let mut ranges = Vec::with_capacity(guard.by_sender.len());
             for (key, txs) in &guard.by_sender {
+                let start = entries.len();
                 let floor = consumed.get(key).copied().unwrap_or_default();
-                let mut contiguous = Vec::new();
-                let mut expected_nonce: Option<u64> = None;
+                let mut expected = None;
                 for (&nonce, tx) in txs.range(floor..) {
-                    if let Some(exp) = expected_nonce
-                        && nonce != exp
+                    if expected.is_some_and(|n| nonce != n)
+                        || tx.max_fee_per_gas < u128::from(base_fee)
                     {
                         break;
                     }
-                    if tx.max_fee_per_gas < u128::from(base_fee) {
-                        break;
-                    }
-                    contiguous.push(Arc::clone(tx));
-                    expected_nonce = Some(nonce.saturating_add(1));
+                    entries.push(Arc::clone(tx));
+                    expected = nonce.checked_add(1);
                 }
-                if !contiguous.is_empty() {
-                    sender_queues.push(contiguous);
+                if entries.len() > start {
+                    ranges.push(start..entries.len());
                 }
             }
-        }
-
-        // Sort lanes by head effective gas price descending, then hash ascending for determinism.
-        sender_queues.sort_by(|a, b| {
-            b[0].effective_gas_price(base_fee)
-                .cmp(&a[0].effective_gas_price(base_fee))
-                .then_with(|| a[0].hash.cmp(&b[0].hash))
+            (entries, ranges)
         });
 
-        let mut selected = Vec::new();
-        let mut total_gas = 0u64;
-        let mut total_bytes = 0usize;
-        let mut cursors = vec![0usize; sender_queues.len()];
-        let mut stalled = vec![false; sender_queues.len()];
+        // Cache each sort key once. The head hash breaks fee ties across shards.
+        let mut lanes = shards
+            .iter()
+            .flat_map(|(entries, ranges)| {
+                ranges.iter().map(|range| {
+                    let queue = &entries[range.clone()];
+                    let head = &queue[0];
+                    (head.effective_gas_price(base_fee), head.hash, queue)
+                })
+            })
+            .collect::<Vec<_>>();
+        strategy.sort_unstable_by(&mut lanes, |a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-        // Round-robin across lanes by depth while respecting strict per-lane contiguity.
-        loop {
-            let mut progressed = false;
-            for (idx, queue) in sender_queues.iter().enumerate() {
-                if selected.len() >= max_txs {
-                    return selected;
+        // Take one transaction per lane per round. A head that does not fit
+        // blocks its successors for the rest of this proposal.
+        let mut selected = Vec::new();
+        let mut gas_left = max_gas;
+        let mut bytes_left = max_bytes;
+        while !lanes.is_empty() && selected.len() < max_txs {
+            lanes.retain_mut(|(_, _, queue)| {
+                if selected.len() == max_txs {
+                    return false;
                 }
-                if stalled[idx] {
-                    continue;
+                let (tx, rest) = queue.split_first().expect("nonempty lane");
+                if tx.gas_limit > gas_left || tx.raw.len() > bytes_left {
+                    return false;
                 }
-                let Some(tx) = queue.get(cursors[idx]) else {
-                    stalled[idx] = true;
-                    continue;
-                };
-                let next_gas = total_gas.saturating_add(tx.gas_limit);
-                let next_bytes = total_bytes.saturating_add(tx.raw.len());
-                if next_gas <= max_gas && next_bytes <= max_bytes {
-                    total_gas = next_gas;
-                    total_bytes = next_bytes;
-                    selected.push(Arc::clone(tx));
-                    cursors[idx] += 1;
-                    progressed = true;
-                } else {
-                    // Do not advance past a tx that didn't fit (keeps sender nonces contiguous).
-                    stalled[idx] = true;
-                }
-            }
-            if !progressed {
-                break;
-            }
+                gas_left -= tx.gas_limit;
+                bytes_left -= tx.raw.len();
+                selected.push(Arc::clone(tx));
+                *queue = rest;
+                !rest.is_empty()
+            });
         }
         selected
     }
@@ -1045,6 +1043,50 @@ impl MempoolHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
+    use commonware_utils::NZUsize;
+
+    #[test]
+    fn sharded_selection_keeps_fee_order_and_contiguous_rounds() {
+        // The high-fee tail of lane 1 cannot jump ahead of another lane's head.
+        // Lane 3 has a gap. Lane 4 has an underpriced head.
+        let pool = Mempool::new(MempoolConfig::default());
+        for (lane, nonce, id, fee, bytes) in [
+            (1, 0, 3, 20, 1),
+            (1, 1, 4, 80, 1),
+            (2, 0, 1, 30, 3),
+            (2, 1, 5, 60, 1),
+            (3, 0, 2, 20, 1),
+            (3, 2, 6, 90, 1),
+            (4, 0, 7, 9, 1),
+            (4, 1, 8, 99, 1),
+        ] {
+            pool.insert_validated(PoolTx {
+                raw: Bytes::from(vec![id; bytes]),
+                hash: B256::repeat_byte(id),
+                sender: Address::with_last_byte(lane),
+                nonce_key: 0,
+                nonce,
+                gas_limit: 21_000,
+                max_fee_per_gas: fee,
+                max_priority_fee_per_gas: fee,
+                tx_type: TX_AA_NATIVE_TYPE,
+            })
+            .unwrap();
+        }
+
+        // A rejected head blocks the whole lane even if a successor would fit.
+        let workers = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
+        let select = |gas, bytes| {
+            pool.select_after(&workers, &AHashMap::new(), 20, gas, bytes, 10)
+                .into_iter()
+                .map(|tx| tx.raw[0])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(select(210_000, 20), [1, 2, 3, 5, 4]);
+        assert_eq!(select(63_000, 20), [1, 2, 3]);
+        assert_eq!(select(210_000, 2), [2, 3]);
+    }
 
     #[test]
     fn speculative_selection_keeps_other_forks_and_lanes_live() {
@@ -1070,6 +1112,7 @@ mod tests {
         let consumed = [((sender, 1), 1)];
         let ids = |txs: Vec<Arc<PoolTx>>| txs.iter().map(|tx| tx.raw[0]).collect::<Vec<_>>();
         let after = pool.select_after(
+            &Sequential,
             &consumed.into_iter().collect(),
             2,
             42_000,

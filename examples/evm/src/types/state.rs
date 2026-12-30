@@ -223,6 +223,16 @@ impl StateDiff {
         code: BTreeMap<B256, Bytes>,
         cleared_storage: BTreeSet<Address>,
     ) -> Self {
+        Self::from_sorted(accounts, storage, code, cleared_storage)
+    }
+
+    /// Both iterators must contain unique keys in ascending order.
+    pub(crate) fn from_sorted(
+        accounts: impl IntoIterator<Item = (Address, Option<AccountRecord>)>,
+        storage: impl IntoIterator<Item = ((Address, U256), U256)>,
+        code: BTreeMap<B256, Bytes>,
+        cleared_storage: BTreeSet<Address>,
+    ) -> Self {
         let accounts = accounts
             .into_iter()
             .map(|(address, rec)| {

@@ -62,11 +62,12 @@ impl<E: Context + Spawner, S: Strategy> StagedState<E, S> {
         addresses: Vec<Address>,
         slots: Vec<StorageKey>,
         db: &mut PreloadedDb,
+        strategy: &S,
     ) -> Result<Self, ExecutionError> {
         // Only the immutable code database can be read independently of the staged slots.
         let (accounts, storage, code) = batches;
         let account_keys: Vec<_> = addresses.iter().copied().map(account_key).collect();
-        let storage_keys: Vec<_> = slots.iter().map(|&(a, s)| storage_db_key(a, s)).collect();
+        let storage_keys = strategy.map_collect_vec(&slots, |&(a, s)| storage_db_key(a, s));
         let ((accounts, records), (storage, values)) =
             futures::try_join!(accounts.stage(&account_keys), storage.stage(&storage_keys))
                 .map_err(map_batch_err)?;
@@ -301,6 +302,7 @@ mod tests {
                 vec![b],
                 vec![(a, U256::ONE)],
                 &mut db,
+                &Sequential,
             )
             .await
             .unwrap();
@@ -328,7 +330,7 @@ mod tests {
                 Default::default(),
                 Default::default(),
             );
-            let actual = staged.commit(&diff).await.unwrap();
+            let actual = Box::pin(staged.commit(&diff)).await.unwrap();
             let (accounts, storage, _) = Databases::fork_batches(&parent);
             let accounts = accounts
                 .write(account_key(b), None)

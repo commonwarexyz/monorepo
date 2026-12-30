@@ -13,6 +13,9 @@
 //! 6. Native `FNDSA512_VERIFY (0x0202)`, `MLDSA65_VERIFY (0x0203)`, `txAuth()`, and EIP-1271
 //!    `isValidSignature()`.
 
+// Checking Send for the validator traverses three QMDBs and the simulated network.
+#![recursion_limit = "256"]
+
 use alloy_consensus::{
     SignableTransaction as _, Signed, TxEip1559, TxEip7702, TxEnvelope, transaction::Recovered,
 };

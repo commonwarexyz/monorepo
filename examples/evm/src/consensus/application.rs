@@ -27,7 +27,7 @@ use crate::{
 use ahash::AHashMap;
 use alloy_consensus::{Transaction as _, transaction::Recovered};
 use alloy_eips::eip2718::Decodable2718 as _;
-use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
+use alloy_primitives::{Address, B256, Bloom, Bytes, U256, keccak256};
 use commonware_codec::{EncodeSize as _, Read};
 use commonware_consensus::{
     Handoff, Heightable as _,
@@ -110,6 +110,146 @@ pub struct CachedOutcome {
     receipts: Vec<CanonicalReceipt>,
     diff: StateDiff,
     committed_nonces: Vec<((Address, u32), u64)>,
+}
+
+/// The first read resolves each WOTS+C key ID before the second read looks
+/// up the corresponding payment head and generation.
+#[derive(Default)]
+struct Preload {
+    accounts: Vec<Address>,
+    storage: Vec<(Address, U256)>,
+    lanes: Vec<(Address, U256, u8)>,
+}
+
+impl Preload {
+    fn add(&mut self, (raw, sender): &(Bytes, Address)) {
+        // Every sender has an account policy, including implicit Ethereum signers.
+        self.accounts.push(*sender);
+        self.storage
+            .push((ACCOUNT_MANAGER_ADDRESS, slot_account_meta(*sender)));
+
+        // Native witnesses identify the slots that authorize the call.
+        if raw.first().copied() == Some(TX_AA_NATIVE_TYPE) {
+            if let Ok(aa_tx) = TxAaNative::decode_2718(raw) {
+                if let alloy_primitives::TxKind::Call(to) = aa_tx.to {
+                    self.accounts.push(to);
+                }
+                for item in aa_tx.access_list.iter() {
+                    self.accounts.push(item.address);
+                    for &slot in &item.storage_keys {
+                        self.storage
+                            .push((item.address, U256::from_be_bytes(slot.0)));
+                    }
+                }
+
+                // On the first use a single payment can install every lane.
+                if aa_tx.is_wots_payment()
+                    && !aa_tx.bootstrap_spec.is_empty()
+                    && let Ok(spec) = BootstrapSpec::from_rlp_bytes(&aa_tx.bootstrap_spec)
+                    && let [key] = spec.keys.as_slice()
+                    && let Ok(blob) = encode_key_blob(KeyType::WotsC, &key.pubkey)
+                {
+                    let id = key_blob_id(&blob);
+                    for slot in [
+                        slot_active_key_id(*sender, id),
+                        slot_key_blob_registered(id),
+                        wots::slot_header(*sender, id),
+                    ] {
+                        self.storage.push((ACCOUNT_MANAGER_ADDRESS, slot));
+                    }
+                    for lane in 0..wots::LANES {
+                        self.storage.push((
+                            ACCOUNT_MANAGER_ADDRESS,
+                            wots::slot_lane(*sender, id, lane as u8),
+                        ));
+                    }
+                }
+
+                // Sessions use a nonce slot. Payments keep a counter in the live head.
+                if aa_tx.nonce_key != 0 && !aa_tx.is_wots_payment() {
+                    self.storage.push((
+                        ACCOUNT_MANAGER_ADDRESS,
+                        slot_nonce_2d(*sender, aa_tx.nonce_key),
+                    ));
+                }
+                for w in &aa_tx.signers {
+                    if w.key_slot != 0 {
+                        self.storage
+                            .push((ACCOUNT_MANAGER_ADDRESS, slot_key_meta(*sender, w.key_slot)));
+                        let id_slot = slot_key_id(*sender, w.key_slot);
+                        self.storage.push((ACCOUNT_MANAGER_ADDRESS, id_slot));
+                        if aa_tx.is_wots_payment() {
+                            if let Ok(proof) = wots::Witness::parse(&w.signature) {
+                                self.lanes.push((*sender, id_slot, proof.lane()));
+                            }
+                        } else if aa_tx.nonce_key != 0 {
+                            for slot in [slot_key_target, slot_key_selectors, slot_key_escrow] {
+                                self.storage
+                                    .push((ACCOUNT_MANAGER_ADDRESS, slot(*sender, w.key_slot)));
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Ethereum transactions can also name accounts and storage slots.
+        let mut slice = raw.as_ref();
+        if let Ok(env) = alloy_consensus::TxEnvelope::decode_2718(&mut slice) {
+            if let Some(to) = env.to() {
+                self.accounts.push(to);
+            }
+            if let Some(al) = env.access_list() {
+                for item in al.iter() {
+                    self.accounts.push(item.address);
+                    for &slot in &item.storage_keys {
+                        self.storage
+                            .push((item.address, U256::from_be_bytes(slot.0)));
+                    }
+                }
+            }
+        }
+    }
+
+    fn merge(mut self, other: Self) -> Self {
+        self.accounts.extend(other.accounts);
+        self.storage.extend(other.storage);
+        self.lanes.extend(other.lanes);
+        self
+    }
+}
+
+/// A worker owns the executed transaction bytes and receipts until both
+/// ordered tries are ready. QMDB can commit the state diff concurrently.
+struct BlockTries {
+    transactions: Vec<Bytes>,
+    receipts: Vec<CanonicalReceipt>,
+    transactions_root: B256,
+    receipts_root: B256,
+    logs_bloom: Bloom,
+}
+
+impl BlockTries {
+    fn start<S: Strategy>(
+        strategy: &S,
+        transactions: Vec<Bytes>,
+        receipts: Vec<CanonicalReceipt>,
+    ) -> impl Future<Output = Self> + Send + 'static + use<S> {
+        strategy.spawn(transactions.len(), move |pool| {
+            let (transactions_root, (logs_bloom, receipts_root)) = pool.join(
+                || compute_transactions_root(&transactions),
+                || compute_receipts_root(&receipts),
+            );
+            Self {
+                transactions,
+                receipts,
+                transactions_root,
+                receipts_root,
+                logs_bloom,
+            }
+        })
+    }
 }
 
 /// Execution depends only on the certificate verifier and its stable names.
@@ -304,116 +444,45 @@ where
         ))
     }
 
-    /// Collects the set of addresses & storage slots to preload for `txs` (including `0x201` AA
-    /// metadata/slot keys for both classical and `0x7a` transactions).
+    /// Derive each transaction's parent reads independently. Only the
+    /// deduplicated keys are passed to the staged QMDB batches.
     fn collect_preload_keys(
         &self,
         txs: &[(Bytes, Address)],
         beneficiary: Address,
         height: u64,
-        lanes: &mut BTreeSet<(Address, u16, u8)>,
+        lanes: &mut Vec<(Address, U256, u8)>,
     ) -> (Vec<Address>, Vec<(Address, U256)>) {
-        let mut addrs: BTreeSet<Address> = BTreeSet::new();
-        let mut slots: BTreeSet<(Address, U256)> = BTreeSet::new();
+        // Compute slot hashes and decode access lists on the worker pool.
+        let mut keys = self.strategy.fold(
+            txs,
+            Preload::default,
+            |mut keys, tx| {
+                keys.add(tx);
+                keys
+            },
+            Preload::merge,
+        );
 
-        addrs.insert(EIP2935_HISTORY_ADDRESS);
-        slots.insert((EIP2935_HISTORY_ADDRESS, U256::from((height - 1) % 8191)));
-        addrs.insert(VALIDATOR_PRECOMPILE_ADDRESS);
-        addrs.insert(ACCOUNT_MANAGER_ADDRESS);
-        if let Some(recipient) = self.fee_policy.tip_recipient(beneficiary) {
-            addrs.insert(recipient);
-        }
-        for addr in self.staking.system_accounts() {
-            addrs.insert(addr);
-        }
+        // System calls and fee settlement also use the parent snapshot.
+        keys.accounts.extend([
+            EIP2935_HISTORY_ADDRESS,
+            VALIDATOR_PRECOMPILE_ADDRESS,
+            ACCOUNT_MANAGER_ADDRESS,
+        ]);
+        keys.storage
+            .push((EIP2935_HISTORY_ADDRESS, U256::from((height - 1) % 8191)));
+        keys.accounts
+            .extend(self.fee_policy.tip_recipient(beneficiary));
+        keys.accounts.extend(self.staking.system_accounts());
 
-        for (raw, sender) in txs {
-            addrs.insert(*sender);
-            slots.insert((ACCOUNT_MANAGER_ADDRESS, slot_account_meta(*sender)));
-
-            if raw.first().copied() == Some(TX_AA_NATIVE_TYPE) {
-                if let Ok(aa_tx) = TxAaNative::decode_2718(raw) {
-                    if let alloy_primitives::TxKind::Call(to) = aa_tx.to {
-                        addrs.insert(to);
-                    }
-                    for item in aa_tx.access_list.iter() {
-                        addrs.insert(item.address);
-                        for &slot in &item.storage_keys {
-                            slots.insert((item.address, U256::from_be_bytes(slot.0)));
-                        }
-                    }
-                    // On the first use a single payment can install every lane.
-                    if aa_tx.is_wots_payment()
-                        && !aa_tx.bootstrap_spec.is_empty()
-                        && let Ok(spec) = BootstrapSpec::from_rlp_bytes(&aa_tx.bootstrap_spec)
-                        && let [key] = spec.keys.as_slice()
-                        && let Ok(blob) = encode_key_blob(KeyType::WotsC, &key.pubkey)
-                    {
-                        let id = key_blob_id(&blob);
-                        for slot in [
-                            slot_active_key_id(*sender, id),
-                            slot_key_blob_registered(id),
-                            wots::slot_header(*sender, id),
-                        ] {
-                            slots.insert((ACCOUNT_MANAGER_ADDRESS, slot));
-                        }
-                        for lane in 0..wots::LANES {
-                            slots.insert((
-                                ACCOUNT_MANAGER_ADDRESS,
-                                wots::slot_lane(*sender, id, lane as u8),
-                            ));
-                        }
-                    }
-                    if aa_tx.nonce_key != 0 && !aa_tx.is_wots_payment() {
-                        slots.insert((
-                            ACCOUNT_MANAGER_ADDRESS,
-                            slot_nonce_2d(*sender, aa_tx.nonce_key),
-                        ));
-                    }
-                    for w in &aa_tx.signers {
-                        if w.key_slot != 0 {
-                            slots.insert((
-                                ACCOUNT_MANAGER_ADDRESS,
-                                slot_key_meta(*sender, w.key_slot),
-                            ));
-                            slots.insert((
-                                ACCOUNT_MANAGER_ADDRESS,
-                                slot_key_id(*sender, w.key_slot),
-                            ));
-                            if aa_tx.is_wots_payment() {
-                                if let Ok(proof) = wots::Witness::parse(&w.signature) {
-                                    lanes.insert((*sender, w.key_slot, proof.lane()));
-                                }
-                            } else if aa_tx.nonce_key != 0 {
-                                for slot in [slot_key_target, slot_key_selectors, slot_key_escrow] {
-                                    slots.insert((
-                                        ACCOUNT_MANAGER_ADDRESS,
-                                        slot(*sender, w.key_slot),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-
-            let mut slice = raw.as_ref();
-            if let Ok(env) = alloy_consensus::TxEnvelope::decode_2718(&mut slice) {
-                if let Some(to) = env.to() {
-                    addrs.insert(to);
-                }
-                if let Some(al) = env.access_list() {
-                    for item in al.iter() {
-                        addrs.insert(item.address);
-                        for &slot in &item.storage_keys {
-                            slots.insert((item.address, U256::from_be_bytes(slot.0)));
-                        }
-                    }
-                }
-            }
-        }
-        (addrs.into_iter().collect(), slots.into_iter().collect())
+        // Sort before deduplication so the assigned slots are independent of worker order.
+        self.strategy.sort_unstable_by(&mut keys.accounts, Ord::cmp);
+        keys.accounts.dedup();
+        self.strategy.sort_unstable_by(&mut keys.storage, Ord::cmp);
+        keys.storage.dedup();
+        *lanes = keys.lanes;
+        (keys.accounts, keys.storage)
     }
 
     /// Recover the standard senders independently of replay. The AA handler
@@ -486,7 +555,8 @@ where
                 keys(),
             )
         };
-        let staged = StagedState::stage(batches, accounts, storage, &mut db).await?;
+        let staged =
+            StagedState::stage(batches, accounts, storage, &mut db, &self.strategy).await?;
         Ok((staged, db))
     }
 
@@ -508,7 +578,7 @@ where
     ) -> Result<(BalBlockExecution, StagedState<E, S>), ExecutionError> {
         let max_block_txs = self.config.max_block_txs.min(MAX_BLOCK_TXS);
         let prefix = &txs[..txs.len().min(max_block_txs)];
-        let mut lanes = BTreeSet::new();
+        let mut lanes = Vec::new();
         let (mut staged, mut parent_db) = self
             .stage_parent(batches, height, parent_eth_hash, || {
                 self.collect_preload_keys(prefix, beneficiary, height, &mut lanes)
@@ -517,25 +587,29 @@ where
 
         // Once key IDs are known, fetch all live payment heads in one expansion.
         if !lanes.is_empty() {
-            let mut missing = StateMisses::default();
-            for (owner, slot, lane) in lanes {
-                let id = parent_db.storage[&(ACCOUNT_MANAGER_ADDRESS, slot_key_id(owner, slot))];
-                if id.is_zero() {
-                    continue;
-                }
-                let id = B256::from(id.to_be_bytes::<32>());
-                for key in [
-                    wots::slot_header(owner, id),
-                    wots::slot_lane(owner, id, lane),
-                ] {
-                    if !parent_db
-                        .storage
-                        .contains_key(&(ACCOUNT_MANAGER_ADDRESS, key))
-                    {
-                        missing.storage.insert((ACCOUNT_MANAGER_ADDRESS, key));
+            let heads = self
+                .strategy
+                .map_collect_vec(lanes, |(owner, id_slot, lane)| {
+                    let id = parent_db.storage[&(ACCOUNT_MANAGER_ADDRESS, id_slot)];
+                    if id.is_zero() {
+                        return None;
                     }
-                }
-            }
+                    let id = B256::from(id.to_be_bytes::<32>());
+                    Some([
+                        wots::slot_header(owner, id),
+                        wots::slot_lane(owner, id, lane),
+                    ])
+                });
+            let missing = StateMisses {
+                storage: heads
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|slot| (ACCOUNT_MANAGER_ADDRESS, slot))
+                    .filter(|key| !parent_db.storage.contains_key(key))
+                    .collect(),
+                ..Default::default()
+            };
             staged = staged.expand(&mut parent_db, None, missing).await?;
         }
 
@@ -972,6 +1046,7 @@ where
             .saturating_mul(4)
             .clamp(64, MAX_BLOCK_TXS);
         let candidates = self.mempool.select_after(
+            &self.strategy,
             &consumed,
             candidate_limit,
             self.config.block_gas_limit,
@@ -1004,20 +1079,20 @@ where
         } else {
             output.diff
         };
-        let (acc_m, stor_m, code_m) = staged.commit(&diff).await?;
-        let included_raws = output.included_raws;
         let included_senders = output.included_senders;
-        let receipts = output.receipts;
         let gas_used = output.gas_used;
         let bal_bytes = output.bal_bytes;
         let bal_hash = output.bal_hash;
         let committed_nonces = output.committed_nonces;
-        if included_raws.len() > MAX_BLOCK_TXS || bal_bytes.len() > MAX_BAL_BYTES {
+        if output.included_raws.len() > MAX_BLOCK_TXS || bal_bytes.len() > MAX_BAL_BYTES {
             return Err(ExecutionError::Invalid(
                 "proposed block exceeds wire codec tx/BAL size bounds".into(),
             ));
         }
 
+        // Commit exactly the included transaction list, after any candidate rejections.
+        let tries = BlockTries::start(&self.strategy, output.included_raws, output.receipts);
+        let (acc_m, stor_m, code_m) = staged.commit(&diff).await?;
         let accounts_root = acc_m.root();
         let storage_root = stor_m.root();
         let accounts_target = acc_m.target();
@@ -1029,8 +1104,13 @@ where
             B256::from_slice(storage_root.as_ref()),
             B256::from_slice(code_target.root.as_ref()),
         );
-        let transactions_root = compute_transactions_root(&included_raws);
-        let (logs_bloom, receipts_root) = compute_receipts_root(&receipts);
+        let BlockTries {
+            transactions,
+            receipts,
+            transactions_root,
+            receipts_root,
+            logs_bloom,
+        } = tries.await;
 
         let header = build_osaka_header(OsakaHeaderInput {
             parent_hash: parent_eth_hash,
@@ -1053,7 +1133,7 @@ where
             parent: parent_digest,
             voting_commitment: self.voting_commitment(height),
             header,
-            transactions: included_raws,
+            transactions,
             senders: included_senders,
             bal_bytes,
             accounts_root,
@@ -1202,7 +1282,6 @@ where
             .await?;
 
         let gas_used = output.gas_used;
-        let receipts = output.receipts;
         let committed_nonces = output.committed_nonces;
         let diff = if block.number() == 1 && !self.genesis_alloc.is_empty() {
             merge_genesis_and_diff(&self.genesis_alloc, &output.diff)
@@ -1210,9 +1289,10 @@ where
             output.diff
         };
 
+        // Followers execute every input or reject the block. Stateful checks
+        // the operations roots, leaving the two current roots to the application.
+        let tries = BlockTries::start(&self.strategy, output.included_raws, output.receipts);
         let (acc_m, stor_m, code_m) = staged.commit(&diff).await?;
-        // Critical for qmdb::current: Stateful checks only sync_targets (ops roots), so we MUST
-        // explicitly verify canonical accounts_root and storage_root here.
         if acc_m.root() != block.accounts_root || stor_m.root() != block.storage_root {
             return Err(ExecutionError::Invalid(
                 "QMDB canonical root mismatch".into(),
@@ -1223,8 +1303,13 @@ where
             B256::from_slice(stor_m.root().as_ref()),
             B256::from_slice(code_m.target().root.as_ref()),
         );
-        let transactions_root = compute_transactions_root(&block.transactions);
-        let (logs_bloom, receipts_root) = compute_receipts_root(&receipts);
+        let BlockTries {
+            receipts,
+            transactions_root,
+            receipts_root,
+            logs_bloom,
+            ..
+        } = tries.await;
 
         // Full Osaka header reconstruction & exact equality check validates EVERY header field
         // (`ommers_hash`, `difficulty`, `nonce`, `mix_hash`, `withdrawals_root`, `blob_gas_used`,

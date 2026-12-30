@@ -14,6 +14,9 @@
 //! - M8: Domain-separated Merkle root prevents odd-leaf duplication collisions.
 //! - M12: Codec round-trip & determinism conformance for `EvmBlock`, `AccountRecord`, `CodeBytes`.
 
+// Checking Send for the validator traverses three QMDBs and the simulated network.
+#![recursion_limit = "256"]
+
 use alloy_consensus::{
     SignableTransaction as _, Signed, TxEip1559, TxEnvelope, transaction::Recovered,
 };

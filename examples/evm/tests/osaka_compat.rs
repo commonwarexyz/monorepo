@@ -12,6 +12,9 @@
 //! - `AdminValidatorPolicy` epoch committee rotation via standard `0x02` tx to `0x200`.
 //! - `EvmBlock` codec round-trip and EIP-2 high-s signature malleability rejection.
 
+// Checking Send for the validator traverses three QMDBs and the simulated network.
+#![recursion_limit = "256"]
+
 use alloy_consensus::{
     SignableTransaction as _, Signed, TxEip1559, TxEip2930, TxEip7702, TxEnvelope, TxLegacy,
 };

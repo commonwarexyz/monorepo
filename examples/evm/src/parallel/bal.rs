@@ -35,7 +35,7 @@ use evm2::{
     BlockStateAccumulator,
     env::BlockEnv,
     evm::{
-        AccountChangeRef, Bal, BalContext, BlockAccessIndex, DbRef, PendingState,
+        AccountChangeRef, Bal, BalContext, BlockAccessIndex, DatabaseRef as _, DbRef, PendingState,
         StateChangeSink as _, StateChangeSource as _, SystemTx,
     },
     registry::HandlerError,
@@ -727,14 +727,30 @@ where
     })
     .map_err(|_| ExecutionError::Invalid("invalid WOTS+C payment signature".into()))??;
 
-    // Fold the detached state in transaction order, including reverted calls.
+    // The state diff and access list must each observe transaction order,
+    // including reverted calls. Neither consumes the other's output.
+    strategy.join(
+        || {
+            for out in &per_tx_results {
+                let _ = out.pending_state.visit(&mut accumulator);
+            }
+        },
+        || {
+            for (i, out) in per_tx_results.iter().enumerate() {
+                rebuilt_ctx.set_bal_index(BlockAccessIndex::new((i + 1) as u64));
+                rebuilt_ctx.commit_pending(&out.pending_state);
+            }
+        },
+    );
+
+    // Charge gas and build the receipt prefix in block order.
     let mut receipts = Vec::with_capacity(txs.len());
     let mut extra_key_blobs: BTreeMap<B256, Bytes> = BTreeMap::new();
     let mut committed_nonces: BTreeMap<(Address, u32), u64> = BTreeMap::new();
     let mut cumulative_gas = 0u64;
     let mut total_priority_fee = U256::ZERO;
 
-    for (i, out) in per_tx_results.into_iter().enumerate() {
+    for out in per_tx_results {
         // Standard pre-execution block gas limit rule (matches proposer & Ethereum).
         if cumulative_gas.saturating_add(out.tx_gas_limit) > gas_limit {
             return Err(ExecutionError::Invalid("block gas limit exceeded".into()));
@@ -753,58 +769,47 @@ where
         if let Some(nonce) = out.sender_nonce {
             committed_nonces.insert((out.sender, out.nonce_key), nonce);
         }
-
-        let bal_idx = (i + 1) as u64;
-        let _ = out.pending_state.visit(&mut accumulator);
-        rebuilt_ctx.set_bal_index(BlockAccessIndex::new(bal_idx));
-        rebuilt_ctx.commit_pending(&out.pending_state);
     }
 
-    // End-of-block calls observe transaction writes and parent key blobs.
-    let extra_vec: Vec<(B256, Bytes)> = extra_key_blobs.into_iter().collect();
-    let post_tx_diff = state_diff_from_accumulator(&accumulator, &[]);
-    let mut post_tx_db = preloaded.clone_isolated();
-    post_tx_db.apply_diff(&post_tx_diff);
-    let mut post_tx_db = Arc::new(post_tx_db);
-
-    let post_bal_idx = (txs.len() + 1) as u64;
-    rebuilt_ctx.set_bal_index(BlockAccessIndex::new(post_bal_idx));
+    // Only the optional system call needs a full post-transaction snapshot.
+    // Newly registered key blobs remain unavailable to later calls in this block.
+    rebuilt_ctx.set_bal_index(BlockAccessIndex::new((txs.len() + 1) as u64));
     if let Some(sys_tx) = staking.on_block_end_system_tx(epoch, height) {
+        let mut snapshot = preloaded.clone_isolated();
+        snapshot.apply_diff(&state_diff_from_accumulator(&accumulator, &[]));
         let mut post_evm = build_evm(
             chain_id,
             block_env,
-            DbRef::new(Arc::clone(&post_tx_db)),
+            DbRef::new(&snapshot),
             staking.precompiles(),
         );
         let detached = post_evm
             .system_call(sys_tx)
             .map_err(|e| ExecutionError::Invalid(format!("on_block_end_system_tx failed: {e}")))?
             .detach();
-        drop(post_evm);
-
-        let mut hook_acc = BlockStateAccumulator::new();
-        let _ = detached.pending_state.visit(&mut hook_acc);
+        if !snapshot.take_misses().is_empty() {
+            return Err(ExecutionError::Invalid(
+                "end-of-block call missed state outside BAL".into(),
+            ));
+        }
         let _ = detached.pending_state.visit(&mut accumulator);
         rebuilt_ctx.commit_pending(&detached.pending_state);
-
-        // Apply post-hook writes onto `post_tx_db` BEFORE reading the tip recipient so priority
-        // tips add cleanly on top of any balance/account changes made by `on_block_end_system_tx`.
-        let hook_diff = state_diff_from_accumulator(&hook_acc, &[]);
-        Arc::make_mut(&mut post_tx_db).apply_diff(&hook_diff);
     }
 
+    // Credit the recipient after any system call. A deletion in the accumulator
+    // overrides the parent just as a balance update does.
     if !total_priority_fee.is_zero()
         && let Some(recipient) = fee_policy.tip_recipient(beneficiary)
     {
-        let mut tip_evm = build_evm(
-            chain_id,
-            block_env,
-            DbRef::new(Arc::clone(&post_tx_db)),
-            staking.precompiles(),
-        );
-        let original = tip_evm
-            .read_account_info(&recipient)
-            .map_err(|e| ExecutionError::Invalid(format!("coinbase read failed: {e}")))?;
+        let original = match accumulator
+            .accounts()
+            .find(|(address, _)| *address == recipient)
+        {
+            Some((_, delta)) => delta.current.clone().filter(|info| !info.is_empty()),
+            None => preloaded
+                .get_account(&recipient)
+                .expect("infallible snapshot"),
+        };
         let mut current = original.clone().unwrap_or_default();
         current.balance = current.balance.saturating_add(total_priority_fee);
         let change = AccountChangeRef {
@@ -818,11 +823,8 @@ where
         let _ = accumulator.account(change);
     }
 
-    // Defense-in-depth: reject any block that read accounts, storage slots, or code/key blobs
-    // absent from the preloaded BAL snapshot.
-    let misses = preloaded.take_misses();
-    let post_misses = post_tx_db.take_misses();
-    if !misses.is_empty() || !post_misses.is_empty() {
+    // Every read must be covered even if a later write hides it.
+    if !preloaded.take_misses().is_empty() {
         return Err(ExecutionError::Invalid(
             "EIP-7928 BAL incomplete: follower missed state outside BAL".into(),
         ));
@@ -843,6 +845,7 @@ where
         None => encode_bal(&rebuilt),
     };
 
+    let extra_vec: Vec<_> = extra_key_blobs.into_iter().collect();
     let diff = state_diff_from_accumulator(&accumulator, &extra_vec);
     Ok(BalBlockExecution {
         included_raws: txs.iter().map(|(r, _)| r.clone()).collect(),
