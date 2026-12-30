@@ -31,10 +31,9 @@
 //!   closed journal blobs at its first crash from the trigger step on. A read
 //!   of the journal must then fail or replay the records it held before the
 //!   flip as its recovery may: in order, the flipped section a prefix of what
-//!   it held, and every other section unchanged ([`judge_journal_replay`]
-//!   under [`VOTER_JOURNAL_FLIP_POLICY`]). The victim stays down
-//!   for the rest of the episode, and the terminal liveness gate judges the
-//!   other validators.
+//!   it held, and every other section unchanged ([`judge_journal_replay`]).
+//!   The victim stays down for the rest of the episode, and the terminal
+//!   liveness gate judges the other validators.
 //!
 //! The victim's crash at a Kill or Reload and its restart begin a new
 //! incarnation of the controller
@@ -69,9 +68,8 @@ use commonware_consensus_fuzz_core::{
     simplex::Simplex,
     single_node_tear,
     storage_io::{
-        self, RESTART_OPS, StorageFaultController, StorageIoMode, StorageIoPlan,
-        VOTER_JOURNAL_FLIP_POLICY, flip_closed_blob, judge_journal_readback, judge_journal_replay,
-        read_raw_journal,
+        self, RESTART_OPS, StorageFaultController, StorageIoMode, StorageIoPlan, flip_closed_blob,
+        judge_journal_readback, judge_journal_replay, read_raw_journal,
     },
     try_journaled_votes,
 };
@@ -650,13 +648,8 @@ impl StorageFaults {
                 + 1;
             held.push((later, 0, Vec::new()));
         }
-        let replay = judge_journal_replay(
-            &held,
-            section,
-            read_journal(context, mv, 1).await,
-            VOTER_JOURNAL_FLIP_POLICY,
-        )
-        .unwrap_or_else(|divergence| {
+        let after = read_journal(context, mv, 1).await;
+        let replay = judge_journal_replay(&held, section, after).unwrap_or_else(|divergence| {
             panic!(
                 "{FLIP_DIVERGED}: validator {}, blob {:02x?}, flipped offset {} mask {:#04x}: \
                  {divergence}",

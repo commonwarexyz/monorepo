@@ -33,9 +33,8 @@
 //! - A bit flip plan stops the victim and flips one bit in a non-final page of
 //!   one of its closed journal blobs ([`flip_closed_blob`]). A read of the
 //!   journal must then fail or replay what its recovery may
-//!   ([`judge_journal_replay`] under [`JournalFlipPolicy::AllowFlippedPrefix`],
-//!   else [`FLIP_DIVERGED`]), and the victim stays down for the rest of the
-//!   run. With no blob to flip it restarts at once.
+//!   ([`judge_journal_replay`], else [`FLIP_DIVERGED`]), and the victim stays
+//!   down for the rest of the run. With no blob to flip it restarts at once.
 //!
 //! Every stop and restart begins a new incarnation of the victim's controller
 //! ([`StorageFaultController::begin_incarnation`]). A victim's engine return is
@@ -70,9 +69,9 @@ use commonware_consensus_fuzz_core::{
     fault_budget::{self, Decision, Fault, Lifetime, Phase},
     simplex::Simplex,
     storage_io::{
-        self, JournalFlipPolicy, RESTART_OPS, STORAGE_IO_SECOND_TAG, StorageFaultController,
-        StorageIoMode, StorageIoPlan, flip_closed_blob, judge_journal_readback,
-        judge_journal_replay, read_raw_journal,
+        self, RESTART_OPS, STORAGE_IO_SECOND_TAG, StorageFaultController, StorageIoMode,
+        StorageIoPlan, flip_closed_blob, judge_journal_readback, judge_journal_replay,
+        read_raw_journal,
     },
     try_journaled_votes, utils,
 };
@@ -527,13 +526,8 @@ where
         let section = flip
             .journal_section()
             .expect("a voter journal blob is named by its section");
-        let replay = judge_journal_replay(
-            &before,
-            section,
-            self.read_journal(victim, 1).await,
-            JournalFlipPolicy::AllowFlippedPrefix,
-        )
-        .unwrap_or_else(|divergence| {
+        let after = self.read_journal(victim, 1).await;
+        let replay = judge_journal_replay(&before, section, after).unwrap_or_else(|divergence| {
             panic!(
                 "{FLIP_DIVERGED}: validator {idx}, blob {:02x?}, flipped offset {} mask {:#04x}: \
                  {divergence}",
