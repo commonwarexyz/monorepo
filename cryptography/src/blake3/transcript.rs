@@ -87,11 +87,13 @@ struct Rng<R: XofReader> {
 
 impl<R: XofReader> Drop for Rng<R> {
     fn drop(&mut self) {
-        // [Secret] clears the storage of the reader. Only the reader can clear memory that it keeps
-        // elsewhere.
-        self.inner.expose_mut(Zeroize::zeroize);
+        // Clear the block first, because the reader can unwind.
         self.buf.zeroize();
         self.start.zeroize();
+
+        // [Secret] clears the storage of the reader, even if this unwinds. Only the reader can clear
+        // memory that it keeps elsewhere.
+        self.inner.expose_mut(Zeroize::zeroize);
     }
 }
 
@@ -135,8 +137,10 @@ impl<R: XofReader> TryCryptoRng for Rng<R> {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::mem::needs_drop;
+    use commonware_macros::test_group;
+    use core::mem::{MaybeUninit, needs_drop};
     use rand_core::Rng as _;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     /// Keeps its key outside its storage and has no destructor.
     struct Borrowed<'a>(&'a mut [u8; 32]);
@@ -161,5 +165,51 @@ mod tests {
         assert_eq!(rng.next_u32(), 0x0707_0707);
         drop(rng);
         assert_eq!(key, [0; 32]);
+    }
+
+    /// Clears its key and then unwinds.
+    struct Unwinds([u8; 32]);
+
+    impl Zeroize for Unwinds {
+        fn zeroize(&mut self) {
+            self.0.zeroize();
+            panic!("test reader must unwind");
+        }
+    }
+
+    impl XofReader for Unwinds {
+        fn fill(&mut self, dest: &mut [u8]) {
+            dest.fill(self.0[0]);
+        }
+    }
+
+    #[test_group("miri")]
+    #[test]
+    fn drop_clears_the_buffer_if_the_reader_unwinds() {
+        let mut rng = Rng {
+            inner: Secret::new(Unwinds([7; 32])),
+            buf: [0; BLOCK_LEN],
+            start: BLOCK_LEN,
+        };
+        let mut byte = [0];
+        rng.fill_bytes(&mut byte);
+        assert_eq!(byte, [7]);
+        assert_eq!(rng.buf, [7; BLOCK_LEN]);
+
+        let mut slot = MaybeUninit::new(rng);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: `slot` holds an initialized value. This is its only drop.
+            unsafe { slot.assume_init_drop() };
+        }));
+        assert!(result.is_err());
+
+        // SAFETY: The slot still owns the storage, and dropping an integer or an array of them
+        // leaves it initialized.
+        let (buf, start) = unsafe {
+            let rng = slot.as_ptr();
+            ((*rng).buf, (*rng).start)
+        };
+        assert_eq!(buf, [0; BLOCK_LEN]);
+        assert_eq!(start, 0);
     }
 }

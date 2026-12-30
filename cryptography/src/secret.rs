@@ -58,7 +58,8 @@ pub struct Stack {
 impl Stack {
     /// Covers operations that use less than `N` bytes of stack.
     ///
-    /// A size of zero does not compile:
+    /// A size of zero does not compile. A build, a test or a doctest reports the error, but
+    /// `cargo check` does not report it for a call inside a function:
     ///
     /// ```compile_fail,E0080
     /// # use commonware_cryptography::secret::Stack;
@@ -245,7 +246,8 @@ impl Scrub<'_> {
 
     /// Asserts in debug builds that the scrub clears at least `bytes` of stack below the caller.
     ///
-    /// The scrub clears up to 64 bytes more than this counts on x86-64 and AArch64.
+    /// The check is approximate. The scrub and this call sit in different frames, so the count can
+    /// differ from what the scrub clears by the size of those frames.
     ///
     /// Call this before code of unknown depth, such as a callback, to check that it has the room
     /// that it may use.
