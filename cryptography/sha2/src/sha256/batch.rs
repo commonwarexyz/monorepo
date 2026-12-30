@@ -1,6 +1,10 @@
 //! Single-threaded hashing of independent messages.
 
-use super::{IV, check_length, compress_many_x86_v4c, message::equal};
+use super::{
+    IV, check_length,
+    compress::{batch_block, batch_padding},
+    message::equal,
+};
 use crate::batch::for_each_group;
 use commonware_simd::{
     Neon, Operation, Simd, X86V4C, dispatch,
@@ -15,7 +19,14 @@ use commonware_simd::{
 /// Panics if the number of destinations differs from the number of inputs.
 #[inline]
 pub fn hash_many<M: AsRef<[u8]>>(inputs: &[M], out: &mut [[u8; 32]]) {
-    for_each_group::<16, _>(inputs, out, |inputs, out| dispatch(Group { inputs, out }));
+    for_each_group::<16, _>(inputs, out, hash_group);
+}
+
+/// Hash one nonempty group of at most 16 equal-length messages.
+/// Both the strided and general callers supply one output per message.
+#[inline]
+pub(crate) fn hash_group(inputs: &[&[u8]], out: &mut [[u8; 32]]) {
+    dispatch(Group { inputs, out });
 }
 
 /// Smallest equal-length batch for which [hash_many] uses the AVX-512 kernel on x86-v4c.
@@ -81,9 +92,19 @@ fn narrow<S: Simd>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
     }
 }
 
+// Keep the transpose frame out of SHA-NI pairs. The out-of-line call
+// must re-enter the AVX-512 scope before it can use the wide registers.
+#[inline(never)]
+fn wide<S: X86V4C>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
+    simd.execute(
+        #[inline(always)]
+        move |simd| wide_in_scope(simd, messages, out),
+    )
+}
+
 /// Place one equal-length message in each lane, repeating a valid input for the unused lanes.
 #[inline(always)]
-fn wide<S: X86V4C>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
+fn wide_in_scope<S: X86V4C>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
     // Fill every lane with a valid input, including lanes whose output is discarded.
     let mut inputs = [messages[0]; 16];
     inputs[..messages.len()].copy_from_slice(messages);
@@ -172,7 +193,7 @@ fn wide<S: X86V4C>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
     let full = len / 64;
     for i in 0..full {
         let rows = rows!(m => simd.u32_load_be(&m[i * 64..]));
-        state = compress_many_x86_v4c(simd, &state, transpose_16x16(simd, rows));
+        state = batch_block(simd, &state, transpose_16x16(simd, rows));
     }
 
     // Masked loads zero the bytes beyond the input before the delimiter is added.
@@ -190,13 +211,17 @@ fn wide<S: X86V4C>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
         });
         tail = transpose_16x16(simd, rows);
         if rem >= 56 {
-            state = compress_many_x86_v4c(simd, &state, tail);
+            state = batch_block(simd, &state, tail);
             tail = [simd.u32_splat(0); 16];
         }
     }
     tail[14] = simd.u32_splat(((len as u64) >> 29) as u32);
     tail[15] = simd.u32_splat((len as u32) << 3);
-    state = compress_many_x86_v4c(simd, &state, tail);
+    state = if len == 64 {
+        batch_padding(simd, &state)
+    } else {
+        batch_block(simd, &state, tail)
+    };
 
     // Convert digest words to big-endian bytes before storing in message order.
     let swapped = state.map(
