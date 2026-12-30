@@ -109,7 +109,7 @@ impl Keys {
         let mut rng = StdRng::seed_from_u64(seed);
         Self {
             identity: ed25519::PrivateKey::from_seed(seed),
-            bls: Private::random(StdRng::seed_from_u64(seed)),
+            bls: Private::random(&mut StdRng::seed_from_u64(seed)),
             ml_dsa: MlDsaPrivateKey::from_seed(seed),
             fn_dsa: FnDsaPrivateKey::random(&mut rng),
             rekeyed: FnDsaPrivateKey::random(&mut rng),

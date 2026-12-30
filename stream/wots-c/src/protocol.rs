@@ -71,7 +71,7 @@ impl<V: Variant> Keys for Chains<V> {
     type Key = ChainKey<V>;
     type Signature = ChainedSignature<V>;
 
-    fn generate(mut rng: impl CryptoRng) -> (Self::Signer, Self::Key) {
+    fn generate(rng: &mut impl CryptoRng) -> (Self::Signer, Self::Key) {
         let mut label = [0u8; LABEL_LEN];
         let mut seed = Zeroizing::new([0u8; SEED_LEN]);
         rng.fill_bytes(&mut label);
@@ -207,7 +207,7 @@ mod tests {
     struct ApplicationSigner(Sake<ed25519::PublicKey>);
 
     impl Random for ApplicationSigner {
-        fn random(rng: impl CryptoRng) -> Self {
+        fn random(rng: &mut impl CryptoRng) -> Self {
             let key = ed25519::PrivateKey::random(rng);
             let bound = Duration::from_secs(30);
             let identity = Identity::new(key.public_key()).with::<Blake3>(key, X25519);

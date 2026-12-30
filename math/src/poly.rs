@@ -226,16 +226,16 @@ impl<K: Read> Read for Poly<K> {
 impl<K: Random> Poly<K> {
     // Returns a new polynomial of the given degree where each coefficient is
     // sampled at random from the provided RNG.
-    pub fn new(mut rng: impl CryptoRng, degree: u32) -> Self {
-        Self::from_iter_unchecked((0..=degree).map(|_| K::random(&mut rng)))
+    pub fn new(rng: &mut impl CryptoRng, degree: u32) -> Self {
+        Self::from_iter_unchecked((0..=degree).map(|_| K::random(rng)))
     }
 
     /// Returns a new scalar polynomial with a particular value for the constant coefficient.
     ///
     /// This does the same thing as [`Poly::new`] otherwise.
-    pub fn new_with_constant(mut rng: impl CryptoRng, degree: u32, constant: K) -> Self {
+    pub fn new_with_constant(rng: &mut impl CryptoRng, degree: u32, constant: K) -> Self {
         Self::from_iter_unchecked(
-            iter::once(constant).chain((0..=degree).skip(1).map(|_| K::random(&mut rng))),
+            iter::once(constant).chain((0..=degree).skip(1).map(|_| K::random(rng))),
         )
     }
 }

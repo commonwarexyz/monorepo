@@ -125,8 +125,8 @@ impl crate::Signer for PrivateKey {
 }
 
 impl Random for PrivateKey {
-    fn random(mut rng: impl CryptoRng) -> Self {
-        let (private, _) = ops::keypair::<_, MinPk>(&mut rng);
+    fn random(rng: &mut impl CryptoRng) -> Self {
+        let (private, _) = ops::keypair::<_, MinPk>(rng);
         private.into()
     }
 }

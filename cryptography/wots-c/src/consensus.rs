@@ -3892,7 +3892,7 @@ mod tests {
         type Proof<V> = CertificateProof<ed25519::PublicKey, V, TreeLayout<4, 3>>;
 
         // Four registered roots require two V::N-byte siblings.
-        let identity = ed25519::PrivateKey::random(TestRng::new(9)).public_key();
+        let identity = ed25519::PrivateKey::random(&mut TestRng::new(9)).public_key();
         let label = [7; LABEL_LEN];
         assert!(Opening::<V>::new(identity.clone(), label, vec![PublicKey::zero()]).is_none());
         let opening =

@@ -45,7 +45,7 @@ pub struct SecretKey {
 }
 
 impl Random for SecretKey {
-    fn random(mut rng: impl rand_core::CryptoRng) -> Self {
+    fn random(rng: &mut impl rand_core::CryptoRng) -> Self {
         let mut bytes = Zeroizing::new([0u8; 32]);
         rng.fill_bytes(&mut bytes[..]);
         Self { bytes: *bytes }

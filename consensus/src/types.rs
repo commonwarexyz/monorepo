@@ -1098,7 +1098,7 @@ pub mod coding {
     }
 
     impl<B: Digestible, C: Scheme, H: Hasher> Random for Commitment<B, C, H> {
-        fn random(mut rng: impl CryptoRng) -> Self {
+        fn random(rng: &mut impl CryptoRng) -> Self {
             let one = NZU16!(1);
             let shards = rng.next_u32();
             let config = CodingConfig {
@@ -1106,9 +1106,9 @@ pub mod coding {
                 extra_shards: NonZeroU16::new((shards >> 16) as u16).unwrap_or(one),
             };
             Self::from((
-                B::Digest::random(&mut rng),
-                C::Commitment::random(&mut rng),
-                H::Digest::random(&mut rng),
+                B::Digest::random(rng),
+                C::Commitment::random(rng),
+                H::Digest::random(rng),
                 config,
             ))
         }
@@ -2287,7 +2287,7 @@ mod tests {
         struct Digest([u8; 31]);
 
         impl Random for Digest {
-            fn random(mut rng: impl rand_core::CryptoRng) -> Self {
+            fn random(rng: &mut impl rand_core::CryptoRng) -> Self {
                 let mut buf = [0u8; 31];
                 rng.fill_bytes(&mut buf);
                 Self(buf)

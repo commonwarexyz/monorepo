@@ -367,7 +367,7 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
 }
 
 impl<V: Variant> Random for PrivateKey<V> {
-    fn random(mut rng: impl CryptoRng) -> Self {
+    fn random(rng: &mut impl CryptoRng) -> Self {
         let len = V::Seed::SIZE;
         let mut seed = Zeroizing::new([0u8; 3 * MAX_N]);
         rng.fill_bytes(&mut seed[..len]);
@@ -995,7 +995,7 @@ mod tests {
     #[case::blake3_192f(PhantomData::<SlhDsaBlake3_192f>)]
     #[case::blake3_256f(PhantomData::<SlhDsaBlake3_256f>)]
     fn sign_verify<V: Variant>(#[case] _variant: PhantomData<V>) {
-        let signer = PrivateKey::<V>::random(TestRng::new(0));
+        let signer = PrivateKey::<V>::random(&mut TestRng::new(0));
         let signature = signer.sign(NAMESPACE, MESSAGE);
         assert!(signer.public_key().verify(NAMESPACE, MESSAGE, &signature));
     }
@@ -1019,7 +1019,7 @@ mod tests {
         _variant: PhantomData<V>,
     ) {
         // Start from a valid signature and alter its bytes only in the signature case.
-        let mut signature = PrivateKey::<V>::random(TestRng::new(0)).sign(NAMESPACE, MESSAGE);
+        let mut signature = PrivateKey::<V>::random(&mut TestRng::new(0)).sign(NAMESPACE, MESSAGE);
         if flip {
             let mut raw = signature.to_vec();
             raw[Signature::<V>::SIZE / 2] ^= 1;
@@ -1027,7 +1027,7 @@ mod tests {
         }
 
         // Verify with the identity and message framing selected by the case.
-        let public_key = PrivateKey::<V>::random(TestRng::new(verifier)).public_key();
+        let public_key = PrivateKey::<V>::random(&mut TestRng::new(verifier)).public_key();
         assert!(!public_key.verify(namespace, message, &signature));
     }
 
@@ -1038,9 +1038,9 @@ mod tests {
     #[case::blake3_128f(PhantomData::<SlhDsaBlake3_128f>)]
     fn deterministic<V: Variant>(#[case] _variant: PhantomData<V>) {
         // Repeat one seed and vary the other to distinguish reproducibility from a fixed key.
-        let key = PrivateKey::<V>::random(TestRng::new(1));
-        let same = PrivateKey::<V>::random(TestRng::new(1));
-        let other = PrivateKey::<V>::random(TestRng::new(2));
+        let key = PrivateKey::<V>::random(&mut TestRng::new(1));
+        let same = PrivateKey::<V>::random(&mut TestRng::new(1));
+        let other = PrivateKey::<V>::random(&mut TestRng::new(2));
         assert_eq!(key, same);
         assert_eq!(key.public_key(), same.public_key());
         assert_ne!(key, other);
@@ -1065,7 +1065,7 @@ mod tests {
     #[case::sha2_128f(PhantomData::<SlhDsaSha2_128f>)]
     #[case::shake_128f(PhantomData::<SlhDsaShake128f>)]
     fn codec<V: Variant>(#[case] _variant: PhantomData<V>) {
-        let key = PrivateKey::<V>::random(TestRng::new(0));
+        let key = PrivateKey::<V>::random(&mut TestRng::new(0));
         check_codec(&key);
         check_codec(&key.public_key());
 
@@ -1084,7 +1084,7 @@ mod tests {
     #[test]
     fn fixed_array() {
         // Use the 128s parameter set to pin the array widths at compile time.
-        let key = PrivateKey::<SlhDsaBlake3_128s>::random(TestRng::new(0));
+        let key = PrivateKey::<SlhDsaBlake3_128s>::random(&mut TestRng::new(0));
 
         // The public key must round-trip through arrays and reject a short slice.
         let public_key = key.public_key();
@@ -1115,7 +1115,7 @@ mod tests {
     #[test]
     fn formatting() {
         // Neither formatting mode may expose the signing seed.
-        let key = PrivateKey::<SlhDsaBlake3_128f>::random(TestRng::new(0));
+        let key = PrivateKey::<SlhDsaBlake3_128f>::random(&mut TestRng::new(0));
         assert_eq!(format!("{:?}", key), "PrivateKey(Secret([REDACTED]))");
         assert_eq!(format!("{}", key), "PrivateKey(Secret([REDACTED]))");
 
@@ -1132,7 +1132,7 @@ mod tests {
     /// Deriving the public key must agree with the signing interface.
     #[test]
     fn from_private_key_to_public_key() {
-        let key = PrivateKey::<SlhDsaBlake3_128f>::random(TestRng::new(0));
+        let key = PrivateKey::<SlhDsaBlake3_128f>::random(&mut TestRng::new(0));
         assert_eq!(key.public_key(), PublicKey::<SlhDsaBlake3_128f>::from(key));
     }
 

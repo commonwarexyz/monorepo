@@ -321,7 +321,7 @@ where
 
     transcript.commit(plain_mask.encode());
     transcript.commit(pedersen_mask.encode());
-    let challenge = F::random(transcript.noise(b"challenge"));
+    let challenge = F::random(&mut transcript.noise(b"challenge"));
 
     Proof {
         plain_mask,
@@ -354,7 +354,7 @@ where
     transcript.commit(claim.encode());
     transcript.commit(plain_mask.encode());
     transcript.commit(pedersen_mask.encode());
-    let challenge = F::random(transcript.noise(b"challenge"));
+    let challenge = F::random(&mut transcript.noise(b"challenge"));
 
     let plain_valid = Synthetic::concrete([
         (F::one(), plain_mask),

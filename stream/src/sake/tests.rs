@@ -2500,7 +2500,7 @@ struct Slow {
 }
 
 impl Random for Slow {
-    fn random(rng: impl CryptoRng) -> Self {
+    fn random(rng: &mut impl CryptoRng) -> Self {
         Self {
             key: ed25519::PrivateKey::random(rng),
             threads: Arc::default(),
@@ -2551,7 +2551,7 @@ fn signs_on_task(version: KeyedVersion, stale: usize, strategy: impl Strategy) -
                 listener.name(),
                 version.into(),
             );
-            let (_, syn) = dial_start(test_rng(), offer, Names::new(b"", b""));
+            let (_, syn) = dial_start(&mut test_rng(), offer, Names::new(b"", b""));
             let (mut sink, mut stream) = mocks::Channel::init();
             let (mut reply, _replies) = mocks::Channel::init();
             send_claim(&mut sink, &dialer.name(), None).await.unwrap();

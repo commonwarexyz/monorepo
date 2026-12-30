@@ -36,7 +36,7 @@ impl Keys for Counted {
     type Key = PublicKey;
     type Signature = Signature;
 
-    fn generate(rng: impl CryptoRng) -> (Self::Signer, PublicKey) {
+    fn generate(rng: &mut impl CryptoRng) -> (Self::Signer, PublicKey) {
         let key = PrivateKey::random(rng);
         let public = key.public_key();
         (At { key, next: 0 }, public)

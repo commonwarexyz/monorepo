@@ -354,7 +354,7 @@ impl<S, P, K: Exchange, H: Hasher> Context<S, P, K, H> {
 /// `names` holds the dialer's own name and the name it dials. [Version::V2] commits them, and
 /// [Version::V0] and [Version::V1] ignore them.
 pub fn dial_start<S: Signer, P: PublicKey, K: Exchange, H: Hasher>(
-    rng: impl CryptoRng,
+    rng: &mut impl CryptoRng,
     ctx: Context<S, P, K, H>,
     names: Names<'_>,
 ) -> (DialState<P, K, H>, Syn<S::Signature, K>) {
@@ -431,7 +431,7 @@ pub fn dial_end<P: PublicKey, K: Exchange, H: Hasher>(
 /// them, and [Version::V0] and [Version::V1] ignore them.
 #[allow(clippy::type_complexity)]
 pub fn listen_start<S: Signer, P: PublicKey, K: Exchange, H: Hasher>(
-    rng: impl CryptoRng,
+    rng: &mut impl CryptoRng,
     ctx: Context<S, P, K, H>,
     names: Names<'_>,
     msg: Syn<P::Signature, K>,
@@ -570,13 +570,13 @@ mod test {
         type Ciphertext = Suffixed<2>;
         type SharedSecret = <X25519 as Kem>::SharedSecret;
 
-        fn generate(rng: impl CryptoRng) -> (SecretKey, Suffixed<1>) {
+        fn generate(rng: &mut impl CryptoRng) -> (SecretKey, Suffixed<1>) {
             let (dk, ek) = X25519::generate(rng);
             (dk, Suffixed(ek))
         }
 
         fn encapsulate(
-            rng: impl CryptoRng,
+            rng: &mut impl CryptoRng,
             ek: &Suffixed<1>,
         ) -> Option<(Suffixed<2>, Secret<Self::SharedSecret>)> {
             let (ct, shared) = X25519::encapsulate(rng, &ek.0)?;

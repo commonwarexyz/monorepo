@@ -23,10 +23,8 @@ struct Bench {
 }
 
 impl Bench {
-    fn new(mut rng: impl CryptoRng, reshare: bool, n: u32) -> Self {
-        let private_keys = (0..n)
-            .map(|_| PrivateKey::random(&mut rng))
-            .collect::<Vec<_>>();
+    fn new(rng: &mut impl CryptoRng, reshare: bool, n: u32) -> Self {
+        let private_keys = (0..n).map(|_| PrivateKey::random(rng)).collect::<Vec<_>>();
         let me = private_keys.first().unwrap().clone();
         let me_pk = me.public_key();
         let dealers = private_keys
@@ -37,8 +35,7 @@ impl Bench {
 
         let (output, shares) = if reshare {
             let (o, s) =
-                deal::<V, PublicKey, N3f1>(&mut rng, Mode::NonZeroCounter, dealers.clone())
-                    .unwrap();
+                deal::<V, PublicKey, N3f1>(rng, Mode::NonZeroCounter, dealers.clone()).unwrap();
             (Some(o), Some(s))
         } else {
             (None, None)
@@ -74,7 +71,7 @@ impl Bench {
         for sk in private_keys {
             let pk = sk.public_key();
             let (mut dealer, pub_msg, priv_msgs) = Dealer::start::<N3f1>(
-                &mut rng,
+                rng,
                 info.clone(),
                 sk,
                 shares

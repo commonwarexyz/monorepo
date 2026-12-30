@@ -661,7 +661,7 @@ mod tests {
         run(|| async move {
             let [mut sender, receiver] = sessions();
             if rename {
-                sender.id = Summary::random(TestRng::new(1));
+                sender.id = Summary::random(&mut TestRng::new(1));
             }
             let (sink, stream) = mocks::Channel::init();
             let (idle_sink, idle_stream) = mocks::Channel::init();

@@ -174,7 +174,7 @@ impl commonware_cryptography::Digest for Digest {
 }
 
 impl Random for Digest {
-    fn random(mut rng: impl CryptoRng) -> Self {
+    fn random(rng: &mut impl CryptoRng) -> Self {
         let mut array = [0u8; SIZE];
         rng.fill_bytes(&mut array);
         Self(array)

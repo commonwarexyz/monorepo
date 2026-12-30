@@ -182,7 +182,7 @@ macro_rules! impl_variant {
         }
 
         impl Random for $digest {
-            fn random(mut rng: impl CryptoRng) -> Self {
+            fn random(rng: &mut impl CryptoRng) -> Self {
                 let mut array = [0u8; 32];
                 rng.fill_bytes(&mut array);
                 Self(array)

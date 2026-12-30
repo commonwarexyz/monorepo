@@ -54,11 +54,11 @@ pub trait Exchange: Sealed + Send + Sync + 'static {
     fn bind(_transcript: &mut Transcript<impl Hasher>) {}
 
     /// Generates fresh dialer material.
-    fn offer(rng: impl CryptoRng) -> (Self::Dial, Self::Offer);
+    fn offer(rng: &mut impl CryptoRng) -> (Self::Dial, Self::Offer);
 
     /// Processes the dialer's authenticated offer.
     fn respond(
-        rng: impl CryptoRng,
+        rng: &mut impl CryptoRng,
         offer: Self::Offer,
     ) -> Result<(Self::Response, Self::Reply), Error>;
 
@@ -98,12 +98,12 @@ impl<K: Kem> Exchange for K {
     type Pending<H: Hasher> = Transcript<H>;
     type Output<H: Hasher> = Transcript<H>;
 
-    fn offer(rng: impl CryptoRng) -> (Self::Dial, Self::Offer) {
+    fn offer(rng: &mut impl CryptoRng) -> (Self::Dial, Self::Offer) {
         K::generate(rng)
     }
 
     fn respond(
-        rng: impl CryptoRng,
+        rng: &mut impl CryptoRng,
         offer: Self::Offer,
     ) -> Result<(Self::Response, Self::Reply), Error> {
         let (reply, shared) = K::encapsulate(rng, &offer).ok_or(Error::InvalidEphemeralKey)?;

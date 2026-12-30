@@ -22,7 +22,7 @@ impl Digest for Padded {
 }
 
 impl Random for Padded {
-    fn random(rng: impl rand::CryptoRng) -> Self {
+    fn random(rng: &mut impl rand::CryptoRng) -> Self {
         Self(sha256::Digest::random(rng))
     }
 }

@@ -515,7 +515,7 @@ mod tests {
     fn test_required_uses_exact_degree() {
         // Subtraction preserves the three coefficient slots while setting every
         // coefficient to zero.
-        let polynomial = Poly::<Scalar>::new(TestRng::new(0), 2);
+        let polynomial = Poly::<Scalar>::new(&mut TestRng::new(0), 2);
         let padded_zero = polynomial.clone() - &polynomial;
         assert_eq!(padded_zero.required().get(), 3);
 
@@ -551,7 +551,7 @@ mod tests {
             let max_degree = u32::try_from(subset.len() - 1).expect("subset len fits in u32");
             let degree = u.int_in_range(0u32..=max_degree)?;
             let seed: u64 = u.arbitrary()?;
-            let poly: Poly<Scalar> = Poly::new(TestRng::new(seed), degree);
+            let poly: Poly<Scalar> = Poly::new(&mut TestRng::new(seed), degree);
 
             let all_shares = Map::from_iter_dedup((0..total.get()).map(|i| {
                 let participant = Participant::new(i);
@@ -605,7 +605,7 @@ mod fuzz {
             let total = NZU32!(u.int_in_range(1..=100)?);
             let mode: Mode = u.arbitrary()?;
             let seed: u64 = u.arbitrary()?;
-            let poly = Poly::new(TestRng::new(seed), N3f1::quorum(total) - 1);
+            let poly = Poly::new(&mut TestRng::new(seed), N3f1::quorum(total) - 1);
             Ok(Self::new(mode, total, Poly::<V::Public>::commit(poly)))
         }
     }

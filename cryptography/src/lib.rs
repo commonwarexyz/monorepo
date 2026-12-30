@@ -153,7 +153,7 @@ commonware_macros::stability_scope!(BETA {
         /// This function is insecure and should only be used for examples
         /// and testing.
         fn from_seed(seed: u64) -> Self {
-            Self::random(ChaCha20Rng::seed_from_u64(seed))
+            Self::random(&mut ChaCha20Rng::seed_from_u64(seed))
         }
     }
 
@@ -238,7 +238,7 @@ commonware_macros::stability_scope!(BETA {
         /// use commonware_parallel::Sequential;
         /// use commonware_utils::test_rng;
         ///
-        /// let key = PrivateKey::random(test_rng());
+        /// let key = PrivateKey::random(&mut test_rng());
         /// let public_key = key.public_key();
         /// let namespace = b"example";
         /// let records = [(b"message".as_slice(), key.sign(namespace, b"message"))];
@@ -745,11 +745,11 @@ commonware_macros::stability_scope!(BETA {
         type SharedSecret: AsRef<[u8]> + Send + 'static;
 
         /// Generates a fresh decapsulation key and its public encapsulation key.
-        fn generate(rng: impl CryptoRng) -> (Self::DecapsulationKey, Self::EncapsulationKey);
+        fn generate(rng: &mut impl CryptoRng) -> (Self::DecapsulationKey, Self::EncapsulationKey);
 
         /// Encapsulates a fresh shared secret for `ek`, or returns `None` if the key is rejected.
         fn encapsulate(
-            rng: impl CryptoRng,
+            rng: &mut impl CryptoRng,
             ek: &Self::EncapsulationKey,
         ) -> Option<(Self::Ciphertext, Secret<Self::SharedSecret>)>;
 

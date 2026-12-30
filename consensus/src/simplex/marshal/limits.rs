@@ -117,7 +117,7 @@ mod tests {
 
         // A request for each key at its widest and a block response fit the limit with their
         // resolver framing.
-        let commitment = V::Commitment::random(test_rng());
+        let commitment = V::Commitment::random(&mut test_rng());
         for key in [
             Key::Block(commitment),
             Key::Finalized {
@@ -139,7 +139,7 @@ mod tests {
             let proposal = Proposal::new(
                 Round::new(Epoch::new(view), View::new(view)),
                 View::new(view - 1),
-                V::Commitment::random(test_rng()),
+                V::Commitment::random(&mut test_rng()),
             );
             for count in [
                 Widen::widen(schemes[0].participants().quorum::<S::Faults>()),
@@ -324,9 +324,9 @@ mod tests {
             let config = coding_config_for_participants(n);
             let (root, shards) = RS::encode(&config, data.as_slice(), &Sequential).unwrap();
             let commitment = Commitment::<CodingB, RS, Sha256Hasher>::from((
-                Sha256::random(test_rng()),
+                Sha256::random(&mut test_rng()),
                 root,
-                Sha256::random(test_rng()),
+                Sha256::random(&mut test_rng()),
                 config,
             ));
             for (index, shard) in shards.into_iter().enumerate() {
@@ -345,9 +345,9 @@ mod tests {
     fn coded_block_shards_match_encoded_data() {
         // The block's parent, context, and payload are arbitrary.
         let parent = Commitment::<CodingB, RS, Sha256Hasher>::from((
-            Sha256::random(test_rng()),
-            Sha256::random(test_rng()),
-            Sha256::random(test_rng()),
+            Sha256::random(&mut test_rng()),
+            Sha256::random(&mut test_rng()),
+            Sha256::random(&mut test_rng()),
             coding_config_for_participants(4),
         ));
         let context = CodingCtx {
@@ -355,7 +355,7 @@ mod tests {
             leader: default_leader(),
             parent: (View::zero(), parent),
         };
-        let block = make_coding_block(context, Sha256::random(test_rng()), Height::new(1), 7);
+        let block = make_coding_block(context, Sha256::random(&mut test_rng()), Height::new(1), 7);
         for n in [4u16, 5, 33] {
             // A coded block encodes as the application block followed by its coding configuration,
             // so its size is what `max_backfill_block_size` reports.

@@ -23,7 +23,7 @@ fn attestation(encoded: &Bytes) -> Attestation<Multisig> {
 }
 
 fn bench_attestation_eq(c: &mut Criterion) {
-    let private = Private::random(test_rng());
+    let private = Private::random(&mut test_rng());
     let stored = sign_message::<MinPk>(&private, b"namespace", b"stored").encode();
     let other = sign_message::<MinPk>(&private, b"namespace", b"other").encode();
     for (bytes, received) in [("equal", &stored), ("different", &other)] {

@@ -390,7 +390,7 @@ impl<H: Hasher> Transcript<H> {
     /// ```
     #[commonware_macros::stability(ALPHA)]
     pub fn sample(&self, label: &'static [u8], bound: NonZeroU64) -> u64 {
-        sample(self.noise(label), bound)
+        sample(&mut self.noise(label), bound)
     }
 
     /// Return a commitment to the history so far without closing the current packet.
@@ -435,7 +435,7 @@ impl<H: Hasher> Transcript<H> {
 
 /// Sample a uniform value in `0..bound` from an infallible RNG.
 #[commonware_macros::stability(ALPHA)]
-fn sample(mut rng: impl CryptoRng, bound: NonZeroU64) -> u64 {
+fn sample(rng: &mut impl CryptoRng, bound: NonZeroU64) -> u64 {
     let bound = bound.get();
 
     // Accept only draws below the largest multiple of `bound`, so that the
@@ -540,7 +540,7 @@ impl crate::Digest for Summary {
 }
 
 impl Random for Summary {
-    fn random(mut rng: impl CryptoRng) -> Self {
+    fn random(rng: &mut impl CryptoRng) -> Self {
         let mut hash = [0; 32];
         rng.fill_bytes(&mut hash);
         Self { hash }
@@ -883,7 +883,7 @@ mod test {
         assert_eq!(t.sample(b"sample", NZU64!(1)), 0);
         assert_eq!(
             t.sample(b"one shot", NZU64!(1000)),
-            sample(t.noise(b"one shot"), NZU64!(1000))
+            sample(&mut t.noise(b"one shot"), NZU64!(1000))
         );
     }
 

@@ -131,7 +131,7 @@ impl zeroize::Zeroize for SigningKey {
 
 impl SigningKey {
     /// Generate a new signing key.
-    pub fn new<R: CryptoRng>(mut rng: R) -> Self {
+    pub fn new<R: CryptoRng>(rng: &mut R) -> Self {
         let mut bytes = [0u8; 32];
         rng.fill_bytes(&mut bytes[..]);
         bytes.into()

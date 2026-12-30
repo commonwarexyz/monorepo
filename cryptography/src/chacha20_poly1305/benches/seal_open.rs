@@ -6,8 +6,8 @@ use criterion::{Criterion, criterion_group};
 fn bench_seal_open(c: &mut Criterion) {
     // test_rng() has a fixed seed, so both ciphers get the same key.
     let (send, recv) = (
-        ChaCha20Poly1305::random(test_rng()),
-        ChaCha20Poly1305::random(test_rng()),
+        ChaCha20Poly1305::random(&mut test_rng()),
+        ChaCha20Poly1305::random(&mut test_rng()),
     );
 
     // Sealing and opening consume each cipher and return the next one.

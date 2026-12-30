@@ -124,7 +124,7 @@ impl ChaCha20Poly1305 {
 }
 
 impl Random for ChaCha20Poly1305 {
-    fn random(mut rng: impl CryptoRng) -> Self {
+    fn random(rng: &mut impl CryptoRng) -> Self {
         let mut key_bytes = Zeroizing::new([0u8; KEY_SIZE_BYTES]);
         rng.fill_bytes(key_bytes.as_mut());
         Self {
@@ -172,8 +172,8 @@ mod tests {
     #[test]
     fn test_seal_open_roundtrip() {
         // test_rng() has a fixed seed, so both ciphers get the same key.
-        let mut send = ChaCha20Poly1305::random(test_rng());
-        let mut recv = ChaCha20Poly1305::random(test_rng());
+        let mut send = ChaCha20Poly1305::random(&mut test_rng());
+        let mut recv = ChaCha20Poly1305::random(&mut test_rng());
         for msg in [&b""[..], b"hello", b"world"] {
             let (next, mut data, tag) = seal(send, b"aad", msg);
             send = next;
@@ -187,42 +187,42 @@ mod tests {
 
     #[test]
     fn test_open_wrong_key_fails() {
-        let (_, mut data, tag) = seal(ChaCha20Poly1305::random(test_rng()), b"", b"hello");
-        let recv = ChaCha20Poly1305::random(TestRng::new(1));
+        let (_, mut data, tag) = seal(ChaCha20Poly1305::random(&mut test_rng()), b"", b"hello");
+        let recv = ChaCha20Poly1305::random(&mut TestRng::new(1));
         assert!(recv.open(b"", &mut data, &tag).is_none());
     }
 
     #[test]
     fn test_open_wrong_aad_fails() {
-        let (_, mut data, tag) = seal(ChaCha20Poly1305::random(test_rng()), b"aad", b"hello");
-        let recv = ChaCha20Poly1305::random(test_rng());
+        let (_, mut data, tag) = seal(ChaCha20Poly1305::random(&mut test_rng()), b"aad", b"hello");
+        let recv = ChaCha20Poly1305::random(&mut test_rng());
         assert!(recv.open(b"other", &mut data, &tag).is_none());
     }
 
     #[test]
     fn test_open_out_of_order_fails() {
-        let (send, _, _) = seal(ChaCha20Poly1305::random(test_rng()), b"", b"first");
+        let (send, _, _) = seal(ChaCha20Poly1305::random(&mut test_rng()), b"", b"first");
         let (_, mut second, tag) = seal(send, b"", b"second");
 
         // The receiver expects the first message, so the second fails to open.
-        let recv = ChaCha20Poly1305::random(test_rng());
+        let recv = ChaCha20Poly1305::random(&mut test_rng());
         assert!(recv.open(b"", &mut second, &tag).is_none());
     }
 
     #[test]
     fn test_open_corrupted_fails() {
-        let (_, mut data, tag) = seal(ChaCha20Poly1305::random(test_rng()), b"", b"hello");
+        let (_, mut data, tag) = seal(ChaCha20Poly1305::random(&mut test_rng()), b"", b"hello");
         data[0] ^= 0xFF;
-        let recv = ChaCha20Poly1305::random(test_rng());
+        let recv = ChaCha20Poly1305::random(&mut test_rng());
         assert!(recv.open(b"", &mut data, &tag).is_none());
     }
 
     #[test]
     fn test_open_corrupted_tag_fails() {
-        let (_, mut data, tag) = seal(ChaCha20Poly1305::random(test_rng()), b"", b"hello");
+        let (_, mut data, tag) = seal(ChaCha20Poly1305::random(&mut test_rng()), b"", b"hello");
         let mut tag: [u8; TAG_SIZE] = tag.as_ref().try_into().unwrap();
         tag[0] ^= 0xFF;
-        let recv = ChaCha20Poly1305::random(test_rng());
+        let recv = ChaCha20Poly1305::random(&mut test_rng());
         assert!(recv.open(b"", &mut data, &FixedBytes::new(tag)).is_none());
     }
 
@@ -233,9 +233,9 @@ mod tests {
             cipher.nonce = 1 << (8 * NONCE_SIZE_BYTES);
             cipher
         };
-        let send = exhausted(ChaCha20Poly1305::random(test_rng()));
+        let send = exhausted(ChaCha20Poly1305::random(&mut test_rng()));
         assert!(send.seal(b"", &mut []).is_none());
-        let recv = exhausted(ChaCha20Poly1305::random(test_rng()));
+        let recv = exhausted(ChaCha20Poly1305::random(&mut test_rng()));
         let tag = FixedBytes::new([0u8; TAG_SIZE]);
         assert!(recv.open(b"", &mut [], &tag).is_none());
     }

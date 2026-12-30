@@ -847,11 +847,11 @@ impl<F> Matrix<F> {
 
 impl<F: crate::algebra::Random> Matrix<F> {
     /// Create a random matrix with certain dimensions.
-    pub fn rand(mut rng: impl CryptoRng, rows: usize, cols: usize) -> Self
+    pub fn rand(rng: &mut impl CryptoRng, rows: usize, cols: usize) -> Self
     where
         F: Additive,
     {
-        Self::init(rows, cols, (0..rows * cols).map(|_| F::random(&mut rng)))
+        Self::init(rows, cols, (0..rows * cols).map(|_| F::random(rng)))
     }
 }
 

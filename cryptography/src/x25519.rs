@@ -62,8 +62,8 @@ impl Kem for X25519 {
     type Ciphertext = EphemeralPublicKey;
     type SharedSecret = [u8; 32];
 
-    fn generate(mut rng: impl CryptoRng) -> (SecretKey, EphemeralPublicKey) {
-        let inner = Secret::new(x25519_dalek::EphemeralSecret::random_from_rng(&mut rng));
+    fn generate(rng: &mut impl CryptoRng) -> (SecretKey, EphemeralPublicKey) {
+        let inner = Secret::new(x25519_dalek::EphemeralSecret::random_from_rng(rng));
         let public = inner.expose(|secret| EphemeralPublicKey {
             inner: x25519_dalek::PublicKey::from(secret),
         });
@@ -71,7 +71,7 @@ impl Kem for X25519 {
     }
 
     fn encapsulate(
-        rng: impl CryptoRng,
+        rng: &mut impl CryptoRng,
         ek: &EphemeralPublicKey,
     ) -> Option<(EphemeralPublicKey, Secret<Self::SharedSecret>)> {
         // The responder's fresh public key is the ciphertext, and both sides derive the secret

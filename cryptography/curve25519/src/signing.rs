@@ -189,7 +189,7 @@ impl Signer for SigningKey {
 }
 
 impl Random for SigningKey {
-    fn random(mut rng: impl rand_core::CryptoRng) -> Self {
+    fn random(rng: &mut impl rand_core::CryptoRng) -> Self {
         let mut seed = Zeroizing::new([0u8; 32]);
         rng.fill_bytes(&mut seed[..]);
         Self::from_seed(&seed)
@@ -449,7 +449,7 @@ impl BatchVerifier for VerifyingKey {
     /// use commonware_parallel::Sequential;
     /// use commonware_utils::test_rng;
     ///
-    /// let key = SigningKey::random(test_rng());
+    /// let key = SigningKey::random(&mut test_rng());
     /// let verifying_key = key.verifying_key();
     /// let namespace = b"example";
     /// let records = [(b"message".as_slice(), key.sign(namespace, b"message"))];
@@ -640,8 +640,8 @@ mod tests {
     /// and two encodings of the same point stay distinct keys.
     #[test]
     fn verifying_key_identity_follows_encoding() {
-        let key =
-            <SigningKey as commonware_math::algebra::Random>::random(test_rng()).verifying_key();
+        let key = <SigningKey as commonware_math::algebra::Random>::random(&mut test_rng())
+            .verifying_key();
         let decoded = VerifyingKey::decode(key.encode()).unwrap();
         assert_eq!(key, decoded);
         assert_eq!(key.cmp(&decoded), Ordering::Equal);

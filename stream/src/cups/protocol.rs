@@ -331,8 +331,8 @@ impl<H, C: Cipher> Cups<H, C> {
             transcript = transcript.fork_and_commit(CUPS_NAMESPACE, &modes.encode());
         }
         (
-            C::random(transcript.noise(LABEL_CIPHER_L2D)),
-            C::random(transcript.noise(LABEL_CIPHER_D2L)),
+            C::random(&mut transcript.noise(LABEL_CIPHER_L2D)),
+            C::random(&mut transcript.noise(LABEL_CIPHER_D2L)),
         )
     }
 
@@ -904,8 +904,8 @@ mod test {
             expected = expected.fork(b"_COMMONWARE_STREAM_CUPS");
             expected.commit(&[1][..]);
         }
-        let expected_l2d = RecordCipher::random(expected.noise(b"cipher_l2d"));
-        let expected_d2l = RecordCipher::random(expected.noise(b"cipher_d2l"));
+        let expected_l2d = RecordCipher::random(&mut expected.noise(b"cipher_l2d"));
+        let expected_d2l = RecordCipher::random(&mut expected.noise(b"cipher_d2l"));
 
         // Each directional key must produce the oracle's ciphertext and authentication tag.
         for (actual, expected) in [(actual_l2d, expected_l2d), (actual_d2l, expected_d2l)] {
@@ -1099,7 +1099,7 @@ mod test {
 
     /// Returns the cipher every test peer derives, so each side replays the other's positions.
     fn cipher() -> Option<RecordCipher> {
-        Some(RecordCipher::random(TestRng::new(0)))
+        Some(RecordCipher::random(&mut TestRng::new(0)))
     }
 
     /// Returns a sender of `version` records into `sink`.

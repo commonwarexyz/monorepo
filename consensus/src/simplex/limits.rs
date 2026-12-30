@@ -67,7 +67,7 @@ mod tests {
         let proposal = Proposal::new(
             round,
             View::new(u64::MAX - 1),
-            Sha256Digest::random(test_rng()),
+            Sha256Digest::random(&mut test_rng()),
         );
         let widest = |attestation: &Attestation<S>| Attestation::<S> {
             signer: Participant::new(u32::MAX),

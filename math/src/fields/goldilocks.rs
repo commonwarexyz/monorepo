@@ -280,7 +280,7 @@ impl F {
 impl Object for F {}
 
 impl Random for F {
-    fn random(mut rng: impl CryptoRng) -> Self {
+    fn random(rng: &mut impl CryptoRng) -> Self {
         // this fails only about once every 2^32 attempts
         loop {
             let x = rng.next_u64();

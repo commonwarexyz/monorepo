@@ -537,7 +537,7 @@ mod tests {
         type Key = <Counted as Keys>::Key;
         type Signature = <Counted as Keys>::Signature;
 
-        fn generate(rng: impl CryptoRng) -> (Self::Signer, Self::Key) {
+        fn generate(rng: &mut impl CryptoRng) -> (Self::Signer, Self::Key) {
             Counted::generate(rng)
         }
 

@@ -61,7 +61,7 @@ impl PrivateKey {
 }
 
 impl Random for PrivateKey {
-    fn random(rng: impl CryptoRng) -> Self {
+    fn random(rng: &mut impl CryptoRng) -> Self {
         let key = ed_core::SigningKey::new(rng);
         Self {
             key: Secret::new(key),
@@ -503,7 +503,7 @@ mod tests {
     #[should_panic]
     fn bad_signature() {
         let (private_key, public_key, message, _) = vector_1();
-        let private_key_2 = PrivateKey::random(test_rng());
+        let private_key_2 = PrivateKey::random(&mut test_rng());
         let bad_signature = private_key_2.sign_inner(None, &message);
         test_sign_and_verify(private_key, public_key, &message, bad_signature);
     }
@@ -729,7 +729,7 @@ mod tests {
     fn batch_framing_matches_union_unique() {
         // Check streamed framing against raw signatures across namespace-length
         // encoding boundaries.
-        let key = PrivateKey::random(test_rng());
+        let key = PrivateKey::random(&mut test_rng());
         let public_key = key.public_key();
         let message = b"message";
         for len in [0, 1, 127, 128, 255, 16383, 16384] {
@@ -987,7 +987,7 @@ mod tests {
 
     #[test]
     fn test_from_signing_key() {
-        let signing_key = ed_core::SigningKey::new(test_rng());
+        let signing_key = ed_core::SigningKey::new(&mut test_rng());
         let expected_public = signing_key.verification_key();
         let private_key = PrivateKey::from(signing_key);
         assert_eq!(private_key.public_key().key, expected_public);
@@ -995,7 +995,7 @@ mod tests {
 
     #[test]
     fn test_private_key_redacted() {
-        let private_key = PrivateKey::random(test_rng());
+        let private_key = PrivateKey::random(&mut test_rng());
         let debug = format!("{:?}", private_key);
         let display = format!("{}", private_key);
         assert!(debug.contains("REDACTED"));
@@ -1004,7 +1004,7 @@ mod tests {
 
     #[test]
     fn test_from_private_key_to_public_key() {
-        let private_key = PrivateKey::random(test_rng());
+        let private_key = PrivateKey::random(&mut test_rng());
         assert_eq!(private_key.public_key(), PublicKey::from(private_key));
     }
 

@@ -63,7 +63,7 @@ use sha2::{Sha512, digest::Update};
 const NOISE_BATCH_VERIFY: &[u8] = b"batch_verify";
 
 // Shim to generate a u128 without importing `rand`.
-fn gen_u128<R: CryptoRng>(mut rng: R) -> u128 {
+fn gen_u128<R: CryptoRng>(rng: &mut R) -> u128 {
     let mut bytes = [0u8; 16];
     rng.fill_bytes(&mut bytes[..]);
     u128::from_le_bytes(bytes)

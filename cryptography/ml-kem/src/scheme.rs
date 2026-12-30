@@ -133,7 +133,7 @@ macro_rules! impl_kem {
             type SharedSecret = [u8; SHARED_SECRET_LENGTH];
 
             fn generate(
-                mut rng: impl CryptoRng,
+                rng: &mut impl CryptoRng,
             ) -> (DecapsulationKey<$variant>, EncapsulationKey<$variant>) {
                 let mut seed = Zeroizing::new([0u8; KEY_SEED_LENGTH]);
                 rng.fill_bytes(&mut *seed);
@@ -141,7 +141,7 @@ macro_rules! impl_kem {
             }
 
             fn encapsulate(
-                mut rng: impl CryptoRng,
+                rng: &mut impl CryptoRng,
                 ek: &EncapsulationKey<$variant>,
             ) -> Option<(Ciphertext<$variant>, Secret<Self::SharedSecret>)> {
                 let mut seed = Zeroizing::new([0u8; ENCAPSULATION_SEED_LENGTH]);
@@ -415,7 +415,7 @@ mod tests {
     fn rejects_unreduced_key<V: Variant>() {
         let bytes = vec![u8::MAX; EncapsulationKey::<V>::SIZE];
         let ek = EncapsulationKey::<V>::decode(bytes).unwrap();
-        assert!(V::encapsulate(test_rng(), &ek).is_none());
+        assert!(V::encapsulate(&mut test_rng(), &ek).is_none());
     }
 
     /// Checks key generation from `d || z` against NIST ACVP vectors.

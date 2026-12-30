@@ -648,11 +648,11 @@ impl<S: Signer, K: Exchange<Output<H>: Into<M>>, H: Hasher, M> Mode<M> for Pair<
 
     fn dial(
         &self,
-        rng: &mut dyn CryptoRng,
+        mut rng: &mut dyn CryptoRng,
         session: &Session,
         key: &(dyn Any + Send + Sync),
     ) -> (IoBuf, DialEnd<M>) {
-        let (state, syn) = dial_start(rng, self.context(session, key), session.names());
+        let (state, syn) = dial_start(&mut rng, self.context(session, key), session.names());
         let end = move |syn_ack: IoBufs| {
             let syn_ack = SynAck::<S::Signature, K>::decode(syn_ack)?;
             let (ack, material) = dial_end(state, syn_ack)?;
@@ -663,13 +663,14 @@ impl<S: Signer, K: Exchange<Output<H>: Into<M>>, H: Hasher, M> Mode<M> for Pair<
 
     fn listen(
         &self,
-        rng: &mut dyn CryptoRng,
+        mut rng: &mut dyn CryptoRng,
         session: &Session,
         key: &(dyn Any + Send + Sync),
         syn: IoBuf,
     ) -> Result<(ListenEnd<M>, IoBuf), Error> {
         let syn = Syn::<S::Signature, K>::decode(syn)?;
-        let (state, syn_ack) = listen_start(rng, self.context(session, key), session.names(), syn)?;
+        let (state, syn_ack) =
+            listen_start(&mut rng, self.context(session, key), session.names(), syn)?;
         let end = ListenEnd {
             size: frame_size(K::Ack::SIZE),
             finish: Box::new(move |frame| {
@@ -3032,12 +3033,12 @@ mod test {
                 sake::Version::V1,
             );
             let (_, syn) = dial_start(
-                context.child("dialer"),
+                &mut context.child("dialer"),
                 dialer_context,
                 Names::new(&dialer_name, &listener_name),
             );
             let (_, syn_ack) = listen_start(
-                context.child("listener"),
+                &mut context.child("listener"),
                 listener_context,
                 Names::new(&listener_name, &dialer_name),
                 syn,

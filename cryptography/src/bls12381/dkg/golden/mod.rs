@@ -409,11 +409,11 @@ impl Info {
     /// However, if there is a previous round, we expect a share, hence `Result`.
     fn unwrap_or_random_share(
         &self,
-        mut rng: impl CryptoRng,
+        rng: &mut impl CryptoRng,
         share: Option<Scalar>,
     ) -> Result<Scalar, Error> {
         let out = match (self.previous.as_ref(), share) {
-            (None, None) => Scalar::random(&mut rng),
+            (None, None) => Scalar::random(rng),
             (_, Some(x)) => x,
             (Some(_), None) => return Err(Error::MissingDealerShare),
         };

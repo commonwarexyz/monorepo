@@ -52,8 +52,8 @@ impl PrivateKeyInner {
 }
 
 impl Random for PrivateKeyInner {
-    fn random(mut rng: impl CryptoRng) -> Self {
-        Self::new(SigningKey::generate_from_rng(&mut rng))
+    fn random(rng: &mut impl CryptoRng) -> Self {
+        Self::new(SigningKey::generate_from_rng(rng))
     }
 }
 
@@ -232,7 +232,7 @@ macro_rules! impl_private_key_wrapper {
         impl crate::PrivateKey for $name {}
 
         impl commonware_math::algebra::Random for $name {
-            fn random(rng: impl rand_core::CryptoRng) -> Self {
+            fn random(rng: &mut impl rand_core::CryptoRng) -> Self {
                 Self(PrivateKeyInner::random(rng))
             }
         }

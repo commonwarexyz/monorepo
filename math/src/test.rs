@@ -58,7 +58,7 @@ impl From<u64> for F {
 impl Object for F {}
 
 impl Random for F {
-    fn random(mut rng: impl CryptoRng) -> Self {
+    fn random(rng: &mut impl CryptoRng) -> Self {
         let mut bytes = [0u8; 8];
         rng.fill_bytes(&mut bytes);
         Self(u64::from_le_bytes(bytes) % P)

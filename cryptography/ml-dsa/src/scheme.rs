@@ -130,7 +130,7 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
 }
 
 impl<V: Variant> Random for PrivateKey<V> {
-    fn random(mut rng: impl CryptoRng) -> Self {
+    fn random(rng: &mut impl CryptoRng) -> Self {
         let mut seed = Zeroizing::new([0u8; SEED_LENGTH]);
         rng.fill_bytes(&mut *seed);
         Self::expand(&seed)
@@ -686,9 +686,9 @@ mod tests {
     /// its signatures, another stream changes both, and the key encodes the 32 bytes drawn.
     fn deterministic<V: Variant>() {
         // The same stream reproduces the key and another stream changes it
-        let key = PrivateKey::<V>::random(TestRng::new(1));
-        let same = PrivateKey::<V>::random(TestRng::new(1));
-        let other = PrivateKey::<V>::random(TestRng::new(2));
+        let key = PrivateKey::<V>::random(&mut TestRng::new(1));
+        let same = PrivateKey::<V>::random(&mut TestRng::new(1));
+        let other = PrivateKey::<V>::random(&mut TestRng::new(2));
         assert_eq!(key, same);
         assert_eq!(key.public_key(), same.public_key());
         assert_ne!(key, other);

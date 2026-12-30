@@ -1164,7 +1164,7 @@ pub(crate) mod test {
             let base = db.to_batch();
 
             // Build a child batch via owned API, merkleize, and apply.
-            let key = Digest::random(commonware_utils::TestRng::new(200));
+            let key = Digest::random(&mut commonware_utils::TestRng::new(200));
             let value = vec![42u8; 16];
             let child_batch = base
                 .new_batch()
@@ -1199,7 +1199,7 @@ pub(crate) mod test {
             let base = db.to_batch();
 
             // Parent batch (via owned API).
-            let key_a = Digest::random(commonware_utils::TestRng::new(300));
+            let key_a = Digest::random(&mut commonware_utils::TestRng::new(300));
             let val_a = vec![1u8; 10];
             let parent_batch = base
                 .new_batch()
@@ -1209,7 +1209,7 @@ pub(crate) mod test {
                 .unwrap();
 
             // Child batch (built on parent batch).
-            let key_b = Digest::random(commonware_utils::TestRng::new(301));
+            let key_b = Digest::random(&mut commonware_utils::TestRng::new(301));
             let val_b = vec![2u8; 10];
             let child_batch = parent_batch
                 .new_batch()
@@ -1246,7 +1246,7 @@ pub(crate) mod test {
             let base = db.to_batch();
 
             // Child A.
-            let key_a = Digest::random(commonware_utils::TestRng::new(400));
+            let key_a = Digest::random(&mut commonware_utils::TestRng::new(400));
             let fork_a = base
                 .new_batch()
                 .write(key_a, Some(vec![10u8; 8]))
@@ -1255,7 +1255,7 @@ pub(crate) mod test {
                 .unwrap();
 
             // Child B (different key, same parent).
-            let key_b = Digest::random(commonware_utils::TestRng::new(401));
+            let key_b = Digest::random(&mut commonware_utils::TestRng::new(401));
             let fork_b = base
                 .new_batch()
                 .write(key_b, Some(vec![20u8; 8]))
@@ -1300,7 +1300,7 @@ pub(crate) mod test {
             let mut collection: HashMap<sha256::Digest, Arc<Snap>> = HashMap::new();
 
             // Depth 1.
-            let key = Digest::random(commonware_utils::TestRng::new(500));
+            let key = Digest::random(&mut commonware_utils::TestRng::new(500));
             let batch1 = base
                 .new_batch()
                 .write(key, Some(vec![1u8; 8]))
@@ -1312,7 +1312,7 @@ pub(crate) mod test {
             // Depth 2 (retrieve batch1 from collection, build child).
             let batch1_root = *collection.keys().next().unwrap();
             let batch1_ref = collection.get(&batch1_root).unwrap();
-            let key = Digest::random(commonware_utils::TestRng::new(501));
+            let key = Digest::random(&mut commonware_utils::TestRng::new(501));
             let batch2 = batch1_ref
                 .new_batch()
                 .write(key, Some(vec![2u8; 8]))
@@ -1341,7 +1341,7 @@ pub(crate) mod test {
             let base = db.to_batch();
 
             // Parent batch: insert key_x.
-            let key_x = Digest::random(commonware_utils::TestRng::new(700));
+            let key_x = Digest::random(&mut commonware_utils::TestRng::new(700));
             let val_a = vec![10u8; 8];
             let parent_batch = base
                 .new_batch()
@@ -1387,7 +1387,7 @@ pub(crate) mod test {
             let base = db.to_batch();
 
             // Parent batch: insert key_x with value_a.
-            let key_x = Digest::random(commonware_utils::TestRng::new(600));
+            let key_x = Digest::random(&mut commonware_utils::TestRng::new(600));
             let val_a = vec![10u8; 8];
             let parent_batch = base
                 .new_batch()
@@ -1436,7 +1436,7 @@ pub(crate) mod test {
             let base = db.to_batch();
 
             // Grandparent: insert key_a.
-            let key_a = Digest::random(commonware_utils::TestRng::new(900));
+            let key_a = Digest::random(&mut commonware_utils::TestRng::new(900));
             let val_a = vec![1u8; 10];
             let grandparent_batch = base
                 .new_batch()
@@ -1446,7 +1446,7 @@ pub(crate) mod test {
                 .unwrap();
 
             // Parent: insert key_b.
-            let key_b = Digest::random(commonware_utils::TestRng::new(901));
+            let key_b = Digest::random(&mut commonware_utils::TestRng::new(901));
             let val_b = vec![2u8; 10];
             let parent_batch = grandparent_batch
                 .new_batch()
@@ -1456,7 +1456,7 @@ pub(crate) mod test {
                 .unwrap();
 
             // Child: insert key_c.
-            let key_c = Digest::random(commonware_utils::TestRng::new(902));
+            let key_c = Digest::random(&mut commonware_utils::TestRng::new(902));
             let val_c = vec![3u8; 10];
             let child_batch = parent_batch
                 .new_batch()
@@ -1499,7 +1499,7 @@ pub(crate) mod test {
             let db = db.commit().await.unwrap();
 
             let base = db.to_batch();
-            let key_x = Digest::random(commonware_utils::TestRng::new(910));
+            let key_x = Digest::random(&mut commonware_utils::TestRng::new(910));
 
             // Grandparent: insert key_x = val_a.
             let val_a = vec![10u8; 8];
@@ -1557,7 +1557,7 @@ pub(crate) mod test {
             let db = db.commit().await.unwrap();
 
             // Chain: DB <-- a <-- b
-            let key_a = Digest::random(commonware_utils::TestRng::new(800));
+            let key_a = Digest::random(&mut commonware_utils::TestRng::new(800));
             let val_a = vec![10u8; 8];
             let a = db
                 .new_batch()
@@ -1566,7 +1566,7 @@ pub(crate) mod test {
                 .await
                 .unwrap();
 
-            let key_b = Digest::random(commonware_utils::TestRng::new(801));
+            let key_b = Digest::random(&mut commonware_utils::TestRng::new(801));
             let val_b = vec![20u8; 8];
             let b = a
                 .new_batch()
@@ -1579,7 +1579,7 @@ pub(crate) mod test {
             let db = db.apply_batch(a).await.unwrap().commit().await.unwrap();
 
             // Build c from b. This must not panic despite a being dropped.
-            let key_c = Digest::random(commonware_utils::TestRng::new(802));
+            let key_c = Digest::random(&mut commonware_utils::TestRng::new(802));
             let val_c = vec![30u8; 8];
             let c = b
                 .new_batch()
@@ -1622,7 +1622,7 @@ pub(crate) mod test {
             let base = db.to_batch();
 
             // Chain: base <-- a <-- b <-- c
-            let key_a = Digest::random(commonware_utils::TestRng::new(700));
+            let key_a = Digest::random(&mut commonware_utils::TestRng::new(700));
             let val_a = vec![1u8; 10];
             let a = base
                 .new_batch()
@@ -1631,7 +1631,7 @@ pub(crate) mod test {
                 .await
                 .unwrap();
 
-            let key_b = Digest::random(commonware_utils::TestRng::new(701));
+            let key_b = Digest::random(&mut commonware_utils::TestRng::new(701));
             let val_b = vec![2u8; 10];
             let b = a
                 .new_batch()
@@ -1640,7 +1640,7 @@ pub(crate) mod test {
                 .await
                 .unwrap();
 
-            let key_c = Digest::random(commonware_utils::TestRng::new(702));
+            let key_c = Digest::random(&mut commonware_utils::TestRng::new(702));
             let val_c = vec![3u8; 10];
             let c = b
                 .new_batch()

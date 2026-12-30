@@ -251,7 +251,7 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
 }
 
 impl<V: Variant> Random for PrivateKey<V> {
-    fn random(mut rng: impl CryptoRng) -> Self {
+    fn random(rng: &mut impl CryptoRng) -> Self {
         let params = &V::PARAMS;
         let mut raw = Zeroizing::new([0u8; MAX_SK_BYTES]);
         loop {

@@ -1509,13 +1509,13 @@ pub fn prove<F: Field + Encode + Random, G: CryptoGroup<Scalar = F> + Encode>(
     transcript.commit(o_big.encode());
     transcript.commit(m_big_tilde.encode());
     let padded_vars = circuit.internal_vars.next_power_of_two();
-    let y = F::random(transcript.noise(b"y"));
+    let y = F::random(&mut transcript.noise(b"y"));
     let y_powers = powers(F::one(), &y).take(padded_vars).collect::<Vec<_>>();
     let y_inv = y.inv();
     let y_inv_powers = powers(F::one(), &y_inv)
         .take(padded_vars)
         .collect::<Vec<_>>();
-    let z = F::random(transcript.noise(b"z"));
+    let z = F::random(&mut transcript.noise(b"z"));
     let z_powers = powers(z.clone(), &z)
         .take(circuit.weights.height())
         .collect::<Vec<_>>();
@@ -1647,7 +1647,7 @@ pub fn prove<F: Field + Encode + Random, G: CryptoGroup<Scalar = F> + Encode>(
     for t_big_i in &t_big {
         transcript.commit(t_big_i.encode());
     }
-    let x = F::random(transcript.noise(b"x"));
+    let x = F::random(&mut transcript.noise(b"x"));
     let x = powers(x.clone(), &x).take(6).collect::<Vec<_>>();
     let s_tilde = m * &x[0] + &(o_tilde * &x[1]) + &(m_tilde * &x[2]);
     let p = setup.blinding_generator.clone() * &(-s_tilde.clone())
@@ -1734,13 +1734,13 @@ pub fn verify<F: Field + Encode + Random, G: CryptoGroup<Scalar = F> + Encode>(
     transcript.commit(o_big.encode());
     transcript.commit(m_big_tilde.encode());
     let padded_vars = circuit.internal_vars.next_power_of_two();
-    let y = F::random(transcript.noise(b"y"));
+    let y = F::random(&mut transcript.noise(b"y"));
     let y_powers = powers(F::one(), &y).take(padded_vars).collect::<Vec<_>>();
     let y_inv = y.inv();
     let y_inv_powers = powers(F::one(), &y_inv)
         .take(padded_vars)
         .collect::<Vec<_>>();
-    let z = F::random(transcript.noise(b"z"));
+    let z = F::random(&mut transcript.noise(b"z"));
     let z_powers = powers(z.clone(), &z)
         .take(circuit.weights.height())
         .collect::<Vec<_>>();
@@ -1809,7 +1809,7 @@ pub fn verify<F: Field + Encode + Random, G: CryptoGroup<Scalar = F> + Encode>(
     for t_big_i in &t_big {
         transcript.commit(t_big_i.encode());
     }
-    let x = F::random(transcript.noise(b"x"));
+    let x = F::random(&mut transcript.noise(b"x"));
     let x = powers(x.clone(), &x).take(6).collect::<Vec<_>>();
 
     let ipa_g = setup.ipa.g();

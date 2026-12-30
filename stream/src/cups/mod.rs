@@ -11,9 +11,9 @@
 //! forks it under `b"_COMMONWARE_STREAM_CUPS"` and commits a one-byte mode packet containing `1` to
 //! the fork.
 //!
-//! Let `T` be the resulting transcript. `Cipher::random(T.noise(b"cipher_l2d"))` derives the
-//! listener-to-dialer cipher. `Cipher::random(T.noise(b"cipher_d2l"))` derives the reverse cipher.
-//! CUPS wraps them in [Sender] and [Receiver] halves.
+//! Let `T` be the resulting transcript. `Cipher::random(&mut T.noise(b"cipher_l2d"))` derives the
+//! listener-to-dialer cipher. `Cipher::random(&mut T.noise(b"cipher_d2l"))` derives the reverse
+//! cipher. CUPS wraps them in [Sender] and [Receiver] halves.
 //!
 //! Peers must agree on the cipher `C` of [Cups] and the record [Version] in each [Suite] out of
 //! band. The handshake may leave these choices unauthenticated. The caller sets a plaintext message

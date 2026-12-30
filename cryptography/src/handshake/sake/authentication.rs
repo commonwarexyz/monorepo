@@ -51,7 +51,7 @@ pub trait Keys: Send + Sync + 'static {
     /// Returns a fresh signer and its public material. Each call must create an independent key,
     /// even when the same identity connects to the same peer again. The signer must be able to
     /// sign at least one message.
-    fn generate(rng: impl CryptoRng) -> (Self::Signer, Self::Key);
+    fn generate(rng: &mut impl CryptoRng) -> (Self::Signer, Self::Key);
 
     /// Starts a verifier at the advertised key.
     fn verifier(key: Self::Key) -> Self::Verifier;
@@ -183,11 +183,11 @@ impl<K: Keys> Exchange for Authentication<K> {
         transcript.commit(K::DOMAIN).commit(K::PARAMETERS);
     }
 
-    fn offer(rng: impl CryptoRng) -> (K::Signer, K::Key) {
+    fn offer(rng: &mut impl CryptoRng) -> (K::Signer, K::Key) {
         K::generate(rng)
     }
 
-    fn respond(rng: impl CryptoRng, offer: K::Key) -> Result<(Self::Response, K::Key), Error> {
+    fn respond(rng: &mut impl CryptoRng, offer: K::Key) -> Result<(Self::Response, K::Key), Error> {
         let (signer, reply) = K::generate(rng);
         Ok(((signer, offer), reply))
     }

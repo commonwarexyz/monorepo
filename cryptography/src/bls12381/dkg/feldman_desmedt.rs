@@ -770,11 +770,11 @@ impl<V: Variant, P: PublicKey> Info<V, P> {
     /// However, if there is a previous round, we expect a share, hence `Result`.
     fn unwrap_or_random_share(
         &self,
-        mut rng: impl CryptoRng,
+        rng: &mut impl CryptoRng,
         share: Option<Scalar>,
     ) -> Result<Scalar, Error> {
         let out = match (self.previous.as_ref(), share) {
-            (None, None) => Scalar::random(&mut rng),
+            (None, None) => Scalar::random(rng),
             (_, Some(x)) => x,
             (Some(_), None) => return Err(Error::MissingDealerShare),
         };
@@ -1822,7 +1822,7 @@ impl<V: Variant, S: Signer> Dealer<V, S> {
     /// guarantees.
     #[allow(clippy::type_complexity)]
     pub fn start<M: Faults>(
-        mut rng: impl CryptoRng,
+        rng: &mut impl CryptoRng,
         info: Info<V, S::PublicKey>,
         me: S,
         share: Option<Share>,
@@ -1831,14 +1831,14 @@ impl<V: Variant, S: Signer> Dealer<V, S> {
         info.dealer_index(&me.public_key())
             .ok_or_else(|| Error::DealerNotInRound(format!("{:?}", me.public_key())))?;
         let share = info.unwrap_or_random_share(
-            &mut rng,
+            rng,
             // We are extracting the private scalar from `Secret` protection because
             // `Poly::new_with_constant` requires an owned value. The extracted scalar is
             // scoped to this function and will be zeroized on drop (i.e. the secret is
             // only exposed for the duration of this function).
             share.map(|x| x.private.expose_unwrap()),
         )?;
-        let my_poly = Poly::new_with_constant(&mut rng, info.degree::<M>(), share);
+        let my_poly = Poly::new_with_constant(rng, info.degree::<M>(), share);
         let priv_msgs = info
             .players
             .iter()
@@ -2233,7 +2233,7 @@ pub type DealResult<V, P> = Result<(Output<V, P>, Map<P, Share>), Error>;
 
 /// Simply distribute shares at random, instead of performing a distributed protocol.
 pub fn deal<V: Variant, P: Clone + Ord, M: Faults>(
-    mut rng: impl CryptoRng,
+    rng: &mut impl CryptoRng,
     mode: Mode,
     players: Set<P>,
 ) -> DealResult<V, P> {
@@ -2242,7 +2242,7 @@ pub fn deal<V: Variant, P: Clone + Ord, M: Faults>(
     }
     let n = NZU32!(players.len() as u32);
     let t = players.quorum::<M>();
-    let private = Poly::new(&mut rng, t - 1);
+    let private = Poly::new(rng, t - 1);
     let shares: Map<_, _> = players
         .iter()
         .enumerate()
@@ -2260,7 +2260,7 @@ pub fn deal<V: Variant, P: Clone + Ord, M: Faults>(
         .try_collect()
         .expect("players are unique");
     let output = Output {
-        summary: Summary::random(&mut rng),
+        summary: Summary::random(rng),
         public: Sharing::new(mode, n, Poly::commit(private)),
         dealers: players.clone(),
         players,
@@ -2275,7 +2275,7 @@ pub fn deal<V: Variant, P: Clone + Ord, M: Faults>(
 /// the trouble of generating signing keys. The downside is that the result isn't
 /// compatible with subsequent DKGs, which need an [`Output`].
 pub fn deal_anonymous<V: Variant, M: Faults>(
-    rng: impl CryptoRng,
+    rng: &mut impl CryptoRng,
     mode: Mode,
     n: NonZeroU32,
 ) -> (Sharing<V>, Vec<Share>) {
@@ -3449,7 +3449,7 @@ mod test {
             .try_collect::<Set<_>>()
             .expect("participants must be unique");
         let (previous, _) = deal::<MinPk, _, N3f1>(
-            TestRng::new(seed + 4),
+            &mut TestRng::new(seed + 4),
             Mode::NonZeroCounter,
             participants.clone(),
         )
@@ -3474,14 +3474,14 @@ mod test {
         let degree = info.degree::<N3f1>();
         let mut pub_msg = DealerPubMsg::<MinPk> {
             commitment: Poly::commit(Poly::new_with_constant(
-                TestRng::new(seed),
+                &mut TestRng::new(seed),
                 degree,
                 Scalar::zero(),
             )),
         };
         if pub_msg.commitment.constant() == expected {
             pub_msg.commitment = Poly::commit(Poly::new_with_constant(
-                TestRng::new(seed),
+                &mut TestRng::new(seed),
                 degree,
                 Scalar::one(),
             ));
@@ -3498,22 +3498,25 @@ mod test {
             .map(|key| key.public_key())
             .try_collect::<Set<_>>()
             .expect("participants must be unique");
-        let (previous, _) =
-            deal::<MinPk, _, N3f1>(TestRng::new(4), Mode::NonZeroCounter, participants.clone())
-                .expect("previous dealing must succeed");
+        let (previous, _) = deal::<MinPk, _, N3f1>(
+            &mut TestRng::new(4),
+            Mode::NonZeroCounter,
+            participants.clone(),
+        )
+        .expect("previous dealing must succeed");
 
         let mut wrong_total = previous.clone();
         wrong_total.public = Sharing::<MinPk>::new(
             Mode::NonZeroCounter,
             NZU32!(1),
-            Poly::commit(Poly::<Scalar>::new(TestRng::new(5), 2)),
+            Poly::commit(Poly::<Scalar>::new(&mut TestRng::new(5), 2)),
         );
 
         let mut excessive_degree = previous;
         excessive_degree.public = Sharing::<MinPk>::new(
             Mode::NonZeroCounter,
             NZU32!(4),
-            Poly::commit(Poly::<Scalar>::new(TestRng::new(6), 3)),
+            Poly::commit(Poly::<Scalar>::new(&mut TestRng::new(6), 3)),
         );
 
         // Matching the participant count is insufficient when the recovery threshold does not
@@ -3522,7 +3525,7 @@ mod test {
         lower_threshold.public = Sharing::<MinPk>::new(
             Mode::NonZeroCounter,
             NZU32!(4),
-            Poly::commit(Poly::<Scalar>::new(TestRng::new(7), 1)),
+            Poly::commit(Poly::<Scalar>::new(&mut TestRng::new(7), 1)),
         );
         assert_eq!(lower_threshold.public.required(), 2);
         assert_eq!(lower_threshold.quorum::<N3f1>(), 3);
@@ -3586,7 +3589,7 @@ mod test {
         let mut selected = Vec::new();
         for (dealer_number, dealer_key) in dealer_keys.iter().take(required).enumerate() {
             let (mut dealer, pub_msg, priv_msgs) = Dealer::start::<N3f1>(
-                TestRng::new(dealer_number as u64),
+                &mut TestRng::new(dealer_number as u64),
                 info.clone(),
                 dealer_key.clone(),
                 None,
@@ -3707,7 +3710,7 @@ mod test {
         let v1 = info(Reveal::V1);
 
         // A V0 log remains valid in its ceremony but cannot enter a V1 ceremony.
-        let (dealer, _, _) = Dealer::start::<N3f1>(TestRng::new(0), v0.clone(), dealer, None)
+        let (dealer, _, _) = Dealer::start::<N3f1>(&mut TestRng::new(0), v0.clone(), dealer, None)
             .expect("dealer must start");
         let log = dealer.finalize::<N3f1>();
 
@@ -3775,7 +3778,7 @@ mod test {
             {
                 let dealer_pk = dealer_key.public_key();
                 let (mut dealer, pub_msg, priv_msgs) = Dealer::start::<N3f1>(
-                    TestRng::new(dealer_number as u64 + 4_000),
+                    &mut TestRng::new(dealer_number as u64 + 4_000),
                     info.clone(),
                     dealer_key.clone(),
                     None,
@@ -3843,7 +3846,7 @@ mod test {
             .try_collect::<Set<_>>()
             .expect("previous players must be unique");
         let (previous, _) = deal::<MinPk, _, N3f1>(
-            TestRng::new(0),
+            &mut TestRng::new(0),
             Mode::NonZeroCounter,
             previous_players.clone(),
         )
@@ -4180,7 +4183,7 @@ mod test {
         let log = DealerLog {
             pub_msg: DealerPubMsg::<MinPk> {
                 commitment: Poly::commit(Poly::new_with_constant(
-                    TestRng::new(10_000),
+                    &mut TestRng::new(10_000),
                     actual,
                     Scalar::one(),
                 )),
@@ -4228,7 +4231,7 @@ mod test {
         assert_ne!(expected, actual);
         let pub_msg = DealerPubMsg::<MinPk> {
             commitment: Poly::commit(Poly::new_with_constant(
-                TestRng::new(10_000),
+                &mut TestRng::new(10_000),
                 actual,
                 Scalar::one(),
             )),
@@ -4534,7 +4537,7 @@ mod test {
         let target = target_key.public_key();
 
         let (_, stale_pub_msg, stale_priv_msgs) =
-            Dealer::start::<N3f1>(TestRng::new(100), info.clone(), malicious, None)
+            Dealer::start::<N3f1>(&mut TestRng::new(100), info.clone(), malicious, None)
                 .expect("dealer must start");
         let stale_priv_msg = stale_priv_msgs
             .into_iter()
@@ -4547,9 +4550,13 @@ mod test {
         for (dealer_number, dealer_key) in keys.iter().take(3).enumerate() {
             let seed = 200 + dealer_number as u64;
             let dealer_pk = dealer_key.public_key();
-            let (mut dealer, pub_msg, priv_msgs) =
-                Dealer::start::<N3f1>(TestRng::new(seed), info.clone(), dealer_key.clone(), None)
-                    .expect("dealer must start");
+            let (mut dealer, pub_msg, priv_msgs) = Dealer::start::<N3f1>(
+                &mut TestRng::new(seed),
+                info.clone(),
+                dealer_key.clone(),
+                None,
+            )
+            .expect("dealer must start");
             if dealer_number == 0 {
                 assert_ne!(pub_msg, stale_pub_msg);
             }
@@ -5148,9 +5155,9 @@ mod test {
         )?;
 
         let (mut dealer, pub_msg, priv_msgs) =
-            Dealer::start::<N3f1>(TestRng::new(0), info.clone(), a.clone(), None)?;
+            Dealer::start::<N3f1>(&mut TestRng::new(0), info.clone(), a.clone(), None)?;
         let (_, alternate_pub_msg, alternate_priv_msgs) =
-            Dealer::start::<N3f1>(TestRng::new(1), info.clone(), a.clone(), None)?;
+            Dealer::start::<N3f1>(&mut TestRng::new(1), info.clone(), a.clone(), None)?;
         assert_ne!(pub_msg, alternate_pub_msg);
 
         let mut player = Player::new(info.clone(), a.clone())?;
@@ -5306,7 +5313,7 @@ mod test {
 
     /// Returns a commitment polynomial with `count` non-zero coefficients.
     fn widest_commitment<V: Variant>(count: u32) -> Poly<V::Public> {
-        let scalars = Poly::<Scalar>::new(test_rng(), count - 1);
+        let scalars = Poly::<Scalar>::new(&mut test_rng(), count - 1);
         Poly::<V::Public>::commit(scalars)
     }
 
