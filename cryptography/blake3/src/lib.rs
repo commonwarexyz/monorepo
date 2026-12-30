@@ -59,8 +59,8 @@ commonware_macros::stability_scope!(ALPHA {
     mod scheme;
     pub use scheme::Blake3;
     use simd::{
-        hash_chains_64_16, hash_many_32, hash_many_4k_as_ref, hash_many_64_as_ref,
-        hash_many_equal_single_chunk, hash_pair_1_block, hash_pair_2_blocks, hash_pairs_64_root,
+        hash_chains_64_16, hash_many_32, hash_many_4k_as_ref, hash_many_equal_single_chunk,
+        hash_pair_1_block, hash_pair_2_blocks, hash_pairs_64_root,
     };
     use tree::{
         ChunkState, MAX_STACK_DEPTH, Output, compress_subtree_non_root, derive_context_key,
@@ -372,58 +372,128 @@ commonware_macros::stability_scope!(ALPHA {
     /// Panics if inputs.len() != outputs.len().
     pub fn hash_many<T: AsRef<[u8]>>(inputs: &[T], outputs: &mut [[u8; OUT_LEN]]) {
         assert_eq!(inputs.len(), outputs.len());
+
+        // Keep the first view. An input may return different bytes on a second borrow.
+        let Some((head, mut rest)) = inputs.split_first() else {
+            return;
+        };
+        let mut first = head.as_ref();
+        let mut outputs = outputs;
+
+        loop {
+            // Resume the full-block path after each change of length.
+            if outputs.len() >= simd::MIN_BLOCKS && first.len() == BLOCK_LEN {
+                let (done, next) = block_prefix(first, rest, outputs, false);
+                let Some(view) = next else { return };
+                first = view;
+                rest = &rest[done..];
+                outputs = &mut outputs[done..];
+            }
+
+            // A singleton needs no array of borrowed views.
+            let Some((input, tail)) = rest.split_first() else {
+                outputs[0] = if inputs.len() == 1 {
+                    hash(first).0
+                } else {
+                    simd::hash_batch_item(first)
+                };
+                return;
+            };
+            let second = input.as_ref();
+            if second.len() != first.len() {
+                outputs[0] = simd::hash_batch_item(first);
+                outputs = &mut outputs[1..];
+                first = second;
+                rest = tail;
+                continue;
+            }
+
+            // A pair already has both views.
+            if tail.is_empty() {
+                hash_run(&[first, second], outputs);
+                return;
+            }
+
+            // Gather one run without borrowing a mismatched input twice.
+            let mut views = [&[][..]; 64];
+            views[0] = first;
+            views[1] = second;
+            let mut n = 2;
+            let mut next = None;
+            let mut tail = tail.iter();
+            for slot in &mut views[2..] {
+                let Some(input) = tail.next() else { break };
+                let view = input.as_ref();
+                if view.len() != first.len() {
+                    next = Some(view);
+                    break;
+                }
+                *slot = view;
+                n += 1;
+            }
+
+            // Advance inputs and output together, accounting for the saved view.
+            let (out, remaining) = outputs.split_at_mut(n);
+            hash_run(&views[..n], out);
+            let Some(view) = next.or_else(|| tail.next().map(AsRef::as_ref)) else {
+                return;
+            };
+            first = view;
+            rest = tail.as_slice();
+            outputs = remaining;
+        }
+    }
+
+    // Both batch APIs keep the first unused view so the caller never borrows it twice.
+    #[inline(never)]
+    fn block_prefix<'a, T: AsRef<[u8]>>(
+        first: &'a [u8],
+        rest: &'a [T],
+        outputs: &mut [[u8; OUT_LEN]],
+        handoff: bool,
+    ) -> (usize, Option<&'a [u8]>) {
+        let Ok(block) = first.try_into() else {
+            return (0, Some(first));
+        };
+        commonware_simd::dispatch(simd::RawBlocks { block, rest, outputs, handoff })
+    }
+
+    fn hash_slices(inputs: &[&[u8]], mut outputs: &mut [[u8; OUT_LEN]]) {
         #[cfg(test)]
         tests::record(tests::Kernel::Batch(inputs.len()));
 
-        let mut i = 0usize;
-        while i < inputs.len() {
-            let first = inputs[i].as_ref();
-            let len = first.len();
+        // Equal lengths let every lane use the same chunk counter and final block size.
+        for run in inputs.chunk_by(|a, b| a.len() == b.len()) {
+            let (out, rest) = outputs.split_at_mut(run.len());
+            outputs = rest;
+            hash_run(run, out);
+        }
+    }
 
-            // Try runs of full blocks and four-chunk messages before gathering shorter inputs.
-            if len == BLOCK_LEN && inputs.len() - i >= 8 {
-                let done = hash_many_64_as_ref(&inputs[i..], &mut outputs[i..]);
-                if done > 0 {
-                    i += done;
-                    continue;
-                }
-            }
-            if len == 4 * CHUNK_LEN && inputs.len() - i >= 2 {
-                let done = hash_many_4k_as_ref(&inputs[i..], &mut outputs[i..]);
-                if done > 0 {
-                    i += done;
-                    continue;
-                }
-            }
+    fn hash_run(run: &[&[u8]], out: &mut [[u8; OUT_LEN]]) {
+        // Short messages share a block schedule. Larger ones can share a tree shape.
+        let len = run[0].len();
+        if len <= CHUNK_LEN && run.len() >= 2 {
+            hash_many_equal_single_chunk(run, len, out);
+            return;
+        }
+        if run.len() >= 2 && simd::independent_tree_len(len) {
+            commonware_simd::dispatch(simd::Trees { inputs: run, outputs: out });
+            return;
+        }
 
-            // Group adjacent messages with the same length so all lanes use the same final block
-            // length.
-            if len <= CHUNK_LEN && inputs.len() - i >= 4 {
-                let max_take = (inputs.len() - i).min(64);
-                let mut ptrs = [&[][..]; 64];
-                ptrs[0] = first;
-                let mut take = 1usize;
-                while take < max_take {
-                    let s = inputs[i + take].as_ref();
-                    if s.len() != len {
-                        break;
-                    }
-                    ptrs[take] = s;
-                    take += 1;
-                }
-                if take >= 4 {
-                    hash_many_equal_single_chunk(&ptrs[..take], len, &mut outputs[i..i + take]);
-                    i += take;
-                    continue;
-                }
-                for k in 0..take {
-                    outputs[i + k] = hash(ptrs[k]).0;
-                }
-                i += take;
-                continue;
-            }
-            outputs[i] = hash(first).0;
-            i += 1;
+        // The four-chunk kernel can leave a single message or decline the whole run.
+        let done = if len == 4 * CHUNK_LEN && run.len() >= 2 {
+            hash_many_4k_as_ref(run, out)
+        } else {
+            0
+        };
+        hash_each(&run[done..], &mut out[done..]);
+    }
+
+    fn hash_each(inputs: &[&[u8]], outputs: &mut [[u8; OUT_LEN]]) {
+        for (input, digest) in inputs.iter().zip(outputs) {
+            *digest = simd::hash_batch_item(input);
         }
     }
 
@@ -910,20 +980,9 @@ commonware_macros::stability_scope!(ALPHA {
             }
         }
 
-        /// Computes the non-root [ChainingValue] for a contiguous subtree at byte position
-        /// `input_offset`.
-        ///
-        /// # Panics
-        ///
-        /// Panics if `input` is empty or `input_offset` is not a multiple of [CHUNK_LEN].
-        /// At a nonzero offset, the input length must also fit within the largest power
-        /// of two that divides the byte offset.
+        // A nonzero chunk counter limits the largest aligned subtree at this offset.
         #[inline]
-        pub fn hash_subtree_non_root(
-            input: &[u8],
-            input_offset: u64,
-            mode: Mode<'_>,
-        ) -> ChainingValue {
+        pub(super) fn subtree_counter(input: &[u8], input_offset: u64) -> u64 {
             assert!(!input.is_empty(), "non-root subtree must contain input");
             assert_eq!(
                 input_offset % (CHUNK_LEN as u64),
@@ -940,6 +999,24 @@ commonware_macros::stability_scope!(ALPHA {
                     "subtree input must not exceed max_subtree_len for input_offset"
                 );
             }
+            base_counter
+        }
+
+        /// Computes the non-root [ChainingValue] for a contiguous subtree at byte position
+        /// `input_offset`.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `input` is empty or `input_offset` is not a multiple of [CHUNK_LEN].
+        /// At a nonzero offset, the input length must also fit within the largest power
+        /// of two that divides the byte offset.
+        #[inline]
+        pub fn hash_subtree_non_root(
+            input: &[u8],
+            input_offset: u64,
+            mode: Mode<'_>,
+        ) -> ChainingValue {
+            let base_counter = subtree_counter(input, input_offset);
             let (key, flags) = mode.key_and_flags();
             compress_subtree_non_root(&key, input, base_counter, flags)
         }
@@ -983,12 +1060,20 @@ commonware_macros::stability_scope!(ALPHA {
         use crate::compress::HashSingleChunkOp;
         use blake3::hazmat::HasherExt as _;
         use commonware_cryptography::Hasher as _;
-        use commonware_parallel::{Rayon, mocks::Explorer, rayon::ThreadPoolBuilder};
+        use commonware_parallel::{
+            Rayon,
+            mocks::{Explorer, explore},
+            rayon::ThreadPoolBuilder,
+        };
         use commonware_simd::{
             ArmV9, Operation, Simd, check_consistent, dispatch, emulated::EmulatedX86V4C,
         };
         use commonware_utils::NZUsize;
-        use core::{array, cell::RefCell};
+        use core::{
+            array,
+            cell::RefCell,
+            sync::atomic::{AtomicBool, Ordering::Relaxed},
+        };
         use std::{
             io::{ErrorKind, Read as _, Seek as _, SeekFrom},
             sync::Arc,
@@ -1000,6 +1085,8 @@ commonware_macros::stability_scope!(ALPHA {
         pub(super) enum Kernel {
             Batch(usize),
             Subtree(u64, usize),
+            IndependentTrees,
+            ThreeRows,
         }
 
         thread_local! {
@@ -1034,8 +1121,11 @@ commonware_macros::stability_scope!(ALPHA {
         #[test]
         fn four_chunk_batches_keep_kernel_groups_together() {
             // Only the eight-message kernel groups four-chunk inputs.
-            assert_eq!(EmulatedX86V4C.execute(simd::FourChunkWidth), Some(NZUsize!(8)));
-            if dispatch(simd::FourChunkWidth).is_none() {
+            assert_eq!(
+                EmulatedX86V4C.execute(simd::BatchWidth(4 * CHUNK_LEN)),
+                Some(NZUsize!(8))
+            );
+            if dispatch(simd::BatchWidth(4 * CHUNK_LEN)).is_none() {
                 return;
             }
 
@@ -1047,6 +1137,161 @@ commonware_macros::stability_scope!(ALPHA {
             });
             assert_eq!(calls[0], Batch(6));
             assert_eq!(calls[1..], [Batch(8); 7]);
+        }
+
+        #[test]
+        fn independent_trees_split_at_each_message() {
+            // A cut inside a tree would call the subtree kernel instead of hashing a whole batch.
+            const LEN: usize = 3 * CHUNK_LEN + 1;
+            if dispatch(simd::BatchWidth(LEN)).is_none() {
+                return;
+            }
+            let data = pattern(LEN + 16);
+            let messages: [_; 16] = array::from_fn(|i| &data[i..i + LEN]);
+            let expected = messages.map(|m| commonware_cryptography::Blake3::hash(&[m]));
+            let calls = kernels(8, |strategy| {
+                assert_eq!(Blake3::hash_many(&messages[..8], strategy), expected[..8]);
+            });
+            assert_eq!(calls, [Batch(1); 8]);
+
+            // A whole batch fills at least one vector of independent trees.
+            let calls = kernels(1, |strategy| {
+                assert_eq!(Blake3::hash_many(&messages, strategy), expected);
+            });
+            assert!(calls.contains(&Kernel::IndependentTrees));
+        }
+
+        #[test]
+        fn mixed_batches_reuse_wide_rows() {
+            // Unequal lengths send both roots through the single-message fallback.
+            let data = pattern(3 * CHUNK_LEN);
+            let messages = [&data[1..], &data[..2 * CHUNK_LEN + 1]];
+            let expected = messages.map(|m| *blake3::hash(m).as_bytes());
+
+            // An isolated three-chunk root uses the narrow rows on AVX-512.
+            let calls = kernels(1, |_| {
+                let mut out = [[0; OUT_LEN]];
+                hash_many(&messages[..1], &mut out);
+                assert_eq!(out[0], expected[0]);
+            });
+            if dispatch(simd::BatchWidth(4 * CHUNK_LEN)).is_some() {
+                assert_eq!(calls, [Kernel::ThreeRows]);
+            }
+
+            // Both batch APIs retain input order and avoid the isolated-root kernel.
+            let calls = kernels(1, |strategy| {
+                let mut out = [[0; OUT_LEN]; 2];
+                hash_many(&messages, &mut out);
+                assert_eq!(out, expected);
+                let digests = Blake3::hash_many(&messages, strategy);
+                assert_eq!(digests.iter().map(|d| d.0).collect::<Vec<_>>(), expected);
+            });
+            assert_eq!(calls, [Batch(2)]);
+        }
+
+        #[test]
+        fn hash_many_keeps_the_slices_it_measured() {
+            struct Message<'a> {
+                bytes: &'a [u8],
+                seen: AtomicBool,
+            }
+
+            impl AsRef<[u8]> for Message<'_> {
+                fn as_ref(&self) -> &[u8] {
+                    assert!(!self.seen.swap(true, Relaxed), "message borrowed twice");
+                    self.bytes
+                }
+            }
+
+            // Cross a gather boundary, then mix equal runs, empty inputs and splittable trees.
+            let data = pattern(17 * CHUNK_LEN);
+            let mut slices: Vec<_> = (0..65).map(|i| &data[i..i + 3 * CHUNK_LEN + 1]).collect();
+            for (count, len) in [
+                (1, 0), (9, 4 * CHUNK_LEN), (8, BLOCK_LEN), (3, CHUNK_LEN + 1),
+                (2, 16 * CHUNK_LEN), (5, 2 * CHUNK_LEN - 1), (1, 0),
+            ] {
+                slices.extend((0..count).map(|i| &data[i..i + len]));
+            }
+
+            // Cross a full group before a width change, an empty message or a tree.
+            let blocks: [_; 129] = core::array::from_fn(|i| &data[i..i + BLOCK_LEN]);
+            let mut mixed = blocks;
+            mixed[65] = &data[1..1 + 63];
+            mixed[66] = &data[..0];
+            mixed[78] = &data[7..7 + 3 * CHUNK_LEN + 1];
+            mixed[111] = &data[..4 * CHUNK_LEN];
+            let mut tail = blocks;
+            tail[128] = &data[..16 * CHUNK_LEN];
+            let empty = [&data[..0]; 3];
+
+            // Each schedule gets fresh views of the same overlapping messages.
+            let counts = [0, 1, 2, 3, 6, 8, 9, 15, 16, 17, 31, 32, 33, 48, 49, 63, 64, 65, 129];
+            for inputs in counts.into_iter().map(|n| &blocks[..n]).chain([
+                &empty[..], &mixed[64..66], &mixed[64..80], &mixed[60..69], &mixed[57..66],
+                &mixed[..68], &mixed[..80], &mixed[..],
+                &tail[65..], &tail[..], &slices[..65], &slices[..],
+            ]) {
+                let messages = || {
+                    inputs.iter().map(|&bytes| Message {
+                        bytes,
+                        seen: AtomicBool::new(false),
+                    }).collect::<Vec<_>>()
+                };
+                let expected: Vec<_> = inputs.iter().map(|m| *blake3::hash(m).as_bytes()).collect();
+                let mut out = vec![[0xa5; OUT_LEN]; inputs.len()];
+                hash_many(&messages(), &mut out);
+                assert_eq!(out, expected);
+
+                // The scheduler may cut the mixed input inside a message.
+                let digests = explore(|s| Blake3::hash_many(&messages(), s));
+                assert_eq!(digests.into_iter().map(|d| d.0).collect::<Vec<_>>(), expected);
+            }
+        }
+
+        #[test]
+        fn short_mixed_batches_plan_all_messages() {
+            // The first eight messages occupy one unit each. The two large
+            // messages occupy eight each, so the cut splits the first tree.
+            //
+            //   units   0           8      12      16           24
+            //   input   [ 8 blocks ][ left | right ][   tree B   ]
+            //   batch   [       0          |          1          ]
+            const HALF: usize = 4 * CHUNK_LEN;
+            let data = pattern(2 * HALF + 1);
+            let mut messages = [&data[..BLOCK_LEN]; 10];
+            messages[8] = &data[..2 * HALF];
+            messages[9] = &data[1..];
+
+            // Changing the leading block width must preserve both subtree cuts.
+            for len in [BLOCK_LEN - 1, BLOCK_LEN] {
+                messages[0] = &data[..len];
+                let expected = messages.map(|m| commonware_cryptography::Blake3::hash(&[m]));
+                let mut calls = kernels(2, |strategy| {
+                    assert_eq!(Blake3::hash_many(&messages, strategy), expected);
+                });
+                calls.retain(|call| matches!(call, Subtree(..)));
+                assert_eq!(calls, [Subtree(0, HALF), Subtree(4, HALF)], "first length {len}");
+            }
+        }
+
+        #[test]
+        fn block_prefix_preserves_large_subtree_alignment() {
+            // The short messages must not shift the cut inside the large tree.
+            //
+            //    inputs   [ 63 blocks ][       tree       ]
+            //    chunks                [ 0..64 | 64..128 ]
+            const HALF: usize = 64 * CHUNK_LEN;
+            let data = pattern(2 * HALF - 1);
+            let mut messages: [_; 64] = array::from_fn(|i| &data[i..i + BLOCK_LEN]);
+            messages[63] = &data;
+            let expected = messages.map(|m| commonware_cryptography::Blake3::hash(&[m]));
+
+            // Check both the result order and the two aligned subtree dispatches.
+            let mut calls = kernels(2, |strategy| {
+                assert_eq!(Blake3::hash_many(&messages, strategy), expected);
+            });
+            calls.retain(|call| matches!(call, Subtree(..)));
+            assert_eq!(calls, [Subtree(0, HALF), Subtree(64, HALF - 1)]);
         }
 
         #[test]
@@ -1171,7 +1416,10 @@ commonware_macros::stability_scope!(ALPHA {
         fn keyed_hash_and_derive_key_match_reference() {
             // Check both keyed modes on empty inputs, full chunks, and partial tails.
             let key = [0x42u8; 32];
-            for len in [0, 1, 64, 65, 1024, 1025, 16384, 35000, 128 * CHUNK_LEN + 1] {
+            for len in [
+                0, 1, 64, 65, 1024, 1025, 2048, 2049, 3072, 4097, 5120, 5121, 16384, 35000,
+                128 * CHUNK_LEN + 1,
+            ] {
                 let data = pattern(len);
                 assert_eq!(
                     keyed_hash(&key, &data).as_bytes(),
@@ -1497,12 +1745,15 @@ commonware_macros::stability_scope!(ALPHA {
         fn subtree_non_zero_offset_matches_reference() {
             // Cover aligned offsets with both full and partial final chunks.
             for (offset_chunks, len) in [
-                (2u64, 2 * CHUNK_LEN),
+                (2u64, CHUNK_LEN + 1),
+                (2, 2 * CHUNK_LEN),
                 (4, 3 * CHUNK_LEN + 17),
                 (4, 4 * CHUNK_LEN),
                 (32, 32 * CHUNK_LEN),
                 (64, 48 * CHUNK_LEN + 99),
                 (256, 256 * CHUNK_LEN),
+                (1 << 32, CHUNK_LEN + CHUNK_LEN / 2),
+                (1 << 32, CHUNK_LEN + CHUNK_LEN / 2 + 1),
                 (1 << 32, 6 * CHUNK_LEN),
                 (1 << 32, 128 * CHUNK_LEN + 8),
             ] {

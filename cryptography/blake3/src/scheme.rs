@@ -6,7 +6,6 @@ use alloc::{vec, vec::Vec};
 use commonware_cryptography::{
     Hasher, SecretHasher, StridedLayout,
     blake3::{self, Digest, XofReader},
-    hash::hash_many_bytes,
     strided, transcript,
 };
 use commonware_parallel::Strategy;
@@ -97,6 +96,11 @@ impl blake3::Backend for Blake3 {
     }
 
     fn hash_subtree(input: &[u8], offset: u64) -> [u8; 32] {
+        // A pair of chunks can be the only work a partition receives.
+        if input.len() > crate::CHUNK_LEN && input.len() <= 2 * crate::CHUNK_LEN {
+            let base = crate::hazmat::subtree_counter(input, offset);
+            return crate::simd::hash_partition_pair(input, base);
+        }
         hash_subtree_non_root(input, offset, Mode::Hash)
     }
 
@@ -107,6 +111,163 @@ impl blake3::Backend for Blake3 {
             merge_subtrees_non_root(left, right, Mode::Hash)
         }
     }
+}
+
+// The strategy splits whole kernel groups. Each worker writes its own
+// slice of the output, clipping the final group to the input.
+//
+//   width = 2          worker 0   worker 1
+//   groups              0 .. 2     2 .. 4
+//   messages           A B C D | E F G
+//   output slots       0 1 2 3 | 4 5 6
+fn whole_messages(
+    count: usize,
+    bytes: usize,
+    width: NonZeroUsize,
+    strategy: &impl Strategy,
+    hash: impl Fn(usize, &mut [[u8; crate::OUT_LEN]]) + Sync,
+) -> Vec<Digest> {
+    // Price the final partial group proportionally. For a run starting with a
+    // full block, the estimate covers the prefix and the worker plans the rest.
+    let units = count.div_ceil(width.get());
+    let work = count.saturating_mul(bytes).div_ceil(units);
+
+    // A whole batch can write the result directly.
+    strategy.run_batches(units, NonZeroUsize::MIN, work, |batches| {
+        let mut out = vec![[0; crate::OUT_LEN]; count];
+        if batches.is_whole() {
+            hash(0, &mut out);
+        } else {
+            batches.map_collect_vec(
+                |ranges| {
+                    let mut remaining = out.as_mut_slice();
+                    ranges.into_iter().map(move |range| {
+                        let start = range.start * width.get();
+                        let end = range.end.saturating_mul(width.get()).min(count);
+                        let slots = remaining.split_off_mut(..end - start).unwrap();
+                        (start, slots)
+                    })
+                },
+                |(start, slots)| hash(start, slots),
+            );
+        }
+        out.into_iter().map(Digest).collect()
+    })
+}
+
+// Keep the original borrows through planning and hashing. Short runs keep their views on the stack.
+fn with_views<M: AsRef<[u8]>, R>(first: &[u8], rest: &[M], run: impl FnOnce(&[&[u8]]) -> R) -> R {
+    let remaining = rest.iter().map(AsRef::as_ref);
+    if rest.len() < crate::simd::BLOCK_GROUP {
+        let mut group = [first; crate::simd::BLOCK_GROUP];
+        for (slot, view) in group[1..].iter_mut().zip(remaining) {
+            *slot = view;
+        }
+        run(&group[..=rest.len()])
+    } else {
+        let views: Vec<_> = core::iter::once(first).chain(remaining).collect();
+        run(&views)
+    }
+}
+
+// Hash each worker's leading run of full blocks directly from its inputs.
+fn write_blocks<M: AsRef<[u8]>>(
+    first: &[u8],
+    rest: &[M],
+    out: &mut [[u8; crate::OUT_LEN]],
+    strategy: &impl Strategy,
+    handoff: bool,
+) {
+    // Consume each complete group before collecting any remaining views.
+    let (done, next) = crate::block_prefix(first, rest, out, handoff);
+    let Some(next) = next else { return };
+
+    // A lone input can split across workers without building a list of views.
+    if let [slot] = &mut out[done..] {
+        *slot = Blake3::hash_across(&[next], strategy).0;
+        return;
+    }
+
+    // A larger message can split at full chunks. When only one can split, plan
+    // its chunks independently so the surrounding blocks do not shift the cuts.
+    let out = &mut out[done..];
+    with_views(next, &rest[done..], |messages| {
+        let mut trees = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.len() >= 2 * crate::CHUNK_LEN);
+        match (trees.next(), trees.next()) {
+            (None, _) => crate::hash_slices(messages, out),
+            (Some((i, input)), None) => {
+                crate::hash_slices(&messages[..i], &mut out[..i]);
+                out[i] = Blake3::hash_across(&[input], strategy).0;
+                crate::hash_slices(&messages[i + 1..], &mut out[i + 1..]);
+            }
+            (Some((i, _)), Some(_)) => {
+                crate::hash_slices(&messages[..i], &mut out[..i]);
+                for (slot, digest) in out[i..]
+                    .iter_mut()
+                    .zip(hash_views(&messages[i..], strategy))
+                {
+                    *slot = digest.0;
+                }
+            }
+        }
+    });
+}
+
+// Use the same views to choose the group width and to hash each input.
+fn hash_views(messages: &[&[u8]], strategy: &impl Strategy) -> Vec<Digest> {
+    // A single chunk cannot split. Keep groups of full blocks together.
+    if let Some(first) = messages.first()
+        && first.len() <= crate::CHUNK_LEN
+        && messages.iter().all(|m| m.len() == first.len())
+    {
+        // Keep a prepared group of full blocks together. Longer block runs
+        // gather directly from the source in each worker's native groups.
+        let width = if first.len() == crate::BLOCK_LEN {
+            NonZeroUsize::new(crate::simd::BLOCK_GROUP).unwrap()
+        } else {
+            NonZeroUsize::MIN
+        };
+        return whole_messages(
+            messages.len(),
+            first.len(),
+            width,
+            strategy,
+            |start, out| {
+                let inputs = &messages[start..start + out.len()];
+                crate::simd::hash_many_equal_single_chunk(inputs, first.len(), out);
+            },
+        );
+    }
+
+    // Keep four-chunk groups intact. Independent trees can split at any message.
+    if let Some(first) = messages.first()
+        && let Some(width) = dispatch(crate::simd::BatchWidth(first.len()))
+        && messages.iter().all(|m| m.len() == first.len())
+    {
+        return whole_messages(
+            messages.len(),
+            first.len(),
+            width,
+            strategy,
+            |start, out| {
+                crate::hash_slices(&messages[start..start + out.len()], out);
+            },
+        );
+    }
+
+    // Mixed runs and large messages can split inside a message at a chunk boundary.
+    blake3::hash_many::<Blake3, _>(
+        messages,
+        |batch| {
+            let mut out = vec![[0; crate::OUT_LEN]; batch.len()];
+            crate::hash_slices(batch, &mut out);
+            out.into_iter().map(Digest).collect()
+        },
+        strategy,
+    )
 }
 
 impl Hasher for Blake3 {
@@ -126,25 +287,74 @@ impl Hasher for Blake3 {
     }
 
     fn hash_many<M: AsRef<[u8]> + Sync>(messages: &[M], strategy: &impl Strategy) -> Vec<Digest> {
-        // Keep a kernel group together so only the last group can be short.
-        if messages.len() > 1
-            && messages
-                .iter()
-                .all(|m| m.as_ref().len() == 4 * crate::CHUNK_LEN)
-            && let Some(width) = dispatch(crate::simd::FourChunkWidth)
-        {
-            return hash_many_bytes(messages, width, strategy, crate::hash_many);
+        // A single message can use the entire pool.
+        let Some((message, rest)) = messages.split_first() else {
+            return Vec::new();
+        };
+        let first = message.as_ref();
+        if rest.is_empty() {
+            return Vec::from([Self::hash_across(&[first], strategy)]);
         }
 
-        blake3::hash_many::<Self, _>(
-            messages,
-            |batch| {
-                let mut out = vec![[0; crate::OUT_LEN]; batch.len()];
-                crate::hash_many(batch, &mut out);
-                out.into_iter().map(Digest).collect()
-            },
-            strategy,
-        )
+        // The pair kernel consumes both views without a group of temporary slots.
+        if let [other] = rest
+            && let Ok(left) = first.try_into()
+        {
+            let second = other.as_ref();
+            if let Ok(right) = second.try_into() {
+                let (a, b) = crate::simd::hash_pair_1_block(left, right, 64, 64);
+                return Vec::from([Digest(a), Digest(b)]);
+            }
+            return hash_views(&[first, second], strategy);
+        }
+
+        // A full native group can borrow blocks directly. Smaller batches use
+        // the ordinary planner, which can split a large input between workers.
+        let count = messages.len();
+        let width = (first.len() == crate::BLOCK_LEN && count >= crate::simd::MIN_BLOCKS)
+            .then(|| dispatch(crate::simd::BatchWidth(crate::BLOCK_LEN)))
+            .flatten();
+        let Some(width) = width.filter(|n| count >= n.get()) else {
+            return with_views(first, rest, |views| hash_views(views, strategy));
+        };
+
+        // A short run fits in one gather. Keep its pointers in the form the
+        // full-block kernel loads. A length change needs the complete work plan.
+        if count < crate::simd::BLOCK_GROUP {
+            let mut blocks: [&[u8; crate::BLOCK_LEN]; crate::simd::BLOCK_GROUP] =
+                [first.try_into().unwrap(); crate::simd::BLOCK_GROUP];
+            for (i, item) in rest.iter().enumerate() {
+                let view = item.as_ref();
+                let Ok(block) = view.try_into() else {
+                    let mut views = blocks.map(|b| b.as_slice());
+                    views[i + 1] = view;
+                    for (dst, input) in views[i + 2..].iter_mut().zip(&rest[i + 1..]) {
+                        *dst = input.as_ref();
+                    }
+                    return hash_views(&views[..count], strategy);
+                };
+                blocks[i + 1] = block;
+            }
+
+            // The complete group is a single unit of work.
+            let mut out = vec![[0; crate::OUT_LEN]; count];
+            let done = crate::simd::hash_many_64_as_ref(&blocks[..count], &mut out);
+            assert_eq!(done, count);
+            return out.into_iter().map(Digest).collect();
+        }
+
+        // Only the first batch already has its leading view.
+        let hash = |start: usize, out: &mut [[u8; crate::OUT_LEN]]| {
+            let head = if start == 0 {
+                first
+            } else {
+                messages[start].as_ref()
+            };
+            let tail = &messages[start + 1..start + out.len()];
+            let handoff = out.len() != messages.len();
+            write_blocks(head, tail, out, strategy, handoff);
+        };
+        whole_messages(messages.len(), crate::BLOCK_LEN, width, strategy, hash)
     }
 
     fn strided_layout(len: usize) -> Option<StridedLayout> {
@@ -156,7 +366,7 @@ impl Hasher for Blake3 {
     }
 
     fn hash_strided(buffer: &mut [u8], stride: usize, len: usize, out: &mut [Digest]) {
-        const MAX_BATCH: usize = 2 * crate::simd::MAX_LANES;
+        const MAX_BATCH: usize = crate::simd::BLOCK_GROUP;
 
         // Packed parents already have the input layout of the full-block kernel.
         if len == crate::BLOCK_LEN && stride == len {
@@ -196,7 +406,7 @@ impl Hasher for Blake3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BLOCK_LEN, CHUNK_LEN};
+    use crate::{BLOCK_LEN, CHUNK_LEN, simd::BatchWidth};
     use commonware_cryptography::{
         test,
         transcript::{Transcript, Version},
@@ -274,12 +484,75 @@ mod tests {
     }
 
     #[test]
+    fn independent_tree_batch_widths() {
+        // Only full blocks use the single-block transpose.
+        assert_eq!(
+            EmulatedX86V4C.execute(BatchWidth(64)),
+            NonZeroUsize::new(32)
+        );
+        assert_eq!(EmulatedX86V3.execute(BatchWidth(64)), NonZeroUsize::new(8));
+        assert_eq!(EmulatedArmV9.execute(BatchWidth(64)), NonZeroUsize::new(4));
+        assert_eq!(EmulatedNeon.execute(BatchWidth(64)), NonZeroUsize::new(4));
+        assert_eq!(EmulatedScalar.execute(BatchWidth(64)), None);
+
+        // Other single-chunk messages and wide subtrees retain their own scheduling.
+        for len in [63, 65, CHUNK_LEN, 16 * CHUNK_LEN, 16 * CHUNK_LEN + 1] {
+            assert_eq!(EmulatedX86V4C.execute(BatchWidth(len)), None);
+            assert_eq!(EmulatedArmV9.execute(BatchWidth(len)), None);
+        }
+        assert_eq!(EmulatedArmV9.execute(BatchWidth(4 * CHUNK_LEN)), None);
+
+        // Only profiles that combine independent trees request whole messages.
+        for len in [
+            CHUNK_LEN + 1,
+            4 * CHUNK_LEN - 1,
+            4 * CHUNK_LEN + 1,
+            16 * CHUNK_LEN - 1,
+        ] {
+            let one = Some(NonZeroUsize::MIN);
+            assert_eq!(EmulatedX86V4C.execute(BatchWidth(len)), one);
+            assert_eq!(EmulatedArmV9.execute(BatchWidth(len)), one);
+            assert_eq!(EmulatedX86V3.execute(BatchWidth(len)), None);
+            assert_eq!(EmulatedNeon.execute(BatchWidth(len)), None);
+            assert_eq!(EmulatedScalar.execute(BatchWidth(len)), None);
+        }
+    }
+
+    #[test]
     fn uneven_four_chunk_batches() {
         // Give each message a distinct starting byte so reordering changes the result.
         let data: Vec<_> = (0..4 * CHUNK_LEN + 62).map(|i| (i % 251) as u8).collect();
         let messages: [_; 62] = core::array::from_fn(|i| &data[i..i + 4 * CHUNK_LEN]);
         let expected = messages.map(|m| commonware_cryptography::Blake3::hash(&[m]));
         assert_eq!(explore(|s| Blake3::hash_many(&messages, s)), expected);
+    }
+
+    #[test]
+    fn worker_subtrees_match_reference() {
+        // Use an unaligned slice and carry the high word of the chunk counter.
+        let data: Vec<_> = (0..=2 * CHUNK_LEN + 1).map(|i| (i % 251) as u8).collect();
+        for chunks in [0, 2, (1u64 << 32) + 4] {
+            let offset = chunks * CHUNK_LEN as u64;
+            for len in [1024, 1025, 1537, 1984, 1985, 2047, 2048, 2049] {
+                if chunks == 2 && len > 2 * CHUNK_LEN {
+                    continue;
+                }
+                let input = &data[1..=len];
+                let expected = <commonware_cryptography::Blake3 as blake3::Backend>::hash_subtree(
+                    input, offset,
+                );
+                assert_eq!(
+                    <Blake3 as blake3::Backend>::hash_subtree(input, offset),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "max_subtree_len")]
+    fn worker_pair_requires_aligned_offset() {
+        <Blake3 as blake3::Backend>::hash_subtree(&[0; 2 * CHUNK_LEN], CHUNK_LEN as u64);
     }
 
     #[test]
