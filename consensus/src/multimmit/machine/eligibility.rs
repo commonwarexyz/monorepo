@@ -147,6 +147,8 @@ pub(crate) struct ChainEligibility<S: Scheme, D: Digest> {
     /// Producer-authenticated blocks above the certified anchor, keyed by height and kept in
     /// observation order within a height so an equivocating producer resolves deterministically.
     blocks: BTreeMap<Height, Vec<BlockRecord<S, D>>>,
+    /// Parent links from local producer reservations. They confer no DA votes.
+    producer_links: BTreeMap<BlockRef<D>, BlockRef<D>>,
     /// In-flight application validations issued by this plane.
     validations: BTreeMap<ValidationId, ValidationRecord<D>>,
     /// The number of in-flight application validations.
@@ -198,6 +200,7 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
             validation_items_limit,
             validation_bytes_limit,
             blocks: BTreeMap::new(),
+            producer_links: BTreeMap::new(),
             validations: BTreeMap::new(),
             validation_items: 0,
             validation_bytes: 0,
@@ -226,14 +229,24 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
         id: ArtifactId<D>,
         observation: Observation,
         block: Arc<SignedTransactionBlock<S, D>>,
-        custodied: bool,
+        custodied: Option<Vec<BlockRef<D>>>,
     ) {
         let header = block.header();
         if header.chain() != self.chain || header.height() <= self.anchor.block.height() {
             return;
         }
         let block_ref = header.block_ref::<H>();
-        let state = if custodied {
+        let state = if let Some(ancestors) = custodied {
+            // Only the delivered block bypasses validation. Its predecessors
+            // can fill gaps in history without making any offer eligible.
+            let mut child = header.parent_ref();
+            for parent in ancestors {
+                if child.height() <= self.anchor.block.height() {
+                    break;
+                }
+                self.producer_links.insert(child, parent);
+                child = parent;
+            }
             ValidationState::Valid
         } else {
             ValidationState::Ready
@@ -314,6 +327,9 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
             self.anchor.block,
             Some(&self.anchor.prefixes),
             |block| {
+                if let Some(previous) = self.producer_links.get(&block) {
+                    return Some(*previous);
+                }
                 let height = block.height();
                 if let Some(choice) = self.chosen.get(&height)
                     && choice.block_ref() == block
@@ -382,6 +398,7 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
     pub(crate) fn advance_anchor(&mut self, anchor: ValidatorAnchor<D>) -> Vec<ValidationId> {
         let height = anchor.block.height();
         if height <= self.anchor.block.height() {
+            self.anchor.extend(anchor);
             return Vec::new();
         }
         self.anchor = anchor;
@@ -400,6 +417,8 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
             self.validation_bytes -= record.bytes;
         }
         self.blocks.retain(|h, _| *h > height);
+        self.producer_links
+            .retain(|block, _| block.height() > height);
         self.chosen.retain(|h, _| *h > height);
         self.chosen_run = self.chosen_run.max(height);
         settled
@@ -437,6 +456,7 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
         self.generation = generation;
         self.anchor = anchor;
         self.blocks.clear();
+        self.producer_links.clear();
         self.validations.clear();
         self.validation_items = 0;
         self.validation_bytes = 0;
@@ -765,7 +785,7 @@ mod tests {
             id(header),
             Observation::new(1, order),
             block(header),
-            custodied,
+            custodied.then(Vec::new),
         );
     }
 
@@ -815,6 +835,65 @@ mod tests {
             .collect()
     }
 
+    /// The order of two leader anchors cannot hide a link known before retirement.
+    #[rstest::rstest]
+    #[case::parent_first(true)]
+    #[case::child_first(false)]
+    fn validation_uses_both_leader_anchors(
+        #[case] parent_first: bool,
+        #[values(false, true)] rival: bool,
+    ) {
+        // Only the leader proposals carry these two headers. A DA choice
+        // at the same height can name a different producer block.
+        let profile = Harness::validator(5).participants(6).profile();
+        let mut chain = ChainState::new(&profile);
+        let genesis = profile.protocol().genesis().tips()[0];
+        let headers = run(genesis, 2, "leader");
+        if rival {
+            chain
+                .da
+                .reconcile_choices::<Sha256>(run(genesis, 1, "rival"))
+                .unwrap();
+        }
+
+        // Retain both links even if the higher certificate arrives first.
+        let first = unsigned_da_certificate(headers[0].clone());
+        let second = unsigned_da_certificate(headers[1].clone());
+        let mut anchors = [first, second.clone()];
+        if !parent_first {
+            anchors.reverse();
+        }
+        for certificate in &anchors {
+            chain.da.retain_link::<Sha256>(certificate.header());
+        }
+        chain.da.install_anchors::<Sha256>(anchors).unwrap();
+
+        // The retained proposals supply both links regardless of installation order.
+        chain
+            .compact_certified::<Sha256>(&second, headers[1].height(), Some(&Default::default()))
+            .unwrap();
+        let anchor = chain
+            .take_capabilities()
+            .into_iter()
+            .find_map(|command| match command {
+                Capability::Validator(_, ValidatorCommand::AnchorAdvanced(anchor)) => Some(anchor),
+                _ => None,
+            })
+            .unwrap();
+        let tip = headers[1].block_ref::<Sha256>();
+        assert_eq!(anchor.block, tip);
+        let prefix = &anchor.prefixes[&tip];
+        assert_eq!(
+            prefix.commitments().as_ref(),
+            &[
+                genesis.digest(),
+                headers[0].digest::<Sha256>(),
+                tip.digest(),
+            ]
+        );
+        assert!(prefix.is_anchored());
+    }
+
     #[test]
     fn validation_history_keeps_a_choice_on_the_other_branch() {
         // The validator chose R1 before the producer certified its sibling.
@@ -834,6 +913,7 @@ mod tests {
             ValidatorAnchor::from_tip(genesis, genesis),
             Generation::new(0),
         );
+        chain.da.record_header::<Sha256>(&right[0]).unwrap();
         observe(&mut plane, 0, &right[0], false);
         let first = plane.ready_validation().unwrap();
         complete(&mut plane, &first, BlockValidity::Valid);
@@ -855,7 +935,7 @@ mod tests {
             .compact_certified::<Sha256>(
                 &unsigned_da_certificate(left),
                 right[0].height(),
-                &Default::default(),
+                Some(&Default::default()),
             )
             .unwrap();
         for command in chain.take_capabilities() {
@@ -964,7 +1044,7 @@ mod tests {
                 ArtifactId::new(hash(b"another signature")),
                 Observation::new(1, 3),
                 block(&header),
-                false,
+                None,
             );
             assert!(v.ready_validation().is_none());
             assert!(v.eligible_run(4).run.is_empty());
@@ -1023,7 +1103,7 @@ mod tests {
                 id(header),
                 Observation::new(1, index as u32 + 1),
                 block(header),
-                false,
+                None,
             );
         }
         validate_all(&mut v);

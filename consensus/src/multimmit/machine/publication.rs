@@ -424,6 +424,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if !self.discharges_fit(&discharges) {
             return false;
         }
+        publication.visit_retained(|item| self.retain_history(item));
         self.durable
             .state
             .outbox

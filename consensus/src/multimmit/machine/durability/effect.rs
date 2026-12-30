@@ -241,6 +241,23 @@ pub(crate) enum Retained<'a, S: Scheme, D: Digest> {
 }
 
 impl<S: Scheme, D: Digest> Retained<'_, S, D> {
+    /// Visit the headers held by signed blocks, DA votes and proposals.
+    /// These links carry no authority to vote or to advance a certified tip.
+    pub(crate) fn visit_headers(&self, mut visit: impl FnMut(&TransactionBlockHeader<D>)) {
+        let leader = match self {
+            Self::DaVoteBlock(block) => return visit(block.header()),
+            Self::Artifact(artifact) => match artifact.as_ref() {
+                Artifact::TransactionBlock(block) => return visit(block.header()),
+                Artifact::DaVote(vote) => return visit(vote.header()),
+                Artifact::LeaderBlock(block) => block.block(),
+                _ => return,
+            },
+            Self::LeaderBlock(block) => block.block(),
+            Self::Vqc(_) => return,
+        };
+        leader.anchor_headers().for_each(visit);
+    }
+
     /// Returns the identifier of the artifact this item is or encodes as.
     pub(crate) fn id<H: Hasher<Digest = D>>(&self) -> ArtifactId<D> {
         match self {

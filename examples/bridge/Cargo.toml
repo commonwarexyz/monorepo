@@ -33,6 +33,7 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "json"] }
 
 [dev-dependencies]
+commonware-consensus = { workspace = true, features = ["mocks"] }
 commonware-math.workspace = true
 
 [[bin]]

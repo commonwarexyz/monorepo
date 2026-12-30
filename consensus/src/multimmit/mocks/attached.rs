@@ -129,17 +129,22 @@ impl Pending {
                 #[cfg(any(test, feature = "fuzz"))]
                 let commitment = log.body.map_or(commitment, |body| body(context));
                 log.builds.push((context, commitment));
+
+                // A gated receiver can inspect the log as soon as it wakes.
+                drop(log);
                 let _ = response.send(commitment);
             }
             Self::Verify(app, context, payload, response) => {
                 #[cfg(test)]
-                if app.verify_result == Some(true)
-                    && let Some(validate) = app.log.lock().validate.clone()
-                {
-                    if !response.is_closed() {
-                        validate(context, payload, response);
+                if app.verify_result == Some(true) {
+                    // The validator can inspect the request recorded in the log.
+                    let validate = app.log.lock().validate.clone();
+                    if let Some(validate) = validate {
+                        if !response.is_closed() {
+                            validate(context, payload, response);
+                        }
+                        return;
                     }
-                    return;
                 }
                 #[cfg(not(test))]
                 let _ = (context, payload);
@@ -150,9 +155,10 @@ impl Pending {
         }
     }
 
-    fn dispatch(self, gate: Option<oneshot::Sender<Self>>) {
+    fn dispatch(self, gate: Option<GateSender>) {
         if let Some(gate) = gate {
-            if let Err(pending) = gate.send(self) {
+            let _ = gate.started.send(());
+            if let Err(pending) = gate.pending.send(self) {
                 pending.complete();
             }
         } else {
@@ -161,10 +167,17 @@ impl Pending {
     }
 }
 
+/// Early release passes the result through. The start notification
+/// still occupies its slot until the operation starts or the gate drops.
+struct GateSender {
+    started: oneshot::Sender<()>,
+    pending: oneshot::Sender<Pending>,
+}
+
 /// A pending verification gate, optionally limited to one chain height.
 struct VerificationGate {
     height: Option<Height>,
-    start: oneshot::Sender<Pending>,
+    sender: GateSender,
 }
 
 /// The application's mutable controls, shared by every clone.
@@ -172,7 +185,7 @@ struct Control {
     /// Requests to decline before `build_policy` applies. The policy setters leave it intact.
     declines: u64,
     build_policy: BuildPolicy,
-    build_gate: Option<oneshot::Sender<Pending>>,
+    build_gate: Option<GateSender>,
     verify_gates: VecDeque<VerificationGate>,
 }
 
@@ -189,47 +202,42 @@ impl Control {
 
 /// One-shot control over a mock application's next build or verification result.
 pub struct MockGate {
-    started: oneshot::Receiver<Pending>,
-    held: Option<Pending>,
+    started: oneshot::Receiver<()>,
+    pending: oneshot::Receiver<Pending>,
 }
 
 impl MockGate {
-    fn new() -> (oneshot::Sender<Pending>, Self) {
+    fn new() -> (GateSender, Self) {
         let (start, started) = oneshot::channel();
+        let (hold, pending) = oneshot::channel();
         (
-            start,
-            Self {
-                started,
-                held: None,
+            GateSender {
+                started: start,
+                pending: hold,
             },
+            Self { started, pending },
         )
     }
 
-    /// Waits until the application operation starts.
+    /// Waits until the application operation starts, even after early release.
     pub async fn wait_started(&mut self) {
-        self.held = Some(
-            (&mut self.started)
-                .await
-                .expect("application must report operation start"),
-        );
+        (&mut self.started)
+            .await
+            .expect("application must report operation start");
     }
 
     /// Releases the pending application result, even if the request has not arrived yet.
     pub fn release(&mut self) {
-        self.started.close();
-        if let Some(pending) = self.held.take().or_else(|| self.started.try_recv().ok()) {
+        self.pending.close();
+        if let Ok(pending) = self.pending.try_recv() {
             pending.complete();
         }
     }
 
     /// Waits until cancellation drops the pending application operation.
     pub async fn wait_cancelled(&mut self) {
-        if self.held.is_none() {
-            self.wait_started().await;
-        }
-        match self
-            .held
-            .take()
+        match (&mut self.pending)
+            .await
             .expect("application operation must be pending")
         {
             Pending::Build(_, _, mut response) => response.closed().await,
@@ -367,8 +375,8 @@ impl MockApplication {
 
     /// Holds the next build until the returned gate is released or dropped.
     pub fn gate_build(&self) -> MockGate {
-        let (start, gate) = MockGate::new();
-        self.control.lock().build_gate = Some(start);
+        let (sender, gate) = MockGate::new();
+        self.control.lock().build_gate = Some(sender);
         gate
     }
 
@@ -400,10 +408,10 @@ impl MockApplication {
         heights
             .into_iter()
             .map(|height| {
-                let (start, gate) = MockGate::new();
+                let (sender, gate) = MockGate::new();
                 control
                     .verify_gates
-                    .push_back(VerificationGate { height, start });
+                    .push_back(VerificationGate { height, sender });
                 gate
             })
             .collect()
@@ -451,13 +459,15 @@ impl Automaton for MockApplication {
         }
         let gate = if self.gate_chain.is_none_or(|chain| chain == context.chain()) {
             let mut control = self.control.lock();
-            control.verify_gates.retain(|gate| !gate.start.is_closed());
+            control
+                .verify_gates
+                .retain(|gate| !gate.sender.started.is_closed());
             control
                 .verify_gates
                 .iter()
                 .position(|gate| gate.height.is_none_or(|height| height == context.height()))
                 .and_then(|index| control.verify_gates.remove(index))
-                .map(|gate| gate.start)
+                .map(|gate| gate.sender)
         } else {
             None
         };
@@ -505,6 +515,114 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Epoch;
+    use futures::FutureExt as _;
+    use std::{
+        pin::Pin,
+        task::{Context as TaskContext, Wake, Waker},
+    };
+
+    /// The validation hook can inspect the request that invoked it.
+    #[test]
+    fn validation_can_read_the_application_log() {
+        // Observe the request inside the hook without keeping the log alive.
+        let mut app = MockApplication::new();
+        let observed = Arc::downgrade(&app.log());
+        app.log().lock().validate = Some(Arc::new(move |context, payload, response| {
+            let log = observed.upgrade().unwrap();
+            assert_eq!(
+                log.try_lock()
+                    .expect("validation must have access to the log")
+                    .verifications,
+                [(context, payload)]
+            );
+            response.send(true).unwrap();
+        }));
+
+        // The application records the request before asking for a verdict.
+        let parent = Sha256::hash(&[b"parent"]);
+        let context = Context::new(Epoch::zero(), ChainId::new(0), Height::new(1), parent).unwrap();
+        let mut result = app.verify(context, Sha256::hash(&[b"body"]), History::suffix([parent]));
+        assert_eq!(result.try_recv(), Ok(true));
+    }
+
+    /// Releasing a build can wake a consumer that inspects the completed proposal.
+    #[test]
+    fn build_wakes_after_unlocking_the_application_log() {
+        // The receiver's waker runs inside the send.
+        struct Inspect(Arc<Mutex<MockApplicationLog>>);
+
+        impl Wake for Inspect {
+            fn wake(self: Arc<Self>) {
+                let log = self
+                    .0
+                    .try_lock()
+                    .expect("the receiver must have access to the log");
+                assert_eq!(log.builds.len(), 1);
+            }
+        }
+
+        // Park the receiver before the gate releases the build.
+        let mut app = MockApplication::new();
+        let mut gate = app.gate_build();
+        let parent = Sha256::hash(&[b"parent"]);
+        let context = Context::new(Epoch::zero(), ChainId::new(0), Height::new(1), parent).unwrap();
+        let mut result = app.propose(context, History::suffix([parent]));
+        let waker = Waker::from(Arc::new(Inspect(app.log())));
+        let mut cx = TaskContext::from_waker(&waker);
+        assert!(Pin::new(&mut result).poll(&mut cx).is_pending());
+
+        // The published commitment is already in the log when the receiver wakes.
+        gate.release();
+        assert_eq!(
+            app.log().lock().builds,
+            [(context, result.try_recv().unwrap())]
+        );
+    }
+
+    /// Releasing a reserved slot lets that call through. Dropping it removes the slot.
+    #[rstest::rstest]
+    fn release_preserves_verification_order(#[values(false, true)] release: bool) {
+        // Only the second gate will hold a response.
+        let mut app = MockApplication::new();
+        let mut gates = app.gate_verifications(2);
+        let mut second = gates.pop().unwrap();
+        let mut first = gates.pop();
+        if release {
+            first.as_mut().unwrap().release();
+        } else {
+            drop(first.take());
+        }
+
+        // Releasing the result leaves the start notification pending.
+        let mut started = first.as_mut().map(|gate| Box::pin(gate.wait_started()));
+        if let Some(wait) = &mut started {
+            assert!(wait.now_or_never().is_none());
+        }
+
+        // The two calls arrive after the first gate was released or dropped.
+        let parent = Sha256::hash(&[b"parent"]);
+        let mut verify = |height| {
+            let context =
+                Context::new(Epoch::zero(), ChainId::new(0), Height::new(height), parent).unwrap();
+            app.verify(context, Sha256::hash(&[b"body"]), History::suffix([parent]))
+        };
+        let mut one = verify(1);
+        if let Some(wait) = started {
+            assert!(wait.now_or_never().is_some());
+        }
+        let mut two = verify(2);
+        let (ready, held) = if release {
+            (&mut one, &mut two)
+        } else {
+            (&mut two, &mut one)
+        };
+        assert_eq!(ready.try_recv(), Ok(true));
+        assert_eq!(held.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        second.release();
+        assert_eq!(held.try_recv(), Ok(true));
+        assert!(second.wait_started().now_or_never().is_some());
+    }
 
     #[test]
     fn build_policy_spends_permits_then_declines() {

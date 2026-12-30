@@ -40,8 +40,8 @@ use crate::{
         },
         mocks::{FnDsa, keys},
         types::{
-            Activity, Artifact, ArtifactId, ChainId, CodecConfig, DaCertificate, DigestedLeader,
-            Extension, LeaderBlock, Lqc, NoVote, Nullification, Nullify, Position,
+            Activity, Artifact, ArtifactId, BlockRef, ChainId, CodecConfig, DaCertificate,
+            DigestedLeader, Extension, LeaderBlock, Lqc, NoVote, Nullification, Nullify, Position,
             SignedLeaderBlock, SignedTransactionBlock, TipRecord, TransactionBlockHeader,
             ViewMessage, ViewProof, Vote, VoteBody, Vqc,
         },
@@ -613,7 +613,7 @@ type RoutedBlock = (
     ArtifactId<Digest>,
     Observation,
     Arc<SignedTransactionBlock<FnDsa, Digest>>,
-    bool,
+    Option<Vec<BlockRef<Digest>>>,
 );
 
 /// An accepted step with no capabilities, to seed [`settle`] when driving the machine outside an
@@ -647,7 +647,7 @@ pub(super) fn route_blocks(
                             block,
                             custodied,
                         }),
-                    ) => Some((*id, *observation, block.clone(), *custodied)),
+                    ) => Some((*id, *observation, block.clone(), custodied.clone())),
                     _ => None,
                 })
                 .expect("an authenticated block must route to its chain plane")
@@ -680,7 +680,7 @@ pub(super) fn plane_eligible_run(
                 id: *id,
                 observation: *observation,
                 block: Arc::clone(block),
-                custodied: *custodied,
+                custodied: custodied.clone(),
             }));
         }
     }
