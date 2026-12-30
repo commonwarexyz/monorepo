@@ -138,7 +138,10 @@ use commonware_runtime::{
     },
 };
 use commonware_utils::channel::{fallible::OneshotExt, oneshot};
-use futures::future::Either;
+use futures::{
+    FutureExt as _,
+    future::{Either, OptionFuture},
+};
 use std::{future::Future, pin::pin, sync::Arc};
 use tracing::{Instrument as _, debug, info_span, warn};
 
@@ -386,13 +389,10 @@ where
                 let round = consensus_context.round;
                 let (parent_view, parent_commitment) = consensus_context.parent;
 
-                // Let a reconstruction already in progress supply the parent before fetching it.
-                let mut parent_request = pin!(async {
-                    if let Some(job) = parent_job {
-                        let _ = job.await;
-                    }
-                    marshal.acquire(parent_commitment).await
-                });
+                // Let reconstruction finish before fetching. Verification owns the
+                // request, so cancelling it releases the parent even during child sync.
+                let mut parent_request =
+                    OptionFuture::from(parent_job).then(|_| marshal.acquire(parent_commitment));
                 let mut early_parent = None;
 
                 // Drive the parent lookup while waiting locally for the candidate.
@@ -413,7 +413,7 @@ where
                         result = async {
                             select! {
                                 result = &mut block_request => return result,
-                                result = parent_request.as_mut() => early_parent = Some(result),
+                                result = &mut parent_request => early_parent = Some(result),
                             }
                             block_request.await
                         } => match result {
@@ -539,7 +539,8 @@ where
         block_rx: oneshot::Receiver<Arc<CodedBlock<B, C, H>>>,
         history: History<Commitment<B, C, H>>,
     ) -> oneshot::Receiver<bool> {
-        // No in-progress task means we never verified this proposal locally.
+        // A restart can erase a local verdict. A live gate can also request
+        // recovery if its verdict does not apply to the notarized proposal.
         // We can use the block's embedded context to move to the next view. If a Byzantine
         // proposer embedded a malicious context, the f+1 honest validators from the notarizing quorum
         // will verify against the proper context and reject the mismatch, preventing a 2f+1
@@ -634,10 +635,6 @@ where
         reconstruction: oneshot::Receiver<()>,
         history: History<Commitment<B, C, H>>,
     ) -> oneshot::Receiver<bool> {
-        // A completed gate either carries an applicable local verdict or requests
-        // recovery. After an unclean restart the in-memory task is gone, which also
-        // recovers via the embedded-context fetch path.
-        let marshal = self.marshal.clone();
         let marshaled = self.clone();
         let (tx, rx) = oneshot::channel();
         let context = self
@@ -646,20 +643,25 @@ where
             .with_attribute("round", round);
         context.spawn(move |_| {
             async move {
-                // A ready verdict or cancellation can finish while shards are decoding.
-                let mut drive = pin!(gates::drive(tx, task, round, payload, move || {
-                    let block_rx = marshaled.marshal.acquire(payload);
-                    marshaled.certify_from_embedded_context(round, payload, block_rx, history)
-                }));
-                select! {
-                    _ = drive.as_mut() => return,
-                    _ = reconstruction => {},
-                }
+                // Let a ready verdict or cancellation finish before requesting a block.
+                let mut gate = pin!(gates::wait_for_recovery(tx, task, round, payload));
+                let (recovery, acquisition) = select! {
+                    result = gate.as_mut() => (result, None),
+                    _ = reconstruction => {
+                        let acquisition = marshaled.marshal.acquire(payload);
+                        (gate.await, Some(acquisition))
+                    },
+                };
 
-                // Verification waits locally. Recheck the exact commitment before asking
-                // peers for the notarized block, including after a failed or evicted job.
-                let _acquisition = marshal.acquire(payload);
-                drive.await;
+                // Verification can be canceled after both requests receive the only
+                // buffered copy. Keep certification's copy for recovery.
+                if let Some(tx) = recovery {
+                    let block_rx =
+                        acquisition.unwrap_or_else(|| marshaled.marshal.acquire(payload));
+                    let fallback =
+                        marshaled.certify_from_embedded_context(round, payload, block_rx, history);
+                    gates::forward(tx, fallback, Some).await;
+                }
             }
             .instrument(info_span!(
                 "marshal.coding.certify.existing",
