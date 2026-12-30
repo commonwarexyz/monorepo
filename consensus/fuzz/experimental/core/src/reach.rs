@@ -249,6 +249,9 @@ pub mod labels {
         pub const SLOW_ACTIVE: &str = "fault_slow_active";
         pub const CRASH_ACTIVE: &str = "fault_crash_active";
         pub const TORN_CRASH_ACTIVE: &str = "fault_torn_crash_active";
+        /// A single-node tear left a random byte in a blob's crash image
+        /// ([`crate::single_node_tear::TearWriteMode::Garbage`]).
+        pub const TORN_GARBAGE: &str = "fault_torn_garbage";
         /// Changed engine knobs, every one liveness-safe.
         pub const KNOBS_SAFE: &str = "fault_knobs_safe";
         /// At least one aggressive engine knob: the run checks safety only.
@@ -276,6 +279,7 @@ pub mod labels {
             SLOW_ACTIVE,
             CRASH_ACTIVE,
             TORN_CRASH_ACTIVE,
+            TORN_GARBAGE,
             KNOBS_SAFE,
             KNOBS_AGGRESSIVE,
             CONGESTION_TEMP,
@@ -2559,6 +2563,7 @@ mod tests {
             fault::SLOW_ACTIVE,
             fault::CRASH_ACTIVE,
             fault::TORN_CRASH_ACTIVE,
+            fault::TORN_GARBAGE,
             fault::VERIFY_DELAY_ACTIVE,
             fault::GRAY_FAILURE_ACTIVE,
             fault::ROLLBACK_ACTIVE,

@@ -2121,6 +2121,7 @@ dependencies = [
  "commonware-codec",
  "commonware-consensus",
  "commonware-cryptography",
+ "commonware-cryptography-crc",
  "commonware-cryptography-wots-c",
  "commonware-invariants",
  "commonware-macros",
