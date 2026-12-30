@@ -315,13 +315,13 @@ mod tests {
             )
             .unwrap()
         };
-        let proposal = |txs: &[(Bytes, Address)]| {
+        let parallel = |parent: &Arc<PreloadedDb>, txs: &[(Bytes, Address)]| {
             execute_parallel(
                 DEFAULT_CHAIN_ID,
                 &staking,
                 FeePolicy::default(),
                 &Sequential,
-                Arc::clone(&db),
+                Arc::clone(parent),
                 1,
                 B256::ZERO,
                 1,
@@ -334,6 +334,30 @@ mod tests {
                 decode,
             )
         };
+        let proposal = |txs: &[(Bytes, Address)]| parallel(&db, txs);
+
+        // The contract reads slot zero without an access list. The proposer
+        // needs the discovered slot when it expands the staged batch.
+        let mut cold = db.clone_isolated();
+        cold.complete = false;
+        let mut cold = Arc::new(cold);
+        let read = [(Bytes::from_static(&[0, 12]), a)];
+        assert!(parallel(&cold, &read).is_err());
+        let misses = cold.take_misses();
+        assert!(misses.storage.contains(&(contract, U256::ZERO)));
+
+        // Supply only the requested keys. A nonzero word changes the
+        // apparent success of the speculative call into a revert.
+        assert!(proposal(&read).unwrap().receipts[0].status);
+        let view = Arc::get_mut(&mut cold).unwrap();
+        for account in misses.accounts {
+            view.insert_account(account, None);
+        }
+        for (address, slot) in misses.storage {
+            let value = U256::from(u8::from(address == contract && slot.is_zero()));
+            view.insert_storage(address, slot, value);
+        }
+        assert!(!parallel(&cold, &read).unwrap().receipts[0].status);
 
         // A observes its own write despite the interleaved call from B.
         let mut txs = [

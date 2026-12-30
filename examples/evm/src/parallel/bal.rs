@@ -90,8 +90,7 @@ pub fn decode_bal(raw: &Bytes) -> Result<BlockAccessList, ExecutionError> {
     Ok(bal)
 }
 
-/// Extracts every account address and `(address, slot)` referenced by `bal` so followers can
-/// batch-preload 100% of block state from QMDB in a single `get_many()` round.
+/// Collect the account and storage keys a follower stages before replay.
 pub fn extract_bal_preload_keys(bal: &BlockAccessList) -> (Vec<Address>, Vec<(Address, U256)>) {
     let mut addrs = BTreeSet::new();
     let mut slots = BTreeSet::new();
@@ -823,10 +822,11 @@ where
         let _ = accumulator.account(change);
     }
 
-    // Every read must be covered even if a later write hides it.
-    if !preloaded.take_misses().is_empty() {
+    // A follower rejects an uncovered read. A proposer needs the same
+    // read set to expand its parent snapshot before ordered execution.
+    if !preloaded.misses.lock().is_empty() {
         return Err(ExecutionError::Invalid(
-            "EIP-7928 BAL incomplete: follower missed state outside BAL".into(),
+            "EIP-7928 BAL incomplete: execution read unstaged state".into(),
         ));
     }
 
