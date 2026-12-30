@@ -10,7 +10,7 @@ use crate::{
 };
 use commonware_consensus::{
     Reporters,
-    multimmit::{self, Engine, Planes, types::CodecConfig},
+    multimmit::{self, Engine, Planes, Running, types::CodecConfig},
     types::Participant,
 };
 use commonware_cryptography::{Blake3, ChaCha20Poly1305, Sha256, ed25519, sha256::Digest};
@@ -21,7 +21,7 @@ use commonware_p2p::{
 };
 use commonware_parallel::{Rayon, Sequential, rayon::ThreadPoolBuilder};
 use commonware_runtime::{
-    Quota, Supervisor as _,
+    Clock, Quota, Supervisor as _,
     buffer::paged::{self, CacheRef},
     tokio,
 };
@@ -109,6 +109,21 @@ enum Mode {
     Headless,
     /// Run the terminal UI.
     Terminal(Box<Gui<tokio::Context>>),
+}
+
+impl Mode {
+    /// The engine reports its own failures. If it stops during startup, skip the display.
+    async fn run(self, clock: &impl Clock, running: &mut Running<Digest>) {
+        if running.ready().await.is_err() {
+            return;
+        }
+
+        let inspector = running.inspector().clone();
+        match self {
+            Self::Headless => progress::log(clock, inspector).await,
+            Self::Terminal(gui) => gui.run(inspector).await,
+        }
+    }
 }
 
 /// Runs one node until consensus stops or the user quits the terminal UI.
@@ -295,18 +310,10 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
     // Run until Marshal stops or the progress display exits.
     let stopped = select! {
         _ = &mut marshal_services.marshal => true,
-        _ = async {
-            running.ready().await.expect("engine must become ready");
-            let inspector = running.inspector().clone();
-            match mode {
-                Mode::Headless => progress::log(&context, inspector).await,
-                Mode::Terminal(gui) => gui.run(inspector).await,
-            }
-        } => false,
+        _ = mode.run(&context, &mut running) => false,
     };
 
-    // Stop consumers before the services they depend on. The engine was aborted, so its join
-    // reports the abort.
+    // Stop consumers before the services they depend on. The engine may already have stopped.
     running.abort();
     let _ = running.join().await;
     application_handle.abort();
@@ -320,7 +327,76 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_consensus::multimmit::types::PathLimits;
+    use commonware_consensus::multimmit::{
+        mocks::{Committee, MockApplication, NoopReporter},
+        types::PathLimits,
+    };
+    use commonware_p2p::utils::mocks::{NoopBlocker, inert_channel};
+    use commonware_runtime::{
+        Error as RuntimeError, Runner as _, deterministic,
+        mocks::{DelayedSyncContext, PendingSyncs, drive_pending_syncs, next_pending_sync},
+    };
+
+    fn fail_startup_sync(error: RuntimeError) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            // Open the stores before intercepting the voter's first sync.
+            let committee = Committee::<committee::Suite>::builder(7, 6).build();
+            let application = MockApplication::new();
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context.child("engine"),
+                pending: pending.clone(),
+            };
+            let config = multimmit::Config::<Sha256, _, _, _, _, _, _, _> {
+                scheme: committee.signers[0].clone(),
+                protocol: committee.config,
+                tuning: committee::tuning(),
+                automaton: application.clone(),
+                relay: application,
+                reporter: NoopReporter::default(),
+                strategy: Sequential,
+                critical_strategy: Sequential,
+                blocker: NoopBlocker::default(),
+                partition_prefix: PARTITION_PREFIX.into(),
+                page_cache: CacheRef::new(ENGINE_PAGE_SIZE, ENGINE_CACHE_PAGES),
+                mailbox_size: MAILBOX_SIZE,
+            };
+            let engine = drive_pending_syncs(&pending, Engine::open(delayed, config))
+                .await
+                .unwrap();
+
+            // Release the startup write only once persistence is waiting for it.
+            pending.arm();
+            let sync = next_pending_sync(&pending);
+            let peers = &committee.identities;
+            let mut running = engine.start(Planes {
+                data: inert_channel(peers),
+                consensus: inert_channel(peers),
+                certificates: inert_channel(peers),
+                resolver: inert_channel(peers),
+            });
+            sync.blocked.await.unwrap();
+            sync.release.send(Err(error)).unwrap();
+
+            // A stopped engine must let the node proceed to cleanup.
+            Mode::Headless.run(&context, &mut running).await;
+            assert!(running.ready().await.is_err());
+            running.join().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn interrupted_startup_reaches_cleanup() {
+        for error in [RuntimeError::Closed, RuntimeError::Aborted] {
+            fail_startup_sync(error);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "sync failed: io error: injected sync failure")]
+    fn failed_startup_reports_the_storage_cause() {
+        fail_startup_sync(std::io::Error::other("injected sync failure").into());
+    }
 
     #[test]
     fn fifty_producers_can_send_a_proposal_with_fresh_certificates() {
