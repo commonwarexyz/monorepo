@@ -48,8 +48,8 @@
 //! over one restart event, and its faults hit every partition of the victim
 //! ([`stack::epoch_partitions`]), the voter journal of each epoch's engine
 //! among them. The orchestrator ends with its epoch's engine, and the node
-//! with its orchestrator or any of its storage-owning actors, so a stop on a
-//! storage failure ends the node. A victim on a flipped blob, left down, or
+//! with its orchestrator or any of its other actors (`stack::spawn_engine`),
+//! so a stop on a storage failure ends the node. A victim on a flipped blob, left down, or
 //! with a failure that had not reached its code at GST is held to neither
 //! I16 nor I18.
 
@@ -1252,6 +1252,7 @@ async fn run(
     faults.check_end(&context, &mut correct).await;
     invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
     faults.check_settled(&mut correct);
+    runner::check_engines_running(&mut correct, Some(&faults));
     net_faults::check_ingress(|| context.encode(), &watched, Sample::Required);
     trace_oracle::check(&trace);
     let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);
@@ -1856,6 +1857,32 @@ mod tests {
             message.starts_with(liveness::NO_PROGRESS_AFTER_GST),
             "{message}"
         );
+    }
+
+    /// A planted control of the liveness check on the epoch orchestrator's
+    /// node: node 1's block dissemination engine, and then in a second run its
+    /// probe, ends once node 1 applied its first height, so node 1's engine
+    /// ends with it, and the run, which restarts no node, fails at its end.
+    /// The same run passes unplanted.
+    #[test]
+    fn actor_liveness_fails_an_ended_actor_beside_the_orchestrator() {
+        use crate::stateful::stack::plant::{Actor, Ended, end};
+        let control = || run_stateful_multi_epoch(connected(input(2, 1, 1, 0, None, 9)));
+        let _ = control();
+        for actor in [Actor::Dissemination, Actor::Probe] {
+            let message = {
+                let _planted = end(Ended {
+                    engine: 1,
+                    actor,
+                    start: 0,
+                });
+                runner::failure(control)
+            };
+            assert!(
+                message.starts_with(runner::ACTOR_LIVENESS),
+                "{actor:?}: {message}"
+            );
+        }
     }
 
     /// Control of I18: a node record that drops the entry into epoch 1 fails

@@ -770,6 +770,7 @@ async fn run<B: Backend>(
             observations.iter().all(|node| node.restarts() == 0),
             "R12 violated: an identity restarted before the rollback's leader"
         );
+        runner::check_engines_running(&mut nodes, None);
         runner::restart_observed_with(&context, &cluster, &mut nodes[roles.leader], plan.down)
             .await;
     }
@@ -820,6 +821,7 @@ async fn run<B: Backend>(
 
     trace_oracle::check(&trace);
     invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
+    runner::check_engines_running(&mut nodes, None);
     let counts = runner::check_invariants(&nodes, &observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();
     let run = runner::build_report::<B, Standard>(TARGET, pipeline, outcome, liveness, counts);

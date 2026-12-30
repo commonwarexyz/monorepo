@@ -642,7 +642,9 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
 - `input.rs` — the fuzz input types, their config extensions, and their decoders and encoders.
 - `network.rs` — the per-channel split forwarders and routers that realise the twins partition.
 - `stack.rs` — construction of one engine: channels, dissemination, archives, marshal, Stateful,
-  QMDB, and the Simplex engine, plus the restart path.
+  QMDB, and the Simplex engine, plus the restart path. The engine runs as one task, which ends
+  when its marshal, its Stateful actor, its Simplex engine (in the multi-epoch target, its epoch
+  orchestrator, §7.8), its database resolver, its block dissemination engine or its probe ends.
 - `knobs.rs` — the engine settings of §11: the knob registry and its rows, the run's draw, the
   per-node plan, the window scale, the resolved summary a failure prints, and the
   `GLUE_FUZZ_KNOB_OVERRIDE` replay override.
@@ -676,7 +678,13 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   strategies, the Byzantine identities' channels and Disrupters, the paced restarts of its correct
   identities, and its report.
 - `runner.rs` — deterministic cluster execution and measurement shared by the Twins, restart,
-  database-adapter, torn-crash, rollback, and committee targets.
+  database-adapter, torn-crash, rollback, and committee targets, and the check that the task of
+  every correct engine the harness has not stopped still runs: in the Twins, restart,
+  database-adapter, clogged database-adapter, state-sync, rollback, multi-epoch, whole-cluster
+  torn-crash and committee targets, when the harness crashes a correct engine outside a storage
+  fault plan's judgment (§7.2 step 5) or the whole runtime (§7.9), and at the end of the run, a
+  task that ended fails the run with `ACTOR-LIVENESS violated`. A storage fault plan's victim is
+  left to that judgment.
 - `soak.rs` — the multi-cycle soak test of §10: repeated network cuts, heals and restarts of the
   restart cluster, then a read-back of every node's reopened database.
 - `clean_faulty_clean.rs` — the clean, faulty, clean sequence test of §10: three stages of the
@@ -1414,8 +1422,8 @@ Input: the 5-byte `DbSyncExt`, with the tape from byte 5.
      height stays below the boundary, so neither pruning nor a restart passes the boundary before
      the node entered the next epoch.
 
-   The node ends when its marshal, its Stateful actor, its floor server or the engine of its
-   current epoch ends.
+   The node ends when its marshal, its Stateful actor, its database resolver, its block
+   dissemination engine, its probe or the engine of its current epoch ends.
 3. **Faults.** Paced restarts as in §7.2, and the clogs and slow links of §7.7, healed at GST
    when they are temporary. A run with restarts draws the storage fault plan of §7.2 step 5,
    which takes over one event of its schedule; a run without restarts has none. The plan's

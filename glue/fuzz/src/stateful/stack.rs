@@ -4,9 +4,10 @@
 //! An engine is spawned as a single supervised task. Every actor it starts is a
 //! descendant of that task, so aborting the task crashes the whole node at
 //! once, and rebuilding it on the same storage partitions is a restart. The
-//! task ends when the marshal actor, the stateful actor, the Simplex engine or
-//! the database resolver ends, as one does when it stops on a storage failure,
-//! so the whole node stops with it.
+//! task ends when the marshal actor, the stateful actor, the Simplex engine,
+//! the database resolver, the block dissemination engine or the probe ends,
+//! as one of the first four does when it stops on a storage failure, so the
+//! whole node stops with it.
 //!
 //! Every part that owns storage runs under [`storage_io::wrap`], and the task
 //! and the database resolver, which reads the databases, under
@@ -72,7 +73,7 @@ use commonware_runtime::{Handle, Quota, Supervisor as _, buffer::paged::CacheRef
 use commonware_storage::{archive::prunable, mmr, translator::TwoCap};
 use commonware_utils::{FuzzRng, NZDuration, NZU32, NZU64, NZUsize, NonZeroDuration};
 use rand::RngExt as _;
-use std::{fmt, num::NonZeroU64, ops::RangeInclusive, sync::Arc, time::Duration};
+use std::{fmt, future::pending, num::NonZeroU64, ops::RangeInclusive, sync::Arc, time::Duration};
 
 /// Per-peer rate whose burst also sizes every simulated channel's receiver capacity.
 pub(crate) const TEST_QUOTA: Quota = Quota::per_second(NZU32!(1_024));
@@ -437,9 +438,10 @@ impl Provider for MarshalProvider {
 
 /// Spawn one engine as a supervised task.
 ///
-/// The task returns only when one of the actors that own the node's storage
-/// ends, so the whole node stays alive until the handle is aborted or such an
-/// actor stops; either takes every descendant actor down with it.
+/// The task returns only when one of the actors that own the node's storage,
+/// its block dissemination engine or its probe ends, so the whole node stays
+/// alive until the handle is aborted or such an actor stops; either takes
+/// every descendant actor down with it.
 pub(super) fn spawn_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
     context: deterministic::Context,
     oracle: Oracle<PublicKey, deterministic::Context>,
@@ -556,12 +558,19 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
     );
 
     // Block dissemination: buffered broadcast or shards, per the variant.
-    let buffer = M::start_dissemination(
+    let (buffer, dissemination) = M::start_dissemination(
         context.child("broadcast"),
         &oracle,
         identity.clone(),
         provider.clone(),
         channels.broadcast,
+    );
+    #[cfg(test)]
+    let dissemination = plant::task(
+        &partition_prefix,
+        plant::Actor::Dissemination,
+        &observations,
+        dissemination,
     );
 
     // Every part that owns storage syncs through the driver's suspension, under
@@ -598,19 +607,33 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
         !should_state_sync || channels.probe.is_some(),
         "an engine requesting state sync must own a probe channel"
     );
-    let probe = channels.probe.map(|channel| {
-        let (probe, mailbox) = Probe::<_, _, _, M::Variant, _, _, _>::new(ProbeConfig {
-            context: context.child("probe"),
-            provider: provider.clone(),
-            strategy: Sequential,
-            mailbox_size: sizes::mailbox(),
-            blocker: oracle.control(identity.clone()),
-            minimum_epoch: Epoch::zero(),
-            retry_timeout: NZDuration!(PROBE_RETRY),
-        });
-        probe.start(channel);
-        mailbox
-    });
+    let (probe, probe_task) = channels
+        .probe
+        .map(|channel| {
+            let (probe, mailbox) = Probe::<_, _, _, M::Variant, _, _, _>::new(ProbeConfig {
+                context: context.child("probe"),
+                provider: provider.clone(),
+                strategy: Sequential,
+                mailbox_size: sizes::mailbox(),
+                blocker: oracle.control(identity.clone()),
+                minimum_epoch: Epoch::zero(),
+                retry_timeout: NZDuration!(PROBE_RETRY),
+            });
+            (mailbox, probe.start(channel))
+        })
+        .unzip();
+    #[cfg(test)]
+    let probe_task = probe_task
+        .map(|task| plant::task(&partition_prefix, plant::Actor::Probe, &observations, task));
+    // An engine without a probe channel runs no probe, so none ends.
+    let probe_task = async move {
+        match probe_task {
+            Some(task) => {
+                let _ = task.await;
+            }
+            None => pending::<()>().await,
+        }
+    };
     let mut floor_round = None;
     if should_state_sync {
         let floor = probe
@@ -777,6 +800,8 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
             _ = stateful => {},
             _ = serving => {},
             _ = orchestrator => {},
+            _ = dissemination => {},
+            _ = probe_task => {},
         }
         return;
     }
@@ -802,12 +827,16 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
 
     // The supervised subtree stays alive until the node is crashed or one of
     // these actors ends; the database resolver ends on a storage failure while
-    // it serves a peer.
+    // it serves a peer. An end of the block dissemination engine or of the
+    // probe, which own no storage, stops the node as well, so the driver sees
+    // it.
     select! {
         _ = marshal => {},
         _ = stateful => {},
         _ = simplex => {},
         _ = serving => {},
+        _ = dissemination => {},
+        _ = probe_task => {},
     }
 }
 
@@ -955,6 +984,92 @@ const _: fn() = || {
     fn assert_receiver<R: ReceiverTrait<Name = PublicKey>>() {}
     assert_receiver::<ChannelReceiver>();
 };
+
+/// Test seams of one engine: an actor that owns no storage ends while its
+/// node runs.
+#[cfg(test)]
+pub(super) mod plant {
+    use super::EngineObservations;
+    use commonware_runtime::Handle;
+    use std::{cell::Cell, future::Future};
+
+    /// An actor of an engine that owns no storage.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in super::super) enum Actor {
+        /// The block dissemination engine: buffered broadcast or shards.
+        Dissemination,
+        /// The probe, which serves floors once its marshal is attached.
+        Probe,
+    }
+
+    /// Ends `actor` of start `start`, counted from 0, of the engine of correct
+    /// identity `engine` on this thread: its task is aborted once the engine
+    /// applied a height. That start spends it, so every other start runs
+    /// whole.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in super::super) struct Ended {
+        pub(in super::super) engine: usize,
+        pub(in super::super) actor: Actor,
+        pub(in super::super) start: usize,
+    }
+
+    thread_local! {
+        static ENDED: Cell<Option<Ended>> = const { Cell::new(None) };
+    }
+
+    /// Plant `ended` on this thread until the returned guard drops, which
+    /// restores what was planted before, also when the test unwinds.
+    pub(in super::super) fn end(ended: Ended) -> Planted {
+        Planted {
+            previous: ENDED.replace(Some(ended)),
+        }
+    }
+
+    /// Guard of [`end`]: restores the previous plant on drop.
+    #[must_use = "the plant is removed when the guard drops"]
+    pub(in super::super) struct Planted {
+        previous: Option<Ended>,
+    }
+
+    impl Drop for Planted {
+        fn drop(&mut self) {
+            ENDED.set(self.previous);
+        }
+    }
+
+    /// The task of `actor` of the engine whose partitions start with
+    /// `prefix`, which `observations` records: ended by the plant once the
+    /// engine applied a height when it is planted for this start of that
+    /// engine and actor, which spends it.
+    pub(super) fn task(
+        prefix: &str,
+        actor: Actor,
+        observations: &EngineObservations,
+        task: Handle<()>,
+    ) -> impl Future<Output = ()> + use<> {
+        let mut planted = false;
+        if let Some(ended) = ENDED.get()
+            && ended.actor == actor
+            && prefix == format!("engine-{}", ended.engine)
+        {
+            planted = ended.start == 0;
+            ENDED.set(
+                ended
+                    .start
+                    .checked_sub(1)
+                    .map(|start| Ended { start, ..ended }),
+            );
+        }
+        let mut applied = planted.then(|| observations.subscribe_applied());
+        async move {
+            if let Some(applied) = &mut applied {
+                let _ = applied.recv().await;
+                task.abort();
+            }
+            let _ = task.await;
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

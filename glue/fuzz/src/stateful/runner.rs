@@ -26,6 +26,7 @@ use super::{
         ElectorConfig, EngineConfig, PipelineConfig, SYNC_CONFIG, node_elector, register_channels,
         spawn_engine,
     },
+    storage_io::{self, STRAY_PANIC, StorageFaults},
     tags::{self, RESTART_SCHEDULE_TAG},
 };
 use commonware_consensus::{
@@ -57,6 +58,11 @@ use std::{
 
 /// Environment variable enabling the per-run report.
 pub(super) const REPORT_ENV: &str = "GLUE_FUZZ_LOG";
+
+/// The prefix of the failure of a correct engine whose task ended although
+/// the harness had not stopped it: one of its actors ended while its node
+/// ran ([`CorrectEngine::check_running`]).
+pub(crate) const ACTOR_LIVENESS: &str = "ACTOR-LIVENESS violated";
 
 /// Every directed link stays up for the whole run. A driver that partitions the
 /// network does so on channels, by splitting them or by narrowing whom one node
@@ -521,6 +527,9 @@ pub(super) struct CorrectEngine<B: Backend, M: Marshal, EC> {
     handle: Handle<()>,
     /// Whether the task of `handle` has ended.
     finished: bool,
+    /// Whether the harness stopped the engine since it last started
+    /// ([`Self::stop`]).
+    stopped: bool,
     /// Whether the node had state from its current start when it last
     /// stopped ([`EngineObservations::live`]).
     live: bool,
@@ -568,6 +577,7 @@ where
             observations,
             handle,
             finished: false,
+            stopped: false,
             live: false,
             hosts: None,
             backend: PhantomData,
@@ -595,14 +605,24 @@ where
     }
 
     /// Whether this engine's task has ended: stopped ([`Self::stop`]), or
-    /// returned after one of the actors that own its storage ended. Polls the
-    /// task once and never waits.
+    /// returned after one of the node's actors ended (`stack::spawn_engine`).
+    /// Polls the task once and never waits.
     pub(super) fn is_finished(&mut self) -> bool {
         if !self.finished {
-            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-            self.finished = self.handle.poll_sync(&mut cx).is_ready();
+            self.finished = task_ended(&mut self.handle);
         }
         self.finished
+    }
+
+    /// Fails the run with [`ACTOR_LIVENESS`] when this engine's task ended
+    /// although the harness has not stopped it since it last started, and
+    /// first with a stray panic of the storage faults ([`require_running`]).
+    /// The task ends only when one of the node's actors ends
+    /// (`stack::spawn_engine`), and outside a stop on a storage failure an end
+    /// of any engine fails the run. Polls the task once and never waits.
+    pub(super) fn check_running(&mut self) {
+        let ended = !self.stopped && self.is_finished();
+        require_running(self.engine, ended, self.observations.max_applied());
     }
 
     /// Crash this engine without bringing it back. In the runtime: abort its
@@ -612,8 +632,18 @@ where
     /// host behind the crash barrier, which stops every task of it at once and
     /// settles its storage under the plan.
     pub(super) async fn stop(&mut self, context: &deterministic::Context) {
+        self.halt(context, false).await;
+    }
+
+    /// [`Self::stop`]; with `running`, the engine's task must still run when
+    /// the crash comes, once its host's plan was waited out
+    /// ([`Self::check_running`]).
+    async fn halt(&mut self, context: &deterministic::Context, running: bool) {
         if let Some(hosts) = &self.hosts {
             hosts.plan(self.engine).wait(context).await;
+        }
+        if running {
+            self.check_running();
         }
         self.live = self.observations.live();
         #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
@@ -628,6 +658,7 @@ where
             commonware_consensus_fuzz_core::ingress::Sample::Optional,
         );
         self.observations.note_stopped();
+        self.stopped = true;
         if let Some(hosts) = &self.hosts {
             hosts.crash_now(self.engine);
             self.finished = true;
@@ -657,6 +688,7 @@ where
         )
         .await;
         self.finished = false;
+        self.stopped = false;
         self.observations.note_restart(self.live);
     }
 
@@ -666,16 +698,76 @@ where
     /// storage partitions, so the rebuilt engine reconciles its database set
     /// against marshal's processed anchor and comes back with an empty pending
     /// map, forcing lazy recovery on its next proposal or verification.
+    ///
+    /// The engine's task must still run when the crash comes
+    /// ([`Self::check_running`]): the crash of an engine that a storage
+    /// failure may stop goes through [`StorageFaults`], which judges its end
+    /// first, and never through here.
     pub(super) async fn restart(
         &mut self,
         context: &deterministic::Context,
         cluster: &Cluster<M>,
         downtime: Duration,
     ) {
-        self.stop(context).await;
+        self.halt(context, true).await;
         commonware_runtime::Clock::sleep(context, downtime).await;
         self.resume(context, cluster).await;
     }
+}
+
+/// Whether the task of `handle` has ended. Polls it once and never waits.
+fn task_ended(handle: &mut Handle<()>) -> bool {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    handle.poll_sync(&mut cx).is_ready()
+}
+
+/// Fails the run with [`ACTOR_LIVENESS`] when the task of correct engine
+/// `engine`, which applied heights up to `applied`, `ended` before the harness
+/// stopped it. While a storage fault scope is in force, a panic its hook did
+/// not let unwind fails the run first, with [`STRAY_PANIC`], as
+/// [`StorageFaults::check_stray_panic`] does: such a panic can end an engine,
+/// and the run reports the panic.
+fn require_running(engine: usize, ended: bool, applied: u64) {
+    if storage_io::current().is_some()
+        && let Some(stray) = storage_io::take_stray_panic()
+    {
+        panic!("{STRAY_PANIC}: {stray}");
+    }
+    assert!(
+        !ended,
+        "{ACTOR_LIVENESS}: honest Glue engine {engine} exited early (max applied height \
+         {applied})"
+    );
+}
+
+/// Judges every engine of `nodes` with [`CorrectEngine::check_running`]: each
+/// must still run unless the harness stopped it, and a stray panic of the
+/// storage faults fails the run first. A driver calls it before a planned
+/// crash and after its last await, before its runtime drops the tasks. On a
+/// run with the storage faults `faults`, the victim of their plan is left to
+/// them ([`storage_victim`]).
+pub(super) fn check_engines_running<B, M, EC>(
+    nodes: &mut [CorrectEngine<B, M, EC>],
+    faults: Option<&StorageFaults>,
+) where
+    B: Backend,
+    M: Marshal,
+    MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
+    EC: ElectorConfig,
+{
+    let excused = faults.and_then(storage_victim);
+    for node in nodes.iter_mut().filter(|node| Some(node.engine) != excused) {
+        node.check_running();
+    }
+}
+
+/// The victim of the storage fault plan of `faults`, if one is armed. The
+/// storage faults judge its every end themselves
+/// ([`StorageFaults::check_settled`]), and excuse one on a failure they
+/// injected.
+fn storage_victim(faults: &StorageFaults) -> Option<usize> {
+    let plan = faults.plan();
+    (!plan.is_mild()).then(|| plan.victim())
 }
 
 /// Registers the channels of node `engine` and spawns its engine on `context`.
@@ -1065,7 +1157,8 @@ pub(super) async fn wait_for_progress(
 /// [`MAX_RESTART_WAIT`] when it has not, so a stalled node never hangs the
 /// run. The highest counts across restarts, so a restarted victim must apply
 /// new heights. Each restart keeps its victim down for the event's downtime
-/// and waits for its new start ([`restart_observed_with`]).
+/// and waits for its new start ([`restart_observed_with`]). Every engine must
+/// still run when an event crashes its victim ([`check_engines_running`]).
 pub(super) async fn paced_restarts<B, M, EC>(
     context: &deterministic::Context,
     cluster: &Cluster<M>,
@@ -1084,6 +1177,7 @@ pub(super) async fn paced_restarts<B, M, EC>(
             observations[event.victim].max_applied() >= target
         })
         .await;
+        check_engines_running(nodes, None);
         restart_observed_with(context, cluster, &mut nodes[event.victim], event.downtime).await;
     }
 }
@@ -1190,6 +1284,49 @@ mod tests {
             assert!((0..=u8::MAX).all(|byte| draw_downtime(byte) == MAX_RESTART_DOWNTIME));
         }
         assert_eq!(draw_downtime(0), RESTART_DOWNTIMES[0]);
+    }
+
+    /// The liveness check passes an engine whose task runs and fails one
+    /// whose task ended with [`ACTOR_LIVENESS`], reading each task with one
+    /// poll that never waits.
+    #[test]
+    fn actor_liveness_fails_an_ended_engine_task() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut running = context
+                .child("running")
+                .spawn(|_| std::future::pending::<()>());
+            let mut ended = context.child("ended").spawn(|_| async {});
+            context.sleep(Duration::from_millis(1)).await;
+            assert!(!task_ended(&mut running));
+            require_running(0, false, 0);
+            assert!(task_ended(&mut ended));
+            let message = failure(|| require_running(1, true, 7));
+            assert!(message.starts_with(ACTOR_LIVENESS), "{message}");
+            assert!(
+                message.contains("honest Glue engine 1 exited early"),
+                "{message}"
+            );
+        });
+    }
+
+    /// A panic the storage faults' hook recorded as stray while their scope is
+    /// in force fails the liveness check first, with its own prefix, even for
+    /// an engine whose task ended; without a scope the check fails with
+    /// [`ACTOR_LIVENESS`].
+    #[test]
+    fn actor_liveness_reports_a_stray_storage_panic_first() {
+        let controller = Arc::new(storage_io::StorageFaultController::new(
+            "engine-0".to_string(),
+            &[],
+        ));
+        let scope = storage_io::scope(controller);
+        let planted = panic::catch_unwind(|| panic!("a planted panic outside the victim"));
+        assert!(planted.is_err());
+        let message = failure(|| require_running(1, true, 7));
+        assert!(message.starts_with(STRAY_PANIC), "{message}");
+        drop(scope);
+        let message = failure(|| require_running(1, true, 7));
+        assert!(message.starts_with(ACTOR_LIVENESS), "{message}");
     }
 
     #[test]

@@ -291,6 +291,7 @@ async fn phase<B: Backend>(
         // Every phase runs on a network of its own, so each phase is checked
         // before its network ends with the crash.
         invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
+        runner::check_engines_running(&mut correct, None);
         for node in &carry.observations {
             let live = node.live();
             node.note_stopped();
@@ -341,6 +342,7 @@ async fn phase<B: Backend>(
 
     trace_oracle::check(&settings.trace);
     invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
+    runner::check_engines_running(&mut correct, None);
     let counts = runner::check_invariants(&correct, &carry.observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();
     Phase::Done(runner::build_report::<B, Standard>(
@@ -402,6 +404,32 @@ mod tests {
             let first = run_stateful_torn_crash_db(input(DatabaseKind::Current, 2, prune, 7));
             let second = run_stateful_torn_crash_db(input(DatabaseKind::Current, 2, prune, 7));
             assert_eq!(first, second, "replaying an input changed what it measured");
+        }
+    }
+
+    /// A planted control of the liveness check on whole-cluster crashes: node
+    /// 1's block dissemination engine ends once node 1 applied a height, in
+    /// the run's one crash phase, so the check before the crash fails the
+    /// run, and then, in a second run, in the final phase, so the check at the
+    /// end of the run fails it. The same run passes unplanted.
+    #[test]
+    fn actor_liveness_fails_an_ended_dissemination_engine_before_a_crash_and_at_the_end() {
+        use crate::stateful::stack::plant::{Actor, Ended, end};
+        let control = || run_stateful_torn_crash_db(input(DatabaseKind::Any, 1, false, 0));
+        let _ = control();
+        for start in [0, 1] {
+            let message = {
+                let _planted = end(Ended {
+                    engine: 1,
+                    actor: Actor::Dissemination,
+                    start,
+                });
+                runner::failure(control)
+            };
+            assert!(
+                message.starts_with(runner::ACTOR_LIVENESS),
+                "start {start}: {message}"
+            );
         }
     }
 

@@ -879,6 +879,7 @@ where
     faults.check_end(&context, &mut correct).await;
     invariants::check_no_correct_blocked(&cluster.oracle, &participants, Some(compromised)).await;
     faults.check_settled(&mut correct);
+    runner::check_engines_running(&mut correct, Some(&faults));
     if matches!(wait, WaitResult::Stalled(_)) {
         let _ = runner::check_invariants(&correct, &observations, &cluster.genesis, None);
     }

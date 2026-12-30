@@ -520,6 +520,7 @@ async fn run<B: Backend>(
     storage_io::seams::release_after_end(&context).await;
     invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
     faults.check_settled(&mut correct);
+    runner::check_engines_running(&mut correct, Some(&faults));
     #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
     super::net_faults::check_ingress(
         || {
@@ -706,6 +707,63 @@ mod tests {
             runner::failure(|| run_stateful_restarts(control()))
         };
         assert!(message.starts_with("I20 violated"), "{message}");
+    }
+
+    /// Runs `control` once as it is, then with `ended` planted, which must
+    /// fail the run with [`runner::ACTOR_LIVENESS`].
+    fn assert_ended_actor_fails(ended: stack::plant::Ended, control: impl Fn() -> RunReport) {
+        let _ = control();
+        let message = {
+            let _planted = stack::plant::end(ended);
+            runner::failure(control)
+        };
+        assert!(message.starts_with(runner::ACTOR_LIVENESS), "{message}");
+    }
+
+    /// A planted control of the liveness check at a planned crash: node 1's
+    /// block dissemination engine ends once node 1 applied its first height,
+    /// so node 1's engine ends with it before the run's one restart, of node
+    /// 1, which comes when the wait for node 1's progress ends.
+    #[test]
+    fn actor_liveness_fails_an_ended_dissemination_engine_at_the_next_crash() {
+        use stack::plant::{Actor, Ended};
+        assert_ended_actor_fails(
+            Ended {
+                engine: 1,
+                actor: Actor::Dissemination,
+                start: 0,
+            },
+            || {
+                let input = input(2, 1, 1, 0);
+                let pipeline = input.pipeline();
+                let events = vec![RestartEvent {
+                    delay: Duration::from_millis(250),
+                    victim: 1,
+                    downtime: Duration::ZERO,
+                }];
+                execute_with_schedule::<Any>(TARGET, input, pipeline, events)
+            },
+        );
+    }
+
+    /// A planted control of the liveness check at the end of a run: node 2's
+    /// probe ends once node 2 applied its first height, so node 2's engine
+    /// ends with it, and no restart crashes it before the run ends.
+    #[test]
+    fn actor_liveness_fails_an_ended_probe_at_the_end_of_the_run() {
+        use stack::plant::{Actor, Ended};
+        assert_ended_actor_fails(
+            Ended {
+                engine: 2,
+                actor: Actor::Probe,
+                start: 0,
+            },
+            || {
+                let input = input(2, 1, 0, 0);
+                let pipeline = input.pipeline();
+                execute_with_schedule::<Any>(TARGET, input, pipeline, Vec::new())
+            },
+        );
     }
 
     /// I6: a replayed input fails, or passes, identically.
