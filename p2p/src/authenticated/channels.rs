@@ -125,7 +125,7 @@ where
 ///
 /// Every peer connection feeds the same bounded inbound mailbox after independent per-peer rate
 /// limiting. If the mailbox is full, the arriving message is dropped and queued messages remain.
-/// Its capacity holds one quota burst from every peer allowed by the network configuration.
+/// Its capacity holds one quota burst per configured peer, subject to any channel limit.
 pub struct Receiver<N: Array> {
     receiver: mailbox::UnreliableReceiver<Inbound<N>>,
     capacity: NonZeroUsize,
@@ -173,7 +173,7 @@ pub struct Channels<N: Array> {
     max_size: u32,
     max_peers: NonZeroUsize,
     outbound_capacity: usize,
-    receivers: BTreeMap<Channel, (Quota, mailbox::UnreliableSender<Inbound<N>>)>,
+    receivers: BTreeMap<Channel, (Quota, u32, mailbox::UnreliableSender<Inbound<N>>)>,
 }
 
 impl<N: Array> Channels<N> {
@@ -210,6 +210,21 @@ impl<N: Array> Channels<N> {
         rate: Quota,
         context: C,
     ) -> (Sender<N, C>, Receiver<N>) {
+        self.register_bounded(channel, rate, context, self.max_size, NonZeroUsize::MAX)
+    }
+
+    pub(super) fn register_bounded<C: Clock + Metrics>(
+        &mut self,
+        channel: Channel,
+        rate: Quota,
+        context: C,
+        max_size: u32,
+        max_messages: NonZeroUsize,
+    ) -> (Sender<N, C>, Receiver<N>) {
+        assert!(
+            max_size <= self.max_size,
+            "channel payload exceeds network limit"
+        );
         if self.receivers.contains_key(&channel) {
             panic!("duplicate channel registration: {channel}");
         }
@@ -218,26 +233,25 @@ impl<N: Array> Channels<N> {
             .get()
             .checked_mul(rate.burst_size().get() as usize)
             .and_then(NonZeroUsize::new)
-            .expect("channel mailbox capacity overflow");
+            .expect("channel mailbox capacity overflow")
+            .min(max_messages);
         self.outbound_capacity = self
             .outbound_capacity
             .checked_add(capacity.get())
             .expect("router mailbox capacity overflow");
         let (sender, receiver) = mailbox::new_unreliable(context.child("mailbox"), capacity);
-        assert!(self.receivers.insert(channel, (rate, sender)).is_none());
+        assert!(
+            self.receivers
+                .insert(channel, (rate, max_size, sender))
+                .is_none()
+        );
         (
-            Sender::new(
-                channel,
-                self.max_size,
-                self.messenger.handle(),
-                context,
-                rate,
-            ),
+            Sender::new(channel, max_size, self.messenger.handle(), context, rate),
             Receiver::new(receiver, capacity),
         )
     }
 
-    pub fn collect(self) -> BTreeMap<u64, (Quota, mailbox::UnreliableSender<Inbound<N>>)> {
+    pub fn collect(self) -> BTreeMap<Channel, (Quota, u32, mailbox::UnreliableSender<Inbound<N>>)> {
         self.receivers
     }
 }
@@ -260,7 +274,7 @@ mod tests {
             let mut channels = Channels::new(messenger, 1024, NZUsize!(2));
             let quota = Quota::per_second(NZU32!(2));
             let (_, mut receiver) = channels.register(1, quota, context.child("channel"));
-            let inbound = channels.receivers.get(&1).unwrap().1.clone();
+            let inbound = channels.receivers.get(&1).unwrap().2.clone();
             let peer = PrivateKey::from_seed(1).public_key();
 
             // Two peers can each contribute a two-message quota burst, so the receiver reports a

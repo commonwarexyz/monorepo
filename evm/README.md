@@ -7,7 +7,7 @@ the RPC server and the finalized block consumer.
 ```text
 signed bytes --> mempool --> proposer executes with EVM rules
                                       |
-                         block and block access list
+                       header and signed transactions
                                       |
                           validators verify the block
                                       |
@@ -64,39 +64,59 @@ for smaller committees. That choice determines the commitment signed
 by Simplex and stays fixed across epochs. Hosts that drive Marshal directly
 can select `Whole` or `Coded` with `components`.
 
-The proposer groups transactions by sender and shared storage slots in
-their access lists. It runs each group in order and the groups in parallel.
-It checks actual reads and writes, including reads from reverted calls. If
-groups conflict or the staged snapshot lacks a key, it discards the results
-and executes in order with additional reads. Candidates share up to 511 extra
-read passes per proposal. A candidate can use the full budget by itself.
-The proposer reuses verified signatures during these reads and checks them
-again for the block. Callers can supply access lists
-to save lookups. An undeclared dependency is valid.
+## Executing a block
 
-Execution reads the WOTS+C spending key and installs its signed successor
-in speculative state. Workers verify the signatures in batches while other
-transactions execute. A bad signature discards the entire speculative result.
-The proposer can retry candidates in order and leave invalid ones out.
-A follower rejects a block containing any invalid transaction.
+The proposer and followers independently recover senders and run the signed
+transactions. Each validator derives account and wallet reads from the
+envelopes and adds any storage keys declared by callers. These are hints.
+A contract can read other keys.
 
-The proposer records an EIP-7928 block access list in transaction order.
-Followers execute over earlier indexed changes and check the reconstructed
-list, header and state commitments. Both paths keep
-the QMDB slots they resolved for reads and apply writes to the same batch.
-A journal position is meaningful only to that local parent batch. The wire
-format still identifies contract addresses and EVM storage keys.
+```text
+                      staged parent in QMDB
+                    /           |           \
+             group A         group B       group C
+              1, 4              2           3, 5
+                    \           |           /
+                 check actual reads and writes
+                         /              \
+                independent          conflict or miss
+                    |                     |
+             merge in order       run 1..5 in order
+                    |              expand on demand
+                    +----------+----------+
+                               |
+                     receipts and state roots
+```
+
+Transactions with the same sender or a shared declared slot run together
+in block order. The validator checks for conflicts across groups, including
+reads made by calls that reverted. If it needs the ordered path, it starts
+from the same parent. An undeclared read can suspend the EVM while QMDB
+loads the missing key. Execution resumes at that read. Staging assigns
+each key a local position used for conflicts and writes to the same batch.
+
+Workers check WOTS+C signatures in batches while transactions execute
+against speculative spending keys. A bad signature discards the speculative
+result. The proposer can leave an invalid transaction out when running in
+order. A follower rejects a block containing any invalid transaction.
+
+Validators replay the signed transactions and check the transaction, receipt
+and state roots in the header. Intermediate reads, writes and QMDB positions
+stay local. A transaction can omit its access list entirely.
 
 ## Gas and block size
 
-The proposer selects against `block_gas_limit`. Every transaction pays at
-least 21,000 gas, so a 300,000,000 gas block can hold at most 14,285
-transactions. The decoder uses the local gas budget before allocating space
-for transactions or the block access list.
+The proposer reserves each candidate's gas limit and signed length before
+execution. Skipping a candidate can only shrink the block. The decoder uses
+the locally configured gas budget to bound lengths before allocating.
 
 ```text
 data floor  = 21,000 + 64 * variable bytes
 gas charged = max(normal gas after refunds, data floor)
+
+block gas         count limit           signed bytes
+300,000,000       14,285                4,687,500
+                  gas / 21,000          gas / 64
 ```
 
 The [EIP-7976 proposal](https://eips.ethereum.org/EIPS/eip-7976) prices zero
@@ -105,11 +125,35 @@ nonempty access or authorization list, native bootstrap bytes and the encoded
 witness list. The base covers the fixed envelope fields. The usual Osaka
 transaction gas cap still applies.
 
-The signed transaction body is bounded by `gas_limit / 64` bytes. The block
-access list carries post-state values and code too. Its separate wire limit
-is `128 * (gas_limit / 2,000 + 1)` bytes, with room for the history write.
-The header, senders, coding and certificate framing are additional. Pass the
-same `BlockLimits` to `max_p2p_message_size` on every node.
+Use `NetworkLimits::new` with the largest supported committee and the same
+`BlockLimits` as the decoder. The transport must fit the largest message,
+including framing, coding and certificates. Use `channel` for each protocol's
+payload limit and bound its receive queue separately. A full queue can drop
+messages. Leave room for in-flight frames and decoded data as well.
+
+## Pricing new state
+
+`EvmConfig::state_gas_per_byte` is committed at genesis. All validators,
+admission hosts and replay engines must use the same price. Zero keeps
+Osaka pricing. The examples use 1,530 gas per byte. A positive price uses
+the state sizes from [EIP-8037](https://eips.ethereum.org/EIPS/eip-8037)
+and charges account creation at execution. The chain keeps one block gas
+budget and the Osaka instruction set.
+
+```text
+new state                      bytes    state gas at 1,530
+account                          120              183,600
+storage slot                      64               97,920
+delegation                        23               35,190
+code or public key blob           1 per byte        1,530 per byte
+```
+
+These charges are in addition to ordinary execution costs. Updating an
+existing nonzero slot avoids the creation charge. Native wallet storage and
+fresh public key blobs follow the same schedule. The validator registry's
+fixed history ring is reserved for epoch transitions and exempt from the
+creation charge. The transaction gas cap limits how much code or new state
+a single transaction can install.
 
 ## Validator names and keys
 

@@ -44,9 +44,23 @@ fn write_slot(
     value: U256,
 ) -> Result<(), PrecompileError> {
     gas.spend(SSTORE_SET_GAS)?;
-    evm.state_mut()
-        .storage_slot(&VALIDATOR_PRECOMPILE_ADDRESS, slot)?
-        .set(value);
+    // The fixed history ring is reserved for committee transitions. Charging
+    // its first fill to one edit could prevent a full committee from rotating.
+    let cost = evm
+        .version()
+        .gas_params
+        .get(evm2::version::GasId::SstoreSetState);
+    let mut entry = evm
+        .state_mut()
+        .storage_slot(&VALIDATOR_PRECOMPILE_ADDRESS, slot)?;
+    if !value.is_zero()
+        && entry.current().is_zero()
+        && entry.original().is_zero()
+        && !History::contains(slot)
+    {
+        gas.spend_state(cost)?;
+    }
+    entry.set(value);
     Ok(())
 }
 
@@ -147,7 +161,7 @@ fn snapshot_before_epoch_mutation(
     members: &[Member],
 ) -> Result<(), PrecompileError> {
     // A zero tag denotes a bucket untouched since genesis.
-    let epoch = evm.block().ext;
+    let epoch = evm.block().ext.epoch;
     let history = History::for_epoch(epoch);
     let tag = U256::from(epoch) + U256::ONE;
     if read_slot(evm, gas, history.tag)? == tag {

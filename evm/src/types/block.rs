@@ -2,17 +2,23 @@
 
 use super::EvmError;
 use alloy_consensus::Header;
-use alloy_primitives::{Address, B256, Bytes};
+use alloy_primitives::{B256, Bytes};
 use alloy_rlp::{Decodable as _, Encodable as _};
 use bytes::BufMut;
 use commonware_codec::{
     Encode as _, EncodeSize, Error as CodecError, MaxEncodeSize as _, RangeCfg, Read, ReadExt as _,
     Write, varint::UInt,
 };
+use commonware_coding::Scheme as _;
 use commonware_coding_reed_solomon::ReedSolomon;
 use commonware_consensus::{
     Block, BoundedBlock, CertifiableBlock, Heightable,
-    simplex::{marshal::coding::types::coding_config_for_participants, types::Context},
+    simplex::{
+        marshal::coding::types::{
+            coding_config_for_participants, try_coding_config_for_participants,
+        },
+        types::Context,
+    },
     types::{Height, coding::Commitment},
 };
 use commonware_cryptography::{Digest, Digestible, Hasher, blake3};
@@ -35,7 +41,6 @@ pub struct BlockLimits {
     gas: u64,
     transactions: usize,
     body: usize,
-    bal: usize,
 }
 
 impl BlockLimits {
@@ -46,12 +51,8 @@ impl BlockLimits {
         let transactions = gas / BASE_GAS;
         let body = gas / DATA_FLOOR_PER_BYTE;
 
-        // The access list also carries post-state values and deployed code.
-        // Budget four words per EIP-7928 item of gas and one extra record
-        // for the history write in an otherwise empty block.
-        let bal = (gas / alloy_eip7928::ITEM_COST as u64 + 1) * 128;
-        let framing = transactions * (UInt::<u32>::MAX_ENCODE_SIZE as u64 + 20);
-        if body + bal + framing > u64::from(u32::MAX) {
+        let framing = transactions * UInt::<u32>::MAX_ENCODE_SIZE as u64;
+        if body + framing > u64::from(u32::MAX) {
             return Err(EvmError::Config(
                 "block gas budget exceeds wire length".into(),
             ));
@@ -60,13 +61,12 @@ impl BlockLimits {
             gas,
             transactions: transactions as usize,
             body: body as usize,
-            bal: bal as usize,
         })
     }
 
     /// Check in-memory blocks that bypass the wire decoder.
-    pub(crate) fn fits(&self, txs: &[Bytes], bal: &[u8]) -> bool {
-        if txs.len() > self.transactions || bal.len() > self.bal {
+    pub(crate) fn fits(&self, txs: &[Bytes]) -> bool {
+        if txs.len() > self.transactions {
             return false;
         }
         let mut remaining = self.body;
@@ -92,11 +92,6 @@ impl BlockLimits {
     /// Maximum aggregate bytes of signed transactions.
     pub const fn body(&self) -> usize {
         self.body
-    }
-
-    /// Maximum encoded block access list length.
-    pub const fn bal(&self) -> usize {
-        self.bal
     }
 }
 
@@ -147,6 +142,13 @@ impl<P: Array> BlockFormat<P> for Coded {
     const MIN_VALIDATORS: usize = commonware_evm_rules::staking::MIN_CODED_VALIDATORS;
     type Commitment = CodingCommitment<P>;
 
+    fn supports(count: usize) -> bool {
+        u16::try_from(count)
+            .ok()
+            .and_then(try_coding_config_for_participants)
+            .is_some_and(|config| ReedSolomon::<Blake3>::supports(&config))
+    }
+
     fn genesis_parent(participants: usize) -> Self::Commitment {
         let zero = blake3::Digest::EMPTY;
         let config =
@@ -157,8 +159,8 @@ impl<P: Array> BlockFormat<P> for Coded {
 
 /// Simplex proposal for whole-block or coded delivery.
 ///
-/// Embeds the canonical Osaka [`alloy_consensus::Header`], pre-recovered senders, optional
-/// EIP-7928 Block Access List bytes, and the 3-QMDB roots & sync targets.
+/// Validators recover senders from the signed envelopes and check the
+/// transaction, receipt and state roots against their own execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvmBlock<P: Array, C: BlockFormat<P>> {
     /// Simplex consensus context (round, leader, parent commitment).
@@ -171,10 +173,6 @@ pub struct EvmBlock<P: Array, C: BlockFormat<P>> {
     pub header: Header,
     /// Raw EIP-2718 encoded transactions.
     pub transactions: Vec<Bytes>,
-    /// Pre-recovered transaction senders (parallel to `transactions`).
-    pub senders: Vec<Address>,
-    /// EIP-7928 block access list, empty at genesis.
-    pub bal_bytes: Bytes,
     /// Canonical root of `AccountsQmdb` after executing this block.
     pub accounts_root: blake3::Digest,
     /// Canonical root of `StorageQmdb` after executing this block.
@@ -216,10 +214,8 @@ impl<P: Array, C: BlockFormat<P>> Digestible for EvmBlock<P, C> {
     type Digest = blake3::Digest;
 
     fn digest(&self) -> Self::Digest {
-        // Commit deterministically to every serialized field of the block (context, parent,
-        // canonical Osaka header, transactions, senders, BAL, and all 3 QMDB roots/targets).
         let mut hasher = Blake3::default();
-        hasher.update(b"_COMMONWARE_EVM_BLOCK_V2");
+        hasher.update(b"_COMMONWARE_EVM_BLOCK_V3");
         hasher.update(&self.encode());
         hasher.finalize().1
     }
@@ -248,12 +244,10 @@ impl<P: Array, C: BlockFormat<P>> Write for EvmBlock<P, C> {
         header_rlp.as_slice().write(buf);
 
         UInt(self.transactions.len() as u32).write(buf);
-        for (raw, sender) in self.transactions.iter().zip(&self.senders) {
+        for raw in &self.transactions {
             raw.as_ref().write(buf);
-            buf.put_slice(sender.as_slice());
         }
 
-        self.bal_bytes.as_ref().write(buf);
         self.accounts_root.write(buf);
         self.storage_root.write(buf);
         self.accounts_target.write(buf);
@@ -271,10 +265,9 @@ impl<P: Array, C: BlockFormat<P>> EncodeSize for EvmBlock<P, C> {
             + header_rlp.as_slice().encode_size()
             + UInt(self.transactions.len() as u32).encode_size();
         for raw in &self.transactions {
-            size += raw.as_ref().encode_size() + 20;
+            size += raw.as_ref().encode_size();
         }
-        size += self.bal_bytes.as_ref().encode_size()
-            + self.accounts_root.encode_size()
+        size += self.accounts_root.encode_size()
             + self.storage_root.encode_size()
             + self.accounts_target.encode_size()
             + self.storage_target.encode_size()
@@ -307,32 +300,24 @@ impl<P: Array, C: BlockFormat<P>> Read for EvmBlock<P, C> {
             return Err(CodecError::Invalid("EvmBlock", "gas limit mismatch"));
         }
 
-        // Each entry has at least a length prefix and the claimed sender.
+        // Every entry needs a length prefix and at least one byte.
         let tx_count = u32::from(UInt::<u32>::read(buf)?) as usize;
-        if tx_count > limits.transactions || tx_count > buf.remaining() / 21 {
+        if tx_count > limits.transactions || tx_count > buf.remaining() / 2 {
             return Err(CodecError::InvalidLength(tx_count));
         }
         let mut transactions = Vec::with_capacity(tx_count);
-        let mut senders = Vec::with_capacity(tx_count);
         let mut remaining = limits.body;
         for _ in 0..tx_count {
             let limit = remaining.min(MAX_TX_BYTES);
             if limit == 0 {
                 return Err(CodecError::InvalidLength(0));
             }
-            let raw = Vec::<u8>::read_cfg(buf, &(RangeCfg::from(1..=limit), ()))?;
+            let raw = bytes::Bytes::read_cfg(buf, &RangeCfg::from(1..=limit))?;
             remaining -= raw.len();
-            if buf.remaining() < 20 {
-                return Err(CodecError::EndOfBuffer);
-            }
-            let mut addr = [0u8; 20];
-            buf.copy_to_slice(&mut addr);
             transactions.push(Bytes::from(raw));
-            senders.push(Address::from(addr));
         }
 
-        // The access list has its own gas-derived budget.
-        let bal_vec = Vec::<u8>::read_cfg(buf, &(RangeCfg::from(..=limits.bal), ()))?;
+        // The state commitments follow the last signed envelope.
         let accounts_root = blake3::Digest::read(buf)?;
         let storage_root = blake3::Digest::read(buf)?;
         let accounts_target = sync::Target::<mmr::Family, blake3::Digest>::read(buf)?;
@@ -345,8 +330,6 @@ impl<P: Array, C: BlockFormat<P>> Read for EvmBlock<P, C> {
             voting_commitment,
             header,
             transactions,
-            senders,
-            bal_bytes: Bytes::from(bal_vec),
             accounts_root,
             storage_root,
             accounts_target,
@@ -364,9 +347,8 @@ impl<P: Array, C: BlockFormat<P>> BoundedBlock for EvmBlock<P, C> {
             + Option::<EpochCommitment<blake3::Digest>>::MAX_ENCODE_SIZE
             + MAX_HEADER_RLP_BYTES
             + limits.body
-            + limits.bal
-            + limits.transactions * (UInt::<u32>::MAX_ENCODE_SIZE + 20)
-            + 3 * UInt::<u32>::MAX_ENCODE_SIZE
+            + limits.transactions * UInt::<u32>::MAX_ENCODE_SIZE
+            + 2 * UInt::<u32>::MAX_ENCODE_SIZE
             + 3 * blake3::Digest::MAX_ENCODE_SIZE
             + 3 * sync::Target::<mmr::Family, blake3::Digest>::MAX_ENCODE_SIZE
     }

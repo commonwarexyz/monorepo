@@ -5,15 +5,13 @@
 //! slots  0  1              2                   A     B    C
 //! ```
 //!
-//! Slot numbers and journal locations are local to one parent. Only EVM keys and
-//! changes appear in the block access list.
+//! Slot numbers and journal locations are local to one parent.
 
 use super::{CodeQmdb, EvmMerkleized, EvmUnmerkleized, PreloadedDb, StateMisses, map_batch_err};
 use crate::types::{
     AccountKey, AccountRecord, CodeBytes, StateDiff, StorageSlotValue,
     state::{account_key, code_hash_key, storage_db_key, storage_slot_value, storage_value_u256},
 };
-use ahash::AHashMap;
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
 use commonware_cryptography::blake3;
 use commonware_cryptography_blake3::Blake3;
@@ -31,7 +29,7 @@ use commonware_storage::{
     qmdb::current::{batch::Slot, unordered::fixed},
     translator::TwoCap,
 };
-use std::{collections::BTreeSet, hash::Hash};
+use std::{collections::BTreeSet, hash::Hash, sync::Arc};
 
 type Staged<E, S, K, V> = CurrentStaged<
     mmr::Family,
@@ -51,8 +49,8 @@ pub(crate) struct StagedState<E: Context + Spawner, S: Strategy> {
     accounts: Staged<E, S, AccountKey, AccountRecord>,
     storage: Staged<E, S, blake3::Digest, StorageSlotValue>,
     code: Unmerkleized<CodeQmdb<E, S>>,
-    account_slots: AHashMap<Address, usize>,
-    storage_slots: AHashMap<StorageKey, usize>,
+    // Insertion order matches QMDB slot order. Only expansion can append keys.
+    snapshot: Arc<PreloadedDb>,
 }
 
 impl<E: Context + Spawner, S: Strategy> StagedState<E, S> {
@@ -61,7 +59,7 @@ impl<E: Context + Spawner, S: Strategy> StagedState<E, S> {
         batches: EvmUnmerkleized<E, S>,
         addresses: Vec<Address>,
         slots: Vec<StorageKey>,
-        db: &mut PreloadedDb,
+        mut db: PreloadedDb,
         strategy: &impl Strategy,
     ) -> Result<Self, ExecutionError> {
         // Only the immutable code database can be read independently of the staged slots.
@@ -72,92 +70,82 @@ impl<E: Context + Spawner, S: Strategy> StagedState<E, S> {
             futures::try_join!(accounts.stage(&account_keys), storage.stage(&storage_keys))
                 .map_err(map_batch_err)?;
 
-        // Keep the EVM keys so writes can find their slots without hashing storage keys again.
+        // Resolve each key once. The position returned by the snapshot lookup
+        // identifies both the conflict owner and the final QMDB write.
         let mut hashes = BTreeSet::new();
-        let mut account_slots = AHashMap::with_capacity(addresses.len());
         db.accounts.reserve(addresses.len());
-        for (index, (address, record)) in addresses.into_iter().zip(records).enumerate() {
-            account_slots.insert(address, index);
+        for (address, record) in addresses.into_iter().zip(records) {
             collect_code(record.as_ref(), &mut hashes);
             db.insert_account(address, record);
         }
-        let mut storage_slots = AHashMap::with_capacity(slots.len());
         db.storage.reserve(slots.len());
-        for (index, (key, value)) in slots.into_iter().zip(values).enumerate() {
-            storage_slots.insert(key, index);
+        for ((address, slot), value) in slots.into_iter().zip(values) {
             db.insert_storage(
-                key.0,
-                key.1,
+                address,
+                slot,
                 value.as_ref().map_or(U256::ZERO, storage_value_u256),
             );
         }
-
-        let state = Self {
+        let mut state = Self {
             accounts,
             storage,
             code,
-            account_slots,
-            storage_slots,
+            snapshot: Arc::new(db),
         };
-        state.load_code(hashes, db, None).await?;
+        state.load_code(hashes).await?;
         Ok(state)
     }
 
-    /// A probe reports only keys absent from its working view. One parent read
-    /// fills both views without overwriting earlier transactions' writes.
-    pub(crate) async fn expand(
-        mut self,
-        parent: &mut PreloadedDb,
-        mut working: Option<&mut PreloadedDb>,
-        misses: StateMisses,
-    ) -> Result<Self, ExecutionError> {
+    pub(crate) const fn snapshot(&self) -> &Arc<PreloadedDb> {
+        &self.snapshot
+    }
+
+    pub(crate) fn into_snapshot(self) -> PreloadedDb {
+        Arc::into_inner(self.snapshot).expect("execution workers have joined")
+    }
+
+    /// Expansion only appends missing keys. Previously assigned slots stay valid.
+    pub(crate) async fn expand(mut self, misses: StateMisses) -> Result<Self, ExecutionError> {
         let StateMisses {
             accounts,
             storage,
             mut codes,
         } = misses;
+        let parent = Arc::get_mut(&mut self.snapshot).expect("execution workers have joined");
 
-        // Existing slots keep their indices as new accounts are discovered.
+        // Account records can name bytecode that was unknown before this read.
         if !accounts.is_empty() {
             let keys: Vec<_> = accounts.iter().copied().map(account_key).collect();
             let (next, range, records) =
                 self.accounts.expand(&keys).await.map_err(map_batch_err)?;
             self.accounts = next;
             for ((address, index), record) in accounts.into_iter().zip(range).zip(records) {
-                self.account_slots.insert(address, index);
+                assert_eq!(parent.accounts.len(), index);
                 collect_code(record.as_ref(), &mut codes);
                 parent.insert_account(address, record);
-                if let Some(view) = working.as_deref_mut() {
-                    view.insert_account(address, record);
-                }
             }
         }
 
-        // Dependent contract loads can introduce more slots on each probe.
+        // A staged zero is distinct from an unrequested slot.
         if !storage.is_empty() {
             let keys: Vec<_> = storage.iter().map(|&(a, s)| storage_db_key(a, s)).collect();
             let (next, range, values) = self.storage.expand(&keys).await.map_err(map_batch_err)?;
             self.storage = next;
             for ((key, index), value) in storage.into_iter().zip(range).zip(values) {
-                self.storage_slots.insert(key, index);
-                let value = value.as_ref().map_or(U256::ZERO, storage_value_u256);
-                parent.insert_storage(key.0, key.1, value);
-                if let Some(view) = working.as_deref_mut() {
-                    view.insert_storage(key.0, key.1, value);
-                }
+                assert_eq!(parent.storage.len(), index);
+                parent.insert_storage(
+                    key.0,
+                    key.1,
+                    value.as_ref().map_or(U256::ZERO, storage_value_u256),
+                );
             }
         }
-
-        self.load_code(codes, parent, working).await?;
+        self.load_code(codes).await?;
         Ok(self)
     }
 
-    pub(crate) async fn load_code(
-        &self,
-        mut hashes: BTreeSet<B256>,
-        parent: &mut PreloadedDb,
-        mut working: Option<&mut PreloadedDb>,
-    ) -> Result<(), ExecutionError> {
+    async fn load_code(&mut self, mut hashes: BTreeSet<B256>) -> Result<(), ExecutionError> {
+        let parent = Arc::get_mut(&mut self.snapshot).expect("execution workers have joined");
         hashes.retain(|hash| !parent.codes.contains_key(hash));
         if hashes.is_empty() {
             return Ok(());
@@ -167,12 +155,7 @@ impl<E: Context + Spawner, S: Strategy> StagedState<E, S> {
         let keys: Vec<_> = hashes.iter().copied().map(code_hash_key).collect();
         let values = self.code.get_many(&keys).await.map_err(map_batch_err)?;
         for (hash, value) in hashes.into_iter().zip(values) {
-            let raw = value.map_or_else(Bytes::new, |code| code.0);
-            let code = PreloadedDb::decode_stored_code(raw);
-            if let Some(db) = &mut working {
-                db.codes.entry(hash).or_insert_with(|| code.clone());
-            }
-            parent.codes.insert(hash, code);
+            parent.insert_code(hash, value.map_or_else(Bytes::new, |code| code.0));
         }
         Ok(())
     }
@@ -183,7 +166,8 @@ impl<E: Context + Spawner, S: Strategy> StagedState<E, S> {
     ) -> Result<EvmMerkleized<E, S>, ExecutionError> {
         // Unread writes include the allocation applied with the first block.
         let (accounts, extra_accounts) = writes(
-            self.account_slots,
+            self.accounts.len(),
+            &self.snapshot.accounts,
             diff.accounts.iter().map(|a| {
                 let record = AccountRecord {
                     nonce: a.nonce,
@@ -201,7 +185,8 @@ impl<E: Context + Spawner, S: Strategy> StagedState<E, S> {
         // Osaka only deletes contracts created in the same transaction. Clearing
         // their storage cannot remove a slot committed by an earlier block.
         let (storage, extra_storage) = writes(
-            self.storage_slots,
+            self.storage.len(),
+            &self.snapshot.storage,
             diff.storage.iter().map(|s| {
                 (
                     (s.address, s.slot),
@@ -243,15 +228,32 @@ fn collect_code(record: Option<&AccountRecord>, hashes: &mut BTreeSet<B256>) {
     }
 }
 
-fn writes<K: Hash + Eq, V: Clone, D>(
-    indices: AHashMap<K, usize>,
+fn writes<K: Hash + Eq, V, D>(
+    count: usize,
+    indices: &alloy_primitives::map::IndexMap<K, impl Sized, ahash::RandomState>,
     changes: impl Iterator<Item = (K, Option<V>)>,
     db_key: impl Fn(K) -> D,
 ) -> Writes<D, V> {
-    let mut slots = vec![Slot::Keep; indices.len()];
+    // The initial reads and the diff use the same key order. Walk them
+    // together, skipping unmodified slots without hashing each write again.
+    let mut changes = changes.peekable();
+    let mut slots = indices
+        .keys()
+        .take(count)
+        .map(
+            |key| match changes.next_if(|(candidate, _)| candidate == key) {
+                Some((_, value)) => value.map_or(Slot::Delete, Slot::Put),
+                None => Slot::Keep,
+            },
+        )
+        .collect::<Vec<_>>();
+    assert_eq!(slots.len(), count);
+
+    // Expansion appends keys out of order. Unread writes, including the
+    // genesis allocation, have no position in the staged batch.
     let mut unstaged = Vec::new();
     for (key, value) in changes {
-        if let Some(&index) = indices.get(&key) {
+        if let Some(index) = indices.get_index_of(&key).filter(|&index| index < count) {
             slots[index] = value.map_or(Slot::Delete, Slot::Put);
         } else {
             unstaged.push((db_key(key), value));
@@ -297,32 +299,29 @@ mod tests {
                 code.merkleize().await.unwrap(),
             );
 
-            // Expand a miss after writing the first account in the speculative view.
-            let mut db = PreloadedDb::default();
+            // Expand a missing account and a slot without renumbering the original reads.
             let staged = StagedState::stage(
                 Databases::fork_batches(&parent),
                 vec![b],
                 vec![(a, U256::ONE)],
-                &mut db,
+                PreloadedDb::default(),
                 &Sequential,
             )
             .await
             .unwrap();
-            let mut working = db.clone_isolated();
-            working.insert_account(b, None);
+            assert_eq!(staged.snapshot().accounts.get_index_of(&b), Some(0));
             let misses = StateMisses {
                 accounts: [a].into(),
                 storage: [(a, U256::ZERO)].into(),
                 ..Default::default()
             };
-            let staged = staged
-                .expand(&mut db, Some(&mut working), misses)
-                .await
-                .unwrap();
-            assert_eq!(working.accounts[&b], None);
+            let staged = staged.expand(misses).await.unwrap();
+            let db = staged.snapshot();
+            assert_eq!(db.accounts.get_index_of(&b), Some(0));
+            assert_eq!(db.accounts.get_index_of(&a), Some(1));
             assert_eq!(db.accounts[&b], Some(record));
             assert_eq!(db.accounts[&a], Some(record));
-            assert_eq!(working.storage[&(a, U256::ZERO)], U256::ONE);
+            assert_eq!(db.storage[&(a, U256::ZERO)], U256::ONE);
             assert_eq!(db.storage[&(a, U256::ONE)], U256::ZERO);
 
             // Keep a, delete b, create an unread c and update both storage slots.

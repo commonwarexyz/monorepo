@@ -6,7 +6,6 @@
 use alloy_consensus::{
     SignableTransaction as _, Signed, TxEip1559, TxEnvelope, transaction::Recovered,
 };
-use alloy_eip7928::BlockAccessList;
 use alloy_eips::{
     eip2718::{Decodable2718 as _, Encodable2718 as _},
     eip2930::AccessList,
@@ -29,14 +28,11 @@ use commonware_evm::{
     SchemeBuilder, ValidatorNetwork, channels,
     consensus::EvmApplication,
     max_p2p_message_size,
-    parallel::{
-        bal::BalBlockExecution, decode_bal, encode_bal, execute_follower_parallel_bal,
-        execute_proposer_with_bal,
-    },
+    parallel::{BlockExecution, execute_parallel, execute_sequential},
     rules::{
         AA_CRYPTO_NAMESPACE, ACCOUNT_MANAGER_ADDRESS, AaAuthMode, AaSignerWitness,
-        AdminValidatorPolicy, BootstrapKey, BootstrapSpec, CwTxEnvelope, DEFAULT_BASE_FEE,
-        DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID, EIP2935_HISTORY_ADDRESS,
+        AdminValidatorPolicy, BootstrapKey, BootstrapSpec, CwBlockEnv, CwEvmTypes, CwTxEnvelope,
+        DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID, EIP2935_HISTORY_ADDRESS,
         EIP2935_HISTORY_BYTECODE, FeePolicy, IAccountManager, IValidatorManager, KeyType,
         StakingPolicy as _, StaticCommitteePolicy, TxAaNative, TxAuthRole,
         VALIDATOR_PRECOMPILE_ADDRESS, ValidatorPeer,
@@ -198,8 +194,8 @@ fn propose(
     height: u64,
     txs: &[(Bytes, Address)],
     drop_invalid: bool,
-) -> Result<BalBlockExecution, ExecutionError> {
-    execute_proposer_with_bal(
+) -> Result<BlockExecution, ExecutionError> {
+    execute_sequential(
         DEFAULT_CHAIN_ID,
         &staking(),
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -210,7 +206,7 @@ fn propose(
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         txs,
         drop_invalid,
         decode_cw_tx,
@@ -221,10 +217,9 @@ fn follow(
     db: &PreloadedDb,
     height: u64,
     txs: &[(Bytes, Address)],
-    bal: &BlockAccessList,
-) -> Result<BalBlockExecution, ExecutionError> {
+) -> Result<BlockExecution, ExecutionError> {
     let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
-    execute_follower_parallel_bal(
+    execute_parallel(
         DEFAULT_CHAIN_ID,
         &staking(),
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -236,11 +231,8 @@ fn follow(
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         txs,
-        bal,
-        Bytes::new(),
-        B256::ZERO,
         decode_cw_tx,
     )
 }
@@ -352,7 +344,7 @@ fn ecrecover_probe_bytecode() -> Vec<u8> {
     ]
 }
 
-fn storage_value(out: &BalBlockExecution, addr: Address, slot: U256) -> Option<U256> {
+fn storage_value(out: &BlockExecution, addr: Address, slot: U256) -> Option<U256> {
     out.diff
         .storage
         .iter()
@@ -361,7 +353,7 @@ fn storage_value(out: &BalBlockExecution, addr: Address, slot: U256) -> Option<U
 }
 
 // ---------------------------------------------------------------------------------------------
-// C1: key-blob consensus determinism across proposer & parallel BAL followers.
+// C1: key-blob consensus determinism across proposer & parallel followers.
 // ---------------------------------------------------------------------------------------------
 
 #[test]
@@ -394,8 +386,7 @@ fn c1a_same_new_key_blob_registered_twice_in_one_block_matches_proposer_and_foll
 
     let p = propose(&db, 1, &txs, false).expect("honest proposer builds the block");
     assert!(p.receipts[0].status && p.receipts[1].status);
-    let bal = decode_bal(&p.bal_bytes).unwrap();
-    let f = follow(&db, 1, &txs, &bal).expect("honest follower MUST accept honest proposer block");
+    let f = follow(&db, 1, &txs).expect("honest follower MUST accept honest proposer block");
     assert_eq!(f.diff, p.diff);
 }
 
@@ -450,8 +441,7 @@ fn c1b_is_valid_signature_on_intra_block_key_matches_proposer_and_follower() {
 
     let p = propose(&db, 1, &txs, false).expect("honest proposer builds the block");
     assert!(p.receipts[0].status && p.receipts[1].status);
-    let bal = decode_bal(&p.bal_bytes).unwrap();
-    let f = follow(&db, 1, &txs, &bal).expect("honest follower MUST match proposer");
+    let f = follow(&db, 1, &txs).expect("honest follower MUST match proposer");
     assert_eq!(f.diff, p.diff);
 }
 
@@ -542,17 +532,16 @@ fn c1c_dropped_bootstrap_tx_must_not_leave_stale_staged_key_blob_on_proposer() {
         .cloned()
         .zip(p.included_senders.iter().copied())
         .collect();
-    let bal = decode_bal(&p.bal_bytes).unwrap();
-    let f = follow(&db, 1, &included, &bal).expect("follower accepts clean block");
+    let f = follow(&db, 1, &included).expect("follower accepts clean block");
     assert_eq!(f.diff, p.diff);
 }
 
 // ---------------------------------------------------------------------------------------------
-// C2: precompiles propagate BAL-coverage / database errors fatally.
+// Revoked keys lose both transaction and contract signature authority.
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn omitted_signer_reads_cannot_restore_a_revoked_ethereum_key() {
+fn replay_uses_the_parent_signer_set_after_revocation() {
     let (alice_k, alice) = secp_key(0x11);
     let (bob_k, bob) = secp_key(0x22);
     let alice_pq = FnDsaPrivateKey::<FnDsa512>::from_seed(101);
@@ -590,7 +579,6 @@ fn omitted_signer_reads_cannot_restore_a_revoked_ethereum_key() {
     .unwrap();
     assert!(b1.receipts[0].status);
     db.apply_diff(&b1.diff);
-    let meta_slot = slot_account_meta(alice);
     let before_removal = db.clone();
     assert_eq!(verify(&before_removal), EIP1271_MAGIC.0);
 
@@ -658,40 +646,16 @@ fn omitted_signer_reads_cannot_restore_a_revoked_ethereum_key() {
         Some(alice_word)
     );
 
-    // Hide either the metadata or the reverse lookup used by the new state.
-    let evil = propose(&before_removal, 3, &txs, false).unwrap();
-    let evil_bal = decode_bal(&evil.bal_bytes).unwrap();
-
-    let mut v1 = evil_bal.clone();
-    let am = v1
-        .iter_mut()
-        .find(|a| a.address == ACCOUNT_MANAGER_ADDRESS)
-        .expect("0x201 in BAL");
-    am.storage_reads.retain(|s| *s != meta_slot);
-    let mut v3 = evil_bal.clone();
-    let id = key_blob_id(&encode_key_blob(KeyType::Secp256k1, alice.as_slice()).unwrap());
-    let index = slot_active_key_id(alice, id);
-    let manager = v3
-        .iter_mut()
-        .find(|a| a.address == ACCOUNT_MANAGER_ADDRESS)
-        .unwrap();
-    assert!(manager.storage_reads.contains(&index));
-    manager.storage_reads.retain(|s| *s != index);
-    let mut v2 = evil_bal.clone();
-    v2.retain(|a| a.address != ACCOUNT_MANAGER_ADDRESS);
-
-    for (name, bal) in [
-        ("unmodified evil BAL", &evil_bal),
-        ("0x201 meta(alice) read removed", &v1),
-        ("0x201 entry removed", &v2),
-        ("signer slot lookup removed", &v3),
-    ] {
-        let res = follow(&db, 3, &txs, bal);
-        assert!(
-            res.is_err(),
-            "follower accepted a stale signer set with {name}"
-        );
-    }
+    // Change only the parent. The original key works before revocation.
+    let stale = follow(&before_removal, 3, &txs).unwrap();
+    let live = follow(&db, 3, &txs).unwrap();
+    assert_eq!(
+        storage_value(&stale, ECRECOVER_PROBE, U256::ZERO),
+        Some(alice_word)
+    );
+    assert_ne!(live.diff, stale.diff);
+    assert_eq!(live.diff, honest.diff);
+    assert_eq!(live.receipts, honest.receipts);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1280,7 +1244,7 @@ fn astra_admin_validator_50_fndsa_rotation_65_disjoint_and_u256_max_get_validato
         Bytes::from(IValidatorManager::getValidatorCall { index: U256::MAX }.abi_encode());
     let tx_get_max = eip1559(&admin_k, 1, VALIDATOR_PRECOMPILE_ADDRESS, 200_000, bad_get);
 
-    let out = execute_proposer_with_bal(
+    let out = execute_sequential(
         DEFAULT_CHAIN_ID,
         &policy,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -1291,7 +1255,7 @@ fn astra_admin_validator_50_fndsa_rotation_65_disjoint_and_u256_max_get_validato
         30_000_000,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &[(tx_add, admin), (tx_get_max, admin)],
         false,
         decode_cw_tx,
@@ -1362,7 +1326,7 @@ fn validator_history_preserves_active_keys_through_sparse_and_pending_edits() {
                 1_000_000,
                 call.abi_encode().into(),
             );
-            let block = execute_proposer_with_bal(
+            let block = execute_sequential(
                 DEFAULT_CHAIN_ID,
                 &policy,
                 FeePolicy::BurnAll,
@@ -1373,7 +1337,10 @@ fn validator_history_preserves_active_keys_through_sparse_and_pending_edits() {
                 DEFAULT_BLOCK_GAS_LIMIT,
                 DEFAULT_BASE_FEE,
                 BENEFICIARY,
-                epoch,
+                CwBlockEnv {
+                    epoch,
+                    ..Default::default()
+                },
                 &[(tx, admin)],
                 false,
                 decode_cw_tx,
@@ -1408,7 +1375,7 @@ fn validator_history_preserves_active_keys_through_sparse_and_pending_edits() {
 }
 
 #[test]
-fn validator_registry_rejects_oversized_preceding_writes_in_the_block_access_list() {
+fn replay_reads_an_earlier_validator_registration_in_the_same_block() {
     // A later query reads the name and key registered by the first transaction.
     let (key, admin) = secp_key(47);
     let [first, second] = [41, 42].map(|i| ed25519::PrivateKey::from_seed(i).public_key());
@@ -1448,7 +1415,7 @@ fn validator_registry_rejects_oversized_preceding_writes_in_the_block_access_lis
         .collect::<Vec<_>>();
     let fee = FeePolicy::BurnAll;
     let parent = B256::repeat_byte(1);
-    let output = execute_proposer_with_bal(
+    let output = execute_sequential(
         DEFAULT_CHAIN_ID,
         &policy,
         fee,
@@ -1459,7 +1426,7 @@ fn validator_registry_rejects_oversized_preceding_writes_in_the_block_access_lis
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &txs,
         false,
         decode_cw_tx,
@@ -1467,50 +1434,30 @@ fn validator_registry_rejects_oversized_preceding_writes_in_the_block_access_lis
     .unwrap();
     assert!(output.receipts.iter().all(|r| r.status));
 
-    // Bind the bytes and hash to each claim so only its contents differ.
-    let replay = |bal: &BlockAccessList| {
-        let (bytes, hash) = encode_bal(bal);
-        execute_follower_parallel_bal(
-            DEFAULT_CHAIN_ID,
-            &policy,
-            fee,
-            &Sequential,
-            db.clone(),
-            1,
-            parent,
-            1_700_000_001,
-            DEFAULT_BLOCK_GAS_LIMIT,
-            DEFAULT_BASE_FEE,
-            BENEFICIARY,
-            0,
-            &txs,
-            bal,
-            bytes,
-            hash,
-            decode_cw_tx,
-        )
-    };
-    let honest = decode_bal(&output.bal_bytes).unwrap();
-    assert_eq!(replay(&honest).unwrap().receipts, output.receipts);
-    // Change only the live count or the length word of the second key.
-    let second_length = U256::from_limbs([0, 1, 1, 0]);
-    for (slot, expected) in [(U256::ONE, 2u64), (second_length, 32)] {
-        let mut forged = honest.clone();
-        let manager = forged
-            .iter_mut()
-            .find(|a| a.address == VALIDATOR_PRECOMPILE_ADDRESS)
-            .unwrap();
-        let writes = &mut manager
-            .storage_changes
-            .iter_mut()
-            .find(|change| change.slot == slot)
-            .unwrap()
-            .changes;
-        assert_eq!(writes.len(), 1);
-        assert_eq!(writes[0].new_value, U256::from(expected));
-        writes[0].new_value = U256::MAX;
-        assert!(matches!(replay(&forged), Err(ExecutionError::Invalid(_))));
-    }
+    // The registry query depends on the preceding registration.
+    let replay = execute_parallel(
+        DEFAULT_CHAIN_ID,
+        &policy,
+        fee,
+        &Sequential,
+        db.clone(),
+        1,
+        parent,
+        1_700_000_001,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        Default::default(),
+        &txs,
+        decode_cw_tx,
+    )
+    .unwrap();
+    assert_eq!(replay.receipts, output.receipts);
+    assert_eq!(replay.diff, output.diff);
+    assert_eq!(
+        storage_value(&replay, VALIDATOR_PRECOMPILE_ADDRESS, U256::ONE),
+        Some(U256::from(2)),
+    );
 }
 
 #[test]
@@ -1658,7 +1605,7 @@ fn ethereum_and_pq_accounts_share_a_block() {
 
     // The execution order and resulting state must agree on every validator.
 
-    let proposer_out = execute_proposer_with_bal(
+    let proposer_out = execute_sequential(
         DEFAULT_CHAIN_ID,
         &staking(),
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -1669,7 +1616,7 @@ fn ethereum_and_pq_accounts_share_a_block() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &txs,
         false,
         decode_cw_tx,
@@ -1678,9 +1625,8 @@ fn ethereum_and_pq_accounts_share_a_block() {
     assert_eq!(proposer_out.receipts.len(), 2);
     assert!(proposer_out.receipts.iter().all(|receipt| receipt.status));
 
-    let bal = decode_bal(&proposer_out.bal_bytes).expect("valid BAL");
     let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).expect("rayon");
-    let follower_out = execute_follower_parallel_bal(
+    let follower_out = execute_parallel(
         DEFAULT_CHAIN_ID,
         &staking(),
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -1692,11 +1638,8 @@ fn ethereum_and_pq_accounts_share_a_block() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &txs,
-        &bal,
-        proposer_out.bal_bytes,
-        proposer_out.bal_hash,
         decode_cw_tx,
     )
     .expect("parallel replay");
@@ -1924,7 +1867,7 @@ fn bootstrap_admin_rotates_validators_without_classical_tx() {
     let raw_tx = aa_tx.encode_2718();
 
     // Execute the admin call on the proposer and replay it with the recorded accesses.
-    let proposer_out = execute_proposer_with_bal(
+    let proposer_out = execute_sequential(
         DEFAULT_CHAIN_ID,
         &policy,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -1935,7 +1878,7 @@ fn bootstrap_admin_rotates_validators_without_classical_tx() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &[(raw_tx.clone(), admin_addr)],
         false,
         decode_cw_tx,
@@ -1946,9 +1889,8 @@ fn bootstrap_admin_rotates_validators_without_classical_tx() {
         "the admin can add a validator on its first transaction"
     );
 
-    let bal = decode_bal(&proposer_out.bal_bytes).expect("valid BAL");
     let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).expect("rayon");
-    let follower_out = execute_follower_parallel_bal(
+    let follower_out = execute_parallel(
         DEFAULT_CHAIN_ID,
         &policy,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -1960,14 +1902,11 @@ fn bootstrap_admin_rotates_validators_without_classical_tx() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &[(raw_tx, admin_addr)],
-        &bal,
-        proposer_out.bal_bytes,
-        proposer_out.bal_hash,
         decode_cw_tx,
     )
-    .expect("parallel BAL follower matches proposer bit-for-bit");
+    .expect("parallel follower matches proposer bit-for-bit");
     assert_eq!(follower_out.diff, proposer_out.diff);
 }
 
@@ -2615,7 +2554,10 @@ mod submission {
             )
             .await;
             assert_eq!(proposed.block.transactions, [good]);
-            assert_eq!(proposed.block.senders, [owner]);
+            assert_eq!(
+                proposed.block.header.transactions_root,
+                commonware_evm_rules::compute_transactions_root(&proposed.block.transactions)
+            );
             let (_db, _) = apply(&context, &mut app, db, proposed).await;
             assert_eq!(node.mempool().pool_status().0, 0);
         });
@@ -3003,14 +2945,123 @@ fn gas_floor_covers_native_witnesses_and_opening_keys() {
         // Both the proposer and the follower must settle the same price.
         let txs = [(payment.encode_2718(), wallet.address())];
         let block = propose(&db, step + 1, &txs, false).unwrap();
-        let bal = decode_bal(&block.bal_bytes).unwrap();
-        let replay = follow(&db, step + 1, &txs, &bal).unwrap();
+        let replay = follow(&db, step + 1, &txs).unwrap();
         assert_eq!(replay.receipts, block.receipts);
         assert_eq!(block.receipts.len(), 1);
         assert!(block.receipts[0].status);
         assert_eq!(block.gas_used, expected);
         db.apply_diff(&block.diff);
     }
+}
+
+#[test]
+fn state_pricing_meters_a_wallet_once_across_admission_and_execution() {
+    // A single owner allocates metadata, three key words, a blob marker
+    // and two spending words. A payment replaces the existing spending head.
+    let wallet = Wallet::native(&Secret::new([48; 32]), DEFAULT_CHAIN_ID);
+    let mut alloc = BTreeMap::new();
+    fund(&mut alloc, wallet.address());
+    fund(&mut alloc, RECEIVER);
+    let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    let price = commonware_evm_rules::evm::STATE_GAS_PER_BYTE;
+    let block = evm2::env::BlockEnv::<CwEvmTypes> {
+        gas_limit: U256::from(DEFAULT_BLOCK_GAS_LIMIT),
+        ext: CwBlockEnv {
+            epoch: 1,
+            state_gas_per_byte: price,
+        },
+        ..Default::default()
+    };
+    let pool = Mempool::new(MempoolConfig {
+        state_gas_per_byte: price,
+        ..Default::default()
+    });
+    let mut evm =
+        commonware_evm_rules::build_evm(DEFAULT_CHAIN_ID, block, evm2::evm::DbRef::new(&db), []);
+    let key_size = encode_key_blob(KeyType::WotsC, &wallet.public_key())
+        .unwrap()
+        .len();
+    let mut signed = Vec::new();
+    let mut expected_gas = 0;
+    for nonce in 0..2 {
+        let tx = wallet
+            .payment(
+                TxAaNative {
+                    nonce,
+                    gas_limit: 1_500_000,
+                    ..payment_call(RECEIVER)
+                },
+                1,
+                nonce,
+                |_| true,
+            )
+            .unwrap();
+        signed.push((tx.encode_2718(), wallet.address()));
+        pool.submit_raw_tx_with_db(tx.encode_2718(), &db, 0)
+            .unwrap();
+        let tx = Recovered::new_unchecked(CwTxEnvelope::AaNative(tx), wallet.address());
+        let result = evm.transact(&tx).unwrap().commit();
+        let bytes = if nonce == 0 {
+            7 * 64 + key_size as u64
+        } else {
+            0
+        };
+        expected_gas += result.tx_gas_used();
+        assert!(result.is_success());
+        assert_eq!(result.state_gas_spent(), bytes * u64::from(price));
+    }
+
+    // Replaying the signed block must charge the validator's price on both paths.
+    let policy = staking();
+    let sequential = execute_sequential(
+        DEFAULT_CHAIN_ID,
+        &policy,
+        FeePolicy::BurnAll,
+        &db,
+        1,
+        B256::ZERO,
+        1,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        0,
+        BENEFICIARY,
+        block.ext,
+        &signed,
+        false,
+        decode_cw_tx,
+    )
+    .unwrap();
+    let replay = execute_parallel(
+        DEFAULT_CHAIN_ID,
+        &policy,
+        FeePolicy::BurnAll,
+        &Sequential,
+        Arc::new(db.clone_isolated()),
+        1,
+        B256::ZERO,
+        1,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        0,
+        BENEFICIARY,
+        block.ext,
+        &signed,
+        decode_cw_tx,
+    )
+    .unwrap();
+    assert_eq!(sequential.gas_used, expected_gas);
+    assert_eq!(replay.receipts, sequential.receipts);
+    assert_eq!(replay.diff, sequential.diff);
+
+    // A separate low-budget opening must fail before reserving any capacity.
+    let small = Wallet::native(&Secret::new([50; 32]), DEFAULT_CHAIN_ID);
+    fund(&mut alloc, small.address());
+    let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    let raw = native_payment(&small, RECEIVER, 0).encode_2718();
+    let before = pool.status();
+    assert!(pool.submit_raw_tx_with_db(raw.clone(), &db, 0).is_err());
+    assert_eq!(pool.status(), before);
+    Mempool::new(MempoolConfig::default())
+        .submit_raw_tx_with_db(raw, &db, 0)
+        .unwrap();
 }
 
 #[test]
@@ -3151,9 +3202,9 @@ async fn build_at_view(
 }
 
 #[test]
-fn mempool_preload_budget_defers_unfinished_calls() {
+fn dynamic_reads_resume_without_restarting_or_deferring_calls() {
     deterministic::Runner::default().start(|context| async move {
-        // The three independent chains need about 600 extra reads in total.
+        // Each call follows a different chain of 200 dependent storage reads.
         let mut alloc = BTreeMap::new();
         let txs = [51u8, 52, 53].map(|seed| {
             let wallet = Wallet::native(&Secret::new([seed; 32]), DEFAULT_CHAIN_ID);
@@ -3187,25 +3238,40 @@ fn mempool_preload_budget_defers_unfinished_calls() {
                 .unwrap();
         }
 
-        // All calls fit by gas. The last gets a fresh read budget on the next parent.
+        // Their gas reservations fit in one block, irrespective of read depth.
         let block = build_next(
             &context,
             &app,
             &parent.block,
             Databases::fork_batches(&parent.merkleized),
-        )
-        .await;
-        assert_eq!(block.block.transactions.len(), 2);
-        let next = build_next(
-            &context,
-            &app,
-            &block.block,
-            Databases::fork_batches(&block.merkleized),
-        )
-        .await;
-        assert_eq!(next.block.transactions.len(), 1);
-        let mut included = block.block.transactions;
-        included.extend(next.block.transactions);
+        ).await.block;
+        assert_eq!(block.transactions.len(), txs.len());
+        assert!(block.header.gas_used > 3 * 200 * 2_100);
+
+        // Keep every signed transaction fixed and change one header field.
+        assert!(block.header.block_access_list_hash.is_none());
+        let mut cases = [block.clone(), block.clone(), block.clone(), block.clone(), block.clone()];
+        cases[1].header.transactions_root = B256::ZERO;
+        cases[2].header.receipts_root = B256::ZERO;
+        cases[3].header.state_root = B256::ZERO;
+        cases[4].header.block_access_list_hash = Some(B256::ZERO);
+        for (i, candidate) in cases.into_iter().enumerate() {
+            let result = Box::pin(app.process(
+                (context.child("replay"), candidate.context.clone()),
+                ancestry::from_iter([
+                    Digested::compute(candidate, &Sequential).await,
+                    Digested::compute(parent.block.clone(), &Sequential).await,
+                ]),
+                Databases::fork_batches(&parent.merkleized),
+                Finality::Candidate,
+            )).await;
+            if i == 0 {
+                assert!(result.unwrap().is_some());
+            } else {
+                assert!(matches!(result, Err(ExecutionError::Invalid(ref why)) if why == "Osaka header verification mismatch"));
+            }
+        }
+        let mut included = block.transactions;
         included.sort();
         let mut expected = txs;
         expected.sort();
@@ -3329,8 +3395,7 @@ fn mempool_payment_that_lost_its_funding_cannot_block_other_wallets() {
 
 fn apply_checked(db: &mut PreloadedDb, height: u64, txs: &[(Bytes, Address)], expected: &[bool]) {
     let p = propose(db, height, txs, false).unwrap();
-    let bal = decode_bal(&p.bal_bytes).unwrap();
-    let f = follow(db, height, txs, &bal).unwrap();
+    let f = follow(db, height, txs).unwrap();
     assert_eq!(
         p.receipts.iter().map(|r| r.status).collect::<Vec<_>>(),
         expected
@@ -3575,15 +3640,13 @@ fn wots_batch_checks_each_successive_head_even_when_the_call_reverts() {
         .map(|step| payment(step, if step == 1 { CHASE_CONTRACT } else { RECEIVER }))
         .collect();
     let ordered = propose(&db, 2, &txs, false).unwrap();
-    let bal = decode_bal(&ordered.bal_bytes).unwrap();
-    let replay = follow(&db, 2, &txs, &bal).unwrap();
+    let replay = follow(&db, 2, &txs).unwrap();
     assert_eq!(ordered.diff, replay.diff);
     assert_eq!(ordered.receipts, replay.receipts);
     assert!(!replay.receipts[0].status);
     assert!(replay.receipts[1..].iter().all(|r| r.status));
 
-    // Change only the signature. The signed message, successor, gas and
-    // proposed access list are identical, so execution alone would agree.
+    // A forged signature leaves the EVM call and the successor unchanged.
     let forged = |raw: &Bytes| {
         let mut tx = TxAaNative::decode_2718(raw).unwrap();
         let mut signature = tx.signers[0].signature.to_vec();
@@ -3596,8 +3659,8 @@ fn wots_batch_checks_each_successive_head_even_when_the_call_reverts() {
         let mut bad = txs.clone();
         bad[i].0 = forged(&txs[i].0);
         assert!(
-            matches!(follow(&db, 2, &bad, &bal), Err(ExecutionError::Invalid(reason))
-            if reason == "invalid WOTS+C payment signature")
+            matches!(follow(&db, 2, &bad), Err(ExecutionError::Invalid(reason))
+            if reason.contains("signature"))
         );
     }
     assert_eq!(wots_cursor(&db, &wallet), 1);

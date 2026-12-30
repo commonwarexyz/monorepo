@@ -2982,7 +2982,6 @@ version = "2026.12.0"
 dependencies = [
  "ahash",
  "alloy-consensus",
- "alloy-eip7928",
  "alloy-eips",
  "alloy-primitives",
  "alloy-rlp",
@@ -2992,6 +2991,7 @@ dependencies = [
  "commonware-actor",
  "commonware-broadcast",
  "commonware-codec",
+ "commonware-coding",
  "commonware-coding-reed-solomon",
  "commonware-consensus",
  "commonware-cryptography",

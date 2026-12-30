@@ -13,10 +13,10 @@ use commonware_consensus::types::Epoch;
 use commonware_cryptography::Signer as _;
 use commonware_deployer::aws::Hosts;
 use commonware_evm::{
-    ChannelSink, EvmConfig, EvmNode, GenesisAccount, OrchestratorConfig, OutboxEvent,
-    ValidatorNetwork, WotsCPreset,
+    ChannelSink, EvmConfig, EvmNode, GenesisAccount, NetworkLimits, OrchestratorConfig,
+    OutboxEvent, ValidatorNetwork, WotsCPreset,
     consensus::wots::{self, Identity, IdentityKey},
-    lookup_peers, max_p2p_message_size,
+    lookup_peers,
     rules::{AdminValidatorPolicy, PEER_HISTORY, ValidatorPeer, aa::wots::Witness},
     state::PreloadedDb,
     types::P2P_NAMESPACE,
@@ -25,7 +25,7 @@ use commonware_p2p::{
     Receiver as _, Recipients, Sender as _,
     authenticated::{self, lookup},
 };
-use commonware_parallel::Rayon;
+use commonware_parallel::{Rayon, Strategy as _};
 use commonware_runtime::{
     Clock as _, Quota, Runner as _, Spawner as _, Strategizer as _, Supervisor as _,
     buffer::paged::CacheRef,
@@ -118,6 +118,7 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         term_length: 10_000,
         blocks_per_epoch: wots::EPOCH_LENGTH,
         block_gas_limit: settings.block_gas_limit,
+        state_gas_per_byte: settings.state_gas_per_byte,
         partition_prefix: settings.tag.clone(),
         genesis_alloc: wallets
             .iter()
@@ -143,6 +144,7 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         expected,
         workload = ?settings.workload,
         gas_limit = evm.block_gas_limit,
+        state_gas_per_byte = evm.state_gas_per_byte,
         workers = settings.workers,
         page_cache_mib = settings.page_cache_mib.get(),
         "preparing"
@@ -182,13 +184,14 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         .collect::<Vec<_>>();
     let peers = Map::try_from(addresses).unwrap();
     let limit = authenticated::peer_set_limit(names.iter(), &name);
+    let sizes = NetworkLimits::new::<WotsCPreset>(names.len() as u32, limits)
+        .expect("valid network budget");
     let mut config = lookup::Config::recommended(
         transport,
         P2P_NAMESPACE,
         (Ipv4Addr::UNSPECIFIED, PORT).into(),
         limit,
-        max_p2p_message_size::<WotsCPreset>(names.len() as u32, limits)
-            .expect("valid network budget"),
+        sizes.max_message_size(),
         NZUsize!(1024),
     );
     config.tracked_peer_sets = NZUsize!(PEER_HISTORY);
@@ -200,12 +203,17 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
     let staking = AdminValidatorPolicy::new(alloy_primitives::Address::ZERO, peers);
     let quota = Quota::per_second(NZU32!(100_000)).allow_burst(NZU32!(128));
     let channels = ValidatorNetwork::register(
-        |id| network.register(id, quota),
+        |id| {
+            let max_size = sizes.channel(id);
+            let capacity = std::num::NonZeroUsize::new((64 << 20) / max_size as usize)
+                .unwrap_or(std::num::NonZeroUsize::MIN);
+            network.register_bounded(id, quota, max_size, capacity)
+        },
         oracle.clone(),
         oracle,
         Some(track),
     );
-    let (mut tx, mut rx) = network.register(READY, quota);
+    let (mut tx, mut rx) = network.register_bounded(READY, quota, 5, limit);
     let _network = network.start();
 
     // A validator can reach every peer while two of those peers are still dialing.
@@ -285,33 +293,50 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         height += 1;
         assert_eq!(block.number(), height);
         assert!(previous.is_none_or(|hash| block.header.parent_hash == hash));
+        assert!(block.header.block_access_list_hash.is_none());
         previous = Some(block.hash);
         assert_eq!(&block.leader[..], leader.as_ref());
         assert_eq!(block.receipts.len(), block.transactions.len());
         assert!(block.receipts.iter().all(|r| r.tx_type == 0x7a && r.status));
-        let mut openings = 0;
-        let mut bytes = 0;
-        for raw in &block.transactions {
-            let tx = commonware_evm::rules::TxAaNative::decode_2718(raw).unwrap();
-            assert_eq!(tx.nonce_key, 0);
-            assert_eq!(tx.signers.len(), 1);
-            let proof = Witness::parse(&tx.signers[0].signature).expect("WOTS+C payment");
-            assert_eq!(proof.cursor(), tx.nonce);
-            assert_eq!(tx.value, settings.workload.amount());
-            openings += usize::from(!tx.bootstrap_spec.is_empty());
-            bytes += raw.len();
-        }
-        let fills = check.applied(&block);
+        // Replenishment uses the applied view while the workload checks the
+        // same block. Report it only after both paths agree.
+        let (fills, (openings, bytes)) = strategy.join(
+            || {
+                let fills = check.applied(&block);
+                if let Some(load) = &mut load {
+                    load.advance(&pool, &strategy, &block);
+                }
+                fills
+            },
+            || {
+                strategy.fold(
+                    block.transactions.iter().zip(&block.senders),
+                    || (0usize, 0usize),
+                    |(openings, bytes), (raw, sender)| {
+                        let tx = commonware_evm::rules::TxAaNative::decode_2718(raw).unwrap();
+                        assert_eq!(tx.sender, *sender);
+                        assert_eq!(tx.nonce_key, 0);
+                        assert_eq!(tx.signers.len(), 1);
+                        let proof =
+                            Witness::parse(&tx.signers[0].signature).expect("WOTS+C payment");
+                        assert_eq!(proof.cursor(), tx.nonce);
+                        assert_eq!(tx.value, settings.workload.amount());
+                        (
+                            openings + usize::from(!tx.bootstrap_spec.is_empty()),
+                            bytes + raw.len(),
+                        )
+                    },
+                    |a, b| (a.0 + b.0, a.1 + b.1),
+                )
+            },
+        );
         let count = block.transactions.len();
         total += count;
         assert!(total <= expected);
         info!(index, height, epoch = block.epoch, view = block.view, elapsed_us, time_us,
-            count, total, openings, fills, bytes, bal = block.access_list_bytes,
+            count, total, openings, fills, bytes,
             encoded = block.encoded_bytes, gas = block.header.gas_used,
             hash = %block.hash, state = %block.header.state_root, next = block.voting_commitment.is_some(), "applied");
-        if let Some(load) = &mut load {
-            load.advance(&pool, &strategy, &block);
-        }
     }
     assert!(load.as_ref().is_none_or(Load::drained));
     check.finish(total);

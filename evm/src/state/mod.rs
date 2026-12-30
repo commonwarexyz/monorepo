@@ -8,8 +8,8 @@ use crate::types::{
     AccountKey, AccountRecord, CodeBytes, CodeHashKey, MAX_CODE_SIZE, StateDiff, StorageSlotValue,
     state::{storage_db_key, storage_value_u256},
 };
-use ahash::{AHashMap, AHashSet};
-use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256};
+use ahash::{AHashMap, AHashSet, RandomState};
+use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256, map::IndexMap};
 use commonware_codec::RangeCfg;
 use commonware_cryptography::blake3;
 use commonware_cryptography_blake3::Blake3;
@@ -252,14 +252,16 @@ pub struct GenesisAccount {
     pub storage: BTreeMap<U256, U256>,
 }
 
-/// Commits to the chain ID and initial allocation, independent of the local fee recipient.
+/// Commits to the chain ID, state pricing and initial allocation.
 pub fn compute_genesis_alloc_commitment(
     chain_id: u64,
+    state_gas_per_byte: u16,
     alloc: &BTreeMap<Address, GenesisAccount>,
 ) -> B256 {
     let mut buf = Vec::new();
-    buf.extend_from_slice(b"_COMMONWARE_EVM_GENESIS_ALLOC_V2");
+    buf.extend_from_slice(b"_COMMONWARE_EVM_GENESIS_ALLOC_V3");
     buf.extend_from_slice(&chain_id.to_be_bytes());
+    buf.extend_from_slice(&state_gas_per_byte.to_be_bytes());
     for (&addr, g) in alloc {
         buf.extend_from_slice(addr.as_slice());
         buf.extend_from_slice(&g.nonce.to_be_bytes());
@@ -278,8 +280,7 @@ pub fn compute_genesis_alloc_commitment(
 /// Populates any missing heights in the 256-block `BLOCKHASH` window (`height.saturating_sub(256)..height`)
 /// from the persisted EIP-2935 history ring in `StorageQmdb` in one batched `get_many` call.
 ///
-/// Ensures `BLOCKHASH` resolution is identical across warm and freshly restarted nodes without
-/// triggering untracked BAL misses on cold followers.
+/// This gives freshly restarted validators the same history as live peers.
 pub async fn preload_recent_block_hashes_from_ring<E, S>(
     batches: &EvmUnmerkleized<E, S>,
     height: u64,
@@ -360,9 +361,9 @@ pub fn build_genesis_alloc(
 #[derive(Clone, Debug, Default)]
 pub struct PreloadedDb {
     /// Loaded accounts (`None` = confirmed absent).
-    pub accounts: AHashMap<Address, Option<AccountRecord>>,
+    pub accounts: IndexMap<Address, Option<AccountRecord>, RandomState>,
     /// Loaded storage slots (present key = confirmed loaded).
-    pub storage: AHashMap<(Address, U256), U256>,
+    pub storage: IndexMap<(Address, U256), U256, RandomState>,
     /// Accounts whose entire storage was wiped by an applied diff (so absent slots are known zero).
     pub cleared_storage: AHashSet<Address>,
     /// Loaded bytecodes / PQ key blobs keyed by Keccak-256 hash.
@@ -503,7 +504,7 @@ impl PreloadedDb {
         for slot in &diff.storage {
             if slot.value.is_zero() {
                 if self.complete {
-                    self.storage.remove(&(slot.address, slot.slot));
+                    self.storage.swap_remove(&(slot.address, slot.slot));
                 } else {
                     // Keep the zeroed slot marked as loaded so incomplete (`complete == false`)
                     // snapshots do not misreport subsequent reads of the slot as cache misses.

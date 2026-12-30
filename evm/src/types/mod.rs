@@ -71,9 +71,7 @@ pub struct FinalizedBlock {
     pub voting_commitment: Option<EpochCommitment<blake3::Digest>>,
     /// Canonical bytes of the proposing validator's stable name.
     pub leader: Bytes,
-    /// Size of the committed block access list in bytes.
-    pub access_list_bytes: usize,
-    /// Encoded consensus block size, including the access list and excluding transport framing.
+    /// Encoded consensus block size, excluding transport framing.
     pub encoded_bytes: usize,
     /// Consensus epoch of this block.
     pub epoch: u64,

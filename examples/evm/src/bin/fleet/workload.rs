@@ -126,7 +126,7 @@ impl Workload {
                 address: BOOK,
                 storage_keys,
             }]),
-            gas: 200_000,
+            gas: 240_000,
         }
     }
 }

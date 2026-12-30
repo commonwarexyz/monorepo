@@ -2,6 +2,7 @@
 //! against one executed parent before it can reserve a nonce or displace a bid.
 
 mod admission;
+pub(crate) use admission::decode;
 mod payment;
 
 use self::payment::{Change, PaymentPlan};
@@ -34,6 +35,8 @@ pub const EIP7825_MAX_TX_GAS_LIMIT: u64 = commonware_evm_rules::evm::TX_GAS_CAP;
 pub struct MempoolConfig {
     /// Expected chain ID.
     pub chain_id: u64,
+    /// State creation charge in gas per byte. Zero keeps Osaka pricing.
+    pub state_gas_per_byte: u16,
     /// Maximum total queued transactions across all shards.
     pub max_txs: usize,
     /// Maximum queued transactions per `(sender, nonce_key)`.
@@ -52,6 +55,7 @@ impl Default for MempoolConfig {
     fn default() -> Self {
         Self {
             chain_id: DEFAULT_CHAIN_ID,
+            state_gas_per_byte: 0,
             max_txs: 262_144,
             max_txs_per_sender: 4_096,
             max_bytes: 256 * 1024 * 1024,
@@ -474,9 +478,9 @@ impl Mempool {
         branch: &Branch,
     ) -> Result<B256, MempoolError> {
         let size = tx.raw.len();
-        if size > MAX_TX_BYTES {
+        if size == 0 || size > MAX_TX_BYTES {
             return Err(MempoolError::InvalidEncoding(format!(
-                "transaction exceeds {MAX_TX_BYTES} bytes"
+                "transaction length must be in 1..={MAX_TX_BYTES}"
             )));
         }
         if size > self.config.max_bytes {
@@ -667,7 +671,10 @@ impl Mempool {
         while !lanes.is_empty() {
             lanes.retain_mut(|(_, _, queue)| {
                 let (tx, rest) = queue.split_first().expect("nonempty lane");
-                if tx.gas_limit > gas_left || tx.raw.len() > bytes_left {
+                if tx.gas_limit > gas_left
+                    || tx.raw.len() > bytes_left
+                    || selected.len() == limits.transactions()
+                {
                     return false;
                 }
                 gas_left -= tx.gas_limit;

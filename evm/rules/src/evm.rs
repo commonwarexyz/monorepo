@@ -131,11 +131,8 @@ impl TxHandlerHooks<CwEvmTypes> for CwHooks {
                 }
             }
             entries.sort_by_key(|(hash, _)| *hash);
-            // Do NOT insert newly staged key blobs into `overlay_db_mut().cache.contracts`:
-            // committed `CodeQmdb` lookups must depend strictly on parent block state so sequential
-            // proposers and parallel EIP-7928 BAL followers observe identical `is_new` deposit gas
-            // and key-blob visibility (new keys become active at block N + 1; `BootstrapPq` uses
-            // its own staged key inside the activating tx via the live tstore marker).
+            // Keep new keys out of the shared code cache until the next block.
+            // Only the registering transaction can use a staged key.
             new_key_blobs.extend(entries);
         }
         host.ext_mut().staged_key_blobs.clear();
@@ -204,6 +201,47 @@ pub fn cw_precompiles(
     precompiles
 }
 
+/// Reference price from EIP-8037 in gas per state byte.
+pub const STATE_GAS_PER_BYTE: u16 = 1_530;
+
+/// Price new state through evm2's frame-aware state gas meter. The chain
+/// keeps its Osaka instruction set, total transaction cap and single block
+/// gas budget. EIP-2780 meters recipients and authorizations at execution.
+pub fn version(chain_id: u64, state_gas_per_byte: u16) -> Version {
+    let mut version = Version::new(ACTIVE_SPEC);
+    version.chain_id = chain_id;
+    if state_gas_per_byte == 0 {
+        return version;
+    }
+
+    // The intrinsic part covers fixed work. Runtime charges depend on
+    // whether an account or delegation already exists.
+    version
+        .features
+        .insert(EvmFeatures::EIP8037 | EvmFeatures::EIP2780);
+    version.tx_total_gas_cap = TX_GAS_CAP;
+    let params = &mut version.gas_params;
+    let runtime = &Version::base(SpecId::AMSTERDAM).gas_params;
+    for id in [
+        GasId::TxBaseStipend,
+        GasId::TxCreateAccessCost,
+        GasId::TxValueCost,
+        GasId::TxEip7702PerEmptyAccountCost,
+        GasId::TxEip7702AuthRefund,
+    ] {
+        params[id] = runtime[id];
+    }
+
+    // State sizes follow EIP-8037. Ordinary execution costs remain separate.
+    let price = u32::from(state_gas_per_byte);
+    params[GasId::NewAccountState] = 120 * price;
+    params[GasId::CreateState] = 120 * price;
+    params[GasId::SstoreSetState] = 64 * price;
+    params[GasId::TxEip7702PerAuthState] = 23 * price;
+    params[GasId::CodeDepositState] = price;
+    version
+}
+
 /// Constructs the Osaka EVM with the account manager and chain precompiles.
 pub fn build_evm<'a>(
     chain_id: u64,
@@ -211,8 +249,7 @@ pub fn build_evm<'a>(
     db: impl DynDatabase + 'a,
     extra_precompiles: impl IntoIterator<Item = Precompile<CwEvmTypes>>,
 ) -> Evm<'a, CwEvmTypes> {
-    let mut version = Version::new(ACTIVE_SPEC);
-    version.chain_id = chain_id;
+    let version = version(chain_id, block_env.ext.state_gas_per_byte);
     let config = ExecutionConfig::for_spec_and_version(ACTIVE_SPEC, version);
     Evm::new_with_execution_config_and_ext(
         config,
@@ -246,20 +283,115 @@ pub fn run_eip2935_system_call(
 mod tests {
     use super::*;
     use crate::{
-        EIP2935_HISTORY_BYTECODE,
+        CwBlockEnv, DEFAULT_CHAIN_ID, EIP2935_HISTORY_BYTECODE,
         staking::{
             AdminValidatorPolicy, IValidatorManager as Manager, StakingPolicy as _, Submission,
             ValidatorPeer,
         },
     };
-    use alloy_primitives::keccak256;
+    use alloy_consensus::{TxEip1559, transaction::Recovered};
+    use alloy_primitives::{TxKind, bytes, keccak256};
     use alloy_sol_types::SolCall as _;
     use commonware_cryptography::{Signer as _, ed25519};
     use commonware_utils::ordered::Map;
     use evm2::{
         bytecode::Bytecode,
+        ethereum::TxEnvelope,
         evm::{AccountInfo, InMemoryDB},
     };
+
+    #[test]
+    fn state_pricing_charges_growth_and_rolls_back_reverted_slots() {
+        let owner = Address::repeat_byte(41);
+        let bob = Address::repeat_byte(42);
+        let store = Address::repeat_byte(43);
+        let reverting = Address::repeat_byte(44);
+        for price in [0, 500, STATE_GAS_PER_BYTE] {
+            // Two contracts perform the same write. Only one keeps it.
+            let mut db = InMemoryDB::default();
+            db.insert_account_info(
+                &owner,
+                AccountInfo::default().with_balance(U256::from(10u64.pow(18))),
+            );
+            for (address, code) in [
+                (store, bytes!("60015f5500")),
+                (reverting, bytes!("60015f555f5ffd")),
+            ] {
+                db.insert_account_info(
+                    &address,
+                    AccountInfo::new(
+                        U256::ZERO,
+                        1,
+                        keccak256(&code),
+                        Some(Bytecode::new_legacy(code)),
+                    ),
+                );
+            }
+            let block = BlockEnv::<CwEvmTypes> {
+                ext: CwBlockEnv {
+                    epoch: 0,
+                    state_gas_per_byte: price,
+                },
+                gas_limit: U256::from(30_000_000),
+                ..Default::default()
+            };
+            let mut evm = build_evm(DEFAULT_CHAIN_ID, block, db, []);
+            let mut run = |nonce, to, value, input, gas_limit| {
+                let tx = TxEip1559 {
+                    chain_id: DEFAULT_CHAIN_ID,
+                    nonce,
+                    to,
+                    value,
+                    input,
+                    gas_limit,
+                    max_fee_per_gas: 2_000_000_000,
+                    ..Default::default()
+                };
+                let tx = Recovered::new_unchecked(
+                    CwTxEnvelope::Ethereum(TxEnvelope::Eip1559(tx)),
+                    owner,
+                );
+                evm.transact(&tx).unwrap().commit()
+            };
+
+            // An existing account or slot incurs no second creation charge.
+            let price = u64::from(price);
+            for (nonce, to, value, size) in [
+                (0, bob, U256::ONE, 120),
+                (1, bob, U256::ONE, 0),
+                (2, store, U256::ZERO, 64),
+                (3, store, U256::ZERO, 0),
+            ] {
+                let receipt = run(nonce, TxKind::Call(to), value, Bytes::new(), 1_000_000);
+                assert!(receipt.is_success());
+                assert_eq!(receipt.state_gas_spent(), size * price);
+                assert!(receipt.tx_gas_used() >= BASE_GAS.max(size * price));
+            }
+
+            // Reversion returns the charge. Creation deposits one byte of code.
+            let rollback = run(
+                4,
+                TxKind::Call(reverting),
+                U256::ZERO,
+                Bytes::new(),
+                1_000_000,
+            );
+            assert!(rollback.is_revert());
+            assert_eq!(rollback.state_gas_spent(), 0);
+            let code = run(5, TxKind::Create, U256::ZERO, bytes!("60015ff3"), 1_000_000);
+            assert!(code.is_success());
+            assert_eq!(code.state_gas_spent(), 121 * price);
+
+            // A valid transfer can run out of gas before it creates a recipient.
+            let target = Address::repeat_byte(45);
+            let low = run(6, TxKind::Call(target), U256::ONE, Bytes::new(), BASE_GAS);
+            assert_eq!(low.is_success(), price == 0);
+            assert_eq!(
+                evm.read_account_info(&target).unwrap().is_some(),
+                price == 0
+            );
+        }
+    }
 
     #[test]
     fn eip2935_system_call_persists_parent_hash() {
@@ -318,7 +450,7 @@ mod tests {
         let block = BlockEnv::<CwEvmTypes> {
             number: U256::from(1u64),
             gas_limit: U256::from(30_000_000u64),
-            ext: 0,
+            ext: Default::default(),
             ..BlockEnv::<CwEvmTypes>::default()
         };
         let mut evm = build_evm(13_370, block, db, policy.precompiles());

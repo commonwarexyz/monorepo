@@ -7,12 +7,11 @@
 //! ```
 
 use super::{EvmUnmerkleized, PreloadedDb, StagedState, StateMisses};
-use crate::mempool::PoolTx;
-use alloy_consensus::Transaction as _;
-use alloy_eips::eip2718::Decodable2718 as _;
+use alloy_consensus::{Transaction as _, transaction::Recovered};
 use alloy_primitives::{Address, B256, TxKind, U256};
 use commonware_evm_rules::{
-    ACCOUNT_MANAGER_ADDRESS as MANAGER, AaAuthMode, BootstrapSpec, KeyType, TxAaNative,
+    ACCOUNT_MANAGER_ADDRESS as MANAGER, AaAuthMode, BootstrapSpec, CwTxEnvelope, KeyType,
+    TxAaNative,
     aa::{
         encode_key_blob, key_blob_id, slot_account_meta, slot_active_key_id,
         slot_key_blob_registered, slot_key_escrow, slot_key_id, slot_key_meta, slot_key_selectors,
@@ -20,7 +19,6 @@ use commonware_evm_rules::{
         storage::{active_slot, slot_ethereum_signer},
         wots,
     },
-    tx::TX_AA_NATIVE_TYPE,
 };
 use commonware_glue::stateful::ExecutionError;
 use commonware_parallel::Strategy;
@@ -55,7 +53,7 @@ impl SpendingKey {
 
 enum Signer {
     Ethereum(U256),
-    Registered(u16),
+    Registered { id: U256, meta: U256 },
 }
 
 #[derive(Default)]
@@ -126,8 +124,10 @@ impl Preload {
         }
         for w in &tx.signers {
             let id_slot = slot_key_id(owner, w.key_slot);
-            self.words([slot_key_meta(owner, w.key_slot), id_slot]);
-            self.signers.push((owner, Signer::Registered(w.key_slot)));
+            let meta = slot_key_meta(owner, w.key_slot);
+            self.words([meta, id_slot]);
+            self.signers
+                .push((owner, Signer::Registered { id: id_slot, meta }));
             if wots::Witness::parse(&w.signature).is_ok() {
                 self.payment(SpendingKey {
                     owner,
@@ -147,25 +147,13 @@ impl Preload {
         }
     }
 
-    /// Proposals also read the destination and any declared contract dependencies.
-    pub(crate) fn add(&mut self, tx: &PoolTx) {
-        let native = (tx.raw.first() == Some(&TX_AA_NATIVE_TYPE))
-            .then(|| TxAaNative::decode_2718(&tx.raw).ok())
-            .flatten();
-        self.authorize(tx.sender, native.as_ref(), tx.wots_key_id);
-        let ethereum;
-        let (to, list) = if let Some(aa) = &native {
-            (aa.to, Some(&aa.access_list))
-        } else if let Ok(env) = alloy_consensus::TxEnvelope::decode_2718_exact(&tx.raw) {
-            ethereum = env;
-            (ethereum.kind(), ethereum.access_list())
-        } else {
-            return;
-        };
-        if let TxKind::Call(to) = to {
+    /// Execution also reads the destination and declared contract dependencies.
+    pub(crate) fn add(&mut self, tx: &Recovered<CwTxEnvelope>, hint: Option<B256>) {
+        self.authorize(tx.signer(), tx.inner().as_aa_native(), hint);
+        if let TxKind::Call(to) = tx.inner().kind() {
             self.accounts.push(to);
         }
-        for item in list.into_iter().flat_map(|l| l.iter()) {
+        for item in tx.inner().access_list().into_iter().flat_map(|l| l.iter()) {
             self.accounts.push(item.address);
             self.storage.extend(
                 item.storage_keys
@@ -188,18 +176,27 @@ impl Preload {
         batches: EvmUnmerkleized<E, S>,
         strategy: &impl Strategy,
     ) -> Result<PreloadedDb, ExecutionError> {
-        let mut db = PreloadedDb::default();
-        let staged =
-            StagedState::stage(batches, self.accounts, self.storage, &mut db, strategy).await?;
+        Ok(self
+            .stage(batches, PreloadedDb::default(), strategy)
+            .await?
+            .into_snapshot())
+    }
 
-        // Resolve only references stored in the account manager. A witness
-        // cannot cause a contract's access list to be fetched during admission.
+    pub(crate) async fn stage<E: Context + Spawner, S: Strategy>(
+        self,
+        batches: EvmUnmerkleized<E, S>,
+        snapshot: PreloadedDb,
+        strategy: &impl Strategy,
+    ) -> Result<StagedState<E, S>, ExecutionError> {
+        let staged =
+            StagedState::stage(batches, self.accounts, self.storage, snapshot, strategy).await?;
+        let db = staged.snapshot();
+
+        // The signed envelope names a slot. Only the parent determines its
+        // current key, including after an intervening rotation.
         let mut extra = StateMisses::default();
-        for key in self.spending_keys {
-            if let Some(slots) = key.missing(&db) {
-                extra.storage.extend(slots);
-            }
-        }
+        let heads = strategy.map_collect_vec(self.spending_keys, |key| key.missing(db));
+        extra.storage.extend(heads.into_iter().flatten().flatten());
         for (owner, kind) in self.signers {
             match kind {
                 Signer::Ethereum(reverse) => {
@@ -207,9 +204,9 @@ impl Preload {
                         extra.storage.insert((MANAGER, slot_key_meta(owner, slot)));
                     }
                 }
-                Signer::Registered(slot) => {
-                    let word = db.storage[&(MANAGER, slot_key_id(owner, slot))];
-                    let meta = db.storage[&(MANAGER, slot_key_meta(owner, slot))];
+                Signer::Registered { id, meta } => {
+                    let word = db.storage[&(MANAGER, id)];
+                    let meta = db.storage[&(MANAGER, meta)];
                     let stateful = commonware_evm_rules::aa::KeySlotMeta::decode_word(meta)
                         .is_some_and(|key| key.key_type == KeyType::WotsC);
                     if !word.is_zero() && !stateful {
@@ -219,10 +216,10 @@ impl Preload {
             }
         }
         extra.storage.retain(|key| !db.storage.contains_key(key));
-        if !extra.is_empty() {
-            staged.expand(&mut db, None, extra).await?;
+        if extra.is_empty() {
+            return Ok(staged);
         }
-        Ok(db)
+        staged.expand(extra).await
     }
 
     pub(crate) fn merge(mut self, other: Self) -> Self {

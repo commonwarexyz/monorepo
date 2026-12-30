@@ -1,24 +1,18 @@
 //! `glue::stateful::Application<E>` implementation bridging Simplex + `marshal` with 3-QMDB
-//! authenticated state, `evm2` parallel EIP-7928 BAL execution, multi-epoch committee transitions,
+//! authenticated state, `evm2` parallel execution, multi-epoch committee transitions,
 //! and the bounded non-blocking outbox.
 
 use crate::{
     consensus::{FinalizedHeightTracker, provider::Applied},
-    mempool::{Ancestors, Branch, Mempool, PoolTx},
+    mempool::{Ancestors, Branch, Mempool, decode},
     metrics::EvmMetrics,
     node::{Bootstrap, EvmConfig, Genesis},
     outbox::OutboxSender,
-    parallel::{
-        BalBlockExecution, decode_bal, execute_follower_parallel_bal, execute_proposer_with_bal,
-        extract_bal_preload_keys, probe_eip2935_for_preload, probe_post_block_for_preload,
-        probe_single_tx_for_preload,
-    },
+    parallel::{BlockExecution, InputTx, execute_groups, execute_ordered},
     state::{
         EvmDatabases, EvmMerkleized, EvmReaders, EvmUnmerkleized, GenesisAccount, PreloadedDb,
-        QmdbStateSnapshot, StagedState, StateMisses, compute_genesis_alloc_commitment,
-        merge_genesis_and_diff,
-        preload::{Preload, SpendingKey},
-        preload_recent_block_hashes_from_ring,
+        QmdbStateSnapshot, StagedState, compute_genesis_alloc_commitment, merge_genesis_and_diff,
+        preload::Preload, preload_recent_block_hashes_from_ring,
     },
     types::{
         BlockLimits, EvmBlock, FinalizedBlock, QmdbRoots, StateDiff,
@@ -27,8 +21,7 @@ use crate::{
 };
 use ahash::AHashMap;
 use alloy_consensus::{Transaction as _, transaction::Recovered};
-use alloy_eips::eip2718::Decodable2718 as _;
-use alloy_primitives::{Address, B256, Bloom, Bytes, U256, keccak256};
+use alloy_primitives::{Address, B256, Bloom, Bytes, U256};
 use commonware_codec::{EncodeSize as _, Read};
 use commonware_consensus::{
     Handoff, Heightable as _,
@@ -41,12 +34,10 @@ use commonware_cryptography::{
 };
 use commonware_cryptography_wots_c::consensus::EpochCommitment;
 use commonware_evm_rules::{
-    ACCOUNT_MANAGER_ADDRESS, CanonicalReceipt, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, ExtraData,
-    FeePolicy, PolicyError, StakingPolicy, TxAaNative, VALIDATOR_PRECOMPILE_ADDRESS,
-    aa::probe::ProbeSignatures,
+    ACCOUNT_MANAGER_ADDRESS, CanonicalReceipt, CwBlockEnv, CwEvmTypes, EIP2935_HISTORY_ADDRESS,
+    ExtraData, FeePolicy, PolicyError, StakingPolicy, VALIDATOR_PRECOMPILE_ADDRESS,
     compute_receipts_root, compute_state_root, compute_transactions_root, eip1559_next_base_fee,
     header::{OsakaHeaderInput, build_osaka_header},
-    tx::{TX_AA_NATIVE_TYPE, recover_eth_tx_sender},
 };
 use commonware_glue::stateful::{
     Application, ExecutionError, Finality, Input, Proposed,
@@ -60,19 +51,10 @@ use commonware_utils::{
     channel::{mpsc, oneshot},
     sync::{Mutex, OwnedAsyncMutexGuard},
 };
-use evm2::ethereum::TxEnvelope;
+use evm2::env::BlockEnv;
 use futures::StreamExt as _;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    num::NonZeroU64,
-    sync::Arc,
-    time::UNIX_EPOCH,
-};
+use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc, time::UNIX_EPOCH};
 use tracing::warn;
-
-/// Maximum passes for any one candidate. All candidates share the extra
-/// passes beyond their first, so one block can afford one full dependency chain.
-const MAX_TX_PRELOAD_ROUNDS: usize = 512;
 
 /// Hard safety ceiling preventing timestamp saturation at `u64::MAX`.
 const MAX_VALID_TIMESTAMP: u64 = u64::MAX - 86_400;
@@ -92,6 +74,7 @@ pub(crate) struct ValidatorUpdate<N, Peer> {
 pub struct CachedOutcome {
     parent: blake3::Digest,
     height: u64,
+    senders: Vec<Address>,
     receipts: Vec<CanonicalReceipt>,
     diff: StateDiff,
     committed_nonces: Vec<((Address, u16), u64)>,
@@ -395,70 +378,56 @@ where
         }
     }
 
-    /// Decodes either a standard EIP-2718 Ethereum transaction (`0x00`/`0x01`/`0x02`/`0x04`) or a
-    /// unified Native AA / Post-Quantum transaction (`0x7a`) into `CwTxEnvelope`.
-    fn decode_eth_tx(
+    /// Decode once for staging, conflict detection and execution. Only locally
+    /// checked Ethereum envelopes may reuse a recovered address.
+    fn input(
+        &self,
         raw: &Bytes,
-        sender: Address,
-    ) -> Result<Recovered<CwTxEnvelope>, ExecutionError> {
-        if raw.first().copied() == Some(TX_AA_NATIVE_TYPE) {
-            let aa_tx = TxAaNative::decode_2718(raw)
-                .map_err(|e| ExecutionError::Invalid(format!("0x7a decode failed: {e}")))?;
-            if aa_tx.sender != sender {
-                return Err(ExecutionError::Invalid(
-                    "0x7a tx.sender does not match block sender".into(),
-                ));
-            }
-            return Ok(Recovered::new_unchecked(
-                CwTxEnvelope::AaNative(aa_tx),
-                sender,
-            ));
-        }
-
-        let mut slice = raw.as_ref();
-        let envelope = alloy_consensus::TxEnvelope::decode_2718(&mut slice)
-            .map_err(|e| ExecutionError::Invalid(format!("tx decode failed: {e}")))?;
-        if !slice.is_empty() {
-            return Err(ExecutionError::Invalid("trailing tx bytes".into()));
-        }
-        let evm_tx = match envelope {
-            alloy_consensus::TxEnvelope::Legacy(s) => TxEnvelope::Legacy(s.into_parts().0),
-            alloy_consensus::TxEnvelope::Eip2930(s) => TxEnvelope::Eip2930(s.into_parts().0),
-            alloy_consensus::TxEnvelope::Eip1559(s) => TxEnvelope::Eip1559(s.into_parts().0),
-            alloy_consensus::TxEnvelope::Eip4844(_) => {
-                return Err(ExecutionError::Invalid(
-                    "EIP-4844 blob transactions (type 0x03) are not enabled".into(),
-                ));
-            }
-            alloy_consensus::TxEnvelope::Eip7702(s) => TxEnvelope::Eip7702(s.into_parts().0.into()),
-        };
-        Ok(Recovered::new_unchecked(
-            CwTxEnvelope::Ethereum(evm_tx),
-            sender,
-        ))
+        approved: Option<Address>,
+        hint: Option<B256>,
+    ) -> Result<InputTx, ExecutionError> {
+        let (tx, sender) = decode(raw, self.config.chain_id, approved)
+            .map_err(|err| ExecutionError::Invalid(err.to_string()))?;
+        Ok(InputTx {
+            raw: raw.clone(),
+            tx: Recovered::new_unchecked(tx, sender),
+            hint,
+        })
     }
 
-    /// Derive each transaction's parent reads independently. Only the
-    /// deduplicated keys are passed to the staged QMDB batches.
-    fn collect_preload_keys(
+    /// Derive a common parent snapshot from signed inputs. Wallet hints only
+    /// accelerate the first read. The parent determines every live key.
+    async fn stage_parent(
         &self,
-        txs: &[Arc<PoolTx>],
-        beneficiary: Address,
+        batches: EvmUnmerkleized<E, S>,
         height: u64,
-        spending_keys: &mut Vec<SpendingKey>,
-    ) -> (Vec<Address>, Vec<(Address, U256)>) {
-        // Compute slot hashes and decode access lists on the worker pool.
+        parent_eth_hash: B256,
+        txs: &[InputTx],
+        beneficiary: Address,
+    ) -> Result<StagedState<E, S>, ExecutionError> {
+        let mut block_hashes = self.recent_hashes_map();
+        block_hashes.insert(height - 1, parent_eth_hash);
+        preload_recent_block_hashes_from_ring(&batches, height, &mut block_hashes).await?;
+
+        // The first commit includes the allocation. A complete genesis view
+        // has no staged slots and no parent records to fetch.
+        if height == 1 && !self.genesis.alloc.is_empty() {
+            let db = PreloadedDb::from_genesis_alloc(&self.genesis.alloc, block_hashes);
+            return StagedState::stage(batches, Vec::new(), Vec::new(), db, &self.strategy).await;
+        }
+
+        // Derive declared accesses and wallet state in parallel.
         let mut keys = self.strategy.fold(
             txs,
             Preload::default,
-            |mut keys, tx| {
-                keys.add(tx);
+            |mut keys, input| {
+                keys.add(&input.tx, input.hint);
                 keys
             },
             Preload::merge,
         );
 
-        // System calls and fee settlement also use the parent snapshot.
+        // System calls and fee settlement use the same parent.
         keys.accounts.extend([
             EIP2935_HISTORY_ADDRESS,
             VALIDATOR_PRECOMPILE_ADDRESS,
@@ -469,419 +438,118 @@ where
         keys.accounts
             .extend(self.fee_policy.tip_recipient(beneficiary));
         keys.accounts.extend(self.staking.system_accounts());
-
-        // Sort before deduplication so the assigned slots are independent of worker order.
         keys.dedup(&self.strategy);
-        *spending_keys = keys.spending_keys;
-        (keys.accounts, keys.storage)
-    }
-
-    // A relayer may supply an Ethereum sender for local admission. Every
-    // producer and follower must bind that sender to the original envelope.
-    fn verify_ethereum_sender(
-        raw: &[u8],
-        claimed: Address,
-        chain_id: u64,
-    ) -> Result<(), ExecutionError> {
-        let mut slice = raw;
-        let envelope = alloy_consensus::TxEnvelope::decode_2718(&mut slice)
-            .map_err(|e| ExecutionError::Invalid(format!("tx decode failed: {e}")))?;
-        if !slice.is_empty() {
-            return Err(ExecutionError::Invalid("trailing tx bytes".into()));
-        }
-        if matches!(envelope, alloy_consensus::TxEnvelope::Eip4844(_)) {
-            return Err(ExecutionError::Invalid(
-                "EIP-4844 blob transactions (type 0x03) are not enabled".into(),
-            ));
-        }
-        if envelope.chain_id() != Some(chain_id) {
-            return Err(ExecutionError::Invalid(format!(
-                "chain_id mismatch: expected Some({chain_id}), got {:?}",
-                envelope.chain_id()
-            )));
-        }
-        let recovered = recover_eth_tx_sender(&envelope)
-            .map_err(|e| ExecutionError::Invalid(format!("signature recovery failed: {e}")))?;
-        if recovered != claimed {
-            return Err(ExecutionError::Invalid(format!(
-                "sender mismatch: claimed {claimed}, recovered {recovered}"
-            )));
-        }
-        Ok(())
-    }
-
-    /// Recover the standard senders independently of replay. The AA handler
-    /// checks its explicit sender and authorizes it against live account state.
-    fn verify_block_senders(
-        strategy: &S,
-        chain_id: u64,
-        pairs: &[(Bytes, Address)],
-    ) -> Result<(), ExecutionError> {
-        let standard = pairs
-            .iter()
-            .filter(|(raw, _)| raw.first() != Some(&TX_AA_NATIVE_TYPE));
-        strategy.try_map_collect_vec(standard, |(raw, claimed)| {
-            Self::verify_ethereum_sender(raw, *claimed, chain_id)
-        })?;
-        Ok(())
-    }
-
-    /// Bind the EVM snapshot and staged writes to one parent batch.
-    async fn stage_parent(
-        &self,
-        batches: EvmUnmerkleized<E, S>,
-        height: u64,
-        parent_eth_hash: B256,
-        keys: impl FnOnce() -> (Vec<Address>, Vec<(Address, U256)>),
-    ) -> Result<(StagedState<E, S>, PreloadedDb), ExecutionError> {
-        let mut block_hashes = self.recent_hashes_map();
-        if let Some(parent) = height.checked_sub(1) {
-            block_hashes.insert(parent, parent_eth_hash);
-        }
-        preload_recent_block_hashes_from_ring(&batches, height, &mut block_hashes).await?;
-
-        // The allocation is committed with block one. There is no parent QMDB
-        // state to look up for that block.
-        let (mut db, (accounts, storage)) = if height == 1 && !self.genesis.alloc.is_empty() {
-            (
-                PreloadedDb::from_genesis_alloc(&self.genesis.alloc, block_hashes),
-                Default::default(),
-            )
-        } else {
-            (
-                PreloadedDb {
-                    block_hashes,
-                    ..PreloadedDb::default()
-                },
-                keys(),
-            )
+        let db = PreloadedDb {
+            block_hashes,
+            ..Default::default()
         };
-        let staged =
-            StagedState::stage(batches, accounts, storage, &mut db, &self.strategy).await?;
-        Ok((staged, db))
+        keys.stage(batches, db, &self.strategy).await
     }
 
-    /// Accept an independent parallel pass directly. For dynamic dependencies
-    /// discover missing state one transaction at a time before ordered execution.
+    /// A proposal may omit an invalid candidate. Replay must execute every
+    /// signed envelope at its original position or reject the whole block.
     #[allow(clippy::too_many_arguments)]
-    async fn execute_proposer_with_preload(
+    async fn execute(
         &self,
         env: &E,
         batches: EvmUnmerkleized<E, S>,
         height: u64,
         parent_eth_hash: B256,
         timestamp: u64,
-        gas_limit: u64,
         base_fee: u64,
         beneficiary: Address,
         epoch: u64,
-        txs: &[Arc<PoolTx>],
-    ) -> Result<(BalBlockExecution, StagedState<E, S>), ExecutionError> {
-        let mut spending_keys = Vec::new();
-        let (mut staged, mut parent_db) = self
-            .stage_parent(batches, height, parent_eth_hash, || {
-                self.collect_preload_keys(txs, beneficiary, height, &mut spending_keys)
-            })
+        txs: Vec<InputTx>,
+        proposing: bool,
+    ) -> Result<(BlockExecution, StagedState<E, S>), ExecutionError> {
+        let mut staged = self
+            .stage_parent(batches, height, parent_eth_hash, &txs, beneficiary)
             .await?;
-
-        // Resolve missing or stale hints together against the proposal parent.
-        if !spending_keys.is_empty() {
-            let heads = self
-                .strategy
-                .map_collect_vec(spending_keys, |key| key.missing(&parent_db));
-            let missing = StateMisses {
-                storage: heads
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter(|key| !parent_db.storage.contains_key(key))
-                    .collect(),
-                ..Default::default()
-            };
-            if !missing.is_empty() {
-                staged = staged.expand(&mut parent_db, None, missing).await?;
-            }
-        }
-
-        // A missing read or a conflict discards the entire speculative pass.
-        // No candidate is evicted until the ordered pass sees the complete state.
         let chain_id = self.config.chain_id;
+        let gas_limit = self.config.block_gas_limit;
+        let ext = CwBlockEnv {
+            epoch,
+            state_gas_per_byte: self.config.state_gas_per_byte,
+        };
         let fee_policy = self.fee_policy;
         let staking = self.staking.clone();
         let strategy = self.strategy.clone();
-        let db = Arc::new(parent_db);
-        let snapshot = Arc::clone(&db);
-        let candidates = txs
-            .iter()
-            .map(|tx| (tx.raw.clone(), tx.sender))
-            .collect::<Vec<_>>();
-        let result = env
-            .child("parallel_proposal")
+
+        // Bound speculative work even for a malicious block. Ethereum permits
+        // later transactions to reuse unspent gas, so check those blocks in order.
+        let reserved = txs.iter().try_fold(gas_limit, |left, input| {
+            left.checked_sub(input.tx.inner().gas_limit())
+        });
+        let txs = if reserved.is_some() {
+            let snapshot = Arc::clone(staged.snapshot());
+            let (result, txs) = env
+                .child("parallel_execution")
+                .shared(true)
+                .spawn(move |_| async move {
+                    let result = execute_groups(
+                        chain_id,
+                        &staking,
+                        fee_policy,
+                        &strategy,
+                        snapshot,
+                        height,
+                        parent_eth_hash,
+                        timestamp,
+                        gas_limit,
+                        base_fee,
+                        beneficiary,
+                        ext,
+                        &txs,
+                    );
+                    (result, txs)
+                })
+                .await
+                .map_err(|_| ExecutionError::Closed)?;
+            match result {
+                Ok(output) => return Ok((output, staged)),
+                Err(ExecutionError::Invalid(_)) => {}
+                Err(error) => return Err(error),
+            }
+
+            // Batch all misses observed in the discarded pass. Only the
+            // ordered execution can establish the remaining dynamic reads.
+            let misses = staged.snapshot().take_misses();
+            if !misses.is_empty() {
+                staged = staged.expand(misses).await?;
+            }
+            txs
+        } else {
+            txs
+        };
+
+        // Pause on a dynamic lookup and resume at the same EVM instruction.
+        let block_env = BlockEnv::<CwEvmTypes> {
+            number: U256::from(height),
+            timestamp: U256::from(timestamp),
+            gas_limit: U256::from(gas_limit),
+            basefee: U256::from(base_fee),
+            beneficiary,
+            ext,
+            ..Default::default()
+        };
+        let staking = self.staking.clone();
+        env.child("ordered_execution")
             .shared(true)
             .spawn(move |_| async move {
-                crate::parallel::bal::execute_parallel(
+                execute_ordered(
                     chain_id,
                     &staking,
                     fee_policy,
-                    &strategy,
-                    snapshot,
-                    height,
+                    staged,
+                    block_env,
                     parent_eth_hash,
-                    timestamp,
-                    gas_limit,
-                    base_fee,
-                    beneficiary,
-                    epoch,
-                    &candidates,
-                    None,
-                    Self::decode_eth_tx,
+                    txs,
+                    proposing,
                 )
+                .await
             })
             .await
-            .map_err(|_| ExecutionError::Closed)?;
-        match result {
-            Ok(output) => return Ok((output, staged)),
-            Err(ExecutionError::Invalid(_)) => {}
-            Err(error) => return Err(error),
-        }
-
-        // Advance a private copy as each candidate's dependency chain converges.
-        let mut parent_db = Arc::into_inner(db).expect("proposal workers have joined");
-        let misses = parent_db.take_misses();
-        if !misses.is_empty() {
-            staged = staged.expand(&mut parent_db, None, misses).await?;
-        }
-        let mut working_db = parent_db.clone_isolated();
-        if height > 0 {
-            for _ in 0..8 {
-                let _ = working_db.take_misses();
-                let maybe_diff = probe_eip2935_for_preload(
-                    self.config.chain_id,
-                    &self.staking,
-                    &working_db,
-                    height,
-                    parent_eth_hash,
-                    timestamp,
-                    gas_limit,
-                    base_fee,
-                    beneficiary,
-                    epoch,
-                );
-                let misses = working_db.take_misses();
-                if misses.is_empty() {
-                    if let Some(d) = maybe_diff {
-                        working_db.apply_diff(&d);
-                    }
-                    break;
-                }
-                staged = staged
-                    .expand(&mut parent_db, Some(&mut working_db), misses)
-                    .await?;
-            }
-        }
-
-        // Each candidate gets one pass. Only unresolved reads spend the
-        // shared retry budget. Deferred candidates keep their place in the pool.
-        let mut ready_txs = Vec::with_capacity(txs.len());
-        let mut preload_evicted = Vec::new();
-        let mut retries = MAX_TX_PRELOAD_ROUNDS - 1;
-        'candidates: for tx in txs {
-            let Ok(recovered) = Self::decode_eth_tx(&tx.raw, tx.sender) else {
-                preload_evicted.push(tx.hash);
-                continue;
-            };
-
-            // Keep verified signatures only for the lifetime of this candidate.
-            let mut signatures = ProbeSignatures::default();
-            for round in 1..=MAX_TX_PRELOAD_ROUNDS {
-                let _ = working_db.take_misses();
-                let diff = probe_single_tx_for_preload(
-                    self.config.chain_id,
-                    &self.staking,
-                    &working_db,
-                    height,
-                    timestamp,
-                    gas_limit,
-                    base_fee,
-                    beneficiary,
-                    epoch,
-                    &recovered,
-                    &mut signatures,
-                );
-                let misses = working_db.take_misses();
-                if misses.is_empty() {
-                    if let Some(diff) = diff {
-                        working_db.apply_diff(&diff);
-                    }
-                    ready_txs.push((tx.raw.clone(), tx.sender));
-                    break;
-                }
-
-                // Only reaching the individual limit disqualifies this candidate.
-                if round == MAX_TX_PRELOAD_ROUNDS {
-                    warn!(tx_hash = %tx.hash, "transaction exceeded preload limit");
-                    preload_evicted.push(tx.hash);
-                    break;
-                }
-                if retries == 0 {
-                    break 'candidates;
-                }
-                retries -= 1;
-                staged = staged
-                    .expand(&mut parent_db, Some(&mut working_db), misses)
-                    .await?;
-            }
-        }
-
-        // The staking hook sees the final included prefix, followed by the tip credit.
-        for _ in 0..MAX_TX_PRELOAD_ROUNDS {
-            let _ = working_db.take_misses();
-            probe_post_block_for_preload(
-                self.config.chain_id,
-                &self.staking,
-                self.fee_policy,
-                &working_db,
-                height,
-                timestamp,
-                gas_limit,
-                base_fee,
-                beneficiary,
-                epoch,
-            );
-            let misses = working_db.take_misses();
-            if misses.is_empty() {
-                break;
-            }
-            staged = staged
-                .expand(&mut parent_db, Some(&mut working_db), misses)
-                .await?;
-        }
-
-        // Build the canonical access list from the original parent.
-        let staking = self.staking.clone();
-        let mut output = env
-            .child("propose_exec")
-            .shared(true)
-            .spawn(move |_| async move {
-                execute_proposer_with_bal(
-                    chain_id,
-                    &staking,
-                    fee_policy,
-                    &parent_db,
-                    height,
-                    parent_eth_hash,
-                    timestamp,
-                    gas_limit,
-                    base_fee,
-                    beneficiary,
-                    epoch,
-                    &ready_txs,
-                    true,
-                    Self::decode_eth_tx,
-                )
-            })
-            .await
-            .map_err(|_| ExecutionError::Closed)??;
-        output.rejected_hashes.extend(preload_evicted);
-        Ok((output, staged))
-    }
-
-    /// Replay against the declared block access list. An undeclared read
-    /// invalidates the block instead of expanding the snapshot.
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_follower_with_bal(
-        &self,
-        env: &E,
-        batches: EvmUnmerkleized<E, S>,
-        height: u64,
-        parent_eth_hash: B256,
-        timestamp: u64,
-        gas_limit: u64,
-        base_fee: u64,
-        beneficiary: Address,
-        epoch: u64,
-        txs: Vec<(Bytes, Address)>,
-        bal_bytes: Bytes,
-        bal_hash: B256,
-    ) -> Result<(BalBlockExecution, StagedState<E, S>), ExecutionError> {
-        let block_bal = decode_bal(&bal_bytes)?;
-        let (staged, mut db) = self
-            .stage_parent(batches, height, parent_eth_hash, || {
-                let (mut addrs, mut slots) = extract_bal_preload_keys(&block_bal);
-                addrs.push(EIP2935_HISTORY_ADDRESS);
-                addrs.sort_unstable();
-                addrs.dedup();
-                slots.sort_unstable();
-                slots.dedup();
-
-                (addrs, slots)
-            })
-            .await?;
-
-        // Key blobs live in the immutable code database. Manager storage and
-        // transaction inputs supply the candidate hashes for the whole block.
-        if !db.complete {
-            let mut key_blob_hashes: BTreeSet<B256> = BTreeSet::new();
-            for (&(addr, _), &val) in &db.storage {
-                if addr == ACCOUNT_MANAGER_ADDRESS && !val.is_zero() {
-                    let h = B256::from(val.to_be_bytes::<32>());
-                    if !db.codes.contains_key(&h) {
-                        key_blob_hashes.insert(h);
-                    }
-                }
-            }
-            for (raw, sender) in &txs {
-                if let Ok(recovered) = Self::decode_eth_tx(raw, *sender) {
-                    for h in commonware_evm_rules::extract_tx_key_blob_hashes(recovered.inner()) {
-                        if !db.codes.contains_key(&h) {
-                            key_blob_hashes.insert(h);
-                        }
-                    }
-                }
-            }
-            staged.load_code(key_blob_hashes, &mut db, None).await?;
-        }
-
-        let chain_id = self.config.chain_id;
-        let staking = self.staking.clone();
-        let fee_policy = self.fee_policy;
-        let strategy = self.strategy.clone();
-        let output = env
-            .child("follow_exec")
-            .shared(true)
-            .spawn(move |_| async move {
-                // Neither branch publishes results. Reject a bad signature even
-                // if replay produces exactly the proposed access list.
-                let (signatures, execution) = strategy.join(
-                    || Self::verify_block_senders(&strategy, chain_id, &txs),
-                    || {
-                        execute_follower_parallel_bal(
-                            chain_id,
-                            &staking,
-                            fee_policy,
-                            &strategy,
-                            Arc::new(db),
-                            height,
-                            parent_eth_hash,
-                            timestamp,
-                            gas_limit,
-                            base_fee,
-                            beneficiary,
-                            epoch,
-                            &txs,
-                            &block_bal,
-                            bal_bytes,
-                            bal_hash,
-                            Self::decode_eth_tx,
-                        )
-                    },
-                );
-                signatures?;
-                execution
-            })
-            .await
-            .map_err(|_| ExecutionError::Closed)??;
-        Ok((output, staged))
+            .map_err(|_| ExecutionError::Closed)?
     }
 }
 
@@ -913,8 +581,11 @@ where
     async fn genesis(&mut self) -> Self::Block {
         let (acc_target, stor_target, code_target) =
             <EvmDatabases<E, S> as DatabaseSet<E>>::initial_sync_targets();
-        let genesis_alloc_root =
-            compute_genesis_alloc_commitment(self.config.chain_id, &self.genesis.alloc);
+        let genesis_alloc_root = compute_genesis_alloc_commitment(
+            self.config.chain_id,
+            self.config.state_gas_per_byte,
+            &self.genesis.alloc,
+        );
         let state_root = compute_state_root(
             genesis_alloc_root,
             B256::from_slice(stor_target.root.as_ref()),
@@ -935,7 +606,6 @@ where
             timestamp: self.config.genesis_timestamp,
             base_fee_per_gas: self.config.min_base_fee,
             extra_data: ExtraData::new(0, 0),
-            block_access_list_hash: None,
         });
         let eth_hash = header.hash_slow();
         self.record_eth_hash(0, eth_hash);
@@ -961,8 +631,6 @@ where
             voting_commitment: self.voting_commitments.first().copied(),
             header,
             transactions: Vec::new(),
-            senders: Vec::new(),
-            bal_bytes: Bytes::new(),
             accounts_root: acc_target.root,
             storage_root: stor_target.root,
             accounts_target: acc_target,
@@ -1030,38 +698,32 @@ where
         // Select against the same gas budget used by execution and block decoding.
         let limits = BlockLimits::new(self.config.block_gas_limit)
             .map_err(|err| ExecutionError::Invalid(err.to_string()))?;
-        let mut candidates =
-            self.mempool
-                .select_after(&self.strategy, &ancestors, limits, base_fee);
+        let candidates = self
+            .mempool
+            .select_after(&self.strategy, &ancestors, limits, base_fee);
 
-        // Check only the senders whose recovery was delegated at admission.
-        // As with failed AA witnesses, retire them when this proposal finalizes.
-        let relayed = candidates.iter().filter(|tx| tx.relayed_sender);
-        let rejected: BTreeSet<_> = self
-            .strategy
-            .map_collect_vec(relayed, |tx| {
-                Self::verify_ethereum_sender(&tx.raw, tx.sender, self.config.chain_id)
-                    .is_err()
-                    .then_some(tx.hash)
-            })
-            .into_iter()
-            .flatten()
-            .collect();
-        if !rejected.is_empty() {
-            candidates.retain(|tx| !rejected.contains(&tx.hash));
-        }
+        // A relay verdict is local to admission. Recover its Ethereum signer
+        // before proposing and retire misattributed entries on finalization.
+        let (inputs, rejected) = self.strategy.map_partition_collect_vec(candidates, |tx| {
+            let approved = (!tx.relayed_sender).then_some(tx.sender);
+            let input = self
+                .input(&tx.raw, approved, tx.wots_key_id)
+                .ok()
+                .filter(|input| input.tx.signer() == tx.sender);
+            (tx.hash, input)
+        });
         let (mut output, staged) = self
-            .execute_proposer_with_preload(
+            .execute(
                 &env,
                 batches,
                 height,
                 parent_eth_hash,
                 timestamp,
-                self.config.block_gas_limit,
                 base_fee,
                 self.config.beneficiary,
                 epoch,
-                &candidates,
+                inputs,
+                true,
             )
             .await?;
         output.rejected_hashes.extend(rejected);
@@ -1073,14 +735,8 @@ where
         };
         let included_senders = output.included_senders;
         let gas_used = output.gas_used;
-        let bal_bytes = output.bal_bytes;
-        let bal_hash = output.bal_hash;
         let committed_nonces = output.committed_nonces;
-        if !limits.fits(&output.included_raws, &bal_bytes) {
-            return Err(ExecutionError::Invalid(
-                "proposed block exceeds wire codec tx/BAL size bounds".into(),
-            ));
-        }
+        debug_assert!(limits.fits(&output.included_raws));
 
         // Commit exactly the included transaction list, after any candidate rejections.
         let tries = BlockTries::start(&self.strategy, output.included_raws, output.receipts);
@@ -1117,7 +773,6 @@ where
             timestamp,
             base_fee_per_gas: base_fee,
             extra_data: ExtraData::new(epoch, view),
-            block_access_list_hash: Some(bal_hash),
         });
 
         let block = EvmBlock {
@@ -1126,8 +781,6 @@ where
             voting_commitment: self.voting_commitment(height),
             header,
             transactions,
-            senders: included_senders,
-            bal_bytes,
             accounts_root,
             storage_root,
             accounts_target,
@@ -1144,6 +797,7 @@ where
             CachedOutcome {
                 parent: parent_digest,
                 height,
+                senders: included_senders,
                 receipts,
                 diff,
                 committed_nonces,
@@ -1217,15 +871,11 @@ where
         }
         let limits = BlockLimits::new(self.config.block_gas_limit)
             .map_err(|err| ExecutionError::Invalid(err.to_string()))?;
-        if !limits.fits(&block.transactions, &block.bal_bytes) {
+        if !limits.fits(&block.transactions) {
             return Err(ExecutionError::Invalid(
                 "block exceeds gas-derived wire limits".into(),
             ));
         }
-        if block.transactions.len() != block.senders.len() {
-            return Err(ExecutionError::Invalid("tx/sender length mismatch".into()));
-        }
-
         let expected_base_fee = eip1559_next_base_fee(&parent.header, self.config.min_base_fee);
         if block.header.base_fee_per_gas != Some(expected_base_fee) {
             return Err(ExecutionError::Invalid("base_fee_per_gas mismatch".into()));
@@ -1240,45 +890,25 @@ where
             ));
         }
 
-        // Reject BAL-less blocks unconditionally!
-        let Some(expected_bal_hash) = block.header.block_access_list_hash else {
-            return Err(ExecutionError::Invalid(
-                "missing header.block_access_list_hash".into(),
-            ));
-        };
-        if block.bal_bytes.is_empty() {
-            return Err(ExecutionError::Invalid("missing EIP-7928 bal_bytes".into()));
-        }
-        if keccak256(&block.bal_bytes) != expected_bal_hash {
-            return Err(ExecutionError::Invalid(
-                "block_access_list_hash does not match bal_bytes".into(),
-            ));
-        }
-
-        let tx_pairs: Vec<(Bytes, Address)> = block
-            .transactions
-            .iter()
-            .cloned()
-            .zip(block.senders.iter().copied())
-            .collect();
-
+        // Recover signed senders locally. Native authorization always runs
+        // against this block's parent and the preceding writes in its group.
+        let inputs = self
+            .strategy
+            .try_map_collect_vec(&block.transactions, |raw| self.input(raw, None, None))?;
         let (output, staged) = self
-            .execute_follower_with_bal(
+            .execute(
                 &env,
                 batches,
                 block.number(),
                 block.header.parent_hash,
                 block.header.timestamp,
-                block.header.gas_limit,
                 expected_base_fee,
                 block.header.beneficiary,
                 extra.epoch,
-                tx_pairs,
-                block.bal_bytes.clone(),
-                expected_bal_hash,
+                inputs,
+                false,
             )
             .await?;
-
         let gas_used = output.gas_used;
         let committed_nonces = output.committed_nonces;
         let diff = if block.number() == 1 && !self.genesis.alloc.is_empty() {
@@ -1325,7 +955,6 @@ where
             timestamp: block.header.timestamp,
             base_fee_per_gas: expected_base_fee,
             extra_data: extra,
-            block_access_list_hash: Some(expected_bal_hash),
         });
         if rebuilt_header != block.header {
             return Err(ExecutionError::Invalid(
@@ -1346,6 +975,7 @@ where
             CachedOutcome {
                 parent: block.parent,
                 height: expected_height,
+                senders: output.included_senders,
                 receipts,
                 diff,
                 committed_nonces,
@@ -1459,7 +1089,7 @@ where
                     header: block.header.clone(),
                     hash: eth_hash,
                     transactions: block.transactions.clone(),
-                    senders: block.senders.clone(),
+                    senders: outcome.senders,
                     receipts: outcome.receipts,
                     diff: outcome.diff,
                     qmdb_roots: QmdbRoots {
@@ -1471,7 +1101,6 @@ where
                     },
                     voting_commitment: block.voting_commitment,
                     leader: Bytes::copy_from_slice(block.context.leader.as_ref()),
-                    access_list_bytes: block.bal_bytes.len(),
                     encoded_bytes: block.encode_size(),
                     epoch: extra.epoch,
                     view: extra.view,

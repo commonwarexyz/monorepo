@@ -165,6 +165,33 @@ where
         self.channels.register(channel, rate, context)
     }
 
+    /// Register a channel with a smaller payload or queue limit.
+    ///
+    /// All peers must agree on `max_size`. A larger payload disconnects the
+    /// sender. The local mailbox holds the smaller of `max_messages` and the
+    /// capacity derived by [Self::register]. Its receiver reports that capacity
+    /// to multiplexers. Queue limits do not change the per-peer rate.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `max_size` exceeds the network limit or registration fails
+    /// for a reason listed in [Self::register].
+    #[commonware_macros::stability(ALPHA)]
+    pub fn register_bounded(
+        &mut self,
+        channel: Channel,
+        rate: Quota,
+        max_size: u32,
+        max_messages: std::num::NonZeroUsize,
+    ) -> (channels::Sender<U::Name, E>, channels::Receiver<U::Name>) {
+        let context = self
+            .context
+            .child("channel")
+            .with_attribute("index", channel);
+        self.channels
+            .register_bounded(channel, rate, context, max_size, max_messages)
+    }
+
     /// Starts the network.
     ///
     /// After the network is started, it is not possible to add more channels.

@@ -126,8 +126,12 @@ including orders that rest. The `fills` field counts orders with a nonzero fill.
 
 The defaults target about 8 MB per block after the wallets open. Use
 `--block-gas-limit` to adjust the budget. The `applied` event reports
-raw transaction bytes in `bytes`, access-list bytes in `bal` and the full
-consensus block size before erasure coding in `encoded`.
+raw transaction bytes in `bytes` and the full consensus block size before
+erasure coding in `encoded`.
+
+The node and fleet generator both accept `--state-gas-per-byte`. The
+default is 1,530. Use zero for Osaka pricing. The
+[state schedule](../../evm/README.md#pricing-new-state) is fixed at genesis.
 
 Only the leader submits transactions, using the state after each finalized
 block to authenticate the next request from each wallet. Earlier steps pay

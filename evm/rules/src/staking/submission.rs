@@ -181,7 +181,7 @@ mod tests {
             assert!(Submission::new(host, 443).is_err(), "{host}");
         }
 
-        // Forged intermediate block access list words must fail before slicing.
+        // Reject out-of-range lengths before slicing the stored name.
         for len in [0, 254, 255] {
             let mut header = [0xff; 32];
             header[2] = len;

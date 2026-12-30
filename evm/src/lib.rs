@@ -18,7 +18,7 @@ commonware_macros::stability_scope!(ALPHA {
 
     pub use commonware_evm_rules as rules;
     pub use consensus::{
-        Ed25519Preset, FnDsa512Preset, MlDsa65Preset, OrchestratorConfig, PeerUpdates, PqTransportPair,
+        Ed25519Preset, FnDsa512Preset, MlDsa65Preset, NetworkLimits, OrchestratorConfig, PeerUpdates, PqTransportPair,
         Routes, SchemeBuilder, ValidatorNetwork, WotsCPreset, channels, lookup_peers,
         max_p2p_message_size,
     };

@@ -51,6 +51,9 @@ pub struct Generate {
     /// Block gas budget. The workload defaults target an 8 MB encoded block.
     #[arg(long)]
     block_gas_limit: Option<u64>,
+    /// Gas per new state byte. Use zero for Osaka pricing.
+    #[arg(long, default_value_t = commonware_evm::rules::evm::STATE_GAS_PER_BYTE)]
+    state_gas_per_byte: u16,
     #[arg(long, default_value_t = 10)]
     workers: usize,
     /// Page cache shared by state and consensus journals on each validator, in MiB.
@@ -82,6 +85,7 @@ pub struct Settings {
     pub workload: Workload,
     pub rounds: usize,
     pub block_gas_limit: u64,
+    pub state_gas_per_byte: u16,
     pub workers: usize,
     pub page_cache_mib: NonZeroU16,
 }
@@ -130,8 +134,8 @@ pub fn wallet(seed: &Secret<[u8; 32]>, index: usize) -> Wallet {
 impl Generate {
     pub fn write(self) {
         let (wallets, block_gas_limit) = match self.workload {
-            Workload::Transfer => (100_000, 1_863_000_000),
-            Workload::Clob => (50_000, 1_800_000_000),
+            Workload::Transfer => (100_000, 3_112_425_000),
+            Workload::Clob => (50_000, 3_047_520_000),
         };
         let wallets = self.wallets.unwrap_or(wallets);
         let block_gas_limit = self.block_gas_limit.unwrap_or(block_gas_limit);
@@ -192,6 +196,7 @@ impl Generate {
                 workload: self.workload,
                 rounds: self.rounds,
                 block_gas_limit,
+                state_gas_per_byte: self.state_gas_per_byte,
                 workers: self.workers,
                 page_cache_mib: self.page_cache_mib,
             };

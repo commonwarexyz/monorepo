@@ -55,9 +55,17 @@ struct History {
 }
 
 impl History {
+    const BASE: u64 = 0x2000;
+    const WIDTH: u64 = MAX_VALIDATORS as u64 + 2;
+
+    fn contains(slot: U256) -> bool {
+        let end = Self::BASE + PEER_HISTORY as u64 * Self::WIDTH;
+        (U256::from(Self::BASE)..U256::from(end)).contains(&slot)
+    }
+
     const fn for_epoch(epoch: u64) -> Self {
         let index = epoch % PEER_HISTORY as u64;
-        let base = 0x2000 + index * (MAX_VALIDATORS as u64 + 2);
+        let base = Self::BASE + index * Self::WIDTH;
         Self {
             tag: member_id_slot(base, 0),
             count: member_id_slot(base, 1),

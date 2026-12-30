@@ -9,10 +9,10 @@ use clap::Parser;
 use commonware_cryptography::{Secret, Signer as _};
 use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey};
 use commonware_evm::{
-    ChannelSink, EvmConfig, EvmNode, FinalizedBlock, FnDsa512Preset, GenesisAccount,
+    ChannelSink, EvmConfig, EvmNode, FinalizedBlock, FnDsa512Preset, GenesisAccount, NetworkLimits,
     OrchestratorConfig, OutboxEvent, ValidatorNetwork,
     consensus::start_validator,
-    lookup_peers, max_p2p_message_size,
+    lookup_peers,
     rules::{
         AaAuthMode, AdminValidatorPolicy, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, PEER_HISTORY,
         TxAaNative, ValidatorPeer, aa::wots::wallet::Wallet,
@@ -46,6 +46,9 @@ struct Args {
     seed: u64,
     #[arg(long, default_value_t = DEFAULT_CHAIN_ID)]
     chain_id: u64,
+    /// Gas per new state byte. Use zero for Osaka pricing.
+    #[arg(long, default_value_t = commonware_evm::rules::evm::STATE_GAS_PER_BYTE)]
+    state_gas_per_byte: u16,
     /// Loopback port for authenticated validator traffic.
     #[arg(long, default_value_t = NZU16!(8228))]
     port: NonZeroU16,
@@ -98,6 +101,7 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
     let wallet = Wallet::native(&Secret::new(rand::random()), args.chain_id);
     let config = EvmConfig {
         chain_id: args.chain_id,
+        state_gas_per_byte: args.state_gas_per_byte,
         genesis_alloc: [(
             wallet.address(),
             GenesisAccount {
@@ -142,19 +146,25 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
     // Use authenticated lookup even on loopback. This committee has no remote peers.
     let (transport, entry) =
         preset.p2p_transport(Duration::from_secs(30), Duration::from_secs(60), Sequential);
+    let sizes = NetworkLimits::new::<FnDsa512Preset>(1, built.limits)?;
     let mut p2p = lookup::Config::local(
         transport,
         P2P_NAMESPACE,
         listen,
         NZUsize!(1),
-        max_p2p_message_size::<FnDsa512Preset>(1, built.limits)?,
+        sizes.max_message_size(),
         NZUsize!(1024),
     );
     p2p.tracked_peer_sets = NZUsize!(PEER_HISTORY);
     let (mut network, oracle) = lookup::Network::new(context.child("peers"), p2p);
-    let quota = Quota::per_second(NZU32!(100_000));
+    let quota = Quota::per_second(NZU32!(100_000)).allow_burst(NZU32!(128));
     let channels = ValidatorNetwork::register(
-        |id| network.register(id, quota),
+        |id| {
+            let max_size = sizes.channel(id);
+            let capacity = std::num::NonZeroUsize::new((64 << 20) / max_size as usize)
+                .unwrap_or(std::num::NonZeroUsize::MIN);
+            network.register_bounded(id, quota, max_size, capacity)
+        },
         oracle.clone(),
         oracle.clone(),
         Some(lookup_peers(oracle, entry)),
@@ -275,7 +285,7 @@ fn payment(chain_id: u64, nonce: u64) -> TxAaNative {
         nonce,
         max_priority_fee_per_gas: 1,
         max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) * 2,
-        gas_limit: 600_000,
+        gas_limit: 2_000_000,
         to: TxKind::Call(BOB),
         value: U256::from(AMOUNT),
         data: Bytes::new(),

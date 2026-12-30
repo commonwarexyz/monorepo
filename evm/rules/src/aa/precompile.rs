@@ -309,6 +309,22 @@ fn execute_account_manager(
     message: &Message<CwEvmTypes>,
     gas: &mut GasTracker,
 ) -> PrecompileResult {
+    // Mutations require a direct call. Measure their state separately from
+    // irreversible authorization, even when the manager call reverts.
+    evm.ext_mut().native_state_gas = 0;
+    let result = account_manager(evm, message, gas);
+    let state_gas = std::mem::take(&mut evm.ext_mut().native_state_gas);
+    if result.is_ok() {
+        gas.spend_state(state_gas)?;
+    }
+    result
+}
+
+fn account_manager(
+    evm: &mut Evm<'_, CwEvmTypes>,
+    message: &Message<CwEvmTypes>,
+    gas: &mut GasTracker,
+) -> PrecompileResult {
     gas.spend(ACCOUNT_MANAGER_BASE_GAS)?;
     let input = Bytes::copy_from_slice(evm.message_input(message));
     let call = IAccountManager::IAccountManagerCalls::abi_decode(&input)
@@ -909,51 +925,4 @@ fn verify_pq_precompile_input(key_type: KeyType, input: &[u8]) -> PrecompileOutp
     } else {
         PrecompileOutput::new(Bytes::new())
     }
-}
-
-/// Extracts candidate `CodeQmdb` key blob hashes (`0xefaa01` content-addressed IDs) referenced by
-/// a top-level transaction's `BootstrapSpec` or `IAccountManager (0x201)` registration / rotation
-/// calldata so parallel BAL followers can preload them in a single `CodeQmdb::get_many` pass.
-pub fn extract_tx_key_blob_hashes(tx: &crate::CwTxEnvelope) -> Vec<B256> {
-    use alloy_consensus::Transaction as _;
-
-    let mut hashes = Vec::new();
-    if let crate::CwTxEnvelope::AaNative(aa_tx) = tx
-        && !aa_tx.bootstrap_spec.is_empty()
-        && let Ok(spec) = crate::BootstrapSpec::from_rlp_bytes(&aa_tx.bootstrap_spec)
-    {
-        for k in &spec.keys {
-            if let Some(kt) = KeyType::from_u8(k.key_type)
-                && let Ok(blob) = encode_key_blob(kt, &k.pubkey)
-            {
-                hashes.push(crate::aa::key_blob_id(&blob));
-            }
-        }
-    }
-    if tx.to() == Some(ACCOUNT_MANAGER_ADDRESS)
-        && let Some(h) = extract_account_manager_call_key_blob_hash(tx.input())
-    {
-        hashes.push(h);
-    }
-    hashes
-}
-
-fn extract_account_manager_call_key_blob_hash(input: &[u8]) -> Option<B256> {
-    let call = IAccountManager::IAccountManagerCalls::abi_decode(input).ok()?;
-    let (key_type, pubkey): (u8, &[u8]) = match &call {
-        IAccountManager::IAccountManagerCalls::addFullAccessKey(c) => {
-            (c.keyType, c.pubkey.as_ref())
-        }
-        IAccountManager::IAccountManagerCalls::addFunctionCallKey(c) => {
-            (c.keyType, c.pubkey.as_ref())
-        }
-        IAccountManager::IAccountManagerCalls::rotateKey(c) => (c.newKeyType, c.newPubkey.as_ref()),
-        IAccountManager::IAccountManagerCalls::resetWots(c) => {
-            (KeyType::WotsC as u8, c.initialKey.as_ref())
-        }
-        _ => return None,
-    };
-    let kt = KeyType::from_u8(key_type)?;
-    let blob = encode_key_blob(kt, pubkey).ok()?;
-    Some(crate::aa::key_blob_id(&blob))
 }

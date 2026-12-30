@@ -25,7 +25,7 @@ pub mod wallet;
 use super::{
     AaSignerWitness, BootstrapKey, BootstrapSpec, CryptoError, KeyType,
     crypto::{encode_key_blob, key_blob_id},
-    probe,
+    storage::put,
     tx::WitnessSource,
 };
 use crate::{ACCOUNT_MANAGER_ADDRESS, CwEvmTypes};
@@ -143,13 +143,6 @@ fn get(evm: &mut Evm<'_, CwEvmTypes>, slot: U256) -> DbResult<U256> {
         .state_mut()
         .storage_slot(&ACCOUNT_MANAGER_ADDRESS, slot)?
         .current())
-}
-
-fn put(evm: &mut Evm<'_, CwEvmTypes>, slot: U256, word: U256) -> DbResult<()> {
-    evm.state_mut()
-        .storage_slot(&ACCOUNT_MANAGER_ADDRESS, slot)?
-        .set(word);
-    Ok(())
 }
 
 // The version byte distinguishes an installed key from an absent slot.
@@ -339,14 +332,7 @@ pub(super) fn verify_live(
             proof.advance()
         }));
     }
-    Ok(probe::verify(
-        evm.ext_mut().probe.as_mut(),
-        digest,
-        witness,
-        || probe::Key::Payment(id, header, current),
-        || proof.verify(digest, header, current).map(Some),
-    )
-    .map(|advance| advance.expect("a verified payment advances the spending key")))
+    Ok(proof.verify(digest, header, current))
 }
 
 fn verify(

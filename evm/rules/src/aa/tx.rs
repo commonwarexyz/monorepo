@@ -10,7 +10,6 @@ use crate::{
             KeyType, MAX_SIGNATURE_LEN, decode_key_blob, encode_key_blob, key_blob_id,
             verify_signature,
         },
-        probe::{self, ProbeSignatures},
         storage::{
             AccountMeta, KeySlotMeta, ethereum_signer, install_key, load_key_blob,
             read_account_meta, read_key_escrow, read_key_id, read_key_meta, read_key_selectors,
@@ -208,7 +207,6 @@ impl BootstrapSpec {
         &self,
         digest: B256,
         signers: &[AaSignerWitness],
-        mut cache: Option<&mut ProbeSignatures>,
         source: WitnessSource,
     ) -> Result<VerifiedBootstrap, String> {
         if self.keys.is_empty() || self.keys.len() > MAX_BOOTSTRAP_KEYS {
@@ -260,20 +258,12 @@ impl BootstrapSpec {
             let idx = usize::from(witness.key_slot) - 1;
             let key = &mut validated_keys[idx];
             verify_gas = verify_gas.saturating_add(key.kind.verify_gas());
-            key.first = probe::verify(
-                cache.as_deref_mut(),
+            key.first = wots::verify_initial(
+                key.kind,
+                &self.keys[idx].pubkey,
                 digest,
-                witness,
-                || probe::Key::Blob(key.blob.clone()),
-                || {
-                    wots::verify_initial(
-                        key.kind,
-                        &self.keys[idx].pubkey,
-                        digest,
-                        &witness.signature,
-                        source,
-                    )
-                },
+                &witness.signature,
+                source,
             )
             .map_err(|e| e.to_string())?;
             signed_pq_weight = signed_pq_weight
@@ -580,18 +570,9 @@ fn verify_registered(
     if stored != kind {
         return Err(invalid("key blob type mismatch"));
     }
-    probe::verify(
-        evm.ext_mut().probe.as_mut(),
-        digest,
-        witness,
-        || probe::Key::Blob(blob.clone()),
-        || {
-            source
-                .check(kind, public, digest, &witness.signature)
-                .map(|()| None)
-        },
-    )
-    .map_err(invalid)?;
+    source
+        .check(kind, public, digest, &witness.signature)
+        .map_err(invalid)?;
     Ok(KEY_BLOB_LOAD_GAS + kind.verify_gas())
 }
 
@@ -672,6 +653,7 @@ pub fn validate_relayed(
     );
     host.state_mut().clear_transaction_state();
     host.ext_mut().staged_key_blobs.clear();
+    host.ext_mut().native_state_gas = 0;
     result.map(drop)
 }
 
@@ -697,6 +679,7 @@ fn prepare(
 ) -> HandlerResult<PreparedAaTx> {
     // Discard key blobs that a previous failed transaction could have staged.
     host.ext_mut().staged_key_blobs.clear();
+    host.ext_mut().native_state_gas = 0;
     let caller = tx.sender;
     if signer != caller {
         return Err(invalid("recovered signer does not match tx.sender"));
@@ -788,23 +771,14 @@ fn prepare(
             }
             aa_extra_gas = aa_extra_gas.saturating_add(KeyType::Secp256k1.verify_gas());
             let witness = &tx.signers[0];
-            probe::verify(
-                host.ext_mut().probe.as_mut(),
-                digest,
-                witness,
-                || probe::Key::Implicit(caller),
-                || {
-                    source
-                        .check(
-                            KeyType::Secp256k1,
-                            caller.as_slice(),
-                            digest,
-                            &witness.signature,
-                        )
-                        .map(|()| None)
-                },
-            )
-            .map_err(invalid)?;
+            source
+                .check(
+                    KeyType::Secp256k1,
+                    caller.as_slice(),
+                    digest,
+                    &witness.signature,
+                )
+                .map_err(invalid)?;
             auth_ctx = TxAuthContext {
                 role: TxAuthRole::FullAccess,
                 key_slot: 0,
@@ -973,9 +947,7 @@ fn prepare(
             }
 
             // Install the verified opening and charge for every persistent word.
-            let verified = spec
-                .verify(digest, &tx.signers, host.ext_mut().probe.as_mut(), source)
-                .map_err(invalid)?;
+            let verified = spec.verify(digest, &tx.signers, source).map_err(invalid)?;
             aa_extra_gas += verified.gas + 20_000;
             let mut staged_keys = Vec::with_capacity(verified.keys.len());
             for (i, key) in verified.keys.into_iter().enumerate() {
@@ -1010,11 +982,8 @@ fn prepare(
         }
     }
 
-    intrinsic = intrinsic.saturating_add(aa_extra_gas);
-    validate_intrinsic_gas(tx.gas_limit, intrinsic, initial_state_gas)?;
-    validate_execution_gas_limit_cap(host.version(), tx.gas_limit, intrinsic, floor_gas)?;
-
-    // Once accepted, a revert must still retire every signing position.
+    // Authorization writes survive a call revert. A failed gas check discards
+    // the whole transaction, including the first session nonce and any keys.
     for (id, advance) in advances {
         advance.commit(host, caller, id)?;
     }
@@ -1025,6 +994,12 @@ fn prepare(
     } else {
         write_nonce_2d(host, caller, tx.nonce_key, tx.nonce + 1)?;
     }
+    intrinsic = intrinsic.saturating_add(aa_extra_gas);
+    initial_state_gas += std::mem::take(&mut host.ext_mut().native_state_gas);
+    validate_intrinsic_gas(tx.gas_limit, intrinsic, initial_state_gas)?;
+    validate_execution_gas_limit_cap(host.version(), tx.gas_limit, intrinsic, floor_gas)?;
+
+    // Warm the call and reserve its maximum spend.
     host.state_mut().prewarm(&caller);
     warm_base_accounts(host, tx.to);
     warm_access_list(host, &tx.access_list);
@@ -1134,8 +1109,8 @@ mod tests {
     };
 
     #[test]
-    fn repeated_preload_checks_an_opening_once() {
-        // Every read expansion runs the same signed transaction against a fresh overlay.
+    fn relayer_approval_cannot_replace_local_authorization() {
+        // Prepare a funded account and its first signed payment.
         let wallet = Wallet::native(&Secret::new([91; 32]), DEFAULT_CHAIN_ID);
         let sender = wallet.address();
         let call = TxAaNative {
@@ -1167,20 +1142,7 @@ mod tests {
             build_evm(DEFAULT_CHAIN_ID, block, db, [])
         };
 
-        // The call still executes in each overlay.
         wots::OPENING_CHECKS.set(0);
-        let mut probes = ProbeSignatures::default();
-        for _ in 0..3 {
-            let mut evm = build();
-            assert!(
-                probes
-                    .transact(&mut evm, &recovered)
-                    .unwrap()
-                    .result
-                    .is_success()
-            );
-        }
-        assert_eq!(wots::OPENING_CHECKS.get(), 1);
 
         // A changed witness leaves the signing digest unchanged. It must be checked.
         let mut altered = recovered.inner().as_aa_native().unwrap().clone();
@@ -1188,35 +1150,26 @@ mod tests {
         bytes[9] ^= 1;
         altered.signers[0].signature = bytes.into();
         let forged = Recovered::new_unchecked(CwTxEnvelope::AaNative(altered), sender);
-        assert!(probes.transact(&mut build(), &forged).is_err());
-        assert_eq!(wots::OPENING_CHECKS.get(), 2);
 
         // A relayer verdict cannot prime a local check or consume an opening,
         // even when the next request reuses the same EVM.
         let mut evm = build();
         validate_relayed(&mut evm, &forged).unwrap();
-        assert_eq!(wots::OPENING_CHECKS.get(), 2);
+        assert_eq!(wots::OPENING_CHECKS.get(), 0);
         assert!(evm.validate_tx(&forged).is_err());
-        assert_eq!(wots::OPENING_CHECKS.get(), 3);
+        assert_eq!(wots::OPENING_CHECKS.get(), 1);
 
-        // Canonical execution makes its own decision after discovery.
+        // Only a verified opening can advance the spending key.
         assert!(evm.transact(&recovered).unwrap().commit().is_success());
-        assert_eq!(wots::OPENING_CHECKS.get(), 4);
+        assert_eq!(wots::OPENING_CHECKS.get(), 2);
 
         // After the signing key advances, even identical bytes must fail.
         let next = wallet
             .payment(TxAaNative { nonce: 1, ..call }, 1, 1, |_| true)
             .unwrap();
         let next = Recovered::new_unchecked(CwTxEnvelope::AaNative(next), sender);
-        assert!(
-            probes
-                .transact(&mut evm, &next)
-                .unwrap()
-                .result
-                .is_success()
-        );
         assert!(evm.transact(&next).unwrap().commit().is_success());
-        assert!(probes.transact(&mut evm, &next).is_err());
+        assert!(evm.transact(&next).is_err());
     }
 
     #[test]

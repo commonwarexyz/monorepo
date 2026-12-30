@@ -24,15 +24,15 @@ submission = [ "dep:axum", "dep:serde" ]
 [dependencies]
 ahash.workspace = true
 alloy-consensus.workspace = true
-alloy-eip7928.workspace = true
 alloy-eips.workspace = true
-alloy-primitives.workspace = true
+alloy-primitives = { workspace = true, features = ["map-indexmap"] }
 alloy-rlp.workspace = true
 axum = { workspace = true, optional = true }
 bytes.workspace = true
 commonware-actor.workspace = true
 commonware-broadcast.workspace = true
 commonware-codec = { workspace = true, features = ["std"] }
+commonware-coding.workspace = true
 commonware-coding-reed-solomon = { workspace = true, features = ["std"] }
 commonware-consensus.workspace = true
 commonware-cryptography = { workspace = true, features = ["std"] }
@@ -52,7 +52,7 @@ commonware-storage = { workspace = true, features = ["std"] }
 commonware-stream.workspace = true
 commonware-stream-wots-c.workspace = true
 commonware-utils = { workspace = true, features = ["std"] }
-evm2.workspace = true
+evm2 = { workspace = true, features = ["async"] }
 futures.workspace = true
 prometheus-client.workspace = true
 rand_core.workspace = true

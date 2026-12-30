@@ -97,7 +97,7 @@ pub mod channels {
 }
 
 /// Default batch size for QMDB state-sync operation serving & fetching.
-pub const DEFAULT_SYNC_BATCH_SIZE: NonZeroU64 = NZU64!(256);
+pub const DEFAULT_SYNC_BATCH_SIZE: NonZeroU64 = NZU64!(128);
 
 /// P2P network channels, peer provider, and blocker supplied by the caller's P2P layer
 /// (`commonware_p2p::authenticated` in production or `commonware_p2p::simulated` in tests).
@@ -237,54 +237,103 @@ impl Default for OrchestratorConfig {
 type CodedVariant<P> = Coding<EvmBlock<P, Coded>, ReedSolomon<Blake3>, Blake3, P>;
 type WholeVariant<P> = Standard<EvmBlock<P, Whole>>;
 
-/// Size the transport for the largest committee the policy can install.
-/// Includes certificate and resolver framing in addition to the block itself.
-pub fn max_p2p_message_size<SB>(participants: u32, limits: BlockLimits) -> Result<u32, EvmError>
-where
-    SB: SchemeBuilder,
-{
-    if participants == 0 || participants > u32::from(u16::MAX) {
-        return Err(EvmError::Config("unsupported committee size".into()));
-    }
-    let acc_op =
-        current::unordered::fixed::Operation::<mmr::Family, AccountKey, AccountRecord>::SIZE;
-    let stor_op =
-        current::unordered::fixed::Operation::<mmr::Family, blake3::Digest, StorageSlotValue>::SIZE;
-    let code_op = crate::types::MAX_CODE_SIZE + 128;
-    let max_op = acc_op.max(stor_op).max(code_op);
-    let qmdb = qmdb_resolver::max_payload_size::<mmr::Family, blake3::Digest>(
-        DEFAULT_SYNC_BATCH_SIZE,
-        max_op,
-    );
-    let whole = [
-        prefixed(simplex::max_payload_size::<SB::Scheme, blake3::Digest>(
+/// Maximum payloads for the validator protocols, including their multiplexing
+/// and resolver framing. Size them for the largest supported committee.
+#[derive(Clone, Copy, Debug)]
+pub struct NetworkLimits {
+    consensus: u32,
+    blocks: u32,
+    sync: u32,
+    probe: u32,
+}
+
+impl NetworkLimits {
+    /// Validate the committee and block size before configuring any channels.
+    pub fn new<SB: SchemeBuilder>(
+        participants: u32,
+        limits: BlockLimits,
+    ) -> Result<Self, EvmError> {
+        let count = participants as usize;
+        let coded = count >= <Coded as BlockFormat<SB::Name>>::MIN_VALIDATORS;
+        if count == 0 || (coded && !<Coded as BlockFormat<SB::Name>>::supports(count)) {
+            return Err(EvmError::Config("unsupported committee size".into()));
+        }
+
+        // The whole-block and coded variants carry different commitments.
+        let mut consensus = prefixed(simplex::max_payload_size::<SB::Scheme, blake3::Digest>(
             participants,
-        )),
-        marshal::max_payload_size::<WholeVariant<SB::Name>, SB::Scheme>(participants, &limits),
-        probe::max_payload_size::<WholeVariant<SB::Name>, SB::Scheme>(participants),
-        prefixed(qmdb),
-    ]
-    .into_iter()
-    .max()
-    .expect("whole block payloads");
-    let largest = if participants < 4 {
-        whole
-    } else {
-        [
-            whole,
-            prefixed(simplex::max_payload_size::<
+        ));
+        let mut blocks =
+            marshal::max_payload_size::<WholeVariant<SB::Name>, SB::Scheme>(participants, &limits);
+        let mut probe = probe::max_payload_size::<WholeVariant<SB::Name>, SB::Scheme>(participants);
+        if coded {
+            consensus = consensus.max(prefixed(simplex::max_payload_size::<
                 SB::Scheme,
                 CodingCommitment<SB::Name>,
-            >(participants)),
-            marshal::max_payload_size::<CodedVariant<SB::Name>, SB::Scheme>(participants, &limits),
-            probe::max_payload_size::<CodedVariant<SB::Name>, SB::Scheme>(participants),
-        ]
-        .into_iter()
-        .max()
-        .expect("coded block payloads")
-    };
-    u32::try_from(largest)
-        .map_err(|_| EvmError::Config("block and certificate exceed network frame".into()))
+            >(participants)));
+            blocks = blocks.max(marshal::max_payload_size::<
+                CodedVariant<SB::Name>,
+                SB::Scheme,
+            >(participants, &limits));
+            probe = probe
+                .max(probe::max_payload_size::<CodedVariant<SB::Name>, SB::Scheme>(participants));
+        }
+
+        // One mux carries all three databases, including full bytecode operations.
+        let acc_op =
+            current::unordered::fixed::Operation::<mmr::Family, AccountKey, AccountRecord>::SIZE;
+        let stor_op = current::unordered::fixed::Operation::<
+            mmr::Family,
+            blake3::Digest,
+            StorageSlotValue,
+        >::SIZE;
+        let max_op = acc_op
+            .max(stor_op)
+            .max(crate::state::max_code_op_bytes().get());
+        let sync = prefixed(
+            qmdb_resolver::max_payload_size::<mmr::Family, blake3::Digest>(
+                DEFAULT_SYNC_BATCH_SIZE,
+                max_op,
+            ),
+        );
+        let fit = |value| {
+            u32::try_from(value)
+                .map_err(|_| EvmError::Config("validator payload exceeds network frame".into()))
+        };
+        Ok(Self {
+            consensus: fit(consensus)?,
+            blocks: fit(blocks)?,
+            sync: fit(sync)?,
+            probe: fit(probe)?,
+        })
+    }
+
+    /// Limit for the shared authenticated stream.
+    pub fn max_message_size(self) -> u32 {
+        self.consensus
+            .max(self.blocks)
+            .max(self.sync)
+            .max(self.probe)
+    }
+
+    /// Limit for a single channel supplied by [ValidatorNetwork::register].
+    pub const fn channel(self, id: Channel) -> u32 {
+        match id {
+            channels::VOTES | channels::CERTIFICATES | channels::RESOLVER => self.consensus,
+            channels::BACKFILL | channels::BROADCAST => self.blocks,
+            channels::QMDB_SYNC => self.sync,
+            channels::PROBE => self.probe,
+            _ => panic!("unknown validator channel"),
+        }
+    }
+}
+
+/// Largest message on a transport shared by all validator protocols.
+pub fn max_p2p_message_size<SB: SchemeBuilder>(
+    participants: u32,
+    limits: BlockLimits,
+) -> Result<u32, EvmError> {
+    Ok(NetworkLimits::new::<SB>(participants, limits)?.max_message_size())
 }
 
 /// Starts a validator with whole-block broadcast.

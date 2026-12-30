@@ -12,7 +12,7 @@ use alloy_consensus::{Transaction as _, transaction::Recovered};
 use alloy_eips::eip2718::{Decodable2718 as _, Typed2718 as _};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use commonware_evm_rules::{
-    ACCOUNT_MANAGER_ADDRESS, AaAuthMode, CwEvmTypes, CwTxEnvelope, TxAaNative,
+    ACCOUNT_MANAGER_ADDRESS, AaAuthMode, CwBlockEnv, CwEvmTypes, CwTxEnvelope, TxAaNative,
     aa::{
         slot_active_key_id, slot_key_escrow, slot_nonce_2d,
         storage::write_nonce_2d,
@@ -260,6 +260,10 @@ impl Mempool {
             timestamp: U256::from(timestamp),
             gas_limit: U256::from(self.config.max_tx_gas_limit),
             basefee: U256::from(base_fee),
+            ext: CwBlockEnv {
+                state_gas_per_byte: self.config.state_gas_per_byte,
+                ..Default::default()
+            },
             ..Default::default()
         };
 
@@ -460,7 +464,7 @@ impl Mempool {
     }
 }
 
-fn decode(
+pub(crate) fn decode(
     raw: &[u8],
     expected: u64,
     approved: Option<Address>,

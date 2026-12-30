@@ -1,16 +1,5 @@
-//! Differential & Byzantine verification tests for the dual-lane parallel execution engine and
-//! EIP-7928 Block Access Lists.
-//!
-//! Proves:
-//! 1. Differential equivalence: 50 mixed transactions (20 contending hot-contract increments +
-//!    20 EOA transfers + 10 reverting calls) produce bit-for-bit identical `StateDiff`, receipts,
-//!    gas, and `BlockAccessList` between sequential proposer execution and multi-threaded `Rayon`
-//!    follower BAL parallel execution.
-//! 2. Byzantine proposer BAL tampering rejection: modifying any balance, nonce, or storage slot in
-//!    the EIP-7928 BAL is deterministically caught and rejected with `ExecutionError::Invalid`.
-//! 3. Strict-AL undeclared read rejection via `StrictAccessDb`.
-//! 4. 4-validator deterministic consensus running with multi-threaded `commonware_parallel::Rayon`
-//!    finalizes blocks with non-empty `block_access_list_hash` and agrees bit-for-bit on all roots.
+//! Compare independent execution and ordered replay against the same parent.
+//! The workload mixes transfers, contended storage writes and reverts.
 
 // Checking Send for the validator traverses three QMDBs and the simulated network.
 #![recursion_limit = "256"]
@@ -28,7 +17,7 @@ use commonware_evm::{
     BlockLimits, ChannelSink, Ed25519Preset, EvmConfig, EvmNode, GenesisAccount,
     OrchestratorConfig, OutboxEvent, SchemeBuilder, ValidatorNetwork, channels,
     max_p2p_message_size,
-    parallel::{decode_bal, execute_follower_parallel_bal, execute_proposer_with_bal},
+    parallel::{execute_parallel, execute_sequential},
     rules::{
         CwEvmTypes, CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID,
         EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE, FeePolicy, PolicyError, StakingPolicy,
@@ -182,14 +171,14 @@ fn build_mixed_workload() -> (BTreeMap<Address, GenesisAccount>, Vec<(Bytes, Add
 }
 
 #[test]
-fn differential_sequential_vs_rayon_parallel_bal_and_byzantine_rejection() {
+fn parallel_and_sequential_execution_match_on_contended_contracts() {
     let (alloc, txs) = build_mixed_workload();
     let preloaded = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
     let dummy_pk = ed25519::PrivateKey::from_seed(1).public_key();
     let staking = StaticCommitteePolicy::new(Set::try_from(vec![dummy_pk]).unwrap());
 
-    // 1. Proposer builds canonical EIP-7928 BAL sequentially.
-    let proposer_out = execute_proposer_with_bal(
+    // Establish the ordered result including reverted calls.
+    let proposer_out = execute_sequential(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -200,12 +189,12 @@ fn differential_sequential_vs_rayon_parallel_bal_and_byzantine_rejection() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &txs,
         false,
         decode_tx,
     )
-    .expect("proposer BAL build must succeed");
+    .expect("sequential execution succeeds");
 
     assert_eq!(proposer_out.receipts.len(), 50);
     // 20 counter calls + 20 EOA transfers succeed; 10 revert calls fail with status=false.
@@ -224,11 +213,9 @@ fn differential_sequential_vs_rayon_parallel_bal_and_byzantine_rejection() {
         .value;
     assert_eq!(counter_val, U256::from(20u64));
 
-    // 2. Follower executes ALL 50 transactions IN PARALLEL on a 4-thread Rayon pool!
+    // Replay the same signed calls without any storage hints.
     let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).expect("rayon pool");
-    let block_bal = decode_bal(&proposer_out.bal_bytes).expect("valid BAL RLP");
-
-    let follower_out = execute_follower_parallel_bal(
+    let follower_out = execute_parallel(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -240,57 +227,20 @@ fn differential_sequential_vs_rayon_parallel_bal_and_byzantine_rejection() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &txs,
-        &block_bal,
-        proposer_out.bal_bytes.clone(),
-        proposer_out.bal_hash,
         decode_tx,
     )
-    .expect("parallel Rayon BAL execution must verify");
+    .expect("parallel execution must verify");
 
-    // Bit-for-bit equality across every consensus-visible output!
     assert_eq!(follower_out.gas_used, proposer_out.gas_used);
     assert_eq!(follower_out.receipts, proposer_out.receipts);
     assert_eq!(follower_out.diff, proposer_out.diff);
     assert_eq!(follower_out.committed_nonces, proposer_out.committed_nonces);
-
-    // 3. Byzantine proposer tampers with a single storage change in BAL -> MUST be rejected!
-    let mut tampered_bal = block_bal;
-    let counter_entry = tampered_bal
-        .iter_mut()
-        .find(|a| a.address == COUNTER_CONTRACT)
-        .expect("counter in BAL");
-    counter_entry.storage_changes[0].changes[0].new_value = U256::from(999_999u64);
-
-    let err = execute_follower_parallel_bal(
-        DEFAULT_CHAIN_ID,
-        &staking,
-        FeePolicy::Eip1559CoinbaseEndOfBlock,
-        &rayon,
-        Arc::new(preloaded),
-        1,
-        B256::repeat_byte(0x01),
-        1_700_000_001,
-        DEFAULT_BLOCK_GAS_LIMIT,
-        DEFAULT_BASE_FEE,
-        BENEFICIARY,
-        0,
-        &txs,
-        &tampered_bal,
-        proposer_out.bal_bytes,
-        proposer_out.bal_hash,
-        decode_tx,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(err, ExecutionError::Invalid(_)),
-        "tampered BAL must be rejected as Invalid, got: {err:?}"
-    );
 }
 
 #[test]
-fn four_validator_rayon_parallel_consensus_agrees_on_bal_hash_and_roots() {
+fn four_validator_rayon_consensus_agrees_on_receipts_and_roots() {
     let (alloc, txs) = build_mixed_workload();
     let admission = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
     let raw_txs: Vec<Bytes> = txs.into_iter().map(|(r, _)| r).collect();
@@ -408,14 +358,14 @@ fn four_validator_rayon_parallel_consensus_agrees_on_bal_hash_and_roots() {
         }
 
         let total_receipts: usize = per_val[0].iter().map(|b| b.receipts.len()).sum();
-        assert_eq!(total_receipts, 50, "all 50 txs finalized via Rayon BAL");
-        assert!(
-            per_val[0][0].header.block_access_list_hash.is_some(),
-            "header commits EIP-7928 block_access_list_hash"
-        );
+        assert_eq!(total_receipts, 50);
+        for block in per_val.iter().flatten() {
+            assert!(block.header.block_access_list_hash.is_none());
+        }
         for idx in 1..4 {
             for h in 0..3 {
                 assert_eq!(per_val[idx][h].hash, per_val[0][h].hash);
+                assert_eq!(per_val[idx][h].receipts, per_val[0][h].receipts);
                 assert_eq!(per_val[idx][h].qmdb_roots, per_val[0][h].qmdb_roots);
             }
         }
@@ -525,7 +475,7 @@ fn check_beneficiary(staking: &impl StakingPolicy<ed25519::PublicKey>, payout: u
     let txs = vec![(tx, sender)];
 
     // Replay the proposed block against the same parent and compare the complete diff.
-    let proposer_out = execute_proposer_with_bal(
+    let proposer_out = execute_sequential(
         DEFAULT_CHAIN_ID,
         staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -536,16 +486,15 @@ fn check_beneficiary(staking: &impl StakingPolicy<ed25519::PublicKey>, payout: u
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &txs,
         false,
         decode_tx,
     )
     .expect("proposer executes cleanly");
 
-    let bal = decode_bal(&proposer_out.bal_bytes).expect("valid BAL");
     let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).expect("rayon pool");
-    let follower_out = execute_follower_parallel_bal(
+    let follower_out = execute_parallel(
         DEFAULT_CHAIN_ID,
         staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -557,11 +506,8 @@ fn check_beneficiary(staking: &impl StakingPolicy<ed25519::PublicKey>, payout: u
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &txs,
-        &bal,
-        proposer_out.bal_bytes.clone(),
-        proposer_out.bal_hash,
         decode_tx,
     )
     .expect("follower must match proposer when beneficiary is modified in-block");
@@ -580,11 +526,7 @@ fn check_beneficiary(staking: &impl StakingPolicy<ed25519::PublicKey>, payout: u
     assert_eq!(final_bal, expected_bal);
 }
 
-/// Regression tests for `PreloadedDb::clone_isolated` and incomplete-DB `apply_diff`:
-/// 1. `clone_isolated()` keeps the parent miss tracker intact so post-block execution never clears
-///    parallel-phase BAL misses.
-/// 2. Zeroed and wiped storage slots applied via `apply_diff` onto an incomplete (`complete ==
-///    false`) follower DB remain known-zero instead of recording false misses on post-block reads.
+/// Post-block execution must preserve parent misses and known zeroes.
 #[test]
 fn incomplete_db_preserves_parent_misses_and_known_zero_slots() {
     use commonware_evm::types::{StateDiff, StorageDiff};
@@ -647,11 +589,9 @@ fn incomplete_db_preserves_parent_misses_and_known_zero_slots() {
     );
 }
 
-/// End-to-end regression test: on an incomplete (`complete == false`) follower DB, if a parallel
-/// tx reads an account missing from the preloaded snapshot, `execute_follower_parallel_bal` MUST
-/// still reject the block even after the post-block phase runs with `post_tx_db`.
+/// Replay cannot accept an unstaged read as a known empty account.
 #[test]
-fn follower_parallel_bal_rejects_omitted_state_on_incomplete_db() {
+fn replay_rejects_an_unstaged_account() {
     let (sender_key, sender) = key_from_seed(0x55);
     let recipient = address!("0000000000000000000000000000000000009999");
 
@@ -694,7 +634,7 @@ fn follower_parallel_bal_rejects_omitted_state_on_incomplete_db() {
     let dummy_pk = ed25519::PrivateKey::from_seed(1).public_key();
     let staking = StaticCommitteePolicy::new(Set::try_from(vec![dummy_pk]).unwrap());
 
-    let proposer_out = execute_proposer_with_bal(
+    let proposer_out = execute_sequential(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -705,65 +645,67 @@ fn follower_parallel_bal_rejects_omitted_state_on_incomplete_db() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &txs,
         false,
         decode_tx,
     )
     .expect("proposer succeeds");
-    let bal = decode_bal(&proposer_out.bal_bytes).expect("valid BAL");
+    assert!(proposer_out.receipts[0].status);
 
-    // Mark the DB incomplete (`complete = false`) and remove `recipient` so parallel tx 1 records
-    // a miss on `recipient` even though `recipient` is absent (empty) in genesis.
-    let mut incomplete_db = full_db.clone_isolated();
-    incomplete_db.complete = false;
-    incomplete_db.accounts.remove(&recipient);
-    // Ensure beneficiary and EIP-2935 are loaded so only `recipient` misses during parallel phase.
-    incomplete_db.insert_account(BENEFICIARY, None);
+    // Declare the zero slots read by the history contract and signer check.
+    // The only missing read is the recipient's account.
+    let mut parent = full_db.clone_isolated();
+    parent.complete = false;
+    parent.insert_account(BENEFICIARY, None);
+    parent.insert_account(commonware_evm_rules::ACCOUNT_MANAGER_ADDRESS, None);
+    parent.insert_storage(EIP2935_HISTORY_ADDRESS, U256::ZERO, U256::ZERO);
+    parent.insert_storage(
+        commonware_evm_rules::ACCOUNT_MANAGER_ADDRESS,
+        commonware_evm_rules::aa::slot_account_meta(sender),
+        U256::ZERO,
+    );
 
     let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).expect("rayon pool");
-    let err = execute_follower_parallel_bal(
-        DEFAULT_CHAIN_ID,
-        &staking,
-        FeePolicy::Eip1559CoinbaseEndOfBlock,
-        &rayon,
-        Arc::new(incomplete_db),
-        1,
-        B256::repeat_byte(0x01),
-        1_700_000_001,
-        DEFAULT_BLOCK_GAS_LIMIT,
-        DEFAULT_BASE_FEE,
-        BENEFICIARY,
-        0,
-        &txs,
-        &bal,
-        proposer_out.bal_bytes,
-        proposer_out.bal_hash,
-        decode_tx,
-    )
-    .unwrap_err();
+    let replay = |db| {
+        execute_parallel(
+            DEFAULT_CHAIN_ID,
+            &staking,
+            FeePolicy::Eip1559CoinbaseEndOfBlock,
+            &rayon,
+            Arc::new(db),
+            1,
+            B256::repeat_byte(0x01),
+            1_700_000_001,
+            DEFAULT_BLOCK_GAS_LIMIT,
+            DEFAULT_BASE_FEE,
+            BENEFICIARY,
+            Default::default(),
+            &txs,
+            decode_tx,
+        )
+    };
     assert!(
-        matches!(err, ExecutionError::Invalid(ref msg) if msg.contains("BAL incomplete")),
-        "expected BAL incomplete rejection on parallel-phase miss, got: {err:?}"
+        matches!(replay(parent.clone_isolated()), Err(ExecutionError::Invalid(msg)) if msg.contains("unstaged state"))
     );
+
+    // Explicit absence makes the exact same payment valid.
+    parent.insert_account(recipient, None);
+    let replayed = replay(parent).unwrap();
+    assert_eq!(replayed.diff, proposer_out.diff);
+    assert_eq!(replayed.receipts, proposer_out.receipts);
 }
 
-/// Regression test:
-/// 1. `stage_key_blob` checks height-versioned `slot_key_blob_registered` in `0x201` storage
-///    rather than unversioned `CodeQmdb`, so first-registration gas is identical across proposer,
-///    parallel BAL follower, and historical `exoware-evm` replay (even when `CodeQmdb` already
-///    holds the blob bytes from a later block).
-/// 2. When a transaction reads an existing key blob from `CodeQmdb` (e.g., `isValidSignature`),
-///    an incomplete (`complete == false`) follower DB rejects if `blob_hash` is missing
-///    (`misses.codes` non-empty) and matches proposer bit-for-bit once preloaded.
+/// Registration gas depends on the parent's registration bit. Signature
+/// verification also needs the bytes of the registered public key.
 #[test]
-fn follower_parallel_bal_enforces_code_qmdb_key_blob_preloading() {
+fn replay_requires_the_registered_key_blob() {
     use alloy_sol_types::SolCall as _;
     use commonware_cryptography::Signer as _;
     use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey as FnDsaKey};
     use commonware_evm_rules::{
         ACCOUNT_MANAGER_ADDRESS, IAccountManager, KeyType, aa::key_blob_id, encode_key_blob,
-        extract_tx_key_blob_hashes, pop_digest,
+        pop_digest,
     };
 
     let (sender_key, sender) = key_from_seed(0x66);
@@ -839,9 +781,6 @@ fn follower_parallel_bal_enforces_code_qmdb_key_blob_preloading() {
             input: add_calldata,
         },
     );
-    let decoded = decode_tx(&raw_add_tx, sender).expect("decode tx");
-    assert_eq!(extract_tx_key_blob_hashes(decoded.inner()), vec![blob_hash]);
-
     let dummy_pk = ed25519::PrivateKey::from_seed(1).public_key();
     let staking = StaticCommitteePolicy::new(Set::try_from(vec![dummy_pk]).unwrap());
 
@@ -851,7 +790,7 @@ fn follower_parallel_bal_enforces_code_qmdb_key_blob_preloading() {
     let mut b1_db_clean = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
     let mut b1_db_with_future_code = b1_db_clean.clone_isolated();
     b1_db_with_future_code.insert_code(blob_hash, blob.clone());
-    let b1_clean = execute_proposer_with_bal(
+    let b1_clean = execute_sequential(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -862,13 +801,13 @@ fn follower_parallel_bal_enforces_code_qmdb_key_blob_preloading() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &[(raw_add_tx.clone(), sender)],
         false,
         decode_tx,
     )
     .expect("block 1 clean succeeds");
-    let b1_replay = execute_proposer_with_bal(
+    let b1_replay = execute_sequential(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -879,7 +818,7 @@ fn follower_parallel_bal_enforces_code_qmdb_key_blob_preloading() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &[(raw_add_tx, sender)],
         false,
         decode_tx,
@@ -926,7 +865,7 @@ fn follower_parallel_bal_enforces_code_qmdb_key_blob_preloading() {
     );
     let txs = vec![(raw_verify_tx, sender)];
 
-    let proposer_out = execute_proposer_with_bal(
+    let proposer_out = execute_sequential(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -937,36 +876,22 @@ fn follower_parallel_bal_enforces_code_qmdb_key_blob_preloading() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &txs,
         false,
         decode_tx,
     )
     .expect("block 2 proposer succeeds");
-    let bal = decode_bal(&proposer_out.bal_bytes).expect("valid BAL");
 
-    // 1. Without `blob_hash` loaded on an incomplete follower DB, follower MUST reject via
-    //    `misses.codes`!
+    // Stage the next history slot and remove just the key blob.
+    // Its registration bit and owner metadata remain in place.
     let mut missing_code_db = b1_db_clean.clone_isolated();
     missing_code_db.complete = false;
-    missing_code_db.codes.remove(&blob_hash);
-    for entry in &bal {
-        for sc in &entry.storage_changes {
-            missing_code_db
-                .storage
-                .entry((entry.address, sc.slot))
-                .or_insert(U256::ZERO);
-        }
-        for &slot in &entry.storage_reads {
-            missing_code_db
-                .storage
-                .entry((entry.address, slot))
-                .or_insert(U256::ZERO);
-        }
-    }
+    missing_code_db.insert_storage(EIP2935_HISTORY_ADDRESS, U256::ONE, U256::ZERO);
+    assert!(missing_code_db.codes.remove(&blob_hash).is_some());
 
     let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).expect("rayon pool");
-    let err = execute_follower_parallel_bal(
+    let err = execute_parallel(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -978,11 +903,8 @@ fn follower_parallel_bal_enforces_code_qmdb_key_blob_preloading() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &txs,
-        &bal,
-        proposer_out.bal_bytes.clone(),
-        proposer_out.bal_hash,
         decode_tx,
     )
     .unwrap_err();
@@ -991,10 +913,10 @@ fn follower_parallel_bal_enforces_code_qmdb_key_blob_preloading() {
         "follower missing CodeQmdb key blob must be rejected, got: {err:?}"
     );
 
-    // 2. Once `blob_hash` is preloaded, incomplete follower matches proposer bit-for-bit!
+    // Loading the one missing blob restores the ordered result.
     let mut preloaded_code_db = missing_code_db;
     preloaded_code_db.insert_code(blob_hash, blob);
-    let follower_out = execute_follower_parallel_bal(
+    let follower_out = execute_parallel(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -1006,11 +928,8 @@ fn follower_parallel_bal_enforces_code_qmdb_key_blob_preloading() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &txs,
-        &bal,
-        proposer_out.bal_bytes,
-        proposer_out.bal_hash,
         decode_tx,
     )
     .expect("follower with preloaded key blob matches proposer bit-for-bit");

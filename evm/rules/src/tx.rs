@@ -74,14 +74,25 @@ pub struct TxAuthContext {
     pub pq_verified_weight: u16,
 }
 
+/// Consensus inputs for the staking registry and state creation charges.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CwBlockEnv {
+    /// Epoch encoded in the header.
+    pub epoch: u64,
+    /// Chain-wide gas per new state byte. Zero keeps Osaka pricing.
+    pub state_gas_per_byte: u16,
+}
+
 /// Transaction-local work that must be resolved before accepting a block.
 #[derive(Clone, Debug, Default)]
 pub struct CwEvmExt {
     /// Content-addressed key blobs staged during the current transaction; liveness is gated by
     /// journaled transient storage under [`KEY_BLOB_TSTORE_ADDR`] so frame reverts discard them.
     pub staged_key_blobs: B256Map<Bytes>,
-    pub(crate) probe: Option<crate::aa::probe::ProbeSignatures>,
     pub(crate) payments: Option<Vec<crate::aa::wots::Payment>>,
+    // AA writes bypass SSTORE. Preparation and the reversible manager call
+    // settle these charges separately at their respective rollback boundaries.
+    pub(crate) native_state_gas: u64,
 }
 
 /// Per-transaction result extensions returned cleanly from `evm.transact(...)`.
@@ -314,6 +325,6 @@ impl EvmTypesHost for CwEvmTypes {
     type MessageResultExt = ();
     type TxEnvExt = TxAuthContext;
     type TxResultExt = CwTxResultExt;
-    type BlockEnvExt = u64; // Consensus epoch reconstructed from header.extra_data.
+    type BlockEnvExt = CwBlockEnv;
     type Host<'a> = Evm<'a, Self>;
 }

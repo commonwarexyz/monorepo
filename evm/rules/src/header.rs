@@ -161,8 +161,6 @@ pub struct OsakaHeaderInput {
     pub base_fee_per_gas: u64,
     /// Consensus epoch and view embedded in `extra_data`.
     pub extra_data: ExtraData,
-    /// Optional EIP-7928 Block Access List Keccak-256 hash (`keccak256(rlp(bal))`).
-    pub block_access_list_hash: Option<B256>,
 }
 
 /// Build a header with optional fields in Ethereum fork order.
@@ -190,7 +188,7 @@ pub fn build_osaka_header(input: OsakaHeaderInput) -> Header {
         excess_blob_gas: Some(0),
         parent_beacon_block_root: Some(B256::ZERO),
         requests_hash: Some(EMPTY_REQUESTS_HASH),
-        block_access_list_hash: input.block_access_list_hash,
+        block_access_list_hash: None,
         slot_number: None,
     }
 }
@@ -223,7 +221,6 @@ mod tests {
             timestamp: 1_700_000_000,
             base_fee_per_gas: 1_000_000_000,
             extra_data: ExtraData::new(0, 0),
-            block_access_list_hash: Some(B256::repeat_byte(0x77)),
         });
         let hash = header.hash_slow();
         let mut rlp = Vec::new();
@@ -231,6 +228,7 @@ mod tests {
         let mut slice = rlp.as_slice();
         let decoded = Header::decode(&mut slice).unwrap();
         assert!(slice.is_empty());
+        assert!(decoded.block_access_list_hash.is_none());
         assert_eq!(decoded, header);
         assert_eq!(decoded.hash_slow(), hash);
     }

@@ -562,8 +562,10 @@ mod tests {
         });
     }
 
-    #[test]
-    fn test_oversized_data_returns_error() {
+    #[rstest]
+    #[case::network(false)]
+    #[case::channel(true)]
+    fn test_oversized_data_returns_error(#[case] channel_limit: bool) {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let signer = PrivateKey::from_seed(1);
@@ -624,15 +626,20 @@ mod tests {
 
             let max_message_size = 1024;
             let mut cfg = default_peer_config(context.child("config"));
-            cfg.max_message_size = max_message_size;
+            if !channel_limit {
+                cfg.max_message_size = max_message_size;
+            }
             let (peer_actor, _mailbox, _relay) =
                 Actor::<deterministic::Context, PublicKey>::new(context.child("actor"), cfg);
             let mut channels = create_channels(context.child("channels"));
-            let (_sender, _receiver) = channels.register(
+            let (_sender, receiver) = channels.register_bounded(
                 0,
                 Quota::per_second(NonZeroU32::new(100).unwrap()),
                 context.child("channel"),
+                max_message_size,
+                NZUsize!(2),
             );
+            assert_eq!(crate::Receiver::capacity(&receiver), NZUsize!(2));
 
             // Send one byte more than the payload limit on a registered channel.
             let msg = types::Message::Data(Data {
@@ -644,10 +651,14 @@ mod tests {
             let result = peer_actor
                 .run(local_pk, (remote_sender, remote_receiver), channels)
                 .await;
-            assert!(
-                matches!(result, Err(Error::DecodeFailed(_))),
-                "Expected DecodeFailed error, got: {result:?}"
-            );
+            if channel_limit {
+                assert!(matches!(
+                    result,
+                    Err(Error::Connection(connection::Error::OversizedPayload))
+                ));
+            } else {
+                assert!(matches!(result, Err(Error::DecodeFailed(_))));
+            }
         });
     }
 

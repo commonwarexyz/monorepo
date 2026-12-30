@@ -122,7 +122,6 @@ unused_workspace_dependencies = "allow"
 [workspace.dependencies]
 ahash = { version = "0.8.12", default-features = false }
 alloy-consensus = { version = "2.7", default-features = false, features = ["serde"] }
-alloy-eip7928 = { version = "0.4.12", default-features = false, features = ["std"] }
 alloy-eips = { version = "2.7", default-features = false, features = ["serde"] }
 alloy-primitives = { version = "1.7", default-features = false, features = ["asm-keccak", "rlp", "serde", "std"] }
 alloy-rlp = { version = "0.3.17", default-features = false, features = ["derive"] }

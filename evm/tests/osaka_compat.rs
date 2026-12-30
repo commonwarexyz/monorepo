@@ -36,15 +36,15 @@ use commonware_cryptography_wots_c::consensus::EpochCommitment;
 use commonware_evm::{
     BlockLimits, Bootstrap, ChannelSink, Ed25519Preset, EvmBlock, EvmConfig, EvmError, EvmNode,
     FinalizedBlock, GenesisAccount, Mempool, MempoolConfig, MempoolError, NodeHandle,
-    OrchestratorConfig, OutboxEvent, SchemeBuilder, ValidatorNetwork, channels, lookup_peers,
-    max_p2p_message_size,
+    OrchestratorConfig, OutboxEvent, SchemeBuilder, ValidatorNetwork, WotsCPreset, channels,
+    lookup_peers, max_p2p_message_size,
     rules::{
         ACCOUNT_MANAGER_ADDRESS, AdminValidatorPolicy, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID,
         EIP2935_HISTORY_ADDRESS, FeePolicy, IValidatorManager, StakingPolicy as _,
         StaticCommitteePolicy, Submission, VALIDATOR_PRECOMPILE_ADDRESS, ValidatorPeer,
     },
     state::{EvmDatabases, PreloadedDb},
-    types::block::Whole,
+    types::block::{Coded, Whole},
 };
 use commonware_glue::stateful::{Application as _, Input, db::DatabaseSet as _};
 use commonware_p2p::{
@@ -512,8 +512,22 @@ fn gas_floor_prices_zero_bytes_lists_and_authorizations() {
         },
     );
 
+    // The last bid fits exactly. Lowering the limit by one gas leaves it
+    // queued without disturbing the prefix or requiring an execution retry.
+    let txs = vec![tx0, tx1, tx2, tx4];
+    for raw in &txs[1..] {
+        pool.submit_raw_tx_with_db(raw.clone(), &db, 0).unwrap();
+    }
+    let budget = 2 * floor(0) + floor(list_bytes) + floor(auth_bytes);
+    for (limit, count) in [(budget - 1, 3), (budget, 4)] {
+        let limits = BlockLimits::new(limit).unwrap();
+        let selected = pool.select_for_block(limits, DEFAULT_BASE_FEE);
+        assert!(selected.iter().map(|tx| &tx.raw).eq(&txs[..count]));
+        assert!(selected.iter().map(|tx| tx.raw.len()).sum::<usize>() <= limits.body());
+    }
+
     // Receipt gas must reflect the floor even when the call executes no code.
-    let blocks = run_osaka_scenario(FeePolicy::BurnAll, alloc, vec![tx0, tx1, tx2, tx4], 2, 631);
+    let blocks = run_osaka_scenario(FeePolicy::BurnAll, alloc, txs, 2, 631);
     let mut charged = Vec::new();
     for block in blocks {
         let mut previous = 0;
@@ -1246,6 +1260,43 @@ fn mempool_rejects_eip2_high_s_malleable_signature() {
 }
 
 #[test]
+fn network_budget_rejects_unsupported_shard_counts() {
+    // The next committee needs more recovery shards than the coder supports.
+    let limits = BlockLimits::default();
+    assert!(max_p2p_message_size::<Ed25519Preset>(49_153, limits).is_ok());
+    assert!(matches!(
+        max_p2p_message_size::<Ed25519Preset>(49_154, limits),
+        Err(EvmError::Config(_))
+    ));
+}
+
+#[test]
+fn network_budget_includes_block_framing_before_coding() {
+    // Backfill can carry a complete block and a certificate in one message.
+    type Block = EvmBlock<<WotsCPreset as SchemeBuilder>::Name, Coded>;
+    let limits = BlockLimits::default();
+    let payload = max_p2p_message_size::<WotsCPreset>(4, limits).unwrap();
+    assert!(Block::max_encode_size(&limits) > limits.body());
+    assert!(payload as usize > Block::max_encode_size(&limits));
+
+    // Control messages cannot enter a block queue on the bundled network.
+    let sizes = commonware_evm::NetworkLimits::new::<WotsCPreset>(4, limits).unwrap();
+    assert_eq!(sizes.max_message_size(), payload);
+    assert!(payload < 5_000_000);
+    assert!(sizes.channel(commonware_evm::channels::VOTES) < 100_000);
+    assert!(sizes.channel(commonware_evm::channels::QMDB_SYNC) < payload);
+
+    // Even with the largest representable body the header and commitments
+    // must fit inside the same frame.
+    let gas = u64::from(u32::MAX) * 64 * 21_000 / (21_000 + 5 * 64);
+    let limits = BlockLimits::new(gas).unwrap();
+    assert!(matches!(
+        max_p2p_message_size::<Ed25519Preset>(4, limits),
+        Err(EvmError::Config(_))
+    ));
+}
+
+#[test]
 fn evm_block_codec_roundtrip_and_digest_sensitivity() {
     let leader = ed25519::PrivateKey::from_seed(1).public_key();
     let root = blake3::Digest::from([0xaa; 32]);
@@ -1265,11 +1316,14 @@ fn evm_block_codec_roundtrip_and_digest_sensitivity() {
             number: 7,
             gas_limit: 30_000_000,
             base_fee_per_gas: Some(DEFAULT_BASE_FEE),
+            withdrawals_root: Some(B256::ZERO),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            parent_beacon_block_root: Some(B256::ZERO),
+            requests_hash: Some(B256::ZERO),
             ..Default::default()
         },
         transactions: vec![Bytes::from_static(&[0x02, 0xc0])],
-        senders: vec![RECIPIENT],
-        bal_bytes: Bytes::from_static(&[0xc0]),
         accounts_root: root,
         storage_root: root,
         accounts_target: target.clone(),
@@ -1300,9 +1354,9 @@ fn evm_block_codec_roundtrip_and_digest_sensitivity() {
             <= sync::Target::<mmr::Family, blake3::Digest>::MAX_ENCODE_SIZE
     );
 
-    // The sender list is independently bound to this commitment.
+    // Changing only the receipts must also change the consensus digest.
     let orig_digest = block.digest();
-    block.senders[0] = BENEFICIARY;
+    block.header.receipts_root = B256::repeat_byte(0xfe);
     assert_ne!(block.digest(), orig_digest);
 
     // The decoder trusts the configured budget even when the header claims more.
@@ -1322,24 +1376,17 @@ fn evm_block_codec_roundtrip_and_digest_sensitivity() {
     // Fill each independent allocation bound, then exceed just that bound.
     block.header.gas_limit = limits.gas();
     block.transactions = vec![Bytes::from(vec![1; limits.body() / 2]); 2];
-    block.senders = vec![RECIPIENT; 2];
-    block.bal_bytes = Bytes::from(vec![0; limits.bal()]);
     assert_eq!(decode(&block).unwrap(), block);
     assert!(
         block.encode().len() <= EvmBlock::<ed25519::PublicKey, Whole>::max_encode_size(&limits)
     );
-    block.bal_bytes = Bytes::from(vec![0; limits.bal() + 1]);
-    assert!(decode(&block).is_err());
-    block.bal_bytes = Bytes::new();
     block.transactions[1] = Bytes::from(vec![1; limits.body() / 2 + 1]);
     assert!(decode(&block).is_err());
     block.transactions = vec![Bytes::from_static(&[1]); 3];
-    block.senders.push(RECIPIENT);
     assert!(decode(&block).is_err());
     block.transactions = vec![
         Bytes::from(vec![1; limits.body()]),
         Bytes::from_static(&[1]),
     ];
-    block.senders.pop();
     assert!(decode(&block).is_err());
 }

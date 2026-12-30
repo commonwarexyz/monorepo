@@ -5,21 +5,20 @@ use super::{
     config::{Settings, secret, wallet},
     workload::Call,
 };
-use alloy_primitives::{Address, B256, Bytes, TxKind, keccak256};
+use alloy_primitives::{Address, Bytes, TxKind};
 use commonware_evm::{
     FinalizedBlock, MempoolHandle,
     rules::{AaAuthMode, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, TxAaNative},
     state::PreloadedDb,
 };
-use commonware_parallel::Strategy;
+use commonware_parallel::{Sequential, Strategy};
 use std::collections::{HashMap, VecDeque};
 
-pub const OPEN_GAS: u64 = 600_000;
+pub const OPEN_GAS: u64 = 2_000_000;
 
 pub struct Load {
     state: PreloadedDb,
-    queues: Vec<VecDeque<Bytes>>,
-    pending: HashMap<B256, usize>,
+    queues: HashMap<Address, VecDeque<Bytes>>,
 }
 
 impl Load {
@@ -78,13 +77,17 @@ impl Load {
         });
         Some(Self {
             state,
-            queues,
-            pending: HashMap::new(),
+            queues: senders.iter().copied().zip(queues).collect(),
         })
     }
 
-    pub fn start(&mut self, pool: &MempoolHandle, strategy: &impl Strategy) {
-        self.submit(pool, strategy, 0, (0..self.queues.len()).collect());
+    pub fn start(&self, pool: &MempoolHandle, strategy: &impl Strategy) {
+        let first = self
+            .queues
+            .values()
+            .map(|q| q[0].clone())
+            .collect::<Vec<_>>();
+        self.submit(pool, strategy, 0, &first);
     }
 
     pub fn advance(
@@ -95,39 +98,33 @@ impl Load {
     ) {
         self.state.apply_diff(&block.diff);
 
-        // Match each byte string to the exact request admitted by the public mempool.
-        let wallets = block
-            .transactions
-            .iter()
-            .map(|raw| {
-                self.pending
-                    .remove(&keccak256(raw))
-                    .expect("unsubmitted or duplicate transaction")
-            })
-            .collect();
-        self.submit(pool, strategy, block.header.timestamp, wallets);
+        // One outstanding request per wallet makes its queue head an exact
+        // byte-for-byte witness of what entered the pool.
+        assert_eq!(block.senders.len(), block.transactions.len());
+        let mut next = Vec::with_capacity(block.transactions.len());
+        for (sender, raw) in block.senders.iter().zip(&block.transactions) {
+            let queue = self.queues.get_mut(sender).expect("funded wallet");
+            assert_eq!(queue.pop_front().as_ref(), Some(raw));
+            if let Some(raw) = queue.front() {
+                next.push(raw.clone());
+            }
+        }
+        self.submit(pool, strategy, block.header.timestamp, &next);
     }
 
-    fn submit(
-        &mut self,
-        pool: &MempoolHandle,
-        strategy: &impl Strategy,
-        time: u64,
-        wallets: Vec<usize>,
-    ) {
-        let (wallets, raws): (Vec<_>, Vec<_>) = wallets
-            .into_iter()
-            .filter_map(|i| self.queues[i].pop_front().map(|raw| (i, raw)))
-            .unzip();
-        let admitted = pool.submit_batch_with_db(&raws, &self.state, time, strategy);
-        assert_eq!(admitted.len(), wallets.len());
-        for (result, i) in admitted.into_iter().zip(wallets) {
-            let hash = result.expect("state-backed admission");
-            assert!(self.pending.insert(hash, i).is_none());
-        }
+    fn submit(&self, pool: &MempoolHandle, strategy: &impl Strategy, time: u64, raws: &[Bytes]) {
+        // Disjoint senders allow independent admission batches, including
+        // signature verification and publication to the sharded pool.
+        strategy.map_collect_vec(raws.chunks(128), |chunk| {
+            let admitted = pool.submit_batch_with_db(chunk, &self.state, time, &Sequential);
+            assert_eq!(admitted.len(), chunk.len());
+            for result in admitted {
+                result.expect("state-backed admission");
+            }
+        });
     }
 
     pub fn drained(&self) -> bool {
-        self.pending.is_empty() && self.queues.iter().all(VecDeque::is_empty)
+        self.queues.values().all(VecDeque::is_empty)
     }
 }

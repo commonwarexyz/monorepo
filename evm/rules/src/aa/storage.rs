@@ -4,8 +4,7 @@
 //! All state lives under [`ACCOUNT_MANAGER_ADDRESS`] (`0x0000...0201`) with domain-separated
 //! Keccak-256 storage slots so it NEVER collides with user contract storage.
 //!
-//! Every helper returns [`DbResult`] so BAL-coverage or database failures propagate directly as
-//! fatal errors (`PrecompileError::Database` / `HandlerError`) and NEVER fail open.
+//! Storage helpers propagate database errors through the transaction handler.
 
 use crate::{
     ACCOUNT_MANAGER_ADDRESS, CwEvmTypes, KEY_BLOB_TSTORE_ADDR, TxAuthRole,
@@ -292,6 +291,24 @@ pub fn read_account_meta(evm: &mut Evm<'_, CwEvmTypes>, account: Address) -> DbR
     Ok(AccountMeta::decode_word(word))
 }
 
+// Native manager writes bypass the interpreter's SSTORE instruction. Only
+// allocating a word incurs state gas. An existing spending head can advance
+// without buying another slot.
+pub(super) fn put(evm: &mut Evm<'_, CwEvmTypes>, slot: U256, word: U256) -> DbResult<()> {
+    let mut entry = evm
+        .state_mut()
+        .storage_slot(&ACCOUNT_MANAGER_ADDRESS, slot)?;
+    let fresh = !word.is_zero() && entry.current().is_zero() && entry.original().is_zero();
+    entry.set(word);
+    if fresh {
+        evm.ext_mut().native_state_gas += evm
+            .version()
+            .gas_params
+            .get(evm2::version::GasId::SstoreSetState);
+    }
+    Ok(())
+}
+
 /// Writes [`AccountMeta`] for `account` to `0x201` storage.
 pub fn write_account_meta(
     evm: &mut Evm<'_, CwEvmTypes>,
@@ -299,10 +316,7 @@ pub fn write_account_meta(
     meta: AccountMeta,
 ) -> DbResult<()> {
     let slot = slot_account_meta(account);
-    evm.state_mut()
-        .storage_slot(&ACCOUNT_MANAGER_ADDRESS, slot)?
-        .set(meta.encode_word());
-    Ok(())
+    put(evm, slot, meta.encode_word())
 }
 
 /// Ethereum signatures identify the signer by its recovered address.
@@ -371,10 +385,11 @@ pub(super) fn write_active_slot(
     index: Option<u16>,
 ) -> DbResult<()> {
     let slot = slot_active_key_id(account, key_id);
-    evm.state_mut()
-        .storage_slot(&ACCOUNT_MANAGER_ADDRESS, slot)?
-        .set(index.map_or(U256::ZERO, |i| U256::from(i) + U256::ONE));
-    Ok(())
+    put(
+        evm,
+        slot,
+        index.map_or(U256::ZERO, |i| U256::from(i) + U256::ONE),
+    )
 }
 
 /// Keep the slot and its reverse lookup together on every enrollment.
@@ -412,10 +427,7 @@ pub fn write_key_meta(
     meta: KeySlotMeta,
 ) -> DbResult<()> {
     let s = slot_key_meta(account, slot);
-    evm.state_mut()
-        .storage_slot(&ACCOUNT_MANAGER_ADDRESS, s)?
-        .set(meta.encode_word());
-    Ok(())
+    put(evm, s, meta.encode_word())
 }
 
 /// Reads `key_id` for `(account, slot)` from `0x201` storage.
@@ -436,10 +448,7 @@ pub fn write_key_id(
     key_id: B256,
 ) -> DbResult<()> {
     let s = slot_key_id(account, slot);
-    evm.state_mut()
-        .storage_slot(&ACCOUNT_MANAGER_ADDRESS, s)?
-        .set(U256::from_be_bytes(key_id.0));
-    Ok(())
+    put(evm, s, U256::from_be_bytes(key_id.0))
 }
 
 /// Reads `FunctionCall` pinned target address for `(account, slot)`.
@@ -464,10 +473,7 @@ pub fn write_key_target(
     target: Address,
 ) -> DbResult<()> {
     let s = slot_key_target(account, slot);
-    evm.state_mut()
-        .storage_slot(&ACCOUNT_MANAGER_ADDRESS, s)?
-        .set(U256::from_be_bytes(target.into_word().0));
-    Ok(())
+    put(evm, s, U256::from_be_bytes(target.into_word().0))
 }
 
 /// Reads packed `FunctionCall` selectors for `(account, slot)`.
@@ -491,10 +497,7 @@ pub fn write_key_selectors(
     packed: U256,
 ) -> DbResult<()> {
     let s = slot_key_selectors(account, slot);
-    evm.state_mut()
-        .storage_slot(&ACCOUNT_MANAGER_ADDRESS, s)?
-        .set(packed);
-    Ok(())
+    put(evm, s, packed)
 }
 
 /// Reads storage-only gas allowance for `(account, slot)`.
@@ -518,14 +521,10 @@ pub fn write_key_escrow(
     allowance: U256,
 ) -> DbResult<()> {
     let s = slot_key_escrow(account, slot);
-    evm.state_mut()
-        .storage_slot(&ACCOUNT_MANAGER_ADDRESS, s)?
-        .set(allowance);
-    Ok(())
+    put(evm, s, allowance)
 }
 
-/// A prior write in the block access list can claim any 256-bit word.
-/// The handler must check the nonce width before using it.
+/// Read the full storage word so the handler can reject an out-of-range nonce.
 pub fn read_nonce_2d(
     evm: &mut Evm<'_, CwEvmTypes>,
     account: Address,
@@ -545,10 +544,7 @@ pub fn write_nonce_2d(
     nonce: u64,
 ) -> DbResult<()> {
     let s = slot_nonce_2d(account, nonce_key);
-    evm.state_mut()
-        .storage_slot(&ACCOUNT_MANAGER_ADDRESS, s)?
-        .set(U256::from(nonce));
-    Ok(())
+    put(evm, s, U256::from(nonce))
 }
 
 /// Reads a committed `0xefaa01` key blob strictly from parent `CodeQmdb` (ignoring transient
@@ -593,8 +589,7 @@ pub fn slot_key_blob_registered(key_id: B256) -> U256 {
 }
 
 /// Stage a key blob for commit if its frame succeeds. The journaled marker
-/// determines whether this transaction pays the first deposit, including
-/// when a parallel worker reads an earlier write from the block access list.
+/// charges the deposit once even if a later transaction registers the same key.
 pub fn stage_key_blob(evm: &mut Evm<'_, CwEvmTypes>, blob: Bytes) -> DbResult<(B256, bool)> {
     let key_id = key_blob_id(&blob);
     let reg_slot = slot_key_blob_registered(key_id);
@@ -606,9 +601,8 @@ pub fn stage_key_blob(evm: &mut Evm<'_, CwEvmTypes>, blob: Bytes) -> DbResult<(B
     if already_registered {
         return Ok((key_id, false));
     }
-    evm.state_mut()
-        .storage_slot(&ACCOUNT_MANAGER_ADDRESS, reg_slot)?
-        .set(U256::ONE);
+    put(evm, reg_slot, U256::ONE)?;
+    evm.ext_mut().native_state_gas += evm.version().gas_params.code_deposit_state_gas(blob.len());
     let tslot = U256::from_be_bytes(key_id.0);
     evm.ext_mut().staged_key_blobs.insert(key_id, blob);
     evm.state_mut()

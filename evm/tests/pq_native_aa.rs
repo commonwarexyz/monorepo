@@ -24,7 +24,7 @@ use commonware_evm::{
     BlockLimits, ChannelSink, Ed25519Preset, EvmConfig, EvmNode, GenesisAccount, Mempool,
     MempoolConfig, MempoolError, OrchestratorConfig, OutboxEvent, SchemeBuilder, ValidatorNetwork,
     channels, max_p2p_message_size,
-    parallel::{decode_bal, encode_bal, execute_follower_parallel_bal, execute_proposer_with_bal},
+    parallel::{execute_parallel, execute_sequential},
     rules::{
         AA_CRYPTO_NAMESPACE, ACCOUNT_MANAGER_ADDRESS, AaAuthMode, AaSignerWitness, BootstrapKey,
         BootstrapSpec, CwEvmTypes, CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT,
@@ -370,7 +370,7 @@ fn revoking_the_ethereum_owner_clears_and_blocks_delegation() {
         (tx2_add_mldsa, alice),
         (unreachable_threshold, alice),
     ];
-    let b1 = execute_proposer_with_bal(
+    let b1 = execute_sequential(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -381,7 +381,7 @@ fn revoking_the_ethereum_owner_clears_and_blocks_delegation() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &b1_txs,
         false,
         decode_cw_tx,
@@ -401,9 +401,8 @@ fn revoking_the_ethereum_owner_clears_and_blocks_delegation() {
     // Both 0xefaa01 key blobs committed to CodeQmdb!
     assert!(b1.diff.code.iter().any(|c| c.hash == fndsa_id));
     assert!(b1.diff.code.iter().any(|c| c.hash == mldsa_id));
-    // Verify Rayon parallel BAL follower agrees bit-for-bit on Block 1!
-    let b1_bal = decode_bal(&b1.bal_bytes).unwrap();
-    let b1_fol = execute_follower_parallel_bal(
+    // Check the first block against parallel replay.
+    let b1_fol = execute_parallel(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -415,11 +414,8 @@ fn revoking_the_ethereum_owner_clears_and_blocks_delegation() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &b1_txs,
-        &b1_bal,
-        b1.bal_bytes.clone(),
-        b1.bal_hash,
         decode_cw_tx,
     )
     .unwrap();
@@ -543,7 +539,7 @@ fn revoking_the_ethereum_owner_clears_and_blocks_delegation() {
         (tx_bob_7702_attack, bob),
         (recovery_probe, bob),
     ];
-    let b2 = execute_proposer_with_bal(
+    let b2 = execute_sequential(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -554,7 +550,7 @@ fn revoking_the_ethereum_owner_clears_and_blocks_delegation() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &b2_txs,
         false,
         decode_cw_tx,
@@ -599,9 +595,8 @@ fn revoking_the_ethereum_owner_clears_and_blocks_delegation() {
         "the revoked key cannot recover Alice"
     );
 
-    // 3. Verify Rayon parallel BAL follower agrees bit-for-bit on Block 2!
-    let b2_bal = decode_bal(&b2.bal_bytes).unwrap();
-    let b2_fol = execute_follower_parallel_bal(
+    // Check the second block against parallel replay.
+    let b2_fol = execute_parallel(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -613,11 +608,8 @@ fn revoking_the_ethereum_owner_clears_and_blocks_delegation() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &b2_txs,
-        &b2_bal,
-        b2.bal_bytes.clone(),
-        b2.bal_hash,
         decode_cw_tx,
     )
     .unwrap();
@@ -639,7 +631,7 @@ fn revoking_the_ethereum_owner_clears_and_blocks_delegation() {
             input: Bytes::new(),
         },
     );
-    let err = execute_proposer_with_bal(
+    let err = execute_sequential(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -650,7 +642,7 @@ fn revoking_the_ethereum_owner_clears_and_blocks_delegation() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &[(revoked_transfer, alice)],
         false,
         decode_cw_tx,
@@ -783,7 +775,7 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         Bytes::copy_from_slice(&carol_ml.sign(AA_CRYPTO_NAMESPACE, bd.as_slice()).encode());
 
     let b1_txs = vec![(boot_tx.encode_2718(), carol)];
-    let b1 = execute_proposer_with_bal(
+    let b1 = execute_sequential(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -794,7 +786,7 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &b1_txs,
         false,
         decode_cw_tx,
@@ -804,8 +796,7 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         b1.receipts[0].status,
         "BootstrapPq 2-of-2 activation succeeds"
     );
-    let b1_bal = decode_bal(&b1.bal_bytes).unwrap();
-    let b1_fol = execute_follower_parallel_bal(
+    let b1_fol = execute_parallel(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -817,14 +808,11 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &b1_txs,
-        &b1_bal,
-        b1.bal_bytes.clone(),
-        b1.bal_hash,
         decode_cw_tx,
     )
-    .expect("Rayon parallel BAL follower matches BootstrapPq block");
+    .expect("Rayon parallel follower matches BootstrapPq block");
     assert_eq!(b1_fol.diff, b1.diff);
     db.apply_diff(&b1.diff);
 
@@ -883,7 +871,7 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         Bytes::copy_from_slice(&carol_ml.sign(AA_CRYPTO_NAMESPACE, rd.as_slice()).encode());
 
     let b2_rot_txs = vec![(rot_tx.encode_2718(), carol)];
-    let b2_rot = execute_proposer_with_bal(
+    let b2_rot = execute_sequential(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -894,15 +882,14 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &b2_rot_txs,
         false,
         decode_cw_tx,
     )
     .expect("block 2 rotateKey must execute");
     assert!(b2_rot.receipts[0].status, "rotateKey succeeds");
-    let b2_rot_bal = decode_bal(&b2_rot.bal_bytes).unwrap();
-    let b2_rot_fol = execute_follower_parallel_bal(
+    let b2_rot_fol = execute_parallel(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -914,14 +901,11 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &b2_rot_txs,
-        &b2_rot_bal,
-        b2_rot.bal_bytes.clone(),
-        b2_rot.bal_hash,
         decode_cw_tx,
     )
-    .expect("Rayon parallel BAL follower matches rotateKey block");
+    .expect("Rayon parallel follower matches rotateKey block");
     assert_eq!(b2_rot_fol.diff, b2_rot.diff);
     db.apply_diff(&b2_rot.diff);
 
@@ -1079,7 +1063,7 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         (deputy_tx.encode_2718(), carol),
         (add_fc_tx.encode_2718(), carol),
     ];
-    let b3 = execute_proposer_with_bal(
+    let b3 = execute_sequential(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -1090,7 +1074,7 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &b3_txs,
         false,
         decode_cw_tx,
@@ -1106,8 +1090,7 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         "reverted frame MUST NOT leak key blob to CodeQmdb"
     );
     assert!(b3.receipts[2].status, "addFunctionCallKey succeeds");
-    let b3_bal = decode_bal(&b3.bal_bytes).unwrap();
-    let b3_fol = execute_follower_parallel_bal(
+    let b3_fol = execute_parallel(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -1119,14 +1102,11 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &b3_txs,
-        &b3_bal,
-        b3.bal_bytes.clone(),
-        b3.bal_hash,
         decode_cw_tx,
     )
-    .expect("Rayon parallel BAL follower matches block 3");
+    .expect("Rayon parallel follower matches block 3");
     assert_eq!(b3_fol.diff, b3.diff);
     db.apply_diff(&b3.diff);
 
@@ -1186,7 +1166,7 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
             .encode(),
     );
     let b4_txs = vec![(raw, carol), (sess_tx.encode_2718(), carol)];
-    let b4 = execute_proposer_with_bal(
+    let b4 = execute_sequential(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -1197,7 +1177,7 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
-        0,
+        Default::default(),
         &b4_txs,
         false,
         decode_cw_tx,
@@ -1215,42 +1195,33 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         .value;
     assert_eq!(game_val, U256::from(2u64));
 
-    // A peer can claim an oversized intermediate nonce before the access
-    // list has been checked against the first transaction.
-    let replay = |bal: &alloy_eip7928::BlockAccessList| {
-        let (bytes, hash) = encode_bal(bal);
-        execute_follower_parallel_bal(
-            DEFAULT_CHAIN_ID,
-            &staking,
-            FeePolicy::Eip1559CoinbaseEndOfBlock,
-            &rayon,
-            Arc::new(db.clone()),
-            4,
-            B256::repeat_byte(0x04),
-            1_700_000_004,
-            DEFAULT_BLOCK_GAS_LIMIT,
-            DEFAULT_BASE_FEE,
-            BENEFICIARY,
-            0,
-            &b4_txs,
-            bal,
-            bytes,
-            hash,
-            decode_cw_tx,
-        )
-    };
-    let mut bal = decode_bal(&b4.bal_bytes).unwrap();
-    assert_eq!(replay(&bal).unwrap().diff, b4.diff);
-    let session = bal
-        .iter_mut()
-        .find(|a| a.address == ACCOUNT_MANAGER_ADDRESS)
-        .unwrap()
-        .storage_changes
-        .iter_mut()
-        .find(|s| s.slot == slot_nonce_2d(carol, 3))
+    // Replay both calls against the parent and check the final session nonce.
+    let replay = execute_parallel(
+        DEFAULT_CHAIN_ID,
+        &staking,
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        &rayon,
+        Arc::new(db.clone()),
+        4,
+        B256::repeat_byte(0x04),
+        1_700_000_004,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        Default::default(),
+        &b4_txs,
+        decode_cw_tx,
+    )
+    .unwrap();
+    assert_eq!(replay.diff, b4.diff);
+    assert_eq!(replay.receipts, b4.receipts);
+    let nonce = replay
+        .diff
+        .storage
+        .iter()
+        .find(|s| s.address == ACCOUNT_MANAGER_ADDRESS && s.slot == slot_nonce_2d(carol, 3))
         .unwrap();
-    session.changes[0].new_value = U256::MAX;
-    assert!(matches!(replay(&bal), Err(ExecutionError::Invalid(_))));
+    assert_eq!(nonce.value, U256::from(2));
 
     // The gas allowance does not transfer funds to the manager.
     let am_bal = b4

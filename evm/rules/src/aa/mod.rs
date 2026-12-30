@@ -6,7 +6,6 @@
 pub mod crypto;
 pub mod eip7702;
 pub mod precompile;
-pub mod probe;
 pub mod storage;
 pub mod tx;
 pub mod wots;
@@ -18,7 +17,7 @@ pub use crypto::{
 };
 pub use precompile::{
     ECRECOVER_ADDRESS, EIP1271_INVALID, EIP1271_MAGIC, FNDSA512_VERIFY_ADDRESS, IAccountManager,
-    MLDSA65_VERIFY_ADDRESS, aa_precompiles, extract_tx_key_blob_hashes,
+    MLDSA65_VERIFY_ADDRESS, aa_precompiles,
 };
 pub use storage::{
     AccountMeta, KeySlotMeta, MAX_FUNCTION_CALL_SELECTORS, pack_selectors, selector_allowed,

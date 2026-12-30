@@ -11,7 +11,8 @@ pub use routing::Routes;
 pub mod wots;
 pub use application::EvmApplication;
 pub use orchestrator::{
-    OrchestratorConfig, ValidatorNetwork, channels, max_p2p_message_size, start_validator,
+    NetworkLimits, OrchestratorConfig, ValidatorNetwork, channels, max_p2p_message_size,
+    start_validator,
 };
 pub use peers::{PeerUpdates, lookup_peers};
 pub use presets::{Ed25519Preset, FnDsa512Preset, MlDsa65Preset, PqTransportPair, SchemeBuilder};

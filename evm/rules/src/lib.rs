@@ -59,7 +59,7 @@ commonware_macros::stability_scope!(ALPHA {
     pub use aa::{
         AA_CRYPTO_NAMESPACE, AaAuthMode, AaError, AaSignerWitness, BootstrapKey, BootstrapSpec,
         IAccountManager, KeyType, TxAaNative, aa_precompiles, eip1271_digest, encode_key_blob,
-        extract_tx_key_blob_hashes, pop_digest,
+         pop_digest,
     };
     pub use evm::{CwHooks, build_evm, cw_precompiles, cw_tx_registry, run_eip2935_system_call};
     pub use fee::{FeePolicy, eip1559_effective_gas_price, eip1559_next_base_fee};
@@ -73,7 +73,7 @@ commonware_macros::stability_scope!(ALPHA {
         StateSnapshot, StaticCommitteePolicy, Submission, ValidatorPeer,
     };
     pub use tx::{
-        CwEvmExt, CwEvmTypes, CwTxEnvelope, CwTxResultExt, KEY_BLOB_TSTORE_ADDR, TxAuthContext,
+        CwBlockEnv, CwEvmExt, CwEvmTypes, CwTxEnvelope, CwTxResultExt, KEY_BLOB_TSTORE_ADDR, TxAuthContext,
         TxAuthRole,
     };
 });

@@ -44,6 +44,8 @@ use std::{collections::BTreeMap, sync::Arc};
 pub struct EvmConfig {
     /// EVM chain ID.
     pub chain_id: u64,
+    /// State creation charge in gas per byte. Zero keeps Osaka pricing.
+    pub state_gas_per_byte: u16,
     /// Block gas limit.
     pub block_gas_limit: u64,
     /// Minimum EIP-1559 base fee (wei).
@@ -70,6 +72,7 @@ impl Default for EvmConfig {
     fn default() -> Self {
         Self {
             chain_id: DEFAULT_CHAIN_ID,
+            state_gas_per_byte: 0,
             block_gas_limit: DEFAULT_BLOCK_GAS_LIMIT,
             min_base_fee: DEFAULT_BASE_FEE,
             beneficiary: Address::ZERO,
@@ -368,6 +371,7 @@ where
         // Construct the pool and application with the validated budget.
         let mut mempool_cfg = self.config.mempool.clone();
         mempool_cfg.chain_id = self.config.chain_id;
+        mempool_cfg.state_gas_per_byte = self.config.state_gas_per_byte;
         mempool_cfg.max_tx_gas_limit = mempool_cfg
             .max_tx_gas_limit
             .min(self.config.block_gas_limit);
