@@ -355,10 +355,24 @@ one raw EIP-2718 transaction per request. Admission or a duplicate returns
 HTTP 200 with its 32-byte Keccak hash. A receipt requires block inclusion.
 Limit request rates, connections and body read time at the public edge.
 
-Supply a `submission::Snapshot` of the validator's current committed state.
-The worker checks its height against the local finalized height. During
-sync or an index gap, return `None` until the view catches up. The worker
-bounds queued requests and admits batches of up to 64 in queue order.
+Use `submission::relay(context, &node, strategy)` for HTTP or
+`node.submit_raw_tx(raw).await` for a local caller. Both read the validator's
+applied state. The HTTP worker admits up to 64 requests in queue order.
+An in-progress apply delays the read until accounts, storage, code and the
+block timestamp agree. Before initial sync completes, the route returns
+HTTP 503. An indexer can be offline throughout admission.
+
+```text
+applied 40 --> proposed 41 --> proposed 42
+    |               |
+    |               +-- parent for building 42
+    +-- admission, including the current WOTS+C keys
+```
+
+If block 41 spends a one-time key, its successor can sign a new payment
+once the validator applies 41. An abandoned proposal cannot retire a key.
+The proposer executes against its chosen parent and skips transactions
+already consumed on that branch.
 
 ### Delegating admission signatures
 
@@ -385,8 +399,8 @@ Only grant this trust to relays that check the signatures themselves.
 
 ### Direct pool access and indexing
 
-Use `submit_raw_tx_with_db` or `submit_batch_with_db` for all signed transactions.
-Pass the current committed snapshot and timestamp. Load the sender, account
+Hosts that manage their own state can call `submit_raw_tx_with_db` or
+`submit_batch_with_db` with a committed snapshot and timestamp. Load the sender, account
 manager, policy, nonce and signing state needed by the transaction. A missing
 read returns `StateAuthenticationRequired`. Supply explicit zeros for known
 empty slots in a partial snapshot. The host bounds request rate, batch
@@ -407,4 +421,4 @@ A downstream adapter must support custom transaction and receipt type
 `0x7a` and seed genesis. Historical simulation also requires the chain's
 execution rules. The
 [example adapter](https://github.com/commonwarexyz/monorepo/blob/main/examples/evm/src/bin/node/exoware.rs)
-shows how to preserve native receipts and publish each block atomically.
+shows how to publish a contiguous range with a head marker for each block.

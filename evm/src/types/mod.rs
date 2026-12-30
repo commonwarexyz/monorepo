@@ -14,6 +14,7 @@ pub use state::{
     AccountDiff, AccountKey, AccountRecord, CodeBytes, CodeDiff, CodeHashKey, MAX_CODE_SIZE,
     StateDiff, StorageDiff, StorageSlotValue, storage_db_key,
 };
+use std::time::SystemTime;
 
 /// Domain separator for Simplex consensus messages.
 pub const CONSENSUS_NAMESPACE: &[u8] = b"_COMMONWARE_EVM_CONSENSUS";
@@ -50,6 +51,8 @@ pub struct QmdbRoots {
 /// A downstream writer must support every transaction and receipt type in the block.
 #[derive(Clone, Debug)]
 pub struct FinalizedBlock {
+    /// Local time at the start of the post-apply callback, before outbox delivery.
+    pub finalized_at: SystemTime,
     /// Consensus-committed canonical Osaka Ethereum header.
     pub header: Header,
     /// Exact `header.hash_slow()`.

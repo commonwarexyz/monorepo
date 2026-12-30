@@ -311,6 +311,17 @@ pub(super) fn ethereum_key(account: Address) -> Bytes {
         .expect("an Ethereum address is a canonical secp256k1 key")
 }
 
+/// Reverse lookup word for an Ethereum signer, including a re-enrolled owner.
+pub fn slot_ethereum_signer(account: Address) -> U256 {
+    slot_active_key_id(account, key_blob_id(&ethereum_key(account)))
+}
+
+/// Zero is absent. Each live reverse lookup stores the slot plus one.
+pub fn active_slot(word: U256) -> Option<u16> {
+    word.checked_sub(U256::ONE)
+        .and_then(|index| u16::try_from(index).ok())
+}
+
 /// Returns the recovered signer's permissions only if it can act alone.
 /// The owner may add the key back in any slot after revoking it.
 pub(crate) fn ethereum_signer(
@@ -350,9 +361,7 @@ pub(super) fn read_active_slot(
         .state_mut()
         .storage_slot(&ACCOUNT_MANAGER_ADDRESS, slot)?
         .current();
-    Ok(word
-        .checked_sub(U256::ONE)
-        .and_then(|index| u16::try_from(index).ok()))
+    Ok(active_slot(word))
 }
 
 pub(super) fn write_active_slot(

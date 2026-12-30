@@ -5,7 +5,7 @@
 //! to its own validator. The host authenticates those connections and limits
 //! request rates, open connections and body read time before these handlers.
 
-use crate::{MempoolError, NodeHandle, state::PreloadedDb, types::MAX_TX_BYTES};
+use crate::{MempoolError, NodeHandle, types::MAX_TX_BYTES};
 use alloy_primitives::{Address, B256, Bytes};
 use axum::{
     Json, Router,
@@ -19,7 +19,6 @@ use commonware_parallel::Strategy;
 use commonware_runtime::{Handle, Spawner};
 use commonware_storage::Context as StorageContext;
 use commonware_utils::channel::{mpsc, oneshot};
-use std::sync::Arc;
 
 /// Serve the chain publisher's current routing information.
 /// Mount this route only on the trusted interface used by the RPC server.
@@ -35,16 +34,6 @@ pub fn discovery<E: StorageContext + Spawner, S: Strategy>(node: &NodeHandle<E, 
             Ok::<_, StatusCode>(([(header::CACHE_CONTROL, "no-store")], Json(current)))
         }),
     )
-}
-
-/// A committed state view and the block timestamp used for key validity checks.
-pub struct Snapshot {
-    /// Highest finalized block applied to `state`.
-    pub height: u64,
-    /// Unix time in seconds.
-    pub timestamp: u64,
-    /// All state required to authenticate the submitted transactions.
-    pub state: Arc<PreloadedDb>,
 }
 
 /// A trusted relayer authenticated the sender of these signed bytes on this chain.
@@ -70,8 +59,7 @@ type Pending = (
     oneshot::Sender<RequestResult>,
 );
 
-/// Admit raw EIP-2718 bytes to one validator. The snapshot provider must return
-/// `None` during gaps and while the host rebuilds its admission view.
+/// Admit raw EIP-2718 bytes against the validator's applied state.
 /// Keep the returned worker alive for as long as the route is served.
 /// The default verifies every signature. A matching [`VerifiedByRelay`]
 /// delegates only the signature checks performed during pool admission.
@@ -79,7 +67,6 @@ pub fn relay<E: StorageContext + Spawner, S: Strategy>(
     context: E,
     node: &NodeHandle<E, S>,
     strategy: S,
-    snapshot: impl Fn() -> Option<Snapshot> + Send + 'static,
 ) -> (Router, Handle<()>) {
     // Reserve space before buffering the body. One worker drains batches
     // in queue order, including when an HTTP client stops waiting.
@@ -116,34 +103,22 @@ pub fn relay<E: StorageContext + Spawner, S: Strategy>(
         }),
     );
 
-    // Refuse admission when the host's snapshot is behind the validator.
-    let pool = node.mempool();
-    let height = node.finalized_height.clone();
+    // Bind each authenticated verdict to the local chain. The pool checks
+    // its transaction hash, sender and live signing permissions.
+    let node = node.clone();
     let genesis = node.state().genesis_hash();
+    let chain_id = node.mempool().chain_id();
     let handle = context.child("submission").spawn(move |_| async move {
         let mut batch = Vec::new();
         while rx.recv_many(&mut batch, 64).await > 0 {
-            let Some(view) = snapshot().filter(|view| view.height == height.get()) else {
-                for (_, reply) in batch.drain(..) {
-                    let _ = reply.send(Err(MempoolError::StateAuthenticationRequired));
-                }
-                continue;
-            };
-
-            // Preserve the pairing between each verdict and its waiting request.
-            let (entries, replies): (Vec<_>, Vec<_>) = batch.drain(..).unzip();
-            let pool = pool.clone();
-            let results = strategy
-                .spawn(entries.len(), move |strategy| {
-                    pool.submit_relay_batch(
-                        &entries,
-                        genesis,
-                        &view.state,
-                        view.timestamp,
-                        &strategy,
-                    )
+            let (entries, replies): (Vec<_>, Vec<_>) = batch
+                .drain(..)
+                .map(|((raw, proof), reply)| {
+                    let verified = proof.filter(|p| p.genesis == genesis && p.chain_id == chain_id);
+                    ((raw, verified.map(|p| (p.hash, p.sender))), reply)
                 })
-                .await;
+                .unzip();
+            let results = node.admit(entries, &strategy).await;
             for (reply, result) in replies.into_iter().zip(results) {
                 let _ = reply.send(result);
             }

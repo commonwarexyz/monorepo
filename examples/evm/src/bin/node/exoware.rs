@@ -15,10 +15,18 @@ use exoware_evm::{
     PreparedBlock, Reader, RpcConfig, RpcExtensions, RpcServer, StandardEvmRules, StateDiff,
     StorageDiff, StoreConfig, Writer,
 };
-use exoware_sdk::{StoreClient, StoreKeyPrefix, StoreWriteBatch};
+use exoware_sdk::{
+    StoreClient, StoreKeyPrefix, StoreWriteBatch,
+    limits::{MAX_PUT_ENTRIES, MAX_REQUEST_MESSAGE_BYTES},
+};
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    num::NonZeroUsize,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
+};
 
 // There is one validator in this process. Every RPC request submits to its pool once.
 impl RpcExtensions for Local {
@@ -28,7 +36,9 @@ impl RpcExtensions for Local {
 
     fn submit_raw_transaction(&self, raw: Bytes) -> BoxFuture<'_, Result<B256, ExtensionError>> {
         Box::pin(async move {
-            self.submit(raw)
+            self.0
+                .submit_raw_tx(raw)
+                .await
                 .map_err(|e| ExtensionError::Rejected(e.to_string()))
         })
     }
@@ -63,6 +73,11 @@ impl ChainCodec for Codec {
             blob_gas: None,
         })
     }
+}
+
+pub(super) struct Publication {
+    pub elapsed: Duration,
+    pub committed_at: SystemTime,
 }
 
 pub(super) struct History {
@@ -125,39 +140,79 @@ impl History {
             rules,
             rpc,
         };
-        history
-            .commit(
-                batch,
-                CustomBlockInput {
-                    header,
-                    hash: chain.genesis,
-                    transactions: &[],
-                    senders: &[],
-                    receipts: &[],
-                    withdrawals: &[],
-                },
-                &StateDiff::default(),
-            )
-            .await?;
+        let genesis = PreparedBlock::with_codec(
+            &CustomBlockInput {
+                header,
+                hash: chain.genesis,
+                transactions: &[],
+                senders: &[],
+                receipts: &[],
+                withdrawals: &[],
+            },
+            &StateDiff::default(),
+            &history.rules,
+            &Codec,
+        )?;
+        history.commit(batch, &[genesis]).await?;
         println!("Exoware prefix {prefix}  genesis {}", chain.genesis);
         Ok(history)
     }
 
     async fn commit(
         &self,
-        mut batch: StoreWriteBatch,
-        input: CustomBlockInput<'_>,
-        diff: &StateDiff,
-    ) -> Result<()> {
-        // Readers can observe the head only after all of its rows have committed.
-        let prepared = PreparedBlock::with_codec(&input, diff, &self.rules, &Codec)?;
-        self.writer.stage_block_atomic(&prepared, &mut batch)?;
-        let sequence = batch.commit(&self.client).await?;
-        self.rpc.notify_block(&prepared, sequence);
-        Ok(())
+        mut data: StoreWriteBatch,
+        blocks: &[PreparedBlock],
+    ) -> Result<Publication> {
+        // Every height needs its own marker, including intermediate empty blocks.
+        let mut heads = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            self.writer.stage_block(block, &mut data)?;
+            heads.push((block.number(), block.hash()));
+        }
+
+        // The SDK counts the encoded physical keys as well as the values.
+        // Keep all markers together if the data alone takes several requests.
+        //
+        //   normal      [ data | heads ] --> notify
+        //   oversized   [ data ] ... [ data ] --> [ heads ] --> notify
+        let mut markers = StoreWriteBatch::new();
+        self.writer.stage_head_range(&heads, &mut markers)?;
+        let fits = data.len() + markers.len() <= MAX_PUT_ENTRIES
+            && data.encoded_len() + markers.encoded_len() <= MAX_REQUEST_MESSAGE_BYTES;
+        let started = Instant::now();
+        let sequence = if fits {
+            self.writer.stage_head_range(&heads, &mut data)?;
+            data.commit(&self.client).await?
+        } else {
+            for chunk in data.split(
+                NonZeroUsize::new(MAX_PUT_ENTRIES).unwrap(),
+                NonZeroUsize::new(MAX_REQUEST_MESSAGE_BYTES).unwrap(),
+            )? {
+                chunk.commit(&self.client).await?;
+            }
+            markers.commit(&self.client).await?
+        };
+        let publication = Publication {
+            committed_at: SystemTime::now(),
+            elapsed: started.elapsed(),
+        };
+
+        // An in-process reader can serve each committed block immediately.
+        for block in blocks {
+            self.rpc.notify_block(block, sequence);
+        }
+        Ok(publication)
     }
 
-    pub(super) async fn publish(&self, block: &FinalizedBlock) -> Result<()> {
+    pub(super) async fn publish(&self, blocks: &[Arc<FinalizedBlock>]) -> Result<Publication> {
+        let prepared = blocks
+            .iter()
+            .map(|b| self.prepare(b))
+            .collect::<Result<Vec<_>>>()?;
+        self.commit(StoreWriteBatch::new(), &prepared).await
+    }
+
+    fn prepare(&self, block: &FinalizedBlock) -> Result<PreparedBlock> {
         // Native receipts retain their EIP-2718 type byte, including on a reverted call.
         let receipts: Vec<_> = block
             .receipts
@@ -212,7 +267,12 @@ impl History {
                 .collect(),
             cleared_storage: diff.cleared_storage.clone(),
         };
-        self.commit(StoreWriteBatch::new(), input, &changes).await
+        Ok(PreparedBlock::with_codec(
+            &input,
+            &changes,
+            &self.rules,
+            &Codec,
+        )?)
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
@@ -241,11 +301,12 @@ impl History {
         block: &FinalizedBlock,
         hash: B256,
         balance: U256,
-    ) -> Result<()> {
+    ) -> Result<SystemTime> {
         // Check the wallet's view and then read the persisted rows without the RPC cache.
         let receipt = self
             .request("eth_getTransactionReceipt", json!([hash]))
             .await?;
+        let visible = SystemTime::now();
         ensure!(
             receipt["transactionHash"] == json!(hash)
                 && receipt["blockHash"] == json!(block.hash)
@@ -270,7 +331,7 @@ impl History {
             reader.balance_at(BOB, block.number()).await? == balance,
             "incorrect stored balance"
         );
-        Ok(())
+        Ok(visible)
     }
 }
 

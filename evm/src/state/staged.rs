@@ -62,7 +62,7 @@ impl<E: Context + Spawner, S: Strategy> StagedState<E, S> {
         addresses: Vec<Address>,
         slots: Vec<StorageKey>,
         db: &mut PreloadedDb,
-        strategy: &S,
+        strategy: &impl Strategy,
     ) -> Result<Self, ExecutionError> {
         // Only the immutable code database can be read independently of the staged slots.
         let (accounts, storage, code) = batches;

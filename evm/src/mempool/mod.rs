@@ -61,7 +61,7 @@ impl Default for MempoolConfig {
 }
 
 /// Errors rejected during mempool ingress.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum MempoolError {
     /// Raw transaction failed EIP-2718 decoding or uses an unsupported tx type (e.g., EIP-4844).
     #[error("invalid transaction encoding: {0}")]
@@ -678,7 +678,7 @@ impl Mempool {
 /// Shared handle to a validator's local mempool.
 #[derive(Clone)]
 pub struct MempoolHandle {
-    inner: Arc<Mempool>,
+    pub(crate) inner: Arc<Mempool>,
 }
 
 impl MempoolHandle {
@@ -711,25 +711,8 @@ impl MempoolHandle {
     }
 
     #[cfg(feature = "submission")]
-    pub(crate) fn submit_relay_batch(
-        &self,
-        entries: &[(Bytes, Option<crate::submission::VerifiedByRelay>)],
-        genesis: B256,
-        state: &PreloadedDb,
-        timestamp: u64,
-        strategy: &impl Strategy,
-    ) -> Vec<Result<B256, MempoolError>> {
-        self.inner.admit(
-            entries,
-            |(raw, proof)| {
-                let verified = proof
-                    .filter(|p| p.genesis == genesis && p.chain_id == self.inner.config.chain_id);
-                (raw, verified.map(|p| (p.hash, p.sender)))
-            },
-            state,
-            timestamp,
-            strategy,
-        )
+    pub(crate) fn chain_id(&self) -> u64 {
+        self.inner.config.chain_id
     }
 
     /// Inserts an already-validated [`PoolTx`] (used for custom state-verified `0x7a` ingress).

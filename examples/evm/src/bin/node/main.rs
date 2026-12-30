@@ -9,15 +9,14 @@ use clap::Parser;
 use commonware_cryptography::{Secret, Signer as _};
 use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey};
 use commonware_evm::{
-    ChannelSink, EvmConfig, EvmNode, FinalizedBlock, FnDsa512Preset, GenesisAccount, MempoolError,
-    MempoolHandle, OrchestratorConfig, OutboxEvent, ValidatorNetwork,
+    ChannelSink, EvmConfig, EvmNode, FinalizedBlock, FnDsa512Preset, GenesisAccount,
+    OrchestratorConfig, OutboxEvent, ValidatorNetwork,
     consensus::start_validator,
     lookup_peers, max_p2p_message_size,
     rules::{
         AaAuthMode, AdminValidatorPolicy, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, PEER_HISTORY,
         TxAaNative, ValidatorPeer, aa::wots::wallet::Wallet,
     },
-    state::PreloadedDb,
     types::P2P_NAMESPACE,
 };
 use commonware_glue::stateful::Application as _;
@@ -27,7 +26,7 @@ use commonware_parallel::Sequential;
 use commonware_runtime::{
     Clock as _, Quota, Runner as _, Supervisor as _, buffer::paged::CacheRef, tokio as runtime,
 };
-use commonware_utils::{NZU16, NZU32, NZUsize, ordered::Map, sync::Mutex};
+use commonware_utils::{NZU16, NZU32, NZUsize, channel::mpsc, ordered::Map};
 use std::{collections::BTreeSet, net::Ipv4Addr, num::NonZeroU16, sync::Arc, time::Duration};
 
 const BOB: Address = Address::repeat_byte(0x22);
@@ -50,33 +49,34 @@ struct Args {
     store_url: String,
 }
 
-// The example keeps a complete snapshot for its single local submitter.
-// A larger host can load just the accounts and keys needed for admission.
-#[derive(Clone)]
-struct Local {
-    pool: MempoolHandle,
-    snapshot: Arc<Mutex<(PreloadedDb, u64)>>,
-}
+#[cfg(feature = "exoware")]
+struct Local(commonware_evm::NodeHandle<runtime::Context, Sequential>);
 
-impl Local {
-    fn submit(&self, raw: Bytes) -> Result<B256, MempoolError> {
-        let view = self.snapshot.lock();
-        let (state, timestamp) = &*view;
-        self.pool.submit_raw_tx_with_db(raw, state, *timestamp)
+// Take a ready prefix without waiting for a batch to fill. The first event
+// after a gap cannot supply the missing state changes.
+async fn next_blocks(
+    finalized: &mut mpsc::UnboundedReceiver<OutboxEvent>,
+    head: &mut (u64, B256),
+) -> Result<Vec<Arc<FinalizedBlock>>> {
+    let mut events = Vec::new();
+    ensure!(
+        finalized.recv_many(&mut events, 32).await > 0,
+        "finalized block channel closed"
+    );
+    let mut blocks = Vec::with_capacity(events.len());
+    for event in events {
+        let OutboxEvent::Block(block) = event else {
+            bail!("gap in finalized history after block {}", head.0);
+        };
+        ensure!(
+            head.0.checked_add(1) == Some(block.number()) && block.header.parent_hash == head.1,
+            "disconnected block {}",
+            block.number()
+        );
+        *head = (block.number(), block.hash);
+        blocks.push(block);
     }
-
-    fn apply_and_read_balance(&self, block: &FinalizedBlock, recipient: Address) -> U256 {
-        let mut view = self.snapshot.lock();
-        let (state, timestamp) = &mut *view;
-        state.apply_diff(&block.diff);
-        *timestamp = block.header.timestamp;
-        state
-            .accounts
-            .get(&recipient)
-            .copied()
-            .flatten()
-            .map_or(U256::ZERO, |a| a.balance)
-    }
+    Ok(blocks)
 }
 
 fn main() -> Result<()> {
@@ -121,23 +121,8 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
 
     // Use the application's full genesis, including the registry and system contracts.
     let genesis = built.application.genesis().await;
-    let alloc = built.application.genesis_alloc();
-    let local = Local {
-        pool: built.mempool.clone(),
-        snapshot: Arc::new(Mutex::new((
-            PreloadedDb::from_genesis_alloc(alloc, Default::default()),
-            genesis.header.timestamp,
-        ))),
-    };
     #[cfg(feature = "exoware")]
-    let history = exoware::History::open(
-        &args.store_url,
-        args.chain_id,
-        &genesis.header,
-        alloc,
-        local.clone(),
-    )
-    .await?;
+    let alloc = built.application.genesis_alloc().clone();
 
     // Use authenticated lookup even on loopback. This committee has no remote peers.
     let (transport, entry) =
@@ -160,7 +145,7 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
         Some(lookup_peers(oracle, entry)),
     );
     let _peers = network.start();
-    let (_node, mut engine) = start_validator(
+    let (node, mut engine) = start_validator(
         context.child("validator"),
         &config,
         &preset,
@@ -172,59 +157,96 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
     )
     .await?;
 
+    // The driver opens the databases asynchronously. Wait for its initial roster
+    // before timing either request.
+    let startup = context.current() + Duration::from_secs(30);
+    while node.routes().is_none() {
+        select! {
+            _ = &mut engine => bail!("validator stopped during startup"),
+            _ = context.sleep_until(startup) => bail!("validator startup timed out"),
+            _ = context.sleep(Duration::from_millis(1)) => {},
+        }
+    }
+    #[cfg(feature = "exoware")]
+    let history = exoware::History::open(
+        &args.store_url,
+        args.chain_id,
+        &genesis.header,
+        &alloc,
+        Local(node),
+    )
+    .await?;
+
     // The first payment opens lane zero. Its successor is at position eight.
-    let (mut height, mut parent) = (0, genesis.eth_hash());
+    let mut head = (0, genesis.eth_hash());
     for nonce in 0..2 {
         let tx = wallet.payment(payment(args.chain_id), 1, 0, nonce, |r| {
             reserved.insert((r.generation, r.position))
         })?;
         let raw = tx.encode_2718();
+        let sent = context.current();
         #[cfg(feature = "exoware")]
         let hash = history.submit(&raw).await?;
         #[cfg(not(feature = "exoware"))]
-        let hash = local.submit(raw.clone())?;
+        let hash = node.submit_raw_tx(raw.clone()).await?;
+        let ack = context.current().duration_since(sent)?;
         ensure!(hash == keccak256(&raw), "wrong transaction acknowledgement");
 
-        // Advance the local snapshot and the index only through consecutive finalized blocks.
-        let deadline = context.current() + Duration::from_secs(30);
+        // Publish every height in order, including empty blocks with system writes.
+        let deadline = sent + Duration::from_secs(30);
         loop {
-            let event = select! {
+            let blocks = select! {
                 _ = &mut engine => bail!("validator stopped before finalization"),
                 _ = context.sleep_until(deadline) => bail!("timed out waiting for {hash}"),
-                event = finalized.recv() => event.context("finalized block channel closed")?,
+                blocks = next_blocks(&mut finalized, &mut head) => blocks?,
             };
-            let OutboxEvent::Block(block) = event else {
-                bail!("gap in finalized history after block {height}");
-            };
-            ensure!(
-                block.number() == height + 1 && block.header.parent_hash == parent,
-                "disconnected block {}",
-                block.number()
-            );
-            (height, parent) = (block.number(), block.hash);
-            let balance = local.apply_and_read_balance(&block, BOB);
             #[cfg(feature = "exoware")]
-            history.publish(&block).await?;
-            if block.transactions.is_empty() {
+            let publication = history.publish(&blocks).await?;
+            let mut payments = blocks.iter().filter(|block| !block.transactions.is_empty());
+            let Some(block) = payments.next() else {
                 continue;
-            }
+            };
 
-            // The receipt, sender and recipient balance must agree on this payment.
+            // Check the exact payment and its finalized credit before reading it back.
             ensure!(
-                block.transactions == [raw] && block.senders == [wallet.address()],
+                payments.next().is_none()
+                    && block.transactions == [raw]
+                    && block.senders == [wallet.address()],
                 "unexpected finalized transaction"
             );
             ensure!(
                 block.receipts.len() == 1 && block.receipts[0].status,
                 "payment failed"
             );
+            let balance = block
+                .diff
+                .accounts
+                .iter()
+                .find(|a| a.address == BOB && a.exists)
+                .context("missing recipient credit")?
+                .balance;
             ensure!(
                 balance == U256::from(AMOUNT * (nonce + 1)),
                 "wrong recipient balance"
             );
+            let applied = block.finalized_at.duration_since(sent)?;
+            println!(
+                "block {}  payment {hash}  recipient {BOB}  balance {balance} wei  ack_after_us={}  finalized_after_us={}",
+                block.number(),
+                ack.as_micros(),
+                applied.as_micros()
+            );
             #[cfg(feature = "exoware")]
-            history.check(&block, hash, balance).await?;
-            println!("block {height}  payment {hash}  recipient {BOB}  balance {balance} wei");
+            {
+                let visible = history.check(block, hash, balance).await?;
+                println!(
+                    "blocks={}  commit_us={}  committed_after_us={}  receipt_after_us={}",
+                    blocks.len(),
+                    publication.elapsed.as_micros(),
+                    publication.committed_at.duration_since(sent)?.as_micros(),
+                    visible.duration_since(sent)?.as_micros()
+                );
+            }
             break;
         }
     }

@@ -1,6 +1,7 @@
 //! 3-QMDB authenticated state (`AccountsQmdb`, `StorageQmdb`, `CodeQmdb`), `evm2` database views,
 //! and deduplicated `StateDiff` accumulation.
 
+pub(crate) mod preload;
 mod staged;
 
 use crate::types::{

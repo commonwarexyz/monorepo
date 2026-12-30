@@ -2,7 +2,11 @@
 //! Validation discards all writes and never enters the user's call frame.
 
 use super::{Mempool, MempoolError, PoolTx, Position};
-use crate::{state::PreloadedDb, types::MAX_TX_BYTES};
+use crate::{
+    node::NodeHandle,
+    state::{PreloadedDb, preload::Preload},
+    types::MAX_TX_BYTES,
+};
 use alloy_consensus::{Transaction as _, transaction::Recovered};
 use alloy_eips::eip2718::{Decodable2718 as _, Typed2718 as _};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
@@ -12,7 +16,10 @@ use commonware_evm_rules::{
     build_evm,
     tx::{TX_AA_NATIVE_TYPE, recover_eth_tx_sender},
 };
+use commonware_glue::stateful::ExecutionError;
 use commonware_parallel::{Sequential, Strategy};
+use commonware_runtime::Spawner;
+use commonware_storage::Context;
 use evm2::{
     Evm,
     bytecode::Bytecode,
@@ -21,6 +28,7 @@ use evm2::{
     evm::{AccountInfo, DatabaseRef, DbRef},
     registry::HandlerError,
 };
+use std::sync::Arc;
 
 // A speculative read can record a miss and retry. Admission needs a definite
 // answer on the first read, especially for a revoked signer or session nonce.
@@ -69,6 +77,94 @@ impl From<HandlerError> for MempoolError {
     }
 }
 
+struct Decoded {
+    raw: Bytes,
+    hash: B256,
+    recovered: Recovered<CwTxEnvelope>,
+    relayed: bool,
+}
+
+type Entry = Result<Decoded, MempoolError>;
+
+impl<E: Context + Spawner, S: Strategy> NodeHandle<E, S> {
+    /// Authenticate and queue one signed transaction against locally applied state.
+    /// The proposer checks it again against the parent chosen by consensus.
+    pub async fn submit_raw_tx(&self, raw: Bytes) -> Result<B256, MempoolError> {
+        self.admit(vec![(raw, None)], &Sequential)
+            .await
+            .pop()
+            .expect("one transaction")
+    }
+
+    pub(crate) async fn admit(
+        &self,
+        entries: Vec<(Bytes, Option<(B256, Address)>)>,
+        strategy: &impl Strategy,
+    ) -> Vec<Result<B256, MempoolError>> {
+        // Decode, recover Ethereum senders and plan the reads before taking the apply lock.
+        let pool = self.mempool().inner;
+        let count = entries.len();
+        let decoder = pool.clone();
+        let (entries, reads) = strategy
+            .spawn(count, move |strategy| {
+                let entries = strategy
+                    .map_collect_vec(entries, |(raw, approval)| decoder.decode(&raw, approval));
+                let mut reads = Preload::default();
+                for entry in entries.iter().flatten() {
+                    reads.authorize(
+                        entry.recovered.signer(),
+                        entry.recovered.inner().as_aa_native(),
+                        None,
+                    );
+                }
+                if !reads.accounts.is_empty() {
+                    reads.accounts.push(ACCOUNT_MANAGER_ADDRESS);
+                    reads.dedup(&strategy);
+                }
+                (entries, reads)
+            })
+            .await;
+
+        if entries.iter().all(Result::is_err) {
+            return entries
+                .into_iter()
+                .filter_map(Result::err)
+                .map(Err)
+                .collect();
+        }
+
+        // A state-syncing node has no applied view yet. A live apply holds this
+        // lock until its accounts, storage, code and next base fee agree.
+        let unavailable = || vec![Err(MempoolError::StateAuthenticationRequired); count];
+        let Some(readers) = self.state().readers() else {
+            return unavailable();
+        };
+        let guard = self.finalized_height.view.lock().await;
+        let Some(head) = guard.as_ref() else {
+            return unavailable();
+        };
+        let timestamp = head.timestamp;
+        let base_fee = pool.base_fee();
+        let state = if let Some(genesis) = &head.genesis {
+            Arc::clone(genesis)
+        } else {
+            match reads.load::<E, S>(&readers, &Sequential).await {
+                Ok(db) => Arc::new(db),
+                Err(ExecutionError::Closed) => return unavailable(),
+                Err(err) => panic!("loading committed admission state failed: {err:?}"),
+            }
+        };
+        drop(guard);
+
+        // No signature verification or external publication holds up apply.
+        strategy
+            .spawn(count, move |strategy| {
+                pool.admit(&entries, &state, timestamp, base_fee, &strategy)
+            })
+            .await
+    }
+}
+
 impl Mempool {
     /// Validates a signed transaction against a current committed snapshot.
     /// Supply the same accounts, storage and key blobs as transaction preparation.
@@ -92,24 +188,23 @@ impl Mempool {
         timestamp: u64,
         strategy: &impl Strategy,
     ) -> Vec<Result<B256, MempoolError>> {
-        self.admit(raws, |raw| (raw, None), state, timestamp, strategy)
+        let entries = strategy.map_collect_vec(raws, |raw| self.decode(raw, None));
+        self.admit(&entries, state, timestamp, self.base_fee(), strategy)
     }
 
-    // Only the validator's authenticated ingress can supply a relayer verdict.
-    // Each verdict applies to a single item, even when a batch mixes origins.
-    pub(super) fn admit<T: Sync>(
+    fn admit(
         &self,
-        entries: &[T],
-        input: impl Fn(&T) -> (&Bytes, Option<(B256, Address)>) + Sync,
+        entries: &[Entry],
         state: &PreloadedDb,
         timestamp: u64,
+        base_fee: u64,
         strategy: &impl Strategy,
     ) -> Vec<Result<B256, MempoolError>> {
         // Workers share only committed state. Each group reuses its EVM read cache.
         let block = BlockEnv::<CwEvmTypes> {
             timestamp: U256::from(timestamp),
             gas_limit: U256::from(self.config.max_tx_gas_limit),
-            basefee: U256::from(self.base_fee()),
+            basefee: U256::from(base_fee),
             ..Default::default()
         };
         let groups = strategy.map_collect_vec(entries.chunks(16), |group| {
@@ -118,9 +213,9 @@ impl Mempool {
             let txs = group
                 .iter()
                 .map(|entry| {
-                    let (raw, approval) = input(entry);
+                    let entry = entry.as_ref().map_err(Clone::clone)?;
                     let start = payments.len();
-                    let (tx, position, checks) = self.prepare(raw, approval, state, &mut evm)?;
+                    let (tx, position, checks) = self.prepare(entry, state, &mut evm)?;
                     payments.extend(checks);
                     Ok((tx, position, start..payments.len()))
                 })
@@ -152,13 +247,7 @@ impl Mempool {
             .collect()
     }
 
-    fn prepare(
-        &self,
-        raw: &Bytes,
-        approval: Option<(B256, Address)>,
-        state: &PreloadedDb,
-        evm: &mut Evm<'_, CwEvmTypes>,
-    ) -> Result<(PoolTx, Position, Vec<Payment>), MempoolError> {
+    fn decode(&self, raw: &Bytes, approval: Option<(B256, Address)>) -> Entry {
         // Check the wire limit before decoding variable-length fields.
         if raw.len() > MAX_TX_BYTES {
             return Err(MempoolError::InvalidEncoding(format!(
@@ -187,6 +276,24 @@ impl Mempool {
         {
             return Err(MempoolError::AlreadyKnown(hash));
         }
+
+        Ok(Decoded {
+            raw: raw.clone(),
+            hash,
+            recovered: Recovered::new_unchecked(tx, sender),
+            relayed,
+        })
+    }
+
+    fn prepare(
+        &self,
+        entry: &Decoded,
+        state: &PreloadedDb,
+        evm: &mut Evm<'_, CwEvmTypes>,
+    ) -> Result<(PoolTx, Position, Vec<Payment>), MempoolError> {
+        let recovered = &entry.recovered;
+        let sender = recovered.signer();
+        let tx = recovered.inner();
 
         // Only ordinary and session nonces can queue behind pending predecessors.
         // WOTS+C checks the exact live head, including its generation, in the handler.
@@ -237,14 +344,12 @@ impl Mempool {
                 write_nonce_2d(evm, sender, nonce_key as u16, nonce).map_err(HandlerError::from)?;
             }
         }
-        let recovered = Recovered::new_unchecked(tx, sender);
-        let checks = if relayed {
-            commonware_evm_rules::aa::tx::validate_relayed(evm, &recovered)?;
+        let checks = if entry.relayed {
+            commonware_evm_rules::aa::tx::validate_relayed(evm, recovered)?;
             Vec::new()
         } else {
-            Payment::prepare(evm, &recovered)?
+            Payment::prepare(evm, recovered)?
         };
-        let tx = recovered.inner();
 
         // The proposer treats the key ID as a read hint and reloads it from its parent.
         let wots_key_id = tx
@@ -259,17 +364,17 @@ impl Mempool {
             });
         Ok((
             PoolTx {
-                raw: raw.clone(),
-                hash,
+                raw: entry.raw.clone(),
+                hash: entry.hash,
                 sender,
                 nonce_key,
                 nonce,
                 value: tx.value(),
-                gas_limit,
+                gas_limit: tx.gas_limit(),
                 max_fee_per_gas: tx.max_fee_per_gas(),
                 max_priority_fee_per_gas: tx.priority_fee_or_price(),
                 tx_type: tx.ty(),
-                relayed_sender: relayed && tx.as_aa_native().is_none(),
+                relayed_sender: entry.relayed && tx.as_aa_native().is_none(),
                 wots_key_id,
             },
             position,

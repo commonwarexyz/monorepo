@@ -9,6 +9,7 @@ use crate::{
     consensus::{
         EvmApplication, PeerUpdates, SchemeBuilder,
         application::ValidatorUpdate,
+        provider::Applied,
         routing::{Live, Observer, Routes},
     },
     node::{Bootstrap, BuiltEvmNode, EvmConfig, NodeHandle, StateReader},
@@ -50,7 +51,7 @@ use commonware_cryptography::{
     certificate::{Provider as _, Roster, ScopeCfg, UnboundedCodec, Verifier},
 };
 use commonware_cryptography_blake3::Blake3;
-use commonware_evm_rules::{PolicyError, StakingPolicy};
+use commonware_evm_rules::{PolicyError, StakingPolicy, eip1559_next_base_fee};
 use commonware_glue::stateful::{
     Application as _, Config as StatefulConfig, Mailbox as StatefulMailbox, PruneConfig,
     Stateful as StatefulActor, SyncPlan,
@@ -487,7 +488,7 @@ where
     // Peer refreshes and epoch transitions share one ordered stream.
     let genesis_state = application.genesis.clone();
     let (updates, mut next_update) = mpsc::channel::<ValidatorUpdate<SB::Name, Staking::Peer>>(1);
-    let startup = application.set_validator_updates(updates);
+    application.set_validator_updates(updates);
     let mut on_peers = network.on_peers;
 
     let genesis_commitment = V::commitment(&genesis);
@@ -743,6 +744,8 @@ where
     let scheme_builder = scheme_builder.clone();
     let blocker = network.blocker;
     let applied = finalized_height.clone();
+    let admission_pool = mempool.inner.clone();
+    let min_base_fee = config.min_base_fee;
     let chain_id = config.chain_id;
     let routes = Live::default();
     let observer = Arc::downgrade(&routes);
@@ -772,7 +775,7 @@ where
             // Recovery takes the later of sync completion and Marshal's anchor.
             // Finalized suffix blocks can already have advanced the database.
             let Some(progress) = marshal_mailbox.wait_for_floor().await else { return };
-            let guard = startup.lock_owned().await;
+            let mut guard = applied.view.lock().await;
             let height = progress.processed().map_or(completed, |p| p.anchor().max(completed))
                 .max(Height::new(applied.get()));
             let mut current_epoch = epocher.containing(height.next()).expect("fixed epoch").epoch();
@@ -790,6 +793,18 @@ where
                     Err(err) => panic!("failed to resolve validators at height {height}: {err}"),
                 }
             };
+            // A recovered database can precede the first live finalization.
+            // Without its header, keep admission closed until the next apply.
+            if height.get() > applied.get() {
+                *guard = None;
+                if let Some(block) = marshal_mailbox.get_block(height).await {
+                    let block = V::into_shared(block);
+                    let header = &block.inner().header;
+                    admission_pool.set_base_fee(eip1559_next_base_fee(header, min_base_fee));
+                    *guard = Some(Applied { timestamp: header.timestamp, genesis: None });
+                }
+                applied.advance(height.get());
+            }
             drop(guard);
 
             // Lookup already tracks the checkpoint. Every overlapping ID
@@ -823,7 +838,6 @@ where
             let mut current_scheme = scheme_builder.build(current_epoch, recovered.validators.into_keys())
                 .expect("missing voting keys for the recovered committee");
             provider.register(current_epoch, current_scheme.clone());
-            applied.advance(height.get());
             *readers_slot_driver.lock() = Some(readers);
 
             // Only the first height of an epoch needs the previous boundary.

@@ -1016,20 +1016,17 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
             )]),
             ..Default::default()
         };
-        let admission = PreloadedDb::from_genesis_alloc(&config.genesis_alloc, Default::default());
         let (sink, output) = ChannelSink::new();
         let mut builder =
             EvmNode::builder(config, preset, policy.clone(), Sequential).with_sink(sink);
         if idx == 4 && restart.is_none() {
-            // The admin is untouched until epoch two. Admission needs only its funded account.
+            // Submit through the applied databases after two full epochs.
             while nodes.iter().any(|n| n.finalized_height() < 2 * EPOCH + 2) {
                 context.sleep(Duration::from_millis(10)).await;
             }
             for node in &nodes {
                 for tx in &txs {
-                    node.mempool()
-                        .submit_raw_tx_with_db(tx.clone(), &admission, 0)
-                        .unwrap();
+                    node.submit_raw_tx(tx.clone()).await.unwrap();
                 }
             }
 
@@ -1188,6 +1185,11 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
                 .collect::<Vec<_>>()
         );
 
+        // All five validators must see the spent nonce, including after sync and restart.
+        assert_eq!(
+            node.submit_raw_tx(txs[0].clone()).await,
+            Err(MempoolError::InvalidNonce)
+        );
         let snapshot = node.state().storage_snapshot().unwrap();
         for epoch in 0..=current + 1 {
             let tracked = manager.peer_set(epoch).await;

@@ -58,12 +58,26 @@ validator. The example opens no public RPC port. It uses the custom
 transaction codec from [Exoware #371](https://github.com/exowarexyz/monorepo/pull/371)
 to preserve native `0x7a` transactions and receipts.
 
-The Store prefix includes the genesis hash. The example publishes the
-complete genesis allocation and block zero, then writes each finalized
-block, its state changes and its head marker in one batch. A missing
-height or wrong parent stops publication. For both payments it checks
-the RPC receipt and reads the block and recipient balance through a
-fresh Store reader.
+The Store prefix includes the genesis hash. After publishing genesis, the
+example takes up to 32 consecutive blocks already waiting in the queue.
+It sends a lone block immediately. Each height gets its own state changes
+and head marker, even when there are no user transactions. A gap or a
+wrong parent stops publication.
+
+```text
+validator applies 40, 41, 42 --> admission can read 42
+                |
+                +--> Store [rows 40..42 | heads 40..42] --> notify RPC in order
+```
+
+If the range exceeds the Store request limits, the writer commits the data
+in chunks before publishing all the head markers together.
+
+The example reports times in microseconds. Fields ending in `_after_us`
+start when the wallet submits the signed bytes. They mark acknowledgement,
+local application of the finalized block, Store publication and the first
+successful receipt read. `commit_us` measures the Store write itself.
+The example then verifies the block and balance through a fresh Store reader.
 
 The example exercises submission and indexed reads. Simulating or
 tracing native transactions requires an execution adapter for the chain.

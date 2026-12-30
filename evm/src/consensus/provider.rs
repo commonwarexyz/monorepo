@@ -1,8 +1,9 @@
 //! Dynamic epoch certificate provider and finalized height tracker.
 
+use crate::state::PreloadedDb;
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::certificate::{Provider, Scoped, UnboundedCodec};
-use commonware_utils::sync::RwLock;
+use commonware_utils::sync::{AsyncMutex, RwLock};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -60,22 +61,31 @@ impl<V: UnboundedCodec> Provider for DynamicProvider<V> {
     }
 }
 
-/// Lock-free tracker for the highest finalized block height observed by this node.
-#[derive(Clone, Default)]
+/// Admission reads the allocation until block one installs it in QMDB.
+pub(crate) struct Applied {
+    pub timestamp: u64,
+    pub genesis: Option<Arc<PreloadedDb>>,
+}
+
+/// The height is readable without waiting for an in-progress database apply.
+#[derive(Clone)]
 pub struct FinalizedHeightTracker {
     height: Arc<AtomicU64>,
+    pub(crate) view: Arc<AsyncMutex<Option<Applied>>>,
 }
 
 impl FinalizedHeightTracker {
-    /// Creates a new tracker initialized to `initial`.
-    pub fn new(initial: u64) -> Self {
+    pub(crate) fn new(genesis: PreloadedDb, timestamp: u64) -> Self {
         Self {
-            height: Arc::new(AtomicU64::new(initial)),
+            height: Arc::new(AtomicU64::new(0)),
+            view: Arc::new(AsyncMutex::new(Some(Applied {
+                timestamp,
+                genesis: Some(Arc::new(genesis)),
+            }))),
         }
     }
 
-    /// Advances the tracked finalized height monotonically.
-    pub fn advance(&self, height: u64) {
+    pub(crate) fn advance(&self, height: u64) {
         self.height.fetch_max(height, Ordering::AcqRel);
     }
 

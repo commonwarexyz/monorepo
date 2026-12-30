@@ -3,7 +3,7 @@
 //! and the bounded non-blocking outbox.
 
 use crate::{
-    consensus::FinalizedHeightTracker,
+    consensus::{FinalizedHeightTracker, provider::Applied},
     mempool::{Ancestors, Mempool, PoolTx},
     metrics::EvmMetrics,
     node::{Bootstrap, EvmConfig, Genesis},
@@ -16,7 +16,9 @@ use crate::{
     state::{
         EvmDatabases, EvmMerkleized, EvmReaders, EvmUnmerkleized, GenesisAccount, PreloadedDb,
         QmdbStateSnapshot, StagedState, StateMisses, compute_genesis_alloc_commitment,
-        merge_genesis_and_diff, preload_recent_block_hashes_from_ring,
+        merge_genesis_and_diff,
+        preload::{PaymentLane, Preload},
+        preload_recent_block_hashes_from_ring,
     },
     types::{
         BlockLimits, EvmBlock, FinalizedBlock, QmdbRoots, StateDiff,
@@ -41,16 +43,7 @@ use commonware_cryptography_wots_c::consensus::EpochCommitment;
 use commonware_evm_rules::{
     ACCOUNT_MANAGER_ADDRESS, CanonicalReceipt, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, ExtraData,
     FeePolicy, PolicyError, StakingPolicy, TxAaNative, VALIDATOR_PRECOMPILE_ADDRESS,
-    aa::{
-        AaAuthMode, BootstrapSpec, KeyType, encode_key_blob, key_blob_id,
-        probe::ProbeSignatures,
-        slot_active_key_id, slot_key_blob_registered,
-        storage::{
-            slot_account_meta, slot_key_escrow, slot_key_id, slot_key_meta, slot_key_selectors,
-            slot_key_target, slot_nonce_2d,
-        },
-        wots,
-    },
+    aa::probe::ProbeSignatures,
     compute_receipts_root, compute_state_root, compute_transactions_root, eip1559_next_base_fee,
     header::{OsakaHeaderInput, build_osaka_header},
     tx::{TX_AA_NATIVE_TYPE, recover_eth_tx_sender},
@@ -65,14 +58,14 @@ use commonware_storage::Context as StorageContext;
 use commonware_utils::{
     NZU64,
     channel::{mpsc, oneshot},
-    sync::{AsyncMutex, Mutex, OwnedAsyncMutexGuard},
+    sync::{Mutex, OwnedAsyncMutexGuard},
 };
 use evm2::ethereum::TxEnvelope;
 use futures::StreamExt as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
-    sync::{Arc, Weak},
+    sync::Arc,
     time::UNIX_EPOCH,
 };
 use tracing::warn;
@@ -105,154 +98,7 @@ pub struct CachedOutcome {
     rejected_hashes: Vec<B256>,
 }
 
-/// A rotation between admission and proposal can change the key in this slot.
-struct PaymentLane {
-    owner: Address,
-    id_slot: U256,
-    lane: u8,
-    hint: Option<B256>,
-}
-
-impl PaymentLane {
-    fn slots(&self, id: B256) -> [(Address, U256); 2] {
-        [
-            wots::slot_header(self.owner, id),
-            wots::slot_lane(self.owner, id, self.lane),
-        ]
-        .map(|slot| (ACCOUNT_MANAGER_ADDRESS, slot))
-    }
-
-    fn missing(&self, parent: &PreloadedDb) -> Option<[(Address, U256); 2]> {
-        let word = parent.storage[&(ACCOUNT_MANAGER_ADDRESS, self.id_slot)];
-        let id = B256::from(word.to_be_bytes::<32>());
-        if word.is_zero() || self.hint == Some(id) {
-            return None;
-        }
-        Some(self.slots(id))
-    }
-}
-
-#[derive(Default)]
-struct Preload {
-    accounts: Vec<Address>,
-    storage: Vec<(Address, U256)>,
-    lanes: Vec<PaymentLane>,
-}
-
-impl Preload {
-    fn payment(&mut self, lane: PaymentLane) {
-        if let Some(id) = lane.hint {
-            self.storage.extend(lane.slots(id));
-        }
-        self.lanes.push(lane);
-    }
-
-    fn add(&mut self, tx: &PoolTx) {
-        let PoolTx { raw, sender, .. } = tx;
-
-        // Every sender has an account policy, including implicit Ethereum signers.
-        self.accounts.push(*sender);
-        self.storage
-            .push((ACCOUNT_MANAGER_ADDRESS, slot_account_meta(*sender)));
-
-        // Native witnesses identify the slots that authorize the call.
-        if raw.first().copied() == Some(TX_AA_NATIVE_TYPE) {
-            if let Ok(aa_tx) = TxAaNative::decode_2718(raw) {
-                if let alloy_primitives::TxKind::Call(to) = aa_tx.to {
-                    self.accounts.push(to);
-                }
-                for item in aa_tx.access_list.iter() {
-                    self.accounts.push(item.address);
-                    for &slot in &item.storage_keys {
-                        self.storage
-                            .push((item.address, U256::from_be_bytes(slot.0)));
-                    }
-                }
-
-                // On the first use a single payment can install every lane.
-                if aa_tx.is_wots_payment()
-                    && !aa_tx.bootstrap_spec.is_empty()
-                    && let Ok(spec) = BootstrapSpec::from_rlp_bytes(&aa_tx.bootstrap_spec)
-                    && let [key] = spec.keys.as_slice()
-                    && let Ok(blob) = encode_key_blob(KeyType::WotsC, &key.pubkey)
-                {
-                    let id = key_blob_id(&blob);
-                    for slot in [
-                        slot_active_key_id(*sender, id),
-                        slot_key_blob_registered(id),
-                        wots::slot_header(*sender, id),
-                    ] {
-                        self.storage.push((ACCOUNT_MANAGER_ADDRESS, slot));
-                    }
-                    for lane in 0..wots::LANES {
-                        self.storage.push((
-                            ACCOUNT_MANAGER_ADDRESS,
-                            wots::slot_lane(*sender, id, lane as u8),
-                        ));
-                    }
-                }
-
-                // Sessions use a nonce slot. Payments keep a counter in the live head.
-                if aa_tx.nonce_key != 0 && !aa_tx.is_wots_payment() {
-                    self.storage.push((
-                        ACCOUNT_MANAGER_ADDRESS,
-                        slot_nonce_2d(*sender, aa_tx.nonce_key),
-                    ));
-                }
-                for w in &aa_tx.signers {
-                    if aa_tx.auth_mode != AaAuthMode::ImplicitSecp256k1 as u8 {
-                        self.storage
-                            .push((ACCOUNT_MANAGER_ADDRESS, slot_key_meta(*sender, w.key_slot)));
-                        let id_slot = slot_key_id(*sender, w.key_slot);
-                        self.storage.push((ACCOUNT_MANAGER_ADDRESS, id_slot));
-                        if aa_tx.is_wots_payment() {
-                            if let Ok(proof) = wots::Witness::parse(&w.signature) {
-                                self.payment(PaymentLane {
-                                    owner: *sender,
-                                    id_slot,
-                                    lane: proof.lane(),
-                                    hint: tx.wots_key_id,
-                                });
-                            }
-                        } else if aa_tx.nonce_key != 0 {
-                            for slot in [slot_key_target, slot_key_selectors, slot_key_escrow] {
-                                self.storage
-                                    .push((ACCOUNT_MANAGER_ADDRESS, slot(*sender, w.key_slot)));
-                            }
-                        }
-                    }
-                }
-            }
-            return;
-        }
-
-        // Ethereum transactions can also name accounts and storage slots.
-        let mut slice = raw.as_ref();
-        if let Ok(env) = alloy_consensus::TxEnvelope::decode_2718(&mut slice) {
-            if let Some(to) = env.to() {
-                self.accounts.push(to);
-            }
-            if let Some(al) = env.access_list() {
-                for item in al.iter() {
-                    self.accounts.push(item.address);
-                    for &slot in &item.storage_keys {
-                        self.storage
-                            .push((item.address, U256::from_be_bytes(slot.0)));
-                    }
-                }
-            }
-        }
-    }
-
-    fn merge(mut self, other: Self) -> Self {
-        self.accounts.extend(other.accounts);
-        self.storage.extend(other.storage);
-        self.lanes.extend(other.lanes);
-        self
-    }
-}
-
-/// A worker owns the executed transaction bytes and receipts until both
+//// A worker owns the executed transaction bytes and receipts until both
 /// ordered tries are ready. QMDB can commit the state diff concurrently.
 struct BlockTries {
     transactions: Vec<Bytes>,
@@ -308,8 +154,7 @@ where
     recent_eth_hashes: Arc<Mutex<BTreeMap<u64, B256>>>,
     last_outbox_height: Arc<Mutex<Option<u64>>>,
     validator_updates: Option<mpsc::Sender<ValidatorUpdate<V::Name, Staking::Peer>>>,
-    startup: Weak<AsyncMutex<()>>,
-    applying: Option<OwnedAsyncMutexGuard<()>>,
+    applying: Option<OwnedAsyncMutexGuard<Option<Applied>>>,
     _marker: std::marker::PhantomData<(E, V, F)>,
 }
 
@@ -337,7 +182,6 @@ where
             recent_eth_hashes: Arc::clone(&self.recent_eth_hashes),
             last_outbox_height: Arc::clone(&self.last_outbox_height),
             validator_updates: self.validator_updates.clone(),
-            startup: self.startup.clone(),
             applying: None,
             _marker: std::marker::PhantomData,
         }
@@ -383,22 +227,16 @@ where
             recent_eth_hashes: Arc::new(Mutex::new(BTreeMap::new())),
             last_outbox_height: Arc::new(Mutex::new(None)),
             validator_updates: None,
-            startup: Weak::new(),
             applying: None,
             _marker: std::marker::PhantomData,
         }
     }
 
-    /// Coordinate the startup snapshot with block application. Later updates
-    /// wait for the peer manager before the next block applies.
     pub(crate) fn set_validator_updates(
         &mut self,
         tx: mpsc::Sender<ValidatorUpdate<V::Name, Staking::Peer>>,
-    ) -> Arc<AsyncMutex<()>> {
+    ) {
         self.validator_updates = Some(tx);
-        let startup = Arc::new(AsyncMutex::new(()));
-        self.startup = Arc::downgrade(&startup);
-        startup
     }
 
     /// Returns a reference to the configured staking policy.
@@ -526,10 +364,7 @@ where
         keys.accounts.extend(self.staking.system_accounts());
 
         // Sort before deduplication so the assigned slots are independent of worker order.
-        self.strategy.sort_unstable_by(&mut keys.accounts, Ord::cmp);
-        keys.accounts.dedup();
-        self.strategy.sort_unstable_by(&mut keys.storage, Ord::cmp);
-        keys.storage.dedup();
+        keys.dedup(&self.strategy);
         *lanes = keys.lanes;
         (keys.accounts, keys.storage)
     }
@@ -1413,13 +1248,14 @@ where
         _batches: &EvmMerkleized<E, S>,
         _readers: EvmReaders<E, S>,
     ) -> Self::Captured {
-        // A startup read spans many slots. Keep it on one side of apply.
+        // Admission and startup must see all three stores on the same side of apply.
+        // If apply is interrupted, no timestamp authorizes reads of a partial view.
         //
-        //   capture ---- apply ---- publish height ---- notify driver
-        //   |<----------- startup lock ---------->|
-        if let Some(startup) = self.startup.upgrade() {
-            self.applying = Some(startup.lock_owned().await);
-        }
+        //   capture ---- apply ---- prune pool ---- publish view ---- outbox
+        //   |<------------------ apply lock ------------------>|
+        let mut view = self.finalized_height.view.clone().lock_owned().await;
+        *view = None;
+        self.applying = Some(view);
 
         // Active builders still need the parent's nonces while its batches apply.
         self.cached_outcomes.lock().get(&block.digest()).cloned()
@@ -1427,16 +1263,15 @@ where
 
     async fn finalized(
         &mut self,
-        _context: (E, Self::Context),
+        (context, _): (E, Self::Context),
         block: &Self::Block,
         captured: Self::Captured,
         readers: EvmReaders<E, S>,
     ) {
+        let finalized_at = context.current();
         let height = block.number();
         let eth_hash = block.eth_hash();
         self.record_eth_hash(height, eth_hash);
-        self.finalized_height.advance(height);
-        drop(self.applying.take());
 
         // A builder must see the parent's nonce floors or a pool that has
         // already dropped the corresponding transactions.
@@ -1453,6 +1288,13 @@ where
 
         let next_base_fee = eip1559_next_base_fee(&block.header, self.config.min_base_fee);
         self.mempool.set_base_fee(next_base_fee);
+
+        // Release admission before notifying any external consumer.
+        self.finalized_height.advance(height);
+        *self.applying.take().expect("capture precedes apply") = Some(Applied {
+            timestamp: block.header.timestamp,
+            genesis: None,
+        });
 
         // Emit explicit state-sync gap if height jumped over skipped heights.
         {
@@ -1488,6 +1330,7 @@ where
                     }
                 };
                 let finalized = Arc::new(FinalizedBlock {
+                    finalized_at,
                     header: block.header.clone(),
                     hash: eth_hash,
                     transactions: block.transactions.clone(),
@@ -1574,49 +1417,5 @@ where
         self.metrics
             .outbox_pending
             .set(self.outbox.pending() as i64);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn payment_preload_follows_the_parent_after_rotation() {
-        // The transaction names slot two and lane three. Only the parent knows the live ID.
-        let owner = Address::repeat_byte(1);
-        let id_slot = slot_key_id(owner, 2);
-        let live = B256::repeat_byte(2);
-        let old = B256::repeat_byte(3);
-        let mut parent = PreloadedDb::default();
-        parent.insert_storage(
-            ACCOUNT_MANAGER_ADDRESS,
-            id_slot,
-            U256::from_be_bytes(live.0),
-        );
-        let slots = |id| {
-            [
-                (ACCOUNT_MANAGER_ADDRESS, wots::slot_header(owner, id)),
-                (ACCOUNT_MANAGER_ADDRESS, wots::slot_lane(owner, id, 3)),
-            ]
-        };
-
-        // A matching hint puts both reads in the first batch. A stale or
-        // missing hint must expand that batch with the parent's slots.
-        for hint in [Some(live), Some(old), None] {
-            let mut keys = Preload::default();
-            keys.payment(PaymentLane {
-                owner,
-                id_slot,
-                lane: 3,
-                hint,
-            });
-            assert_eq!(
-                keys.storage,
-                hint.into_iter().flat_map(slots).collect::<Vec<_>>()
-            );
-            let missing = keys.lanes[0].missing(&parent);
-            assert_eq!(missing, (hint != Some(live)).then(|| slots(live)));
-        }
     }
 }

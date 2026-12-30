@@ -1999,10 +1999,9 @@ mod submission {
         http::{Request, StatusCode},
     };
     use commonware_evm::{
-        MempoolHandle, NodeHandle,
-        consensus::FinalizedHeightTracker,
+        NodeHandle,
         node::StateReader,
-        submission::{Snapshot, VerifiedByRelay, relay},
+        submission::{VerifiedByRelay, relay},
     };
     use commonware_utils::sync::Mutex;
     use tower_service::Service as _;
@@ -2019,6 +2018,130 @@ mod submission {
         req
     }
 
+    type Node = NodeHandle<deterministic::Context, Sequential>;
+    type Block = EvmBlock<ed25519::PublicKey, Whole>;
+
+    async fn validator(
+        context: &deterministic::Context,
+        alloc: BTreeMap<Address, GenesisAccount>,
+    ) -> (App, Block, Databases, Node) {
+        let built = proposer(context, alloc, DEFAULT_BLOCK_GAS_LIMIT).await;
+        let mut app = built.application;
+        let genesis = app.genesis().await;
+        let db = Databases::init(context.child("db"), built.db_config, None).await;
+        let node = Node::new(
+            built.mempool,
+            built.finalized_height,
+            StateReader::new(Arc::new(Mutex::new(Some(db.readers()))), genesis.eth_hash()),
+        );
+        (app, genesis, db, node)
+    }
+
+    async fn apply(
+        context: &deterministic::Context,
+        app: &mut App,
+        db: Databases,
+        proposal: Proposed<App, deterministic::Context>,
+    ) -> (Databases, Block) {
+        let block = proposal.block;
+        let captured = app
+            .capture(
+                (context.child("capture"), block.context.clone()),
+                &block,
+                &proposal.merkleized,
+                db.readers(),
+            )
+            .await;
+        let db = Box::pin(db.apply(proposal.merkleized)).await;
+        app.finalized(
+            (context.child("applied"), block.context.clone()),
+            &block,
+            captured,
+            db.readers(),
+        )
+        .await;
+        (db, block)
+    }
+
+    #[test]
+    fn admission_follows_apply_without_waiting_for_publication() {
+        deterministic::Runner::default().start(|context| async move {
+            // Send two successive payments on the same one-time signing lane.
+            let wallet = Wallet::native(&Secret::new([76; 32]), DEFAULT_CHAIN_ID);
+            let mut alloc = BTreeMap::new();
+            fund(&mut alloc, wallet.address());
+            let [first, next] = [0, 1].map(|nonce| {
+                wallet
+                    .payment(payment_call(RECEIVER), 1, 0, nonce, |_| true)
+                    .unwrap()
+                    .encode_2718()
+            });
+            let (mut app, genesis, db, node) = validator(&context, alloc).await;
+            let (mut relay, _worker) = relay(context.child("ingress"), &node, Sequential);
+
+            // The proposed successor key has no authority before apply.
+            assert_eq!(
+                relay.call(request(first.clone())).await.unwrap().status(),
+                StatusCode::OK
+            );
+            let proposal = build_next(
+                &context,
+                &app,
+                &genesis,
+                Databases::new_batches(&db.readers()).await.unwrap(),
+            )
+            .await;
+            assert_eq!(proposal.block.transactions, [first.clone()]);
+            assert_eq!(
+                relay.call(request(next.clone())).await.unwrap().status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+
+            // A request arriving inside apply waits for one coherent view.
+            let block = proposal.block;
+            let captured = app
+                .capture(
+                    (context.child("capture"), block.context.clone()),
+                    &block,
+                    &proposal.merkleized,
+                    db.readers(),
+                )
+                .await;
+            let mut during = std::pin::pin!(node.submit_raw_tx(next.clone()));
+            assert!(futures::poll!(&mut during).is_pending());
+            let db = Box::pin(db.apply(proposal.merkleized)).await;
+            assert!(futures::poll!(&mut during).is_pending());
+            app.finalized(
+                (context.child("applied"), block.context.clone()),
+                &block,
+                captured,
+                db.readers(),
+            )
+            .await;
+            assert_eq!(during.await.unwrap(), keccak256(&next));
+
+            // No indexer is running. The relay can acknowledge the successor,
+            // and a replay cannot replace it in the same lane.
+            assert_eq!(node.finalized_height(), 1);
+            assert_eq!(
+                relay.call(request(next.clone())).await.unwrap().status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                relay.call(request(first)).await.unwrap().status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+            let child = build_next(
+                &context,
+                &app,
+                &block,
+                Databases::new_batches(&db.readers()).await.unwrap(),
+            )
+            .await;
+            assert_eq!(child.block.transactions, [next]);
+        });
+    }
+
     #[test]
     fn submission_relay_checks_signed_bytes_against_the_current_snapshot() {
         deterministic::Runner::default().start(|context| async move {
@@ -2026,26 +2149,27 @@ mod submission {
             let wallet = Wallet::native(&Secret::new([37; 32]), DEFAULT_CHAIN_ID);
             let mut alloc = base_alloc();
             fund(&mut alloc, wallet.address());
-            let db = Arc::new(PreloadedDb::from_genesis_alloc(&alloc, Default::default()));
             let raw = wallet
                 .payment(payment_call(RECEIVER), 1, 0, 0, |_| true)
                 .unwrap()
                 .encode_2718();
             let hash = keccak256(&raw);
-            let height = FinalizedHeightTracker::new(0);
-            let node = NodeHandle::<deterministic::Context, Sequential>::new(
-                MempoolHandle::new(Arc::new(Mempool::new(MempoolConfig::default()))),
-                height.clone(),
-                StateReader::new(Arc::new(Mutex::new(None)), B256::ZERO),
+            let built = proposer(&context, alloc, DEFAULT_BLOCK_GAS_LIMIT).await;
+            let db = Databases::init(context.child("db"), built.db_config, None).await;
+            let slot = Arc::new(Mutex::new(None));
+            let node = Node::new(
+                built.mempool,
+                built.finalized_height,
+                StateReader::new(slot.clone(), B256::ZERO),
             );
-            let (mut router, _worker) =
-                relay(context.child("ingress"), &node, Sequential, move || {
-                    Some(Snapshot {
-                        height: 0,
-                        timestamp: 1,
-                        state: Arc::clone(&db),
-                    })
-                });
+            let (mut router, _worker) = relay(context.child("ingress"), &node, Sequential);
+
+            // No database has been handed to the validator during initial sync.
+            let reply = router.call(request(raw.clone())).await.unwrap();
+            assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(node.mempool().pool_status().0, 0);
+            *slot.lock() = Some(db.readers());
+
             // An altered signature cannot reserve the lane.
             let mut forged = raw.to_vec();
             *forged.last_mut().unwrap() ^= 1;
@@ -2068,11 +2192,53 @@ mod submission {
                 assert_eq!(node.mempool().pending_tx(hash).unwrap().raw, raw);
                 assert_eq!(node.mempool().pool_status().0, 1);
             }
+        });
+    }
 
-            // A lagging admission view cannot even acknowledge a duplicate.
-            height.advance(1);
-            let reply = router.call(request(raw)).await.unwrap();
-            assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+    #[test]
+    fn admission_reads_the_applied_owner_and_registered_key() {
+        deterministic::Runner::default().start(|context| async move {
+            // Register a second signer, leaving the Ethereum owner in slot zero.
+            let (key, owner) = secp_key(96);
+            let extra = ed25519::PrivateKey::from_seed(77);
+            let public = Bytes::copy_from_slice(&extra.public_key().encode());
+            let sign = |digest: B256| {
+                Bytes::copy_from_slice(&extra.sign(AA_CRYPTO_NAMESPACE, digest.as_slice()).encode())
+            };
+            let (_, add) = add_full_access_key_calldata(owner, KeyType::Ed25519, &public, 0, sign);
+            let mut alloc = BTreeMap::new();
+            fund(&mut alloc, owner);
+            let (mut app, genesis, db, node) = validator(&context, alloc).await;
+            node.submit_raw_tx(eip1559(&key, 0, ACCOUNT_MANAGER_ADDRESS, 500_000, add))
+                .await
+                .unwrap();
+            let proposal = build_next(
+                &context,
+                &app,
+                &genesis,
+                Databases::new_batches(&db.readers()).await.unwrap(),
+            )
+            .await;
+            let (db, block) = apply(&context, &mut app, db, proposal).await;
+
+            // The second signer needs the committed blob. The original signer
+            // needs the reverse lookup and the preceding pending nonce.
+            let registered = aa_registered_tx(owner, 1, RECEIVER, 200_000, Bytes::new(), 1, sign);
+            let ordinary = eip1559(&key, 2, RECEIVER, 60_000, Bytes::new());
+            assert_eq!(
+                node.submit_raw_tx(ordinary.clone()).await,
+                Err(MempoolError::InvalidNonce)
+            );
+            node.submit_raw_tx(registered.clone()).await.unwrap();
+            node.submit_raw_tx(ordinary.clone()).await.unwrap();
+            let child = build_next(
+                &context,
+                &app,
+                &block,
+                Databases::new_batches(&db.readers()).await.unwrap(),
+            )
+            .await;
+            assert_eq!(child.block.transactions, [registered, ordinary]);
         });
     }
 
@@ -2088,26 +2254,8 @@ mod submission {
             for address in [wallet.address(), wrong_sender, owner] {
                 fund(&mut alloc, address);
             }
-            let built = proposer(&context, alloc, DEFAULT_BLOCK_GAS_LIMIT).await;
-            let mut app = built.application;
-            let genesis = app.genesis().await;
-            let snapshot = Arc::new(PreloadedDb::from_genesis_alloc(
-                app.genesis_alloc(),
-                Default::default(),
-            ));
-            let node = NodeHandle::<deterministic::Context, Sequential>::new(
-                built.mempool,
-                built.finalized_height,
-                StateReader::new(Arc::new(Mutex::new(None)), genesis.eth_hash()),
-            );
-            let (mut ingress, _worker) =
-                relay(context.child("relay"), &node, Sequential, move || {
-                    Some(Snapshot {
-                        height: 0,
-                        timestamp: 1,
-                        state: Arc::clone(&snapshot),
-                    })
-                });
+            let (mut app, genesis, db, node) = validator(&context, alloc).await;
+            let (mut ingress, _worker) = relay(context.child("relay"), &node, Sequential);
             let verdict = |raw: &Bytes, sender| VerifiedByRelay {
                 hash: keccak256(raw),
                 sender,
@@ -2183,7 +2331,6 @@ mod submission {
             }
 
             // Forged AA and misattributed Ethereum bytes cannot enter the proposed block.
-            let db = Databases::init(context.child("db"), built.db_config, None).await;
             let proposed = build_next(
                 &context,
                 &app,
@@ -2193,23 +2340,7 @@ mod submission {
             .await;
             assert_eq!(proposed.block.transactions, [good]);
             assert_eq!(proposed.block.senders, [owner]);
-            let block = proposed.block;
-            let captured = app
-                .capture(
-                    (context.child("capture"), block.context.clone()),
-                    &block,
-                    &proposed.merkleized,
-                    db.readers(),
-                )
-                .await;
-            let db = Box::pin(db.apply(proposed.merkleized)).await;
-            app.finalized(
-                (context.child("applied"), block.context.clone()),
-                &block,
-                captured,
-                db.readers(),
-            )
-            .await;
+            let (_db, _) = apply(&context, &mut app, db, proposed).await;
             assert_eq!(node.mempool().pool_status().0, 0);
         });
     }
@@ -2220,9 +2351,10 @@ mod submission {
             // The relayer checked both requests before another payment advanced lane zero.
             let wallet = Wallet::native(&Secret::new([39; 32]), DEFAULT_CHAIN_ID);
             let owner = wallet.address();
-            let mut alloc = base_alloc();
+            let mut alloc = BTreeMap::new();
             fund(&mut alloc, owner);
-            let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+            let (mut app, genesis, db, node) = validator(&context, alloc).await;
+            let (mut ingress, _worker) = relay(context.child("relay"), &node, Sequential);
             let signed = |lane| {
                 let tx = wallet
                     .payment(payment_call(RECEIVER), 1, lane, 0, |_| true)
@@ -2232,29 +2364,24 @@ mod submission {
                     hash: keccak256(&tx),
                     sender: owner,
                     chain_id: DEFAULT_CHAIN_ID,
-                    genesis: B256::ZERO,
+                    genesis: genesis.eth_hash(),
                 };
                 (tx, verdict)
             };
             let (spent, old) = signed(0);
             let (live, current) = signed(1);
-            apply_checked(&mut db, 1, &[(spent.clone(), owner)], &[true]);
+            node.submit_raw_tx(spent.clone()).await.unwrap();
+            let proposed = build_next(
+                &context,
+                &app,
+                &genesis,
+                Databases::new_batches(&db.readers()).await.unwrap(),
+            )
+            .await;
+            assert_eq!(proposed.block.transactions, [spent.clone()]);
+            let (_db, _) = apply(&context, &mut app, db, proposed).await;
 
             // One verdict is now stale. The other lane still names its live head.
-            let state = Arc::new(db);
-            let node = NodeHandle::<deterministic::Context, Sequential>::new(
-                MempoolHandle::new(Arc::new(Mempool::new(MempoolConfig::default()))),
-                FinalizedHeightTracker::new(1),
-                StateReader::new(Arc::new(Mutex::new(None)), B256::ZERO),
-            );
-            let (mut ingress, _worker) =
-                relay(context.child("relay"), &node, Sequential, move || {
-                    Some(Snapshot {
-                        height: 1,
-                        timestamp: 2,
-                        state: Arc::clone(&state),
-                    })
-                });
             assert_eq!(
                 ingress.call(checked(spent, old)).await.unwrap().status(),
                 StatusCode::UNPROCESSABLE_ENTITY

@@ -12,7 +12,7 @@ use crate::{
     metrics::EvmMetrics,
     outbox::{FinalizedBlockSink, NoopSink, OutboxSender, spawn_outbox},
     state::{
-        EvmDatabases, EvmReaders, GenesisAccount, GenesisSnapshot, QmdbStateSnapshot,
+        EvmDatabases, EvmReaders, GenesisAccount, GenesisSnapshot, PreloadedDb, QmdbStateSnapshot,
         build_genesis_alloc, db_configs,
     },
     types::{
@@ -376,7 +376,10 @@ where
         let mempool_handle = MempoolHandle::new(Arc::clone(&mempool));
 
         let metrics = EvmMetrics::register(&context.child("evm"));
-        let finalized_height = FinalizedHeightTracker::new(0);
+        let finalized_height = FinalizedHeightTracker::new(
+            PreloadedDb::from_genesis_alloc(&genesis.alloc, Default::default()),
+            self.config.genesis_timestamp,
+        );
         let (outbox_sender, outbox_handle) = spawn_outbox(context.child("outbox"), self.sink);
 
         let db_config = db_configs::<E, S>(
@@ -500,7 +503,6 @@ where
 }
 
 /// External handle to a running validator.
-#[derive(Clone)]
 pub struct NodeHandle<E, S>
 where
     E: StorageContext + Spawner,
@@ -510,6 +512,17 @@ where
     pub(crate) finalized_height: FinalizedHeightTracker,
     state: StateReader<E, S>,
     pub(crate) routes: std::sync::Weak<Mutex<Option<crate::Routes>>>,
+}
+
+impl<E: StorageContext + Spawner, S: Strategy> Clone for NodeHandle<E, S> {
+    fn clone(&self) -> Self {
+        Self {
+            mempool: self.mempool.clone(),
+            finalized_height: self.finalized_height.clone(),
+            state: self.state.clone(),
+            routes: self.routes.clone(),
+        }
+    }
 }
 
 impl<E, S> NodeHandle<E, S>
