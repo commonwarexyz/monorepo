@@ -155,7 +155,7 @@ fn digests<S: Simd, const L: usize>(simd: S, state: [Entered<S>; L]) -> [[u8; 32
 }
 
 #[inline(always)]
-pub(super) fn load<S: Simd>(simd: S, bytes: &[u8]) -> Block<S> {
+pub(super) fn load<S: Simd>(simd: S, bytes: &[u8; 64]) -> Block<S> {
     [
         simd.u32x4_load_be(bytes),
         simd.u32x4_load_be(&bytes[16..]),
@@ -219,7 +219,7 @@ pub(super) fn equal<S: Simd, const L: usize>(simd: S, inputs: [&[u8]; L]) -> [[u
             blocks(
                 simd,
                 #[inline(always)]
-                |j| load(simd, inputs[j]),
+                |j| load(simd, inputs[j].try_into().expect("equal 64-byte messages")),
             ),
         );
         state = compress_blocks::<_, L, true>(simd, &state, [padding(simd, 64); L]);
@@ -258,11 +258,12 @@ fn finish_inputs<S: Simd, const L: usize>(
         state = simd.execute(Compress::<_, L, false, true>(&state, blocks));
     }
 
-    // A separate return keeps the multi-stream padding round independent of
-    // the tail loads. A single stream can share the final compression.
+    // Keep padding-only rounds separate so SHA-NI can fold the constant
+    // words. A single Arm stream benefits from sharing the final round
+    // with the variable tail.
     let rem = len % 64;
     let mut tail = [padding(simd, total); L];
-    if rem == 0 && L > 1 {
+    if rem == 0 && (L > 1 || cfg!(target_arch = "x86_64")) {
         let state = compress_blocks::<_, L, false>(simd, &state, tail);
         return digests::<_, L>(simd, state);
     }
@@ -356,6 +357,16 @@ impl<S: Simd> Operation<S> for Bytes<'_> {
     #[inline(always)]
     fn portable(self, simd: S) -> [u8; 32] {
         equal::<_, 1>(simd, [self.0])[0]
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S) -> Self::Output
+    where
+        S: X86V4C,
+    {
+        let result = self.portable(simd);
+        simd.zero_upper();
+        result
     }
 }
 

@@ -19,17 +19,7 @@ use commonware_simd::{
 /// Panics if the number of destinations differs from the number of inputs.
 #[inline]
 pub fn hash_many<M: AsRef<[u8]>>(inputs: &[M], out: &mut [[u8; 32]]) {
-    if let ([message], [digest]) = (inputs, &mut *out) {
-        *digest = single(message.as_ref());
-        return;
-    }
     for_each_group::<16, _>(inputs, out, hash_group);
-}
-
-// Keep the single-message kernel out of the group loop.
-#[inline(never)]
-fn single(message: &[u8]) -> [u8; 32] {
-    super::hash(message)
 }
 
 /// Hash one nonempty group of at most 16 equal-length messages.
@@ -102,9 +92,19 @@ fn narrow<S: Simd>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
     }
 }
 
+// Keep the transpose frame out of SHA-NI pairs. The out-of-line call
+// must re-enter the AVX-512 scope before it can use the wide registers.
+#[inline(never)]
+fn wide<S: X86V4C>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
+    simd.execute(
+        #[inline(always)]
+        move |simd| wide_in_scope(simd, messages, out),
+    )
+}
+
 /// Place one equal-length message in each lane, repeating a valid input for the unused lanes.
 #[inline(always)]
-fn wide<S: X86V4C>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
+fn wide_in_scope<S: X86V4C>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
     // Fill every lane with a valid input, including lanes whose output is discarded.
     let mut inputs = [messages[0]; 16];
     inputs[..messages.len()].copy_from_slice(messages);
