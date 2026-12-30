@@ -155,7 +155,9 @@ impl Mempool {
         }
         let (tx, sender) = decode(raw, self.config.chain_id)?;
         let gas_limit = tx.gas_limit();
-        if gas_limit < 21_000 || gas_limit > self.config.max_tx_gas_limit {
+        if gas_limit < commonware_evm_rules::evm::BASE_GAS
+            || gas_limit > self.config.max_tx_gas_limit
+        {
             return Err(MempoolError::InvalidGasLimit(gas_limit));
         }
         let hash = keccak256(raw);
@@ -185,9 +187,9 @@ impl Mempool {
                 let session = nonce_key as u16;
                 let nonce_slot = slot_nonce_2d(sender, session);
                 let allowance_slot = slot_key_escrow(sender, session);
-                let floor = snapshot
-                    .get_storage(&ACCOUNT_MANAGER_ADDRESS, &nonce_slot)?
-                    .to::<u64>();
+                let floor =
+                    u64::try_from(snapshot.get_storage(&ACCOUNT_MANAGER_ADDRESS, &nonce_slot)?)
+                        .map_err(|_| MempoolError::InvalidNonce)?;
                 let allowance = snapshot.get_storage(&ACCOUNT_MANAGER_ADDRESS, &allowance_slot)?;
                 (floor, allowance)
             };

@@ -6,11 +6,11 @@
 //! `commonware_runtime::deterministic` (reproducible multi-validator simulations).
 
 use crate::{
-    consensus::{EvmApplication, SchemeBuilder, application::EpochTransition},
+    consensus::{EvmApplication, PeerUpdates, SchemeBuilder, application::ValidatorUpdate},
     node::{BuiltEvmNode, EvmConfig, NodeHandle, StateReader},
     state::{EvmDatabases, QmdbStateSnapshot},
     types::{
-        AccountKey, AccountRecord, EvmBlock, StorageSlotValue,
+        AccountKey, AccountRecord, BlockLimits, EvmBlock, EvmError, StorageSlotValue,
         block::{BlockFormat, Coded, CodingCommitment, Whole},
     },
 };
@@ -44,7 +44,7 @@ use commonware_cryptography::{
     certificate::{Provider as _, Roster, ScopeCfg, UnboundedCodec, Verifier},
 };
 use commonware_cryptography_blake3::Blake3;
-use commonware_evm_rules::StakingPolicy;
+use commonware_evm_rules::{PolicyError, StakingPolicy};
 use commonware_glue::stateful::{
     Application as _, Config as StatefulConfig, Mailbox as StatefulMailbox, PruneConfig,
     Stateful as StatefulActor, SyncPlan,
@@ -53,7 +53,7 @@ use commonware_glue::stateful::{
 };
 use commonware_macros::select;
 use commonware_p2p::{
-    Blocker, Provider, Receiver, Sender, max_message_size,
+    Blocker, Provider, Receiver, Sender,
     utils::mux::{Builder as _, Muxer, prefixed},
 };
 use commonware_parallel::Strategy;
@@ -92,12 +92,9 @@ pub mod channels {
 /// Default batch size for QMDB state-sync operation serving & fetching.
 pub const DEFAULT_SYNC_BATCH_SIZE: NonZeroU64 = NZU64!(256);
 
-/// The host maps stable names to the addresses and credentials for this epoch.
-pub type EpochPeers<N> = Box<dyn FnMut(Epoch, &commonware_utils::ordered::Set<N>) + Send>;
-
 /// P2P network channels, peer provider, and blocker supplied by the caller's P2P layer
 /// (`commonware_p2p::authenticated` in production or `commonware_p2p::simulated` in tests).
-pub struct ValidatorNetwork<NetS, NetR, P2pProvider: Provider, P2pBlocker> {
+pub struct ValidatorNetwork<NetS, NetR, P2pProvider: Provider, P2pBlocker, Peer = ()> {
     /// Simplex votes channel (`channels::VOTES`).
     pub votes: (NetS, NetR),
     /// Simplex certificates channel (`channels::CERTIFICATES`).
@@ -116,9 +113,9 @@ pub struct ValidatorNetwork<NetS, NetR, P2pProvider: Provider, P2pBlocker> {
     pub peer_provider: P2pProvider,
     /// Peer blocker for misbehaving peers.
     pub blocker: P2pBlocker,
-    /// Installs the host's peer sets before the first vote of each epoch.
-    /// Bootstrap connections needed for state sync must already be available.
-    pub on_epoch: Option<EpochPeers<P2pProvider::Name>>,
+    /// Called before probing, on epoch entry and after finalized address edits.
+    /// Use [`crate::lookup_peers`] or leave unset for externally managed peers.
+    pub on_peers: Option<PeerUpdates<P2pProvider::Name, Peer>>,
 }
 
 // Only leader selection may repeat. Votes and certificates always use the real epoch.
@@ -180,8 +177,6 @@ pub struct OrchestratorConfig {
     pub mailbox_size: NonZeroUsize,
     /// I/O buffer size in bytes for journals and archives.
     pub io_buffer_size: NonZeroUsize,
-    /// Whether this node should attempt peer state sync if starting empty.
-    pub enable_state_sync: bool,
     /// Optional pruning configuration.
     pub prune_config: Option<PruneConfig>,
 }
@@ -199,7 +194,6 @@ impl Default for OrchestratorConfig {
             view_retention: 32,
             mailbox_size: NZUsize!(256),
             io_buffer_size: NZUsize!(64 * 1024),
-            enable_state_sync: false,
             prune_config: Some(PruneConfig {
                 maintenance_interval: NZUsize!(16),
                 retained_marshal_blocks: crate::consensus::wots::EPOCH_LENGTH as usize + 32,
@@ -212,12 +206,15 @@ impl Default for OrchestratorConfig {
 type CodedVariant<P> = Coding<EvmBlock<P, Coded>, ReedSolomon<Blake3>, Blake3, P>;
 type WholeVariant<P> = Standard<EvmBlock<P, Whole>>;
 
-/// Computes the required P2P `max_message_size` in bytes for a `commonware-evm` cluster of
-/// `participants` validators using consensus preset `SB`.
-pub fn max_p2p_message_size<SB>(participants: u32) -> u32
+/// Size the transport for the largest committee the policy can install.
+/// Includes certificate and resolver framing in addition to the block itself.
+pub fn max_p2p_message_size<SB>(participants: u32, limits: BlockLimits) -> Result<u32, EvmError>
 where
     SB: SchemeBuilder,
 {
+    if participants == 0 || participants > u32::from(u16::MAX) {
+        return Err(EvmError::Config("unsupported committee size".into()));
+    }
     let acc_op =
         current::unordered::fixed::Operation::<mmr::Family, AccountKey, AccountRecord>::SIZE;
     let stor_op =
@@ -228,40 +225,49 @@ where
         DEFAULT_SYNC_BATCH_SIZE,
         max_op,
     );
-    let whole = max_message_size([
+    let whole = [
         prefixed(simplex::max_payload_size::<SB::Scheme, blake3::Digest>(
             participants,
         )),
-        marshal::max_payload_size::<WholeVariant<SB::Name>, SB::Scheme>(participants, &()),
+        marshal::max_payload_size::<WholeVariant<SB::Name>, SB::Scheme>(participants, &limits),
         probe::max_payload_size::<WholeVariant<SB::Name>, SB::Scheme>(participants),
         prefixed(qmdb),
-    ]);
-    if participants < 4 {
-        return whole;
-    }
-    max_message_size([
-        whole as usize,
-        prefixed(simplex::max_payload_size::<
-            SB::Scheme,
-            CodingCommitment<SB::Name>,
-        >(participants)),
-        marshal::max_payload_size::<CodedVariant<SB::Name>, SB::Scheme>(participants, &()),
-        probe::max_payload_size::<CodedVariant<SB::Name>, SB::Scheme>(participants),
-    ])
+    ]
+    .into_iter()
+    .max()
+    .expect("whole block payloads");
+    let largest = if participants < 4 {
+        whole
+    } else {
+        [
+            whole,
+            prefixed(simplex::max_payload_size::<
+                SB::Scheme,
+                CodingCommitment<SB::Name>,
+            >(participants)),
+            marshal::max_payload_size::<CodedVariant<SB::Name>, SB::Scheme>(participants, &limits),
+            probe::max_payload_size::<CodedVariant<SB::Name>, SB::Scheme>(participants),
+        ]
+        .into_iter()
+        .max()
+        .expect("coded block payloads")
+    };
+    u32::try_from(largest)
+        .map_err(|_| EvmError::Config("block and certificate exceed network frame".into()))
 }
 
 /// Starts a validator with whole-block broadcast.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_validator<E, SB, Staking, S, NetS, NetR, P2pProvider, P2pBlocker>(
     context: E,
-    config: &EvmConfig<SB::Name>,
+    config: &EvmConfig,
     scheme_builder: &SB,
     mut built: BuiltEvmNode<E, SB, Staking, S>,
     page_cache: CacheRef,
-    network: ValidatorNetwork<NetS, NetR, P2pProvider, P2pBlocker>,
+    network: ValidatorNetwork<NetS, NetR, P2pProvider, P2pBlocker, Staking::Peer>,
     orchestrator: OrchestratorConfig,
     strategy: S,
-) -> (NodeHandle<E, S>, Handle<()>)
+) -> Result<(NodeHandle<E, S>, Handle<()>), EvmError>
 where
     E: StorageContext + Spawner + Supervisor + Clock + Metrics + CryptoRng,
     SB: SchemeBuilder,
@@ -282,7 +288,7 @@ where
             mailbox_size: orchestrator.mailbox_size,
             deque_size: 32,
             priority: false,
-            codec_config: (),
+            codec_config: built.limits,
             peer_provider: network.peer_provider.clone(),
             blocker: network.blocker.clone(),
             strategy: strategy.clone(),
@@ -314,14 +320,14 @@ where
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_coded<E, SB, Staking, S, NetS, NetR, P2pProvider, P2pBlocker>(
     context: E,
-    config: &EvmConfig<SB::Name>,
+    config: &EvmConfig,
     scheme_builder: &SB,
     mut built: BuiltEvmNode<E, SB, Staking, S, Coded>,
     page_cache: CacheRef,
-    network: ValidatorNetwork<NetS, NetR, P2pProvider, P2pBlocker>,
+    network: ValidatorNetwork<NetS, NetR, P2pProvider, P2pBlocker, Staking::Peer>,
     orchestrator: OrchestratorConfig,
     strategy: S,
-) -> (NodeHandle<E, S>, Handle<()>)
+) -> Result<(NodeHandle<E, S>, Handle<()>), EvmError>
 where
     E: StorageContext + Spawner + Supervisor + Clock + Metrics + CryptoRng,
     SB: SchemeBuilder,
@@ -336,7 +342,8 @@ where
 {
     // Genesis and each epoch floor use exactly the commitment that Simplex signs.
     let block = Digested::compute(built.application.genesis().await, &strategy).await;
-    let count = u16::try_from(config.initial_validators.len()).expect("validated committee");
+    let count =
+        u16::try_from(built.application.genesis.validators.len()).expect("validated committee");
     let genesis =
         Arc::new(CodedBlock::encode(block, coding_config_for_participants(count), &strategy).await);
 
@@ -349,7 +356,7 @@ where
             peer_provider: network.peer_provider.clone(),
             blocker: network.blocker.clone(),
             mailbox_size: orchestrator.mailbox_size,
-            block_codec_config: (),
+            block_codec_config: built.limits,
             strategy: strategy.clone(),
             peer_buffer_size: NZUsize!(32),
             records: NZUsize!(32),
@@ -389,11 +396,11 @@ where
 #[allow(clippy::too_many_arguments)]
 async fn run<V, F, E, SB, Staking, S, NetS, NetR, P2pProvider, P2pBlocker, B, A>(
     context: E,
-    config: &EvmConfig<SB::Name>,
+    config: &EvmConfig,
     scheme_builder: &SB,
     built: BuiltEvmNode<E, SB, Staking, S, F>,
     page_cache: CacheRef,
-    network: ValidatorNetwork<NetS, NetR, P2pProvider, P2pBlocker>,
+    network: ValidatorNetwork<NetS, NetR, P2pProvider, P2pBlocker, Staking::Peer>,
     orchestrator: OrchestratorConfig,
     strategy: S,
     genesis: V::Block,
@@ -403,7 +410,7 @@ async fn run<V, F, E, SB, Staking, S, NetS, NetR, P2pProvider, P2pBlocker, B, A>
         MarshalMailbox<SB::Scheme, V>,
         FixedEpocher,
     ) -> (B, A),
-) -> (NodeHandle<E, S>, Handle<()>)
+) -> Result<(NodeHandle<E, S>, Handle<()>), EvmError>
 where
     E: StorageContext + Spawner + Supervisor + Clock + Metrics + CryptoRng,
     SB: SchemeBuilder,
@@ -430,17 +437,13 @@ where
     P2pBlocker: Blocker<Name = SB::Name> + Clone,
 {
     let public_key = scheme_builder.name();
-    let initial_scheme = built
-        .provider
-        .verifier(Epoch::zero())
-        .expect("genesis committee")
-        .as_ref()
-        .clone();
     let prefix = config.partition_prefix.clone();
     let io_buf = orchestrator.io_buffer_size;
     let mailbox_size = orchestrator.mailbox_size;
 
     let BuiltEvmNode {
+        bootstrap,
+        limits,
         mut application,
         db_config,
         provider,
@@ -451,9 +454,11 @@ where
         metrics: _,
     } = built;
 
-    // Wire epoch boundary notification channel from `Application::finalized()` to our epoch driver.
-    let (boundary_tx, mut boundary_rx) = mpsc::channel::<EpochTransition<SB::Name>>(8);
-    application.set_epoch_boundary_sender(boundary_tx);
+    // Peer refreshes and epoch transitions share one ordered stream.
+    let genesis_state = application.genesis.clone();
+    let (updates, mut next_update) = mpsc::channel::<ValidatorUpdate<SB::Name, Staking::Peer>>(1);
+    application.set_validator_updates(updates);
+    let mut on_peers = network.on_peers;
 
     let genesis_commitment = V::commitment(&genesis);
     let genesis_hash = V::into_shared(genesis.clone()).inner().eth_hash();
@@ -515,7 +520,7 @@ where
             key_page_cache: page_cache.clone(),
             value_partition: format!("{prefix}-blocks-value"),
             compression: None,
-            codec_config: (),
+            codec_config: limits,
             items_per_section: NZU64!(64),
             key_write_buffer: io_buf,
             value_write_buffer: io_buf,
@@ -532,7 +537,26 @@ where
         SB::Scheme::certificate_codec_config_unbounded(),
     )
     .await;
-    let should_state_sync = plan.should_sync(orchestrator.enable_state_sync);
+    let should_state_sync = plan.should_sync(bootstrap.is_some());
+    let anchor = bootstrap.filter(|_| should_state_sync);
+    let mut minimum_epoch = Epoch::zero();
+    if should_state_sync {
+        let trusted = anchor
+            .as_ref()
+            .ok_or_else(|| EvmError::Config("resuming state sync requires trusted peers".into()))?;
+        if let Some(floor) = plan.floor()
+            && (floor.proposal.round.epoch() < trusted.epoch
+                || provider.verifier(floor.proposal.round.epoch()).is_none())
+        {
+            return Err(EvmError::Config(
+                "bootstrap does not cover the persisted sync floor".into(),
+            ));
+        }
+        if let Some(track) = &mut on_peers {
+            track(trusted.epoch, &trusted.validators)?;
+        }
+        minimum_epoch = trusted.epoch;
+    }
 
     let (probe, probe_mailbox) = Probe::new(ProbeConfig {
         context: context.child("probe"),
@@ -540,17 +564,20 @@ where
         strategy: strategy.clone(),
         mailbox_size,
         blocker: network.blocker.clone(),
-        minimum_epoch: Epoch::zero(),
+        minimum_epoch,
         retry_timeout: NZDuration!(Duration::from_millis(100)),
     });
     probe.start(network.probe);
 
-    if should_state_sync
-        && plan.floor().is_none()
-        && let Ok(finalization) = probe_mailbox.subscribe().await
-    {
+    // A closed subscription must not silently start a new chain.
+    if should_state_sync && plan.floor().is_none() {
+        let finalization = probe_mailbox
+            .subscribe()
+            .await
+            .map_err(|_| EvmError::Closed)?;
         plan = plan.set_floor(finalization).await;
     }
+    let sync_proof = plan.floor().cloned();
 
     let epoch_len = NonZeroU64::new(config.blocks_per_epoch).unwrap_or(NZU64!(u64::MAX));
     let epocher = FixedEpocher::new(epoch_len);
@@ -568,7 +595,7 @@ where
         replay_buffer: io_buf,
         key_write_buffer: io_buf,
         value_write_buffer: io_buf,
-        block_codec_config: (),
+        block_codec_config: limits,
         max_repair: NZUsize!(16),
         max_pending_acks: NZUsize!(4),
         strategy: strategy.clone(),
@@ -686,67 +713,75 @@ where
     let term = u32::try_from(config.term_length.max(1)).unwrap_or(1);
     let scheme_builder = scheme_builder.clone();
     let blocker = network.blocker;
-    let mut on_epoch = network.on_epoch;
+    let applied = finalized_height.clone();
 
-    // A restart needs the previous boundary in Marshal and the active
-    // committee in the matching QMDB snapshot.
+    // A sync handoff can apply a finalized suffix before it releases
+    // database subscribers. Acknowledge those edits while waiting.
     let consensus_handle = context
         .child("epoch_driver")
         .spawn(move |driver_ctx| async move {
-            // Wait for Stateful to finish durable recovery / state sync before reading durable
-            // Marshal progress and QMDB committee state.
-            let readers = stateful_mailbox.subscribe_databases().await;
-            *readers_slot_driver.lock() = Some(readers.clone());
-
-            let (mut current_epoch, mut current_scheme, mut current_floor) = {
-                let processed = marshal_mailbox.get_processed().await;
-                let next_height = processed.map_or(Height::zero(), |p| p.height().next());
-                let startup_epoch = epocher
-                    .containing(next_height)
-                    .map_or(Epoch::zero(), |info| info.epoch());
-                if startup_epoch > Epoch::zero() {
-                    let prev_epoch = startup_epoch.previous().expect("startup_epoch > 0");
-                    let boundary_height = epocher
-                        .last(prev_epoch)
-                        .expect("epocher covers previous epoch");
-                    let Some(boundary_block) = marshal_mailbox.get_block(boundary_height).await
-                    else {
-                        tracing::error!(
-                            epoch = startup_epoch.get(),
-                            %boundary_height,
-                            "durable epoch boundary block missing from marshal on restart"
-                        );
-                        return;
-                    };
-                    let snapshot = QmdbStateSnapshot::new(readers.1.clone());
-                    let committee = match staking_for_driver
-                        .resolve_committee(startup_epoch.get(), &snapshot)
-                        .await
-                    {
-                        Ok(set) => set,
-                        Err(err) => {
-                            tracing::error!(
-                                epoch = startup_epoch.get(),
-                                ?err,
-                                "failed to resolve startup committee from durable QMDB"
-                            );
-                            return;
+            let mut databases = Box::pin(stateful_mailbox.subscribe_databases());
+            let readers = loop {
+                select! {
+                    readers = &mut databases => break readers,
+                    update = next_update.recv() => {
+                        let Some(update) = update else { return };
+                        if provider.verifier(update.epoch).is_none() {
+                            let scheme = scheme_builder.build(update.epoch, update.validators.into_keys())
+                                .expect("missing voting keys during sync handoff");
+                            provider.register(update.epoch, scheme);
                         }
-                    };
-                    let scheme = scheme_builder.build(startup_epoch, committee)
-                        .expect("missing voting keys for the recovered committee");
-                    provider.register(startup_epoch, scheme.clone());
-                    (
-                        startup_epoch,
-                        scheme,
-                        Floor::Genesis(V::commitment(&boundary_block)),
-                    )
+                        let _ = update.ack.send(());
+                    },
+                }
+            };
+
+            // The floor block may be present even if its predecessor was
+            // never stored here. A synced database already includes that block.
+            let Some(progress) = marshal_mailbox.wait_for_floor().await else { return };
+            let height = progress.processed().map_or(Height::zero(), |p| p.anchor())
+                .max(Height::new(applied.get()));
+            let mut current_epoch = epocher.containing(height.next()).expect("fixed epoch").epoch();
+            let mut peers = if height == Height::zero() {
+                genesis_state.validators.clone()
+            } else {
+                let snapshot = QmdbStateSnapshot::new(readers.1.clone());
+                match staking_for_driver.validators(current_epoch.get(), &snapshot).await {
+                    Ok(peers) => peers,
+                    Err(PolicyError::Closed) => return,
+                    Err(err) => panic!("failed to resolve validators at height {height}: {err}"),
+                }
+            };
+            if let Some(trusted) = anchor.as_ref() {
+                assert!(current_epoch >= trusted.epoch, "recovered below the trusted epoch");
+                if current_epoch == trusted.epoch {
+                    staking_for_driver.validate_bootstrap(&trusted.validators, Some(&peers))
+                        .expect("trusted committee disagrees with the synced registry");
+                }
+            }
+            assert!(F::supports(peers.len()), "invalid recovered committee size");
+            let mut current_scheme = scheme_builder.build(current_epoch, peers.keys().clone())
+                .expect("missing voting keys for the recovered committee");
+            provider.register(current_epoch, current_scheme.clone());
+            applied.advance(height.get());
+            *readers_slot_driver.lock() = Some(readers);
+
+            // Only the first height of an epoch needs the previous boundary.
+            // Interior syncs carry their own certified Simplex floor.
+            let mut current_floor = if let Some(proof) = sync_proof.filter(|f| f.proposal.round.epoch() == current_epoch) {
+                Floor::Finalized(proof)
+            } else if current_epoch == Epoch::zero() {
+                Floor::Genesis(genesis_commitment)
+            } else {
+                let previous = current_epoch.previous().expect("nonzero epoch");
+                let boundary = epocher.last(previous).expect("fixed epoch");
+                if height > boundary && let Some(proof) = marshal_mailbox.get_finalization(height).await {
+                    Floor::Finalized(proof)
+                } else if let Some(block) = marshal_mailbox.get_block(boundary).await {
+                    Floor::Genesis(V::commitment(&block))
                 } else {
-                    (
-                        Epoch::zero(),
-                        initial_scheme,
-                        Floor::Genesis(genesis_commitment),
-                    )
+                    tracing::error!(%height, %boundary, "missing restart finalization and epoch boundary");
+                    return;
                 }
             };
 
@@ -791,8 +826,11 @@ where
 
             loop {
                 // Register the host's credentials before Simplex starts sending.
-                if let Some(track) = &mut on_epoch {
-                    track(current_epoch, current_scheme.participants());
+                if let Some(track) = &mut on_peers
+                    && let Err(error) = track(current_epoch, &peers)
+                {
+                    tracing::error!(%current_epoch, %error, "failed to install validator peers");
+                    return;
                 }
 
                 let epoch_id = current_epoch.get();
@@ -855,12 +893,20 @@ where
                     let engine_ref = active_engine.as_mut().expect("active engine");
                     select! {
                         _ = engine_ref => return,
-                        msg = boundary_rx.recv() => {
-                            let Some(t) = msg else { return; };
-                            if t.closed_epoch == current_epoch {
-                                break t;
+                        msg = next_update.recv() => {
+                            let Some(update) = msg else { return; };
+                            if update.epoch > current_epoch {
+                                assert_eq!(update.epoch, current_epoch.next(), "skipped validator epoch");
+                                break update;
                             }
-                            let _ = t.ack.send(());
+                            if update.epoch == current_epoch
+                                && let Some(track) = &mut on_peers
+                                && let Err(error) = track(current_epoch, &update.validators)
+                            {
+                                tracing::error!(%current_epoch, %error, "failed to refresh peer addresses");
+                                return;
+                            }
+                            let _ = update.ack.send(());
                         },
                         vote = vote_backup.recv() => {
                             if let Some((other_epoch, (sender, _))) = vote
@@ -887,11 +933,11 @@ where
                     return;
                 };
                 let next_epoch = current_epoch.next();
-                if !F::supports(transition.next_committee.len()) {
+                if !F::supports(transition.validators.len()) {
                     tracing::error!(%next_epoch, "unsupported committee size for block delivery");
                     return;
                 }
-                let next_scheme = match scheme_builder.build(next_epoch, transition.next_committee) {
+                let next_scheme = match scheme_builder.build(next_epoch, transition.validators.keys().clone()) {
                     Ok(scheme) => scheme,
                     Err(error) => {
                         tracing::error!(%next_epoch, %error, "no voting scheme for next committee");
@@ -901,6 +947,7 @@ where
                 provider.register(next_epoch, next_scheme.clone());
                 let _ = transition.ack.send(());
 
+                peers = transition.validators;
                 current_epoch = next_epoch;
                 current_scheme = next_scheme;
                 current_floor = Floor::Genesis(V::commitment(&boundary));
@@ -912,5 +959,5 @@ where
         finalized_height,
         StateReader::new(readers_slot, genesis_hash),
     );
-    (node_handle, consensus_handle)
+    Ok((node_handle, consensus_handle))
 }

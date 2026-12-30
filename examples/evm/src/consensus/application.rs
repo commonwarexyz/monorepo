@@ -6,12 +6,12 @@ use crate::{
     consensus::FinalizedHeightTracker,
     mempool::{Ancestors, Mempool, PoolTx},
     metrics::EvmMetrics,
-    node::EvmConfig,
+    node::{EvmConfig, Genesis},
     outbox::OutboxSender,
     parallel::{
-        BalBlockExecution, decode_bal, execute_follower_parallel_bal,
-        execute_proposer_with_bal_limited, extract_bal_preload_keys, probe_eip2935_for_preload,
-        probe_post_block_for_preload, probe_single_tx_for_preload,
+        BalBlockExecution, decode_bal, execute_follower_parallel_bal, execute_proposer_with_bal,
+        extract_bal_preload_keys, probe_eip2935_for_preload, probe_post_block_for_preload,
+        probe_single_tx_for_preload,
     },
     state::{
         EvmDatabases, EvmMerkleized, EvmReaders, EvmUnmerkleized, GenesisAccount, PreloadedDb,
@@ -19,8 +19,7 @@ use crate::{
         merge_genesis_and_diff, preload_recent_block_hashes_from_ring,
     },
     types::{
-        EvmBlock, FinalizedBlock, MAX_BAL_BYTES, MAX_BLOCK_BODY_BYTES, MAX_BLOCK_TXS, QmdbRoots,
-        StateDiff,
+        BlockLimits, EvmBlock, FinalizedBlock, QmdbRoots, StateDiff,
         block::{BlockFormat, Whole},
     },
 };
@@ -41,7 +40,7 @@ use commonware_cryptography::{
 use commonware_cryptography_wots_c::consensus::EpochCommitment;
 use commonware_evm_rules::{
     ACCOUNT_MANAGER_ADDRESS, CanonicalReceipt, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, ExtraData,
-    FeePolicy, StakingPolicy, TxAaNative, VALIDATOR_PRECOMPILE_ADDRESS,
+    FeePolicy, PolicyError, StakingPolicy, TxAaNative, VALIDATOR_PRECOMPILE_ADDRESS,
     aa::{
         BootstrapSpec, KeyType, encode_key_blob, key_blob_id,
         probe::ProbeSignatures,
@@ -66,7 +65,7 @@ use commonware_storage::Context as StorageContext;
 use commonware_utils::{
     NZU64,
     channel::{mpsc, oneshot},
-    ordered::Set,
+    ordered::Map,
     sync::Mutex,
 };
 use evm2::ethereum::TxEnvelope;
@@ -89,16 +88,11 @@ const MAX_VALID_TIMESTAMP: u64 = u64::MAX - 86_400;
 /// Maximum unfinalized execution outcomes cached in memory during finality stalls.
 const MAX_CACHED_OUTCOMES: usize = 64;
 
-/// Notification sent from `EvmApplication::finalized()` to the orchestrator's multi-epoch driver
-/// when the final block of an epoch finalizes.
-pub struct EpochTransition<P: commonware_utils::Array> {
-    /// Epoch that just closed at its boundary block.
-    pub closed_epoch: Epoch,
-    /// Height of the archived block whose commitment starts the next epoch.
+/// A finalized address refresh or the first roster of a new epoch.
+pub(crate) struct ValidatorUpdate<N, Peer> {
+    pub epoch: Epoch,
     pub height: commonware_consensus::types::Height,
-    /// Committee resolved from `StakingPolicy::resolve_committee(closed_epoch + 1, &snapshot)`.
-    pub next_committee: Set<P>,
-    /// Sent once the next certificate scheme has been registered.
+    pub validators: Map<N, Peer>,
     pub ack: oneshot::Sender<()>,
 }
 
@@ -301,10 +295,10 @@ where
     Staking: StakingPolicy<V::Name>,
     S: Strategy,
 {
-    config: Arc<EvmConfig<V::Name>>,
+    config: Arc<EvmConfig>,
     epocher: FixedEpocher,
     voting_commitments: Arc<[EpochCommitment<blake3::Digest>]>,
-    genesis_alloc: Arc<BTreeMap<Address, GenesisAccount>>,
+    pub(crate) genesis: Arc<Genesis<V::Name, Staking::Peer>>,
     staking: Staking,
     fee_policy: FeePolicy,
     mempool: Arc<Mempool>,
@@ -315,7 +309,7 @@ where
     cached_outcomes: Arc<Mutex<AHashMap<blake3::Digest, Arc<CachedOutcome>>>>,
     recent_eth_hashes: Arc<Mutex<BTreeMap<u64, B256>>>,
     last_outbox_height: Arc<Mutex<Option<u64>>>,
-    epoch_boundary_tx: Option<mpsc::Sender<EpochTransition<V::Name>>>,
+    validator_updates: Option<mpsc::Sender<ValidatorUpdate<V::Name, Staking::Peer>>>,
     _marker: std::marker::PhantomData<(E, V, F)>,
 }
 
@@ -331,7 +325,7 @@ where
             config: Arc::clone(&self.config),
             epocher: self.epocher.clone(),
             voting_commitments: self.voting_commitments.clone(),
-            genesis_alloc: Arc::clone(&self.genesis_alloc),
+            genesis: Arc::clone(&self.genesis),
             staking: self.staking.clone(),
             fee_policy: self.fee_policy,
             mempool: Arc::clone(&self.mempool),
@@ -342,7 +336,7 @@ where
             cached_outcomes: Arc::clone(&self.cached_outcomes),
             recent_eth_hashes: Arc::clone(&self.recent_eth_hashes),
             last_outbox_height: Arc::clone(&self.last_outbox_height),
-            epoch_boundary_tx: self.epoch_boundary_tx.clone(),
+            validator_updates: self.validator_updates.clone(),
             _marker: std::marker::PhantomData,
         }
     }
@@ -357,10 +351,10 @@ where
 {
     /// Creates a new [`EvmApplication`] instance.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        config: EvmConfig<V::Name>,
+    pub(crate) fn new(
+        config: EvmConfig,
         voting_commitments: Arc<[EpochCommitment<blake3::Digest>]>,
-        genesis_alloc: BTreeMap<Address, GenesisAccount>,
+        genesis: Genesis<V::Name, Staking::Peer>,
         staking: Staking,
         fee_policy: FeePolicy,
         mempool: Arc<Mempool>,
@@ -375,7 +369,7 @@ where
             config: Arc::new(config),
             epocher,
             voting_commitments,
-            genesis_alloc: Arc::new(genesis_alloc),
+            genesis: Arc::new(genesis),
             staking,
             fee_policy,
             mempool,
@@ -386,14 +380,17 @@ where
             cached_outcomes: Arc::new(Mutex::new(AHashMap::new())),
             recent_eth_hashes: Arc::new(Mutex::new(BTreeMap::new())),
             last_outbox_height: Arc::new(Mutex::new(None)),
-            epoch_boundary_tx: None,
+            validator_updates: None,
             _marker: std::marker::PhantomData,
         }
     }
 
-    /// Installs the orchestrator channel notified when an epoch boundary block finalizes.
-    pub fn set_epoch_boundary_sender(&mut self, tx: mpsc::Sender<EpochTransition<V::Name>>) {
-        self.epoch_boundary_tx = Some(tx);
+    /// Wait for the peer manager before accepting another finalized registry edit.
+    pub(crate) fn set_validator_updates(
+        &mut self,
+        tx: mpsc::Sender<ValidatorUpdate<V::Name, Staking::Peer>>,
+    ) {
+        self.validator_updates = Some(tx);
     }
 
     /// Returns a reference to the configured staking policy.
@@ -428,7 +425,7 @@ where
 
     /// Returns the deterministic genesis allocation (including system accounts and EIP-2935).
     pub fn genesis_alloc(&self) -> &BTreeMap<Address, GenesisAccount> {
-        &self.genesis_alloc
+        &self.genesis.alloc
     }
 
     fn recent_hashes_map(&self) -> AHashMap<u64, B256> {
@@ -585,9 +582,9 @@ where
 
         // The allocation is committed with block one. There is no parent QMDB
         // state to look up for that block.
-        let (mut db, (accounts, storage)) = if height == 1 && !self.genesis_alloc.is_empty() {
+        let (mut db, (accounts, storage)) = if height == 1 && !self.genesis.alloc.is_empty() {
             (
-                PreloadedDb::from_genesis_alloc(&self.genesis_alloc, block_hashes),
+                PreloadedDb::from_genesis_alloc(&self.genesis.alloc, block_hashes),
                 Default::default(),
             )
         } else {
@@ -620,12 +617,10 @@ where
         epoch: u64,
         txs: &[Arc<PoolTx>],
     ) -> Result<(BalBlockExecution, StagedState<E, S>), ExecutionError> {
-        let max_block_txs = self.config.max_block_txs.min(MAX_BLOCK_TXS);
-        let prefix = &txs[..txs.len().min(max_block_txs)];
         let mut lanes = Vec::new();
         let (mut staged, mut parent_db) = self
             .stage_parent(batches, height, parent_eth_hash, || {
-                self.collect_preload_keys(prefix, beneficiary, height, &mut lanes)
+                self.collect_preload_keys(txs, beneficiary, height, &mut lanes)
             })
             .await?;
 
@@ -656,7 +651,7 @@ where
         let strategy = self.strategy.clone();
         let db = Arc::new(parent_db);
         let snapshot = Arc::clone(&db);
-        let candidates = prefix
+        let candidates = txs
             .iter()
             .map(|tx| (tx.raw.clone(), tx.sender))
             .collect::<Vec<_>>();
@@ -727,14 +722,10 @@ where
 
         // Each candidate gets one pass. Only unresolved reads spend the
         // shared retry budget. Deferred candidates keep their place in the pool.
-        let mut included = 0;
         let mut ready_txs = Vec::with_capacity(txs.len());
         let mut preload_evicted = Vec::new();
         let mut retries = MAX_TX_PRELOAD_ROUNDS - 1;
         'candidates: for tx in txs {
-            if included == max_block_txs {
-                break;
-            }
             let Ok(recovered) = Self::decode_eth_tx(&tx.raw, tx.sender) else {
                 preload_evicted.push(tx.hash);
                 continue;
@@ -761,7 +752,6 @@ where
                 if misses.is_empty() {
                     if let Some(diff) = diff {
                         working_db.apply_diff(&diff);
-                        included += 1;
                     }
                     ready_txs.push((tx.raw.clone(), tx.sender));
                     break;
@@ -813,7 +803,7 @@ where
             .child("propose_exec")
             .shared(true)
             .spawn(move |_| async move {
-                execute_proposer_with_bal_limited(
+                execute_proposer_with_bal(
                     chain_id,
                     &staking,
                     fee_policy,
@@ -826,7 +816,6 @@ where
                     beneficiary,
                     epoch,
                     &ready_txs,
-                    max_block_txs,
                     true,
                     Self::decode_eth_tx,
                 )
@@ -965,7 +954,7 @@ where
         let (acc_target, stor_target, code_target) =
             <EvmDatabases<E, S> as DatabaseSet<E>>::initial_sync_targets();
         let genesis_alloc_root =
-            compute_genesis_alloc_commitment(self.config.chain_id, &self.genesis_alloc);
+            compute_genesis_alloc_commitment(self.config.chain_id, &self.genesis.alloc);
         let state_root = compute_state_root(
             genesis_alloc_root,
             B256::from_slice(stor_target.root.as_ref()),
@@ -993,8 +982,8 @@ where
 
         let zero_digest = blake3::Digest::from([0u8; 32]);
         let genesis_leader = self
-            .config
-            .initial_validators
+            .genesis
+            .validators
             .iter()
             .next()
             .expect("non-empty initial validators")
@@ -1005,7 +994,7 @@ where
                 leader: genesis_leader,
                 parent: (
                     View::zero(),
-                    F::genesis_parent(self.config.initial_validators.len()),
+                    F::genesis_parent(self.genesis.validators.len()),
                 ),
             },
             parent: zero_digest,
@@ -1078,20 +1067,12 @@ where
             }
         }
 
-        // Leave room for the ordered pass to skip stale candidates.
-        let candidate_limit = self
-            .config
-            .max_block_txs
-            .saturating_mul(4)
-            .clamp(64, MAX_BLOCK_TXS);
-        let candidates = self.mempool.select_after(
-            &self.strategy,
-            &ancestors,
-            candidate_limit,
-            self.config.block_gas_limit,
-            MAX_BLOCK_BODY_BYTES,
-            base_fee,
-        );
+        // Select against the same gas budget used by execution and block decoding.
+        let limits = BlockLimits::new(self.config.block_gas_limit)
+            .map_err(|err| ExecutionError::Invalid(err.to_string()))?;
+        let candidates = self
+            .mempool
+            .select_after(&self.strategy, &ancestors, limits, base_fee);
         let (output, staged) = self
             .execute_proposer_with_preload(
                 &env,
@@ -1107,8 +1088,8 @@ where
             )
             .await?;
 
-        let diff = if height == 1 && !self.genesis_alloc.is_empty() {
-            merge_genesis_and_diff(&self.genesis_alloc, &output.diff)
+        let diff = if height == 1 && !self.genesis.alloc.is_empty() {
+            merge_genesis_and_diff(&self.genesis.alloc, &output.diff)
         } else {
             output.diff
         };
@@ -1117,7 +1098,7 @@ where
         let bal_bytes = output.bal_bytes;
         let bal_hash = output.bal_hash;
         let committed_nonces = output.committed_nonces;
-        if output.included_raws.len() > MAX_BLOCK_TXS || bal_bytes.len() > MAX_BAL_BYTES {
+        if !limits.fits(&output.included_raws, &bal_bytes) {
             return Err(ExecutionError::Invalid(
                 "proposed block exceeds wire codec tx/BAL size bounds".into(),
             ));
@@ -1255,6 +1236,13 @@ where
         if block.header.gas_limit != self.config.block_gas_limit {
             return Err(ExecutionError::Invalid("gas_limit mismatch".into()));
         }
+        let limits = BlockLimits::new(self.config.block_gas_limit)
+            .map_err(|err| ExecutionError::Invalid(err.to_string()))?;
+        if !limits.fits(&block.transactions, &block.bal_bytes) {
+            return Err(ExecutionError::Invalid(
+                "block exceeds gas-derived wire limits".into(),
+            ));
+        }
         if block.transactions.len() != block.senders.len() {
             return Err(ExecutionError::Invalid("tx/sender length mismatch".into()));
         }
@@ -1288,9 +1276,6 @@ where
             ));
         }
 
-        if block.transactions.len() != block.senders.len() {
-            return Err(ExecutionError::Invalid("tx/sender length mismatch".into()));
-        }
         let tx_pairs: Vec<(Bytes, Address)> = block
             .transactions
             .iter()
@@ -1317,8 +1302,8 @@ where
 
         let gas_used = output.gas_used;
         let committed_nonces = output.committed_nonces;
-        let diff = if block.number() == 1 && !self.genesis_alloc.is_empty() {
-            merge_genesis_and_diff(&self.genesis_alloc, &output.diff)
+        let diff = if block.number() == 1 && !self.genesis.alloc.is_empty() {
+            merge_genesis_and_diff(&self.genesis.alloc, &output.diff)
         } else {
             output.diff
         };
@@ -1435,6 +1420,15 @@ where
             *last = Some(height);
         }
 
+        // A missing outcome cannot tell us whether peer addresses changed.
+        let refresh = captured.as_ref().is_none_or(|outcome| {
+            outcome
+                .diff
+                .storage
+                .iter()
+                .any(|write| self.staking.changes_address(write.address, write.slot))
+        });
+
         match captured {
             Some(outcome) => {
                 let outcome = Arc::unwrap_or_clone(outcome);
@@ -1482,40 +1476,34 @@ where
             }
         }
 
-        // Epoch transition: if this is the boundary block of its epoch, resolve the next
-        // committee from committed QMDB state and hand off cleanly to the orchestrator driver.
-        if let Some(boundary_tx) = &mut self.epoch_boundary_tx
+        // The last block's writes participate in the next epoch. Other
+        // finalized address edits use the current epoch's names and keys.
+        if let Some(updates) = &mut self.validator_updates
             && let Some(info) = self.epocher.containing(block.height())
-            && block.height() == info.last()
+            && (refresh || block.height() == info.last())
         {
-            let next_epoch = info.epoch().next();
-            let snapshot = QmdbStateSnapshot::new(readers.1.clone());
-            let next_committee = match self
-                .staking
-                .resolve_committee(next_epoch.get(), &snapshot)
-                .await
-            {
-                Ok(set) => set,
+            let epoch = if block.height() == info.last() {
+                info.epoch().next()
+            } else {
+                info.epoch()
+            };
+            let snapshot = QmdbStateSnapshot::new(readers.1);
+            let validators = match self.staking.validators(epoch.get(), &snapshot).await {
+                Ok(validators) => validators,
+                Err(PolicyError::Closed) => return,
                 Err(err) => {
-                    // Fail closed: NEVER silently fall back to the genesis committee after a
-                    // storage or decoding error, which would diverge from healthy validators.
-                    tracing::error!(
-                        epoch = next_epoch.get(),
-                        ?err,
-                        "staking committee resolution failed at epoch boundary; halting transition"
-                    );
-                    return;
+                    panic!("failed to resolve finalized validators at height {height}: {err}")
                 }
             };
-            let (ack_tx, ack_rx) = oneshot::channel();
-            let transition = EpochTransition {
-                closed_epoch: info.epoch(),
+            let (ack, done) = oneshot::channel();
+            let update = ValidatorUpdate {
+                epoch,
                 height: block.height(),
-                next_committee,
-                ack: ack_tx,
+                validators,
+                ack,
             };
-            if boundary_tx.send(transition).await.is_ok() {
-                let _ = ack_rx.await;
+            if updates.send(update).await.is_err() || done.await.is_err() {
+                return;
             }
         }
 

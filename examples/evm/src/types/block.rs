@@ -1,5 +1,6 @@
 //! Consensus-committed `EvmBlock` implementing Commonware's `CertifiableBlock` and `BoundedBlock`.
 
+use super::EvmError;
 use alloy_consensus::Header;
 use alloy_primitives::{Address, B256, Bytes};
 use alloy_rlp::{Decodable as _, Encodable as _};
@@ -17,23 +18,93 @@ use commonware_consensus::{
 use commonware_cryptography::{Digest, Digestible, Hasher, blake3};
 use commonware_cryptography_blake3::Blake3;
 use commonware_cryptography_wots_c::consensus::EpochCommitment;
+use commonware_evm_rules::evm::{BASE_GAS, DATA_FLOOR_PER_BYTE, TX_GAS_CAP};
 use commonware_storage::{merkle::mmr, qmdb::sync};
 use commonware_utils::Array;
 
-/// Maximum encoded transaction payload size per block (16 MiB).
-pub const MAX_BLOCK_BODY_BYTES: usize = 16 * 1024 * 1024;
-
-/// Maximum transactions allowed in a single block.
-pub const MAX_BLOCK_TXS: usize = 65_536;
-
-/// Maximum encoded Ethereum RLP header length (8 KiB).
+/// Maximum encoded Ethereum RLP header length.
 pub const MAX_HEADER_RLP_BYTES: usize = 8_192;
 
-/// Maximum encoded EIP-7928 Block Access List payload length (8 MiB).
-pub const MAX_BAL_BYTES: usize = 8 * 1024 * 1024;
+/// The per-transaction Osaka gas cap also bounds a single raw envelope.
+pub const MAX_TX_BYTES: usize = (TX_GAS_CAP / DATA_FLOOR_PER_BYTE) as usize;
 
-/// Maximum raw length of a single transaction (1 MiB).
-pub const MAX_TX_BYTES: usize = 1024 * 1024;
+/// Wire limits derived from the chain's gas budget. The header is untrusted
+/// until its gas limit agrees with this local configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockLimits {
+    gas: u64,
+    transactions: usize,
+    body: usize,
+    bal: usize,
+}
+
+impl BlockLimits {
+    /// Reject budgets whose variable payload cannot fit the network's length prefix.
+    pub fn new(gas: u64) -> Result<Self, EvmError> {
+        // The base gas covers more than the widest fixed envelope. All variable
+        // data, including AA witnesses and lists, pays the byte floor.
+        let transactions = gas / BASE_GAS;
+        let body = gas / DATA_FLOOR_PER_BYTE;
+
+        // The access list also carries post-state values and deployed code.
+        // Budget four words per EIP-7928 item of gas and one extra record
+        // for the history write in an otherwise empty block.
+        let bal = (gas / alloy_eip7928::ITEM_COST as u64 + 1) * 128;
+        let framing = transactions * (UInt::<u32>::MAX_ENCODE_SIZE as u64 + 20);
+        if body + bal + framing > u64::from(u32::MAX) {
+            return Err(EvmError::Config(
+                "block gas budget exceeds wire length".into(),
+            ));
+        }
+        Ok(Self {
+            gas,
+            transactions: transactions as usize,
+            body: body as usize,
+            bal: bal as usize,
+        })
+    }
+
+    /// Check in-memory blocks that bypass the wire decoder.
+    pub(crate) fn fits(&self, txs: &[Bytes], bal: &[u8]) -> bool {
+        if txs.len() > self.transactions || bal.len() > self.bal {
+            return false;
+        }
+        let mut remaining = self.body;
+        for tx in txs {
+            if tx.is_empty() || tx.len() > remaining.min(MAX_TX_BYTES) {
+                return false;
+            }
+            remaining -= tx.len();
+        }
+        true
+    }
+
+    /// Gas available to user transactions.
+    pub const fn gas(&self) -> u64 {
+        self.gas
+    }
+
+    /// Maximum number of minimum-cost transactions.
+    pub const fn transactions(&self) -> usize {
+        self.transactions
+    }
+
+    /// Maximum aggregate bytes of signed transactions.
+    pub const fn body(&self) -> usize {
+        self.body
+    }
+
+    /// Maximum encoded block access list length.
+    pub const fn bal(&self) -> usize {
+        self.bal
+    }
+}
+
+impl Default for BlockLimits {
+    fn default() -> Self {
+        Self::new(commonware_evm_rules::DEFAULT_BLOCK_GAS_LIMIT).expect("default gas budget fits")
+    }
+}
 
 /// Determines what the parent field of a Simplex proposal commits to.
 pub trait BlockFormat<P: Array>: Clone + std::fmt::Debug + Eq + Send + Sync + 'static {
@@ -73,7 +144,7 @@ pub struct Coded;
 pub type CodingCommitment<P> = Commitment<EvmBlock<P, Coded>, ReedSolomon<Blake3>, Blake3>;
 
 impl<P: Array> BlockFormat<P> for Coded {
-    const MIN_VALIDATORS: usize = 4;
+    const MIN_VALIDATORS: usize = commonware_evm_rules::staking::MIN_CODED_VALIDATORS;
     type Commitment = CodingCommitment<P>;
 
     fn genesis_parent(participants: usize) -> Self::Commitment {
@@ -213,9 +284,13 @@ impl<P: Array, C: BlockFormat<P>> EncodeSize for EvmBlock<P, C> {
 }
 
 impl<P: Array, C: BlockFormat<P>> Read for EvmBlock<P, C> {
-    type Cfg = ();
+    type Cfg = BlockLimits;
 
-    fn read_cfg(buf: &mut impl commonware_codec::Buf, _cfg: &()) -> Result<Self, CodecError> {
+    fn read_cfg(
+        buf: &mut impl commonware_codec::Buf,
+        limits: &BlockLimits,
+    ) -> Result<Self, CodecError> {
+        // Match the trusted budget before allocating any transaction buffers.
         let context = Context::<C::Commitment, P>::read(buf)?;
         let parent = blake3::Digest::read(buf)?;
         let voting_commitment = Option::<EpochCommitment<blake3::Digest>>::read(buf)?;
@@ -228,21 +303,25 @@ impl<P: Array, C: BlockFormat<P>> Read for EvmBlock<P, C> {
             return Err(CodecError::Invalid("EvmBlock", "trailing RLP header bytes"));
         }
 
+        if header.gas_limit != limits.gas {
+            return Err(CodecError::Invalid("EvmBlock", "gas limit mismatch"));
+        }
+
+        // Each entry has at least a length prefix and the claimed sender.
         let tx_count = u32::from(UInt::<u32>::read(buf)?) as usize;
-        if tx_count > MAX_BLOCK_TXS {
+        if tx_count > limits.transactions || tx_count > buf.remaining() / 21 {
             return Err(CodecError::InvalidLength(tx_count));
         }
         let mut transactions = Vec::with_capacity(tx_count);
         let mut senders = Vec::with_capacity(tx_count);
-        let mut body_bytes = 0usize;
+        let mut remaining = limits.body;
         for _ in 0..tx_count {
-            let raw = Vec::<u8>::read_cfg(buf, &(RangeCfg::from(..=MAX_TX_BYTES), ()))?;
-            body_bytes = body_bytes
-                .checked_add(raw.len())
-                .ok_or(CodecError::InvalidLength(MAX_BLOCK_BODY_BYTES + 1))?;
-            if body_bytes > MAX_BLOCK_BODY_BYTES {
-                return Err(CodecError::InvalidLength(body_bytes));
+            let limit = remaining.min(MAX_TX_BYTES);
+            if limit == 0 {
+                return Err(CodecError::InvalidLength(0));
             }
+            let raw = Vec::<u8>::read_cfg(buf, &(RangeCfg::from(1..=limit), ()))?;
+            remaining -= raw.len();
             if buf.remaining() < 20 {
                 return Err(CodecError::EndOfBuffer);
             }
@@ -252,7 +331,8 @@ impl<P: Array, C: BlockFormat<P>> Read for EvmBlock<P, C> {
             senders.push(Address::from(addr));
         }
 
-        let bal_vec = Vec::<u8>::read_cfg(buf, &(RangeCfg::from(..=MAX_BAL_BYTES), ()))?;
+        // The access list has its own gas-derived budget.
+        let bal_vec = Vec::<u8>::read_cfg(buf, &(RangeCfg::from(..=limits.bal), ()))?;
         let accounts_root = blake3::Digest::read(buf)?;
         let storage_root = blake3::Digest::read(buf)?;
         let accounts_target = sync::Target::<mmr::Family, blake3::Digest>::read(buf)?;
@@ -277,15 +357,15 @@ impl<P: Array, C: BlockFormat<P>> Read for EvmBlock<P, C> {
 }
 
 impl<P: Array, C: BlockFormat<P>> BoundedBlock for EvmBlock<P, C> {
-    fn max_encode_size(_cfg: &Self::Cfg) -> usize {
+    fn max_encode_size(limits: &Self::Cfg) -> usize {
         // A host may use a name larger than the voting key. Size the context
         // from its codec independently of the transaction payload budget.
         Context::<C::Commitment, P>::MAX_ENCODE_SIZE
             + Option::<EpochCommitment<blake3::Digest>>::MAX_ENCODE_SIZE
             + MAX_HEADER_RLP_BYTES
-            + MAX_BLOCK_BODY_BYTES
-            + MAX_BAL_BYTES
-            + MAX_BLOCK_TXS * (UInt::<u32>::MAX_ENCODE_SIZE + 20)
+            + limits.body
+            + limits.bal
+            + limits.transactions * (UInt::<u32>::MAX_ENCODE_SIZE + 20)
             + 3 * UInt::<u32>::MAX_ENCODE_SIZE
             + 3 * blake3::Digest::MAX_ENCODE_SIZE
             + 3 * sync::Target::<mmr::Family, blake3::Digest>::MAX_ENCODE_SIZE

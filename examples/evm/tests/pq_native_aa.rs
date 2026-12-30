@@ -33,10 +33,10 @@ use commonware_cryptography::{Signer as _, ed25519};
 use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey as FnDsaPrivateKey};
 use commonware_cryptography_ml_dsa::{MlDsa65, PrivateKey as MlDsaPrivateKey};
 use commonware_evm::{
-    ChannelSink, Ed25519Preset, EvmConfig, EvmNode, GenesisAccount, Mempool, MempoolConfig,
-    MempoolError, OrchestratorConfig, OutboxEvent, SchemeBuilder, ValidatorNetwork, channels,
-    max_p2p_message_size,
-    parallel::{decode_bal, execute_follower_parallel_bal, execute_proposer_with_bal},
+    BlockLimits, ChannelSink, Ed25519Preset, EvmConfig, EvmNode, GenesisAccount, Mempool,
+    MempoolConfig, MempoolError, OrchestratorConfig, OutboxEvent, SchemeBuilder, ValidatorNetwork,
+    channels, max_p2p_message_size,
+    parallel::{decode_bal, encode_bal, execute_follower_parallel_bal, execute_proposer_with_bal},
     rules::{
         AA_CRYPTO_NAMESPACE, ACCOUNT_MANAGER_ADDRESS, AaAuthMode, AaSignerWitness, BootstrapKey,
         BootstrapSpec, CwEvmTypes, CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT,
@@ -946,7 +946,7 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         nonce: 2,
         max_priority_fee_per_gas: 1_000_000_000,
         max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000,
-        gas_limit: 200_000,
+        gas_limit: 300_000,
         to: TxKind::Call(RECEIVER),
         value: U256::from(7_000u64),
         data: Bytes::new(),
@@ -1178,14 +1178,26 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         pool.submit_raw_tx_with_db(raw.clone(), &partial, 1_700_000_004),
         Err(MempoolError::StateAuthenticationRequired)
     );
+    partial.insert_storage(ACCOUNT_MANAGER_ADDRESS, slot_nonce_2d(carol, 3), U256::MAX);
+    assert_eq!(
+        pool.submit_raw_tx_with_db(raw.clone(), &partial, 1_700_000_004),
+        Err(MempoolError::InvalidNonce)
+    );
     partial.insert_storage(ACCOUNT_MANAGER_ADDRESS, slot_nonce_2d(carol, 3), U256::ZERO);
     pool.submit_raw_tx_with_db(raw.clone(), &partial, 1_700_000_004)
         .unwrap();
     assert_eq!(pool.pending_nonce(carol, 3), Some(1));
     assert_eq!(pool.pending_nonce(carol, 0), None);
 
-    // The scoped call still executes under the same authorization.
-    let b4_txs = vec![(raw, carol)];
+    // The second call consumes the lane nonce written by the first.
+    sess_tx.nonce = 1;
+    let digest = sess_tx.signing_digest();
+    sess_tx.signers[0].signature = Bytes::copy_from_slice(
+        &sess_fn
+            .sign(AA_CRYPTO_NAMESPACE, digest.as_slice())
+            .encode(),
+    );
+    let b4_txs = vec![(raw, carol), (sess_tx.encode_2718(), carol)];
     let b4 = execute_proposer_with_bal(
         DEFAULT_CHAIN_ID,
         &staking,
@@ -1204,7 +1216,8 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
     )
     .expect("block 4 session key execution succeeds");
 
-    assert!(b4.receipts[0].status, "2D FunctionCall session tx succeeds");
+    assert_eq!(b4.receipts.len(), 2);
+    assert!(b4.receipts.iter().all(|r| r.status));
     let game_val = b4
         .diff
         .storage
@@ -1212,8 +1225,46 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
         .find(|s| s.address == GAME_CONTRACT && s.slot == U256::ZERO)
         .expect("game counter incremented")
         .value;
-    assert_eq!(game_val, U256::from(1u64));
-    // Invariant: `0x201.balance == 0` ALWAYS (storage-only escrow)!
+    assert_eq!(game_val, U256::from(2u64));
+
+    // A peer can claim an oversized intermediate nonce before the access
+    // list has been checked against the first transaction.
+    let replay = |bal: &alloy_eip7928::BlockAccessList| {
+        let (bytes, hash) = encode_bal(bal);
+        execute_follower_parallel_bal(
+            DEFAULT_CHAIN_ID,
+            &staking,
+            FeePolicy::Eip1559CoinbaseEndOfBlock,
+            &rayon,
+            Arc::new(db.clone()),
+            4,
+            B256::repeat_byte(0x04),
+            1_700_000_004,
+            DEFAULT_BLOCK_GAS_LIMIT,
+            DEFAULT_BASE_FEE,
+            BENEFICIARY,
+            0,
+            &b4_txs,
+            bal,
+            bytes,
+            hash,
+            decode_cw_tx,
+        )
+    };
+    let mut bal = decode_bal(&b4.bal_bytes).unwrap();
+    assert_eq!(replay(&bal).unwrap().diff, b4.diff);
+    let session = bal
+        .iter_mut()
+        .find(|a| a.address == ACCOUNT_MANAGER_ADDRESS)
+        .unwrap()
+        .storage_changes
+        .iter_mut()
+        .find(|s| s.slot == slot_nonce_2d(carol, 3))
+        .unwrap();
+    session.changes[0].new_value = U256::MAX;
+    assert!(matches!(replay(&bal), Err(ExecutionError::Invalid(_))));
+
+    // The gas allowance does not transfer funds to the manager.
     let am_bal = b4
         .diff
         .accounts
@@ -1495,7 +1546,8 @@ fn four_validator_consensus_finalizes_pq_from_block_0_0x7a_transactions() {
         let (network, oracle) = Network::new(
             context.child("sim_network"),
             SimNetConfig {
-                max_size: max_p2p_message_size::<Ed25519Preset>(n),
+                max_size: max_p2p_message_size::<Ed25519Preset>(n, BlockLimits::default())
+                    .expect("valid network budget"),
                 disconnect_on_block: true,
                 tracked_peer_sets: NZUsize!(4),
                 max_peers_per_set: NZUsize!(16),
@@ -1529,18 +1581,20 @@ fn four_validator_consensus_finalizes_pq_from_block_0_0x7a_transactions() {
         for (idx, preset) in presets.into_iter().enumerate() {
             let pk = preset.name();
             let ctrl = oracle.control(pk.clone());
-            let mut evm_cfg = EvmConfig::new(participants.clone());
-            evm_cfg.partition_prefix = format!("pqaa-{idx}");
-            evm_cfg.beneficiary = BENEFICIARY;
-            evm_cfg.genesis_alloc = BTreeMap::from([(
-                carol,
-                GenesisAccount {
-                    balance: U256::from(100_000_000_000_000_000_000u128),
-                    nonce: 0,
-                    code: Bytes::new(),
-                    storage: BTreeMap::new(),
-                },
-            )]);
+            let evm_cfg = EvmConfig {
+                partition_prefix: format!("pqaa-{idx}"),
+                beneficiary: BENEFICIARY,
+                genesis_alloc: BTreeMap::from([(
+                    carol,
+                    GenesisAccount {
+                        balance: U256::from(100_000_000_000_000_000_000u128),
+                        nonce: 0,
+                        code: Bytes::new(),
+                        storage: BTreeMap::new(),
+                    },
+                )]),
+                ..Default::default()
+            };
 
             let admission =
                 PreloadedDb::from_genesis_alloc(&evm_cfg.genesis_alloc, Default::default());
@@ -1555,7 +1609,7 @@ fn four_validator_consensus_finalizes_pq_from_block_0_0x7a_transactions() {
                 probe: ctrl.register(channels::PROBE, quota).await.unwrap(),
                 peer_provider: oracle.manager(),
                 blocker: oracle.control(pk),
-                on_epoch: None,
+                on_peers: None,
             };
 
             let (node, handle) = EvmNode::builder(

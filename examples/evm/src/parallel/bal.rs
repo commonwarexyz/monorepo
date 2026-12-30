@@ -263,49 +263,6 @@ where
     Staking: StakingPolicy<P>,
     F: Fn(&Bytes, Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError>,
 {
-    execute_proposer_with_bal_limited(
-        chain_id,
-        staking,
-        fee_policy,
-        preloaded,
-        height,
-        parent_eth_hash,
-        timestamp,
-        gas_limit,
-        base_fee,
-        beneficiary,
-        epoch,
-        txs,
-        usize::MAX,
-        drop_invalid,
-        decode_tx,
-    )
-}
-
-/// Stops at `max_txs` included transactions so skipped candidates do not use a slot.
-#[allow(clippy::too_many_arguments)]
-pub fn execute_proposer_with_bal_limited<P, Staking, F>(
-    chain_id: u64,
-    staking: &Staking,
-    fee_policy: FeePolicy,
-    preloaded: &PreloadedDb,
-    height: u64,
-    parent_eth_hash: B256,
-    timestamp: u64,
-    gas_limit: u64,
-    base_fee: u64,
-    beneficiary: Address,
-    epoch: u64,
-    txs: &[(Bytes, Address)],
-    max_txs: usize,
-    drop_invalid: bool,
-    decode_tx: F,
-) -> Result<BalBlockExecution, ExecutionError>
-where
-    P: commonware_utils::Array,
-    Staking: StakingPolicy<P>,
-    F: Fn(&Bytes, Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError>,
-{
     let _ = preloaded.take_misses();
     let block_env = BlockEnv::<CwEvmTypes> {
         number: U256::from(height),
@@ -352,9 +309,6 @@ where
     let mut total_priority_fee = U256::ZERO;
 
     for (raw, sender) in txs {
-        if included_raws.len() >= max_txs {
-            break;
-        }
         let recovered = match decode_tx(raw, *sender) {
             Ok(r) => r,
             Err(err) => {

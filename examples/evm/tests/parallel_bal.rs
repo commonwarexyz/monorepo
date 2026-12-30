@@ -25,8 +25,9 @@ use alloy_eips::{
 use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address, keccak256};
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_evm::{
-    ChannelSink, Ed25519Preset, EvmConfig, EvmNode, GenesisAccount, OrchestratorConfig,
-    OutboxEvent, SchemeBuilder, ValidatorNetwork, channels, max_p2p_message_size,
+    BlockLimits, ChannelSink, Ed25519Preset, EvmConfig, EvmNode, GenesisAccount,
+    OrchestratorConfig, OutboxEvent, SchemeBuilder, ValidatorNetwork, channels,
+    max_p2p_message_size,
     parallel::{decode_bal, execute_follower_parallel_bal, execute_proposer_with_bal},
     rules::{
         CwEvmTypes, CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID,
@@ -309,7 +310,8 @@ fn four_validator_rayon_parallel_consensus_agrees_on_bal_hash_and_roots() {
         let (network, oracle) = Network::new(
             context.child("sim_network"),
             SimNetConfig {
-                max_size: max_p2p_message_size::<Ed25519Preset>(n),
+                max_size: max_p2p_message_size::<Ed25519Preset>(n, BlockLimits::default())
+                    .expect("valid network budget"),
                 disconnect_on_block: true,
                 tracked_peer_sets: NZUsize!(4),
                 max_peers_per_set: NZUsize!(16),
@@ -343,10 +345,12 @@ fn four_validator_rayon_parallel_consensus_agrees_on_bal_hash_and_roots() {
         for (idx, preset) in presets.into_iter().enumerate() {
             let pk = preset.name();
             let ctrl = oracle.control(pk.clone());
-            let mut evm_cfg = EvmConfig::new(participants.clone());
-            evm_cfg.partition_prefix = format!("par-{idx}");
-            evm_cfg.beneficiary = BENEFICIARY;
-            evm_cfg.genesis_alloc = alloc.clone();
+            let evm_cfg = EvmConfig {
+                partition_prefix: format!("par-{idx}"),
+                beneficiary: BENEFICIARY,
+                genesis_alloc: alloc.clone(),
+                ..Default::default()
+            };
 
             let (sink, rx) = ChannelSink::new();
             let val_net = ValidatorNetwork {
@@ -359,7 +363,7 @@ fn four_validator_rayon_parallel_consensus_agrees_on_bal_hash_and_roots() {
                 probe: ctrl.register(channels::PROBE, quota).await.unwrap(),
                 peer_provider: oracle.manager(),
                 blocker: oracle.control(pk),
-                on_epoch: None,
+                on_peers: None,
             };
 
             let (node, handle) = EvmNode::builder(
@@ -430,15 +434,13 @@ impl StakingPolicy<ed25519::PublicKey> for Payout {
         Vec::new()
     }
 
-    fn genesis_storage(&self, _: &[ed25519::PublicKey], _: usize) -> Vec<(Address, U256, U256)> {
-        Vec::new()
-    }
+    type Peer = ();
 
-    async fn resolve_committee<R: StateSnapshot>(
+    async fn validators<R: StateSnapshot>(
         &self,
         _: u64,
         _: &R,
-    ) -> Result<Set<ed25519::PublicKey>, PolicyError> {
+    ) -> Result<commonware_utils::ordered::Map<ed25519::PublicKey, ()>, PolicyError> {
         unreachable!("block execution does not change the committee")
     }
 

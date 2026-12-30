@@ -25,23 +25,26 @@ use alloy_eips::{
 };
 use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address, keccak256};
 use alloy_sol_types::SolCall as _;
-use commonware_codec::{Copying, Encode as _, MaxEncodeSize as _, ReadExt as _};
+use commonware_codec::{Copying, Encode as _, MaxEncodeSize as _, Read as _};
 use commonware_consensus::{
+    BoundedBlock as _,
     simplex::{marshal::ancestry, types::Context},
     types::{Epoch, Round, View},
 };
 use commonware_cryptography::{Digested, Digestible as _, Signer as _, blake3, ed25519};
 use commonware_cryptography_wots_c::consensus::EpochCommitment;
 use commonware_evm::{
-    ChannelSink, Ed25519Preset, EvmBlock, EvmConfig, EvmNode, FinalizedBlock, GenesisAccount,
-    Mempool, MempoolConfig, MempoolError, OrchestratorConfig, OutboxEvent, SchemeBuilder,
-    ValidatorNetwork, channels, max_p2p_message_size,
+    BlockLimits, Bootstrap, ChannelSink, Ed25519Preset, EvmBlock, EvmConfig, EvmNode,
+    FinalizedBlock, GenesisAccount, Mempool, MempoolConfig, MempoolError, NodeHandle,
+    OrchestratorConfig, OutboxEvent, SchemeBuilder, ValidatorNetwork, channels, lookup_peers,
+    max_p2p_message_size,
     rules::{
         ACCOUNT_MANAGER_ADDRESS, AdminValidatorPolicy, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID,
-        EIP2935_HISTORY_ADDRESS, FeePolicy, StaticCommitteePolicy, VALIDATOR_PRECOMPILE_ADDRESS,
-        staking::IValidatorManager,
+        EIP2935_HISTORY_ADDRESS, FeePolicy, IValidatorManager, StakingPolicy as _,
+        StaticCommitteePolicy, VALIDATOR_PRECOMPILE_ADDRESS, ValidatorPeer,
     },
     state::{EvmDatabases, PreloadedDb},
+    types::block::Whole,
 };
 use commonware_glue::stateful::{Application as _, Input, db::DatabaseSet as _};
 use commonware_p2p::{
@@ -54,7 +57,10 @@ use commonware_runtime::{
 };
 use commonware_storage::{merkle::mmr, qmdb::sync};
 use commonware_utils::{
-    NZU16, NZU32, NZUsize, non_empty_range, ordered::Set, probability::Probability,
+    NZU16, NZU32, NZUsize, non_empty_range,
+    ordered::{Map, Set},
+    probability::Probability,
+    sync::Mutex,
 };
 use k256::ecdsa::SigningKey;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -143,15 +149,17 @@ fn proposal_during_apply_skips_captured_parent_nonce() {
         let preset = Ed25519Preset::new(ed25519::PrivateKey::from_seed(1));
         let leader = preset.name();
         let members = Set::try_from(vec![leader.clone()]).unwrap();
-        let mut config = EvmConfig::new(members.clone());
-        config.block_gas_limit = 21_000;
-        config.genesis_alloc.insert(
-            sender,
-            GenesisAccount {
-                balance: U256::from(10u128.pow(19)),
-                ..Default::default()
-            },
-        );
+        let config = EvmConfig {
+            block_gas_limit: 21_000,
+            genesis_alloc: BTreeMap::from([(
+                sender,
+                GenesisAccount {
+                    balance: U256::from(10u128.pow(19)),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
         let admission = PreloadedDb::from_genesis_alloc(&config.genesis_alloc, Default::default());
         let built = EvmNode::builder(
             config,
@@ -160,6 +168,7 @@ fn proposal_during_apply_skips_captured_parent_nonce() {
             Sequential,
         )
         .build_components(&context, CacheRef::new(NZU16!(4096), NZUsize!(64)))
+        .await
         .unwrap();
         let db = Databases::init(context.child("db"), built.db_config, None).await;
         let mut app = built.application;
@@ -273,7 +282,8 @@ fn run_osaka_scenario(
         let (network, oracle) = Network::new(
             context.child("sim_network"),
             SimNetConfig {
-                max_size: max_p2p_message_size::<Ed25519Preset>(n),
+                max_size: max_p2p_message_size::<Ed25519Preset>(n, BlockLimits::default())
+                    .expect("valid network budget"),
                 disconnect_on_block: true,
                 tracked_peer_sets: NZUsize!(4),
                 max_peers_per_set: NZUsize!(16),
@@ -316,10 +326,12 @@ fn run_osaka_scenario(
             let qmdb_sync = ctrl.register(channels::QMDB_SYNC, quota).await.unwrap();
             let probe = ctrl.register(channels::PROBE, quota).await.unwrap();
 
-            let mut evm_cfg = EvmConfig::new(participants.clone());
-            evm_cfg.partition_prefix = format!("osaka-{idx}");
-            evm_cfg.beneficiary = BENEFICIARY;
-            evm_cfg.genesis_alloc = alloc.clone();
+            let evm_cfg = EvmConfig {
+                partition_prefix: format!("osaka-{idx}"),
+                beneficiary: BENEFICIARY,
+                genesis_alloc: alloc.clone(),
+                ..Default::default()
+            };
             let admission = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
 
             let (sink, rx) = ChannelSink::new();
@@ -334,7 +346,7 @@ fn run_osaka_scenario(
                 probe,
                 peer_provider: oracle.manager(),
                 blocker: oracle.control(pk),
-                on_epoch: None,
+                on_peers: None,
             };
 
             let (node, handle) = EvmNode::builder(
@@ -400,6 +412,125 @@ fn run_osaka_scenario(
 
         ref_blocks.clone()
     })
+}
+
+#[test]
+fn gas_floor_prices_zero_bytes_lists_and_authorizations() {
+    let (key, sender) = signing_key_from_seed(0x31);
+    let amount = 1_024;
+    let fee = u128::from(DEFAULT_BASE_FEE) + 1;
+    let alloc = BTreeMap::from([(
+        sender,
+        GenesisAccount {
+            balance: U256::from(10u128.pow(19)),
+            ..Default::default()
+        },
+    )]);
+    let floor = |extra: usize| 21_000 + 64 * (amount + extra) as u64;
+
+    // A single gas unit separates a fully priced all-zero input from rejection.
+    let zero = Bytes::from(vec![0; amount]);
+    let legacy = |limit| {
+        sign_legacy(
+            &key,
+            TxLegacy {
+                chain_id: Some(DEFAULT_CHAIN_ID),
+                gas_price: fee,
+                gas_limit: limit,
+                to: TxKind::Call(RECIPIENT),
+                input: zero.clone(),
+                ..Default::default()
+            },
+        )
+    };
+    let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    let pool = Mempool::new(MempoolConfig::default());
+    assert!(
+        pool.submit_raw_tx_with_db(legacy(floor(0) - 1), &db, 0)
+            .is_err()
+    );
+    assert_eq!(pool.status(), (0, 0));
+    let tx0 = legacy(floor(0));
+    pool.submit_raw_tx_with_db(tx0.clone(), &db, 0).unwrap();
+
+    // Compare raw data of the same length and separately priced RLP lists.
+    let access = AccessList(vec![AccessListItem {
+        address: RECIPIENT,
+        storage_keys: vec![B256::ZERO],
+    }]);
+    let list_bytes = alloy_rlp::Encodable::length(&access);
+    let tx1 = sign_eip2930(
+        &key,
+        TxEip2930 {
+            chain_id: DEFAULT_CHAIN_ID,
+            nonce: 1,
+            gas_price: fee,
+            gas_limit: floor(list_bytes),
+            to: TxKind::Call(RECIPIENT),
+            access_list: access,
+            input: zero.clone(),
+            ..Default::default()
+        },
+    );
+    let tx2 = sign_eip1559(
+        &key,
+        TxEip1559 {
+            chain_id: DEFAULT_CHAIN_ID,
+            nonce: 2,
+            max_fee_per_gas: fee,
+            gas_limit: floor(0),
+            to: TxKind::Call(RECIPIENT),
+            input: Bytes::from(vec![0xff; amount]),
+            ..Default::default()
+        },
+    );
+    let auth = Authorization {
+        chain_id: U256::from(DEFAULT_CHAIN_ID),
+        address: DELEGATE_CONTRACT,
+        nonce: 4,
+    };
+    let sig = sign_prehash(&key, auth.signature_hash());
+    let auths = vec![SignedAuthorization::new_unchecked(
+        auth,
+        u8::from(sig.v()),
+        sig.r(),
+        sig.s(),
+    )];
+    let auth_bytes = alloy_rlp::list_length::<_, SignedAuthorization>(&auths);
+    let tx4 = sign_eip7702(
+        &key,
+        TxEip7702 {
+            chain_id: DEFAULT_CHAIN_ID,
+            nonce: 3,
+            max_fee_per_gas: fee,
+            gas_limit: floor(auth_bytes),
+            to: RECIPIENT,
+            input: zero,
+            authorization_list: auths,
+            ..Default::default()
+        },
+    );
+
+    // Receipt gas must reflect the floor even when the call executes no code.
+    let blocks = run_osaka_scenario(FeePolicy::BurnAll, alloc, vec![tx0, tx1, tx2, tx4], 2, 631);
+    let mut charged = Vec::new();
+    for block in blocks {
+        let mut previous = 0;
+        for receipt in &block.receipts {
+            assert!(receipt.status);
+            charged.push((receipt.tx_type, receipt.cumulative_gas_used - previous));
+            previous = receipt.cumulative_gas_used;
+        }
+    }
+    assert_eq!(
+        charged,
+        [
+            (0, floor(0)),
+            (1, floor(list_bytes)),
+            (2, floor(0)),
+            (4, floor(auth_bytes))
+        ]
+    );
 }
 
 #[test]
@@ -671,151 +802,265 @@ fn fee_policy_burn_all_leaves_beneficiary_zero() {
     );
 }
 
+// Simulation tracks names per node. The production lookup adapter still
+// chooses which key to bind and when to replace the peer set.
+#[derive(Clone)]
+struct SimulatedEntry;
+
+impl commonware_stream::Entry for SimulatedEntry {
+    type Key = ed25519::PublicKey;
+    type Suite = ();
+
+    fn suite(&self, _: &Self::Key) {}
+}
+
 #[test]
 fn admin_validator_policy_rotation_via_standard_eip1559_tx() {
-    let (admin_key, admin_addr) = signing_key_from_seed(0x44);
-    let new_val = ed25519::PrivateKey::from_seed(999).public_key();
-    let calldata = IValidatorManager::addValidatorCall {
-        pubkey: Bytes::copy_from_slice(new_val.as_ref()),
-    }
-    .abi_encode();
+    let config = deterministic::Config::default()
+        .with_seed(123)
+        .with_timeout(Some(Duration::from_secs(90)));
+    let (height, checkpoint) = deterministic::Runner::new(config)
+        .start_and_recover(|context| validator_rotation(context, None));
 
-    let cfg = deterministic::Config::default().with_seed(123);
-    let executor = deterministic::Runner::new(cfg);
+    // The joining validator has never seen the block ending epoch zero.
+    deterministic::Runner::from(checkpoint)
+        .start(|context| validator_rotation(context, Some(height)));
+}
 
-    executor.start(|context| async move {
-        let presets: Vec<Ed25519Preset> = (1u64..=4)
-            .map(|s| Ed25519Preset::new(ed25519::PrivateKey::from_seed(s)))
-            .collect();
-        let participants_vec: Vec<ed25519::PublicKey> =
-            presets.iter().map(SchemeBuilder::name).collect();
-        let participants = Set::try_from(participants_vec.clone()).expect("unique");
-        let n = u32::try_from(participants_vec.len()).expect("small");
+async fn validator_rotation(context: deterministic::Context, restart: Option<u64>) -> u64 {
+    // Four names at genesis. The fifth can only reach the chain once the
+    // registry admits it and every incumbent tracks the new peer set.
+    const EPOCH: u64 = 24;
+    const LABELS: [&str; 5] = ["adm_0", "adm_1", "adm_2", "adm_3", "adm_4"];
+    let presets: Vec<_> = (1..=5)
+        .map(|seed| Ed25519Preset::new(ed25519::PrivateKey::from_seed(seed)))
+        .collect();
+    let names = presets.iter().map(SchemeBuilder::name).collect::<Vec<_>>();
+    let mut entries = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let key = ed25519::PrivateKey::from_seed(20 + i as u64).public_key();
+            (
+                name.clone(),
+                ValidatorPeer::symmetric(key, ([127, 0, 0, 1], 4100 + i as u16).into()),
+            )
+        })
+        .collect::<Vec<_>>();
+    let genesis = Map::try_from(&entries[..4]).unwrap();
+    let (admin_key, admin) = signing_key_from_seed(0x44);
+    let policy = AdminValidatorPolicy::new(admin, genesis.clone());
 
-        let (network, oracle) = Network::new(
-            context.child("sim_network"),
-            SimNetConfig {
-                max_size: max_p2p_message_size::<Ed25519Preset>(n),
-                disconnect_on_block: true,
-                tracked_peer_sets: NZUsize!(4),
-                max_peers_per_set: NZUsize!(16),
-            },
-        );
-        network.start();
-        let mut manager = oracle.manager();
-        let _ = manager.track(0, participants.clone());
-        let link = Link {
-            latency: Duration::from_millis(5),
-            jitter: Duration::from_millis(1),
-            success_rate: Probability::try_from(1.0).expect("valid"),
-        };
-        for a in &participants_vec {
-            for b in &participants_vec {
-                if a != b {
-                    oracle
-                        .add_link(a.clone(), b.clone(), link.clone())
-                        .await
-                        .unwrap();
-                }
+    // The next handshake key waits for epoch one. A finalized endpoint
+    // change in the same block must reach the still-active old key.
+    let rotated = ed25519::PrivateKey::from_seed(99).public_key();
+    entries[0].1.ingress = "[2001:db8::1]:5100".parse().unwrap();
+    entries[0].1.egress = [192, 0, 2, 7].into();
+    let updated = Map::try_from(&entries[..4]).unwrap();
+    let calls = [
+        entries[4].1.registration(&names[4]).abi_encode(),
+        IValidatorManager::setNetworkKeyCall {
+            name: Bytes::copy_from_slice(names[0].as_ref()),
+            networkKey: Bytes::copy_from_slice(rotated.as_ref()),
+        }
+        .abi_encode(),
+        IValidatorManager::setAddressCall {
+            name: Bytes::copy_from_slice(names[0].as_ref()),
+            endpoint: entries[0].1.endpoint(),
+        }
+        .abi_encode(),
+    ];
+    entries[0].1.network_key = rotated;
+    let active = Map::try_from(entries.clone()).unwrap();
+    let txs = calls
+        .into_iter()
+        .enumerate()
+        .map(|(nonce, input)| {
+            sign_eip1559(
+                &admin_key,
+                TxEip1559 {
+                    chain_id: DEFAULT_CHAIN_ID,
+                    nonce: nonce as u64,
+                    max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000,
+                    max_priority_fee_per_gas: 1_000_000_000,
+                    gas_limit: 1_000_000,
+                    to: TxKind::Call(VALIDATOR_PRECOMPILE_ADDRESS),
+                    value: U256::ZERO,
+                    access_list: AccessList::default(),
+                    input: input.into(),
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+
+    // Each validator starts with an empty peer manager, including on a restart.
+    let (network, oracle) = Network::new(
+        context.child("sim_network"),
+        SimNetConfig {
+            max_size: max_p2p_message_size::<Ed25519Preset>(5, BlockLimits::default()).unwrap(),
+            disconnect_on_block: true,
+            tracked_peer_sets: NZUsize!(4),
+            max_peers_per_set: NZUsize!(5),
+        },
+    );
+    network.start();
+    let link = Link {
+        latency: Duration::from_millis(5),
+        jitter: Duration::from_millis(1),
+        success_rate: Probability::try_from(1.0).unwrap(),
+    };
+    for a in &names {
+        for b in &names {
+            if a != b {
+                oracle
+                    .add_link(a.clone(), b.clone(), link.clone())
+                    .await
+                    .unwrap();
             }
         }
-
-        let tx = sign_eip1559(
-            &admin_key,
-            TxEip1559 {
-                chain_id: DEFAULT_CHAIN_ID,
-                nonce: 0,
-                max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000u128,
-                max_priority_fee_per_gas: 1_000_000_000u128,
-                gas_limit: 1_000_000,
-                to: TxKind::Call(VALIDATOR_PRECOMPILE_ADDRESS),
-                value: U256::ZERO,
-                access_list: AccessList::default(),
-                input: Bytes::from(calldata),
-            },
-        );
-
-        const LABELS: [&str; 4] = ["adm_0", "adm_1", "adm_2", "adm_3"];
-        let quota = Quota::per_second(NZU32!(10_000));
-        let mut rxs = Vec::new();
-        let mut _handles = Vec::new();
-
-        for (idx, preset) in presets.into_iter().enumerate() {
-            let pk = preset.name();
-            let ctrl = oracle.control(pk.clone());
-            let mut evm_cfg = EvmConfig::new(participants.clone());
-            evm_cfg.partition_prefix = format!("adm-{idx}");
-            evm_cfg.genesis_alloc = BTreeMap::from([(
-                admin_addr,
+    }
+    let quota = Quota::per_second(NZU32!(10_000));
+    let mut nodes: Vec<NodeHandle<deterministic::Context, Sequential>> = Vec::new();
+    let mut events = Vec::new();
+    let mut outputs = Vec::new();
+    let mut handles = Vec::new();
+    for (idx, preset) in presets.into_iter().enumerate() {
+        // Delay the newcomer until the previous boundary is behind the sync floor.
+        if idx == 4 && restart.is_none() {
+            while nodes.iter().any(|n| n.finalized_height() < EPOCH + 2) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+        }
+        let ctrl = oracle.control(preset.name());
+        ctrl.reset_peer_sets();
+        let manager = ctrl.socket_manager();
+        let mut lookup = lookup_peers(manager.clone(), SimulatedEntry);
+        let history = Arc::new(Mutex::new(Vec::new()));
+        events.push(history.clone());
+        let network = ValidatorNetwork {
+            votes: ctrl.register(channels::VOTES, quota).await.unwrap(),
+            certificates: ctrl.register(channels::CERTIFICATES, quota).await.unwrap(),
+            resolver: ctrl.register(channels::RESOLVER, quota).await.unwrap(),
+            backfill: ctrl.register(channels::BACKFILL, quota).await.unwrap(),
+            broadcast: ctrl.register(channels::BROADCAST, quota).await.unwrap(),
+            qmdb_sync: ctrl.register(channels::QMDB_SYNC, quota).await.unwrap(),
+            probe: ctrl.register(channels::PROBE, quota).await.unwrap(),
+            peer_provider: manager,
+            blocker: ctrl,
+            on_peers: Some(Box::new(move |epoch, peers| {
+                lookup(epoch, peers)?;
+                history.lock().push((epoch.get(), peers.clone()));
+                Ok(())
+            })),
+        };
+        let config = EvmConfig {
+            partition_prefix: format!("adm-{idx}"),
+            term_length: 1,
+            blocks_per_epoch: EPOCH,
+            genesis_alloc: BTreeMap::from([(
+                admin,
                 GenesisAccount {
                     balance: U256::from(10_000_000_000_000_000_000u128),
-                    nonce: 0,
-                    code: Bytes::new(),
-                    storage: BTreeMap::new(),
+                    ..Default::default()
                 },
-            )]);
-            let admission =
-                PreloadedDb::from_genesis_alloc(&evm_cfg.genesis_alloc, Default::default());
-            let (sink, rx) = ChannelSink::new();
-            let val_net = ValidatorNetwork {
-                votes: ctrl.register(channels::VOTES, quota).await.unwrap(),
-                certificates: ctrl.register(channels::CERTIFICATES, quota).await.unwrap(),
-                resolver: ctrl.register(channels::RESOLVER, quota).await.unwrap(),
-                backfill: ctrl.register(channels::BACKFILL, quota).await.unwrap(),
-                broadcast: ctrl.register(channels::BROADCAST, quota).await.unwrap(),
-                qmdb_sync: ctrl.register(channels::QMDB_SYNC, quota).await.unwrap(),
-                probe: ctrl.register(channels::PROBE, quota).await.unwrap(),
-                peer_provider: oracle.manager(),
-                blocker: oracle.control(pk),
-                on_epoch: None,
-            };
-            let (node, handle) = EvmNode::builder(
-                evm_cfg,
-                preset,
-                AdminValidatorPolicy::new(admin_addr),
-                Sequential,
-            )
-            .with_sink(sink)
+            )]),
+            ..Default::default()
+        };
+        let admission = PreloadedDb::from_genesis_alloc(&config.genesis_alloc, Default::default());
+        let (sink, output) = ChannelSink::new();
+        let mut builder =
+            EvmNode::builder(config, preset, policy.clone(), Sequential).with_sink(sink);
+        if idx == 4 && restart.is_none() {
+            // Trusted keys match. The synced registry refreshes this stale address.
+            let mut bootstrap = entries.clone();
+            bootstrap[0].1.ingress.set_port(4099);
+            builder = builder.with_bootstrap(Bootstrap {
+                epoch: Epoch::new(1),
+                validators: Map::try_from(bootstrap).unwrap(),
+            });
+        }
+        let (node, handle) = builder
             .start(
                 context.child(LABELS[idx]),
                 CacheRef::new(NZU16!(4096), NZUsize!(128)),
-                val_net,
+                network,
                 OrchestratorConfig::default(),
             )
             .await
             .unwrap();
-            node.mempool()
-                .submit_raw_tx_with_db(tx.clone(), &admission, 0)
-                .unwrap();
-            rxs.push(rx);
-            _handles.push(handle);
-        }
-
-        let mut val0_blocks = Vec::new();
-        for _ in 0..300 {
-            context.sleep(Duration::from_millis(50)).await;
-            while let Ok(OutboxEvent::Block(b)) = rxs[0].try_recv() {
-                val0_blocks.push(b);
-            }
-            if val0_blocks.len() >= 2 {
-                break;
+        if idx < 4 && restart.is_none() {
+            for tx in &txs {
+                node.mempool()
+                    .submit_raw_tx_with_db(tx.clone(), &admission, 0)
+                    .unwrap();
             }
         }
+        nodes.push(node);
+        outputs.push(output);
+        handles.push(handle);
+    }
 
-        let tx_block = val0_blocks
-            .iter()
-            .find(|b| !b.receipts.is_empty())
-            .expect("addValidator tx finalized");
-        assert!(tx_block.receipts[0].status, "addValidator must succeed");
-        // Storage slot 1 on 0x200 is validator count: 4 initial + 1 added = 5!
-        let count_slot = tx_block
-            .diff
-            .storage
-            .iter()
-            .find(|s| s.address == VALIDATOR_PRECOMPILE_ADDRESS && s.slot == U256::from(1u64))
-            .expect("validator count updated");
-        assert_eq!(count_slot.value, U256::from(5u64));
-    });
+    // Require a common finalized block actually proposed by the joining node.
+    let threshold = restart.unwrap_or(EPOCH + 2);
+    let mut proposed = BTreeMap::new();
+    let mut edited = false;
+    let height = 'wait: loop {
+        context.sleep(Duration::from_millis(10)).await;
+        for (i, rx) in outputs.iter_mut().enumerate() {
+            while let Ok(event) = rx.try_recv() {
+                let OutboxEvent::Block(block) = event else {
+                    continue;
+                };
+                if !block.transactions.is_empty() {
+                    assert_eq!(block.transactions, txs);
+                    assert!(block.receipts.iter().all(|r| r.status));
+                    edited = true;
+                }
+                if i == 4 && restart.is_none() {
+                    assert!(block.number() >= EPOCH, "joining node replayed genesis");
+                }
+                if block.number() > threshold && block.leader.as_ref() == names[4].as_ref() {
+                    let voters = proposed
+                        .entry((block.number(), block.hash))
+                        .or_insert([false; 5]);
+                    voters[i] = true;
+                    if voters.iter().all(|seen| *seen) {
+                        break 'wait block.number();
+                    }
+                }
+            }
+        }
+    };
+
+    // Check the exact name, address and key combinations observed at each step.
+    if restart.is_none() {
+        assert!(edited);
+        for changes in &events[..4] {
+            let changes = changes.lock();
+            assert_eq!(changes[0], (0, genesis.clone()));
+            assert!(changes.contains(&(0, updated.clone())));
+            assert!(
+                changes
+                    .iter()
+                    .filter(|(epoch, _)| *epoch == 0)
+                    .all(|(_, list)| list == &genesis || list == &updated)
+            );
+            assert!(changes.contains(&(1, active.clone())));
+        }
+        let updates = events[4].lock();
+        assert_eq!(updates[0].0, 1);
+        assert_ne!(updates[0].1, active);
+        assert_eq!(updates[1], (1, active.clone()));
+    }
+    for (node, updates) in nodes.iter().zip(&events) {
+        assert_eq!(updates.lock().last().unwrap().1, active);
+        let snapshot = node.state().storage_snapshot().unwrap();
+        assert_eq!(
+            policy.validators(height / EPOCH, &snapshot).await.unwrap(),
+            active
+        );
+    }
+    height
 }
 
 #[test]
@@ -886,8 +1131,9 @@ fn evm_block_codec_roundtrip_and_digest_sensitivity() {
     };
 
     let encoded = block.encode();
-    let decoded = EvmBlock::<ed25519::PublicKey, commonware_evm::types::block::Whole>::read(
+    let decoded = EvmBlock::<ed25519::PublicKey, commonware_evm::types::block::Whole>::read_cfg(
         &mut Copying(encoded.as_ref()),
+        &BlockLimits::new(block.header.gas_limit).unwrap(),
     )
     .expect("decode EvmBlock");
     assert_eq!(decoded, block);
@@ -911,4 +1157,42 @@ fn evm_block_codec_roundtrip_and_digest_sensitivity() {
     let orig_digest = block.digest();
     block.senders[0] = BENEFICIARY;
     assert_ne!(block.digest(), orig_digest);
+
+    // The decoder trusts the configured budget even when the header claims more.
+    let limits = BlockLimits::new(42_000).unwrap();
+    let decode = |b: &EvmBlock<ed25519::PublicKey, Whole>| {
+        let bytes = b.encode();
+        EvmBlock::<ed25519::PublicKey, Whole>::read_cfg(&mut Copying(&bytes), &limits)
+    };
+    assert!(decode(&block).is_err());
+    assert_eq!(limits.transactions(), 2);
+    assert_eq!(limits.body(), 656);
+    assert_eq!(BlockLimits::default().transactions(), 14_285);
+    assert_eq!(commonware_evm::types::MAX_TX_BYTES, 262_144);
+    assert!(BlockLimits::new(u64::MAX).is_err());
+    assert!(max_p2p_message_size::<Ed25519Preset>(u32::MAX, limits).is_err());
+
+    // Fill each independent allocation bound, then exceed just that bound.
+    block.header.gas_limit = limits.gas();
+    block.transactions = vec![Bytes::from(vec![1; limits.body() / 2]); 2];
+    block.senders = vec![RECIPIENT; 2];
+    block.bal_bytes = Bytes::from(vec![0; limits.bal()]);
+    assert_eq!(decode(&block).unwrap(), block);
+    assert!(
+        block.encode().len() <= EvmBlock::<ed25519::PublicKey, Whole>::max_encode_size(&limits)
+    );
+    block.bal_bytes = Bytes::from(vec![0; limits.bal() + 1]);
+    assert!(decode(&block).is_err());
+    block.bal_bytes = Bytes::new();
+    block.transactions[1] = Bytes::from(vec![1; limits.body() / 2 + 1]);
+    assert!(decode(&block).is_err());
+    block.transactions = vec![Bytes::from_static(&[1]); 3];
+    block.senders.push(RECIPIENT);
+    assert!(decode(&block).is_err());
+    block.transactions = vec![
+        Bytes::from(vec![1; limits.body()]),
+        Bytes::from_static(&[1]),
+    ];
+    block.senders.pop();
+    assert!(decode(&block).is_err());
 }

@@ -6,7 +6,7 @@ pub mod state;
 
 use alloy_consensus::Header;
 use alloy_primitives::{Address, B256, Bytes};
-pub use block::{EvmBlock, MAX_BAL_BYTES, MAX_BLOCK_BODY_BYTES, MAX_BLOCK_TXS, MAX_TX_BYTES};
+pub use block::{BlockLimits, EvmBlock, MAX_TX_BYTES};
 use commonware_cryptography::blake3;
 use commonware_cryptography_wots_c::consensus::EpochCommitment;
 use commonware_evm_rules::CanonicalReceipt;
@@ -24,9 +24,6 @@ pub const P2P_NAMESPACE: &[u8] = b"_COMMONWARE_EVM_P2P";
 
 /// Domain separator for transaction signing.
 pub const TX_NAMESPACE: &[u8] = b"_COMMONWARE_EVM_TX";
-
-/// Default maximum transactions per block.
-pub const DEFAULT_MAX_BLOCK_TXS: usize = 65_536;
 
 /// Default blocks per consensus epoch.
 pub const DEFAULT_BLOCKS_PER_EPOCH: u64 = 864_000;
@@ -92,6 +89,9 @@ impl FinalizedBlock {
 /// Top-level error type returned by `commonware-evm` library operations.
 #[derive(Debug, thiserror::Error)]
 pub enum EvmError {
+    /// A required networking actor stopped during startup.
+    #[error("validator network closed")]
+    Closed,
     /// Invalid configuration.
     #[error("invalid configuration: {0}")]
     Config(String),

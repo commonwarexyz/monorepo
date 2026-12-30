@@ -91,7 +91,7 @@ impl Workload {
                 value: self.amount(),
                 data: Bytes::new(),
                 access_list: AccessList::default(),
-                gas: 80_000,
+                gas: 135_000,
             };
         }
 
@@ -126,7 +126,7 @@ impl Workload {
                 address: BOOK,
                 storage_keys,
             }]),
-            gas: 180_000,
+            gas: 200_000,
         }
     }
 }

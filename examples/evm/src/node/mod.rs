@@ -6,22 +6,23 @@ use crate::{
     consensus::{
         DynamicProvider, EvmApplication, FinalizedHeightTracker, OrchestratorConfig, SchemeBuilder,
         ValidatorNetwork,
-        orchestrator::{start_coded, start_validator},
+        orchestrator::{max_p2p_message_size, start_coded, start_validator},
     },
     mempool::{Mempool, MempoolConfig, MempoolHandle},
     metrics::EvmMetrics,
     outbox::{FinalizedBlockSink, NoopSink, OutboxSender, spawn_outbox},
     state::{
-        EvmDatabases, EvmReaders, GenesisAccount, QmdbStateSnapshot, build_genesis_alloc,
-        db_configs,
+        EvmDatabases, EvmReaders, GenesisAccount, GenesisSnapshot, QmdbStateSnapshot,
+        build_genesis_alloc, db_configs,
     },
     types::{
-        DEFAULT_BLOCKS_PER_EPOCH, DEFAULT_MAX_BLOCK_TXS, DEFAULT_TERM_LENGTH, EvmError,
+        BlockLimits, DEFAULT_BLOCKS_PER_EPOCH, DEFAULT_TERM_LENGTH, EvmError,
         block::{BlockFormat, Coded, Whole},
     },
 };
 use alloy_primitives::{Address, B256};
 use commonware_consensus::types::Epoch;
+use commonware_cryptography::certificate::Provider as _;
 use commonware_evm_rules::{
     DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID, FeePolicy, StakingPolicy,
 };
@@ -29,21 +30,22 @@ use commonware_p2p::{Blocker, Provider, Receiver, Sender};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Handle, Metrics, Spawner, Supervisor, buffer::paged::CacheRef};
 use commonware_storage::Context as StorageContext;
-use commonware_utils::{ordered::Set, sync::Mutex};
+use commonware_utils::{
+    ordered::{Map, Set},
+    sync::Mutex,
+};
 use rand_core::CryptoRng;
 use std::{collections::BTreeMap, sync::Arc};
 
 /// Configuration for a `commonware-evm` validator node.
 #[derive(Clone, Debug)]
-pub struct EvmConfig<P: commonware_utils::Array> {
+pub struct EvmConfig {
     /// EVM chain ID.
     pub chain_id: u64,
     /// Block gas limit.
     pub block_gas_limit: u64,
     /// Minimum EIP-1559 base fee (wei).
     pub min_base_fee: u64,
-    /// Maximum transactions per block.
-    pub max_block_txs: usize,
     /// Fee recipient / coinbase address.
     pub beneficiary: Address,
     /// Consensus blocks per epoch.
@@ -54,8 +56,6 @@ pub struct EvmConfig<P: commonware_utils::Array> {
     pub genesis_timestamp: u64,
     /// Maximum allowed forward timestamp drift (seconds) for candidate blocks in consensus.
     pub max_timestamp_drift_secs: u64,
-    /// Initial validator committee.
-    pub initial_validators: Set<P>,
     /// Genesis account allocations (prefunded wallets, deployed contracts).
     pub genesis_alloc: BTreeMap<Address, GenesisAccount>,
     /// Mempool configuration.
@@ -64,25 +64,38 @@ pub struct EvmConfig<P: commonware_utils::Array> {
     pub partition_prefix: String,
 }
 
-impl<P: commonware_utils::Array> EvmConfig<P> {
-    /// Creates a default configuration for `initial_validators`.
-    pub fn new(initial_validators: Set<P>) -> Self {
+impl Default for EvmConfig {
+    fn default() -> Self {
         Self {
             chain_id: DEFAULT_CHAIN_ID,
             block_gas_limit: DEFAULT_BLOCK_GAS_LIMIT,
             min_base_fee: DEFAULT_BASE_FEE,
-            max_block_txs: DEFAULT_MAX_BLOCK_TXS,
             beneficiary: Address::ZERO,
             blocks_per_epoch: DEFAULT_BLOCKS_PER_EPOCH,
             term_length: DEFAULT_TERM_LENGTH,
             genesis_timestamp: 1_700_000_000,
             max_timestamp_drift_secs: 2,
-            initial_validators,
             genesis_alloc: BTreeMap::new(),
             mempool: MempoolConfig::default(),
             partition_prefix: "commonware-evm".to_string(),
         }
     }
+}
+
+/// The chain's genesis allocation and the committee resolved from that allocation.
+pub(crate) struct Genesis<N, Peer> {
+    pub(crate) alloc: BTreeMap<Address, GenesisAccount>,
+    pub(crate) validators: Map<N, Peer>,
+}
+
+/// Trusted inputs for a node that will probe a running chain before joining.
+/// The map keys are the voting names. Its values configure the peer manager.
+#[derive(Clone, Debug)]
+pub struct Bootstrap<N, Peer> {
+    /// The oldest epoch from which a finalization may be accepted.
+    pub epoch: Epoch,
+    /// The committee to solicit for a recent finalization.
+    pub validators: Map<N, Peer>,
 }
 
 /// Composable builder for instantiating an [`EvmApplication`] and validator node stack.
@@ -93,12 +106,13 @@ where
     Sink: FinalizedBlockSink,
     S: Strategy,
 {
-    config: EvmConfig<SB::Name>,
+    config: EvmConfig,
     scheme_builder: SB,
     staking: Staking,
     fee_policy: FeePolicy,
     sink: Sink,
     strategy: S,
+    bootstrap: Option<Bootstrap<SB::Name, Staking::Peer>>,
     trusted_committees: Vec<(Epoch, Set<SB::Name>)>,
 }
 
@@ -109,7 +123,7 @@ impl EvmNode {
     /// Starts configuring a new validator node with `config`, `scheme_builder`, `staking`, and
     /// `strategy`.
     pub const fn builder<SB, Staking, S>(
-        config: EvmConfig<SB::Name>,
+        config: EvmConfig,
         scheme_builder: SB,
         staking: Staking,
         strategy: S,
@@ -126,6 +140,7 @@ impl EvmNode {
             fee_policy: FeePolicy::Eip1559CoinbaseEndOfBlock,
             sink: NoopSink,
             strategy,
+            bootstrap: None,
             trusted_committees: Vec::new(),
         }
     }
@@ -144,8 +159,14 @@ where
         self
     }
 
-    /// Registers a trusted committee for `epoch` in the [`DynamicProvider`] before startup so
-    /// fresh state-syncing nodes joining after epoch 0 can verify later-epoch `Probe` replies.
+    /// Join a running chain using a trusted epoch's peers and voting names.
+    /// Without this input a fresh store starts at genesis.
+    pub fn with_bootstrap(mut self, bootstrap: Bootstrap<SB::Name, Staking::Peer>) -> Self {
+        self.bootstrap = Some(bootstrap);
+        self
+    }
+
+    /// Trust an additional voting roster for finalizations newer than the bootstrap epoch.
     pub fn with_trusted_committee(mut self, epoch: Epoch, committee: Set<SB::Name>) -> Self {
         self.trusted_committees.push((epoch, committee));
         self
@@ -164,6 +185,7 @@ where
             fee_policy: self.fee_policy,
             sink,
             strategy: self.strategy,
+            bootstrap: self.bootstrap,
             trusted_committees: self.trusted_committees,
         }
     }
@@ -171,7 +193,7 @@ where
     /// Builds the wired [`EvmApplication`], 3-QMDB configs, [`DynamicProvider`], [`MempoolHandle`],
     /// and background outbox drainer ready to plug into `glue::stateful::Stateful` +
     /// `simplex::marshal`.
-    pub fn build_components<E>(
+    pub async fn build_components<E>(
         self,
         context: &E,
         page_cache: CacheRef,
@@ -182,12 +204,12 @@ where
             commonware_codec::Read<Cfg: commonware_cryptography::certificate::ScopeCfg<Epoch>>,
         SB::Scheme: commonware_cryptography::certificate::UnboundedCodec,
     {
-        self.components::<E, Whole>(context, page_cache)
+        self.components::<E, Whole>(context, page_cache).await
     }
 
     /// Builds the application for an externally driven Marshal variant.
     /// All epochs must agree on the delivery format.
-    pub fn components<E, F: BlockFormat<SB::Name>>(
+    pub async fn components<E, F: BlockFormat<SB::Name>>(
         self,
         context: &E,
         page_cache: CacheRef,
@@ -198,7 +220,55 @@ where
             commonware_codec::Read<Cfg: commonware_cryptography::certificate::ScopeCfg<Epoch>>,
         SB::Scheme: commonware_cryptography::certificate::UnboundedCodec,
     {
-        if !F::supports(self.config.initial_validators.len())
+        let genesis = self.genesis().await?;
+        self.assemble(context, page_cache, genesis)
+    }
+
+    async fn genesis(&self) -> Result<Genesis<SB::Name, Staking::Peer>, EvmError> {
+        // Preserve storage only on accounts that survive EIP-161 clearing.
+        if self.config.blocks_per_epoch == 0 {
+            return Err(EvmError::Config("empty epoch".into()));
+        }
+        let system = self.staking.system_accounts();
+        for (&addr, acc) in &self.config.genesis_alloc {
+            if !acc.storage.is_empty() && system.contains(&addr) {
+                return Err(EvmError::Config(format!(
+                    "staking policy owns genesis storage at {addr}"
+                )));
+            }
+            if !acc.storage.is_empty() && acc.nonce == 0 && acc.code.is_empty() {
+                return Err(EvmError::Config(format!(
+                    "genesis account {addr} has storage without nonce or code"
+                )));
+            }
+        }
+
+        // All consumers, including the coding configuration, use this snapshot.
+        let slots = self.staking.genesis_storage()?;
+        let alloc = build_genesis_alloc(&self.config.genesis_alloc, &system, &slots);
+        let validators = self.staking.validators(0, &GenesisSnapshot(&alloc)).await?;
+        Ok(Genesis { alloc, validators })
+    }
+
+    fn assemble<E, F: BlockFormat<SB::Name>>(
+        self,
+        context: &E,
+        page_cache: CacheRef,
+        genesis: Genesis<SB::Name, Staking::Peer>,
+    ) -> Result<BuiltEvmNode<E, SB, Staking, S, F>, EvmError>
+    where
+        E: StorageContext + Spawner + Supervisor + Clock + Metrics,
+        <SB::Scheme as commonware_cryptography::certificate::Verifier>::Certificate:
+            commonware_codec::Read<Cfg: commonware_cryptography::certificate::ScopeCfg<Epoch>>,
+        SB::Scheme: commonware_cryptography::certificate::UnboundedCodec,
+    {
+        // Size the codec from the chain configuration before spawning any actors.
+        let limits = BlockLimits::new(self.config.block_gas_limit)?;
+        if !F::supports(genesis.validators.len())
+            || self
+                .bootstrap
+                .as_ref()
+                .is_some_and(|b| !F::supports(b.validators.len()))
             || self
                 .trusted_committees
                 .iter()
@@ -208,29 +278,42 @@ where
                 "unsupported committee size for block delivery".into(),
             ));
         }
-        if self.config.blocks_per_epoch == 0 {
-            return Err(EvmError::Config("empty epoch".into()));
-        }
+        max_p2p_message_size::<SB>(genesis.validators.len() as u32, limits)?;
 
-        // Under Osaka (EIP-161 + EIP-6780 + EIP-7610), codeless zero-nonce accounts cannot hold
-        // pre-existing storage; reject invalid genesis allocations up front so `StorageQmdb`
-        // can never retain orphaned slots after a same-tx create + selfdestruct.
-        for (&addr, acc) in &self.config.genesis_alloc {
-            if !acc.storage.is_empty() && acc.nonce == 0 && acc.code.is_empty() {
-                return Err(EvmError::Config(format!(
-                    "genesis account {addr} has storage with nonce=0 and empty code (set nonce >= 1 or deploy code)"
-                )));
+        // The genesis verifier always comes from the policy. Later verifiers
+        // can be provisioned to authenticate replies newer than the peer set.
+        let voting_commitments = self
+            .scheme_builder
+            .voting_commitments(self.config.blocks_per_epoch)?;
+        let initial_scheme = self
+            .scheme_builder
+            .build(Epoch::zero(), genesis.validators.keys().clone())?;
+        let unbounded_cfg =
+            <SB::Scheme as commonware_cryptography::certificate::UnboundedCodec>::certificate_codec_config_unbounded();
+        let provider = DynamicProvider::new(Epoch::zero(), initial_scheme, unbounded_cfg);
+        if let Some(bootstrap) = &self.bootstrap {
+            let active = (bootstrap.epoch == Epoch::zero()).then_some(&genesis.validators);
+            self.staking
+                .validate_bootstrap(&bootstrap.validators, active)?;
+            if bootstrap.epoch != Epoch::zero() {
+                let scheme = self
+                    .scheme_builder
+                    .build(bootstrap.epoch, bootstrap.validators.keys().clone())?;
+                provider.register(bootstrap.epoch, scheme);
             }
         }
-        let validators_slice: Vec<SB::Name> =
-            self.config.initial_validators.iter().cloned().collect();
-        let policy_sys = self.staking.system_accounts();
-        let policy_storage = self
-            .staking
-            .genesis_storage(&validators_slice, F::MIN_VALIDATORS);
-        let full_genesis_alloc =
-            build_genesis_alloc(&self.config.genesis_alloc, &policy_sys, &policy_storage);
+        for (epoch, committee) in self.trusted_committees {
+            if self.bootstrap.as_ref().is_none_or(|b| epoch <= b.epoch)
+                || provider.verifier(epoch).is_some()
+            {
+                return Err(EvmError::Config(
+                    "expected a distinct verifier after the bootstrap epoch".into(),
+                ));
+            }
+            provider.register(epoch, self.scheme_builder.build(epoch, committee)?);
+        }
 
+        // Construct the pool and application with the validated budget.
         let mut mempool_cfg = self.config.mempool.clone();
         mempool_cfg.chain_id = self.config.chain_id;
         mempool_cfg.max_tx_gas_limit = mempool_cfg
@@ -244,20 +327,6 @@ where
         let finalized_height = FinalizedHeightTracker::new(0);
         let (outbox_sender, outbox_handle) = spawn_outbox(context.child("outbox"), self.sink);
 
-        let voting_commitments = self
-            .scheme_builder
-            .voting_commitments(self.config.blocks_per_epoch)?;
-        let initial_scheme = self
-            .scheme_builder
-            .build(Epoch::zero(), self.config.initial_validators.clone())?;
-        let unbounded_cfg =
-            <SB::Scheme as commonware_cryptography::certificate::UnboundedCodec>::certificate_codec_config_unbounded();
-        let provider = DynamicProvider::new(Epoch::zero(), initial_scheme, unbounded_cfg);
-        for (epoch, committee) in self.trusted_committees {
-            let scheme = self.scheme_builder.build(epoch, committee)?;
-            provider.register(epoch, scheme);
-        }
-
         let db_config = db_configs::<E, S>(
             &self.config.partition_prefix,
             page_cache,
@@ -267,7 +336,7 @@ where
         let application = EvmApplication::new(
             self.config,
             voting_commitments,
-            full_genesis_alloc,
+            genesis,
             self.staking,
             self.fee_policy,
             mempool,
@@ -278,6 +347,8 @@ where
         );
 
         Ok(BuiltEvmNode {
+            bootstrap: self.bootstrap,
+            limits,
             application,
             db_config,
             provider,
@@ -296,7 +367,7 @@ where
         self,
         context: E,
         page_cache: CacheRef,
-        network: ValidatorNetwork<NetS, NetR, P2pProvider, P2pBlocker>,
+        network: ValidatorNetwork<NetS, NetR, P2pProvider, P2pBlocker, Staking::Peer>,
         orchestrator: OrchestratorConfig,
     ) -> Result<(NodeHandle<E, S>, Handle<()>), EvmError>
     where
@@ -309,14 +380,15 @@ where
         P2pProvider: Provider<Name = SB::Name> + Clone,
         P2pBlocker: Blocker<Name = SB::Name> + Clone,
     {
+        let genesis = self.genesis().await?;
         let config = self.config.clone();
         let scheme_builder = self.scheme_builder.clone();
         let strategy = self.strategy.clone();
         // The delivery format is fixed for the chain. Small committees have
         // no fault budget for erasure coding.
-        if config.initial_validators.len() >= <Coded as BlockFormat<SB::Name>>::MIN_VALIDATORS {
-            let built = self.components::<E, Coded>(&context, page_cache.clone())?;
-            Ok(Box::pin(start_coded(
+        if genesis.validators.len() >= <Coded as BlockFormat<SB::Name>>::MIN_VALIDATORS {
+            let built = self.assemble::<E, Coded>(&context, page_cache.clone(), genesis)?;
+            Box::pin(start_coded(
                 context,
                 &config,
                 &scheme_builder,
@@ -326,10 +398,10 @@ where
                 orchestrator,
                 strategy,
             ))
-            .await)
+            .await
         } else {
-            let built = self.build_components(&context, page_cache.clone())?;
-            Ok(Box::pin(start_validator(
+            let built = self.assemble::<E, Whole>(&context, page_cache.clone(), genesis)?;
+            Box::pin(start_validator(
                 context,
                 &config,
                 &scheme_builder,
@@ -339,7 +411,7 @@ where
                 orchestrator,
                 strategy,
             ))
-            .await)
+            .await
         }
     }
 }
@@ -353,6 +425,10 @@ where
     Staking: StakingPolicy<SB::Name>,
     S: Strategy,
 {
+    /// Peer and voting information used only during state sync.
+    pub bootstrap: Option<Bootstrap<SB::Name, Staking::Peer>>,
+    /// Block codec configuration shared by storage, broadcast and sync.
+    pub limits: BlockLimits,
     /// `glue::stateful::Application<E>` implementation.
     pub application: EvmApplication<E, SB::Scheme, Staking, S, F>,
     /// 3-QMDB database configs for `glue::stateful::Config`.

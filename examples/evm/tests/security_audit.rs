@@ -38,20 +38,22 @@ use commonware_cryptography::{Digested, Digestible as _, Secret, Signer as _, ed
 use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey as FnDsaPrivateKey};
 use commonware_cryptography_ml_dsa::{MlDsa65, PrivateKey as MlDsaPrivateKey};
 use commonware_evm::{
-    BuiltEvmNode, ChannelSink, Ed25519Preset, EvmBlock, EvmConfig, EvmNode, GenesisAccount,
-    Mempool, MempoolConfig, MempoolError, OrchestratorConfig, OutboxEvent, SchemeBuilder,
-    ValidatorNetwork, channels,
+    BlockLimits, BuiltEvmNode, ChannelSink, Ed25519Preset, EvmBlock, EvmConfig, EvmNode,
+    GenesisAccount, Mempool, MempoolConfig, MempoolError, OrchestratorConfig, OutboxEvent,
+    SchemeBuilder, ValidatorNetwork, channels,
     consensus::EvmApplication,
     max_p2p_message_size,
     parallel::{
-        bal::BalBlockExecution, decode_bal, execute_follower_parallel_bal,
-        execute_proposer_with_bal_limited,
+        bal::BalBlockExecution, decode_bal, encode_bal, execute_follower_parallel_bal,
+        execute_proposer_with_bal,
     },
     rules::{
-        AA_CRYPTO_NAMESPACE, ACCOUNT_MANAGER_ADDRESS, AaAuthMode, AaSignerWitness, BootstrapKey,
-        BootstrapSpec, CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID,
-        EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE, FeePolicy, IAccountManager, KeyType,
-        StaticCommitteePolicy, TxAaNative, TxAuthRole,
+        AA_CRYPTO_NAMESPACE, ACCOUNT_MANAGER_ADDRESS, AaAuthMode, AaSignerWitness,
+        AdminValidatorPolicy, BootstrapKey, BootstrapSpec, CwTxEnvelope, DEFAULT_BASE_FEE,
+        DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID, EIP2935_HISTORY_ADDRESS,
+        EIP2935_HISTORY_BYTECODE, FeePolicy, IAccountManager, IValidatorManager, KeyType,
+        StakingPolicy as _, StaticCommitteePolicy, TxAaNative, TxAuthRole,
+        VALIDATOR_PRECOMPILE_ADDRESS, ValidatorPeer,
         aa::{
             eip1271_digest, encode_key_blob, key_blob_id, pop_digest, slot_account_meta,
             tx::{MAX_AA_SIGNERS, MAX_BOOTSTRAP_KEYS},
@@ -61,7 +63,7 @@ use commonware_evm::{
         compute_merkle_root,
         tx::TX_AA_NATIVE_TYPE,
     },
-    state::{EvmDatabases, EvmUnmerkleized, PreloadedDb},
+    state::{EvmDatabases, EvmUnmerkleized, PreloadedDb, build_genesis_alloc},
     types::{AccountRecord, CodeBytes, block::Whole},
 };
 use commonware_glue::stateful::{
@@ -76,7 +78,11 @@ use commonware_runtime::{
     Clock as _, Quota, Runner as _, Strategizer as _, Supervisor as _, buffer::paged::CacheRef,
     deterministic,
 };
-use commonware_utils::{NZU16, NZU32, NZUsize, ordered::Set, probability::Probability};
+use commonware_utils::{
+    NZU16, NZU32, NZUsize,
+    ordered::{Map, Set},
+    probability::Probability,
+};
 use evm2::ethereum::TxEnvelope as Evm2TxEnvelope;
 use k256::ecdsa::SigningKey;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -206,7 +212,7 @@ fn propose(
     txs: &[(Bytes, Address)],
     drop_invalid: bool,
 ) -> Result<BalBlockExecution, ExecutionError> {
-    execute_proposer_with_bal_limited(
+    execute_proposer_with_bal(
         DEFAULT_CHAIN_ID,
         &staking(),
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -219,7 +225,6 @@ fn propose(
         BENEFICIARY,
         0,
         txs,
-        usize::MAX,
         drop_invalid,
         decode_cw_tx,
     )
@@ -891,7 +896,8 @@ fn run_cluster(
         let (network, oracle) = Network::new(
             context.child("sim_network"),
             SimNetConfig {
-                max_size: max_p2p_message_size::<Ed25519Preset>(n),
+                max_size: max_p2p_message_size::<Ed25519Preset>(n, BlockLimits::default())
+                    .expect("valid network budget"),
                 disconnect_on_block: true,
                 tracked_peer_sets: NZUsize!(4),
                 max_peers_per_set: NZUsize!(16),
@@ -926,10 +932,12 @@ fn run_cluster(
         for (idx, preset) in presets.into_iter().enumerate() {
             let pk = preset.name();
             let ctrl = oracle.control(pk.clone());
-            let mut evm_cfg = EvmConfig::new(participants.clone());
-            evm_cfg.partition_prefix = format!("{prefix}-{idx}");
-            evm_cfg.beneficiary = BENEFICIARY;
-            evm_cfg.genesis_alloc = alloc.clone();
+            let mut evm_cfg = EvmConfig {
+                partition_prefix: format!("{prefix}-{idx}"),
+                beneficiary: BENEFICIARY,
+                genesis_alloc: alloc.clone(),
+                ..Default::default()
+            };
             if let Some(bpe) = blocks_per_epoch {
                 evm_cfg.blocks_per_epoch = bpe;
             }
@@ -945,7 +953,7 @@ fn run_cluster(
                 probe: ctrl.register(channels::PROBE, quota).await.unwrap(),
                 peer_provider: oracle.manager(),
                 blocker: oracle.control(pk),
-                on_epoch: None,
+                on_peers: None,
             };
 
             let (node, handle) = EvmNode::builder(
@@ -1061,27 +1069,26 @@ fn c4_chain_finalizes_cleanly_across_multiple_epoch_boundaries() {
 
 #[test]
 fn astra_admin_validator_50_fndsa_rotation_65_disjoint_and_u256_max_get_validator() {
-    use commonware_codec::Encode as _;
     use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey as FnDsaKey};
-    use commonware_evm_rules::{
-        AdminValidatorPolicy, IValidatorManager, StakingPolicy as _, VALIDATOR_PRECOMPILE_ADDRESS,
-    };
 
     let (admin_k, admin) = secp_key(0x77);
-    let policy =
-        AdminValidatorPolicy::<commonware_cryptography_fn_dsa::PublicKey<FnDsa512>>::new(admin);
 
-    // Build a 65-member FN-DSA-512 genesis validator set (> 64, proving CURRENT_IDS_BASE and
-    // PREV_IDS_BASE are completely disjoint) + rotate by adding a 66th FN-DSA-512 validator!
+    // Cross the first 64 members to exercise disjoint snapshot and live ID ranges.
     let initial: Vec<_> = (1u64..=65)
-        .map(|s| FnDsaKey::<FnDsa512>::from_seed(s).public_key())
+        .map(|s| {
+            let name = FnDsaKey::<FnDsa512>::from_seed(s).public_key();
+            let peer =
+                ValidatorPeer::symmetric(name.clone(), ([127, 0, 0, 1], 4000 + s as u16).into());
+            (name, peer)
+        })
         .collect();
+    let policy = AdminValidatorPolicy::new(admin, Map::try_from(initial).unwrap());
     let new_val = FnDsaKey::<FnDsa512>::from_seed(999).public_key();
 
     let mut alloc = base_alloc();
     fund(&mut alloc, admin);
     let mut val_storage = BTreeMap::new();
-    for (addr, slot, val) in policy.genesis_storage(&initial, 4) {
+    for (addr, slot, val) in policy.genesis_storage().unwrap() {
         assert_eq!(addr, VALIDATOR_PRECOMPILE_ADDRESS);
         val_storage.insert(slot, val);
     }
@@ -1098,10 +1105,9 @@ fn astra_admin_validator_50_fndsa_rotation_65_disjoint_and_u256_max_get_validato
 
     // 1. Add 66th FN-DSA-512 validator in a single tx under Osaka's 16,777,216 per-tx gas cap!
     let add_call = Bytes::from(
-        IValidatorManager::addValidatorCall {
-            pubkey: Bytes::copy_from_slice(new_val.encode().as_ref()),
-        }
-        .abi_encode(),
+        ValidatorPeer::symmetric(new_val.clone(), ([127, 0, 0, 1], 4200).into())
+            .registration(&new_val)
+            .abi_encode(),
     );
     let tx_add = eip1559(
         &admin_k,
@@ -1116,7 +1122,7 @@ fn astra_admin_validator_50_fndsa_rotation_65_disjoint_and_u256_max_get_validato
         Bytes::from(IValidatorManager::getValidatorCall { index: U256::MAX }.abi_encode());
     let tx_get_max = eip1559(&admin_k, 1, VALIDATOR_PRECOMPILE_ADDRESS, 200_000, bad_get);
 
-    let out = execute_proposer_with_bal_limited(
+    let out = execute_proposer_with_bal(
         DEFAULT_CHAIN_ID,
         &policy,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -1129,7 +1135,6 @@ fn astra_admin_validator_50_fndsa_rotation_65_disjoint_and_u256_max_get_validato
         BENEFICIARY,
         0,
         &[(tx_add, admin), (tx_get_max, admin)],
-        usize::MAX,
         false,
         decode_cw_tx,
     )
@@ -1151,6 +1156,112 @@ fn astra_admin_validator_50_fndsa_rotation_65_disjoint_and_u256_max_get_validato
 }
 
 #[test]
+fn validator_registry_rejects_oversized_preceding_writes_in_the_block_access_list() {
+    // A later query reads the name and key registered by the first transaction.
+    let (key, admin) = secp_key(47);
+    let [first, second] = [41, 42].map(|i| ed25519::PrivateKey::from_seed(i).public_key());
+    let peer = |name: &ed25519::PublicKey, port| {
+        ValidatorPeer::symmetric(name.clone(), ([127, 0, 0, 1], port).into())
+    };
+    let policy = AdminValidatorPolicy::new(
+        admin,
+        Map::try_from([(first.clone(), peer(&first, 4001))]).unwrap(),
+    );
+    let mut alloc = build_genesis_alloc(
+        &base_alloc(),
+        &policy.system_accounts(),
+        &policy.genesis_storage().unwrap(),
+    );
+    fund(&mut alloc, admin);
+    let db = Arc::new(PreloadedDb::from_genesis_alloc(&alloc, Default::default()));
+    let add = peer(&second, 4002).registration(&second);
+    let read = IValidatorManager::getPeerCall {
+        name: add.name.clone(),
+    };
+    let txs = [add.abi_encode(), read.abi_encode()]
+        .into_iter()
+        .enumerate()
+        .map(|(i, data)| {
+            (
+                eip1559(
+                    &key,
+                    i as u64,
+                    VALIDATOR_PRECOMPILE_ADDRESS,
+                    1_000_000,
+                    data.into(),
+                ),
+                admin,
+            )
+        })
+        .collect::<Vec<_>>();
+    let fee = FeePolicy::BurnAll;
+    let parent = B256::repeat_byte(1);
+    let output = execute_proposer_with_bal(
+        DEFAULT_CHAIN_ID,
+        &policy,
+        fee,
+        &db,
+        1,
+        parent,
+        1_700_000_001,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        0,
+        &txs,
+        false,
+        decode_cw_tx,
+    )
+    .unwrap();
+    assert!(output.receipts.iter().all(|r| r.status));
+
+    // Bind the bytes and hash to each claim so only its contents differ.
+    let replay = |bal: &BlockAccessList| {
+        let (bytes, hash) = encode_bal(bal);
+        execute_follower_parallel_bal(
+            DEFAULT_CHAIN_ID,
+            &policy,
+            fee,
+            &Sequential,
+            db.clone(),
+            1,
+            parent,
+            1_700_000_001,
+            DEFAULT_BLOCK_GAS_LIMIT,
+            DEFAULT_BASE_FEE,
+            BENEFICIARY,
+            0,
+            &txs,
+            bal,
+            bytes,
+            hash,
+            decode_cw_tx,
+        )
+    };
+    let honest = decode_bal(&output.bal_bytes).unwrap();
+    assert_eq!(replay(&honest).unwrap().receipts, output.receipts);
+    // Change only the live count or the length word of the second key.
+    let second_length = U256::from_limbs([0, 1, 1, 0]);
+    for (slot, expected) in [(U256::ONE, 2u64), (second_length, 32)] {
+        let mut forged = honest.clone();
+        let manager = forged
+            .iter_mut()
+            .find(|a| a.address == VALIDATOR_PRECOMPILE_ADDRESS)
+            .unwrap();
+        let writes = &mut manager
+            .storage_changes
+            .iter_mut()
+            .find(|change| change.slot == slot)
+            .unwrap()
+            .changes;
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].new_value, U256::from(expected));
+        writes[0].new_value = U256::MAX;
+        assert!(matches!(replay(&forged), Err(ExecutionError::Invalid(_))));
+    }
+}
+
+#[test]
 fn astra_mempool_enforces_max_tx_bytes_and_replacement_byte_cap() {
     use commonware_evm::{
         mempool::{Mempool, MempoolConfig, MempoolError, PoolTx},
@@ -1165,7 +1276,7 @@ fn astra_mempool_enforces_max_tx_bytes_and_replacement_byte_cap() {
     let pool = Mempool::new(cfg);
     let sender = address!("0000000000000000000000000000000000001234");
 
-    // 1. Oversized tx (> MAX_TX_BYTES = 1 MiB) is rejected at ingress.
+    // A transaction larger than the per-transaction gas budget cannot enter the pool.
     let huge = PoolTx {
         raw: Bytes::from(vec![0xaa; MAX_TX_BYTES + 1]),
         hash: B256::repeat_byte(0x01),
@@ -1284,7 +1395,7 @@ fn ethereum_and_pq_accounts_share_a_block() {
     pool.submit_raw_tx_with_db(raw_pq_tx.clone(), &db, timestamp)
         .unwrap();
     assert_eq!(
-        pool.select_for_block(2, DEFAULT_BLOCK_GAS_LIMIT, 1_000_000, DEFAULT_BASE_FEE)
+        pool.select_for_block(BlockLimits::default(), DEFAULT_BASE_FEE)
             .len(),
         2
     );
@@ -1292,7 +1403,7 @@ fn ethereum_and_pq_accounts_share_a_block() {
 
     // The execution order and resulting state must agree on every validator.
 
-    let proposer_out = execute_proposer_with_bal_limited(
+    let proposer_out = execute_proposer_with_bal(
         DEFAULT_CHAIN_ID,
         &staking(),
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -1305,7 +1416,6 @@ fn ethereum_and_pq_accounts_share_a_block() {
         BENEFICIARY,
         0,
         &txs,
-        usize::MAX,
         false,
         decode_cw_tx,
     )
@@ -1394,10 +1504,6 @@ fn mempool_per_sender_limit() {
 
 #[test]
 fn bootstrap_admin_rotates_validators_without_classical_tx() {
-    use commonware_evm_rules::{
-        AdminValidatorPolicy, IValidatorManager, StakingPolicy as _, VALIDATOR_PRECOMPILE_ADDRESS,
-    };
-
     let admin_signer = FnDsaPrivateKey::<FnDsa512>::from_seed(555);
     let admin_pk = Bytes::copy_from_slice(&admin_signer.public_key().encode());
     let admin_spec = BootstrapSpec {
@@ -1410,17 +1516,18 @@ fn bootstrap_admin_rotates_validators_without_classical_tx() {
         }],
     };
     let admin_addr = admin_spec.compute_address();
-    let policy = AdminValidatorPolicy::<
-        commonware_cryptography_fn_dsa::PublicKey<FnDsa512>,
-    >::from_bootstrap_spec(&admin_spec);
-
     let initial_val = FnDsaPrivateKey::<FnDsa512>::from_seed(1).public_key();
+    let peer = ValidatorPeer::symmetric(initial_val.clone(), ([127, 0, 0, 1], 4100).into());
+    let policy = AdminValidatorPolicy::from_bootstrap_spec(
+        &admin_spec,
+        Map::try_from([(initial_val, peer)]).unwrap(),
+    );
     let new_val = FnDsaPrivateKey::<FnDsa512>::from_seed(2).public_key();
 
     let mut alloc = base_alloc();
     fund(&mut alloc, admin_addr);
     let mut val_storage = BTreeMap::new();
-    for (addr, slot, val) in policy.genesis_storage(std::slice::from_ref(&initial_val), 1) {
+    for (addr, slot, val) in policy.genesis_storage().unwrap() {
         assert_eq!(addr, VALIDATOR_PRECOMPILE_ADDRESS);
         val_storage.insert(slot, val);
     }
@@ -1436,10 +1543,9 @@ fn bootstrap_admin_rotates_validators_without_classical_tx() {
     let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
 
     let add_call = Bytes::from(
-        IValidatorManager::addValidatorCall {
-            pubkey: Bytes::copy_from_slice(new_val.encode().as_ref()),
-        }
-        .abi_encode(),
+        ValidatorPeer::symmetric(new_val.clone(), ([127, 0, 0, 1], 4200).into())
+            .registration(&new_val)
+            .abi_encode(),
     );
     let mut aa_tx = TxAaNative {
         chain_id: DEFAULT_CHAIN_ID,
@@ -1470,7 +1576,7 @@ fn bootstrap_admin_rotates_validators_without_classical_tx() {
     let raw_tx = aa_tx.encode_2718();
 
     // Execute the admin call on the proposer and replay it with the recorded accesses.
-    let proposer_out = execute_proposer_with_bal_limited(
+    let proposer_out = execute_proposer_with_bal(
         DEFAULT_CHAIN_ID,
         &policy,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -1483,7 +1589,6 @@ fn bootstrap_admin_rotates_validators_without_classical_tx() {
         BENEFICIARY,
         0,
         &[(raw_tx.clone(), admin_addr)],
-        usize::MAX,
         false,
         decode_cw_tx,
     )
@@ -1582,7 +1687,10 @@ fn mempool_unfunded_or_gapped_aa_cannot_starve_another_sender() {
         // Use the same selection, rejection and pruning rules as the validator.
         let mut included = Vec::new();
         for _ in 0..2 {
-            let selected = pool.select_for_block(64, honest.gas_limit, 1_000_000, DEFAULT_BASE_FEE);
+            let selected = pool.select_for_block(
+                BlockLimits::new(honest.gas_limit).unwrap(),
+                DEFAULT_BASE_FEE,
+            );
             let candidates = selected
                 .iter()
                 .map(|tx| (tx.raw.clone(), tx.sender))
@@ -1627,7 +1735,7 @@ fn mempool_finalized_ethereum_and_aa_replays_cannot_hide_the_current_nonce() {
     assert_eq!(results[0], Err(MempoolError::InvalidNonce));
     assert_eq!(results[1], Err(MempoolError::InvalidNonce));
     assert_eq!(results[2], Ok(keccak256(&current)));
-    let selected = pool.select_for_block(1, 21_000, current.len(), DEFAULT_BASE_FEE);
+    let selected = pool.select_for_block(BlockLimits::new(21_000).unwrap(), DEFAULT_BASE_FEE);
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].raw, current);
 }
@@ -1824,6 +1932,39 @@ fn mempool_rejects_underfunded_openings_and_missing_state() {
 }
 
 #[test]
+fn gas_floor_covers_native_witnesses_and_opening_keys() {
+    // Use enough cheap zero bytes that the floor dominates key installation.
+    let wallet = Wallet::native(&Secret::new([98; 32]), DEFAULT_CHAIN_ID);
+    let mut alloc = base_alloc();
+    fund(&mut alloc, wallet.address());
+    let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    for step in 0..=1 {
+        let call = TxAaNative {
+            gas_limit: 2_000_000,
+            data: vec![0; 16_384].into(),
+            ..payment_call(RECEIVER)
+        };
+        let payment = wallet.payment(call, 1, 0, step, |_| true).unwrap();
+        assert_eq!(payment.bootstrap_spec.is_empty(), step != 0);
+        let bytes = payment.data.len()
+            + payment.bootstrap_spec.len()
+            + alloy_rlp::Encodable::length(&payment.signers);
+        let expected = 21_000 + 64 * bytes as u64;
+
+        // Both the proposer and the follower must settle the same price.
+        let txs = [(payment.encode_2718(), wallet.address())];
+        let block = propose(&db, step + 1, &txs, false).unwrap();
+        let bal = decode_bal(&block.bal_bytes).unwrap();
+        let replay = follow(&db, step + 1, &txs, &bal).unwrap();
+        assert_eq!(replay.receipts, block.receipts);
+        assert_eq!(block.receipts.len(), 1);
+        assert!(block.receipts[0].status);
+        assert_eq!(block.gas_used, expected);
+        db.apply_diff(&block.diff);
+    }
+}
+
+#[test]
 fn mempool_checks_witness_gas_before_reserving_a_payment() {
     let wallet = Wallet::native(&Secret::new([64; 32]), DEFAULT_CHAIN_ID);
     let mut alloc = base_alloc();
@@ -1899,16 +2040,18 @@ type App = EvmApplication<
     Sequential,
 >;
 
-fn proposer(
+async fn proposer(
     context: &deterministic::Context,
     alloc: BTreeMap<Address, GenesisAccount>,
     gas: u64,
 ) -> BuiltEvmNode<deterministic::Context, Ed25519Preset, Policy, Sequential> {
     let preset = Ed25519Preset::new(ed25519::PrivateKey::from_seed(1));
     let members = Set::try_from(vec![preset.name()]).unwrap();
-    let mut config = EvmConfig::new(members.clone());
-    config.block_gas_limit = gas;
-    config.genesis_alloc = alloc;
+    let config = EvmConfig {
+        block_gas_limit: gas,
+        genesis_alloc: alloc,
+        ..Default::default()
+    };
     EvmNode::builder(
         config,
         preset,
@@ -1916,6 +2059,7 @@ fn proposer(
         Sequential,
     )
     .build_components(context, CacheRef::new(NZU16!(4096), NZUsize!(64)))
+    .await
     .unwrap()
 }
 
@@ -1966,7 +2110,7 @@ fn mempool_preload_budget_defers_unfinished_calls() {
         });
 
         // Materialize genesis so subsequent proposals have to expand their QMDB reads.
-        let built = proposer(&context, alloc, 5_000_000);
+        let built = proposer(&context, alloc, 5_000_000).await;
         let db = Databases::init(context.child("db"), built.db_config, None).await;
         let mut app = built.application;
         let genesis = app.genesis().await;
@@ -2038,8 +2182,8 @@ fn mempool_payment_that_lost_its_funding_cannot_block_other_wallets() {
                 ..Default::default()
             },
         );
-        let remote = proposer(&context.child("remote"), alloc.clone(), first.gas_limit);
-        let built = proposer(&context, alloc, first.gas_limit);
+        let remote = proposer(&context.child("remote"), alloc.clone(), first.gas_limit).await;
+        let built = proposer(&context, alloc, first.gas_limit).await;
         let mut db = Databases::init(context.child("db"), built.db_config, None).await;
         let mut app = built.application;
         let snapshot = PreloadedDb::from_genesis_alloc(app.genesis_alloc(), Default::default());
@@ -2374,8 +2518,7 @@ fn wots_maintenance_retires_missing_payments_before_and_after_activation() {
             .submit_raw_tx_with_db(resumed.encode_2718(), &db, 0)
             .unwrap();
         assert!(pool.get_tx(old).is_none());
-        let selected =
-            pool.select_for_block(1, DEFAULT_BLOCK_GAS_LIMIT, 1_000_000, DEFAULT_BASE_FEE);
+        let selected = pool.select_for_block(BlockLimits::default(), DEFAULT_BASE_FEE);
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].hash, hash);
         assert_eq!(pool.status().0, 1);

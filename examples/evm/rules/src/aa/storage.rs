@@ -477,18 +477,17 @@ pub fn write_key_escrow(
     Ok(())
 }
 
-/// Reads the 2D nonce for `(account, nonce_key)` (`nonce_key >= 1`).
+/// A prior write in the block access list can claim any 256-bit word.
+/// The handler must check the nonce width before using it.
 pub fn read_nonce_2d(
     evm: &mut Evm<'_, CwEvmTypes>,
     account: Address,
     nonce_key: u16,
-) -> DbResult<u64> {
-    let s = slot_nonce_2d(account, nonce_key);
-    let word = evm
+) -> DbResult<U256> {
+    Ok(evm
         .state_mut()
-        .storage_slot(&ACCOUNT_MANAGER_ADDRESS, s)?
-        .current();
-    Ok(word.to::<u64>())
+        .storage_slot(&ACCOUNT_MANAGER_ADDRESS, slot_nonce_2d(account, nonce_key))?
+        .current())
 }
 
 /// Writes the 2D nonce for `(account, nonce_key)` (`nonce_key >= 1`).

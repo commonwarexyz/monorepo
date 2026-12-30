@@ -25,11 +25,13 @@ pub mod types;
 
 pub use commonware_evm_rules as rules;
 pub use consensus::{
-    Ed25519Preset, FnDsa512Preset, MlDsa65Preset, OrchestratorConfig, PqTransportPair,
-    SchemeBuilder, ValidatorNetwork, WotsCPreset, channels, max_p2p_message_size,
+    Ed25519Preset, FnDsa512Preset, MlDsa65Preset, OrchestratorConfig, PeerUpdates, PqTransportPair,
+    SchemeBuilder, ValidatorNetwork, WotsCPreset, channels, lookup_peers, max_p2p_message_size,
 };
 pub use mempool::{Mempool, MempoolConfig, MempoolError, MempoolHandle, PoolTx};
-pub use node::{BuiltEvmNode, EvmConfig, EvmNode, EvmNodeBuilder, NodeHandle, StateReader};
+pub use node::{
+    Bootstrap, BuiltEvmNode, EvmConfig, EvmNode, EvmNodeBuilder, NodeHandle, StateReader,
+};
 pub use outbox::{ChannelSink, FinalizedBlockSink, NoopSink, OutboxEvent, OutboxSender};
 pub use state::{EvmDatabases, GenesisAccount};
-pub use types::{EvmBlock, EvmError, FinalizedBlock, QmdbRoots, StateDiff};
+pub use types::{BlockLimits, EvmBlock, EvmError, FinalizedBlock, QmdbRoots, StateDiff};

@@ -8,28 +8,36 @@
 #![recursion_limit = "256"]
 
 use alloy_primitives::{Address, B256, U256, address};
+use commonware_codec::{Copying, DecodeExt as _};
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::{Secret, Signer as _, ed25519};
 use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey as FnDsaPrivateKey};
 use commonware_cryptography_ml_dsa::{MlDsa65, PrivateKey as MlDsaPrivateKey};
 use commonware_evm::{
-    ChannelSink, EvmConfig, EvmNode, FnDsa512Preset, GenesisAccount, MlDsa65Preset,
+    BlockLimits, ChannelSink, EvmConfig, EvmNode, FnDsa512Preset, GenesisAccount, MlDsa65Preset,
     OrchestratorConfig, OutboxEvent, SchemeBuilder, ValidatorNetwork, WotsCPreset, channels,
     consensus::wots,
-    max_p2p_message_size,
-    rules::{FeePolicy, StaticCommitteePolicy},
+    lookup_peers, max_p2p_message_size,
+    rules::{FeePolicy, StaticCommitteePolicy, ValidatorPeer},
+    types::P2P_NAMESPACE,
 };
 use commonware_p2p::{
-    Manager as _,
+    Manager as _, Receiver as _, Recipients, Sender as _,
+    authenticated::lookup,
     simulated::{Config as SimNetConfig, Link, Network},
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::{
     Clock as _, Quota, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
-use commonware_utils::{NZU16, NZU32, NZUsize, ordered::Set, probability::Probability};
+use commonware_utils::{
+    NZU16, NZU32, NZUsize,
+    ordered::{Map, Set},
+    probability::Probability,
+};
 use std::{
     collections::BTreeMap,
+    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -69,7 +77,8 @@ where
         let (network, oracle) = Network::new(
             context.child("sim_network"),
             SimNetConfig {
-                max_size: max_p2p_message_size::<SB>(n),
+                max_size: max_p2p_message_size::<SB>(n, BlockLimits::default())
+                    .expect("valid network budget"),
                 disconnect_on_block: true,
                 tracked_peer_sets: NZUsize!(4),
                 max_peers_per_set: NZUsize!(16),
@@ -122,18 +131,20 @@ where
             let qmdb_sync = ctrl.register(channels::QMDB_SYNC, quota).await.unwrap();
             let probe = ctrl.register(channels::PROBE, quota).await.unwrap();
 
-            let mut evm_cfg = EvmConfig::new(participants.clone());
-            evm_cfg.blocks_per_epoch = epoch_length;
-            evm_cfg.partition_prefix = format!("val-{idx}");
-            evm_cfg.genesis_alloc = BTreeMap::from([(
-                ALICE,
-                GenesisAccount {
-                    balance: U256::from(1_000_000_000_000_000_000u128),
-                    nonce: 0,
-                    code: Default::default(),
-                    storage: BTreeMap::new(),
-                },
-            )]);
+            let evm_cfg = EvmConfig {
+                blocks_per_epoch: epoch_length,
+                partition_prefix: format!("val-{idx}"),
+                genesis_alloc: BTreeMap::from([(
+                    ALICE,
+                    GenesisAccount {
+                        balance: U256::from(1_000_000_000_000_000_000u128),
+                        nonce: 0,
+                        code: Default::default(),
+                        storage: BTreeMap::new(),
+                    },
+                )]),
+                ..Default::default()
+            };
 
             let (sink, rx) = ChannelSink::new();
             let page_cache = CacheRef::new(NZU16!(4096), NZUsize!(128));
@@ -150,9 +161,10 @@ where
                 probe,
                 peer_provider: oracle.manager(),
                 blocker: oracle.control(pk),
-                on_epoch: Some(Box::new(move |epoch, members| {
-                    assert_eq!(&names, members);
+                on_peers: Some(Box::new(move |epoch, members| {
+                    assert_eq!(&names, members.keys());
                     assert_eq!(observer.fetch_add(1, Ordering::SeqCst), epoch.get());
+                    Ok(())
                 })),
             };
 
@@ -309,4 +321,66 @@ fn coded_wots_votes_renew_behind_stable_names() {
         assert_eq!(&chain[..5], &chains[0][..5]);
         assert_eq!(chain[4].0, 5);
     }
+}
+
+#[test]
+fn lookup_reconnects_on_a_finalized_address_change_with_the_same_epoch_key() {
+    deterministic::Runner::timed(Duration::from_secs(30)).start(|context| async move {
+        // Names, SLH-DSA handshake keys and listening sockets are independent.
+        let names = [11, 12].map(|seed| ed25519::PrivateKey::from_seed(seed).public_key());
+        let signers = [31, 32].map(|seed| wots::IdentityKey::decode(Copying(&[seed; 48])).unwrap());
+        let sockets = [5011, 5012].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let peers = Map::try_from([0, 1].map(|i| {
+            (
+                names[i].clone(),
+                ValidatorPeer::symmetric(signers[i].public_key(), sockets[i]),
+            )
+        }))
+        .unwrap();
+        let stale = peers.map_values(|_, peer| {
+            let mut peer = peer.clone();
+            peer.ingress.set_port(peer.ingress.port() + 100);
+            peer
+        });
+
+        // Neither peer can dial the other at the supplied bootstrap addresses.
+        let epoch = Epoch::new(7);
+        let mut nodes = signers.into_iter().enumerate().map(|(i, key)| {
+            let bound = Duration::from_secs(30);
+            let (handshake, entry) =
+                wots::transport(names[i].clone(), key, bound, bound, Sequential);
+            let network = lookup::Config::local(
+                handshake,
+                P2P_NAMESPACE,
+                sockets[i],
+                NZUsize!(2),
+                128,
+                NZUsize!(16),
+            );
+            let (mut network, manager) =
+                lookup::Network::new(context.child("lookup").with_attribute("index", i), network);
+            let mut update = lookup_peers(manager, entry);
+            update(epoch, &stale).unwrap();
+            let (tx, rx) = network.register(0, Quota::per_second(NZU32!(100)));
+            network.start();
+            (tx, rx, update)
+        });
+        let (mut sender, _rx, mut first) = nodes.next().unwrap();
+        let (_tx, mut receiver, mut second) = nodes.next().unwrap();
+        context.sleep(Duration::from_secs(2)).await;
+        assert!(sender.send(Recipients::All, b"stale", false).is_empty());
+
+        // Only an address overwrite can repair the already tracked set.
+        first(epoch, &peers).unwrap();
+        second(epoch, &peers).unwrap();
+        loop {
+            if !sender.send(Recipients::All, b"updated", false).is_empty() {
+                break;
+            }
+            context.sleep(Duration::from_millis(50)).await;
+        }
+        let (from, message) = receiver.recv().await.unwrap();
+        assert_eq!(from, names[0]);
+        assert_eq!(message.as_ref(), b"updated");
+    });
 }

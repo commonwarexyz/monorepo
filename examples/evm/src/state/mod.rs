@@ -23,7 +23,7 @@ use commonware_glue::stateful::{
 use commonware_parallel::Strategy;
 use commonware_runtime::{Spawner, buffer::paged::CacheRef};
 use commonware_storage::{
-    Context as StorageContext,
+    Context as StorageContext, Error as _,
     journal::{
         authenticated::Config as MerkleConfig,
         contiguous::{fixed::Config as FixedLogConfig, variable::Config as VariableLogConfig},
@@ -211,16 +211,30 @@ where
         let storage = self.storage.clone();
         async move {
             let key = storage_db_key(address, slot);
-            let guard = storage
-                .read()
-                .await
-                .map_err(|e| PolicyError::State(e.to_string()))?;
-            let val = guard
-                .get(&key)
-                .await
-                .map_err(|e| PolicyError::State(e.to_string()))?;
+            let guard = storage.read().await.map_err(|_| PolicyError::Closed)?;
+            let val = guard.get(&key).await.map_err(|e| {
+                if e.is_closed_or_aborted() {
+                    PolicyError::Closed
+                } else {
+                    PolicyError::State(Box::new(e))
+                }
+            })?;
             Ok(val.as_ref().map_or(U256::ZERO, storage_value_u256))
         }
+    }
+}
+
+/// Read policy storage from the same allocation that the genesis block commits to.
+pub struct GenesisSnapshot<'a>(pub &'a BTreeMap<Address, GenesisAccount>);
+
+impl StateSnapshot for GenesisSnapshot<'_> {
+    async fn storage(&self, address: Address, slot: U256) -> Result<U256, PolicyError> {
+        Ok(self
+            .0
+            .get(&address)
+            .and_then(|a| a.storage.get(&slot))
+            .copied()
+            .unwrap_or_default())
     }
 }
 

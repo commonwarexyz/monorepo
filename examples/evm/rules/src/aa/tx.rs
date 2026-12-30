@@ -438,28 +438,16 @@ impl TxAaNative {
         keccak256(&buf)
     }
 
-    /// Computes EIP-2028 calldata gas and EIP-7623 floor tokens over `bootstrap_spec` and all
-    /// signer witness bytes so witness payload bytes are never free block space.
-    pub fn witness_data_gas(&self) -> (u64, u64) {
-        let mut standard = 0u64;
-        let mut floor_tokens = 0u64;
-        let mut count_bytes = |bytes: &[u8]| {
-            for &b in bytes {
-                if b == 0 {
-                    standard = standard.saturating_add(4);
-                    floor_tokens = floor_tokens.saturating_add(1);
-                } else {
-                    standard = standard.saturating_add(16);
-                    floor_tokens = floor_tokens.saturating_add(4);
-                }
-            }
-        };
-        count_bytes(&self.bootstrap_spec);
-        for w in &self.signers {
-            count_bytes(&w.signature);
+    // Price key and witness bytes as calldata in the ordinary intrinsic cost.
+    // CwHooks applies the transaction floor once across all variable fields.
+    fn witness_data_gas(&self, version: &evm2::version::Version) -> u64 {
+        let gas = &version.gas_params;
+        let tokens = |data: &[u8]| gas.tx_calldata_tokens(data).0;
+        let mut total = tokens(&self.bootstrap_spec);
+        for signer in &self.signers {
+            total += tokens(&signer.signature);
         }
-        let floor_extra = floor_tokens.saturating_mul(10);
-        (standard, floor_extra)
+        total * gas.get(evm2::version::GasId::TxTokenCost)
     }
 
     /// Validates stateless structural invariants (called by both mempool ingress and block
@@ -738,12 +726,18 @@ pub fn prepare_aa_native(
         access_list_storage_keys,
         tx.value,
     );
-    let (witness_gas, witness_floor) = tx.witness_data_gas();
-    intrinsic = intrinsic.saturating_add(witness_gas);
-    floor_gas = floor_gas.saturating_add(witness_floor);
+    intrinsic = intrinsic.saturating_add(tx.witness_data_gas(req.host.version()));
+    let mut initial_state_gas = 0;
+    CwHooks::adjust_intrinsic_gas(
+        req.host,
+        req.envelope,
+        &mut intrinsic,
+        &mut initial_state_gas,
+        &mut floor_gas,
+    )?;
 
     // Reject underpriced payloads before reading keys or checking signatures.
-    validate_intrinsic_gas(tx.gas_limit, intrinsic, 0)?;
+    validate_intrinsic_gas(tx.gas_limit, intrinsic, initial_state_gas)?;
     validate_floor_gas(tx.gas_limit, floor_gas)?;
 
     // A first payment may arrive after another lane has already opened the account.
@@ -770,7 +764,8 @@ pub fn prepare_aa_native(
         let expected = if tx.nonce_key == 0 {
             sender_nonce
         } else {
-            read_nonce_2d(req.host, caller, tx.nonce_key)?
+            u64::try_from(read_nonce_2d(req.host, caller, tx.nonce_key)?)
+                .map_err(|_| invalid("session nonce exceeds u64"))?
         };
         if expected != tx.nonce {
             return Err(HandlerError::InvalidNonce {
@@ -1027,7 +1022,6 @@ pub fn prepare_aa_native(
     }
 
     intrinsic = intrinsic.saturating_add(aa_extra_gas);
-    let initial_state_gas = 0;
     validate_intrinsic_gas(tx.gas_limit, intrinsic, initial_state_gas)?;
     validate_execution_gas_limit_cap(req.host.version(), tx.gas_limit, intrinsic, floor_gas)?;
 

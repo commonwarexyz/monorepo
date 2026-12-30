@@ -11,7 +11,9 @@ use crate::{
     },
     tx::TX_AA_NATIVE_TYPE,
 };
+use alloy_consensus::Transaction as _;
 use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_rlp::Encodable as _;
 use evm2::{
     Evm, ExecutionConfig, SpecId,
     env::BlockEnv,
@@ -22,17 +24,50 @@ use evm2::{
     },
     precompiles::{Precompile, Precompiles},
     registry::{HandlerResult, TxRegistry, handler},
-    version::{EvmFeatures, Version},
+    version::{EvmFeatures, GasId, Version},
 };
 
-/// Pure `evm2` transaction hooks implementing:
-/// 1. End-of-block priority fee accumulation (zero intra-block coinbase WAW contention).
-/// 2. Revert-safe `CodeQmdb` key-blob promotion via journaled transient storage.
-/// 3. Classical-tx rejection once an account freezes classical ECDSA OR raises multisig
-///    `threshold > 1`.
+/// Minimum charged gas for an Osaka transaction, including after refunds.
+pub const BASE_GAS: u64 = Version::base(ACTIVE_SPEC)
+    .gas_params
+    .get(GasId::TxFloorCostBase);
+
+/// EIP-7976 charges the same floor for zero and nonzero bytes.
+pub const DATA_FLOOR_PER_BYTE: u64 = 64;
+
+/// Osaka's upper bound on a single transaction's gas limit.
+pub const TX_GAS_CAP: u64 = Version::base(ACTIVE_SPEC).tx_gas_limit_cap;
+
+/// Chain-specific data floor, account authorization, fees and key publication.
 pub struct CwHooks;
 
 impl TxHandlerHooks<CwEvmTypes> for CwHooks {
+    fn adjust_intrinsic_gas(
+        _host: &mut Evm<'_, CwEvmTypes>,
+        tx: &CwTxEnvelope,
+        _intrinsic: &mut u64,
+        _initial_state_gas: &mut u64,
+        floor: &mut u64,
+    ) -> HandlerResult<()> {
+        // Price the encoded lists, including repeated entries and their RLP framing.
+        let mut bytes = tx.input().len();
+        if let Some(list) = tx.access_list().filter(|a| !a.is_empty()) {
+            bytes += list.length();
+        }
+        if let Some(auths) = tx.authorization_list().filter(|a| !a.is_empty()) {
+            bytes += alloy_rlp::list_length::<_, alloy_eips::eip7702::SignedAuthorization>(auths);
+        }
+        if let Some(aa) = tx.as_aa_native() {
+            bytes += aa.bootstrap_spec.len() + aa.signers.length();
+        }
+
+        // The base pays for the fixed fields. Execution still pays the
+        // ordinary Osaka intrinsic costs whenever the floor does not bind.
+        *floor = (*floor)
+            .max(BASE_GAS.saturating_add((bytes as u64).saturating_mul(DATA_FLOOR_PER_BYTE)));
+        Ok(())
+    }
+
     fn before_execution(
         host: &mut Evm<'_, CwEvmTypes>,
         envelope: &CwTxEnvelope,
@@ -216,11 +251,14 @@ mod tests {
     use super::*;
     use crate::{
         EIP2935_HISTORY_BYTECODE,
-        staking::{AdminValidatorPolicy, StakingPolicy as _},
+        staking::{
+            AdminValidatorPolicy, IValidatorManager as Manager, StakingPolicy as _, ValidatorPeer,
+        },
     };
     use alloy_primitives::keccak256;
     use alloy_sol_types::SolCall as _;
     use commonware_cryptography::{Signer as _, ed25519};
+    use commonware_utils::ordered::Map;
     use evm2::{
         bytecode::Bytecode,
         evm::{AccountInfo, InMemoryDB},
@@ -264,7 +302,9 @@ mod tests {
         let admin = Address::with_last_byte(0xaa);
         let v1 = ed25519::PrivateKey::from_seed(1).public_key();
         let v2 = ed25519::PrivateKey::from_seed(2).public_key();
-        let policy = AdminValidatorPolicy::<ed25519::PublicKey>::new(admin);
+        let peer = ValidatorPeer::symmetric(v1.clone(), ([127, 0, 0, 1], 3100).into());
+        let policy =
+            AdminValidatorPolicy::new(admin, Map::try_from([(v1.clone(), peer.clone())]).unwrap());
 
         let mut db = InMemoryDB::default();
         let val_info = AccountInfo::new(
@@ -274,7 +314,7 @@ mod tests {
             Some(Bytecode::default()),
         );
         db.insert_account_info(&crate::VALIDATOR_PRECOMPILE_ADDRESS, val_info);
-        for (addr, slot, val) in policy.genesis_storage(&[v1], 1) {
+        for (addr, slot, val) in policy.genesis_storage().unwrap() {
             db.insert_account_storage(&addr, &slot, &val);
         }
         let block = BlockEnv::<CwEvmTypes> {
@@ -284,27 +324,97 @@ mod tests {
             ..BlockEnv::<CwEvmTypes>::default()
         };
         let mut evm = build_evm(13_370, block, db, policy.precompiles());
-        let call = crate::IValidatorManager::addValidatorCall {
-            pubkey: Bytes::from(commonware_codec::Encode::encode(&v2).to_vec()),
+        let mut call = |caller, input: Vec<u8>| {
+            let tx = SystemTx::new(crate::VALIDATOR_PRECOMPILE_ADDRESS, input.into())
+                .with_caller(caller);
+            evm.system_call(tx).unwrap().commit()
         };
-        let tx = SystemTx::new(
-            crate::VALIDATOR_PRECOMPILE_ADDRESS,
-            Bytes::from(call.abi_encode()),
-        )
-        .with_caller(admin);
-        let out = evm.system_call(tx).unwrap().commit();
-        assert!(out.is_success());
 
-        let count_call = crate::IValidatorManager::getValidatorCountCall {};
-        let count_tx = SystemTx::new(
-            crate::VALIDATOR_PRECOMPILE_ADDRESS,
-            Bytes::from(count_call.abi_encode()),
+        // Changing only the caller must change the result.
+        let second = ValidatorPeer::symmetric(v2.clone(), ([127, 0, 0, 1], 3101).into());
+        let register = second.registration(&v2);
+        assert!(!call(Address::ZERO, register.abi_encode()).is_success());
+        assert!(call(admin, register.abi_encode()).is_success());
+        assert!(!call(admin, register.abi_encode()).is_success());
+        let count = call(admin, Manager::getValidatorCountCall {}.abi_encode());
+        assert_eq!(
+            Manager::getValidatorCountCall::abi_decode_returns(&count.output).unwrap(),
+            U256::from(2)
         );
-        let out = evm.system_call(count_tx).unwrap().commit();
-        assert!(out.is_success());
-        let count =
-            crate::IValidatorManager::getValidatorCountCall::abi_decode_returns(&out.output)
-                .unwrap();
-        assert_eq!(count, U256::from(2u64));
+
+        // Invalid credentials and port zero leave the registered peer intact.
+        let name = Bytes::copy_from_slice(v2.as_ref());
+        let query = Manager::getPeerCall { name: name.clone() }.abi_encode();
+        let before = call(admin, query.clone()).output;
+        for key in [Bytes::new(), Bytes::copy_from_slice(v1.as_ref())] {
+            let rotate = Manager::setNetworkKeyCall {
+                name: name.clone(),
+                networkKey: key,
+            };
+            assert!(!call(admin, rotate.abi_encode()).is_success());
+        }
+        let mut address = Manager::setAddressCall {
+            name,
+            endpoint: second.endpoint(),
+        };
+        address.endpoint.port = 0;
+        assert!(!call(admin, address.abi_encode()).is_success());
+        assert_eq!(call(admin, query.clone()).output, before);
+
+        // A duplicate in the last record reverts the first record's address edit.
+        let mut first = second.endpoint();
+        first.port = 9000;
+        let mut replace = Manager::setValidatorsCall {
+            names: [v2.as_ref(), v1.as_ref()].concat().into(),
+            networkKeys: [v2.as_ref(), v2.as_ref()].concat().into(),
+            endpoints: vec![first, peer.endpoint()],
+        };
+        assert!(!call(admin, replace.abi_encode()).is_success());
+        assert_eq!(call(admin, query.clone()).output, before);
+        replace.networkKeys = replace.names.clone();
+        assert!(call(admin, replace.abi_encode()).is_success());
+        let result = call(admin, query);
+        let stored = Manager::getPeerCall::abi_decode_returns(&result.output).unwrap();
+        assert_eq!(stored.endpoint.port, 9000);
+        assert_eq!(stored.networkKey.as_ref(), v2.as_ref());
+
+        // The last member cannot be removed.
+        let remove = |name: &ed25519::PublicKey| {
+            Manager::removeValidatorCall {
+                name: Bytes::copy_from_slice(name.as_ref()),
+            }
+            .abi_encode()
+        };
+        assert!(call(admin, remove(&v2)).is_success());
+        assert!(!call(admin, remove(&v1)).is_success());
+    }
+
+    #[test]
+    fn registry_rejects_invalid_genesis_and_conflicting_bootstrap_credentials() {
+        let names = [2, 3].map(|seed| ed25519::PrivateKey::from_seed(seed).public_key());
+        let peer = ValidatorPeer::symmetric(names[0].clone(), ([127, 0, 0, 1], 4100).into());
+        let invalid = Map::try_from(names.clone().map(|name| (name, peer.clone()))).unwrap();
+        let policy = AdminValidatorPolicy::new(Address::ZERO, invalid);
+        assert!(policy.genesis_storage().is_err());
+
+        // A stale address can be refreshed, but the same epoch cannot change keys.
+        let map = |record| Map::try_from([(names[0].clone(), record)]).unwrap();
+        let active = map(peer.clone());
+        let policy = AdminValidatorPolicy::new(Address::ZERO, active.clone());
+        let mut stale = peer;
+        stale.ingress.set_port(4200);
+        assert!(
+            policy
+                .validate_bootstrap(&map(stale.clone()), Some(&active))
+                .is_ok()
+        );
+        stale.network_key = names[1].clone();
+        assert!(
+            policy
+                .validate_bootstrap(&map(stale.clone()), Some(&active))
+                .is_err()
+        );
+        stale.egress = [224, 0, 0, 1].into();
+        assert!(policy.validate_bootstrap(&map(stale), None).is_err());
     }
 }

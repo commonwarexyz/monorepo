@@ -3,7 +3,7 @@
 
 mod admission;
 
-use crate::{state::PreloadedDb, types::MAX_TX_BYTES};
+use crate::{BlockLimits, state::PreloadedDb, types::MAX_TX_BYTES};
 use ahash::{AHashMap, AHashSet};
 use alloy_primitives::{Address, B256, Bytes, U256};
 use commonware_evm_rules::{
@@ -25,7 +25,7 @@ use std::{
 pub const MEMPOOL_SHARDS: usize = 64;
 
 /// Osaka EIP-7825 per-transaction gas limit cap (`2^24 = 16,777,216`).
-pub const EIP7825_MAX_TX_GAS_LIMIT: u64 = 16_777_216;
+pub const EIP7825_MAX_TX_GAS_LIMIT: u64 = commonware_evm_rules::evm::TX_GAS_CAP;
 
 /// Configuration for [`Mempool`].
 #[derive(Clone, Debug)]
@@ -557,21 +557,8 @@ impl Mempool {
     }
 
     /// Selects contiguous nonce prefixes in fee order within the block limits.
-    pub fn select_for_block(
-        &self,
-        max_txs: usize,
-        max_gas: u64,
-        max_bytes: usize,
-        base_fee: u64,
-    ) -> Vec<Arc<PoolTx>> {
-        self.select_after(
-            &Sequential,
-            &Ancestors::default(),
-            max_txs,
-            max_gas,
-            max_bytes,
-            base_fee,
-        )
+    pub fn select_for_block(&self, limits: BlockLimits, base_fee: u64) -> Vec<Arc<PoolTx>> {
+        self.select_after(&Sequential, &Ancestors::default(), limits, base_fee)
     }
 
     /// Apply a parent's consumed nonces and rejections only to its descendants.
@@ -580,9 +567,7 @@ impl Mempool {
         &self,
         strategy: &impl Strategy,
         ancestors: &Ancestors,
-        max_txs: usize,
-        max_gas: u64,
-        max_bytes: usize,
+        limits: BlockLimits,
         base_fee: u64,
     ) -> Vec<Arc<PoolTx>> {
         // Snapshot each shard under its own lock. A single flat buffer holds
@@ -627,13 +612,10 @@ impl Mempool {
         // Take one transaction per lane per round. A head that does not fit
         // blocks its successors for the rest of this proposal.
         let mut selected = Vec::new();
-        let mut gas_left = max_gas;
-        let mut bytes_left = max_bytes;
-        while !lanes.is_empty() && selected.len() < max_txs {
+        let mut gas_left = limits.gas();
+        let mut bytes_left = limits.body();
+        while !lanes.is_empty() {
             lanes.retain_mut(|(_, _, queue)| {
-                if selected.len() == max_txs {
-                    return false;
-                }
                 let (tx, rest) = queue.split_first().expect("nonempty lane");
                 if tx.gas_limit > gas_left || tx.raw.len() > bytes_left {
                     return false;
@@ -791,15 +773,20 @@ mod tests {
 
         // A rejected head blocks the whole lane even if a successor would fit.
         let workers = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
-        let select = |gas, bytes| {
-            pool.select_after(&workers, &Ancestors::default(), 20, gas, bytes, 10)
-                .into_iter()
-                .map(|tx| tx.raw[0])
-                .collect::<Vec<_>>()
+        let select = |gas| {
+            pool.select_after(
+                &workers,
+                &Ancestors::default(),
+                BlockLimits::new(gas).unwrap(),
+                10,
+            )
+            .into_iter()
+            .map(|tx| tx.raw[0])
+            .collect::<Vec<_>>()
         };
-        assert_eq!(select(210_000, 20), [1, 2, 3, 5, 4]);
-        assert_eq!(select(63_000, 20), [1, 2, 3]);
-        assert_eq!(select(210_000, 2), [2, 3]);
+        assert_eq!(select(210_000), [1, 2, 3, 5, 4]);
+        assert_eq!(select(63_000), [1, 2, 3]);
+        assert!(select(20_999).is_empty());
     }
 
     #[test]
@@ -831,18 +818,28 @@ mod tests {
             consumed: consumed.into_iter().collect(),
             ..Default::default()
         };
-        let after = pool.select_after(&Sequential, &ancestors, 2, 42_000, 2, DEFAULT_BASE_FEE);
+        let after = pool.select_after(
+            &Sequential,
+            &ancestors,
+            BlockLimits::new(42_000).unwrap(),
+            DEFAULT_BASE_FEE,
+        );
         assert_eq!(ids(after), [2, 3]);
         ancestors.rejected.insert(B256::repeat_byte(2));
-        let eligible = pool.select_after(&Sequential, &ancestors, 2, 42_000, 2, DEFAULT_BASE_FEE);
+        let eligible = pool.select_after(
+            &Sequential,
+            &ancestors,
+            BlockLimits::new(42_000).unwrap(),
+            DEFAULT_BASE_FEE,
+        );
         assert_eq!(ids(eligible), [3]);
         assert_eq!(
-            ids(pool.select_for_block(2, 42_000, 2, DEFAULT_BASE_FEE)),
+            ids(pool.select_for_block(BlockLimits::new(42_000).unwrap(), DEFAULT_BASE_FEE)),
             [1, 3]
         );
         pool.prune_nonces(&consumed);
         assert_eq!(
-            ids(pool.select_for_block(2, 42_000, 2, DEFAULT_BASE_FEE)),
+            ids(pool.select_for_block(BlockLimits::new(42_000).unwrap(), DEFAULT_BASE_FEE)),
             [2, 3]
         );
     }

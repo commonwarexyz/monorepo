@@ -9,19 +9,20 @@ use alloy_primitives::{B256, U256, hex};
 use clap::{Parser, Subcommand};
 use commonware_allocator::mimalloc::{Config, MiMalloc};
 use commonware_codec::{Copying, DecodeExt as _};
+use commonware_consensus::types::Epoch;
 use commonware_cryptography::Signer as _;
 use commonware_deployer::aws::Hosts;
 use commonware_evm::{
     ChannelSink, EvmConfig, EvmNode, GenesisAccount, OrchestratorConfig, OutboxEvent,
     ValidatorNetwork, WotsCPreset, channels,
     consensus::wots::{self, Identity, IdentityKey},
-    max_p2p_message_size,
-    rules::{StaticCommitteePolicy, aa::wots::LANES},
+    lookup_peers, max_p2p_message_size,
+    rules::{AdminValidatorPolicy, ValidatorPeer, aa::wots::LANES},
     state::PreloadedDb,
     types::P2P_NAMESPACE,
 };
 use commonware_p2p::{
-    Address, AddressableManager as _, Receiver as _, Recipients, Sender as _,
+    Receiver as _, Recipients, Sender as _,
     authenticated::{self, lookup},
 };
 use commonware_parallel::Rayon;
@@ -33,7 +34,6 @@ use commonware_runtime::{
         telemetry::{self, Logs},
     },
 };
-use commonware_stream::Entry as _;
 use commonware_utils::{NZDuration, NZU16, NZU32, NZUsize, ordered::Map};
 use config::{Generate, LEADER, PORT, Settings, secret};
 use load::Load;
@@ -112,32 +112,28 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         .expect("matching validator schedule");
 
     // A single stable term spans every successful view of each real epoch.
-    let mut evm = EvmConfig::new(names.clone());
-    evm.term_length = 10_000;
-    evm.blocks_per_epoch = wots::EPOCH_LENGTH;
-    evm.max_block_txs = settings.block_txs;
-    // Opening a wallet installs all eight heads. Reserve fewer openings per
-    // block so their storage changes also fit in the block access list.
-    let gas = match settings.workload {
-        workload::Workload::Transfer => 135_000,
-        workload::Workload::Clob => 200_000,
-    };
-    evm.block_gas_limit = (settings.block_txs as u64 * gas).max(load::OPEN_GAS);
-    evm.partition_prefix = settings.tag.clone();
     let wallets = settings.addresses();
     let expected = wallets.len() * LANES * settings.rounds;
-    evm.genesis_alloc = wallets
-        .iter()
-        .map(|&address| {
-            (
-                address,
-                GenesisAccount {
-                    balance: U256::from(10u128.pow(23)),
-                    ..Default::default()
-                },
-            )
-        })
-        .collect();
+    let mut evm = EvmConfig {
+        term_length: 10_000,
+        blocks_per_epoch: wots::EPOCH_LENGTH,
+        block_gas_limit: settings.block_gas_limit,
+        partition_prefix: settings.tag.clone(),
+        genesis_alloc: wallets
+            .iter()
+            .map(|&address| {
+                (
+                    address,
+                    GenesisAccount {
+                        balance: U256::from(10u128.pow(23)),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let limits = commonware_evm::BlockLimits::new(evm.block_gas_limit).expect("block limits");
     assert_eq!(evm.genesis_alloc.len(), wallets.len());
     let mut check = settings
         .workload
@@ -146,7 +142,6 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         index,
         expected,
         workload = ?settings.workload,
-        block_txs = settings.block_txs,
         gas_limit = evm.block_gas_limit,
         workers = settings.workers,
         page_cache_mib = settings.page_cache_mib.get(),
@@ -181,7 +176,7 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
             let id = p.identity();
             (
                 id.clone(),
-                (Address::Symmetric(SocketAddr::new(ip, PORT)), id),
+                ValidatorPeer::symmetric(id, SocketAddr::new(ip, PORT)),
             )
         })
         .collect::<Vec<_>>();
@@ -192,13 +187,16 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         P2P_NAMESPACE,
         (Ipv4Addr::UNSPECIFIED, PORT).into(),
         limit,
-        max_p2p_message_size::<WotsCPreset>(names.len() as u32),
+        max_p2p_message_size::<WotsCPreset>(names.len() as u32, limits)
+            .expect("valid network budget"),
         NZUsize!(1024),
     );
     config.dial_frequency = NZDuration!(Duration::from_millis(100));
     config.peer_connection_cooldown = Duration::from_secs(8);
-    let (mut network, mut oracle) = lookup::Network::new(ctx.child("peers"), config);
-    let _ = oracle.track(0, entry.peers(peers.clone()));
+    let (mut network, oracle) = lookup::Network::new(ctx.child("peers"), config);
+    let mut track = lookup_peers(oracle.clone(), entry);
+    track(Epoch::zero(), &peers).expect("install peers for the readiness barrier");
+    let staking = AdminValidatorPolicy::new(alloy_primitives::Address::ZERO, peers);
     let quota = Quota::per_second(NZU32!(100_000)).allow_burst(NZU32!(128));
     let channels = ValidatorNetwork {
         votes: network.register(channels::VOTES, quota),
@@ -210,12 +208,7 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         probe: network.register(channels::PROBE, quota),
         blocker: oracle.clone(),
         peer_provider: oracle.clone(),
-        on_epoch: Some(Box::new(move |epoch, members| {
-            assert_eq!(peers.keys(), members);
-            if epoch.get() > 0 {
-                let _ = oracle.track(epoch.get(), entry.peers(peers.clone()));
-            }
-        })),
+        on_peers: Some(track),
     };
     let (mut tx, mut rx) = network.register(READY, quota);
     let _network = network.start();
@@ -271,16 +264,11 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
     let pages_per_mib = (1 << 20) / usize::from(page_size.get());
     let pages = usize::from(settings.page_cache_mib.get()) * pages_per_mib;
     let cache = CacheRef::new(page_size, NZUsize!(pages));
-    let (node, _driver) = EvmNode::builder(
-        evm,
-        preset,
-        StaticCommitteePolicy::new(names),
-        strategy.clone(),
-    )
-    .with_sink(sink)
-    .start(ctx.child("validator"), cache, channels, options)
-    .await
-    .expect("validator start");
+    let (node, _driver) = EvmNode::builder(evm, preset, staking, strategy.clone())
+        .with_sink(sink)
+        .start(ctx.child("validator"), cache, channels, options)
+        .await
+        .expect("validator start");
     let pool = node.mempool();
     let start = Instant::now();
     if let Some(load) = &mut load {

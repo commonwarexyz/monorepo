@@ -1,28 +1,27 @@
 # `commonware-evm`
 
 Run an Osaka EVM with Commonware Simplex, authenticated state and native
-account authorization. The host owns peer discovery, network credentials,
-validator keys, the RPC server and the finalized block consumer.
+account authorization. The host supplies transport credentials, validator keys,
+the RPC server and the finalized block consumer.
 
 ## Start a validator
 
 ```rust,ignore
-use commonware_cryptography::Signer as _;
-use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey};
+use commonware_consensus::types::Epoch;
 use commonware_evm::{
-    EvmConfig, EvmNode, FnDsa512Preset, OrchestratorConfig,
+    Bootstrap, EvmConfig, EvmNode, FnDsa512Preset, OrchestratorConfig, lookup_peers,
     rules::{AdminValidatorPolicy, FeePolicy},
 };
 use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
 use commonware_runtime::buffer::paged::CacheRef;
 use commonware_utils::{NZU16, NZUsize};
 
-let signer = PrivateKey::<FnDsa512>::from_seed(1);
+network.on_peers = Some(lookup_peers(oracle, entry));
 let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(8)))?;
 let (node, consensus_handle) = EvmNode::builder(
-    EvmConfig::new(initial_validators),
+    EvmConfig::default(),
     FnDsa512Preset::new(signer),
-    AdminValidatorPolicy::from_bootstrap_spec(&admin_spec),
+    AdminValidatorPolicy::from_bootstrap_spec(&admin_spec, genesis_peers),
     strategy,
 )
 .with_fee_policy(FeePolicy::Eip1559CoinbaseEndOfBlock)
@@ -60,21 +59,95 @@ the QMDB slots they resolved for reads and apply writes to the same batch.
 A journal position is meaningful only to that local parent batch. The wire
 format still identifies contract addresses and EVM storage keys.
 
+## Gas and block size
+
+The proposer selects against `block_gas_limit`. Every transaction pays at
+least 21,000 gas, so a 300,000,000 gas block can hold at most 14,285
+transactions. The decoder uses the local gas budget before allocating space
+for transactions or the block access list.
+
+```text
+data floor  = 21,000 + 64 * variable bytes
+gas charged = max(normal gas after refunds, data floor)
+```
+
+The [EIP-7976 proposal](https://eips.ethereum.org/EIPS/eip-7976) prices zero
+and nonzero calldata bytes equally. This chain also counts the RLP of each
+nonempty access or authorization list, native bootstrap bytes and the encoded
+witness list. The base covers the fixed envelope fields. The usual Osaka
+transaction gas cap still applies.
+
+The signed transaction body is bounded by `gas_limit / 64` bytes. The block
+access list carries post-state values and code too. Its separate wire limit
+is `128 * (gas_limit / 2,000 + 1)` bytes, with room for the history write.
+The header, senders, coding and certificate framing are additional. Pass the
+same `BlockLimits` to `max_p2p_message_size` on every node.
+
 ## Validator names and keys
 
-`StaticCommitteePolicy` keeps the configured names. With
-`AdminValidatorPolicy`, the admin address can change the list at `0x0200`.
-The immediate caller can be a native multisig or a governance contract.
-Changes in the last finalized block of epoch *e* count for epoch *e + 1*.
-Quorum counts members equally. The registry holds neither stake nor endpoints.
+`StakingPolicy::validators(epoch, snapshot)` resolves the names that vote
+and the peer information for those names. The builder reads epoch zero from
+the complete genesis allocation. The first block commits that allocation to
+QMDB. After that, the driver reads the registry from finalized state.
 
-A peer name stays stable when the host rotates its handshake key. Register
-the credentials with SAKE and use `ValidatorNetwork::on_epoch` to track the
-matching addresses and suites before Simplex starts each epoch. Provide any
-peers needed for startup sync before calling `start`. The built-in driver
-keeps one signing scheme type. For a change of algorithm, see
-[`examples/upgrade`](../upgrade) for the indexed verifier and per-epoch
-consensus engines. Keep the execution application and QMDBs open.
+`AdminValidatorPolicy` owns the storage at `0x0200`. Supply an ordered map
+from each stable name to a `ValidatorPeer` with its handshake public key,
+ingress socket and egress IP. A wallet, native multisig or governance contract
+can act as admin by calling the manager directly with zero value. A zero
+genesis admin makes the registry immutable. Each of up to 256 names has
+one vote. There are no deposits or stake weights.
+
+```text
+                              epoch 7                     epoch 8
+0x0200 edit                   after finalization          first vote
+setAddress(A, new IP)         A uses new IP               A uses new IP
+setNetworkKey(A, new key)     A uses old key              A uses new key
+addValidator(B, ...)          B absent                    B joins
+removeValidator(C)            C still votes               C leaves
+```
+
+The pending roster includes edits in the last block of an epoch. The first
+membership or key edit saves the active name and key IDs. Both lists read
+addresses by stable name. `getValidators()` returns the pending names and
+`getPeer(name)` returns a pending network key and the live endpoint. Encode
+IPv4 as IPv4-mapped IPv6 in the two `bytes16` fields. For `setValidators`,
+concatenate the fixed-width names and keys in endpoint order.
+
+Use `lookup_peers(manager, entry)` for a named handshake suite. It calls
+`AddressableManager::track` with the epoch and its keys, then `overwrite`
+for address changes in the same epoch. Allocate peer and message capacity
+for the largest supported committee, including an extra peer slot if the
+local node can be an observer. Install the private handshake key locally
+before its epoch starts. Hosts may supply their own `on_peers` callback or
+manage the network externally. `StaticCommitteePolicy` takes a fixed set of
+names for externally managed networks. For a switch of signature algorithms,
+see [`examples/upgrade`](../upgrade).
+
+### Joining a running chain
+
+A fresh store starts at genesis unless the builder receives a trusted
+checkpoint. Supply the same chain configuration and genesis allocation,
+and a recent committee with its peer addresses and handshake keys.
+
+```rust,ignore
+let joining = builder.with_bootstrap(Bootstrap {
+    epoch: Epoch::new(7),
+    validators: trusted_peers,
+});
+```
+
+The node installs the peers before probing. It asks that committee for a
+recent finalization, verifies replies under their signing epochs and takes
+the highest verified reply from `f + 1` distinct members. For four validators,
+two must reply. If the tip is already in a later epoch, provide its trusted
+voting names with `with_trusted_committee` and its voting keys to the scheme
+builder. A node cannot authenticate an unknown later committee from a peer's
+claim alone. Keep the checkpoint available until state sync completes.
+
+After sync, the registry supplies the active names, keys and latest addresses.
+An interior finalization can start Simplex without the previous epoch's last
+block. At a boundary the next epoch starts from the finalized block commitment.
+A completed store recovers locally on restart.
 
 The FN-DSA-512 and ML-DSA-65 presets offer ML-KEM-768 with encrypted CUPS
 streams. The hash-based example uses SLH-DSA-BLAKE3-128f for the SAKE
@@ -98,8 +171,8 @@ The consensus block commits a 32-byte committee root and a 4-byte count at
 genesis and at each handoff. Followers recompute both from the schedule.
 The Ethereum header alone does not carry this commitment. A full node needs
 the public keys and roots in advance. The schedule has fixed membership and
-a finite horizon. Provision enough epochs for the entire run and keep the
-previous boundary block available to a restarting node.
+a finite horizon. Provision enough epochs for the entire run. The fleet
+uses an immutable on-chain registry for these names and peer endpoints.
 
 ## Account keys
 
@@ -154,11 +227,16 @@ signature checks cannot consume one-time keys.
 
 ## RPC and indexing
 
+Each validator has its own pool. The example provides no transaction gossip
+or public submission socket. Route signed bytes to an admission service at
+the intended proposer or fan out the same bytes to multiple validators.
+The fleet's TCP port 8228 carries authenticated peer traffic only.
+
 Use `submit_raw_tx_with_db` or `submit_batch_with_db` for all signed transactions.
 Pass the current committed snapshot and timestamp. Load the sender, account
 manager, policy, nonce and signing state needed by the transaction. A missing
 read returns `StateAuthenticationRequired`. Supply explicit zeros for known
-empty slots in a partial snapshot. The host bounds request rate and batch size.
+empty slots in a partial snapshot. The host bounds request rate, batch size and verification concurrency.
 Reserve `insert_validated` for trusted producers that have checked these rules.
 
 Submit ordinary and session nonces in order. The wallet balance must cover
@@ -210,7 +288,7 @@ the sequence counters in the applied diff. Count one transaction per order,
 including orders that rest. The `fills` field counts orders with a nonzero fill.
 
 The defaults target about 8 MB per block after the wallets open. Use
-`--block-txs` to adjust the transaction cap. The `applied` event reports
+`--block-gas-limit` to adjust the budget. The `applied` event reports
 raw transaction bytes in `bytes`, access-list bytes in `bal` and the full
 consensus block size before erasure coding in `encoded`.
 

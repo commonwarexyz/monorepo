@@ -7,11 +7,11 @@ use commonware_cryptography::Signer as _;
 use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey};
 use commonware_evm::{
     EvmConfig, EvmNode, FnDsa512Preset, NoopSink,
-    rules::{AdminValidatorPolicy, BootstrapKey, BootstrapSpec, FeePolicy, KeyType},
+    rules::{AdminValidatorPolicy, BootstrapKey, BootstrapSpec, FeePolicy, KeyType, ValidatorPeer},
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::{Runner as _, buffer::paged::CacheRef, tokio as cw_tokio};
-use commonware_utils::{NZU16, NZUsize, ordered::Set};
+use commonware_utils::{NZU16, NZUsize, ordered::Map};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -46,21 +46,25 @@ fn main() {
                 pubkey: Bytes::copy_from_slice(&pk.encode()),
             }],
         };
-        let validators = Set::try_from(vec![pk]).expect("single validator set");
-        let mut config = EvmConfig::new(validators);
-        config.chain_id = args.chain_id;
+        let peer = ValidatorPeer::symmetric(pk.clone(), ([127, 0, 0, 1], 8228).into());
+        let validators = Map::try_from([(pk, peer)]).expect("single validator");
+        let config = EvmConfig {
+            chain_id: args.chain_id,
+            ..Default::default()
+        };
 
         let page_cache = CacheRef::new(NZU16!(4096), NZUsize!(256));
 
         let built = EvmNode::builder(
             config,
             FnDsa512Preset::new(signer),
-            AdminValidatorPolicy::from_bootstrap_spec(&admin_spec),
+            AdminValidatorPolicy::from_bootstrap_spec(&admin_spec, validators),
             Sequential,
         )
         .with_fee_policy(FeePolicy::Eip1559CoinbaseEndOfBlock)
         .with_sink(NoopSink)
         .build_components(&context, page_cache)
+        .await
         .expect("valid validator configuration");
 
         tracing::info!(
