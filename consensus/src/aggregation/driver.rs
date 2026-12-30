@@ -130,7 +130,7 @@ where
     if range.is_empty() {
         return Err(CoverageError::Empty);
     }
-    // Limit each group to 64 KiB of encoded certificates.
+    // Batch only if the committee's encoded certificate size bound is at most 8 KiB.
     const BATCH: usize = 8;
     let batchable = range.start() != range.end()
         && verifier.prefers_certificate_batches()
@@ -141,9 +141,7 @@ where
     for index in range.start().get()..=range.end().get() {
         let height = Height::new(index);
         // In-memory archives can complete every read without yielding.
-        if height != *range.start() {
-            reschedule().await;
-        }
+        reschedule().await;
         if !batchable {
             checked(rng, &reader, epoch, height, verifier, strategy)
                 .await?

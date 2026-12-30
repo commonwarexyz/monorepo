@@ -1,13 +1,13 @@
 use super::{
-    Digest, Driver, EPOCH, EXACT, PublicKey, Vote, archive, bls12381_threshold, connect, digest,
-    network, proof, proof_at, runner,
+    Digest, Driver, EPOCH, EXACT, Vote, archive, bls12381_threshold, connect, digest, network,
+    proof, proof_at, runner,
 };
 use commonware_codec::Encode as _;
 use commonware_consensus::{
     aggregation::{
         History,
         driver::{Archive, CoverageError, Reader, verify_range},
-        scheme::bls12381_multisig,
+        scheme::{Scheme, bls12381_multisig},
         types::Certificate,
     },
     types::{Epoch, Height},
@@ -16,8 +16,15 @@ use commonware_cryptography::bls12381::primitives::variant::MinSig;
 use commonware_macros::select;
 use commonware_p2p::{Recipients, Sender as _};
 use commonware_parallel::Sequential;
-use commonware_runtime::{Runner as _, deterministic::Runner};
+use commonware_runtime::{
+    Runner as _,
+    deterministic::{Context, Runner},
+};
 use commonware_utils::{NZUsize, non_empty};
+use std::{
+    pin::pin,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 #[test]
 fn recover_from_a_replica_after_the_signers_leave() {
@@ -118,6 +125,19 @@ fn coverage_requires_the_scheduled_range_and_verifier() {
         let archive = archive(&context, 0).await.commit(vec![proof(&committee, 1), forged]).await;
         let one = Height::new(1);
         let two = Height::new(2);
+        // A ready reader must yield even when the assignment spans one height.
+        {
+            let mut scan = pin!(verify_range(
+                &mut context,
+                &archive,
+                EPOCH,
+                one..=one,
+                &committee.verifier,
+                &Sequential,
+            ));
+            assert!(futures::poll!(scan.as_mut()).is_pending());
+            scan.await.unwrap();
+        }
         let mut check = async |epoch, range, verifier: &super::Scheme| {
             verify_range(&mut context, &archive, epoch, range, verifier, &Sequential).await
         };
@@ -157,68 +177,117 @@ fn coverage_reports_a_bad_signature_before_a_later_gap() {
     });
 }
 
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("archive read failed")]
+struct ReadError;
+
+// Each proof occupies one height starting at 1. Reads past the slice fail.
+#[derive(Clone)]
+struct ArchiveRead<'a, S: Scheme<Digest>> {
+    proofs: &'a [Certificate<S, Digest>],
+    reads: &'a AtomicUsize,
+}
+
+impl<S: Scheme<Digest>> Reader<S, Digest> for ArchiveRead<'_, S> {
+    type Error = ReadError;
+
+    async fn get(&self, height: Height) -> Result<Option<Certificate<S, Digest>>, Self::Error> {
+        let index = self.reads.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(height, Height::new(index as u64 + 1));
+        self.proofs.get(index).cloned().map(Some).ok_or(ReadError)
+    }
+}
+
+impl<S: Scheme<Digest>> Archive<S, Digest> for ArchiveRead<'_, S> {
+    type Error = ReadError;
+    type Reader = Self;
+
+    fn reader(&self) -> Self::Reader {
+        self.clone()
+    }
+
+    async fn commit(self, _: Vec<Certificate<S, Digest>>) -> Result<Self, Self::Error> {
+        unreachable!()
+    }
+}
+
+async fn scan<S: Scheme<Digest>>(
+    context: &mut Context,
+    verifier: &S,
+    proofs: &[Certificate<S, Digest>],
+    last: u64,
+) -> (Result<(), CoverageError<ReadError>>, usize) {
+    let reads = AtomicUsize::new(0);
+    let archive = ArchiveRead {
+        proofs,
+        reads: &reads,
+    };
+    let result = verify_range(
+        context,
+        &archive,
+        EPOCH,
+        Height::new(1)..=Height::new(last),
+        verifier,
+        &Sequential,
+    )
+    .await;
+    (result, reads.load(Ordering::Relaxed))
+}
+
+#[test]
+fn coverage_checks_the_position_and_reports_the_first_error_in_a_batch() {
+    runner().start(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let verifier = &committee.verifier;
+        let mut first = proof(&committee, 1);
+        for misplaced in [first.clone(), proof_at(&committee, Epoch::new(8), 2)] {
+            assert!(matches!(
+                scan(&mut context, verifier, &[first.clone(), misplaced], 2).await,
+                (Err(CoverageError::Invalid(h)), 2) if h == Height::new(2)
+            ));
+        }
+        assert!(matches!(
+            scan(&mut context, verifier, std::slice::from_ref(&first), 2).await,
+            (Err(CoverageError::Storage(h, ReadError)), 2) if h == Height::new(2)
+        ));
+        first.item.digest = digest(99);
+        assert!(matches!(
+            scan(&mut context, verifier, &[first], 2).await,
+            (Err(CoverageError::Invalid(h)), 2) if h == Height::new(1)
+        ));
+    });
+}
+
+#[test]
+fn coverage_reads_one_threshold_batch_before_rejecting_the_first_proof() {
+    runner().start(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let mut proofs: Vec<_> = (1..=9).map(|h| proof(&committee, h)).collect();
+        proofs[0].item.digest = digest(99);
+        assert!(matches!(
+            scan(&mut context, &committee.verifier, &proofs, 9).await,
+            (Err(CoverageError::Invalid(h)), 8) if h == Height::new(1)
+        ));
+    });
+}
+
 #[test]
 fn coverage_stops_at_the_first_multisig_error_without_reading_ahead() {
-    type Scheme = bls12381_multisig::Scheme<PublicKey, MinSig>;
-    type Proof = Certificate<Scheme, Digest>;
-
-    #[derive(Clone, Copy, Debug, thiserror::Error)]
-    #[error("archive read failed")]
-    struct ReadError;
-
-    #[derive(Clone)]
-    struct ArchiveRead(Result<Proof, ReadError>);
-
-    impl Reader<Scheme, Digest> for ArchiveRead {
-        type Error = ReadError;
-
-        async fn get(&self, height: Height) -> Result<Option<Proof>, Self::Error> {
-            assert_eq!(height, Height::new(2));
-            self.0.clone().map(Some)
-        }
-    }
-
-    impl Archive<Scheme, Digest> for ArchiveRead {
-        type Error = ReadError;
-        type Reader = Self;
-
-        fn reader(&self) -> Self::Reader {
-            self.clone()
-        }
-
-        async fn commit(self, _: Vec<Proof>) -> Result<Self, Self::Error> {
-            unreachable!()
-        }
-    }
-
     runner().start(|mut context| async move {
         let committee = bls12381_multisig::fixture::<MinSig, _>(&mut context, EXACT, 4);
-        let height = Height::new(2);
-        let mut check = async |read| {
-            verify_range(
-                &mut context,
-                &ArchiveRead(read),
-                EPOCH,
-                height..=Height::new(3),
-                &committee.verifier,
-                &Sequential,
-            )
-            .await
-        };
-        assert!(matches!(
-            check(Ok(proof_at(&committee, EPOCH, 1))).await,
-            Err(CoverageError::Invalid(h)) if h == height
-        ));
-        // Multisig batches votes but verifies certificates one at a time.
-        let mut forged = proof_at(&committee, EPOCH, 2);
+        let verifier = &committee.verifier;
+        let misplaced = proof_at(&committee, EPOCH, 2);
+        let mut forged = proof_at(&committee, EPOCH, 1);
         forged.item.digest = digest(99);
+        for invalid in [misplaced, forged] {
+            assert!(matches!(
+                scan(&mut context, verifier, &[invalid], 2).await,
+                (Err(CoverageError::Invalid(h)), 1) if h == Height::new(1)
+            ));
+        }
         assert!(matches!(
-            check(Ok(forged)).await,
-            Err(CoverageError::Invalid(h)) if h == height
-        ));
-        assert!(matches!(
-            check(Err(ReadError)).await,
-            Err(CoverageError::Storage(h, ReadError)) if h == height
+            scan(&mut context, verifier, &[], 2).await,
+            (Err(CoverageError::Storage(h, ReadError)), 1) if h == Height::new(1)
         ));
     });
 }
