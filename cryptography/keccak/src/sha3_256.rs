@@ -586,12 +586,13 @@ mod tests {
             ((0, 0), (0, 0)),
             ((0, 0), (RATE - 1, 8)),
             ((RATE - 1, RATE - 2), (RATE, 1)),
+            ((RATE, 1), (RATE, RATE - 1)),
             ((RATE, 8), (RATE + 1, RATE)),
             ((RATE + 1, 7), (3 * RATE, 3)),
             ((2 * RATE - 1, RATE - 1), (2 * RATE, RATE)),
             ((3 * RATE + 1, RATE - 1), (7, 3)),
         ] {
-            // Only one message needs to advance when it reaches a full block.
+            // Split each message independently, even when both fill the rate.
             let a = &data[1..1 + left_len];
             let b = &data[9..9 + right_len];
             let left = [&a[..left_split], &[], &a[left_split..]];
@@ -600,7 +601,7 @@ mod tests {
             let sha3 = (reference(a), reference(b));
             let keccak = (Keccak256::digest(a).into(), Keccak256::digest(b).into());
 
-            // Check each suffix and input order on all profiles, then through the public types.
+            // Check the digest in each lane on all profiles, then through the public types.
             for (suffix, expected) in [(SHA3_SUFFIX, sha3), (KECCAK_SUFFIX, keccak)] {
                 let pair = Pair {
                     left,
