@@ -3814,9 +3814,9 @@ mod tests {
                 History::anchored([reproposal_context.parent.1]),
             );
 
-            // A shard waiter observes the failed reconstruction. The FIFO barrier registers the
-            // core acquisition before reconstruction fails.
-            let failed = shards.subscribe(missing_payload);
+            // Register a local wait alongside the verifier's acquisition. Marshal ends
+            // the local wait when it handles the failed reconstruction.
+            let local = marshal.subscribe(missing_payload);
             marshal.get_processed().await;
             shards.gather(missing_payload, round);
             for (sender, shard) in senders.iter_mut().zip(&missing_shards[1..]) {
@@ -3824,16 +3824,16 @@ mod tests {
             }
 
             select! {
-                result = failed => {
-                    assert!(result.is_err(), "failed reconstruction must close its shard waiter");
+                result = local => {
+                    assert!(result.is_err(), "failed reconstruction must end the local wait");
                 },
                 _ = context.sleep(Duration::from_secs(5)) => {
-                    panic!("failed reconstruction must close its shard waiter promptly");
+                    panic!("failed reconstruction must end the local wait promptly");
                 },
             }
 
-            // Verification stays pending after the failure.
-            marshal.get_processed().await;
+            // Give any verifier woken alongside the local waiter a turn to respond.
+            assert!(marshal.get_processed().await.is_some());
             assert!(matches!(
                 verify_rx.try_recv(),
                 Err(oneshot::error::TryRecvError::Empty)
