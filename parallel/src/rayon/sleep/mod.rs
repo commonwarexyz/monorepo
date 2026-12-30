@@ -64,6 +64,13 @@ pub(super) const ROUNDS_UNTIL_SLEEPY: u32 = 32;
 const ROUNDS_UNTIL_SLEEPING: u32 = ROUNDS_UNTIL_SLEEPY + 1;
 
 impl Sleep {
+    // One worker may still be searching after the others fall asleep.
+    // Read both counts from one snapshot. The wake protocol does not rely on this hint.
+    pub(super) fn workers_ready(&self) -> bool {
+        let counts = self.counters.load(Ordering::Relaxed);
+        counts.sleeping_threads() == 0 && counts.awake_but_idle_threads() > 0
+    }
+
     pub(super) fn new(n_threads: usize) -> Self {
         assert!(n_threads <= THREADS_MAX);
         Self {

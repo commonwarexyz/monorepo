@@ -29,10 +29,9 @@
 //! pool choose. A worker keeps every placed call under the placement of the job it runs, so the
 //! timing of the outermost call covers the calls nested in its work.
 //!
-//! Each placement has its own serial-versus-parallel cadence. A confined caller compares serial
-//! against its own placement, and a caller with a choice compares against the preferred one. Both
-//! share each placement's wall and busy estimates, so either kind of caller keeps them current for
-//! the other.
+//! A confined caller compares serial against its own placement. A caller with a choice compares
+//! against the preferred one. Both keep the placement's wall and busy estimates current. When
+//! workers are already searching, the separate wall estimate has its own probe cadence.
 //!
 //! ```text
 //!     caller with a choice                         confined caller
@@ -48,6 +47,30 @@
 //!     serial body     parallel body on P
 //!   (within budget)
 //! ```
+//!
+//! # Workers looking for work
+//!
+//! A short parallel run can beat serial when workers are searching and lose when they
+//! must wake up. Outside callers track a separate price for searchers when comparing
+//! the chosen placement with serial. Probes between placements still update the
+//! placement estimates so the slower placement can recover.
+//!
+//! ```text
+//!                       workers searching          quiet pool
+//!     parallel probe -> measure active cost         measure wake cost
+//!                              |                          |
+//!     measured saving = serial - active     wake loss = quiet - serial
+//!                              |                          |
+//!                              +---- saved >= loss -------+--> one timed wake
+//! ```
+//!
+//! When a probe loses by less than the cap, the next caller with searchers can take
+//! one more sample. A win keeps the active path in use while workers are searching.
+//! If one interval of wins could cover the remaining cost, take up to one interval
+//! of extra samples. After that, only scheduled measurements can add to the balance.
+//! Count only measured savings and spend them before waking.
+//! A wake needs a fresh sample with searchers before it can repeat. The cap rules out
+//! extra wakes even if enough savings accumulate. All samples count toward the busy budget.
 //!
 //! # Spawned jobs
 //!
@@ -88,7 +111,7 @@
 
 use dashmap::DashMap;
 use std::{
-    cell::RefCell,
+    cell::{LazyCell, RefCell},
     ops::{Index, IndexMut},
     panic::Location,
     sync::Arc,
@@ -188,6 +211,8 @@ impl<T> IndexMut<Placement> for [T; 2] {
 pub(super) enum Pools {
     /// Only this placement takes part in the decision.
     Fixed(Placement),
+    /// An outside caller placing work on the pool's only group.
+    Single,
     /// Wide or Local.
     Either,
 }
@@ -246,8 +271,14 @@ pub(super) struct Policy {
 }
 
 impl Policy {
-    /// Chooses the execution path for this call site and, for a parallel run, the placement.
-    /// `pools` reports the placements the caller may use.
+    // Most calls revisit an existing workload. Only a miss needs the insertion path.
+    fn run_entry(&self, key: Key) -> dashmap::mapref::one::RefMut<'_, Key, RunEntry> {
+        self.run_entries
+            .get_mut(&key)
+            .unwrap_or_else(|| self.run_entries.entry(key).or_default())
+    }
+
+    /// Chooses execution and placement. Only an outside caller placing work can use searchers.
     pub(super) fn choose_run(
         &self,
         caller: &'static Location<'static>,
@@ -255,53 +286,37 @@ impl Policy {
         work: usize,
         parallelism: usize,
         pools: Pools,
+        searching: impl FnOnce(Placement) -> bool,
     ) -> RunPlan {
-        let mut plan = RunPlan {
-            execution: RunExecution::Serial,
-            placement: Placement::Wide,
-            measure: false,
-        };
-
-        // A strategy configured for serial execution cannot benefit from rayon scheduling, so
-        // always run serial and never spend a measurement on it.
+        // A serial strategy has no placement to learn.
         if parallelism <= 1 {
-            return plan;
+            return RunPlan::new(RunExecution::Serial, Placement::Wide, false);
         }
-        let key = Key::new(caller, len, work, parallelism);
 
-        // A caller decides between serial and the placement it would use, on that placement's
-        // cadence. A caller with a choice of placements consults the placement first.
-        if let Pools::Fixed(placement) = pools {
-            (plan.execution, plan.measure) =
-                self.run_entries.entry(key).or_default().choose(placement);
-            if plan.execution == RunExecution::Parallel {
-                plan.placement = placement;
+        // Confined calls use their own placement even when another one is cheaper.
+        let mut entry = self.run_entry(Key::new(caller, len, work, parallelism));
+        match pools {
+            Pools::Fixed(placement) => {
+                let (execution, measure) = entry.choose(placement);
+                return RunPlan::new(execution, placement, measure);
             }
-            return plan;
+            Pools::Single => return entry.choose_outside(Placement::Local, searching),
+            Pools::Either => {}
         }
 
-        // A placement seed or probe takes the call as a timed parallel run without arbitrating
-        // either execution cadence, so the probes never displace each other's boundary.
-        let mut entry = self.run_entries.entry(key).or_default();
+        // A placement seed or probe takes the call without advancing either run cadence.
         let preferred = entry.placement.preferred();
-        let serial_ns = entry.serial_ns.get();
         let rival_ns = entry.serial_rival_ns(preferred);
         let (placement, _) = entry.placement.choose(rival_ns);
         if placement == preferred {
-            (plan.execution, plan.measure) = entry.choose(preferred);
-            if plan.execution != RunExecution::Parallel {
-                return plan;
-            }
-        } else {
-            // Until serial is measured, a placement's first sample leaves its serial
-            // comparison due.
-            if serial_ns.is_none() && entry.placement.estimate(placement).is_none() {
-                entry.cadences[placement].saturate();
-            }
-            (plan.execution, plan.measure) = (RunExecution::Parallel, true);
+            return entry.choose_outside(preferred, searching);
         }
-        plan.placement = placement;
-        plan
+
+        // The first parallel sample leaves the serial comparison due.
+        if entry.serial_ns.get().is_none() && entry.placement.estimate(placement).is_none() {
+            entry.cadences[placement].saturate();
+        }
+        RunPlan::new(RunExecution::Parallel, placement, true)
     }
 
     /// Records a run that followed `plan`. A serial run records only its wall time.
@@ -317,14 +332,43 @@ impl Policy {
         if parallelism <= 1 {
             return;
         }
-        let key = Key::new(caller, len, work, parallelism);
-        let mut entry = self.run_entries.entry(key).or_default();
-        match plan.execution {
-            RunExecution::Serial => entry.serial_ns.record(nanos(sample.wall)),
-            RunExecution::Parallel => {
-                entry.placement.record(plan.placement, nanos(sample.wall));
-                entry.busy_ns[plan.placement].record(nanos(sample.busy));
+        let mut entry = self.run_entry(Key::new(caller, len, work, parallelism));
+        let wall = nanos(sample.wall);
+        let placement = plan.placement;
+        if plan.execution == RunExecution::Serial {
+            entry.serial_ns.record(wall);
+            return;
+        }
+
+        // Charge the worker time even when only a call with searchers can use the wall time.
+        entry.busy_ns[placement].record(nanos(sample.busy));
+
+        // A searcher can fall asleep before the job arrives. Keep a slow probe
+        // eligible for a second measurement when workers are looking for work.
+        let serial = entry.serial_rival_ns(placement);
+        let won = serial.is_some_and(|cost| wall < cost);
+        if plan.sample == Some(RunMeasurement::Searching)
+            || (plan.sample == Some(RunMeasurement::Probe { searching: true }) && won)
+        {
+            // A measured parallel win breaks the streak of losses to serial.
+            // Keep the delay set by the wake cost and all progress toward the next probe.
+            if won {
+                entry.cadences[placement].confirmations = 0;
             }
+            entry.searching[placement].record(wall, serial);
+            return;
+        }
+
+        // A wake spends its savings. An ordinary probe can earn the same follow-up
+        // only when both the measured and smoothed loss are below the cap.
+        entry.placement.record(placement, wall);
+        if plan.sample == Some(RunMeasurement::Wake)
+            || (matches!(plan.sample, Some(RunMeasurement::Probe { .. }))
+                && entry
+                    .challenger(placement)
+                    .is_some_and(|s| gap_shift(s, wall) < MAX_RESAMPLE_SHIFT))
+        {
+            entry.searching[placement].budget = Some(SearchBudget::Trial);
         }
     }
 
@@ -854,6 +898,13 @@ impl Drop for SpawnRecorder {
     }
 }
 
+/// Doublings due to the cost of the losing path alone.
+fn gap_shift(winner_ns: u64, loser_ns: u64) -> u32 {
+    (loser_ns / winner_ns.max(1))
+        .saturating_sub(1)
+        .min(u64::from(MAX_RESAMPLE_SHIFT)) as u32
+}
+
 /// Paces measurement and probing for one policy entry.
 ///
 /// Between boundaries the preferred path is measured every [`PREFERRED_SAMPLE_INTERVAL`] calls so
@@ -924,10 +975,7 @@ impl<P: Copy + PartialEq> Cadence<P> {
         loser_ns: u64,
         probe_allowed: bool,
     ) -> (P, bool) {
-        let slowdown = loser_ns / winner_ns.max(1);
-        let gap_shift = slowdown
-            .saturating_sub(1)
-            .min(u64::from(MAX_RESAMPLE_SHIFT)) as u32;
+        let gap_shift = gap_shift(winner_ns, loser_ns);
         let confirmed = self
             .boundary
             .is_some_and(|(path, shift)| path == preferred && gap_shift >= shift);
@@ -973,6 +1021,60 @@ struct RunEntry {
     /// Every caller on one cadence compares serial against the same placement, so each probe lands
     /// on a caller that can act on it.
     cadences: [Cadence<RunExecution>; 2],
+    /// Parallel runs that can start while workers are looking for work.
+    searching: [SearchCost; 2],
+}
+
+/// Cost of parallel work that starts while workers are already searching.
+#[derive(Clone, Copy, Debug, Default)]
+struct SearchCost {
+    wall: Estimate,
+    /// A serial probe on a ready pool must leave the quiet pool's parallel probe due.
+    cadence: Cadence<RunExecution>,
+    /// Without a budget, wait for an ordinary probe.
+    budget: Option<SearchBudget>,
+}
+
+/// Spending the last nanosecond of savings cannot authorize a new trial.
+#[derive(Clone, Copy, Debug)]
+enum SearchBudget {
+    Trial,
+    Active { saved_ns: u64, extra: u32 },
+}
+
+impl SearchBudget {
+    /// Reserve an extra measurement if one interval of wins could pay for the wake.
+    fn take_extra(&mut self, loss: u64, saving: u64) -> bool {
+        let Self::Active { saved_ns, extra } = self else {
+            return false;
+        };
+        if *extra == 0
+            || *saved_ns >= loss
+            || loss - *saved_ns > saving.saturating_mul(u64::from(PREFERRED_SAMPLE_INTERVAL))
+        {
+            return false;
+        }
+        *extra -= 1;
+        true
+    }
+}
+
+impl SearchCost {
+    fn record(&mut self, wall: u64, serial: Option<u64>) {
+        self.wall.record(wall);
+        self.budget = serial
+            .filter(|&s| self.wall.get().unwrap() < s && gap_shift(s, wall) < MAX_RESAMPLE_SHIFT)
+            .map(|s| {
+                let (saved_ns, extra) = match self.budget {
+                    Some(SearchBudget::Active { saved_ns, extra }) => (saved_ns, extra),
+                    _ => (0, PREFERRED_SAMPLE_INTERVAL),
+                };
+                SearchBudget::Active {
+                    saved_ns: saved_ns.saturating_add(s).saturating_sub(wall),
+                    extra,
+                }
+            });
+    }
 }
 
 impl RunEntry {
@@ -1017,13 +1119,117 @@ impl RunEntry {
             .then_some(serial_ns)
     }
 
+    /// Serial must win without the loss alone putting the placement at the probe cap.
+    fn challenger(&self, placement: Placement) -> Option<u64> {
+        let serial = self.serial_rival_ns(placement)?;
+        let parallel = self.placement.estimate(placement)?;
+        (gap_shift(serial, parallel) < MAX_RESAMPLE_SHIFT).then_some(serial)
+    }
+
+    fn choose_outside(
+        &mut self,
+        placement: Placement,
+        searching: impl FnOnce(Placement) -> bool,
+    ) -> RunPlan {
+        // A probe and a follow-up must see the same pool snapshot on this call.
+        let searching = LazyCell::new(|| searching(placement));
+        let active = &self.searching[placement];
+        if let Some(mut budget) = active.budget
+            && let Some(serial) = self.serial_rival_ns(placement)
+        {
+            let quiet = self.placement.estimate(placement).unwrap();
+            let may_wake = gap_shift(serial, quiet) < MAX_RESAMPLE_SHIFT;
+            let wake_loss = quiet - serial;
+            let (paid, follow_up) = match budget {
+                SearchBudget::Trial => (false, *searching),
+                SearchBudget::Active { saved_ns, .. } => {
+                    (may_wake && saved_ns > 0 && saved_ns >= wake_loss, false)
+                }
+            };
+
+            // These comparisons can have opposite winners. Alternating visits must
+            // advance both comparisons even when every boundary falls on a ready call.
+            if let Some(wall) = active.wall.get()
+                && wall < serial
+                && (*searching || paid)
+            {
+                let busy = self.busy_ns[placement].get().unwrap();
+                let (execution, measure) = Self::choose_at(
+                    self.serial_ns,
+                    &mut self.searching[placement].cadence,
+                    Some((wall, busy)),
+                );
+                if execution == RunExecution::Serial {
+                    return RunPlan::new(execution, placement, measure);
+                }
+
+                // Claim each opportunity under the entry lock. Even a failed or
+                // delayed extra sample spends its slot.
+                let sample = if !*searching {
+                    Some(RunMeasurement::Wake)
+                } else if follow_up
+                    || measure
+                    || (may_wake && budget.take_extra(wake_loss, serial - wall))
+                {
+                    Some(RunMeasurement::Searching)
+                } else {
+                    None
+                };
+                self.searching[placement].budget = (*searching && !follow_up).then_some(budget);
+                return RunPlan {
+                    execution,
+                    placement,
+                    sample,
+                };
+            }
+
+            // Workers may be ready only on calls due to measure serial. Take the
+            // pending trial now and leave that measurement for the next ordinary call.
+            if follow_up {
+                self.searching[placement].budget = None;
+                return RunPlan {
+                    execution: RunExecution::Parallel,
+                    placement,
+                    sample: Some(RunMeasurement::Searching),
+                };
+            }
+        }
+
+        // Only an ordinary comparison can spend its scheduled probe.
+        let (execution, measure) = self.choose(placement);
+        let mut plan = RunPlan::new(execution, placement, measure);
+        if measure
+            && execution == RunExecution::Parallel
+            && self.cadences[placement].since_probe == 0
+            && self.challenger(placement).is_some()
+        {
+            self.searching[placement].budget = None;
+            plan.sample = Some(RunMeasurement::Probe {
+                searching: *searching,
+            });
+        }
+        plan
+    }
+
     /// Returns the path to run, serial or `placement`, and whether the caller should time it and
     /// record it with [`Policy::record_run`]. The decision is made on that placement's cadence.
     fn choose(&mut self, placement: Placement) -> (RunExecution, bool) {
-        let serial_ns = self.serial_ns;
         let estimates = self.estimates(placement);
-        let cadence = &mut self.cadences[placement];
+        let choice = Self::choose_at(self.serial_ns, &mut self.cadences[placement], estimates);
 
+        // A new ordinary measurement expires the savings. The next caller
+        // with searchers can measure again before paying for another wake.
+        if choice.1 && self.searching[placement].budget.is_some() {
+            self.searching[placement].budget = Some(SearchBudget::Trial);
+        }
+        choice
+    }
+
+    fn choose_at(
+        serial_ns: Estimate,
+        cadence: &mut Cadence<RunExecution>,
+        estimates: Option<(u64, u64)>,
+    ) -> (RunExecution, bool) {
         // Seed this placement's estimate with its first call. Until serial is measured, saturating
         // the placement's cadence keeps it due for an immediate boundary. Its next call then offers
         // the serial seed as soon as the parallel estimates land (when the busy time allows).
@@ -1076,6 +1282,20 @@ impl RunEntry {
     }
 }
 
+/// Where to record the cost of a successful run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RunMeasurement {
+    Ordinary,
+    /// The caller spent measured savings to wake idle workers.
+    Wake,
+    /// A parallel probe scheduled by the ordinary cadence.
+    Probe {
+        searching: bool,
+    },
+    /// An outside call that found workers looking for work.
+    Searching,
+}
+
 /// The decisions for one run and whether the caller should time it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct RunPlan {
@@ -1083,8 +1303,22 @@ pub(super) struct RunPlan {
     pub(super) execution: RunExecution,
     /// The placement a parallel run uses. A serial run always carries [`Placement::Wide`].
     pub(super) placement: Placement,
-    /// Whether the run is timed and recorded with [`Policy::record_run`].
-    pub(super) measure: bool,
+    /// Which cost to record on success, or `None` for an untimed call.
+    pub(super) sample: Option<RunMeasurement>,
+}
+
+impl RunPlan {
+    fn new(execution: RunExecution, placement: Placement, measure: bool) -> Self {
+        Self {
+            execution,
+            placement: if execution == RunExecution::Serial {
+                Placement::Wide
+            } else {
+                placement
+            },
+            sample: measure.then_some(RunMeasurement::Ordinary),
+        }
+    }
 }
 
 /// The timing of a measured run.
@@ -1535,8 +1769,8 @@ const fn len_bucket(len: usize) -> u8 {
 mod tests {
     use super::{
         Cadence, Choice, MAX_RESAMPLE_SHIFT, PREFERRED_SAMPLE_INTERVAL, Placement, Policy, Pools,
-        RESAMPLE_INTERVAL, RunEntry, RunExecution, RunPlan, RunSample, SPAWN_INLINE_BUDGET_NS,
-        SpawnEntry, SpawnExecution, SpawnPlan, Spawner, nanos,
+        RESAMPLE_INTERVAL, RunEntry, RunExecution, RunMeasurement, RunPlan, RunSample,
+        SPAWN_INLINE_BUDGET_NS, SpawnEntry, SpawnExecution, SpawnPlan, Spawner, nanos,
     };
     use commonware_utils::Widen;
     use std::{cell::Cell, panic::Location, time::Duration};
@@ -1749,7 +1983,7 @@ mod tests {
         let plan = |execution| RunPlan {
             execution,
             placement: Placement::Wide,
-            measure: true,
+            sample: Some(RunMeasurement::Ordinary),
         };
         let record = |execution, wall: u64, busy: u64| {
             let sample = RunSample {
@@ -2107,8 +2341,15 @@ mod tests {
         let us = Duration::from_micros;
         let interval = RESAMPLE_INTERVAL << MAX_RESAMPLE_SHIFT;
         let run = |serial: Duration, parallel: Duration, busy: Duration| {
-            let plan = policy.choose_run(location, 10, 10, PARALLELISM, confined(Placement::Wide));
-            if plan.measure {
+            let plan = policy.choose_run(
+                location,
+                10,
+                10,
+                PARALLELISM,
+                confined(Placement::Wide),
+                |_| false,
+            );
+            if plan.sample.is_some() {
                 let sample = match plan.execution {
                     RunExecution::Serial => RunSample {
                         wall: serial,
@@ -2902,9 +3143,9 @@ mod tests {
         let plan = |placement| RunPlan {
             execution: RunExecution::Parallel,
             placement,
-            measure: true,
+            sample: Some(RunMeasurement::Ordinary),
         };
-        let call = || policy.choose_run(location, 10, 10, PARALLELISM, EITHER);
+        let call = || policy.choose_run(location, 10, 10, PARALLELISM, EITHER, |_| false);
         let record = |plan, millis| {
             policy.record_perfect_run(
                 location,
@@ -2939,8 +3180,8 @@ mod tests {
         pools: Pools,
         wall: impl Fn(RunExecution, Placement) -> Duration,
     ) -> (RunExecution, Placement) {
-        let plan = policy.choose_run(location, 10, 10, PARALLELISM, pools);
-        if plan.measure {
+        let plan = policy.choose_run(location, 10, 10, PARALLELISM, pools, |_| false);
+        if plan.sample.is_some() {
             policy.record_perfect_run(
                 location,
                 10,
@@ -3087,7 +3328,7 @@ mod tests {
             let plan = RunPlan {
                 execution,
                 placement,
-                measure: true,
+                sample: Some(RunMeasurement::Ordinary),
             };
             policy.record_perfect_run(
                 location,
@@ -3148,7 +3389,7 @@ mod tests {
             // Run with serial fastest, Local next, and Wide slowest, recording every run, timed or
             // not.
             for _ in 0..(RESAMPLE_INTERVAL * 4) {
-                let plan = policy.choose_run(location, 10, 10, parallelism, pools);
+                let plan = policy.choose_run(location, 10, 10, parallelism, pools, |_| false);
                 let wall = match (plan.execution, plan.placement) {
                     (RunExecution::Serial, _) => Duration::from_micros(15),
                     (RunExecution::Parallel, Placement::Local) => Duration::from_micros(200),
@@ -3182,13 +3423,13 @@ mod tests {
 
         // Expensive Local runs keep the busy time over the budget.
         for _ in 0..4 * RESAMPLE_INTERVAL {
-            let plan = policy.choose_run(location, 10, 10, PARALLELISM, pools);
+            let plan = policy.choose_run(location, 10, 10, PARALLELISM, pools, |_| false);
             assert_eq!(
                 plan.execution,
                 RunExecution::Parallel,
                 "serial must not run while the busy time exceeds the budget"
             );
-            if plan.measure {
+            if plan.sample.is_some() {
                 policy.record_perfect_run(
                     location,
                     10,
@@ -3204,8 +3445,8 @@ mod tests {
         // gets sampled.
         let mut serial_runs = 0;
         for _ in 0..4 * RESAMPLE_INTERVAL {
-            let plan = policy.choose_run(location, 10, 10, PARALLELISM, pools);
-            if plan.measure {
+            let plan = policy.choose_run(location, 10, 10, PARALLELISM, pools, |_| false);
+            if plan.sample.is_some() {
                 let wall = match plan.execution {
                     RunExecution::Serial => Duration::from_micros(150),
                     RunExecution::Parallel => Duration::from_micros(200),
@@ -3231,7 +3472,7 @@ mod tests {
             let plan = RunPlan {
                 execution,
                 placement,
-                measure: true,
+                sample: Some(RunMeasurement::Ordinary),
             };
             policy.record_perfect_run(
                 location,
@@ -3577,6 +3818,522 @@ mod tests {
         }
     }
 
+    // Seed an idle pool where serial beats a parallel call that must wake workers.
+    fn probe_against_serial(
+        policy: &Policy,
+        caller: &'static Location<'static>,
+        pools: Pools,
+        searching: bool,
+    ) -> RunPlan {
+        let placement = if pools == Pools::Single {
+            Placement::Local
+        } else {
+            Placement::Wide
+        };
+        record_samples(
+            policy,
+            caller,
+            &[
+                (RunExecution::Parallel, placement, 38),
+                (RunExecution::Parallel, other(placement), 500),
+                (RunExecution::Serial, Placement::Wide, 25),
+            ],
+        );
+
+        // Advance to the placement's first parallel probe.
+        for _ in 1..RESAMPLE_INTERVAL {
+            let (execution, _) = run_call(policy, caller, pools, walls(placement, 25, 38, 500));
+            assert_eq!(execution, RunExecution::Serial);
+        }
+        let probe = policy.choose_run(caller, 10, 10, PARALLELISM, pools, |selected| {
+            assert_eq!(selected, placement);
+            searching
+        });
+        assert_eq!(probe.execution, RunExecution::Parallel);
+        assert_eq!(probe.placement, placement);
+        assert_eq!(probe.sample, Some(RunMeasurement::Probe { searching }));
+        probe
+    }
+
+    #[test]
+    fn ready_calls_cannot_postpone_quiet_probes() {
+        for ready_first in [false, true] {
+            let policy = Policy::default();
+            let caller = Location::caller();
+            let choose =
+                |ready| policy.choose_run(caller, 10, 10, PARALLELISM, Pools::Single, |_| ready);
+            let finish = |plan: RunPlan, micros| {
+                if plan.sample.is_some() {
+                    policy.record_perfect_run(
+                        caller,
+                        10,
+                        10,
+                        PARALLELISM,
+                        plan,
+                        Duration::from_micros(micros),
+                    );
+                }
+            };
+
+            // One slow wake puts the quiet pool at the cap. Ready workers still win.
+            let probe = probe_against_serial(&policy, caller, Pools::Single, true);
+            finish(probe, 11);
+            let wake = choose(false);
+            assert_eq!(wake.sample, Some(RunMeasurement::Wake));
+            finish(wake, 630);
+            let ready = choose(true);
+            assert_eq!(ready.sample, Some(RunMeasurement::Searching));
+            finish(ready, 11);
+
+            // The quiet cost falls below serial. Every other visit has ready workers.
+            //
+            //    quiet   serial   -> ... -> probe parallel
+            //    ready   parallel -> ... -> probe serial
+            let cap = RESAMPLE_INTERVAL << MAX_RESAMPLE_SHIFT;
+            let mut retried = false;
+            let mut recovered = 0;
+            for i in 0..4 * cap {
+                for searching in [ready_first, !ready_first] {
+                    let plan = choose(searching);
+                    if plan.execution == RunExecution::Serial {
+                        finish(plan, 25);
+                    } else if searching {
+                        finish(plan, 11);
+                    } else {
+                        retried |= i < cap && plan.sample.is_some();
+                        recovered += u32::from(i >= 3 * cap);
+                        finish(plan, 15);
+                    }
+                }
+            }
+
+            // The first retry must arrive by the cap and later calls must adapt.
+            assert!(
+                retried,
+                "no quiet parallel probe within the capped interval"
+            );
+            assert!(recovered > cap / 2, "quiet calls still prefer serial");
+        }
+    }
+
+    #[test]
+    fn measured_parallel_win_breaks_the_serial_streak() {
+        for active in [24, 11, 38] {
+            let policy = Policy::default();
+            let caller = Location::caller();
+            let quiet = || {
+                run_call(
+                    &policy,
+                    caller,
+                    Pools::Single,
+                    walls(Placement::Local, 25, 38, 500),
+                )
+                .0
+            };
+
+            // Repeated losses lengthen the wait for a quiet parallel probe.
+            let probe = probe_against_serial(&policy, caller, Pools::Single, false);
+            let finish = |plan, us| {
+                policy.record_perfect_run(
+                    caller,
+                    10,
+                    10,
+                    PARALLELISM,
+                    plan,
+                    Duration::from_micros(us),
+                )
+            };
+            finish(probe, 38);
+            for _ in 1..RESAMPLE_INTERVAL {
+                assert_eq!(quiet(), RunExecution::Serial);
+            }
+            assert_eq!(quiet(), RunExecution::Parallel);
+
+            // Both 11 and 24 us beat serial. Only 11 us covers the 13 us wake loss.
+            let ready = policy.choose_run(caller, 10, 10, PARALLELISM, Pools::Single, |_| true);
+            assert_eq!(ready.sample, Some(RunMeasurement::Searching));
+            finish(ready, active);
+            assert_eq!(quiet() == RunExecution::Parallel, active == 11);
+
+            // If workers go back to sleep, the next ordinary probe can restart a burst.
+            let retries = (0..RESAMPLE_INTERVAL)
+                .filter(|_| quiet() == RunExecution::Parallel)
+                .count();
+            assert_eq!(
+                retries,
+                usize::from(active < 25),
+                "ready call took {active} us"
+            );
+        }
+    }
+
+    #[test]
+    fn small_savings_keep_the_normal_sampling_interval() {
+        let policy = Policy::default();
+        let caller = Location::caller();
+        let choose =
+            |ready| policy.choose_run(caller, 10, 10, PARALLELISM, Pools::Single, |_| ready);
+        let finish = |plan, nanos| {
+            policy.record_perfect_run(
+                caller,
+                10,
+                10,
+                PARALLELISM,
+                plan,
+                Duration::from_nanos(nanos),
+            );
+        };
+
+        // Saving 100 ns per call cannot pay the 13 us wake cost in one interval.
+        let probe = probe_against_serial(&policy, caller, Pools::Single, true);
+        finish(probe, 24_900);
+        for visit in 1..RESAMPLE_INTERVAL {
+            let plan = choose(true);
+            assert_eq!(plan.execution, RunExecution::Parallel);
+            assert_eq!(
+                plan.sample,
+                visit
+                    .is_multiple_of(PREFERRED_SAMPLE_INTERVAL)
+                    .then_some(RunMeasurement::Searching)
+            );
+            if plan.sample.is_some() {
+                finish(plan, 24_900);
+            }
+        }
+
+        // Ready calls must still probe serial and notice a slower parallel run.
+        let serial = choose(true);
+        assert_eq!(serial.execution, RunExecution::Serial);
+        assert_eq!(serial.sample, Some(RunMeasurement::Ordinary));
+        finish(serial, 25_000);
+        for _ in 1..PREFERRED_SAMPLE_INTERVAL {
+            assert_eq!(choose(true).sample, None);
+        }
+        let delayed = choose(true);
+        assert_eq!(delayed.sample, Some(RunMeasurement::Searching));
+        finish(delayed, 40_000);
+        assert_eq!(choose(true).execution, RunExecution::Serial);
+        assert_eq!(choose(false).execution, RunExecution::Serial);
+    }
+
+    #[test]
+    fn ready_measurements_are_bounded_when_savings_stall() {
+        for (first, next) in [(24_999, 25_001), (12_001, 25_000)] {
+            let policy = Policy::default();
+            let caller = Location::caller();
+            let choose =
+                |ready| policy.choose_run(caller, 10, 10, PARALLELISM, Pools::Single, |_| ready);
+            let finish = |plan, nanos| {
+                policy.record_perfect_run(
+                    caller,
+                    10,
+                    10,
+                    PARALLELISM,
+                    plan,
+                    Duration::from_nanos(nanos),
+                );
+            };
+
+            // Against 25,000 ns serial, the first case spends its last nanosecond.
+            // The second stays one nanosecond short of paying for a wake.
+            let probe = probe_against_serial(&policy, caller, Pools::Single, true);
+            finish(probe, first);
+
+            // The rounded estimate still favors ready workers. Extra samples must
+            // stop even if every measured call ties or loses by a nanosecond.
+            let mut timed = 0;
+            let mut serial = 0;
+            let calls = 4 * RESAMPLE_INTERVAL;
+            for _ in 0..calls {
+                let plan = choose(true);
+                if plan.sample.is_some() {
+                    timed += 1;
+                    if plan.execution == RunExecution::Serial {
+                        serial += 1;
+                        finish(plan, 25_000);
+                    } else {
+                        finish(plan, next);
+                    }
+                }
+            }
+            let scheduled = calls / PREFERRED_SAMPLE_INTERVAL;
+            assert!(
+                timed <= scheduled + PREFERRED_SAMPLE_INTERVAL,
+                "timed {timed} calls"
+            );
+            assert!(serial > 0 && serial < scheduled);
+            assert_eq!(choose(false).execution, RunExecution::Serial);
+
+            // A later scheduled win pays for one wake even after extra sampling stops.
+            for _ in 1..PREFERRED_SAMPLE_INTERVAL {
+                assert_eq!(choose(true).sample, None);
+            }
+            let ready = choose(true);
+            assert_eq!(ready.sample, Some(RunMeasurement::Searching));
+            finish(ready, 11_000);
+            assert_eq!(choose(false).sample, Some(RunMeasurement::Wake));
+            assert_eq!(choose(false).execution, RunExecution::Serial);
+        }
+    }
+
+    #[test]
+    fn a_wake_must_fit_measured_savings() {
+        let policy = Policy::default();
+        let caller = Location::caller();
+        let choose =
+            |searching| policy.choose_run(caller, 10, 10, PARALLELISM, EITHER, |_| searching);
+        let finish = |plan, micros| {
+            policy.record_perfect_run(
+                caller,
+                10,
+                10,
+                PARALLELISM,
+                plan,
+                Duration::from_micros(micros),
+            )
+        };
+
+        // Quiet costs 38 us against 25 us serial. The first 10 us saved fall short.
+        let probe = probe_against_serial(&policy, caller, EITHER, true);
+        finish(probe, 15);
+        assert_eq!(choose(false).execution, RunExecution::Serial);
+
+        // Neither an in-flight measurement nor an error contributes any savings.
+        let lost = choose(true);
+        assert_eq!(lost.sample, Some(RunMeasurement::Searching));
+        assert_eq!(choose(false).execution, RunExecution::Serial);
+        let second = choose(true);
+        assert_eq!(second.sample, Some(RunMeasurement::Searching));
+        assert_eq!(choose(false).execution, RunExecution::Serial);
+
+        // The next successful run saves the remaining 3 us. Only one caller can use them.
+        finish(second, 22);
+        let wake = choose(false);
+        assert_eq!(wake.execution, RunExecution::Parallel);
+        assert!(wake.sample.is_some());
+        assert_eq!(choose(false).execution, RunExecution::Serial);
+    }
+
+    #[test]
+    fn a_measured_win_can_wake_the_pool_once() {
+        for pools in [Pools::Single, EITHER] {
+            for result in [None, Some(11), Some(27)] {
+                let policy = Policy::default();
+                let caller = Location::caller();
+                let choose = |searching| {
+                    policy.choose_run(caller, 10, 10, PARALLELISM, pools, |_| searching)
+                };
+                let finish = |plan, micros| {
+                    policy.record_perfect_run(
+                        caller,
+                        10,
+                        10,
+                        PARALLELISM,
+                        plan,
+                        Duration::from_micros(micros),
+                    );
+                };
+
+                // The pool goes quiet after a successful run with workers already awake.
+                let probe = probe_against_serial(&policy, caller, pools, true);
+                finish(probe, 11);
+                let wake = choose(false);
+                assert_eq!(wake.execution, RunExecution::Parallel);
+                assert_eq!(wake.placement, probe.placement);
+                assert_eq!(wake.sample, Some(RunMeasurement::Wake));
+
+                // An in-flight wake or one that returns an error grants no second attempt.
+                assert_eq!(choose(false).execution, RunExecution::Serial);
+                assert_eq!(choose(true).execution, RunExecution::Serial);
+                let Some(micros) = result else { continue };
+                finish(wake, 38);
+
+                // A fresh win can pay for another wake. A loss must not spend the old
+                // saving twice, even when smoothing keeps the estimate below 25 us.
+                assert_eq!(choose(false).execution, RunExecution::Serial);
+                let active = choose(true);
+                assert_eq!(active.sample, Some(RunMeasurement::Searching));
+                finish(active, micros);
+                assert_eq!(
+                    choose(false).execution == RunExecution::Parallel,
+                    micros < 25
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_probe_with_searchers_cannot_set_the_idle_price() {
+        for elapsed in [11, 38] {
+            // The pool has a searcher at the regular probe and goes quiet before the next call.
+            let policy = Policy::default();
+            let caller = Location::caller();
+            let probe = probe_against_serial(&policy, caller, EITHER, true);
+            policy.record_perfect_run(
+                caller,
+                10,
+                10,
+                PARALLELISM,
+                probe,
+                Duration::from_micros(elapsed),
+            );
+
+            // A fast probe authorizes one timed wake without repricing the idle pool.
+            let choose =
+                |searching| policy.choose_run(caller, 10, 10, PARALLELISM, EITHER, |_| searching);
+            let first = choose(false);
+            assert_eq!(
+                first.sample,
+                (elapsed == 11).then_some(RunMeasurement::Wake)
+            );
+            assert_eq!(choose(false).execution, RunExecution::Serial);
+
+            // A slow probe instead lets the next caller with searchers measure once.
+            let active = choose(true);
+            assert_eq!(
+                active.sample,
+                (elapsed == 38).then_some(RunMeasurement::Searching)
+            );
+        }
+    }
+
+    #[test]
+    fn ready_trial_preserves_due_serial_sample() {
+        for visit in [PREFERRED_SAMPLE_INTERVAL, PREFERRED_SAMPLE_INTERVAL - 1] {
+            let policy = Policy::default();
+            let caller = Location::caller();
+            let choose =
+                |ready| policy.choose_run(caller, 10, 10, PARALLELISM, Pools::Single, |_| ready);
+            let finish = |plan, micros| {
+                policy.record_perfect_run(
+                    caller,
+                    10,
+                    10,
+                    PARALLELISM,
+                    plan,
+                    Duration::from_micros(micros),
+                );
+            };
+
+            // The pool first becomes ready just before or on the serial measurement.
+            let probe = probe_against_serial(&policy, caller, Pools::Single, false);
+            finish(probe, 38);
+            for _ in 1..visit {
+                assert_eq!(choose(false).sample, None);
+            }
+            let trial = choose(true);
+            assert_eq!(trial.execution, RunExecution::Parallel);
+            assert_eq!(trial.sample, Some(RunMeasurement::Searching));
+
+            // The trial is still in flight. Other calls keep the ordinary cadence.
+            for _ in visit..PREFERRED_SAMPLE_INTERVAL {
+                assert_eq!(choose(true).sample, None);
+            }
+            let serial = choose(true);
+            assert_eq!(serial.execution, RunExecution::Serial);
+            assert_eq!(serial.sample, Some(RunMeasurement::Ordinary));
+            finish(serial, 25);
+
+            // A successful trial makes the next ready call eligible for parallel work.
+            finish(trial, 11);
+            assert_eq!(choose(true).execution, RunExecution::Parallel);
+        }
+    }
+
+    #[test]
+    fn sample_searching_workers_after_a_slow_probe() {
+        for pools in [Pools::Single, EITHER] {
+            let policy = Policy::default();
+            let caller = Location::caller();
+            let choose =
+                |searching| policy.choose_run(caller, 10, 10, PARALLELISM, pools, |_| searching);
+            let finish = |plan, micros| {
+                policy.record_perfect_run(
+                    caller,
+                    10,
+                    10,
+                    PARALLELISM,
+                    plan,
+                    Duration::from_micros(micros),
+                );
+            };
+
+            // Another operation can leave workers searching between visits.
+            let probe = probe_against_serial(&policy, caller, pools, false);
+            finish(probe, 38);
+            assert_eq!(choose(false).execution, RunExecution::Serial);
+            let active = choose(true);
+            assert_eq!(active.execution, RunExecution::Parallel);
+            assert_eq!(active.placement, probe.placement);
+            assert_eq!(active.sample, Some(RunMeasurement::Searching));
+
+            // A concurrent caller cannot spend the same opportunity.
+            assert_eq!(choose(true).execution, RunExecution::Serial);
+            finish(active, 11);
+            assert_eq!(choose(true).execution, RunExecution::Parallel);
+
+            // Only the two serial decisions advanced the ordinary cadence.
+            // Confined calls continue from the same counter.
+            for visit in 3..=PREFERRED_SAMPLE_INTERVAL {
+                let fixed = policy.choose_run(
+                    caller,
+                    10,
+                    10,
+                    PARALLELISM,
+                    confined(probe.placement),
+                    |_| unreachable!(),
+                );
+                assert_eq!(fixed.execution, RunExecution::Serial);
+                if visit == PREFERRED_SAMPLE_INTERVAL {
+                    assert_eq!(fixed.sample, Some(RunMeasurement::Ordinary));
+                    finish(fixed, 25);
+                } else {
+                    assert_eq!(fixed.sample, None);
+                }
+            }
+
+            // The next caller with searchers must replace the missed sample.
+            assert_eq!(choose(false).execution, RunExecution::Serial);
+            assert_eq!(choose(true).sample, Some(RunMeasurement::Searching));
+            assert_eq!(choose(true).execution, RunExecution::Serial);
+        }
+    }
+
+    #[test]
+    fn searching_workers_need_a_successful_uncapped_probe() {
+        for elapsed in [
+            None,
+            Some(25 * (u64::from(MAX_RESAMPLE_SHIFT) + 1)),
+            Some(38),
+        ] {
+            let policy = Policy::default();
+            let caller = Location::caller();
+            let probe = probe_against_serial(&policy, caller, EITHER, false);
+
+            // An error records nothing. A single large loss can reach the cap even when
+            // the smoothed estimate stays well below it.
+            if let Some(micros) = elapsed {
+                policy.record_perfect_run(
+                    caller,
+                    10,
+                    10,
+                    PARALLELISM,
+                    probe,
+                    Duration::from_micros(micros),
+                );
+            }
+
+            // A failed follow-up cannot unlock another one or reprice ordinary traffic.
+            let choose = || policy.choose_run(caller, 10, 10, PARALLELISM, EITHER, |_| true);
+            let next = choose();
+            assert_eq!(
+                next.sample == Some(RunMeasurement::Searching),
+                elapsed == Some(38)
+            );
+            assert_eq!(choose().execution, RunExecution::Serial);
+        }
+    }
+
     /// Serial is ten times faster than the preferred placement, and the other placement is only
     /// half again slower than that. Both placements lose to serial by more than the capped margin,
     /// so a caller with a choice probes each of them once per capped interval at most, however
@@ -3744,13 +4501,13 @@ mod tests {
         let local = confined(Placement::Local);
 
         // The worker's first run seeds Local, not Wide.
-        let plan = policy.choose_run(location, 10, 10, PARALLELISM, local);
+        let plan = policy.choose_run(location, 10, 10, PARALLELISM, local, |_| false);
         assert_eq!(
             plan,
             RunPlan {
                 execution: RunExecution::Parallel,
                 placement: Placement::Local,
-                measure: true,
+                sample: Some(RunMeasurement::Ordinary),
             }
         );
         policy.record_perfect_run(
@@ -3814,8 +4571,8 @@ mod tests {
             policy
         };
         let decide = |policy: &Policy, pools: Pools| {
-            let plan = policy.choose_run(location, 10, 10, PARALLELISM, pools);
-            if plan.measure {
+            let plan = policy.choose_run(location, 10, 10, PARALLELISM, pools, |_| false);
+            if plan.sample.is_some() {
                 let elapsed = wall(plan.execution, plan.placement);
                 policy.record_perfect_run(location, 10, 10, PARALLELISM, plan, elapsed);
             }
@@ -3898,7 +4655,7 @@ mod tests {
             let plan = RunPlan {
                 execution,
                 placement,
-                measure: true,
+                sample: Some(RunMeasurement::Ordinary),
             };
             policy.record_perfect_run(
                 location,
@@ -3962,7 +4719,7 @@ mod tests {
                 let plan = RunPlan {
                     execution: RunExecution::Parallel,
                     placement,
-                    measure: true,
+                    sample: Some(RunMeasurement::Ordinary),
                 };
                 policy.record_perfect_run(
                     location,

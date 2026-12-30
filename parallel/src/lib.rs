@@ -76,7 +76,7 @@
 
 commonware_macros::stability_scope!(BETA {
     use cfg_if::cfg_if;
-    use core::{cmp::Ordering, convert::Infallible, fmt, iter, num::NonZeroUsize, ops::Range};
+    use core::{cmp::Ordering, convert::Infallible, fmt, num::NonZeroUsize, ops::Range};
 
     cfg_if! {
         if #[cfg(any(feature = "std", test))] {
@@ -123,30 +123,32 @@ commonware_macros::stability_scope!(BETA {
     #[derive(Debug)]
     pub struct Batches<'scope, S: Strategy> {
         strategy: &'scope S,
-        ranges: Vec<Range<usize>>,
+        len: usize,
+        count: usize,
     }
 
     impl<'scope, S: Strategy> Batches<'scope, S> {
         /// Returns the single batch `0..len`, executed on the calling thread.
-        fn whole(strategy: &'scope S, len: usize) -> Self {
-            Self {
-                strategy,
-                ranges: iter::once(0..len).collect(),
-            }
+        const fn whole(strategy: &'scope S, len: usize) -> Self {
+            Self { strategy, len, count: 1 }
         }
 
         /// Splits `0..len` into `count` ordered batches whose lengths differ by at most one.
         #[cfg(any(feature = "std", test))]
-        fn balanced(strategy: &'scope S, len: usize, count: usize) -> Self {
-            let per_batch = len / count;
-            let extra = len % count;
-            let ranges = (0..count)
+        const fn balanced(strategy: &'scope S, len: usize, count: usize) -> Self {
+            Self { strategy, len, count }
+        }
+
+        // Whole-input callers can return without allocating a range list.
+        fn ranges(&self) -> Vec<Range<usize>> {
+            let per_batch = self.len / self.count;
+            let extra = self.len % self.count;
+            (0..self.count)
                 .map(|batch| {
                     let start = batch * per_batch + batch.min(extra);
                     start..start + per_batch + usize::from(batch < extra)
                 })
-                .collect();
-            Self { strategy, ranges }
+                .collect()
         }
 
         /// Returns whether the strategy supplied the whole input as one batch, which executes on
@@ -154,7 +156,7 @@ commonware_macros::stability_scope!(BETA {
         ///
         /// Such a run can process the input directly rather than preparing its single batch.
         pub const fn is_whole(&self) -> bool {
-            self.ranges.len() == 1
+            self.count == 1
         }
 
         /// Prepare and map batches, collecting results in batch order.
@@ -169,9 +171,9 @@ commonware_macros::stability_scope!(BETA {
             R: Send,
         {
             if self.is_whole() {
-                prepare(self.ranges).into_iter().map(map_op).collect()
+                prepare(self.ranges()).into_iter().map(map_op).collect()
             } else {
-                self.strategy.map_collect_vec(prepare(self.ranges), map_op)
+                self.strategy.map_collect_vec(prepare(self.ranges()), map_op)
             }
         }
 
@@ -192,9 +194,9 @@ commonware_macros::stability_scope!(BETA {
             E: Send,
         {
             if self.is_whole() {
-                prepare(self.ranges).into_iter().map(map_op).collect()
+                prepare(self.ranges()).into_iter().map(map_op).collect()
             } else {
-                self.strategy.try_map_collect_vec(prepare(self.ranges), map_op)
+                self.strategy.try_map_collect_vec(prepare(self.ranges()), map_op)
             }
         }
     }
@@ -1788,11 +1790,14 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                 (None, Body::Placed) if self.groups.groups().len() > 1 => {
                     policy::Pools::Either
                 }
-                (None, Body::Group | Body::Placed) => {
+                (None, Body::Placed) => policy::Pools::Single,
+                (None, Body::Group) => {
                     policy::Pools::Fixed(policy::Placement::Local)
                 }
             };
-            let plan = policy.choose_run(caller, len, work, self.parallelism, pools);
+            let plan = policy.choose_run(caller, len, work, self.parallelism, pools, |placement| {
+                self.groups.pool().workers_ready(placement == policy::Placement::Wide)
+            });
 
             // Resolve where the body runs, holding a lease on the groups it uses until the body
             // returns.
@@ -1827,12 +1832,12 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
 
             // A measured parallel run also meters its busy time. A serial run's busy time is its
             // wall time.
-            let start = plan.measure.then(Instant::now);
+            let start = plan.sample.map(|_| Instant::now());
             let (result, busy) = {
                 // The guard requests the caller's original mask when the body returns or unwinds.
                 let _nudge = nudge;
                 match plan.execution {
-                    policy::RunExecution::Parallel if plan.measure => {
+                    policy::RunExecution::Parallel if plan.sample.is_some() => {
                         let (result, busy) =
                             rayon::measure_with(self.clock.clone(), || run(plan.execution, placement));
                         (result, Some(busy))
@@ -5431,7 +5436,7 @@ mod test {
             crate::policy::RunPlan {
                 execution: crate::policy::RunExecution::Parallel,
                 placement: crate::policy::Placement::Local,
-                measure: true,
+                sample: Some(crate::policy::RunMeasurement::Ordinary),
             },
             crate::policy::RunSample {
                 wall: std::time::Duration::from_micros(100),

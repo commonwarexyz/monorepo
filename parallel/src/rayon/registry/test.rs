@@ -30,6 +30,45 @@ fn pool(threads: usize, width: usize) -> ThreadPool {
         .unwrap()
 }
 
+#[test]
+fn local_readiness_excludes_only_the_narrow_group() {
+    // Hold the workers at startup while the test controls the search counters.
+    let release = Arc::new(Barrier::new(6));
+    let gate = release.clone();
+    let pool = ThreadPoolBuilder::new(NZUsize!(5))
+        .group_width(2)
+        .start_handler(move |_| {
+            gate.wait();
+        })
+        .build()
+        .unwrap();
+    let groups = &pool.registry().groups;
+
+    // Local can run on either full group. Wide also reaches the last worker.
+    //
+    //   group     0      1      2
+    //   workers  0 1    2 3     4
+    //   Local    yes    yes     -
+    //   Wide     yes    yes    yes
+    let _first = groups[0].sleep.start_looking(0);
+    let one = pool.workers_ready(false);
+    let _second = groups[1].sleep.start_looking(0);
+    let local = pool.workers_ready(false);
+    let wide = pool.workers_ready(true);
+    let _last = groups[2].sleep.start_looking(0);
+    let all = pool.workers_ready(true);
+
+    // Return the counters before releasing the real workers.
+    for group in groups {
+        group.sleep.work_found();
+    }
+    release.wait();
+    assert!(!one);
+    assert!(local);
+    assert!(!wide);
+    assert!(all);
+}
+
 /// Runs `scenario` on its own thread and fails if it does not finish in time, so a scenario
 /// that deadlocks fails the test rather than hanging it.
 fn within<R: Send + 'static>(scenario: impl FnOnce() -> R + Send + 'static) -> R {

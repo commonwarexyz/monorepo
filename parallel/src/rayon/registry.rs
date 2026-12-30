@@ -547,6 +547,18 @@ impl Registry {
             .notify_worker_latch_is_set(target_worker_index % self.group_width);
     }
 
+    pub(super) fn workers_ready(&self, wide: bool) -> bool {
+        // Local leases can choose any full group. Only Wide reaches a narrower last group.
+        let eligible = if wide {
+            self.groups.len()
+        } else {
+            self.num_threads() / self.group_width
+        };
+        self.groups[..eligible]
+            .iter()
+            .all(|group| group.sleep.workers_ready())
+    }
+
     /// The number of workers of `group` registered as asleep, for tests that wait for a quiet
     /// pool.
     #[cfg(test)]
