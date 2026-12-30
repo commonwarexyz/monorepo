@@ -5,6 +5,7 @@ use super::super::{
     eligibility::{BlockValidity, ChainEligibility, ValidationCompletion},
     input::DaVotesOffer,
     job::Generation,
+    reducer::machine::Machine,
 };
 use crate::multimmit::{
     actors::voter::validation_parallelism,
@@ -57,6 +58,14 @@ impl InlineChain {
         }
     }
 
+    /// Start a new generation at the recovered anchor with its durable votes.
+    pub(crate) fn restore(&mut self, machine: &Machine<Sha256, FnDsa>) {
+        self.eligibility
+            .reconfigure(machine.generation(), machine.validator_anchor(self.chain));
+        self.eligibility
+            .note_chosen(machine.chosen_choices(self.chain));
+    }
+
     /// Applies one validator command.
     pub(crate) fn apply(&mut self, command: ValidatorCommand<FnDsa, Digest>) {
         match command {
@@ -76,7 +85,7 @@ impl InlineChain {
     }
 
     /// Completes every ready validation as valid and offers the eligible run as DA votes.
-    pub(crate) fn offer(&mut self, generation: Generation) -> DaVotesOffer<FnDsa, Digest> {
+    pub(crate) fn offer(&mut self) -> DaVotesOffer<FnDsa, Digest> {
         while let Some(job) = self.eligibility.ready_validation() {
             self.eligibility
                 .complete_validation(ValidationCompletion::new(
@@ -86,7 +95,7 @@ impl InlineChain {
         }
         let run = self.eligibility.eligible_run(self.window);
         DaVotesOffer {
-            generation,
+            generation: self.eligibility.generation(),
             chain: self.chain,
             candidates: run.run,
             ready_through: run.ready_through,
