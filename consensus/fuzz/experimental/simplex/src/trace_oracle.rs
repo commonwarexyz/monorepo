@@ -1,4 +1,4 @@
-//! The tracing oracle of clean all-honest Standard and audit runs.
+//! The tracing oracle of clean all-honest Standard, audit and Chaos runs.
 //!
 //! A run with a valid configuration, no Byzantine participant, the
 //! always-certifying application, no notarize omission and no trusted
@@ -10,6 +10,10 @@
 //! `WARN` and `ERROR` events and fails if one of them is a [`FORBIDDEN_SITES`]
 //! entry. An event matches an entry only when its level, target, and message
 //! all equal the entry's: no prefix, substring, or field matching.
+//!
+//! A Chaos episode, in one runtime or on hosts, pins the same profile over
+//! the mock application, and crashes, tears and restarts its engines; it
+//! forbids the [`CHAOS_FORBIDDEN_SITES`].
 //!
 //! See `consensus/fuzz/experimental/specs/clean-profile-tracing-oracle.md`.
 
@@ -46,50 +50,86 @@ const VOTER_SLOT: &str = "commonware_consensus::simplex::actors::voter::slot";
 /// The module path the voter state's events carry as their target.
 const VOTER_STATE: &str = "commonware_consensus::simplex::actors::voter::state";
 
-/// The sites the oracle forbids.
+/// The application answered a verification with false. The fuzz block relay,
+/// and the mock application of the Chaos runners, do so only for contents that
+/// do not decode or name another round or parent than the proposal, and every
+/// proposer is honest.
+const ACTOR_VERIFICATION: ForbiddenSite = ForbiddenSite {
+    level: Level::WARN,
+    target: VOTER_ACTOR,
+    message: "proposal failed verification",
+};
+
+/// The application answered a certification with false, which the
+/// always-certifying application never does.
+const ACTOR_CERTIFICATION: ForbiddenSite = ForbiddenSite {
+    level: Level::WARN,
+    target: VOTER_ACTOR,
+    message: "proposal failed certification",
+};
+
+/// A view's slot already held another verified proposal. With no
+/// equivocating proposer and no restarted engine, a view has one proposal.
+const SLOT_POPULATED: ForbiddenSite = ForbiddenSite {
+    level: Level::WARN,
+    target: VOTER_SLOT,
+    message: "ignoring verified proposal because slot already populated",
+};
+
+/// A proposal's ancestry is permanently invalid: its parent is not before it,
+/// an intra-term proposal skips a view, or its parent is below the last
+/// finalized view. An honest leader builds on the previous view inside a term
+/// and, at a term start, on a certified view after which a nullification
+/// covers every view, each nullification the rest of its term. A node that
+/// voted to nullify a view votes to finalize no view from there to the end of
+/// its term, so in an all-honest run, where a nullify quorum and a finalize
+/// quorum share a signer, no covered view is finalized.
+const STATE_VERIFICATION: ForbiddenSite = ForbiddenSite {
+    level: Level::WARN,
+    target: VOTER_STATE,
+    message: "proposal failed verification",
+};
+
+/// The ancestry rules of [`STATE_VERIFICATION`], checked again before
+/// certification.
+const STATE_PRECHECK: ForbiddenSite = ForbiddenSite {
+    level: Level::WARN,
+    target: VOTER_STATE,
+    message: "proposal failed certification precheck",
+};
+
+/// The sites the oracle forbids in a clean all-honest Standard or audit run.
 pub(crate) const FORBIDDEN_SITES: &[ForbiddenSite] = &[
-    // The application answered a verification with false. The fuzz block
-    // relay does so only for contents that do not decode or name another
-    // round or parent than the proposal, and every proposer is honest.
-    ForbiddenSite {
-        level: Level::WARN,
-        target: VOTER_ACTOR,
-        message: "proposal failed verification",
-    },
-    // The application answered a certification with false, which the
-    // always-certifying application never does.
-    ForbiddenSite {
-        level: Level::WARN,
-        target: VOTER_ACTOR,
-        message: "proposal failed certification",
-    },
-    // A view's slot already held another verified proposal. With no
-    // equivocating proposer and no restarted engine, a view has one proposal.
-    ForbiddenSite {
-        level: Level::WARN,
-        target: VOTER_SLOT,
-        message: "ignoring verified proposal because slot already populated",
-    },
-    // A proposal's ancestry is permanently invalid: its parent is not before
-    // it, an intra-term proposal skips a view, or its parent is below the
-    // last finalized view. An honest leader builds on the previous view
-    // inside a term and, at a term start, on a certified view after which a
-    // nullification covers every view, each nullification the rest of its
-    // term. A node that voted to nullify a view votes to finalize no view
-    // from there to the end of its term, so in an all-honest run, where a
-    // nullify quorum and a finalize quorum share a signer, no covered view is
-    // finalized.
-    ForbiddenSite {
-        level: Level::WARN,
-        target: VOTER_STATE,
-        message: "proposal failed verification",
-    },
-    // The same ancestry rules, checked again before certification.
-    ForbiddenSite {
-        level: Level::WARN,
-        target: VOTER_STATE,
-        message: "proposal failed certification precheck",
-    },
+    ACTOR_VERIFICATION,
+    ACTOR_CERTIFICATION,
+    SLOT_POPULATED,
+    STATE_VERIFICATION,
+    STATE_PRECHECK,
+];
+
+/// The sites the oracle forbids in a Chaos episode: [`FORBIDDEN_SITES`]
+/// without [`SLOT_POPULATED`], whose argument holds only for an engine that
+/// never restarted. A restarted engine fills its slots from its journal
+/// (`Round::replay`), which that argument does not cover.
+///
+/// The arguments of the other four sites hold under the episode's crashes,
+/// torn writes, restarts and storage faults. Every incarnation of every
+/// engine is honest and has the always-certifying application
+/// (`chaos::runner::pin_input`). The voter broadcasts its votes only after the
+/// journal sync that covers them, so a crash, a tear or a failed operation
+/// loses only votes no peer received, and each restart, under the suspended
+/// syncs of the Chaos entries, checks that the journal holds every vote its
+/// reporter saw (`check_durable_restart`). A storage fault victim that a
+/// failed operation stopped restarts on its durable storage, and one whose
+/// journal a bit flip changed stays down to the end. A restarted engine
+/// therefore votes as an honest engine that rejoined late, and its replay
+/// restores its journaled votes, certificates and certification verdicts
+/// without asking the application.
+pub(crate) const CHAOS_FORBIDDEN_SITES: &[ForbiddenSite] = &[
+    ACTOR_VERIFICATION,
+    ACTOR_CERTIFICATION,
+    STATE_VERIFICATION,
+    STATE_PRECHECK,
 ];
 
 /// Whether a run is clean and all honest, so the oracle applies: its
@@ -130,19 +170,30 @@ pub(crate) fn check_events(events: &[RecordedEvent], sites: &[ForbiddenSite]) {
     }
 }
 
-/// Run `run`, then check what it emitted when `armed`; unarmed, `run` runs
-/// with no collector.
+/// [`run_checked_with_sites`] over [`FORBIDDEN_SITES`].
+pub(crate) fn run_checked<T>(armed: bool, run: impl FnOnce(Option<&Dispatch>) -> T) -> T {
+    run_checked_with_sites(armed, FORBIDDEN_SITES, run)
+}
+
+/// Run `run`, then check what it emitted against `sites` when `armed`;
+/// unarmed, `run` runs with no collector.
 ///
 /// Armed, the oracle collects on this thread while `run` runs, and `run` gets
-/// its dispatcher to tee per-node subscribers into.
-pub(crate) fn run_checked<T>(armed: bool, run: impl FnOnce(Option<&Dispatch>) -> T) -> T {
+/// its dispatcher to tee per-node subscribers into. The deterministic runtime
+/// polls every task of every host on the thread that runs it, so a runtime
+/// started inside `run` reports every engine's events here.
+pub(crate) fn run_checked_with_sites<T>(
+    armed: bool,
+    sites: &[ForbiddenSite],
+    run: impl FnOnce(Option<&Dispatch>) -> T,
+) -> T {
     if !armed {
         return run(None);
     }
     let store = TraceStorage::default();
     let dispatch = oracle_dispatch(store.clone());
     let output = dispatcher::with_default(&dispatch, || run(Some(&dispatch)));
-    check_events(&store.get_all(), FORBIDDEN_SITES);
+    check_events(&store.get_all(), sites);
     output
 }
 
@@ -165,7 +216,7 @@ pub(crate) mod plant {
     };
     use commonware_consensus_fuzz_core::{HarnessReporter, PublicKeyOf, simplex::Simplex};
     use commonware_cryptography::{certificate::Roster as _, sha256::Digest as Sha256Digest};
-    use commonware_runtime::{Handle, deterministic};
+    use commonware_runtime::{Handle, Spawner as _, Supervisor as _, deterministic};
     use commonware_utils::{
         channel::{fallible::OneshotExt as _, oneshot},
         sync::Mutex,
@@ -207,6 +258,32 @@ pub(crate) mod plant {
     /// longer than the engine.
     pub(crate) fn send_with(send: impl FnMut(Bytes) + Send + 'static) {
         SEND.with_borrow_mut(|slot| *slot = Some(Box::new(send)));
+    }
+
+    /// Emits the voter state's certification precheck warning, a site of
+    /// [`super::CHAOS_FORBIDDEN_SITES`].
+    pub(crate) fn chaos_site() {
+        tracing::warn!(
+            target: super::VOTER_STATE,
+            "proposal failed certification precheck"
+        );
+    }
+
+    /// Emits the voter slot's warning, a site of [`super::FORBIDDEN_SITES`]
+    /// that a chaos episode does not forbid.
+    pub(crate) fn slot_site() {
+        tracing::warn!(
+            target: super::VOTER_SLOT,
+            "ignoring verified proposal because slot already populated"
+        );
+    }
+
+    /// Spawns on `context` a task that emits [`chaos_site`], as a voter
+    /// running on `context` would.
+    pub(crate) fn emit_chaos_site(context: &deterministic::Context) {
+        context
+            .child("planted_event")
+            .spawn(|_| async { chaos_site() });
     }
 
     /// Plant `fault` in the application of the honest engine at participant
@@ -466,66 +543,81 @@ mod tests {
         store.get_all().to_vec()
     }
 
-    /// The panic message of [`check_events`] over `events`, if it panics.
+    /// The panic message of `run`, if it panics.
+    fn panic_message(run: impl FnOnce()) -> Option<String> {
+        catch_unwind(AssertUnwindSafe(run)).err().map(|payload| {
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .expect("the oracle panics with a formatted message")
+        })
+    }
+
+    /// The panic message of [`check_events`] over `events` and `sites`, if it
+    /// panics.
+    fn violation_of(events: &[RecordedEvent], sites: &[ForbiddenSite]) -> Option<String> {
+        panic_message(|| check_events(events, sites))
+    }
+
+    /// The panic message of [`check_events`] over `events` and
+    /// [`FORBIDDEN_SITES`], if it panics.
     fn violation(events: &[RecordedEvent]) -> Option<String> {
-        catch_unwind(AssertUnwindSafe(|| check_events(events, FORBIDDEN_SITES)))
-            .err()
-            .map(|payload| {
-                payload
-                    .downcast_ref::<String>()
-                    .cloned()
-                    .expect("the oracle panics with a formatted message")
-            })
+        violation_of(events, FORBIDDEN_SITES)
+    }
+
+    /// Emits one event at `site`, with the fields its voter logs.
+    fn emit(site: &ForbiddenSite) {
+        match (site.target, site.message) {
+            (
+                "commonware_consensus::simplex::actors::voter::actor",
+                "proposal failed verification",
+            ) => tracing::warn!(
+                target: "commonware_consensus::simplex::actors::voter::actor",
+                round = 3,
+                "proposal failed verification"
+            ),
+            (
+                "commonware_consensus::simplex::actors::voter::actor",
+                "proposal failed certification",
+            ) => tracing::warn!(
+                target: "commonware_consensus::simplex::actors::voter::actor",
+                round = 3,
+                "proposal failed certification"
+            ),
+            (
+                "commonware_consensus::simplex::actors::voter::slot",
+                "ignoring verified proposal because slot already populated",
+            ) => tracing::warn!(
+                target: "commonware_consensus::simplex::actors::voter::slot",
+                "ignoring verified proposal because slot already populated"
+            ),
+            (
+                "commonware_consensus::simplex::actors::voter::state",
+                "proposal failed verification",
+            ) => tracing::warn!(
+                target: "commonware_consensus::simplex::actors::voter::state",
+                round = 3,
+                err = "parent before finalized",
+                "proposal failed verification"
+            ),
+            (
+                "commonware_consensus::simplex::actors::voter::state",
+                "proposal failed certification precheck",
+            ) => tracing::warn!(
+                target: "commonware_consensus::simplex::actors::voter::state",
+                round = 3,
+                err = "parent before finalized",
+                "proposal failed certification precheck"
+            ),
+            (target, message) => panic!("no emitter for site {target}: {message}"),
+        }
     }
 
     #[test]
     fn every_site_fires_on_an_exact_match() {
         assert_eq!(FORBIDDEN_SITES.len(), 5);
         for site in FORBIDDEN_SITES {
-            let events = collected(|| match (site.target, site.message) {
-                (
-                    "commonware_consensus::simplex::actors::voter::actor",
-                    "proposal failed verification",
-                ) => tracing::warn!(
-                    target: "commonware_consensus::simplex::actors::voter::actor",
-                    round = 3,
-                    "proposal failed verification"
-                ),
-                (
-                    "commonware_consensus::simplex::actors::voter::actor",
-                    "proposal failed certification",
-                ) => tracing::warn!(
-                    target: "commonware_consensus::simplex::actors::voter::actor",
-                    round = 3,
-                    "proposal failed certification"
-                ),
-                (
-                    "commonware_consensus::simplex::actors::voter::slot",
-                    "ignoring verified proposal because slot already populated",
-                ) => tracing::warn!(
-                    target: "commonware_consensus::simplex::actors::voter::slot",
-                    "ignoring verified proposal because slot already populated"
-                ),
-                (
-                    "commonware_consensus::simplex::actors::voter::state",
-                    "proposal failed verification",
-                ) => tracing::warn!(
-                    target: "commonware_consensus::simplex::actors::voter::state",
-                    round = 3,
-                    err = "parent before finalized",
-                    "proposal failed verification"
-                ),
-                (
-                    "commonware_consensus::simplex::actors::voter::state",
-                    "proposal failed certification precheck",
-                ) => tracing::warn!(
-                    target: "commonware_consensus::simplex::actors::voter::state",
-                    round = 3,
-                    err = "parent before finalized",
-                    "proposal failed certification precheck"
-                ),
-                (target, message) => panic!("no emitter for site {target}: {message}"),
-            });
+            let events = collected(|| emit(site));
             assert_eq!(events.len(), 1, "{site:?}");
             let message = violation(&events).expect("an exact match fires");
             assert!(
@@ -651,5 +743,37 @@ mod tests {
                 "proposal failed verification"
             );
         });
+    }
+
+    #[test]
+    fn chaos_runs_forbid_every_site_but_the_slot_site() {
+        assert!(
+            CHAOS_FORBIDDEN_SITES
+                .iter()
+                .all(|site| FORBIDDEN_SITES.contains(site))
+        );
+        for site in FORBIDDEN_SITES {
+            let fired = violation_of(&collected(|| emit(site)), CHAOS_FORBIDDEN_SITES).is_some();
+            assert_eq!(fired, *site != SLOT_POPULATED, "{site:?}");
+        }
+    }
+
+    #[test]
+    fn an_armed_run_checks_the_sites_it_is_given() {
+        run_checked_with_sites(true, CHAOS_FORBIDDEN_SITES, |dispatch| {
+            assert!(dispatch.is_some());
+            emit(&SLOT_POPULATED);
+        });
+        for (sites, site) in [
+            (FORBIDDEN_SITES, SLOT_POPULATED),
+            (CHAOS_FORBIDDEN_SITES, STATE_PRECHECK),
+        ] {
+            let message = panic_message(|| run_checked_with_sites(true, sites, |_| emit(&site)))
+                .expect("a listed site fails an armed run");
+            assert!(
+                message.starts_with("TRACING-ORACLE violated:"),
+                "{site:?}: {message}"
+            );
+        }
     }
 }

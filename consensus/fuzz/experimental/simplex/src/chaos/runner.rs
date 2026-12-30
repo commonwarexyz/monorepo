@@ -511,6 +511,12 @@ pub(crate) mod seams {
         /// After the crash of the faulty incarnation of a storage restart
         /// plan, the read-back fails.
         ReadbackFails,
+        /// Once the validators of a chaos episode are built, a task emits an
+        /// event at a site the tracing oracle forbids in a chaos episode
+        /// ([`crate::trace_oracle::plant::emit_chaos_site`]): on the episode's
+        /// context in one runtime, and on validator 0's host in the hosts
+        /// layout.
+        ForbiddenEvent,
     }
 
     /// A receiver of validator 0 on a channel no engine reads, wrapped as a
@@ -1217,17 +1223,35 @@ pub(crate) fn pin_input(input: &mut commonware_consensus_fuzz_core::FuzzInput) {
 }
 
 /// [`run`] with an explicit hard step cap, returning the runtime's auditor
-/// state at the end of the episode. Production derives the cap from
-/// `required_containers`; the ignored integration tests pass a short count so a
-/// full deterministic episode finishes in seconds while exercising the same
-/// code paths.
+/// state at the end of the episode, under the tracing oracle ([`traced`]).
+/// Production derives the cap from `required_containers`; the ignored
+/// integration tests pass a short count so a full deterministic episode
+/// finishes in seconds while exercising the same code paths.
 fn run_with<P: Simplex>(
     mut input: commonware_consensus_fuzz_core::FuzzInput,
     steps: usize,
 ) -> String {
     pin_input(&mut input);
     let (admitted, budget) = admit_profile::<P>(&mut input, steps);
-    fault_profile::run(admitted, budget, move || run_armed::<P>(input, steps))
+    traced(input, move |input| {
+        fault_profile::run(admitted, budget, move || run_armed::<P>(input, steps))
+    })
+}
+
+/// Runs `run` on `input`, the input of a pinned episode ([`pin_input`]), under
+/// the tracing oracle with the sites a chaos episode forbids
+/// ([`crate::trace_oracle::CHAOS_FORBIDDEN_SITES`]), armed when `input` is
+/// clean and all honest ([`crate::trace_oracle::is_clean_all_honest`]), as
+/// every pinned input is. The check runs after `run` returns, so a failure of
+/// the episode's own checks comes first.
+pub(super) fn traced<T>(input: FuzzInput, run: impl FnOnce(FuzzInput) -> T) -> T {
+    let armed =
+        crate::trace_oracle::is_clean_all_honest(&input.configuration, input.certify, false, false);
+    crate::trace_oracle::run_checked_with_sites(
+        armed,
+        crate::trace_oracle::CHAOS_FORBIDDEN_SITES,
+        |_| run(input),
+    )
 }
 
 /// Whether an episode of `input` checks liveness: its knobs and heterogeneous
@@ -1390,6 +1414,10 @@ fn run_armed<P: Simplex>(input: commonware_consensus_fuzz_core::FuzzInput, steps
                 input.reporting,
                 EngineSettings::from_knobs(&node.knobs),
             ));
+        }
+        #[cfg(test)]
+        if seams::take(|plant| plant == seams::Plant::ForbiddenEvent).is_some() {
+            crate::trace_oracle::plant::emit_chaos_site(&context);
         }
         if cut.is_active() {
             gate.activate();
@@ -2077,6 +2105,65 @@ pub(super) mod tests {
             message.starts_with(crate::invariants::HONEST_BLOCK),
             "{message}"
         );
+    }
+
+    /// A live control of the tracing oracle of a chaos episode: once the
+    /// validators are built, a task emits an event at a site the oracle
+    /// forbids in a chaos episode.
+    #[test]
+    fn a_forbidden_event_fails_a_chaos_episode() {
+        let message = planted_failure(7, seams::Plant::ForbiddenEvent);
+        assert!(message.starts_with("TRACING-ORACLE violated:"), "{message}");
+    }
+
+    /// The tracing oracle only watches a chaos episode: the armed episode
+    /// ends in the same auditor state and records the same run digests
+    /// twice, and the same ones as the episode run with no collector.
+    #[test]
+    fn the_tracing_oracle_leaves_a_chaos_episode_unchanged() {
+        use commonware_consensus_fuzz_core::run_digest;
+        let _episode = crate::chaos::episode_held();
+        let input = chaos_input(7);
+        let armed = || {
+            run_digest::capture(|| run_with::<SimplexCertificateMock>(input.clone(), TEST_STEPS))
+        };
+        let first = armed();
+        let second = armed();
+        // The input arms no fault profile, so the oracle is all `run_with`
+        // adds to `run_armed` on the pinned input.
+        let plain = run_digest::capture(|| {
+            let mut input = input.clone();
+            pin_input(&mut input);
+            run_armed::<SimplexCertificateMock>(input, TEST_STEPS)
+        });
+        let _ = log::take();
+        assert_eq!(first, second, "an armed episode replays");
+        assert_eq!(
+            first, plain,
+            "the oracle changes no auditor state and no run digest"
+        );
+    }
+
+    /// `traced` checks the sites a chaos episode forbids, and only those: on
+    /// a pinned input it lets the slot site pass and fails on a chaos site,
+    /// and on an input that is not clean and all honest it checks nothing.
+    #[test]
+    fn traced_checks_the_chaos_sites_of_a_clean_input() {
+        use crate::trace_oracle::plant::{chaos_site, slot_site};
+        let mut pinned = chaos_input(7);
+        pin_input(&mut pinned);
+        traced(pinned.clone(), |_| slot_site());
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            traced(pinned.clone(), |_| chaos_site())
+        }))
+        .expect_err("a chaos site fails a pinned input");
+        let message = payload
+            .downcast_ref::<String>()
+            .expect("the oracle fails with a formatted message");
+        assert!(message.starts_with("TRACING-ORACLE violated:"), "{message}");
+        let mut uncertified = pinned;
+        uncertified.certify = CertifyChoice::SingleCancel { target_idx: 0 };
+        traced(uncertified, |_| chaos_site());
     }
 
     /// A live control of the audit checks that run only at episode end: a

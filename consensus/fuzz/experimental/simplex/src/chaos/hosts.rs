@@ -350,17 +350,19 @@ pub(crate) fn run<P: Simplex>(input: FuzzInput) {
 /// write and its sync and every restart runs the durability check; the scope
 /// is taken here, so the fuzz entry and the controls cannot differ in it.
 /// The episode runs `input` as Chaos pins it ([`pin_input`]) under the fault
-/// profile Chaos admits for it ([`admit_profile`]), and releases unpaced when
-/// its congestion draws unclog bursts, as the Chaos entry does
-/// ([`clog::with_burst_release`]).
+/// profile Chaos admits for it ([`admit_profile`]) and the tracing oracle of
+/// Chaos ([`runner::traced`]), and releases unpaced when its congestion draws
+/// unclog bursts, as the Chaos entry does ([`clog::with_burst_release`]).
 fn run_with<P: Simplex>(mut input: FuzzInput, steps: usize, plans: Option<TornCrash>) -> String {
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     pin_input(&mut input);
     let (admitted, budget) = admit_profile::<P>(&mut input, steps);
     let burst = input.congestion.unclog_burst();
-    clog::with_burst_release(burst, move || {
-        fault_profile::run(admitted, budget, move || {
-            run_armed::<P>(input, steps, plans)
+    runner::traced(input, move |input| {
+        clog::with_burst_release(burst, move || {
+            fault_profile::run(admitted, budget, move || {
+                run_armed::<P>(input, steps, plans)
+            })
         })
     })
 }
@@ -497,6 +499,10 @@ fn run_armed<P: Simplex>(input: FuzzInput, steps: usize, plans: Option<TornCrash
                 &relay,
                 &input,
             ));
+        }
+        #[cfg(test)]
+        if runner::seams::take(|plant| plant == runner::seams::Plant::ForbiddenEvent).is_some() {
+            crate::trace_oracle::plant::emit_chaos_site(hosts.cluster.node(0));
         }
         if cut.is_active() {
             gate.activate();
@@ -711,6 +717,42 @@ mod tests {
                 ))
                 && message.ends_with(" across a restart"),
             "{message}"
+        );
+    }
+
+    /// A live control of the tracing oracle on hosts: once the validators are
+    /// built, a task on validator 0's host emits an event at a site the
+    /// oracle forbids in a chaos episode.
+    #[test]
+    fn a_forbidden_event_fails_an_episode_on_hosts() {
+        let message = planted_failure(7, None, seams::Plant::ForbiddenEvent);
+        assert!(message.starts_with("TRACING-ORACLE violated:"), "{message}");
+    }
+
+    /// The tracing oracle only watches an episode on hosts: the armed episode
+    /// ends in the same auditor state and records the same run digests
+    /// twice, and the same ones as the episode run with no collector.
+    #[test]
+    fn the_tracing_oracle_leaves_an_episode_on_hosts_unchanged() {
+        use commonware_consensus_fuzz_core::run_digest;
+        let _episode = crate::chaos::episode_held();
+        let armed = || run_digest::capture(|| run_with::<P>(input(7), PLANTED_STEPS, None));
+        let first = armed();
+        let second = armed();
+        // The input arms no fault profile and no unclog burst, so the oracle
+        // is all `run_with` adds to `run_armed` on the pinned input under the
+        // suspended syncs.
+        let plain = run_digest::capture(|| {
+            let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+            let mut input = input(7);
+            pin_input(&mut input);
+            run_armed::<P>(input, PLANTED_STEPS, None)
+        });
+        let _ = log::take();
+        assert_eq!(first, second, "an armed episode replays");
+        assert_eq!(
+            first, plain,
+            "the oracle changes no auditor state and no run digest"
         );
     }
 
