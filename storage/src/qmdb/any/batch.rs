@@ -2721,6 +2721,15 @@ where
                         continue;
                     }
                     let data = batch.update_at(loc);
+                    // Only links that cross a create or end at a delete can change.
+                    // For a non-wrapping link the two cursors point at the first
+                    // possible change after this key. Keep the wraparound link.
+                    if key < &data.next_key
+                        && created.get(ci).is_none_or(|(k, _)| k > &data.next_key)
+                        && deleted.get(di).is_none_or(|(k, _)| k > &data.next_key)
+                    {
+                        continue;
+                    }
                     neighbors.next.push(data.key.clone());
                     neighbors.next.push(data.next_key.clone());
                     neighbors
