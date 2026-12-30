@@ -248,6 +248,38 @@ jobs:
         tool: cargo-nextest@0.9.152
     - name: Build and archive tests
       run: cargo nextest archive --archive-file "$RUNNER_TEMP/tests.tar.zst"
+    # No test runs a non-test executable, such as a fuzz target that Cargo builds with its
+    # crate's integration tests, so they are left out of the Linux archive.
+    - name: Leave non-test executables out of the archive
+      if: runner.os == 'Linux'
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP"
+        size() { stat -c %s tests.tar.zst | numfmt --to=iec-i --suffix=B --format=%.2f; }
+        meta=target/nextest/binaries-metadata.json
+        before=$(size)
+        echo "tests.tar.zst before: $before"
+        zstd -dc tests.tar.zst | tar -xO -f - "$meta" > binaries-metadata.json
+        jq -r --arg meta "$meta" '
+          def fail(msg): error("\($meta): \(msg)");
+          ."rust-build-meta"."non-test-binaries"
+          | if type == "object" then . else fail("no non-test-binaries map") end
+          | [.[][] | select(.kind == "bin-exe") | .path
+             | if type == "string" and . != "" then "target/" + . else fail("a bin-exe entry has no path") end]
+          | unique[]
+        ' binaries-metadata.json > non-test-binaries.txt
+        count=$(wc -l < non-test-binaries.txt)
+        # GNU tar --delete with no names writes an empty archive.
+        if [ "$count" -gt 0 ]; then
+          # Each name deletes one exact member: no directory recursion, wildcards or option lines.
+          zstd -dc tests.tar.zst \
+            | tar --delete -f - --no-recursion --verbatim-files-from --no-wildcards -T non-test-binaries.txt \
+            | zstd -T0 -q -f -o tests-small.tar.zst
+          mv tests-small.tar.zst tests.tar.zst
+        fi
+        after=$(size)
+        echo "Left out $count non-test executables"
+        echo "tests.tar.zst after: $after"
     - name: Upload tests
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
