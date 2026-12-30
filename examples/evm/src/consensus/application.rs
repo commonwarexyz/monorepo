@@ -382,7 +382,7 @@ where
                             ));
                             if aa_tx.is_wots_payment() {
                                 if let Ok(proof) = wots::Witness::parse(&w.signature) {
-                                    lanes.insert((*sender, w.key_slot, proof.lane));
+                                    lanes.insert((*sender, w.key_slot, proof.lane()));
                                 }
                             } else if aa_tx.nonce_key != 0 {
                                 for slot in [slot_key_target, slot_key_selectors, slot_key_escrow] {
@@ -416,72 +416,49 @@ where
         (addrs.into_iter().collect(), slots.into_iter().collect())
     }
 
-    /// Cryptographically verifies (offloaded onto `env.shared(true)`) that every standard
-    /// transaction recovers to its claimed sender with canonical EIP-2 low-s and matching
-    /// `chain_id`, and every `0x7a` transaction passes stateless validation.
+    /// Recover the standard senders independently of replay. The AA handler
+    /// checks its explicit sender and authorizes it against live account state.
     async fn verify_block_senders(
         &self,
         env: &E,
-        transactions: Vec<Bytes>,
-        senders: Vec<Address>,
+        pairs: Vec<(Bytes, Address)>,
     ) -> Result<(), ExecutionError> {
-        if transactions.len() != senders.len() {
-            return Err(ExecutionError::Invalid("tx/sender length mismatch".into()));
+        if pairs.is_empty() {
+            return Ok(());
         }
         let chain_id = self.config.chain_id;
         let strategy = self.strategy.clone();
         env.child("verify_senders")
             .shared(true)
             .spawn(move |_| async move {
-                let pairs: Vec<(&Bytes, Address)> =
-                    transactions.iter().zip(senders.iter().copied()).collect();
-                let results: Vec<Result<(), ExecutionError>> =
-                    strategy.map_collect_vec(&pairs, |&(raw, claimed)| {
-                        if raw.first().copied() == Some(TX_AA_NATIVE_TYPE) {
-                            let aa_tx = TxAaNative::decode_2718(raw).map_err(|e| {
-                                ExecutionError::Invalid(format!("0x7a decode failed: {e}"))
-                            })?;
-                            if aa_tx.sender != claimed {
-                                return Err(ExecutionError::Invalid(format!(
-                                    "0x7a sender mismatch: claimed {claimed}, tx.sender {}",
-                                    aa_tx.sender
-                                )));
-                            }
-                            aa_tx
-                                .validate_stateless(chain_id)
-                                .map_err(ExecutionError::Invalid)?;
-                            return Ok(());
-                        }
-
-                        let mut slice = raw.as_ref();
-                        let envelope = alloy_consensus::TxEnvelope::decode_2718(&mut slice)
-                            .map_err(|e| {
-                                ExecutionError::Invalid(format!("tx decode failed: {e}"))
-                            })?;
-                        if !slice.is_empty() {
-                            return Err(ExecutionError::Invalid("trailing tx bytes".into()));
-                        }
-                        if matches!(envelope, alloy_consensus::TxEnvelope::Eip4844(_)) {
-                            return Err(ExecutionError::Invalid(
-                                "EIP-4844 blob transactions (type 0x03) are not enabled".into(),
-                            ));
-                        }
-                        if envelope.chain_id() != Some(chain_id) {
-                            return Err(ExecutionError::Invalid(format!(
-                                "chain_id mismatch: expected Some({chain_id}), got {:?}",
-                                envelope.chain_id()
-                            )));
-                        }
-                        let recovered = recover_eth_tx_sender(&envelope).map_err(|e| {
-                            ExecutionError::Invalid(format!("signature recovery failed: {e}"))
-                        })?;
-                        if recovered != claimed {
-                            return Err(ExecutionError::Invalid(format!(
-                                "sender mismatch: claimed {claimed}, recovered {recovered}"
-                            )));
-                        }
-                        Ok(())
-                    });
+                let results = strategy.map_collect_vec(pairs, |(raw, claimed)| {
+                    let mut slice = raw.as_ref();
+                    let envelope = alloy_consensus::TxEnvelope::decode_2718(&mut slice)
+                        .map_err(|e| ExecutionError::Invalid(format!("tx decode failed: {e}")))?;
+                    if !slice.is_empty() {
+                        return Err(ExecutionError::Invalid("trailing tx bytes".into()));
+                    }
+                    if matches!(envelope, alloy_consensus::TxEnvelope::Eip4844(_)) {
+                        return Err(ExecutionError::Invalid(
+                            "EIP-4844 blob transactions (type 0x03) are not enabled".into(),
+                        ));
+                    }
+                    if envelope.chain_id() != Some(chain_id) {
+                        return Err(ExecutionError::Invalid(format!(
+                            "chain_id mismatch: expected Some({chain_id}), got {:?}",
+                            envelope.chain_id()
+                        )));
+                    }
+                    let recovered = recover_eth_tx_sender(&envelope).map_err(|e| {
+                        ExecutionError::Invalid(format!("signature recovery failed: {e}"))
+                    })?;
+                    if recovered != claimed {
+                        return Err(ExecutionError::Invalid(format!(
+                            "sender mismatch: claimed {claimed}, recovered {recovered}"
+                        )));
+                    }
+                    Ok(())
+                });
                 for res in results {
                     res?;
                 }
@@ -1200,9 +1177,9 @@ where
             ));
         }
 
-        self.verify_block_senders(&env, block.transactions.clone(), block.senders.clone())
-            .await?;
-
+        if block.transactions.len() != block.senders.len() {
+            return Err(ExecutionError::Invalid("tx/sender length mismatch".into()));
+        }
         let tx_pairs: Vec<(Bytes, Address)> = block
             .transactions
             .iter()
@@ -1210,8 +1187,16 @@ where
             .zip(block.senders.iter().copied())
             .collect();
 
-        let (output, staged) = self
-            .execute_follower_with_bal(
+        // Keep both branches provisional until the claimed senders and the
+        // executed state agree. A reverted call is still a valid transaction.
+        let standard = tx_pairs
+            .iter()
+            .filter(|(raw, _)| raw.first() != Some(&TX_AA_NATIVE_TYPE))
+            .cloned()
+            .collect();
+        let ((), (output, staged)) = futures::try_join!(
+            self.verify_block_senders(&env, standard),
+            self.execute_follower_with_bal(
                 &env,
                 batches,
                 block.number(),
@@ -1225,7 +1210,7 @@ where
                 block.bal_bytes.clone(),
                 expected_bal_hash,
             )
-            .await?;
+        )?;
 
         let gas_used = output.gas_used;
         let receipts = output.receipts;

@@ -76,12 +76,13 @@ pub struct TxAuthContext {
     pub pq_verified_weight: u16,
 }
 
-/// Key blobs staged during this transaction.
+/// Transaction-local work that must be resolved before accepting a block.
 #[derive(Clone, Debug, Default)]
 pub struct CwEvmExt {
     /// Content-addressed key blobs staged during the current transaction; liveness is gated by
     /// journaled transient storage under [`KEY_BLOB_TSTORE_ADDR`] so frame reverts discard them.
     pub staged_key_blobs: B256Map<Bytes>,
+    pub(crate) payments: Option<Vec<crate::aa::wots::Payment>>,
 }
 
 /// Per-transaction result extensions returned cleanly from `evm.transact(...)`.

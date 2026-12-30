@@ -2892,6 +2892,7 @@ dependencies = [
  "commonware-cryptography-ml-dsa",
  "commonware-cryptography-slh-dsa",
  "commonware-cryptography-wots-c",
+ "commonware-parallel",
  "commonware-utils",
  "evm2",
  "p256 0.14.0",

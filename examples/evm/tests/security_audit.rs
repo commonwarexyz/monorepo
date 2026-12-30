@@ -1580,6 +1580,74 @@ fn wots_openings_are_independent_and_reverts_retire_the_signing_key() {
 }
 
 #[test]
+fn wots_batch_checks_each_successive_head_even_when_the_call_reverts() {
+    let wallet = Wallet::native(&Secret::new([47; 32]), DEFAULT_CHAIN_ID);
+    let owner = wallet.address();
+    let mut alloc = base_alloc();
+    fund(&mut alloc, owner);
+    deploy(&mut alloc, CHASE_CONTRACT, vec![0x5f, 0x5f, 0xfd]);
+    let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    let payment = |step, target| {
+        let tx = wallet
+            .payment(payment_call(target), 1, 0, step, |_| true)
+            .unwrap();
+        (tx.encode_2718(), owner)
+    };
+    apply_checked(&mut db, 1, &[payment(0, RECEIVER)], &[true]);
+
+    // Exercise both full groups and the partial group. Each payment needs
+    // its predecessor's successor, including the call that reverts.
+    let txs: Vec<_> = (1..=33)
+        .map(|step| payment(step, if step == 1 { CHASE_CONTRACT } else { RECEIVER }))
+        .collect();
+    let ordered = propose(&db, 2, &txs, false).unwrap();
+    let bal = decode_bal(&ordered.bal_bytes).unwrap();
+    let replay = follow(&db, 2, &txs, &bal).unwrap();
+    assert_eq!(ordered.diff, replay.diff);
+    assert_eq!(ordered.receipts, replay.receipts);
+    assert!(!replay.receipts[0].status);
+    assert!(replay.receipts[1..].iter().all(|r| r.status));
+
+    // Change only the signature. The signed message, successor, gas and
+    // proposed access list are identical, so execution alone would agree.
+    let forged = |raw: &Bytes| {
+        let mut tx = TxAaNative::decode_2718(raw).unwrap();
+        let mut signature = tx.signers[0].signature.to_vec();
+        let byte = signature.iter_mut().rev().find(|b| **b != 0).unwrap();
+        *byte = if *byte == 1 { 2 } else { 1 };
+        tx.signers[0].signature = signature.into();
+        tx.encode_2718()
+    };
+    for i in [0, 16, 32] {
+        let mut bad = txs.clone();
+        bad[i].0 = forged(&txs[i].0);
+        assert!(
+            matches!(follow(&db, 2, &bad, &bal), Err(ExecutionError::Invalid(reason))
+            if reason == "invalid WOTS+C payment signature")
+        );
+    }
+    assert_eq!(wots_cursor(&db, &wallet, 0), 1);
+
+    // A forged signature cannot reserve the nonce. The next signed payment
+    // is valid only after its predecessor changes the committed state.
+    let pool = Mempool::new(MempoolConfig::default());
+    let inputs = [
+        forged(&txs[0].0),
+        Bytes::new(),
+        txs[0].0.clone(),
+        txs[1].0.clone(),
+    ];
+    let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
+    let admitted = pool.submit_batch_with_db(&inputs, &db, 0, &rayon);
+    assert_eq!(admitted.len(), inputs.len());
+    assert!(admitted[0].is_err() && admitted[1].is_err() && admitted[3].is_err());
+    assert_eq!(admitted[2].as_ref().unwrap(), &keccak256(&txs[0].0));
+    assert_eq!(pool.status().0, 1);
+    db.apply_diff(&replay.diff);
+    assert_eq!(wots_cursor(&db, &wallet, 0), 34);
+}
+
+#[test]
 fn wots_maintenance_retires_missing_payments_before_and_after_activation() {
     for active in [false, true] {
         let seed = Secret::new([if active { 81 } else { 82 }; 32]);

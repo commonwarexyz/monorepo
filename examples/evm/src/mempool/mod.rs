@@ -28,6 +28,7 @@ use commonware_evm_rules::{
     eip1559_effective_gas_price,
     tx::{TX_AA_NATIVE_TYPE, recover_eth_tx_sender},
 };
+use commonware_parallel::Strategy;
 use commonware_utils::{channel::ring, sync::Mutex};
 use evm2::ethereum::TxEnvelope;
 use std::{
@@ -244,8 +245,73 @@ impl Mempool {
         raw: Bytes,
         snapshot: Option<(&PreloadedDb, u64)>,
     ) -> Result<B256, MempoolError> {
+        let mut payments = Vec::new();
+        let tx = self.prepare(raw, snapshot, &mut payments)?;
+        for payment in payments {
+            payment
+                .verify()
+                .map_err(|e| MempoolError::InvalidSignature(e.to_string()))?;
+        }
+        self.insert_validated(tx)
+    }
+
+    /// Admits each transaction independently against the same committed snapshot.
+    /// Verdicts are in input order. Competing submissions can race across workers.
+    pub fn submit_batch_with_db(
+        &self,
+        raws: &[Bytes],
+        state: &PreloadedDb,
+        timestamp: u64,
+        strategy: &impl Strategy,
+    ) -> Vec<Result<B256, MempoolError>> {
+        let groups = strategy.map_collect_vec(raws.chunks(16), |group| {
+            // Each request owns exactly the signature checks it appended.
+            let mut payments = Vec::with_capacity(group.len());
+            let txs = group
+                .iter()
+                .map(|raw| {
+                    let start = payments.len();
+                    match self.prepare(raw.clone(), Some((state, timestamp)), &mut payments) {
+                        Ok(tx) => Ok((tx, start..payments.len())),
+                        Err(e) => {
+                            payments.truncate(start);
+                            Err(e)
+                        }
+                    }
+                })
+                .collect::<Vec<_>>();
+
+            // No reservation is visible until every required signature succeeds.
+            let valid = wots::Payment::verify_batch(&payments);
+            txs.into_iter()
+                .map(|request| {
+                    let (tx, checks) = request?;
+                    if valid[checks].iter().any(|&ok| !ok) {
+                        return Err(MempoolError::InvalidSignature(
+                            "invalid WOTS+C payment".into(),
+                        ));
+                    }
+                    self.insert_validated(tx)
+                })
+                .collect::<Vec<_>>()
+        });
+        groups.into_iter().flatten().collect()
+    }
+
+    fn prepare(
+        &self,
+        raw: Bytes,
+        snapshot: Option<(&PreloadedDb, u64)>,
+        payments: &mut Vec<wots::Payment>,
+    ) -> Result<PoolTx, MempoolError> {
+        if raw.len() > MAX_TX_BYTES {
+            return Err(MempoolError::InvalidEncoding(format!(
+                "tx size {} exceeds MAX_TX_BYTES ({MAX_TX_BYTES})",
+                raw.len()
+            )));
+        }
         if raw.first().copied() != Some(TX_AA_NATIVE_TYPE) {
-            return self.submit_standard_eth_tx(raw, snapshot.map(|(state, _)| state));
+            return self.prepare_standard_eth_tx(raw, snapshot.map(|(state, _)| state));
         }
 
         let tx = TxAaNative::decode_2718(&raw).map_err(MempoolError::InvalidEncoding)?;
@@ -260,7 +326,7 @@ impl Mempool {
             .map_err(MempoolError::InvalidSignature)?
         {
             let (state, timestamp) = snapshot.ok_or(MempoolError::StateAuthenticationRequired)?;
-            authenticate_registered_aa_against_db(&tx, state, timestamp)
+            prepare_registered_aa(&tx, state, timestamp, payments)
                 .map_err(MempoolError::InvalidSignature)?;
         } else if tx.auth_mode == AaAuthMode::ImplicitSecp256k1 as u8
             && let Some((state, _)) = snapshot
@@ -269,7 +335,7 @@ impl Mempool {
         }
 
         let hash = keccak256(&raw);
-        let pool_tx = PoolTx {
+        Ok(PoolTx {
             raw,
             hash,
             sender: tx.sender,
@@ -279,15 +345,14 @@ impl Mempool {
             max_fee_per_gas: tx.max_fee_per_gas,
             max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
             tx_type: TX_AA_NATIVE_TYPE,
-        };
-        self.insert_validated(pool_tx)
+        })
     }
 
-    fn submit_standard_eth_tx(
+    fn prepare_standard_eth_tx(
         &self,
         raw: Bytes,
         state: Option<&PreloadedDb>,
-    ) -> Result<B256, MempoolError> {
+    ) -> Result<PoolTx, MempoolError> {
         let mut slice = raw.as_ref();
         let envelope = alloy_consensus::TxEnvelope::decode_2718(&mut slice)
             .map_err(|e| MempoolError::InvalidEncoding(e.to_string()))?;
@@ -333,7 +398,7 @@ impl Mempool {
         let tx_type = envelope.tx_type() as u8;
         let max_fee = envelope.max_fee_per_gas();
         let max_priority = envelope.max_priority_fee_per_gas().unwrap_or(max_fee);
-        let pool_tx = PoolTx {
+        Ok(PoolTx {
             raw,
             hash,
             sender,
@@ -343,8 +408,7 @@ impl Mempool {
             max_fee_per_gas: max_fee,
             max_priority_fee_per_gas: max_priority,
             tx_type,
-        };
-        self.insert_validated(pool_tx)
+        })
     }
 
     /// Attempts to evict the lowest-fee transaction from any shard (strictly lower `max_fee_per_gas`
@@ -739,12 +803,13 @@ fn check_classical(db: &PreloadedDb, sender: Address) -> Result<(), MempoolError
     Ok(())
 }
 
-fn verify_slot(
+fn prepare_slot(
     tx: &TxAaNative,
     db: &PreloadedDb,
     digest: B256,
     witness: &AaSignerWitness,
     kind: KeyType,
+    payments: &mut Vec<wots::Payment>,
 ) -> Result<(), String> {
     let word = |slot| {
         db.storage
@@ -756,11 +821,13 @@ fn verify_slot(
     if kind == KeyType::WotsC {
         let proof = wots::Witness::parse(&witness.signature).map_err(|e| e.to_string())?;
         let header = word(wots::slot_header(tx.sender, id))?;
-        let lane = word(wots::slot_lane(tx.sender, id, proof.lane))?;
-        return proof
-            .verify(digest, header, lane)
-            .map(|_| ())
-            .map_err(|e| e.to_string());
+        let lane = word(wots::slot_lane(tx.sender, id, proof.lane()))?;
+        payments.push(
+            proof
+                .payment(digest, header, lane)
+                .map_err(|e| e.to_string())?,
+        );
+        return Ok(());
     }
     if tx.is_wots_payment() {
         return Err("payment lane requires WOTS+C".into());
@@ -778,12 +845,12 @@ fn verify_slot(
     verify_signature(kind, pk, digest, &witness.signature).map_err(|e| e.to_string())
 }
 
-/// Verifies a `0x7a` `Registered` transaction against a committed [`PreloadedDb`] snapshot
-/// (nonce, balance, `0x201` key metadata, `CodeQmdb` key blobs, and full PQ/classical signatures).
-fn authenticate_registered_aa_against_db(
+/// Check account policy and bind any outstanding WOTS+C checks to this snapshot.
+fn prepare_registered_aa(
     tx: &TxAaNative,
     db: &PreloadedDb,
     timestamp: u64,
+    payments: &mut Vec<wots::Payment>,
 ) -> Result<(), String> {
     let caller = tx.sender;
     let acc = db
@@ -848,7 +915,7 @@ fn authenticate_registered_aa_against_db(
             {
                 return Err(format!("key slot {} unauthorized", w.key_slot));
             }
-            verify_slot(tx, db, digest, w, kmeta.key_type)?;
+            prepare_slot(tx, db, digest, w, kmeta.key_type, payments)?;
             total_weight = total_weight
                 .checked_add(kmeta.weight)
                 .ok_or_else(|| "weight overflow".to_string())?;
@@ -903,7 +970,7 @@ fn authenticate_registered_aa_against_db(
         if allowance < max_gas_cost {
             return Err("insufficient FunctionCall allowance".into());
         }
-        verify_slot(tx, db, digest, &tx.signers[0], kmeta.key_type)
+        prepare_slot(tx, db, digest, &tx.signers[0], kmeta.key_type, payments)
     }
 }
 
@@ -935,6 +1002,18 @@ impl MempoolHandle {
     ) -> Result<B256, MempoolError> {
         self.inner
             .submit_raw_tx_with_db(raw, state, current_timestamp)
+    }
+
+    /// Checks a group of submissions against one snapshot. See [`Mempool::submit_batch_with_db`].
+    pub fn submit_batch_with_db(
+        &self,
+        raws: &[Bytes],
+        state: &PreloadedDb,
+        timestamp: u64,
+        strategy: &impl Strategy,
+    ) -> Vec<Result<B256, MempoolError>> {
+        self.inner
+            .submit_batch_with_db(raws, state, timestamp, strategy)
     }
 
     /// Inserts an already-validated [`PoolTx`] (used for custom state-verified `0x7a` ingress).

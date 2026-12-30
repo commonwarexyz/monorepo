@@ -13,6 +13,7 @@
 //! The maintenance signature replaces all nine keys. It never authorizes a
 //! transfer, and the relayer pays the gas for the reset.
 
+mod batch;
 pub mod wallet;
 
 use super::{
@@ -21,6 +22,7 @@ use super::{
 };
 use crate::{ACCOUNT_MANAGER_ADDRESS, CwEvmTypes};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
+pub use batch::{Batch, Payment, verify_while};
 use commonware_codec::{Copying, DecodeExt as _, FixedSize};
 use commonware_cryptography_wots_c::{PublicKey, Signature, WotsCBlake3W512};
 use evm2::{Evm, evm::DbResult};
@@ -182,7 +184,7 @@ fn payment_message(digest: B256, prefix: &[u8]) -> [u8; 32 + PREFIX] {
     out
 }
 
-/// A checked replacement for exactly one payment lane.
+/// A successor for one payment lane, subject to the block signature checks.
 #[derive(Clone, Copy)]
 pub struct Advance {
     lane: u8,
@@ -202,10 +204,8 @@ impl Advance {
 
 /// Parsed payment witness. No key is accepted until the current head verifies it.
 pub struct Witness<'a> {
-    /// Zero-based lane.
-    pub lane: u8,
-    /// Generation in the high 32 bits and step in the low 32 bits.
-    pub nonce: u64,
+    lane: u8,
+    nonce: u64,
     raw: &'a [u8; WITNESS_LEN],
 }
 
@@ -221,6 +221,47 @@ impl<'a> Witness<'a> {
         Ok(Self { lane, nonce, raw })
     }
 
+    /// Zero-based payment lane.
+    pub const fn lane(&self) -> u8 {
+        self.lane
+    }
+
+    /// Generation in the high 32 bits and step in the low 32 bits.
+    pub const fn nonce(&self) -> u64 {
+        self.nonce
+    }
+
+    /// Binds the signature to the exact key, position, successor and transaction.
+    pub fn payment(
+        &self,
+        digest: B256,
+        header: U256,
+        current: U256,
+    ) -> Result<Payment, CryptoError> {
+        if lane_nonce(current) != Some(self.nonce) {
+            return Err(invalid("stale WOTS+C payment"));
+        }
+        Ok(Payment {
+            key: Key::decode(Copying(&current.to_be_bytes::<32>()[16..]))
+                .map_err(|_| CryptoError::InvalidPublicKey("invalid WOTS+C key"))?,
+            label: header.to_be_bytes::<32>()[..16]
+                .try_into()
+                .expect("label width"),
+            counter: position(self.nonce, self.lane)?,
+            message: payment_message(digest, &self.raw[..PREFIX]),
+            signature: Sig::decode(Copying(&self.raw[PREFIX..]))
+                .map_err(|_| invalid("invalid WOTS+C signature"))?,
+        })
+    }
+
+    fn advance(&self) -> Advance {
+        let next = self.raw[9..PREFIX].try_into().expect("successor width");
+        Advance {
+            lane: self.lane,
+            word: lane_word(self.nonce + 1, next),
+        }
+    }
+
     /// Checks the signed successor against the live words for this key and lane.
     pub fn verify(
         &self,
@@ -228,26 +269,8 @@ impl<'a> Witness<'a> {
         header: U256,
         current: U256,
     ) -> Result<Advance, CryptoError> {
-        if lane_nonce(current) != Some(self.nonce) {
-            return Err(invalid("stale WOTS+C payment"));
-        }
-        let label = header.to_be_bytes::<32>()[..16]
-            .try_into()
-            .expect("label width");
-        let counter = position(self.nonce, self.lane)?;
-        verify(
-            &current.to_be_bytes::<32>()[16..],
-            label,
-            counter,
-            PAYMENT_NS,
-            &payment_message(digest, &self.raw[..PREFIX]),
-            &self.raw[PREFIX..],
-        )?;
-        let next = self.raw[9..PREFIX].try_into().expect("successor width");
-        Ok(Advance {
-            lane: self.lane,
-            word: lane_word(self.nonce + 1, next),
-        })
+        self.payment(digest, header, current)?.verify()?;
+        Ok(self.advance())
     }
 
     pub(super) fn verify_live(
@@ -259,7 +282,13 @@ impl<'a> Witness<'a> {
     ) -> DbResult<Result<Advance, CryptoError>> {
         let header = get(evm, slot_header(owner, id))?;
         let current = get(evm, slot_lane(owner, id, self.lane))?;
-        Ok(self.verify(digest, header, current))
+        let Some(checks) = evm.ext_mut().payments.as_mut() else {
+            return Ok(self.verify(digest, header, current));
+        };
+        Ok(self.payment(digest, header, current).map(|check| {
+            checks.push(check);
+            self.advance()
+        }))
     }
 }
 

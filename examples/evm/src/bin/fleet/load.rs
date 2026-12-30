@@ -117,17 +117,14 @@ impl Load {
         time: u64,
         lanes: Vec<usize>,
     ) {
-        let batch = lanes
+        let (lanes, raws): (Vec<_>, Vec<_>) = lanes
             .into_iter()
             .filter_map(|i| self.queues[i].pop_front().map(|raw| (i, raw)))
-            .collect::<Vec<_>>();
-        let admitted = strategy.map_collect_vec(batch, |(i, raw)| {
-            let hash = pool
-                .submit_raw_tx_with_db(raw, &self.state, time)
-                .expect("state-backed admission");
-            (hash, i)
-        });
-        for (hash, i) in admitted {
+            .unzip();
+        let admitted = pool.submit_batch_with_db(&raws, &self.state, time, strategy);
+        assert_eq!(admitted.len(), lanes.len());
+        for (result, i) in admitted.into_iter().zip(lanes) {
+            let hash = result.expect("state-backed admission");
             assert!(self.pending.insert(hash, i).is_none());
         }
     }

@@ -9,7 +9,7 @@
 //!                   writes(B) and reads or writes(A) are disjoint
 //! ```
 
-use super::{ParallelTxOutcome, execute_detached};
+use super::{ParallelTxOutcome, execute_detached, wots};
 use crate::state::PreloadedDb;
 use ahash::AHashMap;
 use alloy_consensus::transaction::Recovered;
@@ -56,7 +56,9 @@ impl Database for Reads<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute<S: Strategy, F>(
+    batch: &wots::Batch<'_>,
     chain_id: u64,
     env: BlockEnv<CwEvmTypes>,
     strategy: &S,
@@ -89,7 +91,7 @@ where
         let mut results = Vec::with_capacity(indices.len());
         for &i in indices {
             let (raw, sender) = &txs[i];
-            let out = execute_detached(&mut evm, i, raw, *sender, decode).ok()?;
+            let out = execute_detached(batch, &mut evm, i, raw, *sender, decode).ok()?;
             if Some(&i) != indices.last() {
                 evm.overlay_db_mut().commit_pending(&out.pending_state);
             }

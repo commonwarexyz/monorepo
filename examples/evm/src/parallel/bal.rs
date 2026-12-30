@@ -27,7 +27,7 @@ use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::{Decodable as _, Encodable as _};
 use commonware_evm_rules::{
     AaError, CanonicalReceipt, CwEvmTypes, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, FeePolicy,
-    StakingPolicy, build_evm,
+    StakingPolicy, aa::wots, build_evm,
 };
 use commonware_glue::stateful::ExecutionError;
 use commonware_parallel::Strategy;
@@ -532,6 +532,7 @@ struct ParallelTxOutcome {
 }
 
 fn execute_detached<F>(
+    batch: &wots::Batch<'_>,
     evm: &mut evm2::Evm<'_, CwEvmTypes>,
     i: usize,
     raw: &Bytes,
@@ -548,21 +549,20 @@ where
         .bal_context
         .set_bal_index(BlockAccessIndex::new((i + 1) as u64));
 
-    let executed = evm
-        .transact(&recovered)
+    let detached = batch
+        .transact(evm, &recovered)
         .map_err(|e| ExecutionError::Invalid(format!("parallel tx {i} failed: {e}")))?;
 
     let (nonce_key, sender_nonce) = match recovered.inner() {
         CwTxEnvelope::AaNative(aa_tx) => (aa_tx.pool_lane(), Some(aa_tx.nonce.saturating_add(1))),
         CwTxEnvelope::Ethereum(_) => (
             0u32,
-            executed
-                .account_changes()
-                .find(|a| a.address == sender)
+            detached
+                .pending_state
+                .account_changes_for(&sender)
                 .and_then(|a| a.current.map(|info| info.nonce)),
         ),
     };
-    let detached = executed.detach();
 
     Ok(ParallelTxOutcome {
         tx_type,
@@ -695,39 +695,42 @@ where
     // Every worker executes the real handler. Only followers can rely on
     // the previous writes recorded in the proposed access list.
     let precompiles = staking.precompiles();
-    let per_tx_results = if let Some((block_bal, _, _)) = &expected {
-        let parsed =
-            Arc::new(Bal::try_from(block_bal.as_slice()).map_err(|e| {
+    let per_tx_results = wots::verify_while(strategy, |batch| {
+        if let Some((block_bal, _, _)) = &expected {
+            let parsed = Arc::new(Bal::try_from(block_bal.as_slice()).map_err(|e| {
                 ExecutionError::Invalid(format!("invalid EIP-7928 BAL content: {e}"))
             })?);
-        strategy
-            .map_collect_vec(0..txs.len(), |i| {
-                let (raw, sender) = &txs[i];
-                let mut evm = build_evm(
-                    chain_id,
-                    block_env,
-                    DbRef::new(&*preloaded),
-                    precompiles.clone(),
-                );
-                evm.overlay_db_mut()
-                    .bal_context
-                    .set_bal(Arc::clone(&parsed));
-                execute_detached(&mut evm, i, raw, *sender, &decode_tx)
-            })
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        independent::execute(
-            chain_id,
-            block_env,
-            strategy,
-            &preloaded,
-            &precompiles,
-            txs,
-            &decode_tx,
-        )
-        .ok_or_else(|| ExecutionError::Invalid("dependent or invalid candidate group".into()))?
-    };
+            strategy
+                .map_collect_vec(0..txs.len(), |i| {
+                    let (raw, sender) = &txs[i];
+                    let mut evm = build_evm(
+                        chain_id,
+                        block_env,
+                        DbRef::new(&*preloaded),
+                        precompiles.clone(),
+                    );
+                    evm.overlay_db_mut()
+                        .bal_context
+                        .set_bal(Arc::clone(&parsed));
+                    execute_detached(batch, &mut evm, i, raw, *sender, &decode_tx)
+                })
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+        } else {
+            independent::execute(
+                batch,
+                chain_id,
+                block_env,
+                strategy,
+                &preloaded,
+                &precompiles,
+                txs,
+                &decode_tx,
+            )
+            .ok_or_else(|| ExecutionError::Invalid("dependent or invalid candidate group".into()))
+        }
+    })
+    .map_err(|_| ExecutionError::Invalid("invalid WOTS+C payment signature".into()))??;
 
     // Fold the detached state in transaction order, including reverted calls.
     let mut receipts = Vec::with_capacity(txs.len());

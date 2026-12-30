@@ -490,8 +490,8 @@ impl TxAaNative {
                 let payment =
                     wots::Witness::parse(&witness.signature).map_err(|e| e.to_string())?;
                 if witness.key_slot == 0
-                    || self.nonce_key != u16::from(payment.lane) + 1
-                    || self.nonce != payment.nonce
+                    || self.nonce_key != u16::from(payment.lane()) + 1
+                    || self.nonce != payment.nonce()
                     || !matches!(self.to, TxKind::Call(_))
                 {
                     return Err("invalid WOTS+C payment lane, nonce or destination".into());
