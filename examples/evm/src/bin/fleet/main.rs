@@ -17,7 +17,7 @@ use commonware_evm::{
     ValidatorNetwork, WotsCPreset,
     consensus::wots::{self, Identity, IdentityKey},
     lookup_peers, max_p2p_message_size,
-    rules::{AdminValidatorPolicy, PEER_HISTORY, ValidatorPeer, aa::wots::LANES},
+    rules::{AdminValidatorPolicy, PEER_HISTORY, ValidatorPeer, aa::wots::Witness},
     state::PreloadedDb,
     types::P2P_NAMESPACE,
 };
@@ -113,7 +113,7 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
 
     // A single stable term spans every successful view of each real epoch.
     let wallets = settings.addresses();
-    let expected = wallets.len() * LANES * settings.rounds;
+    let expected = wallets.len() * settings.rounds;
     let mut evm = EvmConfig {
         term_length: 10_000,
         blocks_per_epoch: wots::EPOCH_LENGTH,
@@ -137,7 +137,7 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
     assert_eq!(evm.genesis_alloc.len(), wallets.len());
     let mut check = settings
         .workload
-        .install(&mut evm.genesis_alloc, wallets.len() * LANES);
+        .install(&mut evm.genesis_alloc, wallets.len());
     info!(
         index,
         expected,
@@ -293,7 +293,10 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         let mut bytes = 0;
         for raw in &block.transactions {
             let tx = commonware_evm::rules::TxAaNative::decode_2718(raw).unwrap();
-            assert!(tx.is_wots_payment());
+            assert_eq!(tx.nonce_key, 0);
+            assert_eq!(tx.signers.len(), 1);
+            let proof = Witness::parse(&tx.signers[0].signature).expect("WOTS+C payment");
+            assert_eq!(proof.cursor(), tx.nonce);
             assert_eq!(tx.value, settings.workload.amount());
             openings += usize::from(!tx.bootstrap_spec.is_empty());
             bytes += raw.len();

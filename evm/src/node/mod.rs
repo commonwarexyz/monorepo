@@ -12,8 +12,8 @@ use crate::{
     metrics::EvmMetrics,
     outbox::{FinalizedBlockSink, NoopSink, OutboxSender, spawn_outbox},
     state::{
-        EvmDatabases, EvmReaders, GenesisAccount, GenesisSnapshot, PreloadedDb, QmdbStateSnapshot,
-        build_genesis_alloc, db_configs,
+        EvmDatabases, EvmMerkleized, EvmReaders, GenesisAccount, GenesisSnapshot, PreloadedDb,
+        QmdbStateSnapshot, build_genesis_alloc, db_configs,
     },
     types::{
         BlockLimits, DEFAULT_BLOCKS_PER_EPOCH, DEFAULT_TERM_LENGTH, EvmError,
@@ -497,7 +497,7 @@ where
     /// Background outbox drainer task handle.
     pub outbox_handle: Handle<()>,
     /// Monotonic finalized height tracker.
-    pub finalized_height: FinalizedHeightTracker,
+    pub finalized_height: FinalizedHeightTracker<EvmMerkleized<E, S>>,
     /// Registered Prometheus metrics.
     pub metrics: EvmMetrics,
 }
@@ -509,7 +509,7 @@ where
     S: Strategy,
 {
     mempool: MempoolHandle,
-    pub(crate) finalized_height: FinalizedHeightTracker,
+    pub(crate) finalized_height: FinalizedHeightTracker<EvmMerkleized<E, S>>,
     state: StateReader<E, S>,
     pub(crate) routes: std::sync::Weak<Mutex<Option<crate::Routes>>>,
 }
@@ -533,7 +533,7 @@ where
     /// Creates a new [`NodeHandle`].
     pub const fn new(
         mempool: MempoolHandle,
-        finalized_height: FinalizedHeightTracker,
+        finalized_height: FinalizedHeightTracker<EvmMerkleized<E, S>>,
         state: StateReader<E, S>,
     ) -> Self {
         Self {

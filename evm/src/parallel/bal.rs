@@ -65,7 +65,7 @@ pub struct BalBlockExecution {
     /// Rejected candidates to retire if this proposal finalizes. Empty on followers.
     pub rejected_hashes: Vec<B256>,
     /// Highest committed nonce per `(sender, nonce_key)` for mempool pruning.
-    pub committed_nonces: Vec<((Address, u32), u64)>,
+    pub committed_nonces: Vec<((Address, u16), u64)>,
 }
 
 /// RLP-encodes an EIP-7928 [`BlockAccessList`] and returns `(bal_bytes, keccak256(&bal_bytes))`.
@@ -304,7 +304,7 @@ where
     let mut included_senders = Vec::with_capacity(txs.len());
     let mut receipts = Vec::with_capacity(txs.len());
     let mut rejected_hashes = Vec::new();
-    let mut committed_nonces: BTreeMap<(Address, u32), u64> = BTreeMap::new();
+    let mut committed_nonces: BTreeMap<(Address, u16), u64> = BTreeMap::new();
     let mut cumulative_gas = 0u64;
     let mut total_priority_fee = U256::ZERO;
 
@@ -369,8 +369,7 @@ where
 
         match recovered.inner() {
             CwTxEnvelope::AaNative(aa_tx) => {
-                committed_nonces
-                    .insert((*sender, aa_tx.pool_lane()), aa_tx.nonce.saturating_add(1));
+                committed_nonces.insert((*sender, aa_tx.nonce_key), aa_tx.nonce.saturating_add(1));
             }
             CwTxEnvelope::Ethereum(_) => {
                 if let Ok(Some(info)) = evm.read_account_info(sender) {
@@ -451,7 +450,7 @@ struct ParallelTxOutcome {
     new_key_blobs: Vec<(B256, Bytes)>,
     pending_state: PendingState,
     sender: Address,
-    nonce_key: u32,
+    nonce_key: u16,
     sender_nonce: Option<u64>,
 }
 
@@ -473,9 +472,9 @@ fn execute_detached(
         .map_err(|e| ExecutionError::Invalid(format!("parallel tx {i} failed: {e}")))?;
 
     let (nonce_key, sender_nonce) = match recovered.inner() {
-        CwTxEnvelope::AaNative(aa_tx) => (aa_tx.pool_lane(), Some(aa_tx.nonce.saturating_add(1))),
+        CwTxEnvelope::AaNative(aa_tx) => (aa_tx.nonce_key, Some(aa_tx.nonce.saturating_add(1))),
         CwTxEnvelope::Ethereum(_) => (
-            0u32,
+            0u16,
             detached
                 .pending_state
                 .account_changes_for(&sender)
@@ -670,7 +669,7 @@ where
     // Charge gas and build the receipt prefix in block order.
     let mut receipts = Vec::with_capacity(txs.len());
     let mut extra_key_blobs: BTreeMap<B256, Bytes> = BTreeMap::new();
-    let mut committed_nonces: BTreeMap<(Address, u32), u64> = BTreeMap::new();
+    let mut committed_nonces: BTreeMap<(Address, u16), u64> = BTreeMap::new();
     let mut cumulative_gas = 0u64;
     let mut total_priority_fee = U256::ZERO;
 

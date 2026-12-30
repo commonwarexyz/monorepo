@@ -1,69 +1,51 @@
-# One address, eight WOTS+C payment lanes
+# One address, one spending key, one recovery key
 
-Alice signs eight payments from one funded address. The first call
-reverts. Can she send another payment before the last of the eight arrives?
+Alice signs two calls from a new WOTS+C wallet. The first contract
+reverts. Can Bob still receive the second payment in the same block?
 
-Yes. WOTS+C is a one-time signature scheme. A **lane** is a sequence of
-keys, each used for one message. Alice's wallet has eight lanes. An
-included call spends one position on its lane, even if the contract
-reverts. All eight lanes draw on the same account balance.
-
-In this example, time runs to the right. Each `o` sends 17 wei to Bob.
-The `x` is a reverted call to a different contract.
+Yes. The first signature authorizes the next spending key before the
+contract runs. A revert undoes the contract's writes. The account nonce,
+the new key and the gas charge survive.
 
 ```text
-                      Block 1             Block 2
-            |                          |            |
-lane 7  ----+--x                       |--o         |
-lane 6  ----+-----o                    |            |
-lane 5  ----+--------o                 |            |
-lane 4  ----+-----------o              |            |
-lane 3  ----+--------------o           |            |
-lane 2  ----+-----------------o        |            |
-lane 1  ----+--------------------o     |            |
-lane 0  ----+---------- held ----------+-------o    |
-            |                          |            |
-received    0                         102          136 wei
+                              account A                  Bob
+                        nonce   next key   recovery    receives
+                        -----   --------   --------    --------
+fund A                    0      K0*          M0*        0 wei
+call a contract           1      K1           M0         0 wei   reverted
+send Bob 17 wei           2      K2           M0        17 wei   success
+
+* Alice knows these keys. The chain learns them with the first call.
 ```
 
-Lane 7's second payment reaches Bob before lane 0's first. Bob receives
-six payments in block 1 and two in block 2. Alice pays gas for all nine
-calls. How does one address authorize them all?
+A WOTS+C spending key signs one message. Alice can sign both calls
+before the first one lands. The validator must process them in order.
 
-## What Alice backs up
+## How Bob can fund Alice before she registers
 
-Alice runs `Wallet::native(seed, chain_id)`. She keeps the 32-byte seed
-private. The wallet derives a secret for each **generation**, starting at
-zero. Each generation starts eight payment lanes and has one maintenance
-key. Their initial public keys and a label form the **opening**.
+Alice calls `Wallet::native(seed, chain_id)` with a secret 32-byte seed.
+The wallet derives separate keys for each **generation**, starting at
+zero. A generation lasts until Alice recovers the wallet. The **opening**
+contains its label and two public keys.
 
 ```text
-                        seed + chain ID
-                               |
-                          wallet root
-                               |
-                      generation 0 secret
-                               |
-            +--------+-------+-+-+---+---+---+---+---+---+
-            |        |       |   |   |   |   |   |   |   |
-          label      M0      K0  K1  K2  K3  K4  K5  K6  K7
-            v        v       v   v   v   v   v   v   v   v
-        +-------+---------+---------------------------------+
-opening | label |  maint. |       payment public keys       |
-        +-------+---------+---------------------------------+
-           16 B     16 B                8 x 16 B
+                       seed + chain ID
+                              |
+                         wallet root
+                              |
+                     generation 0 secret
+                              |
+               +--------------+--------------+
+               v              v              v
+          +----------+----------------+--------------+
+  opening |  label   |  recovery M0   |  spending K0 |
+          +----------+----------------+--------------+
+              16 B          16 B            16 B
 ```
-
-The label distinguishes generations. In generation zero, `M0` is the
-maintenance public key and `K0` through `K7` are the first payment public
-keys. Alice can share the 160-byte opening. She also needs a durable
-record of what she has signed. Only included calls appear on chain.
-
-## Where the address comes from
 
 The initial opening determines two stable identifiers. Address `A` holds
-the funds. Key ID `I` identifies this WOTS+C credential in the account
-manager, the precompile at `0x0201` that stores signing permissions.
+the funds. Key ID `I` identifies the credential at the account manager,
+the precompile at `0x0201` that stores signing permissions.
 
 ```text
                         initial opening
@@ -85,117 +67,93 @@ Here `||` joins bytes and RLP is Ethereum's list encoding. The domain is
 `_COMMONWARE_EVM_PQ_ADDR_V1`. The specification contains a zero salt,
 threshold 1 and one key with type `0x30` (WOTS+C), the opening and weight 1.
 
-Anyone can fund `A` before Alice sends a transaction. She needs enough for
-the value and maximum gas cost. No wallet contract deployment or Ethereum
-signing key is required.
+Alice gives Bob just the 20-byte address. He sends funds to it like any
+other address. The account needs enough for the value and maximum gas
+cost of Alice's calls. She can generate the address offline, without
+deploying a contract or generating an Ethereum signing key.
 
-## Which key signs
+## What Alice signs
 
-A **slot** stores one signer's authority. Alice's native wallet starts with
-one full-access slot, numbered 1. A lane selects one of that slot's eight
-signing sequences. The account still has one owner with weight 1.
-
-```text
-A -> slot 1 -> I
-               |
-               +-- lane 0   K0 --> K8  --> K16 --> ...
-               +-- lane 1   K1 --> K9  --> K17 --> ...
-               +-- lane 2   K2 --> K10 --> K18 --> ...
-               +-- lane 3   K3 --> K11 --> K19 --> ...
-               +-- lane 4   K4 --> K12 --> K20 --> ...
-               +-- lane 5   K5 --> K13 --> K21 --> ...
-               +-- lane 6   K6 --> K14 --> K22 --> ...
-               +-- lane 7   K7 --> K15 --> K23 --> ...
-               |            ^      ^       ^
-               |          step 0  step 1  step 2
-               |
-               +-- maintenance M0 --> reset only
-```
-
-Within a generation, the position is `8 * step + lane`. Alice uses
-the secret at position 7 for the first call on lane 7. The signature
-commits to `K15`, the next public key on that lane. The other seven
-lanes keep their current keys.
-
-## What the wallet signs
-
-In native account abstraction, validators check the account's signing
-rules as part of transaction processing. A type `0x7a` transaction in
-WOTS+C payment mode (`0x03`) has one signer. Its slot must meet the
-threshold alone. The payment can send value or call a contract. To
-deploy a contract, use registered mode with the ordinary account nonce.
-
-Alice selects slot 1 and lane 7. The transaction's `nonce_key` is 8
-because that field counts lanes from 1. The proof counts from 0.
-The lane nonce packs the generation and step into two 32-bit halves, in
-that order. The wallet binds the transaction digest to the lane, nonce
-and next key, then reserves that message before signing it.
+A **slot** records one signer's authority. The first transaction carries
+the initial specification. The validator recomputes the address, checks
+that it has nonce zero and no code or existing manager configuration,
+and verifies the signature. This activates full-access slot 1.
 
 ```text
-  digest     7      (0,0)       K15
-    |        |        |          |
-    +--------+--------+----------+----------------+
-             |        |          |        reserve position 7
-             |        |          |         sign with key 7
-             v        v          v                v
-         +-------+---------+-----------+---------------------+
-         |  lane |  nonce  |  next key |    W512 signature   |
-         +-------+---------+-----------+---------------------+
-            1 B      8 B        16 B            240 B
+    native transaction 0x7a        account nonce    signed by    installs
+    -----------------------        -------------    ---------    --------
+    BootstrapPq  0x02                    0              K0          K1
+    Registered   0x00                    1              K1          K2
+
+    nonce_key = 0 for both calls
+    sender = A                   A pays gas and appears as msg.sender
 ```
 
-The wallet uses the W512 profile of WOTS+C. The 265 bytes shown above
-are the signer's `signature` field. The enclosing transaction also carries
-the slot, call and fees. The digest binds the chain, sender, mode, nonce
-fields, fees, gas limit, destination, value, calldata, access list, access
-mode, bootstrap specification and signer slots.
-
-For a native wallet, each payment at generation 0, step 0 includes the
-initial specification. Any lane can arrive first. Validators recompute
-`A`, check the signature and install the opening if the account is still
-unused (nonce zero and no code). Later arrivals check the live lane
-without reinstalling the keys.
-
-## What happens when a call fails
-
-Validators check the lane nonce and verify the signature with the
-current public key. An accepted payment replaces that key before the
-EVM call. The contract sees `A` as the caller. A revert rolls back the
-contract's writes and value transfer. The key change and gas charge stand.
+The transaction digest covers the chain, address, mode, nonce, fees,
+call, access list, initial specification and ordered signer slots.
+The signature also binds the signing position and next public key.
+The witness for a W512 signature is 264 bytes.
 
 ```text
-               lane 7 expects K7 at step 0
-                            |
-                   check payment proof
-          +-----------------+-----------+
-          v                             v
-       invalid                       accepted
-          |                             |
-  no receipt or fee               K15 at step 1
-  no state change                       |
-                                   run the call
-                             +----------+----------+
-                             v                     v
-                          success                revert
-                         pay value             undo value
-                        gas charged           gas charged
+    +------------+--------+-----------+--------------------+
+    | generation |  step  | next key  |   W512 signature   |
+    +------------+--------+-----------+--------------------+
+          4 B       4 B       16 B             240 B
+    |                     |
+    +-- signing cursor ---+     integers are big-endian
 ```
 
-The diagram shows what can commit. Validators can run calls while
-checking signatures in parallel. A failed signature check invalidates
-the proposed block, including any speculative key changes.
+The **account nonce** orders all full-access transactions. The
+**signing cursor** counts uses of one credential. Its high 32 bits hold
+the generation and its low 32 bits hold the step. A payment advances
+the step. A new generation starts at step zero. Another owner's call
+advances the account nonce without using this credential.
 
-In block 1, the first accepted payment also activates the account and
-moves its ordinary EVM nonce from 0 to 1. Later mode `0x03` payments
-advance only their own lanes. After block 2, the ordinary nonce is
-still 1. Lane 7 expects `K23` at step 2. Lane 0 expects `K8` at step 1.
+```text
+    transaction      signed by      account nonce     cursor (generation, step)
+    ---------------  ------------   -------------     -------------------------
+    pay Bob          WOTS+C              4 -> 5          (0, 2) -> (0, 3)
+    edit account     another owner       5 -> 6          (0, 3) -> (0, 3)
+    reset keys       recovery key        6 -> 6          (0, 3) -> (1, 0)
+    pay Bob          WOTS+C              6 -> 7          (1, 0) -> (1, 1)
+```
 
-## Why the signer keeps a journal
+For `Wallet::payment(tx, slot, cursor, reserve)`, set `tx.nonce` to the
+next account nonce. Read the signing cursor with `wots::cursor` on the
+word at `wots::slot_head(A, I)`. Account for any payments already signed
+locally. An unused native wallet starts with both counters at zero.
 
-A signed message may have left Alice's device even if no node has included
-it yet. Before signing, the wallet asks its caller to reserve the exact
-message for `(key ID, generation, position)`. The application supplies this
-journal. Use a single writer across every copy of the wallet.
+## How two payments enter one block
+
+Send the signed bytes in order to the same validator. The pool can use
+a verified predecessor's next key while both transactions are queued.
+It reserves the maximum costs of both. It cannot credit a transfer or
+change permissions based on a contract call that has yet to run.
+
+```text
+    Alice                validator pool             proposed block
+      |                       |                           |
+      |-- nonce 0, K0 -> K1 ->| verify K0, reserve fees   |
+      |-- nonce 1, K1 -> K2 ->| verify K1, reserve fees   |
+      |                       |---------- both ---------->|
+      |                       |                     check K0, install K1
+      |                       |                     call reverts
+      |                       |                     check K1, install K2
+      |                       |                     send Bob 17 wei
+```
+
+A missing or invalid predecessor leaves the next payment ineligible.
+A rejected transaction consumes no nonce or gas on chain. A reverted
+call has a failed receipt and still consumes both. If the first call
+already executed on a pending branch, admission can use that block's
+state. The next proposer checks the actual parent again.
+
+## Signing safely across retries
+
+A signature may leave the device without ever reaching a validator.
+Before signing, the wallet asks the caller to reserve one message for
+`(key ID, generation, position)`. The application supplies this durable
+journal. Use a single writer across all copies of the wallet.
 
 ```text
                    Can I trust the journal?
@@ -203,7 +161,7 @@ journal. Use a single writer across every copy of the wallet.
        +----------------------+------+
        | no                          | yes
        v                             v
- stop and reset              look up (I, 0, 7)
+ stop and reset              look up (I, 0, 1)
                  +-------------------+----------------+
                  v                   v                v
                unused           same message  different message
@@ -214,86 +172,54 @@ journal. Use a single writer across every copy of the wallet.
                 sign
 ```
 
-Changing the fee or recipient changes the message. Never sign the change
-with the same one-time key, even if a node rejected or dropped the original.
-If the journal is lost or rolled back, an empty row proves nothing.
+Return true from the reservation callback only after the record is
+durable or when it already binds the same message. Changing the fee,
+recipient or successor changes the message. Never sign a replacement
+with a used key, even if a node rejected or dropped the original.
 
-## How one maintenance key recovers all eight lanes
+## Recovering after losing the journal
 
-Suppose Alice loses the journal but still has the seed. She restores the
-wallet and reads the generation from the high 32 bits of any live lane
-nonce. In generation 0 she calls `Wallet::reset(1, 0)` for slot 1.
-The wallet derives the next opening and signs it with the maintenance
-key. A funded relayer submits the resulting `resetWots` call directly
-to `0x0201` and pays the gas.
-
-```text
-  Alice's wallet           relayer           0x0201
-        |                     |                 |
-        |-- signed reset ---->|                 |
-        |                     |-- resetWots --->|
-        |                     |                 | verify with M0
-        |                     |                 |
-        |                     |        +--------+--------+
-        |                     |        |  generation 0   |
-        |                     |        |   8 old keys    |
-        |                     |        +--------+--------+
-        |                     |                 |
-        |                     |        +--------v--------+
-        |                     |        |  generation 1   |
-        |                     |        |  8 fresh keys   |
-        |                     |        |  new label + M1 |
-        |                     |        +-----------------+
-```
-
-The signature binds the chain, `A`, `I`, the generation and the entire
-next opening. It is independent of the relayer and the old lane positions.
-A reset transfers no funds, preserves the slot's permissions and cannot
-revive a revoked credential. Protect the maintenance secret like a
-spending key. It authorizes the next set of payment keys.
-
-A payment changes one lane. It leaves the generation and maintenance
-key alone. Even if Alice has lost track of every payment, she can
-reproduce the same signed reset from her seed and the current generation.
-She can then start a fresh journal. The seed must still be secret.
-Anyone who knows it can derive the replacement keys too.
-
-## When the old keys stop working
-
-Suppose Alice restores her wallet after block 2. Lane 7 expects `K23`.
-Sending the reset to a validator leaves the keys unchanged. When the
-reset executes successfully, all eight lanes switch together.
-`R7` is lane 7's first key in the new generation.
+Alice still has the seed. She restores the wallet and reads the current
+generation from finalized state. She calls `Wallet::reset(1, 0)` for slot 1
+in generation 0. A funded relayer sends the resulting `resetWots` call
+directly to `0x0201` and pays for it.
 
 ```text
-                 reset sent      reset succeeds   block finalizes
-                      |                |                 |
-generation   0   -----+----------------+--> 1   ---------+---->
-lane 7       K23 -----+----------------+--> R7  ---------+---->
-maintenance  M0  -----+----------------+--> M1  ---------+---->
-                      |                |                 |
-                old keys live    old keys stale    resume signing
+    Alice's wallet              relayer               0x0201
+          |                        |                     |
+          |-- signed reset ------->|                     |
+          |                        |-- resetWots ------->| verify with M0
+          |                        |                     |
+    generation 0     K0 --> K1 --> K2     M0             |
+    --------------------------------------|--------------+ reset
+    generation 1                          +--> new label, M1, K0'
+                                                               |
+                                                              K1'
 ```
 
-Validators check each payment against the keys in effect at its position
-in the block. A reset leaves earlier transfers intact. A later payment
-signed with an old key fails authorization, even in the same block.
-Bob keeps the 136 wei he received in the first two blocks.
+The recovery key signs a deterministic replacement. The signed message
+binds the chain, address, original key ID, generation and entire next
+opening. It is independent of the relayer and how many payments landed.
+Alice can reproduce that same reset without guessing the last used step.
 
-Before signing another payment, Alice waits for the successful reset
-to finalize. Each lane starts at step 0 with nonce `4294967296` (`1 << 32`).
-Alice keeps her address, key ID and remaining balance.
+Wait for a successful finalized reset and read the account nonce before
+signing again. Old signatures can still land before the reset takes effect.
+Afterward, they cannot spend from the new generation. Earlier transfers
+stand. Alice keeps her address, key ID, permissions and remaining balance.
+She can start a new journal. Anyone with her seed can derive the replacement
+keys too, so keep it secret.
 
-If the native wallet has never activated, use generation 0. The manager
+An unused native wallet can also recover. Use generation zero. The manager
 checks the original opening against the unused address, installs slot 1
-with the replacement keys and sets the account nonce to 1.
+with the replacement keys and sets the account nonce to 1. A reset cannot
+restore a revoked key.
 
-## What changes for an existing Ethereum account
+## Adding WOTS+C to an existing account
 
-Alice can keep an existing address `E`. She derives a separate credential
-with `Wallet::registered(seed, chain_id, E, index)` and saves the enrollment
-index. Each new enrollment needs a fresh index. The existing owner
-authorizes the edit and the incoming signer proves possession of its key.
+Alice can keep an existing Ethereum address `E`. She derives a separate
+credential with `Wallet::registered(seed, chain_id, E, index)` and saves
+the index. Use a fresh index for each enrollment. The current owner
+authorizes the edit and the incoming signer proves possession.
 
 ```text
                      E, slot 0 = Ethereum
@@ -303,7 +229,7 @@ authorizes the edit and the incoming signer proves possession of its key.
                |                             |
                v                             v
        slot 0 = Ethereum              slot 0 = WOTS+C
-        slot 1 = WOTS+C
+       slot 1 = WOTS+C
                |
           revokeKey(0)
                |
@@ -311,48 +237,38 @@ authorizes the edit and the incoming signer proves possession of its key.
         slot 1 = WOTS+C
 ```
 
-In either path, `Wallet::proof` uses lane 0 at step 0. After successful
-registration, that lane starts at step 1. Lanes 1 through 7 still start
-at step 0. To recover, derive the registered wallet with the same address
-and index and reset the slot that holds it. A revoked WOTS+C opening
-cannot be enrolled again for that account.
+`Wallet::proof` consumes step zero. After successful enrollment, the first
+payment uses step one. To recover, derive the registered wallet with the
+same address and index and reset the slot holding the credential. A revoked
+opening cannot be enrolled again for that account.
 
-## When a payment needs two signers
+## When two signers are required
 
-Return to Alice's native account just after block 2, before any reset.
-Its account nonce is 1. Alice makes two edits in registered mode (`0x00`).
-She uses WOTS+C lane 1 to add an unrestricted ML-DSA-65 signer in slot 2.
-Once that edit finalizes, the new signer sets the threshold to 2. Each
-edit consumes one account nonce. Both slots have weight 1.
-
-For the next payment Alice selects both slots before either signs.
-Lane 7 still expects `K23`. A valid payment advances both the account
-nonce and the WOTS+C lane.
+Suppose slot 1 holds WOTS+C and slot 2 holds ML-DSA-65. Both have weight 1
+and the threshold is 2. Select both signer slots before either signs.
 
 ```text
-           registered transaction, account nonce 3
+               registered transaction, nonce 7
                               |
               +---------------+---------------+
               v                               v
        slot 1, weight 1                slot 2, weight 1
-        WOTS+C lane 7                     ML-DSA-65
+           WOTS+C                         ML-DSA-65
         Wallet::cosign                       sign
               |                               |
               +---------------+---------------+
                               v
                   1 + 1 reaches threshold 2
                               |
-              +---------------+---------------+
-              v                               v
-     account nonce 3 -> 4       lane 7 uses K23, installs K31
+                     nonce 7 -> 8
+                   next spending key
 ```
 
-A scoped session also uses registered mode. Its single signer has a
-separate session nonce and can call only its allowed target and selectors
-with zero value. The scope leaves arguments unrestricted. The account
-pays gas and the session's allowance falls by the actual gas cost. A
-WOTS+C session also consumes a lane position.
+A scoped session uses its slot number as `nonce_key` and has a separate
+session nonce. Its one signer can call only its allowed target and
+selectors with zero value. The arguments are unrestricted. The account
+pays gas and the session's allowance falls by the actual cost. A WOTS+C
+session consumes a signing step too.
 
-In block 2 Alice could pay Bob again on lane 7 while the lane 0 payment
-was still waiting. The higher threshold adds a second signer to her next
-payment. Bob still sees the same sender, `A`.
+Bob sees the same sender `A` whether a single key or a quorum authorized
+the payment. His 17 wei came from Alice's account.

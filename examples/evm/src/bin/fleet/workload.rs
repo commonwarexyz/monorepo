@@ -1,4 +1,4 @@
-//! The order book holds one bid and ask per market. A lane is one trader.
+//! The order book holds one bid and ask per market. Each wallet represents one trader.
 //! Every order emits a log, including orders that rest without a fill.
 
 use alloy_eips::eip2930::{AccessList, AccessListItem};
@@ -95,7 +95,7 @@ impl Workload {
             };
         }
 
-        // The side alternates on each lane. Prices cross whenever the opposite side rests.
+        // The side alternates for each trader. Prices cross whenever the opposite side rests.
         let market = trader % MARKETS as u64 + 1;
         let buy = (trader + step) & 1 == 0;
         let price = if buy { 5_050u128 } else { 4_950 };

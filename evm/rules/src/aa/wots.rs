@@ -1,36 +1,23 @@
-//! One WOTS+C credential occupies one signer slot. Its original opening
-//! determines a stable key ID. A reset changes the live keys under that ID.
-//!
-//! The account manager indexes nine 32-byte words by owner and key ID.
-//! A lane's head is the public key that must verify its next payment.
+//! A WOTS+C credential has one spending key and one recovery key.
+//! Each payment signs the next spending key. A reset replaces both
+//! keys without depending on how many payments landed.
 //!
 //! ```text
-//!   (owner, key ID)
+//!   (owner, original key ID)
 //!         |
-//!         +-- header   [ label (16 B) | maintenance public key (16 B) ]
-//!         |
-//!         +-- lane 0   [ version | reserved | generation | step | head ]
-//!         |               1 B        7 B         4 B        4 B   16 B
-//!         ...
-//!         +-- lane 7   [ version | reserved | generation | step | head ]
+//!         +-- header  [ label (16 B) | recovery public key (16 B) ]
+//!         +-- head    [ version | reserved | generation | step | spending key ]
+//!                         1 B       7 B         4 B        4 B      16 B
+//!
+//!   generation 0    K0 --> K1 --> K2 --> ...
+//!                   M0 -----------------------+ reset
+//!   generation 1                              K0' --> K1' --> ...
+//!                                             M1
 //! ```
 //!
-//! For an enrolled credential, a payment reads the header and one lane,
-//! then replaces that lane's nonce and head. The step and lane select
-//! the signing position within a generation.
-//!
-//! ```text
-//!                  step 0     step 1     step 2
-//!   lane 0            0 -------> 8 ------> 16
-//!   lane 1            1 -------> 9 ------> 17
-//!     ...
-//!   lane 7            7 ------> 15 ------> 23
-//!   maintenance    u64::MAX
-//! ```
-//!
-//! The maintenance key signs a replacement opening. A reset installs
-//! all nine fresh keys at once. It transfers no funds and the relayer
-//! pays for the call.
+//! The account nonce orders transactions. The signing step counts uses
+//! of this credential, including its proof of possession. A relayer pays
+//! for recovery, which cannot move funds.
 
 mod batch;
 pub mod wallet;
@@ -48,33 +35,31 @@ use commonware_codec::{Copying, DecodeExt as _, FixedSize};
 use commonware_cryptography_wots_c::{PublicKey, Signature, WotsCBlake3W512};
 use evm2::{Evm, evm::DbResult};
 
-/// Number of independently spendable chains in one credential.
-pub const LANES: usize = 8;
 const MAINTENANCE: u64 = u64::MAX;
-const PAYMENT_NS: &[u8] = b"_COMMONWARE_EVM_WOTS_C_PAYMENT_V1";
-const RESET_NS: &[u8] = b"_COMMONWARE_EVM_WOTS_C_RESET_V1";
+const PAYMENT_NS: &[u8] = b"_COMMONWARE_EVM_WOTS_C_PAYMENT_V2";
+const RESET_NS: &[u8] = b"_COMMONWARE_EVM_WOTS_C_RESET_V2";
 type Profile = WotsCBlake3W512;
 type Key = PublicKey<Profile>;
 type Sig = Signature<Profile>;
 type Head = [u8; Key::SIZE];
-const OPENING_LEN: usize = (LANES + 2) * Key::SIZE;
-const PREFIX: usize = 1 + 8 + Key::SIZE;
-/// One lane, its generation and step, the successor and a salted W512 signature.
+const OPENING_LEN: usize = 3 * Key::SIZE;
+const PREFIX: usize = 8 + Key::SIZE;
+/// Generation, step, successor key and a salted W512 signature.
 pub const WITNESS_LEN: usize = PREFIX + Sig::SIZE;
-/// One account-manager word for the label and maintenance key, plus one per lane.
-pub(crate) const INSTALL_GAS: u64 = (LANES as u64 + 1) * 20_000;
+/// One word for the header and one for the spending key and cursor.
+pub(crate) const INSTALL_GAS: u64 = 2 * 20_000;
 pub(crate) const ADVANCE_GAS: u64 = 2 * 2_100 + 5_000;
 
 const fn invalid(reason: &'static str) -> CryptoError {
     CryptoError::InvalidSignature(reason)
 }
 
-/// Public material for one generation, in canonical payment-lane order.
+/// Public material for one generation.
 #[derive(Clone, Copy)]
 pub(crate) struct Opening {
     label: Head,
     maintenance: Head,
-    heads: [Head; LANES],
+    spending: Head,
 }
 
 impl Opening {
@@ -86,7 +71,7 @@ impl Opening {
         Ok(Self {
             label: words[0],
             maintenance: words[1],
-            heads: std::array::from_fn(|i| words[i + 2]),
+            spending: words[2],
         })
     }
 
@@ -94,9 +79,7 @@ impl Opening {
         let mut out = Vec::with_capacity(OPENING_LEN);
         out.extend_from_slice(&self.label);
         out.extend_from_slice(&self.maintenance);
-        for head in self.heads {
-            out.extend_from_slice(&head);
-        }
+        out.extend_from_slice(&self.spending);
         out.into()
     }
 
@@ -128,15 +111,11 @@ impl Opening {
         first: Option<Advance>,
     ) -> DbResult<()> {
         put(evm, slot_header(owner, id), self.header())?;
-        for (i, head) in self.heads.into_iter().enumerate() {
-            let lane = i as u8;
-            let word = match first {
-                Some(a) if a.lane == lane => a.word,
-                _ => lane_word(u64::from(generation) << 32, head),
-            };
-            put(evm, slot_lane(owner, id, lane), word)?;
-        }
-        Ok(())
+        let word = first.map_or_else(
+            || head_word(u64::from(generation) << 32, self.spending),
+            |advance| advance.word,
+        );
+        put(evm, slot_head(owner, id), word)
     }
 }
 
@@ -145,9 +124,9 @@ pub fn slot_header(owner: Address, id: B256) -> U256 {
     storage_key(owner, id, u8::MAX)
 }
 
-/// Slot containing one lane's current nonce and public key. Lanes start at zero.
-pub fn slot_lane(owner: Address, id: B256, lane: u8) -> U256 {
-    storage_key(owner, id, lane)
+/// Slot containing the current signing cursor and spending public key.
+pub fn slot_head(owner: Address, id: B256) -> U256 {
+    storage_key(owner, id, 0)
 }
 
 fn storage_key(owner: Address, id: B256, index: u8) -> U256 {
@@ -173,27 +152,27 @@ fn put(evm: &mut Evm<'_, CwEvmTypes>, slot: U256, word: U256) -> DbResult<()> {
     Ok(())
 }
 
-// The version byte distinguishes an installed lane from an absent slot.
-fn lane_word(nonce: u64, key: Head) -> U256 {
+// The version byte distinguishes an installed key from an absent slot.
+fn head_word(cursor: u64, key: Head) -> U256 {
     let mut out = [0; 32];
     out[0] = 1;
-    out[8..16].copy_from_slice(&nonce.to_be_bytes());
+    out[8..16].copy_from_slice(&cursor.to_be_bytes());
     out[16..].copy_from_slice(&key);
     U256::from_be_bytes(out)
 }
 
-/// Reads the combined generation and step of a live payment lane.
-pub fn lane_nonce(word: U256) -> Option<u64> {
+/// Reads the generation and signing step packed into a spending key word.
+pub fn cursor(word: U256) -> Option<u64> {
     let data = word.to_be_bytes::<32>();
-    (data[0] == 1).then(|| u64::from_be_bytes(data[8..16].try_into().expect("nonce width")))
+    (data[0] == 1).then(|| u64::from_be_bytes(data[8..16].try_into().expect("cursor width")))
 }
 
-fn position(nonce: u64, lane: u8) -> Result<u64, CryptoError> {
-    let step = nonce as u32;
-    if usize::from(lane) >= LANES || step == u32::MAX {
-        return Err(invalid("invalid or exhausted WOTS+C lane"));
+fn position(cursor: u64) -> Result<u64, CryptoError> {
+    let step = cursor as u32;
+    if step == u32::MAX {
+        return Err(invalid("exhausted WOTS+C spending key"));
     }
-    Ok(u64::from(step) * LANES as u64 + u64::from(lane))
+    Ok(u64::from(step))
 }
 
 fn payment_message(digest: B256, prefix: &[u8]) -> [u8; 32 + PREFIX] {
@@ -203,10 +182,9 @@ fn payment_message(digest: B256, prefix: &[u8]) -> [u8; 32 + PREFIX] {
     out
 }
 
-/// A successor for one payment lane, subject to the block signature checks.
+/// A successor spending key, subject to the block signature checks.
 #[derive(Clone, Copy, Debug)]
 pub struct Advance {
-    lane: u8,
     word: U256,
 }
 
@@ -217,14 +195,53 @@ impl Advance {
         owner: Address,
         id: B256,
     ) -> DbResult<()> {
-        put(evm, slot_lane(owner, id, self.lane), self.word)
+        put(evm, slot_head(owner, id), self.word)
+    }
+}
+
+/// Public signing state at one position in the spending chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SigningState {
+    /// Stable ID of the original opening.
+    pub id: B256,
+    /// Label and maintenance key of the current generation.
+    pub header: U256,
+    /// The position and public key that authorize the next payment.
+    pub word: U256,
+}
+
+impl SigningState {
+    /// Read the first key from an opening. The bootstrap handler authenticates
+    /// the opening against the sender and verifies the first signature.
+    pub fn initial(public: &[u8]) -> Result<Self, CryptoError> {
+        let opening = Opening::parse(public)?;
+        Ok(Self {
+            id: key_blob_id(&encode_key_blob(KeyType::WotsC, public)?),
+            header: opening.header(),
+            word: head_word(0, opening.spending),
+        })
+    }
+
+    /// Project an authenticated payment prefix into a discarded admission overlay.
+    /// Only a native opening can create an owner set. Existing permissions remain
+    /// those of the selected parent.
+    pub fn project(
+        self,
+        evm: &mut Evm<'_, CwEvmTypes>,
+        owner: Address,
+        opens_account: bool,
+    ) -> DbResult<()> {
+        if opens_account {
+            super::tx::activate(evm, owner, 1, 1, &[(KeyType::WotsC, self.id, 1)])?;
+            put(evm, slot_header(owner, self.id), self.header)?;
+        }
+        put(evm, slot_head(owner, self.id), self.word)
     }
 }
 
 /// Parsed payment witness. No key is accepted until the current head verifies it.
 pub struct Witness<'a> {
-    lane: u8,
-    nonce: u64,
+    cursor: u64,
     raw: &'a [u8; WITNESS_LEN],
 }
 
@@ -234,20 +251,20 @@ impl<'a> Witness<'a> {
         let raw: &[u8; WITNESS_LEN] = bytes
             .try_into()
             .map_err(|_| invalid("invalid WOTS+C witness length"))?;
-        let lane = raw[0];
-        let nonce = u64::from_be_bytes(raw[1..9].try_into().expect("nonce width"));
-        position(nonce, lane)?;
-        Ok(Self { lane, nonce, raw })
-    }
-
-    /// Zero-based payment lane.
-    pub const fn lane(&self) -> u8 {
-        self.lane
+        let cursor = u64::from_be_bytes(raw[..8].try_into().expect("cursor width"));
+        position(cursor)?;
+        Ok(Self { cursor, raw })
     }
 
     /// Generation in the high 32 bits and step in the low 32 bits.
-    pub const fn nonce(&self) -> u64 {
-        self.nonce
+    pub const fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
+    /// The proposed next spending key word. It only becomes authoritative after
+    /// this witness verifies against the preceding head.
+    pub fn successor(&self) -> U256 {
+        self.advance().word
     }
 
     /// Binds the signature to the exact key, position, successor and transaction.
@@ -257,7 +274,7 @@ impl<'a> Witness<'a> {
         header: U256,
         current: U256,
     ) -> Result<Payment, CryptoError> {
-        if lane_nonce(current) != Some(self.nonce) {
+        if cursor(current) != Some(self.cursor) {
             return Err(invalid("stale WOTS+C payment"));
         }
         Ok(Payment {
@@ -266,7 +283,7 @@ impl<'a> Witness<'a> {
             label: header.to_be_bytes::<32>()[..16]
                 .try_into()
                 .expect("label width"),
-            counter: position(self.nonce, self.lane)?,
+            counter: position(self.cursor)?,
             message: payment_message(digest, &self.raw[..PREFIX]),
             signature: Sig::decode(Copying(&self.raw[PREFIX..]))
                 .map_err(|_| invalid("invalid WOTS+C signature"))?,
@@ -274,14 +291,13 @@ impl<'a> Witness<'a> {
     }
 
     fn advance(&self) -> Advance {
-        let next = self.raw[9..PREFIX].try_into().expect("successor width");
+        let next = self.raw[8..PREFIX].try_into().expect("successor width");
         Advance {
-            lane: self.lane,
-            word: lane_word(self.nonce + 1, next),
+            word: head_word(self.cursor + 1, next),
         }
     }
 
-    /// Checks the signed successor against the live words for this key and lane.
+    /// Checks the signed successor against the current signing state.
     pub fn verify(
         &self,
         digest: B256,
@@ -301,15 +317,15 @@ pub(super) fn verify_live(
     witness: &AaSignerWitness,
     source: WitnessSource,
 ) -> DbResult<Result<Advance, CryptoError>> {
-    // The lane position and public key come from this execution's state.
+    // The signing step and public key come from this execution's state.
     let proof = match Witness::parse(&witness.signature) {
         Ok(proof) => proof,
         Err(error) => return Ok(Err(error)),
     };
     let header = get(evm, slot_header(owner, id))?;
-    let current = get(evm, slot_lane(owner, id, proof.lane))?;
+    let current = get(evm, slot_head(owner, id))?;
 
-    // The current generation, lane and next position still come from local state.
+    // A relayer can attest to the signature. The validator still checks the cursor.
     if source == WitnessSource::Relayer {
         return Ok(proof
             .payment(digest, header, current)
@@ -330,7 +346,7 @@ pub(super) fn verify_live(
         || probe::Key::Payment(id, header, current),
         || proof.verify(digest, header, current).map(Some),
     )
-    .map(|advance| advance.expect("a verified payment advances its lane")))
+    .map(|advance| advance.expect("a verified payment advances the spending key")))
 }
 
 fn verify(
@@ -368,11 +384,7 @@ pub(super) fn verify_initial(
     }
     let keys = Opening::parse(public)?;
     let w = Witness::parse(signature)?;
-    let payment = w.payment(
-        digest,
-        keys.header(),
-        lane_word(0, keys.heads[usize::from(w.lane)]),
-    )?;
+    let payment = w.payment(digest, keys.header(), head_word(0, keys.spending))?;
     if source == WitnessSource::Local {
         #[cfg(test)]
         OPENING_CHECKS.set(OPENING_CHECKS.get() + 1);
@@ -381,7 +393,7 @@ pub(super) fn verify_initial(
     Ok(Some(w.advance()))
 }
 
-/// Retain the retired state after revocation so an old registration proof cannot reopen a lane.
+/// Retain the retired state after revocation so an old proof cannot reopen the credential.
 pub(super) fn enroll(
     evm: &mut Evm<'_, CwEvmTypes>,
     owner: Address,
@@ -389,7 +401,7 @@ pub(super) fn enroll(
     keys: Opening,
     first: Option<Advance>,
 ) -> DbResult<bool> {
-    if !get(evm, slot_lane(owner, id, 0))?.is_zero() {
+    if !get(evm, slot_head(owner, id))?.is_zero() {
         return Ok(false);
     }
     keys.install(evm, owner, id, 0, first)?;
@@ -417,7 +429,7 @@ pub(super) fn reset(
     let (generation, header) = if let Some(opening) = initial {
         (0, opening.header())
     } else {
-        let Some(cursor) = lane_nonce(get(evm, slot_lane(owner, id, 0))?) else {
+        let Some(cursor) = cursor(get(evm, slot_head(owner, id))?) else {
             return Ok(false);
         };
         ((cursor >> 32) as u32, get(evm, slot_header(owner, id))?)

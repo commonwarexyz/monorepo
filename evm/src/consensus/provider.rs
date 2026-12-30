@@ -1,9 +1,14 @@
 //! Dynamic epoch certificate provider and finalized height tracker.
 
+use super::application::Executed;
 use crate::state::PreloadedDb;
+use ahash::AHashMap;
 use commonware_consensus::types::Epoch;
-use commonware_cryptography::certificate::{Provider, Scoped, UnboundedCodec};
-use commonware_utils::sync::{AsyncMutex, RwLock};
+use commonware_cryptography::{
+    blake3,
+    certificate::{Provider, Scoped, UnboundedCodec},
+};
+use commonware_utils::sync::{AsyncMutex, Mutex, RwLock};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -63,22 +68,26 @@ impl<V: UnboundedCodec> Provider for DynamicProvider<V> {
 
 /// Admission reads the allocation until block one installs it in QMDB.
 pub(crate) struct Applied {
+    pub digest: Option<blake3::Digest>,
     pub timestamp: u64,
     pub genesis: Option<Arc<PreloadedDb>>,
 }
 
 /// The height is readable without waiting for an in-progress database apply.
 #[derive(Clone)]
-pub struct FinalizedHeightTracker {
+pub struct FinalizedHeightTracker<B> {
+    pub(crate) executed: Arc<Mutex<AHashMap<blake3::Digest, Executed<B>>>>,
     height: Arc<AtomicU64>,
     pub(crate) view: Arc<AsyncMutex<Option<Applied>>>,
 }
 
-impl FinalizedHeightTracker {
+impl<B> FinalizedHeightTracker<B> {
     pub(crate) fn new(genesis: PreloadedDb, timestamp: u64) -> Self {
         Self {
             height: Arc::new(AtomicU64::new(0)),
+            executed: Arc::default(),
             view: Arc::new(AsyncMutex::new(Some(Applied {
+                digest: None,
                 timestamp,
                 genesis: Some(Arc::new(genesis)),
             }))),

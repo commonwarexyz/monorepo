@@ -1,22 +1,27 @@
 //! Check raw transactions with the same handlers that prepare them for execution.
 //! Validation discards all writes and never enters the user's call frame.
 
-use super::{Mempool, MempoolError, PoolTx, Position};
+use super::{Branch, Mempool, MempoolError, PoolTx, Position};
 use crate::{
     node::NodeHandle,
-    state::{PreloadedDb, preload::Preload},
+    state::{EvmDatabases, PreloadedDb, preload::Preload},
     types::MAX_TX_BYTES,
 };
+use ahash::AHashSet;
 use alloy_consensus::{Transaction as _, transaction::Recovered};
 use alloy_eips::eip2718::{Decodable2718 as _, Typed2718 as _};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use commonware_evm_rules::{
-    ACCOUNT_MANAGER_ADDRESS, CwEvmTypes, CwTxEnvelope, TxAaNative,
-    aa::{slot_key_escrow, slot_key_id, slot_nonce_2d, storage::write_nonce_2d, wots::Payment},
+    ACCOUNT_MANAGER_ADDRESS, AaAuthMode, CwEvmTypes, CwTxEnvelope, TxAaNative,
+    aa::{
+        slot_active_key_id, slot_key_escrow, slot_nonce_2d,
+        storage::write_nonce_2d,
+        wots::{self, Payment},
+    },
     build_evm,
     tx::{TX_AA_NATIVE_TYPE, recover_eth_tx_sender},
 };
-use commonware_glue::stateful::ExecutionError;
+use commonware_glue::stateful::{ExecutionError, db::DatabaseSet as _};
 use commonware_parallel::{Sequential, Strategy};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
@@ -32,7 +37,7 @@ use std::sync::Arc;
 
 // A speculative read can record a miss and retry. Admission needs a definite
 // answer on the first read, especially for a revoked signer or session nonce.
-struct Snapshot<'a>(&'a PreloadedDb);
+pub(super) struct Snapshot<'a>(&'a PreloadedDb);
 
 impl DatabaseRef for Snapshot<'_> {
     type Error = MempoolError;
@@ -84,10 +89,24 @@ struct Decoded {
     relayed: bool,
 }
 
+impl Decoded {
+    // Implicit signatures have no registered slot. In the other modes,
+    // length schedules the work and the opening or slot chooses the verifier.
+    fn payment_candidate(&self) -> Option<&TxAaNative> {
+        self.recovered.inner().as_aa_native().filter(|tx| {
+            tx.auth_mode != AaAuthMode::ImplicitSecp256k1 as u8
+                && tx
+                    .signers
+                    .iter()
+                    .any(|w| w.signature.len() == wots::WITNESS_LEN)
+        })
+    }
+}
+
 type Entry = Result<Decoded, MempoolError>;
 
 impl<E: Context + Spawner, S: Strategy> NodeHandle<E, S> {
-    /// Authenticate and queue one signed transaction against locally applied state.
+    /// Authenticate and queue one transaction on the latest executed branch.
     /// The proposer checks it again against the parent chosen by consensus.
     pub async fn submit_raw_tx(&self, raw: Bytes) -> Result<B256, MempoolError> {
         self.admit(vec![(raw, None)], &Sequential)
@@ -111,11 +130,17 @@ impl<E: Context + Spawner, S: Strategy> NodeHandle<E, S> {
                     .map_collect_vec(entries, |(raw, approval)| decoder.decode(&raw, approval));
                 let mut reads = Preload::default();
                 for entry in entries.iter().flatten() {
-                    reads.authorize(
-                        entry.recovered.signer(),
-                        entry.recovered.inner().as_aa_native(),
-                        None,
-                    );
+                    let owner = entry.recovered.signer();
+                    let native = entry.recovered.inner().as_aa_native();
+                    let hint = entry
+                        .payment_candidate()
+                        .and_then(|tx| decoder.payment_hint(tx));
+                    reads.authorize(owner, native, hint);
+                    if let Some(id) = hint {
+                        reads
+                            .storage
+                            .push((ACCOUNT_MANAGER_ADDRESS, slot_active_key_id(owner, id)));
+                    }
                 }
                 if !reads.accounts.is_empty() {
                     reads.accounts.push(ACCOUNT_MANAGER_ADDRESS);
@@ -143,15 +168,38 @@ impl<E: Context + Spawner, S: Strategy> NodeHandle<E, S> {
         let Some(head) = guard.as_ref() else {
             return unavailable();
         };
-        let timestamp = head.timestamp;
-        let base_fee = pool.base_fee();
-        let state = if let Some(genesis) = &head.genesis {
-            Arc::clone(genesis)
+
+        // Fork one executed tip for every authorization read in the batch.
+        // The parent supplies the timestamp, next fee and consumed reservations.
+        let pending = self.finalized_height.pending(head, &reads.accounts);
+        let (state, timestamp, base_fee, branch) = if pending.is_none()
+            && let Some(genesis) = &head.genesis
+        {
+            (
+                Arc::clone(genesis),
+                head.timestamp,
+                pool.base_fee(),
+                Branch::Applied,
+            )
         } else {
-            match reads.load::<E, S>(&readers, &Sequential).await {
-                Ok(db) => Arc::new(db),
+            let (batches, timestamp, base_fee, branch) = match pending {
+                Some((tip, timestamp, base_fee, branch)) => (
+                    EvmDatabases::<E, S>::fork_batches(&tip),
+                    timestamp,
+                    base_fee,
+                    branch,
+                ),
+                None => {
+                    let Ok(batches) = EvmDatabases::<E, S>::new_batches(&readers).await else {
+                        return unavailable();
+                    };
+                    (batches, head.timestamp, pool.base_fee(), Branch::Applied)
+                }
+            };
+            match reads.load::<E, S>(batches, &Sequential).await {
+                Ok(db) => (Arc::new(db), timestamp, base_fee, branch),
                 Err(ExecutionError::Closed) => return unavailable(),
-                Err(err) => panic!("loading committed admission state failed: {err:?}"),
+                Err(err) => panic!("loading admission state failed: {err:?}"),
             }
         };
         drop(guard);
@@ -159,7 +207,7 @@ impl<E: Context + Spawner, S: Strategy> NodeHandle<E, S> {
         // No signature verification or external publication holds up apply.
         strategy
             .spawn(count, move |strategy| {
-                pool.admit(&entries, &state, timestamp, base_fee, &strategy)
+                pool.admit(&entries, &state, timestamp, base_fee, &branch, &strategy)
             })
             .await
     }
@@ -189,7 +237,14 @@ impl Mempool {
         strategy: &impl Strategy,
     ) -> Vec<Result<B256, MempoolError>> {
         let entries = strategy.map_collect_vec(raws, |raw| self.decode(raw, None));
-        self.admit(&entries, state, timestamp, self.base_fee(), strategy)
+        self.admit(
+            &entries,
+            state,
+            timestamp,
+            self.base_fee(),
+            &Branch::Applied,
+            strategy,
+        )
     }
 
     fn admit(
@@ -198,53 +253,78 @@ impl Mempool {
         state: &PreloadedDb,
         timestamp: u64,
         base_fee: u64,
+        branch: &Branch,
         strategy: &impl Strategy,
     ) -> Vec<Result<B256, MempoolError>> {
-        // Workers share only committed state. Each group reuses its EVM read cache.
         let block = BlockEnv::<CwEvmTypes> {
             timestamp: U256::from(timestamp),
             gas_limit: U256::from(self.config.max_tx_gas_limit),
             basefee: U256::from(base_fee),
             ..Default::default()
         };
-        let groups = strategy.map_collect_vec(entries.chunks(16), |group| {
-            let mut evm = build_evm(self.config.chain_id, block, DbRef::new(Snapshot(state)), []);
-            let mut payments = Vec::with_capacity(group.len());
-            let txs = group
+
+        // Split before the next use of a one-time key. Independent wallets
+        // verify together. The next group reads only admitted predecessors.
+        //
+        //   input     A0  B0  A1  B1  B2
+        //   groups   [A0  B0][A1  B1][B2]
+        let mut results = Vec::with_capacity(entries.len());
+        let mut seen = AHashSet::new();
+        let mut remaining = entries;
+        while !remaining.is_empty() {
+            seen.clear();
+            let end = remaining
                 .iter()
-                .map(|entry| {
-                    let entry = entry.as_ref().map_err(Clone::clone)?;
-                    let start = payments.len();
-                    let (tx, position, checks) = self.prepare(entry, state, &mut evm)?;
-                    payments.extend(checks);
-                    Ok((tx, position, start..payments.len()))
+                .position(|entry| {
+                    entry
+                        .as_ref()
+                        .ok()
+                        .and_then(Decoded::payment_candidate)
+                        .is_some_and(|tx| !seen.insert((tx.sender, tx.nonce_key)))
                 })
-                .collect::<Vec<Result<_, MempoolError>>>();
+                .unwrap_or(remaining.len());
+            let (group, rest) = remaining.split_at(end);
+            remaining = rest;
 
-            // Each verdict covers only the checks appended by that request.
-            let valid = Payment::verify_batch(&payments);
-            txs.into_iter()
-                .map(|request| {
-                    let (tx, position, checks) = request?;
-                    if valid[checks].iter().any(|&ok| !ok) {
-                        return Err(MempoolError::InvalidSignature(
-                            "invalid WOTS+C payment".into(),
-                        ));
-                    }
-                    Ok((tx, position))
-                })
-                .collect::<Vec<_>>()
-        });
+            // Workers share one parent and reuse their EVM read caches.
+            let checked = strategy.map_collect_vec(group.chunks(16), |chunk| {
+                let mut evm =
+                    build_evm(self.config.chain_id, block, DbRef::new(Snapshot(state)), []);
+                let mut payments = Vec::with_capacity(chunk.len());
+                let txs = chunk
+                    .iter()
+                    .map(|entry| {
+                        let entry = entry.as_ref().map_err(Clone::clone)?;
+                        let position = self.plan(entry, &Snapshot(state))?;
+                        let start = payments.len();
+                        let (tx, checks) = self.prepare(entry, &position, &mut evm)?;
+                        payments.extend(checks);
+                        Ok((tx, position, start..payments.len()))
+                    })
+                    .collect::<Vec<Result<_, MempoolError>>>();
 
-        // No request can reserve space or displace another transaction before authentication.
-        groups
-            .into_iter()
-            .flatten()
-            .map(|result| {
+                // Each verdict covers only the checks appended by that request.
+                let valid = Payment::verify_batch(&payments);
+                txs.into_iter()
+                    .map(|request| {
+                        let (tx, position, checks) = request?;
+                        if valid[checks].iter().any(|&ok| !ok) {
+                            return Err(MempoolError::InvalidSignature(
+                                "invalid WOTS+C payment".into(),
+                            ));
+                        }
+                        Ok((tx, position))
+                    })
+                    .collect::<Vec<_>>()
+            });
+
+            // Publish in input order so a rejected bid never supplies a key.
+            results.extend(checked.into_iter().flatten().map(|result| {
                 let (tx, position) = result?;
-                self.insert(tx, position)
-            })
-            .collect()
+                self.insert(tx, Some(position), branch)
+            }));
+        }
+        results
     }
 
     fn decode(&self, raw: &Bytes, approval: Option<(B256, Address)>) -> Entry {
@@ -285,63 +365,70 @@ impl Mempool {
         })
     }
 
-    fn prepare(
-        &self,
-        entry: &Decoded,
-        state: &PreloadedDb,
-        evm: &mut Evm<'_, CwEvmTypes>,
-    ) -> Result<(PoolTx, Position, Vec<Payment>), MempoolError> {
-        let recovered = &entry.recovered;
-        let sender = recovered.signer();
-        let tx = recovered.inner();
-
-        // Only ordinary and session nonces can queue behind pending predecessors.
-        // WOTS+C checks the exact live head, including its generation, in the handler.
-        let nonce = tx.nonce();
-        let aa = tx.as_aa_native();
-        let nonce_key = aa.map_or(0, TxAaNative::pool_lane);
-        let payment = aa.is_some_and(TxAaNative::is_wots_payment);
-        let snapshot = Snapshot(state);
+    fn plan(&self, entry: &Decoded, snapshot: &Snapshot<'_>) -> Result<Position, MempoolError> {
+        let sender = entry.recovered.signer();
+        let tx = entry.recovered.inner();
+        let nonce_key = tx.as_aa_native().map_or(0, |tx| tx.nonce_key);
         let account = snapshot.get_account(&sender)?.unwrap_or_default();
-        let balance = account.balance;
-        let (floor, position) = if payment {
-            (nonce, Position::Payment { balance })
+        let (floor, allowance) = if nonce_key == 0 {
+            (account.nonce, U256::MAX)
         } else {
-            let (floor, allowance) = if nonce_key == 0 {
-                (account.nonce, U256::MAX)
-            } else {
-                let session = nonce_key as u16;
-                let nonce_slot = slot_nonce_2d(sender, session);
-                let allowance_slot = slot_key_escrow(sender, session);
-                let floor =
-                    u64::try_from(snapshot.get_storage(&ACCOUNT_MANAGER_ADDRESS, &nonce_slot)?)
-                        .map_err(|_| MempoolError::InvalidNonce)?;
-                let allowance = snapshot.get_storage(&ACCOUNT_MANAGER_ADDRESS, &allowance_slot)?;
-                (floor, allowance)
-            };
-            (
-                floor,
-                Position::Sequence {
-                    floor,
-                    balance,
-                    allowance,
-                },
-            )
+            let nonce_slot = slot_nonce_2d(sender, nonce_key);
+            let allowance_slot = slot_key_escrow(sender, nonce_key);
+            let floor = u64::try_from(snapshot.get_storage(&ACCOUNT_MANAGER_ADDRESS, &nonce_slot)?)
+                .map_err(|_| MempoolError::InvalidNonce)?;
+            let allowance = snapshot.get_storage(&ACCOUNT_MANAGER_ADDRESS, &allowance_slot)?;
+            (floor, allowance)
         };
-        if nonce < floor || nonce - floor >= self.config.max_txs_per_sender as u64 {
+        if tx.nonce() < floor || tx.nonce() - floor >= self.config.max_txs_per_sender as u64 {
             return Err(MempoolError::InvalidNonce);
         }
 
-        // Project just the nonce in the discarded validation overlay. Insertion
-        // checks that the whole prefix still exists under the sender lock.
-        if nonce > floor {
+        // Only stateful witnesses need a key from an earlier transaction.
+        let payments = match entry.payment_candidate() {
+            Some(tx) => self.plan_payments(snapshot, tx, floor)?,
+            None => Vec::new(),
+        };
+        Ok(Position {
+            floor,
+            balance: account.balance,
+            allowance,
+            payments,
+        })
+    }
+
+    fn prepare(
+        &self,
+        entry: &Decoded,
+        position: &Position,
+        evm: &mut Evm<'_, CwEvmTypes>,
+    ) -> Result<(PoolTx, Vec<Payment>), MempoolError> {
+        let recovered = &entry.recovered;
+        let sender = recovered.signer();
+        let tx = recovered.inner();
+        let nonce = tx.nonce();
+        let nonce_key = tx.as_aa_native().map_or(0, |tx| tx.nonce_key);
+        let Position {
+            floor, payments, ..
+        } = position;
+
+        // The handler discards these writes along with its own preparation.
+        if nonce > *floor {
             if nonce_key == 0 {
                 evm.state_mut()
                     .account(&sender)
                     .map_err(HandlerError::from)?
                     .set_nonce(nonce);
             } else {
-                write_nonce_2d(evm, sender, nonce_key as u16, nonce).map_err(HandlerError::from)?;
+                write_nonce_2d(evm, sender, nonce_key, nonce).map_err(HandlerError::from)?;
+            }
+            for plan in payments {
+                if plan.predecessor.is_some()
+                    && let Err(err) = plan.change.head.project(evm, sender, plan.live.is_none())
+                {
+                    evm.state_mut().clear_transaction_state();
+                    return Err(HandlerError::from(err).into());
+                }
             }
         }
         let checks = if entry.relayed {
@@ -352,16 +439,7 @@ impl Mempool {
         };
 
         // The proposer treats the key ID as a read hint and reloads it from its parent.
-        let wots_key_id = tx
-            .as_aa_native()
-            .filter(|aa| aa.is_wots_payment())
-            .and_then(|aa| {
-                let slot = slot_key_id(sender, aa.signers[0].key_slot);
-                state
-                    .storage
-                    .get(&(ACCOUNT_MANAGER_ADDRESS, slot))
-                    .map(|word| B256::from(word.to_be_bytes::<32>()))
-            });
+        let wots_key_id = payments.first().map(|plan| plan.change.head.id);
         Ok((
             PoolTx {
                 raw: entry.raw.clone(),
@@ -377,7 +455,6 @@ impl Mempool {
                 relayed_sender: entry.relayed && tx.as_aa_native().is_none(),
                 wots_key_id,
             },
-            position,
             checks,
         ))
     }
@@ -388,9 +465,12 @@ fn decode(
     expected: u64,
     approved: Option<Address>,
 ) -> Result<(CwTxEnvelope, Address), MempoolError> {
-    // Native senders are explicit. The handler binds the witnesses to that address.
+    // Validate the mode before it selects account or session storage.
+    // The handler binds the witnesses to the explicit sender.
     if raw.first() == Some(&TX_AA_NATIVE_TYPE) {
         let tx = TxAaNative::decode_2718(raw).map_err(MempoolError::InvalidEncoding)?;
+        tx.validate_stateless(expected)
+            .map_err(MempoolError::InvalidTransaction)?;
         let sender = tx.sender;
         return Ok((tx.into(), sender));
     }

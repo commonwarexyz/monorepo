@@ -74,8 +74,8 @@ The proposer reuses verified signatures during these reads and checks them
 again for the block. Callers can supply access lists
 to save lookups. An undeclared dependency is valid.
 
-Execution reads the current WOTS+C head and advances the lane in the
-speculative state. Workers verify the signatures in batches while other
+Execution reads the WOTS+C spending key and installs its signed successor
+in speculative state. Workers verify the signatures in batches while other
 transactions execute. A bad signature discards the entire speculative result.
 The proposer can retry candidates in order and leave invalid ones out.
 A follower rejects a block containing any invalid transaction.
@@ -262,8 +262,9 @@ For a new post-quantum (PQ) account, fund
 `keccak256("_COMMONWARE_EVM_PQ_ADDR_V1" || rlp(spec))[12:]`.
 The first `0x7a` transaction installs exactly the PQ keys in the spec,
 starting at slot 1. It needs no Ethereum signer. All accounts can later
-add, replace or revoke keys of any supported type. Wait for the block
-that stores a new key to finalize before using it.
+add, replace or revoke keys of any supported type. Validators read stored
+public key blobs from the parent block. WOTS+C spending keys live in
+manager storage and can advance within a block.
 
 Full-access keys must meet the account threshold together. An edit must
 leave enough unrestricted owners to meet it with at most 16 witnesses.
@@ -286,34 +287,24 @@ to sign WOTS+C payments.
 ### WOTS+C payments
 
 The [illustrated wallet guide](https://github.com/commonwarexyz/monorepo/blob/main/evm/WALLET.md)
-follows eight payments through activation, a reverted call, a delayed
-payment and recovery.
+shows how two payments can land in the same block even if the first
+call reverts.
 
-A WOTS+C slot has eight independent payment lanes and one maintenance
-key. All lanes share the slot's permissions and the account's balance.
-A payment advances one lane. A reset replaces the keys for all eight
-lanes and the maintenance key. The position numbers start over under
-fresh keys.
+Each WOTS+C credential has one spending key and one recovery key.
+A native wallet uses `0x7a` bootstrap mode for its first call and registered
+mode thereafter. Every full-access call uses the account nonce. Each
+signature binds the next spending key.
 
 ```text
-                  generation 0              generation 1
-                                     |
-lane 0            0 --> 8            |      0 --> 8
-lane 1            1                  |      1 --> 9
-  ...                                |        ...
-lane 7            7 --> 15 --> 23    |      7
-                                     |
-maintenance       M0 ----- reset ----+----> M1
+account nonce        0        1        2                   2        3
+spending key         K0 ----> K1 ----> K2 (retired)        K0' ---> K1'
+recovery key         M0 --------------------- reset -----> M1
 ```
 
-In mode `0x03` inside `0x7a`, one full-access slot must meet the threshold
-by itself. It can call a contract or send value. Contract creation uses the
-ordinary account nonce. Session keys and multisig use registered mode.
-
-Each native lane's first payment in generation zero carries the original
-public opening. Any one can activate the wallet. A payment signs its own
-successor key. A registration proof consumes one position too.
-The high 32 nonce bits select the generation and the low 32 select the step.
+The signing cursor packs a generation and step into two 32-bit halves.
+It counts uses of this credential, including a registration proof.
+An active account keeps its nonce through a relayed reset. The new keys
+start at step zero.
 
 A signer must durably reserve each position for one exact message before
 signing. Retry the same bytes. To recover after losing the record, derive
@@ -356,23 +347,25 @@ HTTP 200 with its 32-byte Keccak hash. A receipt requires block inclusion.
 Limit request rates, connections and body read time at the public edge.
 
 Use `submission::relay(context, &node, strategy)` for HTTP or
-`node.submit_raw_tx(raw).await` for a local caller. Both read the validator's
-applied state. The HTTP worker admits up to 64 requests in queue order.
-An in-progress apply delays the read until accounts, storage, code and the
-block timestamp agree. Before initial sync completes, the route returns
-HTTP 503. An indexer can be offline throughout admission.
+`node.submit_raw_tx(raw).await` for a local caller. Both use the latest
+locally executed round that descends from the applied block. If the
+cache lacks a complete path, admission uses applied state. The HTTP
+worker admits up to 64 requests in queue order. An in-progress apply
+delays the read until accounts, storage, code and timestamp agree.
+Before initial sync completes, the route returns HTTP 503. Admission
+works independently of the indexer.
 
 ```text
-applied 40 --> proposed 41 --> proposed 42
-    |               |
-    |               +-- parent for building 42
-    +-- admission, including the current WOTS+C keys
+applied 40 --+--> executed 41 (nonce 0) --> build 42 (nonce 1)
+             |
+             +--> competing 41 can still include nonces 0 and 1
 ```
 
-If block 41 spends a one-time key, its successor can sign a new payment
-once the validator applies 41. An abandoned proposal cannot retire a key.
-The proposer executes against its chosen parent and skips transactions
-already consumed on that branch.
+The pool keeps both transactions until finalization. When the selected
+parent has already spent nonce 0, its balance already reflects that
+payment. Admission reserves only the remaining bids against that balance.
+Each proposer checks its own parent and skips that branch's consumed
+nonces. A rejected bid is removed when the rejecting proposal finalizes.
 
 ### Delegating admission signatures
 
@@ -407,12 +400,17 @@ empty slots in a partial snapshot. The host bounds request rate, batch
 size and verification concurrency.
 Reserve `insert_validated` for trusted producers that have checked these rules.
 
-Submit ordinary and session nonces in order. The wallet balance must cover
-the value and maximum gas charge of all pending transactions across its
-lanes. Each session also needs enough allowance for its own queue.
-WOTS+C admission requires the current one-time key. After a reset, the
-first verified payment releases the old generation's reservations across
-all eight lanes in that slot.
+Submit consecutive nonces in order to the same validator. The account
+must cover the value and maximum gas charge of its pending transactions,
+including all sessions. Each session also needs enough allowance for its
+own queue.
+
+A queued WOTS+C payment can supply the next signing key. A single-key
+native opening can establish the initial slot for its successors. The
+pool checks the contiguous prefix before admitting each dependent
+transaction. Other key edits and contract effects require execution.
+A confirmed reset lets the first verified replacement payment release
+the retired reservations.
 
 A finalized block sink receives raw transactions, receipts,
 a state diff and consensus metadata. The queue is in memory. Keep a durable

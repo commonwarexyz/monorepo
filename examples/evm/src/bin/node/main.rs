@@ -27,7 +27,13 @@ use commonware_runtime::{
     Clock as _, Quota, Runner as _, Supervisor as _, buffer::paged::CacheRef, tokio as runtime,
 };
 use commonware_utils::{NZU16, NZU32, NZUsize, channel::mpsc, ordered::Map};
-use std::{collections::BTreeSet, net::Ipv4Addr, num::NonZeroU16, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    net::Ipv4Addr,
+    num::NonZeroU16,
+    sync::Arc,
+    time::Duration,
+};
 
 const BOB: Address = Address::repeat_byte(0x22);
 const AMOUNT: u64 = 17;
@@ -90,7 +96,6 @@ fn main() -> Result<()> {
 async fn run(context: runtime::Context, args: Args) -> Result<()> {
     // Fund a new wallet. A new seed on every run lets us discard the signing journal at exit.
     let wallet = Wallet::native(&Secret::new(rand::random()), args.chain_id);
-    let mut reserved = BTreeSet::new();
     let config = EvmConfig {
         chain_id: args.chain_id,
         genesis_alloc: [(
@@ -103,6 +108,16 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
         .into(),
         ..Default::default()
     };
+
+    // The seed determines both signing keys before either call reaches a validator.
+    let mut reserved = BTreeSet::new();
+    let mut signed = Vec::new();
+    for nonce in 0..2 {
+        let tx = wallet.payment(payment(args.chain_id, nonce), 1, nonce, |r| {
+            reserved.insert((r.generation, r.position))
+        })?;
+        signed.push(tx.encode_2718());
+    }
 
     // The genesis registry supplies both the voting name and the lookup credentials.
     let key = PrivateKey::<FnDsa512>::from_seed(args.seed);
@@ -177,13 +192,10 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
     )
     .await?;
 
-    // The first payment opens lane zero. Its successor is at position eight.
-    let mut head = (0, genesis.eth_hash());
-    for nonce in 0..2 {
-        let tx = wallet.payment(payment(args.chain_id), 1, 0, nonce, |r| {
-            reserved.insert((r.generation, r.position))
-        })?;
-        let raw = tx.encode_2718();
+    // Submit the successor as soon as the validator accepts the opening.
+    // Both payments can land in one block.
+    let mut pending = VecDeque::new();
+    for raw in signed {
         let sent = context.current();
         #[cfg(feature = "exoware")]
         let hash = history.submit(&raw).await?;
@@ -191,33 +203,30 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
         let hash = node.submit_raw_tx(raw.clone()).await?;
         let ack = context.current().duration_since(sent)?;
         ensure!(hash == keccak256(&raw), "wrong transaction acknowledgement");
+        pending.push_back((raw, hash, sent, ack));
+    }
 
-        // Publish every height in order, including empty blocks with system writes.
+    // Publish every height in order, including empty blocks with system writes.
+    let mut head = (0, genesis.eth_hash());
+    let mut credited = U256::ZERO;
+    while let Some(&(_, hash, sent, _)) = pending.front() {
         let deadline = sent + Duration::from_secs(30);
-        loop {
-            let blocks = select! {
-                _ = &mut engine => bail!("validator stopped before finalization"),
-                _ = context.sleep_until(deadline) => bail!("timed out waiting for {hash}"),
-                blocks = next_blocks(&mut finalized, &mut head) => blocks?,
-            };
-            #[cfg(feature = "exoware")]
-            let publication = history.publish(&blocks).await?;
-            let mut payments = blocks.iter().filter(|block| !block.transactions.is_empty());
-            let Some(block) = payments.next() else {
-                continue;
-            };
+        let blocks = select! {
+            _ = &mut engine => bail!("validator stopped before finalization"),
+            _ = context.sleep_until(deadline) => bail!("timed out waiting for {hash}"),
+            blocks = next_blocks(&mut finalized, &mut head) => blocks?,
+        };
+        #[cfg(feature = "exoware")]
+        let publication = history.publish(&blocks).await?;
 
-            // Check the exact payment and its finalized credit before reading it back.
+        // Balances are end-of-block values. Each receipt has its own index.
+        for block in blocks.iter().filter(|b| !b.transactions.is_empty()) {
+            let count = block.transactions.len();
             ensure!(
-                payments.next().is_none()
-                    && block.transactions == [raw]
-                    && block.senders == [wallet.address()],
-                "unexpected finalized transaction"
+                block.receipts.len() == count && block.senders.len() == count,
+                "incomplete block"
             );
-            ensure!(
-                block.receipts.len() == 1 && block.receipts[0].status,
-                "payment failed"
-            );
+            credited += U256::from(AMOUNT) * U256::from(count);
             let balance = block
                 .diff
                 .accounts
@@ -225,41 +234,45 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
                 .find(|a| a.address == BOB && a.exists)
                 .context("missing recipient credit")?
                 .balance;
-            ensure!(
-                balance == U256::from(AMOUNT * (nonce + 1)),
-                "wrong recipient balance"
-            );
-            let applied = block.finalized_at.duration_since(sent)?;
-            println!(
-                "block {}  payment {hash}  recipient {BOB}  balance {balance} wei  ack_after_us={}  finalized_after_us={}",
-                block.number(),
-                ack.as_micros(),
-                applied.as_micros()
-            );
-            #[cfg(feature = "exoware")]
-            {
-                let visible = history.check(block, hash, balance).await?;
-                println!(
-                    "blocks={}  commit_us={}  committed_after_us={}  receipt_after_us={}",
-                    blocks.len(),
-                    publication.elapsed.as_micros(),
-                    publication.committed_at.duration_since(sent)?.as_micros(),
-                    visible.duration_since(sent)?.as_micros()
+            ensure!(balance == credited, "wrong recipient balance");
+            for (index, actual) in block.transactions.iter().enumerate() {
+                let (raw, hash, sent, ack) = pending.pop_front().context("unexpected payment")?;
+                ensure!(
+                    *actual == raw && block.senders[index] == wallet.address(),
+                    "unexpected finalized transaction"
                 );
+                ensure!(block.receipts[index].status, "payment failed");
+                let applied = block.finalized_at.duration_since(sent)?;
+                println!(
+                    "block {}  payment {hash}  recipient {BOB}  balance {balance} wei  ack_after_us={}  finalized_after_us={}",
+                    block.number(),
+                    ack.as_micros(),
+                    applied.as_micros()
+                );
+                #[cfg(feature = "exoware")]
+                {
+                    let visible = history.check(block, index, hash, balance).await?;
+                    println!(
+                        "blocks={}  commit_us={}  committed_after_us={}  receipt_after_us={}",
+                        blocks.len(),
+                        publication.elapsed.as_micros(),
+                        publication.committed_at.duration_since(sent)?.as_micros(),
+                        visible.duration_since(sent)?.as_micros()
+                    );
+                }
             }
-            break;
         }
     }
     Ok(())
 }
 
-fn payment(chain_id: u64) -> TxAaNative {
+fn payment(chain_id: u64, nonce: u64) -> TxAaNative {
     TxAaNative {
         chain_id,
         sender: Address::ZERO,
-        auth_mode: AaAuthMode::WotsC as u8,
+        auth_mode: AaAuthMode::Registered as u8,
         nonce_key: 0,
-        nonce: 0,
+        nonce,
         max_priority_fee_per_gas: 1,
         max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) * 2,
         gas_limit: 600_000,

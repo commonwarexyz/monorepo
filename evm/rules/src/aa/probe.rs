@@ -13,7 +13,7 @@ pub(super) enum Key {
     Implicit(Address),
     // The blob includes the algorithm tag and the entire public key.
     Blob(Bytes),
-    // The key ID, current header and lane word bind the label, generation,
+    // The key ID, current header and spending key bind the label, generation,
     // signing position and one-time public key.
     Payment(B256, U256, U256),
 }

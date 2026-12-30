@@ -59,7 +59,8 @@ type Pending = (
     oneshot::Sender<RequestResult>,
 );
 
-/// Admit raw EIP-2718 bytes against the validator's applied state.
+/// Admit raw EIP-2718 bytes against the latest executed branch rooted
+/// at the applied block. Use the applied block itself if no branch qualifies.
 /// Keep the returned worker alive for as long as the route is served.
 /// The default verifies every signature. A matching [`VerifiedByRelay`]
 /// delegates only the signature checks performed during pool admission.

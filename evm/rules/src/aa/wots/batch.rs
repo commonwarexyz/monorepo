@@ -1,5 +1,5 @@
 //! Collect only the cryptographic work. The EVM still checks the live
-//! head, advances the lane and charges gas in transaction order.
+//! head, advances the key and charges gas in transaction order.
 //!
 //! ```text
 //! execution     tx 0 ... tx 15   tx 16 ... tx 31   ...  |

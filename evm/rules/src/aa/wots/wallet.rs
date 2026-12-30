@@ -2,8 +2,8 @@
 //!
 //! A transaction can leave the device without reaching the chain. Before
 //! signing, bind each position to one message across every wallet copy.
-//! On lane 7 the first signature commits to K15, the public key for
-//! position 15. The caller must reserve position 7 before that signature
+//! The signature at position 7 commits to K8, the public key for
+//! position 8. The caller must reserve position 7 before that signature
 //! can leave the wallet.
 //!
 //! ```text
@@ -11,7 +11,7 @@
 //!      |                  |                        |
 //!      |-- payment ------>|                        |
 //!      |                  |-- reserve position 7 ->|
-//!      |                  |   message binds K15    |
+//!      |                  |   message binds K8    |
 //!      |                  |                        +-- persist and flush
 //!      |                  |<-- true ---------------+
 //!      |                  +-- sign at position 7   |
@@ -23,8 +23,8 @@
 //! for finality before signing a payment in the new generation.
 
 use super::{
-    CryptoError, Head, KeyType, LANES, MAINTENANCE, Opening, PAYMENT_NS, Profile, RESET_NS,
-    WITNESS_LEN, encode_key_blob, invalid, key_blob_id, payment_message, position, reset_message,
+    CryptoError, Head, KeyType, MAINTENANCE, Opening, PAYMENT_NS, Profile, RESET_NS, WITNESS_LEN,
+    encode_key_blob, invalid, key_blob_id, payment_message, position, reset_message,
 };
 use crate::{AaAuthMode, AaSignerWitness, IAccountManager, TxAaNative, TxAuthRole, aa::pop_digest};
 use alloy_primitives::{Address, B256, Bytes, TxKind, keccak256};
@@ -43,7 +43,7 @@ pub struct Reservation {
     pub key_id: B256,
     /// Increments on maintenance.
     pub generation: u32,
-    /// Payment counter across the eight chains within this generation.
+    /// Signing step within this generation.
     pub position: u64,
     /// Commits to the transaction or proof of possession and its successor.
     pub message: B256,
@@ -86,7 +86,7 @@ fn opening(root: &Secret<[u8; 32]>, generation: u32) -> Opening {
     seed.expose(|k| Opening {
         label,
         maintenance: public(k, label, MAINTENANCE),
-        heads: std::array::from_fn(|i| public(k, label, i as u64)),
+        spending: public(k, label, 0),
     })
 }
 
@@ -106,7 +106,7 @@ impl Wallet {
         let root = seed.expose(|k| {
             Secret::new(
                 Blake3::hash(&[
-                    b"_COMMONWARE_EVM_WOTS_C_WALLET",
+                    b"_COMMONWARE_EVM_WOTS_C_WALLET_V2",
                     k,
                     &chain.to_be_bytes(),
                     &[u8::from(target.is_some())],
@@ -136,7 +136,7 @@ impl Wallet {
         self.account
     }
 
-    /// Key ID used for on-chain lane reads, independent of the current generation.
+    /// Key ID used for on-chain reads, independent of the current generation.
     pub const fn key_id(&self) -> B256 {
         self.id
     }
@@ -146,34 +146,39 @@ impl Wallet {
         self.initial.bytes()
     }
 
-    /// Fills the authorization fields of a call, retaining its fees, value and calldata.
-    /// Any of the eight first payments can activate the account.
+    /// Sign a full-access call using the account nonce in `tx`.
+    /// The signing cursor belongs to this key and may differ from that nonce.
     pub fn payment(
         &self,
         mut tx: TxAaNative,
         slot: u16,
-        lane: u8,
-        nonce: u64,
+        cursor: u64,
         reserve: impl FnOnce(Reservation) -> bool,
     ) -> Result<TxAaNative, CryptoError> {
         if !matches!(tx.to, TxKind::Call(_)) || (self.native && slot != 1) {
             return Err(invalid("invalid WOTS+C payment slot or destination"));
         }
+
+        // Only the first native call includes the opening. Registration and
+        // recovery can consume a key or activate the account independently.
         tx.chain_id = self.chain;
         tx.sender = self.account;
-        tx.auth_mode = AaAuthMode::WotsC as u8;
-        tx.nonce_key = u16::from(lane) + 1;
-        tx.nonce = nonce;
-        tx.bootstrap_spec = if self.native && nonce == 0 {
-            self.initial.spec().to_rlp_bytes()
+        tx.nonce_key = 0;
+        if self.native && tx.nonce == 0 {
+            if cursor != 0 {
+                return Err(invalid("a native opening must use the first key"));
+            }
+            tx.auth_mode = AaAuthMode::BootstrapPq as u8;
+            tx.bootstrap_spec = self.initial.spec().to_rlp_bytes();
         } else {
-            Bytes::new()
-        };
+            tx.auth_mode = AaAuthMode::Registered as u8;
+            tx.bootstrap_spec = Bytes::new();
+        }
         tx.signers = vec![AaSignerWitness {
             key_slot: slot,
             signature: Bytes::new(),
         }];
-        tx.signers[0].signature = self.sign(tx.signing_digest(), lane, nonce, reserve)?;
+        tx.signers[0].signature = self.sign(tx.signing_digest(), cursor, reserve)?;
         Ok(tx)
     }
 
@@ -181,8 +186,7 @@ impl Wallet {
     pub fn cosign(
         &self,
         tx: &TxAaNative,
-        lane: u8,
-        nonce: u64,
+        cursor: u64,
         reserve: impl FnOnce(Reservation) -> bool,
     ) -> Result<Bytes, CryptoError> {
         if tx.sender != self.account
@@ -191,10 +195,10 @@ impl Wallet {
         {
             return Err(invalid("wrong registered transaction"));
         }
-        self.sign(tx.signing_digest(), lane, nonce, reserve)
+        self.sign(tx.signing_digest(), cursor, reserve)
     }
 
-    /// Registration consumes the first position on lane zero.
+    /// Registration consumes position zero.
     pub fn proof(
         &self,
         role: TxAuthRole,
@@ -207,7 +211,6 @@ impl Wallet {
         self.sign(
             pop_digest(self.chain, self.account, self.id, role as u8, weight),
             0,
-            0,
             reserve,
         )
     }
@@ -215,19 +218,17 @@ impl Wallet {
     fn sign(
         &self,
         digest: B256,
-        lane: u8,
-        nonce: u64,
+        cursor: u64,
         reserve: impl FnOnce(Reservation) -> bool,
     ) -> Result<Bytes, CryptoError> {
-        let position = position(nonce, lane)?;
-        let generation = (nonce >> 32) as u32;
+        let position = position(cursor)?;
+        let generation = (cursor >> 32) as u32;
         let (seed, label) = derive(&self.root, generation);
 
         // Commit the exact successor before asking the journal for exclusive use.
         let mut out = Vec::with_capacity(WITNESS_LEN);
-        out.push(lane);
-        out.extend_from_slice(&nonce.to_be_bytes());
-        out.extend_from_slice(&seed.expose(|k| public(k, label, position + LANES as u64)));
+        out.extend_from_slice(&cursor.to_be_bytes());
+        out.extend_from_slice(&seed.expose(|k| public(k, label, position + 1)));
         let msg = payment_message(digest, &out);
         if !reserve(Reservation {
             key_id: self.id,

@@ -3,10 +3,10 @@
 //! ```text
 //!   sender -----> policy, balance, nonce
 //!   recovered --> active slot -----> permission
-//!   witness ----> slot ID ---------> public key or WOTS+C lane
+//!   witness ----> slot ID ---------> public key or WOTS+C spending key
 //! ```
 
-use super::{EvmDatabases, EvmReaders, PreloadedDb, StagedState, StateMisses};
+use super::{EvmUnmerkleized, PreloadedDb, StagedState, StateMisses};
 use crate::mempool::PoolTx;
 use alloy_consensus::Transaction as _;
 use alloy_eips::eip2718::Decodable2718 as _;
@@ -22,24 +22,23 @@ use commonware_evm_rules::{
     },
     tx::TX_AA_NATIVE_TYPE,
 };
-use commonware_glue::stateful::{ExecutionError, db::DatabaseSet as _};
+use commonware_glue::stateful::ExecutionError;
 use commonware_parallel::Strategy;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
 
 // A rotation between admission and proposal can change the key in this slot.
-pub(crate) struct PaymentLane {
+pub(crate) struct SpendingKey {
     owner: Address,
     id_slot: U256,
-    lane: u8,
     hint: Option<B256>,
 }
 
-impl PaymentLane {
+impl SpendingKey {
     fn slots(&self, id: B256) -> [(Address, U256); 2] {
         [
             wots::slot_header(self.owner, id),
-            wots::slot_lane(self.owner, id, self.lane),
+            wots::slot_head(self.owner, id),
         ]
         .map(|slot| (MANAGER, slot))
     }
@@ -63,16 +62,16 @@ enum Signer {
 pub(crate) struct Preload {
     pub(crate) accounts: Vec<Address>,
     pub(crate) storage: Vec<(Address, U256)>,
-    pub(crate) lanes: Vec<PaymentLane>,
+    pub(crate) spending_keys: Vec<SpendingKey>,
     signers: Vec<(Address, Signer)>,
 }
 
 impl Preload {
-    fn payment(&mut self, lane: PaymentLane) {
-        if let Some(id) = lane.hint {
-            self.storage.extend(lane.slots(id));
+    fn payment(&mut self, key: SpendingKey) {
+        if let Some(id) = key.hint {
+            self.storage.extend(key.slots(id));
         }
-        self.lanes.push(lane);
+        self.spending_keys.push(key);
     }
 
     fn words(&mut self, slots: impl IntoIterator<Item = U256>) {
@@ -116,32 +115,28 @@ impl Preload {
                     slot_key_blob_registered(id),
                 ]);
                 if kind == KeyType::WotsC {
-                    self.words([wots::slot_header(owner, id)]);
-                    self.words((0..wots::LANES).map(|lane| wots::slot_lane(owner, id, lane as u8)));
+                    self.words([wots::slot_header(owner, id), wots::slot_head(owner, id)]);
                 }
             }
         }
 
-        // A payment can open the account or use a lane already opened by a sibling.
+        // Bootstrap carries the complete public keys in the transaction.
         if tx.auth_mode == AaAuthMode::BootstrapPq as u8 {
             return;
         }
         for w in &tx.signers {
             let id_slot = slot_key_id(owner, w.key_slot);
             self.words([slot_key_meta(owner, w.key_slot), id_slot]);
-            if !tx.is_wots_payment() {
-                self.signers.push((owner, Signer::Registered(w.key_slot)));
-            }
-            if let Ok(proof) = wots::Witness::parse(&w.signature) {
-                self.payment(PaymentLane {
+            self.signers.push((owner, Signer::Registered(w.key_slot)));
+            if wots::Witness::parse(&w.signature).is_ok() {
+                self.payment(SpendingKey {
                     owner,
                     id_slot,
-                    lane: proof.lane(),
                     hint,
                 });
             }
         }
-        if tx.nonce_key != 0 && !tx.is_wots_payment() {
+        if tx.nonce_key != 0 {
             let slot = tx.nonce_key;
             self.words([
                 slot_nonce_2d(owner, slot),
@@ -187,13 +182,12 @@ impl Preload {
         self.storage.dedup();
     }
 
-    /// Read the validator's applied parent while its three databases agree on the height.
+    /// Resolve all authorization reads against the same parent.
     pub(crate) async fn load<E: Context + Spawner, S: Strategy>(
         self,
-        readers: &EvmReaders<E, S>,
+        batches: EvmUnmerkleized<E, S>,
         strategy: &impl Strategy,
     ) -> Result<PreloadedDb, ExecutionError> {
-        let batches = EvmDatabases::<E, S>::new_batches(readers).await?;
         let mut db = PreloadedDb::default();
         let staged =
             StagedState::stage(batches, self.accounts, self.storage, &mut db, strategy).await?;
@@ -201,8 +195,8 @@ impl Preload {
         // Resolve only references stored in the account manager. A witness
         // cannot cause a contract's access list to be fetched during admission.
         let mut extra = StateMisses::default();
-        for lane in self.lanes {
-            if let Some(slots) = lane.missing(&db) {
+        for key in self.spending_keys {
+            if let Some(slots) = key.missing(&db) {
                 extra.storage.extend(slots);
             }
         }
@@ -215,7 +209,10 @@ impl Preload {
                 }
                 Signer::Registered(slot) => {
                     let word = db.storage[&(MANAGER, slot_key_id(owner, slot))];
-                    if !word.is_zero() {
+                    let meta = db.storage[&(MANAGER, slot_key_meta(owner, slot))];
+                    let stateful = commonware_evm_rules::aa::KeySlotMeta::decode_word(meta)
+                        .is_some_and(|key| key.key_type == KeyType::WotsC);
+                    if !word.is_zero() && !stateful {
                         extra.codes.insert(B256::from(word.to_be_bytes::<32>()));
                     }
                 }
@@ -231,7 +228,7 @@ impl Preload {
     pub(crate) fn merge(mut self, other: Self) -> Self {
         self.accounts.extend(other.accounts);
         self.storage.extend(other.storage);
-        self.lanes.extend(other.lanes);
+        self.spending_keys.extend(other.spending_keys);
         self.signers.extend(other.signers);
         self
     }
@@ -243,7 +240,7 @@ mod tests {
 
     #[test]
     fn payment_preload_follows_the_parent_after_rotation() {
-        // The transaction names slot two and lane three. Only the parent knows the live ID.
+        // The transaction names slot two. Only the parent knows the live ID.
         let owner = Address::repeat_byte(1);
         let id_slot = slot_key_id(owner, 2);
         let live = B256::repeat_byte(2);
@@ -253,7 +250,7 @@ mod tests {
         let slots = |id| {
             [
                 (MANAGER, wots::slot_header(owner, id)),
-                (MANAGER, wots::slot_lane(owner, id, 3)),
+                (MANAGER, wots::slot_head(owner, id)),
             ]
         };
 
@@ -261,17 +258,16 @@ mod tests {
         // missing hint must expand that batch with the parent's slots.
         for hint in [Some(live), Some(old), None] {
             let mut keys = Preload::default();
-            keys.payment(PaymentLane {
+            keys.payment(SpendingKey {
                 owner,
                 id_slot,
-                lane: 3,
                 hint,
             });
             assert_eq!(
                 keys.storage,
                 hint.into_iter().flat_map(slots).collect::<Vec<_>>()
             );
-            let missing = keys.lanes[0].missing(&parent);
+            let missing = keys.spending_keys[0].missing(&parent);
             assert_eq!(missing, (hint != Some(live)).then(|| slots(live)));
         }
     }

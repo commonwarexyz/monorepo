@@ -47,7 +47,7 @@ use commonware_consensus::{
     },
 };
 use commonware_cryptography::{
-    Digested, blake3,
+    Digested, Digestible as _, blake3,
     certificate::{Provider as _, Roster, ScopeCfg, UnboundedCodec, Verifier},
 };
 use commonware_cryptography_blake3::Blake3;
@@ -801,7 +801,7 @@ where
                     let block = V::into_shared(block);
                     let header = &block.inner().header;
                     admission_pool.set_base_fee(eip1559_next_base_fee(header, min_base_fee));
-                    *guard = Some(Applied { timestamp: header.timestamp, genesis: None });
+                    *guard = Some(Applied { digest: Some(block.digest()), timestamp: header.timestamp, genesis: None });
                 }
                 applied.advance(height.get());
             }

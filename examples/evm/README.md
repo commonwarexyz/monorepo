@@ -2,19 +2,25 @@
 
 Run one local validator and send two 17 wei payments to the same address.
 The first payment opens a WOTS+C account. The second uses the next one-time
-key on the same lane. The example checks the signed bytes, sender, receipt
-and balance after finalization, then exits.
+spending key. The example signs both in advance and submits them in order
+without waiting for finality between them. It checks the signed bytes,
+sender, receipts and end-of-block balances, then exits.
 
 ```bash
 cargo run -p commonware-evm-example
 ```
 
 ```text
-                             lane 0       recipient
-genesis                      key 0            0 wei
-first payment   17 wei       key 0 -> 8      17 wei
-second payment  17 wei       key 8 -> 16     34 wei
+                         account nonce   spending key   recipient
+genesis                         0             K0           0 wei
+first payment   17 wei       0 -> 1        K0 -> K1      +17 wei
+second payment  17 wei       1 -> 2        K1 -> K2      +17 wei
+                                                         -------
+                                                          34 wei
 ```
+
+If both payments land in the same block, both output lines show the
+block's closing balance of 34 wei.
 
 The [node](src/bin/node/main.rs) uses [commonware-evm](../../evm/README.md)
 with FN-DSA-512 votes, authenticated lookup and a temporary QMDB directory.
@@ -108,12 +114,12 @@ Each validator shares a 2,048 MiB page cache across the state and consensus
 journals. Pass `--page-cache-mib` to `generate` to change the budget. Journal
 cache hits include reads served from the in-memory tail.
 
-The default workload transfers 1 gwei to a distinct recipient on each of
-100,000 lanes. Every validator checks the credited balances. Pass
+The default workload uses 100,000 wallets. Each transfers 1 gwei
+to its own recipient. Every validator checks the credited balances. Pass
 `--workload clob` to `generate` for 50,000 traders across 4,096 markets.
 The [order book](src/bin/fleet/workload.rs) runs the same bytecode as the
 [reference contract](https://github.com/commonwarexyz/monorepo/blob/a88a3e168f/examples/evm/src/evm/clob.rs).
-It stores one bid and one ask per market. Each lane alternates sides and
+It stores one bid and one ask per market. Each trader alternates sides and
 declares four storage keys. Every replica checks the emitted orders against
 the sequence counters in the applied diff. Count one transaction per order,
 including orders that rest. The `fills` field counts orders with a nonzero fill.
@@ -124,10 +130,10 @@ raw transaction bytes in `bytes`, access-list bytes in `bal` and the full
 consensus block size before erasure coding in `encoded`.
 
 Only the leader submits transactions, using the state after each finalized
-block to authenticate the next request on a lane. Earlier steps pay a higher
-tip so a busy lane cannot crowd out the other openings. Count only successful
-transactions at matching heights on all replicas. Separate opening payments
-from steady traffic and include the elapsed time for empty blocks and epoch
-changes. This measures validator throughput with local submission and
-presigned transactions. RPC, wallet signing and external indexing are outside
-the timed path.
+block to authenticate the next request from each wallet. Earlier steps pay
+a higher tip so a busy wallet cannot crowd out the other openings. Count
+only successful transactions at matching heights on all replicas.
+Separate opening payments from steady traffic and include the elapsed
+time for empty blocks and epoch changes. This measures validator throughput
+with local submission and presigned transactions. RPC, wallet signing and
+external indexing are outside the timed path.

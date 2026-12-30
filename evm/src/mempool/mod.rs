@@ -1,14 +1,16 @@
 //! Transaction queues sharded by sender. Every raw submission is checked
-//! against committed state before it can reserve a nonce or displace a bid.
+//! against one executed parent before it can reserve a nonce or displace a bid.
 
 mod admission;
+mod payment;
 
-use crate::{BlockLimits, state::PreloadedDb, types::MAX_TX_BYTES};
-use ahash::{AHashMap, AHashSet};
-use alloy_primitives::{Address, B256, Bytes, U256};
-use commonware_evm_rules::{
-    DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, aa::wots, eip1559_effective_gas_price,
+use self::payment::{Change, PaymentPlan};
+use crate::{
+    BlockLimits, consensus::application::CachedOutcome, state::PreloadedDb, types::MAX_TX_BYTES,
 };
+use ahash::{AHashMap, AHashSet};
+use alloy_primitives::{Address, B256, Bytes, U256, U512};
+use commonware_evm_rules::{DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, eip1559_effective_gas_price};
 use commonware_parallel::{Sequential, Strategy};
 use commonware_utils::{channel::ring, sync::Mutex};
 use std::{
@@ -16,7 +18,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, BinaryHeap},
     num::NonZeroUsize,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -77,8 +79,8 @@ pub enum MempoolError {
     /// Signature recovery or AA verification failed.
     #[error("invalid transaction signature: {0}")]
     InvalidSignature(String),
-    /// The host has not loaded a required part of the committed snapshot.
-    #[error("transaction authentication requires additional committed state")]
+    /// A required account, slot or public key is missing from the snapshot.
+    #[error("transaction authentication requires additional state")]
     StateAuthenticationRequired,
     /// The transaction cannot be prepared under the current execution rules.
     #[error("invalid transaction: {0}")]
@@ -118,8 +120,8 @@ pub struct PoolTx {
     /// A relayer supplied the Ethereum sender. Recover it before proposing.
     /// Native transactions always check their witnesses during execution.
     pub relayed_sender: bool,
-    /// Account, session or WOTS+C payment queue from [`commonware_evm_rules::TxAaNative::pool_lane`].
-    pub nonce_key: u32,
+    /// Zero for the account nonce or the slot number for a session.
+    pub nonce_key: u16,
     /// Transaction nonce on `nonce_key`.
     pub nonce: u64,
     /// Native amount sent by the transaction.
@@ -133,14 +135,14 @@ pub struct PoolTx {
     /// EIP-2718 type byte.
     pub tx_type: u8,
     /// Optional hint for preloading a WOTS+C payment. The parent state
-    /// determines which key and lane actually authorize the transaction.
+    /// determines which key actually authorizes the transaction.
     pub wots_key_id: Option<B256>,
 }
 
 impl PoolTx {
-    fn max_cost(&self) -> U256 {
+    fn max_cost(&self) -> U512 {
         let gas = U256::from(self.gas_limit) * U256::from(self.max_fee_per_gas);
-        gas.saturating_add(self.value)
+        U512::from(gas) + U512::from(self.value)
     }
 
     /// Computes effective gas price at `base_fee`.
@@ -153,17 +155,28 @@ impl PoolTx {
     }
 }
 
-type Lane = (Address, u32);
+type QueueKey = (Address, u16);
+
+struct Queued {
+    tx: Arc<PoolTx>,
+    changes: Box<[Change]>,
+}
+
+impl Queued {
+    fn change(&self, slot: u16) -> Option<Change> {
+        self.changes.iter().find(|c| c.slot == slot).copied()
+    }
+}
 
 #[derive(Default)]
 struct Queue {
-    entries: BTreeMap<u64, Arc<PoolTx>>,
-    reserved: U256,
+    entries: BTreeMap<u64, Queued>,
+    reserved: U512,
 }
 
 impl Queue {
     fn remove(&mut self, nonce: u64) -> Arc<PoolTx> {
-        let tx = self.entries.remove(&nonce).expect("indexed nonce");
+        let tx = self.entries.remove(&nonce).expect("indexed nonce").tx;
         self.reserved -= tx.max_cost();
         tx
     }
@@ -172,43 +185,78 @@ impl Queue {
 /// Pool entries made ineligible by this proposal's unfinalized ancestors.
 #[derive(Default)]
 pub(crate) struct Ancestors {
-    pub(crate) consumed: AHashMap<Lane, u64>,
+    pub(crate) consumed: AHashMap<QueueKey, u64>,
     pub(crate) rejected: AHashSet<B256>,
 }
 
-#[derive(Clone, Copy)]
-enum Position {
-    // The host already checked this entry, including any pending predecessors.
-    Validated,
-    Sequence {
-        floor: u64,
-        balance: U256,
-        allowance: U256,
+// Pending ancestors have already spent some of the funds that the pool
+// still holds for sibling proposals. Applied state has no such overlap.
+pub(crate) enum Branch {
+    Applied,
+    Pending {
+        covered: BTreeMap<QueueKey, u64>,
+        path: Vec<Weak<CachedOutcome>>,
     },
-    // Only one public key is live at a time on a WOTS+C lane.
-    Payment {
-        balance: U256,
-    },
+}
+
+impl Branch {
+    fn spent(&self, shard: &ShardState, lane: QueueKey) -> (U512, U512) {
+        let mut wallet = U512::ZERO;
+        let mut session = U512::ZERO;
+        if let Self::Pending { covered, .. } = self {
+            for (&key, &floor) in covered.range((lane.0, 0)..=(lane.0, u16::MAX)) {
+                let Some(queue) = shard.by_sender.get(&key) else {
+                    continue;
+                };
+                let amount = if queue
+                    .entries
+                    .last_key_value()
+                    .is_some_and(|(&n, _)| n < floor)
+                {
+                    queue.reserved
+                } else {
+                    queue
+                        .entries
+                        .range(..floor)
+                        .map(|(_, entry)| entry.tx.max_cost())
+                        .sum()
+                };
+                wallet += amount;
+                if key == lane {
+                    session = amount;
+                }
+            }
+        }
+        (wallet, session)
+    }
+}
+
+// A raw submission must extend the nonce sequence of its chosen parent.
+struct Position {
+    floor: u64,
+    balance: U256,
+    allowance: U256,
+    payments: Vec<PaymentPlan>,
 }
 
 #[derive(Default)]
 struct ShardState {
-    by_sender: AHashMap<Lane, Queue>,
-    by_hash: AHashMap<B256, (Address, u32, u64)>,
+    by_sender: AHashMap<QueueKey, Queue>,
+    by_hash: AHashMap<B256, (Address, u16, u64)>,
     // All lanes of an address spend the same balance under this shard's lock.
-    reserved: AHashMap<Address, U256>,
+    reserved: AHashMap<Address, U512>,
     // A higher bid can displace only the tail of another lane.
-    tails: BTreeSet<(u128, Lane)>,
+    tails: BTreeSet<(u128, QueueKey)>,
 }
 
 impl ShardState {
-    fn edit<R>(&mut self, key: Lane, change: impl FnOnce(&mut Queue) -> R) -> R {
+    fn edit<R>(&mut self, key: QueueKey, change: impl FnOnce(&mut Queue) -> R) -> R {
         // Replace this lane's contribution to the balance and the eviction index together.
         let queue = self.by_sender.entry(key).or_default();
         let total = self.reserved.entry(key.0).or_default();
         *total -= queue.reserved;
         if let Some((_, tail)) = queue.entries.last_key_value() {
-            self.tails.remove(&(tail.max_fee_per_gas, key));
+            self.tails.remove(&(tail.tx.max_fee_per_gas, key));
         }
         let result = change(queue);
         *total += queue.reserved;
@@ -216,20 +264,20 @@ impl ShardState {
             self.reserved.remove(&key.0);
         }
         if let Some((_, tail)) = queue.entries.last_key_value() {
-            self.tails.insert((tail.max_fee_per_gas, key));
+            self.tails.insert((tail.tx.max_fee_per_gas, key));
         } else {
             self.by_sender.remove(&key);
         }
         result
     }
 
-    fn remove(&mut self, key: Lane, nonce: u64) -> Arc<PoolTx> {
+    fn remove(&mut self, key: QueueKey, nonce: u64) -> Arc<PoolTx> {
         let tx = self.edit(key, |q| q.remove(nonce));
         self.by_hash.remove(&tx.hash);
         tx
     }
 
-    fn put(&mut self, tx: PoolTx, old: Option<&PoolTx>) {
+    fn put(&mut self, tx: PoolTx, old: Option<&PoolTx>, position: Option<Position>) {
         let key = (tx.sender, tx.nonce_key);
         if let Some(old) = old {
             self.by_hash.remove(&old.hash);
@@ -241,7 +289,16 @@ impl ShardState {
                 queue.remove(old.nonce);
             }
             queue.reserved += tx.max_cost();
-            queue.entries.insert(tx.nonce, Arc::new(tx));
+            let changes = position
+                .map(|p| p.payments.into_iter().map(|p| p.change).collect())
+                .unwrap_or_default();
+            queue.entries.insert(
+                tx.nonce,
+                Queued {
+                    tx: Arc::new(tx),
+                    changes,
+                },
+            );
         });
     }
 }
@@ -340,7 +397,7 @@ impl Mempool {
     /// Only for trusted hosts that have already checked the bytes, authorization,
     /// funding and nonce sequence. Use [`Self::submit_raw_tx_with_db`] for untrusted input.
     pub fn insert_validated(&self, tx: PoolTx) -> Result<B256, MempoolError> {
-        self.insert(tx, Position::Validated)
+        self.insert(tx, None, &Branch::Applied)
     }
 
     // Check the live queue under the same lock that publishes the replacement.
@@ -348,70 +405,55 @@ impl Mempool {
         &self,
         shard: &ShardState,
         tx: &PoolTx,
-        position: Position,
+        position: Option<&Position>,
+        branch: &Branch,
     ) -> Result<Option<Arc<PoolTx>>, MempoolError> {
         if shard.by_hash.contains_key(&tx.hash) {
             return Err(MempoolError::AlreadyKnown(tx.hash));
         }
         let queue = shard.by_sender.get(&(tx.sender, tx.nonce_key));
         let entries = queue.map(|q| &q.entries);
-        let mut old = entries.and_then(|q| q.get(&tx.nonce));
+        let old = entries.and_then(|q| q.get(&tx.nonce));
 
-        // Rotation can restart at nonce zero in the same slot. The retired
-        // key no longer competes with the new bid.
-        let mut retired = false;
-        if matches!(position, Position::Payment { .. })
-            && let Some((_, previous)) = entries.and_then(BTreeMap::last_key_value)
-            && (tx.nonce != previous.nonce || tx.wots_key_id != previous.wots_key_id)
-        {
-            old = Some(previous);
-            retired = true;
-        }
+        // A higher bid cannot authorize a different use of the same one-time key.
         if let Some(previous) = old {
-            if !retired && !self.outbids(tx, previous) {
+            if !self.outbids(tx, &previous.tx) || !previous.changes.is_empty() {
                 return Err(MempoolError::ReplacementUnderpriced);
             }
         } else if entries.map_or(0, BTreeMap::len) >= self.config.max_txs_per_sender {
             return Err(MempoolError::SenderLimit);
         }
 
-        // Only the replaced bid releases funds. Check the session's allowance
-        // and the shared account balance before considering any other victims.
-        let released = old.map_or(U256::ZERO, |previous| previous.max_cost());
+        // The selected parent already reflects consumed bids. Sum reservations
+        // at double width because sibling branches can spend the same balance.
+        let (spent, lane_spent) = branch.spent(shard, (tx.sender, tx.nonce_key));
+        let released = old.map_or(U512::ZERO, |previous| previous.tx.max_cost());
         let cost = tx.max_cost();
-        let balance = match position {
-            Position::Validated => U256::MAX,
-            Position::Payment { balance } => balance,
-            Position::Sequence {
-                floor,
-                balance,
-                allowance,
-            } => {
-                if tx.nonce > floor
-                    && !entries.is_some_and(|q| {
-                        q.range(floor..tx.nonce).count() as u64 == tx.nonce - floor
-                    })
-                {
+        let balance = if let Some(position) = position {
+            let floor = position.floor;
+            if tx.nonce > floor {
+                let prefix = queue.ok_or(MempoolError::InvalidNonce)?;
+                if prefix.entries.range(floor..tx.nonce).count() as u64 != tx.nonce - floor {
                     return Err(MempoolError::InvalidNonce);
                 }
-                let pending = queue.map_or(U256::ZERO, |q| q.reserved) - released;
-                if pending
-                    .checked_add(cost)
-                    .is_none_or(|total| total > allowance)
-                {
-                    return Err(MempoolError::InsufficientFunds);
+                for payment in &position.payments {
+                    payment.check_prefix(prefix, floor, tx.nonce)?;
                 }
-                balance
             }
+            let pending = queue.map_or(U512::ZERO, |q| q.reserved) - lane_spent - released;
+            if pending + cost > U512::from(position.allowance) {
+                return Err(MempoolError::InsufficientFunds);
+            }
+            position.balance
+        } else {
+            U256::MAX
         };
-        let pending = shard.reserved.get(&tx.sender).copied().unwrap_or_default() - released;
-        if pending
-            .checked_add(cost)
-            .is_none_or(|total| total > balance)
-        {
+        let pending =
+            shard.reserved.get(&tx.sender).copied().unwrap_or_default() - spent - released;
+        if pending + cost > U512::from(balance) {
             return Err(MempoolError::InsufficientFunds);
         }
-        Ok(old.cloned())
+        Ok(old.map(|entry| Arc::clone(&entry.tx)))
     }
 
     // Compare the increase before division to avoid rounding the required bump down.
@@ -425,7 +467,12 @@ impl Mempool {
             })
     }
 
-    fn insert(&self, tx: PoolTx, position: Position) -> Result<B256, MempoolError> {
+    fn insert(
+        &self,
+        tx: PoolTx,
+        position: Option<Position>,
+        branch: &Branch,
+    ) -> Result<B256, MempoolError> {
         let size = tx.raw.len();
         if size > MAX_TX_BYTES {
             return Err(MempoolError::InvalidEncoding(format!(
@@ -441,24 +488,18 @@ impl Mempool {
         let hash = tx.hash;
         let mut shard = self.shards[Self::shard_index(tx.sender)].lock();
 
-        // A verified payment proves the committed generation of the whole
-        // slot. A relayer can reset it without spending any of these lanes.
-        //
-        //     queue ID = tag | slot | lane        nonce = generation | step
-        //                  8     16      8                       32     32
-        if matches!(position, Position::Payment { .. }) && tx.nonce > u64::from(u32::MAX) {
-            let slot = tx.nonce_key & !u32::from(u8::MAX);
-            let floor = tx.nonce & !u64::from(u32::MAX);
-            for lane in 1..=wots::LANES as u32 {
-                self.prune_before(&mut shard, (tx.sender, slot | lane), floor);
-            }
+        if let Some(position) = &position
+            && tx.nonce == position.floor
+            && !position.payments.is_empty()
+        {
+            self.retire_payments(&mut shard, (tx.sender, tx.nonce_key), position, branch);
         }
 
         // The slow path drops the sender lock before acquiring all shards in order.
-        let old = self.replacement(&shard, &tx, position)?;
+        let old = self.replacement(&shard, &tx, position.as_ref(), branch)?;
         let previous = old.as_ref().map_or(0, |t| t.raw.len());
         if self.try_reserve_capacity(usize::from(old.is_none()), size.saturating_sub(previous)) {
-            shard.put(tx, old.as_deref());
+            shard.put(tx, old.as_deref(), position);
             if previous > size {
                 self.total_bytes
                     .fetch_sub(previous - size, Ordering::Relaxed);
@@ -466,7 +507,7 @@ impl Mempool {
             drop(shard);
         } else {
             drop(shard);
-            self.insert_at_capacity(tx, position)?;
+            self.insert_at_capacity(tx, position, branch)?;
         }
 
         self.pending_subscribers
@@ -475,7 +516,12 @@ impl Mempool {
         Ok(hash)
     }
 
-    fn insert_at_capacity(&self, tx: PoolTx, position: Position) -> Result<(), MempoolError> {
+    fn insert_at_capacity(
+        &self,
+        tx: PoolTx,
+        position: Option<Position>,
+        branch: &Branch,
+    ) -> Result<(), MempoolError> {
         // Lock in shard order, then recheck the bid. A competing insertion,
         // replacement or finalization may have changed the required space.
         let mut shards = self
@@ -484,7 +530,7 @@ impl Mempool {
             .map(|shard| shard.lock())
             .collect::<Vec<_>>();
         let target = Self::shard_index(tx.sender);
-        let old = self.replacement(&shards[target], &tx, position)?;
+        let old = self.replacement(&shards[target], &tx, position.as_ref(), branch)?;
         let mut count = self.total_txs.load(Ordering::Relaxed) - usize::from(old.is_some());
         let mut bytes =
             self.total_bytes.load(Ordering::Relaxed) - old.as_ref().map_or(0, |t| t.raw.len());
@@ -519,9 +565,9 @@ impl Mempool {
             });
             victims.push((i, lane, nonce));
             count -= 1;
-            bytes -= queue[&nonce].raw.len();
+            bytes -= queue[&nonce].tx.raw.len();
             if let Some((&n, previous)) = queue.range(..nonce).next_back() {
-                bids.push(Reverse((previous.max_fee_per_gas, lane, i, Some(n))));
+                bids.push(Reverse((previous.tx.max_fee_per_gas, lane, i, Some(n))));
             }
         }
 
@@ -532,12 +578,12 @@ impl Mempool {
         self.total_txs.store(count + 1, Ordering::Relaxed);
         self.total_bytes
             .store(bytes + tx.raw.len(), Ordering::Relaxed);
-        shards[target].put(tx, old.as_deref());
+        shards[target].put(tx, old.as_deref(), position);
         Ok(())
     }
 
     /// Returns the next pending nonce for `(sender, nonce_key)` if any queued tx exists.
-    pub fn pending_nonce(&self, sender: Address, nonce_key: u32) -> Option<u64> {
+    pub fn pending_nonce(&self, sender: Address, nonce_key: u16) -> Option<u64> {
         let shard = self.shards[Self::shard_index(sender)].lock();
         shard
             .by_sender
@@ -553,7 +599,7 @@ impl Mempool {
                 return guard
                     .by_sender
                     .get(&(sender, nonce_key))
-                    .and_then(|m| m.entries.get(&nonce).cloned());
+                    .and_then(|m| m.entries.get(&nonce).map(|entry| Arc::clone(&entry.tx)));
             }
         }
         None
@@ -582,7 +628,8 @@ impl Mempool {
             for (key, txs) in &guard.by_sender {
                 let start = entries.len();
                 let mut expected = ancestors.consumed.get(key).copied();
-                for (&nonce, tx) in txs.entries.range(expected.unwrap_or_default()..) {
+                for (&nonce, entry) in txs.entries.range(expected.unwrap_or_default()..) {
+                    let tx = &entry.tx;
                     if expected.is_some_and(|n| nonce != n)
                         || tx.max_fee_per_gas < u128::from(base_fee)
                         || ancestors.rejected.contains(&tx.hash)
@@ -634,14 +681,14 @@ impl Mempool {
     }
 
     /// Removes all transactions with `nonce < committed_next_nonce` for each `(sender, nonce_key)`.
-    pub fn prune_nonces(&self, committed: &[(Lane, u64)]) {
+    pub fn prune_nonces(&self, committed: &[(QueueKey, u64)]) {
         for &(key, floor) in committed {
             let mut shard = self.shards[Self::shard_index(key.0)].lock();
             self.prune_before(&mut shard, key, floor);
         }
     }
 
-    fn prune_before(&self, shard: &mut ShardState, key: Lane, floor: u64) {
+    fn prune_before(&self, shard: &mut ShardState, key: QueueKey, floor: u64) {
         while let Some((&nonce, _)) = shard
             .by_sender
             .get(&key)
@@ -652,7 +699,19 @@ impl Mempool {
         }
     }
 
-    /// Evicts only the rejected hashes, preserving any concurrent replacements.
+    fn discard_suffix(&self, shard: &mut ShardState, key: QueueKey, first: u64) {
+        while let Some((&nonce, _)) = shard
+            .by_sender
+            .get(&key)
+            .and_then(|q| q.entries.last_key_value())
+            && nonce >= first
+        {
+            self.discard(shard, key, nonce);
+        }
+    }
+
+    /// Evicts a rejected payment and the queue suffix that depends on it.
+    /// A replacement with a different hash is unaffected.
     pub fn evict_hashes(&self, hashes: &[B256]) {
         if hashes.is_empty() {
             return;
@@ -661,13 +720,18 @@ impl Mempool {
             let mut shard = shard.lock();
             for hash in hashes {
                 if let Some(&(address, lane, nonce)) = shard.by_hash.get(hash) {
-                    self.discard(&mut shard, (address, lane), nonce);
+                    let key = (address, lane);
+                    if shard.by_sender[&key].entries[&nonce].changes.is_empty() {
+                        self.discard(&mut shard, key, nonce);
+                    } else {
+                        self.discard_suffix(&mut shard, key, nonce);
+                    }
                 }
             }
         }
     }
 
-    fn discard(&self, shard: &mut ShardState, key: Lane, nonce: u64) {
+    fn discard(&self, shard: &mut ShardState, key: QueueKey, nonce: u64) {
         let removed = shard.remove(key, nonce);
         self.total_txs.fetch_sub(1, Ordering::Relaxed);
         self.total_bytes
@@ -721,7 +785,7 @@ impl MempoolHandle {
     }
 
     /// Returns the next pending nonce for `(sender, nonce_key)`.
-    pub fn pending_nonce(&self, sender: Address, nonce_key: u32) -> Option<u64> {
+    pub fn pending_nonce(&self, sender: Address, nonce_key: u16) -> Option<u64> {
         self.inner.pending_nonce(sender, nonce_key)
     }
 
@@ -750,8 +814,8 @@ mod tests {
 
     #[test]
     fn sharded_selection_keeps_fee_order_and_contiguous_rounds() {
-        // The high-fee tail of lane 1 cannot jump ahead of another lane's head.
-        // Lane 3 has a gap. Lane 4 has an underpriced head.
+        // Sender 1's high-fee tail must wait for other senders' first bids.
+        // Sender 3 has a nonce gap. Sender 4 starts below the base fee.
         let pool = Mempool::new(MempoolConfig::default());
         for (lane, nonce, id, fee, bytes) in [
             (1, 0, 3, 20, 1),

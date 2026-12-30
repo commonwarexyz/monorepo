@@ -84,8 +84,6 @@ pub enum AaAuthMode {
     ImplicitSecp256k1 = 0x01,
     /// Counterfactual PQ-from-Block-0 atomic account activation + first execution.
     BootstrapPq = 0x02,
-    /// A WOTS+C full-access call on one independent payment lane.
-    WotsC = 0x03,
 }
 
 impl AaAuthMode {
@@ -95,7 +93,6 @@ impl AaAuthMode {
             0x00 => Some(Self::Registered),
             0x01 => Some(Self::ImplicitSecp256k1),
             0x02 => Some(Self::BootstrapPq),
-            0x03 => Some(Self::WotsC),
             _ => None,
         }
     }
@@ -305,8 +302,7 @@ pub struct TxAaNative {
     pub sender: Address,
     /// Authorization mode encoded as an [`AaAuthMode`] byte.
     pub auth_mode: u8,
-    /// Zero for the account nonce, a slot for a session or a one-based
-    /// payment lane for [`AaAuthMode::WotsC`].
+    /// Zero for the account nonce or the slot number for a session.
     pub nonce_key: u16,
     /// Transaction nonce for `(sender, nonce_key)`.
     pub nonce: u64,
@@ -326,7 +322,7 @@ pub struct TxAaNative {
     pub access_list: AccessList,
     /// Reserved access enforcement mode (`0` only; non-zero rejected).
     pub access_mode: u8,
-    /// RLP-encoded initial keys for bootstrap or the first payment on a WOTS+C lane.
+    /// RLP-encoded initial keys for bootstrap.
     pub bootstrap_spec: Bytes,
     /// Co-signer witnesses sorted strictly ascending by `key_slot`.
     pub signers: Vec<AaSignerWitness>,
@@ -362,26 +358,6 @@ impl Typed2718 for TxAaNative {
 }
 
 impl TxAaNative {
-    /// Pool queues for WOTS+C are disjoint from account and session nonces.
-    ///
-    /// ```text
-    /// account or session     0 .. 65535
-    /// payment                1 | unused | slot | lane
-    ///                        1      7       16     8  bits
-    /// ```
-    pub fn pool_lane(&self) -> u32 {
-        if !self.is_wots_payment() {
-            return u32::from(self.nonce_key);
-        }
-        let slot = self.signers.first().map_or(0, |w| u32::from(w.key_slot));
-        (1 << 31) | (slot << 8) | u32::from(self.nonce_key)
-    }
-
-    /// Whether the transaction uses an independent WOTS+C nonce.
-    pub const fn is_wots_payment(&self) -> bool {
-        self.auth_mode == AaAuthMode::WotsC as u8
-    }
-
     /// Encodes as an EIP-2718 typed transaction (`0x7a || rlp(self)`).
     pub fn encode_2718(&self) -> Bytes {
         let mut out = Vec::new();
@@ -530,33 +506,6 @@ impl TxAaNative {
                     }
                 }
             }
-            AaAuthMode::WotsC => {
-                let [witness] = self.signers.as_slice() else {
-                    return Err("WOTS+C requires one witness".into());
-                };
-                let payment =
-                    wots::Witness::parse(&witness.signature).map_err(|e| e.to_string())?;
-                if self.nonce_key != u16::from(payment.lane()) + 1
-                    || self.nonce != payment.nonce()
-                    || !matches!(self.to, TxKind::Call(_))
-                {
-                    return Err("invalid WOTS+C payment lane, nonce or destination".into());
-                }
-                if !self.bootstrap_spec.is_empty() {
-                    let spec = BootstrapSpec::from_rlp_bytes(&self.bootstrap_spec)?;
-                    if self.nonce != 0
-                        || witness.key_slot != 1
-                        || spec.salt != B256::ZERO
-                        || spec.threshold != 1
-                        || spec.keys.len() != 1
-                        || spec.keys[0].weight != 1
-                        || spec.keys[0].key_type != KeyType::WotsC as u8
-                        || spec.compute_address() != self.sender
-                    {
-                        return Err("invalid WOTS+C opening".into());
-                    }
-                }
-            }
             AaAuthMode::BootstrapPq => {
                 if self.bootstrap_spec.is_empty() {
                     return Err("BootstrapPq requires non-empty bootstrap_spec".into());
@@ -625,10 +574,6 @@ fn verify_registered(
         advances.push((id, update));
         return Ok(kind.verify_gas() + wots::ADVANCE_GAS);
     }
-    if tx.is_wots_payment() {
-        return Err(invalid("payment lane requires a WOTS+C key"));
-    }
-
     let blob =
         load_key_blob(evm, id)?.ok_or_else(|| AaError::KeyBlobNotFound(id).into_handler_err())?;
     let (stored, public) = decode_key_blob(&blob).map_err(invalid)?;
@@ -800,13 +745,9 @@ fn prepare(
     validate_intrinsic_gas(tx.gas_limit, intrinsic, initial_state_gas)?;
     validate_floor_gas(tx.gas_limit, floor_gas)?;
 
-    // A first payment may arrive after another lane has already opened the account.
+    // The account nonce orders full-access calls, including stateful signatures.
     let meta = read_account_meta(host, caller)?;
-    let mode =
-        match AaAuthMode::from_u8(tx.auth_mode).ok_or_else(|| invalid("invalid auth_mode"))? {
-            AaAuthMode::WotsC if !meta.aa_enabled => AaAuthMode::BootstrapPq,
-            mode => mode,
-        };
+    let mode = AaAuthMode::from_u8(tx.auth_mode).ok_or_else(|| invalid("invalid auth_mode"))?;
     let (sender_nonce, balance) = {
         let sender = host.state_mut().account(&caller)?;
         (sender.nonce(), sender.balance())
@@ -819,20 +760,17 @@ fn prepare(
         return Err(invalid("insufficient balance for gas + value"));
     }
 
-    // WOTS+C verifies the exact live nonce together with the one-time key.
-    if !tx.is_wots_payment() {
-        let expected = if tx.nonce_key == 0 {
-            sender_nonce
-        } else {
-            u64::try_from(read_nonce_2d(host, caller, tx.nonce_key)?)
-                .map_err(|_| invalid("session nonce exceeds u64"))?
-        };
-        if expected != tx.nonce {
-            return Err(HandlerError::InvalidNonce {
-                expected,
-                got: tx.nonce,
-            });
-        }
+    let expected = if tx.nonce_key == 0 {
+        sender_nonce
+    } else {
+        u64::try_from(read_nonce_2d(host, caller, tx.nonce_key)?)
+            .map_err(|_| invalid("session nonce exceeds u64"))?
+    };
+    if expected != tx.nonce {
+        return Err(HandlerError::InvalidNonce {
+            expected,
+            got: tx.nonce,
+        });
     }
     let digest = tx.signing_digest();
     let timestamp = host.block().timestamp.to::<u64>();
@@ -874,12 +812,12 @@ fn prepare(
                 pq_verified_weight: 0,
             };
         }
-        AaAuthMode::Registered | AaAuthMode::WotsC => {
+        AaAuthMode::Registered => {
             if !meta.aa_enabled {
                 return Err(AaError::Invalid("AA not enabled on account".into()).into_handler_err());
             }
 
-            if tx.nonce_key == 0 || tx.is_wots_payment() {
+            if tx.nonce_key == 0 {
                 // Check full-access permissions before consuming any payment keys.
                 let mut total_weight: u16 = 0;
                 let mut pq_weight: u16 = 0;
@@ -1080,11 +1018,11 @@ fn prepare(
     for (id, advance) in advances {
         advance.commit(host, caller, id)?;
     }
-    if tx.nonce_key == 0 || mode == AaAuthMode::BootstrapPq {
+    if tx.nonce_key == 0 {
         host.state_mut()
             .account(&caller)?
             .set_nonce(sender_nonce + 1);
-    } else if !tx.is_wots_payment() {
+    } else {
         write_nonce_2d(host, caller, tx.nonce_key, tx.nonce + 1)?;
     }
     host.state_mut().prewarm(&caller);
@@ -1203,7 +1141,7 @@ mod tests {
         let call = TxAaNative {
             chain_id: DEFAULT_CHAIN_ID,
             sender,
-            auth_mode: AaAuthMode::WotsC as u8,
+            auth_mode: AaAuthMode::BootstrapPq as u8,
             nonce_key: 0,
             nonce: 0,
             max_priority_fee_per_gas: 1,
@@ -1217,7 +1155,7 @@ mod tests {
             bootstrap_spec: Bytes::new(),
             signers: Vec::new(),
         };
-        let tx = wallet.payment(call.clone(), 1, 0, 0, |_| true).unwrap();
+        let tx = wallet.payment(call.clone(), 1, 0, |_| true).unwrap();
         let recovered = Recovered::new_unchecked(CwTxEnvelope::AaNative(tx), sender);
         let build = || {
             let mut db = InMemoryDB::default();
@@ -1265,8 +1203,10 @@ mod tests {
         assert!(evm.transact(&recovered).unwrap().commit().is_success());
         assert_eq!(wots::OPENING_CHECKS.get(), 4);
 
-        // After the live lane advances, even identical bytes must fail.
-        let next = wallet.payment(call, 1, 0, 1, |_| true).unwrap();
+        // After the signing key advances, even identical bytes must fail.
+        let next = wallet
+            .payment(TxAaNative { nonce: 1, ..call }, 1, 1, |_| true)
+            .unwrap();
         let next = Recovered::new_unchecked(CwTxEnvelope::AaNative(next), sender);
         assert!(
             probes

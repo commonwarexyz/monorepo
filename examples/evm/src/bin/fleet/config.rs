@@ -39,13 +39,13 @@ pub struct Generate {
     validators: usize,
     #[arg(long, default_value_t = 6)]
     epochs: usize,
-    /// Fund eight independent payment lanes per wallet.
+    /// Number of independently funded wallets.
     #[arg(long)]
     wallets: Option<usize>,
     /// One independently signed transfer or order per transaction.
     #[arg(long, value_enum, default_value = "transfer")]
     workload: Workload,
-    /// Number of transactions per lane, including its first opening.
+    /// Number of transactions per wallet, including the opening.
     #[arg(long, default_value_t = 32)]
     rounds: usize,
     /// Block gas budget. The workload defaults target an 8 MB encoded block.
@@ -130,8 +130,8 @@ pub fn wallet(seed: &Secret<[u8; 32]>, index: usize) -> Wallet {
 impl Generate {
     pub fn write(self) {
         let (wallets, block_gas_limit) = match self.workload {
-            Workload::Transfer => (12_500, 1_863_000_000),
-            Workload::Clob => (6_250, 1_800_000_000),
+            Workload::Transfer => (100_000, 1_863_000_000),
+            Workload::Clob => (50_000, 1_800_000_000),
         };
         let wallets = self.wallets.unwrap_or(wallets);
         let block_gas_limit = self.block_gas_limit.unwrap_or(block_gas_limit);

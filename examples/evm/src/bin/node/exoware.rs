@@ -299,6 +299,7 @@ impl History {
     pub(super) async fn check(
         &self,
         block: &FinalizedBlock,
+        index: usize,
         hash: B256,
         balance: U256,
     ) -> Result<SystemTime> {
@@ -310,7 +311,8 @@ impl History {
         ensure!(
             receipt["transactionHash"] == json!(hash)
                 && receipt["blockHash"] == json!(block.hash)
-                && receipt["from"] == json!(block.senders[0])
+                && receipt["transactionIndex"] == json!(format!("{index:#x}"))
+                && receipt["from"] == json!(block.senders[index])
                 && receipt["type"] == "0x7a"
                 && receipt["status"] == "0x1",
             "unexpected receipt for {hash}"
@@ -324,7 +326,7 @@ impl History {
             stored.hash == block.hash
                 && stored.transactions == block.transactions
                 && stored.senders == block.senders
-                && stored.receipt_encoded_2718(0) == Some(block.receipts[0].encoded_2718()),
+                && stored.receipt_encoded_2718(index) == Some(block.receipts[index].encoded_2718()),
             "published block differs from finalized block"
         );
         ensure!(
@@ -354,7 +356,7 @@ mod tests {
         let wallet = Wallet::native(&Secret::new([5; 32]), DEFAULT_CHAIN_ID);
         for nonce in 0..2 {
             let tx = wallet
-                .payment(payment(DEFAULT_CHAIN_ID), 1, 0, nonce, |_| true)
+                .payment(payment(DEFAULT_CHAIN_ID, nonce), 1, nonce, |_| true)
                 .unwrap();
             let mut raw = tx.encode_2718().to_vec();
 

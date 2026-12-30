@@ -4,7 +4,7 @@
 
 use crate::{
     consensus::{FinalizedHeightTracker, provider::Applied},
-    mempool::{Ancestors, Mempool, PoolTx},
+    mempool::{Ancestors, Branch, Mempool, PoolTx},
     metrics::EvmMetrics,
     node::{Bootstrap, EvmConfig, Genesis},
     outbox::OutboxSender,
@@ -17,7 +17,7 @@ use crate::{
         EvmDatabases, EvmMerkleized, EvmReaders, EvmUnmerkleized, GenesisAccount, PreloadedDb,
         QmdbStateSnapshot, StagedState, StateMisses, compute_genesis_alloc_commitment,
         merge_genesis_and_diff,
-        preload::{PaymentLane, Preload},
+        preload::{Preload, SpendingKey},
         preload_recent_block_hashes_from_ring,
     },
     types::{
@@ -94,11 +94,102 @@ pub struct CachedOutcome {
     height: u64,
     receipts: Vec<CanonicalReceipt>,
     diff: StateDiff,
-    committed_nonces: Vec<((Address, u32), u64)>,
+    committed_nonces: Vec<((Address, u16), u64)>,
     rejected_hashes: Vec<B256>,
 }
 
-//// A worker owns the executed transaction bytes and receipts until both
+impl CachedOutcome {
+    pub(crate) fn wrote(&self, address: Address, slot: U256) -> bool {
+        self.diff
+            .storage
+            .binary_search_by_key(&(address, slot), |s| (s.address, s.slot))
+            .is_ok()
+    }
+}
+
+// The three merkleized batches are shared with Stateful. Admission only
+// forks them while the applied parent is pinned by the view lock.
+pub(crate) struct Executed<B> {
+    outcome: Arc<CachedOutcome>,
+    batches: B,
+    round: Round,
+    timestamp: u64,
+    base_fee: u64,
+}
+
+impl<B: Clone> FinalizedHeightTracker<B> {
+    /// Prefer the latest executed round with a complete path to the applied block.
+    /// An earlier round may finish executing after a competing proposal.
+    pub(crate) fn pending(
+        &self,
+        applied: &Applied,
+        senders: &[Address],
+    ) -> Option<(B, u64, u64, Branch)> {
+        let cache = self.executed.lock();
+        let height = self.get();
+        let mut tips: Vec<_> = cache
+            .iter()
+            .filter(|(_, b)| b.outcome.height > height)
+            .collect();
+        tips.sort_unstable_by_key(|(digest, b)| (b.round, b.outcome.height, **digest));
+
+        // A cache eviction or a losing fork can break the link to the applied state.
+        //
+        //   applied A --> B --> C    eligible
+        //           X --> Y          missing or superseded root
+        let mut path = Vec::new();
+        'tips: for (_, tip) in tips.into_iter().rev() {
+            path.clear();
+            let mut block = tip;
+            loop {
+                let outcome = &block.outcome;
+                path.push(outcome);
+                if outcome.height == height + 1 {
+                    if applied
+                        .digest
+                        .is_some_and(|digest| digest != outcome.parent)
+                    {
+                        continue 'tips;
+                    }
+                    break;
+                }
+                let Some(parent) = cache.get(&outcome.parent) else {
+                    continue 'tips;
+                };
+                if parent.outcome.height != outcome.height - 1 || parent.round >= block.round {
+                    continue 'tips;
+                }
+                block = parent;
+            }
+
+            // Each block's nonce floors are sorted by sender and lane. Inspect
+            // only the submitting wallets, newest block first.
+            let mut covered = BTreeMap::new();
+            for outcome in &path {
+                let floors = &outcome.committed_nonces;
+                for &sender in senders {
+                    let start = floors.partition_point(|((address, _), _)| *address < sender);
+                    for &(key, nonce) in &floors[start..] {
+                        if key.0 != sender {
+                            break;
+                        }
+                        covered.entry(key).or_insert(nonce);
+                    }
+                }
+            }
+
+            // A slow signature check must not keep a block's receipts or diff alive.
+            let branch = Branch::Pending {
+                covered,
+                path: path.into_iter().map(Arc::downgrade).collect(),
+            };
+            return Some((tip.batches.clone(), tip.timestamp, tip.base_fee, branch));
+        }
+        None
+    }
+}
+
+/// A worker owns the executed transaction bytes and receipts until both
 /// ordered tries are ready. QMDB can commit the state diff concurrently.
 struct BlockTries {
     transactions: Vec<Bytes>,
@@ -147,10 +238,9 @@ where
     fee_policy: FeePolicy,
     mempool: Arc<Mempool>,
     outbox: OutboxSender,
-    finalized_height: FinalizedHeightTracker,
+    finalized_height: FinalizedHeightTracker<EvmMerkleized<E, S>>,
     metrics: EvmMetrics,
     strategy: S,
-    cached_outcomes: Arc<Mutex<AHashMap<blake3::Digest, Arc<CachedOutcome>>>>,
     recent_eth_hashes: Arc<Mutex<BTreeMap<u64, B256>>>,
     last_outbox_height: Arc<Mutex<Option<u64>>>,
     validator_updates: Option<mpsc::Sender<ValidatorUpdate<V::Name, Staking::Peer>>>,
@@ -178,7 +268,6 @@ where
             finalized_height: self.finalized_height.clone(),
             metrics: self.metrics.clone(),
             strategy: self.strategy.clone(),
-            cached_outcomes: Arc::clone(&self.cached_outcomes),
             recent_eth_hashes: Arc::clone(&self.recent_eth_hashes),
             last_outbox_height: Arc::clone(&self.last_outbox_height),
             validator_updates: self.validator_updates.clone(),
@@ -205,7 +294,7 @@ where
         fee_policy: FeePolicy,
         mempool: Arc<Mempool>,
         outbox: OutboxSender,
-        finalized_height: FinalizedHeightTracker,
+        finalized_height: FinalizedHeightTracker<EvmMerkleized<E, S>>,
         metrics: EvmMetrics,
         strategy: S,
     ) -> Self {
@@ -223,7 +312,6 @@ where
             finalized_height,
             metrics,
             strategy,
-            cached_outcomes: Arc::new(Mutex::new(AHashMap::new())),
             recent_eth_hashes: Arc::new(Mutex::new(BTreeMap::new())),
             last_outbox_height: Arc::new(Mutex::new(None)),
             validator_updates: None,
@@ -255,18 +343,37 @@ where
             .copied()
     }
 
-    fn insert_cached_outcome(&self, digest: blake3::Digest, outcome: CachedOutcome) {
-        let mut cache = self.cached_outcomes.lock();
+    fn insert_cached_outcome(
+        &self,
+        digest: blake3::Digest,
+        header: &alloy_consensus::Header,
+        round: Round,
+        batches: &EvmMerkleized<E, S>,
+        outcome: CachedOutcome,
+    ) {
+        let mut cache = self.finalized_height.executed.lock();
         // Replay sees only included transactions. Preserve the local proposer's rejections.
         if outcome.rejected_hashes.is_empty() && cache.contains_key(&digest) {
             return;
         }
         if cache.len() >= MAX_CACHED_OUTCOMES
-            && let Some(oldest_digest) = cache.iter().min_by_key(|(_, v)| v.height).map(|(&k, _)| k)
+            && let Some(oldest_digest) = cache
+                .iter()
+                .min_by_key(|(_, v)| v.outcome.height)
+                .map(|(&k, _)| k)
         {
             cache.remove(&oldest_digest);
         }
-        cache.insert(digest, Arc::new(outcome));
+        cache.insert(
+            digest,
+            Executed {
+                outcome: Arc::new(outcome),
+                batches: batches.clone(),
+                round,
+                timestamp: header.timestamp,
+                base_fee: eip1559_next_base_fee(header, self.config.min_base_fee),
+            },
+        );
     }
 
     /// Returns the deterministic genesis allocation (including system accounts and EIP-2935).
@@ -338,7 +445,7 @@ where
         txs: &[Arc<PoolTx>],
         beneficiary: Address,
         height: u64,
-        lanes: &mut Vec<PaymentLane>,
+        spending_keys: &mut Vec<SpendingKey>,
     ) -> (Vec<Address>, Vec<(Address, U256)>) {
         // Compute slot hashes and decode access lists on the worker pool.
         let mut keys = self.strategy.fold(
@@ -365,7 +472,7 @@ where
 
         // Sort before deduplication so the assigned slots are independent of worker order.
         keys.dedup(&self.strategy);
-        *lanes = keys.lanes;
+        *spending_keys = keys.spending_keys;
         (keys.accounts, keys.storage)
     }
 
@@ -470,18 +577,18 @@ where
         epoch: u64,
         txs: &[Arc<PoolTx>],
     ) -> Result<(BalBlockExecution, StagedState<E, S>), ExecutionError> {
-        let mut lanes = Vec::new();
+        let mut spending_keys = Vec::new();
         let (mut staged, mut parent_db) = self
             .stage_parent(batches, height, parent_eth_hash, || {
-                self.collect_preload_keys(txs, beneficiary, height, &mut lanes)
+                self.collect_preload_keys(txs, beneficiary, height, &mut spending_keys)
             })
             .await?;
 
         // Resolve missing or stale hints together against the proposal parent.
-        if !lanes.is_empty() {
+        if !spending_keys.is_empty() {
             let heads = self
                 .strategy
-                .map_collect_vec(lanes, |lane| lane.missing(&parent_db));
+                .map_collect_vec(spending_keys, |key| key.missing(&parent_db));
             let missing = StateMisses {
                 storage: heads
                     .into_iter()
@@ -791,7 +898,7 @@ where
     type Context = Context<F::Commitment, V::Name>;
     type Block = EvmBlock<V::Name, F>;
     type Databases = EvmDatabases<E, S>;
-    type Captured = Option<Arc<CachedOutcome>>;
+    type Captured = (blake3::Digest, Option<Arc<CachedOutcome>>);
     type Provider = ();
     type Input = ();
 
@@ -907,9 +1014,9 @@ where
         // follow this parent's ancestors, leaving sibling proposals eligible.
         let mut ancestors = Ancestors::default();
         {
-            let cache = self.cached_outcomes.lock();
+            let cache = self.finalized_height.executed.lock();
             let mut digest = parent_digest;
-            while let Some(outcome) = cache.get(&digest) {
+            while let Some(Executed { outcome, .. }) = cache.get(&digest) {
                 for &(key, nonce) in &outcome.committed_nonces {
                     ancestors.consumed.entry(key).or_insert(nonce);
                 }
@@ -1028,8 +1135,12 @@ where
             code_target,
         };
         let digest = block.digest();
+        let merkleized = (acc_m, stor_m, code_m);
         self.insert_cached_outcome(
             digest,
+            &block.header,
+            block.context.round,
+            &merkleized,
             CachedOutcome {
                 parent: parent_digest,
                 height,
@@ -1041,10 +1152,7 @@ where
         );
         self.metrics.blocks_proposed.inc();
 
-        Ok(Some(Proposed {
-            block,
-            merkleized: (acc_m, stor_m, code_m),
-        }))
+        Ok(Some(Proposed { block, merkleized }))
     }
 
     async fn process(
@@ -1225,8 +1333,16 @@ where
             ));
         }
 
+        // A pending view must satisfy the same commitments as a voting parent.
+        let merkleized = (acc_m, stor_m, code_m);
+        if !EvmDatabases::<E, S>::matches_sync_targets(&merkleized, &Self::sync_targets(block)) {
+            return Err(ExecutionError::Invalid("QMDB sync target mismatch".into()));
+        }
         self.insert_cached_outcome(
             block_digest,
+            &block.header,
+            block.context.round,
+            &merkleized,
             CachedOutcome {
                 parent: block.parent,
                 height: expected_height,
@@ -1238,7 +1354,7 @@ where
         );
         self.metrics.blocks_verified.inc();
 
-        Ok(Some((acc_m, stor_m, code_m)))
+        Ok(Some(merkleized))
     }
 
     async fn capture(
@@ -1258,14 +1374,21 @@ where
         self.applying = Some(view);
 
         // Active builders still need the parent's nonces while its batches apply.
-        self.cached_outcomes.lock().get(&block.digest()).cloned()
+        let digest = block.digest();
+        let outcome = self
+            .finalized_height
+            .executed
+            .lock()
+            .get(&digest)
+            .map(|b| Arc::clone(&b.outcome));
+        (digest, outcome)
     }
 
     async fn finalized(
         &mut self,
         (context, _): (E, Self::Context),
         block: &Self::Block,
-        captured: Self::Captured,
+        (digest, captured): Self::Captured,
         readers: EvmReaders<E, S>,
     ) {
         let finalized_at = context.current();
@@ -1282,9 +1405,10 @@ where
             self.mempool.prune_nonces(&outcome.committed_nonces);
             self.mempool.evict_hashes(&outcome.rejected_hashes);
         }
-        self.cached_outcomes
+        self.finalized_height
+            .executed
             .lock()
-            .retain(|_, outcome| outcome.height > height);
+            .retain(|_, block| block.outcome.height > height);
 
         let next_base_fee = eip1559_next_base_fee(&block.header, self.config.min_base_fee);
         self.mempool.set_base_fee(next_base_fee);
@@ -1292,6 +1416,7 @@ where
         // Release admission before notifying any external consumer.
         self.finalized_height.advance(height);
         *self.applying.take().expect("capture precedes apply") = Some(Applied {
+            digest: Some(digest),
             timestamp: block.header.timestamp,
             genesis: None,
         });
