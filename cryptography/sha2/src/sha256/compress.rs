@@ -129,22 +129,35 @@ pub fn compress_many_x86_v4c_groups<S: X86V4C, const GROUPS: usize>(
     x86_rounds::<S, GROUPS, 0, false, false>(simd, mid, *mid, w)
 }
 
-/// A missing block selects the precomputed padding of a 64-byte message.
-///
-/// Keep a separate frame in debug builds. Inlining every schedule into the
-/// group would retain all its temporaries on the caller's stack.
+/// Use the compact schedule for groups of independent messages.
 #[cfg_attr(not(debug_assertions), inline(always))]
 pub(super) fn batch_block<S: X86V4C>(
     simd: S,
     state: &[S::U32; 8],
-    block: Option<[S::U32; 16]>,
+    block: [S::U32; 16],
 ) -> [S::U32; 8] {
-    // Keep both schedules in the caller's AVX-512 target-feature scope.
-    let Some(block) = block else {
-        let zero = [simd.u32_splat(0); 16];
-        return x86_rounds::<S, 1, 0, true, true>(simd, &[*state], [*state], [zero])[0];
-    };
+    // Debug builds share a frame across blocks to limit stack use. Re-enter
+    // the target-feature scope when the rounds can run out of line.
+    if cfg!(debug_assertions) {
+        simd.execute(
+            #[inline(always)]
+            move |simd| batch_rounds(simd, state, block),
+        )
+    } else {
+        batch_rounds(simd, state, block)
+    }
+}
+
+#[inline(always)]
+fn batch_rounds<S: X86V4C>(simd: S, state: &[S::U32; 8], block: [S::U32; 16]) -> [S::U32; 8] {
     x86_rounds::<S, 1, 0, true, false>(simd, &[*state], [*state], [block])[0]
+}
+
+/// Apply the precomputed padding block for 64-byte inputs.
+#[inline(always)]
+pub(super) fn batch_padding<S: X86V4C>(simd: S, state: &[S::U32; 8]) -> [S::U32; 8] {
+    let zero = [simd.u32_splat(0); 16];
+    x86_rounds::<S, 1, 0, true, true>(simd, &[*state], [*state], [zero])[0]
 }
 
 #[inline(always)]
@@ -424,11 +437,11 @@ pub fn compress_neon<S: Neon, const L: usize>(
     state: &[[S::U32x4; 2]; L],
     w: [[S::U32x4; 4]; L],
 ) -> [[S::U32x4; 2]; L] {
-    arm_rounds::<_, L, false>(simd, state, w)
+    arm_rounds::<_, L, false, false>(simd, state, w)
 }
 
 #[inline(always)]
-pub(super) fn arm_rounds<S: Neon, const L: usize, const FIXED: bool>(
+pub(super) fn arm_rounds<S: Neon, const L: usize, const FIXED: bool, const REPEATED: bool>(
     simd: S,
     state: &[[S::U32x4; 2]; L],
     mut w: [[S::U32x4; 4]; L],
@@ -441,17 +454,19 @@ pub(super) fn arm_rounds<S: Neon, const L: usize, const FIXED: bool>(
         efgh[s] = state[s][1];
     }
 
-    // SHA256H overwrites ABCD and SHA256H2 still needs the original. For short
-    // groups, hide the zero from LLVM so it copies the input for SHA256H2
-    // instead of putting a move between dependent SHA256H instructions.
+    // SHA256H overwrites ABCD and SHA256H2 still needs the original. Hide
+    // the zero so LLVM copies the input for SHA256H2 without a move between
+    // dependent SHA256H instructions. Inside the block loop, hide a single
+    // word and broadcast it to avoid spilling a vector on every iteration.
     //
     //     ABCD ---------> SHA256H  -> next ABCD
     //        +-> copy --> SHA256H2 -> next EFGH
-    let zero = simd.u32x4_load(&[0; 4]);
-    let zero = if L <= 2 {
-        core::hint::black_box(zero)
+    let zero = if L <= 2 && REPEATED {
+        simd.u32x4_load(&[core::hint::black_box(0); 4])
+    } else if L <= 2 {
+        core::hint::black_box(zero_init)
     } else {
-        zero
+        zero_init
     };
     let schedule = if FIXED { &FINAL_64 } else { &SHA256_K };
 
@@ -504,7 +519,7 @@ pub fn compress_sha_ni<S: X86V4C, const L: usize>(
     for (dst, &words) in initial.iter_mut().zip(state) {
         *dst = sha_ni_load(simd, words);
     }
-    let rounded = intel_rounds::<_, L, false, false>(simd, &initial, w);
+    let rounded = intel_rounds::<_, L, false>(simd, &initial, w);
     let mut out = [[zero; 2]; L];
     for (dst, words) in out.iter_mut().zip(rounded) {
         *dst = sha_ni_store(simd, words);
@@ -531,7 +546,7 @@ pub(super) fn sha_ni_store<S: X86V4C>(simd: S, state: [S::U32x4; 2]) -> [S::U32x
 }
 
 #[inline(always)]
-pub(super) fn intel_rounds<S: X86V4C, const L: usize, const FIXED: bool, const STREAM: bool>(
+pub(super) fn intel_rounds<S: X86V4C, const L: usize, const FIXED: bool>(
     simd: S,
     initial: &[[S::U32x4; 2]; L],
     mut w: [[S::U32x4; 4]; L],
@@ -544,20 +559,11 @@ pub(super) fn intel_rounds<S: X86V4C, const L: usize, const FIXED: bool, const S
         cdgh[s] = initial[s][1];
     }
 
-    // Keep a chaining register available across consecutive SHA-NI blocks.
-    // Hoisting all sixteen constants can spill it on the critical path.
-    let schedule = if FIXED {
-        &FINAL_64
-    } else if L == 1 && STREAM {
-        core::hint::black_box(&SHA256_K)
-    } else {
-        &SHA256_K
-    };
-
-    // Constant indices keep the schedule in four registers. Issue each stream's
-    // first two rounds before starting the next two.
+    // Constant schedule indices keep the four words of each group in registers.
+    // Interleave the first two rounds of every stream before the next two.
     macro_rules! group {
         ($g:expr) => {{
+            let schedule = if FIXED { &FINAL_64 } else { &SHA256_K };
             let k = simd.u32x4_load(&schedule[4 * $g..]);
             let mut work = [k; L];
             for s in 0..L {

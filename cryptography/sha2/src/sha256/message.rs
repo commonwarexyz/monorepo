@@ -51,14 +51,14 @@ impl<S: Simd> Operation<S> for Leave<S> {
 }
 
 /// `FIXED` selects the padding schedule for a 64-byte message.
-/// `STREAM` marks a block in a run of complete input blocks.
-struct Compress<'a, S: Simd, const L: usize, const FIXED: bool, const STREAM: bool = false>(
+/// `REPEATED` marks the loop over full blocks for Arm register allocation.
+struct Compress<'a, S: Simd, const L: usize, const FIXED: bool, const REPEATED: bool = false>(
     &'a [Entered<S>; L],
     [Block<S>; L],
 );
 
-impl<S: Simd, const L: usize, const FIXED: bool, const STREAM: bool> Operation<S>
-    for Compress<'_, S, L, FIXED, STREAM>
+impl<S: Simd, const L: usize, const FIXED: bool, const REPEATED: bool> Operation<S>
+    for Compress<'_, S, L, FIXED, REPEATED>
 {
     type Output = [Entered<S>; L];
 
@@ -88,7 +88,7 @@ impl<S: Simd, const L: usize, const FIXED: bool, const STREAM: bool> Operation<S
         for (dst, s) in raw.iter_mut().zip(self.0) {
             *dst = s.0;
         }
-        let next = compress::intel_rounds::<_, L, FIXED, STREAM>(simd, &raw, self.1);
+        let next = compress::intel_rounds::<_, L, FIXED>(simd, &raw, self.1);
         let mut out = *self.0;
         for (dst, s) in out.iter_mut().zip(next) {
             *dst = Entered(s);
@@ -105,7 +105,7 @@ impl<S: Simd, const L: usize, const FIXED: bool, const STREAM: bool> Operation<S
         for (dst, s) in raw.iter_mut().zip(self.0) {
             *dst = s.0;
         }
-        let next = compress::arm_rounds::<_, L, FIXED>(simd, &raw, self.1);
+        let next = compress::arm_rounds::<_, L, FIXED, REPEATED>(simd, &raw, self.1);
         let mut out = *self.0;
         for (dst, s) in out.iter_mut().zip(next) {
             *dst = Entered(s);
@@ -134,16 +134,6 @@ pub(super) fn compress_blocks<S: Simd, const L: usize, const FIXED: bool>(
     blocks: [Block<S>; L],
 ) -> [Entered<S>; L] {
     simd.execute(Compress::<_, L, FIXED>(state, blocks))
-}
-
-/// Compresses a full input block within a run of consecutive blocks.
-#[inline(always)]
-pub(super) fn compress_stream<S: Simd, const L: usize>(
-    simd: S,
-    state: &[Entered<S>; L],
-    blocks: [Block<S>; L],
-) -> [Entered<S>; L] {
-    simd.execute(Compress::<_, L, false, true>(state, blocks))
 }
 
 #[inline(always)]
@@ -265,25 +255,31 @@ fn finish_inputs<S: Simd, const L: usize>(
             #[inline(always)]
             |j| load(simd, &aligned[j][i]),
         );
-        state = compress_stream(simd, &state, blocks);
+        state = simd.execute(Compress::<_, L, false, true>(&state, blocks));
+    }
+
+    // A separate return keeps the multi-stream padding round independent of
+    // the tail loads. A single stream can share the final compression.
+    let rem = len % 64;
+    let mut tail = [padding(simd, total); L];
+    if rem == 0 && L > 1 {
+        let state = compress_blocks::<_, L, false>(simd, &state, tail);
+        return digests::<_, L>(simd, state);
     }
 
     // A delimiter at byte 56 or later leaves no room for the eight-byte length.
-    let rem = len % 64;
-    let bits = (total as u64) << 3;
-    let mut tail = if rem == 0 {
-        [padding(simd, total); L]
-    } else {
-        blocks(
+    if rem != 0 {
+        let bits = (total as u64) << 3;
+        tail = blocks(
             simd,
             #[inline(always)]
             |j| padded_tail(simd, &inputs[j][full * 64..len], bits),
-        )
-    };
-    if rem >= 56 {
-        state = compress_blocks::<_, L, false>(simd, &state, tail);
-        let zero = simd.u32x4_load(&[0; 4]);
-        tail = [[zero, zero, zero, end(simd, bits)]; L];
+        );
+        if rem >= 56 {
+            state = compress_blocks::<_, L, false>(simd, &state, tail);
+            let zero = simd.u32x4_load(&[0; 4]);
+            tail = [[zero, zero, zero, end(simd, bits)]; L];
+        }
     }
     state = compress_blocks::<_, L, false>(simd, &state, tail);
     digests::<_, L>(simd, state)
