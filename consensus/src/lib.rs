@@ -131,6 +131,8 @@ stability_scope!(BETA {
     }
 });
 stability_scope!(ALPHA {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub mod marshal;
     pub mod multimmit;
 });
 stability_scope!(ALPHA, cfg(any(test, feature = "mocks")) {

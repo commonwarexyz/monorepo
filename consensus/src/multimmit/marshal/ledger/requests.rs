@@ -41,6 +41,15 @@ impl<D: Digest> Requests<D> {
         self.heads.contains_key(head)
     }
 
+    /// Returns the first request in key order for a block outside the floor boundary.
+    pub(super) fn outside_boundary(&self, wanted: impl Fn(BlockRef<D>) -> bool) -> Option<Key<D>> {
+        self.inflight
+            .keys()
+            .filter(|key| matches!(key, Key::Blocks { head, .. } if !wanted(*head)))
+            .min()
+            .copied()
+    }
+
     /// Returns the block requests in flight with head `block`, in key order. A head with no
     /// request in flight returns without scanning.
     pub(super) fn ranges(&self, block: BlockRef<D>) -> Vec<Key<D>> {

@@ -173,8 +173,6 @@ pub use limits::max_payload_size;
 mod mailbox;
 pub use mailbox::Mailbox;
 
-mod sample;
-
 mod wire;
 
 #[cfg(test)]

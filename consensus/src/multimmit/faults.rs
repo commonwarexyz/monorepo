@@ -47,6 +47,21 @@ impl MultimmitFaults for N5f1 {
     }
 }
 
+/// Checkpoint votes use the nullification quorum and the committee's actual fault bound.
+/// Honest signers must agree on the digest because two quorums can be disjoint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct N5f1Nullification;
+
+impl Faults for N5f1Nullification {
+    fn max_faults(n: NonZeroU32) -> u32 {
+        N5f1::max_faults(n)
+    }
+
+    fn quorum(n: NonZeroU32) -> u32 {
+        N5f1::nullification_quorum(n)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,6 +117,11 @@ mod tests {
     ) {
         let size = NZU32!(n);
         assert_eq!(N5f1::max_faults(size), expected_f);
+        assert_eq!(N5f1Nullification::max_faults(size), expected_f);
+        assert_eq!(
+            N5f1Nullification::quorum(size),
+            N5f1::nullification_quorum(size)
+        );
         assert_eq!(N5f1::quorum(size), expected_quorum);
         assert_eq!(
             N5f1::nullification_quorum(size),
