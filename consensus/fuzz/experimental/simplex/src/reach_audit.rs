@@ -379,6 +379,7 @@ const CONNECTED_EXCLUDES: &[&str] = &[
     fault::STORAGE_IO_ACTIVE,
     fault::GRAY_FAILURE_ACTIVE,
     fault::ROLLBACK_ACTIVE,
+    fault::STORAGE_LATENCY_ACTIVE,
 ];
 
 pub const TERM_1: AxisValue = when("term_1", &[exact::TERM_1]);

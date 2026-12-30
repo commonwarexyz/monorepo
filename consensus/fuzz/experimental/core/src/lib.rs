@@ -35,6 +35,7 @@ pub mod sizes;
 pub mod slow;
 pub mod state_bounds;
 pub mod storage_io;
+pub mod storage_latency;
 #[cfg(any(feature = "mocks", test))]
 pub use commonware_consensus::simplex::mocks::scheme as simplex_certificate_mock;
 pub mod strategy;

@@ -788,6 +788,7 @@ mod tests {
             crate::sizes::SIZES_TAG,
             crate::slow::PLAN_TAG,
             crate::storage_io::STORAGE_IO_SECOND_TAG,
+            crate::storage_latency::STORAGE_LATENCY_TAG,
             FP_CLOG_TAG,
             FP_SLOW_TAG,
             FP_GRAY_TAG,
