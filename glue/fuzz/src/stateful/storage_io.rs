@@ -25,12 +25,17 @@
 //!   the failure reaches its code ([`StorageFaults`]); the driver restarts it
 //!   on its durable storage.
 //! - [`StorageIoMode::Bitflip`]: at the victim's first crash from a drawn step
-//!   on, one bit of one of its non-empty closed blobs flips: in a non-final
-//!   page of a blob of more than one page, or in any byte of a blob of one
-//!   page or less or of a metadata copy ([`flip_closed_blob`]). A victim whose
-//!   voter journal flipped stays down, and a read of the journal must fail or
-//!   return the records it held before the flip as its recovery may
-//!   ([`flip_judged`]); any other victim restarts, and must stop on the
+//!   on, one bit flips in a non-final page of one of its closed blobs of more
+//!   than one page, outside its metadata stores and Marshal's finalized-block
+//!   archive ([`flip_closed_blob`]). When it has no such blob, nothing flips:
+//!   the plan is spent, and the victim restarts with no panic excused and
+//!   stays watched under I16. The flip changes bytes that are durable
+//!   after the crash, a fault beyond the durability contract of [`Blob`]: it
+//!   tests that the victim stops on the corruption its stack reports and that
+//!   the other nodes go on without it, not that synced bytes survive. A
+//!   victim whose voter journal flipped stays down, and a read of the journal
+//!   must fail or return the records it held before the flip as its recovery
+//!   may ([`flip_judged`]); any other victim restarts, and must stop on the
 //!   flipped blob or keep state the checks accept.
 //! - [`StorageIoMode::IoErrorOnRestart`]: at the victim's first restart from a
 //!   drawn step on, the driver runs three incarnations on its storage. It reads
@@ -58,12 +63,10 @@
 //! victim task's panic unwind when its message carries the exact error of a
 //! failure delivered to its incarnation, and, once the victim runs on a
 //! flipped blob ([`StorageFaultController::set_replay`]), when it holds one of
-//! the [`CORRUPTION_ERRORS`] or is one of the [`CORRUPTION_STOPS`], or, after
-//! a flip in the keys or values of Marshal's finalized-block archive, is one
-//! of the [`FINALIZED_BLOCK_STOPS`]. A victim task that joins another stops
-//! when that one panicked, so once the hook let a panic of the victim's
-//! current incarnation unwind, it also lets one of the [`JOIN_STOPS`] unwind.
-//! A failed [`Blob::start_sync`] or
+//! the [`CORRUPTION_ERRORS`] or is one of the [`CORRUPTION_STOPS`]. A victim
+//! task that joins another stops when that one panicked, so once the hook let
+//! a panic of the victim's current incarnation unwind, it also lets one of
+//! the [`JOIN_STOPS`] unwind. A failed [`Blob::start_sync`] or
 //! [`Blob::start_read_many`] delivers its failure when its handle is awaited.
 //! Every other panic, such as a failed assertion of a victim task, goes to the
 //! previous hook, which in a fuzz binary aborts; [`take_stray_panic`] reports
@@ -410,7 +413,6 @@ pub(crate) struct StorageFaultController {
     swallow: AtomicBool,
     swallow_next: AtomicBool,
     replay: AtomicBool,
-    replay_finalized_blocks: AtomicBool,
     carried: Mutex<Vec<String>>,
     injected: AtomicUsize,
     injected_total: AtomicUsize,
@@ -442,7 +444,6 @@ impl StorageFaultController {
             swallow: AtomicBool::new(false),
             swallow_next: AtomicBool::new(false),
             replay: AtomicBool::new(false),
-            replay_finalized_blocks: AtomicBool::new(false),
             carried: Mutex::new(Vec::new()),
             injected: AtomicUsize::new(0),
             injected_total: AtomicUsize::new(0),
@@ -514,19 +515,13 @@ impl StorageFaultController {
         self.swallow_next.store(true, Ordering::Relaxed);
     }
 
-    /// From now on, the hook of [`scope`] lets the panic of any victim task
-    /// unwind that holds one of the [`CORRUPTION_ERRORS`] or is one of the
-    /// [`CORRUPTION_STOPS`], or, when `partition` is a key or value partition
-    /// of Marshal's finalized-block archive ([`is_finalized_block_partition`]),
-    /// is one of the [`FINALIZED_BLOCK_STOPS`]: the victim replays a blob of
-    /// `partition` whose bit flipped, and a read of it may fail anywhere. A
-    /// victim panic with another message stays stray.
-    pub(crate) fn set_replay(&self, partition: &str) {
-        self.replay_finalized_blocks
-            .store(is_finalized_block_partition(partition), Ordering::Relaxed);
-        // Release pairs with the Acquire of `accepts_later_stop`, so a reader
-        // that sees `replay` sees `replay_finalized_blocks`.
-        self.replay.store(true, Ordering::Release);
+    /// While `replay` is set, the hook of [`scope`] lets the panic of any
+    /// victim task unwind that holds one of the [`CORRUPTION_ERRORS`] or is
+    /// one of the [`CORRUPTION_STOPS`]: the victim replays a blob whose bit
+    /// flipped, and a read of it may fail anywhere. A victim panic with
+    /// another message stays stray.
+    pub(crate) fn set_replay(&self, replay: bool) {
+        self.replay.store(replay, Ordering::Relaxed);
     }
 
     /// Whether the victim replays a flipped blob ([`Self::set_replay`]).
@@ -558,17 +553,12 @@ impl StorageFaultController {
     /// the exact error of a failure delivered to the victim's current
     /// incarnation, while the victim replays a flipped blob, when it holds
     /// one of the [`CORRUPTION_ERRORS`] or is one of the
-    /// [`CORRUPTION_STOPS`], or, when that blob is in a key or value partition
-    /// of Marshal's finalized-block archive, is one of the
-    /// [`FINALIZED_BLOCK_STOPS`], and, once the hook let a panic of the
-    /// current incarnation unwind, when it is one of the [`JOIN_STOPS`].
+    /// [`CORRUPTION_STOPS`], and, once the hook let a panic of the current
+    /// incarnation unwind, when it is one of the [`JOIN_STOPS`].
     fn accepts_later_stop(&self, message: Option<&str>) -> bool {
         message.is_some_and(|message| {
             self.carries_delivered(message)
-                || (self.replay.load(Ordering::Acquire)
-                    && (holds_corruption(message)
-                        || (self.replay_finalized_blocks.load(Ordering::Relaxed)
-                            && FINALIZED_BLOCK_STOPS.contains(&message))))
+                || (self.replay.load(Ordering::Relaxed) && holds_corruption(message))
                 || (self.accepted_panics.load(Ordering::Relaxed) > 0
                     && JOIN_STOPS.contains(&message))
         })
@@ -899,9 +889,8 @@ impl Drop for Scope {
 /// journal's checksum mismatch, a journal's corruption, a failed page
 /// checksum, an archive record that fails its check, a variable journal whose
 /// offsets and data disagree, and a database or Merkle structure that fails a
-/// consistency check, each displayed and debug-formatted, a database that
-/// recovers to another target than the one it synced, debug-formatted, and a
-/// metadata store whose two copies both fail validation, in both renderings.
+/// consistency check, each displayed and debug-formatted, and a database that
+/// recovers to another target than the one it synced, debug-formatted.
 /// While the victim replays a flipped blob, a panic of its tasks is a stop
 /// when it holds one of them.
 pub(crate) const CORRUPTION_ERRORS: &[&str] = &[
@@ -918,7 +907,6 @@ pub(crate) const CORRUPTION_ERRORS: &[&str] = &[
     "OffsetDataMismatch { ",
     "data corrupted: ",
     "DataCorrupted(",
-    "both metadata copies failed validation",
 ];
 
 /// The whole panic messages of Marshal's epoch cache that fails to initialize
@@ -932,35 +920,6 @@ pub(crate) const CORRUPTION_STOPS: &[&str] = &[
     "failed to initialize notarizations archive",
     "failed to initialize finalizations archive",
 ];
-
-/// The whole panic message of Marshal's read of the block that backs its
-/// processed position, which finds no block and so carries no storage error:
-/// while the victim replays a flipped blob of Marshal's finalized-block
-/// archive ([`is_finalized_block_partition`]), a panic of its tasks is a stop
-/// when it equals it. At or above a section's commit marker, which trails
-/// completed syncs, the archive's recovery truncates the section at the first
-/// key page or value that fails its check and reports no error, so such a
-/// flip can remove the synced block at the processed height; Marshal then
-/// takes that height for one backed by a block at the next height, and stops
-/// here when that block is not stored. After a flip in any other partition
-/// the message stays a stray panic.
-///
-/// The acceptance is temporary: it ends when storage recovery reports damage
-/// to synced values, or when Marshal stops with a corruption error at start.
-pub(crate) const FINALIZED_BLOCK_STOPS: &[&str] =
-    &["processed position must be backed by a stored block"];
-
-/// The suffixes of the key and value partitions of Marshal's finalized-block
-/// archive (`stack::archive_config`).
-const FINALIZED_BLOCK_PARTITIONS: [&str; 2] = ["-blocks-key", "-blocks-value"];
-
-/// Whether `partition` is a key or value partition of Marshal's
-/// finalized-block archive.
-fn is_finalized_block_partition(partition: &str) -> bool {
-    FINALIZED_BLOCK_PARTITIONS
-        .iter()
-        .any(|suffix| partition.ends_with(suffix))
-}
 
 /// The whole panic messages of a task that joins another and stops when that
 /// one panicked, a site that drops the other task's message: the stateful
@@ -1350,9 +1309,7 @@ pub(crate) struct Partition {
     /// The logical page size whose physical page is the stride a flip slices
     /// the partition's blobs by: the page size of a paged partition, or the
     /// same stride over a partition of framed blobs without pages. `None` for
-    /// a metadata partition, whose blobs are unpaged: each holds a whole copy
-    /// of the store under one checksum, and the store's open falls back to
-    /// the other copy when one fails it.
+    /// a partition no flip lands in ([`Partition::unflipped`]).
     pub(crate) page_size: Option<NonZeroU16>,
 }
 
@@ -1366,8 +1323,15 @@ impl Partition {
         }
     }
 
-    /// Metadata partition `name`, whose blobs a flip does not slice.
-    pub(crate) fn metadata(name: impl Into<String>) -> Self {
+    /// Partition `name`, which no flip lands in: a metadata store, whose open
+    /// falls back to its other copy when one fails validation, or a key or
+    /// value partition of Marshal's finalized-block archive, whose recovery
+    /// truncates a section at or above its commit marker at the first key
+    /// page or value that fails its check. Each recovers a torn write the
+    /// same way, so it cannot tell a flip from one. A node's list of
+    /// partitions still names it ([`super::stack::partitions`]): the list
+    /// names every partition of the node, flipped or not.
+    pub(crate) fn unflipped(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             page_size: None,
@@ -1388,8 +1352,6 @@ pub(crate) struct Flip {
     pub(crate) offset: u64,
     /// The bit toggled in that byte.
     pub(crate) mask: u8,
-    /// How the flip sliced the blob.
-    pub(crate) kind: CandidateKind,
 }
 
 /// The size of a physical page of blobs whose logical pages hold `page_size`
@@ -1398,63 +1360,25 @@ pub(crate) const fn physical_page_size(page_size: NonZeroU16) -> u64 {
     page_size.get() as u64 + CHECKSUM_SIZE
 }
 
-/// The reach label of a flip in a blob of a sliced partition that holds more
-/// than one stride ([`CandidateKind::MultiPage`]).
-pub(crate) const FLIP_MULTI_PAGE: &str = "fault_storage_io_flip_multi_page";
-
-/// The reach label of a flip in a blob of a sliced partition that holds one
-/// stride or less ([`CandidateKind::SinglePage`]).
-pub(crate) const FLIP_SINGLE_PAGE: &str = "fault_storage_io_flip_single_page";
-
-/// The reach label of a flip in a blob of a metadata partition
-/// ([`CandidateKind::Metadata`]).
-pub(crate) const FLIP_METADATA: &str = "fault_storage_io_flip_metadata";
-
-/// Which bytes of a blob a flip may draw.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CandidateKind {
-    /// A blob of a sliced partition that holds more than one stride, the
-    /// physical page `physical` of its partition's page size: a flip lands
-    /// outside its last stride.
-    MultiPage { physical: u64 },
-    /// A blob of a sliced partition that holds one stride or less: a flip
-    /// lands in any of its bytes, all in its last stride.
-    SinglePage,
-    /// A blob of a metadata partition, a whole copy of its store under one
-    /// checksum: a flip lands in any of its bytes.
-    Metadata,
-}
-
-impl CandidateKind {
-    /// The reach label of a flip in a blob of this kind.
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::MultiPage { .. } => FLIP_MULTI_PAGE,
-            Self::SinglePage => FLIP_SINGLE_PAGE,
-            Self::Metadata => FLIP_METADATA,
-        }
-    }
-}
-
-/// A blob a flip may draw: a non-empty blob of one of the partitions.
+/// A blob a flip may draw: one of more than one stride of its partition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Candidate {
     /// The blob's partition.
     pub(crate) partition: String,
-    /// Which of its bytes a flip may draw.
-    pub(crate) kind: CandidateKind,
+    /// The stride: the physical page of the partition's page size.
+    pub(crate) physical: u64,
     /// The blob's name.
     pub(crate) name: Vec<u8>,
     /// The blob's length.
     pub(crate) len: u64,
 }
 
-/// Every non-empty blob of `partitions`, in the order of `partitions` and of
-/// their scans: a blob of a sliced partition that holds more than one stride,
-/// the physical page of its partition's page size, is
-/// [`CandidateKind::MultiPage`], one that holds one stride or less is
-/// [`CandidateKind::SinglePage`], and a blob of a metadata partition is
-/// [`CandidateKind::Metadata`].
+/// Every blob of the sliced partitions of `partitions` that holds more than
+/// one stride, the physical page of its partition's page size, in the order
+/// of `partitions` and of their scans. An empty blob and a blob of one stride
+/// or less are none: every byte of such a blob lies in its last stride, where
+/// recovery trims what fails its check as it does after a torn write. No blob
+/// of an unflipped partition ([`Partition::unflipped`]) is one.
 ///
 /// Call it as [`flip_closed_blob`] is called.
 ///
@@ -1468,10 +1392,14 @@ pub(crate) async fn flip_candidates(
 ) -> Vec<Candidate> {
     let mut candidates = Vec::new();
     for partition in partitions {
+        let Some(page_size) = partition.page_size else {
+            continue;
+        };
         #[cfg(test)]
         if !seams::may_flip(&partition.name) {
             continue;
         }
+        let physical = physical_page_size(page_size);
         let names = match context.scan(&partition.name).await {
             Ok(names) => names,
             Err(Error::PartitionMissing(_)) => continue,
@@ -1480,71 +1408,26 @@ pub(crate) async fn flip_candidates(
         for name in names {
             let (blob, len) = open_released(context, &partition.name, &name).await;
             drop(blob);
-            if len == 0 {
-                continue;
+            if len > physical {
+                candidates.push(Candidate {
+                    partition: partition.name.clone(),
+                    physical,
+                    name,
+                    len,
+                });
             }
-            let kind = match partition.page_size {
-                None => CandidateKind::Metadata,
-                Some(page_size) => {
-                    let physical = physical_page_size(page_size);
-                    if len > physical {
-                        CandidateKind::MultiPage { physical }
-                    } else {
-                        CandidateKind::SinglePage
-                    }
-                }
-            };
-            #[cfg(test)]
-            if !seams::may_flip_kind(kind) {
-                continue;
-            }
-            candidates.push(Candidate {
-                partition: partition.name.clone(),
-                kind,
-                name,
-                len,
-            });
         }
     }
     candidates
 }
 
-/// Picks the blob to flip from `candidates` with `draw`, which returns a
-/// value below the bound it is given: first a kind among those the candidates
-/// hold, in the order multi-page, single-page, metadata, then a blob of that
-/// kind, so each kind is drawn alike however many blobs it holds. Returns
-/// `None` when there is no candidate.
-fn pick(mut candidates: Vec<Candidate>, mut draw: impl FnMut(u64) -> u64) -> Option<Candidate> {
-    let mut index = |len: usize| {
-        let bound = u64::try_from(len).expect("count fits in u64");
-        usize::try_from(draw(bound)).expect("index fits in usize")
-    };
-    let kinds: Vec<&str> = [FLIP_MULTI_PAGE, FLIP_SINGLE_PAGE, FLIP_METADATA]
-        .into_iter()
-        .filter(|label| {
-            candidates
-                .iter()
-                .any(|candidate| candidate.kind.label() == *label)
-        })
-        .collect();
-    if kinds.is_empty() {
-        return None;
-    }
-    let label = kinds[index(kinds.len())];
-    candidates.retain(|candidate| candidate.kind.label() == label);
-    let chosen = index(candidates.len());
-    Some(candidates.swap_remove(chosen))
-}
-
-/// Toggles bit `bit % 8` of one byte of one non-empty blob of `partitions`
-/// ([`flip_candidates`]), and syncs it: a byte outside the last stride of a
-/// blob of a sliced partition that holds more than one stride, and any byte
-/// of a blob of a sliced partition that holds one stride or less or of a blob
-/// of a metadata partition. A stride is the physical page of the blob's
-/// partition's page size: a page of a paged blob, or a slice of the same size
-/// of a blob of frames. The kind of blob, the blob ([`pick`]), the stride and
-/// the byte are drawn from `controller`'s stream. Returns `None`, changing
-/// nothing, when no blob of `partitions` holds a byte.
+/// Toggles bit `bit % 8` of one byte outside the last stride of one blob of
+/// the sliced partitions of `partitions` that holds more than one stride
+/// ([`flip_candidates`]), and syncs it. A stride is the physical page of the
+/// blob's partition's page size: a page of a paged blob, or a slice of the
+/// same size of a blob of frames. The blob, the stride and the byte are drawn
+/// from `controller`'s stream. Returns `None`, changing nothing, when no such
+/// blob exists.
 ///
 /// Call it on the raw runtime context after every task that owned these blobs
 /// was aborted and its handle awaited. A blob such a task still holds is opened
@@ -1560,21 +1443,21 @@ pub(crate) async fn flip_closed_blob(
     controller: &StorageFaultController,
     bit: u8,
 ) -> Option<Flip> {
-    let candidates = flip_candidates(context, partitions).await;
+    let mut candidates = flip_candidates(context, partitions).await;
+    let count = u64::try_from(candidates.len()).expect("blob count fits in u64");
+    if count == 0 {
+        return None;
+    }
+    let index = usize::try_from(controller.draw(count)).expect("index fits in usize");
     let Candidate {
         partition,
-        kind,
+        physical,
         name,
         len,
-    } = pick(candidates, |bound| controller.draw(bound))?;
-    let offset = match kind {
-        CandidateKind::MultiPage { physical } => {
-            let final_page = (len - 1) / physical;
-            let page = controller.draw(final_page);
-            page * physical + controller.draw(physical)
-        }
-        CandidateKind::SinglePage | CandidateKind::Metadata => controller.draw(len),
-    };
+    } = candidates.swap_remove(index);
+    let final_page = (len - 1) / physical;
+    let page = controller.draw(final_page);
+    let offset = page * physical + controller.draw(physical);
     let mask = 1u8 << (bit % 8);
     let (blob, _) = open_released(context, &partition, &name).await;
     let read = blob
@@ -1595,7 +1478,6 @@ pub(crate) async fn flip_closed_blob(
         len,
         offset,
         mask,
-        kind,
     })
 }
 
@@ -1636,30 +1518,6 @@ async fn open_released(
 /// One record of a voter journal: its section, its offset in the section and
 /// its encoded artifact.
 pub(crate) type JournalRecord = (u64, u64, Vec<u8>);
-
-/// Which truncation of the flipped section [`judge_journal_replay`] accepts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum JournalFlipPolicy {
-    /// The flipped section may replay any prefix of the records it held.
-    AllowFlippedPrefix,
-    /// The flipped section may replay a shorter prefix of the records it held
-    /// only when no later section held a record: recovery may truncate only
-    /// the journal's tail, and damage to an earlier section must fail the
-    /// replay.
-    RejectNonTailTruncation,
-    /// The flipped section must replay every record it held, whether a later
-    /// section held a record or not: a flip lands in a closed blob, whose
-    /// records are synced, so recovery may truncate none of them, and damage
-    /// to any section must fail the replay.
-    RejectSyncedTruncation,
-}
-
-/// The policy of the live voter-journal flip check ([`flip_judged`]). The
-/// journal's recovery truncates a section at a page whose checksum fails,
-/// also in a synced section before the tail, so the live check accepts any
-/// prefix of the flipped section.
-pub(crate) const VOTER_JOURNAL_FLIP_POLICY: JournalFlipPolicy =
-    JournalFlipPolicy::AllowFlippedPrefix;
 
 /// A replay of a flipped journal that [`judge_journal_replay`] accepts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1708,20 +1566,6 @@ pub(crate) enum JournalFlipDivergence {
         replayed: usize,
         held: usize,
     },
-    /// The flipped section `section`, which a later section follows, replays
-    /// `kept` of the `had` records it held.
-    TruncatedNonTail {
-        section: u64,
-        kept: usize,
-        had: usize,
-    },
-    /// The flipped section `section`, a closed section whose records are
-    /// synced, replays `kept` of the `had` records it held.
-    TruncatedSynced {
-        section: u64,
-        kept: usize,
-        had: usize,
-    },
 }
 
 impl fmt::Display for JournalFlipDivergence {
@@ -1755,16 +1599,6 @@ impl fmt::Display for JournalFlipDivergence {
                 "flipped section {section} replays {replayed} records that are not a prefix of \
                  the {held} it held"
             ),
-            Self::TruncatedNonTail { section, kept, had } => write!(
-                f,
-                "flipped section {section}, which a later section follows, replays {kept} of \
-                 the {had} records it held"
-            ),
-            Self::TruncatedSynced { section, kept, had } => write!(
-                f,
-                "flipped closed section {section} replays {kept} of the {had} synced records it \
-                 held"
-            ),
         }
     }
 }
@@ -1775,12 +1609,13 @@ impl fmt::Display for JournalFlipDivergence {
 /// journal's recovery may return them: in strictly increasing (section,
 /// offset) order, with no section that held no record, every other section
 /// exactly as held, and the flipped section a prefix of what it held (empty
-/// for a flip in its first page), which `policy` may require to be all of it.
+/// for a flip in its first page). The journal's recovery truncates a section
+/// at a page whose checksum fails, in a synced section before the tail too,
+/// so any prefix of the flipped section passes.
 pub(crate) fn judge_journal_replay<E: fmt::Display>(
     held: &[JournalRecord],
     flipped: u64,
     replay: Result<Vec<JournalRecord>, E>,
-    policy: JournalFlipPolicy,
 ) -> Result<JournalReplay, JournalFlipDivergence> {
     let tail = held.iter().all(|(section, _, _)| *section <= flipped);
     let after = match replay {
@@ -1822,22 +1657,6 @@ pub(crate) fn judge_journal_replay<E: fmt::Display>(
                 section,
                 replayed: again.len(),
                 held: records.len(),
-            });
-        } else if policy == JournalFlipPolicy::RejectSyncedTruncation && again.len() < records.len()
-        {
-            return Err(JournalFlipDivergence::TruncatedSynced {
-                section,
-                kept: again.len(),
-                had: records.len(),
-            });
-        } else if policy == JournalFlipPolicy::RejectNonTailTruncation
-            && !tail
-            && again.len() < records.len()
-        {
-            return Err(JournalFlipDivergence::TruncatedNonTail {
-                section,
-                kept: again.len(),
-                had: records.len(),
             });
         }
     }
@@ -2187,8 +2006,7 @@ fn voter_journals<'a>(
 /// with the replay of a journal judged when the flip changed one of its blobs:
 /// `read` replays a journal partition in a numbered read, every journal before
 /// the flip and the flipped one after it, and the replay after it must be one
-/// the journal's recovery may return ([`judge_journal_replay`] under
-/// [`VOTER_JOURNAL_FLIP_POLICY`]).
+/// the journal's recovery may return ([`judge_journal_replay`]).
 ///
 /// # Panics
 ///
@@ -2233,19 +2051,14 @@ where
             + 1;
         held.push((later, 0, Vec::new()));
     }
-    let replay = judge_journal_replay(
-        &held,
-        section,
-        read(journal, 1).await,
-        VOTER_JOURNAL_FLIP_POLICY,
-    )
-    .unwrap_or_else(|divergence| {
-        panic!(
-            "{FLIP_DIVERGED}: partition {journal}, section {section}, flipped offset {} mask \
+    let replay =
+        judge_journal_replay(&held, section, read(journal, 1).await).unwrap_or_else(|divergence| {
+            panic!(
+                "{FLIP_DIVERGED}: partition {journal}, section {section}, flipped offset {} mask \
                  {:#04x}: {divergence}",
-            flip.offset, flip.mask,
-        )
-    });
+                flip.offset, flip.mask,
+            )
+        });
     note(format!(
         "flip judged partition={journal} section={section} replay={replay}"
     ));
@@ -2336,22 +2149,23 @@ pub(crate) const READBACK_DIVERGED: &str = "STORAGE-IO violated: read-back diver
 ///   crashed at the end of the window either way; the read-back of each journal must fail, and the
 ///   victim then stays down and unwatched under I16, or keep its ground truth
 ///   ([`judge_journal_readback`]); the victim then restarts without faults.
-/// - A bit flip plan flips one bit of one of the victim's non-empty closed
-///   blobs at that crash ([`flip_closed_blob`]): in a non-final page of a blob
-///   of more than one page, or in any byte of a blob of one page or less or of
-///   a metadata copy, after which the victim's next start is held to I13's
-///   upper bounds alone. A victim whose Simplex voter journal, or one of its
-///   epochs' voter journals, flipped stays down for the rest of the run, so a
-///   journal that lost votes cannot make it vote twice, and the journal's
-///   replay after the flip must fail or return what it held before as its
-///   recovery may ([`flip_judged`]). Any
-///   other victim restarts, and a panic of any of its tasks that holds one of
-///   the [`CORRUPTION_ERRORS`] or is one of the [`CORRUPTION_STOPS`], or,
-///   after a flip in the keys or values of Marshal's finalized-block archive,
-///   is one of the [`FINALIZED_BLOCK_STOPS`], is accepted from then to the end
-///   of the run ([`StorageFaultController::set_replay`]), since a flipped page
-///   may be read at any time; a victim whose engine stops on such a panic
-///   stays down. On a run whose plan flipped a bit, the other three nodes, a
+/// - A bit flip plan flips one bit in a non-final page of one of the victim's
+///   closed blobs of more than one page at that crash, outside its metadata
+///   stores and Marshal's finalized-block archive ([`flip_closed_blob`]). When
+///   the victim has no such blob, nothing flips: the plan is spent, and the
+///   victim restarts with no panic excused and stays watched under I16. The
+///   flip is beyond the durability contract of [`Blob`]: it tests that the
+///   corruption stops the victim and that the cluster goes on without it. A
+///   victim whose Simplex voter journal, or one of its epochs' voter journals,
+///   flipped stays down for the rest of the run, so a journal that lost votes
+///   cannot make it vote twice, and the journal's replay after the flip must
+///   fail or return what it held before as its recovery may
+///   ([`flip_judged`]). Any other victim restarts, and a panic of any of its
+///   tasks that holds one of the [`CORRUPTION_ERRORS`] or is one of the
+///   [`CORRUPTION_STOPS`] is accepted from then to the end of the run
+///   ([`StorageFaultController::set_replay`]), since a flipped page may be
+///   read at any time; a victim whose engine stops on such a panic stays
+///   down. On a run whose plan flipped a bit, the other three nodes, a
 ///   quorum, are held to I16 without the victim, and every check of the run
 ///   covers all four nodes' records.
 ///
@@ -2841,9 +2655,8 @@ impl StorageFaults {
     }
 
     /// Crashes the victim `node` and restarts it after `downtime`, with the
-    /// plan's fault when it is due: a flip of one of its closed blobs, or a
-    /// faulty restart. A flip of a metadata copy marks the victim's next
-    /// start, which I13 holds to its upper bounds alone. Before the crash the
+    /// plan's fault when it is due: a flip of one of its closed blobs, when it
+    /// has one a flip may land in, or a faulty restart. Before the crash the
     /// plan stops injecting, a failure that already reached its running
     /// engine's code must stop it first ([`Self::await_stop`]), and a stop it
     /// made is judged; an I/O error plan that is not spent is armed again for
@@ -2899,12 +2712,6 @@ impl StorageFaults {
             )
             .await;
             note(format!("flip node={} {:?}", node.engine, self.flipped));
-            if let Some(flipped) = &self.flipped {
-                note(format!("reach {}", flipped.kind.label()));
-                if flipped.kind == CandidateKind::Metadata {
-                    node.observations.note_metadata_flip();
-                }
-            }
             if self
                 .flipped
                 .as_ref()
@@ -2930,8 +2737,8 @@ impl StorageFaults {
                 controller.arm_once(self.plan.ops, self.plan.rate);
             }
             // A victim on a flipped blob may stop on it at any time.
-            if flip && let Some(flipped) = &self.flipped {
-                controller.set_replay(&flipped.partition);
+            if flip && self.flipped.is_some() {
+                controller.set_replay(true);
             }
             node.resume(context, cluster).await;
         }
@@ -3168,10 +2975,6 @@ impl StorageFaults {
             pending: self.pending,
             spent: self.spent,
             partitions: controller.partitions(),
-            metadata_flip_starts: nodes
-                .iter()
-                .find(|node| node.engine == victim)
-                .map_or(0, |node| node.observations.metadata_flip_starts()),
         });
     }
 
@@ -3223,9 +3026,9 @@ fn note(line: String) {
 #[cfg(test)]
 pub(crate) mod seams {
     use super::{
-        Artifact, CandidateKind, DigestTrait, Duration, Flip, PAGE_SIZE, Partition, STOP_POLL,
-        STOP_WINDOW, Scheme, StorageFaultContext, StorageFaultController, StorageIoPlan,
-        SystemTime, WriteOptions, deterministic, open_journal, physical_page_size,
+        Artifact, DigestTrait, Duration, Flip, PAGE_SIZE, Partition, STOP_POLL, STOP_WINDOW,
+        Scheme, StorageFaultContext, StorageFaultController, StorageIoPlan, SystemTime,
+        WriteOptions, deterministic, open_journal, physical_page_size,
     };
     use crate::stateful::PublicKey;
     use commonware_consensus::types::{Epoch, Round, View};
@@ -3400,15 +3203,11 @@ pub(crate) mod seams {
         pub(crate) spent: bool,
         /// Every partition the victim's contexts used.
         pub(crate) partitions: Vec<String>,
-        /// How many of the victim's starts followed a flip of one of its
-        /// metadata copies.
-        pub(crate) metadata_flip_starts: usize,
     }
 
     thread_local! {
         static PLANT: Cell<Option<Plant>> = const { Cell::new(None) };
         static FLIP_BLOB: Cell<bool> = const { Cell::new(false) };
-        static FLIP_KIND: Cell<Option<&'static str>> = const { Cell::new(None) };
         static LAST: RefCell<Option<Summary>> = const { RefCell::new(None) };
         static CONFINED: RefCell<Option<String>> = const { RefCell::new(None) };
         static RESOLVER_READ: Cell<bool> = const { Cell::new(false) };
@@ -3633,32 +3432,6 @@ pub(crate) mod seams {
     /// Whether a blob of `partition` may flip under the planted seams.
     pub(super) fn may_flip(partition: &str) -> bool {
         confined(partition)
-    }
-
-    /// Confines the flips of the runs on this thread to blobs whose kind has
-    /// the reach label `label` ([`CandidateKind::label`]) until the returned
-    /// guard drops.
-    #[must_use = "the confinement lasts until the guard drops"]
-    pub(crate) fn confine_kind(label: &'static str) -> KindConfined {
-        KindConfined {
-            previous: FLIP_KIND.replace(Some(label)),
-        }
-    }
-
-    /// The guard of [`confine_kind`].
-    pub(crate) struct KindConfined {
-        previous: Option<&'static str>,
-    }
-
-    impl Drop for KindConfined {
-        fn drop(&mut self) {
-            FLIP_KIND.set(self.previous);
-        }
-    }
-
-    /// Whether a blob of `kind` may flip under [`confine_kind`].
-    pub(super) fn may_flip_kind(kind: CandidateKind) -> bool {
-        FLIP_KIND.get().is_none_or(|label| label == kind.label())
     }
 
     /// Whether a failure of `partition` may be drawn under the planted seams.
@@ -4349,12 +4122,12 @@ mod tests {
             .to_vec()
     }
 
-    /// A flip toggles one bit of one blob of the partitions it is given and of
-    /// no other: in a non-final page of a blob of more than one page, and
-    /// anywhere in a blob of one page or less. It changes nothing when no blob
-    /// of them holds a byte.
+    /// A flip toggles one bit of a non-final page of a blob with more than
+    /// one page, in any of the partitions it is given and in no other, and
+    /// changes nothing when no blob of them has two pages: a missing
+    /// partition, an empty blob and a blob of one page never flip.
     #[test]
-    fn a_flip_toggles_one_bit_of_one_blob_of_the_partitions() {
+    fn a_flip_toggles_one_bit_in_a_non_final_page_of_the_partitions() {
         deterministic::Runner::default().start(|context| async move {
             let controller = controller(&[9; 16]);
             let physical = physical_page_size(PAGE_SIZE);
@@ -4371,13 +4144,19 @@ mod tests {
             assert_eq!(
                 flip_closed_blob(&context, &partitions, &controller, 0).await,
                 None,
-                "an empty blob has no byte",
+                "an empty blob cannot flip",
+            );
+            let small = vec![0x5a; physical as usize];
+            write(&context, "engine-2-a", b"small", &small).await;
+            assert_eq!(
+                flip_closed_blob(&context, &partitions, &controller, 0).await,
+                None,
+                "a blob of one page cannot flip",
             );
             let big = |len: u64, salt: u8| -> Vec<u8> {
                 (0..len).map(|i| (i % 251) as u8 ^ salt).collect()
             };
             let blobs = [
-                ("engine-2-a", &b"small"[..], vec![0x5a; physical as usize]),
                 ("engine-2-a", &b"big"[..], big(3 * physical + 5, 1)),
                 ("engine-2-b", &b"big"[..], big(2 * physical, 2)),
                 ("engine-3-b", &b"big"[..], big(4 * physical, 3)),
@@ -4386,122 +4165,59 @@ mod tests {
                 write(&context, partition, name, bytes).await;
             }
             let mut flipped = BTreeSet::new();
-            for bit in 0..32 {
+            for bit in 0..16 {
                 let mut before = Vec::new();
                 for (partition, name, _) in &blobs {
                     before.push(read_all(&context, partition, name).await);
                 }
                 let flip = flip_closed_blob(&context, &partitions, &controller, bit)
                     .await
-                    .expect("three blobs hold bytes");
+                    .expect("a blob has two pages");
                 assert!(
                     partitions.iter().any(|p| p.name == flip.partition),
                     "{flip:?}"
                 );
+                assert_eq!(flip.name, b"big");
                 assert_eq!(flip.mask, 1 << (bit % 8));
                 for ((partition, name, _), before) in blobs.iter().zip(&before) {
                     let after = read_all(&context, partition, name).await;
                     let changed: Vec<usize> = (0..before.len())
                         .filter(|i| before[*i] != after[*i])
                         .collect();
-                    if *partition != flip.partition || *name != flip.name.as_slice() {
-                        assert!(changed.is_empty(), "{partition} {name:?} changed");
+                    if *partition != flip.partition {
+                        assert!(changed.is_empty(), "{partition} changed");
                         continue;
                     }
                     assert_eq!(changed, [flip.offset as usize]);
                     assert_eq!(before[changed[0]] ^ after[changed[0]], flip.mask);
-                    let len = before.len() as u64;
-                    assert_eq!(flip.len, len);
-                    let final_page = (len - 1) / physical;
-                    match flip.kind {
-                        CandidateKind::MultiPage { physical: stride } => {
-                            assert_eq!(stride, physical);
-                            assert!(flip.offset < final_page * physical, "{flip:?}");
-                        }
-                        CandidateKind::SinglePage => {
-                            assert_eq!(final_page, 0, "{flip:?}");
-                        }
-                        CandidateKind::Metadata => panic!("no metadata partition: {flip:?}"),
-                    }
+                    assert_eq!(flip.len, before.len() as u64);
+                    let final_page = (flip.len - 1) / physical;
+                    assert!(flip.offset < final_page * physical, "{flip:?}");
                 }
-                flipped.insert((flip.partition, flip.name));
+                flipped.insert(flip.partition);
             }
-            let expected: BTreeSet<_> = blobs[..3]
-                .iter()
-                .map(|(partition, name, _)| (partition.to_string(), name.to_vec()))
-                .collect();
-            assert_eq!(flipped, expected, "every blob of the partitions is drawn");
+            assert_eq!(flipped.len(), 2, "both partitions are drawn");
+            assert_eq!(read_all(&context, "engine-2-a", b"small").await, small);
+            assert!(read_all(&context, "engine-2-a", b"empty").await.is_empty());
         });
     }
 
-    /// The kind is drawn before the blob, among the kinds the candidates
-    /// hold, so one multi-page blob among many single-page ones is drawn as
-    /// often as all of them together.
-    #[test]
-    fn a_flip_draws_the_kind_of_blob_before_the_blob() {
-        let candidate = |kind, name: &str| Candidate {
-            partition: "engine-2-partition".to_string(),
-            kind,
-            name: name.as_bytes().to_vec(),
-            len: 1,
-        };
-        let multi = CandidateKind::MultiPage { physical: 1 };
-        let candidates = || {
-            let mut candidates = vec![candidate(CandidateKind::Metadata, "left")];
-            for name in ["a", "b", "c", "d", "e"] {
-                candidates.push(candidate(CandidateKind::SinglePage, name));
-            }
-            candidates.push(candidate(multi, "big"));
-            candidates
-        };
-        for (draw, kind, count) in [
-            (0, multi, 1),
-            (1, CandidateKind::SinglePage, 5),
-            (2, CandidateKind::Metadata, 1),
-        ] {
-            let mut bounds = Vec::new();
-            let picked = pick(candidates(), |bound| {
-                bounds.push(bound);
-                if bounds.len() == 1 { draw } else { bound - 1 }
-            })
-            .expect("a candidate");
-            assert_eq!(picked.kind, kind);
-            assert_eq!(bounds, vec![3, count]);
-        }
-        let mut bounds = Vec::new();
-        let picked = pick(
-            vec![
-                candidate(CandidateKind::SinglePage, "a"),
-                candidate(multi, "big"),
-            ],
-            |bound| {
-                bounds.push(bound);
-                bound - 1
-            },
-        );
-        assert_eq!(
-            picked.map(|picked| picked.kind),
-            Some(CandidateKind::SinglePage)
-        );
-        assert_eq!(bounds, vec![2, 1]);
-        assert!(pick(Vec::new(), |_| unreachable!("nothing to draw")).is_none());
-    }
-
-    /// Each blob's strides are those of its own partition's page size: a blob
-    /// of one physical page or less under its partition's size is a
-    /// single-page candidate that flips in any byte, even when it spans pages
-    /// of a smaller size, and a blob of more than one flips only in a
-    /// non-final physical page under its partition's size. An operation-log
-    /// blob of seven operations of 42 or 65 bytes spans more than one page of
-    /// [`QMDB_PAGE_SIZE`]. A non-empty blob of a metadata partition flips in
-    /// any byte, at any size, and an empty blob never flips.
+    /// Each blob's pages are those of its own partition's page size: a blob
+    /// of one physical page under its partition's size never flips, even
+    /// when it spans pages of a smaller size, and every flip lands in a
+    /// non-final physical page of its blob under its partition's size. An
+    /// operation-log blob of seven operations of 42 or 65 bytes flips under
+    /// [`QMDB_PAGE_SIZE`]; a blob of an unflipped partition, a metadata store
+    /// or a key or value partition of Marshal's finalized-block archive, never
+    /// flips, at any size.
     #[test]
     fn a_flip_slices_each_blob_by_its_partition_page_size() {
         deterministic::Runner::default().start(|context| async move {
             let controller = controller(&[7; 16]);
             let engine = Partition::sliced("engine-2-simplex", PAGE_SIZE);
             let database = Partition::sliced("engine-2-qmdb-log-journal-blobs", QMDB_PAGE_SIZE);
-            let metadata = Partition::metadata("engine-2-qmdb-mmr-metadata");
+            let metadata = Partition::unflipped("engine-2-qmdb-mmr-metadata");
+            let blocks = Partition::unflipped("engine-2-blocks-value");
             let (large, small) = (
                 physical_page_size(PAGE_SIZE),
                 physical_page_size(QMDB_PAGE_SIZE),
@@ -4510,67 +4226,49 @@ mod tests {
             let blob = |len: u64, salt: u8| -> Vec<u8> {
                 (0..len).map(|i| (i % 251) as u8 ^ salt).collect()
             };
-            let single = CandidateKind::SinglePage;
             let blobs = [
-                (&engine, &b"one"[..], blob(7 * 65, 1), single),
-                (
-                    &engine,
-                    &b"two"[..],
-                    blob(large + 1, 2),
-                    CandidateKind::MultiPage { physical: large },
-                ),
-                (&engine, &b"empty"[..], Vec::new(), single),
-                (&database, &b"one"[..], blob(small, 3), single),
-                (
-                    &database,
-                    &b"keyless"[..],
-                    blob(7 * 42, 4),
-                    CandidateKind::MultiPage { physical: small },
-                ),
-                (
-                    &database,
-                    &b"standard"[..],
-                    blob(7 * 65, 5),
-                    CandidateKind::MultiPage { physical: small },
-                ),
-                (
-                    &metadata,
-                    &b"left"[..],
-                    blob(3 * large, 6),
-                    CandidateKind::Metadata,
-                ),
-                (
-                    &metadata,
-                    &b"right"[..],
-                    Vec::new(),
-                    CandidateKind::Metadata,
-                ),
+                (&engine, &b"one"[..], blob(7 * 65, 1)),
+                (&engine, &b"two"[..], blob(large + 1, 2)),
+                (&engine, &b"empty"[..], Vec::new()),
+                (&database, &b"one"[..], blob(small, 3)),
+                (&database, &b"keyless"[..], blob(7 * 42, 4)),
+                (&database, &b"standard"[..], blob(7 * 65, 5)),
+                (&metadata, &b"left"[..], blob(3 * large, 6)),
+                (&metadata, &b"right"[..], blob(small, 7)),
+                (&blocks, &b"section"[..], blob(3 * large, 8)),
             ];
-            for (partition, name, bytes, _) in &blobs {
+            for (partition, name, bytes) in &blobs {
                 write(&context, &partition.name, name, bytes).await;
             }
-            let partitions = [engine.clone(), database.clone(), metadata.clone()];
-            let expected: BTreeMap<_, _> = blobs
-                .iter()
-                .filter(|(_, _, bytes, _)| !bytes.is_empty())
-                .map(|(partition, name, _, kind)| ((partition.name.clone(), name.to_vec()), *kind))
-                .collect();
-            let candidates: BTreeMap<_, _> = flip_candidates(&context, &partitions)
+            let partitions = [
+                engine.clone(),
+                database.clone(),
+                metadata.clone(),
+                blocks.clone(),
+            ];
+            let expected: BTreeSet<_> = [
+                (engine.name.clone(), b"two".to_vec(), large),
+                (database.name.clone(), b"keyless".to_vec(), small),
+                (database.name.clone(), b"standard".to_vec(), small),
+            ]
+            .into_iter()
+            .collect();
+            let candidates: BTreeSet<_> = flip_candidates(&context, &partitions)
                 .await
                 .into_iter()
-                .map(|candidate| ((candidate.partition, candidate.name), candidate.kind))
+                .map(|candidate| (candidate.partition, candidate.name, candidate.physical))
                 .collect();
             assert_eq!(candidates, expected);
-            let mut kinds = BTreeSet::new();
+            let mut flipped = BTreeSet::new();
             for bit in 0..32 {
                 let mut before = Vec::new();
-                for (partition, name, _, _) in &blobs {
+                for (partition, name, _) in &blobs {
                     before.push(read_all(&context, &partition.name, name).await);
                 }
                 let flip = flip_closed_blob(&context, &partitions, &controller, bit)
                     .await
-                    .expect("six blobs hold bytes");
-                for ((partition, name, _, _), before) in blobs.iter().zip(&before) {
+                    .expect("three blobs have two pages");
+                for ((partition, name, _), before) in blobs.iter().zip(&before) {
                     let after = read_all(&context, &partition.name, name).await;
                     let changed: Vec<usize> = (0..before.len())
                         .filter(|i| before[*i] != after[*i])
@@ -4582,31 +4280,18 @@ mod tests {
                     assert_eq!(changed, [flip.offset as usize]);
                     assert_eq!(flip.len, before.len() as u64);
                     assert_eq!(before[changed[0]] ^ after[changed[0]], flip.mask);
-                    match (partition.page_size, flip.kind) {
-                        (Some(page_size), CandidateKind::MultiPage { physical }) => {
-                            assert_eq!(physical, physical_page_size(page_size));
-                            let final_page = (flip.len - 1) / physical;
-                            assert!(flip.offset < final_page * physical, "{flip:?}");
-                        }
-                        (Some(page_size), CandidateKind::SinglePage) => {
-                            assert!(flip.len <= physical_page_size(page_size), "{flip:?}");
-                        }
-                        (None, CandidateKind::Metadata) => {}
-                        _ => panic!("{} sliced as {flip:?}", partition.name),
-                    }
+                    let page_size = partition.page_size.expect("a sliced blob flipped");
+                    let physical = physical_page_size(page_size);
+                    let final_page = (before.len() as u64 - 1) / physical;
+                    assert!(flip.offset < final_page * physical, "{flip:?}");
                 }
-                assert_eq!(
-                    expected.get(&(flip.partition.clone(), flip.name.clone())),
-                    Some(&flip.kind),
-                    "{flip:?}"
-                );
-                kinds.insert(flip.kind.label());
+                flipped.insert((flip.partition, flip.name));
             }
-            assert_eq!(
-                kinds,
-                BTreeSet::from([FLIP_METADATA, FLIP_MULTI_PAGE, FLIP_SINGLE_PAGE]),
-                "every kind is drawn"
-            );
+            let drawn: BTreeSet<_> = expected
+                .into_iter()
+                .map(|(partition, name, _)| (partition, name))
+                .collect();
+            assert_eq!(flipped, drawn, "every candidate is drawn");
         });
     }
 
@@ -4624,10 +4309,9 @@ mod tests {
     /// stray. Once a panic of the incarnation is accepted, a victim panic
     /// that is a join stop is accepted too; one with more text, one outside
     /// the victim, and one in an incarnation with no accepted panic stay
-    /// stray. A victim panic that is a finalized-block stop stays stray after
-    /// a replay of another partition, and is accepted, also in a later
-    /// incarnation, after a replay of the finalized-block archive, while one
-    /// outside the victim stays stray.
+    /// stray. Marshal's panic on a processed position that no stored block
+    /// backs carries no storage error, and stays stray after a flip, also in
+    /// a later incarnation.
     #[test]
     fn a_later_victim_panic_must_carry_the_failure_or_a_corruption_error() {
         let controller = controller(&[]);
@@ -4732,7 +4416,7 @@ mod tests {
             assert!(panics(&victim, carried()).await.is_err());
             stray("failed to persist", 0);
 
-            controller.set_replay(&format!("{VICTIM}-application-metadata"));
+            controller.set_replay(true);
             assert!(panics(&victim, corruption()).await.is_err());
             assert_eq!(controller.accepted_panics(), 1);
             assert_eq!(take_stray_panic(), None);
@@ -4744,7 +4428,7 @@ mod tests {
             stray("panicked at", 1);
             assert!(panics(&other, corruption()).await.is_err());
             stray("InvalidChecksum", 1);
-            let processed = FINALIZED_BLOCK_STOPS[0];
+            let processed = "processed position must be backed by a stored block";
             assert!(panics(&victim, processed.into()).await.is_err());
             stray(processed, 1);
 
@@ -4760,13 +4444,9 @@ mod tests {
             assert!(panics(&victim, join.into()).await.is_err());
             stray(join, 0);
 
-            controller.set_replay(&format!("{VICTIM}-blocks-value"));
-            controller.begin_incarnation();
+            assert!(controller.replays());
             assert!(panics(&victim, processed.into()).await.is_err());
-            assert_eq!(controller.accepted_panics(), 1);
-            assert_eq!(take_stray_panic(), None);
-            assert!(panics(&other, processed.into()).await.is_err());
-            stray(processed, 1);
+            stray(processed, 0);
         });
     }
 
@@ -4777,7 +4457,7 @@ mod tests {
     #[test]
     fn each_corruption_error_holds_the_storage_error_it_names() {
         use commonware_glue::stateful::db::InitError;
-        use commonware_storage::{archive, journal, merkle, merkle::mmr, metadata, qmdb};
+        use commonware_storage::{archive, journal, merkle, merkle::mmr, qmdb};
         type DbError = InitError<qmdb::Error<mmr::Family>, u8>;
         let layout = || journal::Error::OffsetDataMismatch {
             section: 1,
@@ -4843,10 +4523,6 @@ mod tests {
                 "database initialization must succeed: {:?}",
                 DbError::Database(qmdb::Error::DataCorrupted("a stored root"))
             ),
-            format!(
-                "failed to initialize application metadata: {:?}",
-                metadata::Error::Corruption("both metadata copies failed validation".into())
-            ),
         ];
         assert_eq!(CORRUPTION_ERRORS.len(), rendered.len());
         for (error, message) in CORRUPTION_ERRORS.iter().zip(&rendered) {
@@ -4866,47 +4542,6 @@ mod tests {
         }
     }
 
-    /// A metadata store that opens with both copies intact fails its open
-    /// once one bit of each copy flipped, with an error that holds one of the
-    /// [`CORRUPTION_ERRORS`] displayed and debug-formatted, so a victim that
-    /// stops on it is a corruption stop.
-    #[test]
-    fn a_metadata_store_with_both_copies_flipped_fails_with_a_corruption_error() {
-        use commonware_storage::metadata::{Config, Metadata};
-        use commonware_utils::sequence::U64;
-        deterministic::Runner::default().start(|context| async move {
-            let partition = "engine-2-application-metadata";
-            let config = || Config {
-                partition: partition.to_string(),
-                codec_config: ((0..).into(), ()),
-            };
-            let mut store = Metadata::<_, U64, Vec<u8>>::init(context.child("written"), config())
-                .await
-                .expect("a new store opens");
-            for key in 0..2u64 {
-                store.put(U64::new(key), vec![key as u8; 8]);
-                store = store.sync().await.expect("a store syncs");
-            }
-            drop(store);
-            let reopened = Metadata::<_, U64, Vec<u8>>::init(context.child("intact"), config())
-                .await
-                .expect("a store with both copies intact opens");
-            assert_eq!(reopened.get(&U64::new(1)), Some(&vec![1; 8]));
-            drop(reopened);
-            for name in [&b"left"[..], &b"right"[..]] {
-                let mut bytes = read_all(&context, partition, name).await;
-                assert!(!bytes.is_empty(), "both copies are written");
-                bytes[0] ^= 1;
-                write(&context, partition, name, &bytes).await;
-            }
-            let error = Metadata::<_, U64, Vec<u8>>::init(context.child("flipped"), config())
-                .await
-                .expect_err("a store with both copies flipped fails its open");
-            assert!(holds_corruption(&error.to_string()), "{error}");
-            assert!(holds_corruption(&format!("{error:?}")), "{error:?}");
-        });
-    }
-
     /// The corruption stops are the messages of Marshal's epoch cache that
     /// fails to initialize one of its five archives.
     #[test]
@@ -4922,64 +4557,6 @@ mod tests {
         .map(|name| format!("failed to initialize {name} archive"))
         .collect();
         assert_eq!(CORRUPTION_STOPS, messages);
-    }
-
-    /// Marshal's read of the block that backs its processed position is a
-    /// stop, also in the victim's next incarnation, only after a flip in the
-    /// key or the value partition of Marshal's finalized-block archive: with
-    /// no flip, after a flip in any other partition of a victim's storage,
-    /// and followed by more text, it stays stray, while a corruption stop is
-    /// a stop after a flip in any of them.
-    #[test]
-    fn the_processed_block_stop_needs_a_flip_in_the_finalized_block_archive() {
-        use super::super::{
-            backend::{
-                Any, Current, ImmutableCompact, ImmutableStandard, KeylessCompact, KeylessStandard,
-            },
-            stack,
-        };
-        let accepts = |flipped: Option<&str>, message: &str| {
-            let controller = controller(&[]);
-            if let Some(partition) = flipped {
-                controller.set_replay(partition);
-            }
-            controller.begin_incarnation();
-            controller.accepts_later_stop(Some(message))
-        };
-        #[allow(unused_mut, reason = "extended by the multi-epoch feature")]
-        let mut partitions = [
-            stack::partitions::<Any>(VICTIM),
-            stack::partitions::<Current>(VICTIM),
-            stack::partitions::<ImmutableStandard>(VICTIM),
-            stack::partitions::<ImmutableCompact>(VICTIM),
-            stack::partitions::<KeylessStandard>(VICTIM),
-            stack::partitions::<KeylessCompact>(VICTIM),
-        ]
-        .concat();
-        #[cfg(feature = "stateful-cert-mock-multi-epoch")]
-        partitions.extend(stack::epoch_partitions::<Any>(VICTIM, 2));
-        let names: std::collections::BTreeSet<String> = partitions
-            .into_iter()
-            .map(|partition| partition.name)
-            .collect();
-        let finalized_blocks = [
-            format!("{VICTIM}-blocks-key"),
-            format!("{VICTIM}-blocks-value"),
-        ];
-        for stop in FINALIZED_BLOCK_STOPS {
-            assert!(!accepts(None, stop), "{stop}");
-            let accepting: Vec<&String> = names
-                .iter()
-                .filter(|name| accepts(Some(name), stop))
-                .collect();
-            assert_eq!(accepting, finalized_blocks.iter().collect::<Vec<_>>());
-            for name in &finalized_blocks {
-                assert!(!accepts(Some(name), &format!("{stop}: more")), "{name}");
-            }
-        }
-        for name in &names {
-            assert!(accepts(Some(name), CORRUPTION_STOPS[0]), "{name}");
-        }
     }
 
     /// A root spawned for the victim's prefix is a victim task, its children
@@ -5287,14 +4864,11 @@ mod tests {
         assert_eq!(faults.unwatched(), None);
         assert_eq!(faults.watched(0..4), [0, 1, 2, 3]);
         faults.flipped = Some(Flip {
-            partition: "engine-2-blocks-value".to_string(),
+            partition: "engine-2-finalizations-value".to_string(),
             name: vec![0],
             len: 2 * physical_page_size(PAGE_SIZE),
             offset: 0,
             mask: 1,
-            kind: CandidateKind::MultiPage {
-                physical: physical_page_size(PAGE_SIZE),
-            },
         });
         assert_eq!(faults.unwatched(), Some(2));
         assert_eq!(faults.watched(0..4), [0, 1, 3]);
@@ -5382,12 +4956,6 @@ mod tests {
         assert!(current().is_none());
     }
 
-    /// Both policies of the journal replay judge.
-    const POLICIES: [JournalFlipPolicy; 2] = [
-        JournalFlipPolicy::AllowFlippedPrefix,
-        JournalFlipPolicy::RejectNonTailTruncation,
-    ];
-
     fn record(section: u64, offset: u64) -> JournalRecord {
         (section, offset, vec![section as u8, offset as u8])
     }
@@ -5409,9 +4977,8 @@ mod tests {
     fn judge(
         flipped: u64,
         after: Vec<JournalRecord>,
-        policy: JournalFlipPolicy,
     ) -> Result<JournalReplay, JournalFlipDivergence> {
-        judge_journal_replay(&held(), flipped, Ok::<_, String>(after), policy)
+        judge_journal_replay(&held(), flipped, Ok::<_, String>(after))
     }
 
     fn kept(kept: usize, tail: bool) -> Result<JournalReplay, JournalFlipDivergence> {
@@ -5423,280 +4990,148 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_or_a_failed_replay_passes_under_both_policies() {
-        for policy in POLICIES {
-            for flipped in 0..=2 {
-                let tail = flipped == 2;
-                assert_eq!(judge(flipped, held(), policy), kept(6, tail), "{policy:?}");
-                let failed = judge_journal_replay(&held(), flipped, Err("checksum"), policy);
-                assert_eq!(
-                    failed,
-                    Ok(JournalReplay {
-                        tail,
-                        held: 6,
-                        kept: Err("checksum".into()),
-                    }),
-                    "{policy:?}"
-                );
-            }
+    fn a_whole_or_a_failed_replay_passes() {
+        for flipped in 0..=2 {
+            let tail = flipped == 2;
+            assert_eq!(judge(flipped, held()), kept(6, tail));
+            let failed = judge_journal_replay(&held(), flipped, Err("checksum"));
+            assert_eq!(
+                failed,
+                Ok(JournalReplay {
+                    tail,
+                    held: 6,
+                    kept: Err("checksum".into()),
+                })
+            );
         }
         let shown = |flipped, replay: Result<Vec<JournalRecord>, &str>| {
-            judge_journal_replay(
-                &held(),
-                flipped,
-                replay,
-                JournalFlipPolicy::AllowFlippedPrefix,
-            )
-            .unwrap()
-            .to_string()
+            judge_journal_replay(&held(), flipped, replay)
+                .unwrap()
+                .to_string()
         };
         assert_eq!(shown(0, Ok(held_at(&[3, 4, 5]))), "kept(3/6) tail=false");
         assert_eq!(shown(2, Err("checksum")), "rejected(checksum) tail=true");
     }
 
+    /// The flipped section truncated to a prefix of what it held (to nothing
+    /// for a flip in its first page) passes, whether a later section follows
+    /// it or it is the journal's last.
     #[test]
-    fn an_out_of_order_replay_diverges_under_both_policies() {
-        for policy in POLICIES {
-            assert_eq!(judge(0, held(), policy), kept(6, false));
-            assert_eq!(
-                judge(0, held_at(&[0, 2, 1, 3, 4, 5]), policy),
-                Err(JournalFlipDivergence::OutOfOrder {
-                    section: 0,
-                    offset: 8,
-                    previous: (0, 16),
-                })
-            );
-            assert_eq!(
-                judge(0, held_at(&[3, 0, 4, 5]), policy),
-                Err(JournalFlipDivergence::OutOfOrder {
-                    section: 0,
-                    offset: 0,
-                    previous: (1, 0),
-                })
-            );
-            assert_eq!(
-                judge(0, held_at(&[0, 0, 3, 4, 5]), policy),
-                Err(JournalFlipDivergence::OutOfOrder {
-                    section: 0,
-                    offset: 0,
-                    previous: (0, 0),
-                })
-            );
-        }
-    }
-
-    #[test]
-    fn a_loss_in_an_unflipped_section_diverges_under_both_policies() {
-        for policy in POLICIES {
-            assert_eq!(judge(1, held(), policy), kept(6, false));
-            assert_eq!(
-                judge(1, held_at(&[0, 1, 3, 4, 5]), policy),
-                Err(JournalFlipDivergence::ChangedSection {
-                    section: 0,
-                    replayed: 2,
-                    held: 3,
-                })
-            );
-            assert_eq!(
-                judge(1, held_at(&[0, 1, 2, 3, 4]), policy),
-                Err(JournalFlipDivergence::ChangedSection {
-                    section: 2,
-                    replayed: 0,
-                    held: 1,
-                })
-            );
-            let mut changed = held();
-            changed[5].2 = vec![9];
-            assert_eq!(
-                judge(1, changed, policy),
-                Err(JournalFlipDivergence::ChangedSection {
-                    section: 2,
-                    replayed: 1,
-                    held: 1,
-                })
-            );
-        }
-    }
-
-    #[test]
-    fn a_gap_inside_the_flipped_section_diverges_under_both_policies() {
-        for policy in POLICIES {
-            assert_eq!(judge(0, held(), policy), kept(6, false));
-            assert_eq!(
-                judge(0, held_at(&[0, 2, 3, 4, 5]), policy),
-                Err(JournalFlipDivergence::NotAPrefix {
-                    section: 0,
-                    replayed: 2,
-                    held: 3,
-                })
-            );
-            let mut changed = held_at(&[0, 1, 3, 4, 5]);
-            changed[1].2 = vec![9];
-            assert_eq!(
-                judge(0, changed, policy),
-                Err(JournalFlipDivergence::NotAPrefix {
-                    section: 0,
-                    replayed: 2,
-                    held: 3,
-                })
-            );
-        }
-    }
-
-    #[test]
-    fn a_section_that_held_no_record_diverges_under_both_policies() {
-        for policy in POLICIES {
-            assert_eq!(judge(2, held(), policy), kept(6, true));
-            let mut after = held();
-            after.push(record(3, 0));
-            assert_eq!(
-                judge(2, after, policy),
-                Err(JournalFlipDivergence::UnheldSection { section: 3 })
-            );
-        }
-    }
-
-    /// A flipped section that a later section follows, truncated to a prefix
-    /// of what it held (to nothing for a flip in its first page), passes only
-    /// under [`JournalFlipPolicy::AllowFlippedPrefix`]; the last section may
-    /// replay a prefix under both.
-    #[test]
-    fn a_truncated_section_before_the_tail_diverges_only_when_non_tail_truncation_is_rejected() {
-        let allow = JournalFlipPolicy::AllowFlippedPrefix;
-        let reject = JournalFlipPolicy::RejectNonTailTruncation;
-        for (flipped, after, kept_in_section, had) in [
-            (0, held_at(&[0, 3, 4, 5]), 1, 3),
-            (0, held_at(&[3, 4, 5]), 0, 3),
-            (1, held_at(&[0, 1, 2, 5]), 0, 2),
+    fn a_prefix_of_the_flipped_section_passes_before_and_at_the_tail() {
+        for (flipped, after) in [
+            (0, held_at(&[0, 3, 4, 5])),
+            (0, held_at(&[3, 4, 5])),
+            (1, held_at(&[0, 1, 2, 5])),
+            (1, held_at(&[0, 1, 2, 3, 5])),
         ] {
-            assert_eq!(judge(flipped, held(), reject), kept(6, false));
-            assert_eq!(
-                judge(flipped, after.clone(), allow),
-                kept(after.len(), false)
-            );
-            assert_eq!(
-                judge(flipped, after, reject),
-                Err(JournalFlipDivergence::TruncatedNonTail {
-                    section: flipped,
-                    kept: kept_in_section,
-                    had,
-                })
-            );
+            let len = after.len();
+            assert_eq!(judge(flipped, after), kept(len, false), "{flipped}");
         }
-        for policy in POLICIES {
-            assert_eq!(judge(2, held_at(&[0, 1, 2, 3, 4]), policy), kept(5, true));
-        }
+        assert_eq!(judge(2, held_at(&[0, 1, 2, 3, 4])), kept(5, true));
     }
 
-    /// Under [`JournalFlipPolicy::RejectSyncedTruncation`], a whole replay and
-    /// a failed replay of a flipped journal pass, whether the flipped section
-    /// is the journal's last or not.
     #[test]
-    fn a_whole_or_a_failed_replay_passes_when_synced_truncation_is_rejected() {
-        let strict = JournalFlipPolicy::RejectSyncedTruncation;
-        for flipped in 0..=2 {
-            let tail = flipped == 2;
-            assert_eq!(judge(flipped, held(), strict), kept(6, tail));
-            assert_eq!(
-                judge_journal_replay(&held(), flipped, Err("checksum mismatch"), strict),
-                Ok(JournalReplay {
-                    tail,
-                    held: 6,
-                    kept: Err("checksum mismatch".into()),
-                })
-            );
-        }
-    }
-
-    /// Under [`JournalFlipPolicy::RejectSyncedTruncation`], a flipped section
-    /// truncated to a prefix of what it held diverges, whether a later section
-    /// follows it or it is the journal's last, where
-    /// [`JournalFlipPolicy::RejectNonTailTruncation`] accepts it.
-    #[test]
-    fn a_truncated_flipped_section_diverges_when_synced_truncation_is_rejected() {
-        let strict = JournalFlipPolicy::RejectSyncedTruncation;
-        let synced =
-            |section, kept, had| Err(JournalFlipDivergence::TruncatedSynced { section, kept, had });
-        for (flipped, after, kept_in_section, had) in [
-            (0, held_at(&[0, 3, 4, 5]), 1, 3),
-            (0, held_at(&[3, 4, 5]), 0, 3),
-            (1, held_at(&[0, 1, 2, 5]), 0, 2),
-        ] {
-            assert_eq!(
-                judge(flipped, after, strict),
-                synced(flipped, kept_in_section, had)
-            );
-        }
-        let tail_only = held_at(&[0, 1, 2, 3, 4]);
-        for (after, kept_in_section) in [(held_at(&[0, 1, 2]), 0), (held_at(&[0, 1, 2, 3]), 1)] {
-            for policy in POLICIES {
-                assert_eq!(
-                    judge_journal_replay(&tail_only, 1, Ok::<_, String>(after.clone()), policy),
-                    Ok(JournalReplay {
-                        tail: true,
-                        held: 5,
-                        kept: Ok(after.len()),
-                    }),
-                    "{policy:?}"
-                );
-            }
-            assert_eq!(
-                judge_journal_replay(&tail_only, 1, Ok::<_, String>(after), strict),
-                synced(1, kept_in_section, 2)
-            );
-        }
-        assert_eq!(judge(2, held_at(&[0, 1, 2, 3, 4]), strict), synced(2, 0, 1));
+    fn an_out_of_order_replay_diverges() {
+        assert_eq!(judge(0, held()), kept(6, false));
         assert_eq!(
-            synced(1, 0, 2).unwrap_err().to_string(),
-            "flipped closed section 1 replays 0 of the 2 synced records it held"
-        );
-    }
-
-    /// Under [`JournalFlipPolicy::RejectSyncedTruncation`], a replay that
-    /// changes a record of the flipped section, loses or changes a record of
-    /// another section, returns records out of order, or returns a section
-    /// that held none diverges as under the other policies.
-    #[test]
-    fn every_other_divergence_holds_when_synced_truncation_is_rejected() {
-        let strict = JournalFlipPolicy::RejectSyncedTruncation;
-        let mut changed = held();
-        changed[1].2 = vec![9];
-        assert_eq!(
-            judge(0, changed, strict),
-            Err(JournalFlipDivergence::NotAPrefix {
-                section: 0,
-                replayed: 3,
-                held: 3,
-            })
-        );
-        assert_eq!(
-            judge(0, held_at(&[0, 2, 3, 4, 5]), strict),
-            Err(JournalFlipDivergence::NotAPrefix {
-                section: 0,
-                replayed: 2,
-                held: 3,
-            })
-        );
-        assert_eq!(
-            judge(1, held_at(&[0, 1, 2, 3, 4]), strict),
-            Err(JournalFlipDivergence::ChangedSection {
-                section: 2,
-                replayed: 0,
-                held: 1,
-            })
-        );
-        assert_eq!(
-            judge(0, held_at(&[0, 2, 1, 3, 4, 5]), strict),
+            judge(0, held_at(&[0, 2, 1, 3, 4, 5])),
             Err(JournalFlipDivergence::OutOfOrder {
                 section: 0,
                 offset: 8,
                 previous: (0, 16),
             })
         );
+        assert_eq!(
+            judge(0, held_at(&[3, 0, 4, 5])),
+            Err(JournalFlipDivergence::OutOfOrder {
+                section: 0,
+                offset: 0,
+                previous: (1, 0),
+            })
+        );
+        assert_eq!(
+            judge(0, held_at(&[0, 0, 3, 4, 5])),
+            Err(JournalFlipDivergence::OutOfOrder {
+                section: 0,
+                offset: 0,
+                previous: (0, 0),
+            })
+        );
+    }
+
+    #[test]
+    fn a_loss_in_an_unflipped_section_diverges() {
+        assert_eq!(judge(1, held()), kept(6, false));
+        assert_eq!(
+            judge(1, held_at(&[0, 1, 3, 4, 5])),
+            Err(JournalFlipDivergence::ChangedSection {
+                section: 0,
+                replayed: 2,
+                held: 3,
+            })
+        );
+        assert_eq!(
+            judge(1, held_at(&[0, 1, 2, 3, 4])),
+            Err(JournalFlipDivergence::ChangedSection {
+                section: 2,
+                replayed: 0,
+                held: 1,
+            })
+        );
+        let mut changed = held();
+        changed[5].2 = vec![9];
+        assert_eq!(
+            judge(1, changed),
+            Err(JournalFlipDivergence::ChangedSection {
+                section: 2,
+                replayed: 1,
+                held: 1,
+            })
+        );
+    }
+
+    /// A flipped section that skips or changes one of the records it held is
+    /// no prefix of them, whether it keeps all of them or fewer.
+    #[test]
+    fn a_gap_or_a_change_inside_the_flipped_section_diverges() {
+        assert_eq!(judge(0, held()), kept(6, false));
+        assert_eq!(
+            judge(0, held_at(&[0, 2, 3, 4, 5])),
+            Err(JournalFlipDivergence::NotAPrefix {
+                section: 0,
+                replayed: 2,
+                held: 3,
+            })
+        );
+        let mut changed = held_at(&[0, 1, 3, 4, 5]);
+        changed[1].2 = vec![9];
+        assert_eq!(
+            judge(0, changed),
+            Err(JournalFlipDivergence::NotAPrefix {
+                section: 0,
+                replayed: 2,
+                held: 3,
+            })
+        );
+        let mut changed = held();
+        changed[1].2 = vec![9];
+        assert_eq!(
+            judge(0, changed),
+            Err(JournalFlipDivergence::NotAPrefix {
+                section: 0,
+                replayed: 3,
+                held: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn a_section_that_held_no_record_diverges() {
+        assert_eq!(judge(2, held()), kept(6, true));
         let mut after = held();
         after.push(record(3, 0));
         assert_eq!(
-            judge(2, after, strict),
+            judge(2, after),
             Err(JournalFlipDivergence::UnheldSection { section: 3 })
         );
     }
