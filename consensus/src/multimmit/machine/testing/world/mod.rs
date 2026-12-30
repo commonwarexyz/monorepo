@@ -1513,7 +1513,12 @@ impl<'a> World<'a> {
             .publication_oracle
             .publications
             .retain(|id, _| id.get() <= durable.get());
+
+        // Each validator starts from the recovered journal cut before receiving new work.
         let step = state.driver.runner.crash_and_restore().unwrap();
+        for validator in &mut state.driver.validators {
+            validator.restore(state.driver.runner.machine());
+        }
 
         // Restoring the journal confirms the entire surviving prefix, including
         // an append that crashed before its acknowledgement reached the machine.
@@ -1816,7 +1821,7 @@ impl<'a> World<'a> {
                     let plane = &mut state.driver.validators[chain.get() as usize];
                     plane.apply(command);
                     let runner = &mut state.driver.runner;
-                    runner.offer_da_votes(plane.offer(runner.generation()));
+                    assert_eq!(runner.offer_da_votes(plane.offer()), StepStatus::Accepted);
                     continue;
                 }
                 Capability::Acknowledged { retention, .. } => {
