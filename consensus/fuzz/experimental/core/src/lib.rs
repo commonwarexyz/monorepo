@@ -3,6 +3,7 @@ pub mod attributable_mock;
 pub mod block_relay;
 pub mod bounds;
 pub mod byzantine;
+pub mod campaign_gate;
 pub mod channel_cut;
 pub mod clog;
 pub mod congestion;
