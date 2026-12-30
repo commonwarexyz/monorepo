@@ -646,12 +646,12 @@ mod tests {
     }
 
     #[test]
-    fn dissent_counts_each_signer_once_across_digests_in_either_order() {
+    fn dissent_counts_each_signer_once_across_digests() {
         let f = ed25519::fixture(&mut test_rng(), NAMESPACE, 4);
-        for local_first in [false, true] {
+        for signers_before_local in 0..=2 {
             let mut c = aggregator(&f.schemes[0]);
             let guard = c.guard();
-            if local_first {
+            if signers_before_local == 0 {
                 assert!(c.local(item(0).digest, &Sequential).is_none());
             }
             // The first signer agrees, then equivocates. Only its first dissent counts.
@@ -660,8 +660,11 @@ mod tests {
             }
             assert!(!guard(item(0).digest));
             assert!(!guard(item(3).digest));
+            if signers_before_local == 1 {
+                assert!(c.local(item(0).digest, &Sequential).is_none());
+            }
             let mut outcome = vote(&mut c, &f, 2, 3);
-            if !local_first {
+            if signers_before_local == 2 {
                 assert!(outcome.is_none());
                 assert!(guard(item(0).digest));
                 assert!(!guard(item(3).digest));
