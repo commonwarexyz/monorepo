@@ -12,7 +12,8 @@
 //! the original signature.
 //!
 //! If too few validators using [Scheme] have keys left, they cannot finalize
-//! the next epoch boundary. Use [fallback] to continue voting after exhaustion.
+//! the next epoch boundary. Use [fallback] to allow optional WOTS+C registration
+//! and stateless fallback at any view.
 
 pub mod fallback;
 

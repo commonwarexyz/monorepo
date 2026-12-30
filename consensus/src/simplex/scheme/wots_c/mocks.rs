@@ -2,7 +2,7 @@
 
 use super::{
     Scheme,
-    fallback::{Policy, Scheme as WithFallback},
+    fallback::{Policy, Registration, Scheme as WithFallback},
 };
 use crate::types::Epoch;
 use commonware_cryptography::{
@@ -15,7 +15,7 @@ use commonware_cryptography_wots_c::{
     consensus::{EpochConfig, EpochRoots, EpochTree},
 };
 use commonware_math::algebra::Random;
-use commonware_utils::ordered::BiMap;
+use commonware_utils::ordered::{BiMap, Map};
 use rand_core::CryptoRng;
 
 struct Committee<V: Variant, E: EpochConfig> {
@@ -79,7 +79,7 @@ pub fn fixture<V: Variant, E: EpochConfig, R: CryptoRng>(
     }
 }
 
-/// Builds a committee with distinct identity, one-time and fallback keys.
+/// Builds a committee where all `n` validators register both WOTS+C roots and fallback keys.
 pub fn fallback<V: Variant, E: EpochConfig, K: Signer, R: CryptoRng>(
     rng: &mut R,
     namespace: &[u8],
@@ -87,44 +87,65 @@ pub fn fallback<V: Variant, E: EpochConfig, K: Signer, R: CryptoRng>(
     policy: Policy,
     n: u32,
 ) -> Fixture<WithFallback<PublicKey, V, E, K>> {
+    fallback_with_roots(rng, namespace, epoch, policy, n, n)
+}
+
+/// Builds a committee of `n` validators where the first `registered` validators register
+/// WOTS+C roots alongside fallback keys and the remaining `n - registered` register only
+/// fallback keys.
+pub fn fallback_with_roots<V: Variant, E: EpochConfig, K: Signer, R: CryptoRng>(
+    rng: &mut R,
+    namespace: &[u8],
+    epoch: Epoch,
+    policy: Policy,
+    n: u32,
+    registered: u32,
+) -> Fixture<WithFallback<PublicKey, V, E, K>> {
+    assert!(registered <= n);
     let Committee {
         identities,
         roots,
         trees,
     } = Committee::new(rng, n);
     let secrets: Vec<_> = (0..n).map(|_| K::random(&mut *rng)).collect();
-    let keys = BiMap::try_from(
+    let registrations = Map::try_from(
         roots
             .keys()
             .iter()
             .cloned()
-            .zip(secrets.iter().map(Signer::public_key))
+            .enumerate()
+            .map(|(i, id)| {
+                let wots = (i < registered as usize).then(|| trees[i].roots());
+                let fallback = secrets[i].public_key();
+                (id, Registration { wots, fallback })
+            })
             .collect::<Vec<_>>(),
     )
-    .unwrap();
+    .expect("identities must be unique");
 
     // Move each matched pair into exactly one signer.
     let schemes = trees
         .into_iter()
         .zip(secrets)
-        .map(|(tree, key)| {
+        .enumerate()
+        .map(|(i, (tree, key))| {
+            let local_tree = (i < registered as usize).then_some(tree);
             WithFallback::signer(
                 namespace,
                 epoch,
                 policy,
-                roots.clone(),
-                keys.clone(),
-                tree,
+                registrations.clone(),
+                local_tree,
                 key,
             )
-            .expect("both keys must belong to the same participant")
+            .expect("local keys must match their registration")
         })
         .collect();
     Fixture {
         participants: roots.keys().iter().cloned().collect(),
         private_keys: identities,
         schemes,
-        verifier: WithFallback::verifier(namespace, epoch, policy, roots, keys)
-            .expect("the two rosters must contain the same identities"),
+        verifier: WithFallback::verifier(namespace, epoch, policy, registrations)
+            .expect("registrations must form a valid committee"),
     }
 }

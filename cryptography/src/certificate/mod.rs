@@ -500,6 +500,39 @@ pub trait Attester: Roster {
     /// that verifies signatures one by one (such as `secp256r1`) returns `false`, and its votes
     /// are verified as they arrive.
     fn is_batchable() -> bool;
+
+    /// Returns whether `certificate` could be made smaller by swapping larger signatures
+    /// for smaller attestations or dropping surplus signers beyond quorum.
+    ///
+    /// The default returns `false` so callers skip extra work for uniform or fixed-size schemes.
+    fn can_shrink_certificate(&self, _certificate: &Self::Certificate) -> bool {
+        false
+    }
+
+    /// Replaces larger signatures in `certificate` with smaller valid attestations from
+    /// `pending` and `verified`, and drops surplus signers beyond quorum.
+    ///
+    /// `certificate` and `verified` must already be valid for `subject` under this scheme.
+    /// Signers must be unique across `pending` and `verified`. Only `pending` attestations
+    /// that can shrink `certificate` need verification. Any checked `pending` signer that fails
+    /// verification is returned alongside the certificate.
+    fn shrink_certificate<'a, R, D, I, J>(
+        &self,
+        _rng: &mut R,
+        _subject: Self::Subject<'_, D>,
+        certificate: Self::Certificate,
+        _pending: I,
+        _verified: J,
+        _strategy: &impl Strategy,
+    ) -> (Self::Certificate, Vec<Participant>)
+    where
+        R: CryptoRng,
+        D: Digest,
+        I: IntoIterator<Item = Attestation<Self>>,
+        J: IntoIterator<Item = &'a Attestation<Self>>,
+    {
+        (certificate, Vec::new())
+    }
 }
 
 /// Signs without requiring the caller to replay local signatures after a restart.
@@ -2434,6 +2467,36 @@ mod tests {
 
         fn is_batchable() -> bool {
             S::is_batchable()
+        }
+
+        fn can_shrink_certificate(&self, certificate: &Self::Certificate) -> bool {
+            self.inner.can_shrink_certificate(certificate)
+        }
+
+        fn shrink_certificate<'a, R, D, I, J>(
+            &self,
+            rng: &mut R,
+            subject: Self::Subject<'_, D>,
+            certificate: Self::Certificate,
+            pending: I,
+            verified: J,
+            strategy: &impl Strategy,
+        ) -> (Self::Certificate, Vec<Participant>)
+        where
+            R: CryptoRng,
+            D: Digest,
+            I: IntoIterator<Item = Attestation<Self>>,
+            J: IntoIterator<Item = &'a Attestation<Self>>,
+        {
+            let verified: Vec<_> = verified.into_iter().cloned().map(Self::inner).collect();
+            self.inner.shrink_certificate(
+                rng,
+                subject,
+                certificate,
+                pending.into_iter().map(Self::inner),
+                verified.iter(),
+                strategy,
+            )
         }
     }
 

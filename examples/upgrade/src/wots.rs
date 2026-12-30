@@ -12,7 +12,7 @@ use crate::{
     types::{Digest, PublicKey},
 };
 use commonware_consensus::{
-    simplex::scheme::wots_c::fallback::{self, Policy},
+    simplex::scheme::wots_c::fallback::{self, Policy, Registration},
     types::Epoch,
 };
 use commonware_cryptography::{
@@ -22,7 +22,11 @@ use commonware_cryptography::{
 use commonware_cryptography_wots_c::{
     LABEL_LEN, TreeLayout, WotsCBlake3W256Balanced, consensus::EpochTree,
 };
-use commonware_utils::{TryFromIterator as _, ordered::BiMap, sync::Mutex};
+use commonware_utils::{
+    TryFromIterator as _,
+    ordered::{BiMap, Map},
+    sync::Mutex,
+};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
@@ -114,38 +118,52 @@ impl Committees {
     }
 
     fn build(&self, epoch: Epoch, boundary: &Digest) -> Arc<Scheme> {
-        // Register a distinct tree per validator. Keep only the local signing tree.
+        // Register a distinct tree per validator alongside its SLH-DSA fallback key.
+        // Keep only the local signing tree.
         let state = &self.0;
         let mut local = None;
-        let roots = BiMap::try_from_iter(state.roster.keys().iter().map(|name| {
-            let seed = Blake3::hash(&[
-                NAMESPACE,
-                boundary.as_ref(),
-                name.as_ref(),
-                &epoch.get().to_be_bytes(),
-            ]);
-            let mut label = [0; LABEL_LEN];
-            label.copy_from_slice(&Blake3::hash(&[seed.as_ref()])[..LABEL_LEN]);
-            let tree = Tree::build(seed.0, label);
-            #[cfg(test)]
-            state.builds.fetch_add(1, Ordering::Relaxed);
-            let roots = tree.roots();
-            if let Some((me, key)) = &state.local
-                && me == name
-            {
-                local = Some((tree, key.clone()));
-            }
-            (name.clone(), roots)
-        }))
-        .expect("validator roots must be distinct");
+        let participants =
+            Map::try_from_iter(state.roster.keys().iter().zip(state.roster.values()).map(
+                |(name, fallback)| {
+                    let seed = Blake3::hash(&[
+                        NAMESPACE,
+                        boundary.as_ref(),
+                        name.as_ref(),
+                        &epoch.get().to_be_bytes(),
+                    ]);
+                    let mut label = [0; LABEL_LEN];
+                    label.copy_from_slice(&Blake3::hash(&[seed.as_ref()])[..LABEL_LEN]);
+                    let tree = Tree::build(seed.0, label);
+                    #[cfg(test)]
+                    state.builds.fetch_add(1, Ordering::Relaxed);
+                    let roots = tree.roots();
+                    if let Some((me, key)) = &state.local
+                        && me == name
+                    {
+                        local = Some((tree, key.clone()));
+                    }
+                    (
+                        name.clone(),
+                        Registration {
+                            wots: Some(roots),
+                            fallback: fallback.clone(),
+                        },
+                    )
+                },
+            ))
+            .expect("validator identities must be distinct");
 
-        // Observers verify votes under the same roots without a signing tree.
-        let roster = state.roster.clone();
+        // Observers verify votes under the same registrations without a signing key.
         let scheme = match local {
-            Some((tree, key)) => {
-                Scheme::signer(NAMESPACE, epoch, Policy::Assigned, roots, roster, tree, key)
-            }
-            None => Scheme::verifier(NAMESPACE, epoch, Policy::Assigned, roots, roster),
+            Some((tree, key)) => Scheme::signer(
+                NAMESPACE,
+                epoch,
+                Policy::Assigned,
+                participants,
+                Some(tree),
+                key,
+            ),
+            None => Scheme::verifier(NAMESPACE, epoch, Policy::Assigned, participants),
         }
         .expect("the signing tree and SLH-DSA key must name the same validator");
 

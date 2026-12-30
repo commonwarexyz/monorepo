@@ -612,15 +612,24 @@ where
                     &self.strategy,
                 )
                 .await;
-                let _guard = span.entered();
                 let Some(message) = verified else {
+                    let _guard = span.entered();
                     commonware_p2p::block!(self.blocker, sender, %view, %kind, "invalid certificate");
                     continue;
                 };
 
-                // Store and forward to voter, revisiting the round when the
-                // certificate may have unlocked already-buffered votes.
+                // Try to shrink the verified certificate with matching votes already
+                // held locally (zero added delay), then record and forward to voter.
                 let round = self.round_for_view(&current, &mut work, view);
+                let (message, invalid) = round
+                    .shrink_certificate(self.context.as_mut(), &self.strategy, message)
+                    .await;
+                let _guard = span.entered();
+                for participant in invalid {
+                    if let Some(signer) = self.scheme.participants().key(participant) {
+                        commonware_p2p::block!(self.blocker, signer.clone(), "invalid signature");
+                    }
+                }
                 if round.record_certificate(&message) {
                     dirty_views.push(view);
                 }

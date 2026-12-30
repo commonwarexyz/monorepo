@@ -64,6 +64,7 @@ mod tests {
                     standard as bls12381_threshold_std, vrf as bls12381_threshold_vrf,
                 },
                 ed25519, secp256r1,
+                wots_c::fallback::{self as wots_fallback, Policy},
             },
             types::{
                 Activity, Certificate, Finalization, Finalize, Kind, Notarization, Notarize,
@@ -81,6 +82,7 @@ mod tests {
         ed25519::{PrivateKey, PublicKey},
         sha256::Digest as Sha256Digest,
     };
+    use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16};
     use commonware_macros::{select, test_async, test_collect_traces, test_traced};
     use commonware_p2p::{
         Manager as _, Recipients, Sender as _, TrackedPeers,
@@ -8034,6 +8036,198 @@ mod tests {
                 }
             }
             assert!(proposed && notarized);
+        });
+    }
+
+    /// An inbound verified fallback certificate is shrunk immediately with matching local
+    /// WOTS+C votes (including votes recovered after leader equivocation), and invalid
+    /// pending WOTS+C signers are reported and blocked.
+    #[test_traced]
+    fn test_inbound_certificate_shrinks_with_local_wots_and_blocks_invalid() {
+        let executor = deterministic::Runner::timed(Duration::from_secs(10));
+        executor.start(|mut context| async move {
+            let epoch = Epoch::new(333);
+            // 5 validators (quorum = 4): validators 0..4 have WOTS+C, validator 4 is fallback-only.
+            let Fixture {
+                participants,
+                schemes,
+                verifier,
+                ..
+            } = wots_fallback::fixture_with_roots::<WotsCBlake3W16, TreeLayout<2, 3>, PrivateKey, _>(
+                &mut context,
+                b"shrink_test",
+                epoch,
+                Policy::Assigned,
+                5,
+                4,
+            );
+            let blocked: Arc<Mutex<Vec<PublicKey>>> = Arc::new(Mutex::new(Vec::new()));
+
+            // 1. Leader-equivocation recovery in Round::shrink_certificate.
+            // Leader (validator 4) sends bad_prop, filtering real votes into VoteTracker.
+            let round1_id = Round::new(epoch, View::new(1));
+            let prop1 = Proposal::new(round1_id, View::zero(), Sha256::hash(&[b"real"]));
+            let bad_prop1 = Proposal::new(round1_id, View::zero(), Sha256::hash(&[b"equiv"]));
+            let mut round1 = super::Round::new(
+                round1_id,
+                Arc::new(verifier.clone()),
+                RecordingBlocker(blocked),
+                NoopReporter(PhantomData),
+                false,
+            );
+            round1.set_leader(Participant::new(4));
+            let equiv_lead = Notarize::sign(&schemes[4], bad_prop1).unwrap();
+            assert!(round1.add_network(participants[4].clone(), Vote::Notarize(equiv_lead)));
+
+            // Validator 2 buffers a valid WOTS+C notarize for prop1 (filtered into VoteTracker).
+            let w2 = Notarize::sign(&schemes[2], prop1.clone()).unwrap();
+            assert!(round1.add_network(participants[2].clone(), Vote::Notarize(w2)));
+
+            // Inbound verified certificate has 3 WOTS+C (0, 1, 3) + 1 fallback (4).
+            let w0 = Notarize::sign(&schemes[0], prop1.clone()).unwrap();
+            let w1 = Notarize::sign(&schemes[1], prop1.clone()).unwrap();
+            let w3 = Notarize::sign(&schemes[3], prop1.clone()).unwrap();
+            let f4 = Notarize::sign(&schemes[4], prop1.clone()).unwrap();
+            let inbound = Certificate::Notarization(
+                Notarization::from_notarizes(
+                    &verifier,
+                    non_empty![&w0, &w1, &w3, &f4],
+                    &Sequential,
+                )
+                .unwrap(),
+            );
+            let (shrunk, invalid) = round1
+                .shrink_certificate(&mut context, &Sequential, inbound)
+                .await;
+            assert!(invalid.is_empty());
+            let Certificate::Notarization(shrunk_n) = shrunk else {
+                panic!("expected notarization");
+            };
+            assert_eq!(shrunk_n.certificate.wots.as_ref().unwrap().signatures.len(), 4);
+            assert!(shrunk_n.certificate.fallback.is_none());
+            assert!(shrunk_n.verify(&mut context, &verifier, &Sequential));
+
+            // 2. End-to-end Actor test with 7 validators (quorum = 5):
+            // 0..4 have WOTS+C, 4..7 are fallback-only.
+            // Neither validator 1 (valid pending WOTS+C) nor validator 2 (corrupted pending
+            // WOTS+C) is in the inbound certificate {3(W), 0(W), 4(F), 5(F), 6(F)}.
+            let Fixture {
+                participants: p7,
+                schemes: s7,
+                verifier: v7,
+                ..
+            } = wots_fallback::fixture_with_roots::<WotsCBlake3W16, TreeLayout<2, 3>, PrivateKey, _>(
+                &mut context,
+                b"shrink_actor",
+                epoch,
+                Policy::Assigned,
+                7,
+                4,
+            );
+            let oracle =
+                start_test_network_with_peers(context.child("shrink_network"), p7.clone()).await;
+            let me = p7[0].clone();
+            let (_vote_tx, my_votes_rx) = oracle.control(me.clone()).register(0, TEST_QUOTA).await.unwrap();
+            let (_cert_tx, my_certs_rx) = oracle.control(me.clone()).register(1, TEST_QUOTA).await.unwrap();
+            let mut vote_senders = Vec::new();
+            let mut cert_senders = Vec::new();
+            for peer in &p7[1..] {
+                let vs = register_and_link_peer(
+                    &oracle,
+                    peer.clone(),
+                    me.clone(),
+                    0,
+                    Duration::from_millis(1),
+                )
+                .await;
+                let (cs, _cr) = oracle.control(peer.clone()).register(1, TEST_QUOTA).await.unwrap();
+                vote_senders.push((peer.clone(), vs));
+                cert_senders.push((peer.clone(), cs));
+            }
+
+            let actor_blocked: Arc<Mutex<Vec<PublicKey>>> = Arc::new(Mutex::new(Vec::new()));
+            let (voter_sender, mut voter_rx) =
+                mailbox::new(context.child("voter_mb"), NZUsize!(16));
+            let cfg = test_config(
+                s7[0].clone(),
+                RecordingBlocker(actor_blocked.clone()),
+                NoopReporter(PhantomData),
+                MockRelay::new(),
+                epoch,
+                BatcherOptions::default(),
+            );
+            let (actor, mut batcher_mb) = Actor::new(context.child("shrink_batcher"), cfg);
+            actor.start(voter::Mailbox::new(voter_sender), my_votes_rx, my_certs_rx);
+            batcher_mb.update(
+                Span::none(),
+                View::new(1),
+                Participant::new(0),
+                View::zero(),
+                None,
+            );
+            context.sleep(Duration::from_millis(10)).await;
+
+            // Peer 1 sends a valid pending WOTS+C nullify for view 2.
+            // Peer 2 sends a corrupted pending WOTS+C nullify (wrong view) for view 2.
+            let view2 = Round::new(epoch, View::new(2));
+            let n1_valid = Nullify::sign::<Sha256Digest>(&s7[1], view2).unwrap();
+            let n2_bad = Nullify {
+                round: view2,
+                attestation: Nullify::sign::<Sha256Digest>(&s7[2], Round::new(epoch, View::new(3)))
+                    .unwrap()
+                    .attestation,
+            };
+            vote_senders[0].1.send(
+                Recipients::One(p7[0].clone()),
+                Vote::<_, Sha256Digest>::Nullify(n1_valid).encode(),
+                true,
+            );
+            vote_senders[1].1.send(
+                Recipients::One(p7[0].clone()),
+                Vote::<_, Sha256Digest>::Nullify(n2_bad).encode(),
+                true,
+            );
+            context.sleep(Duration::from_millis(20)).await;
+
+            // Peer 3 sends a verified Nullification: {0(W), 3(W), 4(F), 5(F), 6(F)} (2 WOTS + 3 fb).
+            let n0 = Nullify::sign::<Sha256Digest>(&s7[0], view2).unwrap();
+            let n3 = Nullify::sign::<Sha256Digest>(&s7[3], view2).unwrap();
+            let n4 = Nullify::sign::<Sha256Digest>(&s7[4], view2).unwrap();
+            let n5 = Nullify::sign::<Sha256Digest>(&s7[5], view2).unwrap();
+            let n6 = Nullify::sign::<Sha256Digest>(&s7[6], view2).unwrap();
+            let inbound_null = Certificate::<_, Sha256Digest>::Nullification(
+                Nullification::from_nullifies(&v7, non_empty![&n0, &n3, &n4, &n5, &n6], &Sequential)
+                    .unwrap(),
+            );
+            cert_senders[2]
+                .1
+                .send(Recipients::One(p7[0].clone()), inbound_null.encode(), true);
+            context.sleep(Duration::from_millis(20)).await;
+
+            // Voter immediately receives the shrunken Nullification: 3 WOTS+C (0, 1, 3) + 2 fallback
+            // instead of 2 WOTS+C + 3 fallback, and peer 2 is blocked for the corrupted WOTS+C vote.
+            let mut got_shrunk = false;
+            while let Ok(msg) = voter_rx.try_recv() {
+                if let voter::Message::Verified {
+                    certificate: Certificate::Nullification(null),
+                    ..
+                } = msg
+                {
+                    assert_eq!(null.round, view2);
+                    assert_eq!(null.certificate.wots.as_ref().unwrap().signatures.len(), 3);
+                    assert_eq!(
+                        null.certificate.fallback.as_ref().unwrap().signatures().len(),
+                        2
+                    );
+                    assert!(null.verify::<_, Sha256Digest>(&mut context, &v7, &Sequential));
+                    got_shrunk = true;
+                }
+            }
+            assert!(got_shrunk, "voter must receive the shrunken nullification");
+            assert!(
+                actor_blocked.lock().contains(&p7[2]),
+                "corrupted pending WOTS+C signer must be blocked during shrink"
+            );
         });
     }
 }

@@ -160,7 +160,7 @@ impl Route {
             return false;
         }
         if let Some(s) = fallback
-            && (s.len() != n || !self.accepts_fallback())
+            && s.len() != n
         {
             return false;
         }

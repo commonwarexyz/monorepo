@@ -10,7 +10,7 @@ use commonware_cryptography::{
     certificate::{AssemblyError, Membership, Term, Verification},
 };
 use commonware_parallel::Strategy;
-use commonware_utils::{iter::NonEmpty, ordered::Set};
+use commonware_utils::{Participant, iter::NonEmpty, ordered::Set};
 use rand_core::CryptoRng;
 use std::sync::{
     Arc,
@@ -227,6 +227,38 @@ impl<R: certificate::Attester> certificate::Attester for Counted<R> {
 
     fn is_attributable() -> bool {
         R::is_attributable()
+    }
+
+    fn can_shrink_certificate(&self, certificate: &Self::Certificate) -> bool {
+        self.inner.can_shrink_certificate(certificate)
+    }
+
+    fn shrink_certificate<'a, G, D, I, J>(
+        &self,
+        rng: &mut G,
+        subject: Self::Subject<'_, D>,
+        certificate: Self::Certificate,
+        pending: I,
+        verified: J,
+        strategy: &impl Strategy,
+    ) -> (Self::Certificate, Vec<Participant>)
+    where
+        G: CryptoRng,
+        D: DigestTrait,
+        I: IntoIterator<Item = certificate::Attestation<Self>>,
+        J: IntoIterator<Item = &'a certificate::Attestation<Self>>,
+    {
+        let pending: Vec<_> = pending.into_iter().map(|a| unwrap(&a)).collect();
+        let verified: Vec<_> = verified.into_iter().map(unwrap).collect();
+        self.record(pending.len());
+        self.inner.shrink_certificate(
+            rng,
+            subject,
+            certificate,
+            pending,
+            verified.iter(),
+            strategy,
+        )
     }
 }
 

@@ -587,18 +587,18 @@
 //! Merkle path for each signer.
 //!
 //! [scheme::wots_c::Scheme] spends one key per signing attempt. Skipped views cost no keys.
-//! An exhausted signer cannot vote. With [scheme::wots_c::fallback], peers accept a stateless
-//! signature once the signed view exceeds `SLOTS / 2`. Peers may be in different views.
+//! An exhausted signer cannot vote. With [scheme::wots_c::fallback], each validator registers a
+//! mandatory stateless fallback key and optional WOTS+C roots. Peers accept fallback signatures at
+//! any view, so unregistered validators and signers that lose WOTS+C state can keep voting while
+//! certificate assembly and shrinking prefer WOTS+C votes whenever available.
 //!
 //! ```text
-//! Accepted signatures       view 1   view 2   ...   view SLOTS / 2   later
+//! Signer policy             view 1   view 2   ...   view SLOTS / 2   later
 //! Assigned Notarize         slot 0   slot 2         slot SLOTS - 2   fallback
 //! Assigned Finalize/Nullify slot 1   slot 3         slot SLOTS - 1   fallback
-//! Counter                   any WOTS+C slot in the tree              either key
+//! Counter                   next WOTS+C slot until exhausted, then fallback
+//! Verifier                  accepts valid WOTS+C or fallback at any view >= 1
 //! ```
-//!
-//! Counter signers save keys across skipped views. They can use those keys beyond the
-//! cutoff once a finalization covers the last view that requires WOTS+C.
 //!
 //! ### [scheme::bls12381_threshold]
 //!

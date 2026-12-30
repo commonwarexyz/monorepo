@@ -4432,7 +4432,7 @@ mod tests {
                 assert!(vote.verify(&mut context, &verifier, &Sequential));
             }
 
-            // View 1 still requires a one-time signature even after voting for view 2.
+            // View 1 can still time out via fallback after view 2 spends the last one-time key.
             assert_eq!(state.current_view(), View::new(1));
             let (_, timeout) = state
                 .construct_nullify(View::new(1), TimeoutReason::CertificationTimeout)

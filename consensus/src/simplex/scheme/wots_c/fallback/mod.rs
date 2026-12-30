@@ -1,24 +1,26 @@
-//! Use WOTS+C for the first `SLOTS / 2` views and allow a stateless fallback after that.
-//! Peers check the view in the signed vote. They can verify it before reaching that view.
+//! Combine WOTS+C one-time keys with an always-available stateless fallback key.
+//!
+//! Each validator registers a mandatory fallback public key (for example, SLH-DSA) and an
+//! optional set of WOTS+C epoch roots. Validators without registered roots, or validators that
+//! lose their WOTS+C signing state mid-epoch, sign directly with their fallback key at any view.
 //!
 //! ```text
 //! TreeLayout<2, 3>             view 1     ...    view 8      view 9 and later
 //! Assigned   Notarize          slot 0            slot 14     fallback
 //! Assigned   Finalize/Nullify  slot 1            slot 15     fallback
-//! Counter    any vote          next slot         next slot   WOTS+C or fallback
+//! Counter    any vote          next WOTS+C slot until exhausted, then fallback
+//! Verifier   any vote          accepts valid WOTS+C or fallback at any view >= 1
 //! ```
 //!
-//! [Policy::Assigned] fixes each vote's slot. [Policy::Counter] saves keys across skipped
-//! views. Beyond the cutoff, a counter signer uses fallback until a finalization covers
-//! the last WOTS+C-only view. This leaves keys for earlier timeouts and delayed
-//! certifications. A quorum can include both kinds of signature.
+//! [Policy::Assigned] fixes each view's WOTS+C slots and never falls back after spending a slot.
+//! [Policy::Counter] spends one-time keys in signing order across any view until exhausted, then
+//! switches to the fallback key. A quorum can mix both signature types from distinct signers.
 //!
-//! Register the WOTS+C roots and one fallback public key per identity before the epoch.
-//! Use a fresh tree and voter partition each epoch. The application namespace identifies
-//! the network, WOTS+C hash family and fallback suite. Both suites must be secure from
-//! the start because a node catching up can accept a certificate from a future view.
+//! Certificate assembly and shrinking prefer WOTS+C signatures up to quorum and drop unneeded
+//! fallback signatures without waiting for extra votes. When a quorum of WOTS+C votes is
+//! available, the fallback part and its light-client roster are omitted entirely.
 //!
-//! The WOTS+C hasher commits to the ordered roster and derives two namespaces.
+//! The WOTS+C hasher commits to the ordered fallback roster and derives two namespaces.
 //! Both schemes sign the encoded proposal or round under their own namespace.
 //!
 //! ```text
@@ -33,35 +35,9 @@
 //! A W512 attestation carries 324 signature bytes plus a tag and the signer index. Use
 //! `simplex::max_payload_size` to allow for a full fallback certificate.
 //!
-//! Simplex syncs each signed vote before publication. On restart, open a fresh signer
-//! with the same tree and replay the journal. Direct callers must recover retained
-//! signatures before signing.
-//!
-//! The voter passes its last finalized view to [`sign_after`] so it can spend saved counter
-//! keys beyond the cutoff. Direct calls to `Notarize::sign`, `Nullify::sign` and `Finalize::sign`
-//! assume no finalization and use fallback beyond the cutoff.
-//!
-//! [`sign_after`]: commonware_cryptography::certificate::StatefulSigner::sign_after
-//!
-//! # Counter votes across a stable leader change
-//!
-//! With eight views per leader, a nullification in view 1 skips views 2 through 8. A signer
-//! with 16 keys (`TreeLayout<2, 3>`) can cross the cutoff after just one vote.
-//!
-//! ```text
-//!              Nullification(1)               Finalization(9)
-//!  Nullify(1)  --------------->  Notarize(9)  --------------->  Notarize(10)
-//!    slot 0                       fallback                         slot 1
-//! 15 keys left                  15 keys left                    14 keys left
-//! ```
-//!
-//! The signer uses fallback in view 9 and resumes spending one-time keys after seeing
-//! `Finalization(9)`. Peers cannot tell how many keys it has left or which finalizations
-//! it has seen. A Byzantine signer can keep choosing fallback from view 9 onward.
-//!
-//! With this tree, each W512 vote signature occupies 292 bytes (4 for the slot, 240 for the
-//! signature and 48 for the path). An SLH-DSA-SHA2-128s fallback signature occupies 7,856 bytes.
-//! A single fallback vote also adds the entire fallback roster to a light proof.
+//! Simplex syncs each signed vote before publication. On restart, open a fresh signer with
+//! the same tree and replay the journal, or open a fallback-only signer (`tree: None`) if the
+//! WOTS+C tree was lost. Direct callers must recover retained signatures before signing.
 
 mod light;
 mod proof;
@@ -70,7 +46,7 @@ mod scheme;
 mod tests;
 
 #[cfg(feature = "mocks")]
-pub use super::mocks::fallback as fixture;
+pub use super::mocks::{fallback as fixture, fallback_with_roots as fixture_with_roots};
 use crate::{
     simplex::{scheme::Namespace, types::Subject},
     types::Epoch,
@@ -79,7 +55,7 @@ use commonware_codec::Encode;
 use commonware_cryptography::{Digest, Hasher, PublicKey, Signer};
 use commonware_cryptography_wots_c::{
     Variant,
-    consensus::{self, EpochConfig},
+    consensus::{self, EpochConfig, EpochRoots},
 };
 use commonware_utils::ordered::BiMap;
 pub use light::{FallbackProof, LightVerifier, Prover};
@@ -146,17 +122,26 @@ fn namespaces<V: Variant, E: EpochConfig>(
     (derive(PRIMARY_DOMAIN), derive(SECONDARY_DOMAIN))
 }
 
+/// Per-validator epoch registration with optional WOTS+C roots and a mandatory fallback key.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct Registration<V: Variant, E: EpochConfig, F: PublicKey> {
+    /// Registered WOTS+C epoch roots, or `None` if this validator signs only with `fallback`.
+    pub wots: Option<EpochRoots<V, E>>,
+    /// Mandatory fallback signing public key (for example, SLH-DSA).
+    pub fallback: F,
+}
+
 /// The epoch's authenticated rule for allocating one-time keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Policy {
-    /// The protocol assigns two slots per view. Skipped views leave their keys unused.
+    /// Assign two slots per view through `SLOTS / 2`. Skipped views leave their keys unused.
     Assigned = 0,
-    /// Spend one-time keys in signing order. Beyond the cutoff, peers accept either key type.
+    /// Spend one-time keys in signing order at any view until exhausted.
     Counter = 1,
 }
 
-/// The signed view fixes fallback eligibility and the slot for an assigned vote.
+/// The signed view fixes the slot for an assigned WOTS+C vote. Fallback is valid at any view.
 #[derive(Clone, Copy)]
 struct Route {
     policy: Policy,
@@ -188,9 +173,5 @@ impl Route {
 
     fn accepts_wots(self, slot: u32) -> bool {
         self.policy == Policy::Counter || self.assigned == Some(slot)
-    }
-
-    const fn accepts_fallback(self) -> bool {
-        self.assigned.is_none()
     }
 }

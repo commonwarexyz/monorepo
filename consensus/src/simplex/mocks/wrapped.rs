@@ -353,6 +353,39 @@ where
     fn is_batchable() -> bool {
         S::is_batchable()
     }
+
+    fn can_shrink_certificate(&self, certificate: &Self::Certificate) -> bool {
+        self.inner.can_shrink_certificate(certificate)
+    }
+
+    fn shrink_certificate<'a, R, D, I, J>(
+        &self,
+        rng: &mut R,
+        subject: Self::Subject<'_, D>,
+        certificate: Self::Certificate,
+        pending: I,
+        verified: J,
+        strategy: &impl commonware_parallel::Strategy,
+    ) -> (Self::Certificate, Vec<Participant>)
+    where
+        R: rand_core::CryptoRng,
+        D: Digest,
+        I: IntoIterator<Item = Attestation<Self>>,
+        J: IntoIterator<Item = &'a Attestation<Self>>,
+    {
+        let verified: Vec<_> = verified
+            .into_iter()
+            .map(Self::to_inner_attestation)
+            .collect();
+        self.inner.shrink_certificate(
+            rng,
+            subject,
+            certificate,
+            pending.into_iter().map(|a| Self::to_inner_attestation(&a)),
+            verified.iter(),
+            strategy,
+        )
+    }
 }
 
 #[cfg(test)]
