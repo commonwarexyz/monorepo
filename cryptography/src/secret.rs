@@ -142,6 +142,13 @@ struct ScrubOnDrop(Stack);
 
 impl ScrubOnDrop {
     /// Creates the guard right before the operation runs.
+    #[cfg_attr(
+        not(all(commonware_scrub_probe, feature = "std")),
+        allow(
+            clippy::missing_const_for_fn,
+            reason = "the probe hook is not const"
+        )
+    )]
     #[inline(always)]
     fn new(stack: Stack) -> Self {
         #[cfg(all(commonware_scrub_probe, feature = "std"))]
