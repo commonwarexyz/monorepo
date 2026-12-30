@@ -113,7 +113,6 @@ pub fn enveloped(input: CompoundInput) -> FaultEnvelope<FuzzInput> {
 /// [`fuzz_audit_with`] on an audit input, with the rejected
 /// certification its `RejectCertExt` asks for.
 pub fn fuzz_audit_input<P: simplex::Simplex>(input: AuditInput) {
-    reject_override("fuzz_audit_input");
     let reject_cert = input.extensions.5.reject_cert;
     fuzz_audit_with::<P>(input.into_fuzz_input(), reject_cert);
 }

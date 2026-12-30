@@ -3376,13 +3376,16 @@ pub trait TwinsBackend<P: simplex::Simplex> {
         cases: Vec<twins::Case>,
     ) -> Option<TwinsCase<Self::Case>>;
 
-    /// Called after case selection and before any twin half is spawned.
+    /// Called after case selection and before any twin half is spawned. The
+    /// shared driver awaits it, so what it installs holds before any engine
+    /// starts.
     fn configure_topology(
         &mut self,
         _state: &mut Self::State,
         _topology: &TwinsTopology<P, Self::Case>,
         _participants: &Arc<[PublicKeyOf<P>]>,
-    ) {
+    ) -> impl std::future::Future<Output = ()> + Send {
+        async {}
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3584,7 +3587,9 @@ pub async fn run_twins_with_backend_and_hook<P, B>(
         optimistic_views,
         data: case.data,
     };
-    backend.configure_topology(&mut setup.state, &topology, &participants);
+    backend
+        .configure_topology(&mut setup.state, &topology, &participants)
+        .await;
     let prefix_end =
         View::new(topology.scenario.rounds().len() as u64 * topology.term_length.get());
 

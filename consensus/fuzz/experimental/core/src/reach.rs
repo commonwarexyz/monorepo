@@ -314,6 +314,9 @@ pub mod labels {
         pub const LIVENESS_UNMEASURED: &str = "oracle_liveness_unmeasured";
         /// The run was checked as a quiet one, with no nullification.
         pub const QUIET_CHECKED: &str = "oracle_quiet_checked";
+        /// A run whose committee exceeds the fault bound checked the local
+        /// rules of its honest engines.
+        pub const INVALID_COMMITTEE_LOCAL_CHECKED: &str = "oracle_invalid_committee_local_checked";
         /// Every oracle label.
         pub const ALL: &[&str] = &[
             SAFETY_MEASURED,
@@ -321,6 +324,7 @@ pub mod labels {
             LIVENESS_SAFETY_ONLY,
             LIVENESS_UNMEASURED,
             QUIET_CHECKED,
+            INVALID_COMMITTEE_LOCAL_CHECKED,
         ];
     }
 
@@ -484,17 +488,10 @@ pub fn record_fuzz_input_modes(input: &FuzzInput, term_length: TermLength, rejec
     if input.configuration.faults > 0 || matches!(input.partition, Partition::Adaptive(_)) {
         record_strategy(&input.strategy);
     }
-    record_knobs(&input.knobs);
-    if input.congestion.is_temporary() {
-        record(fault::CONGESTION_TEMP);
-    } else if input.congestion.is_persistent() {
-        record(fault::CONGESTION_PERSIST);
-    }
+    record_engine_and_network_plans(input);
     if input.congestion.unclog_burst() {
         record(fault::UNCLOG_BURST);
     }
-    record_hetero(&input.hetero);
-    record_channel_cut(&input.channel_cut);
     if !input.storage_io.is_mild() {
         record(fault::STORAGE_IO_ACTIVE);
         let second = input
@@ -578,6 +575,22 @@ pub fn record_strategy(strategy: &StrategyChoice) {
         StrategyChoice::HeaderScope { .. } => record(mode::STRATEGY_HEADER),
         StrategyChoice::SplitHeader { .. } => {}
     }
+}
+
+/// Records the engine and network plans of `input`: its knobs
+/// ([`record_knobs`]), its congestion, as temporary or persistent, its
+/// heterogeneous settings ([`record_hetero`]) and its channel cut
+/// ([`record_channel_cut`]).
+pub fn record_engine_and_network_plans(input: &FuzzInput) {
+    use labels::fault;
+    record_knobs(&input.knobs);
+    if input.congestion.is_temporary() {
+        record(fault::CONGESTION_TEMP);
+    } else if input.congestion.is_persistent() {
+        record(fault::CONGESTION_PERSIST);
+    }
+    record_hetero(&input.hetero);
+    record_channel_cut(&input.channel_cut);
 }
 
 /// Records changed engine knobs, as liveness-safe or aggressive.

@@ -39,6 +39,21 @@
 //! validators have slots left ends as [`Report::slots_exhausted`] instead of a liveness
 //! failure, still checked for safety. While a quorum still has slots, a missed window fails.
 //!
+//! Every engine, at its start and at each restart, runs its own settings
+//! ([`commonware_consensus_fuzz_core::FuzzInput::node_config`]): the engine knobs and the
+//! heterogeneous settings of the run, which with its congestion and its channel cut come
+//! from a tagged stream of the input (`draw_tagged_plans`), so the script decodes as
+//! before. The stream draws every mode, aggressive engine settings and a persistent
+//! congestion or channel cut included, and the cut acts on the three P2P channels, since
+//! the engines take their blocks from the consensus mock relay. The congestion and the
+//! channel cut hold from the start;
+//! a temporary one is lifted at `T`, so the liveness window, stretched by the slowest
+//! engine ([`commonware_consensus_fuzz_core::FuzzInput::window_scale`]), opens on a healed
+//! network. A run whose engine settings are aggressive, or whose congestion or channel cut
+//! is persistent, asserts no liveness ([`Report::safety_only`]) and is still checked for
+//! safety and, on WOTS+C, for one-time slots. A run prints the four plans with
+//! `CONSENSUS_FUZZ_LOG` set, and with its raw bytes when it panics.
+//!
 //! Not asserted: a recovery time, liveness during or between blackouts, Byzantine
 //! validators, storage loss, other schemes, and the layers above the engine.
 
@@ -66,11 +81,13 @@ use commonware_consensus::{
     types::{TermLength, View},
 };
 use commonware_consensus_fuzz_core::{
-    BlockFilterChoice, CertifyChoice, MAX_TERM_LENGTH, N4F0C4, NAMESPACE, PublicKeyOf,
-    ReporterWiring, build_validator_with_reporter, clog, draw_lookahead_and_handoff,
+    BlockFilterChoice, CertifyChoice, EngineSettings, FUZZ_LOG_ENV, MAX_TERM_LENGTH, N4F0C4,
+    NAMESPACE, PublicKeyOf, ReporterWiring, build_validator_with_settings,
+    channel_cut::{self, ChannelCutGate},
+    clog, congestion, draw_lookahead_and_handoff,
     durability::JournalFrontier,
     gray_failure,
-    knobs::reject_override,
+    hetero::WindowScale,
     progress, setup_network, setup_network_with_keys,
     simplex::{Simplex, SimplexCertificateMock, SimplexWotsC},
     simplex_audit::ReporterRecords,
@@ -89,6 +106,7 @@ use rand::RngExt as _;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
+    panic,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -125,12 +143,13 @@ pub const MAX_STAGGER_MS: u64 = 2_000;
 pub const PARTICIPANTS: usize = 4;
 /// The participant that never runs an engine when `absent` is on.
 pub const ABSENT_PARTICIPANT: usize = 0;
-/// Engine leader timeout; the same value the crash-fault runner's restart uses.
+/// The leader timeout of an engine with the default knobs.
 pub const LEADER_TIMEOUT: Duration = Duration::from_secs(1);
-/// Engine certification timeout; the same value the crash-fault runner's
-/// restart uses.
+/// The certification timeout of an engine with the default knobs.
 pub const CERTIFICATION_TIMEOUT: Duration = Duration::from_secs(2);
-/// Bounded wait, from `T`, for a fresh finalization at every live validator.
+/// Bounded wait, from `T`, for a fresh finalization at every live validator,
+/// before the slowest engine stretches it
+/// ([`commonware_consensus_fuzz_core::hetero::WindowScale::scale_window`]).
 pub const LIVENESS_WINDOW: Duration = Duration::from_secs(120);
 
 /// When the runtime of a run times out, across its runtime crash:
@@ -138,16 +157,16 @@ pub const LIVENESS_WINDOW: Duration = Duration::from_secs(120);
 /// at most [`MAX_BLACKOUTS`] blackouts waits at most [`MAX_START_MS`] for its
 /// lead-in, [`MAX_ISOLATE_MS`] isolated, the crash plan's wait of at most
 /// `turns` milliseconds, [`MAX_DOWN_MS`] down and [`MAX_STAGGER_MS`] before each
-/// restart of its crash set; the liveness window and the final settle follow.
-/// A run still going then is stuck, and a missed window fails first with its
-/// own message.
-fn runtime_deadline(turns: u32) -> Duration {
+/// restart of its crash set; the liveness window, stretched by `scale`, and the
+/// final settle follow. A run still going then is stuck, and a missed window
+/// fails first with its own message.
+fn runtime_deadline(turns: u32, scale: WindowScale) -> Duration {
     let restarts = MAX_STAGGER_MS * PARTICIPANTS as u64;
     let blackout = Duration::from_millis(
         MAX_START_MS + MAX_ISOLATE_MS + u64::from(turns) + MAX_DOWN_MS + restarts,
     );
     blackout * MAX_BLACKOUTS as u32
-        + LIVENESS_WINDOW
+        + scale.scale_window(LIVENESS_WINDOW)
         + CHAOS_FINISH_SETTLE
         + progress::DEADLINE_MARGIN
 }
@@ -180,6 +199,53 @@ impl Drop for StalledLeadIn {
     fn drop(&mut self) {
         STALLED_LEAD_IN.set(self.0);
     }
+}
+
+/// The engine knobs, the congestion, the heterogeneous settings and the channel
+/// cut of a run.
+pub(crate) type Plans = (
+    commonware_consensus_fuzz_core::knobs::KnobPlan,
+    congestion::CongestionPlan,
+    commonware_consensus_fuzz_core::hetero::HeteroPlan,
+    channel_cut::ChannelCutPlan,
+);
+
+std::thread_local! {
+    /// The plans of the runs on this thread in place of the drawn ones
+    /// ([`base_input`]), while a [`PinnedPlans`] holds them.
+    static PINNED_PLANS: std::cell::Cell<Option<Plans>> = const { std::cell::Cell::new(None) };
+}
+
+/// While alive, the runs on this thread take the plans it pins instead of the
+/// ones their raw bytes draw.
+#[must_use]
+pub(crate) struct PinnedPlans(Option<Plans>);
+
+impl PinnedPlans {
+    #[cfg(test)]
+    pub(crate) fn new(plans: Plans) -> Self {
+        Self(PINNED_PLANS.replace(Some(plans)))
+    }
+
+    /// The default plans, so the filler bytes of a scripted input draw none.
+    pub(crate) fn defaults() -> Self {
+        Self(PINNED_PLANS.replace(Some(Default::default())))
+    }
+}
+
+impl Drop for PinnedPlans {
+    fn drop(&mut self) {
+        PINNED_PLANS.set(self.0);
+    }
+}
+
+/// Runs `run` with the default engine knobs, congestion, heterogeneous settings
+/// and channel cut for every run on this thread, whatever the plans stream of
+/// its raw bytes draws: a fixed matrix whose checks assume the
+/// engine defaults and an unbroken network after `T` runs under it.
+pub fn with_default_plans<T>(run: impl FnOnce() -> T) -> T {
+    let _plans = PinnedPlans::defaults();
+    run()
 }
 
 /// One blackout of the script.
@@ -313,6 +379,10 @@ pub struct Report {
     /// The liveness window passed while fewer than a quorum of live validators had one-time
     /// slots left, so liveness was not asserted: `recovery` is then the whole wait.
     pub slots_exhausted: bool,
+    /// The run's engine settings are aggressive, or its congestion or channel cut is
+    /// persistent ([`liveness_safe`]), so no liveness window followed `T`: `recovery` is
+    /// zero.
+    pub safety_only: bool,
 }
 
 /// A fault planted at the observation boundary of an invariant, for negative
@@ -492,7 +562,6 @@ pub fn all_nullified(cut: &[CutValue]) -> bool {
 
 /// The fuzz entry.
 pub fn fuzz(input: FuzzInput) {
-    reject_override("blackout::fuzz");
     let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     run(input);
@@ -500,7 +569,6 @@ pub fn fuzz(input: FuzzInput) {
 
 /// The fuzz entry of the WOTS+C variant.
 pub fn fuzz_wots_c(input: FuzzInput) {
-    reject_override("blackout::fuzz_wots_c");
     let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     run_inner::<SimplexWotsC>(input, Plant::None, false);
@@ -527,15 +595,19 @@ pub(crate) const SHAPE_TAG: u8 = 0xe1;
 /// The shared constructors' input for this scenario: four participants, connected,
 /// every engine certifying. The shape stream (each raw byte XOR [`SHAPE_TAG`]) gives
 /// the term length, uniform over `[1, MAX_TERM_LENGTH]`, then the lookahead and the
-/// handoff ([`draw_lookahead_and_handoff`]); it reads no byte the script decodes.
-fn base_input(raw_bytes: Vec<u8>) -> commonware_consensus_fuzz_core::FuzzInput {
+/// handoff ([`draw_lookahead_and_handoff`]); the plans stream gives the engine knobs,
+/// the congestion, the heterogeneous settings and the channel cut
+/// ([`crate::draw_tagged_plans`]), whose cut acts on the P2P channels only
+/// ([`channel_cut::ChannelCutPlan::for_p2p_only`]). Neither reads a byte the script
+/// decodes.
+pub(crate) fn base_input(raw_bytes: Vec<u8>) -> commonware_consensus_fuzz_core::FuzzInput {
     let mut shape = FuzzRng::new(raw_bytes.iter().map(|byte| byte ^ SHAPE_TAG).collect());
     let term_length = TermLength::new(
         std::num::NonZeroU32::new(shape.random_range(1..=MAX_TERM_LENGTH))
             .expect("at least one view"),
     );
     let (optimistic_views, handoff) = draw_lookahead_and_handoff(&mut shape, term_length);
-    commonware_consensus_fuzz_core::FuzzInput {
+    let mut input = commonware_consensus_fuzz_core::FuzzInput {
         tape: Vec::new(),
         raw_bytes,
         required_containers: REQUIRED_CONTAINERS,
@@ -560,7 +632,30 @@ fn base_input(raw_bytes: Vec<u8>) -> commonware_consensus_fuzz_core::FuzzInput {
         channel_cut: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::default(),
         storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
         fault_profile: commonware_consensus_fuzz_core::fault_profile::FaultProfilePlan::default(),
+    };
+    if let Some((knobs, congestion, hetero, channel_cut)) = PINNED_PLANS.get() {
+        input.knobs = knobs;
+        input.congestion = congestion;
+        input.hetero = hetero;
+        input.channel_cut = channel_cut;
+        return input;
     }
+    crate::draw_tagged_plans(&mut input, crate::PlansLane::Drawn);
+    // The engines take their blocks from the consensus mock relay, so the cut
+    // acts on the three P2P channels only.
+    input.channel_cut = input.channel_cut.for_p2p_only();
+    input
+}
+
+/// Whether a run of `base` asserts liveness: no aggressive engine settings
+/// ([`commonware_consensus_fuzz_core::FuzzInput::window_scale`]) and no congestion or
+/// channel cut that outlasts `T`
+/// ([`congestion::CongestionPlan::is_liveness_safe`],
+/// [`channel_cut::ChannelCutPlan::is_liveness_safe`]).
+pub fn liveness_safe(base: &commonware_consensus_fuzz_core::FuzzInput) -> bool {
+    base.window_scale().is_liveness_safe()
+        && base.congestion.is_liveness_safe()
+        && base.channel_cut.is_liveness_safe()
 }
 
 struct Recorder {
@@ -705,13 +800,32 @@ struct BlackoutCarry<P: Simplex> {
 fn run_inner<P: Simplex>(input: FuzzInput, plant: Plant, observe: bool) -> (Report, Vec<Observed>) {
     let rng = FuzzRng::new(input.raw_bytes.clone());
     let _sizes = commonware_consensus_fuzz_core::sizes::arm(&input.raw_bytes);
+    let base = base_input(input.raw_bytes.clone());
+    commonware_consensus_fuzz_core::reach::record_engine_and_network_plans(&base);
+    let plans = format!(
+        "{} {} {} {}",
+        base.knobs, base.congestion, base.hetero, base.channel_cut
+    );
+    if std::env::var_os(FUZZ_LOG_ENV).is_some() {
+        eprintln!("consensus fuzz blackout: {plans}");
+    }
     let executor = deterministic::Runner::new(
         deterministic::Config::new()
             .with_rng(rng)
-            .with_timeout(Some(runtime_deadline(yielding_sync::turns()))),
+            .with_timeout(Some(runtime_deadline(
+                yielding_sync::turns(),
+                base.window_scale(),
+            ))),
     );
-    let (output, auditor) = torn_crash::run(executor, |context, carry| {
-        blackout_phase::<P>(context, input.clone(), plant, observe, carry)
+    let raw_bytes = input.raw_bytes.clone();
+    let run_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        torn_crash::run(executor, |context, carry| {
+            blackout_phase::<P>(context, input.clone(), plant, observe, carry)
+        })
+    }));
+    let (output, auditor) = run_result.unwrap_or_else(|payload| {
+        eprintln!("Panicked with raw_bytes: {raw_bytes:?} {plans}");
+        panic::resume_unwind(payload)
     });
     // The last runtime has ended, its task teardown included.
     if let Some(auditor) = auditor {
@@ -830,6 +944,18 @@ async fn blackout_phase<P: Simplex>(
         links.relink(&mut recorder, &context).await;
     }
 
+    // The congestion and the channel cut hold from the start of each runtime; a
+    // temporary one is lifted at `T`. Every engine runs its own settings, and the
+    // checks read each engine's static handoff decision.
+    congestion::apply(&oracle, &participants, &base.congestion, base.configuration).await;
+    let gate = Arc::new(ChannelCutGate::new(
+        &base.channel_cut,
+        &participants,
+        base.configuration.faults as usize,
+    ));
+    gate.activate();
+    let _per_node_handoff = crate::arm_per_node_handoff(&base, &participants, term_length);
+
     let mut managed: HashMap<usize, ChaosValidator<P>> = HashMap::new();
     let mut latest = vec![0u64; PARTICIPANTS];
     let mut blackout_reports = Vec::with_capacity(input.blackouts.len());
@@ -847,7 +973,10 @@ async fn blackout_phase<P: Simplex>(
                         .try_into()
                         .expect("public keys are unique"),
                     scheme: schemes[crashed.idx].clone(),
-                    elector: P::elector(term_length, base.optimistic_views),
+                    elector: P::elector(
+                        term_length,
+                        base.node_config(crashed.idx, term_length).optimistic_views,
+                    ),
                 },
                 crashed.records,
             );
@@ -868,33 +997,36 @@ async fn blackout_phase<P: Simplex>(
     } else {
         for &i in &live {
             let validator = participants[i].clone();
-            let (pending, recovered, resolver) = registrations
+            let channels = registrations
                 .remove(&validator)
                 .expect("blackout harness: participant was not registered");
+            let (pending, recovered, resolver) = channel_cut::wrap(&gate, &validator, channels);
             let ctx = context
                 .child("validator")
                 .with_attribute("public_key", &validator);
             let partition = validator.to_string();
-            let mv = build_validator_with_reporter::<P, _, _, _, _, _, _, _, _>(
+            let node = base.node_config(i, term_length);
+            let mv = build_validator_with_settings::<P, _, _, _, _, _, _, _, _>(
                 None,
                 ctx,
                 &oracle,
                 &participants,
                 schemes[i].clone(),
                 validator,
-                P::elector(term_length, base.optimistic_views),
+                P::elector(term_length, node.optimistic_views),
                 relay.clone(),
-                LEADER_TIMEOUT,
-                CERTIFICATION_TIMEOUT,
+                node.knobs.leader_timeout(),
+                node.knobs.certification_timeout(),
                 base.mailbox_size,
-                base.forwarding,
+                node.forwarding,
                 partition,
                 pending,
                 recovered,
                 resolver,
                 base.certify,
-                base.handoff,
+                node.handoff,
                 base.reporting,
+                EngineSettings::from_knobs(&node.knobs),
             );
             recorder.push(
                 &context,
@@ -1102,6 +1234,7 @@ async fn blackout_phase<P: Simplex>(
         let relay_ref = &relay;
         let base_ref = &base;
         let context_ref = &context;
+        let gate_ref = &gate;
         let restarts: Vec<_> = crash_set
             .iter()
             .enumerate()
@@ -1131,6 +1264,7 @@ async fn blackout_phase<P: Simplex>(
                             participants_ref,
                             relay_ref,
                             base_ref,
+                            gate_ref,
                         )
                         .await;
                     } else {
@@ -1142,7 +1276,7 @@ async fn blackout_phase<P: Simplex>(
                             relay_ref,
                             base_ref,
                             Duration::ZERO,
-                            None,
+                            Some(gate_ref),
                         )
                         .await;
                     }
@@ -1176,9 +1310,18 @@ async fn blackout_phase<P: Simplex>(
             links.relink(&mut recorder, &context).await;
         }
     }
+    // `T`: a temporary channel cut and a temporary congestion end here. The cut
+    // heals first, so the gate drops nothing the clear or the release frees.
+    if !base.channel_cut.is_persistent() {
+        gate.heal();
+    }
+    if base.congestion.is_temporary() && base.congestion.has_bandwidth_fault() {
+        congestion::clear(&oracle, &participants).await;
+    }
     clog::release_all().await;
+    let safety_only = !liveness_safe(&base);
 
-    // `T`. A planted silence replaces the validator's monitor with one whose
+    // A planted silence replaces the validator's monitor with one whose
     // sender is held and never used.
     let mut _silenced = None;
     if let Plant::SilenceFinalizations { validator } = plant {
@@ -1196,7 +1339,8 @@ async fn blackout_phase<P: Simplex>(
     let max_baseline = clock.baseline(&live_set);
     let target = liveness_target(REQUIRED_CONTAINERS, max_baseline);
     let healed = context.current();
-    let deadline = healed + LIVENESS_WINDOW;
+    let window = base.window_scale().scale_window(LIVENESS_WINDOW);
+    let deadline = healed + window;
     recorder.push(
         &context,
         Observation::Healed {
@@ -1208,6 +1352,10 @@ async fn blackout_phase<P: Simplex>(
     let mut crossed: HashMap<usize, SystemTime> = HashMap::new();
     let mut slots_exhausted = false;
     loop {
+        // A safety-only run waits for no crossing.
+        if safety_only {
+            break;
+        }
         clock.drain();
         for &i in &live {
             if clock.latest[i] >= target && !crossed.contains_key(&i) {
@@ -1285,12 +1433,14 @@ async fn blackout_phase<P: Simplex>(
             }
             panic!(
                 "blackout-liveness: no fresh finalization from every live validator within \
-                 {LIVENESS_WINDOW:?} of the last heal (target={target} \
+                 {window:?} of the last heal (target={target} \
                  max_baseline={max_baseline}); lagging:{diag}"
             );
         }
     }
-    let last = if slots_exhausted {
+    let last = if safety_only {
+        healed
+    } else if slots_exhausted {
         context.current()
     } else {
         crossed
@@ -1334,12 +1484,18 @@ async fn blackout_phase<P: Simplex>(
         );
     }
     let mut checker = Checker::new();
+    // The checks allow the largest lookahead any live engine runs with.
+    let lookahead = live
+        .iter()
+        .map(|&i| base.node_config(i, term_length).optimistic_views)
+        .max()
+        .unwrap_or(base.optimistic_views);
     check_safety::<P>(
         base.configuration,
         &mut checker,
         &live_reporters,
         term_length,
-        base.optimistic_views,
+        lookahead,
         base.handoff,
     );
     crate::check_managed_engines(managed.values_mut());
@@ -1360,15 +1516,16 @@ async fn blackout_phase<P: Simplex>(
         recovery,
         full_restart_after_nullify,
         slots_exhausted,
+        safety_only,
     };
     let auditor =
         commonware_consensus_fuzz_core::run_digest::capturing().then(|| context.auditor());
     Phase::Done(((report, recorder.events), auditor))
 }
 
-/// Restarts `mv` as [`restart_durable`] does, but on an empty partition, for
-/// [`Plant::AmnesiacRestart`]. It keeps its reporter, so its history before the crash still
-/// reaches the end checks.
+/// Restarts `mv` as [`restart_durable`] does, on its own settings and behind the run's
+/// channel cut, but on an empty partition, for [`Plant::AmnesiacRestart`]. It keeps its
+/// reporter, so its history before the crash still reaches the end checks.
 async fn restart_amnesiac<P: Simplex>(
     mv: &mut ChaosValidator<P>,
     context: &deterministic::Context,
@@ -1376,19 +1533,23 @@ async fn restart_amnesiac<P: Simplex>(
     participants: &[PublicKeyOf<P>],
     relay: &Arc<relay::Relay<Sha256Digest, PublicKeyOf<P>>>,
     input: &commonware_consensus_fuzz_core::FuzzInput,
+    gate: &Arc<ChannelCutGate<PublicKeyOf<P>>>,
 ) {
     abort_tasks(mv).await;
     let validator = mv.validator().clone();
+    let term_length = P::effective_term_length(input.term_length);
+    let node = input.node_config(mv.idx(), term_length);
     let mut fresh = commonware_consensus_fuzz_core::utils::register(
         context,
         oracle,
         std::slice::from_ref(&validator),
     )
     .await;
-    let (pending, recovered, resolver) = fresh
+    let channels = fresh
         .remove(&validator)
         .expect("blackout harness: re-registration returned no channels");
-    let rebuilt = build_validator_with_reporter::<P, P::Elector, _, _, _, _, _, _, _>(
+    let (pending, recovered, resolver) = channel_cut::wrap(gate, &validator, channels);
+    let rebuilt = build_validator_with_settings::<P, P::Elector, _, _, _, _, _, _, _>(
         Some(mv.reporter()),
         context
             .child("validator")
@@ -1397,22 +1558,20 @@ async fn restart_amnesiac<P: Simplex>(
         participants,
         P::restart_scheme(mv.scheme(), NAMESPACE),
         validator.clone(),
-        P::elector(
-            P::effective_term_length(input.term_length),
-            input.optimistic_views,
-        ),
+        P::elector(term_length, node.optimistic_views),
         relay.clone(),
-        LEADER_TIMEOUT,
-        CERTIFICATION_TIMEOUT,
+        node.knobs.leader_timeout(),
+        node.knobs.certification_timeout(),
         input.mailbox_size,
-        input.forwarding,
+        node.forwarding,
         amnesia_partition(&validator, mv.generation().wrapping_add(1)),
         pending,
         recovered,
         resolver,
         input.certify,
-        input.handoff,
+        node.handoff,
         input.reporting,
+        EngineSettings::from_knobs(&node.knobs),
     );
     mv.adopt(rebuilt);
     mv.reporter().set_generation(mv.generation());
@@ -1474,6 +1633,7 @@ mod tests {
     /// [`MAX_START_MS`], with the same script after it.
     #[test]
     fn a_blackout_waits_for_finalizations_then_falls_back() {
+        let _plans = PinnedPlans::defaults();
         let input = FuzzInput {
             raw_bytes: vec![7; 8],
             absent: true,
@@ -1510,6 +1670,7 @@ mod tests {
     /// holds every check (no-panic smoke).
     #[test]
     fn a_blackout_under_the_smallest_sizes_smoke() {
+        let _plans = PinnedPlans::defaults();
         let _sizes = commonware_consensus_fuzz_core::sizes::force(
             commonware_consensus_fuzz_core::sizes::Sizes::SMALLEST,
         );
@@ -1533,6 +1694,7 @@ mod tests {
     /// A `start_ms` of zero cuts at once, with no wait for progress.
     #[test]
     fn a_blackout_drawn_at_zero_cuts_at_once() {
+        let _plans = PinnedPlans::defaults();
         let blackout = Blackout {
             start_ms: 0,
             isolate_ms: 500,
@@ -1628,6 +1790,7 @@ mod tests {
     /// unspent, the cluster finalizes again, and the slot check passes.
     #[test]
     fn a_wots_c_blackout_restarts_on_fresh_signers() {
+        let _plans = PinnedPlans::defaults();
         let (report, events) = run_wots_c_observed(wots_c_input(0), Plant::None);
         assert!(report.blackouts[0].crashed_with_state, "{report:?}");
         assert!(!report.slots_exhausted, "{report:?}");
@@ -1646,6 +1809,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "ONE-TIME-SLOT violated")]
     fn an_amnesiac_wots_c_restart_reuses_a_slot() {
+        let _plans = PinnedPlans::defaults();
         run_wots_c_observed(wots_c_input(0b001), Plant::AmnesiacRestart { validator: 1 });
     }
 
@@ -1696,6 +1860,7 @@ mod tests {
     /// instead of a liveness failure.
     #[test]
     fn a_wots_c_blackout_that_spends_every_slot_ends_exhausted() {
+        let _plans = PinnedPlans::defaults();
         let mut input = wots_c_input(0);
         input.blackouts[0].start_ms = MAX_START_MS;
         input.blackouts = vec![input.blackouts[0].clone(); MAX_BLACKOUTS];
@@ -1759,6 +1924,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "blackout-liveness")]
     fn one_exhausted_validator_does_not_excuse_a_missed_finalization() {
+        let _plans = PinnedPlans::defaults();
         let mut input = wots_c_input(0);
         input.absent = false;
         run_inner::<SimplexWotsCLow>(input, Plant::SilenceFinalizations { validator: 2 }, false);
@@ -1768,7 +1934,149 @@ mod tests {
     /// voting, fewer than a quorum, so the run ends as `slots_exhausted`.
     #[test]
     fn an_exhausted_validator_in_a_bare_quorum_ends_exhausted() {
+        let _plans = PinnedPlans::defaults();
         let (report, _) = run_inner::<SimplexWotsCLow>(wots_c_input(0), Plant::None, false);
         assert!(report.slots_exhausted, "{report:?}");
+    }
+
+    /// A persistent cut of the resolver channel of every validator: the cluster still
+    /// finalizes, and the run checks safety only.
+    fn persistent_resolver_cut() -> Plans {
+        use commonware_consensus_fuzz_core::channel_cut::{
+            ChannelCutMode, ChannelCutPlan, ChannelMask,
+        };
+        let cut = ChannelCutPlan {
+            mode: ChannelCutMode::Persistent,
+            channels: ChannelMask::RESOLVER,
+            direction: channel_cut::Direction::Bidirectional,
+            scope: channel_cut::Scope::All,
+            peer_select: 0,
+        };
+        (
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            cut,
+        )
+    }
+
+    /// A blackout under a persistent channel cut asserts no liveness
+    /// ([`liveness_safe`]) and passes its end checks.
+    #[test]
+    fn a_safety_only_blackout_passes_its_end_checks() {
+        let _plans = PinnedPlans::new(persistent_resolver_cut());
+        let input = wots_c_input(0);
+        assert!(!liveness_safe(&base_input(input.raw_bytes.clone())));
+        run_observed(input, Plant::None);
+    }
+
+    /// The slot check of a WOTS+C blackout under a persistent channel cut catches a slot
+    /// that an amnesiac restart reuses.
+    #[test]
+    #[should_panic(expected = "ONE-TIME-SLOT violated")]
+    fn a_safety_only_wots_c_blackout_checks_its_slots() {
+        let _plans = PinnedPlans::new(persistent_resolver_cut());
+        run_wots_c_observed(wots_c_input(0b001), Plant::AmnesiacRestart { validator: 1 });
+    }
+
+    /// The plans stream of a run draws every mode and cuts no block relay: over raw bytes
+    /// that step through every byte value, the batch draws changed knobs, a congestion,
+    /// heterogeneous settings and a channel cut, each temporary or liveness-safe on some
+    /// runs, which keep their liveness check, and aggressive or persistent on others,
+    /// which check safety only.
+    #[test]
+    fn blackout_plans_draw_every_mode_on_the_p2p_channels() {
+        let mut checked = [false; 4];
+        let mut safety_only = [false; 4];
+        for seed in 0..=u8::MAX {
+            let raw: Vec<u8> = (0..32u8)
+                .map(|offset| seed.wrapping_mul(31).wrapping_add(offset.wrapping_mul(7)))
+                .collect();
+            let base = base_input(raw);
+            assert!(!base.channel_cut.cuts_block_relay(), "{base:?}");
+            let safe = liveness_safe(&base);
+            let drawn = [
+                !base.knobs.is_default(),
+                base.congestion.has_bandwidth_fault(),
+                !base.hetero.is_homogeneous(),
+                base.channel_cut.is_active(),
+            ];
+            let outlasting = [
+                !base.knobs.is_liveness_safe(),
+                base.congestion.is_persistent(),
+                !base.hetero.is_liveness_safe(),
+                base.channel_cut.is_persistent(),
+            ];
+            for plan in 0..4 {
+                if drawn[plan] && !outlasting[plan] && safe {
+                    checked[plan] = true;
+                }
+                if outlasting[plan] {
+                    assert!(!safe, "{base:?}");
+                    safety_only[plan] = true;
+                }
+            }
+        }
+        assert_eq!(checked, [true; 4]);
+        assert_eq!(safety_only, [true; 4]);
+    }
+
+    /// A blackout under liveness-safe engine and network plans (changed knobs,
+    /// heterogeneous timers and lookaheads, a congestion and a channel cut, both lifted at
+    /// `T`) asserts liveness ([`liveness_safe`]), passes its checks and repeats its report
+    /// and observations.
+    #[test]
+    fn a_blackout_under_engine_and_network_plans_recovers_and_repeats() {
+        use commonware_consensus_fuzz_core::{
+            channel_cut::{ChannelCutMode, ChannelCutPlan, ChannelMask},
+            congestion::{CongestionMode, CongestionPlan},
+            hetero::{HeteroMode, HeteroPlan, LOOKAHEAD, Pattern, TIMERS},
+            knobs::{KnobPlan, KnobsExt},
+        };
+        let knobs = KnobsExt {
+            raw: [0x3a, 0x11, 0x22, 0x33],
+        }
+        .resolve();
+        assert!(!knobs.is_default() && knobs.is_liveness_safe());
+        let congestion = CongestionPlan {
+            mode: CongestionMode::Temporary,
+            scope: congestion::Scope::All,
+            direction: congestion::Direction::Both,
+            bandwidth: 4_096,
+            backlog: std::num::NonZeroUsize::new(4),
+            peer_select: 0,
+            burst: false,
+        };
+        let cut = ChannelCutPlan {
+            mode: ChannelCutMode::Temporary,
+            channels: ChannelMask::PENDING,
+            direction: channel_cut::Direction::Bidirectional,
+            scope: channel_cut::Scope::All,
+            peer_select: 0,
+        };
+        let hetero = HeteroPlan::new(
+            HeteroMode::LivenessSafe,
+            TIMERS | LOOKAHEAD,
+            Pattern::Outlier,
+            0,
+        );
+        for plans in [
+            (
+                knobs,
+                CongestionPlan::default(),
+                hetero,
+                ChannelCutPlan::default(),
+            ),
+            (KnobPlan::default(), congestion, HeteroPlan::default(), cut),
+        ] {
+            let _plans = PinnedPlans::new(plans);
+            let input = wots_c_input(0);
+            assert!(
+                liveness_safe(&base_input(input.raw_bytes.clone())),
+                "{plans:?}"
+            );
+            let run = || run_observed(input.clone(), Plant::None);
+            assert_eq!(run(), run(), "{plans:?}");
+        }
     }
 }

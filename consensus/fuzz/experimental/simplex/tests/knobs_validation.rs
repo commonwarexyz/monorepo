@@ -20,6 +20,7 @@
 
 #![cfg(feature = "mocks")]
 
+use arbitrary::{Arbitrary as _, Unstructured};
 use commonware_consensus::{
     Handoff,
     simplex::ForwardPolicy,
@@ -40,7 +41,8 @@ use commonware_consensus_fuzz_core::{
     utils::{Partition, SetPartition},
 };
 use commonware_consensus_fuzz_simplex::{
-    CodeCoverage, FuzzInput, SimplexCertificateMock, Standard, fuzz, seed_gen,
+    CodeCoverage, FuzzInput, SimplexCertificateMock, Standard, floor::FloorFuzzInput, fuzz,
+    seed_gen,
 };
 use commonware_utils::NZU32;
 use std::{
@@ -890,23 +892,35 @@ const BAD_PIN: &str = "leadr_timeout=250ms";
 /// override.
 const REJECTING: &str = "rejecting";
 
-/// The targets whose input carries the knob extension: their decoders pin
+/// The targets whose input carries the knob extension, in its tuple or in the
+/// tagged plans stream of the floor and blackout runners: their decoders pin
 /// the override on the plan they draw.
-const KNOB_TARGETS: [&str; 14] = [
+const KNOB_TARGETS: [&str; 25] = [
     "exp_simplex_bls12381_vrf_audit",
     "exp_simplex_bls12381_vrf_chaos",
+    "exp_simplex_bls12381_vrf_twins_mutator",
     "exp_simplex_cert_mock",
+    "exp_simplex_cert_mock_attributable_audit",
     "exp_simplex_cert_mock_attributable_n7_audit",
+    "exp_simplex_cert_mock_audit",
+    "exp_simplex_cert_mock_blackout",
     "exp_simplex_cert_mock_byzantine_first_leader",
     "exp_simplex_cert_mock_chaos",
     "exp_simplex_cert_mock_chaos_hosts",
     "exp_simplex_cert_mock_clog",
     "exp_simplex_cert_mock_compound",
     "exp_simplex_cert_mock_faulty_net",
+    "exp_simplex_cert_mock_floor_audit",
     "exp_simplex_cert_mock_hb",
     "exp_simplex_cert_mock_hb_state_cov",
+    "exp_simplex_cert_mock_shuffled_twins_mutator",
     "exp_simplex_cert_mock_slow",
     "exp_simplex_cert_mock_state_cov",
+    "exp_simplex_cert_mock_twins_mutator",
+    "exp_simplex_cert_mock_twins_mutator_audit",
+    "exp_simplex_cert_mock_twins_mutator_hb",
+    "exp_simplex_cert_mock_twins_mutator_state_cov",
+    "exp_simplex_wots_c_blackout",
 ];
 
 /// The entry of the classification child, a no-op outside it: the empty
@@ -936,13 +950,19 @@ fn a_child_process_starts_every_target_under_the_override() {
 /// The stdout of the classification child started with [`CHILD_ENV`] set
 /// to `child` under the override `text`, which must exit successfully.
 fn classify(child: &str, text: &str) -> String {
+    child_stdout(
+        "a_child_process_starts_every_target_under_the_override",
+        child,
+        text,
+    )
+}
+
+/// The stdout of the child process that runs only `test`, started with
+/// [`CHILD_ENV`] set to `child` under the override `text`, which must exit
+/// successfully.
+fn child_stdout(test: &str, child: &str, text: &str) -> String {
     let output = Command::new(std::env::current_exe().expect("the test binary"))
-        .args([
-            "--exact",
-            "a_child_process_starts_every_target_under_the_override",
-            "--nocapture",
-            "--test-threads=1",
-        ])
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
         .env(CHILD_ENV, child)
         .env(KNOB_OVERRIDE_ENV, text)
         .output()
@@ -1003,6 +1023,78 @@ fn every_target_applies_or_rejects_the_override() {
         assert!(
             seed_gen::TARGETS.iter().any(|target| target.name == name),
             "{name} is not a target"
+        );
+    }
+}
+
+/// The [`CHILD_ENV`] value of the floor decode child.
+const FLOOR_DECODE: &str = "floor-decode";
+
+/// The entry of the floor decode child, a no-op outside it: decodes a late
+/// joiner (the empty input: the mode falls back to its first arm) and a
+/// cluster bootstrap (first byte 0xff) under the override, each printing
+/// `decode <name> <mode> <knob vector>` or `decode <name> <first line of its
+/// panic>`. No run starts.
+#[test]
+fn a_child_process_decodes_floor_inputs_under_the_override() {
+    if std::env::var(CHILD_ENV).ok().as_deref() != Some(FLOOR_DECODE) {
+        return;
+    }
+    panic::set_hook(Box::new(|_| {}));
+    for (name, raw) in [("late_joiner", &[][..]), ("bootstrap", &[0xff][..])] {
+        let outcome =
+            panic::catch_unwind(|| FloorFuzzInput::arbitrary(&mut Unstructured::new(raw)));
+        let line = match outcome {
+            Ok(Ok(input)) => format!("{:?} {}", input.mode, input.base.knobs),
+            Ok(Err(error)) => format!("error {error}"),
+            Err(payload) => panic_text(payload).lines().next().unwrap_or("").to_owned(),
+        };
+        println!("decode {name} {line}");
+    }
+}
+
+/// Under an override that pins an aggressive or an unlisted value, a floor
+/// late joiner, which draws its engine knobs in the liveness lane, fails as
+/// it decodes, naming the variable, while a cluster bootstrap takes the
+/// pinned plan; under a liveness-safe pin both take it. Decoding only: no
+/// run starts.
+#[test]
+fn a_floor_late_joiner_refuses_an_override_that_is_not_liveness_safe() {
+    let refusal = format!(
+        "{KNOB_OVERRIDE_ENV} pins a value that is not liveness-safe on a floor late joiner"
+    );
+    for (text, refused) in [
+        ("leader_timeout=20ms", true),
+        ("leader_timeout=10ms", true),
+        ("leader_timeout=2000ms", false),
+    ] {
+        let stdout = child_stdout(
+            "a_child_process_decodes_floor_inputs_under_the_override",
+            FLOOR_DECODE,
+            text,
+        );
+        let decoded = |name: &str| {
+            let prefix = format!("decode {name} ");
+            stdout
+                .lines()
+                .find_map(|line| line.split_once(&prefix).map(|(_, outcome)| outcome))
+                .unwrap_or_else(|| panic!("{name} printed nothing: {stdout}"))
+        };
+        let joiner = decoded("late_joiner");
+        if refused {
+            assert!(joiner.starts_with(&refusal), "{text}: {joiner}");
+        } else {
+            assert!(
+                joiner.starts_with("LateJoiner ")
+                    && joiner.contains("knobs=liveness_safe[")
+                    && joiner.contains(text),
+                "{text}: {joiner}"
+            );
+        }
+        let bootstrap = decoded("bootstrap");
+        assert!(
+            bootstrap.starts_with("ClusterBootstrap ") && bootstrap.contains(text),
+            "{text}: {bootstrap}"
         );
     }
 }
