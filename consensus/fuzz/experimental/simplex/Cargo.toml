@@ -436,6 +436,14 @@ bench = false
 required-features = ["base"]
 
 [[bin]]
+name = "exp_simplex_ed25519_release_restart"
+path = "fuzz_targets/exp_simplex_ed25519_release_restart.rs"
+test = false
+doc = false
+bench = false
+required-features = ["base"]
+
+[[bin]]
 name = "exp_simplex_secp256r1_proposal_switch"
 path = "fuzz_targets/exp_simplex_secp256r1_proposal_switch.rs"
 test = false

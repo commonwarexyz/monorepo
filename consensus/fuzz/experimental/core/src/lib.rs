@@ -19,6 +19,7 @@ pub mod gray_failure;
 pub mod hetero;
 pub mod hosts;
 pub mod ingress;
+pub mod journal_content;
 pub mod knobs;
 pub mod late_timers;
 #[cfg(feature = "minifuzz")]
@@ -35,6 +36,7 @@ pub mod single_node_tear;
 pub mod sizes;
 pub mod slow;
 pub mod state_bounds;
+pub mod storage_fixture;
 pub mod storage_io;
 pub mod storage_latency;
 #[cfg(any(feature = "mocks", test))]
@@ -1073,7 +1075,7 @@ pub async fn setup_baseline_network<P: simplex::Simplex>(
 }
 
 /// Starts the simulated network of `participants`.
-pub(crate) async fn start_network<P: simplex::Simplex>(
+pub async fn start_network<P: simplex::Simplex>(
     context: &deterministic::Context,
     participants: &[PublicKeyOf<P>],
 ) -> Oracle<PublicKeyOf<P>, deterministic::Context> {
@@ -1979,6 +1981,42 @@ pub struct JournaledVotes<D = Sha256Digest> {
     pub max_finalized: Option<View>,
 }
 
+impl<D: Digest> JournaledVotes<D> {
+    /// Adds one replayed artifact of the journal.
+    fn record<S: CertificateScheme>(&mut self, artifact: Artifact<S, D>) {
+        let view = artifact.view();
+        self.floor = Some(self.floor.map_or(view, |floor| floor.min(view)));
+        match artifact {
+            Artifact::Notarize(vote) => {
+                self.notarizes.insert((view, vote.proposal.payload));
+            }
+            Artifact::Nullify(_) => {
+                self.nullifies.insert(view);
+            }
+            Artifact::Finalize(vote) => {
+                self.finalizes.insert((view, vote.proposal.payload));
+            }
+            Artifact::Notarization(certificate) => {
+                self.notarizations
+                    .insert((view, certificate.proposal.payload));
+            }
+            Artifact::Nullification(_) => {
+                self.nullifications.insert(view);
+            }
+            Artifact::Finalization(certificate) => {
+                self.finalizations
+                    .insert((view, certificate.proposal.payload));
+                self.max_finalized = Some(self.max_finalized.map_or(view, |max| max.max(view)));
+            }
+            Artifact::Certification(_, success) => {
+                if success {
+                    self.certifications.insert(view);
+                }
+            }
+        }
+    }
+}
+
 impl<D> Default for JournaledVotes<D> {
     fn default() -> Self {
         Self {
@@ -2044,41 +2082,30 @@ where
     let mut votes = JournaledVotes::default();
     while let Some(item) = replay.next().await {
         let (_, _, _, artifact) = item.expect("unable to replay the voter journal");
-        let view = artifact.view();
-        votes.floor = Some(votes.floor.map_or(view, |floor| floor.min(view)));
-        match artifact {
-            Artifact::Notarize(vote) => {
-                votes.notarizes.insert((view, vote.proposal.payload));
-            }
-            Artifact::Nullify(_) => {
-                votes.nullifies.insert(view);
-            }
-            Artifact::Finalize(vote) => {
-                votes.finalizes.insert((view, vote.proposal.payload));
-            }
-            Artifact::Notarization(certificate) => {
-                votes
-                    .notarizations
-                    .insert((view, certificate.proposal.payload));
-            }
-            Artifact::Nullification(_) => {
-                votes.nullifications.insert(view);
-            }
-            Artifact::Finalization(certificate) => {
-                votes
-                    .finalizations
-                    .insert((view, certificate.proposal.payload));
-                votes.max_finalized = Some(votes.max_finalized.map_or(view, |max| max.max(view)));
-            }
-            Artifact::Certification(_, success) => {
-                if success {
-                    votes.certifications.insert(view);
-                }
-            }
-        }
+        votes.record(artifact);
     }
     drop(replay);
     votes
+}
+
+/// [`journaled_votes`], returning the error that stopped the open or the
+/// replay instead of panicking on it.
+///
+/// # Panics
+///
+/// Panics when a blob of the journal is still open after
+/// [`JOURNAL_RELEASE_PASSES`] executor passes.
+pub async fn read_journaled_votes<P: simplex::Simplex>(
+    context: deterministic::Context,
+    scheme: &P::Scheme,
+    partition: &str,
+    read: u64,
+) -> Result<JournaledVotes, JournalError> {
+    journal_content::try_journaled_artifacts::<P::Scheme, Sha256Digest>(
+        context, scheme, partition, read,
+    )
+    .await
+    .map(JournaledVotes::of)
 }
 
 /// One record of a voter journal: its section, its offset in the section and

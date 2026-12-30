@@ -176,6 +176,8 @@ pub(crate) mod observe;
 #[cfg(feature = "stateful-probe")]
 mod probe;
 pub(crate) mod reach;
+#[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+pub mod release;
 #[cfg(any(
     feature = "stateful-cert-mock-restarts",
     feature = "stateful-cert-mock-restarts-db"

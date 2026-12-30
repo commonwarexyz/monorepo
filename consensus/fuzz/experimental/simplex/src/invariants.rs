@@ -1779,6 +1779,21 @@ pub fn check_reported_votes_durable<E, S, L>(
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
+    check_reported_durable(me, &reported_artifacts(me, reporter), journaled);
+}
+
+/// The own votes of `me` (notarize, nullify, finalize), every notarization,
+/// nullification and finalization certificate, and every successful
+/// certification that `reporter` holds.
+pub fn reported_artifacts<E, S, L>(
+    me: &S::Name,
+    reporter: &Reporter<E, S, L, Sha256Digest>,
+) -> ReportedArtifacts<Sha256Digest>
+where
+    E: CryptoRng,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
     let mut reported = ReportedArtifacts::default();
     for (view, payloads) in reporter.notarizes.lock().iter() {
         for (payload, signers) in payloads {
@@ -1815,7 +1830,7 @@ pub fn check_reported_votes_durable<E, S, L>(
             .finalizations
             .insert((*view, certificate.proposal.payload));
     }
-    check_reported_durable(me, &reported, journaled);
+    reported
 }
 
 pub fn check_no_invalid_reports_if_no_faults<E, S, L>(

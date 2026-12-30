@@ -29,7 +29,7 @@ use crate::{
         adversary::AdversaryRole,
         schedule::{PAYLOAD_OFFSET, SCHEDULE_LEN, SCHEDULE_STEPS, Schedule, encode_role},
     },
-    mallory_observe_input, proposal_switch, reach_audit, rollback, storage_copy,
+    mallory_observe_input, proposal_switch, reach_audit, release, rollback, storage_copy,
     twin_config::{self, ConfigPlan, TwinConfigInput},
 };
 use commonware_consensus_fuzz_core::{
@@ -948,6 +948,32 @@ fn evidence_summary(data: &[u8]) -> Option<SeedSummary> {
     )
 }
 
+fn release_summary(data: &[u8]) -> Option<SeedSummary> {
+    let input: release::FuzzInput = decoded(data).ok()?;
+    let mut axes = Vec::new();
+    match &input.network {
+        None => axes.push("release_baseline"),
+        Some(faults) => {
+            axes.push("release_faulted");
+            axes.push(if faults.partition == 0 {
+                "release_partition_connected"
+            } else {
+                "release_partition_split"
+            });
+            axes.push(if faults.success_percent == 100 {
+                "release_links_lossless"
+            } else {
+                "release_links_lossy"
+            });
+        }
+    }
+    Some(SeedSummary::new(
+        format!("{:?}", input.network),
+        input.raw_bytes.clone(),
+        axes,
+    ))
+}
+
 /// The extra steps of a proposal-switch seed.
 const PROPOSAL_SWITCH_EXTRA: RangeInclusive<usize> = 5..=20;
 
@@ -1463,6 +1489,15 @@ const EVIDENCE_AXES: &[&str] = &[
     "evidence_term_5",
 ];
 
+const RELEASE_AXES: &[&str] = &[
+    "release_baseline",
+    "release_faulted",
+    "release_partition_connected",
+    "release_partition_split",
+    "release_links_lossless",
+    "release_links_lossy",
+];
+
 const PROPOSAL_SWITCH_AXES: &[&str] = &[
     "proposal_switch_op_Canonical",
     "proposal_switch_op_LeaderNotarize",
@@ -1538,7 +1573,7 @@ fn run<'a, T: arbitrary::Arbitrary<'a>>(data: &'a [u8], entry: impl FnOnce(T)) {
 }
 
 /// Every Simplex fuzz target.
-pub const TARGETS: [SeedTarget; 46] = [
+pub const TARGETS: [SeedTarget; 47] = [
     constructed(
         "exp_simplex_bls12381_vrf_audit",
         "VrfAudit",
@@ -2245,6 +2280,23 @@ pub const TARGETS: [SeedTarget; 46] = [
         },
         |data| found(evidence_summary(data)),
         |data| run(data, evidence::fuzz),
+    ),
+    guided(
+        "exp_simplex_ed25519_release_restart",
+        "ReleaseRestart",
+        MAX_SEED_BYTES,
+        RELEASE_AXES,
+        |count| {
+            select(
+                "exp_simplex_ed25519_release_restart",
+                count,
+                GUIDED_LENGTHS,
+                RELEASE_AXES,
+                release_summary,
+            )
+        },
+        |data| found(release_summary(data)),
+        |data| run(data, release::fuzz),
     ),
     guided(
         "exp_simplex_secp256r1_proposal_switch",

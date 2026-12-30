@@ -461,7 +461,7 @@ Let `P = PREFIX_LEN` (the compile-time sum of a target's extension lengths) and 
 
 ## 5. Target Catalog
 
-Every file in `consensus/fuzz/experimental/simplex/fuzz_targets/` is listed: 46 targets. 38 are framed targets, which read the format; 8 have their own decoders.
+Every file in `consensus/fuzz/experimental/simplex/fuzz_targets/` is listed: 47 targets. 38 are framed targets, which read the format; 9 have their own decoders.
 
 | Decoder | Target file(s) (count) | Extension tuple (`P`) | `degraded_victim` | `sizes::arm` | Fault wrapper |
 |---|---|---|---|---|---|
@@ -486,6 +486,7 @@ Every file in `consensus/fuzz/experimental/simplex/fuzz_targets/` is listed: 46 
 | **Own** | `exp_simplex_cert_mock_floor_audit` (`FloorFuzzInput`, 1) | Own decoder (builds `FuzzInput` directly; the knobs, congestion, hetero and channel cut from a tagged stream, Section 6.1) | Default `n - 1` | **`sizes_enable = true` set explicitly** in the floor decoder | Unwrapped |
 | **Own** | `exp_simplex_cert_mock_rollback` (`RollbackInput`), `exp_simplex_cert_mock_gray_failure` (`GrayFailureInput`) (2) | Own decoders (they build `FuzzInput` from `&[]`) | Default `n - 1` | **`sizes_enable = true` set explicitly** in `rollback::decode` and `gray::decode` | Own plans |
 | **Own** | `exp_simplex_cert_mock_blackout`, `exp_simplex_wots_c_blackout`, `exp_simplex_ed25519_equivocation_evidence` (cap 40), `exp_simplex_cert_mock_flood` (cap 60), `exp_simplex_secp256r1_proposal_switch` (5) | Own decoders (the two blackout targets draw the knobs, congestion, hetero and channel cut from a tagged stream, Section 6.1) | Default `n - 1` | Ungated (armed where the runner arms sizes) | Unwrapped / own plans |
+| **Own** | `exp_simplex_ed25519_release_restart` (`release::FuzzInput`, 1) | Own decoder (it builds no shared framed `FuzzInput`; it decodes the network faults until GST and the runtime tape) | Unused (four honest validators) | Unarmed | Unwrapped |
 | **Framed** | **Marshal** (`MarshalDisrupterInput`, `MarshalTwinsInput`, `MarshalMultiEpochInput`, Ring, scenarios) | Marshal extensions (`marshal-framing.md`) | `3 - bits % correct` | Own | Marshal plan slot (`MarshalClogExt`, `MarshalSlowExt`, `MarshalCrashExt`, `MarshalCompoundExt`) |
 | **Own** | **Glue** (`Stateful`) | Own decoders | N/A | Own | Generic `Clogged` / `Slowed` / `FaultEnvelope` (`PLAN_TAIL_BYTES`) |
 | **Own** | Non-experimental `consensus/fuzz` | Own decoders | N/A | Own | Own |
