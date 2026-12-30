@@ -165,7 +165,17 @@ where
                 context.child(VAL_LABELS[idx]),
                 page_cache,
                 val_net,
-                OrchestratorConfig::default(),
+                if schedule.is_empty() {
+                    OrchestratorConfig::default()
+                } else {
+                    OrchestratorConfig {
+                        rotate_epoch_leader: false,
+                        leader_timeout: Duration::from_secs(4),
+                        certification_timeout: Duration::from_secs(5),
+                        optimistic_views: 3,
+                        ..Default::default()
+                    }
+                },
             )
             .await
             .expect("validator start");
@@ -183,6 +193,9 @@ where
                 while let Ok(ev) = rx.try_recv() {
                     if let OutboxEvent::Block(b) = ev {
                         assert!(tracked.load(Ordering::SeqCst) > b.epoch);
+                        if !schedule.is_empty() {
+                            assert_eq!(&b.leader[..], participants.get(1).unwrap().as_ref());
+                        }
                         let next = (b.number() + 1) / epoch_length;
                         let expected = if (b.number() + 1).is_multiple_of(epoch_length) {
                             schedule.get(next as usize).copied()

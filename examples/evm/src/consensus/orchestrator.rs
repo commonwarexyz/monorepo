@@ -677,6 +677,12 @@ where
     let readers_slot = Arc::new(Mutex::new(None));
     let readers_slot_driver = Arc::clone(&readers_slot);
 
+    // View skips and stable-leader stalls must both wait past certification.
+    let recovery_timeout = Duration::from_secs(5).max(
+        orchestrator
+            .certification_timeout
+            .saturating_add(orchestrator.timeout_retry),
+    );
     let term = u32::try_from(config.term_length.max(1)).unwrap_or(1);
     let scheme_builder = scheme_builder.clone();
     let blocker = network.blocker;
@@ -773,7 +779,7 @@ where
                 if term > 1 {
                     RoundRobin::<Blake3>::default().with_term(
                         TermLength::new(std::num::NonZeroU32::new(term).unwrap_or(NZU32!(1))),
-                        NZDuration!(Duration::from_secs(5)),
+                        NZDuration!(recovery_timeout),
                         ViewDelta::new(orchestrator.optimistic_views),
                     )
                 } else {
@@ -824,7 +830,7 @@ where
                     timeout_retry: NZDuration!(orchestrator.timeout_retry),
                     view_retention: ViewDelta::new(orchestrator.view_retention),
                     skip: SkipPolicy::Enabled {
-                        timeout: Duration::from_secs(5),
+                        timeout: recovery_timeout,
                         budget: simplex::SkipBudget::Participants,
                     },
                     fetch_timeout: NZDuration!(orchestrator.fetch_timeout),
