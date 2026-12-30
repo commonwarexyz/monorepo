@@ -380,7 +380,18 @@ jobs:
     - name: Check conformance fixtures
       run: just check-conformance-fixtures
     - name: Build and archive conformance tests
-      run: cargo nextest archive --features arbitrary --archive-file "$RUNNER_TEMP/conformance.tar.zst"
+      # The excluded fuzz crates hold no conformance tests, so they are left out of the archive
+      # that every partition downloads.
+      run: >-
+        cargo nextest archive --workspace --features arbitrary
+        --exclude commonware-actor-fuzz
+        --exclude commonware-consensus-fuzz-core
+        --exclude commonware-consensus-fuzz-marshal
+        --exclude commonware-consensus-fuzz-simplex
+        --exclude commonware-consensus-fuzz-structures
+        --exclude commonware-glue-fuzz
+        --exclude commonware-resolver-fuzz
+        --archive-file "$RUNNER_TEMP/conformance.tar.zst"
     - name: Upload conformance tests
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
