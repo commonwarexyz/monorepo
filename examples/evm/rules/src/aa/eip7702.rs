@@ -1,12 +1,7 @@
-//! Custom EIP-7702 (`0x04`) execution handler with full-predicate post-quantum freeze veto.
-//!
-//! Standard EIP-7702 allows any secp256k1 signature to attach arbitrary delegation code
-//! (`0xef0100 || target`) to an EOA. Once an account calls `IAccountManager.freezeClassical()`,
-//! this handler deterministically skips/vetoes any EIP-7702 authorization whose recovered
-//! `authority` has `legacy_ecdsa_disabled == true`, closing the quantum delegation vector
-//! completely while preserving standard EIP-7702 semantics for pre-Q EOAs.
+//! EIP-7702 accepts a delegation only while the recovered authority
+//! has enough weight to sign alone and its key has no expiration.
 
-use crate::{CwEvmTypes, aa::storage::read_account_meta, evm::CwHooks};
+use crate::{CwEvmTypes, aa::storage::can_delegate, evm::CwHooks};
 use alloy_primitives::{Address, U256};
 use evm2::{
     env::TxEnvExt,
@@ -43,7 +38,7 @@ pub struct PreparedEip7702 {
 }
 
 /// Validates and prepares an EIP-7702 (`0x04`) transaction using [`CwHooks`].
-pub fn prepare_eip7702_with_freeze_veto(
+pub fn prepare_eip7702(
     req: &mut TxRequest<'_, '_, CwEvmTypes, LazyTxEip7702>,
 ) -> HandlerResult<PreparedEip7702> {
     let caller = req.tx.signer();
@@ -120,9 +115,8 @@ pub fn prepare_eip7702_with_freeze_veto(
     })
 }
 
-/// Executes a prepared EIP-7702 (`0x04`) transaction with post-quantum freeze veto on every
-/// authorization tuple in `authorization_list`.
-pub fn execute_eip7702_with_freeze_veto(
+/// Checks each authorization against the account that would delegate.
+pub fn execute_eip7702(
     req: TxRequest<'_, '_, CwEvmTypes, LazyTxEip7702>,
     prepared: PreparedEip7702,
 ) -> HandlerResult<TxResult<CwEvmTypes>> {
@@ -164,10 +158,7 @@ pub fn execute_eip7702_with_freeze_veto(
                 charges.rejected();
                 continue;
             };
-            // PQ freeze & multisig veto: skip delegation cleanly if authority froze classical
-            // ECDSA or enabled a multi-key threshold (`threshold > 1`)!
-            let auth_meta = read_account_meta(req.host, authority)?;
-            if auth_meta.frozen || auth_meta.threshold > 1 {
+            if !can_delegate(req.host, authority)? {
                 charges.rejected();
                 continue;
             }
@@ -188,10 +179,7 @@ pub fn execute_eip7702_with_freeze_veto(
                 refunds.rejected();
                 continue;
             };
-            // PQ freeze & multisig veto: skip delegation cleanly if authority froze classical
-            // ECDSA or enabled a multi-key threshold (`threshold > 1`)!
-            let auth_meta = read_account_meta(req.host, authority)?;
-            if auth_meta.frozen || auth_meta.threshold > 1 {
+            if !can_delegate(req.host, authority)? {
                 refunds.rejected();
                 continue;
             }

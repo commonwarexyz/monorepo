@@ -11,10 +11,10 @@ use crate::{
         },
         probe::{self, ProbeSignatures},
         storage::{
-            AccountMeta, KeySlotMeta, load_key_blob, read_account_meta, read_key_escrow,
-            read_key_id, read_key_meta, read_key_selectors, read_key_target, read_nonce_2d,
-            selector_allowed, stage_key_blob, write_account_meta, write_active_key_id,
-            write_key_escrow, write_key_id, write_key_meta, write_nonce_2d,
+            AccountMeta, KeySlotMeta, ethereum_signer, install_key, load_key_blob,
+            read_account_meta, read_key_escrow, read_key_id, read_key_meta, read_key_selectors,
+            read_key_target, read_nonce_2d, selector_allowed, stage_key_blob, write_account_meta,
+            write_key_escrow, write_nonce_2d,
         },
         wots,
     },
@@ -53,9 +53,9 @@ pub const MAX_BOOTSTRAP_KEYS: usize = 16;
 /// Strongly-typed AA transaction execution errors (downcastable from [`HandlerError::External`]).
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum AaError {
-    /// Classical ECDSA is disabled (account is PQ-frozen or requires `threshold > 1`).
-    #[error("classical ECDSA disabled: account is PQ-frozen or requires multisig threshold > 1")]
-    ClassicalFrozen,
+    /// The recovered Ethereum key cannot authorize the transaction alone.
+    #[error("Ethereum signer lacks full access or sufficient weight")]
+    EthereumSignerUnauthorized,
     /// Required `CodeQmdb` key blob was not found.
     #[error("AA key blob not found in CodeQmdb: {0}")]
     KeyBlobNotFound(B256),
@@ -78,8 +78,7 @@ pub enum AaAuthMode {
     /// Registered `IAccountManager (0x201)` key slot(s): single key, M-of-N multisig, or
     /// `FunctionCall` session key.
     Registered = 0x00,
-    /// Implicit classical secp256k1 key (standard Ethereum EOA key; rejected once frozen
-    /// or once `threshold > 1`).
+    /// The secp256k1 key whose recovered address matches the sender.
     ImplicitSecp256k1 = 0x01,
     /// Counterfactual PQ-from-Block-0 atomic account activation + first execution.
     BootstrapPq = 0x02,
@@ -103,7 +102,7 @@ impl AaAuthMode {
 /// One co-signer witness attached to [`TxAaNative`].
 #[derive(Clone, Debug, PartialEq, Eq, RlpEncodable, RlpDecodable)]
 pub struct AaSignerWitness {
-    /// Key slot ID (`0` for `ImplicitSecp256k1`, `1..=65535` for registered or bootstrap slot).
+    /// Registered slot, one-based bootstrap slot, or zero for implicit recovery.
     pub key_slot: u16,
     /// Raw signature bytes formatted according to the slot's [`KeyType`].
     pub signature: Bytes,
@@ -360,14 +359,18 @@ impl Typed2718 for TxAaNative {
 
 impl TxAaNative {
     /// Pool queues for WOTS+C are disjoint from account and session nonces.
-    /// The upper half identifies the slot and the lower half its payment lane.
+    ///
+    /// ```text
+    /// account or session     0 .. 65535
+    /// payment                1 | unused | slot | lane
+    ///                        1      7       16     8  bits
+    /// ```
     pub fn pool_lane(&self) -> u32 {
-        let slot = if self.is_wots_payment() {
-            self.signers.first().map_or(0, |w| u32::from(w.key_slot))
-        } else {
-            0
-        };
-        (slot << 16) | u32::from(self.nonce_key)
+        if !self.is_wots_payment() {
+            return u32::from(self.nonce_key);
+        }
+        let slot = self.signers.first().map_or(0, |w| u32::from(w.key_slot));
+        (1 << 31) | (slot << 8) | u32::from(self.nonce_key)
     }
 
     /// Whether the transaction uses an independent WOTS+C nonce.
@@ -500,9 +503,6 @@ impl TxAaNative {
                 if !self.bootstrap_spec.is_empty() {
                     return Err("bootstrap_spec must be empty for Registered mode".into());
                 }
-                if self.signers.iter().any(|w| w.key_slot == 0) {
-                    return Err("Registered mode cannot reference virtual slot 0".into());
-                }
                 if self.nonce_key != 0 {
                     if self.signers.len() != 1 || self.signers[0].key_slot != self.nonce_key {
                         return Err(
@@ -532,8 +532,7 @@ impl TxAaNative {
                 };
                 let payment =
                     wots::Witness::parse(&witness.signature).map_err(|e| e.to_string())?;
-                if witness.key_slot == 0
-                    || self.nonce_key != u16::from(payment.lane()) + 1
+                if self.nonce_key != u16::from(payment.lane()) + 1
                     || self.nonce != payment.nonce()
                     || !matches!(self.to, TxKind::Call(_))
                 {
@@ -617,7 +616,7 @@ fn verify_registered(
     Ok(KEY_BLOB_LOAD_GAS + kind.verify_gas())
 }
 
-/// Both the first transaction and a first-use reset activate a frozen account.
+/// The first transaction or reset installs only the keys committed by the address.
 pub(super) fn activate(
     evm: &mut Evm<'_, CwEvmTypes>,
     caller: Address,
@@ -631,19 +630,16 @@ pub(super) fn activate(
         caller,
         AccountMeta {
             aa_enabled: true,
-            frozen: true,
             threshold,
             active_full_count: staged_keys.len() as u16,
             active_full_weight: total,
-            total_pq_weight: total,
+            unrestricted_weight: total,
             next_slot,
-            // Bootstrap keys are non-expiring (`valid_after = 0, valid_until = 0`).
-            permanent_pq_weight: total,
         },
     )?;
     for (idx, (kt, key_id, weight)) in staged_keys.iter().copied().enumerate() {
         let slot = (idx + 1) as u16;
-        write_key_meta(
+        install_key(
             evm,
             caller,
             slot,
@@ -656,9 +652,8 @@ pub(super) fn activate(
                 valid_until: 0,
                 selector_count: 0,
             },
+            key_id,
         )?;
-        write_key_id(evm, caller, slot, key_id)?;
-        write_active_key_id(evm, caller, key_id, true)?;
     }
 
     Ok(())
@@ -785,8 +780,8 @@ pub fn prepare_aa_native(
 
     match mode {
         AaAuthMode::ImplicitSecp256k1 => {
-            if meta.frozen || meta.threshold > 1 {
-                return Err(AaError::ClassicalFrozen.into_handler_err());
+            if ethereum_signer(req.host, caller)?.is_none() {
+                return Err(AaError::EthereumSignerUnauthorized.into_handler_err());
             }
             aa_extra_gas = aa_extra_gas.saturating_add(KeyType::Secp256k1.verify_gas());
             let witness = &tx.signers[0];
@@ -842,9 +837,6 @@ pub fn prepare_aa_native(
                         )
                         .into_handler_err());
                     }
-                    if meta.frozen && !kmeta.key_type.is_post_quantum() {
-                        return Err(AaError::ClassicalFrozen.into_handler_err());
-                    }
                     aa_extra_gas += verify_registered(
                         req.host,
                         tx,
@@ -898,9 +890,6 @@ pub fn prepare_aa_native(
                 if kmeta.role != TxAuthRole::FunctionCall {
                     return Err(AaError::Invalid("slot is not a FunctionCall key".into())
                         .into_handler_err());
-                }
-                if meta.frozen && !kmeta.key_type.is_post_quantum() {
-                    return Err(AaError::ClassicalFrozen.into_handler_err());
                 }
                 let TxKind::Call(target) = tx.to else {
                     return Err(

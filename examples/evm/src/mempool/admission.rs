@@ -23,7 +23,7 @@ use evm2::{
 };
 
 // A speculative read can record a miss and retry. Admission needs a definite
-// answer on the first read, especially for a frozen account or session nonce.
+// answer on the first read, especially for a revoked signer or session nonce.
 struct Snapshot<'a>(&'a PreloadedDb);
 
 impl DatabaseRef for Snapshot<'_> {

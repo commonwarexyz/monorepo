@@ -1,18 +1,4 @@
-//! Adversarial security & audit regression suite for `commonware-evm`.
-//!
-//! Covers every CRITICAL, HIGH, and key MEDIUM finding from our adversarial review:
-//! - C1a/C1b/C1c/C1d: Key-blob consensus determinism across proposer & parallel BAL followers,
-//!   dropped `BootstrapPq` isolation, journaled tstore marker liveness, no `activatePqAccount`.
-//! - C2: Precompile database / BAL-coverage error propagation (Byzantine BAL omission cannot
-//!   bypass frozen `ECRECOVER`).
-//! - C3: Deep dependent `SLOAD` chains (40 and 80 links) finalize without halting block production.
-//! - C4: Multi-epoch Simplex transitions (`blocks_per_epoch = 4` finalizes cleanly across epochs).
-//! - H2: Mempool cryptographic admission (forged `0x7a` cannot squat a victim's nonce).
-//! - H3: Canonical exact-consumption signature & pubkey encodings (no trailing bytes or v=27/28).
-//! - H4: Multisig `threshold > 1` blocks implicit classical key & `ECRECOVER` bypass.
-//! - M6: Expiring PQ keys (`validUntil != 0`) cannot satisfy `freezeClassical()` anti-lockout.
-//! - M8: Domain-separated Merkle root prevents odd-leaf duplication collisions.
-//! - M12: Codec round-trip & determinism conformance for `EvmBlock`, `AccountRecord`, `CodeBytes`.
+//! Adversarial transactions, block replay, mempool admission and validator changes.
 
 // Checking Send for the validator traverses three QMDBs and the simulated network.
 #![recursion_limit = "256"]
@@ -55,7 +41,8 @@ use commonware_evm::{
         StakingPolicy as _, StaticCommitteePolicy, TxAaNative, TxAuthRole,
         VALIDATOR_PRECOMPILE_ADDRESS, ValidatorPeer,
         aa::{
-            eip1271_digest, encode_key_blob, key_blob_id, pop_digest, slot_account_meta,
+            AccountMeta, EIP1271_INVALID, EIP1271_MAGIC, eip1271_digest, encode_key_blob,
+            key_blob_id, pop_digest, slot_account_meta, slot_active_key_id, slot_key_meta,
             tx::{MAX_AA_SIGNERS, MAX_BOOTSTRAP_KEYS},
             verify_signature,
             wots::{self, wallet::Wallet},
@@ -327,6 +314,37 @@ fn precompile_probe_bytecode() -> Vec<u8> {
     ]
 }
 
+fn counted_signatures(signatures: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut encoded = vec![0, 0, signatures.len() as u8];
+    for (slot, signature) in signatures {
+        encoded.extend_from_slice(&slot.to_be_bytes());
+        encoded.extend_from_slice(&(signature.len() as u16).to_be_bytes());
+        encoded.extend_from_slice(signature);
+    }
+    encoded
+}
+
+fn contract_signature(
+    db: &PreloadedDb,
+    relayer: (&SigningKey, Address),
+    owner: Address,
+    hash: B256,
+    signature: Bytes,
+) -> [u8; 4] {
+    let call = IAccountManager::isValidSignatureCall {
+        account: owner,
+        hash,
+        signature,
+    };
+    let mut data = vec![0x02, 0x01];
+    data.extend(call.abi_encode());
+    let raw = eip1559(relayer.0, 0, PRECOMPILE_PROBE, 500_000, data.into());
+    let result = propose(db, 3, &[(raw, relayer.1)], false).unwrap();
+    assert!(result.receipts[0].status);
+    let word = storage_value(&result, PRECOMPILE_PROBE, U256::ZERO).unwrap();
+    word.to_be_bytes::<32>()[..4].try_into().unwrap()
+}
+
 fn ecrecover_probe_bytecode() -> Vec<u8> {
     vec![
         0x36, 0x60, 0x00, 0x60, 0x00, 0x37, 0x60, 0x20, 0x60, 0x80, 0x36, 0x60, 0x00, 0x60, 0x01,
@@ -534,7 +552,7 @@ fn c1c_dropped_bootstrap_tx_must_not_leave_stale_staged_key_blob_on_proposer() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn c2_byzantine_bal_omission_must_not_bypass_frozen_ecrecover() {
+fn omitted_signer_reads_cannot_restore_a_revoked_ethereum_key() {
     let (alice_k, alice) = secp_key(0x11);
     let (bob_k, bob) = secp_key(0x22);
     let alice_pq = FnDsaPrivateKey::<FnDsa512>::from_seed(101);
@@ -544,7 +562,17 @@ fn c2_byzantine_bal_omission_must_not_bypass_frozen_ecrecover() {
     fund(&mut alloc, alice);
     fund(&mut alloc, bob);
     deploy(&mut alloc, ECRECOVER_PROBE, ecrecover_probe_bytecode());
+    deploy(&mut alloc, PRECOMPILE_PROBE, precompile_probe_bytecode());
     let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+
+    // The manager verifies an untagged signature over its account-bound digest.
+    let hash = keccak256(b"order");
+    let digest = eip1271_digest(DEFAULT_CHAIN_ID, alice, hash);
+    let signature = Bytes::copy_from_slice(&sign_secp_digest(&alice_k, digest).as_rsy());
+    let verify = |state: &PreloadedDb| {
+        contract_signature(state, (&bob_k, bob), alice, hash, signature.clone())
+    };
+    assert_eq!(verify(&db), EIP1271_MAGIC.0);
 
     let (_, add_call) =
         add_full_access_key_calldata(alice, KeyType::FnDsa512Draft, &alice_pq_pk, 0, |d| {
@@ -563,12 +591,10 @@ fn c2_byzantine_bal_omission_must_not_bypass_frozen_ecrecover() {
     assert!(b1.receipts[0].status);
     db.apply_diff(&b1.diff);
     let meta_slot = slot_account_meta(alice);
-    let unfrozen_word = *db
-        .storage
-        .get(&(ACCOUNT_MANAGER_ADDRESS, meta_slot))
-        .expect("alice meta after block 1");
+    let before_removal = db.clone();
+    assert_eq!(verify(&before_removal), EIP1271_MAGIC.0);
 
-    // Verify positive path BEFORE freeze: ECRECOVER recovers Alice's address!
+    // Adding a second owner preserves the original Ethereum authority.
     let permit_hash = keccak256(b"ERC2612 permit(alice -> attacker, MAX_UINT)");
     let permit_sig = sign_secp_digest(&alice_k, permit_hash);
     let mut input = [0u8; 128];
@@ -577,7 +603,7 @@ fn c2_byzantine_bal_omission_must_not_bypass_frozen_ecrecover() {
     input[64..96].copy_from_slice(&permit_sig.r().to_be_bytes::<32>());
     input[96..128].copy_from_slice(&permit_sig.s().to_be_bytes::<32>());
     let alice_word = U256::from_be_slice(alice.as_slice());
-    let pre_freeze_ecrec = propose(
+    let before_revocation = propose(
         &db,
         2,
         &[(
@@ -594,25 +620,24 @@ fn c2_byzantine_bal_omission_must_not_bypass_frozen_ecrecover() {
     )
     .unwrap();
     assert_eq!(
-        storage_value(&pre_freeze_ecrec, ECRECOVER_PROBE, U256::ZERO),
+        storage_value(&before_revocation, ECRECOVER_PROBE, U256::ZERO),
         Some(alice_word),
-        "unfrozen Alice MUST recover via ECRECOVER"
+        "the original owner still has full access"
     );
 
-    // Block 2: Alice freezes classical auth with her PQ key.
-    let freeze = aa_registered_tx(
+    // Revoke the original owner with the registered PQ key.
+    let revoke = aa_registered_tx(
         alice,
         1,
         ACCOUNT_MANAGER_ADDRESS,
         200_000,
-        Bytes::from(IAccountManager::freezeClassicalCall {}.abi_encode()),
+        Bytes::from(IAccountManager::revokeKeyCall { slot: 0 }.abi_encode()),
         1,
         |d| Bytes::copy_from_slice(&alice_pq.sign(AA_CRYPTO_NAMESPACE, d.as_slice()).encode()),
     );
-    let b2 = propose(&db, 2, &[(freeze, alice)], false).unwrap();
-    assert!(b2.receipts[0].status, "freezeClassical succeeds");
+    let b2 = propose(&db, 2, &[(revoke, alice)], false).unwrap();
+    assert!(b2.receipts[0].status);
     db.apply_diff(&b2.diff);
-    let frozen_db = db;
 
     let txs = vec![(
         eip1559(
@@ -625,17 +650,16 @@ fn c2_byzantine_bal_omission_must_not_bypass_frozen_ecrecover() {
         bob,
     )];
 
-    // Honest execution: ECRECOVER returns empty for frozen Alice.
-    let honest = propose(&frozen_db, 3, &txs, false).unwrap();
+    // Both ways of checking the removed key must now fail.
+    assert_eq!(verify(&db), EIP1271_INVALID.0);
+    let honest = propose(&db, 3, &txs, false).unwrap();
     assert_ne!(
         storage_value(&honest, ECRECOVER_PROBE, U256::ZERO),
         Some(alice_word)
     );
 
-    // Byzantine proposer computes the block on pretend unfrozen state, then hides Alice's meta slot.
-    let mut pretend_db = frozen_db.clone();
-    pretend_db.insert_storage(ACCOUNT_MANAGER_ADDRESS, meta_slot, unfrozen_word);
-    let evil = propose(&pretend_db, 3, &txs, false).unwrap();
+    // Hide either the metadata or the reverse lookup used by the new state.
+    let evil = propose(&before_removal, 3, &txs, false).unwrap();
     let evil_bal = decode_bal(&evil.bal_bytes).unwrap();
 
     let mut v1 = evil_bal.clone();
@@ -644,6 +668,15 @@ fn c2_byzantine_bal_omission_must_not_bypass_frozen_ecrecover() {
         .find(|a| a.address == ACCOUNT_MANAGER_ADDRESS)
         .expect("0x201 in BAL");
     am.storage_reads.retain(|s| *s != meta_slot);
+    let mut v3 = evil_bal.clone();
+    let id = key_blob_id(&encode_key_blob(KeyType::Secp256k1, alice.as_slice()).unwrap());
+    let index = slot_active_key_id(alice, id);
+    let manager = v3
+        .iter_mut()
+        .find(|a| a.address == ACCOUNT_MANAGER_ADDRESS)
+        .unwrap();
+    assert!(manager.storage_reads.contains(&index));
+    manager.storage_reads.retain(|s| *s != index);
     let mut v2 = evil_bal.clone();
     v2.retain(|a| a.address != ACCOUNT_MANAGER_ADDRESS);
 
@@ -651,11 +684,12 @@ fn c2_byzantine_bal_omission_must_not_bypass_frozen_ecrecover() {
         ("unmodified evil BAL", &evil_bal),
         ("0x201 meta(alice) read removed", &v1),
         ("0x201 entry removed", &v2),
+        ("signer slot lookup removed", &v3),
     ] {
-        let res = follow(&frozen_db, 3, &txs, bal);
+        let res = follow(&db, 3, &txs, bal);
         assert!(
             res.is_err(),
-            "honest follower on FROZEN state MUST reject Byzantine BAL variant '{name}'"
+            "follower accepted a stale signer set with {name}"
         );
     }
 }
@@ -756,83 +790,207 @@ fn h3_signature_encodings_must_be_canonical() {
 }
 
 #[test]
-fn h4_and_m6_multisig_blocks_classical_bypass_and_expiring_pq_cannot_freeze() {
+fn a_quorum_must_survive_expiry_and_cannot_be_bypassed_by_slot_zero() {
     let (alice_k, alice) = secp_key(0x41);
     let k1 = FnDsaPrivateKey::<FnDsa512>::from_seed(10);
     let k1_pk = Bytes::copy_from_slice(&k1.public_key().encode());
     let k2 = FnDsaPrivateKey::<FnDsa512>::from_seed(11);
     let k2_pk = Bytes::copy_from_slice(&k2.public_key().encode());
+    let (relayer_key, relayer) = secp_key(70);
 
     let mut alloc = base_alloc();
     fund(&mut alloc, alice);
+    fund(&mut alloc, relayer);
+    deploy(&mut alloc, PRECOMPILE_PROBE, precompile_probe_bytecode());
     let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
 
-    // Block 1: Add an EXPIRING PQ key (validUntil = 1_800_000_000) and a permanent PQ key.
+    // The second signer has an expiration date.
     let (_, add_expiring) =
         add_full_access_key_calldata(alice, KeyType::FnDsa512Draft, &k1_pk, 1_800_000_000, |d| {
             Bytes::copy_from_slice(&k1.sign(AA_CRYPTO_NAMESPACE, d.as_slice()).encode())
         });
-    let b1 = propose(
-        &db,
-        1,
-        &[(
-            eip1559(&alice_k, 0, ACCOUNT_MANAGER_ADDRESS, 800_000, add_expiring),
+    let edit = |nonce, data| {
+        (
+            eip1559(&alice_k, nonce, ACCOUNT_MANAGER_ADDRESS, 800_000, data),
             alice,
-        )],
-        false,
-    )
-    .unwrap();
-    assert!(b1.receipts[0].status);
-    db.apply_diff(&b1.diff);
+        )
+    };
+    apply_checked(&mut db, 1, &[edit(0, add_expiring)], &[true]);
 
-    // Block 2 (M6): Trying to freezeClassical() with ONLY an expiring PQ key MUST revert!
-    let freeze_with_expiring = aa_registered_tx(
+    // It can sign now, but cannot become the only remaining owner.
+    let remove_last_owner = aa_registered_tx(
         alice,
         1,
         ACCOUNT_MANAGER_ADDRESS,
         200_000,
-        Bytes::from(IAccountManager::freezeClassicalCall {}.abi_encode()),
+        Bytes::from(IAccountManager::revokeKeyCall { slot: 0 }.abi_encode()),
         1,
         |d| Bytes::copy_from_slice(&k1.sign(AA_CRYPTO_NAMESPACE, d.as_slice()).encode()),
     );
-    let b2 = propose(&db, 2, &[(freeze_with_expiring, alice)], false).unwrap();
-    assert!(
-        !b2.receipts[0].status,
-        "expiring PQ key MUST NOT satisfy freezeClassical anti-lockout"
-    );
-    db.apply_diff(&b2.diff);
+    apply_checked(&mut db, 2, &[(remove_last_owner, alice)], &[false]);
 
-    // Block 3: Add a second permanent key and raise threshold to 2 (2-of-2 multisig).
+    // The Ethereum signer and a second unrestricted owner can meet threshold two.
     let (_, add_k2) = add_full_access_key_calldata(alice, KeyType::FnDsa512Draft, &k2_pk, 0, |d| {
         Bytes::copy_from_slice(&k2.sign(AA_CRYPTO_NAMESPACE, d.as_slice()).encode())
     });
     let set_thresh =
         Bytes::from(IAccountManager::setThresholdCall { newThreshold: 2 }.abi_encode());
-    let b3 = propose(
-        &db,
+    apply_checked(
+        &mut db,
         3,
-        &[
-            (
-                eip1559(&alice_k, 2, ACCOUNT_MANAGER_ADDRESS, 800_000, add_k2),
-                alice,
-            ),
-            (
-                eip1559(&alice_k, 3, ACCOUNT_MANAGER_ADDRESS, 200_000, set_thresh),
-                alice,
-            ),
-        ],
-        false,
-    )
-    .unwrap();
-    assert!(b3.receipts[0].status && b3.receipts[1].status);
-    db.apply_diff(&b3.diff);
+        &[edit(2, add_k2), edit(3, set_thresh)],
+        &[true, true],
+    );
 
-    // Block 4 (H4): Now that threshold == 2, Alice's classical 0x02 key MUST be rejected!
+    // The original key alone no longer meets the threshold.
     let classical_bypass = eip1559(&alice_k, 4, RECEIVER, 21_000, Bytes::new());
     let b4 = propose(&db, 4, &[(classical_bypass, alice)], false);
     assert!(
         b4.is_err(),
-        "classical 0x02 tx MUST NOT bypass threshold > 1 multisig"
+        "the original owner cannot bypass the threshold"
+    );
+
+    // Contract signatures can include slot zero exactly once.
+    let hash = keccak256(b"order");
+    let digest = eip1271_digest(DEFAULT_CHAIN_ID, alice, hash);
+    let first = sign_secp_digest(&alice_k, digest).as_rsy();
+    let second = k2.sign(AA_CRYPTO_NAMESPACE, digest.as_slice()).encode();
+    let verify =
+        |sig: Vec<u8>| contract_signature(&db, (&relayer_key, relayer), alice, hash, sig.into());
+    let signed = counted_signatures(&[(0, &first), (2, &second)]);
+    assert_eq!(verify(signed.clone()), EIP1271_MAGIC.0);
+    assert_eq!(verify(first.to_vec()), EIP1271_INVALID.0);
+    assert_eq!(
+        verify(counted_signatures(&[(0, &first), (0, &first)])),
+        EIP1271_INVALID.0
+    );
+    assert_eq!(
+        verify(signed[..signed.len() - 1].to_vec()),
+        EIP1271_INVALID.0
+    );
+    assert_eq!(
+        verify([signed.as_slice(), &[0]].concat()),
+        EIP1271_INVALID.0
+    );
+
+    // The same two owners can co-sign a registered transaction.
+    let mut tx = TxAaNative {
+        auth_mode: AaAuthMode::Registered as u8,
+        sender: alice,
+        nonce: 4,
+        signers: [0, 2]
+            .into_iter()
+            .map(|key_slot| AaSignerWitness {
+                key_slot,
+                signature: Bytes::new(),
+            })
+            .collect(),
+        ..payment_call(RECEIVER)
+    };
+    let digest = tx.signing_digest();
+    tx.signers[0].signature = Bytes::copy_from_slice(&sign_secp_digest(&alice_k, digest).as_rsy());
+    tx.signers[1].signature =
+        Bytes::copy_from_slice(&k2.sign(AA_CRYPTO_NAMESPACE, digest.as_slice()).encode());
+    apply_checked(&mut db, 4, &[(tx.encode_2718(), alice)], &[true]);
+}
+
+#[test]
+fn timed_keys_share_the_full_access_weight_limit() {
+    let (key, owner) = secp_key(75);
+    let extra = ed25519::PrivateKey::from_seed(75);
+    let public = Bytes::copy_from_slice(&extra.public_key().encode());
+    let id = key_blob_id(&encode_key_blob(KeyType::Ed25519, &public).unwrap());
+    let mut alloc = base_alloc();
+    fund(&mut alloc, owner);
+    let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+
+    // All owners can co-sign before expiry. Their total must still fit in a u16.
+    let add = |nonce, weight| {
+        let proof = pop_digest(
+            DEFAULT_CHAIN_ID,
+            owner,
+            id,
+            TxAuthRole::FullAccess as u8,
+            weight,
+        );
+        let call = IAccountManager::addFullAccessKeyCall {
+            keyType: KeyType::Ed25519 as u8,
+            pubkey: public.clone(),
+            weight,
+            validAfter: U48::ZERO,
+            validUntil: U48::from(1_800_000_000u64),
+            popSig: Bytes::copy_from_slice(
+                &extra.sign(AA_CRYPTO_NAMESPACE, proof.as_slice()).encode(),
+            ),
+        };
+        let raw = eip1559(
+            &key,
+            nonce,
+            ACCOUNT_MANAGER_ADDRESS,
+            500_000,
+            call.abi_encode().into(),
+        );
+        (raw, owner)
+    };
+    apply_checked(
+        &mut db,
+        1,
+        &[add(0, u16::MAX), add(1, u16::MAX - 1)],
+        &[false, true],
+    );
+}
+
+#[test]
+fn an_owner_quorum_must_fit_in_one_transaction() {
+    let (key, owner) = secp_key(65);
+    let mut alloc = base_alloc();
+    fund(&mut alloc, owner);
+    let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    let edit = |nonce, input| {
+        (
+            eip1559(&key, nonce, ACCOUNT_MANAGER_ADDRESS, 500_000, input),
+            owner,
+        )
+    };
+
+    // The implicit owner already counts. Re-registering it must not add weight.
+    let (_, duplicate) = add_full_access_key_calldata(
+        owner,
+        KeyType::Secp256k1,
+        &Bytes::copy_from_slice(owner.as_slice()),
+        0,
+        |d| Bytes::copy_from_slice(&sign_secp_digest(&key, d).as_rsy()),
+    );
+    apply_checked(&mut db, 1, &[edit(0, duplicate)], &[false]);
+
+    // The original key and sixteen other keys each have weight one.
+    let mut calls = Vec::new();
+    for n in 1..=MAX_AA_SIGNERS as u64 {
+        let extra = ed25519::PrivateKey::from_seed(n);
+        let public = Bytes::copy_from_slice(&extra.public_key().encode());
+        let (_, add) = add_full_access_key_calldata(owner, KeyType::Ed25519, &public, 0, |d| {
+            Bytes::copy_from_slice(&extra.sign(AA_CRYPTO_NAMESPACE, d.as_slice()).encode())
+        });
+        calls.push(edit(n, add));
+    }
+    apply_checked(&mut db, 2, &calls, &[true; MAX_AA_SIGNERS]);
+
+    // A threshold of seventeen would make every future owner edit impossible.
+    let threshold = |new| {
+        IAccountManager::setThresholdCall { newThreshold: new }
+            .abi_encode()
+            .into()
+    };
+    let limit = MAX_AA_SIGNERS as u16;
+    let nonce = u64::from(limit) + 1;
+    apply_checked(
+        &mut db,
+        3,
+        &[
+            edit(nonce, threshold(limit + 1)),
+            edit(nonce + 1, threshold(limit)),
+        ],
+        &[false, true],
     );
 }
 
@@ -1446,6 +1604,98 @@ fn ethereum_and_pq_accounts_share_a_block() {
     )
     .expect("parallel replay");
     assert_eq!(follower_out.diff, proposer_out.diff);
+}
+
+#[test]
+fn a_pq_account_starts_without_slot_zero_and_can_change_algorithms() {
+    // The owner funds an address derived solely from a PQ public key.
+    let pq = FnDsaPrivateKey::<FnDsa512>::from_seed(345);
+    let spec = BootstrapSpec {
+        salt: B256::repeat_byte(0x63),
+        threshold: 1,
+        keys: vec![BootstrapKey {
+            key_type: KeyType::FnDsa512Draft as u8,
+            weight: 1,
+            pubkey: Bytes::copy_from_slice(&pq.public_key().encode()),
+        }],
+    };
+    let owner = spec.compute_address();
+    let mut alloc = base_alloc();
+    fund(&mut alloc, owner);
+    let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    let sign_pq =
+        |d: B256| Bytes::copy_from_slice(&pq.sign(AA_CRYPTO_NAMESPACE, d.as_slice()).encode());
+
+    // First use creates exactly the signer set committed by the address.
+    let mut tx = TxAaNative {
+        sender: owner,
+        auth_mode: AaAuthMode::BootstrapPq as u8,
+        bootstrap_spec: spec.to_rlp_bytes(),
+        signers: vec![AaSignerWitness {
+            key_slot: 1,
+            signature: Bytes::new(),
+        }],
+        ..payment_call(RECEIVER)
+    };
+    tx.signers[0].signature = sign_pq(tx.signing_digest());
+    apply_checked(&mut db, 1, &[(tx.encode_2718(), owner)], &[true]);
+    assert!(
+        !db.storage
+            .contains_key(&(ACCOUNT_MANAGER_ADDRESS, slot_key_meta(owner, 0)))
+    );
+    let meta =
+        AccountMeta::decode_word(db.storage[&(ACCOUNT_MANAGER_ADDRESS, slot_account_meta(owner))]);
+    assert!(meta.aa_enabled);
+    assert_eq!(
+        (meta.threshold, meta.active_full_count, meta.next_slot),
+        (1, 1, 2)
+    );
+    assert!(propose(&db, 2, &[(tx.encode_2718(), owner)], false).is_err());
+
+    // The only owner cannot disappear, but can rotate to a non-PQ key.
+    let key = ed25519::PrivateKey::from_seed(346);
+    let public = Bytes::copy_from_slice(&key.public_key().encode());
+    let id = key_blob_id(&encode_key_blob(KeyType::Ed25519, &public).unwrap());
+    let proof = pop_digest(DEFAULT_CHAIN_ID, owner, id, TxAuthRole::FullAccess as u8, 1);
+    let sign =
+        |d: B256| Bytes::copy_from_slice(&key.sign(AA_CRYPTO_NAMESPACE, d.as_slice()).encode());
+    let rotate = IAccountManager::rotateKeyCall {
+        slot: 1,
+        newKeyType: KeyType::Ed25519 as u8,
+        newPubkey: public,
+        popSig: sign(proof),
+    };
+    let edit = |nonce, data| {
+        (
+            aa_registered_tx(
+                owner,
+                nonce,
+                ACCOUNT_MANAGER_ADDRESS,
+                500_000,
+                data,
+                1,
+                sign_pq,
+            ),
+            owner,
+        )
+    };
+    let remove = IAccountManager::revokeKeyCall { slot: 1 }
+        .abi_encode()
+        .into();
+    apply_checked(
+        &mut db,
+        2,
+        &[edit(1, remove), edit(2, rotate.abi_encode().into())],
+        &[false, true],
+    );
+
+    // Only the replacement signs for the same address.
+    let old = aa_registered_tx(owner, 3, RECEIVER, 500_000, Bytes::new(), 1, sign_pq);
+    let new = aa_registered_tx(owner, 3, RECEIVER, 500_000, Bytes::new(), 1, sign);
+    let pool = Mempool::new(MempoolConfig::default());
+    assert!(pool.submit_raw_tx_with_db(old, &db, 0).is_err());
+    pool.submit_raw_tx_with_db(new.clone(), &db, 0).unwrap();
+    apply_checked(&mut db, 3, &[(new, owner)], &[true]);
 }
 
 #[test]
@@ -2544,6 +2794,168 @@ fn wots_maintenance_retires_missing_payments_before_and_after_activation() {
         );
         assert_eq!(wots_cursor(&db, &restored, 0), 2 << 32);
     }
+}
+
+#[test]
+fn slot_zero_works_for_registered_transactions_and_contract_signatures() {
+    let (key, owner) = secp_key(68);
+    let (sender, relayer) = secp_key(69);
+    let replacement = MlDsaPrivateKey::<MlDsa65>::from_seed(68);
+    let public = Bytes::copy_from_slice(&replacement.public_key().encode());
+    let id = key_blob_id(&encode_key_blob(KeyType::MlDsa65, &public).unwrap());
+    let sign = |digest: B256| {
+        Bytes::copy_from_slice(
+            &replacement
+                .sign(AA_CRYPTO_NAMESPACE, digest.as_slice())
+                .encode(),
+        )
+    };
+    let mut alloc = base_alloc();
+    fund(&mut alloc, owner);
+    fund(&mut alloc, relayer);
+    deploy(&mut alloc, PRECOMPILE_PROBE, precompile_probe_bytecode());
+    let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+
+    // Replace the Ethereum key without adding a second owner first.
+    let call = IAccountManager::rotateKeyCall {
+        slot: 0,
+        newKeyType: KeyType::MlDsa65 as u8,
+        newPubkey: public,
+        popSig: sign(pop_digest(
+            DEFAULT_CHAIN_ID,
+            owner,
+            id,
+            TxAuthRole::FullAccess as u8,
+            1,
+        )),
+    };
+    apply_checked(
+        &mut db,
+        1,
+        &[(
+            eip1559(
+                &key,
+                0,
+                ACCOUNT_MANAGER_ADDRESS,
+                900_000,
+                call.abi_encode().into(),
+            ),
+            owner,
+        )],
+        &[true],
+    );
+
+    // The old EOA now sends a registered call with one slot-zero witness.
+    let raw = aa_registered_tx(owner, 1, RECEIVER, 500_000, Bytes::new(), 0, sign);
+    let pool = Mempool::new(MempoolConfig::default());
+    pool.submit_raw_tx_with_db(raw.clone(), &db, 0).unwrap();
+    apply_checked(&mut db, 2, &[(raw, owner)], &[true]);
+
+    // The zero prefix selects the counted format, even for one witness.
+    let hash = keccak256(b"order");
+    let signature = sign(eip1271_digest(DEFAULT_CHAIN_ID, owner, hash));
+    let mut counted = counted_signatures(&[(0, &signature)]);
+    let probe =
+        |bytes: Vec<u8>| contract_signature(&db, (&sender, relayer), owner, hash, bytes.into());
+    assert_eq!(probe(counted.clone()), EIP1271_MAGIC.0);
+    counted[4] = 1;
+    assert_eq!(probe(counted), EIP1271_INVALID.0);
+}
+
+#[test]
+fn direct_rotation_to_wots_can_restore_the_ethereum_signer() {
+    let (key, owner) = secp_key(67);
+    let wallet = Wallet::registered(&Secret::new([114; 32]), DEFAULT_CHAIN_ID, owner, 0);
+    let mut alloc = base_alloc();
+    fund(&mut alloc, owner);
+    let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+
+    // A bad proof leaves the Ethereum key usable. The real proof replaces it.
+    let mut rotation = IAccountManager::rotateKeyCall {
+        slot: 0,
+        newKeyType: KeyType::WotsC as u8,
+        newPubkey: wallet.public_key(),
+        popSig: Bytes::new(),
+    };
+    let edit = |nonce, data| {
+        (
+            eip1559(&key, nonce, ACCOUNT_MANAGER_ADDRESS, 700_000, data),
+            owner,
+        )
+    };
+    let invalid = edit(0, rotation.abi_encode().into());
+    rotation.popSig = wallet.proof(TxAuthRole::FullAccess, 1, |_| true).unwrap();
+    apply_checked(
+        &mut db,
+        1,
+        &[invalid, edit(1, rotation.abi_encode().into())],
+        &[false, true],
+    );
+    assert_eq!(wots_cursor(&db, &wallet, 0), 1);
+
+    // Both Ethereum signing modes have the right nonce and a valid signature.
+    let ethereum = eip1559(&key, 2, RECEIVER, 21_000, Bytes::new());
+    let implicit = implicit_call(
+        &key,
+        owner,
+        2,
+        u128::from(DEFAULT_BASE_FEE) + 1,
+        Bytes::new(),
+    );
+    let pool = Mempool::new(MempoolConfig::default());
+    for raw in [&ethereum, &implicit] {
+        assert!(matches!(
+            pool.submit_raw_tx_with_db(raw.clone(), &db, 0),
+            Err(MempoolError::InvalidTransaction(_))
+        ));
+        assert!(propose(&db, 2, &[(raw.clone(), owner)], false).is_err());
+    }
+
+    // The registered payment in slot zero has its own queue and can add back the owner.
+    let (id, add) = add_full_access_key_calldata(
+        owner,
+        KeyType::Secp256k1,
+        &Bytes::copy_from_slice(owner.as_slice()),
+        0,
+        |d| Bytes::copy_from_slice(&sign_secp_digest(&key, d).as_rsy()),
+    );
+    let call = TxAaNative {
+        value: U256::ZERO,
+        data: add,
+        ..payment_call(ACCOUNT_MANAGER_ADDRESS)
+    };
+    let tx = wallet.payment(call, 0, 0, 1, |_| true).unwrap();
+    let hash = pool
+        .submit_raw_tx_with_db(tx.encode_2718(), &db, 0)
+        .unwrap();
+    assert_eq!(
+        pool.get_tx(hash).unwrap().wots_key_id,
+        Some(wallet.key_id())
+    );
+    assert_eq!(pool.pending_nonce(owner, tx.pool_lane()), Some(2));
+    assert_eq!(pool.pending_nonce(owner, 1), None);
+    apply_checked(&mut db, 2, &[(tx.encode_2718(), owner)], &[true]);
+    assert_eq!(
+        db.storage[&(ACCOUNT_MANAGER_ADDRESS, slot_active_key_id(owner, id))],
+        U256::from(2)
+    );
+
+    // Both messages now pass on the same nonce. Only one can be included.
+    for raw in [&ethereum, &implicit] {
+        Mempool::new(MempoolConfig::default())
+            .submit_raw_tx_with_db(raw.clone(), &db, 0)
+            .unwrap();
+    }
+    apply_checked(&mut db, 3, &[(implicit, owner)], &[true]);
+    let revoke = IAccountManager::revokeKeyCall { slot: 0 }
+        .abi_encode()
+        .into();
+    apply_checked(
+        &mut db,
+        4,
+        &[edit(3, revoke), edit(4, wallet.reset(0, 0).unwrap())],
+        &[true, false],
+    );
 }
 
 #[test]

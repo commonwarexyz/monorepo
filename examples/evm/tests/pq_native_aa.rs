@@ -1,17 +1,5 @@
-//! Comprehensive Post-Quantum & Native Account Abstraction E2E test suite.
-//!
-//! Covers every security invariant and migration phase across 4-validator consensus + `Rayon`
-//! parallel EIP-7928 BAL verification:
-//! 1. Owner migration from a classical EOA to frozen FN-DSA-512 and ML-DSA-65 keys,
-//!    including EIP-7702 atomic delegation clearing, EIP-7702 freeze veto, classical tx rejection,
-//!    and frozen-aware `ECRECOVER (0x01)`.
-//! 2. Counterfactual PQ-from-Block-0 (`BootstrapPq` 2-of-2 FN-DSA-512 + ML-DSA-65) + nonce=1.
-//! 3. Scoped `FunctionCall` session keys with 2D parallel nonces & storage-only escrow
-//!    (`0x201.balance == 0` always).
-//! 4. Confused-deputy depth-0 guard & revert-safe `CodeQmdb` key blob rollback.
-//! 5. Intra-block `rotateKey` warm-proposer vs `Rayon` parallel BAL follower bit-for-bit agreement.
-//! 6. Native `FNDSA512_VERIFY (0x0202)`, `MLDSA65_VERIFY (0x0203)`, `txAuth()`, and EIP-1271
-//!    `isValidSignature()`.
+//! Account management, direct PQ creation, session scope and signature checks
+//! under sequential proposals, parallel replay and four-validator consensus.
 
 // Checking Send for the validator traverses three QMDBs and the simulated network.
 #![recursion_limit = "256"]
@@ -181,7 +169,7 @@ const fn precompile_probe_bytecode() -> Bytes {
 }
 
 #[test]
-fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
+fn revoking_the_ethereum_owner_clears_and_blocks_delegation() {
     let (alice_secp, alice) = secp_key(0x11);
     let (bob_secp, bob) = secp_key(0x22);
 
@@ -252,8 +240,7 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
     let staking = StaticCommitteePolicy::new(Set::try_from(vec![dummy_pk]).unwrap());
     let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
 
-    // ---- BLOCK 1 (Phase 1 -> Phase 2): Pre-Q EIP-7702 delegation + Register FN-DSA-512 & ML-DSA-65 ----
-    // Tx 0: Alice delegates via standard EIP-7702 (0x04) before freezing.
+    // Alice delegates before adding two more owners.
     let auth = Authorization {
         chain_id: U256::from(DEFAULT_CHAIN_ID),
         address: DELEGATE_TARGET,
@@ -359,9 +346,8 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
         },
     );
 
-    // Tx 3: Classical 0x02 call to `freezeClassical()` MUST REVERT (must be signed by PQ key!).
-    let freeze_data = Bytes::from(IAccountManager::freezeClassicalCall {}.abi_encode());
-    let tx3_classical_freeze_fail = sign_eip1559(
+    // Three unit-weight owners cannot set a threshold of four.
+    let unreachable_threshold = sign_eip1559(
         &alice_secp,
         TxEip1559 {
             chain_id: DEFAULT_CHAIN_ID,
@@ -372,7 +358,9 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
             to: TxKind::Call(ACCOUNT_MANAGER_ADDRESS),
             value: U256::ZERO,
             access_list: AccessList::default(),
-            input: freeze_data.clone(),
+            input: IAccountManager::setThresholdCall { newThreshold: 4 }
+                .abi_encode()
+                .into(),
         },
     );
 
@@ -380,7 +368,7 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
         (tx0_7702, alice),
         (tx1_add_fndsa, alice),
         (tx2_add_mldsa, alice),
-        (tx3_classical_freeze_fail, alice),
+        (unreachable_threshold, alice),
     ];
     let b1 = execute_proposer_with_bal(
         DEFAULT_CHAIN_ID,
@@ -400,7 +388,7 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
     )
     .expect("block 1 must execute");
 
-    assert!(b1.receipts[0].status, "EIP-7702 pre-Q delegation succeeds");
+    assert!(b1.receipts[0].status, "Alice delegates before adding keys");
     assert!(
         b1.receipts[1].status,
         "addFullAccessKey FN-DSA-512 succeeds"
@@ -408,7 +396,7 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
     assert!(b1.receipts[2].status, "addFullAccessKey ML-DSA-65 succeeds");
     assert!(
         !b1.receipts[3].status,
-        "classical 0x02 freezeClassical MUST revert"
+        "an unreachable threshold must revert"
     );
     // Both 0xefaa01 key blobs committed to CodeQmdb!
     assert!(b1.diff.code.iter().any(|c| c.hash == fndsa_id));
@@ -438,9 +426,8 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
     assert_eq!(b1_fol.diff, b1.diff);
     db.apply_diff(&b1.diff);
 
-    // ---- BLOCK 2 (Phase 3): PQ-signed 0x7a `freezeClassical()` + post-freeze hardening! ----
-    // Tx 0: Alice signs `freezeClassical()` using her **FN-DSA-512** key (slot 1)!
-    let mut freeze_tx = TxAaNative {
+    // Alice uses her FN-DSA key to remove the original signer.
+    let mut revoke_tx = TxAaNative {
         chain_id: DEFAULT_CHAIN_ID,
         sender: alice,
         auth_mode: AaAuthMode::Registered as u8,
@@ -451,7 +438,9 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
         gas_limit: 200_000,
         to: TxKind::Call(ACCOUNT_MANAGER_ADDRESS),
         value: U256::ZERO,
-        data: freeze_data,
+        data: IAccountManager::revokeKeyCall { slot: 0 }
+            .abi_encode()
+            .into(),
         access_list: AccessList::default(),
         access_mode: 0,
         bootstrap_spec: Bytes::new(),
@@ -460,15 +449,15 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
             signature: Bytes::new(),
         }],
     };
-    let fd = freeze_tx.signing_digest();
-    freeze_tx.signers[0].signature = Bytes::copy_from_slice(
+    let fd = revoke_tx.signing_digest();
+    revoke_tx.signers[0].signature = Bytes::copy_from_slice(
         &alice_fndsa
             .sign(AA_CRYPTO_NAMESPACE, fd.as_slice())
             .encode(),
     );
-    let tx_pq_freeze = freeze_tx.encode_2718();
+    let revoke_owner = revoke_tx.encode_2718();
 
-    // Tx 1: Alice signs a value transfer using her **ML-DSA-65 (FIPS 204)** key (slot 2) AFTER freeze!
+    // The ML-DSA key still controls the same account.
     let mut mldsa_tx = TxAaNative {
         chain_id: DEFAULT_CHAIN_ID,
         sender: alice,
@@ -497,8 +486,7 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
     );
     let tx_mldsa_send = mldsa_tx.encode_2718();
 
-    // Tx 2: Bob tries to re-delegate frozen Alice via EIP-7702 (0x04) using Alice's compromised
-    // secp256k1 key! The authorization MUST be vetoed so Alice's code stays empty!
+    // Bob submits an authorization signed by the removed key at the correct nonce.
     let attack_auth = Authorization {
         chain_id: U256::from(DEFAULT_CHAIN_ID),
         address: DELEGATE_TARGET,
@@ -534,7 +522,7 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
     ecrec_input[63] = 27 + u8::from(alice_permit_sig.v());
     ecrec_input[64..96].copy_from_slice(&alice_permit_sig.r().to_be_bytes::<32>());
     ecrec_input[96..128].copy_from_slice(&alice_permit_sig.s().to_be_bytes::<32>());
-    let tx_ecrecover_frozen = sign_eip1559(
+    let recovery_probe = sign_eip1559(
         &bob_secp,
         TxEip1559 {
             chain_id: DEFAULT_CHAIN_ID,
@@ -550,10 +538,10 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
     );
 
     let b2_txs = vec![
-        (tx_pq_freeze, alice),
+        (revoke_owner, alice),
         (tx_mldsa_send, alice),
         (tx_bob_7702_attack, bob),
-        (tx_ecrecover_frozen, bob),
+        (recovery_probe, bob),
     ];
     let b2 = execute_proposer_with_bal(
         DEFAULT_CHAIN_ID,
@@ -573,11 +561,11 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
     )
     .expect("block 2 must execute");
 
-    assert!(b2.receipts[0].status, "PQ-signed freezeClassical succeeds");
+    assert!(b2.receipts[0].status, "the PQ owner can revoke slot zero");
     assert!(b2.receipts[1].status, "ML-DSA-65 0x7a transfer succeeds");
     assert!(
         b2.receipts[2].status,
-        "outer 0x04 tx succeeds while vetoing frozen auth"
+        "the relayer succeeds even when its authorization is skipped"
     );
     assert!(b2.receipts[3].status, "ECRECOVER_PROBE succeeds");
 
@@ -590,14 +578,14 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
         .expect("alice updated");
     assert_eq!(
         alice_acc.code_hash, KECCAK256_EMPTY,
-        "EIP-7702 delegation MUST be cleared on freeze and vetoed against re-attachment"
+        "a removed signer cannot retain or restore delegated code"
     );
     assert_eq!(
         alice_acc.nonce, 7,
         "vetoed EIP-7702 auth must not bump Alice's nonce"
     );
 
-    // 2. Verify frozen-aware ECRECOVER returned 0 (empty bytes) for Alice's permit signature!
+    // The removed signer can no longer issue permits for Alice.
     let ecrec_slot = b2
         .diff
         .storage
@@ -608,7 +596,7 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
     assert_eq!(
         ecrec_slot,
         U256::ZERO,
-        "frozen-aware ECRECOVER MUST zero out frozen account's classical signature"
+        "the revoked key cannot recover Alice"
     );
 
     // 3. Verify Rayon parallel BAL follower agrees bit-for-bit on Block 2!
@@ -636,8 +624,8 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
     assert_eq!(b2_fol.diff, b2.diff);
     db.apply_diff(&b2.diff);
 
-    // 4. Verify any classical 0x02 tx from frozen Alice is REJECTED at protocol level!
-    let tx_classical_after_freeze = sign_eip1559(
+    // An ordinary transaction from the same key fails before execution.
+    let revoked_transfer = sign_eip1559(
         &alice_secp,
         TxEip1559 {
             chain_id: DEFAULT_CHAIN_ID,
@@ -663,14 +651,14 @@ fn full_three_phase_pq_migration_with_ecrecover_and_eip7702_hardening() {
         DEFAULT_BASE_FEE,
         BENEFICIARY,
         0,
-        &[(tx_classical_after_freeze, alice)],
+        &[(revoked_transfer, alice)],
         false,
         decode_cw_tx,
     )
     .unwrap_err();
     assert!(
         matches!(err, ExecutionError::Invalid(_)),
-        "classical 0x02 tx from frozen account MUST be rejected: {err:?}"
+        "a revoked owner sent a transaction: {err:?}"
     );
 }
 

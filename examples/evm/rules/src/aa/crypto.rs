@@ -104,7 +104,7 @@ impl KeyType {
         }
     }
 
-    /// Whether a frozen account accepts this key for transaction authorization.
+    /// Whether this key can be part of a new PQ account.
     pub const fn is_post_quantum(self) -> bool {
         matches!(
             self,

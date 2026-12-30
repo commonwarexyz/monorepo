@@ -60,15 +60,13 @@ pub enum TxAuthRole {
     FunctionCall = 1,
 }
 
-/// Pure per-transaction authorization metadata exposed via `evm.tx_env().ext`.
-///
-/// `Default` corresponds to a standard classical ECDSA transaction (`FullAccess`, virtual slot `0`,
-/// `is_pq = false`), which `evm2`'s standard `0x00..=0x04` handlers install automatically.
+/// Authorization reported by `txAuth()` for the current transaction.
+/// A standard Ethereum transaction uses the default context.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TxAuthContext {
     /// Authorization role of the signing key(s).
     pub role: TxAuthRole,
-    /// Key slot that authorized this transaction (`0` for implicit secp256k1 or multisig).
+    /// Signing slot. Recovery and multisig transactions also report zero.
     pub key_slot: u16,
     /// Whether the transaction was authorized strictly by post-quantum key(s).
     pub is_pq: bool,

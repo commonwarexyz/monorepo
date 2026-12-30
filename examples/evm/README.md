@@ -176,22 +176,39 @@ uses an immutable on-chain registry for these names and peer endpoints.
 
 ## Account keys
 
-Each owner chooses when to add, rotate and revoke keys. A standard Ethereum
-account can keep using its original signer. To migrate at the same address,
-call `0x0201.addFullAccessKey` with a public key and its proof of possession.
-Wait for finalization before using a newly stored key.
+An ordinary Ethereum account starts with its secp256k1 key in slot 0.
+The owner can call `0x0201` directly. Adding or rotating a key requires
+a proof of possession from the new signer. The address stays the same.
 
-A threshold above one disables the implicit Ethereum signer. To permanently
-disable classical signatures for the account, have a PQ quorum call
-`freezeClassical()`. The account must also have enough permanent PQ weight
-to meet its threshold. Freezing clears any EIP-7702 delegation and disables
-new authorizations and `ECRECOVER` for that address.
+```text
+                                  Slot 0        Slot 1
+Ethereum account                  Ethereum      -
+  rotateKey(0, newKey, proof)     newKey        -
 
-For a new wallet, fund `keccak256("_COMMONWARE_EVM_PQ_ADDR_V1" || rlp(spec))[12:]`.
-Its first `0x7a` transaction installs the specified PQ keys and disables
-classical access before making the call. The sender pays gas. A reverted
-call consumes its signing position and gas. Failed authentication consumes
-neither.
+Ethereum account                  Ethereum      -
+  addFullAccessKey(newKey, ...)   Ethereum      newKey
+  revokeKey(0)                    -             newKey
+
+Direct PQ account                 -             first PQ key
+```
+
+For a new PQ account, fund
+`keccak256("_COMMONWARE_EVM_PQ_ADDR_V1" || rlp(spec))[12:]`.
+The first `0x7a` transaction installs exactly the PQ keys in the spec,
+starting at slot 1. It needs no Ethereum signer. All accounts can later
+add, replace or revoke keys of any supported type. Wait for the block
+that stores a new key to finalize before using it.
+
+Full-access keys must meet the account threshold together. An edit must
+leave enough unrestricted owners to meet it with at most 16 witnesses.
+An Ethereum signature alone works only when its recovered address is
+itself an authorized owner with sufficient weight. This applies to
+ordinary transactions, implicit `0x7a` signatures and `ECRECOVER`.
+EIP-7702 also requires a key without an expiry. Removing that authority
+clears any delegation. The owner can add the key back with a new proof.
+
+The sender pays gas. A reverted call consumes its signing position and
+gas. Failed authentication consumes neither.
 
 The signature gas prices in this example are provisional.
 The PQ options are FN-DSA-512 and -1024 (draft), ML-DSA-44, -65 and -87,

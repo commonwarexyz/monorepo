@@ -138,7 +138,7 @@ impl Wallet {
         nonce: u64,
         reserve: impl FnOnce(Reservation) -> bool,
     ) -> Result<TxAaNative, CryptoError> {
-        if slot == 0 || !matches!(tx.to, TxKind::Call(_)) || (self.native && slot != 1) {
+        if !matches!(tx.to, TxKind::Call(_)) || (self.native && slot != 1) {
             return Err(invalid("invalid WOTS+C payment slot or destination"));
         }
         tx.chain_id = self.chain;

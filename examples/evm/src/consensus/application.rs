@@ -42,7 +42,7 @@ use commonware_evm_rules::{
     ACCOUNT_MANAGER_ADDRESS, CanonicalReceipt, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, ExtraData,
     FeePolicy, PolicyError, StakingPolicy, TxAaNative, VALIDATOR_PRECOMPILE_ADDRESS,
     aa::{
-        BootstrapSpec, KeyType, encode_key_blob, key_blob_id,
+        AaAuthMode, BootstrapSpec, KeyType, encode_key_blob, key_blob_id,
         probe::ProbeSignatures,
         slot_active_key_id, slot_key_blob_registered,
         storage::{
@@ -202,7 +202,7 @@ impl Preload {
                     ));
                 }
                 for w in &aa_tx.signers {
-                    if w.key_slot != 0 {
+                    if aa_tx.auth_mode != AaAuthMode::ImplicitSecp256k1 as u8 {
                         self.storage
                             .push((ACCOUNT_MANAGER_ADDRESS, slot_key_meta(*sender, w.key_slot)));
                         let id_slot = slot_key_id(*sender, w.key_slot);

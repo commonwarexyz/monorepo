@@ -441,10 +441,10 @@ impl Mempool {
         // A verified payment proves the committed generation of the whole
         // slot. A relayer can reset it without spending any of these lanes.
         //
-        //     queue ID = slot | lane        nonce = generation | step
-        //                 16     16                       32     32
+        //     queue ID = tag | slot | lane        nonce = generation | step
+        //                  8     16      8                       32     32
         if matches!(position, Position::Payment { .. }) && tx.nonce > u64::from(u32::MAX) {
-            let slot = tx.nonce_key & !u32::from(u16::MAX);
+            let slot = tx.nonce_key & !u32::from(u8::MAX);
             let floor = tx.nonce & !u64::from(u32::MAX);
             for lane in 1..=wots::LANES as u32 {
                 self.prune_before(&mut shard, (tx.sender, slot | lane), floor);

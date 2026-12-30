@@ -5,8 +5,8 @@ use crate::{
     ACTIVE_SPEC, CwEvmExt, CwEvmTypes, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, KEY_BLOB_TSTORE_ADDR,
     aa::{
         AaError, aa_precompiles,
-        eip7702::{execute_eip7702_with_freeze_veto, prepare_eip7702_with_freeze_veto},
-        storage::read_account_meta,
+        eip7702::{execute_eip7702, prepare_eip7702},
+        storage::ethereum_signer,
         tx::{execute_aa_native, prepare_aa_native},
     },
     tx::TX_AA_NATIVE_TYPE,
@@ -79,9 +79,8 @@ impl TxHandlerHooks<CwEvmTypes> for CwHooks {
         // no stale staged entries can ever survive a failed handler.
         if matches!(envelope, CwTxEnvelope::Ethereum(_)) {
             host.ext_mut().staged_key_blobs.clear();
-            let meta = read_account_meta(host, caller)?;
-            if meta.frozen || meta.threshold > 1 {
-                return Err(AaError::ClassicalFrozen.into_handler_err());
+            if ethereum_signer(host, caller)?.is_none() {
+                return Err(AaError::EthereumSignerUnauthorized.into_handler_err());
             }
         }
         ethereum::charge_upfront(host, caller, upfront_fee)?;
@@ -177,10 +176,7 @@ pub fn cw_tx_registry() -> TxRegistry<CwEvmTypes, TxResult<CwEvmTypes>> {
     reg.register(
         4,
         CwTxEnvelope::as_eip7702,
-        handler(
-            prepare_eip7702_with_freeze_veto,
-            execute_eip7702_with_freeze_veto,
-        ),
+        handler(prepare_eip7702, execute_eip7702),
     );
     reg.register(
         TX_AA_NATIVE_TYPE,
@@ -191,7 +187,7 @@ pub fn cw_tx_registry() -> TxRegistry<CwEvmTypes, TxResult<CwEvmTypes>> {
 }
 
 /// Builds the precompile table combining Osaka base precompiles, Native AA & PQ precompiles
-/// (`0x01` frozen-aware `ECRECOVER`, `0x201` `IAccountManager`, `0x0202` `FNDSA512_VERIFY`,
+/// (`0x01` signer-aware `ECRECOVER`, `0x201` `IAccountManager`, `0x0202` `FNDSA512_VERIFY`,
 /// `0x0203` `MLDSA65_VERIFY`), and `extra` custom precompiles.
 pub fn cw_precompiles(
     spec_id: SpecId,
