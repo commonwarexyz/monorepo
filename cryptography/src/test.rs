@@ -134,7 +134,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Blake3, blake3::Digest, secret::Scrub};
+    use crate::{
+        Blake3,
+        blake3::Digest,
+        secret::{Scrub, Stack},
+    };
     use commonware_parallel::Strategy;
     use std::{cell::Cell, panic::catch_unwind};
     use zeroize::Zeroize;
@@ -181,6 +185,10 @@ mod tests {
     impl SecretHasher for Tracked {
         fn snapshot(&self, scrub: Scrub<'_>) -> Digest {
             self.0.snapshot(scrub)
+        }
+
+        fn stack(len: usize) -> Stack {
+            Blake3::stack(len)
         }
     }
 

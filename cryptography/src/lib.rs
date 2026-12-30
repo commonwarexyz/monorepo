@@ -605,12 +605,11 @@ commonware_macros::stability_scope!(BETA {
         /// [`secret::MAX_UPDATE`] bytes, starting from any state. It must not shrink as `len`
         /// grows.
         ///
-        /// The default covers every hasher of this workspace. A hasher that uses more must return
-        /// more. A hasher that uses less can return a smaller size, because clearing the stack is a
-        /// large part of the cost of a short hash.
-        fn stack(_len: usize) -> secret::Stack {
-            secret::Stack::bytes::<{ 48 << 10 }>()
-        }
+        /// A size that is too small leaves parts of the secret on the stack. Measure the deepest use
+        /// at `opt-level` 1 and above on every SIMD backend, and add room for what other compilers
+        /// use. Stay close to that, because clearing the stack is a large part of the cost of a
+        /// short hash.
+        fn stack(len: usize) -> secret::Stack;
 
         /// Computes the same digest as [`Hasher::hash`], and clears the working state and the stack
         /// that it used on return or unwind. The caller owns the input and output.

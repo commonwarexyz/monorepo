@@ -26,7 +26,7 @@ pub struct Bare;
 
 impl Change for Bare {
     fn stack(_: Stack) -> Stack {
-        Stack::bytes::<0>()
+        Stack::none()
     }
 }
 

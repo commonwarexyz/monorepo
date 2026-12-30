@@ -57,10 +57,27 @@ pub struct Stack {
 
 impl Stack {
     /// Covers operations that use less than `N` bytes of stack.
+    ///
+    /// A size of zero does not compile:
+    ///
+    /// ```compile_fail,E0080
+    /// # use commonware_cryptography::secret::Stack;
+    /// Stack::bytes::<0>();
+    /// ```
     pub const fn bytes<const N: usize>() -> Self {
+        const { assert!(N > 0, "a scrub must clear at least one byte") }
         Self {
             size: N,
             clear: zeroize_stack::<N>,
+        }
+    }
+
+    /// Clears nothing, which shows what a scrub has to cover.
+    #[cfg(feature = "fuzz")]
+    pub const fn none() -> Self {
+        Self {
+            size: 0,
+            clear: zeroize_stack::<0>,
         }
     }
 
@@ -264,8 +281,12 @@ fn position() -> usize {
 ///     low     unused      unused
 /// ```
 ///
-/// `stack` must cover the deepest frame of `operation` on every SIMD backend, or the bytes below it
-/// remain. Unoptimized builds use far more stack, so this holds for `opt-level` 1 and above.
+/// `stack` must cover the deepest frame of `operation`. Use the size that the provider of the
+/// operation returns, such as [SecretHasher::stack](crate::SecretHasher::stack), or measure the
+/// operation. No size covers every operation.
+///
+/// Bytes that the operation leaves below `stack` remain, so a measured size must hold on every SIMD
+/// backend. Unoptimized builds use far more stack, so sizes hold for `opt-level` 1 and above.
 ///
 /// The caller needs `stack` bytes of free stack, even if the operation uses less. The scrub
 /// overflows the stack of a thread that has less left, which aborts the process.

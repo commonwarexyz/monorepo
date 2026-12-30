@@ -71,11 +71,9 @@ pub trait Hasher: crate::SecretHasher<Digest: FixedArray<32>> + Clone {
     /// Returns the stack that a fork or a noise stream with a label of `len` bytes may use.
     ///
     /// The size must also cover the summary of the parent, whose open packet may end at any point,
-    /// and a read of any length from the stream. The default covers every hasher of this workspace,
-    /// and a hasher that uses more must return more.
-    fn label_stack(_len: usize) -> Stack {
-        Stack::bytes::<{ 48 << 10 }>()
-    }
+    /// and a read of any length from the stream. Measure it as
+    /// [SecretHasher::stack](crate::SecretHasher::stack) describes.
+    fn label_stack(len: usize) -> Stack;
 }
 
 /// The packet bytes are already hashed. Append the encoded byte count to close the packet.
