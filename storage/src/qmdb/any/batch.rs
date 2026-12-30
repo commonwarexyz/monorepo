@@ -2692,10 +2692,9 @@ where
         db.strategy().sort_by(&mut deleted, |a, b| a.0.cmp(&b.0));
         db.strategy().sort_by(&mut updated, |a, b| a.0.cmp(&b.0));
 
-        // Add the ancestors' active updates of keys this batch leaves alone: they may precede or
-        // follow this batch's mutations but are invisible to the base-DB-only
-        // `prev_translated_key` lookup above. Existing-key updates preserve membership, so their
-        // resolved successors suffice and no predecessor is rewritten.
+        // An ancestor can hold a predecessor that the database index cannot see.
+        // Collect its link only if a create or delete could change it. Updates to
+        // existing keys preserve membership and already carry their successors.
         //
         // Each diff is key-sorted, as are `updated`/`created`/`deleted`, so the held check
         // advances three cursors in a sorted merge instead of three binary searches per key.
@@ -2721,9 +2720,11 @@ where
                         continue;
                     }
                     let data = batch.update_at(loc);
-                    // Only links that cross a create or end at a delete can change.
-                    // For a non-wrapping link the two cursors point at the first
-                    // possible change after this key. Keep the wraparound link.
+
+                    // The cursors point to the first create and delete after key.
+                    // With no edit in (key, next_key], only this untouched key needs
+                    // next_key. A rewrite that needs key finds it on the incoming
+                    // link. Keep wraparound links since the cursors only move forward.
                     if key < &data.next_key
                         && created.get(ci).is_none_or(|(k, _)| k > &data.next_key)
                         && deleted.get(di).is_none_or(|(k, _)| k > &data.next_key)

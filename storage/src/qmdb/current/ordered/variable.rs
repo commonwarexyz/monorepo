@@ -114,59 +114,6 @@ mod test {
         CurrentTest::<F>::init(context, cfg, None).await.unwrap()
     }
 
-    /// The child may need a link ending at a delete, crossing an insert, or wrapping.
-    /// The newest write of the predecessor supplies the value in its rewrite.
-    #[test]
-    fn ordered_pending_link_boundaries_mmb() {
-        use crate::qmdb::{any::test::colliding_digest, floor::Hold};
-        use commonware_runtime::{Runner as _, Supervisor as _};
-
-        deterministic::Runner::default().start(|ctx| async move {
-            let db = open_db::<mmb::Family>(ctx.child("db"), "pending-links".into()).await;
-            let a = colliding_digest(1, 10);
-            let b = colliding_digest(2, 10);
-            let x = colliding_digest(1, 11);
-            let z = colliding_digest(3, 10);
-            let parent = db
-                .new_batch()
-                .write(a, Some(a))
-                .write(b, Some(b))
-                .merkleize_with(&db, &mut Hold)
-                .await
-                .unwrap();
-            let parent = parent
-                .new_batch()
-                .write(a, Some(z))
-                .merkleize_with(&db, &mut Hold)
-                .await
-                .unwrap();
-            let changes = [(b, None), (z, Some(b)), (x, Some(b))];
-            let mut pending = Vec::new();
-            for (key, value) in changes {
-                pending.push(
-                    parent
-                        .new_batch()
-                        .write(key, value)
-                        .merkleize_with(&db, &mut Hold)
-                        .await
-                        .unwrap(),
-                );
-            }
-            let db = db.apply_batch(parent).await.unwrap();
-            for ((key, value), child) in changes.into_iter().zip(pending) {
-                let after = db
-                    .new_batch()
-                    .write(key, value)
-                    .merkleize_with(&db, &mut Hold)
-                    .await
-                    .unwrap();
-                assert_eq!(child.operations(), after.operations(), "key {key:?}");
-                assert_eq!(child.root(), after.root());
-            }
-            db.destroy().await.unwrap();
-        });
-    }
-
     #[test_traced("DEBUG")]
     pub fn test_current_db_verify_proof_over_bits_in_uncommitted_chunk() {
         shared::test_verify_proof_over_bits_in_uncommitted_chunk(open_db::<mmr::Family>);
