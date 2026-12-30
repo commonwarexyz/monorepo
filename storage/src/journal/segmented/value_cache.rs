@@ -30,22 +30,11 @@ type Key = (u64, u64, u64, u32);
 /// The most values a removal takes out of the cache each time it holds the lock.
 const REMOVE_BATCH: usize = 1024;
 
-/// A cached value.
-struct Entry<V> {
-    value: V,
-
-    /// Whether the value entered after a read missed it, rather than when appended.
-    filled: bool,
-}
-
 /// Counts of a [ValueCache]'s activity since it was created.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     /// Reads served from the cache.
     pub hits: u64,
-
-    /// Reads served by values that entered after a read missed them.
-    pub filled_hits: u64,
 
     /// Reads the cache could not serve.
     pub misses: u64,
@@ -66,7 +55,7 @@ pub struct Stats {
 struct State<V> {
     /// Cached values. A removed entry's slot holds `None` until reused, so the cache keeps no
     /// removed value alive.
-    values: Cache<Key, Option<Entry<V>>>,
+    values: Cache<Key, Option<V>>,
 
     /// The keys of `values` in order, which finds a journal's values in a range of sections
     /// without visiting the rest.
@@ -82,7 +71,7 @@ struct State<V> {
 impl<V> State<V> {
     /// Remove up to [REMOVE_BATCH] of the values whose keys are in `range`. Returns one item
     /// for each key removed, for the caller to drop after it releases the lock.
-    fn remove(&mut self, range: RangeInclusive<Key>) -> Vec<Option<Entry<V>>> {
+    fn remove(&mut self, range: RangeInclusive<Key>) -> Vec<Option<V>> {
         let mut removed = Vec::new();
         for key in self.keys.extract_if(range, |_| true).take(REMOVE_BATCH) {
             // The cache leaves a removed value in its slot, so take the value first.
@@ -187,25 +176,19 @@ impl<V> Lease<V> {
     pub(crate) fn get(&self, section: u64, offset: u64, size: u32) -> Option<V> {
         let mut state = self.cache.state.lock();
         let State { values, stats, .. } = &mut *state;
-        let Some(Some(entry)) = values.get(&(self.id, section, offset, size)) else {
+        let Some(Some(value)) = values.get(&(self.id, section, offset, size)) else {
             stats.misses += 1;
             return None;
         };
         stats.hits += 1;
-        if entry.filled {
-            stats.filled_hits += 1;
-        }
-        Some((self.cache.clone)(&entry.value))
+        Some((self.cache.clone)(value))
     }
 
     /// Cache a clone of `value`, just appended in a frame of `size` bytes at `offset` in
     /// `section`.
     pub(crate) fn append(&self, section: u64, offset: u64, size: u32, value: &V) {
         let key = (self.id, section, offset, size);
-        let entry = Entry {
-            value: (self.cache.clone)(value),
-            filled: false,
-        };
+        let value = (self.cache.clone)(value);
 
         // Take the value this one replaces, if any, and drop it after releasing the lock.
         let replaced = {
@@ -220,14 +203,14 @@ impl<V> Lease<V> {
             // A location appended again keeps its place and takes the new value. Moving it to
             // the main queue could evict another value without dropping it.
             if let Some(slot) = values.get_mut(&key) {
-                slot.replace(entry)
+                slot.replace(value)
             } else {
                 let ExpectedEntry {
                     value: slot, prior, ..
                 } = values.get_or_insert_mut_expected_with_prior_key(key, || None);
 
                 // A reused slot holds the value of the entry it last held.
-                let replaced = slot.replace(entry);
+                let replaced = slot.replace(value);
                 keys.insert(key);
                 stats.appended += 1;
 
@@ -246,10 +229,7 @@ impl<V> Lease<V> {
     /// `section` after a miss.
     pub(crate) fn fill(&self, section: u64, offset: u64, size: u32, value: &V) {
         let key = (self.id, section, offset, size);
-        let entry = Entry {
-            value: (self.cache.clone)(value),
-            filled: true,
-        };
+        let value = (self.cache.clone)(value);
 
         // Take the value this one replaces, if any, and drop it after releasing the lock.
         let replaced = {
@@ -271,7 +251,7 @@ impl<V> Lease<V> {
             } = values.get_or_insert_mut_with_prior_key(key, || None);
 
             // A reused slot holds the value of the entry it last held.
-            let replaced = slot.replace(entry);
+            let replaced = slot.replace(value);
             keys.insert(key);
             stats.filled += 1;
 
@@ -354,7 +334,6 @@ mod tests {
             cache.stats(),
             Stats {
                 hits: 3,
-                filled_hits: 1,
                 misses: 2,
                 appended: 2,
                 filled: 1,

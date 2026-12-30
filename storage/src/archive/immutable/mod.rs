@@ -211,10 +211,10 @@ mod tests {
     const PAGE_SIZE: NonZeroU16 = NZU16!(1024);
     const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(10);
 
-    /// Build a configuration whose small sections spread a few records across several freezer
-    /// and ordinal blobs.
     const VALUE_CACHE_SIZE: NonZeroUsize = NZUsize!(1024);
 
+    /// Build a configuration whose small sections spread a few records across several freezer
+    /// and ordinal blobs.
     fn config<V: Clone>(items_per_section: u64) -> Config<(), V> {
         Config {
             value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),

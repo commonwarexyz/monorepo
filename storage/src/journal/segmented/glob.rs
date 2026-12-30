@@ -1688,7 +1688,7 @@ mod tests {
             assert_eq!(glob.get(1, old_offset, old_size).await.unwrap(), [0; 64]);
             assert_eq!(recordings.snapshot().reads, [ReadOptions::DONT_CACHE]);
             let stats = cache.stats();
-            assert_eq!((stats.hits, stats.filled_hits, stats.misses), (4, 1, 1));
+            assert_eq!((stats.hits, stats.misses), (4, 1));
 
             // Pruning drops the pruned section's values and keeps the rest.
             let (glob, _) = glob.prune(2).await.unwrap();
@@ -1832,7 +1832,7 @@ mod tests {
                 filled.as_ptr()
             );
             let stats = cache.stats();
-            assert_eq!((stats.filled, stats.filled_hits), (1, 1));
+            assert_eq!((stats.filled, stats.hits, stats.misses), (1, 1, 1));
 
             glob.destroy().await.unwrap();
         });
@@ -1871,10 +1871,7 @@ mod tests {
             assert_eq!(glob.get(1, old_offset, old_size).await.unwrap(), [0; 64]);
             assert_eq!(recordings.snapshot().reads, [ReadOptions::DONT_CACHE]);
             let stats = cache.stats();
-            assert_eq!(
-                (stats.hits, stats.filled_hits, stats.misses, stats.filled),
-                (2, 1, 1, 1)
-            );
+            assert_eq!((stats.hits, stats.misses, stats.filled), (2, 1, 1));
 
             // The recreated section's first value takes the location of the removed one's, but
             // each side keeps serving its own.
