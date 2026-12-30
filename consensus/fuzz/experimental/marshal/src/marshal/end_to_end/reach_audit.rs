@@ -354,12 +354,14 @@ const fn profile(
     prefix_len: usize,
     decode_required: &'static [&'static str],
     execute_required: &'static [&'static str],
+    min_liveness_checked_pct: u8,
 ) -> RequiredProfile {
     RequiredProfile {
         target,
         prefix_len: Some(prefix_len),
         decode_required,
         execute_required,
+        min_liveness_checked_pct: Some(min_liveness_checked_pct),
     }
 }
 
@@ -552,6 +554,7 @@ pub const TARGETS: [Target; 22] = [
             DISRUPTER_PREFIX,
             &STANDARD_DISRUPTER_DECODE,
             DISRUPTER_EXECUTE,
+            30,
         ),
         decode: |data| decode_disrupter(data, Variant::Deferred),
         execute: |data| {
@@ -566,6 +569,7 @@ pub const TARGETS: [Target; 22] = [
             DISRUPTER_PREFIX,
             &VRF_DISRUPTER_DECODE,
             VRF_EXECUTE,
+            15,
         ),
         decode: decode_disrupter_on::<SimplexBls12381ThresholdVrf>,
         execute: |data| {
@@ -580,6 +584,7 @@ pub const TARGETS: [Target; 22] = [
             DISRUPTER_PREFIX,
             &STANDARD_DISRUPTER_DECODE,
             ED25519_EXECUTE,
+            25,
         ),
         decode: decode_disrupter_on::<SimplexEd25519>,
         execute: |data| {
@@ -594,6 +599,7 @@ pub const TARGETS: [Target; 22] = [
             COMPOUND_PREFIX,
             &STANDARD_COMPOUND_DECODE,
             DISRUPTER_EXECUTE,
+            15,
         ),
         decode: |data| decode_compound(data, Variant::Deferred),
         execute: |data| {
@@ -610,6 +616,7 @@ pub const TARGETS: [Target; 22] = [
             MULTI_EPOCH_PREFIX,
             &STANDARD_COMPOUND_DECODE,
             MULTI_EPOCH_EXECUTE,
+            1,
         ),
         decode: |data| decode_multi_epoch(data, Variant::Deferred),
         execute: |data| {
@@ -626,6 +633,7 @@ pub const TARGETS: [Target; 22] = [
             MULTI_EPOCH_PREFIX,
             &CODING_COMPOUND_DECODE,
             MULTI_EPOCH_EXECUTE,
+            1,
         ),
         decode: |data| decode_multi_epoch(data, Variant::Coding),
         execute: |data| {
@@ -642,6 +650,7 @@ pub const TARGETS: [Target; 22] = [
             DISRUPTER_PREFIX,
             &CODING_DISRUPTER_DECODE,
             DISRUPTER_EXECUTE,
+            15,
         ),
         decode: |data| decode_disrupter(data, Variant::Coding),
         execute: |data| {
@@ -656,6 +665,7 @@ pub const TARGETS: [Target; 22] = [
             COMPOUND_PREFIX,
             &CODING_COMPOUND_DECODE,
             DISRUPTER_EXECUTE,
+            10,
         ),
         decode: |data| decode_compound(data, Variant::Coding),
         execute: |data| {
@@ -672,6 +682,7 @@ pub const TARGETS: [Target; 22] = [
             TWINS_PREFIX,
             DECODE,
             EXECUTE,
+            80,
         ),
         decode: decode_twins,
         execute: |data| {
@@ -686,6 +697,7 @@ pub const TARGETS: [Target; 22] = [
             DISRUPTER_PREFIX,
             &STANDARD_DISRUPTER_DECODE,
             DISRUPTER_EXECUTE,
+            25,
         ),
         decode: |data| decode_disrupter(data, Variant::Inline),
         execute: |data| {
@@ -700,6 +712,7 @@ pub const TARGETS: [Target; 22] = [
             CRASH_PREFIX,
             &STANDARD_CRASH_DECODE,
             CRASH_EXECUTE,
+            20,
         ),
         decode: |data| decode_crash(data, Variant::Deferred),
         execute: |data| {
@@ -716,6 +729,7 @@ pub const TARGETS: [Target; 22] = [
             CRASH_PREFIX,
             &STANDARD_CRASH_DECODE,
             CRASH_EXECUTE,
+            20,
         ),
         decode: |data| decode_crash(data, Variant::Inline),
         execute: |data| {
@@ -732,6 +746,7 @@ pub const TARGETS: [Target; 22] = [
             CRASH_PREFIX,
             &CODING_CRASH_DECODE,
             CRASH_EXECUTE,
+            15,
         ),
         decode: |data| decode_crash(data, Variant::Coding),
         execute: |data| {
@@ -748,6 +763,7 @@ pub const TARGETS: [Target; 22] = [
             CLOG_PREFIX,
             &STANDARD_CLOG_DECODE,
             DISRUPTER_EXECUTE,
+            25,
         ),
         decode: |data| decode_clog(data, Variant::Deferred),
         // As its fuzz target, the run checks RD-2 (`ingress::checked`).
@@ -767,6 +783,7 @@ pub const TARGETS: [Target; 22] = [
             CLOG_PREFIX,
             &CODING_CLOG_DECODE,
             DISRUPTER_EXECUTE,
+            25,
         ),
         decode: |data| decode_clog(data, Variant::Coding),
         execute: |data| {
@@ -783,6 +800,7 @@ pub const TARGETS: [Target; 22] = [
             SLOW_PREFIX,
             &STANDARD_SLOW_DECODE,
             DISRUPTER_EXECUTE,
+            25,
         ),
         decode: |data| decode_slow(data, Variant::Deferred),
         execute: |data| {
@@ -799,6 +817,7 @@ pub const TARGETS: [Target; 22] = [
             SLOW_PREFIX,
             &STANDARD_SLOW_DECODE,
             DISRUPTER_EXECUTE,
+            20,
         ),
         decode: |data| decode_slow(data, Variant::Inline),
         execute: |data| {
@@ -815,6 +834,7 @@ pub const TARGETS: [Target; 22] = [
             COMPOUND_PREFIX,
             &STANDARD_COMPOUND_DECODE,
             DISRUPTER_EXECUTE,
+            5,
         ),
         decode: |data| decode_ring_compound(data, Variant::Inline),
         execute: |data| {
@@ -831,6 +851,7 @@ pub const TARGETS: [Target; 22] = [
             COMPOUND_PREFIX,
             &STANDARD_COMPOUND_DECODE,
             INLINE_COMPOUND_EXECUTE,
+            10,
         ),
         decode: |data| decode_compound(data, Variant::Inline),
         execute: |data| {
@@ -848,6 +869,7 @@ pub const TARGETS: [Target; 22] = [
             prefix_len: None,
             decode_required: ROLLBACK_DECODE,
             execute_required: INLINE_ROLLBACK_EXECUTE,
+            min_liveness_checked_pct: Some(90),
         },
         decode: |data| decode_rollback(data, Variant::Inline),
         execute: |data| {
@@ -862,6 +884,7 @@ pub const TARGETS: [Target; 22] = [
             TWINS_PREFIX,
             DECODE,
             EXECUTE,
+            85,
         ),
         decode: decode_twins,
         execute: |data| {
@@ -876,6 +899,7 @@ pub const TARGETS: [Target; 22] = [
             SCENARIO_PREFIX,
             SCENARIO_DECODE,
             &[oracle::SAFETY_MEASURED, oracle::LIVENESS_CHECKED],
+            65,
         ),
         decode: decode_scenario,
         execute: |data| {
@@ -1553,6 +1577,15 @@ mod tests {
             let required = profile.required(audit::Mode::Execute);
             let distinct: BTreeSet<_> = required.iter().collect();
             assert_eq!(distinct.len(), required.len(), "{}", profile.target);
+        }
+    }
+
+    /// A target whose execute profile requires the checked verdict has a
+    /// liveness floor of 1 to 100 percent, and no other target has one.
+    #[test]
+    fn a_target_has_a_floor_exactly_when_it_checks_liveness() {
+        for target in &TARGETS {
+            assert_eq!(target.profile.validate_floor(), Ok(()));
         }
     }
 
