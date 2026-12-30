@@ -180,6 +180,10 @@ restart in the same directory. It prepares one signature per transaction, then
 waits for authenticated records from all peers. The same physical leader
 opens each epoch's first term. Real epochs, votes and voting keys advance.
 
+Each validator shares a 2,048 MiB page cache across the state and consensus
+journals. Pass `--page-cache-mib` to `generate` to change the budget. Journal
+cache hits include reads served from the in-memory tail.
+
 The default workload transfers 1 gwei to a distinct recipient on each of
 100,000 lanes. Every validator checks the credited balances. Pass
 `--workload clob` to `generate` for 50,000 traders across 4,096 markets.

@@ -16,9 +16,9 @@ use commonware_evm::{
     types::MAX_BLOCK_TXS,
 };
 use commonware_parallel::{Rayon, Strategy, rayon::ThreadPoolBuilder};
-use commonware_utils::NZUsize;
+use commonware_utils::{NZU16, NZUsize};
 use serde::{Deserialize, Serialize};
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, num::NonZeroU16, path::PathBuf};
 
 pub const PORT: u16 = 8228;
 pub const LEADER: usize = 1;
@@ -53,6 +53,9 @@ pub struct Generate {
     block_txs: Option<usize>,
     #[arg(long, default_value_t = 10)]
     workers: usize,
+    /// Page cache shared by state and consensus journals on each validator, in MiB.
+    #[arg(long, default_value_t = NZU16!(2048))]
+    page_cache_mib: NonZeroU16,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -80,6 +83,7 @@ pub struct Settings {
     pub rounds: usize,
     pub block_txs: usize,
     pub workers: usize,
+    pub page_cache_mib: NonZeroU16,
 }
 
 impl Settings {
@@ -188,6 +192,7 @@ impl Generate {
                 rounds: self.rounds,
                 block_txs,
                 workers: self.workers,
+                page_cache_mib: self.page_cache_mib,
             };
             fs::write(&config, serde_yaml::to_string(&settings).unwrap()).unwrap();
             instances.push(InstanceConfig {

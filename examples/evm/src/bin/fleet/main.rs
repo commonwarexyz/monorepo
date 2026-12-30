@@ -149,6 +149,7 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         block_txs = settings.block_txs,
         gas_limit = evm.block_gas_limit,
         workers = settings.workers,
+        page_cache_mib = settings.page_cache_mib.get(),
         "preparing"
     );
     let mut load = Load::prepare(
@@ -266,7 +267,10 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         optimistic_views: 3,
         ..Default::default()
     };
-    let cache = CacheRef::new(NZU16!(4096), NZUsize!(524_288));
+    let page_size = NZU16!(4096);
+    let pages_per_mib = (1 << 20) / usize::from(page_size.get());
+    let pages = usize::from(settings.page_cache_mib.get()) * pages_per_mib;
+    let cache = CacheRef::new(page_size, NZUsize!(pages));
     let (node, _driver) = EvmNode::builder(
         evm,
         preset,
