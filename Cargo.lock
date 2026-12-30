@@ -2836,8 +2836,10 @@ dependencies = [
  "alloy-primitives",
  "alloy-rlp",
  "alloy-sol-types",
+ "axum",
  "bytes",
  "clap",
+ "commonware-actor",
  "commonware-allocator",
  "commonware-broadcast",
  "commonware-codec",
@@ -2870,6 +2872,7 @@ dependencies = [
  "serde",
  "serde_yaml",
  "thiserror 2.0.18",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
 ]

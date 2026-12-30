@@ -15,7 +15,7 @@ use crate::{
             stage_key_blob, write_account_meta, write_active_slot, write_key_escrow,
             write_key_meta, write_key_selectors, write_key_target,
         },
-        tx::{MAX_AA_SIGNERS, activate, is_forbidden_session_target},
+        tx::{MAX_AA_SIGNERS, WitnessSource, activate, is_forbidden_session_target},
         wots,
     },
 };
@@ -205,7 +205,7 @@ fn register_proof(
     digest: B256,
     signature: &[u8],
 ) -> Result<(), PrecompileError> {
-    let first = wots::verify_initial(kind, public, digest, signature)
+    let first = wots::verify_initial(kind, public, digest, signature, WitnessSource::Local)
         .map_err(|_| revert(b"invalid proof of possession"))?;
     if let Some(first) = first {
         gas.spend(wots::INSTALL_GAS + COLD_SLOAD_GAS)?;

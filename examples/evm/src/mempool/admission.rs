@@ -92,6 +92,19 @@ impl Mempool {
         timestamp: u64,
         strategy: &impl Strategy,
     ) -> Vec<Result<B256, MempoolError>> {
+        self.admit(raws, |raw| (raw, None), state, timestamp, strategy)
+    }
+
+    // Only the validator's authenticated ingress can supply a relayer verdict.
+    // Each verdict applies to a single item, even when a batch mixes origins.
+    pub(super) fn admit<T: Sync>(
+        &self,
+        entries: &[T],
+        input: impl Fn(&T) -> (&Bytes, Option<(B256, Address)>) + Sync,
+        state: &PreloadedDb,
+        timestamp: u64,
+        strategy: &impl Strategy,
+    ) -> Vec<Result<B256, MempoolError>> {
         // Workers share only committed state. Each group reuses its EVM read cache.
         let block = BlockEnv::<CwEvmTypes> {
             timestamp: U256::from(timestamp),
@@ -99,14 +112,15 @@ impl Mempool {
             basefee: U256::from(self.base_fee()),
             ..Default::default()
         };
-        let groups = strategy.map_collect_vec(raws.chunks(16), |group| {
+        let groups = strategy.map_collect_vec(entries.chunks(16), |group| {
             let mut evm = build_evm(self.config.chain_id, block, DbRef::new(Snapshot(state)), []);
             let mut payments = Vec::with_capacity(group.len());
             let txs = group
                 .iter()
-                .map(|raw| {
+                .map(|entry| {
+                    let (raw, approval) = input(entry);
                     let start = payments.len();
-                    let (tx, position, checks) = self.prepare(raw, state, &mut evm)?;
+                    let (tx, position, checks) = self.prepare(raw, approval, state, &mut evm)?;
                     payments.extend(checks);
                     Ok((tx, position, start..payments.len()))
                 })
@@ -141,6 +155,7 @@ impl Mempool {
     fn prepare(
         &self,
         raw: &Bytes,
+        approval: Option<(B256, Address)>,
         state: &PreloadedDb,
         evm: &mut Evm<'_, CwEvmTypes>,
     ) -> Result<(PoolTx, Position, Vec<Payment>), MempoolError> {
@@ -153,14 +168,18 @@ impl Mempool {
         if raw.len() > self.config.max_bytes {
             return Err(MempoolError::Full);
         }
-        let (tx, sender) = decode(raw, self.config.chain_id)?;
+        let hash = keccak256(raw);
+        let approved = approval
+            .filter(|(h, _)| *h == hash)
+            .map(|(_, sender)| sender);
+        let (tx, sender) = decode(raw, self.config.chain_id, approved)?;
+        let relayed = approved == Some(sender);
         let gas_limit = tx.gas_limit();
         if gas_limit < commonware_evm_rules::evm::BASE_GAS
             || gas_limit > self.config.max_tx_gas_limit
         {
             return Err(MempoolError::InvalidGasLimit(gas_limit));
         }
-        let hash = keccak256(raw);
         if self.shards[Self::shard_index(sender)]
             .lock()
             .by_hash
@@ -219,7 +238,12 @@ impl Mempool {
             }
         }
         let recovered = Recovered::new_unchecked(tx, sender);
-        let checks = Payment::prepare(evm, &recovered)?;
+        let checks = if relayed {
+            commonware_evm_rules::aa::tx::validate_relayed(evm, &recovered)?;
+            Vec::new()
+        } else {
+            Payment::prepare(evm, &recovered)?
+        };
         let tx = recovered.inner();
 
         // The proposer treats the key ID as a read hint and reloads it from its parent.
@@ -245,6 +269,7 @@ impl Mempool {
                 max_fee_per_gas: tx.max_fee_per_gas(),
                 max_priority_fee_per_gas: tx.priority_fee_or_price(),
                 tx_type: tx.ty(),
+                relayed_sender: relayed && tx.as_aa_native().is_none(),
                 wots_key_id,
             },
             position,
@@ -253,7 +278,11 @@ impl Mempool {
     }
 }
 
-fn decode(raw: &[u8], expected: u64) -> Result<(CwTxEnvelope, Address), MempoolError> {
+fn decode(
+    raw: &[u8],
+    expected: u64,
+    approved: Option<Address>,
+) -> Result<(CwTxEnvelope, Address), MempoolError> {
     // Native senders are explicit. The handler binds the witnesses to that address.
     if raw.first() == Some(&TX_AA_NATIVE_TYPE) {
         let tx = TxAaNative::decode_2718(raw).map_err(MempoolError::InvalidEncoding)?;
@@ -261,7 +290,8 @@ fn decode(raw: &[u8], expected: u64) -> Result<(CwTxEnvelope, Address), MempoolE
         return Ok((tx.into(), sender));
     }
 
-    // Standard transactions recover the sender from the signed Ethereum envelope.
+    // An authenticated relay can supply the Ethereum sender for admission.
+    // The proposer recovers it from the original envelope before execution.
     let envelope = alloy_consensus::TxEnvelope::decode_2718_exact(raw)
         .map_err(|e| MempoolError::InvalidEncoding(e.to_string()))?;
     if envelope.chain_id() != Some(expected) {
@@ -275,7 +305,10 @@ fn decode(raw: &[u8], expected: u64) -> Result<(CwTxEnvelope, Address), MempoolE
             "blob transactions are disabled".into(),
         ));
     }
-    let sender = recover_eth_tx_sender(&envelope).map_err(MempoolError::InvalidSignature)?;
+    let sender = match approved {
+        Some(sender) => sender,
+        None => recover_eth_tx_sender(&envelope).map_err(MempoolError::InvalidSignature)?,
+    };
     let tx = match envelope {
         alloy_consensus::TxEnvelope::Legacy(s) => TxEnvelope::Legacy(s.into_parts().0),
         alloy_consensus::TxEnvelope::Eip2930(s) => TxEnvelope::Eip2930(s.into_parts().0),

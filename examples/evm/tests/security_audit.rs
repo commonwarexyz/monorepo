@@ -1540,6 +1540,7 @@ fn astra_mempool_enforces_max_tx_bytes_and_replacement_byte_cap() {
         max_fee_per_gas: 10_000_000_000,
         max_priority_fee_per_gas: 1_000_000_000,
         tx_type: 2,
+        relayed_sender: false,
         wots_key_id: None,
     };
     assert!(matches!(
@@ -1559,6 +1560,7 @@ fn astra_mempool_enforces_max_tx_bytes_and_replacement_byte_cap() {
         max_fee_per_gas: 10_000_000_000,
         max_priority_fee_per_gas: 1_000_000_000,
         tx_type: 2,
+        relayed_sender: false,
         wots_key_id: None,
     };
     pool.insert_validated(base_tx).expect("initial insert fits");
@@ -1574,6 +1576,7 @@ fn astra_mempool_enforces_max_tx_bytes_and_replacement_byte_cap() {
         max_fee_per_gas: 20_000_000_000,
         max_priority_fee_per_gas: 2_000_000_000,
         tx_type: 2,
+        relayed_sender: false,
         wots_key_id: None,
     };
     assert!(matches!(
@@ -1830,6 +1833,7 @@ fn mempool_per_sender_limit() {
                     max_fee_per_gas: 10_000_000_000,
                     max_priority_fee_per_gas: 1_000_000_000,
                     tx_type: 0x7a,
+                    relayed_sender: false,
                     wots_key_id: None,
                 };
                 match pool.insert_validated(tx) {
@@ -1984,6 +1988,283 @@ fn payment_call(target: Address) -> TxAaNative {
         access_mode: 0,
         bootstrap_spec: Bytes::new(),
         signers: Vec::new(),
+    }
+}
+
+#[cfg(feature = "submission")]
+mod submission {
+    use super::*;
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use commonware_evm::{
+        MempoolHandle, NodeHandle,
+        consensus::FinalizedHeightTracker,
+        node::StateReader,
+        submission::{Snapshot, VerifiedByRelay, relay},
+    };
+    use commonware_utils::sync::Mutex;
+    use tower_service::Service as _;
+
+    fn request(raw: Bytes) -> Request<Body> {
+        Request::post("/v1/transactions")
+            .body(Body::from(raw.0))
+            .unwrap()
+    }
+
+    fn checked(raw: Bytes, proof: VerifiedByRelay) -> Request<Body> {
+        let mut req = request(raw);
+        req.extensions_mut().insert(proof);
+        req
+    }
+
+    #[test]
+    fn submission_relay_checks_signed_bytes_against_the_current_snapshot() {
+        deterministic::Runner::default().start(|context| async move {
+            // Only the first lane's payment is sent. Its hash names an actual pool entry.
+            let wallet = Wallet::native(&Secret::new([37; 32]), DEFAULT_CHAIN_ID);
+            let mut alloc = base_alloc();
+            fund(&mut alloc, wallet.address());
+            let db = Arc::new(PreloadedDb::from_genesis_alloc(&alloc, Default::default()));
+            let raw = wallet
+                .payment(payment_call(RECEIVER), 1, 0, 0, |_| true)
+                .unwrap()
+                .encode_2718();
+            let hash = keccak256(&raw);
+            let height = FinalizedHeightTracker::new(0);
+            let node = NodeHandle::<deterministic::Context, Sequential>::new(
+                MempoolHandle::new(Arc::new(Mempool::new(MempoolConfig::default()))),
+                height.clone(),
+                StateReader::new(Arc::new(Mutex::new(None)), B256::ZERO),
+            );
+            let (mut router, _worker) =
+                relay(context.child("ingress"), &node, Sequential, move || {
+                    Some(Snapshot {
+                        height: 0,
+                        timestamp: 1,
+                        state: Arc::clone(&db),
+                    })
+                });
+            // An altered signature cannot reserve the lane.
+            let mut forged = raw.to_vec();
+            *forged.last_mut().unwrap() ^= 1;
+            let mut spoofed = request(forged.into());
+            spoofed
+                .headers_mut()
+                .insert("x-verified-by-relay", "true".parse().unwrap());
+            let reply = router.call(spoofed).await.unwrap();
+            assert_eq!(reply.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(node.mempool().pool_status().0, 0);
+
+            // A repeated delivery returns the original hash and reserves no more funds.
+            for _ in 0..2 {
+                let reply = router.call(request(raw.clone())).await.unwrap();
+                assert_eq!(reply.status(), StatusCode::OK);
+                assert_eq!(
+                    to_bytes(reply.into_body(), 32).await.unwrap().as_ref(),
+                    hash.as_slice()
+                );
+                assert_eq!(node.mempool().pending_tx(hash).unwrap().raw, raw);
+                assert_eq!(node.mempool().pool_status().0, 1);
+            }
+
+            // A lagging admission view cannot even acknowledge a duplicate.
+            height.advance(1);
+            let reply = router.call(request(raw)).await.unwrap();
+            assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+        });
+    }
+
+    #[test]
+    fn trusted_relay_verdict_is_limited_to_admission() {
+        deterministic::Runner::default().start(|context| async move {
+            // Two bad verdicts and a valid payment share the same proposal.
+            let wallet = Wallet::native(&Secret::new([38; 32]), DEFAULT_CHAIN_ID);
+            let (key, _) = secp_key(51);
+            let (_, wrong_sender) = secp_key(52);
+            let (honest, owner) = secp_key(53);
+            let mut alloc = BTreeMap::new();
+            for address in [wallet.address(), wrong_sender, owner] {
+                fund(&mut alloc, address);
+            }
+            let built = proposer(&context, alloc, DEFAULT_BLOCK_GAS_LIMIT).await;
+            let mut app = built.application;
+            let genesis = app.genesis().await;
+            let snapshot = Arc::new(PreloadedDb::from_genesis_alloc(
+                app.genesis_alloc(),
+                Default::default(),
+            ));
+            let node = NodeHandle::<deterministic::Context, Sequential>::new(
+                built.mempool,
+                built.finalized_height,
+                StateReader::new(Arc::new(Mutex::new(None)), genesis.eth_hash()),
+            );
+            let (mut ingress, _worker) =
+                relay(context.child("relay"), &node, Sequential, move || {
+                    Some(Snapshot {
+                        height: 0,
+                        timestamp: 1,
+                        state: Arc::clone(&snapshot),
+                    })
+                });
+            let verdict = |raw: &Bytes, sender| VerifiedByRelay {
+                hash: keccak256(raw),
+                sender,
+                genesis: genesis.eth_hash(),
+                chain_id: DEFAULT_CHAIN_ID,
+            };
+
+            // Change one fact at a time. A mismatched verdict must fall back to local verification.
+            let payment = wallet
+                .payment(payment_call(RECEIVER), 1, 0, 0, |_| true)
+                .unwrap()
+                .encode_2718();
+            let mut forged = payment.to_vec();
+            *forged.last_mut().unwrap() ^= 1;
+            let forged: Bytes = forged.into();
+            let proof = verdict(&forged, wallet.address());
+            for mismatch in [
+                VerifiedByRelay {
+                    hash: keccak256(&payment),
+                    ..proof
+                },
+                VerifiedByRelay {
+                    sender: owner,
+                    ..proof
+                },
+                VerifiedByRelay {
+                    genesis: B256::ZERO,
+                    ..proof
+                },
+                VerifiedByRelay {
+                    chain_id: DEFAULT_CHAIN_ID + 1,
+                    ..proof
+                },
+            ] {
+                assert_eq!(
+                    ingress
+                        .call(checked(forged.clone(), mismatch))
+                        .await
+                        .unwrap()
+                        .status(),
+                    StatusCode::UNPROCESSABLE_ENTITY
+                );
+            }
+            assert_eq!(node.mempool().pool_status().0, 0);
+
+            // A matching verdict delegates the check for this request only. The neighboring
+            // ordinary request in the same batch must still verify its own witness.
+            let mut adjacent = payment.to_vec();
+            *adjacent.last_mut().unwrap() ^= 2;
+            let (trusted, ordinary) = futures::join!(
+                ingress.call(checked(forged.clone(), proof)),
+                ingress.call(request(adjacent.into()))
+            );
+            assert_eq!(trusted.unwrap().status(), StatusCode::OK);
+            assert_eq!(ordinary.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(node.mempool().pending_tx(proof.hash).is_some());
+
+            // An Ethereum envelope carries no sender. Check the relayer's claim at proposal.
+            let wrong = eip1559(&key, 0, RECEIVER, 60_000, Bytes::new());
+            let good = eip1559(&honest, 0, RECEIVER, 60_000, Bytes::new());
+            for (raw, sender) in [(&wrong, wrong_sender), (&good, owner)] {
+                assert_eq!(
+                    ingress
+                        .call(checked(raw.clone(), verdict(raw, sender)))
+                        .await
+                        .unwrap()
+                        .status(),
+                    StatusCode::OK
+                );
+                let admitted = node.mempool().pending_tx(keccak256(raw)).unwrap();
+                assert_eq!(admitted.sender, sender);
+                assert!(admitted.relayed_sender);
+            }
+
+            // Forged AA and misattributed Ethereum bytes cannot enter the proposed block.
+            let db = Databases::init(context.child("db"), built.db_config, None).await;
+            let proposed = build_next(
+                &context,
+                &app,
+                &genesis,
+                Databases::new_batches(&db.readers()).await.unwrap(),
+            )
+            .await;
+            assert_eq!(proposed.block.transactions, [good]);
+            assert_eq!(proposed.block.senders, [owner]);
+            let block = proposed.block;
+            let captured = app
+                .capture(
+                    (context.child("capture"), block.context.clone()),
+                    &block,
+                    &proposed.merkleized,
+                    db.readers(),
+                )
+                .await;
+            let db = Box::pin(db.apply(proposed.merkleized)).await;
+            app.finalized(
+                (context.child("applied"), block.context.clone()),
+                &block,
+                captured,
+                db.readers(),
+            )
+            .await;
+            assert_eq!(node.mempool().pool_status().0, 0);
+        });
+    }
+
+    #[test]
+    fn trusted_relay_uses_local_state_across_heights() {
+        deterministic::Runner::default().start(|context| async move {
+            // The relayer checked both requests before another payment advanced lane zero.
+            let wallet = Wallet::native(&Secret::new([39; 32]), DEFAULT_CHAIN_ID);
+            let owner = wallet.address();
+            let mut alloc = base_alloc();
+            fund(&mut alloc, owner);
+            let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+            let signed = |lane| {
+                let tx = wallet
+                    .payment(payment_call(RECEIVER), 1, lane, 0, |_| true)
+                    .unwrap()
+                    .encode_2718();
+                let verdict = VerifiedByRelay {
+                    hash: keccak256(&tx),
+                    sender: owner,
+                    chain_id: DEFAULT_CHAIN_ID,
+                    genesis: B256::ZERO,
+                };
+                (tx, verdict)
+            };
+            let (spent, old) = signed(0);
+            let (live, current) = signed(1);
+            apply_checked(&mut db, 1, &[(spent.clone(), owner)], &[true]);
+
+            // One verdict is now stale. The other lane still names its live head.
+            let state = Arc::new(db);
+            let node = NodeHandle::<deterministic::Context, Sequential>::new(
+                MempoolHandle::new(Arc::new(Mempool::new(MempoolConfig::default()))),
+                FinalizedHeightTracker::new(1),
+                StateReader::new(Arc::new(Mutex::new(None)), B256::ZERO),
+            );
+            let (mut ingress, _worker) =
+                relay(context.child("relay"), &node, Sequential, move || {
+                    Some(Snapshot {
+                        height: 1,
+                        timestamp: 2,
+                        state: Arc::clone(&state),
+                    })
+                });
+            assert_eq!(
+                ingress.call(checked(spent, old)).await.unwrap().status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+            assert_eq!(
+                ingress.call(checked(live, current)).await.unwrap().status(),
+                StatusCode::OK
+            );
+            assert_eq!(node.mempool().pool_status().0, 1);
+        });
     }
 }
 

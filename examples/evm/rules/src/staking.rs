@@ -17,6 +17,9 @@ use std::{
 };
 
 mod manager;
+mod submission;
+
+pub use submission::Submission;
 
 /// Maximum number of registered validators per epoch.
 pub const MAX_VALIDATORS: usize = 256;
@@ -79,8 +82,11 @@ sol! {
         function getValidators() external view returns (bytes[]);
         function isValidator(bytes name) external view returns (bool);
         function getPeer(bytes name) external view returns (bytes networkKey, Endpoint endpoint);
+        /// An empty host and port zero mean there is no public relay.
+        function getSubmission(bytes name) external view returns (string host, uint16 port);
+        function setSubmission(bytes name, string host, uint16 port) external;
         function setAdmin(address newAdmin) external;
-        function addValidator(bytes name, bytes networkKey, Endpoint endpoint) external;
+        function addValidator(bytes name, bytes networkKey, Endpoint endpoint, string host, uint16 port) external;
         function removeValidator(bytes name) external;
         function setNetworkKey(bytes name, bytes networkKey) external;
         function setAddress(bytes name, Endpoint endpoint) external;
@@ -98,6 +104,8 @@ pub struct ValidatorPeer<K> {
     pub ingress: SocketAddr,
     /// Source IP other validators accept.
     pub egress: IpAddr,
+    /// Optional public relay. Its address never authorizes a P2P connection.
+    pub submission: Option<Submission>,
 }
 
 impl<K: Array> ValidatorPeer<K> {
@@ -107,6 +115,7 @@ impl<K: Array> ValidatorPeer<K> {
             network_key,
             ingress,
             egress: ingress.ip(),
+            submission: None,
         }
     }
 
@@ -132,18 +141,25 @@ impl<K: Array> ValidatorPeer<K> {
             name: Bytes::copy_from_slice(&name.encode()),
             networkKey: Bytes::copy_from_slice(&self.network_key.encode()),
             endpoint: self.endpoint(),
+            host: self
+                .submission
+                .as_ref()
+                .map_or_else(String::new, |s| s.host().to_owned()),
+            port: self.submission.as_ref().map_or(0, Submission::port),
         }
     }
 
     fn from_endpoint(
         network_key: K,
         endpoint: &IValidatorManager::Endpoint,
+        submission: Option<Submission>,
     ) -> Result<Self, PolicyError> {
         let (ingress, egress) = endpoint.addresses()?;
         Ok(Self {
             network_key,
             ingress,
             egress,
+            submission,
         })
     }
 }
@@ -321,6 +337,11 @@ pub trait StakingPolicy<P: Array>: Clone + Send + Sync + 'static {
         Ok(())
     }
 
+    /// Public transaction relay for this peer, if the chain supports submission.
+    fn submission(_peer: &Self::Peer) -> Option<&Submission> {
+        None
+    }
+
     /// Whether this finalized write can change an active peer's address.
     fn changes_address(&self, _address: Address, _slot: U256) -> bool {
         false
@@ -415,7 +436,7 @@ fn validate_keys<P: Array, K: Array>(
                 "duplicate network key".into(),
             ));
         }
-        if ValidatorPeer::from_endpoint(peer.network_key.clone(), &peer.endpoint())? != *peer {
+        if peer.endpoint().addresses()? != (peer.ingress, peer.egress) {
             return Err(PolicyError::InvalidCommittee(
                 "noncanonical peer endpoint".into(),
             ));
@@ -501,6 +522,12 @@ impl<P: Array, K: Array> StakingPolicy<P> for AdminValidatorPolicy<P, K> {
                     .into_iter()
                     .zip(peer.endpoint().words()),
             );
+            for (index, word) in submission::encode(peer.submission.as_ref())
+                .into_iter()
+                .enumerate()
+            {
+                slots.push((submission::slot(member.name, index), word));
+            }
         }
         slots.push((SLOT_REGISTRY_COUNT, U256::from(keys.len())));
         Ok(slots
@@ -530,8 +557,13 @@ impl<P: Array, K: Array> StakingPolicy<P> for AdminValidatorPolicy<P, K> {
         Ok(())
     }
 
+    fn submission(peer: &Self::Peer) -> Option<&Submission> {
+        peer.submission.as_ref()
+    }
+
     fn changes_address(&self, address: Address, slot: U256) -> bool {
-        address == VALIDATOR_PRECOMPILE_ADDRESS && matches!(slot.as_limbs(), [0 | 1, _, 2, 0])
+        address == VALIDATOR_PRECOMPILE_ADDRESS
+            && matches!(slot.as_limbs(), [0 | 1, _, 2, 0] | [0..=7, _, 3, 0])
     }
 
     async fn validators<R: StateSnapshot>(
@@ -587,7 +619,19 @@ impl<P: Array, K: Array> StakingPolicy<P> for AdminValidatorPolicy<P, K> {
                 read(ingress).await?,
                 read(egress).await?,
             ]);
-            peers.push((name, ValidatorPeer::from_endpoint(key, &endpoint)?));
+            let first = read(submission::slot(member.name, 0)).await?;
+            let count = submission::words(first)?;
+            let mut words = Vec::with_capacity(count);
+            if count > 0 {
+                words.push(first);
+                for w in 1..count {
+                    words.push(read(submission::slot(member.name, w)).await?);
+                }
+            }
+            peers.push((
+                name,
+                ValidatorPeer::from_endpoint(key, &endpoint, submission::decode(&words)?)?,
+            ));
         }
         let peers = Map::try_from(peers)
             .map_err(|e| PolicyError::InvalidCommittee(format!("duplicate name: {e}")))?;

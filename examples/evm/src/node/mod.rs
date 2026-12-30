@@ -507,8 +507,9 @@ where
     S: Strategy,
 {
     mempool: MempoolHandle,
-    finalized_height: FinalizedHeightTracker,
+    pub(crate) finalized_height: FinalizedHeightTracker,
     state: StateReader<E, S>,
+    pub(crate) routes: std::sync::Weak<Mutex<Option<crate::Routes>>>,
 }
 
 impl<E, S> NodeHandle<E, S>
@@ -526,7 +527,13 @@ where
             mempool,
             finalized_height,
             state,
+            routes: std::sync::Weak::new(),
         }
+    }
+
+    /// Current validator submission routes. Unavailable during sync or after shutdown.
+    pub fn routes(&self) -> Option<crate::Routes> {
+        self.routes.upgrade()?.lock().clone()
     }
 
     /// Returns the mempool handle.

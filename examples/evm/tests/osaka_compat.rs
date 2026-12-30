@@ -41,7 +41,7 @@ use commonware_evm::{
     rules::{
         ACCOUNT_MANAGER_ADDRESS, AdminValidatorPolicy, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID,
         EIP2935_HISTORY_ADDRESS, FeePolicy, IValidatorManager, StakingPolicy as _,
-        StaticCommitteePolicy, VALIDATOR_PRECOMPILE_ADDRESS, ValidatorPeer,
+        StaticCommitteePolicy, Submission, VALIDATOR_PRECOMPILE_ADDRESS, ValidatorPeer,
     },
     state::{EvmDatabases, PreloadedDb},
     types::block::Whole,
@@ -891,6 +891,8 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
             )
         })
         .collect::<Vec<_>>();
+    entries[0].1.submission = Some(Submission::new("tx.old.example", 443).unwrap());
+    entries[4].1.submission = Some(Submission::new("2001:db8::5", 8443).unwrap());
     let genesis = Map::try_from(&entries[..4]).unwrap();
     let (admin_key, admin) = signing_key_from_seed(0x44);
     let policy = AdminValidatorPolicy::new(admin, genesis.clone());
@@ -900,6 +902,8 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
     let rotated = ed25519::PrivateKey::from_seed(99).public_key();
     entries[0].1.ingress = "[2001:db8::1]:5100".parse().unwrap();
     entries[0].1.egress = [192, 0, 2, 7].into();
+    entries[0].1.submission =
+        Some(Submission::new("new-relay-for-the-first-validator.example", 8443).unwrap());
     let updated = Map::try_from(&entries[..4]).unwrap();
     let calls = [
         entries[4].1.registration(&names[4]).abi_encode(),
@@ -911,6 +915,12 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
         IValidatorManager::setAddressCall {
             name: Bytes::copy_from_slice(names[0].as_ref()),
             endpoint: entries[0].1.endpoint(),
+        }
+        .abi_encode(),
+        IValidatorManager::setSubmissionCall {
+            name: Bytes::copy_from_slice(names[0].as_ref()),
+            host: "new-relay-for-the-first-validator.example".into(),
+            port: 8443,
         }
         .abi_encode(),
     ];
@@ -1021,6 +1031,20 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
                         .submit_raw_tx_with_db(tx.clone(), &admission, 0)
                         .unwrap();
                 }
+            }
+
+            // The live relay changes before the new voter can join the committee.
+            while nodes.iter().any(|n| n.finalized_height() < 2 * EPOCH + 8) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            for node in &nodes {
+                let routes = node.routes().unwrap();
+                assert_eq!(routes.epoch, 2);
+                assert_eq!(routes.validators.len(), 4);
+                assert_eq!(
+                    routes.validators.into_iter().flatten().collect::<Vec<_>>(),
+                    [("new-relay-for-the-first-validator.example".to_owned(), 8443)]
+                );
             }
 
             // Take a checkpoint at epoch three, then join one epoch later.
@@ -1141,6 +1165,29 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
     // Query each P2P manager independently. A callback alone cannot prove
     // the manager accepted the set or evicted its oldest entry.
     for ((node, updates), manager) in nodes.iter().zip(&events).zip(&mut managers) {
+        // The observer must publish the same ordered endpoints after a restart or a sync.
+        let routes = node.routes().expect("running validator");
+        assert_eq!(routes.epoch, current);
+        assert_eq!(routes.genesis, node.state().genesis_hash());
+        assert_eq!(routes.chain_id, DEFAULT_CHAIN_ID);
+        assert!(routes.view > 0);
+        assert_eq!(
+            u64::from(routes.leader),
+            (current + routes.view) % active.len() as u64
+        );
+        assert_eq!(
+            routes.validators,
+            active
+                .values()
+                .iter()
+                .map(|peer| {
+                    peer.submission
+                        .as_ref()
+                        .map(|s| (s.host().to_owned(), s.port()))
+                })
+                .collect::<Vec<_>>()
+        );
+
         let snapshot = node.state().storage_snapshot().unwrap();
         for epoch in 0..=current + 1 {
             let tracked = manager.peer_set(epoch).await;

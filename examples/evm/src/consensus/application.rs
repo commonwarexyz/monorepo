@@ -534,6 +534,40 @@ where
         (keys.accounts, keys.storage)
     }
 
+    // A relayer may supply an Ethereum sender for local admission. Every
+    // producer and follower must bind that sender to the original envelope.
+    fn verify_ethereum_sender(
+        raw: &[u8],
+        claimed: Address,
+        chain_id: u64,
+    ) -> Result<(), ExecutionError> {
+        let mut slice = raw;
+        let envelope = alloy_consensus::TxEnvelope::decode_2718(&mut slice)
+            .map_err(|e| ExecutionError::Invalid(format!("tx decode failed: {e}")))?;
+        if !slice.is_empty() {
+            return Err(ExecutionError::Invalid("trailing tx bytes".into()));
+        }
+        if matches!(envelope, alloy_consensus::TxEnvelope::Eip4844(_)) {
+            return Err(ExecutionError::Invalid(
+                "EIP-4844 blob transactions (type 0x03) are not enabled".into(),
+            ));
+        }
+        if envelope.chain_id() != Some(chain_id) {
+            return Err(ExecutionError::Invalid(format!(
+                "chain_id mismatch: expected Some({chain_id}), got {:?}",
+                envelope.chain_id()
+            )));
+        }
+        let recovered = recover_eth_tx_sender(&envelope)
+            .map_err(|e| ExecutionError::Invalid(format!("signature recovery failed: {e}")))?;
+        if recovered != claimed {
+            return Err(ExecutionError::Invalid(format!(
+                "sender mismatch: claimed {claimed}, recovered {recovered}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Recover the standard senders independently of replay. The AA handler
     /// checks its explicit sender and authorizes it against live account state.
     fn verify_block_senders(
@@ -545,31 +579,7 @@ where
             .iter()
             .filter(|(raw, _)| raw.first() != Some(&TX_AA_NATIVE_TYPE));
         strategy.try_map_collect_vec(standard, |(raw, claimed)| {
-            let mut slice = raw.as_ref();
-            let envelope = alloy_consensus::TxEnvelope::decode_2718(&mut slice)
-                .map_err(|e| ExecutionError::Invalid(format!("tx decode failed: {e}")))?;
-            if !slice.is_empty() {
-                return Err(ExecutionError::Invalid("trailing tx bytes".into()));
-            }
-            if matches!(envelope, alloy_consensus::TxEnvelope::Eip4844(_)) {
-                return Err(ExecutionError::Invalid(
-                    "EIP-4844 blob transactions (type 0x03) are not enabled".into(),
-                ));
-            }
-            if envelope.chain_id() != Some(chain_id) {
-                return Err(ExecutionError::Invalid(format!(
-                    "chain_id mismatch: expected Some({chain_id}), got {:?}",
-                    envelope.chain_id()
-                )));
-            }
-            let recovered = recover_eth_tx_sender(&envelope)
-                .map_err(|e| ExecutionError::Invalid(format!("signature recovery failed: {e}")))?;
-            if recovered != *claimed {
-                return Err(ExecutionError::Invalid(format!(
-                    "sender mismatch: claimed {claimed}, recovered {recovered}"
-                )));
-            }
-            Ok(())
+            Self::verify_ethereum_sender(raw, *claimed, chain_id)
         })?;
         Ok(())
     }
@@ -1078,10 +1088,27 @@ where
         // Select against the same gas budget used by execution and block decoding.
         let limits = BlockLimits::new(self.config.block_gas_limit)
             .map_err(|err| ExecutionError::Invalid(err.to_string()))?;
-        let candidates = self
-            .mempool
-            .select_after(&self.strategy, &ancestors, limits, base_fee);
-        let (output, staged) = self
+        let mut candidates =
+            self.mempool
+                .select_after(&self.strategy, &ancestors, limits, base_fee);
+
+        // Check only the senders whose recovery was delegated at admission.
+        // As with failed AA witnesses, retire them when this proposal finalizes.
+        let relayed = candidates.iter().filter(|tx| tx.relayed_sender);
+        let rejected: BTreeSet<_> = self
+            .strategy
+            .map_collect_vec(relayed, |tx| {
+                Self::verify_ethereum_sender(&tx.raw, tx.sender, self.config.chain_id)
+                    .is_err()
+                    .then_some(tx.hash)
+            })
+            .into_iter()
+            .flatten()
+            .collect();
+        if !rejected.is_empty() {
+            candidates.retain(|tx| !rejected.contains(&tx.hash));
+        }
+        let (mut output, staged) = self
             .execute_proposer_with_preload(
                 &env,
                 batches,
@@ -1095,6 +1122,7 @@ where
                 &candidates,
             )
             .await?;
+        output.rejected_hashes.extend(rejected);
 
         let diff = if height == 1 && !self.genesis.alloc.is_empty() {
             merge_genesis_and_diff(&self.genesis.alloc, &output.diff)

@@ -113,8 +113,11 @@ pub struct PoolTx {
     pub raw: Bytes,
     /// Canonical `keccak256(raw)`.
     pub hash: B256,
-    /// Recovered or validated sender address.
+    /// Account to charge for this transaction.
     pub sender: Address,
+    /// A relayer supplied the Ethereum sender. Recover it before proposing.
+    /// Native transactions always check their witnesses during execution.
+    pub relayed_sender: bool,
     /// Account, session or WOTS+C payment queue from [`commonware_evm_rules::TxAaNative::pool_lane`].
     pub nonce_key: u32,
     /// Transaction nonce on `nonce_key`.
@@ -707,6 +710,28 @@ impl MempoolHandle {
             .submit_batch_with_db(raws, state, timestamp, strategy)
     }
 
+    #[cfg(feature = "submission")]
+    pub(crate) fn submit_relay_batch(
+        &self,
+        entries: &[(Bytes, Option<crate::submission::VerifiedByRelay>)],
+        genesis: B256,
+        state: &PreloadedDb,
+        timestamp: u64,
+        strategy: &impl Strategy,
+    ) -> Vec<Result<B256, MempoolError>> {
+        self.inner.admit(
+            entries,
+            |(raw, proof)| {
+                let verified = proof
+                    .filter(|p| p.genesis == genesis && p.chain_id == self.inner.config.chain_id);
+                (raw, verified.map(|p| (p.hash, p.sender)))
+            },
+            state,
+            timestamp,
+            strategy,
+        )
+    }
+
     /// Inserts an already-validated [`PoolTx`] (used for custom state-verified `0x7a` ingress).
     pub fn insert_validated(&self, tx: PoolTx) -> Result<B256, MempoolError> {
         self.inner.insert_validated(tx)
@@ -766,6 +791,7 @@ mod tests {
                 max_fee_per_gas: fee,
                 max_priority_fee_per_gas: fee,
                 tx_type: TX_AA_NATIVE_TYPE,
+                relayed_sender: false,
                 wots_key_id: None,
             })
             .unwrap();
@@ -806,6 +832,7 @@ mod tests {
                 max_fee_per_gas: u128::from(DEFAULT_BASE_FEE),
                 max_priority_fee_per_gas: 0,
                 tx_type: TX_AA_NATIVE_TYPE,
+                relayed_sender: false,
                 wots_key_id: None,
             })
             .unwrap();

@@ -32,6 +32,7 @@ bench = false
 
 [features]
 default = []
+submission = ["dep:axum", "dep:serde"]
 cli = [ "dep:clap", "dep:tracing-subscriber" ]
 fleet = [
 	"dep:clap",
@@ -49,8 +50,10 @@ alloy-eip7928.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
+axum = { workspace = true, optional = true }
 bytes.workspace = true
 clap = { workspace = true, features = ["derive"], optional = true }
+commonware-actor.workspace = true
 commonware-allocator = { workspace = true, features = ["mimalloc"], optional = true }
 commonware-broadcast.workspace = true
 commonware-codec = { workspace = true, features = ["std"] }
@@ -90,3 +93,4 @@ alloy-sol-types.workspace = true
 commonware-glue = { workspace = true, features = ["test-utils"] }
 k256 = { workspace = true, features = ["ecdsa", "std"] }
 rand.workspace = true
+tower-service = "0.3.3"

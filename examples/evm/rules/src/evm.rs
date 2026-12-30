@@ -248,7 +248,8 @@ mod tests {
     use crate::{
         EIP2935_HISTORY_BYTECODE,
         staking::{
-            AdminValidatorPolicy, IValidatorManager as Manager, StakingPolicy as _, ValidatorPeer,
+            AdminValidatorPolicy, IValidatorManager as Manager, StakingPolicy as _, Submission,
+            ValidatorPeer,
         },
     };
     use alloy_primitives::keccak256;
@@ -298,7 +299,8 @@ mod tests {
         let admin = Address::with_last_byte(0xaa);
         let v1 = ed25519::PrivateKey::from_seed(1).public_key();
         let v2 = ed25519::PrivateKey::from_seed(2).public_key();
-        let peer = ValidatorPeer::symmetric(v1.clone(), ([127, 0, 0, 1], 3100).into());
+        let mut peer = ValidatorPeer::symmetric(v1.clone(), ([127, 0, 0, 1], 3100).into());
+        peer.submission = Some(Submission::new("Tx.Example.com", 443).unwrap());
         let policy =
             AdminValidatorPolicy::new(admin, Map::try_from([(v1.clone(), peer.clone())]).unwrap());
 
@@ -326,11 +328,59 @@ mod tests {
             evm.system_call(tx).unwrap().commit()
         };
 
+        // The registry stores the public relay separately from the P2P socket.
+        let query = |name: &ed25519::PublicKey| {
+            Manager::getSubmissionCall {
+                name: Bytes::copy_from_slice(name.as_ref()),
+            }
+            .abi_encode()
+        };
+        let relay = |output: &Bytes| {
+            let value = Manager::getSubmissionCall::abi_decode_returns(output).unwrap();
+            (value.host, value.port)
+        };
+        assert_eq!(
+            relay(&call(admin, query(&v1)).output),
+            ("tx.example.com".into(), 443)
+        );
+        let set = |host: &str, port| {
+            Manager::setSubmissionCall {
+                name: Bytes::copy_from_slice(v1.as_ref()),
+                host: host.to_owned(),
+                port,
+            }
+            .abi_encode()
+        };
+        assert!(!call(Address::ZERO, set("relay.example", 443)).is_success());
+        for (host, port) in [
+            ("", 443),
+            ("relay.example", 0),
+            ("https://tx", 443),
+            ("tx:99", 99),
+            ("127.1", 443),
+            ("bad..host", 443),
+        ] {
+            assert!(!call(admin, set(host, port)).is_success());
+        }
+        assert_eq!(
+            relay(&call(admin, query(&v1)).output),
+            ("tx.example.com".into(), 443)
+        );
+        for (host, port) in [("2001:db8::1", 8443), ("192.0.2.1", 443), ("", 0)] {
+            assert!(call(admin, set(host, port)).is_success());
+            assert_eq!(relay(&call(admin, query(&v1)).output), (host.into(), port));
+        }
+
         // Changing only the caller must change the result.
-        let second = ValidatorPeer::symmetric(v2.clone(), ([127, 0, 0, 1], 3101).into());
+        let mut second = ValidatorPeer::symmetric(v2.clone(), ([127, 0, 0, 1], 3101).into());
+        second.submission = Some(Submission::new("relay.example", 8443).unwrap());
         let register = second.registration(&v2);
         assert!(!call(Address::ZERO, register.abi_encode()).is_success());
         assert!(call(admin, register.abi_encode()).is_success());
+        assert_eq!(
+            relay(&call(admin, query(&v2)).output),
+            ("relay.example".into(), 8443)
+        );
         assert!(!call(admin, register.abi_encode()).is_success());
         let count = call(admin, Manager::getValidatorCountCall {}.abi_encode());
         assert_eq!(

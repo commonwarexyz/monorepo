@@ -92,7 +92,7 @@ QMDB. After that, the driver reads the registry from finalized state.
 
 `AdminValidatorPolicy` owns the storage at `0x0200`. Supply an ordered map
 from each stable name to a `ValidatorPeer` with its handshake public key,
-ingress socket and egress IP. A wallet, native multisig or governance contract
+ingress socket, egress IP and optional transaction relay. A wallet, native multisig or governance contract
 can act as admin by calling the manager directly with zero value. A zero
 genesis admin makes the registry immutable. Each of up to 256 names has
 one vote. There are no deposits or stake weights.
@@ -101,6 +101,7 @@ one vote. There are no deposits or stake weights.
                               epoch 7                     epoch 8
 0x0200 edit                   after finalization          first vote
 setAddress(A, new IP)         A uses new IP               A uses new IP
+setSubmission(A, host, port)  A uses new relay            A uses new relay
 setNetworkKey(A, new key)     A uses old key              A uses new key
 addValidator(B, ...)          B absent                    B joins
 removeValidator(C)            C still votes               C leaves
@@ -113,6 +114,14 @@ name use its latest finalized address. `getValidators()` returns the pending
 names and `getPeer(name)` returns the pending key and live endpoint. Encode
 IPv4 as IPv4-mapped IPv6 in the two `bytes16` fields. For `setValidators`,
 concatenate the fixed-width names and keys in endpoint order.
+
+The admin can set a relay at genesis or in
+`addValidator(name, networkKey, endpoint, host, port)`. Use a DNS name, IPv4
+address or unbracketed IPv6 address and a nonzero HTTPS port. For example,
+`setSubmission(name, "tx.example.org", 443)` changes only where RPC servers
+send transactions. Use `getSubmission(name)` to read it and
+`setSubmission(name, "", 0)` to clear it. Bulk `setValidators` preserves
+relays for continuing names and starts new names without one.
 
 Configure lookup to keep `PEER_HISTORY` sets (four). A restart restores the
 current epoch and up to three preceding epochs in order before Simplex starts.
@@ -284,10 +293,62 @@ cannot consume one-time keys.
 
 ## RPC and indexing
 
-Each validator has its own pool. The example provides no transaction gossip
-or public submission socket. Route signed bytes to an admission service at
-the intended proposer or fan out the same bytes to multiple validators.
-The fleet's TCP port 8228 carries authenticated peer traffic only.
+Each validator has its own pool. Enable the `submission` feature to mount
+two independent HTTP routes. The host chooses the listeners and authenticates
+the private connections. The fleet's TCP port 8228 carries peer traffic only.
+
+```text
+      Simplex certificates      finalized 0x0200 records
+                |                         |
+                +------> publisher <------+
+                             |
+                     GET /v1/validators
+                             |
+wallet -- signed bytes --> Exoware RPC -- HTTPS --> relay --> leader
+```
+
+Serve `submission::discovery(&node)` to the RPC server. The publisher uses
+the active Simplex elector and includes a slot for every validator, even
+those without a relay. A nullification moves the leader to the next term.
+The feed is unavailable until the node installs its active roster.
+Exoware sends each request once to the current leader's relay. If the
+leader has no usable relay, submission is unavailable.
+
+Each public relay forwards only `POST /v1/transactions` to its own validator.
+Mount `submission::relay` there and keep the returned worker alive. Send
+one raw EIP-2718 transaction per request. Admission or a duplicate returns
+HTTP 200 with its 32-byte Keccak hash. A receipt requires block inclusion.
+Limit request rates, connections and body read time at the public edge.
+
+Supply a `submission::Snapshot` of the validator's current committed state.
+The worker checks its height against the local finalized height. During
+sync or an index gap, return `None` until the view catches up. The worker
+bounds queued requests and admits batches of up to 64 in queue order.
+
+### Delegating admission signatures
+
+A forwarding relay needs no chain state. By default the validator checks
+every signature. For a relay that also verifies signatures, the host may
+authenticate its verdict and insert `submission::VerifiedByRelay` into
+that request's server-side extensions. Bind the exact transaction hash,
+sender, chain ID and genesis hash. Public headers cannot opt into this path.
+
+```text
+relay checks at height 40             validator admits at height 42
+          |                                       |
+          +-- hash, sender, chain --------------->+-- check live policy and nonce
+                                                  +-- reserve funds and gas
+                                                  +-- verify signatures at proposal
+```
+
+A mismatched verdict falls back to local verification. Ethereum envelopes
+carry no sender, so the proposer recovers the address and checks the relay's
+claim. For native transactions the proposer checks the witnesses against
+the execution state. Followers verify the block independently. A stale or
+dishonest verdict can occupy pool space until the transaction is rejected.
+Only grant this trust to relays that check the signatures themselves.
+
+### Direct pool access and indexing
 
 Use `submit_raw_tx_with_db` or `submit_batch_with_db` for all signed transactions.
 Pass the current committed snapshot and timestamp. Load the sender, account

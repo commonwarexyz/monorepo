@@ -21,12 +21,15 @@ pub mod node;
 pub mod outbox;
 pub mod parallel;
 pub mod state;
+#[cfg(feature = "submission")]
+pub mod submission;
 pub mod types;
 
 pub use commonware_evm_rules as rules;
 pub use consensus::{
     Ed25519Preset, FnDsa512Preset, MlDsa65Preset, OrchestratorConfig, PeerUpdates, PqTransportPair,
-    SchemeBuilder, ValidatorNetwork, WotsCPreset, channels, lookup_peers, max_p2p_message_size,
+    Routes, SchemeBuilder, ValidatorNetwork, WotsCPreset, channels, lookup_peers,
+    max_p2p_message_size,
 };
 pub use mempool::{Mempool, MempoolConfig, MempoolError, MempoolHandle, PoolTx};
 pub use node::{

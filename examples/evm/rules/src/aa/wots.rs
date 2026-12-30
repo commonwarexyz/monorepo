@@ -37,8 +37,9 @@ pub mod wallet;
 
 use super::{
     AaSignerWitness, BootstrapKey, BootstrapSpec, CryptoError, KeyType,
-    crypto::{encode_key_blob, key_blob_id, verify_signature},
+    crypto::{encode_key_blob, key_blob_id},
     probe,
+    tx::WitnessSource,
 };
 use crate::{ACCOUNT_MANAGER_ADDRESS, CwEvmTypes};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
@@ -298,6 +299,7 @@ pub(super) fn verify_live(
     id: B256,
     digest: B256,
     witness: &AaSignerWitness,
+    source: WitnessSource,
 ) -> DbResult<Result<Advance, CryptoError>> {
     // The lane position and public key come from this execution's state.
     let proof = match Witness::parse(&witness.signature) {
@@ -306,6 +308,13 @@ pub(super) fn verify_live(
     };
     let header = get(evm, slot_header(owner, id))?;
     let current = get(evm, slot_lane(owner, id, proof.lane))?;
+
+    // The current generation, lane and next position still come from local state.
+    if source == WitnessSource::Relayer {
+        return Ok(proof
+            .payment(digest, header, current)
+            .map(|_| proof.advance()));
+    }
 
     // The batch owns its verdicts until the complete group has been checked.
     if let Some(checks) = evm.ext_mut().payments.as_mut() {
@@ -351,22 +360,25 @@ pub(super) fn verify_initial(
     public: &[u8],
     digest: B256,
     signature: &[u8],
+    source: WitnessSource,
 ) -> Result<Option<Advance>, CryptoError> {
-    #[cfg(test)]
-    OPENING_CHECKS.set(OPENING_CHECKS.get() + 1);
-
     if kt != KeyType::WotsC {
-        verify_signature(kt, public, digest, signature)?;
+        source.check(kt, public, digest, signature)?;
         return Ok(None);
     }
     let keys = Opening::parse(public)?;
     let w = Witness::parse(signature)?;
-    w.verify(
+    let payment = w.payment(
         digest,
         keys.header(),
         lane_word(0, keys.heads[usize::from(w.lane)]),
-    )
-    .map(Some)
+    )?;
+    if source == WitnessSource::Local {
+        #[cfg(test)]
+        OPENING_CHECKS.set(OPENING_CHECKS.get() + 1);
+        payment.verify()?;
+    }
+    Ok(Some(w.advance()))
 }
 
 /// Retain the retired state after revocation so an old registration proof cannot reopen a lane.

@@ -3,8 +3,8 @@
 use super::{
     CURRENT_IDS_BASE, CwEvmTypes, History, IValidatorManager as Manager, MAX_KEY_BYTES,
     MAX_VALIDATORS, Member, SLOT_ADMIN, SLOT_COUNT, SLOT_MIN_COUNT, SLOT_REGISTRY_COUNT,
-    VALIDATOR_PRECOMPILE_ADDRESS, decode_key_words, encode_key_words, endpoint_slots,
-    key_id_lookup_slot, member_id_slot, registry_key_word_slot,
+    Submission, VALIDATOR_PRECOMPILE_ADDRESS, decode_key_words, encode_key_words, endpoint_slots,
+    key_id_lookup_slot, member_id_slot, registry_key_word_slot, submission,
 };
 use alloy_primitives::{Address, Bytes, U256};
 use alloy_sol_types::SolCall;
@@ -214,6 +214,44 @@ fn write_endpoint(
     Ok(())
 }
 
+fn read_submission(
+    evm: &mut Evm<'_, CwEvmTypes>,
+    gas: &mut GasTracker,
+    name: u64,
+) -> Result<Option<Submission>, PrecompileError> {
+    let first = read_slot(evm, gas, submission::slot(name, 0))?;
+    let count = submission::words(first).map_err(|_| revert(b"invalid stored endpoint"))?;
+    if count == 0 {
+        return Ok(None);
+    }
+    let mut words = vec![first];
+    for i in 1..count {
+        words.push(read_slot(evm, gas, submission::slot(name, i))?);
+    }
+    submission::decode(&words).map_err(|_| revert(b"invalid stored endpoint"))
+}
+
+fn write_submission(
+    evm: &mut Evm<'_, CwEvmTypes>,
+    gas: &mut GasTracker,
+    name: u64,
+    host: &str,
+    port: u16,
+) -> Result<(), PrecompileError> {
+    let endpoint =
+        Submission::optional(host, port).map_err(|_| revert(b"invalid submission endpoint"))?;
+    let words = submission::encode(endpoint.as_ref());
+
+    // Clear the tail when replacing a long DNS name with a shorter address.
+    let first = read_slot(evm, gas, submission::slot(name, 0))?;
+    let count = submission::words(first).map_err(|_| revert(b"invalid stored endpoint"))?;
+    for i in 0..count.max(words.len()) {
+        let value = words.get(i).copied().unwrap_or_default();
+        write_slot(evm, gas, submission::slot(name, i), value)?;
+    }
+    Ok(())
+}
+
 fn intern<K: Array>(
     evm: &mut Evm<'_, CwEvmTypes>,
     gas: &mut GasTracker,
@@ -308,6 +346,18 @@ pub(super) fn validator_manager_precompile<P: Array, K: Array>(
             let found = member_position(evm, gas, &members, &call.name)?.is_some();
             return output(Manager::isValidatorCall::abi_encode_returns(&found));
         }
+        Manager::getSubmissionCall::SELECTOR => {
+            let call = decode::<Manager::getSubmissionCall>(&input)?;
+            let i = member_position(evm, gas, &members, &call.name)?.ok_or_else(missing)?;
+            let endpoint = read_submission(evm, gas, members[i].name)?;
+            let result = Manager::getSubmissionReturn {
+                host: endpoint
+                    .as_ref()
+                    .map_or_else(String::new, |s| s.host().to_owned()),
+                port: endpoint.as_ref().map_or(0, Submission::port),
+            };
+            return output(Manager::getSubmissionCall::abi_encode_returns(&result));
+        }
         Manager::getPeerCall::SELECTOR => {
             let call = decode::<Manager::getPeerCall>(&input)?;
             let i = member_position(evm, gas, &members, &call.name)?.ok_or_else(missing)?;
@@ -322,6 +372,11 @@ pub(super) fn validator_manager_precompile<P: Array, K: Array>(
 
     // Editing an address alone never copies or replaces the active credentials.
     match selector {
+        Manager::setSubmissionCall::SELECTOR => {
+            let call = decode::<Manager::setSubmissionCall>(&input)?;
+            let i = member_position(evm, gas, &members, &call.name)?.ok_or_else(missing)?;
+            write_submission(evm, gas, members[i].name, &call.host, call.port)?;
+        }
         Manager::setAddressCall::SELECTOR => {
             let call = decode::<Manager::setAddressCall>(&input)?;
             let i = member_position(evm, gas, &members, &call.name)?.ok_or_else(missing)?;
@@ -359,6 +414,7 @@ pub(super) fn validator_manager_precompile<P: Array, K: Array>(
             }
             snapshot_before_epoch_mutation(evm, gas, &members)?;
             write_endpoint(evm, gas, name, &call.endpoint)?;
+            write_submission(evm, gas, name, &call.host, call.port)?;
             write_slot(
                 evm,
                 gas,
@@ -395,7 +451,7 @@ pub(super) fn validator_manager_precompile<P: Array, K: Array>(
             let mut names = BTreeSet::new();
             let mut keys = BTreeSet::new();
             snapshot_before_epoch_mutation(evm, gas, &members)?;
-            members.clear();
+            let previous: BTreeSet<_> = members.drain(..).map(|m| m.name).collect();
             for (i, address) in call.endpoints.iter().enumerate() {
                 let name = intern::<P>(evm, gas, &call.names[i * P::SIZE..(i + 1) * P::SIZE])?;
                 let key = intern::<K>(evm, gas, &call.networkKeys[i * K::SIZE..(i + 1) * K::SIZE])?;
@@ -404,6 +460,9 @@ pub(super) fn validator_manager_precompile<P: Array, K: Array>(
                 }
                 members.push(Member { name, key });
                 write_endpoint(evm, gas, name, address)?;
+                if !previous.contains(&name) {
+                    write_submission(evm, gas, name, "", 0)?;
+                }
             }
             write_member_ids(evm, gas, CURRENT_IDS_BASE, count, &members)?;
             write_slot(evm, gas, SLOT_COUNT, U256::from(n))?;

@@ -69,7 +69,7 @@ pub use header::{
 pub use receipt::{CanonicalReceipt, compute_logs_bloom, compute_receipts_root};
 pub use staking::{
     AdminValidatorPolicy, IValidatorManager, PEER_HISTORY, PolicyError, StakingPolicy,
-    StateSnapshot, StaticCommitteePolicy, ValidatorPeer,
+    StateSnapshot, StaticCommitteePolicy, Submission, ValidatorPeer,
 };
 pub use tx::{
     CwEvmExt, CwEvmTypes, CwTxEnvelope, CwTxResultExt, KEY_BLOB_TSTORE_ADDR, TxAuthContext,

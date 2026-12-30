@@ -2,8 +2,9 @@
 //! counterfactual PQ-from-Block-0 [`BootstrapSpec`], and `evm2` execution handler.
 
 use crate::{
-    ACCOUNT_MANAGER_ADDRESS, CwEvmTypes, TxAuthContext, TxAuthRole,
+    ACCOUNT_MANAGER_ADDRESS, CwEvmTypes, CwTxEnvelope, TxAuthContext, TxAuthRole,
     aa::{
+        CryptoError,
         crypto::{
             DOMAIN_AA_TX, DOMAIN_PQ_ADDR, KEY_BLOB_DEPOSIT_GAS_PER_BYTE, KEY_BLOB_LOAD_GAS,
             KeyType, MAX_SIGNATURE_LEN, decode_key_blob, encode_key_blob, key_blob_id,
@@ -21,6 +22,7 @@ use crate::{
     evm::CwHooks,
     tx::TX_AA_NATIVE_TYPE,
 };
+use alloy_consensus::transaction::Recovered;
 use alloy_eips::{eip2718::Typed2718, eip2930::AccessList};
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, TxKind, U256, keccak256};
 use alloy_rlp::{Decodable, Encodable as _, Header, RlpDecodable, RlpEncodable};
@@ -210,6 +212,7 @@ impl BootstrapSpec {
         digest: B256,
         signers: &[AaSignerWitness],
         mut cache: Option<&mut ProbeSignatures>,
+        source: WitnessSource,
     ) -> Result<VerifiedBootstrap, String> {
         if self.keys.is_empty() || self.keys.len() > MAX_BOOTSTRAP_KEYS {
             return Err("invalid BootstrapSpec key count".into());
@@ -271,6 +274,7 @@ impl BootstrapSpec {
                         &self.keys[idx].pubkey,
                         digest,
                         &witness.signature,
+                        source,
                     )
                 },
             )
@@ -580,6 +584,30 @@ fn invalid(reason: impl ToString) -> HandlerError {
     AaError::Invalid(reason.to_string()).into_handler_err()
 }
 
+// Only validation can rely on a relayer. This choice lives on the stack,
+// outside the EVM, the proposal's signature cache and the block.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WitnessSource {
+    Local,
+    Relayer,
+}
+
+impl WitnessSource {
+    pub(super) fn check(
+        self,
+        kind: KeyType,
+        public: &[u8],
+        digest: B256,
+        signature: &[u8],
+    ) -> Result<(), CryptoError> {
+        match self {
+            Self::Local => verify_signature(kind, public, digest, signature),
+            Self::Relayer if signature.len() <= kind.max_signature_len() => Ok(()),
+            Self::Relayer => Err(CryptoError::InvalidSignature("oversized relayed witness")),
+        }
+    }
+}
+
 /// A stateful witness is consumed once, before the reversible call frame.
 fn verify_registered(
     evm: &mut Evm<'_, CwEvmTypes>,
@@ -588,10 +616,12 @@ fn verify_registered(
     kind: KeyType,
     digest: B256,
     advances: &mut Vec<(B256, wots::Advance)>,
+    source: WitnessSource,
 ) -> HandlerResult<u64> {
     let id = read_key_id(evm, tx.sender, witness.key_slot)?;
     if kind == KeyType::WotsC {
-        let update = wots::verify_live(evm, tx.sender, id, digest, witness)?.map_err(invalid)?;
+        let update =
+            wots::verify_live(evm, tx.sender, id, digest, witness, source)?.map_err(invalid)?;
         advances.push((id, update));
         return Ok(kind.verify_gas() + wots::ADVANCE_GAS);
     }
@@ -610,7 +640,11 @@ fn verify_registered(
         digest,
         witness,
         || probe::Key::Blob(blob.clone()),
-        || verify_signature(kind, public, digest, &witness.signature).map(|()| None),
+        || {
+            source
+                .check(kind, public, digest, &witness.signature)
+                .map(|()| None)
+        },
     )
     .map_err(invalid)?;
     Ok(KEY_BLOB_LOAD_GAS + kind.verify_gas())
@@ -671,23 +705,58 @@ pub struct PreparedAaTx {
     escrow_slot: Option<(u16, U256)>,
 }
 
-/// Validates a `0x7a` [`TxAaNative`] transaction, checks nonce and balance BEFORE verifying
-/// cryptographic witnesses, authenticates signers against live `0x201` storage + `CodeQmdb`
-/// (or counterfactual `BootstrapSpec`), bumps the 1D/2D nonce, and charges upfront gas.
+/// Validate the admission rules for bytes and a sender already verified by an
+/// authenticated relayer. Check all permissions against the validator's
+/// current state and discard any preparation writes.
+/// Block producers and followers independently check the original signatures.
+pub fn validate_relayed(
+    host: &mut Evm<'_, CwEvmTypes>,
+    signed: &Recovered<CwTxEnvelope>,
+) -> HandlerResult<()> {
+    let Some(tx) = signed.inner().as_aa_native() else {
+        return host.validate_tx(signed);
+    };
+
+    // As in Evm::validate_tx, discard preparation on both success and failure.
+    let result = prepare(
+        host,
+        signed.inner(),
+        tx,
+        signed.signer(),
+        WitnessSource::Relayer,
+    );
+    host.state_mut().clear_transaction_state();
+    host.ext_mut().staged_key_blobs.clear();
+    result.map(drop)
+}
+
+/// Verify the witnesses, consume their nonces and charge for the call.
 pub fn prepare_aa_native(
     req: &mut TxRequest<'_, '_, CwEvmTypes, TxAaNative>,
 ) -> HandlerResult<PreparedAaTx> {
-    // Always clear any leftover transient key-blob map from a prior failed handler first!
-    req.host.ext_mut().staged_key_blobs.clear();
+    prepare(
+        req.host,
+        req.envelope,
+        req.tx.inner(),
+        req.tx.signer(),
+        WitnessSource::Local,
+    )
+}
 
-    let tx = req.tx.inner();
+fn prepare(
+    host: &mut Evm<'_, CwEvmTypes>,
+    envelope: &CwTxEnvelope,
+    tx: &TxAaNative,
+    signer: Address,
+    source: WitnessSource,
+) -> HandlerResult<PreparedAaTx> {
+    // Discard key blobs that a previous failed transaction could have staged.
+    host.ext_mut().staged_key_blobs.clear();
     let caller = tx.sender;
-    if req.tx.signer() != caller {
-        return Err(
-            AaError::Invalid("recovered signer does not match tx.sender".into()).into_handler_err(),
-        );
+    if signer != caller {
+        return Err(invalid("recovered signer does not match tx.sender"));
     }
-    let chain_id = req.host.version().chain_id;
+    let chain_id = host.version().chain_id;
     tx.validate_stateless(chain_id)
         .map_err(|e| AaError::Invalid(e).into_handler_err())?;
 
@@ -696,24 +765,20 @@ pub fn prepare_aa_native(
     let gas_price = effective_gas_price(
         max_fee_per_gas,
         max_priority_fee_per_gas,
-        req.host.block().basefee,
+        host.block().basefee,
     );
 
-    validate_priority_fee(
-        req.host.version(),
-        max_fee_per_gas,
-        max_priority_fee_per_gas,
-    )?;
-    validate_gas_price(req.host.version(), gas_price, req.host.block().basefee)?;
-    validate_chain_id(req.host.version(), Some(tx.chain_id), false)?;
-    validate_tx_gas_limit_cap(req.host.version(), tx.gas_limit)?;
-    validate_block_gas_limit(req.host.version(), tx.gas_limit, req.host.block().gas_limit)?;
-    validate_create_initcode(req.host.version(), tx.to, &tx.data)?;
+    validate_priority_fee(host.version(), max_fee_per_gas, max_priority_fee_per_gas)?;
+    validate_gas_price(host.version(), gas_price, host.block().basefee)?;
+    validate_chain_id(host.version(), Some(tx.chain_id), false)?;
+    validate_tx_gas_limit_cap(host.version(), tx.gas_limit)?;
+    validate_block_gas_limit(host.version(), tx.gas_limit, host.block().gas_limit)?;
+    validate_create_initcode(host.version(), tx.to, &tx.data)?;
     validate_nonce_not_overflow(tx.nonce)?;
 
     let (access_list_accounts, access_list_storage_keys) = access_list_counts(&tx.access_list);
     let (mut intrinsic, mut floor_gas) = intrinsic_and_floor_gas(
-        req.host.version(),
+        host.version(),
         caller,
         tx.to,
         &tx.data,
@@ -721,11 +786,11 @@ pub fn prepare_aa_native(
         access_list_storage_keys,
         tx.value,
     );
-    intrinsic = intrinsic.saturating_add(tx.witness_data_gas(req.host.version()));
+    intrinsic = intrinsic.saturating_add(tx.witness_data_gas(host.version()));
     let mut initial_state_gas = 0;
     CwHooks::adjust_intrinsic_gas(
-        req.host,
-        req.envelope,
+        host,
+        envelope,
         &mut intrinsic,
         &mut initial_state_gas,
         &mut floor_gas,
@@ -736,14 +801,14 @@ pub fn prepare_aa_native(
     validate_floor_gas(tx.gas_limit, floor_gas)?;
 
     // A first payment may arrive after another lane has already opened the account.
-    let meta = read_account_meta(req.host, caller)?;
+    let meta = read_account_meta(host, caller)?;
     let mode =
         match AaAuthMode::from_u8(tx.auth_mode).ok_or_else(|| invalid("invalid auth_mode"))? {
             AaAuthMode::WotsC if !meta.aa_enabled => AaAuthMode::BootstrapPq,
             mode => mode,
         };
     let (sender_nonce, balance) = {
-        let sender = req.host.state_mut().account(&caller)?;
+        let sender = host.state_mut().account(&caller)?;
         (sender.nonce(), sender.balance())
     };
     let max_gas_cost = U256::from(tx.gas_limit).saturating_mul(max_fee_per_gas);
@@ -759,7 +824,7 @@ pub fn prepare_aa_native(
         let expected = if tx.nonce_key == 0 {
             sender_nonce
         } else {
-            u64::try_from(read_nonce_2d(req.host, caller, tx.nonce_key)?)
+            u64::try_from(read_nonce_2d(host, caller, tx.nonce_key)?)
                 .map_err(|_| invalid("session nonce exceeds u64"))?
         };
         if expected != tx.nonce {
@@ -770,7 +835,7 @@ pub fn prepare_aa_native(
         }
     }
     let digest = tx.signing_digest();
-    let timestamp = req.host.block().timestamp.to::<u64>();
+    let timestamp = host.block().timestamp.to::<u64>();
     let mut advances = Vec::new();
 
     // Authenticate according to mode and accumulate per-signer verification + key-blob gas.
@@ -780,24 +845,25 @@ pub fn prepare_aa_native(
 
     match mode {
         AaAuthMode::ImplicitSecp256k1 => {
-            if ethereum_signer(req.host, caller)?.is_none() {
+            if ethereum_signer(host, caller)?.is_none() {
                 return Err(AaError::EthereumSignerUnauthorized.into_handler_err());
             }
             aa_extra_gas = aa_extra_gas.saturating_add(KeyType::Secp256k1.verify_gas());
             let witness = &tx.signers[0];
             probe::verify(
-                req.host.ext_mut().probe.as_mut(),
+                host.ext_mut().probe.as_mut(),
                 digest,
                 witness,
                 || probe::Key::Implicit(caller),
                 || {
-                    verify_signature(
-                        KeyType::Secp256k1,
-                        caller.as_slice(),
-                        digest,
-                        &witness.signature,
-                    )
-                    .map(|()| None)
+                    source
+                        .check(
+                            KeyType::Secp256k1,
+                            caller.as_slice(),
+                            digest,
+                            &witness.signature,
+                        )
+                        .map(|()| None)
                 },
             )
             .map_err(invalid)?;
@@ -820,7 +886,7 @@ pub fn prepare_aa_native(
                 let mut all_pq = true;
                 for witness in &tx.signers {
                     let kmeta =
-                        read_key_meta(req.host, caller, witness.key_slot)?.ok_or_else(|| {
+                        read_key_meta(host, caller, witness.key_slot)?.ok_or_else(|| {
                             AaError::Invalid(format!("unknown key slot {}", witness.key_slot))
                                 .into_handler_err()
                         })?;
@@ -838,12 +904,13 @@ pub fn prepare_aa_native(
                         .into_handler_err());
                     }
                     aa_extra_gas += verify_registered(
-                        req.host,
+                        host,
                         tx,
                         witness,
                         kmeta.key_type,
                         digest,
                         &mut advances,
+                        source,
                     )?;
                     total_weight = total_weight.checked_add(kmeta.weight).ok_or_else(|| {
                         AaError::Invalid("multisig weight overflow".into()).into_handler_err()
@@ -878,7 +945,7 @@ pub fn prepare_aa_native(
                 // Scoped FunctionCall session key (`nonce_key == key_slot >= 1`).
                 let slot = tx.nonce_key;
                 let witness = &tx.signers[0];
-                let kmeta = read_key_meta(req.host, caller, slot)?.ok_or_else(|| {
+                let kmeta = read_key_meta(host, caller, slot)?.ok_or_else(|| {
                     AaError::Invalid(format!("unknown FunctionCall slot {slot}")).into_handler_err()
                 })?;
                 if !kmeta.is_valid_at(timestamp) {
@@ -897,7 +964,7 @@ pub fn prepare_aa_native(
                             .into_handler_err(),
                     );
                 };
-                let allowed_target = read_key_target(req.host, caller, slot)?;
+                let allowed_target = read_key_target(host, caller, slot)?;
                 if target != allowed_target
                     || target == caller
                     || is_forbidden_session_target(target)
@@ -906,7 +973,7 @@ pub fn prepare_aa_native(
                         AaError::Invalid("FunctionCall target mismatch".into()).into_handler_err()
                     );
                 }
-                let sel_word = read_key_selectors(req.host, caller, slot)?;
+                let sel_word = read_key_selectors(host, caller, slot)?;
                 let mut sel = [0u8; 4];
                 sel.copy_from_slice(&tx.data[..4]);
                 if !selector_allowed(sel_word, kmeta.selector_count, sel) {
@@ -915,7 +982,7 @@ pub fn prepare_aa_native(
                             .into_handler_err(),
                     );
                 }
-                let allowance = read_key_escrow(req.host, caller, slot)?;
+                let allowance = read_key_escrow(host, caller, slot)?;
                 if allowance < max_gas_cost {
                     return Err(
                         AaError::Invalid("insufficient FunctionCall gas allowance".into())
@@ -924,12 +991,13 @@ pub fn prepare_aa_native(
                 }
 
                 aa_extra_gas += verify_registered(
-                    req.host,
+                    host,
                     tx,
                     witness,
                     kmeta.key_type,
                     digest,
                     &mut advances,
+                    source,
                 )?;
                 escrow_slot = Some((slot, allowance));
                 auth_ctx = TxAuthContext {
@@ -950,7 +1018,7 @@ pub fn prepare_aa_native(
                 );
             }
             {
-                let acc = req.host.state_mut().account(&caller)?;
+                let acc = host.state_mut().account(&caller)?;
                 if acc.nonce() != 0 {
                     return Err(
                         AaError::Invalid("BootstrapPq requires account nonce == 0".into())
@@ -968,19 +1036,19 @@ pub fn prepare_aa_native(
 
             // Install the verified opening and charge for every persistent word.
             let verified = spec
-                .verify(digest, &tx.signers, req.host.ext_mut().probe.as_mut())
+                .verify(digest, &tx.signers, host.ext_mut().probe.as_mut(), source)
                 .map_err(invalid)?;
             aa_extra_gas += verified.gas + 20_000;
             let mut staged_keys = Vec::with_capacity(verified.keys.len());
             for (i, key) in verified.keys.into_iter().enumerate() {
                 let blob_len = key.blob.len() as u64;
-                let (key_id, is_new) = stage_key_blob(req.host, key.blob)?;
+                let (key_id, is_new) = stage_key_blob(host, key.blob)?;
                 if is_new {
                     aa_extra_gas += blob_len * KEY_BLOB_DEPOSIT_GAS_PER_BYTE;
                 }
                 if key.kind == KeyType::WotsC {
                     let opening = wots::Opening::parse(&spec.keys[i].pubkey).map_err(invalid)?;
-                    if !wots::enroll(req.host, caller, key_id, opening, key.first)? {
+                    if !wots::enroll(host, caller, key_id, opening, key.first)? {
                         return Err(invalid("retired WOTS+C key"));
                     }
                     aa_extra_gas += wots::INSTALL_GAS;
@@ -989,13 +1057,7 @@ pub fn prepare_aa_native(
                 staged_keys.push((key.kind, key_id, key.weight));
             }
 
-            activate(
-                req.host,
-                caller,
-                spec.threshold,
-                verified.total,
-                &staged_keys,
-            )?;
+            activate(host, caller, spec.threshold, verified.total, &staged_keys)?;
 
             auth_ctx = TxAuthContext {
                 role: TxAuthRole::FullAccess,
@@ -1012,26 +1074,25 @@ pub fn prepare_aa_native(
 
     intrinsic = intrinsic.saturating_add(aa_extra_gas);
     validate_intrinsic_gas(tx.gas_limit, intrinsic, initial_state_gas)?;
-    validate_execution_gas_limit_cap(req.host.version(), tx.gas_limit, intrinsic, floor_gas)?;
+    validate_execution_gas_limit_cap(host.version(), tx.gas_limit, intrinsic, floor_gas)?;
 
     // Once accepted, a revert must still retire every signing position.
     for (id, advance) in advances {
-        advance.commit(req.host, caller, id)?;
+        advance.commit(host, caller, id)?;
     }
     if tx.nonce_key == 0 || mode == AaAuthMode::BootstrapPq {
-        req.host
-            .state_mut()
+        host.state_mut()
             .account(&caller)?
             .set_nonce(sender_nonce + 1);
     } else if !tx.is_wots_payment() {
-        write_nonce_2d(req.host, caller, tx.nonce_key, tx.nonce + 1)?;
+        write_nonce_2d(host, caller, tx.nonce_key, tx.nonce + 1)?;
     }
-    req.host.state_mut().prewarm(&caller);
-    warm_base_accounts(req.host, tx.to);
-    warm_access_list(req.host, &tx.access_list);
+    host.state_mut().prewarm(&caller);
+    warm_base_accounts(host, tx.to);
+    warm_access_list(host, &tx.access_list);
 
     let effective_gas_cost = U256::from(tx.gas_limit).saturating_mul(gas_price);
-    CwHooks::before_execution(req.host, req.envelope, caller, effective_gas_cost)?;
+    CwHooks::before_execution(host, envelope, caller, effective_gas_cost)?;
 
     Ok(PreparedAaTx {
         caller,
@@ -1127,8 +1188,7 @@ pub fn is_forbidden_session_target(addr: Address) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CwTxEnvelope, DEFAULT_CHAIN_ID, aa::wots::wallet::Wallet, build_evm};
-    use alloy_consensus::transaction::Recovered;
+    use crate::{DEFAULT_CHAIN_ID, aa::wots::wallet::Wallet, build_evm};
     use commonware_cryptography::Secret;
     use evm2::{
         env::BlockEnv,
@@ -1193,10 +1253,17 @@ mod tests {
         assert!(probes.transact(&mut build(), &forged).is_err());
         assert_eq!(wots::OPENING_CHECKS.get(), 2);
 
-        // Canonical execution makes its own decision after discovery.
+        // A relayer verdict cannot prime a local check or consume an opening,
+        // even when the next request reuses the same EVM.
         let mut evm = build();
-        assert!(evm.transact(&recovered).unwrap().commit().is_success());
+        validate_relayed(&mut evm, &forged).unwrap();
+        assert_eq!(wots::OPENING_CHECKS.get(), 2);
+        assert!(evm.validate_tx(&forged).is_err());
         assert_eq!(wots::OPENING_CHECKS.get(), 3);
+
+        // Canonical execution makes its own decision after discovery.
+        assert!(evm.transact(&recovered).unwrap().commit().is_success());
+        assert_eq!(wots::OPENING_CHECKS.get(), 4);
 
         // After the live lane advances, even identical bytes must fail.
         let next = wallet.payment(call, 1, 0, 1, |_| true).unwrap();

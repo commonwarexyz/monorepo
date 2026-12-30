@@ -6,7 +6,11 @@
 //! `commonware_runtime::deterministic` (reproducible multi-validator simulations).
 
 use crate::{
-    consensus::{EvmApplication, PeerUpdates, SchemeBuilder, application::ValidatorUpdate},
+    consensus::{
+        EvmApplication, PeerUpdates, SchemeBuilder,
+        application::ValidatorUpdate,
+        routing::{Live, Observer, Routes},
+    },
     node::{Bootstrap, BuiltEvmNode, EvmConfig, NodeHandle, StateReader},
     state::{EvmDatabases, QmdbStateSnapshot},
     types::{
@@ -18,7 +22,7 @@ use commonware_broadcast::buffered;
 use commonware_codec::FixedSize as _;
 use commonware_coding_reed_solomon::ReedSolomon;
 use commonware_consensus::{
-    CertifiableAutomaton, Relay, Reporter,
+    CertifiableAutomaton, Relay, Reporter, Viewable as _,
     simplex::{
         self, Plan,
         config::{Floor, ForwardPolicy, SkipPolicy},
@@ -37,7 +41,9 @@ use commonware_consensus::{
         scheme::Scheme as SimplexScheme,
         types::{Activity, Context as ConsensusContext},
     },
-    types::{Epoch, Epocher as _, FixedEpocher, Height, Participant, Round, TermLength, ViewDelta},
+    types::{
+        Epoch, Epocher as _, FixedEpocher, Height, Participant, Round, TermLength, View, ViewDelta,
+    },
 };
 use commonware_cryptography::{
     Digested, blake3,
@@ -713,6 +719,9 @@ where
     let scheme_builder = scheme_builder.clone();
     let blocker = network.blocker;
     let applied = finalized_height.clone();
+    let chain_id = config.chain_id;
+    let routes = Live::default();
+    let observer = Arc::downgrade(&routes);
 
     // A sync handoff can apply a finalized suffix before it releases
     // database subscribers. Acknowledge those edits while waiting.
@@ -777,6 +786,16 @@ where
                 return;
             }
             assert!(F::supports(recovered.validators.len()), "invalid recovered committee size");
+            let mut routing = Routes {
+                chain_id,
+                genesis: genesis_hash,
+                height: height.get(),
+                epoch: current_epoch.get(),
+                view: 1,
+                leader: 0,
+                validators: Vec::new(),
+            };
+            routing.install::<_, Staking>(height, &recovered.validators);
             let mut current_scheme = scheme_builder.build(current_epoch, recovered.validators.into_keys())
                 .expect("missing voting keys for the recovered committee");
             provider.register(current_epoch, current_scheme.clone());
@@ -856,13 +875,30 @@ where
                     .await
                     .expect("register epoch resolver");
 
+                // Publish a roster and its first leader together. Use the same
+                // schedule and ordered names as the engine, including on restart.
+                let schedule = Schedule { rounds: make_elector(), rotate_epoch: orchestrator.rotate_epoch_leader };
+                let elector = elector::Config::<SB::Scheme>::build(schedule.clone(), current_scheme.participants());
+                let initial = match &current_floor {
+                    Floor::Genesis(_) => View::new(1),
+                    Floor::Finalized(proof) => proof.view().next(),
+                };
+                routing.epoch = epoch_id;
+                routing.view = 1;
+                routing.advance(current_epoch, initial, &elector);
+                *routes.lock() = Some(routing);
+
                 let simplex_cfg = simplex::Config {
                     scheme: current_scheme,
-                    elector: Schedule { rounds: make_elector(), rotate_epoch: orchestrator.rotate_epoch_leader },
+                    elector: schedule,
                     blocker: blocker.clone(),
                     automaton: application.clone(),
                     relay: application.clone(),
-                    reporter: application.clone(),
+                    reporter: Observer {
+                        elector,
+                        application: application.clone(),
+                        routes: Arc::downgrade(&routes),
+                    },
                     strategy: strategy.clone(),
                     partition: format!("{prefix}-simplex-e{epoch_id}"),
                     mailbox_size,
@@ -914,6 +950,9 @@ where
                                     assert_eq!(epoch, current_epoch.next(), "skipped validator epoch");
                                     break update;
                                 }
+                                routes.lock().as_mut().expect("active routes").install::<_, Staking>(
+                                    update.height, &update.peers.validators,
+                                );
                             }
                             let _ = update.ack.send(());
                         },
@@ -946,6 +985,8 @@ where
                     tracing::error!(%next_epoch, "unsupported committee size for block delivery");
                     return;
                 }
+                routing = routes.lock().take().expect("active routes");
+                routing.install::<_, Staking>(transition.height, &transition.peers.validators);
                 let next_scheme = match scheme_builder.build(next_epoch, transition.peers.validators.into_keys()) {
                     Ok(scheme) => scheme,
                     Err(error) => {
@@ -962,10 +1003,11 @@ where
             }
         });
 
-    let node_handle = NodeHandle::new(
+    let mut node_handle = NodeHandle::new(
         mempool,
         finalized_height,
         StateReader::new(readers_slot, genesis_hash),
     );
+    node_handle.routes = observer;
     Ok((node_handle, consensus_handle))
 }

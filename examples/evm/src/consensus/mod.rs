@@ -6,6 +6,8 @@ pub mod orchestrator;
 mod peers;
 pub mod presets;
 pub mod provider;
+pub(crate) mod routing;
+pub use routing::Routes;
 pub mod wots;
 pub use application::EvmApplication;
 pub use orchestrator::{
