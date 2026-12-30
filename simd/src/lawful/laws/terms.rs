@@ -81,3 +81,9 @@ pub(crate) const fn xor_one_allows(
 pub(crate) fn xor_one_run(input: &super::inputs::XorOneConsistent) -> u32 {
     XorOne(input.value).run_portable(crate::emulated::EmulatedScalar)
 }
+
+/// Method spec for public `dispatch(XorOne(value))`: returns `value ^ 1` on every `u32`.
+pub(crate) fn contract_dispatch_xor_one(value: u32) -> bool {
+    let out = crate::dispatch(XorOne(value));
+    out == (value ^ 1)
+}
