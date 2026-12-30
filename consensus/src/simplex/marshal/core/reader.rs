@@ -67,7 +67,10 @@
 //! the caller leaves. When the actor exits, the runtime cancels the reader task. It drops the reads
 //! in flight before releasing the store readers.
 
-use super::{Variant, durability::Interrupted};
+use super::{
+    Variant,
+    durability::{Interrupted, storage_error},
+};
 use crate::{
     Heightable as _,
     simplex::{
@@ -343,7 +346,7 @@ where
         self.finalizations
             .get(height)
             .await
-            .map_err(|err| read_error("failed to read finalization", err))
+            .map_err(|err| storage_error("failed to read finalization", err))
     }
 
     /// Reads the finalized block at `height` in its stored form. [Self::finalized] restores
@@ -352,7 +355,7 @@ where
         self.blocks
             .get(height)
             .await
-            .map_err(|err| read_error("failed to read finalized block", err))
+            .map_err(|err| storage_error("failed to read finalized block", err))
     }
 
     /// Reads and restores the finalized block at `height` without a known digest.
@@ -410,15 +413,7 @@ where
 /// A prepared read can span stores with different error types. Map their
 /// interruptions to the single error the reader loop handles.
 pub(super) fn prepared<T>(read: Result<T, impl StorageError>) -> Result<T, Interrupted> {
-    read.map_err(|err| read_error("prepared peer read failed", err))
-}
-
-/// Stop on shutdown. Panic with the cause of any other read failure.
-pub(super) fn read_error(operation: &str, error: impl StorageError) -> Interrupted {
-    if error.is_closed_or_aborted() {
-        return Interrupted;
-    }
-    panic!("{operation}: {error}");
+    read.map_err(|err| storage_error("prepared peer read failed", err))
 }
 
 /// A pending floor and a miss both defer to the actor. Interruption drops the reply.
@@ -457,11 +452,12 @@ mod tests {
                 core::{Mailbox, Processed},
                 mocks::{
                     application::Application,
+                    block::encode_block,
                     harness::{
-                        ActorConfig, B, CodingHarness, Finalized, HeldBlocks, Marshal, NAMESPACE,
-                        NUM_VALIDATORS, Prunable, QUORUM, S, StandardHarness, Stores, TestHarness,
-                        V, actor_config, finalized_chain, finalized_response, has_block,
-                        seed_cache, seed_stores, start_actor,
+                        ActorConfig, B, CodingHarness, Finalized, HeldBlocks, Immutable, Marshal,
+                        NAMESPACE, NUM_VALIDATORS, Prunable, QUORUM, S, StandardHarness, Stores,
+                        TestHarness, V, actor_config, finalized_chain, finalized_response,
+                        has_block, seed_cache, seed_stores, start_actor,
                     },
                     store::{Controls, Gate, Held},
                 },
@@ -1168,6 +1164,183 @@ mod tests {
         });
     }
 
+    /// The actor must stop on shutdown even after selecting a block read or a sync.
+    #[rstest::rstest]
+    #[case::canonical(false)]
+    #[should_panic(expected = "injected read failure")]
+    #[case::fault(true)]
+    fn interrupted_actor_block_read(#[case] fail: bool, #[values(false, true)] exact: bool) {
+        runner().start(|mut context| async move {
+            let run = Run::<1>::start(
+                &mut context,
+                "actor-block-read",
+                0,
+                Application::default(),
+                |_, _, _, _| {},
+            )
+            .await;
+            run.processed(0).await;
+
+            // Only the actor looks up the body for either request.
+            if fail {
+                run.blocks.fail_read.store(true, Ordering::Release);
+            } else {
+                run.blocks.close_read.store(true, Ordering::Release);
+            }
+            let reply = if exact {
+                run.mailbox().acquire(H::digest(&run.chain[0].0))
+            } else {
+                run.mailbox().finalized(Height::new(1))
+            };
+            run.marshal.handle.await.unwrap();
+            assert!(reply.await.is_err());
+            assert!(!run.blocks.close_read.load(Ordering::Acquire));
+        });
+    }
+
+    /// Closing the last caller while the archive is busy must not start peer work.
+    #[rstest::rstest]
+    fn canceled_lookup_skips_peer_fetch(
+        #[values(false, true)] speculative: bool,
+        #[values(false, true)] canceled: bool,
+    ) {
+        runner().start(|mut context| async move {
+            // The actor accepts a request and then stalls in local storage.
+            let run = Run::<1>::start(
+                &mut context,
+                "lookup-demand",
+                0,
+                Application::default(),
+                |_, _, _, _| {},
+            )
+            .await;
+            run.processed(0).await;
+            run.blocks.block_lookup.close();
+            let digest = H::digest(&run.chain[0].0);
+            let mailbox = run.mailbox();
+            let before = run.buffer.lookups.load(Ordering::Relaxed);
+            let mut acquire = (!speculative).then(|| mailbox.acquire(digest));
+            let mut lease = speculative.then(|| mailbox.prefetch(Arc::from([digest]), 0..1));
+            while run.blocks.block_lookup.held() == 0 {
+                reschedule().await;
+            }
+
+            // Cancellation precedes the miss. Even an immediately canceled fetch is observable.
+            if canceled {
+                drop(acquire.take());
+                drop(lease.take());
+            }
+            run.blocks.block_lookup.open();
+            let _ = mailbox.get_processed().await;
+            assert_eq!(run.marshal.resolver.fetches().len(), usize::from(!canceled));
+            if speculative {
+                assert_eq!(
+                    run.buffer.lookups.load(Ordering::Relaxed) - before,
+                    usize::from(!canceled)
+                );
+            }
+        });
+    }
+
+    /// A cache hit can finish after the last owner of the batch has left.
+    #[test]
+    fn canceled_prefetch_skips_later_lookups_after_a_hit() {
+        runner().start(|mut context| async move {
+            let run = Run::<2>::start(
+                &mut context,
+                "prefetch-batch",
+                1,
+                Application::default(),
+                |config, _, _, _| config.max_repair = NZUsize!(2),
+            )
+            .await;
+            run.processed(1).await;
+
+            // Only the first block is stored. Cancel the lease during that lookup.
+            let gate = &run.blocks.block_lookup;
+            gate.close();
+            let digests = run.chain.each_ref().map(|(block, _)| H::digest(block));
+            let lease = run.mailbox().prefetch(Arc::from(digests), 0..2);
+            while gate.held() == 0 {
+                reschedule().await;
+            }
+            drop(lease);
+            gate.open();
+            gate.close();
+
+            // Block any later lookup so it cannot hide behind an immediate miss.
+            select! {
+                value = run.mailbox().get_processed() => {
+                    assert_eq!(value, Some(Processed::Block(Height::new(1))));
+                },
+                _ = async {
+                    while gate.held() == 0 {
+                        reschedule().await;
+                    }
+                } => panic!("started a second lookup after cancellation"),
+            }
+        });
+    }
+
+    /// A closed worker can reject submission before it returns a sync handle.
+    #[test]
+    fn interrupted_finalized_sync_submission_stops_delivery() {
+        runner().start(|mut context| async move {
+            let application = Application::default();
+            let run = Run::<1>::start(
+                &mut context,
+                "sync-submission",
+                0,
+                application.clone(),
+                |_, _, _, _| {},
+            )
+            .await;
+            run.processed(0).await;
+
+            // Reject the sync that would release the new block for dispatch.
+            run.blocks.close_sync.store(true, Ordering::Release);
+            run.finalize(1);
+            run.marshal.handle.await.unwrap();
+            assert!(!run.blocks.close_sync.load(Ordering::Acquire));
+            assert!(!application.blocks().contains_key(&Height::new(1)));
+        });
+    }
+
+    /// A store can close during a requested prune or while installing a floor.
+    #[rstest::rstest]
+    fn interrupted_archive_prune_stops_quietly(
+        #[values(true, false)] floor: bool,
+        #[values(true, false)] blocks: bool,
+    ) {
+        runner().start(|mut context| async move {
+            // Keep block 3 above the processed height only for the floor case.
+            let app = if floor {
+                Application::manual_ack()
+            } else {
+                Application::default()
+            };
+            let run = Run::<3>::start(&mut context, "close-prune", 3, app, |_, _, _, _| {}).await;
+            if !floor {
+                run.processed(3).await;
+            }
+
+            // The actor must exit on the store's error without another command.
+            let controls = if blocks {
+                &run.blocks
+            } else {
+                &run.certificates
+            };
+            controls.close_prune.store(true, Ordering::Release);
+            if floor {
+                run.mailbox().set_floor(run.chain[2].1.clone());
+            } else {
+                run.mailbox().prune(Height::new(2));
+            }
+            run.marshal.handle.await.unwrap();
+            assert!(!controls.close_prune.load(Ordering::Acquire));
+        });
+    }
+
     #[rstest::rstest]
     #[case::closed(false)]
     #[should_panic(expected = "failed to check finalized block: injected read failure")]
@@ -1332,6 +1505,72 @@ mod tests {
                     .enqueue(Message::FloorStarted)
                     .accepted()
             );
+        });
+    }
+
+    /// The immutable finalized store cannot prepare reads by digest. A warm cache can.
+    #[rstest::rstest]
+    fn immutable_store_keeps_notarized_reads_parallel(#[values(false, true)] shared_prefix: bool) {
+        runner().start(|mut context| async move {
+            // Start with a verified block and its notarization in the cache.
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let [(one, first), (two, second), (three, third)] =
+                finalized_chain::<CodingHarness, 3>(&schemes);
+            let proof = CodingHarness::make_notarization(first.proposal.clone(), &schemes, QUORUM);
+            let prefix = "immutable-pair";
+            let config = actor_config::<CodingHarness>(
+                prefix,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            );
+            let reads = Gates::default();
+            let delayed = DelayedReadContext {
+                inner: context.child("delayed"),
+                pending: reads.clone(),
+            };
+            let stores = context.child("stores");
+            let (certificates, blocks) =
+                <Immutable as Stores<CodingHarness>>::open(&stores, prefix).await;
+            let mut marshal = start_actor::<CodingHarness, _, _, _>(
+                &delayed,
+                certificates,
+                blocks,
+                config,
+                Application::default(),
+                None,
+            )
+            .await;
+            assert!(marshal.mailbox.verified(first.round(), one.clone()).await);
+
+            // The archive indexes the first two bytes of each digest.
+            let mut key = one.digest();
+            key.0[if shared_prefix { 2 } else { 0 }] ^= 1;
+            let other = encode_block(three.inner().clone().with_digest(key), three.config());
+            assert!(marshal.mailbox.verified(third.round(), other).await);
+            CodingHarness::report_notarization(&mut marshal.mailbox, proof.clone()).await;
+            marshal.mailbox.get_processed().await.unwrap();
+
+            // Both reads of the pair must start before either one completes.
+            let a = reads.arm();
+            let b = reads.arm();
+            let pair = request(
+                &marshal,
+                handler::Key::Notarized {
+                    round: first.round(),
+                },
+            );
+            a.blocked.await.unwrap();
+            select! {
+                result = b.blocked => result.unwrap(),
+                _ = context.sleep(Duration::from_secs(1)) => panic!("the second read never started"),
+            }
+
+            // The writer remains available while the reader holds both requests.
+            assert!(marshal.mailbox.verified(second.round(), two).await);
+            a.release.send(()).unwrap();
+            b.release.send(()).unwrap();
+            assert_eq!(pair.await.unwrap(), (proof, one).encode());
         });
     }
 

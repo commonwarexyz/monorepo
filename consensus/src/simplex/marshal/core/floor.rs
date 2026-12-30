@@ -364,19 +364,6 @@ impl<S: Verifier, C: Digest> State<S, C> {
             resolver.fetch_targeted(fetch, targets);
         }
     }
-
-    pub(super) fn fetch_finalizations_if_permitted<R>(
-        &self,
-        resolver: &mut R,
-        mut heights: Vec<Height>,
-    ) where
-        R: Resolver<Key = Key<C>, Subscriber = Annotation>,
-    {
-        heights.retain(|height| self.permits(&Request::finalized(*height)));
-        if !heights.is_empty() {
-            resolver.fetch_all(heights.into_iter().map(Request::finalized));
-        }
-    }
 }
 
 #[cfg(test)]

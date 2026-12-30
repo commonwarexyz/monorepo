@@ -34,6 +34,8 @@ where
     type StoredBlock = Arc<B>;
     type Commitment = <B as Digestible>::Digest;
 
+    const DIGEST_IS_COMMITMENT: bool = true;
+
     fn commitment(block: &Self::Block) -> Self::Commitment {
         // Standard variant commitment is exactly the block digest.
         block.digest()

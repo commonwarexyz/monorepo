@@ -994,8 +994,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     ///
     /// Dropping the returned receiver releases the demand. Marshal may retire the demand for a
     /// commitment earlier, such as when it stores the block or an [`Self::acquire`] caller takes
-    /// over the fetch. The receiver never delivers a value. An empty or invalid range returns one
-    /// that is already closed.
+    /// over the fetch. The receiver never delivers a value.
     pub(crate) fn prefetch(
         &self,
         commitments: Arc<[V::Commitment]>,
@@ -1003,14 +1002,6 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     ) -> oneshot::Receiver<()> {
         let (lease, receiver) = oneshot::channel();
 
-        // An empty or invalid range sends no request. Returning drops the sender and so closes
-        // the receiver.
-        if !commitments
-            .get(range.clone())
-            .is_some_and(|selected| !selected.is_empty())
-        {
-            return receiver;
-        }
         let _ = self.sender.enqueue(Message::Prefetch {
             span: info_span!("marshal.mailbox.prefetch"),
             commitments,

@@ -2111,15 +2111,16 @@ mod tests {
             )
             .await;
             assert_eq!(
-                mgr.find_block_matching(digest, |_| true).await,
+                mgr.find_block_matching(digest, |_| true).await.unwrap(),
                 None,
                 "cache should not find block before loading persisted epochs"
             );
 
-            mgr = mgr.load_persisted_epochs().await;
+            mgr = mgr.load_persisted_epochs().await.unwrap();
             assert_eq!(
                 mgr.find_block_matching(digest, |_| true)
                     .await
+                    .unwrap()
                     .map(|block| block.inner_shared()),
                 Some(block.inner_shared()),
                 "cache should find block after loading persisted epochs"
@@ -2175,7 +2176,8 @@ mod tests {
                 if let Some(view) = before_open {
                     cache = cache
                         .prune_by_view(Round::new(epoch, View::new(view)))
-                        .await;
+                        .await
+                        .unwrap();
                 }
                 for view in [5, 25] {
                     let round = Round::new(epoch, View::new(view));
@@ -2190,7 +2192,8 @@ mod tests {
                 for &view in prunes {
                     cache = cache
                         .prune_by_view(Round::new(epoch, View::new(view)))
-                        .await;
+                        .await
+                        .unwrap();
                 }
                 let recorded = cache.view_floor();
                 assert_eq!(
@@ -2204,7 +2207,7 @@ mod tests {
         deterministic::Runner::from(checkpoint).start(|context| async move {
             let mut cache = init_seed_cache(context, PREFIX).await;
             cache.restore_view_floor(recorded);
-            cache = cache.load_persisted_epochs().await;
+            cache = cache.load_persisted_epochs().await.unwrap();
             let next = Round::new(epoch.next(), View::new(5));
             let rounds = VIEWS.map(|view| Round::new(epoch, View::new(view)));
             for round in rounds.into_iter().chain([next]) {
@@ -2217,10 +2220,71 @@ mod tests {
                 sync.await.expect("notarization must sync");
                 let expected = round == next || kept.contains(&round.view().get());
                 assert_eq!(
-                    cache.get_notarization(round).await,
+                    cache.get_notarization(round).await.unwrap(),
                     expected.then_some(notarization),
                     "{round:?}"
                 );
+            }
+        });
+    }
+
+    /// Model a runtime that drops a queued removal on shutdown.
+    struct Stopped;
+
+    impl Storage for Stopped {
+        type Blob = <deterministic::Context as Storage>::Blob;
+
+        async fn open_versioned(
+            &self,
+            _: &str,
+            _: &[u8],
+            _: std::ops::RangeInclusive<commonware_runtime::BlobVersion>,
+        ) -> Result<(Self::Blob, u64, commonware_runtime::BlobVersion), commonware_runtime::Error>
+        {
+            unreachable!()
+        }
+
+        async fn remove(&self, _: &str, _: Option<&[u8]>) -> Result<(), commonware_runtime::Error> {
+            Err(commonware_runtime::Error::Closed)
+        }
+
+        async fn scan(&self, _: &str) -> Result<Vec<Vec<u8>>, commonware_runtime::Error> {
+            unreachable!()
+        }
+    }
+
+    /// A stopped deletion worker interrupts the next operation on its archive.
+    #[rstest]
+    #[case::sync(None)]
+    #[case::prune(Some(Epoch::zero()))]
+    #[case::destroy(Some(Epoch::new(1)))]
+    fn test_cache_interrupted_removal(#[case] prune: Option<Epoch>) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            // Start deleting one whole section and interrupt its queued removal.
+            let (storage, deletes) = DeferredRemoveContext::new(context);
+            let cache = init_seed_cache(storage, "interrupted-removal").await;
+            let block = ready(make_raw_block(Sha256::hash(&[b""]), Height::new(1), 100));
+            let round = Round::new(Epoch::zero(), View::new(1));
+            let (cache, sync) = cache
+                .put_verified(round, block.digest(), &block)
+                .await
+                .unwrap();
+            sync.await.unwrap();
+            let floor = Round::new(Epoch::zero(), View::new(10));
+            let cache = cache.prune_by_view(floor).await.unwrap();
+            assert_eq!(deletes.len(), 1);
+            deletes.release(&Stopped).await;
+
+            // A cache flush, a later prune and epoch teardown all observe the same error.
+            if let Some(epoch) = prune {
+                assert!(
+                    cache
+                        .prune_by_view(Round::new(epoch, View::new(11)))
+                        .await
+                        .is_err()
+                );
+            } else {
+                assert!(cache.start_sync_verified(round).await.is_err());
             }
         });
     }
@@ -2244,9 +2308,15 @@ mod tests {
                 let cache = init_seed_cache(storage, prefix).await;
                 let (cache, receipt) = cache.put_notarized(round, digest, &block).await.unwrap();
                 receipt.await.unwrap();
-                let cache = cache.prune_by_view(floor).await;
+                let cache = cache.prune_by_view(floor).await.unwrap();
                 assert_eq!(deletes.len(), 1);
-                assert!(cache.find_block_matching(digest, |_| true).await.is_none());
+                assert!(
+                    cache
+                        .find_block_matching(digest, |_| true)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
             });
 
         deterministic::Runner::from(checkpoint).start(move |context| async move {
@@ -2257,10 +2327,23 @@ mod tests {
             let cache = init_seed_cache(storage.child("restart"), prefix)
                 .await
                 .load_persisted_epochs()
-                .await;
-            assert!(cache.find_block_matching(digest, |_| true).await.is_some());
-            let cache = cache.prune_by_view(floor).await;
-            assert!(cache.find_block_matching(digest, |_| true).await.is_none());
+                .await
+                .unwrap();
+            assert!(
+                cache
+                    .find_block_matching(digest, |_| true)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            let cache = cache.prune_by_view(floor).await.unwrap();
+            assert!(
+                cache
+                    .find_block_matching(digest, |_| true)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             assert_eq!(deletes.len(), 1);
 
             // Verified blocks are destroyed first. Even their metadata must remain
@@ -2288,7 +2371,7 @@ mod tests {
             }
 
             // Once the batch succeeds, teardown can start removing partitions.
-            prune.await;
+            prune.await.unwrap();
             assert!(
                 calls
                     .snapshot()
@@ -2344,9 +2427,9 @@ mod tests {
                 (),
             )
             .await;
-            let mgr = mgr.load_persisted_epochs().await;
+            let mgr = mgr.load_persisted_epochs().await.unwrap();
             assert!(
-                mgr.get_finalization_for(digest).await.is_some(),
+                mgr.get_finalization_for(digest).await.unwrap().is_some(),
                 "cached finalization must survive restart"
             );
             assert_eq!(
@@ -2474,7 +2557,8 @@ mod tests {
             )
             .await
             .load_persisted_epochs()
-            .await;
+            .await
+            .unwrap();
             assert_eq!(opened_cache_epochs(&context, "reopen"), vec![64]);
 
             // A late notarization for skipped epoch 10 opens that epoch's cache.
@@ -2490,7 +2574,7 @@ mod tests {
                 .await
                 .unwrap();
             synced.await.expect("notarization must sync");
-            assert!(mgr.get_notarization(old_round).await.is_some());
+            assert!(mgr.get_notarization(old_round).await.unwrap().is_some());
             assert_eq!(opened_cache_epochs(&context, "reopen"), vec![10, 64]);
             drop(mgr);
 
@@ -2503,10 +2587,16 @@ mod tests {
             )
             .await
             .load_persisted_epochs()
-            .await;
+            .await
+            .unwrap();
             assert_eq!(opened_cache_epochs(&context, "again"), vec![10, 64]);
-            assert!(mgr.get_notarization(old_round).await.is_some());
-            assert!(mgr.get_finalization_for(far.digest()).await.is_some());
+            assert!(mgr.get_notarization(old_round).await.unwrap().is_some());
+            assert!(
+                mgr.get_finalization_for(far.digest())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
         });
     }
 
@@ -2614,13 +2704,15 @@ mod tests {
                 )
                 .await
                 .load_persisted_epochs()
-                .await;
+                .await
+                .unwrap();
                 assert_eq!(opened_cache_epochs(&context, "reopen"), vec![64]);
 
                 // A prune past the epoch finishes retiring it.
                 let _mgr = mgr
                     .prune_by_view(Round::new(Epoch::new(65), View::zero()))
-                    .await;
+                    .await
+                    .unwrap();
                 assert!(remaining(context.child("retired")).await.is_empty());
             });
         }
@@ -2721,8 +2813,10 @@ mod tests {
                 .await
                 .load_persisted_epochs()
                 .await
+                .unwrap()
                 .prune_by_view(pruned)
-                .await;
+                .await
+                .unwrap();
                 for partition in partitions {
                     assert!(
                         matches!(
@@ -2816,7 +2910,7 @@ mod tests {
                     .await
                     .unwrap();
                 drop(handle);
-                let (_mgr, sync) = mgr.start_sync_notarizations(round).await;
+                let (_mgr, sync) = mgr.start_sync_notarizations(round).await.unwrap();
                 sync.await.expect("failed to sync notarizations");
             }
 
@@ -2827,9 +2921,9 @@ mod tests {
                 (),
             )
             .await;
-            let mgr = mgr.load_persisted_epochs().await;
+            let mgr = mgr.load_persisted_epochs().await.unwrap();
             assert!(
-                mgr.get_notarization(round).await.is_some(),
+                mgr.get_notarization(round).await.unwrap().is_some(),
                 "notarization covered by the barrier must be durable"
             );
         });

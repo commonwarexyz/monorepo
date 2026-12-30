@@ -59,6 +59,14 @@ pub(super) fn wait(
 /// A successful finalized sync returns the sequence it covers. Cache writes release no deliveries.
 pub(super) type SyncPool = FuturesUnordered<BoxFuture<'static, Result<Option<u64>, Interrupted>>>;
 
+/// Only interruption can stop the actor without reporting a storage failure.
+pub(super) fn storage_error(operation: &str, error: impl StorageError) -> Interrupted {
+    if error.is_closed_or_aborted() {
+        return Interrupted;
+    }
+    panic!("{operation}: {error}");
+}
+
 /// Applies marshal's fatal policy to a write that is only buffered.
 ///
 /// A write that fills the buffer waits for an earlier sync of the same file, so it can observe
