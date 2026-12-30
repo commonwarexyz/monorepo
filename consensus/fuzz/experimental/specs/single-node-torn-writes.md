@@ -19,6 +19,16 @@ it computes from that shadow. No production crate changes, and no fuzz input
 decodes differently. Chaos is the first driver: its Kill and Reload actions now
 tear the crashed node's voter journal before the durable restart reads it.
 
+Decision: a torn plan can also write garbage. The `Garbage` write mode keeps a
+prefix of each unsynced write and puts random bytes at the other positions the
+write changes, as a disk that tears a sector can; `Prefix`, `Subset` and
+`Garbage` are each drawn for one third of the plans, where `Prefix` and
+`Subset` were one half each. Garbage bytes are withdrawn from "Out of scope": a
+recovery that reads a length or an offset before it checks its checksum is
+reached only when a torn write leaves bytes that are neither the earlier nor
+the submitted ones, which `Prefix` and `Subset` never do. Injected I/O errors
+stay out of scope.
+
 ## Why a storage wrapper alone is not enough
 
 The deterministic runtime decides what an unsynced write leaves behind only
@@ -143,10 +153,10 @@ A `TearPlan` is drawn per crash:
 
 `retention` 0 keeps no byte of an unsynced write and 100 keeps all of them; in
 between it is the chance, in percent, that a byte is kept in `Subset` mode, and a
-`Prefix` cut ignores it. `resize_retention` is the chance that an unsynced resize
-is kept. In every class `mode` is `Prefix` or `Subset`, one half each, and
-`target_unsynced` (wait for unsynced work before the abort) holds half of the
-time.
+prefix cut (`Prefix`, `Garbage`) ignores it. `resize_retention` is the chance
+that an unsynced resize is kept. In every class `mode` is `Prefix`, `Subset` or
+`Garbage`, one third each, and `target_unsynced` (wait for unsynced work before
+the abort) holds half of the time.
 
 The whole class keeps what a single-node crash kept before this primitive when
 the next open flushed the dropped open's operations (`reopen_flush_rate`, one
@@ -161,28 +171,45 @@ operations, the plan and a random stream. It starts from the durable image and
 applies the pending operations in order:
 
 1. A synced write is applied whole, also under a clean plan.
-2. Under a torn plan, an unsynced write keeps nothing at `retention` 0 and all
-   of its bytes at 100, without a draw. In between, `Prefix` keeps
-   `bytes[..kept]` with `kept` drawn uniformly in `0..=len`, and `Subset` keeps
-   each byte whose draw at `retention` succeeds. The image grows with zeros only
-   up to the last kept byte. Every other byte keeps its earlier value.
-3. Under a torn plan, a resize is applied when its draw at `resize_retention`
+2. Under a torn plan in `Prefix` or `Subset`, an unsynced write keeps nothing
+   at `retention` 0 and all of its bytes at 100, without a draw. In between,
+   `Prefix` keeps `bytes[..kept]` with `kept` drawn uniformly in `0..=len`, and
+   `Subset` keeps each byte whose draw at `retention` succeeds. The image grows
+   with zeros only up to the last kept byte. Every other byte keeps its earlier
+   value.
+3. Under a torn plan in `Garbage`, an unsynced write keeps what a `Prefix` cut
+   keeps (nothing at `retention` 0, all of its bytes at 100 without a draw) and
+   puts a random byte at each other position it changes: a position past the
+   end of the image, or one whose byte differs from the submitted one. The
+   random byte differs from the byte it replaces (zero past the end) and from
+   the submitted one. A position the write resubmits unchanged keeps its byte.
+4. Under a torn plan, a resize is applied when its draw at `resize_retention`
    succeeds; at 100, always and without a draw.
-4. A clean plan applies no unsynced write and no resize.
+5. A clean plan applies no unsynced write and no resize.
 
-These rules repeat the runtime's own crash model (`runtime/src/storage/faulty.rs`,
-`retained_bytes`, and the memory blob's `retain_crash_write` and
-`retain_crash_resize`): no byte outside a kept write changes, and nothing is
-garbage. Only the weights of `Prefix` lengths differ. The runtime keeps leading
-bytes while each per-byte draw at the rate succeeds, a short run (about 19
-bytes at 95%, 99 at 99%). The journal's paged writer rewrites a partial page
-in full from its start, so such a run lies inside bytes that are durable
-already and leaves exactly the clean image: in a calibration with that sampling,
-0 of 109 torn `Prefix` rewrites kept part of a write, against 117 of 118
-`Subset` ones. A uniform cut reaches the appended tail, the page's checksum
-slots and later pages as often as the start; every prefix length is an image
-the runtime's model can produce. `torn_crash`, the whole-runtime driver, keeps
-the runtime's sampling.
+Rules 1, 2, 4 and 5 repeat the runtime's own crash model
+(`runtime/src/storage/faulty.rs`, `retained_bytes`, and the memory blob's
+`retain_crash_write` and `retain_crash_resize`): no byte outside a kept write
+changes, and nothing is garbage. Only the weights of `Prefix` lengths differ.
+Rule 3 goes beyond that model and beyond the `Blob` contract
+(`runtime/src/lib.rs`, `Blob`, "Durability": a torn write keeps a subset of its
+bytes), as a disk that tears a sector can. It keeps the one property that the
+journal's paged writer relies on: a partial page is rewritten in full, and its
+durable prefix and the checksum slot that covers it are resubmitted byte for
+byte, so they stay unchanged even if the write tears
+(`runtime/src/utils/buffer/paged/mod.rs`, module documentation). Garbage lands
+in the appended bytes, the other slot and pages past the end, so a recovery
+that checks each page checksum first keeps every synced record.
+
+The runtime keeps leading bytes while each per-byte draw at the rate succeeds, a
+short run (about 19 bytes at 95%, 99 at 99%). The journal's paged writer
+rewrites a partial page in full from its start, so such a run lies inside bytes
+that are durable already and leaves exactly the clean image: in a calibration
+with that sampling, 0 of 109 torn `Prefix` rewrites kept part of a write,
+against 117 of 118 `Subset` ones. A uniform cut reaches the appended tail, the
+page's checksum slots and later pages as often as the start; every prefix length
+is an image the runtime's model can produce. `torn_crash`, the whole-runtime
+driver, keeps the runtime's sampling.
 
 ## Materialization
 
@@ -208,8 +235,12 @@ blobs and awaited their handles, and before anything opens them again:
    image is neither the clean nor the whole one (`partial`: it kept part of the
    unsynced bytes or operations, an image no reopen leaves; with one unsynced
    operation pending, a torn write, with several, also a resize kept and
-   another lost), and operations settled. Thread-local `counters()` add up the
-   tears of the thread.
+   another lost), blobs whose image holds a random byte that no later write of
+   the blob covers and no later resize cuts off (`garbage`), and operations
+   settled.
+   Thread-local `counters()` add up the tears of the thread, and a tear with
+   `garbage > 0` records the reach label `fault_torn_garbage`
+   (`reach::labels::fault::TORN_GARBAGE`).
 
 A blob without an unsynced operation is not rewritten. Its durable content
 already holds every recorded operation, and an operation still in flight at the
@@ -249,8 +280,8 @@ inside the scope records into the same storage, keyed by its partition.
   `advance_journal_frontier` checks that the tear did not move the journal back.
 - `Start(i)` restarts a node that a Kill already tore; nothing is left to tear.
 - Each tear pushes one line to the Chaos decision log, printed on a panic:
-  `tear node=<i> plan=<plan> blobs=<n> lost=<n> partial=<n> ops=<n>`. With
-  `CONSENSUS_FUZZ_LOG` set it is also printed on standard error, prefixed
+  `tear node=<i> plan=<plan> blobs=<n> lost=<n> partial=<n> garbage=<n> ops=<n>`.
+  With `CONSENSUS_FUZZ_LOG` set it is also printed on standard error, prefixed
   `chaos: `.
 - The episode then goes on as before: overwritable-state checks at every step,
   the full safety suite at episode end, and the terminal liveness gate after the
@@ -279,13 +310,15 @@ Calibration is evidence for a change, not a test:
   after it, run side by side.
 - Report the executions per second of both builds.
 - Report the crashes the after build enacted, the crashes that rewrote a blob
-  (`blobs > 0`), lost an unsynced operation (`lost > 0`) and kept part of one
-  (`partial > 0`), counted from the `chaos: tear` lines of a run with
-  `CONSENSUS_FUZZ_LOG` set. The count of `partial > 0` crashes must be above
-  zero, for `Prefix` and for `Subset` plans: a lost operation alone is also
-  what a clean crash, and before this primitive a discarding reopen, leaves,
-  while a partial image is one no reopen leaves. Report the largest `ops` too:
-  when it is 1, every partial image is a torn write.
+  (`blobs > 0`), lost an unsynced operation (`lost > 0`), kept part of one
+  (`partial > 0`) and left a random byte (`garbage > 0`), counted from the
+  `chaos: tear` lines of a run with `CONSENSUS_FUZZ_LOG` set. The count of
+  `partial > 0` crashes must be above zero, for `Prefix`, for `Subset` and for
+  `Garbage` plans, with the count of `garbage > 0` crashes above zero too: a
+  lost operation alone is also what a clean crash, and before this primitive a
+  discarding reopen, leaves, while a partial image is one no reopen leaves.
+  Report the largest `ops` too: when it is 1, every partial image is a torn
+  write.
 - Zero false alarms. A failure first gets a decision: a harness error is fixed;
   a failure that looks like a product defect is kept with its input and reported.
 
@@ -314,17 +347,49 @@ Tests in `single_node_tear.rs` (pure and deterministic storage tests):
 - `a_planted_forgetful_shadow_counts_no_write_as_synced`: the planted fault
   of the Chaos control below, and its reset.
 - `plans_draw_every_value_of_every_dimension`: the plan draw, with its three
-  classes.
-- `a_whole_plan_keeps_every_unsynced_write_and_resize`.
+  classes and every write mode.
+- `a_whole_plan_keeps_every_unsynced_write_and_resize`; it and
+  `a_clean_plan_drops_unsynced_operations_and_keeps_synced_writes` run every
+  mode.
+- `a_garbage_plan_replaces_only_the_bytes_a_write_changes`: the `Prefix` cut of
+  a `Garbage` plan, which keeps what a `Prefix` tear of the one write keeps on
+  the same stream at every retention, random bytes only where the write changes
+  the image, each unlike the earlier and the submitted byte, zeros past the end
+  included, resubmitted bytes, bytes outside the write and synced writes
+  unchanged, and the same image on the same stream.
+- `garble_keeps_the_marked_bytes_and_replaces_every_other_changed_one`: kept
+  and random bytes in one write, a kept and an omitted zero past the end, and
+  the positions marked as holding a random byte.
+- `a_garbage_count_skips_random_bytes_a_later_operation_removes`: random bytes
+  that a later synced write covers or a later resize cuts off leave no garbage;
+  one that survives does.
+- `a_random_byte_differs_from_both_bytes_it_excludes`.
+- `a_garbage_tear_fails_a_reader_that_trusts_a_length_before_its_checksum`:
+  the planted control of a test-only sector format with a CRC32 checksum. A
+  reader that reads as many payload bytes as a record's length says before it
+  checks the checksum fails with the `UNCHECKED-LENGTH violated:` prefix on a
+  `Garbage` tear at retention 0 of a record written past the end of a blob,
+  which makes every byte of the length nonzero, and never on a `Prefix` or
+  `Subset` tear, which leaves each byte of the length as written or zero. A
+  `Garbage` tear writes the record to its end at every retention, and a reader
+  that checks the checksum first reads the synced record in every mode.
+- `a_garbage_tear_of_a_journal_append_keeps_the_synced_record`: a node syncs one
+  record of a segmented variable journal through the suspended-sync stack and
+  is aborted in the sync of the next; after a `Garbage` tear at retention 0 the
+  page's checksum-validated length (`buffer::paged::page_len`) ends at the
+  synced record, the reopened journal replays that record only, finishes and
+  ends the section there, and the outcome, `counters()` and the reach label
+  count one garbage tear. On the same crash a `Prefix` tear at retention 0
+  also keeps the synced record only, while a whole plan keeps both.
 - `a_removal_forgets_the_shadow_and_a_stale_handle_records_nothing` and
   `an_open_takes_what_the_blob_holds_as_its_durable_image`: the shadow
   bookkeeping, for both reopen outcomes.
 - `a_tear_rewrites_the_exact_crash_image`: a task writes a synced prefix and an
   unsynced tail through the suspended-sync stack and is aborted in its sync's
   wait, with a descendant task still holding the blob; the tear leaves exactly
-  `apply_tear_plan`'s image, for clean, whole, prefix and subset plans and for a
-  reopen rate of zero and of one, and the outcome and `counters()` classify it
-  against the literal clean and whole images.
+  `apply_tear_plan`'s image, for clean, whole, prefix, subset and garbage plans
+  and for a reopen rate of zero and of one, and the outcome, `counters()` and
+  the reach label classify it against the literal clean and whole images.
 - `a_tear_skips_partitions_without_unsynced_operations`.
 - `a_tear_rewrites_several_blobs_in_order_and_never_creates_one`: two blobs
   rewritten in key order on one stream, a blob whose shadow outlived it
@@ -391,6 +456,24 @@ Tests in `chaos/twins.rs`:
 - `TEAR_TAG` is `0xb6`. Rejected: `0x7e`, which is `fault_envelope::CRASH_TAG`;
   a later driver that combines both on the same bytes would draw two copies of
   one stream.
+- `Garbage` puts a random byte only where the write changes the image.
+  Rejected: a random byte at every position a tear does not keep; the paged
+  writer resubmits a partial page's durable prefix and its checksum slot byte
+  for byte, so every torn rewrite of that page would lose synced records and
+  fail Chaos's durability check without a product defect.
+- A random byte differs from the byte it replaces and from the submitted one, so
+  it is neither byte a `Prefix` or `Subset` tear of that write leaves at its
+  position. `garbage` counts a blob only while its image holds a random byte: a
+  later write that covers it or a later resize that cuts it off removes it.
+  Rejected: counting every blob that a `Garbage` write touched, which counts
+  images without a random byte.
+- `Garbage` draws its cut by the same rule as `Prefix`, from the stream that
+  also gives its random bytes, so with one unsynced write it keeps what a
+  `Prefix` tear keeps on the same stream; with several, the later cuts differ.
+- `TearPlan::draw` draws `Garbage` for one plan in three, so Chaos and
+  ChaosTwins reach garbage in fuzzing. Rejected: a `Garbage` mode no driver
+  draws, which leaves it to unit tests; the Chaos journals check each page
+  checksum, and garbage never lands on a byte a write resubmits unchanged.
 - The tear line is logged for every crash, also when nothing was rewritten, and
   printed on standard error with `CONSENSUS_FUZZ_LOG`, so calibration counts
   crashes from a real build. Rejected: logging only tears that rewrote a blob.
@@ -405,8 +488,10 @@ Tests in `chaos/twins.rs`:
 
 ## Out of scope
 
-- Injected I/O errors and garbage bytes: they need fail-stop recovery contracts
-  of their own.
+- Injected I/O errors: they need fail-stop recovery contracts of their own.
+- Garbage in a crash of the whole runtime (`torn_crash.rs`) or of a host
+  (`hosts.rs`): the runtime's own crash model (`PartialWriteMode`) has no such
+  mode, and those drivers keep it.
 - Other drivers. Follow-ups, each with its own calibration: the sibling Simplex
   crash drivers (Mallory, Rollback) and the Marshal single-node crash
   and compound targets, through `tear_matching` over the victim's partitions; a

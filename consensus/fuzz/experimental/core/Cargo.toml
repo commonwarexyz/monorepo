@@ -48,3 +48,6 @@ rand.workspace = true
 rand_core.workspace = true
 rand_distr.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+commonware-cryptography-crc = { workspace = true, features = ["std"] }

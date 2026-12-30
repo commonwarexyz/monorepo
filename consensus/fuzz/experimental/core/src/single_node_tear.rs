@@ -30,7 +30,11 @@
 //! a torn plan keeps a prefix or a subset of each unsynced write and leaves every other byte as it
 //! was, and keeps each unsynced resize at a drawn rate (only the weights of prefix lengths differ:
 //! a prefix cut is uniform, see [`apply_tear_plan`]); a whole plan keeps every unsynced
-//! operation, as a flushing reopen does; a clean plan keeps no unsynced operation.
+//! operation, as a flushing reopen does; a clean plan keeps no unsynced operation. A torn plan in
+//! [`TearWriteMode::Garbage`] goes beyond that model, as a disk that tears a sector can: it keeps a
+//! prefix of each unsynced write and writes random bytes at the other positions the write changes.
+//! A byte the write resubmits unchanged keeps its value, so the synced prefix of a page that the
+//! paged journal writer rewrites survives the tear.
 //! A write still in flight at the abort never completed, so the shadow has no record of it. A tear
 //! that rewrites its blob loses it; a blob with no recorded unsynced operation is not rewritten,
 //! and the runtime settles such a write at the next open, keeping or discarding it whole.
@@ -39,12 +43,10 @@
 //! when one task writes a blob in sequence, as the paged journal writer does: the runtime lets
 //! concurrent writes to one blob land in any order.
 
-use crate::{JOURNAL_RELEASE_PASSES, torn_crash::CLEAN_CRASH_ODDS};
+use crate::{JOURNAL_RELEASE_PASSES, reach, torn_crash::CLEAN_CRASH_ODDS};
 use commonware_runtime::{
     Blob, BlobVersion, Clock, Error, Handle, IoBufs, IoBufsMut, Metrics, Name, ReadOptions,
-    Spawner, Storage, Supervisor, WriteOptions, deterministic,
-    deterministic::PartialWriteMode,
-    reschedule,
+    Spawner, Storage, Supervisor, WriteOptions, deterministic, reschedule,
     signal::Signal,
     telemetry::metrics::{Metric, Registered},
 };
@@ -318,6 +320,9 @@ pub struct Counters {
     /// Of those, tears that left at least one blob neither clean nor whole: an image no reopen
     /// leaves.
     pub partial: u64,
+    /// Of those, tears that left a random byte in at least one blob
+    /// ([`TearWriteMode::Garbage`]).
+    pub garbage: u64,
 }
 
 thread_local! {
@@ -326,6 +331,7 @@ thread_local! {
             tears: 0,
             lost: 0,
             partial: 0,
+            garbage: 0,
         })
     };
 }
@@ -335,16 +341,33 @@ pub fn counters() -> Counters {
     COUNTERS.with(Cell::get)
 }
 
+/// What a torn plan leaves of an unsynced write that it does not keep whole, below
+/// [`TearPlan::retention`] 100 (see [`apply_tear_plan`]). At retention 0, `Prefix` and `Subset`
+/// keep nothing and change nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TearWriteMode {
+    /// Keeps `bytes[..kept]`, with `kept` uniform in `0..=len`. Every other byte of the blob keeps
+    /// its value.
+    Prefix,
+    /// Keeps each byte at the retention. Every other byte of the blob keeps its value.
+    Subset,
+    /// Keeps `bytes[..kept]`, with `kept` drawn as for [`Self::Prefix`], and writes a random byte
+    /// at each other position the write changes: a position past the end of the blob, or one
+    /// whose byte differs from the submitted one. A random byte differs from both the byte it
+    /// replaces and the submitted one. A byte the write resubmits unchanged keeps its value. At
+    /// retention 0 nothing is kept and every changed position gets a random byte.
+    Garbage,
+}
+
 /// The plan of one single-node crash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TearPlan {
     /// Whether unsynced operations may survive; when off, the crash loses every one of them.
     pub torn: bool,
-    /// How the kept bytes of one unsynced write are chosen when [`Self::retention`] is neither 0
-    /// nor 100: a uniformly drawn prefix, or each byte at the retention.
-    pub mode: PartialWriteMode,
+    /// What a torn plan leaves of an unsynced write that it does not keep whole.
+    pub mode: TearWriteMode,
     /// In percent: 0 keeps no byte of an unsynced write and 100 keeps all of them; in between, the
-    /// chance that a byte is kept in `Subset` mode (a `Prefix` cut ignores the value).
+    /// chance that a byte is kept in `Subset` mode (a prefix cut ignores the value).
     pub retention: u8,
     /// The chance, in percent, that an unsynced resize is kept.
     pub resize_retention: u8,
@@ -354,8 +377,9 @@ pub struct TearPlan {
 
 impl TearPlan {
     /// Draws a plan: clean with odds 1 in [`CLEAN_CRASH_ODDS`] (no retention), whole with odds 1
-    /// in [`WHOLE_CRASH_ODDS`] (both retentions 100), torn otherwise (any retentions); either
-    /// mode, and a wait for an unsynced operation half of the time.
+    /// in [`WHOLE_CRASH_ODDS`] (both retentions 100), torn otherwise (any retentions); a mode,
+    /// `Prefix`, `Subset` or `Garbage` with odds 1 in 3 each; and a wait for an unsynced operation
+    /// half of the time.
     pub fn draw(rng: &mut impl Rng) -> Self {
         let (torn, retention, resize_retention) =
             match CrashClass::of(rng.random_range(0..CrashClass::DRAWS)) {
@@ -367,10 +391,10 @@ impl TearPlan {
                     rng.random_range(0..=100u8),
                 ),
             };
-        let mode = if rng.random_range(0..2u8) == 0 {
-            PartialWriteMode::Prefix
-        } else {
-            PartialWriteMode::Subset
+        let mode = match rng.random_range(0..3u8) {
+            0 => TearWriteMode::Prefix,
+            1 => TearWriteMode::Subset,
+            _ => TearWriteMode::Garbage,
         };
         Self {
             torn,
@@ -458,68 +482,154 @@ fn settle(durable: &[u8], pending: &[PendingOp], unsynced: bool) -> Vec<u8> {
 /// Which bytes of a `len`-byte unsynced write a crash keeps, for a retention strictly between 0
 /// and 100 (`rate`).
 ///
-/// `Subset` keeps each byte at `rate`, as the runtime does. `Prefix` keeps `bytes[..kept]` with
-/// `kept` uniform in `0..=len`. The runtime keeps leading bytes while each draw at the rate
-/// succeeds, a short run (about 19 bytes at 95%), and a paged writer rewrites a partial page from
-/// its start, so such a run lies inside bytes that are durable already and leaves the clean image.
-/// A uniform cut gives every prefix length the same weight; each is an image the runtime's model
-/// can produce.
-fn retained(
-    len: usize,
-    mode: PartialWriteMode,
-    rate: Probability,
-    rng: &mut impl Rng,
-) -> Vec<bool> {
+/// `Subset` keeps each byte at `rate`, as the runtime does. `Prefix` and `Garbage` keep
+/// `bytes[..kept]` with `kept` uniform in `0..=len`. The runtime keeps leading bytes while each
+/// draw at the rate succeeds, a short run (about 19 bytes at 95%), and a paged writer rewrites a
+/// partial page from its start, so such a run lies inside bytes that are durable already and
+/// leaves the clean image. A uniform cut gives every prefix length the same weight; each is an
+/// image the runtime's model can produce.
+fn retained(len: usize, mode: TearWriteMode, rate: Probability, rng: &mut impl Rng) -> Vec<bool> {
     match mode {
-        PartialWriteMode::Prefix => {
+        TearWriteMode::Prefix | TearWriteMode::Garbage => {
             let kept = rng.random_range(0..=len);
             let mut positions = vec![false; len];
             positions[..kept].fill(true);
             positions
         }
-        PartialWriteMode::Subset => (0..len).map(|_| rate.sample(rng)).collect(),
+        TearWriteMode::Subset => (0..len).map(|_| rate.sample(rng)).collect(),
     }
+}
+
+/// A random byte that differs from `a` and from `b`.
+fn random_byte(a: u8, b: u8, rng: &mut impl Rng) -> u8 {
+    let (low, high) = (a.min(b), a.max(b));
+    let excluded = if low == high { 1 } else { 2 };
+    let mut byte = rng.random_range(0..=u8::MAX - excluded);
+    if byte >= low {
+        byte += 1;
+    }
+    if low != high && byte >= high {
+        byte += 1;
+    }
+    byte
+}
+
+/// Writes `bytes[i]` at `offset + i` for every `i` that `kept` holds, and a random byte at every
+/// other position the write changes: one at or past the end of `image`, or one whose byte differs
+/// from `bytes[i]`. The random byte differs from the byte it replaces (zero past the end) and
+/// from `bytes[i]`. A position the write resubmits unchanged keeps its byte. Extends `image` with
+/// zeros up to the last byte written. Marks in `random` each position that now holds a random
+/// byte and clears the mark of every other position the write covers.
+fn garble(
+    image: &mut Vec<u8>,
+    random: &mut Vec<bool>,
+    offset: u64,
+    bytes: &[u8],
+    kept: &[bool],
+    rng: &mut impl Rng,
+) {
+    let offset = index(offset);
+    for (i, byte) in bytes.iter().enumerate() {
+        let at = offset + i;
+        let earlier = image.get(at).copied();
+        let garbled = !kept[i] && earlier != Some(*byte);
+        if image.len() <= at {
+            image.resize(at + 1, 0);
+        }
+        image[at] = if garbled {
+            random_byte(earlier.unwrap_or(0), *byte, rng)
+        } else {
+            *byte
+        };
+        if garbled {
+            if random.len() <= at {
+                random.resize(at + 1, false);
+            }
+            random[at] = true;
+        } else if let Some(mark) = random.get_mut(at) {
+            *mark = false;
+        }
+    }
+}
+
+/// Clears the marks of `random` at the `len` positions from `offset`, which a write covers whole.
+fn cover(random: &mut [bool], offset: u64, len: usize) {
+    let start = index(offset).min(random.len());
+    let end = index(offset).saturating_add(len).min(random.len());
+    random[start..end].fill(false);
 }
 
 /// The bytes a blob holds after a crash under `plan`, given its durable image and the
 /// operations that completed since, in order.
 ///
 /// A synced write keeps all of its bytes. Under a torn plan, an unsynced write keeps no byte at
-/// [`TearPlan::retention`] 0, all at 100, and otherwise a uniformly drawn prefix (`Prefix`) or
-/// each byte at the retention (`Subset`), extending the image only up to its last kept byte; an
-/// unsynced resize is kept at [`TearPlan::resize_retention`]. A clean plan keeps no unsynced
-/// operation. No byte outside a kept write changes.
+/// [`TearPlan::retention`] 0, all at 100, and otherwise a uniformly drawn prefix (`Prefix`,
+/// `Garbage`) or each byte at the retention (`Subset`). `Prefix` and `Subset` extend the image only
+/// up to the last kept byte and change no byte they do not keep. `Garbage`, at retention 0 too,
+/// writes a random byte at each position the write changes and does not keep (see
+/// [`TearWriteMode::Garbage`]). An unsynced resize is kept at [`TearPlan::resize_retention`]. A
+/// clean plan keeps no unsynced operation. No byte outside a write the plan applies changes.
+/// Operations land in order, so a later synced write covers what an earlier unsynced one left,
+/// random bytes included.
 pub fn apply_tear_plan(
     durable: &[u8],
     pending: &[PendingOp],
     plan: &TearPlan,
     rng: &mut impl Rng,
 ) -> Vec<u8> {
+    crash_image(durable, pending, plan, rng).0
+}
+
+/// The image of [`apply_tear_plan`], and whether it holds a random byte of a `Garbage` write that
+/// no later write covers and no later resize cuts off.
+fn crash_image(
+    durable: &[u8],
+    pending: &[PendingOp],
+    plan: &TearPlan,
+    rng: &mut impl Rng,
+) -> (Vec<u8>, bool) {
     let retention = percent(plan.retention);
     let resize_retention = percent(plan.resize_retention);
+    let garbage = plan.mode == TearWriteMode::Garbage;
     let mut image = durable.to_vec();
+    // The positions of `image` that hold a random byte; a position past its end holds none.
+    let mut random = Vec::new();
     for op in pending {
         match op {
-            PendingOp::SyncedWrite { .. } => apply(&mut image, op),
+            PendingOp::SyncedWrite { offset, bytes } => {
+                apply(&mut image, op);
+                cover(&mut random, *offset, bytes.len());
+            }
             PendingOp::UnsyncedWrite { offset, bytes } => {
-                if !plan.torn || plan.retention == 0 || bytes.is_empty() {
+                if !plan.torn || (plan.retention == 0 && !garbage) || bytes.is_empty() {
                     continue;
                 }
                 if plan.retention == 100 {
                     apply(&mut image, op);
+                    cover(&mut random, *offset, bytes.len());
                     continue;
                 }
-                let kept = retained(bytes.len(), plan.mode, retention, rng);
-                overlay(&mut image, *offset, bytes, |i| kept[i]);
+                let kept = if plan.retention == 0 {
+                    vec![false; bytes.len()]
+                } else {
+                    retained(bytes.len(), plan.mode, retention, rng)
+                };
+                if garbage {
+                    garble(&mut image, &mut random, *offset, bytes, &kept, rng);
+                } else {
+                    overlay(&mut image, *offset, bytes, |i| kept[i]);
+                }
             }
-            PendingOp::UnsyncedResize { .. } => {
+            PendingOp::UnsyncedResize { len } => {
                 if plan.torn && (plan.resize_retention == 100 || resize_retention.sample(rng)) {
                     apply(&mut image, op);
+                    random.truncate(index(*len));
                 }
             }
         }
     }
-    image
+    let garbled = random.contains(&true);
+    (image, garbled)
 }
 
 /// What one tear did.
@@ -534,6 +644,9 @@ pub struct TearOutcome {
     /// unsynced bytes or operations, an image no reopen leaves. With one unsynced operation
     /// pending, that is a torn write; with several, it may also be a resize kept and another lost.
     pub partial: usize,
+    /// Of those, blobs whose image holds a random byte ([`TearWriteMode::Garbage`]) that no later
+    /// write of the blob covers and no later resize cuts off.
+    pub garbage: usize,
     /// Operations of the rewritten blobs settled by the tear.
     pub ops: usize,
 }
@@ -602,10 +715,11 @@ pub async fn tear_matching(
             continue;
         }
         let pending: Vec<PendingOp> = blob.pending.into_iter().map(|(_, op)| op).collect();
-        let image = apply_tear_plan(&blob.durable, &pending, plan, rng);
+        let (image, garbled) = crash_image(&blob.durable, &pending, plan, rng);
         rewrite(context, &partition, &name, blob.version, &image).await;
         outcome.blobs += 1;
         outcome.ops += pending.len();
+        outcome.garbage += usize::from(garbled);
         if image != settle(&blob.durable, &pending, true) {
             outcome.lost += 1;
             if image != settle(&blob.durable, &pending, false) {
@@ -619,8 +733,12 @@ pub async fn tear_matching(
             next.tears += 1;
             next.lost += u64::from(outcome.lost > 0);
             next.partial += u64::from(outcome.partial > 0);
+            next.garbage += u64::from(outcome.garbage > 0);
             counters.set(next);
         });
+        if outcome.garbage > 0 {
+            reach::record(reach::labels::fault::TORN_GARBAGE);
+        }
     }
     outcome
 }
@@ -939,13 +1057,25 @@ impl<B: Blob> Blob for TornShadowBlob<B> {
 mod tests {
     use super::*;
     use crate::yielding_sync::YieldingSyncContext;
-    use commonware_runtime::{DEFAULT_BLOB_VERSION, Runner as _, deterministic::FaultConfig};
-    use commonware_utils::{FuzzRng, TestRng, probability};
-    use std::panic;
+    use commonware_runtime::{
+        DEFAULT_BLOB_VERSION, Runner as _,
+        buffer::paged::{CHECKSUM_SIZE, CacheRef, page_len},
+        deterministic::FaultConfig,
+    };
+    use commonware_storage::journal::segmented::variable::{Config as JournalConfig, Journal};
+    use commonware_utils::{FuzzRng, NZU16, NZUsize, TestRng, probability};
+    use std::{num::NonZeroU16, panic};
 
     const PARTITION: &str = "tear";
 
-    fn plan(torn: bool, mode: PartialWriteMode, retention: u8, resize_retention: u8) -> TearPlan {
+    /// Every write mode.
+    const MODES: [TearWriteMode; 3] = [
+        TearWriteMode::Prefix,
+        TearWriteMode::Subset,
+        TearWriteMode::Garbage,
+    ];
+
+    fn plan(torn: bool, mode: TearWriteMode, retention: u8, resize_retention: u8) -> TearPlan {
         TearPlan {
             torn,
             mode,
@@ -977,7 +1107,7 @@ mod tests {
             PendingOp::UnsyncedResize { len: 1 },
             unsynced(12, &[0xcc; 4]),
         ];
-        for mode in [PartialWriteMode::Prefix, PartialWriteMode::Subset] {
+        for mode in MODES {
             let image = apply_tear_plan(
                 &[1, 2, 3, 4],
                 &pending,
@@ -997,7 +1127,7 @@ mod tests {
         let image = apply_tear_plan(
             &durable,
             &pending,
-            &plan(true, PartialWriteMode::Prefix, 99, 0),
+            &plan(true, TearWriteMode::Prefix, 99, 0),
             &mut TestRng::new(1),
         );
         let kept = image.len() - 8;
@@ -1008,7 +1138,7 @@ mod tests {
         let short = apply_tear_plan(
             &vec![0x11; LEN + 8],
             &pending,
-            &plan(true, PartialWriteMode::Prefix, 99, 0),
+            &plan(true, TearWriteMode::Prefix, 99, 0),
             &mut TestRng::new(1),
         );
         assert_eq!(&short[8..8 + kept], &image[8..]);
@@ -1029,7 +1159,7 @@ mod tests {
             apply_tear_plan(
                 &durable,
                 &pending,
-                &plan(true, PartialWriteMode::Prefix, retention, 0),
+                &plan(true, TearWriteMode::Prefix, retention, 0),
                 &mut TestRng::new(1),
             )
         };
@@ -1061,7 +1191,7 @@ mod tests {
         let image = apply_tear_plan(
             &durable,
             &[unsynced(32, &[0xff; LEN])],
-            &plan(true, PartialWriteMode::Subset, 50, 0),
+            &plan(true, TearWriteMode::Subset, 50, 0),
             &mut TestRng::new(1),
         );
         assert_eq!(image.len(), durable.len());
@@ -1085,7 +1215,7 @@ mod tests {
         let image = apply_tear_plan(
             &[0x11; 4],
             &[unsynced(16, &[0xaa; LEN])],
-            &plan(true, PartialWriteMode::Subset, 50, 0),
+            &plan(true, TearWriteMode::Subset, 50, 0),
             &mut TestRng::new(1),
         );
         assert_eq!(&image[..4], &[0x11; 4], "the durable bytes stay");
@@ -1098,7 +1228,7 @@ mod tests {
         let none = apply_tear_plan(
             &[],
             &[unsynced(4, &[0xaa; 8])],
-            &plan(true, PartialWriteMode::Prefix, 0, 0),
+            &plan(true, TearWriteMode::Prefix, 0, 0),
             &mut TestRng::new(1),
         );
         assert!(none.is_empty(), "nothing kept, nothing extended");
@@ -1112,7 +1242,7 @@ mod tests {
             synced(0, &[5]),
             unsynced(5, &[7; 2]),
         ];
-        for mode in [PartialWriteMode::Prefix, PartialWriteMode::Subset] {
+        for mode in MODES {
             let image = apply_tear_plan(
                 &[1, 2, 3, 4],
                 &pending,
@@ -1126,8 +1256,8 @@ mod tests {
     #[test]
     fn a_resize_survives_or_drops_with_its_retention() {
         let pending = [PendingOp::UnsyncedResize { len: 2 }];
-        let keep = plan(true, PartialWriteMode::Prefix, 0, 100);
-        let drop = plan(true, PartialWriteMode::Prefix, 0, 0);
+        let keep = plan(true, TearWriteMode::Prefix, 0, 100);
+        let drop = plan(true, TearWriteMode::Prefix, 0, 0);
         let durable = [1, 2, 3, 4];
         assert_eq!(
             apply_tear_plan(&durable, &pending, &keep, &mut TestRng::new(1)),
@@ -1218,16 +1348,9 @@ mod tests {
                 .all(|plan| plan.retention == 0 && plan.resize_retention == 0),
             "a clean plan keeps nothing"
         );
-        assert!(
-            plans
-                .iter()
-                .any(|plan| plan.mode == PartialWriteMode::Prefix)
-        );
-        assert!(
-            plans
-                .iter()
-                .any(|plan| plan.mode == PartialWriteMode::Subset)
-        );
+        for mode in MODES {
+            assert!(plans.iter().any(|plan| plan.mode == mode), "{mode:?}");
+        }
         assert!(plans.iter().any(|plan| plan.target_unsynced));
         assert!(plans.iter().any(|plan| !plan.target_unsynced));
         assert!(
@@ -1335,10 +1458,11 @@ mod tests {
         const TAIL: usize = 2048;
         const SEED: [u8; 8] = [3; 8];
         let plans = [
-            plan(false, PartialWriteMode::Subset, 100, 100),
-            plan(true, PartialWriteMode::Prefix, 100, 100),
-            plan(true, PartialWriteMode::Prefix, 98, 100),
-            plan(true, PartialWriteMode::Subset, 50, 100),
+            plan(false, TearWriteMode::Subset, 100, 100),
+            plan(true, TearWriteMode::Prefix, 100, 100),
+            plan(true, TearWriteMode::Prefix, 98, 100),
+            plan(true, TearWriteMode::Subset, 50, 100),
+            plan(true, TearWriteMode::Garbage, 0, 100),
         ];
         for flush in [probability!(0.0), probability!(1.0)] {
             for plan in plans {
@@ -1380,6 +1504,7 @@ mod tests {
                     assert!(owner.await.is_err());
 
                     let before = counters();
+                    let reached = reach::count(reach::labels::fault::TORN_GARBAGE);
                     let outcome = tear_partition(
                         &context,
                         PARTITION,
@@ -1401,12 +1526,16 @@ mod tests {
                     let whole = [vec![0xaa; SYNCED], vec![0xbb; TAIL]].concat();
                     let lost = usize::from(image != whole);
                     let partial = usize::from(image != whole && image != clean);
+                    // At retention 0 every byte of the tail lies past the synced prefix and is
+                    // replaced by a random one.
+                    let garbage = usize::from(plan.mode == TearWriteMode::Garbage);
                     assert_eq!(
                         outcome,
                         TearOutcome {
                             blobs: 1,
                             lost,
                             partial,
+                            garbage,
                             ops: 1
                         },
                         "{plan:?}"
@@ -1417,7 +1546,13 @@ mod tests {
                             tears: before.tears + 1,
                             lost: before.lost + lost as u64,
                             partial: before.partial + partial as u64,
+                            garbage: before.garbage + garbage as u64,
                         }
+                    );
+                    assert_eq!(
+                        reach::count(reach::labels::fault::TORN_GARBAGE),
+                        reached + garbage as u64,
+                        "{plan:?}"
                     );
                     assert!(
                         shadow.state.lock().blobs.is_empty(),
@@ -1539,7 +1674,7 @@ mod tests {
                     &context,
                     PARTITION,
                     &shadow,
-                    &plan(false, PartialWriteMode::Prefix, 0, 0),
+                    &plan(false, TearWriteMode::Prefix, 0, 0),
                     &mut TestRng::new(1),
                 )
                 .await;
@@ -1570,7 +1705,7 @@ mod tests {
                 &context,
                 PARTITION,
                 &shadow,
-                &plan(false, PartialWriteMode::Prefix, 0, 0),
+                &plan(false, TearWriteMode::Prefix, 0, 0),
                 &mut TestRng::new(1),
             )
             .await;
@@ -1615,7 +1750,7 @@ mod tests {
             }
             // Removed on the raw context, so its shadow stays.
             context.remove(PARTITION, Some(b"a")).await.unwrap();
-            let plan = plan(true, PartialWriteMode::Subset, 50, 0);
+            let plan = plan(true, TearWriteMode::Subset, 50, 0);
             let outcome = tear_partition(
                 &context,
                 PARTITION,
@@ -1673,7 +1808,7 @@ mod tests {
                 &context,
                 PARTITION,
                 &shadow,
-                &plan(false, PartialWriteMode::Prefix, 0, 0),
+                &plan(false, TearWriteMode::Prefix, 0, 0),
                 &mut TestRng::new(1),
             )
             .await;
@@ -1748,5 +1883,365 @@ mod tests {
         });
         assert!(unwound.is_err());
         assert!(current().is_none());
+    }
+
+    /// A `Garbage` tear draws its cut as a `Prefix` tear does, so with one unsynced write it keeps
+    /// the bytes a `Prefix` tear keeps on the same stream, and it replaces every other byte the
+    /// write changes with one unlike both the earlier and the submitted byte, a zero past the end
+    /// included. A byte the write resubmits unchanged, a byte outside the write and a synced write
+    /// stay, and a later synced write lands on top.
+    #[test]
+    fn a_garbage_plan_replaces_only_the_bytes_a_write_changes() {
+        // The write resubmits its durable byte at 8..16, changes it at 16..32 and runs past the
+        // end of the blob at 32..40, with zeros at 36..40.
+        let durable = vec![1u8; 32];
+        let submitted: Vec<u8> = [&[1u8; 8][..], &[2; 8], &[3; 12], &[0; 4]].concat();
+        let pending = [
+            synced(0, &[5; 4]),
+            unsynced(8, &submitted),
+            synced(36, &[6; 2]),
+        ];
+        let mut images = BTreeMap::new();
+        for retention in [0, 50, 99] {
+            let tear = |mode| {
+                apply_tear_plan(
+                    &durable,
+                    &pending,
+                    &plan(true, mode, retention, 0),
+                    &mut TestRng::new(1),
+                )
+            };
+            let image = tear(TearWriteMode::Garbage);
+            assert_eq!(image, tear(TearWriteMode::Garbage), "a seeded tear replays");
+            let prefix = tear(TearWriteMode::Prefix);
+            assert_eq!(image.len(), 40, "{retention}");
+            assert_eq!(&image[..4], &[5; 4], "a synced write stays");
+            assert_eq!(
+                &image[4..16],
+                &[1; 12],
+                "bytes outside and resubmitted bytes stay"
+            );
+            assert_eq!(&image[36..38], &[6; 2], "a later synced write lands on top");
+            for at in (16..36).chain(38..40) {
+                let byte = submitted[at - 8];
+                let kept = prefix.get(at) == Some(&byte);
+                assert_eq!(
+                    image[at] == byte,
+                    kept,
+                    "the prefix cut ({retention}, {at})"
+                );
+                if !kept {
+                    let earlier = durable.get(at).copied().unwrap_or(0);
+                    assert_ne!(image[at], earlier, "a random byte ({retention}, {at})");
+                }
+                if retention == 0 {
+                    assert!(!kept, "retention 0 keeps nothing ({at})");
+                }
+            }
+            images.insert(retention, image);
+        }
+        assert_eq!(
+            images[&50], images[&99],
+            "the cut does not depend on the retention"
+        );
+    }
+
+    /// `garble` writes the bytes `kept` marks, puts a random byte at every other position the
+    /// write changes, a zero past the end included, keeps a byte the write resubmits, and marks
+    /// exactly the positions that hold a random byte.
+    #[test]
+    fn garble_keeps_the_marked_bytes_and_replaces_every_other_changed_one() {
+        let mut image = vec![1u8; 4];
+        // Random bytes of an earlier write at 1 and 3; the write covers 3 and not 1.
+        let mut random = vec![false, true, false, true];
+        // At 2 the write resubmits the earlier byte, at 3 it changes it, and 4..7 are past the end.
+        let bytes = [1, 5, 5, 0, 0];
+        let kept = [false, true, false, true, false];
+        garble(
+            &mut image,
+            &mut random,
+            2,
+            &bytes,
+            &kept,
+            &mut TestRng::new(1),
+        );
+        assert_eq!(image.len(), 7);
+        assert_eq!(&image[..4], &[1, 1, 1, 5], "outside, resubmitted, kept");
+        assert!(![0, 5].contains(&image[4]), "a random byte past the end");
+        assert_eq!(image[5], 0, "a kept zero past the end");
+        assert_ne!(image[6], 0, "an omitted zero past the end is random");
+        assert_eq!(random, [false, true, false, false, true, false, true]);
+    }
+
+    /// A blob counts as garbage only while its image holds a random byte: a later synced write
+    /// that covers it or a later resize that cuts it off removes it from the count.
+    #[test]
+    fn a_garbage_count_skips_random_bytes_a_later_operation_removes() {
+        let resize = |len| PendingOp::UnsyncedResize { len };
+        let cases = [
+            (vec![1, 2], vec![unsynced(0, &[9, 9]), resize(0)], false),
+            (vec![1, 2], vec![unsynced(0, &[9, 9]), resize(1)], true),
+            (
+                Vec::new(),
+                vec![
+                    unsynced(0, &[1, 2, 3, 4]),
+                    synced(0, &[5, 6]),
+                    synced(2, &[7, 8]),
+                ],
+                false,
+            ),
+            (
+                Vec::new(),
+                vec![
+                    unsynced(0, &[1, 2, 3, 4]),
+                    synced(0, &[5, 6]),
+                    synced(2, &[7]),
+                ],
+                true,
+            ),
+        ];
+        let plan = plan(true, TearWriteMode::Garbage, 0, 100);
+        for (durable, pending, holds) in cases {
+            let (image, garbled) = crash_image(&durable, &pending, &plan, &mut TestRng::new(1));
+            assert_eq!(garbled, holds, "{pending:?}");
+            assert_eq!(
+                image,
+                apply_tear_plan(&durable, &pending, &plan, &mut TestRng::new(1))
+            );
+            assert_eq!(
+                image == settle(&durable, &pending, true),
+                !holds,
+                "{pending:?}"
+            );
+        }
+    }
+
+    /// A random byte never repeats either byte it excludes, and takes every other value.
+    #[test]
+    fn a_random_byte_differs_from_both_bytes_it_excludes() {
+        let mut rng = TestRng::new(1);
+        for a in 0..=u8::MAX {
+            for b in 0..=u8::MAX {
+                let byte = random_byte(a, b, &mut rng);
+                assert!(byte != a && byte != b, "{a} {b} {byte}");
+            }
+        }
+        for (a, b) in [(0, 0), (0, u8::MAX), (7, 200), (u8::MAX, u8::MAX)] {
+            let drawn: BTreeSet<u8> = (0..8192).map(|_| random_byte(a, b, &mut rng)).collect();
+            let others: BTreeSet<u8> = (0..=u8::MAX)
+                .filter(|byte| *byte != a && *byte != b)
+                .collect();
+            assert_eq!(drawn, others, "{a} {b}");
+        }
+    }
+
+    /// Payload bytes of one record of the test-only sector format of [`sector`].
+    const RECORD_PAYLOAD: usize = 8;
+    /// Bytes of one sector of that format.
+    const SECTOR: usize = 4 + RECORD_PAYLOAD + 4;
+
+    fn sector_checksum(body: &[u8]) -> [u8; 4] {
+        commonware_cryptography_crc::checksum(body).to_le_bytes()
+    }
+
+    /// A sector holding `payload`: a little-endian `u32` length, the payload padded with zeros to
+    /// [`RECORD_PAYLOAD`] bytes, and a little-endian CRC32 of both.
+    fn sector(payload: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(payload.len()).expect("a short payload");
+        let mut sector = len.to_le_bytes().to_vec();
+        sector.extend_from_slice(payload);
+        sector.resize(SECTOR - 4, 0);
+        let checksum = sector_checksum(&sector);
+        sector.extend_from_slice(&checksum);
+        sector
+    }
+
+    /// The payload of the sector at the start of `bytes`, read checksum first.
+    fn read_checked(bytes: &[u8]) -> Option<Vec<u8>> {
+        let (body, checksum) = bytes.get(..SECTOR)?.split_at(SECTOR - 4);
+        if sector_checksum(body) != checksum {
+            return None;
+        }
+        let len = u32::from_le_bytes(body[..4].try_into().expect("four bytes")) as usize;
+        (len <= RECORD_PAYLOAD).then(|| body[4..4 + len].to_vec())
+    }
+
+    /// The planted reader: it reads as many payload bytes as the length says before it checks the
+    /// checksum. A length past [`RECORD_PAYLOAD`] makes that read run past the record and fails it;
+    /// a record cut short reads as none.
+    fn read_length_first(bytes: &[u8]) -> Option<Vec<u8>> {
+        let len = u32::from_le_bytes(bytes.get(..4)?.try_into().expect("four bytes")) as usize;
+        let payload = bytes.get(4..4 + len);
+        assert!(
+            len <= RECORD_PAYLOAD,
+            "UNCHECKED-LENGTH violated: a read of {len} bytes before its checksum"
+        );
+        let payload = payload?.to_vec();
+        let (body, checksum) = bytes.get(..SECTOR)?.split_at(SECTOR - 4);
+        (sector_checksum(body) == checksum).then_some(payload)
+    }
+
+    /// A reader that trusts a length before its checksum fails only on a `Garbage` tear. A record
+    /// written past the end of a blob keeps each byte of its length as written or zero under a
+    /// `Prefix` or `Subset` tear, so the length never exceeds the one written; a `Garbage` tear
+    /// writes the record to its end at every retention and at retention 0 makes every byte of the
+    /// length nonzero. A reader that checks the checksum first reads the synced record in every
+    /// mode and the torn one only when it is whole.
+    #[test]
+    fn a_garbage_tear_fails_a_reader_that_trusts_a_length_before_its_checksum() {
+        let durable = sector(b"synced");
+        let pending = [unsynced(SECTOR as u64, &sector(b"torn"))];
+        let tear = |mode, retention| {
+            let mut image = apply_tear_plan(
+                &durable,
+                &pending,
+                &plan(true, mode, retention, 0),
+                &mut TestRng::new(1),
+            );
+            let torn = image.split_off(SECTOR);
+            (image, torn)
+        };
+        for mode in MODES {
+            for retention in [0, 50, 99, 100] {
+                let (synced, torn) = tear(mode, retention);
+                assert_eq!(read_checked(&synced), Some(b"synced".to_vec()));
+                if mode == TearWriteMode::Garbage {
+                    assert_eq!(torn.len(), SECTOR, "{retention}: the write reaches its end");
+                }
+                let read = read_checked(&torn);
+                if retention == 100 {
+                    assert_eq!(
+                        read,
+                        Some(b"torn".to_vec()),
+                        "{mode:?}: a whole write reads back"
+                    );
+                } else if mode != TearWriteMode::Garbage {
+                    assert_eq!(read_length_first(&torn), read, "{mode:?} {retention}");
+                }
+            }
+        }
+        let (_, torn) = tear(TearWriteMode::Garbage, 0);
+        assert!(torn[..4].iter().all(|byte| *byte != 0), "{torn:?}");
+        assert_eq!(read_checked(&torn), None);
+        let failure = panic::catch_unwind(|| read_length_first(&torn))
+            .expect_err("the planted reader fails on a garbage tear");
+        let message = failure
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            message.starts_with("UNCHECKED-LENGTH violated:"),
+            "{message}"
+        );
+    }
+
+    /// A journal record that a node synced survives a `Garbage` tear of the record it appended
+    /// next, and recovery rejects the torn record by its page checksum. The journal's paged writer
+    /// rewrites the partial page and resubmits the synced record and the checksum slot that covers
+    /// it unchanged, so the tear writes random bytes only into the appended record and the other
+    /// slot: the page's checksum-validated length ends at the synced record, and the reopened
+    /// journal replays that record alone, finishes, and ends the section there. On the same crash
+    /// a `Prefix` tear that keeps nothing also loses the record, and a whole plan keeps it.
+    #[test]
+    fn a_garbage_tear_of_a_journal_append_keeps_the_synced_record() {
+        // Far more turns than the crash needs to land in the wait of the second sync.
+        const TURNS: u32 = 4096;
+        const SYNCED: u64 = 0x5151_5151;
+        const TORN: u64 = 0x7272_7272;
+        const PAGE: NonZeroU16 = NZU16!(64);
+        const PHYSICAL_PAGE: u64 = PAGE.get() as u64 + CHECKSUM_SIZE;
+        fn config() -> JournalConfig<()> {
+            JournalConfig {
+                partition: PARTITION.into(),
+                compression: None,
+                codec_config: (),
+                page_cache: CacheRef::new(PAGE, NZUsize!(4)),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            }
+        }
+        // Each plan, whether it keeps the appended record, and its garbage count.
+        let cases = [
+            (plan(true, TearWriteMode::Garbage, 0, 0), false, 1),
+            (plan(true, TearWriteMode::Prefix, 0, 0), false, 0),
+            (plan(true, TearWriteMode::Garbage, 100, 100), true, 0),
+        ];
+        for (plan, keeps_torn, garbage) in cases {
+            let before = counters();
+            let reached = reach::count(reach::labels::fault::TORN_GARBAGE);
+            let run = deterministic::Runner::default().start(|context| async move {
+                let shadow = ShadowStorage::default();
+                let (appended, mut appended_rx) = futures::channel::mpsc::unbounded();
+                let writer = context.child("writer").spawn({
+                    let shadow = shadow.clone();
+                    move |writer| async move {
+                        let storage = YieldingSyncContext::new(
+                            TornShadowContext::new(writer, Some(shadow)),
+                            TURNS,
+                        );
+                        let mut recovery =
+                            Journal::<_, u64>::init(storage, config(), ReadOptions::default())
+                                .await
+                                .unwrap();
+                        assert!(recovery.next().await.is_none());
+                        let journal = recovery.finish().unwrap();
+                        let (journal, _, _) = journal.append(0, &SYNCED).await.unwrap();
+                        let journal = journal.sync(0).await.unwrap();
+                        let synced_end = journal.size(0).unwrap();
+                        let (journal, _, _) = journal.append(0, &TORN).await.unwrap();
+                        let torn_end = journal.size(0).unwrap();
+                        appended.unbounded_send((synced_end, torn_end)).unwrap();
+                        let _journal = journal.sync(0).await.unwrap();
+                        futures::future::pending::<()>().await;
+                    }
+                });
+                let ends = futures::StreamExt::next(&mut appended_rx).await.unwrap();
+                wait_for_unsynced(&context, &shadow, PARTITION).await;
+                assert!(shadow.has_unsynced(PARTITION), "the append is unsynced");
+                writer.abort();
+                assert!(writer.await.is_err());
+                let outcome =
+                    tear_partition(&context, PARTITION, &shadow, &plan, &mut TestRng::new(1)).await;
+                let names = context.scan(PARTITION).await.unwrap();
+                assert_eq!(names.len(), 1, "one section");
+                let (blob, len) = context.open(PARTITION, &names[0]).await.unwrap();
+                assert_eq!(len, PHYSICAL_PAGE, "both records sit in one page");
+                let page = blob
+                    .read_at(0, PHYSICAL_PAGE as usize, ReadOptions::default())
+                    .await
+                    .unwrap()
+                    .coalesce();
+                drop(blob);
+                let covered = page_len(page.as_ref(), PAGE.get().into());
+                let reopen = context.child("reopen");
+                let mut recovery =
+                    Journal::<_, u64>::init(reopen, config(), ReadOptions::default())
+                        .await
+                        .unwrap();
+                let mut items = Vec::new();
+                while let Some(item) = recovery.next().await {
+                    items.push(item.unwrap().3);
+                }
+                let size = recovery.finish().unwrap().size(0).unwrap();
+                (ends, covered, items, size, outcome)
+            });
+            let ((synced_end, torn_end), covered, items, size, outcome) = run;
+            assert!(synced_end < torn_end && torn_end <= u64::from(PAGE.get()));
+            let (kept, expected) = if keeps_torn {
+                (torn_end, vec![SYNCED, TORN])
+            } else {
+                (synced_end, vec![SYNCED])
+            };
+            assert_eq!(covered, Some(kept as usize), "{plan:?}: the valid checksum");
+            assert_eq!(items, expected, "{plan:?}");
+            assert_eq!(size, kept, "{plan:?}: the recovered section");
+            assert_eq!(outcome.blobs, 1, "{plan:?}");
+            assert_eq!(outcome.garbage, garbage, "{plan:?}");
+            assert_eq!(counters().garbage, before.garbage + garbage as u64);
+            assert_eq!(
+                reach::count(reach::labels::fault::TORN_GARBAGE),
+                reached + garbage as u64
+            );
+        }
     }
 }

@@ -678,8 +678,8 @@ impl<K> Tears<K> {
         let outcome =
             single_node_tear::tear_partition(context, partition, shadow, &plan, rng).await;
         let line = format!(
-            "tear node={node} plan={plan:?} blobs={} lost={} partial={} ops={}",
-            outcome.blobs, outcome.lost, outcome.partial, outcome.ops,
+            "tear node={node} plan={plan:?} blobs={} lost={} partial={} garbage={} ops={}",
+            outcome.blobs, outcome.lost, outcome.partial, outcome.garbage, outcome.ops,
         );
         if std::env::var_os(FUZZ_LOG_ENV).is_some() {
             eprintln!("chaos: {line}");
@@ -1891,11 +1891,10 @@ pub(super) mod tests {
     /// plan, or a crash outside a tear scope, records none.
     #[test]
     fn a_torn_tear_records_its_label() {
-        use commonware_consensus_fuzz_core::single_node_tear::TearPlan;
-        use commonware_runtime::deterministic::PartialWriteMode;
+        use commonware_consensus_fuzz_core::single_node_tear::{TearPlan, TearWriteMode};
         let plan = |torn: bool| TearPlan {
             torn,
-            mode: PartialWriteMode::Prefix,
+            mode: TearWriteMode::Prefix,
             retention: if torn { 50 } else { 0 },
             resize_retention: if torn { 50 } else { 0 },
             target_unsynced: false,
