@@ -58,10 +58,12 @@
 //! victim task's panic unwind when its message carries the exact error of a
 //! failure delivered to its incarnation, and, once the victim runs on a
 //! flipped blob ([`StorageFaultController::set_replay`]), when it holds one of
-//! the [`CORRUPTION_ERRORS`] or is one of the [`CORRUPTION_STOPS`]. A victim
-//! task that joins another stops when that one panicked, so once the hook let
-//! a panic of the victim's current incarnation unwind, it also lets one of
-//! the [`JOIN_STOPS`] unwind. A failed [`Blob::start_sync`] or
+//! the [`CORRUPTION_ERRORS`] or is one of the [`CORRUPTION_STOPS`], or, after
+//! a flip in the keys or values of Marshal's finalized-block archive, is one
+//! of the [`FINALIZED_BLOCK_STOPS`]. A victim task that joins another stops
+//! when that one panicked, so once the hook let a panic of the victim's
+//! current incarnation unwind, it also lets one of the [`JOIN_STOPS`] unwind.
+//! A failed [`Blob::start_sync`] or
 //! [`Blob::start_read_many`] delivers its failure when its handle is awaited.
 //! Every other panic, such as a failed assertion of a victim task, goes to the
 //! previous hook, which in a fuzz binary aborts; [`take_stray_panic`] reports
@@ -408,6 +410,7 @@ pub(crate) struct StorageFaultController {
     swallow: AtomicBool,
     swallow_next: AtomicBool,
     replay: AtomicBool,
+    replay_finalized_blocks: AtomicBool,
     carried: Mutex<Vec<String>>,
     injected: AtomicUsize,
     injected_total: AtomicUsize,
@@ -439,6 +442,7 @@ impl StorageFaultController {
             swallow: AtomicBool::new(false),
             swallow_next: AtomicBool::new(false),
             replay: AtomicBool::new(false),
+            replay_finalized_blocks: AtomicBool::new(false),
             carried: Mutex::new(Vec::new()),
             injected: AtomicUsize::new(0),
             injected_total: AtomicUsize::new(0),
@@ -510,13 +514,19 @@ impl StorageFaultController {
         self.swallow_next.store(true, Ordering::Relaxed);
     }
 
-    /// While `replay` is set, the hook of [`scope`] lets the panic of any
-    /// victim task unwind that holds one of the [`CORRUPTION_ERRORS`] or is
-    /// one of the [`CORRUPTION_STOPS`]: the
-    /// victim replays a blob whose bit flipped, and a read of it may fail
-    /// anywhere. A victim panic with another message stays stray.
-    pub(crate) fn set_replay(&self, replay: bool) {
-        self.replay.store(replay, Ordering::Relaxed);
+    /// From now on, the hook of [`scope`] lets the panic of any victim task
+    /// unwind that holds one of the [`CORRUPTION_ERRORS`] or is one of the
+    /// [`CORRUPTION_STOPS`], or, when `partition` is a key or value partition
+    /// of Marshal's finalized-block archive ([`is_finalized_block_partition`]),
+    /// is one of the [`FINALIZED_BLOCK_STOPS`]: the victim replays a blob of
+    /// `partition` whose bit flipped, and a read of it may fail anywhere. A
+    /// victim panic with another message stays stray.
+    pub(crate) fn set_replay(&self, partition: &str) {
+        self.replay_finalized_blocks
+            .store(is_finalized_block_partition(partition), Ordering::Relaxed);
+        // Release pairs with the Acquire of `accepts_later_stop`, so a reader
+        // that sees `replay` sees `replay_finalized_blocks`.
+        self.replay.store(true, Ordering::Release);
     }
 
     /// Whether the victim replays a flipped blob ([`Self::set_replay`]).
@@ -548,12 +558,17 @@ impl StorageFaultController {
     /// the exact error of a failure delivered to the victim's current
     /// incarnation, while the victim replays a flipped blob, when it holds
     /// one of the [`CORRUPTION_ERRORS`] or is one of the
-    /// [`CORRUPTION_STOPS`], and, once the hook let a panic of the current
-    /// incarnation unwind, when it is one of the [`JOIN_STOPS`].
+    /// [`CORRUPTION_STOPS`], or, when that blob is in a key or value partition
+    /// of Marshal's finalized-block archive, is one of the
+    /// [`FINALIZED_BLOCK_STOPS`], and, once the hook let a panic of the
+    /// current incarnation unwind, when it is one of the [`JOIN_STOPS`].
     fn accepts_later_stop(&self, message: Option<&str>) -> bool {
         message.is_some_and(|message| {
             self.carries_delivered(message)
-                || (self.replay.load(Ordering::Relaxed) && holds_corruption(message))
+                || (self.replay.load(Ordering::Acquire)
+                    && (holds_corruption(message)
+                        || (self.replay_finalized_blocks.load(Ordering::Relaxed)
+                            && FINALIZED_BLOCK_STOPS.contains(&message))))
                 || (self.accepted_panics.load(Ordering::Relaxed) > 0
                     && JOIN_STOPS.contains(&message))
         })
@@ -917,6 +932,35 @@ pub(crate) const CORRUPTION_STOPS: &[&str] = &[
     "failed to initialize notarizations archive",
     "failed to initialize finalizations archive",
 ];
+
+/// The whole panic message of Marshal's read of the block that backs its
+/// processed position, which finds no block and so carries no storage error:
+/// while the victim replays a flipped blob of Marshal's finalized-block
+/// archive ([`is_finalized_block_partition`]), a panic of its tasks is a stop
+/// when it equals it. At or above a section's commit marker, which trails
+/// completed syncs, the archive's recovery truncates the section at the first
+/// key page or value that fails its check and reports no error, so such a
+/// flip can remove the synced block at the processed height; Marshal then
+/// takes that height for one backed by a block at the next height, and stops
+/// here when that block is not stored. After a flip in any other partition
+/// the message stays a stray panic.
+///
+/// The acceptance is temporary: it ends when storage recovery reports damage
+/// to synced values, or when Marshal stops with a corruption error at start.
+pub(crate) const FINALIZED_BLOCK_STOPS: &[&str] =
+    &["processed position must be backed by a stored block"];
+
+/// The suffixes of the key and value partitions of Marshal's finalized-block
+/// archive (`stack::archive_config`).
+const FINALIZED_BLOCK_PARTITIONS: [&str; 2] = ["-blocks-key", "-blocks-value"];
+
+/// Whether `partition` is a key or value partition of Marshal's
+/// finalized-block archive.
+fn is_finalized_block_partition(partition: &str) -> bool {
+    FINALIZED_BLOCK_PARTITIONS
+        .iter()
+        .any(|suffix| partition.ends_with(suffix))
+}
 
 /// The whole panic messages of a task that joins another and stops when that
 /// one panicked, a site that drops the other task's message: the stateful
@@ -2302,13 +2346,14 @@ pub(crate) const READBACK_DIVERGED: &str = "STORAGE-IO violated: read-back diver
 ///   replay after the flip must fail or return what it held before as its
 ///   recovery may ([`flip_judged`]). Any
 ///   other victim restarts, and a panic of any of its tasks that holds one of
-///   the [`CORRUPTION_ERRORS`] or is one of the [`CORRUPTION_STOPS`] is
-///   accepted from then to the end of the run
-///   ([`StorageFaultController::set_replay`]), since a flipped page may be read
-///   at any time; a victim whose engine stops on such a panic stays down. On a
-///   run whose plan flipped a bit, the other three nodes, a quorum, are held to
-///   I16 without the victim, and every check of the run covers all four
-///   nodes' records.
+///   the [`CORRUPTION_ERRORS`] or is one of the [`CORRUPTION_STOPS`], or,
+///   after a flip in the keys or values of Marshal's finalized-block archive,
+///   is one of the [`FINALIZED_BLOCK_STOPS`], is accepted from then to the end
+///   of the run ([`StorageFaultController::set_replay`]), since a flipped page
+///   may be read at any time; a victim whose engine stops on such a panic
+///   stays down. On a run whose plan flipped a bit, the other three nodes, a
+///   quorum, are held to I16 without the victim, and every check of the run
+///   covers all four nodes' records.
 ///
 /// The victim's crash and its restarts begin a new incarnation of the
 /// controller ([`StorageFaultController::begin_incarnation`]), so nothing one
@@ -2885,8 +2930,8 @@ impl StorageFaults {
                 controller.arm_once(self.plan.ops, self.plan.rate);
             }
             // A victim on a flipped blob may stop on it at any time.
-            if flip && self.flipped.is_some() {
-                controller.set_replay(true);
+            if flip && let Some(flipped) = &self.flipped {
+                controller.set_replay(&flipped.partition);
             }
             node.resume(context, cluster).await;
         }
@@ -4579,7 +4624,10 @@ mod tests {
     /// stray. Once a panic of the incarnation is accepted, a victim panic
     /// that is a join stop is accepted too; one with more text, one outside
     /// the victim, and one in an incarnation with no accepted panic stay
-    /// stray.
+    /// stray. A victim panic that is a finalized-block stop stays stray after
+    /// a replay of another partition, and is accepted, also in a later
+    /// incarnation, after a replay of the finalized-block archive, while one
+    /// outside the victim stays stray.
     #[test]
     fn a_later_victim_panic_must_carry_the_failure_or_a_corruption_error() {
         let controller = controller(&[]);
@@ -4684,7 +4732,7 @@ mod tests {
             assert!(panics(&victim, carried()).await.is_err());
             stray("failed to persist", 0);
 
-            controller.set_replay(true);
+            controller.set_replay(&format!("{VICTIM}-application-metadata"));
             assert!(panics(&victim, corruption()).await.is_err());
             assert_eq!(controller.accepted_panics(), 1);
             assert_eq!(take_stray_panic(), None);
@@ -4696,6 +4744,9 @@ mod tests {
             stray("panicked at", 1);
             assert!(panics(&other, corruption()).await.is_err());
             stray("InvalidChecksum", 1);
+            let processed = FINALIZED_BLOCK_STOPS[0];
+            assert!(panics(&victim, processed.into()).await.is_err());
+            stray(processed, 1);
 
             let join = JOIN_STOPS[0];
             assert!(panics(&victim, join.into()).await.is_err());
@@ -4708,6 +4759,14 @@ mod tests {
             controller.begin_incarnation();
             assert!(panics(&victim, join.into()).await.is_err());
             stray(join, 0);
+
+            controller.set_replay(&format!("{VICTIM}-blocks-value"));
+            controller.begin_incarnation();
+            assert!(panics(&victim, processed.into()).await.is_err());
+            assert_eq!(controller.accepted_panics(), 1);
+            assert_eq!(take_stray_panic(), None);
+            assert!(panics(&other, processed.into()).await.is_err());
+            stray(processed, 1);
         });
     }
 
@@ -4863,6 +4922,64 @@ mod tests {
         .map(|name| format!("failed to initialize {name} archive"))
         .collect();
         assert_eq!(CORRUPTION_STOPS, messages);
+    }
+
+    /// Marshal's read of the block that backs its processed position is a
+    /// stop, also in the victim's next incarnation, only after a flip in the
+    /// key or the value partition of Marshal's finalized-block archive: with
+    /// no flip, after a flip in any other partition of a victim's storage,
+    /// and followed by more text, it stays stray, while a corruption stop is
+    /// a stop after a flip in any of them.
+    #[test]
+    fn the_processed_block_stop_needs_a_flip_in_the_finalized_block_archive() {
+        use super::super::{
+            backend::{
+                Any, Current, ImmutableCompact, ImmutableStandard, KeylessCompact, KeylessStandard,
+            },
+            stack,
+        };
+        let accepts = |flipped: Option<&str>, message: &str| {
+            let controller = controller(&[]);
+            if let Some(partition) = flipped {
+                controller.set_replay(partition);
+            }
+            controller.begin_incarnation();
+            controller.accepts_later_stop(Some(message))
+        };
+        #[allow(unused_mut, reason = "extended by the multi-epoch feature")]
+        let mut partitions = [
+            stack::partitions::<Any>(VICTIM),
+            stack::partitions::<Current>(VICTIM),
+            stack::partitions::<ImmutableStandard>(VICTIM),
+            stack::partitions::<ImmutableCompact>(VICTIM),
+            stack::partitions::<KeylessStandard>(VICTIM),
+            stack::partitions::<KeylessCompact>(VICTIM),
+        ]
+        .concat();
+        #[cfg(feature = "stateful-cert-mock-multi-epoch")]
+        partitions.extend(stack::epoch_partitions::<Any>(VICTIM, 2));
+        let names: std::collections::BTreeSet<String> = partitions
+            .into_iter()
+            .map(|partition| partition.name)
+            .collect();
+        let finalized_blocks = [
+            format!("{VICTIM}-blocks-key"),
+            format!("{VICTIM}-blocks-value"),
+        ];
+        for stop in FINALIZED_BLOCK_STOPS {
+            assert!(!accepts(None, stop), "{stop}");
+            let accepting: Vec<&String> = names
+                .iter()
+                .filter(|name| accepts(Some(name), stop))
+                .collect();
+            assert_eq!(accepting, finalized_blocks.iter().collect::<Vec<_>>());
+            for name in &finalized_blocks {
+                assert!(!accepts(Some(name), &format!("{stop}: more")), "{name}");
+            }
+        }
+        for name in &names {
+            assert!(accepts(Some(name), CORRUPTION_STOPS[0]), "{name}");
+        }
     }
 
     /// A root spawned for the victim's prefix is a victim task, its children
