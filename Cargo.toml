@@ -94,7 +94,7 @@ version = "2026.12.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 homepage = "https://commonware.xyz"
-rust-version = "1.95.0"
+rust-version = "1.96.0"
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(benchmark_tracking)', 'cfg(fuzzing)', 'cfg(generate_conformance_tests)', 'cfg(commonware_stability_WIP)', 'cfg(commonware_stability_ALPHA)', 'cfg(commonware_stability_BETA)', 'cfg(commonware_stability_GAMMA)', 'cfg(commonware_stability_DELTA)', 'cfg(commonware_stability_EPSILON)', 'cfg(commonware_stability_RESERVED)'] }
