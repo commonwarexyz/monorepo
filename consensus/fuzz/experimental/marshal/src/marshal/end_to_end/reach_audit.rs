@@ -19,7 +19,10 @@
 //!
 //! The disrupter targets carry a joint profile ([`JOINTS`]): a run of one
 //! witnesses the cells of the Marshal mode space ([`MARSHAL_MODES`]) it took,
-//! with its oracles.
+//! with its oracles. The BLS12-381 VRF disrupter target, whose engines elect
+//! each leader from the certificate that unlocks its view, has a space of its
+//! own ([`VRF_DISRUPTER_MODES`]); the ed25519 disrupter target takes the
+//! cells of the deferred disrupter target ([`DEFERRED_MODES`]).
 
 use super::{
     compound,
@@ -48,7 +51,7 @@ use super::{
     twins::{fuzz_marshal_coding_twins, fuzz_marshal_standard_twins},
 };
 use commonware_consensus_fuzz_core::{
-    SimplexCertificateMock, ingress,
+    SimplexBls12381ThresholdVrf, SimplexCertificateMock, ingress,
     reach::{
         AxisValue, Exclusion, JointAxis, JointProfile, RequiredProfile,
         audit::{Joint, Target},
@@ -56,6 +59,7 @@ use commonware_consensus_fuzz_core::{
         labels::{audit, fault, mode, oracle},
     },
     rollback::RollbackInput,
+    simplex::{Simplex, SimplexEd25519},
     sizes,
 };
 
@@ -188,6 +192,22 @@ const SCENARIO_DECODE: &[&str] = &[
     mode::FORWARDING_SILENT_LEADER,
 ];
 
+/// The decode-time labels of the BLS12-381 VRF disrupter target: its dynamic
+/// elector runs every input at single-view terms with no lookahead and the
+/// `Wait` handoff ([`MarshalDisrupterInput::for_engines`]), with the strategy
+/// scopes and forwarding policy of [`DECODE`].
+const VRF_DECODE: &[&str] = &[
+    mode::HANDOFF_WAIT,
+    mode::TERM_1,
+    mode::LOOKAHEAD_ZERO,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::STRATEGY_HEADER,
+    mode::STRATEGY_SMALL,
+];
+
+/// [`VRF_DECODE`] and the knob labels of the standard stack.
+const VRF_DISRUPTER_DECODE: [&str; 9] = with_knobs(VRF_DECODE, &STANDARD_KNOBS);
+
 /// The decode-time labels of the inline rollback target: its stack, its armed
 /// plan and the three forwarding policies its base stream draws.
 const ROLLBACK_DECODE: &[&str] = &[
@@ -217,6 +237,32 @@ const DISRUPTER_EXECUTE: &[&str] = &[
     PREPARE_STAGE,
     PREPARE_VOTE,
     POST_GST_MEASURED,
+];
+
+/// [`DISRUPTER_EXECUTE`] and the scheme and elector of the ed25519 disrupter
+/// target.
+const ED25519_EXECUTE: &[&str] = &[
+    oracle::SAFETY_MEASURED,
+    oracle::LIVENESS_CHECKED,
+    PREPARE_WAIT,
+    PREPARE_STAGE,
+    PREPARE_VOTE,
+    POST_GST_MEASURED,
+    modes::SCHEME_ED25519,
+    audit::ELECTOR_CYCLIC,
+];
+
+/// The runtime labels of the BLS12-381 VRF disrupter target: its safety
+/// checks, both liveness verdicts and a measured post-GST phase, with its
+/// scheme and its dynamic elector. Its elector never pipelines a handoff, so
+/// no honest application answers one.
+const VRF_EXECUTE: &[&str] = &[
+    oracle::SAFETY_MEASURED,
+    oracle::LIVENESS_CHECKED,
+    oracle::LIVENESS_SAFETY_ONLY,
+    POST_GST_MEASURED,
+    modes::SCHEME_BLS12381_VRF,
+    audit::ELECTOR_DYNAMIC,
 ];
 
 /// [`DISRUPTER_EXECUTE`] and the label the inline compound entry records once
@@ -331,11 +377,28 @@ fn record_entry(input: MarshalDisrupterInput, variant: Variant) {
 /// `variant`, with the size plan a run without a continuation arms over its
 /// runtime tape and the storage plan a run off hosts arms over its bytes.
 fn record_disrupter(input: &MarshalDisrupterInput, variant: Variant) {
+    record_disrupter_on::<SimplexCertificateMock>(input, variant);
+}
+
+/// [`record_disrupter`] on the engines of `P`, which run the input as
+/// [`MarshalDisrupterInput::for_engines`] gives it.
+fn record_disrupter_on<P: Simplex>(input: &MarshalDisrupterInput, variant: Variant) {
+    let input = input.clone().for_engines::<P>();
     let _sizes = sizes::arm(&input.raw_bytes);
     let _storage_io = storage_io::arm(&input.raw_bytes);
-    modes::record_marshal_disrupter_modes(input);
-    modes::record_disrupter_stack::<SimplexCertificateMock>(variant);
+    modes::record_marshal_disrupter_modes(&input);
+    modes::record_disrupter_stack::<P>(variant);
     modes::record_armed_faults();
+}
+
+/// Records the decode-time labels of a disrupter input on the deferred
+/// runner over the engines of `P`, under the knob plan its entry arms over
+/// it ([`knobs::arm`]).
+fn decode_disrupter_on<P: Simplex>(data: &[u8]) {
+    if let Some(input) = decode_input::<MarshalDisrupterInput>(data) {
+        let _knobs = knobs::arm(&input, Stack::Standard);
+        record_disrupter_on::<P>(&input, Variant::Deferred);
+    }
 }
 
 /// [`record_disrupter`] of `input` as the runner of `variant` runs it: the
@@ -468,7 +531,7 @@ fn decode_twins(data: &[u8]) {
 }
 
 /// Every target the marshal `reach_audit` tool knows.
-pub const TARGETS: [Target; 20] = [
+pub const TARGETS: [Target; 22] = [
     Target {
         profile: profile(
             "exp_marshal_e2e_standard_deferred_cert_mock_disrupter",
@@ -480,6 +543,34 @@ pub const TARGETS: [Target; 20] = [
         execute: |data| {
             if let Some(input) = decode_input(data) {
                 fuzz_marshal_standard_disrupter::<SimplexCertificateMock>(input);
+            }
+        },
+    },
+    Target {
+        profile: profile(
+            "exp_marshal_e2e_standard_deferred_bls12381_vrf_disrupter",
+            DISRUPTER_PREFIX,
+            &VRF_DISRUPTER_DECODE,
+            VRF_EXECUTE,
+        ),
+        decode: decode_disrupter_on::<SimplexBls12381ThresholdVrf>,
+        execute: |data| {
+            if let Some(input) = decode_input(data) {
+                fuzz_marshal_standard_disrupter::<SimplexBls12381ThresholdVrf>(input);
+            }
+        },
+    },
+    Target {
+        profile: profile(
+            "exp_marshal_e2e_standard_deferred_ed25519_disrupter",
+            DISRUPTER_PREFIX,
+            &STANDARD_DISRUPTER_DECODE,
+            ED25519_EXECUTE,
+        ),
+        decode: decode_disrupter_on::<SimplexEd25519>,
+        execute: |data| {
+            if let Some(input) = decode_input(data) {
+                fuzz_marshal_standard_disrupter::<SimplexEd25519>(input);
             }
         },
     },
@@ -834,8 +925,12 @@ pub const FAULTY: AxisValue = AxisValue {
 };
 /// Four validators, one of them Byzantine: the only Marshal committee.
 pub const N4F1C3: AxisValue = when("n4f1c3", &[mode::N4, mode::F1]);
-/// A cyclic elector, the round robin of every Marshal run.
+/// A cyclic elector, the round robin of every Marshal run but those of the
+/// BLS12-381 VRF disrupter target.
 pub const ROUND_ROBIN: AxisValue = when("round_robin", &[audit::ELECTOR_CYCLIC]);
+/// The dynamic elector of the BLS12-381 VRF disrupter target, which derives
+/// each leader from the certificate that unlocks its view.
+pub const DYNAMIC: AxisValue = when("dynamic", &[audit::ELECTOR_DYNAMIC]);
 /// The labels of the fault plans a compound preparation draws beside its
 /// clogs, slow links and crash.
 const COMPOUND_EXTRAS: [&str; 6] = [
@@ -1138,8 +1233,9 @@ macro_rules! marshal_modes {
 
 /// The Marshal mode space of the disrupter runs: the deferred, inline and
 /// coding marshals, the always-accepting and the faulty application, the
-/// N4F1C3 committee and the round-robin elector (each the only one Marshal
-/// runs), the fault families (a connected network, a static partition,
+/// N4F1C3 committee and the round-robin elector (each the only one these
+/// targets run; the BLS12-381 VRF disrupter target has a space of its own,
+/// [`VRF_DISRUPTER_MODES`]), the fault families (a connected network, a static partition,
 /// degraded links, clogs, slow links, a crash, a crash with storage faults,
 /// congestion, heterogeneous settings, a channel cut and a multi-epoch run),
 /// single-view and longer terms, and the three handoff decisions. The inline
@@ -1233,6 +1329,42 @@ pub static INLINE_RING_COMPOUND_MODES: JointProfile = marshal_modes!(
 );
 pub static MULTI_EPOCH_MODES: JointProfile =
     marshal_modes!("marshal_modes_multi_epoch", [DEFERRED], [MULTI_EPOCH], &[]);
+/// The mode space of the BLS12-381 VRF disrupter target: the cells of
+/// [`DEFERRED_MODES`] with the dynamic elector in place of the round robin,
+/// and the single-view terms and `Wait` handoff its engines run
+/// (`MarshalDisrupterInput::for_engines`).
+pub static VRF_DISRUPTER_MODES: JointProfile = JointProfile {
+    name: "marshal_modes_vrf_disrupter",
+    axes: &[
+        JointAxis {
+            name: "variant",
+            values: &[DEFERRED],
+        },
+        APPLICATION,
+        COMMITTEE,
+        JointAxis {
+            name: "elector",
+            values: &[DYNAMIC],
+        },
+        JointAxis {
+            name: "fault",
+            values: &[CONNECTED, STATIC_PARTITION, DEGRADED],
+        },
+        JointAxis {
+            name: "term",
+            values: &[TERM_1],
+        },
+        JointAxis {
+            name: "handoff",
+            values: &[HANDOFF_WAIT],
+        },
+    ],
+    excluded: &[],
+    extra: &[],
+    oracle: WITNESS,
+    safety_only_oracle: SAFETY_ONLY_WITNESS,
+    shown: SHOWN,
+};
 pub static CODING_MULTI_EPOCH_MODES: JointProfile = marshal_modes!(
     "marshal_modes_coding_multi_epoch",
     [CODING],
@@ -1249,9 +1381,17 @@ pub static INLINE_SLOW_MODES: JointProfile =
     marshal_modes!("marshal_modes_inline_slow", [INLINE], [SLOW], &[]);
 
 /// The joint profile of each target that has one, for `--joint`.
-pub const JOINTS: [Joint; 16] = [
+pub const JOINTS: [Joint; 18] = [
     Joint {
         target: "exp_marshal_e2e_standard_deferred_cert_mock_disrupter",
+        profile: &DEFERRED_MODES,
+    },
+    Joint {
+        target: "exp_marshal_e2e_standard_deferred_bls12381_vrf_disrupter",
+        profile: &VRF_DISRUPTER_MODES,
+    },
+    Joint {
+        target: "exp_marshal_e2e_standard_deferred_ed25519_disrupter",
         profile: &DEFERRED_MODES,
     },
     Joint {
@@ -1461,7 +1601,10 @@ mod tests {
     /// slot draws. On the scenario extension the byte draws the
     /// split-notarization template and silent voters. A rollback input arms
     /// its plan and runs the inline stack on every input, and its byte draws
-    /// one forwarding policy, which [`rollback::decode`] reads.
+    /// one forwarding policy, which [`rollback::decode`] reads. The engines of
+    /// the BLS12-381 VRF target run the disrupter byte at single-view terms,
+    /// no lookahead and `Wait`, so it misses the small scope and the knob
+    /// labels its plan does not reach.
     #[test]
     fn a_one_byte_input_misses_every_mode_beyond_the_lower_bounds() {
         let data = [0u8];
@@ -1499,6 +1642,22 @@ mod tests {
                         modes::SCENARIO_PARTITIONED,
                         mode::FORWARDING_SILENT_LEADER,
                     ]),
+                    "{name}"
+                );
+                continue;
+            }
+            if target.profile.decode_required == &VRF_DISRUPTER_DECODE[..] {
+                let armed = armed_knobs(name, &data);
+                let mut missing = vec![mode::STRATEGY_SMALL];
+                missing.extend(
+                    STANDARD_KNOBS
+                        .into_iter()
+                        .filter(|label| !armed.contains(label)),
+                );
+                let report = decode_report(target, &[data.to_vec()]);
+                assert_eq!(
+                    report.check_gate(target.profile.decode_required),
+                    Err(missing),
                     "{name}"
                 );
                 continue;
@@ -1885,10 +2044,13 @@ mod tests {
             .collect()
     }
 
-    /// Every Marshal profile is valid, the profiles of the targets together
-    /// have the valid cells of the Marshal mode space, and each joint names a
-    /// profiled target. The excluded cells are the variants without a target
-    /// of a fault family.
+    /// Every Marshal profile is valid, the profiles of the round-robin targets
+    /// together have the valid cells of the Marshal mode space, and each joint
+    /// names a profiled target. The excluded cells are the variants without a
+    /// target of a fault family. The cells of the BLS12-381 VRF disrupter
+    /// target are those of the deferred disrupter target that name no
+    /// multi-view term and no pipelined handoff, with the dynamic elector in
+    /// place of the round robin.
     #[test]
     fn the_target_profiles_cover_the_marshal_modes() {
         let mut union = BTreeSet::new();
@@ -1902,9 +2064,38 @@ mod tests {
                 "{}",
                 joint.target
             );
-            union.extend(valid_cells(joint.profile));
+            if joint.profile.name != VRF_DISRUPTER_MODES.name {
+                union.extend(valid_cells(joint.profile));
+            }
         }
         assert_eq!(valid_cells(&MARSHAL_MODES), union);
+        let vrf_cells = valid_cells(&VRF_DISRUPTER_MODES);
+        assert!(vrf_cells.iter().any(|cell| cell.contains(&DYNAMIC.name)));
+        assert!(
+            vrf_cells
+                .iter()
+                .all(|cell| !cell.contains(&ROUND_ROBIN.name))
+        );
+        let vrf: BTreeSet<Vec<&str>> = vrf_cells
+            .into_iter()
+            .map(|cell| {
+                cell.into_iter()
+                    .map(|value| {
+                        if value == DYNAMIC.name {
+                            ROUND_ROBIN.name
+                        } else {
+                            value
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let pipelined = [TERM_MULTI.name, HANDOFF_STAGE.name, HANDOFF_VOTE.name];
+        let deferred: BTreeSet<Vec<&str>> = valid_cells(&DEFERRED_MODES)
+            .into_iter()
+            .filter(|cell| !cell.iter().any(|value| pipelined.contains(value)))
+            .collect();
+        assert_eq!(vrf, deferred);
         let excluded: Vec<Vec<&str>> = reach::JointWitnesses::new(&MARSHAL_MODES)
             .cells()
             .into_iter()

@@ -18,14 +18,15 @@ use commonware_consensus::simplex::elector::{
     Config as ElectorConfig, Elector, Mode as ElectorMode,
 };
 use commonware_consensus_fuzz_core::{
-    clog, gray_failure,
+    SimplexBls12381ThresholdVrf, SimplexCertificateMock, clog, gray_failure,
     mode_liveness::ElectorKind,
     reach::{self, labels},
     rollback,
-    simplex::Simplex,
+    simplex::{Simplex, SimplexEd25519},
     sizes, slow,
     storage_io::StorageIoMode,
 };
+use std::any::TypeId;
 
 /// A disrupter run on the deferred standard marshal.
 pub(crate) const VARIANT_DEFERRED: &str = "marshal_variant_deferred";
@@ -72,20 +73,52 @@ impl Variant {
     }
 }
 
+/// A disrupter run whose engines sign with the certificate mock scheme.
+pub(crate) const SCHEME_CERT_MOCK: &str = "marshal_scheme_cert_mock";
+/// A disrupter run whose engines sign with the production BLS12-381 threshold
+/// VRF scheme.
+pub(crate) const SCHEME_BLS12381_VRF: &str = "marshal_scheme_bls12381_vrf";
+/// A disrupter run whose engines sign with the production ed25519 scheme.
+pub(crate) const SCHEME_ED25519: &str = "marshal_scheme_ed25519";
+
 /// The elector the engines of `P` build.
 type EngineElector<P> = <<P as Simplex>::Elector as ElectorConfig<<P as Simplex>::Scheme>>::Elector;
 
-/// Records the marshal and the elector of a disrupter run on the engines of
-/// `P`: the elector is cyclic when it may let consensus pipeline a handoff
-/// (`ElectorMode::early`), as a round robin does, and dynamic otherwise.
-pub(crate) fn record_disrupter_stack<P: Simplex>(variant: Variant) {
-    reach::record(variant.label());
+/// The kind of the elector the engines of `P` build: cyclic when it may let
+/// consensus pipeline a handoff (`ElectorMode::early`), as a round robin does,
+/// and dynamic otherwise.
+pub(crate) fn elector_kind<P: Simplex>() -> ElectorKind {
     let early = <<EngineElector<P> as Elector<P::Scheme>>::Mode as ElectorMode>::early::<()>();
-    reach::record(labels::audit::elector(if early.is_some() {
+    if early.is_some() {
         ElectorKind::Cyclic
     } else {
         ElectorKind::Dynamic
-    }));
+    }
+}
+
+/// The label of the scheme the engines of `P` sign with, if it is one a
+/// Marshal target runs.
+fn scheme_label<P: Simplex>() -> Option<&'static str> {
+    let scheme = TypeId::of::<P::Scheme>();
+    if scheme == TypeId::of::<<SimplexCertificateMock as Simplex>::Scheme>() {
+        Some(SCHEME_CERT_MOCK)
+    } else if scheme == TypeId::of::<<SimplexBls12381ThresholdVrf as Simplex>::Scheme>() {
+        Some(SCHEME_BLS12381_VRF)
+    } else if scheme == TypeId::of::<<SimplexEd25519 as Simplex>::Scheme>() {
+        Some(SCHEME_ED25519)
+    } else {
+        None
+    }
+}
+
+/// Records the marshal, the scheme and the elector of a disrupter run on the
+/// engines of `P` ([`elector_kind`]).
+pub(crate) fn record_disrupter_stack<P: Simplex>(variant: Variant) {
+    reach::record(variant.label());
+    if let Some(label) = scheme_label::<P>() {
+        reach::record(label);
+    }
+    reach::record(labels::audit::elector(elector_kind::<P>()));
 }
 
 /// Records the modes of a disrupter run of `input`: four validators, the first
@@ -304,6 +337,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A disrupter run records its marshal, the scheme its engines sign with
+    /// and the kind of their elector: a round robin under the certificate mock
+    /// and the ed25519 scheme, and the certificate-driven elector of the
+    /// BLS12-381 threshold VRF scheme.
+    #[test]
+    fn the_stack_labels_follow_the_scheme() {
+        use labels::audit::{ELECTOR_CYCLIC, ELECTOR_DYNAMIC};
+        assert_eq!(
+            labels_of(|| record_disrupter_stack::<SimplexCertificateMock>(Variant::Deferred)),
+            BTreeSet::from([VARIANT_DEFERRED, SCHEME_CERT_MOCK, ELECTOR_CYCLIC])
+        );
+        assert_eq!(
+            labels_of(|| record_disrupter_stack::<SimplexEd25519>(Variant::Inline)),
+            BTreeSet::from([VARIANT_INLINE, SCHEME_ED25519, ELECTOR_CYCLIC])
+        );
+        assert_eq!(
+            labels_of(|| record_disrupter_stack::<SimplexBls12381ThresholdVrf>(Variant::Deferred)),
+            BTreeSet::from([VARIANT_DEFERRED, SCHEME_BLS12381_VRF, ELECTOR_DYNAMIC])
+        );
+        assert_eq!(
+            elector_kind::<SimplexBls12381ThresholdVrf>(),
+            ElectorKind::Dynamic
+        );
+        assert_eq!(
+            elector_kind::<SimplexCertificateMock>(),
+            ElectorKind::Cyclic
+        );
     }
 
     /// The size label follows the plan armed on the thread.

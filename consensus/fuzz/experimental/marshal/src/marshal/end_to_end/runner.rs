@@ -53,8 +53,9 @@
 //! judges each engine only on blocks that engine held.
 //!
 //! Generic over the consensus scheme `P`, so the same driver serves every
-//! certificate scheme (the fuzz targets use the cheap `SimplexCertificateMock`
-//! rather than real threshold signatures).
+//! certificate scheme: most fuzz targets use the cheap `SimplexCertificateMock`,
+//! and the deferred disrupter also runs the production
+//! `SimplexBls12381ThresholdVrf` and `SimplexEd25519` schemes, one target each.
 //!
 //! # Adversary scope
 //!
@@ -241,19 +242,21 @@ const UNAVAILABLE_PAYLOAD: Sha256Digest = Sha256Digest([0xEE; 32]);
 /// leads turns that node into a second fault and takes the run past `f = 1`,
 /// where no liveness is promised. Reading the schedule from the elector keeps
 /// this aligned with the engines if the rotation, shuffle or term length
-/// changes; it assumes a certificate-independent schedule, which every elector
-/// in this harness has.
+/// changes. An elector that derives each leader from the certificate that
+/// unlocks its view (`ElectorMode::early` is `None`) has no schedule before
+/// the run, so under it no view is known to be Byzantine-led and none is
+/// admitted.
 pub(super) fn byzantine_led<P: Simplex>(
     scheme: &SchemeOf<P>,
     term_length: TermLength,
 ) -> impl Fn(View) -> bool + Send + 'static + use<P> {
     let elector = P::elector(term_length, PINNED_OPTIMISTIC_VIEWS).build(scheme.participants());
     move |view| {
-        let input = <<P::Elector as ElectorConfig<SchemeOf<P>>>::Elector as Elector<
-            SchemeOf<P>,
-        >>::Mode::input(None);
-        elector.elect(Round::new(Epoch::zero(), view), input)
-            == Participant::from_usize(BYZANTINE_IDX)
+        <<P::Elector as ElectorConfig<SchemeOf<P>>>::Elector as Elector<SchemeOf<P>>>::Mode::early()
+            .is_some_and(|input| {
+                elector.elect(Round::new(Epoch::zero(), view), input)
+                    == Participant::from_usize(BYZANTINE_IDX)
+            })
     }
 }
 
@@ -1144,9 +1147,12 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
     }
 }
 
-/// Crypto: `P` (target uses `SimplexCertificateMock`). Marshal: standard,
-/// deferred. Cluster: `N4F1C3`, disrupter only (no Twins). Liveness: checked
-/// except under a faulty application. App: from fuzz input.
+/// Crypto: `P` (`SimplexCertificateMock`, the production `SimplexEd25519`,
+/// or the production `SimplexBls12381ThresholdVrf` with its
+/// certificate-driven `Random` elector, whose engines run every input at
+/// single-view terms with no lookahead and the `Wait` handoff). Marshal:
+/// standard, deferred. Cluster: `N4F1C3`, disrupter only (no Twins).
+/// Liveness: checked except under a faulty application. App: from fuzz input.
 pub fn fuzz_marshal_standard_disrupter<P: Simplex>(input: MarshalDisrupterInput) {
     let _knobs = knobs::arm(&input, Stack::Standard);
     let _ = run_standard_disrupter::<P>(input, None, None, None);
@@ -1337,6 +1343,7 @@ where
 {
     // With the fuzz log on, the run prints the counts it reached.
     let _reach = reach::RunLog::start();
+    let input = input.for_engines::<P>();
     let rng = FuzzRng::new(input.raw_bytes.clone());
     // A crash run takes a storage plan, but not on hosts; one that is not off
     // catches task panics.
@@ -1371,6 +1378,7 @@ where
         forged_workload: forged_height || workload.safety_only(),
         channel_cut_liveness_safe: !channel_cut::is_persistent(),
         congestion_liveness_safe: !congestion::is_persistent(),
+        elector: modes::elector_kind::<P>(),
         ..Liveness::mode(input.handoff, input.optimistic_views, term_length)
     };
     let settings = hetero::armed();
@@ -4199,8 +4207,9 @@ mod tests {
     use block_disrupter::MarshalBroadcastFault;
     use commonware_consensus::simplex::ForwardPolicy;
     use commonware_consensus_fuzz_core::{
-        SimplexCertificateMock,
+        SimplexBls12381ThresholdVrf, SimplexCertificateMock,
         hetero::{HeteroMode, HeteroPlan, Pattern, TIMERS},
+        simplex::SimplexEd25519,
         storage_io::StorageIoPlan,
         strategy::StrategyChoice,
         torn_crash::TornCrash,
@@ -5803,6 +5812,66 @@ mod tests {
                 );
             }
         });
+    }
+
+    /// An elector that derives each leader from the certificate that unlocks
+    /// its view has no schedule before the run: the poison admits no view, and
+    /// asking for one needs no certificate.
+    #[cfg(feature = "mocks")]
+    #[test]
+    fn byzantine_led_admits_no_view_under_a_dynamic_elector() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let (_, schemes) = SimplexBls12381ThresholdVrf::setup(
+                &mut context,
+                commonware_consensus_fuzz_core::NAMESPACE,
+                NUM_VALIDATORS,
+            );
+            let poisonable =
+                byzantine_led::<SimplexBls12381ThresholdVrf>(&schemes[0], TermLength::ONE);
+            for view in 1..=3 * u64::from(NUM_VALIDATORS) {
+                assert!(!poisonable(View::new(view)), "view {view}");
+            }
+        });
+    }
+
+    /// The engines of the BLS12-381 threshold VRF scheme run one-view terms
+    /// with no lookahead and the `Wait` handoff whatever the input draws, and
+    /// keep every other field; under the round robin of the certificate mock
+    /// the input is unchanged.
+    #[test]
+    fn engines_run_the_terms_and_handoffs_of_their_elector() {
+        let text = |input: &MarshalDisrupterInput| format!("{input:?}");
+        for handoff in [Handoff::Wait, Handoff::Stage(()), Handoff::Vote(())] {
+            let drawn = MarshalDisrupterInput {
+                handoff,
+                ..stage_input(3)
+            };
+            let mock = drawn.clone().for_engines::<SimplexCertificateMock>();
+            assert_eq!(text(&mock), text(&drawn), "{handoff:?}");
+            let vrf = drawn.clone().for_engines::<SimplexBls12381ThresholdVrf>();
+            let expected = MarshalDisrupterInput {
+                term_length: TermLength::ONE,
+                optimistic_views: ViewDelta::zero(),
+                handoff: Handoff::Wait,
+                ..drawn
+            };
+            assert_eq!(text(&vrf), text(&expected), "{handoff:?}");
+        }
+    }
+
+    /// A disrupter run over each production scheme, the BLS12-381 threshold
+    /// VRF and ed25519, ends in the same auditor state when it runs again,
+    /// from an input that draws three-view terms, a lookahead and a `Vote`
+    /// handoff.
+    #[test]
+    fn production_scheme_disrupter_runs_are_reproducible() {
+        let vrf = || {
+            run_standard_disrupter::<SimplexBls12381ThresholdVrf>(vote_input(2), None, None, None).0
+        };
+        assert_eq!(vrf(), vrf());
+        let ed25519 =
+            || run_standard_disrupter::<SimplexEd25519>(vote_input(2), None, None, None).0;
+        assert_eq!(ed25519(), ed25519());
     }
 
     /// `sample` never returns `LateEvict`: every tape of 0 to 3 bytes.

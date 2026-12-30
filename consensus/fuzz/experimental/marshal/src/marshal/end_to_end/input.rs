@@ -14,6 +14,7 @@ use super::{
         FORWARDING, FramedInput, MarshalConfigExt, SPLIT_TAPE_TAG, STATIC_PARTITIONS, extension,
         fault_rounds, fault_selectors, forwarding_selector, framed_input, tape_from,
     },
+    modes,
     scenario::{
         DropRule, MAX_ACTIONS, MAX_ADVANCE_MILLIS, MAX_LATENCY_MILLIS, PreGstAction, Role,
         ScenarioTemplate,
@@ -29,7 +30,9 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     MAX_RAW_BYTES,
     framing::MIN_TAPE_LEN,
+    mode_liveness::ElectorKind,
     network::ByzantinePolicy,
+    simplex::Simplex,
     strategy::{HeaderMutation, StrategyChoice},
     utils::{Partition, SetPartition},
 };
@@ -522,6 +525,25 @@ impl MarshalDisrupterInput {
             self.height_offset = HeightOffset::Two;
             self.degraded_network = false;
             self.partition = Partition::Connected;
+        }
+        self
+    }
+
+    /// The input as the engines of `P` run it. An elector that cannot keep a
+    /// leader for the drawn term length runs its effective one
+    /// ([`Simplex::effective_term_length`]), with no lookahead, and an elector
+    /// that derives each leader from the certificate that unlocks its view
+    /// never pipelines a handoff, so its honest applications are never asked
+    /// for one and run `Handoff::Wait`. Under every other scheme the input is
+    /// unchanged.
+    pub(crate) fn for_engines<P: Simplex>(mut self) -> Self {
+        let term_length = P::effective_term_length(self.term_length);
+        if term_length != self.term_length {
+            self.term_length = term_length;
+            self.optimistic_views = ViewDelta::zero();
+        }
+        if modes::elector_kind::<P>() == ElectorKind::Dynamic {
+            self.handoff = Handoff::Wait;
         }
         self
     }
