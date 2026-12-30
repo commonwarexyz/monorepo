@@ -1,6 +1,7 @@
-//! Storage faults of the database-adapter restart targets: storage I/O errors
-//! and a bit flip in a closed blob, on every storage partition of one victim
-//! node.
+//! Storage faults of the database-adapter restart, multi-epoch, state-sync and
+//! Twins targets: storage I/O errors and a bit flip in a closed blob, on every
+//! storage partition of one victim node, on the Twins targets one of the three
+//! correct identities.
 //!
 //! [`StorageIoPlan::draw`] draws a run's plan from its tape through a stream of
 //! its own (each byte XOR [`GLUE_STORAGE_IO_TAG`]), so the input's wire layout
@@ -8,7 +9,8 @@
 //! through the run, and a [`StorageFaultContext`] fails the victim's storage
 //! operations while the controller is armed. The victim's storage is every
 //! partition named by its prefix `engine-{victim}`, or by that prefix and a
-//! dash: the Simplex voter journal, the marshal archives and metadata, the
+//! dash: the Simplex voter journal, or on the multi-epoch target the voter
+//! journal of each epoch's engine, the marshal archives and metadata, the
 //! startup plan, the Stateful actor's metadata, and every partition of its
 //! database. Scans of its marshal epoch-cache partitions never fail
 //! ([`UNFAILED_SCAN_INFIX`]).
@@ -32,12 +34,12 @@
 //!   flipped blob or keep state the checks accept.
 //! - [`StorageIoMode::IoErrorOnRestart`]: at the victim's first restart from a
 //!   drawn step on, the driver runs three incarnations on its storage. It reads
-//!   the crashed victim's voter journal as the ground truth
+//!   each of the crashed victim's voter journals as its ground truth
 //!   ([`read_raw_journal`]), then restarts the victim with the first of its
 //!   opens, reads and scans that its draw at a drawn rate hits failing: the
 //!   victim must stop if one failed, and the driver crashes it at the end of
-//!   the stop window either way. A read of the journal after that crash must
-//!   fail, and the victim then stays down, or keep the ground truth as
+//!   the stop window either way. A read of a journal after that crash must
+//!   fail, and the victim then stays down, or keep its ground truth as
 //!   [`judge_journal_readback`] allows; the driver then restarts the victim
 //!   without faults.
 //!
@@ -56,7 +58,10 @@
 //! victim task's panic unwind when its message carries the exact error of a
 //! failure delivered to its incarnation, and, once the victim runs on a
 //! flipped blob ([`StorageFaultController::set_replay`]), when it holds one of
-//! the [`CORRUPTION_ERRORS`] or is one of the [`CORRUPTION_STOPS`]. A failed [`Blob::start_sync`] or
+//! the [`CORRUPTION_ERRORS`] or is one of the [`CORRUPTION_STOPS`]. A victim
+//! task that joins another stops when that one panicked, so once the hook let
+//! a panic of the victim's current incarnation unwind, it also lets one of
+//! the [`JOIN_STOPS`] unwind. A failed [`Blob::start_sync`] or
 //! [`Blob::start_read_many`] delivers its failure when its handle is awaited.
 //! Every other panic, such as a failed assertion of a victim task, goes to the
 //! previous hook, which in a fuzz binary aborts; [`take_stray_panic`] reports
@@ -541,13 +546,16 @@ impl StorageFaultController {
     /// Whether the panic with `message` of a victim task whose poll received
     /// no injected failure is a stop the hook lets unwind: when it carries
     /// the exact error of a failure delivered to the victim's current
-    /// incarnation, or, while the victim replays a flipped blob, when it
-    /// holds one of the [`CORRUPTION_ERRORS`] or is one of the
-    /// [`CORRUPTION_STOPS`].
+    /// incarnation, while the victim replays a flipped blob, when it holds
+    /// one of the [`CORRUPTION_ERRORS`] or is one of the
+    /// [`CORRUPTION_STOPS`], and, once the hook let a panic of the current
+    /// incarnation unwind, when it is one of the [`JOIN_STOPS`].
     fn accepts_later_stop(&self, message: Option<&str>) -> bool {
         message.is_some_and(|message| {
             self.carries_delivered(message)
                 || (self.replay.load(Ordering::Relaxed) && holds_corruption(message))
+                || (self.accepted_panics.load(Ordering::Relaxed) > 0
+                    && JOIN_STOPS.contains(&message))
         })
     }
 
@@ -909,6 +917,11 @@ pub(crate) const CORRUPTION_STOPS: &[&str] = &[
     "failed to initialize notarizations archive",
     "failed to initialize finalizations archive",
 ];
+
+/// The whole panic messages of a task that joins another and stops when that
+/// one panicked, a site that drops the other task's message: the stateful
+/// application's start, which joins its state sync task.
+pub(crate) const JOIN_STOPS: &[&str] = &["state sync task must exit without panicking"];
 
 /// Whether `message` holds one of the [`CORRUPTION_ERRORS`] or is one of the
 /// [`CORRUPTION_STOPS`].
@@ -2098,43 +2111,72 @@ async fn open_journal<D: DigestTrait>(
     }
 }
 
-/// [`flip_closed_blob`] over `partitions`, which the voter journal `journal`
-/// may be one of, with the journal's replay judged when the flip changed one of
-/// its blobs: `read` replays the journal in a numbered read, before the flip
-/// and after it, and the replay after it must be one the journal's recovery may
-/// return ([`judge_journal_replay`] under [`VOTER_JOURNAL_FLIP_POLICY`]).
+/// Whether `partition` is a voter journal of the node whose partitions start
+/// with `prefix`: the journal of its one Simplex engine, `{prefix}-simplex`, or
+/// the journal of its engine of one epoch, `{prefix}-simplex-e{epoch}`.
+pub(crate) fn is_voter_journal(prefix: &str, partition: &str) -> bool {
+    partition
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix("-simplex"))
+        .is_some_and(|rest| {
+            rest.is_empty()
+                || rest.strip_prefix("-e").is_some_and(|epoch| {
+                    !epoch.is_empty() && epoch.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        })
+}
+
+/// The voter journals of the node whose partitions start with `prefix` among
+/// `partitions` ([`is_voter_journal`]), in their order.
+fn voter_journals<'a>(
+    prefix: &'a str,
+    partitions: &'a [Partition],
+) -> impl Iterator<Item = &'a str> + 'a {
+    partitions
+        .iter()
+        .map(|partition| partition.name.as_str())
+        .filter(move |name| is_voter_journal(prefix, name))
+}
+
+/// [`flip_closed_blob`] over `partitions`, among which are the voter journals
+/// of the node whose partitions start with `prefix` ([`is_voter_journal`]),
+/// with the replay of a journal judged when the flip changed one of its blobs:
+/// `read` replays a journal partition in a numbered read, every journal before
+/// the flip and the flipped one after it, and the replay after it must be one
+/// the journal's recovery may return ([`judge_journal_replay`] under
+/// [`VOTER_JOURNAL_FLIP_POLICY`]).
 ///
 /// # Panics
 ///
-/// Panics as [`flip_closed_blob`] does, when the journal does not replay before
+/// Panics as [`flip_closed_blob`] does, when a journal does not replay before
 /// the flip, and with [`FLIP_DIVERGED`] on a replay after it that the judge
 /// rejects.
 pub(crate) async fn flip_judged<R>(
     context: &deterministic::Context,
     partitions: &[Partition],
-    journal: &str,
+    prefix: &str,
     controller: &StorageFaultController,
     bit: u8,
     read: R,
 ) -> Option<Flip>
 where
-    R: AsyncFn(u64) -> Result<Vec<JournalRecord>, String>,
+    R: AsyncFn(&str, u64) -> Result<Vec<JournalRecord>, String>,
 {
-    let held = if partitions.iter().any(|partition| partition.name == journal) {
-        Some(read(0).await.unwrap_or_else(|error| {
+    let mut before = BTreeMap::new();
+    for journal in voter_journals(prefix, partitions) {
+        let records = read(journal, 0).await.unwrap_or_else(|error| {
             panic!(
                 "storage_io: the voter journal {journal} does not replay before the flip: {error}"
             )
-        }))
-    } else {
-        None
-    };
-    let flip = flip_closed_blob(context, partitions, controller, bit).await?;
-    if flip.partition != journal {
-        return Some(flip);
+        });
+        before.insert(journal.to_string(), records);
     }
+    let flip = flip_closed_blob(context, partitions, controller, bit).await?;
     #[allow(unused_mut, reason = "planted into by tests")]
-    let mut held = held.expect("the journal is one of the partitions");
+    let Some(mut held) = before.remove(&flip.partition) else {
+        return Some(flip);
+    };
+    let journal = flip.partition.as_str();
     let section = <[u8; 8]>::try_from(flip.name.as_slice())
         .map(u64::from_be_bytes)
         .expect("a voter journal blob is named by its section");
@@ -2147,14 +2189,19 @@ where
             + 1;
         held.push((later, 0, Vec::new()));
     }
-    let replay = judge_journal_replay(&held, section, read(1).await, VOTER_JOURNAL_FLIP_POLICY)
-        .unwrap_or_else(|divergence| {
-            panic!(
-                "{FLIP_DIVERGED}: partition {journal}, section {section}, flipped offset {} mask \
+    let replay = judge_journal_replay(
+        &held,
+        section,
+        read(journal, 1).await,
+        VOTER_JOURNAL_FLIP_POLICY,
+    )
+    .unwrap_or_else(|divergence| {
+        panic!(
+            "{FLIP_DIVERGED}: partition {journal}, section {section}, flipped offset {} mask \
                  {:#04x}: {divergence}",
-                flip.offset, flip.mask,
-            )
-        });
+            flip.offset, flip.mask,
+        )
+    });
     note(format!(
         "flip judged partition={journal} section={section} replay={replay}"
     ));
@@ -2206,8 +2253,8 @@ pub(crate) const FLIP_DIVERGED: &str = "STORAGE-IO violated: flip diverged";
 /// the records the journal held before that incarnation.
 pub(crate) const READBACK_DIVERGED: &str = "STORAGE-IO violated: read-back diverged";
 
-/// The storage faults of one run of the database-adapter restart driver, on
-/// one victim identity's partitions:
+/// The storage faults of one run of a restart schedule, on one victim
+/// identity's partitions:
 ///
 /// - The plan acts at restart event `trigger_step % events`, whose victim the
 ///   plan's victim takes over before the run's mode is decided, so every plan
@@ -2238,21 +2285,22 @@ pub(crate) const READBACK_DIVERGED: &str = "STORAGE-IO violated: read-back diver
 ///   its durable storage after a downtime drawn from the controller's stream;
 ///   a crash of the victim due at that event then restarts it once more.
 /// - A restart plan turns the victim's restart at that event into three
-///   incarnations ([`Self::faulty_restart`]): its voter journal read after the
-///   crash is the ground truth; the faulty restart fails the first open, read
-///   or scan its draw at the plan's rate hits, the victim's engine must then
-///   stop within [`STOP_WINDOW`], and the victim is crashed at the end of the
-///   window either way; the read-back of the journal must fail, and the
-///   victim then stays down and unwatched under I16, or keep the ground truth
+///   incarnations ([`Self::faulty_restart`]): each of its voter journals read
+///   after the crash is that journal's ground truth; the faulty restart fails
+///   the first open, read or scan its draw at the plan's rate hits, the
+///   victim's engine must then stop within [`STOP_WINDOW`], and the victim is
+///   crashed at the end of the window either way; the read-back of each journal must fail, and the
+///   victim then stays down and unwatched under I16, or keep its ground truth
 ///   ([`judge_journal_readback`]); the victim then restarts without faults.
 /// - A bit flip plan flips one bit of one of the victim's non-empty closed
 ///   blobs at that crash ([`flip_closed_blob`]): in a non-final page of a blob
 ///   of more than one page, or in any byte of a blob of one page or less or of
 ///   a metadata copy, after which the victim's next start is held to I13's
-///   upper bounds alone. A victim whose Simplex voter journal flipped
-///   stays down for the rest of the run, so a journal that lost votes cannot
-///   make it vote twice, and the journal's replay after the flip must fail or
-///   return what it held before as its recovery may ([`flip_judged`]). Any
+///   upper bounds alone. A victim whose Simplex voter journal, or one of its
+///   epochs' voter journals, flipped stays down for the rest of the run, so a
+///   journal that lost votes cannot make it vote twice, and the journal's
+///   replay after the flip must fail or return what it held before as its
+///   recovery may ([`flip_judged`]). Any
 ///   other victim restarts, and a panic of any of its tasks that holds one of
 ///   the [`CORRUPTION_ERRORS`] or is one of the [`CORRUPTION_STOPS`] is
 ///   accepted from then to the end of the run
@@ -2324,12 +2372,30 @@ impl StorageFaults {
         events: &mut [RestartEvent],
         partitions: impl FnOnce(&str) -> Vec<Partition>,
     ) -> (Self, Option<Scope>) {
+        let identities: Vec<usize> = (0..NUM_IDENTITIES as usize).collect();
+        Self::arm_among(plan, tape, events, &identities, partitions)
+    }
+
+    /// [`Self::arm`] with the victim among `victims`, the identities a
+    /// restart may take: the plan's victim selector modulo their count picks
+    /// one, and the plan the faults hold names it as its victim.
+    pub(crate) fn arm_among(
+        plan: StorageIoPlan,
+        tape: &[u8],
+        events: &mut [RestartEvent],
+        victims: &[usize],
+        partitions: impl FnOnce(&str) -> Vec<Partition>,
+    ) -> (Self, Option<Scope>) {
         #[cfg(test)]
         seams::clear();
-        if plan.is_mild() || events.is_empty() {
+        if plan.is_mild() || events.is_empty() || victims.is_empty() {
             return (Self::none(), None);
         }
-        let victim = plan.victim();
+        let victim = victims[usize::from(plan.victim_select) % victims.len()];
+        let plan = StorageIoPlan {
+            victim_select: u8::try_from(victim).expect("an identity fits in a byte"),
+            ..plan
+        };
         let step = usize::from(plan.trigger_step) % events.len();
         events[step].victim = victim;
         let prefix = format!("engine-{victim}");
@@ -2687,7 +2753,10 @@ impl StorageFaults {
                 note(format!("skip restart node={}: down for good", event.victim));
                 continue;
             }
-            let node = &mut nodes[event.victim];
+            let node = nodes
+                .iter_mut()
+                .find(|node| node.engine == event.victim)
+                .expect("a restart event names a correct identity");
             if event.victim == self.victim {
                 self.restart(context, cluster, node, event.downtime).await;
             } else {
@@ -2761,19 +2830,14 @@ impl StorageFaults {
         controller.begin_incarnation();
         if flip {
             self.spent = true;
-            let journal = format!("{}-simplex", controller.prefix());
+            // The certificates of every epoch decode under one configuration,
+            // so the scheme of the node's first epoch reads every journal.
             let scheme = node.scheme().clone();
             let partitions = self.partitions.as_slice();
             #[cfg(test)]
-            let voter_journal = seams::restricted_flip(controller.prefix());
-            #[cfg(test)]
-            let partitions = match &voter_journal {
-                Some(voter_journal) => {
-                    seams::pad_journal::<M::Payload>(context, &scheme, voter_journal).await;
-                    let journal = partitions
-                        .iter()
-                        .find(|partition| partition.name == *voter_journal)
-                        .expect("the stack lists the victim's voter journal");
+            let partitions = match seams::restricted_flip(controller.prefix(), partitions) {
+                Some(journal) => {
+                    seams::pad_journal::<M::Payload>(context, &scheme, &journal.name).await;
                     std::slice::from_ref(journal)
                 }
                 None => partitions,
@@ -2781,10 +2845,12 @@ impl StorageFaults {
             self.flipped = flip_judged(
                 context,
                 partitions,
-                &journal,
+                controller.prefix(),
                 &controller,
                 self.plan.bit,
-                async |read| read_journal::<M::Payload>(context, &scheme, &journal, read).await,
+                async |journal, read| {
+                    read_journal::<M::Payload>(context, &scheme, journal, read).await
+                },
             )
             .await;
             note(format!("flip node={} {:?}", node.engine, self.flipped));
@@ -2797,7 +2863,7 @@ impl StorageFaults {
             if self
                 .flipped
                 .as_ref()
-                .is_some_and(|flipped| flipped.partition == journal)
+                .is_some_and(|flipped| is_voter_journal(controller.prefix(), &flipped.partition))
             {
                 self.go_down();
                 return;
@@ -2831,16 +2897,16 @@ impl StorageFaults {
     }
 
     /// Runs the three incarnations of a due restart plan from the crashed
-    /// victim `node`. Reads its voter journal as the ground truth
+    /// victim `node`. Reads each of its voter journals as its ground truth
     /// ([`read_raw_journal`]), then restarts it with its opens, reads and
     /// scans failing at the plan's rate and crashes it at the end of
     /// [`STOP_WINDOW`]: when a failure was injected, its engine must have
-    /// ended by then after a panic the hook accepted. A read of the journal
+    /// ended by then after a panic the hook accepted. A read of a journal
     /// after that crash that fails leaves the victim down for good, and the
-    /// call returns `None`; one that returns records must keep the ground
-    /// truth ([`judge_journal_readback`], else [`READBACK_DIVERGED`]), and the
-    /// victim restarts without faults and with no panic excused. Returns the
-    /// count of its starts before that clean restart.
+    /// call returns `None`; one that returns records must keep its ground
+    /// truth ([`Self::read_back`]), and the victim restarts without faults and
+    /// with no panic excused. Returns the count of its starts before that
+    /// clean restart.
     async fn faulty_restart<B, M, EC>(
         &mut self,
         context: &deterministic::Context,
@@ -2855,15 +2921,18 @@ impl StorageFaults {
         EC: ElectorConfig,
     {
         self.spent = true;
-        let journal = format!("{}-simplex", controller.prefix());
-        let truth = read_raw_journal(context, &journal, 0)
-            .await
-            .unwrap_or_else(|error| {
-                panic!(
-                    "storage_io: the voter journal {journal} does not replay after its crash: \
-                     {error}"
-                )
-            });
+        let mut truths = Vec::new();
+        for journal in voter_journals(controller.prefix(), &self.partitions) {
+            let truth = read_raw_journal(context, journal, 0)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "storage_io: the voter journal {journal} does not replay after its \
+                         crash: {error}"
+                    )
+                });
+            truths.push((journal.to_string(), truth));
+        }
         controller.begin_incarnation();
         controller.arm_once(RESTART_OPS, self.plan.rate);
         #[cfg(test)]
@@ -2914,21 +2983,52 @@ impl StorageFaults {
         self.judge_return(node, controller);
         node.stop(context).await;
         controller.begin_incarnation();
+        for (journal, truth) in &truths {
+            if !Self::read_back(context, node.engine, journal, truth).await {
+                self.go_down();
+                return None;
+            }
+        }
+        let starts = node.observations.starts();
+        node.resume(context, cluster).await;
+        Some(starts)
+    }
+
+    /// Reads the voter journal `journal` of the victim `engine` back after
+    /// its faulty incarnation's crash, and judges the read against `truth`,
+    /// the read before that incarnation ([`judge_journal_readback`]): returns
+    /// `false` when the read fails, `true` when it keeps the ground truth.
+    ///
+    /// # Panics
+    ///
+    /// Panics with [`READBACK_DIVERGED`] on a read that returns records and
+    /// does not keep the ground truth.
+    async fn read_back(
+        context: &deterministic::Context,
+        engine: usize,
+        journal: &str,
+        truth: &[JournalRecord],
+    ) -> bool {
+        // A planted fault of the read-back lands in a journal that held
+        // records, where its change shows.
         #[cfg(test)]
-        if seams::take(seams::Plant::ReadbackLosesJournal) {
+        let planted = !truth.is_empty();
+        #[cfg(test)]
+        if planted && seams::take(seams::Plant::ReadbackLosesJournal) {
             context
-                .remove(&journal, None)
+                .remove(journal, None)
                 .await
                 .expect("the planted removal of the journal succeeds");
         }
         #[allow(unused_mut, reason = "planted into by tests")]
-        let mut after = read_raw_journal(context, &journal, 1).await;
+        let mut after = read_raw_journal(context, journal, 1).await;
         #[cfg(test)]
-        if seams::take(seams::Plant::ReadbackFails) {
+        if planted && seams::take(seams::Plant::ReadbackFails) {
             after = Err("a planted read failure".to_string());
         }
         #[cfg(test)]
         if let Ok(after) = &mut after
+            && planted
             && seams::take(seams::Plant::ReadbackChangesRecord)
         {
             let kept = after
@@ -2945,30 +3045,22 @@ impl StorageFaults {
             Ok(after) => after,
             Err(error) => {
                 note(format!(
-                    "readback node={} partition={journal} failed: {error}",
-                    node.engine
+                    "readback node={engine} partition={journal} failed: {error}"
                 ));
                 #[cfg(test)]
                 seams::record_readback(format!("failed: {error}"));
-                self.go_down();
-                return None;
+                return false;
             }
         };
-        let readback = judge_journal_readback(&truth, &after).unwrap_or_else(|divergence| {
-            panic!(
-                "{READBACK_DIVERGED}: engine{}, partition {journal}: {divergence}",
-                node.engine
-            )
+        let readback = judge_journal_readback(truth, &after).unwrap_or_else(|divergence| {
+            panic!("{READBACK_DIVERGED}: engine{engine}, partition {journal}: {divergence}")
         });
         note(format!(
-            "readback node={} partition={journal} {readback}",
-            node.engine
+            "readback node={engine} partition={journal} {readback}"
         ));
         #[cfg(test)]
         seams::record_readback(readback.to_string());
-        let starts = node.observations.starts();
-        node.resume(context, cluster).await;
-        Some(starts)
+        true
     }
 
     /// Judges the victim after GST and records what the plan did; nothing
@@ -3368,10 +3460,22 @@ pub(crate) mod seams {
         }
     }
 
-    /// The voter journal of the victim whose partitions carry `prefix`, named
-    /// as the engine names it, when [`flip_journal`] restricts the flip to it.
-    pub(super) fn restricted_flip(prefix: &str) -> Option<String> {
-        JOURNAL_FLIP.get().then(|| format!("{prefix}-simplex"))
+    /// The first voter journal of the victim whose partitions carry `prefix`
+    /// among its storage `partitions`, when [`flip_journal`] restricts the
+    /// flip to it: the journal of its one Simplex engine, or of its engine of
+    /// epoch zero.
+    pub(super) fn restricted_flip<'a>(
+        prefix: &str,
+        partitions: &'a [Partition],
+    ) -> Option<&'a Partition> {
+        if !JOURNAL_FLIP.get() {
+            return None;
+        }
+        let journal = partitions
+            .iter()
+            .find(|partition| super::is_voter_journal(prefix, &partition.name))
+            .expect("the stack lists the victim's voter journal");
+        Some(journal)
     }
 
     /// The certification records [`pad_journal`] appends: a few bytes each,
@@ -4472,6 +4576,9 @@ mod tests {
     /// partition name, a corruption error, a payload that is not a string)
     /// stays stray. Once the controller accepts a replay, a victim panic that
     /// holds a corruption error is accepted too, and an unrelated one stays
+    /// stray. Once a panic of the incarnation is accepted, a victim panic
+    /// that is a join stop is accepted too; one with more text, one outside
+    /// the victim, and one in an incarnation with no accepted panic stay
     /// stray.
     #[test]
     fn a_later_victim_panic_must_carry_the_failure_or_a_corruption_error() {
@@ -4589,6 +4696,18 @@ mod tests {
             stray("panicked at", 1);
             assert!(panics(&other, corruption()).await.is_err());
             stray("InvalidChecksum", 1);
+
+            let join = JOIN_STOPS[0];
+            assert!(panics(&victim, join.into()).await.is_err());
+            assert_eq!(controller.accepted_panics(), 2);
+            assert_eq!(take_stray_panic(), None);
+            assert!(panics(&victim, format!("{join}: more")).await.is_err());
+            stray(join, 2);
+            assert!(panics(&other, join.into()).await.is_err());
+            stray(join, 2);
+            controller.begin_incarnation();
+            assert!(panics(&victim, join.into()).await.is_err());
+            stray(join, 0);
         });
     }
 
@@ -5465,6 +5584,37 @@ mod tests {
         );
     }
 
+    /// A node's voter journal is the journal of its one Simplex engine or the
+    /// journal of its engine of one epoch, and no other partition of it or of
+    /// another node.
+    #[test]
+    fn a_voter_journal_is_the_journal_or_an_epoch_journal() {
+        for partition in [
+            "engine-2-simplex",
+            "engine-2-simplex-e0",
+            "engine-2-simplex-e14",
+        ] {
+            assert!(is_voter_journal("engine-2", partition), "{partition}");
+        }
+        for partition in [
+            "engine-2",
+            "engine-2-",
+            "engine-20-simplex",
+            "engine-1-simplex-e0",
+            "engine-2-simplexe0",
+            "engine-2-simplex-e",
+            "engine-2-simplex-e1x",
+            "engine-2-simplex-cache",
+            "engine-2-application-metadata",
+            "engine-2-cache-cache-0-verified-key",
+        ] {
+            assert!(!is_voter_journal("engine-2", partition), "{partition}");
+        }
+    }
+
+    /// The node of the synthetic journal tests.
+    const JOURNAL_NODE: &str = "engine-2";
+
     /// The voter journal partition of the synthetic journal tests.
     const JOURNAL: &str = "engine-2-simplex";
 
@@ -5514,10 +5664,12 @@ mod tests {
             flip_judged(
                 &context,
                 &[Partition::sliced(JOURNAL, PAGE_SIZE)],
-                JOURNAL,
+                JOURNAL_NODE,
                 &controller,
                 0,
-                async |read| read_journal::<Digest>(&context, &scheme, JOURNAL, read).await,
+                async |journal, read| {
+                    read_journal::<Digest>(&context, &scheme, journal, read).await
+                },
             )
             .await
         })

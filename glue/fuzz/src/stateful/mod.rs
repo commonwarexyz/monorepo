@@ -67,8 +67,9 @@
 //!   per-node plan and the window scale.
 //! - `runner` holds what the cluster drivers share: cluster setup, correct-node
 //!   startup and restart, the height waiters, and the measurement point.
-//! - `twins` is the byzantine driver: five engines, no crashes. It runs over
-//!   the standard marshal and, as its own targets, over the coding marshal and
+//! - `twins` is the byzantine driver: five engines, and under a storage fault
+//!   plan one crash and restart of a correct identity. It runs over the
+//!   standard marshal and, as its own targets, over the coding marshal and
 //!   over a database backend the input selects under either marshal.
 //! - `restarts` is the environment driver: four correct engines, crashed and
 //!   restarted on a schedule, each on a host of its own unless a storage fault
@@ -85,7 +86,8 @@
 //!   slow links (the consensus fuzzers' plans) on its network.
 //! - `multi_epoch` runs the restart cluster over the `any` backend with short
 //!   epochs, crossing one to three epoch boundaries under restarts, clogs,
-//!   slow links and pruning, each node running one Simplex engine per epoch.
+//!   slow links, pruning and a storage fault plan drawn from the tape, each
+//!   node running one Simplex engine per epoch.
 //! - `rollback` runs the restart cluster over every database backend with one
 //!   role-aware fault: the leader of a target term reaches one peer alone,
 //!   the other three supersede the term, and the leader crashes and restarts
@@ -97,8 +99,9 @@
 //!   and a reopen at the anchor with no consensus above it, against peers
 //!   that are sometimes slow and sometimes serve a divergent history.
 //! - `state_sync` is the late-joiner driver: three correct engines run from
-//!   genesis, a fourth joins later through peer state sync, and restarts may
-//!   interrupt the sync or follow its completion.
+//!   genesis, a fourth joins later through peer state sync, and restarts, with
+//!   a storage fault plan drawn from the tape, may interrupt the sync or
+//!   follow its completion.
 //! - `probe` drives the real `Probe` actors through their public boundaries
 //!   under an adversarial event program and checks floor provenance.
 //! - `observe` holds what a probe driver watches an actor through and seeds a
@@ -111,11 +114,13 @@
 //!   cluster run and fails it on a forbidden processor event (I17).
 //! - `torn_crash` crashes a whole runtime so unsynced writes can tear, keeping a
 //!   scattered subset of each, and resumes the driver on what the storage kept.
-//! - `yielding_sync` wraps every engine's storage so the restart drivers can
-//!   crash a node while a sync is in flight.
+//! - `yielding_sync` wraps every engine's storage so the restart drivers, and
+//!   the Twins driver under a storage fault plan, can crash a node while a
+//!   sync is in flight.
 //! - `storage_io` fails one victim node's storage operations, or flips a bit
-//!   in one of its closed blobs, on the database-adapter restart targets, and
-//!   checks that the victim stops on the failure.
+//!   in one of its closed blobs, on the database-adapter restart, multi-epoch,
+//!   state-sync and Twins targets, and checks that the victim stops on the
+//!   failure.
 
 // A target-specific feature deliberately leaves shared generic support unused.
 #![cfg_attr(not(feature = "stateful-all"), allow(dead_code))]

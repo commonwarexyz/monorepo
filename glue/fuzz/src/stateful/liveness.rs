@@ -262,12 +262,20 @@ pub enum LivenessSkip {
     /// keeps moving. The target bounds neither its block rate nor how long a
     /// serving node takes to serve a fetch, so no sync settings guarantee the
     /// joiner catches up: it is waited for, but only the safety invariants
-    /// judge it.
+    /// judge it. An unpruned state-sync run whose storage fault victim left
+    /// out of I16 is a serving node, beside a joiner still syncing at GST,
+    /// has fewer than three synced nodes watched and is safety-only for the
+    /// same reason.
     SyncInProgress,
     /// The run's engine settings hold an aggressive value: a timer, a fetch
     /// or resolver delay, or a view retention outside the liveness-safe
     /// values (`knobs.rs`).
     AggressiveKnobs,
+    /// A Twins run whose storage fault plan left its victim on a flipped
+    /// blob, down after a failed read-back, or with a failure its code had
+    /// not received when the plan's restart ended: beside the compromised
+    /// identity it leaves two correct identities, below the quorum of three.
+    StorageFault,
 }
 
 impl fmt::Display for LivenessSkip {
@@ -280,6 +288,7 @@ impl fmt::Display for LivenessSkip {
             Self::SkippedRun => f.write_str("skipped-run"),
             Self::SyncInProgress => f.write_str("sync-in-progress"),
             Self::AggressiveKnobs => f.write_str("aggressive-knobs"),
+            Self::StorageFault => f.write_str("storage-fault"),
         }
     }
 }

@@ -37,6 +37,16 @@
 //! - pruned runs that restart a serving node are safety-only, and wait for
 //!   the joiner and every restarted node to apply one height past its
 //!   baseline at GST, at most [`liveness::SAFETY_TAIL_WINDOW`].
+//!
+//! A run with restart events draws a storage fault plan from its tape, as the
+//! database-adapter restart target does ([`StorageFaults`]): its victim, a
+//! serving node or the joiner, takes over one event of the general schedule,
+//! and its faults hit every partition of the victim. A victim on a flipped
+//! blob, left down, or with a failure that had not reached its code at GST is
+//! not held to I16, and a joiner so left is not held to a fixed tip. A serving
+//! node so left beside a joiner still syncing at GST leaves fewer than three
+//! synced nodes watched, and an unpruned run then is safety-only
+//! ([`LivenessSkip::SyncInProgress`]).
 
 use super::{
     JOINER_CRASH_STEP, NUM_IDENTITIES,
@@ -51,7 +61,8 @@ use super::{
     marshal::Standard,
     run_digest::RecordedRunner as _,
     runner::{self, CorrectEngine, NodeConfig, RestartEvent, RunReport},
-    stack::{PipelineConfig, SYNC_CONFIG},
+    stack::{self, PipelineConfig, SYNC_CONFIG},
+    storage_io::{self, StorageFaults, StorageIoPlan},
     tags, trace_oracle, yielding_sync,
 };
 use commonware_consensus::{
@@ -93,8 +104,9 @@ const FIXED_TIP_UNSYNCED: &str =
 pub fn fuzz_stateful_cert_mock_state_sync(input: StatefulStateSyncFuzzInput) {
     let raw_bytes = input.raw_bytes.clone();
     let controls = format!(
-        "{input:?} {} {} fixed_tip={}",
+        "{input:?} {} {} {} fixed_tip={}",
         input.pipeline(),
+        StorageIoPlan::draw(&raw_bytes),
         ClusterSettings::draw(&raw_bytes),
         draw_fixed_tip(&raw_bytes)
     );
@@ -112,6 +124,17 @@ pub fn run_stateful_state_sync(input: StatefulStateSyncFuzzInput) -> RunReport {
 /// [`run_stateful_state_sync`] under `pipeline` in place of the one the input
 /// draws.
 fn execute_with_pipeline(input: StatefulStateSyncFuzzInput, pipeline: PipelineConfig) -> RunReport {
+    let plan = StorageIoPlan::draw(&input.raw_bytes);
+    execute_planned(input, pipeline, plan)
+}
+
+/// [`execute_with_pipeline`] under the storage fault plan `plan` in place of
+/// the one the tape draws.
+fn execute_planned(
+    input: StatefulStateSyncFuzzInput,
+    pipeline: PipelineConfig,
+    plan: StorageIoPlan,
+) -> RunReport {
     // The joiner crash draws its downtime from the restart stream before the
     // schedule draws its events.
     let mut restart_rng = tags::tagged(&input.raw_bytes, tags::RESTART_SCHEDULE_TAG);
@@ -120,18 +143,27 @@ fn execute_with_pipeline(input: StatefulStateSyncFuzzInput, pipeline: PipelineCo
         .map(|steps| (steps, runner::draw_downtime(restart_rng.random())));
     let events =
         runner::restart_schedule(&mut restart_rng, input.restarts, NUM_IDENTITIES as usize);
-    execute_with_schedule(input, pipeline, joiner, events)
+    execute_with_schedule(input, pipeline, joiner, events, plan)
 }
 
-/// [`execute_with_pipeline`] with the joiner crash `joiner` (its steps and
-/// downtime) and the restart schedule `events` in place of the ones the input
-/// draws.
+/// [`execute_planned`] with the joiner crash `joiner` (its steps and downtime)
+/// and the restart schedule `events` in place of the ones the input draws. The
+/// victim of `plan` takes over one of `events` before the run's mode is
+/// decided; a run without events has no plan.
 fn execute_with_schedule(
     input: StatefulStateSyncFuzzInput,
     pipeline: PipelineConfig,
     joiner: Option<(u8, Duration)>,
-    events: Vec<RestartEvent>,
+    mut events: Vec<RestartEvent>,
+    plan: StorageIoPlan,
 ) -> RunReport {
+    let (faults, _scope) = StorageFaults::arm(
+        plan,
+        &input.raw_bytes,
+        &mut events,
+        stack::partitions::<Any>,
+    );
+    let planned = !faults.plan().is_mild();
     let mut restarted = liveness::prune_vulnerable(&events);
     restarted.insert(JOINER);
     let settings = ClusterSettings::draw(&input.raw_bytes);
@@ -151,11 +183,18 @@ fn execute_with_schedule(
         + runner::latest_restart_phase(
             u8::try_from(events.len()).expect("a schedule has at most MAX_RESTARTS events"),
         )
-        + liveness::STATE_SYNC_PHASE_MARGIN;
+        + liveness::STATE_SYNC_PHASE_MARGIN
+        + if planned {
+            storage_io::STORAGE_IO_EXTRA
+        } else {
+            Duration::ZERO
+        };
     let entropy = input.raw_bytes.clone();
+    // A victim stops on a storage failure by panicking in one of its tasks.
     let config = deterministic::Config::new()
         .with_rng(FuzzRng::new(entropy.clone()))
-        .with_timeout(Some(liveness::runtime_timeout(latest_gst, window)));
+        .with_timeout(Some(liveness::runtime_timeout(latest_gst, window)))
+        .with_catch_panics(planned);
     // Restarts may interrupt the joiner, so every sync waits and a crash can
     // land in one.
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
@@ -164,6 +203,7 @@ fn execute_with_schedule(
         joiner,
         events,
         restarted,
+        faults,
         fixed_tip: draw_fixed_tip(&input.raw_bytes),
     };
     trace_oracle::run_with_oracle(|trace| {
@@ -189,12 +229,13 @@ fn draw_fixed_tip(tape: &[u8]) -> bool {
 }
 
 /// The joiner crash and the restart schedule of a run, the identities they
-/// take down, the joiner included, and whether a joiner still syncing at GST
-/// is held to a fixed tip ([`draw_fixed_tip`]).
+/// take down, the joiner included, its storage faults, and whether a joiner
+/// still syncing at GST is held to a fixed tip ([`draw_fixed_tip`]).
 struct Schedule {
     joiner: Option<(u8, Duration)>,
     events: Vec<RestartEvent>,
     restarted: BTreeSet<usize>,
+    faults: StorageFaults,
     fixed_tip: bool,
 }
 
@@ -310,10 +351,18 @@ async fn run(
     let Schedule {
         joiner,
         events,
-        restarted,
+        mut restarted,
+        mut faults,
         fixed_tip,
     } = schedule;
-    runner::note_restarts(format!("joiner crash {joiner:?}, events {events:?}"));
+    if faults.plan().is_mild() {
+        runner::note_restarts(format!("joiner crash {joiner:?}, events {events:?}"));
+    } else {
+        runner::note_restarts(format!(
+            "joiner crash {joiner:?}, events {events:?} {}",
+            faults.plan()
+        ));
+    }
     if let Some((steps, downtime)) = joiner {
         joiner_crash(
             &context,
@@ -324,11 +373,19 @@ async fn run(
         .await;
         runner::restart_observed_with(&context, &cluster, &mut correct[JOINER], downtime).await;
     }
-    runner::paced_restarts(&context, &cluster, &mut correct, &observations, events).await;
+    faults
+        .paced_restarts(&context, &cluster, &mut correct, &observations, events)
+        .await;
+    // A victim on a flipped blob, left down, or with a failure that had not
+    // reached its code at GST, may stop at any time: the other three, a
+    // quorum, are held to I16 without it.
+    if let Some(unwatched) = faults.unwatched() {
+        restarted.remove(&unwatched);
+    }
 
     // Phase 2: heal barrier, fresh post-heal baselines, and bounded recovery.
     // The joiner counts only heights it applied itself, above its sync.
-    let watched: Vec<usize> = correct.iter().map(|node| node.engine).collect();
+    let watched = faults.watched(correct.iter().map(|node| node.engine));
     // The joiner's sync state is read at GST, the instant `end_fault_phase`
     // records before its drain. A pruned run waits for the joiner without
     // watching it, whatever its sync state.
@@ -337,9 +394,20 @@ async fn run(
     let fetches_at_gst =
         (cut == Some(plant::Cut::AfterFirstFetch)).then(|| plant::fetches(&context));
     let prune_enabled = input.prune.is_some();
-    let judge_sync = mode == HealMode::Progress && !prune_enabled;
+    let judge_sync =
+        mode == HealMode::Progress && !prune_enabled && faults.unwatched() != Some(JOINER);
     let synced_at_gst =
         judge_sync && joiner_synced(observations[JOINER].start_syncs(), &context.encode());
+    let (mode, window) = if judge_sync && too_few_synced(faults.unwatched(), synced_at_gst) {
+        let mode = HealMode::SafetyOnly(LivenessSkip::SyncInProgress);
+        (
+            mode,
+            liveness::phase_window(mode, settings.window_scale(), window),
+        )
+    } else {
+        (mode, window)
+    };
+    let judge_sync = judge_sync && mode == HealMode::Progress;
     // A joiner still syncing at GST is held to a fixed tip on a run that draws
     // one: no node proposes until the joiner has finished its sync.
     let pause = (judge_sync && !synced_at_gst && fixed_tip).then(ProposalPause::start);
@@ -425,8 +493,14 @@ async fn run(
         }
     };
 
-    trace_oracle::check(&trace);
+    // The storage faults are judged first: a failure that has not reached the
+    // victim's code by then is dropped with the victim's crash, so none
+    // reaches it unjudged. The checks after the last await see every stop,
+    // panic, block and event of the run.
+    faults.check_end(&context, &mut correct).await;
     invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
+    faults.check_settled(&mut correct);
+    trace_oracle::check(&trace);
     let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();
     runner::build_report::<Any, Standard>(TARGET, pipeline, outcome, liveness, counts)
@@ -558,6 +632,14 @@ fn held(observations: &EngineObservations, metrics: &str, node: usize) -> u64 {
     observations
         .max_applied_since_start()
         .max(gauge(metrics, PROCESSED_HEIGHT, node).unwrap_or(0))
+}
+
+/// Whether a run that judges the joiner's sync at GST is safety-only: a
+/// serving node that the storage faults leave out of I16 (`unwatched`) leaves
+/// two serving nodes watched, and with the joiner still syncing at GST
+/// (`!synced`), fewer than three synced nodes are.
+fn too_few_synced(unwatched: Option<usize>, synced: bool) -> bool {
+    unwatched.is_some_and(|node| node != JOINER) && !synced
 }
 
 /// How Phase 2 holds the joiner's `watch`: watched as any other node when
@@ -880,11 +962,13 @@ mod tests {
         }
     }
 
-    /// Runs one fixed input and asserts the checks were not vacuous: the
-    /// joiner synced and then applied heights on its own.
+    /// Runs one fixed input without a storage fault plan and asserts the
+    /// checks were not vacuous: the joiner synced and then applied heights on
+    /// its own.
     fn synced(input: StatefulStateSyncFuzzInput) -> RunReport {
         let _knobs = knobs::force(ClusterSettings::DEFAULT);
-        let report = run_stateful_state_sync(input);
+        let pipeline = input.pipeline();
+        let report = execute_planned(input, pipeline, StorageIoPlan::OFF);
         println!("{report}");
         assert!(
             report.measured(),
@@ -1256,6 +1340,21 @@ mod tests {
         assert!(!rendered.contains("171"));
     }
 
+    /// A serving node left out of I16 by the storage faults, with the joiner
+    /// still syncing at GST, leaves fewer than three synced nodes watched;
+    /// the joiner left out, a synced joiner, or no node left out, does not.
+    #[test]
+    fn a_faulted_server_beside_a_syncing_joiner_leaves_too_few_synced_nodes() {
+        for server in 0..JOINER {
+            assert!(too_few_synced(Some(server), false));
+            assert!(!too_few_synced(Some(server), true));
+        }
+        for synced in [false, true] {
+            assert!(!too_few_synced(Some(JOINER), synced));
+            assert!(!too_few_synced(None, synced));
+        }
+    }
+
     /// The joiner is watched as any other node when its sync had finished at
     /// GST or its run holds it to a fixed tip, and otherwise waited for but
     /// not watched.
@@ -1389,7 +1488,7 @@ mod tests {
         let _knobs = knobs::force(ClusterSettings::DEFAULT);
         let pipeline = input.pipeline();
         let _planted = crate::stateful::backend::plant::report(planted);
-        let report = execute_with_schedule(input, pipeline, None, events);
+        let report = execute_with_schedule(input, pipeline, None, events, StorageIoPlan::OFF);
         println!("{report}");
         report
     }
@@ -1692,5 +1791,140 @@ mod tests {
 
         let message = runner::failure(|| cut_joiner(plant::Cut::Always, true));
         assert!(message.starts_with(FIXED_TIP_UNSYNCED), "{message}");
+    }
+
+    /// A plan of `mode` on identity `victim` at a rate of 100% at the first
+    /// restart, failing every operation when it fails a live one.
+    fn storage_plan(mode: storage_io::StorageIoMode, victim: usize) -> StorageIoPlan {
+        use storage_io::{Ops, RESTART_OPS, StorageIoMode};
+        StorageIoPlan {
+            mode,
+            ops: match mode {
+                StorageIoMode::IoError => Ops::ALL,
+                StorageIoMode::IoErrorOnRestart => RESTART_OPS,
+                StorageIoMode::Off | StorageIoMode::Bitflip => Ops::NONE,
+            },
+            rate: 100,
+            victim_select: u8::try_from(victim).expect("an identity fits in u8"),
+            trigger_step: 0,
+            bit: 0,
+        }
+    }
+
+    /// The unpruned run with one restart under `plan`, with `plant` planted.
+    fn planned_run(plan: StorageIoPlan, plant: Option<storage_io::seams::Plant>) -> RunReport {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
+        let _planted = plant.map(storage_io::seams::plant);
+        let input = input(3, 4, 4, 1, None, 3);
+        let pipeline = input.pipeline();
+        execute_planned(input, pipeline, plan)
+    }
+
+    /// A run whose plan fails the storage of a serving node or of the joiner
+    /// live or at a restart, or flips a bit of it at a crash, passes its
+    /// checks and repeats.
+    #[test]
+    fn storage_faults_on_a_serving_node_or_the_joiner_repeat() {
+        use storage_io::StorageIoMode;
+        for victim in [0, JOINER] {
+            for mode in [
+                StorageIoMode::IoError,
+                StorageIoMode::Bitflip,
+                StorageIoMode::IoErrorOnRestart,
+            ] {
+                let plan = storage_plan(mode, victim);
+                assert_eq!(planned_run(plan, None), planned_run(plan, None), "{plan}");
+            }
+        }
+    }
+
+    /// A run whose plan fails a removal or a resize of the joiner's storage
+    /// while it syncs stops the joiner with its sync task, passes its checks
+    /// and repeats.
+    #[test]
+    fn a_failure_of_the_joiner_while_it_syncs_repeats() {
+        use storage_io::Ops;
+        let plan = StorageIoPlan {
+            ops: Ops::REMOVE.union(Ops::RESIZE),
+            ..storage_plan(storage_io::StorageIoMode::IoError, JOINER)
+        };
+        let run = || {
+            let _knobs = knobs::force(ClusterSettings::DEFAULT);
+            let input = input(9, 2, 11, 1, None, 3);
+            let pipeline = input.pipeline();
+            let event = RestartEvent {
+                delay: Duration::from_millis(650),
+                victim: JOINER,
+                downtime: Duration::from_millis(100),
+            };
+            let report = execute_with_schedule(input, pipeline, None, vec![event], plan);
+            (report, storage_io::seams::last())
+        };
+        assert_eq!(run(), run(), "{plan}");
+    }
+
+    /// The control of the stop check on the joiner: a live failure of its
+    /// storage that it swallows fails the run.
+    #[test]
+    fn a_swallowed_live_failure_of_the_joiner_fails_the_run() {
+        let plan = storage_plan(storage_io::StorageIoMode::IoError, JOINER);
+        let message = runner::failure(|| {
+            planned_run(plan, Some(storage_io::seams::Plant::SwallowLiveFailure))
+        });
+        assert!(
+            message.starts_with(storage_io::LIVE_FAILURE_SWALLOWED),
+            "{message}"
+        );
+    }
+
+    /// The message of the run of [`planned_run`] under `plan` with `plant`,
+    /// its flips restricted to the victim's voter journal, which must fail.
+    fn planned_failure(plan: StorageIoPlan, plant: storage_io::seams::Plant) -> String {
+        let _journal = storage_io::seams::flip_journal();
+        runner::failure(|| planned_run(plan, Some(plant)))
+    }
+
+    /// The control of the faulty restart on a serving node: a failure at its
+    /// restart that it swallows fails the run.
+    #[test]
+    fn a_swallowed_restart_failure_of_a_serving_node_fails_the_run() {
+        let plan = storage_plan(storage_io::StorageIoMode::IoErrorOnRestart, 0);
+        let message = planned_failure(plan, storage_io::seams::Plant::SwallowRestartFailure);
+        assert!(
+            message.starts_with(storage_io::RESTART_FAILURE_SWALLOWED),
+            "{message}"
+        );
+    }
+
+    /// The control of the read-back on a serving node: a record of its
+    /// journal's ground truth that returns changed fails the run.
+    #[test]
+    fn a_readback_that_changes_a_record_of_a_serving_node_fails_the_run() {
+        let plan = storage_plan(storage_io::StorageIoMode::IoErrorOnRestart, 0);
+        let message = planned_failure(plan, storage_io::seams::Plant::ReadbackChangesRecord);
+        assert!(
+            message.starts_with(storage_io::READBACK_DIVERGED),
+            "{message}"
+        );
+    }
+
+    /// The control of the judged flip on a serving node: a replay of its
+    /// voter journal that lacks a record of a section the flip did not change
+    /// fails the run.
+    #[test]
+    fn a_lost_record_of_an_unflipped_section_of_a_serving_node_fails_the_run() {
+        let plan = storage_plan(storage_io::StorageIoMode::Bitflip, 0);
+        let message = planned_failure(plan, storage_io::seams::Plant::FlipLosesUnflippedRecord);
+        assert!(message.starts_with(storage_io::FLIP_DIVERGED), "{message}");
+    }
+
+    /// The control of the panic filter on the state-sync target: a panic
+    /// outside the victim fails the run.
+    #[test]
+    fn a_stray_panic_fails_the_state_sync_run() {
+        let plan = storage_plan(storage_io::StorageIoMode::IoError, JOINER);
+        let message =
+            runner::failure(|| planned_run(plan, Some(storage_io::seams::Plant::StrayPanic)));
+        assert!(message.starts_with(storage_io::STRAY_PANIC), "{message}");
     }
 }
