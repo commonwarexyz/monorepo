@@ -33,8 +33,9 @@ use commonware_cryptography::{Signer as _, ed25519};
 use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey as FnDsaPrivateKey};
 use commonware_cryptography_ml_dsa::{MlDsa65, PrivateKey as MlDsaPrivateKey};
 use commonware_evm::{
-    ChannelSink, Ed25519Preset, EvmConfig, EvmNode, GenesisAccount, OrchestratorConfig,
-    OutboxEvent, SchemeBuilder, ValidatorNetwork, channels, max_p2p_message_size,
+    ChannelSink, Ed25519Preset, EvmConfig, EvmNode, GenesisAccount, Mempool, MempoolConfig,
+    MempoolError, OrchestratorConfig, OutboxEvent, SchemeBuilder, ValidatorNetwork, channels,
+    max_p2p_message_size,
     parallel::{decode_bal, execute_follower_parallel_bal, execute_proposer_with_bal},
     rules::{
         AA_CRYPTO_NAMESPACE, ACCOUNT_MANAGER_ADDRESS, AaAuthMode, AaSignerWitness, BootstrapKey,
@@ -42,7 +43,9 @@ use commonware_evm::{
         DEFAULT_CHAIN_ID, EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE,
         FNDSA512_VERIFY_ADDRESS, FeePolicy, IAccountManager, KeyType, MLDSA65_VERIFY_ADDRESS,
         StaticCommitteePolicy, TxAaNative, TxAuthRole,
-        aa::{EIP1271_MAGIC, eip1271_digest, encode_key_blob, key_blob_id, pop_digest},
+        aa::{
+            EIP1271_MAGIC, eip1271_digest, encode_key_blob, key_blob_id, pop_digest, slot_nonce_2d,
+        },
         build_evm,
         tx::TX_AA_NATIVE_TYPE,
     },
@@ -1166,7 +1169,23 @@ fn counterfactual_pq_from_block_0_and_2d_session_keys_and_intrablock_rotate() {
 
     let _ = sess_ed_pk;
 
-    let b4_txs = vec![(sess_tx.encode_2718(), carol)];
+    // A partial snapshot must distinguish an unloaded session nonce from a known zero.
+    let raw = sess_tx.encode_2718();
+    let mut partial = db.clone_isolated();
+    partial.complete = false;
+    let pool = Mempool::new(MempoolConfig::default());
+    assert_eq!(
+        pool.submit_raw_tx_with_db(raw.clone(), &partial, 1_700_000_004),
+        Err(MempoolError::StateAuthenticationRequired)
+    );
+    partial.insert_storage(ACCOUNT_MANAGER_ADDRESS, slot_nonce_2d(carol, 3), U256::ZERO);
+    pool.submit_raw_tx_with_db(raw.clone(), &partial, 1_700_000_004)
+        .unwrap();
+    assert_eq!(pool.pending_nonce(carol, 3), Some(1));
+    assert_eq!(pool.pending_nonce(carol, 0), None);
+
+    // The scoped call still executes under the same authorization.
+    let b4_txs = vec![(raw, carol)];
     let b4 = execute_proposer_with_bal(
         DEFAULT_CHAIN_ID,
         &staking,
@@ -1523,6 +1542,8 @@ fn four_validator_consensus_finalizes_pq_from_block_0_0x7a_transactions() {
                 },
             )]);
 
+            let admission =
+                PreloadedDb::from_genesis_alloc(&evm_cfg.genesis_alloc, Default::default());
             let (sink, rx) = ChannelSink::new();
             let val_net = ValidatorNetwork {
                 votes: ctrl.register(channels::VOTES, quota).await.unwrap(),
@@ -1553,7 +1574,9 @@ fn four_validator_consensus_finalizes_pq_from_block_0_0x7a_transactions() {
             .await
             .unwrap();
 
-            node.mempool().submit_raw_tx(raw_tx.clone()).unwrap();
+            node.mempool()
+                .submit_raw_tx_with_db(raw_tx.clone(), &admission, 0)
+                .unwrap();
             rxs.push(rx);
             _handles.push(handle);
         }

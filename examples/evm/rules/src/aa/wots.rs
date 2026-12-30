@@ -17,8 +17,9 @@ mod batch;
 pub mod wallet;
 
 use super::{
-    BootstrapKey, BootstrapSpec, CryptoError, KeyType,
+    AaSignerWitness, BootstrapKey, BootstrapSpec, CryptoError, KeyType,
     crypto::{encode_key_blob, key_blob_id, verify_signature},
+    probe,
 };
 use crate::{ACCOUNT_MANAGER_ADDRESS, CwEvmTypes};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
@@ -185,7 +186,7 @@ fn payment_message(digest: B256, prefix: &[u8]) -> [u8; 32 + PREFIX] {
 }
 
 /// A successor for one payment lane, subject to the block signature checks.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Advance {
     lane: u8,
     word: U256,
@@ -272,24 +273,38 @@ impl<'a> Witness<'a> {
         self.payment(digest, header, current)?.verify()?;
         Ok(self.advance())
     }
+}
 
-    pub(super) fn verify_live(
-        &self,
-        evm: &mut Evm<'_, CwEvmTypes>,
-        owner: Address,
-        id: B256,
-        digest: B256,
-    ) -> DbResult<Result<Advance, CryptoError>> {
-        let header = get(evm, slot_header(owner, id))?;
-        let current = get(evm, slot_lane(owner, id, self.lane))?;
-        let Some(checks) = evm.ext_mut().payments.as_mut() else {
-            return Ok(self.verify(digest, header, current));
-        };
-        Ok(self.payment(digest, header, current).map(|check| {
+pub(super) fn verify_live(
+    evm: &mut Evm<'_, CwEvmTypes>,
+    owner: Address,
+    id: B256,
+    digest: B256,
+    witness: &AaSignerWitness,
+) -> DbResult<Result<Advance, CryptoError>> {
+    // The lane position and public key come from this execution's state.
+    let proof = match Witness::parse(&witness.signature) {
+        Ok(proof) => proof,
+        Err(error) => return Ok(Err(error)),
+    };
+    let header = get(evm, slot_header(owner, id))?;
+    let current = get(evm, slot_lane(owner, id, proof.lane))?;
+
+    // The batch owns its verdicts until the complete group has been checked.
+    if let Some(checks) = evm.ext_mut().payments.as_mut() {
+        return Ok(proof.payment(digest, header, current).map(|check| {
             checks.push(check);
-            self.advance()
-        }))
+            proof.advance()
+        }));
     }
+    Ok(probe::verify(
+        evm.ext_mut().probe.as_mut(),
+        digest,
+        witness,
+        || probe::Key::Payment(id, header, current),
+        || proof.verify(digest, header, current).map(Some),
+    )
+    .map(|advance| advance.expect("a verified payment advances its lane")))
 }
 
 fn verify(
@@ -308,6 +323,11 @@ fn verify(
         .ok_or(CryptoError::VerificationFailed)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static OPENING_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A proof of possession consumes a real first payment key, just like a bootstrap witness.
 pub(super) fn verify_initial(
     kt: KeyType,
@@ -315,6 +335,9 @@ pub(super) fn verify_initial(
     digest: B256,
     signature: &[u8],
 ) -> Result<Option<Advance>, CryptoError> {
+    #[cfg(test)]
+    OPENING_CHECKS.set(OPENING_CHECKS.get() + 1);
+
     if kt != KeyType::WotsC {
         verify_signature(kt, public, digest, signature)?;
         return Ok(None);

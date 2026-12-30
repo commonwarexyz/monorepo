@@ -507,45 +507,54 @@ impl PreloadedDb {
                 .insert(code.hash, Self::decode_stored_code(code.code.clone()));
         }
     }
+
+    // The outer option distinguishes a missing read from a known empty value.
+    pub(crate) fn loaded_account(&self, address: &Address) -> Option<Option<AccountInfo>> {
+        match self.accounts.get(address) {
+            Some(record) => Some(record.map(|r| r.to_account_info())),
+            None => self.complete.then_some(None),
+        }
+    }
+
+    pub(crate) fn loaded_code(&self, hash: &B256) -> Option<Bytecode> {
+        if *hash == KECCAK256_EMPTY || *hash == B256::ZERO {
+            return Some(Bytecode::default());
+        }
+        self.codes
+            .get(hash)
+            .cloned()
+            .or_else(|| self.complete.then(Bytecode::default))
+    }
+
+    pub(crate) fn loaded_storage(&self, address: &Address, slot: &U256) -> Option<U256> {
+        self.storage.get(&(*address, *slot)).copied().or_else(|| {
+            (self.complete || self.cleared_storage.contains(address)).then_some(U256::ZERO)
+        })
+    }
 }
 
 impl DatabaseRef for PreloadedDb {
     type Error = Infallible;
 
     fn get_account(&self, address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
-        if let Some(opt) = self.accounts.get(address) {
-            return Ok(opt.map(|rec| rec.to_account_info()));
-        }
-        if !self.complete {
+        Ok(self.loaded_account(address).unwrap_or_else(|| {
             self.misses.lock().accounts.insert(*address);
-        }
-        Ok(None)
+            None
+        }))
     }
 
     fn get_code_by_hash(&self, code_hash: &B256) -> Result<Bytecode, Self::Error> {
-        if *code_hash == KECCAK256_EMPTY || *code_hash == B256::ZERO {
-            return Ok(Bytecode::default());
-        }
-        if let Some(bc) = self.codes.get(code_hash) {
-            return Ok(bc.clone());
-        }
-        if !self.complete {
+        Ok(self.loaded_code(code_hash).unwrap_or_else(|| {
             self.misses.lock().codes.insert(*code_hash);
-        }
-        Ok(Bytecode::default())
+            Bytecode::default()
+        }))
     }
 
     fn get_storage(&self, address: &Address, index: &U256) -> Result<U256, Self::Error> {
-        if let Some(&val) = self.storage.get(&(*address, *index)) {
-            return Ok(val);
-        }
-        if self.cleared_storage.contains(address) {
-            return Ok(U256::ZERO);
-        }
-        if !self.complete {
+        Ok(self.loaded_storage(address, index).unwrap_or_else(|| {
             self.misses.lock().storage.insert((*address, *index));
-        }
-        Ok(U256::ZERO)
+            U256::ZERO
+        }))
     }
 
     fn get_block_hash(&self, number: &U256) -> Result<B256, Self::Error> {

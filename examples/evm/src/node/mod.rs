@@ -233,6 +233,9 @@ where
 
         let mut mempool_cfg = self.config.mempool.clone();
         mempool_cfg.chain_id = self.config.chain_id;
+        mempool_cfg.max_tx_gas_limit = mempool_cfg
+            .max_tx_gas_limit
+            .min(self.config.block_gas_limit);
         let mempool = Arc::new(Mempool::new(mempool_cfg));
         mempool.set_base_fee(self.config.min_base_fee);
         let mempool_handle = MempoolHandle::new(Arc::clone(&mempool));

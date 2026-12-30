@@ -26,8 +26,9 @@ use alloy_eip7928::BlockAccessList;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::{Decodable as _, Encodable as _};
 use commonware_evm_rules::{
-    AaError, CanonicalReceipt, CwEvmTypes, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, FeePolicy,
-    StakingPolicy, aa::wots, build_evm,
+    CanonicalReceipt, CwEvmTypes, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, FeePolicy, StakingPolicy,
+    aa::{probe::ProbeSignatures, wots},
+    build_evm,
 };
 use commonware_glue::stateful::ExecutionError;
 use commonware_parallel::Strategy;
@@ -38,7 +39,6 @@ use evm2::{
         AccountChangeRef, Bal, BalContext, BlockAccessIndex, DatabaseRef as _, DbRef, PendingState,
         StateChangeSink as _, StateChangeSource as _, SystemTx,
     },
-    registry::HandlerError,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -62,7 +62,7 @@ pub struct BalBlockExecution {
     pub bal_bytes: Bytes,
     /// `keccak256(&bal_bytes)` committed in `header.block_access_list_hash`.
     pub bal_hash: B256,
-    /// Permanently invalid transaction hashes to evict from the mempool (always empty on follower).
+    /// Rejected candidates to retire if this proposal finalizes. Empty on followers.
     pub rejected_hashes: Vec<B256>,
     /// Highest committed nonce per `(sender, nonce_key)` for mempool pruning.
     pub committed_nonces: Vec<((Address, u32), u64)>,
@@ -106,33 +106,10 @@ pub fn extract_bal_preload_keys(bal: &BlockAccessList) -> (Vec<Address>, Vec<(Ad
     (addrs.into_iter().collect(), slots.into_iter().collect())
 }
 
-/// Returns `true` iff a transaction execution error is permanent (the tx can never succeed in a
-/// future block and should be evicted from the mempool) rather than transient (future nonce gap,
-/// temporary insufficient balance, or base fee spike).
-fn is_permanent_tx_error(err: &HandlerError) -> bool {
-    match err {
-        HandlerError::InvalidNonce { expected, got } => *got < *expected,
-        HandlerError::External(ext) => ext.downcast_ref::<AaError>().is_none_or(|aa| match aa {
-            AaError::ClassicalFrozen => true,
-            // Missing key blob may exist once a preceding registration block finalizes.
-            AaError::KeyBlobNotFound(_) => false,
-            AaError::Invalid(msg) => !msg.contains("insufficient balance"),
-        }),
-        HandlerError::InsufficientFunds { .. } | HandlerError::GasLimitMoreThanBlock { .. } => {
-            false
-        }
-        other => !other.to_string().contains("basefee"),
-    }
-}
-
-/// Executes a single transaction against `working_db` strictly to discover any unloaded QMDB
-/// state misses and (once zero misses remain) return its `StateDiff` to advance `working_db`.
-///
-/// Used by the proposer's per-transaction preload loop so a deep dependent `SLOAD` chain only
-/// re-runs that single transaction rather than the entire block, and can never halt block
-/// production.
+/// Discovers additional reads for one candidate against the ordered working
+/// state. Apply the returned diff only when the snapshot recorded no misses.
 #[allow(clippy::too_many_arguments)]
-pub fn probe_single_tx_for_preload<P, Staking, F>(
+pub fn probe_single_tx_for_preload<P, Staking>(
     chain_id: u64,
     staking: &Staking,
     working_db: &PreloadedDb,
@@ -142,16 +119,13 @@ pub fn probe_single_tx_for_preload<P, Staking, F>(
     base_fee: u64,
     beneficiary: Address,
     epoch: u64,
-    raw: &Bytes,
-    sender: Address,
-    decode_tx: &F,
-) -> Result<Option<StateDiff>, ExecutionError>
+    tx: &Recovered<CwTxEnvelope>,
+    signatures: &mut ProbeSignatures,
+) -> Option<StateDiff>
 where
     P: commonware_utils::Array,
     Staking: StakingPolicy<P>,
-    F: Fn(&Bytes, Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError>,
 {
-    let recovered = decode_tx(raw, sender)?;
     let block_env = BlockEnv::<CwEvmTypes> {
         number: U256::from(height),
         beneficiary,
@@ -167,14 +141,12 @@ where
         DbRef::new(working_db),
         staking.precompiles(),
     );
+    // Only account and storage changes enter the working view. Other
+    // transactions read public key blobs from the committed parent.
+    let executed = signatures.transact(&mut evm, tx).ok()?;
     let mut acc = BlockStateAccumulator::new();
-    Ok(evm.transact(&recovered).ok().map(|executed| {
-        let _outcome = executed.commit_to(&mut acc);
-        // Keep newly registered `CodeQmdb` key blobs out of `working_db.codes` during preload
-        // probes so subsequent transactions observe the same parent-committed `CodeQmdb` view
-        // as final execution and parallel followers.
-        state_diff_from_accumulator(&acc, &[])
-    }))
+    let _ = executed.pending_state.visit(&mut acc);
+    Some(state_diff_from_accumulator(&acc, &[]))
 }
 
 /// Executes the pre-block EIP-2935 system call against `working_db` to capture its `StateDiff`
@@ -416,9 +388,8 @@ where
             Ok(executed) => executed.commit_to(&mut accumulator),
             Err(err) => {
                 if drop_invalid {
-                    if is_permanent_tx_error(&err) {
-                        rejected_hashes.push(keccak256(raw));
-                    }
+                    // A stale balance or nonce must not reserve the next block's budget.
+                    rejected_hashes.push(keccak256(raw));
                     continue;
                 }
                 return Err(ExecutionError::Invalid(format!(

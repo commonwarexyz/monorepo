@@ -291,6 +291,7 @@ fn differential_sequential_vs_rayon_parallel_bal_and_byzantine_rejection() {
 #[test]
 fn four_validator_rayon_parallel_consensus_agrees_on_bal_hash_and_roots() {
     let (alloc, txs) = build_mixed_workload();
+    let admission = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
     let raw_txs: Vec<Bytes> = txs.into_iter().map(|(r, _)| r).collect();
 
     let cfg = deterministic::Config::default().with_seed(2026);
@@ -378,7 +379,9 @@ fn four_validator_rayon_parallel_consensus_agrees_on_bal_hash_and_roots() {
             .unwrap();
 
             for raw in &raw_txs {
-                node.mempool().submit_raw_tx(raw.clone()).unwrap();
+                node.mempool()
+                    .submit_raw_tx_with_db(raw.clone(), &admission, 0)
+                    .unwrap();
             }
             rxs.push(rx);
             _handles.push(handle);

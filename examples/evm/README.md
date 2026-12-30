@@ -41,7 +41,10 @@ The proposer groups transactions by sender and shared storage slots in
 their access lists. It runs each group in order and the groups in parallel.
 It checks actual reads and writes, including reads from reverted calls. If
 groups conflict or the staged snapshot lacks a key, it discards the results
-and executes in order with additional reads. Callers can supply access lists
+and executes in order with additional reads. Candidates share up to 511 extra
+read passes per proposal. A candidate can use the full budget by itself.
+The proposer reuses verified signatures during these reads and checks them
+again for the block. Callers can supply access lists
 to save lookups. An undeclared dependency is valid.
 
 Execution reads the current WOTS+C head and advances the lane in the
@@ -151,8 +154,21 @@ signature checks cannot consume one-time keys.
 
 ## RPC and indexing
 
-Use `submit_raw_tx_with_db` with a committed snapshot for registered and
-WOTS+C payments. A finalized block sink receives raw transactions, receipts,
+Use `submit_raw_tx_with_db` or `submit_batch_with_db` for all signed transactions.
+Pass the current committed snapshot and timestamp. Load the sender, account
+manager, policy, nonce and signing state needed by the transaction. A missing
+read returns `StateAuthenticationRequired`. Supply explicit zeros for known
+empty slots in a partial snapshot. The host bounds request rate and batch size.
+Reserve `insert_validated` for trusted producers that have checked these rules.
+
+Submit ordinary and session nonces in order. The wallet balance must cover
+the value and maximum gas charge of all pending transactions across its
+lanes. Each session also needs enough allowance for its own queue.
+WOTS+C admission requires the current one-time key. After a reset, the
+first verified payment releases the old generation's reservations across
+all eight lanes in that slot.
+
+A finalized block sink receives raw transactions, receipts,
 a state diff and consensus metadata. The queue is in memory. Keep a durable
 height and backfill missing blocks before advancing the published head.
 A downstream adapter must support custom transaction and receipt type

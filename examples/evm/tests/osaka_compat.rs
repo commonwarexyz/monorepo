@@ -41,7 +41,7 @@ use commonware_evm::{
         EIP2935_HISTORY_ADDRESS, FeePolicy, StaticCommitteePolicy, VALIDATOR_PRECOMPILE_ADDRESS,
         staking::IValidatorManager,
     },
-    state::EvmDatabases,
+    state::{EvmDatabases, PreloadedDb},
 };
 use commonware_glue::stateful::{Application as _, Input, db::DatabaseSet as _};
 use commonware_p2p::{
@@ -152,6 +152,7 @@ fn proposal_during_apply_skips_captured_parent_nonce() {
                 ..Default::default()
             },
         );
+        let admission = PreloadedDb::from_genesis_alloc(&config.genesis_alloc, Default::default());
         let built = EvmNode::builder(
             config,
             preset,
@@ -178,7 +179,10 @@ fn proposal_during_apply_skips_captured_parent_nonce() {
             )
         });
         for raw in &txs {
-            built.mempool.submit_raw_tx(raw.clone()).unwrap();
+            built
+                .mempool
+                .submit_raw_tx_with_db(raw.clone(), &admission, 0)
+                .unwrap();
         }
 
         // Build the parent. Its forkable batch outlives the capture call.
@@ -316,6 +320,7 @@ fn run_osaka_scenario(
             evm_cfg.partition_prefix = format!("osaka-{idx}");
             evm_cfg.beneficiary = BENEFICIARY;
             evm_cfg.genesis_alloc = alloc.clone();
+            let admission = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
 
             let (sink, rx) = ChannelSink::new();
             let page_cache = CacheRef::new(NZU16!(4096), NZUsize!(128));
@@ -352,7 +357,7 @@ fn run_osaka_scenario(
             // Submit all transactions into every validator's mempool so any leader can include them.
             for raw in &txs_to_submit {
                 node.mempool()
-                    .submit_raw_tx(raw.clone())
+                    .submit_raw_tx_with_db(raw.clone(), &admission, 0)
                     .expect("valid test tx");
             }
 
@@ -749,6 +754,8 @@ fn admin_validator_policy_rotation_via_standard_eip1559_tx() {
                     storage: BTreeMap::new(),
                 },
             )]);
+            let admission =
+                PreloadedDb::from_genesis_alloc(&evm_cfg.genesis_alloc, Default::default());
             let (sink, rx) = ChannelSink::new();
             let val_net = ValidatorNetwork {
                 votes: ctrl.register(channels::VOTES, quota).await.unwrap(),
@@ -777,7 +784,9 @@ fn admin_validator_policy_rotation_via_standard_eip1559_tx() {
             )
             .await
             .unwrap();
-            node.mempool().submit_raw_tx(tx.clone()).unwrap();
+            node.mempool()
+                .submit_raw_tx_with_db(tx.clone(), &admission, 0)
+                .unwrap();
             rxs.push(rx);
             _handles.push(handle);
         }
@@ -838,7 +847,9 @@ fn mempool_rejects_eip2_high_s_malleable_signature() {
     let mempool = Mempool::new(MempoolConfig {
         ..MempoolConfig::default()
     });
-    let err = mempool.submit_raw_tx(Bytes::from(raw)).unwrap_err();
+    let err = mempool
+        .submit_raw_tx_with_db(Bytes::from(raw), &PreloadedDb::default(), 0)
+        .unwrap_err();
     assert!(matches!(err, MempoolError::InvalidSignature(_)));
 }
 

@@ -27,6 +27,18 @@ pub struct Payment {
 }
 
 impl Payment {
+    /// Runs the transaction's admission checks without executing its call.
+    /// The caller must verify every returned payment before accepting the transaction.
+    pub fn prepare(
+        evm: &mut Evm<'_, CwEvmTypes>,
+        tx: &Recovered<CwTxEnvelope>,
+    ) -> HandlerResult<Vec<Self>> {
+        evm.ext_mut().payments = Some(Vec::new());
+        let result = evm.validate_tx(tx);
+        let checks = evm.ext_mut().payments.take().expect("active payment batch");
+        result.map(|()| checks)
+    }
+
     /// Checks one signature immediately.
     pub fn verify(&self) -> Result<(), CryptoError> {
         self.key

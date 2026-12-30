@@ -9,6 +9,7 @@ use crate::{
             KeyType, MAX_SIGNATURE_LEN, decode_key_blob, encode_key_blob, key_blob_id,
             verify_signature,
         },
+        probe::{self, ProbeSignatures},
         storage::{
             AccountMeta, KeySlotMeta, load_key_blob, read_account_meta, read_key_escrow,
             read_key_id, read_key_meta, read_key_selectors, read_key_target, read_nonce_2d,
@@ -22,7 +23,7 @@ use crate::{
 };
 use alloy_eips::{eip2718::Typed2718, eip2930::AccessList};
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, TxKind, U256, keccak256};
-use alloy_rlp::{Decodable as _, Encodable as _, RlpDecodable, RlpEncodable};
+use alloy_rlp::{Decodable, Encodable as _, Header, RlpDecodable, RlpEncodable};
 use evm2::{
     AnyError, Evm,
     env::TxEnvExt,
@@ -124,7 +125,7 @@ pub struct BootstrapKey {
 /// The account's deterministic address is `keccak256(DOMAIN_PQ_ADDR || rlp(spec))[12..32]`.
 /// Users can receive ETH/ERC-20 tokens at this address before Block 0 and atomically activate
 /// their PQ keys + execute their first transaction in one owner-signed `0x7a` `BootstrapPq` tx.
-#[derive(Clone, Debug, PartialEq, Eq, RlpEncodable, RlpDecodable)]
+#[derive(Clone, Debug, PartialEq, Eq, RlpEncodable)]
 pub struct BootstrapSpec {
     /// Domain/user salt for unique counterfactual addresses.
     pub salt: B256,
@@ -132,6 +133,34 @@ pub struct BootstrapSpec {
     pub threshold: u16,
     /// Initial `FullAccess` keys (assigned slots `1..=keys.len()`).
     pub keys: Vec<BootstrapKey>,
+}
+
+// Both envelopes end with a bounded list. Check the count while decoding so
+// short entries cannot force allocation for every item in a hostile payload.
+fn decode_tail<T: Decodable>(fields: &mut &[u8], limit: usize) -> alloy_rlp::Result<Vec<T>> {
+    let mut list = Header::decode_bytes(fields, true)?;
+    if !fields.is_empty() {
+        return Err(alloy_rlp::Error::UnexpectedLength);
+    }
+    let mut entries = Vec::new();
+    while !list.is_empty() {
+        if entries.len() == limit {
+            return Err(alloy_rlp::Error::Custom("too many AA entries"));
+        }
+        entries.push(T::decode(&mut list)?);
+    }
+    Ok(entries)
+}
+
+impl Decodable for BootstrapSpec {
+    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        let fields = &mut Header::decode_bytes(buf, true)?;
+        Ok(Self {
+            salt: B256::decode(fields)?,
+            threshold: u16::decode(fields)?,
+            keys: decode_tail(fields, MAX_BOOTSTRAP_KEYS)?,
+        })
+    }
 }
 
 struct VerifiedKey {
@@ -181,6 +210,7 @@ impl BootstrapSpec {
         &self,
         digest: B256,
         signers: &[AaSignerWitness],
+        mut cache: Option<&mut ProbeSignatures>,
     ) -> Result<VerifiedBootstrap, String> {
         if self.keys.is_empty() || self.keys.len() > MAX_BOOTSTRAP_KEYS {
             return Err("invalid BootstrapSpec key count".into());
@@ -231,9 +261,21 @@ impl BootstrapSpec {
             let idx = usize::from(witness.key_slot) - 1;
             let key = &mut validated_keys[idx];
             verify_gas = verify_gas.saturating_add(key.kind.verify_gas());
-            key.first =
-                wots::verify_initial(key.kind, &self.keys[idx].pubkey, digest, &witness.signature)
-                    .map_err(|e| e.to_string())?;
+            key.first = probe::verify(
+                cache.as_deref_mut(),
+                digest,
+                witness,
+                || probe::Key::Blob(key.blob.clone()),
+                || {
+                    wots::verify_initial(
+                        key.kind,
+                        &self.keys[idx].pubkey,
+                        digest,
+                        &witness.signature,
+                    )
+                },
+            )
+            .map_err(|e| e.to_string())?;
             signed_pq_weight = signed_pq_weight
                 .checked_add(key.weight)
                 .ok_or_else(|| "bootstrap signed weight overflow".to_string())?;
@@ -252,7 +294,7 @@ impl BootstrapSpec {
 }
 
 /// Unified EIP-2718 `0x7a` Native Account Abstraction & Post-Quantum transaction.
-#[derive(Clone, Debug, PartialEq, Eq, RlpEncodable, RlpDecodable)]
+#[derive(Clone, Debug, PartialEq, Eq, RlpEncodable)]
 pub struct TxAaNative {
     /// EIP-155 chain ID.
     pub chain_id: u64,
@@ -281,10 +323,33 @@ pub struct TxAaNative {
     pub access_list: AccessList,
     /// Reserved access enforcement mode (`0` only; non-zero rejected).
     pub access_mode: u8,
-    /// Optional RLP-encoded [`BootstrapSpec`] (MUST be non-empty iff `auth_mode == 0x02`).
+    /// RLP-encoded initial keys for bootstrap or the first payment on a WOTS+C lane.
     pub bootstrap_spec: Bytes,
     /// Co-signer witnesses sorted strictly ascending by `key_slot`.
     pub signers: Vec<AaSignerWitness>,
+}
+
+impl Decodable for TxAaNative {
+    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        let fields = &mut Header::decode_bytes(buf, true)?;
+        Ok(Self {
+            chain_id: u64::decode(fields)?,
+            sender: Address::decode(fields)?,
+            auth_mode: u8::decode(fields)?,
+            nonce_key: u16::decode(fields)?,
+            nonce: u64::decode(fields)?,
+            max_priority_fee_per_gas: u128::decode(fields)?,
+            max_fee_per_gas: u128::decode(fields)?,
+            gas_limit: u64::decode(fields)?,
+            to: TxKind::decode(fields)?,
+            value: U256::decode(fields)?,
+            data: Bytes::decode(fields)?,
+            access_list: AccessList::decode(fields)?,
+            access_mode: u8::decode(fields)?,
+            bootstrap_spec: Bytes::decode(fields)?,
+            signers: decode_tail(fields, MAX_AA_SIGNERS)?,
+        })
+    }
 }
 
 impl Typed2718 for TxAaNative {
@@ -308,16 +373,6 @@ impl TxAaNative {
     /// Whether the transaction uses an independent WOTS+C nonce.
     pub const fn is_wots_payment(&self) -> bool {
         self.auth_mode == AaAuthMode::WotsC as u8
-    }
-
-    /// Verifies an opening on an unactivated account after structural validation.
-    pub fn authenticate_opening(&self) -> Result<(), String> {
-        let spec = BootstrapSpec::from_rlp_bytes(&self.bootstrap_spec)?;
-        if spec.compute_address() != self.sender {
-            return Err("bootstrap address mismatch".into());
-        }
-        spec.verify(self.signing_digest(), &self.signers)
-            .map(|_| ())
     }
 
     /// Encodes as an EIP-2718 typed transaction (`0x7a || rlp(self)`).
@@ -532,32 +587,6 @@ impl TxAaNative {
         }
         Ok(())
     }
-
-    /// Cryptographically authenticates stateless `0x7a` modes (`ImplicitSecp256k1` and
-    /// `BootstrapPq`) for mempool ingress without needing chain state.
-    ///
-    /// Returns false when admission needs the committed account state.
-    pub fn authenticate_stateless(&self) -> Result<bool, String> {
-        let mode = AaAuthMode::from_u8(self.auth_mode)
-            .ok_or_else(|| format!("unsupported auth_mode 0x{:02x}", self.auth_mode))?;
-        match mode {
-            AaAuthMode::ImplicitSecp256k1 => {
-                verify_signature(
-                    KeyType::Secp256k1,
-                    self.sender.as_slice(),
-                    self.signing_digest(),
-                    &self.signers[0].signature,
-                )
-                .map_err(|e| format!("invalid ImplicitSecp256k1 signature: {e}"))?;
-                Ok(true)
-            }
-            AaAuthMode::BootstrapPq => {
-                self.authenticate_opening()?;
-                Ok(true)
-            }
-            AaAuthMode::Registered | AaAuthMode::WotsC => Ok(false),
-        }
-    }
 }
 
 fn invalid(reason: impl ToString) -> HandlerError {
@@ -575,10 +604,7 @@ fn verify_registered(
 ) -> HandlerResult<u64> {
     let id = read_key_id(evm, tx.sender, witness.key_slot)?;
     if kind == KeyType::WotsC {
-        let proof = wots::Witness::parse(&witness.signature).map_err(invalid)?;
-        let update = proof
-            .verify_live(evm, tx.sender, id, digest)?
-            .map_err(invalid)?;
+        let update = wots::verify_live(evm, tx.sender, id, digest, witness)?.map_err(invalid)?;
         advances.push((id, update));
         return Ok(kind.verify_gas() + wots::ADVANCE_GAS);
     }
@@ -592,7 +618,14 @@ fn verify_registered(
     if stored != kind {
         return Err(invalid("key blob type mismatch"));
     }
-    verify_signature(kind, public, digest, &witness.signature).map_err(invalid)?;
+    probe::verify(
+        evm.ext_mut().probe.as_mut(),
+        digest,
+        witness,
+        || probe::Key::Blob(blob.clone()),
+        || verify_signature(kind, public, digest, &witness.signature).map(|()| None),
+    )
+    .map_err(invalid)?;
     Ok(KEY_BLOB_LOAD_GAS + kind.verify_gas())
 }
 
@@ -709,6 +742,10 @@ pub fn prepare_aa_native(
     intrinsic = intrinsic.saturating_add(witness_gas);
     floor_gas = floor_gas.saturating_add(witness_floor);
 
+    // Reject underpriced payloads before reading keys or checking signatures.
+    validate_intrinsic_gas(tx.gas_limit, intrinsic, 0)?;
+    validate_floor_gas(tx.gas_limit, floor_gas)?;
+
     // A first payment may arrive after another lane has already opened the account.
     let meta = read_account_meta(req.host, caller)?;
     let mode =
@@ -757,13 +794,23 @@ pub fn prepare_aa_native(
                 return Err(AaError::ClassicalFrozen.into_handler_err());
             }
             aa_extra_gas = aa_extra_gas.saturating_add(KeyType::Secp256k1.verify_gas());
-            verify_signature(
-                KeyType::Secp256k1,
-                caller.as_slice(),
+            let witness = &tx.signers[0];
+            probe::verify(
+                req.host.ext_mut().probe.as_mut(),
                 digest,
-                &tx.signers[0].signature,
+                witness,
+                || probe::Key::Implicit(caller),
+                || {
+                    verify_signature(
+                        KeyType::Secp256k1,
+                        caller.as_slice(),
+                        digest,
+                        &witness.signature,
+                    )
+                    .map(|()| None)
+                },
             )
-            .map_err(|e| AaError::Invalid(e.to_string()).into_handler_err())?;
+            .map_err(invalid)?;
             auth_ctx = TxAuthContext {
                 role: TxAuthRole::FullAccess,
                 key_slot: 0,
@@ -936,7 +983,9 @@ pub fn prepare_aa_native(
             }
 
             // Install the verified opening and charge for every persistent word.
-            let verified = spec.verify(digest, &tx.signers).map_err(invalid)?;
+            let verified = spec
+                .verify(digest, &tx.signers, req.host.ext_mut().probe.as_mut())
+                .map_err(invalid)?;
             aa_extra_gas += verified.gas + 20_000;
             let mut staged_keys = Vec::with_capacity(verified.keys.len());
             for (i, key) in verified.keys.into_iter().enumerate() {
@@ -980,7 +1029,6 @@ pub fn prepare_aa_native(
     intrinsic = intrinsic.saturating_add(aa_extra_gas);
     let initial_state_gas = 0;
     validate_intrinsic_gas(tx.gas_limit, intrinsic, initial_state_gas)?;
-    validate_floor_gas(tx.gas_limit, floor_gas)?;
     validate_execution_gas_limit_cap(req.host.version(), tx.gas_limit, intrinsic, floor_gas)?;
 
     // Once accepted, a revert must still retire every signing position.
@@ -1096,6 +1144,90 @@ pub fn is_forbidden_session_target(addr: Address) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{CwTxEnvelope, DEFAULT_CHAIN_ID, aa::wots::wallet::Wallet, build_evm};
+    use alloy_consensus::transaction::Recovered;
+    use commonware_cryptography::Secret;
+    use evm2::{
+        env::BlockEnv,
+        evm::{AccountInfo, InMemoryDB},
+    };
+
+    #[test]
+    fn repeated_preload_checks_an_opening_once() {
+        // Every read expansion runs the same signed transaction against a fresh overlay.
+        let wallet = Wallet::native(&Secret::new([91; 32]), DEFAULT_CHAIN_ID);
+        let sender = wallet.address();
+        let call = TxAaNative {
+            chain_id: DEFAULT_CHAIN_ID,
+            sender,
+            auth_mode: AaAuthMode::WotsC as u8,
+            nonce_key: 0,
+            nonce: 0,
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: 2_000_000_000,
+            gas_limit: 500_000,
+            to: TxKind::Call(Address::repeat_byte(0x42)),
+            value: U256::ONE,
+            data: Bytes::new(),
+            access_list: AccessList::default(),
+            access_mode: 0,
+            bootstrap_spec: Bytes::new(),
+            signers: Vec::new(),
+        };
+        let tx = wallet.payment(call.clone(), 1, 0, 0, |_| true).unwrap();
+        let recovered = Recovered::new_unchecked(CwTxEnvelope::AaNative(tx), sender);
+        let build = || {
+            let mut db = InMemoryDB::default();
+            db.insert_account_info(&sender, AccountInfo::default().with_balance(U256::MAX));
+            let block = BlockEnv::<CwEvmTypes> {
+                gas_limit: U256::from(1_000_000),
+                ..Default::default()
+            };
+            build_evm(DEFAULT_CHAIN_ID, block, db, [])
+        };
+
+        // The call still executes in each overlay.
+        wots::OPENING_CHECKS.set(0);
+        let mut probes = ProbeSignatures::default();
+        for _ in 0..3 {
+            let mut evm = build();
+            assert!(
+                probes
+                    .transact(&mut evm, &recovered)
+                    .unwrap()
+                    .result
+                    .is_success()
+            );
+        }
+        assert_eq!(wots::OPENING_CHECKS.get(), 1);
+
+        // A changed witness leaves the signing digest unchanged. It must be checked.
+        let mut altered = recovered.inner().as_aa_native().unwrap().clone();
+        let mut bytes = altered.signers[0].signature.to_vec();
+        bytes[9] ^= 1;
+        altered.signers[0].signature = bytes.into();
+        let forged = Recovered::new_unchecked(CwTxEnvelope::AaNative(altered), sender);
+        assert!(probes.transact(&mut build(), &forged).is_err());
+        assert_eq!(wots::OPENING_CHECKS.get(), 2);
+
+        // Canonical execution makes its own decision after discovery.
+        let mut evm = build();
+        assert!(evm.transact(&recovered).unwrap().commit().is_success());
+        assert_eq!(wots::OPENING_CHECKS.get(), 3);
+
+        // After the live lane advances, even identical bytes must fail.
+        let next = wallet.payment(call, 1, 0, 1, |_| true).unwrap();
+        let next = Recovered::new_unchecked(CwTxEnvelope::AaNative(next), sender);
+        assert!(
+            probes
+                .transact(&mut evm, &next)
+                .unwrap()
+                .result
+                .is_success()
+        );
+        assert!(evm.transact(&next).unwrap().commit().is_success());
+        assert!(probes.transact(&mut evm, &next).is_err());
+    }
 
     #[test]
     fn tx_aa_native_2718_roundtrip_and_non_malleability() {

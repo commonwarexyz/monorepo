@@ -4,7 +4,7 @@
 
 use crate::{
     consensus::FinalizedHeightTracker,
-    mempool::{Mempool, PoolTx},
+    mempool::{Ancestors, Mempool, PoolTx},
     metrics::EvmMetrics,
     node::EvmConfig,
     outbox::OutboxSender,
@@ -43,8 +43,9 @@ use commonware_evm_rules::{
     ACCOUNT_MANAGER_ADDRESS, CanonicalReceipt, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, ExtraData,
     FeePolicy, StakingPolicy, TxAaNative, VALIDATOR_PRECOMPILE_ADDRESS,
     aa::{
-        BootstrapSpec, KeyType, encode_key_blob, key_blob_id, slot_active_key_id,
-        slot_key_blob_registered,
+        BootstrapSpec, KeyType, encode_key_blob, key_blob_id,
+        probe::ProbeSignatures,
+        slot_active_key_id, slot_key_blob_registered,
         storage::{
             slot_account_meta, slot_key_escrow, slot_key_id, slot_key_meta, slot_key_selectors,
             slot_key_target, slot_nonce_2d,
@@ -78,9 +79,8 @@ use std::{
 };
 use tracing::warn;
 
-/// Maximum per-transaction dynamic QMDB preload rounds on the proposer before skipping and
-/// evicting a pathological transaction (guarantees deep dependent `SLOAD` chains never halt
-/// block production).
+/// Maximum passes for any one candidate. All candidates share the extra
+/// passes beyond their first, so one block can afford one full dependency chain.
 const MAX_TX_PRELOAD_ROUNDS: usize = 512;
 
 /// Hard safety ceiling preventing timestamp saturation at `u64::MAX`.
@@ -110,6 +110,7 @@ pub struct CachedOutcome {
     receipts: Vec<CanonicalReceipt>,
     diff: StateDiff,
     committed_nonces: Vec<((Address, u32), u64)>,
+    rejected_hashes: Vec<B256>,
 }
 
 /// A rotation between admission and proposal can change the key in this slot.
@@ -413,6 +414,10 @@ where
 
     fn insert_cached_outcome(&self, digest: blake3::Digest, outcome: CachedOutcome) {
         let mut cache = self.cached_outcomes.lock();
+        // Replay sees only included transactions. Preserve the local proposer's rejections.
+        if outcome.rejected_hashes.is_empty() && cache.contains_key(&digest) {
+            return;
+        }
         if cache.len() >= MAX_CACHED_OUTCOMES
             && let Some(oldest_digest) = cache.iter().min_by_key(|(_, v)| v.height).map(|(&k, _)| k)
         {
@@ -720,20 +725,26 @@ where
             }
         }
 
-        // Only admitted transactions count toward the block limit.
+        // Each candidate gets one pass. Only unresolved reads spend the
+        // shared retry budget. Deferred candidates keep their place in the pool.
         let mut included = 0;
-        let mut ready_txs: Vec<(Bytes, Address)> = Vec::with_capacity(txs.len());
-        let mut preload_evicted: Vec<B256> = Vec::new();
-        for tx in txs {
-            let PoolTx { raw, sender, .. } = tx.as_ref();
+        let mut ready_txs = Vec::with_capacity(txs.len());
+        let mut preload_evicted = Vec::new();
+        let mut retries = MAX_TX_PRELOAD_ROUNDS - 1;
+        'candidates: for tx in txs {
             if included == max_block_txs {
                 break;
             }
-            let mut converged = false;
-            let mut tx_diff = None;
-            for _round in 0..MAX_TX_PRELOAD_ROUNDS {
+            let Ok(recovered) = Self::decode_eth_tx(&tx.raw, tx.sender) else {
+                preload_evicted.push(tx.hash);
+                continue;
+            };
+
+            // Keep verified signatures only for the lifetime of this candidate.
+            let mut signatures = ProbeSignatures::default();
+            for round in 1..=MAX_TX_PRELOAD_ROUNDS {
                 let _ = working_db.take_misses();
-                match probe_single_tx_for_preload(
+                let diff = probe_single_tx_for_preload(
                     self.config.chain_id,
                     &self.staking,
                     &working_db,
@@ -743,40 +754,32 @@ where
                     base_fee,
                     beneficiary,
                     epoch,
-                    raw,
-                    *sender,
-                    &Self::decode_eth_tx,
-                ) {
-                    Ok(diff_opt) => {
-                        let misses = working_db.take_misses();
-                        if misses.is_empty() {
-                            tx_diff = diff_opt;
-                            converged = true;
-                            break;
-                        }
-                        staged = staged
-                            .expand(&mut parent_db, Some(&mut working_db), misses)
-                            .await?;
-                    }
-                    Err(_) => {
-                        // Decode error: let final pass drop & evict cleanly.
-                        converged = true;
-                        break;
-                    }
-                }
-            }
-            if converged {
-                if let Some(diff) = tx_diff {
-                    working_db.apply_diff(&diff);
-                    included += 1;
-                }
-                ready_txs.push((raw.clone(), *sender));
-            } else {
-                warn!(
-                    tx_hash = %keccak256(raw),
-                    "evicting tx exceeding max per-tx dynamic preload rounds"
+                    &recovered,
+                    &mut signatures,
                 );
-                preload_evicted.push(keccak256(raw));
+                let misses = working_db.take_misses();
+                if misses.is_empty() {
+                    if let Some(diff) = diff {
+                        working_db.apply_diff(&diff);
+                        included += 1;
+                    }
+                    ready_txs.push((tx.raw.clone(), tx.sender));
+                    break;
+                }
+
+                // Only reaching the individual limit disqualifies this candidate.
+                if round == MAX_TX_PRELOAD_ROUNDS {
+                    warn!(tx_hash = %tx.hash, "transaction exceeded preload limit");
+                    preload_evicted.push(tx.hash);
+                    break;
+                }
+                if retries == 0 {
+                    break 'candidates;
+                }
+                retries -= 1;
+                staged = staged
+                    .expand(&mut parent_db, Some(&mut working_db), misses)
+                    .await?;
             }
         }
 
@@ -1060,20 +1063,22 @@ where
 
         // A pipelined leader can build on several unfinalized blocks. Only
         // follow this parent's ancestors, leaving sibling proposals eligible.
-        let mut consumed = AHashMap::new();
+        let mut ancestors = Ancestors::default();
         {
             let cache = self.cached_outcomes.lock();
             let mut digest = parent_digest;
             while let Some(outcome) = cache.get(&digest) {
                 for &(key, nonce) in &outcome.committed_nonces {
-                    consumed.entry(key).or_insert(nonce);
+                    ancestors.consumed.entry(key).or_insert(nonce);
                 }
+                ancestors
+                    .rejected
+                    .extend(outcome.rejected_hashes.iter().copied());
                 digest = outcome.parent;
             }
         }
 
-        // Select candidate transactions from mempool with headroom so higher-fee future-nonce
-        // transactions cannot starve ready senders even when `max_block_txs` is small.
+        // Leave room for the ordered pass to skip stale candidates.
         let candidate_limit = self
             .config
             .max_block_txs
@@ -1081,7 +1086,7 @@ where
             .clamp(64, MAX_BLOCK_TXS);
         let candidates = self.mempool.select_after(
             &self.strategy,
-            &consumed,
+            &ancestors,
             candidate_limit,
             self.config.block_gas_limit,
             MAX_BLOCK_BODY_BYTES,
@@ -1101,7 +1106,6 @@ where
                 &candidates,
             )
             .await?;
-        self.mempool.evict_hashes(&output.rejected_hashes);
 
         let diff = if height == 1 && !self.genesis_alloc.is_empty() {
             merge_genesis_and_diff(&self.genesis_alloc, &output.diff)
@@ -1180,6 +1184,7 @@ where
                 receipts,
                 diff,
                 committed_nonces,
+                rejected_hashes: output.rejected_hashes,
             },
         );
         self.metrics.blocks_proposed.inc();
@@ -1372,6 +1377,7 @@ where
                 receipts,
                 diff,
                 committed_nonces,
+                rejected_hashes: output.rejected_hashes,
             },
         );
         self.metrics.blocks_verified.inc();
@@ -1409,6 +1415,7 @@ where
         //     |<---------- cached floors --------->|
         if let Some(outcome) = &captured {
             self.mempool.prune_nonces(&outcome.committed_nonces);
+            self.mempool.evict_hashes(&outcome.rejected_hashes);
         }
         self.cached_outcomes
             .lock()

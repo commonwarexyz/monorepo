@@ -6,6 +6,7 @@
 pub mod crypto;
 pub mod eip7702;
 pub mod precompile;
+pub mod probe;
 pub mod storage;
 pub mod tx;
 pub mod wots;
