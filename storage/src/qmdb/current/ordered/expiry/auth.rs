@@ -3,7 +3,7 @@
 use super::{Error, MAX_VALUE, Operation};
 use crate::{
     merkle::{Family as _, Readable},
-    mmb::{Family, Location, MerkleizedBatch, mem::Mmb},
+    mmb::{Family, Location, MerkleizedBatch, Position, mem::Mmb},
     qmdb::{
         self,
         current::{
@@ -19,6 +19,24 @@ use commonware_utils::bitmap::{Prunable, Readable as _};
 use std::{collections::VecDeque, sync::Arc};
 
 type TreeBatch = Arc<MerkleizedBatch<Digest, Sequential>>;
+
+// A view in chunk coordinates that exposes only raw operations digests.
+// Grafting storage reconstructs their parents at the original ops positions.
+struct RawChunks<'a>(&'a [Digest]);
+
+impl Readable for RawChunks<'_> {
+    type Family = Family;
+    type Digest = Digest;
+
+    fn size(&self) -> Position {
+        Family::location_to_position(Location::new(self.0.len() as u64))
+    }
+
+    fn get_node(&self, pos: Position) -> Option<Digest> {
+        let index = usize::try_from(*Family::position_to_location(pos)?).ok()?;
+        self.0.get(index).copied()
+    }
+}
 
 pub(super) struct Summary<const N: usize> {
     pub bits: Prunable<N>,
@@ -190,8 +208,8 @@ impl<const N: usize> Summary<N> {
         }
     }
 
-    /// Replay the suffix on the supplied MMB pins. The canonical root binds
-    /// both the resulting operations root and the independently rebuilt grafts.
+    /// Bind the supplied chunk roots to the operations frontier, replay the
+    /// suffix and rebuild the grafts before checking the canonical root.
     pub fn rebuild(
         bits: Prunable<N>,
         mut roots: Vec<Digest>,
@@ -213,6 +231,17 @@ impl<const N: usize> Summary<N> {
         }
         let hasher = qmdb::hasher::<Sha256>();
         let mut frontier = Mmb::from_components(Vec::new(), Location::new(start), pinned_nodes)?;
+        // An empty bitmap grafts to the supplied root verbatim. Checking the
+        // grafts alone would let a peer substitute a grafted leaf for the raw
+        // root and clear the whole chunk. Reconstruct every settled peak from
+        // raw digests. Smaller peaks form the pending chunk during replay.
+        let chunks = RawChunks(&roots);
+        let raw = grafting::Storage::<_, Sha256, _, _>::new(&chunks, height, &frontier);
+        for ((pos, h), pin) in frontier.peak_iterator().zip(frontier.peaks()) {
+            if h >= height && raw.get_node(pos) != Some(pin) {
+                return Err(Error::Snapshot);
+            }
+        }
         let mut pins = VecDeque::from([frontier.peaks().collect()]);
         let (a, b) = log.as_slices();
         for page in a.chunks(4096).chain(b.chunks(4096)) {

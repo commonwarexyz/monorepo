@@ -6,7 +6,7 @@
 mod input;
 
 use bytes::Bytes;
-use commonware_cryptography::{Sha256, sha256::Digest};
+use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest};
 use commonware_parallel::Sequential;
 use commonware_runtime::{
     Blob as _, Runner as _, Storage as _, Supervisor as _, WriteOptions, buffer::paged::CacheRef,
@@ -469,6 +469,47 @@ fn empty_live_index_is_not_an_empty_ring() {
     ));
 }
 
+// A zero bitmap makes the grafted leaf equal to the supplied subtree root.
+// Change both fields together so the grafted leaf stays exactly the same.
+fn check_chunk_binding<const N: usize>(db: &Db<N>, index: usize) {
+    let header = db.header();
+    let mut state = db.snapshot();
+    let chunk = state.bits.pruned_chunks() + index;
+    let bits = state.bits.get_chunk(chunk);
+    assert_ne!(*bits, [0; N]);
+    state.roots[index] = Sha256::hash(&[bits, state.roots[index].as_ref()]);
+    state.bits.set_chunk_by_index(chunk, &[0; N]);
+    let packed = Db::<N>::sync_packed(header, &state.summary_bytes(), state.log.clone());
+    let direct = Db::sync(header, state);
+    assert!(matches!(direct, Err(Error::Snapshot)), "chunk {chunk}");
+    assert!(
+        matches!(packed, Err(Error::Snapshot)),
+        "packed chunk {chunk}"
+    );
+}
+
+#[test]
+fn sync_binds_each_pruned_chunk_to_the_operations_peaks() {
+    let mut db = Db::<1>::new(SHORT).unwrap();
+    let mut archive = Archive::new(&db).unwrap();
+    step(&mut db, &mut archive, (1..=80).map(put).collect());
+    // Supersede all updates in chunk zero. Its genuine zero bitmap is valid.
+    step(&mut db, &mut archive, (1..=7).map(put).collect());
+    for _ in 0..2 {
+        step(&mut db, &mut archive, vec![]);
+    }
+    let state = db.snapshot();
+    assert_eq!(state.roots.len(), 10);
+    assert_eq!(state.bits.get_chunk(0), &[0]);
+    let synced = Db::sync(db.header(), state).unwrap();
+    assert_eq!(synced.active_keys(), 80);
+    // Exercise both sides of internal nodes, multiple peaks and the last
+    // chunk whose root only materializes when replaying the suffix.
+    for index in 1..10 {
+        check_chunk_binding(&db, index);
+    }
+}
+
 #[test]
 fn sync_authenticates_pruned_chunks_pending_and_partial_tail() {
     let (mut db, mut archive) = cold();
@@ -500,6 +541,7 @@ fn sync_authenticates_pruned_chunks_pending_and_partial_tail() {
     assert!(Db::<1>::sync_packed(header, &invalid, state.log.clone()).is_err());
     assert_eq!(synced.header(), header);
     assert_eq!(synced.active_keys(), db.active_keys());
+    check_chunk_binding(&db, 0);
     for loc in [2, header.size - 2, header.size - 1] {
         let mut bad = state.clone();
         bad.bits.set_bit(loc, !bad.bits.get_bit(loc));

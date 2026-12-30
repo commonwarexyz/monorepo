@@ -199,11 +199,13 @@ returns `Error::Pruned`. Unpublished journal tails and checkpoint slots have
 no effect on the selected state.
 
 A sync response includes MMB pins at the log start, the omitted chunks' roots,
-the full bitmap and the retained operations. Replaying the operations on the
-pins reconstructs the operations root. The validator checks delayed merges
-against the corresponding omitted roots and rebuilds the grafted tree. The
-canonical root also binds pending and partial chunks. The validator compares
-it with the trusted header before accepting the snapshot.
+the full bitmap and the retained operations. The validator folds the raw
+chunk roots back into the pinned operations peaks. This check matters because
+a zero bitmap makes a grafted leaf equal to the supplied root. The grafted
+tree alone cannot tell whether that chunk was empty. Replay checks any
+delayed merge against the corresponding omitted root. The validator rebuilds
+both trees and compares the canonical root, including pending and partial
+chunks, with the trusted header.
 
 This prototype caches the retained log, its boundary pins, a B-tree of full
 retained keys and the entire bitmap in memory. It supports competing batches
