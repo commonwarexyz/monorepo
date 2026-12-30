@@ -7,7 +7,7 @@
 # It writes the extraction to target/lawful, never to the repository. What it derives (the
 # release, the Charon options that make the extraction go through) it keeps there too.
 
-version = "0.40.0"
+version = "0.41.0"
 
 # The build of Charon and Aeneas: the release of the vicsn fork of Aeneas at adc5eead (branch
 # prod-reductions), with Charon 524cf7e3. cargo lawful pins the Lean std models.
@@ -43,8 +43,8 @@ ignored-features = ["fuzz", "fuzzing"]
 # Safe-Rust models of third-party crates.
 [models]
 git = "https://github.com/vicsn/aeneas-models"
-rev = "5dcf71a9bd58d90085c8dcee353da7e1c4c531dd"
-crates = ["bytes", "fixedbitset", "zeroize"]
+rev = "0747ccdb5425d07ee47ed0be7f48acb7a9a5c741"
+crates = ["bytes", "fixedbitset"]
 
 # Every lawful module is compiled with cfg(lawful), which cargo lawful sets, and no feature (cargo
 # lawful lint layout checks its gate).
@@ -209,8 +209,8 @@ charon = [
   "--opaque={impl commonware_codec::codec::Write for commonware_cryptography::x25519::EphemeralPublicKey}",
   "--opaque={impl commonware_codec::codec::Read for commonware_cryptography::x25519::EphemeralPublicKey}",
   "--opaque={impl core::cmp::PartialEq<commonware_cryptography::x25519::EphemeralPublicKey> for commonware_cryptography::x25519::EphemeralPublicKey}",
-  "--include=x25519_dalek::x25519::EphemeralSecret",
-  "--include=x25519_dalek::x25519::_::random_from_rng",
+  "--include=commonware_cryptography::x25519::EphemeralSecret",
+  "--include=commonware_cryptography::x25519::_::random_from_rng",
   "--include=rand_core::*",
   "--opaque=commonware_cryptography::handshake::sake::protocol::_::namespace",
   "--opaque=commonware_cryptography::Signer::from_seed",
@@ -252,8 +252,6 @@ aeneas = [
   "-abstract-externals", "commonware_cryptography::transcript::_::summarize",
   "-abstract-externals", "commonware_cryptography::transcript::_::as_ref",
   "-abstract-externals", "commonware_cryptography::transcript::_::eq",
-  "-abstract-externals", "core::mem::maybe_uninit::_::new",
-  "-abstract-externals", "core::mem::maybe_uninit::_::assume_init_ref",
   "-abstract-externals", "x25519_dalek::x25519::_::from",
   "-abstract-externals", "commonware_cryptography::x25519::_::clone",
   "-abstract-externals", "commonware_cryptography::x25519::_::decapsulate",

@@ -12,16 +12,20 @@
 //! metadata (pointer, length, capacity) zeroized, the referenced data remains
 //! intact. Do not use `Secret` with types that contain pointers.
 
+#[cfg_attr(lawful, allow(unused_imports))]
 use core::{
     fmt::{Debug, Display, Formatter},
     mem::MaybeUninit,
 };
 use ctutils::CtEq;
+#[cfg_attr(lawful, allow(unused_imports))]
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 // Wipe the storage even if the inner destructor unwinds.
+#[cfg(not(lawful))]
 struct WipeOnDrop<T>(*mut T);
 
+#[cfg(not(lawful))]
 impl<T> Drop for WipeOnDrop<T> {
     fn drop(&mut self) {
         // SAFETY: The guard drops before the enclosing Secret releases its storage.
@@ -43,9 +47,42 @@ impl<T> Drop for WipeOnDrop<T> {
 /// Only use with flat data types that have no pointers (e.g. `[u8; N]`).
 /// See [module-level documentation](self) for details.
 // After extraction the wiped bytes need not represent a valid T.
+#[cfg(not(lawful))]
 #[repr(transparent)]
 pub struct Secret<T>(MaybeUninit<T>);
 
+/// Trusted safe-Rust model of [Secret] for `cfg(lawful)` extraction.
+///
+/// Assumption: wiping memory on drop has no effect observable to safe Rust code,
+/// and `Secret<T>` behaves as a transparent wrapper around `T`.
+#[cfg(lawful)]
+#[repr(transparent)]
+pub struct Secret<T>(T);
+
+#[cfg(lawful)]
+impl<T> Secret<T> {
+    #[inline]
+    pub const fn new(value: T) -> Self {
+        Self(value)
+    }
+
+    #[inline]
+    pub fn expose<R>(&self, f: impl for<'a> FnOnce(&'a T) -> R) -> R {
+        f(&self.0)
+    }
+
+    #[inline]
+    pub(crate) fn expose_mut<R>(&mut self, f: impl for<'a> FnOnce(&'a mut T) -> R) -> R {
+        f(&mut self.0)
+    }
+
+    #[inline]
+    pub fn expose_unwrap(self) -> T {
+        self.0
+    }
+}
+
+#[cfg(not(lawful))]
 impl<T> Secret<T> {
     /// Creates a new `Secret` wrapping the given value.
     #[inline]
@@ -97,6 +134,7 @@ impl<T> Secret<T> {
     }
 }
 
+#[cfg(not(lawful))]
 impl<T> Drop for Secret<T> {
     fn drop(&mut self) {
         let slot = WipeOnDrop(self.0.as_mut_ptr());

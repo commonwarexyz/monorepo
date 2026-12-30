@@ -43,17 +43,50 @@ impl<'a> arbitrary::Arbitrary<'a> for EphemeralPublicKey {
     }
 }
 
+/// Trusted safe-Rust model of `x25519_dalek::EphemeralSecret` for `cfg(lawful)` extraction.
+///
+/// Assumption: dropping `x25519_dalek::EphemeralSecret` only wipes its 32-byte scalar in memory,
+/// which safe Rust code does not observe.
+#[cfg(lawful)]
+pub(crate) struct EphemeralSecret([u8; 32]);
+
+#[cfg(lawful)]
+impl EphemeralSecret {
+    fn random_from_rng<R: CryptoRng + ?Sized>(csprng: &mut R) -> Self {
+        let mut bytes = [0u8; 32];
+        csprng.fill_bytes(&mut bytes);
+        Self(bytes)
+    }
+}
+
 /// An ephemeral X25519 secret key.
+#[cfg(not(lawful))]
 pub struct SecretKey {
     inner: Secret<x25519_dalek::EphemeralSecret>,
 }
 
-#[cfg(any(test, feature = "fuzz", lawful))]
+/// An ephemeral X25519 secret key (trusted model without `Drop` under `cfg(lawful)`).
+#[cfg(lawful)]
+pub struct SecretKey {
+    inner: Secret<EphemeralSecret>,
+}
+
+#[cfg(all(any(test, feature = "fuzz"), not(lawful)))]
 impl SecretKey {
     /// Returns the public key corresponding to this secret key.
     pub(crate) fn public(&self) -> EphemeralPublicKey {
         self.inner.expose(|secret| EphemeralPublicKey {
             inner: x25519_dalek::PublicKey::from(secret),
+        })
+    }
+}
+
+#[cfg(lawful)]
+impl SecretKey {
+    /// Returns the public key corresponding to this secret key.
+    pub(crate) fn public(&self) -> EphemeralPublicKey {
+        self.inner.expose(|secret| EphemeralPublicKey {
+            inner: x25519_dalek::PublicKey::from(secret.0),
         })
     }
 }
@@ -66,6 +99,7 @@ impl SecretKey {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct X25519;
 
+#[cfg(not(lawful))]
 impl Kem for X25519 {
     type DecapsulationKey = SecretKey;
     type EncapsulationKey = EphemeralPublicKey;
@@ -93,6 +127,40 @@ impl Kem for X25519 {
 
     fn decapsulate(dk: SecretKey, ct: &EphemeralPublicKey) -> Option<Secret<Self::SharedSecret>> {
         let out = dk.inner.expose_unwrap().diffie_hellman(&ct.inner);
+        if !out.was_contributory() {
+            return None;
+        }
+        Some(Secret::new(*out.as_bytes()))
+    }
+}
+
+#[cfg(lawful)]
+impl Kem for X25519 {
+    type DecapsulationKey = SecretKey;
+    type EncapsulationKey = EphemeralPublicKey;
+    type Ciphertext = EphemeralPublicKey;
+    type SharedSecret = [u8; 32];
+
+    fn generate(mut rng: impl CryptoRng) -> (SecretKey, EphemeralPublicKey) {
+        let inner = Secret::new(EphemeralSecret::random_from_rng(&mut rng));
+        let public = inner.expose(|secret| EphemeralPublicKey {
+            inner: x25519_dalek::PublicKey::from(secret.0),
+        });
+        (SecretKey { inner }, public)
+    }
+
+    fn encapsulate(
+        rng: impl CryptoRng,
+        ek: &EphemeralPublicKey,
+    ) -> Option<(EphemeralPublicKey, Secret<Self::SharedSecret>)> {
+        let (secret, public) = Self::generate(rng);
+        let shared = Self::decapsulate(secret, ek)?;
+        Some((public, shared))
+    }
+
+    fn decapsulate(dk: SecretKey, ct: &EphemeralPublicKey) -> Option<Secret<Self::SharedSecret>> {
+        let out = x25519_dalek::StaticSecret::from(dk.inner.expose_unwrap().0)
+            .diffie_hellman(&ct.inner);
         if !out.was_contributory() {
             return None;
         }
