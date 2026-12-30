@@ -43,6 +43,8 @@ use commonware_evm_rules::{
     ACCOUNT_MANAGER_ADDRESS, CanonicalReceipt, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, ExtraData,
     FeePolicy, StakingPolicy, TxAaNative, VALIDATOR_PRECOMPILE_ADDRESS,
     aa::{
+        BootstrapSpec, KeyType, encode_key_blob, key_blob_id, slot_active_key_id,
+        slot_key_blob_registered,
         storage::{
             slot_account_meta, slot_key_escrow, slot_key_id, slot_key_meta, slot_key_selectors,
             slot_key_target, slot_nonce_2d,
@@ -103,6 +105,7 @@ pub struct EpochTransition<P: commonware_utils::Array> {
 /// Cached execution output between `propose`/`process` and `capture`/`finalized`.
 #[derive(Clone, Debug)]
 pub struct CachedOutcome {
+    parent: blake3::Digest,
     height: u64,
     receipts: Vec<CanonicalReceipt>,
     diff: StateDiff,
@@ -307,12 +310,14 @@ where
         &self,
         txs: &[(Bytes, Address)],
         beneficiary: Address,
+        height: u64,
         lanes: &mut BTreeSet<(Address, u16, u8)>,
     ) -> (Vec<Address>, Vec<(Address, U256)>) {
         let mut addrs: BTreeSet<Address> = BTreeSet::new();
         let mut slots: BTreeSet<(Address, U256)> = BTreeSet::new();
 
         addrs.insert(EIP2935_HISTORY_ADDRESS);
+        slots.insert((EIP2935_HISTORY_ADDRESS, U256::from((height - 1) % 8191)));
         addrs.insert(VALIDATOR_PRECOMPILE_ADDRESS);
         addrs.insert(ACCOUNT_MANAGER_ADDRESS);
         if let Some(recipient) = self.fee_policy.tip_recipient(beneficiary) {
@@ -335,6 +340,28 @@ where
                         addrs.insert(item.address);
                         for &slot in &item.storage_keys {
                             slots.insert((item.address, U256::from_be_bytes(slot.0)));
+                        }
+                    }
+                    // On the first use a single payment can install every lane.
+                    if aa_tx.is_wots_payment()
+                        && !aa_tx.bootstrap_spec.is_empty()
+                        && let Ok(spec) = BootstrapSpec::from_rlp_bytes(&aa_tx.bootstrap_spec)
+                        && let [key] = spec.keys.as_slice()
+                        && let Ok(blob) = encode_key_blob(KeyType::WotsC, &key.pubkey)
+                    {
+                        let id = key_blob_id(&blob);
+                        for slot in [
+                            slot_active_key_id(*sender, id),
+                            slot_key_blob_registered(id),
+                            wots::slot_header(*sender, id),
+                        ] {
+                            slots.insert((ACCOUNT_MANAGER_ADDRESS, slot));
+                        }
+                        for lane in 0..wots::LANES {
+                            slots.insert((
+                                ACCOUNT_MANAGER_ADDRESS,
+                                wots::slot_lane(*sender, id, lane as u8),
+                            ));
                         }
                     }
                     if aa_tx.nonce_key != 0 && !aa_tx.is_wots_payment() {
@@ -498,9 +525,8 @@ where
         Ok((staged, db))
     }
 
-    /// Executes `txs` on the proposer using a **per-transaction** batched preload fixpoint loop
-    /// so deep dependent `SLOAD` chains never re-run the whole block and can never halt block
-    /// production, then runs the final EIP-7928 BAL build off the consensus task.
+    /// Accept an independent parallel pass directly. For dynamic dependencies
+    /// discover missing state one transaction at a time before ordered execution.
     #[allow(clippy::too_many_arguments)]
     async fn execute_proposer_with_preload(
         &self,
@@ -515,15 +541,15 @@ where
         epoch: u64,
         txs: &[(Bytes, Address)],
     ) -> Result<(BalBlockExecution, StagedState<E, S>), ExecutionError> {
+        let max_block_txs = self.config.max_block_txs.min(MAX_BLOCK_TXS);
+        let prefix = &txs[..txs.len().min(max_block_txs)];
         let mut lanes = BTreeSet::new();
         let (mut staged, mut parent_db) = self
             .stage_parent(batches, height, parent_eth_hash, || {
-                self.collect_preload_keys(txs, beneficiary, &mut lanes)
+                self.collect_preload_keys(prefix, beneficiary, height, &mut lanes)
             })
             .await?;
 
-        // Advance the speculative view while retaining the parent for final execution.
-        let mut working_db = parent_db.clone_isolated();
         // Once key IDs are known, fetch all live payment heads in one expansion.
         if !lanes.is_empty() {
             let mut missing = StateMisses::default();
@@ -545,11 +571,55 @@ where
                     }
                 }
             }
-            staged = staged
-                .expand(&mut parent_db, &mut working_db, missing)
-                .await?;
+            staged = staged.expand(&mut parent_db, None, missing).await?;
         }
 
+        // A missing read or a conflict discards the entire speculative pass.
+        // No candidate is evicted until the ordered pass sees the complete state.
+        let chain_id = self.config.chain_id;
+        let fee_policy = self.fee_policy;
+        let staking = self.staking.clone();
+        let strategy = self.strategy.clone();
+        let db = Arc::new(parent_db);
+        let snapshot = Arc::clone(&db);
+        let candidates = prefix.to_vec();
+        let result = env
+            .child("parallel_proposal")
+            .shared(true)
+            .spawn(move |_| async move {
+                crate::parallel::bal::execute_parallel(
+                    chain_id,
+                    &staking,
+                    fee_policy,
+                    &strategy,
+                    snapshot,
+                    height,
+                    parent_eth_hash,
+                    timestamp,
+                    gas_limit,
+                    base_fee,
+                    beneficiary,
+                    epoch,
+                    &candidates,
+                    None,
+                    Self::decode_eth_tx,
+                )
+            })
+            .await
+            .map_err(|_| ExecutionError::Closed)?;
+        match result {
+            Ok(output) => return Ok((output, staged)),
+            Err(ExecutionError::Invalid(_)) => {}
+            Err(error) => return Err(error),
+        }
+
+        // Advance a private copy as each candidate's dependency chain converges.
+        let mut parent_db = Arc::into_inner(db).expect("proposal workers have joined");
+        let misses = parent_db.take_misses();
+        if !misses.is_empty() {
+            staged = staged.expand(&mut parent_db, None, misses).await?;
+        }
+        let mut working_db = parent_db.clone_isolated();
         if height > 0 {
             for _ in 0..8 {
                 let _ = working_db.take_misses();
@@ -573,17 +643,19 @@ where
                     break;
                 }
                 staged = staged
-                    .expand(&mut parent_db, &mut working_db, misses)
+                    .expand(&mut parent_db, Some(&mut working_db), misses)
                     .await?;
             }
         }
 
-        // 2. Per-transaction dynamic state preload: re-runs ONLY the single candidate tx on miss.
-        //    If a pathological tx ever exceeds `MAX_TX_PRELOAD_ROUNDS`, skip and evict ONLY that
-        //    tx — NEVER fail block proposal!
+        // Only admitted transactions count toward the block limit.
+        let mut included = 0;
         let mut ready_txs: Vec<(Bytes, Address)> = Vec::with_capacity(txs.len());
         let mut preload_evicted: Vec<B256> = Vec::new();
         for (raw, sender) in txs {
+            if included == max_block_txs {
+                break;
+            }
             let mut converged = false;
             let mut tx_diff = None;
             for _round in 0..MAX_TX_PRELOAD_ROUNDS {
@@ -610,7 +682,7 @@ where
                             break;
                         }
                         staged = staged
-                            .expand(&mut parent_db, &mut working_db, misses)
+                            .expand(&mut parent_db, Some(&mut working_db), misses)
                             .await?;
                     }
                     Err(_) => {
@@ -623,6 +695,7 @@ where
             if converged {
                 if let Some(diff) = tx_diff {
                     working_db.apply_diff(&diff);
+                    included += 1;
                 }
                 ready_txs.push((raw.clone(), *sender));
             } else {
@@ -634,8 +707,7 @@ where
             }
         }
 
-        // 2b. Preload post-block staking hook (`on_block_end_system_tx`) and tip recipient so
-        //     BAL index `N + 1` never observes unresolved misses during final proposer execution.
+        // The staking hook sees the final included prefix, followed by the tip credit.
         for _ in 0..MAX_TX_PRELOAD_ROUNDS {
             let _ = working_db.take_misses();
             probe_post_block_for_preload(
@@ -655,15 +727,12 @@ where
                 break;
             }
             staged = staged
-                .expand(&mut parent_db, &mut working_db, misses)
+                .expand(&mut parent_db, Some(&mut working_db), misses)
                 .await?;
         }
 
-        // 3. Final single-pass proposer BAL execution offloaded onto `env.shared(true)`.
-        let chain_id = self.config.chain_id;
+        // Build the canonical access list from the original parent.
         let staking = self.staking.clone();
-        let fee_policy = self.fee_policy;
-        let max_block_txs = self.config.max_block_txs.min(MAX_BLOCK_TXS);
         let mut output = env
             .child("propose_exec")
             .shared(true)
@@ -907,6 +976,20 @@ where
         let epoch = consensus_ctx.round.epoch().get();
         let view = consensus_ctx.round.view().get();
 
+        // A pipelined leader can build on several unfinalized blocks. Only
+        // follow this parent's ancestors, leaving sibling proposals eligible.
+        let mut consumed = AHashMap::new();
+        {
+            let cache = self.cached_outcomes.lock();
+            let mut digest = parent_digest;
+            while let Some(outcome) = cache.get(&digest) {
+                for &(key, nonce) in &outcome.committed_nonces {
+                    consumed.entry(key).or_insert(nonce);
+                }
+                digest = outcome.parent;
+            }
+        }
+
         // Select candidate transactions from mempool with headroom so higher-fee future-nonce
         // transactions cannot starve ready senders even when `max_block_txs` is small.
         let candidate_limit = self
@@ -914,7 +997,8 @@ where
             .max_block_txs
             .saturating_mul(4)
             .clamp(64, MAX_BLOCK_TXS);
-        let candidates = self.mempool.select_for_block(
+        let candidates = self.mempool.select_after(
+            &consumed,
             candidate_limit,
             self.config.block_gas_limit,
             MAX_BLOCK_BODY_BYTES,
@@ -1008,6 +1092,7 @@ where
         self.insert_cached_outcome(
             digest,
             CachedOutcome {
+                parent: parent_digest,
                 height,
                 receipts,
                 diff,
@@ -1194,6 +1279,7 @@ where
         self.insert_cached_outcome(
             block_digest,
             CachedOutcome {
+                parent: block.parent,
                 height: expected_height,
                 receipts,
                 diff,

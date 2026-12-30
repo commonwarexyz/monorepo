@@ -104,7 +104,7 @@ impl<E: Context + Spawner, S: Strategy> StagedState<E, S> {
     pub(crate) async fn expand(
         mut self,
         parent: &mut PreloadedDb,
-        working: &mut PreloadedDb,
+        mut working: Option<&mut PreloadedDb>,
         misses: StateMisses,
     ) -> Result<Self, ExecutionError> {
         let StateMisses {
@@ -123,7 +123,9 @@ impl<E: Context + Spawner, S: Strategy> StagedState<E, S> {
                 self.account_slots.insert(address, index);
                 collect_code(record.as_ref(), &mut codes);
                 parent.insert_account(address, record);
-                working.insert_account(address, record);
+                if let Some(view) = working.as_deref_mut() {
+                    view.insert_account(address, record);
+                }
             }
         }
 
@@ -136,11 +138,13 @@ impl<E: Context + Spawner, S: Strategy> StagedState<E, S> {
                 self.storage_slots.insert(key, index);
                 let value = value.as_ref().map_or(U256::ZERO, storage_value_u256);
                 parent.insert_storage(key.0, key.1, value);
-                working.insert_storage(key.0, key.1, value);
+                if let Some(view) = working.as_deref_mut() {
+                    view.insert_storage(key.0, key.1, value);
+                }
             }
         }
 
-        self.load_code(codes, parent, Some(working)).await?;
+        self.load_code(codes, parent, working).await?;
         Ok(self)
     }
 
@@ -306,7 +310,10 @@ mod tests {
                 storage: [(a, U256::ZERO)].into(),
                 ..Default::default()
             };
-            let staged = staged.expand(&mut db, &mut working, misses).await.unwrap();
+            let staged = staged
+                .expand(&mut db, Some(&mut working), misses)
+                .await
+                .unwrap();
             assert_eq!(working.accounts[&b], None);
             assert_eq!(db.accounts[&b], Some(record));
             assert_eq!(db.accounts[&a], Some(record));

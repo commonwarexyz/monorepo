@@ -1,0 +1,296 @@
+//! Speculate by sender. Any overlap with another sender's writes sends the
+//! proposal back to ordered execution. Transaction access lists are hints.
+//!
+//! ```text
+//! block order       A0   B0   A1
+//! worker A          A0 -----> A1
+//! worker B               B0
+//! accept if         writes(A) and reads or writes(B) are disjoint
+//!                   writes(B) and reads or writes(A) are disjoint
+//! ```
+
+use super::{ParallelTxOutcome, execute_detached};
+use crate::state::PreloadedDb;
+use ahash::AHashMap;
+use alloy_consensus::transaction::Recovered;
+use alloy_primitives::{Address, B256, Bytes, U256};
+use commonware_evm_rules::{CwEvmTypes, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, build_evm};
+use commonware_glue::stateful::ExecutionError;
+use commonware_parallel::Strategy;
+use evm2::{
+    bytecode::Bytecode,
+    env::BlockEnv,
+    evm::{AccountInfo, Database, DatabaseRef as _, Db},
+    precompiles::Precompile,
+};
+use std::convert::Infallible;
+
+// Record reads at the cache boundary so reverted frames and untracked
+// account lookups still participate in dependency checks.
+struct Reads<'a> {
+    parent: &'a PreloadedDb,
+    accounts: Vec<Address>,
+    slots: Vec<(Address, U256)>,
+}
+
+impl Database for Reads<'_> {
+    type Error = Infallible;
+
+    fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Infallible> {
+        self.accounts.push(*address);
+        self.parent.get_account(address)
+    }
+
+    fn get_code_by_hash(&mut self, hash: &B256) -> Result<Bytecode, Infallible> {
+        self.parent.get_code_by_hash(hash)
+    }
+
+    fn get_storage(&mut self, address: &Address, slot: &U256) -> Result<U256, Infallible> {
+        self.slots.push((*address, *slot));
+        self.parent.get_storage(address, slot)
+    }
+
+    fn get_block_hash(&mut self, number: &U256) -> Result<B256, Infallible> {
+        self.accounts.push(EIP2935_HISTORY_ADDRESS);
+        self.parent.get_block_hash(number)
+    }
+}
+
+pub(super) fn execute<S: Strategy, F>(
+    chain_id: u64,
+    env: BlockEnv<CwEvmTypes>,
+    strategy: &S,
+    parent: &PreloadedDb,
+    precompiles: &[Precompile<CwEvmTypes>],
+    txs: &[(Bytes, Address)],
+    decode: &F,
+) -> Option<Vec<ParallelTxOutcome>>
+where
+    F: Fn(&Bytes, Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError> + Sync,
+{
+    // A sender's fee balance and nonce always advance in proposal order.
+    let mut by_sender = AHashMap::<Address, Vec<usize>>::new();
+    for (i, (_, sender)) in txs.iter().enumerate() {
+        by_sender.entry(*sender).or_default().push(i);
+    }
+    let groups = by_sender.into_values().collect::<Vec<_>>();
+    let runs = strategy.map_collect_vec(&groups, |indices| {
+        let mut reads = Reads {
+            parent,
+            accounts: Vec::new(),
+            slots: Vec::new(),
+        };
+        let mut evm = build_evm(
+            chain_id,
+            env,
+            Db::new(&mut reads),
+            precompiles.iter().cloned(),
+        );
+        let mut results = Vec::with_capacity(indices.len());
+        for &i in indices {
+            let (raw, sender) = &txs[i];
+            let out = execute_detached(&mut evm, i, raw, *sender, decode).ok()?;
+            if Some(&i) != indices.last() {
+                evm.overlay_db_mut().commit_pending(&out.pending_state);
+            }
+            results.push((i, out));
+        }
+        drop(evm);
+        Some((reads, results))
+    });
+
+    // Each modified key must have a single owner. Code publication and
+    // storage wipes need the complete ordered view of the account.
+    let mut accounts = AHashMap::new();
+    let mut slots = AHashMap::new();
+    let mut ordered = (0..txs.len()).map(|_| None).collect::<Vec<_>>();
+    let mut accesses = Vec::with_capacity(runs.len());
+    for (group, run) in runs.into_iter().enumerate() {
+        let (reads, outcomes) = run?;
+        accesses.push(reads);
+        for (i, out) in outcomes {
+            for change in out.pending_state.account_changes() {
+                let addr = change.address;
+                if addr == EIP2935_HISTORY_ADDRESS
+                    || change.created
+                    || change.selfdestructed
+                    || change.storage.wiped
+                    || change.code.is_some()
+                {
+                    return None;
+                }
+                if change.is_info_changed()
+                    && accounts.insert(addr, group).is_some_and(|g| g != group)
+                {
+                    return None;
+                }
+                for (&slot, _) in change.storage.changed_slots() {
+                    if slots
+                        .insert((addr, slot), group)
+                        .is_some_and(|g| g != group)
+                    {
+                        return None;
+                    }
+                }
+            }
+            ordered[i] = Some(out);
+        }
+    }
+
+    // The history contract is written at index zero outside every group.
+    for (group, reads) in accesses.into_iter().enumerate() {
+        let modified = |a: &Address| {
+            *a == EIP2935_HISTORY_ADDRESS || accounts.get(a).is_some_and(|&g| g != group)
+        };
+        if reads.accounts.iter().any(modified)
+            || reads
+                .slots
+                .iter()
+                .any(|key| modified(&key.0) || slots.get(key).is_some_and(|&g| g != group))
+        {
+            return None;
+        }
+    }
+    ordered.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        GenesisAccount,
+        parallel::bal::{execute_parallel, execute_proposer_with_bal},
+    };
+    use alloy_consensus::TxEip1559;
+    use alloy_primitives::TxKind;
+    use commonware_cryptography::{Signer as _, ed25519};
+    use commonware_evm_rules::{
+        DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID, EIP2935_HISTORY_BYTECODE,
+        FeePolicy, StaticCommitteePolicy,
+    };
+    use commonware_parallel::Sequential;
+    use commonware_utils::ordered::Set;
+    use evm2::ethereum::TxEnvelope;
+    use std::{collections::BTreeMap, sync::Arc};
+
+    #[test]
+    fn independent_calls_match_ordered_execution_and_conflicts_retry() {
+        // Nonempty calldata stores one. Empty calldata succeeds only when slot zero is unset.
+        let a = Address::repeat_byte(10);
+        let b = Address::repeat_byte(11);
+        let contract = Address::repeat_byte(12);
+        let mut alloc = BTreeMap::new();
+        for sender in [a, b] {
+            alloc.insert(
+                sender,
+                GenesisAccount {
+                    balance: U256::from(10u128.pow(20)),
+                    ..Default::default()
+                },
+            );
+        }
+        for (addr, code) in [
+            (EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE),
+            (
+                contract,
+                Bytes::from_static(&[
+                    0x36, 0x15, 0x60, 0x0a, 0x57, 0x60, 0x01, 0x5f, 0x55, 0x00, 0x5b, 0x5f, 0x54,
+                    0x15, 0x60, 0x14, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00,
+                ]),
+            ),
+        ] {
+            alloc.insert(
+                addr,
+                GenesisAccount {
+                    nonce: 1,
+                    code,
+                    ..Default::default()
+                },
+            );
+        }
+        let db = Arc::new(PreloadedDb::from_genesis_alloc(&alloc, Default::default()));
+        let signer = ed25519::PrivateKey::from_seed(19).public_key();
+        let staking = StaticCommitteePolicy::new(Set::try_from(vec![signer]).unwrap());
+
+        // Exercise the same handlers on already recovered messages in both paths.
+        let decode = |raw: &Bytes, sender| {
+            let tx = TxEip1559 {
+                chain_id: DEFAULT_CHAIN_ID,
+                nonce: u64::from(raw[0]),
+                to: TxKind::Call(Address::repeat_byte(raw[1])),
+                input: raw.slice(2..),
+                gas_limit: 150_000,
+                max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1,
+                max_priority_fee_per_gas: 1,
+                ..Default::default()
+            };
+            Ok(Recovered::new_unchecked(
+                CwTxEnvelope::Ethereum(TxEnvelope::Eip1559(tx)),
+                sender,
+            ))
+        };
+        let ordered = |txs: &[(Bytes, Address)]| {
+            execute_proposer_with_bal(
+                DEFAULT_CHAIN_ID,
+                &staking,
+                FeePolicy::default(),
+                &db,
+                1,
+                B256::ZERO,
+                1,
+                DEFAULT_BLOCK_GAS_LIMIT,
+                DEFAULT_BASE_FEE,
+                Address::ZERO,
+                0,
+                txs,
+                false,
+                decode,
+            )
+            .unwrap()
+        };
+        let proposal = |txs: &[(Bytes, Address)]| {
+            execute_parallel(
+                DEFAULT_CHAIN_ID,
+                &staking,
+                FeePolicy::default(),
+                &Sequential,
+                Arc::clone(&db),
+                1,
+                B256::ZERO,
+                1,
+                DEFAULT_BLOCK_GAS_LIMIT,
+                DEFAULT_BASE_FEE,
+                Address::ZERO,
+                0,
+                txs,
+                None,
+                decode,
+            )
+        };
+
+        // A observes its own write despite the interleaved call from B.
+        let mut txs = [
+            (Bytes::from_static(&[0, 12, 1]), a),
+            (Bytes::from_static(&[0, 13]), b),
+            (Bytes::from_static(&[1, 12]), a),
+        ];
+        let serial = ordered(&txs);
+        let concurrent = proposal(&txs).unwrap();
+        assert!(!serial.receipts[2].status);
+        assert_eq!(serial.receipts, concurrent.receipts);
+        assert_eq!(serial.diff, concurrent.diff);
+        assert_eq!(serial.bal_bytes, concurrent.bal_bytes);
+        assert_eq!(serial.committed_nonces, concurrent.committed_nonces);
+
+        // B now reads A's slot with no declared access list. Its isolated call
+        // would succeed. Serial execution reverts it, so the batch cannot stand.
+        txs[1].0 = Bytes::from_static(&[0, 12]);
+        assert!(!ordered(&txs).receipts[1].status);
+        assert!(proposal(&txs).is_err());
+
+        // Two writes to the same slot also require ordered execution.
+        txs[1].0 = Bytes::from_static(&[0, 12, 1]);
+        assert!(ordered(&txs).receipts[1].status);
+        assert!(proposal(&txs).is_err());
+    }
+}

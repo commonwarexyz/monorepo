@@ -574,17 +574,28 @@ impl Mempool {
         max_bytes: usize,
         base_fee: u64,
     ) -> Vec<Arc<PoolTx>> {
+        self.select_after(&AHashMap::new(), max_txs, max_gas, max_bytes, base_fee)
+    }
+
+    /// Ignore a speculative parent's consumed nonces only for this proposal.
+    /// Finalization owns removal from the shared pool.
+    pub(crate) fn select_after(
+        &self,
+        consumed: &AHashMap<(Address, u32), u64>,
+        max_txs: usize,
+        max_gas: u64,
+        max_bytes: usize,
+        base_fee: u64,
+    ) -> Vec<Arc<PoolTx>> {
         // A missing or underpriced transaction blocks the rest of its lane.
         let mut sender_queues: Vec<Vec<Arc<PoolTx>>> = Vec::new();
         for shard in self.shards.iter() {
             let guard = shard.lock();
-            for txs in guard.by_sender.values() {
-                if txs.is_empty() {
-                    continue;
-                }
+            for (key, txs) in &guard.by_sender {
+                let floor = consumed.get(key).copied().unwrap_or_default();
                 let mut contiguous = Vec::new();
                 let mut expected_nonce: Option<u64> = None;
-                for (&nonce, tx) in txs {
+                for (&nonce, tx) in txs.range(floor..) {
                     if let Some(exp) = expected_nonce
                         && nonce != exp
                     {
@@ -949,5 +960,52 @@ impl MempoolHandle {
     /// Returns `(pending_tx_count, total_bytes)`.
     pub fn pool_status(&self) -> (u64, u64) {
         self.inner.status()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speculative_selection_keeps_other_forks_and_lanes_live() {
+        // Only the first lane is consumed on the proposed branch.
+        let pool = Mempool::new(MempoolConfig::default());
+        let sender = Address::repeat_byte(42);
+        for (lane, nonce, id) in [(1, 0, 1), (1, 1, 2), (2, 0, 3)] {
+            pool.insert_validated(PoolTx {
+                raw: Bytes::from(vec![id]),
+                hash: B256::repeat_byte(id),
+                sender,
+                nonce_key: lane,
+                nonce,
+                gas_limit: 21_000,
+                max_fee_per_gas: u128::from(DEFAULT_BASE_FEE),
+                max_priority_fee_per_gas: 0,
+                tx_type: TX_AA_NATIVE_TYPE,
+            })
+            .unwrap();
+        }
+
+        // A different parent still sees the original head until it finalizes.
+        let consumed = [((sender, 1), 1)];
+        let ids = |txs: Vec<Arc<PoolTx>>| txs.iter().map(|tx| tx.raw[0]).collect::<Vec<_>>();
+        let after = pool.select_after(
+            &consumed.into_iter().collect(),
+            2,
+            42_000,
+            2,
+            DEFAULT_BASE_FEE,
+        );
+        assert_eq!(ids(after), [2, 3]);
+        assert_eq!(
+            ids(pool.select_for_block(2, 42_000, 2, DEFAULT_BASE_FEE)),
+            [1, 3]
+        );
+        pool.prune_nonces(&consumed);
+        assert_eq!(
+            ids(pool.select_for_block(2, 42_000, 2, DEFAULT_BASE_FEE)),
+            [2, 3]
+        );
     }
 }

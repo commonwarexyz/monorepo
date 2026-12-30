@@ -37,9 +37,15 @@ blocks for smaller committees. That choice determines the commitment signed
 by Simplex and stays fixed across epochs. Hosts that drive Marshal directly
 can select `Whole` or `Coded` with `components`.
 
-The proposer executes in order and records an EIP-7928 block access list.
-Followers run transactions in parallel over earlier indexed changes, then
-check the reconstructed list, header and state commitments. Both paths keep
+The proposer groups transactions by sender and runs the groups in parallel.
+It checks actual reads and writes, including reads from reverted calls. If
+groups conflict or the staged snapshot lacks a key, it discards the results
+and executes in order with additional reads. Callers can supply access lists
+to save lookups. An undeclared dependency is valid.
+
+The proposer records an EIP-7928 block access list in transaction order.
+Followers execute over earlier indexed changes and check the reconstructed
+list, header and state commitments. Both paths keep
 the QMDB slots they resolved for reads and apply writes to the same batch.
 A journal position is meaningful only to that local parent batch. The wire
 format still identifies contract addresses and EVM storage keys.

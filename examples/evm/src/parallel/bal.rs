@@ -15,6 +15,8 @@
 //!   `rebuilt_bal == block_bal`**. Any discrepancy rejects the block with
 //!   [`ExecutionError::Invalid`].
 
+mod independent;
+
 use crate::{
     state::{PreloadedDb, state_diff_from_accumulator},
     types::StateDiff,
@@ -529,13 +531,8 @@ struct ParallelTxOutcome {
     sender_nonce: Option<u64>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_single_bal_tx<F>(
-    chain_id: u64,
-    block_env: BlockEnv<CwEvmTypes>,
-    preloaded: Arc<PreloadedDb>,
-    precompiles: Vec<evm2::precompiles::Precompile<CwEvmTypes>>,
-    parsed_bal: Arc<Bal>,
+fn execute_detached<F>(
+    evm: &mut evm2::Evm<'_, CwEvmTypes>,
     i: usize,
     raw: &Bytes,
     sender: Address,
@@ -547,13 +544,9 @@ where
     let recovered = decode_tx(raw, sender)?;
     let tx_type = alloy_eips::eip2718::Typed2718::ty(recovered.inner());
     let tx_gas_limit = recovered.inner().gas_limit();
-    let bal_idx = (i + 1) as u64;
-
-    let mut evm = build_evm(chain_id, block_env, DbRef::new(preloaded), precompiles);
-    evm.overlay_db_mut().bal_context.set_bal(parsed_bal);
     evm.overlay_db_mut()
         .bal_context
-        .set_bal_index(BlockAccessIndex::new(bal_idx));
+        .set_bal_index(BlockAccessIndex::new((i + 1) as u64));
 
     let executed = evm
         .transact(&recovered)
@@ -619,12 +612,52 @@ where
     S: Strategy,
     F: Fn(&Bytes, Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError> + Sync,
 {
-    let _ = preloaded.take_misses();
-    let parsed_bal = Arc::new(
-        Bal::try_from(block_bal.as_slice())
-            .map_err(|e| ExecutionError::Invalid(format!("invalid EIP-7928 BAL content: {e}")))?,
-    );
+    execute_parallel(
+        chain_id,
+        staking,
+        fee_policy,
+        strategy,
+        preloaded,
+        height,
+        parent_eth_hash,
+        timestamp,
+        gas_limit,
+        base_fee,
+        beneficiary,
+        epoch,
+        txs,
+        Some((block_bal, bal_bytes, bal_hash)),
+        decode_tx,
+    )
+}
 
+/// A follower checks the supplied access list. A proposer can construct
+/// one directly if the concurrently executed groups were independent.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_parallel<P, Staking, S, F>(
+    chain_id: u64,
+    staking: &Staking,
+    fee_policy: FeePolicy,
+    strategy: &S,
+    preloaded: Arc<PreloadedDb>,
+    height: u64,
+    parent_eth_hash: B256,
+    timestamp: u64,
+    gas_limit: u64,
+    base_fee: u64,
+    beneficiary: Address,
+    epoch: u64,
+    txs: &[(Bytes, Address)],
+    expected: Option<(&BlockAccessList, Bytes, B256)>,
+    decode_tx: F,
+) -> Result<BalBlockExecution, ExecutionError>
+where
+    P: commonware_utils::Array,
+    Staking: StakingPolicy<P>,
+    S: Strategy,
+    F: Fn(&Bytes, Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError> + Sync,
+{
+    let _ = preloaded.take_misses();
     let block_env = BlockEnv::<CwEvmTypes> {
         number: U256::from(height),
         beneficiary,
@@ -638,7 +671,7 @@ where
     let mut accumulator = BlockStateAccumulator::new();
     let mut rebuilt_ctx = BalContext::new().with_bal_builder();
 
-    // 1. Index 0: pre-block EIP-2935 system call (reads against base preloaded DB).
+    // The history update precedes all user transactions.
     rebuilt_ctx.set_bal_index(BlockAccessIndex::new(0));
     if height > 0 {
         let mut sys_evm = build_evm(
@@ -659,38 +692,51 @@ where
         rebuilt_ctx.commit_pending(&detached.pending_state);
     }
 
-    // 2. Indices 1..=N: execute EVERY transaction in parallel via `strategy` using the attached BAL!
-    let indexed_txs: Vec<(usize, &Bytes, Address)> = txs
-        .iter()
-        .enumerate()
-        .map(|(i, (raw, sender))| (i, raw, *sender))
-        .collect();
-
+    // Every worker executes the real handler. Only followers can rely on
+    // the previous writes recorded in the proposed access list.
     let precompiles = staking.precompiles();
-    let per_tx_results: Vec<Result<ParallelTxOutcome, ExecutionError>> =
-        strategy.map_collect_vec(&indexed_txs, |&(i, raw, sender)| {
-            run_single_bal_tx(
-                chain_id,
-                block_env,
-                Arc::clone(&preloaded),
-                precompiles.clone(),
-                Arc::clone(&parsed_bal),
-                i,
-                raw,
-                sender,
-                &decode_tx,
-            )
-        });
+    let per_tx_results = if let Some((block_bal, _, _)) = &expected {
+        let parsed =
+            Arc::new(Bal::try_from(block_bal.as_slice()).map_err(|e| {
+                ExecutionError::Invalid(format!("invalid EIP-7928 BAL content: {e}"))
+            })?);
+        strategy
+            .map_collect_vec(0..txs.len(), |i| {
+                let (raw, sender) = &txs[i];
+                let mut evm = build_evm(
+                    chain_id,
+                    block_env,
+                    DbRef::new(&*preloaded),
+                    precompiles.clone(),
+                );
+                evm.overlay_db_mut()
+                    .bal_context
+                    .set_bal(Arc::clone(&parsed));
+                execute_detached(&mut evm, i, raw, *sender, &decode_tx)
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        independent::execute(
+            chain_id,
+            block_env,
+            strategy,
+            &preloaded,
+            &precompiles,
+            txs,
+            &decode_tx,
+        )
+        .ok_or_else(|| ExecutionError::Invalid("dependent or invalid candidate group".into()))?
+    };
 
-    // 3. Deterministic ordered fold of all parallel outcomes into `accumulator` + `rebuilt_ctx`.
+    // Fold the detached state in transaction order, including reverted calls.
     let mut receipts = Vec::with_capacity(txs.len());
     let mut extra_key_blobs: BTreeMap<B256, Bytes> = BTreeMap::new();
     let mut committed_nonces: BTreeMap<(Address, u32), u64> = BTreeMap::new();
     let mut cumulative_gas = 0u64;
     let mut total_priority_fee = U256::ZERO;
 
-    for (i, res) in per_tx_results.into_iter().enumerate() {
-        let out = res?;
+    for (i, out) in per_tx_results.into_iter().enumerate() {
         // Standard pre-execution block gas limit rule (matches proposer & Ethereum).
         if cumulative_gas.saturating_add(out.tx_gas_limit) > gas_limit {
             return Err(ExecutionError::Invalid("block gas limit exceeded".into()));
@@ -716,10 +762,7 @@ where
         rebuilt_ctx.commit_pending(&out.pending_state);
     }
 
-    // 4. Index N + 1: optional post-block staking system tx + single end-of-block priority tip credit.
-    //    Build a post-tx database snapshot reflecting all transactions `1..=N` (withholding newly
-    //    registered `CodeQmdb` key blobs until block commit so proposer and follower observe the
-    //    exact same parent `CodeQmdb` view during `on_block_end_system_tx`).
+    // End-of-block calls observe transaction writes and parent key blobs.
     let extra_vec: Vec<(B256, Bytes)> = extra_key_blobs.into_iter().collect();
     let post_tx_diff = state_diff_from_accumulator(&accumulator, &[]);
     let mut post_tx_db = preloaded.clone_isolated();
@@ -787,13 +830,20 @@ where
         ));
     }
 
-    // 5. CRITICAL SECURITY GATE: verify rebuilt BAL matches proposer's BAL bit-for-bit!
-    let rebuilt_alloy_bal = rebuilt_ctx.take_alloy_bal().unwrap_or_default();
-    if rebuilt_alloy_bal != *block_bal {
-        return Err(ExecutionError::Invalid(
-            "EIP-7928 BAL verification mismatch: proposer BAL does not match execution".into(),
-        ));
-    }
+    // Compare the complete list, including reads and each intermediate write.
+    let rebuilt = rebuilt_ctx.take_alloy_bal().unwrap_or_default();
+    let (bal_bytes, bal_hash) = match expected {
+        Some((claimed, bytes, hash)) => {
+            if rebuilt != *claimed {
+                return Err(ExecutionError::Invalid(
+                    "EIP-7928 BAL verification mismatch: proposer BAL does not match execution"
+                        .into(),
+                ));
+            }
+            (bytes, hash)
+        }
+        None => encode_bal(&rebuilt),
+    };
 
     let diff = state_diff_from_accumulator(&accumulator, &extra_vec);
     Ok(BalBlockExecution {
