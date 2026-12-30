@@ -148,7 +148,7 @@ fn submit(
     let mut spans = Vec::with_capacity(n);
     let mut slab_len = 0usize;
     for read in &reads {
-        let span = Span::new(read.offset, read.len).ok_or(Error::BlobInsufficientLength)?;
+        let span = Span::new(read.offset, read.len).ok_or(Error::OffsetOverflow)?;
         spans.push((span, slab_len));
         slab_len = slab_len
             .checked_add(span.len)
@@ -312,14 +312,10 @@ fn run(file: &Arc<Shared>, reads: Vec<Read>, tx: &tokio::sync::mpsc::UnboundedSe
         return;
     }
 
-    // Unless the open is direct, every range has blocks, and a context is available (it is not
-    // when, for example, the kernel's request limit is exhausted), the submission is served by one
-    // positioned read per range, each on its own blocking task.
-    if !file.direct
-        || reads
-            .iter()
-            .any(|read| Span::new(read.offset, read.len).is_none())
-    {
+    // Unless the open is direct and a context is available (it is not when, for example, the
+    // kernel's request limit is exhausted), the submission is served by one positioned read per
+    // range, each on its own blocking task.
+    if !file.direct {
         return read_positioned_each(file, reads, tx);
     }
     let Some(ctx) = take_context() else {

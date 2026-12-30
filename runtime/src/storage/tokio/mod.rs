@@ -50,17 +50,16 @@ impl Config {
 ///
 /// # Direct I/O
 ///
-/// On Linux, a blob's descriptor starts out using `O_DIRECT`, which moves whole
-/// [crate::BLOB_PAGE_SIZE] pages without the OS page cache. It keeps doing so while every read
-/// passes [crate::ReadOptions::DONT_CACHE] and every write passes
-/// [crate::WriteOptions::DONT_CACHE] and covers whole pages of the file. A header that leaves the
-/// data unaligned to pages ([Layout::V0]) rules out such writes. A read may cover any range, and
-/// [crate::Blob::read_at] returns it as a view of the pages that hold it, so a caller that retains
-/// the bytes retains the whole allocation.
+/// On Linux, a blob opened with [crate::BlobMode::Direct] uses `O_DIRECT` for its data, which
+/// moves whole [crate::BLOB_PAGE_SIZE] pages without the OS page cache. It does so for every
+/// operation until the blob is reopened. A read may cover any range, and [crate::Blob::read_at]
+/// returns it as a view of the pages that hold it, so a caller that retains the bytes retains the
+/// whole allocation.
 ///
-/// The first read or write that asks for anything else switches the blob to buffered I/O until it
-/// is reopened. From then on `DONT_CACHE` passes the `RWF_DONTCACHE` hint. A blob is buffered from
-/// the start if its filesystem or device rejects direct I/O.
+/// Such a blob is buffered instead if its header leaves the data unaligned to pages
+/// ([Layout::V0]) or its filesystem or device rejects direct I/O. Its reads and writes then pass
+/// the `RWF_DONTCACHE` hint, as those of a [crate::BlobMode::Buffered] blob do when their options
+/// ask for `DONT_CACHE`.
 ///
 /// # Directory operations
 ///

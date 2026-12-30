@@ -208,17 +208,6 @@ impl Drop for Shared {
 }
 
 impl Shared {
-    /// Return the blocks to read with direct I/O for the `len` bytes at `offset`, or `None` if the
-    /// descriptor is buffered. Fails if the blocks end past the largest file offset.
-    fn direct_read(&self, offset: u64, len: usize) -> Result<Option<Span>, Error> {
-        if !self.direct {
-            return Ok(None);
-        }
-        Span::new(offset, len)
-            .map(Some)
-            .ok_or(Error::OffsetOverflow)
-    }
-
     /// Serialize a blocking barrier with its terminal accounting.
     fn durability(&self) -> Result<MutexGuard<'_, ()>, Error> {
         let guard = self.durability.lock();
@@ -384,7 +373,8 @@ impl Blob {
         offset: u64,
         len: usize,
     ) -> Result<IoBufMut, Error> {
-        if let Some(span) = file.direct_read(offset, len)? {
+        if file.direct {
+            let span = Span::new(offset, len).ok_or(Error::OffsetOverflow)?;
             return Self::read_direct(file, &span);
         }
         let mut buf = IoBufMut::with_capacity(len);
@@ -561,13 +551,13 @@ impl Blob {
 
     /// Return `bufs`, which hold `len` bytes, in memory that direct I/O can write from, copying them
     /// unless they already are. `len` must be a multiple of a block.
-    fn align(bufs: &IoBufs, len: usize) -> Result<IoBufs, Error> {
+    fn align(bufs: IoBufs, len: usize) -> Result<IoBufs, Error> {
         let aligned = bufs.iter().all(|buf| {
             let chunk: &[u8] = buf.as_ref();
             chunk.as_ptr().addr().is_multiple_of(BLOCK) && chunk.len().is_multiple_of(BLOCK)
         });
         if aligned {
-            return Ok(bufs.clone());
+            return Ok(bufs);
         }
         let mut blocks =
             IoBufMut::try_with_alignment(len, NZUsize!(BLOCK)).ok_or(Error::OffsetOverflow)?;
@@ -744,15 +734,11 @@ impl crate::Blob for Blob {
             Cache::Enabled
         };
         task::spawn_blocking(move || {
-            // A direct read fills whole blocks, so the range is copied into the caller's buffers.
-            if let Some(span) = file.direct_read(offset, len)? {
-                let buf = Self::read_direct(&file, &span)?;
-                bufs.copy_from_slice(buf.as_ref());
-                return Ok(bufs);
-            }
-
-            // Otherwise read the range through the page cache.
-            if let Some(buf) = bufs.as_single_mut() {
+            // A direct read fills whole blocks, so only a buffered read can fill the caller's
+            // buffer in place.
+            if !file.direct
+                && let Some(buf) = bufs.as_single_mut()
+            {
                 // Read directly into the single buffer (zero-copy), through its capacity.
                 buf.clear();
                 Self::read_exact_at(cache, &file, &mut buf.chunk_mut()[..len], offset)?;
@@ -898,15 +884,10 @@ impl crate::Blob for Blob {
             self.shared.tracker.write();
         }
         task::spawn_blocking(move || {
-            // The caller's buffers are kept until every guard is released, so no buffer destructor
-            // runs under one. A direct write needs no hint to bypass the page cache.
-            let owners;
+            // A direct write needs no hint to bypass the page cache.
             let (bufs, cache) = if file.direct {
-                let blocks = Self::align(&bufs, len)?;
-                owners = Some(bufs);
-                (blocks, Cache::Enabled)
+                (Self::align(bufs, len)?, Cache::Enabled)
             } else {
-                owners = sync.then(|| bufs.clone());
                 (bufs, cache)
             };
 
@@ -928,7 +909,9 @@ impl crate::Blob for Blob {
 
             // A durable write holds the open's durability guard until it retains a failure, so a
             // concurrent barrier cannot certify earlier writes after the write consumed the
-            // kernel's writeback error.
+            // kernel's writeback error. It keeps the caller's buffers until the guard is released,
+            // so no buffer destructor runs under the guard.
+            let owners = sync.then(|| bufs.clone());
             let durability = if sync { Some(file.durability()?) } else { None };
             let result = Self::write_vectored_at(cache, &file, offset, &mut bufs, flags);
             #[cfg(test)]
