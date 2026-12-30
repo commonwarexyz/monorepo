@@ -2972,15 +2972,40 @@ fn node_state_settings(
     }
 }
 
+/// Label a run whose storage plan, or the plan of its second victim
+/// ([`StorageIoPlan::draw_second`]), fails the victim's restarts
+/// ([`StorageIoMode::IoErrorOnRestart`]) counts under ([`reach`]), beside
+/// [`reach::labels::fault::STORAGE_IO_ACTIVE`].
+///
+/// [`StorageIoMode::IoErrorOnRestart`]: commonware_consensus_fuzz_core::storage_io::StorageIoMode::IoErrorOnRestart
+/// [`StorageIoPlan::draw_second`]: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::draw_second
+pub const STORAGE_IO_RESTART: &str = "fault_storage_io_restart";
+
 /// Records the modes of a run of `input` under the effective term length
-/// `term_length` ([`reach::record_fuzz_input_modes`]) and the fault plans armed
-/// around it on this thread: clogs, slow links, a gray failure and a rollback.
-/// A run of [`CertifyChoice::RejectView`] rejects certification of its view.
+/// `term_length` ([`reach::record_fuzz_input_modes`]), a storage plan of
+/// either victim that fails restarts ([`STORAGE_IO_RESTART`]) and the fault
+/// plans armed around it on this thread: clogs, slow links, a gray failure
+/// and a rollback. A run of [`CertifyChoice::RejectView`] rejects
+/// certification of its view.
 pub(crate) fn record_run_modes(input: &FuzzInput, term_length: TermLength) {
-    use commonware_consensus_fuzz_core::rollback;
+    use commonware_consensus_fuzz_core::{rollback, storage_io::StorageIoMode};
     use reach::labels::fault;
     let reject_cert = matches!(input.certify, CertifyChoice::RejectView { .. });
     reach::record_fuzz_input_modes(input, term_length, reject_cert);
+    let second = input
+        .storage_io
+        .draw_second(
+            input.configuration.n as usize,
+            input.configuration.faults as usize,
+            input.runtime_tape(),
+        )
+        .map(|(_, plan)| plan);
+    if std::iter::once(input.storage_io)
+        .chain(second)
+        .any(|plan| plan.mode == StorageIoMode::IoErrorOnRestart)
+    {
+        reach::record(STORAGE_IO_RESTART);
+    }
     if clog::armed() {
         reach::record(fault::CLOG_ACTIVE);
     }
@@ -6819,6 +6844,56 @@ mod tests {
             worst >= Duration::from_secs(12) * MAX_REQUIRED_CONTAINERS as u32,
             "{worst:?} is below the measured cost of {MAX_REQUIRED_CONTAINERS} finalizations"
         );
+    }
+
+    /// A run on seven validators with two Byzantine ones records
+    /// [`STORAGE_IO_RESTART`] exactly when its storage plan or the plan of its
+    /// second victim ([`StorageIoPlan::draw_second`]) fails restarts, on every
+    /// tape of one repeated byte, under a first plan of I/O errors and one of
+    /// I/O errors on restart. Under the first, the tapes draw both a second
+    /// plan that fails restarts and one that does not.
+    ///
+    /// [`StorageIoPlan::draw_second`]: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::draw_second
+    #[test]
+    fn the_restart_label_follows_both_storage_plans() {
+        use commonware_consensus_fuzz_core::storage_io::{
+            StorageIoExt, StorageIoMode, StorageIoPlan,
+        };
+        for (raw, outcomes) in [
+            ([4 | (6 << 3), 2 | (1 << 3)], [false, true].as_slice()),
+            ([7, 2 | (1 << 3)], [true].as_slice()),
+        ] {
+            let mut input = audit_input();
+            input.configuration = commonware_consensus_fuzz_core::N7F2C5;
+            input.storage_io = StorageIoExt { raw }.resolve();
+            let mut seen = std::collections::BTreeSet::new();
+            for seed in 0..=u8::MAX {
+                input.tape = vec![seed; 16];
+                let restarts = |plan: &StorageIoPlan| plan.mode == StorageIoMode::IoErrorOnRestart;
+                let expected = restarts(&input.storage_io)
+                    || input
+                        .storage_io
+                        .draw_second(7, 2, &input.tape)
+                        .is_some_and(|(_, plan)| restarts(&plan));
+                reach::reset();
+                record_run_modes(&input, input.term_length);
+                let labels = reach::snapshot();
+                reach::reset();
+                assert_eq!(
+                    labels.contains_key(STORAGE_IO_RESTART),
+                    expected,
+                    "{} with tape byte {seed}",
+                    input.storage_io
+                );
+                seen.insert(expected);
+            }
+            assert_eq!(
+                seen.into_iter().collect::<Vec<_>>(),
+                outcomes,
+                "{}",
+                input.storage_io
+            );
+        }
     }
 
     fn audit_input() -> FuzzInput {

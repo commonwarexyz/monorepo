@@ -45,13 +45,14 @@ use super::{
     input::StatefulTwinsFuzzInput,
     invariants::{self, EngineObservations},
     knobs::{ClusterSettings, NodeSettings, WindowScale},
-    liveness::{self, LivenessOutcome, LivenessSkip, WaitResult},
+    liveness::{self, HealMode, LivenessOutcome, LivenessSkip, WaitResult},
     marshal::Marshal,
     network::{
         Scripted, TwinsScript, backfill_forwarder, backfill_router, broadcast_forwarder,
         broadcast_router, certificate_forwarder, certificate_router, resolver_forwarder,
         resolver_router, shared_router, vote_forwarder, vote_router,
     },
+    reach,
     run_digest::RecordedRunner as _,
     runner::{self, CorrectEngine, NodeConfig, Outcome, RestartEvent, RunReport},
     stack::{
@@ -328,6 +329,71 @@ fn twins_window(
     }
 }
 
+/// Records what a run of `input` over the backend labelled `backend` decides
+/// before its runtime starts: its pipeline `pipeline`, the restart `events`
+/// its storage fault plan `storage` takes over, and whether it checks
+/// post-prefix progress within a window (`window`) or safety only. Nothing
+/// prunes.
+fn record_modes(
+    backend: &'static str,
+    input: &StatefulTwinsFuzzInput,
+    pipeline: PipelineConfig,
+    events: &[RestartEvent],
+    storage: StorageIoPlan,
+    window: Result<Duration, LivenessSkip>,
+) {
+    reach::Plan {
+        driver: reach::labels::glue::DRIVER_TWINS,
+        backend,
+        pipeline,
+        term_length: input.term_length,
+        prune: reach::Prune::Off,
+        restarts: events.len(),
+        torn: false,
+        storage,
+        mode: window.map_or_else(HealMode::SafetyOnly, |_| HealMode::Progress),
+    }
+    .record();
+}
+
+/// Records what a run of `input` over the backend labelled `backend` decides
+/// before its runtime starts, under the storage fault plan its tape draws, as
+/// [`execute_with_pipeline`] records it. Nothing starts.
+pub(super) fn record_planned(backend: &'static str, input: &StatefulTwinsFuzzInput) {
+    record_planned_with_plan(backend, input, StorageIoPlan::draw(&input.raw_bytes));
+}
+
+/// [`record_planned`] under the storage fault plan `plan` in place of the one
+/// the tape draws, as [`execute_planned`] runs it.
+fn record_planned_with_plan(
+    backend: &'static str,
+    input: &StatefulTwinsFuzzInput,
+    plan: StorageIoPlan,
+) {
+    let pipeline = input.pipeline();
+    let settings = ClusterSettings::draw(&input.raw_bytes);
+    let case = TwinsScript::select(
+        input.raw_bytes.clone(),
+        NUM_IDENTITIES as usize,
+        input.prefix,
+        input.sustained,
+        input.case_selector,
+    );
+    let window = twins_window(
+        input,
+        pipeline,
+        &settings,
+        case.as_ref().map(|(compromised, _)| *compromised),
+    );
+    // The backend names only the victim's partitions, which decide no label.
+    let (faults, events, _scope) = storage_faults::<Any>(
+        plan,
+        &input.raw_bytes,
+        case.as_ref().map(|(compromised, _)| *compromised),
+    );
+    record_modes(backend, input, pipeline, &events, faults.plan(), window);
+}
+
 /// The longest the restart of an armed storage fault plan takes before the
 /// post-prefix wait starts: the restart phase of one restart event and what
 /// the plan adds to it.
@@ -448,6 +514,14 @@ where
     // land while one is in flight, and a victim stops on a storage failure by
     // panicking in one of its tasks.
     let _suspend = planned.then(|| yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS));
+    record_modes(
+        reach::backend::<B>(),
+        &input,
+        pipeline,
+        &events,
+        faults.plan(),
+        window,
+    );
     let config = deterministic::Config::new()
         .with_rng(FuzzRng::new(entropy.clone()))
         .with_timeout(twins_runtime_timeout(window, planned))
@@ -1289,6 +1363,30 @@ mod tests {
                     for plan in storage_plans() {
                         let run = || planned_run::<$marshal>($target, plan, None);
                         assert_eq!(run(), run(), "{plan}");
+                    }
+                }
+
+                /// The decoder records what a run with a case records,
+                /// oracle labels aside, with no plan and under a plan of each
+                /// mode that acts, whose restart of a correct identity it
+                /// records too.
+                #[test]
+                fn the_decoder_records_what_a_run_records_under_each_storage_plan() {
+                    use reach::labels::{fault, glue};
+                    let _knobs = knobs::force(ClusterSettings::DEFAULT);
+                    for plan in [StorageIoPlan::OFF].into_iter().chain(storage_plans()) {
+                        let planned = input(0, false, ALL_FAULTS, 1, 1, 0);
+                        let decoded = reach::plan_labels(|| {
+                            record_planned_with_plan(reach::backend::<Any>(), &planned, plan)
+                        });
+                        let executed = reach::plan_labels(|| {
+                            let pipeline = planned.pipeline();
+                            execute_planned::<Any, $marshal>($target, planned, pipeline, plan);
+                        });
+                        for label in [fault::STORAGE_IO_ACTIVE, glue::RESTARTS_ACTIVE] {
+                            assert_eq!(decoded.contains_key(label), !plan.is_mild(), "{plan}");
+                        }
+                        assert_eq!(decoded, executed, "{plan}");
                     }
                 }
 

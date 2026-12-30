@@ -694,6 +694,11 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   hook that tells the victim's stops from stray panics, the bit flip in a closed blob, and the
   driver that arms the plan and judges every engine's end.
 - `invariants.rs` — the checks in §8.
+- `reach.rs` — the reach counts of §5.6: the labels of what each audited stateful run decides before
+  its runtime starts and of the oracles its end-of-run checks reach, in a recorder of its own (a run
+  of the committee target records only its oracles there), so no target depends on
+  `commonware-consensus-fuzz-core` for them (R16). Each stateful entry starts from
+  cleared counts (`runner::report_input`).
 - `tags.rs` — the tags of the byte streams a run draws from its tape: each draw (a restart
   schedule, a fault schedule, a plan, the short-input fallback of each extension) reads the tape
   with every byte XORed with a tag of its own, while the deterministic runtime's seed reads it
@@ -783,9 +788,18 @@ cargo run --release -p commonware-glue-fuzz --example glue_seed_gen -- \
   run that restarts, a pruned run that restarts and a pruned run that does not.
 - A rollback seed's tape is the first keyed tape whose `RollbackPlan` reaches the seed's crash
   and confinement case: a crash on two seeds of every three, confinement on two of every five.
+- Every fourth probe seed, from the first, attaches the three sources, subscribes, and releases
+  two distinct sources that the discovering probe can verify, at heights in the two epochs it
+  knows and not below the minimum epoch: the `f + 1` valid sample a floor needs (§7.3). The
+  release order, the minimum epoch and the released heights step with the seed index; the
+  third source holds any height and is unverifiable on one such seed in three.
 - The `transfers_invariants` seeds are keyed candidates that `transfers::FuzzInput` decodes,
   chosen to reach empty and populated accounts and the `Verify`, `Build` and `Bulk` blocks.
   `glue/fuzz/src/transfers.rs` holds that harness; its fuzz target only wraps `transfers::fuzz`.
+- `covering_seeds` is not a registry batch: one seed per 2-wise covering row of each joint
+  profile of §5.6, the first keyed candidate whose decode-time labels take every value of the row
+  and the planned heal mode of its class. The registry's runs add each run's Glue counts to the
+  shared ones (`reach_audit::bridged`), so `--verify execute` reports the verdicts.
 
 ### 5.5 Unsanitized runner — `glue/fuzz/examples/glue_minifuzz.rs`
 
@@ -811,6 +825,54 @@ glue_minifuzz --target <name> [--budget <secs>] [--limit <N>] [--min-iterations 
   cryptography; `--target` takes any target of `TARGETS`.
 - Each input runs through the target's library entry under the deterministic runtime (R14), so the
   crash file of a failure replays through `--replay-file` and `cargo fuzz run`.
+
+### 5.6 Reach audit — `glue/fuzz/src/reach_audit.rs`
+
+`glue/fuzz/examples/glue_reach_audit.rs` adds up the reach labels of a corpus directory of one
+target through `commonware_consensus_fuzz_core::reach::audit`, with the command line, the reports
+and the exit codes of the Simplex and Marshal reach audits. The audit module builds only with
+`stateful-all`; without that feature the tool exits with the usage code 2. No fuzz target uses it, so R16 holds
+for every target.
+
+```text
+cargo run --release -p commonware-glue-fuzz --example glue_reach_audit -- --list-targets
+cargo run --release -p commonware-glue-fuzz --example glue_reach_audit -- \
+    --target <name> --corpus <dir> [--mode decode|execute] [--limit <N>] [--check-gate] \
+    [--json] [--joint]
+```
+
+- The stateful targets record their labels with the recorder of `stateful/reach.rs`, and the audit
+  copies each run's counts into the counts of `commonware_consensus_fuzz_core::reach`. The labels
+  the consensus fuzzers also record keep their strings.
+- Before its runtime starts, a cluster run of an audited target records its driver, its backend, its
+  handoff and term class, its pruning (off, on, or on and safety-only by the rule of
+  `classify_prune_mode` without a persistent network fault), whether it restarts nodes, whether it
+  crashes the whole runtime (each such crash draws at runtime whether it tears the unsynced writes),
+  a storage plan and a bit flip, armed clogs and slow links, and the heal mode it plans (R8). After
+  the end-of-run checks passed, `runner::build_report` records the I16 verdict
+  (`oracle_liveness_checked` or `oracle_liveness_safety_only`), and `oracle_safety_measured` only
+  when the checks compared something (`Counts::measured`): a run that measured nothing executed its
+  cells and witnesses none. A run of the committee target records only these oracles on that
+  recorder.
+- `stateful_db_sync` and `stateful_probe` run no consensus cluster and have no heal mode or
+  liveness verdict. Before its runtime starts, a database-sync run records its driver and the
+  backend of a single database, or the shape of a pair or a triple; a probe run records its
+  driver. Each records `oracle_safety_measured` after its checks passed, only when its report
+  measured something (`DbSyncReport::measured`, `ProbeReport::measured`), and no other oracle label.
+- Decode mode records the same labels through the drivers' own helpers, without a runtime.
+- `TARGETS` lists the 13 audited targets, every stateful target of §5.2 but the committee target:
+  the Twins, restart, database-adapter, clogged, torn-crash, rollback, state-sync and multi-epoch
+  targets, whose runs require `oracle_safety_measured` and both verdicts, and `stateful_db_sync` and
+  `stateful_probe`, whose runs require `oracle_safety_measured`. No joint profile names the last two.
+  The committee target `stateful_cert_mock_cluster_n7` has no audit entry: its run records only its
+  oracles on the recorder of `stateful/reach.rs` (`runner::build_report`).
+- `GLUE_MODES` is the joint mode space: the six backends, the fault families (restarts alone, a
+  storage plan, crashes of the whole runtime, clogs or slow links) and the pruning (off, on with a
+  progress check, safety-only). Pruning with clogs, slow links or crashes of the whole runtime is
+  safety-only, so those pairs with pruning on are excluded, and a cell with safety-only pruning
+  takes a safety-only witness. `JOINTS` gives the restart, database-adapter, clogged, torn-crash and
+  rollback targets each a profile of the cells they run; together they have the valid cells of
+  `GLUE_MODES`.
 
 ## 6. Adversary model (normative)
 

@@ -21,6 +21,7 @@ use super::{
     knobs::{self, NodeSettings},
     liveness::LivenessOutcome,
     marshal::Marshal,
+    reach,
     stack::{
         ElectorConfig, EngineConfig, PipelineConfig, SYNC_CONFIG, node_elector, register_channels,
         spawn_engine,
@@ -273,7 +274,8 @@ pub(crate) fn report<R: Reportable>(raw_bytes: &[u8], run: impl FnOnce() -> R) {
 /// Like [`report`], for an input whose tape does not determine the run on its
 /// own: `controls` describes the rest of the input, the engine settings
 /// included, and is printed with the tape on a failure and beside every report
-/// this prints. An empty description prints nothing.
+/// this prints. An empty description prints nothing. The run starts from
+/// cleared reach counts ([`reach::reset`]), so they hold its labels alone.
 pub(crate) fn report_input<R: Reportable>(
     controls: &impl fmt::Display,
     raw_bytes: &[u8],
@@ -286,6 +288,7 @@ pub(crate) fn report_input<R: Reportable>(
     SETTINGS.lock().clear();
     IN_FLIGHT.lock().clear();
     IN_FLIGHT.lock().extend_from_slice(raw_bytes);
+    reach::reset();
     let report = run();
 
     // A run that measured nothing it should have is always reported, so it is
@@ -959,14 +962,18 @@ pub(super) fn check_invariants<B: Backend, M: Marshal, EC>(
     }
 }
 
-/// Assemble a [`RunReport`] from already-checked [`Counts`].
-pub(super) const fn build_report<B: Backend, M: Marshal>(
+/// Assemble a [`RunReport`] from already-checked [`Counts`], and record the
+/// oracles the run reached: its end-of-run safety checks, when they compared
+/// something ([`Counts::measured`]), and its post-GST verdict `liveness`
+/// ([`reach::record_oracles`]).
+pub(super) fn build_report<B: Backend, M: Marshal>(
     target: &'static str,
     pipeline: PipelineConfig,
     outcome: Outcome,
     liveness: LivenessOutcome,
     counts: Counts,
 ) -> RunReport {
+    reach::record_oracles(counts.measured(), &liveness);
     RunReport {
         target,
         database: B::NAME,

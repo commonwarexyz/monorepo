@@ -38,6 +38,7 @@ use super::{
     input::StatefulDbRestartsFuzzInput,
     invariants::EngineObservations,
     liveness::{self, HealMode},
+    reach,
     runner::{self, LINK, Reportable, RunReport},
 };
 use arbitrary::{Arbitrary, Unstructured};
@@ -287,6 +288,15 @@ impl<I> NetFaults<I> {
     /// receivers pace each origin to a quota burst and then the quota's rate
     /// in any case.
     pub fn run(self, f: impl FnOnce(I) -> RunReport) -> NetFaultsReport {
+        let (run, held, slowed) = self.armed(f);
+        NetFaultsReport { run, held, slowed }
+    }
+
+    /// Runs `f` on the inner input with both plans and the heal at GST armed
+    /// on this thread, as [`Self::run`] arms them, and records which plans are
+    /// armed ([`reach`]). Returns what `f` returns, the messages a clog held
+    /// and the links the slow plan changed.
+    pub(super) fn armed<R>(self, f: impl FnOnce(I) -> R) -> (R, usize, usize) {
         let Self {
             inner,
             clogs,
@@ -301,17 +311,25 @@ impl<I> NetFaults<I> {
             Clogged { inner, plan: clogs }.run(|inner| {
                 let (run, slowed) = clog::gated(clog::ONSET_FALLBACK, || {
                     Slowed { inner, plan: slow }.run(|inner| {
+                        record_armed();
                         let run = f(inner);
                         (run, slowed())
                     })
                 });
-                NetFaultsReport {
-                    run,
-                    held: clog::held_this_run(),
-                    slowed,
-                }
+                (run, clog::held_this_run(), slowed)
             })
         })
+    }
+}
+
+/// Records the plans armed on this thread: a clog plan with a clog, and a
+/// slow plan that slows a link.
+fn record_armed() {
+    if clog::armed() {
+        reach::record(reach::labels::fault::CLOG_ACTIVE);
+    }
+    if slow::armed() {
+        reach::record(reach::labels::fault::SLOW_ACTIVE);
     }
 }
 
@@ -391,6 +409,13 @@ pub fn fuzz_stateful_cert_mock_restarts_db_clog(input: StatefulDbRestartsClogFuz
 /// A run is fully determined by its input.
 pub fn run_stateful_db_restarts_clog(input: StatefulDbRestartsClogFuzzInput) -> NetFaultsReport {
     input.run(run_stateful_db_restarts)
+}
+
+/// Records what [`run_stateful_db_restarts_clog`] decides for `input` before
+/// its runtime starts, under its plans ([`super::db_restarts::record_planned`]).
+/// Nothing starts.
+pub(super) fn record_planned(input: StatefulDbRestartsClogFuzzInput) {
+    let _ = input.armed(super::db_restarts::record_planned);
 }
 
 /// Whether a non-empty clog or slow plan is armed on this thread.

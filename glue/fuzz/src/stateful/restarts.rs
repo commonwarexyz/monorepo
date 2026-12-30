@@ -48,6 +48,7 @@ use super::{
     knobs::ClusterSettings,
     liveness::{self, HealMode, HealNetwork, Phase, TargetPolicy, WaitResult},
     marshal::Standard,
+    reach,
     run_digest::RecordedRunner as _,
     runner::{self, CorrectEngine, NodeConfig, RestartEvent, RunReport},
     stack::{self, PipelineConfig},
@@ -156,6 +157,15 @@ fn execute_planned<B: Backend>(
     let restarted = liveness::prune_vulnerable(&events);
     let settings = ClusterSettings::draw(&input.raw_bytes);
     let mode = heal_mode(&input, &restarted, &settings);
+    record_modes(
+        reach::backend::<B>(),
+        &input,
+        pipeline,
+        &events,
+        &restarted,
+        faults.plan(),
+        mode,
+    );
     let window = liveness::phase_window(
         mode,
         settings.window_scale(),
@@ -213,6 +223,22 @@ fn execute_planned<B: Backend>(
     })
 }
 
+/// Whether the network plans armed on this thread persist past GST, and
+/// whether any is armed.
+#[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+fn network_plans() -> (bool, bool) {
+    (
+        super::net_faults::persistent_degraded(),
+        super::net_faults::any_armed(),
+    )
+}
+
+/// No network plan is armed without the clogged target.
+#[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
+const fn network_plans() -> (bool, bool) {
+    (false, false)
+}
+
 /// The heal mode of a run of `input` whose restart schedule takes down the
 /// identities `restarted`, under the cluster settings `settings` and the
 /// network plans armed on this thread.
@@ -221,13 +247,7 @@ fn heal_mode(
     restarted: &BTreeSet<usize>,
     settings: &ClusterSettings,
 ) -> HealMode {
-    #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
-    let (net_persistent, net_any) = (
-        super::net_faults::persistent_degraded(),
-        super::net_faults::any_armed(),
-    );
-    #[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
-    let (net_persistent, net_any) = (false, false);
+    let (net_persistent, net_any) = network_plans();
     liveness::apply_settings(
         liveness::classify_prune_mode(
             net_persistent,
@@ -237,6 +257,59 @@ fn heal_mode(
         ),
         settings,
     )
+}
+
+/// Records what a run of `input` over the backend labelled `backend` decides
+/// before its runtime starts: its pipeline `pipeline`, its restart schedule
+/// `events`, which takes down the identities `restarted`, its storage fault
+/// plan `storage` and its heal mode `mode`, under the network plans armed on
+/// this thread.
+fn record_modes(
+    backend: &'static str,
+    input: &StatefulRestartsFuzzInput,
+    pipeline: PipelineConfig,
+    events: &[RestartEvent],
+    restarted: &BTreeSet<usize>,
+    storage: StorageIoPlan,
+    mode: HealMode,
+) {
+    reach::Plan {
+        driver: reach::labels::glue::DRIVER_RESTARTS,
+        backend,
+        pipeline,
+        term_length: input.term_length,
+        prune: reach::Prune::of(input.prune.is_some(), network_plans().1, restarted.len()),
+        restarts: events.len(),
+        torn: false,
+        storage,
+        mode,
+    }
+    .record();
+}
+
+/// Records what a run of `input` under the storage fault plan `plan` over the
+/// backend labelled `backend` decides before its runtime starts, as
+/// [`execute_planned`] records it, under the network plans armed on this
+/// thread. Nothing starts.
+pub(super) fn record_planned(
+    backend: &'static str,
+    input: &StatefulRestartsFuzzInput,
+    plan: StorageIoPlan,
+) {
+    let mut events = schedule(input);
+    let (faults, _scope) = StorageFaults::arm(plan, &input.raw_bytes, &mut events, |_| Vec::new());
+    let restarted = liveness::prune_vulnerable(&events);
+    let settings = ClusterSettings::draw(&input.raw_bytes);
+    let mode = heal_mode(input, &restarted, &settings);
+    record_modes(
+        backend,
+        input,
+        input.pipeline(),
+        &events,
+        &restarted,
+        faults.plan(),
+        mode,
+    );
 }
 
 /// The heal mode a run of `input` under its tape's storage fault plan

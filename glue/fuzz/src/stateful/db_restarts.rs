@@ -16,7 +16,7 @@ use super::{
     backend::{Any, Current, ImmutableCompact, ImmutableStandard, KeylessCompact, KeylessStandard},
     input::{DatabaseKind, StatefulDbRestartsFuzzInput},
     knobs::ClusterSettings,
-    restarts,
+    reach, restarts,
     runner::{self, RunReport},
     storage_io::StorageIoPlan,
 };
@@ -65,6 +65,20 @@ pub(super) fn run_with_plan(input: StatefulDbRestartsFuzzInput, plan: StorageIoP
             restarts::execute_with_plan::<KeylessCompact>(TARGET, controls, plan)
         }
     }
+}
+
+/// Records what [`run_stateful_db_restarts`] decides for `input` before its
+/// runtime starts ([`restarts::record_planned`]). Nothing starts.
+pub(super) fn record_planned(input: StatefulDbRestartsFuzzInput) {
+    let plan = StorageIoPlan::draw(&input.raw_bytes);
+    record_planned_with_plan(input, plan);
+}
+
+/// [`record_planned`] under the storage fault plan `plan` in place of the one
+/// the tape draws, as [`run_with_plan`] runs it.
+pub(super) fn record_planned_with_plan(input: StatefulDbRestartsFuzzInput, plan: StorageIoPlan) {
+    let (database, controls) = input.into_controls();
+    restarts::record_planned(reach::database(database), &controls, plan);
 }
 
 #[cfg(test)]
@@ -1099,6 +1113,32 @@ mod tests {
         let _planted = plant::report(Reported::StallAfterGst(0));
         let message = runner::failure(|| run_with_plan(unpruned, StorageIoPlan::OFF));
         assert!(message.starts_with("I16 violated:"), "{message}");
+    }
+
+    /// The decoder records what a run records, oracle labels aside, under a
+    /// plan of each storage mode: off, I/O errors, a bit flip and I/O errors
+    /// on restart.
+    #[test]
+    fn the_decoder_records_what_a_run_records_under_each_storage_plan() {
+        let plans = [
+            StorageIoPlan::OFF,
+            storage(4, 6, 1),
+            storage(6, 0, 1),
+            storage(7, 0, 1),
+        ];
+        for plan in plans {
+            let planned = input(DatabaseKind::Current, 3, 2, 2, 7);
+            let decoded = reach::plan_labels(|| record_planned_with_plan(planned.clone(), plan));
+            let executed = reach::plan_labels(|| {
+                run_with_plan(planned, plan);
+            });
+            assert_eq!(
+                decoded.contains_key(reach::labels::fault::STORAGE_IO_ACTIVE),
+                plan != StorageIoPlan::OFF,
+                "{plan}"
+            );
+            assert_eq!(decoded, executed, "{plan}");
+        }
     }
 
     /// P5: the byte tape never reaches `Debug` output; its length may.
