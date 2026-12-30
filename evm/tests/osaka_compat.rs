@@ -227,7 +227,8 @@ fn proposal_during_apply_skips_captured_parent_nonce() {
                 db.readers(),
             )
             .await;
-        assert!(captured.is_some());
+        assert_eq!(captured.0, parent.digest());
+        assert!(captured.1.is_some());
         assert_eq!(built.mempool.pool_status().0, 2);
         let child = Box::pin(builder.propose(
             (context.child("child"), round(2, parent.digest())),
