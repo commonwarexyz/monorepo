@@ -425,9 +425,11 @@ jobs:
           - os: ubuntu-latest
             package: commonware-cryptography-wiping
             flags: "--release --config profile.release.opt-level=1"
+            rustflags: "--cfg commonware_scrub_probe"
           - os: ubuntu-26.04-arm
             package: commonware-cryptography-wiping
             flags: "--release --config profile.release.opt-level=1"
+            rustflags: "--cfg commonware_scrub_probe"
           # Test each package with a std feature without std, one package at a time.
           - os: ubuntu-latest
             package: all
@@ -556,6 +558,9 @@ jobs:
       with:
         tool: cargo-nextest@0.9.152
     - name: Build CPU feature checker and release test archive
+      env:
+        # The wiping tests measure the stack of secret operations on every CPU.
+        RUSTFLAGS: --cfg commonware_stability_WIP --cfg commonware_scrub_probe
       run: |
         mkdir -p "$RUNNER_TEMP/tests-simd"
         rustc --edition 2024 -O -o "$RUNNER_TEMP/tests-simd/check_cpu_features" .github/scripts/check_cpu_features.rs

@@ -70,12 +70,59 @@ impl Stack {
     }
 }
 
+/// Hooks around the operation of a scrub, for tests that measure how much stack it uses.
+///
+/// Only builds with `--cfg commonware_scrub_probe` have them. A hook sees when an operation runs
+/// and how much its scrub clears. It cannot turn the scrub off.
+#[cfg(all(commonware_scrub_probe, feature = "std"))]
+pub mod probe {
+    use super::Stack;
+    use core::cell::Cell;
+
+    /// When a hook runs.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Phase {
+        /// Right before the operation, whose frames start where those of the hook do.
+        Before,
+        /// Right after the operation and before the scrub, also when the operation unwinds.
+        After,
+    }
+
+    std::thread_local! {
+        static HOOK: Cell<Option<fn(Phase, Stack)>> = const { Cell::new(None) };
+    }
+
+    /// Sets or removes the hook of this thread.
+    pub fn set(hook: Option<fn(Phase, Stack)>) {
+        HOOK.set(hook);
+    }
+
+    #[inline(always)]
+    pub(super) fn run(phase: Phase, stack: Stack) {
+        if let Some(hook) = HOOK.get() {
+            hook(phase, stack);
+        }
+    }
+}
+
 /// Clears the stack below the frame that owns it, even if the operation unwinds.
 struct ScrubOnDrop(Stack);
+
+impl ScrubOnDrop {
+    /// Creates the guard right before the operation runs.
+    #[inline(always)]
+    fn new(stack: Stack) -> Self {
+        #[cfg(all(commonware_scrub_probe, feature = "std"))]
+        probe::run(probe::Phase::Before, stack);
+        Self(stack)
+    }
+}
 
 impl Drop for ScrubOnDrop {
     #[inline(always)]
     fn drop(&mut self) {
+        #[cfg(all(commonware_scrub_probe, feature = "std"))]
+        probe::run(probe::Phase::After, self.0);
         (self.0.clear)();
 
         // Without a use of the guard after the clear, the compiler can release the frame of the
@@ -238,12 +285,12 @@ pub fn scrubbed<R>(stack: Stack, operation: impl for<'s> FnOnce(Scrub<'s>) -> R)
     // back in registers, which the compiler has to save in the frame of the caller while the scrub
     // runs. Keep it in a slot instead and wipe the slot.
     if size_of::<R>() == 0 || size_of::<R>() > IN_REGISTERS {
-        let _scrub = ScrubOnDrop(stack);
+        let _scrub = ScrubOnDrop::new(stack);
         return run(Scrub::below(stack), operation);
     }
     let mut result = MaybeUninit::uninit();
     {
-        let _scrub = ScrubOnDrop(stack);
+        let _scrub = ScrubOnDrop::new(stack);
         run(Scrub::below(stack), |scrub| {
             result.write(operation(scrub));
         });

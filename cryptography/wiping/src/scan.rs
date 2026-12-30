@@ -10,7 +10,7 @@ pub type Secret = [u8; 64];
 pub type Setup = Box<dyn Fn(&Secret) -> Box<dyn FnMut()> + Sync>;
 
 /// Number of secrets that a scan compares.
-const SECRETS: usize = 8;
+pub const SECRETS: usize = 8;
 
 /// Number of passes over the secrets before a check reports a byte.
 ///
@@ -19,16 +19,16 @@ const SECRETS: usize = 8;
 pub const PASSES: usize = 6;
 
 /// Bytes of stack that a scan reads below the call.
-const WINDOW: usize = 256 << 10;
+pub const WINDOW: usize = 256 << 10;
 
 /// Stack between the call and the frames that the thread uses after it.
 const MARGIN: usize = 64 << 10;
 
 /// Marks stack that the call did not touch.
-const UNTOUCHED: u8 = 0xa5;
+pub const UNTOUCHED: u8 = 0xa5;
 
 /// Returns secret number `index`, whose bytes do not repeat from one secret to the next.
-fn secret(index: usize) -> Secret {
+pub fn secret(index: usize) -> Secret {
     let mut bytes = stream(index as u64 + 1);
     std::array::from_fn(|_| bytes.next().unwrap())
 }
@@ -100,8 +100,6 @@ pub struct Stack {
     pub residue: Vec<usize>,
     /// How far below the call the deepest touched byte lies, in the run that touched the least.
     pub least: usize,
-    /// How far below the call the deepest touched byte lies, in the run that touched the most.
-    pub most: usize,
 }
 
 /// Scans the stack below a call.
@@ -116,7 +114,7 @@ pub struct Stack {
 /// One thread makes every call, so that the same frame has the same address each time. It waits while
 /// this thread reads its stack.
 pub fn stack(passes: usize, setup: &Setup) -> Stack {
-    let (mut least, mut most) = (WINDOW, 0);
+    let mut least = WINDOW;
     let residue = thread::scope(|scope| {
         let (start, secrets) = mpsc::channel::<Secret>();
         let (called, tops) = mpsc::channel();
@@ -138,14 +136,12 @@ pub fn stack(passes: usize, setup: &Setup) -> Stack {
             let deepest = window.iter().position(|&byte| byte != UNTOUCHED);
             let depth = deepest.map_or(0, |at| WINDOW - at);
             least = least.min(depth);
-            most = most.max(depth);
             window
         })
     });
     Stack {
         residue: residue.into_iter().map(|at| WINDOW - at).collect(),
         least,
-        most,
     }
 }
 
@@ -162,7 +158,7 @@ fn call(operation: &mut dyn FnMut()) -> usize {
 
 /// Overwrites the stack below the caller, where the next call places its frames.
 #[inline(never)]
-fn mark() {
+pub fn mark() {
     let area = [UNTOUCHED; WINDOW + MARGIN];
     optimization_barrier(&area);
 }

@@ -5,7 +5,7 @@ use crate::{
     transcript,
 };
 use blake3::BLOCK_LEN;
-use core::convert::Infallible;
+use core::{convert::Infallible, mem::needs_drop};
 use rand_core::{CryptoRng, TryCryptoRng, TryRng, utils::next_word_via_fill};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -87,8 +87,11 @@ struct Rng<R: XofReader> {
 
 impl<R: XofReader> Drop for Rng<R> {
     fn drop(&mut self) {
-        // A reader can own memory outside its storage, which only the reader can clear.
-        self.inner.expose_mut(Zeroize::zeroize);
+        // Only the reader can clear memory outside its storage. Without a destructor it owns none,
+        // and the wipe of the storage is enough.
+        if needs_drop::<R>() {
+            self.inner.expose_mut(Zeroize::zeroize);
+        }
         self.buf.zeroize();
         self.start.zeroize();
     }

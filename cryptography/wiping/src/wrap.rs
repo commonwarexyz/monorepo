@@ -20,10 +20,7 @@ pub trait Change: Clone + Default + Zeroize + Send + Sync + 'static {
     fn updated(&mut self, _bytes: &[u8]) {}
 }
 
-/// Clears no stack, which shows what the scrub of the wrapped hasher has to cover.
-///
-/// The compiler builds this call apart from the shipped one and can lay out its frames differently,
-/// so the depth is an estimate.
+/// Clears no stack, which shows that a call leaves something without the scrub of its hasher.
 #[derive(Clone, Default, Zeroize)]
 pub struct Bare;
 

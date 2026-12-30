@@ -22,7 +22,7 @@ use commonware_utils::NZU64;
 use commonware_utils::{Array, Span, Widen};
 #[commonware_macros::stability(ALPHA)]
 use core::num::NonZeroU64;
-use core::{fmt::Display, ops::Deref};
+use core::{fmt::Display, mem::needs_drop, ops::Deref};
 use ctutils::CtEq;
 use rand_core::CryptoRng;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -35,6 +35,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 /// Clones start with the same state. Updating or clearing one must leave the other unchanged.
 ///
 /// Implementations must wipe temporary hashers after deriving noise.
+///
+/// Dropping a [Transcript] wipes the storage of its hasher. Before that, it calls
+/// [Zeroize::zeroize] if the hasher has a destructor. A hasher that keeps state outside its storage
+/// therefore needs one.
 pub trait Hasher: crate::SecretHasher<Digest: FixedArray<32>> + Clone {
     /// Start a derived state bound to the operation tag and parent summary.
     ///
@@ -236,8 +240,11 @@ pub struct Transcript<H: Hasher = Blake3> {
 
 impl<H: Hasher> Drop for Transcript<H> {
     fn drop(&mut self) {
-        // A hasher can own memory outside its storage, which only the hasher can clear.
-        self.hasher.expose_mut(Zeroize::zeroize);
+        // Only the hasher can clear memory outside its storage. Without a destructor it owns none,
+        // and the wipe of the storage is enough.
+        if needs_drop::<H>() {
+            self.hasher.expose_mut(Zeroize::zeroize);
+        }
         self.pending.zeroize();
     }
 }

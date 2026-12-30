@@ -3,7 +3,7 @@
 //! Every function that wraps its work in [scrubbed](commonware_cryptography::secret::scrubbed)
 //! belongs in this list.
 //!
-//! Each case also needs the call without its scrub, to show how much the scrub has to cover. A
+//! Each case also needs the call without its scrub, to show that it leaves something without one. A
 //! hasher supplies the size of its scrub, so [Bare] can replace it. A call with a constant size
 //! cannot do that. Its crate keeps the work in an unscrubbed function and exports that function
 //! under a test feature such as `fuzz`. The shipped call then has no branch that turns the scrub off.
