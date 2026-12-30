@@ -4,8 +4,8 @@
 
 use crate::{
     consensus::{
-        DynamicProvider, EvmApplication, FinalizedHeightTracker, OrchestratorConfig, SchemeBuilder,
-        ValidatorNetwork,
+        DynamicProvider, EvmApplication, FinalizedHeightTracker, OrchestratorConfig, PeerUpdates,
+        SchemeBuilder, ValidatorNetwork,
         orchestrator::{max_p2p_message_size, start_coded, start_validator},
     },
     mempool::{Mempool, MempoolConfig, MempoolHandle},
@@ -24,13 +24,15 @@ use alloy_primitives::{Address, B256};
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::certificate::Provider as _;
 use commonware_evm_rules::{
-    DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID, FeePolicy, StakingPolicy,
+    DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID, FeePolicy, PEER_HISTORY,
+    PolicyError, StakingPolicy, StateSnapshot,
 };
 use commonware_p2p::{Blocker, Provider, Receiver, Sender};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Handle, Metrics, Spawner, Supervisor, buffer::paged::CacheRef};
 use commonware_storage::Context as StorageContext;
 use commonware_utils::{
+    Array,
     ordered::{Map, Set},
     sync::Mutex,
 };
@@ -88,14 +90,59 @@ pub(crate) struct Genesis<N, Peer> {
     pub(crate) validators: Map<N, Peer>,
 }
 
-/// Trusted inputs for a node that will probe a running chain before joining.
-/// The map keys are the voting names. Its values configure the peer manager.
+/// Peer sets from a single trusted checkpoint. Only the newest set votes
+/// at the checkpoint epoch and answers the initial probe.
 #[derive(Clone, Debug)]
 pub struct Bootstrap<N, Peer> {
     /// The oldest epoch from which a finalization may be accepted.
     pub epoch: Epoch,
     /// The committee to solicit for a recent finalization.
     pub validators: Map<N, Peer>,
+    /// The preceding peer sets, oldest first, back to genesis or the retention limit.
+    pub previous: Vec<Map<N, Peer>>,
+}
+
+impl<N: Array, Peer> Bootstrap<N, Peer> {
+    /// Resolve every retained set from one fixed view of the registry.
+    pub async fn from_snapshot(
+        epoch: Epoch,
+        policy: &impl StakingPolicy<N, Peer = Peer>,
+        state: &impl StateSnapshot,
+    ) -> Result<Self, PolicyError> {
+        let mut previous = Vec::new();
+        for e in Self::previous_epochs(epoch) {
+            previous.push(policy.validators(e, state).await?);
+        }
+        let validators = policy.validators(epoch.get(), state).await?;
+        Ok(Self {
+            epoch,
+            validators,
+            previous,
+        })
+    }
+
+    fn previous_epochs(epoch: Epoch) -> std::ops::Range<u64> {
+        epoch.get().saturating_sub(PEER_HISTORY as u64 - 1)..epoch.get()
+    }
+
+    pub(crate) fn sets(&self) -> impl Iterator<Item = (Epoch, &Map<N, Peer>)> {
+        Self::previous_epochs(self.epoch)
+            .map(Epoch::new)
+            .zip(&self.previous)
+            .chain(std::iter::once((self.epoch, &self.validators)))
+    }
+
+    pub(crate) fn install(
+        &self,
+        on_peers: &mut Option<PeerUpdates<N, Peer>>,
+    ) -> Result<(), EvmError> {
+        if let Some(track) = on_peers {
+            for (epoch, peers) in self.sets() {
+                track(epoch, peers)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Composable builder for instantiating an [`EvmApplication`] and validator node stack.
@@ -159,7 +206,7 @@ where
         self
     }
 
-    /// Join a running chain using a trusted epoch's peers and voting names.
+    /// Join a running chain using a trusted checkpoint and its retained peers.
     /// Without this input a fresh store starts at genesis.
     pub fn with_bootstrap(mut self, bootstrap: Bootstrap<SB::Name, Staking::Peer>) -> Self {
         self.bootstrap = Some(bootstrap);
@@ -292,9 +339,14 @@ where
             <SB::Scheme as commonware_cryptography::certificate::UnboundedCodec>::certificate_codec_config_unbounded();
         let provider = DynamicProvider::new(Epoch::zero(), initial_scheme, unbounded_cfg);
         if let Some(bootstrap) = &self.bootstrap {
-            let active = (bootstrap.epoch == Epoch::zero()).then_some(&genesis.validators);
-            self.staking
-                .validate_bootstrap(&bootstrap.validators, active)?;
+            let expected = Bootstrap::<SB::Name, Staking::Peer>::previous_epochs(bootstrap.epoch);
+            if bootstrap.previous.len() != expected.count() {
+                return Err(EvmError::Config("incomplete bootstrap peer history".into()));
+            }
+            for (epoch, peers) in bootstrap.sets() {
+                let known = (epoch == Epoch::zero()).then_some(&genesis.validators);
+                self.staking.validate_bootstrap(peers, known)?;
+            }
             if bootstrap.epoch != Epoch::zero() {
                 let scheme = self
                     .scheme_builder
@@ -530,7 +582,8 @@ where
         }
     }
 
-    /// Returns a [`QmdbStateSnapshot`] over `StorageQmdb` once databases are ready.
+    /// Returns a live storage reader once databases are ready.
+    /// Separate calls may observe different finalized blocks.
     pub fn storage_snapshot(&self) -> Option<QmdbStateSnapshot<E, S>> {
         self.readers
             .lock()

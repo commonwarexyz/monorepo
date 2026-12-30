@@ -6,7 +6,7 @@ use crate::{
     consensus::FinalizedHeightTracker,
     mempool::{Ancestors, Mempool, PoolTx},
     metrics::EvmMetrics,
-    node::{EvmConfig, Genesis},
+    node::{Bootstrap, EvmConfig, Genesis},
     outbox::OutboxSender,
     parallel::{
         BalBlockExecution, decode_bal, execute_follower_parallel_bal, execute_proposer_with_bal,
@@ -65,15 +65,14 @@ use commonware_storage::Context as StorageContext;
 use commonware_utils::{
     NZU64,
     channel::{mpsc, oneshot},
-    ordered::Map,
-    sync::Mutex,
+    sync::{AsyncMutex, Mutex, OwnedAsyncMutexGuard},
 };
 use evm2::ethereum::TxEnvelope;
 use futures::StreamExt as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::UNIX_EPOCH,
 };
 use tracing::warn;
@@ -90,9 +89,8 @@ const MAX_CACHED_OUTCOMES: usize = 64;
 
 /// A finalized address refresh or the first roster of a new epoch.
 pub(crate) struct ValidatorUpdate<N, Peer> {
-    pub epoch: Epoch,
     pub height: commonware_consensus::types::Height,
-    pub validators: Map<N, Peer>,
+    pub peers: Bootstrap<N, Peer>,
     pub ack: oneshot::Sender<()>,
 }
 
@@ -310,6 +308,8 @@ where
     recent_eth_hashes: Arc<Mutex<BTreeMap<u64, B256>>>,
     last_outbox_height: Arc<Mutex<Option<u64>>>,
     validator_updates: Option<mpsc::Sender<ValidatorUpdate<V::Name, Staking::Peer>>>,
+    startup: Weak<AsyncMutex<()>>,
+    applying: Option<OwnedAsyncMutexGuard<()>>,
     _marker: std::marker::PhantomData<(E, V, F)>,
 }
 
@@ -337,6 +337,8 @@ where
             recent_eth_hashes: Arc::clone(&self.recent_eth_hashes),
             last_outbox_height: Arc::clone(&self.last_outbox_height),
             validator_updates: self.validator_updates.clone(),
+            startup: self.startup.clone(),
+            applying: None,
             _marker: std::marker::PhantomData,
         }
     }
@@ -381,16 +383,22 @@ where
             recent_eth_hashes: Arc::new(Mutex::new(BTreeMap::new())),
             last_outbox_height: Arc::new(Mutex::new(None)),
             validator_updates: None,
+            startup: Weak::new(),
+            applying: None,
             _marker: std::marker::PhantomData,
         }
     }
 
-    /// Wait for the peer manager before accepting another finalized registry edit.
+    /// Coordinate the startup snapshot with block application. Later updates
+    /// wait for the peer manager before the next block applies.
     pub(crate) fn set_validator_updates(
         &mut self,
         tx: mpsc::Sender<ValidatorUpdate<V::Name, Staking::Peer>>,
-    ) {
+    ) -> Arc<AsyncMutex<()>> {
         self.validator_updates = Some(tx);
+        let startup = Arc::new(AsyncMutex::new(()));
+        self.startup = Arc::downgrade(&startup);
+        startup
     }
 
     /// Returns a reference to the configured staking policy.
@@ -1377,6 +1385,14 @@ where
         _batches: &EvmMerkleized<E, S>,
         _readers: EvmReaders<E, S>,
     ) -> Self::Captured {
+        // A startup read spans many slots. Keep it on one side of apply.
+        //
+        //   capture ---- apply ---- publish height ---- notify driver
+        //   |<----------- startup lock ---------->|
+        if let Some(startup) = self.startup.upgrade() {
+            self.applying = Some(startup.lock_owned().await);
+        }
+
         // Active builders still need the parent's nonces while its batches apply.
         self.cached_outcomes.lock().get(&block.digest()).cloned()
     }
@@ -1392,6 +1408,7 @@ where
         let eth_hash = block.eth_hash();
         self.record_eth_hash(height, eth_hash);
         self.finalized_height.advance(height);
+        drop(self.applying.take());
 
         // A builder must see the parent's nonce floors or a pool that has
         // already dropped the corresponding transactions.
@@ -1476,8 +1493,8 @@ where
             }
         }
 
-        // The last block's writes participate in the next epoch. Other
-        // finalized address edits use the current epoch's names and keys.
+        // A name absent from the active set may still have a live connection
+        // under an older key. Address edits must reach those sets too.
         if let Some(updates) = &mut self.validator_updates
             && let Some(info) = self.epocher.containing(block.height())
             && (refresh || block.height() == info.last())
@@ -1488,18 +1505,31 @@ where
                 info.epoch()
             };
             let snapshot = QmdbStateSnapshot::new(readers.1);
-            let validators = match self.staking.validators(epoch.get(), &snapshot).await {
-                Ok(validators) => validators,
+            let result = if refresh {
+                Bootstrap::from_snapshot(epoch, &self.staking, &snapshot).await
+            } else {
+                self.staking
+                    .validators(epoch.get(), &snapshot)
+                    .await
+                    .map(|validators| Bootstrap {
+                        epoch,
+                        validators,
+                        previous: Vec::new(),
+                    })
+            };
+            let peers = match result {
+                Ok(peers) => peers,
                 Err(PolicyError::Closed) => return,
                 Err(err) => {
                     panic!("failed to resolve finalized validators at height {height}: {err}")
                 }
             };
+
+            // Keep this view current until the driver has installed the update.
             let (ack, done) = oneshot::channel();
             let update = ValidatorUpdate {
-                epoch,
                 height: block.height(),
-                validators,
+                peers,
                 ack,
             };
             if updates.send(update).await.is_err() || done.await.is_err() {

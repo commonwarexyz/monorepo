@@ -34,7 +34,7 @@ use commonware_consensus::{
 use commonware_cryptography::{Digested, Digestible as _, Signer as _, blake3, ed25519};
 use commonware_cryptography_wots_c::consensus::EpochCommitment;
 use commonware_evm::{
-    BlockLimits, Bootstrap, ChannelSink, Ed25519Preset, EvmBlock, EvmConfig, EvmNode,
+    BlockLimits, Bootstrap, ChannelSink, Ed25519Preset, EvmBlock, EvmConfig, EvmError, EvmNode,
     FinalizedBlock, GenesisAccount, Mempool, MempoolConfig, MempoolError, NodeHandle,
     OrchestratorConfig, OutboxEvent, SchemeBuilder, ValidatorNetwork, channels, lookup_peers,
     max_p2p_message_size,
@@ -48,7 +48,7 @@ use commonware_evm::{
 };
 use commonware_glue::stateful::{Application as _, Input, db::DatabaseSet as _};
 use commonware_p2p::{
-    Manager as _,
+    Manager as _, Provider as _,
     simulated::{Config as SimNetConfig, Link, Network},
 };
 use commonware_parallel::Sequential;
@@ -815,6 +815,50 @@ impl commonware_stream::Entry for SimulatedEntry {
 }
 
 #[test]
+fn bootstrap_rejects_incomplete_history_and_conflicting_genesis_keys() {
+    deterministic::Runner::default().start(|context| async move {
+        // A checkpoint at epoch one must also identify the genesis set.
+        let preset = Ed25519Preset::new(ed25519::PrivateKey::from_seed(1));
+        let peer = ValidatorPeer::symmetric(preset.name(), ([127, 0, 0, 1], 4100).into());
+        let genesis = Map::try_from([(preset.name(), peer)]).unwrap();
+        let policy = AdminValidatorPolicy::new(Address::ZERO, genesis.clone());
+        let build = |previous| {
+            EvmNode::builder(
+                EvmConfig::default(),
+                preset.clone(),
+                policy.clone(),
+                Sequential,
+            )
+            .with_bootstrap(Bootstrap {
+                epoch: Epoch::new(1),
+                validators: genesis.clone(),
+                previous,
+            })
+        };
+        let cache = CacheRef::new(NZU16!(4096), NZUsize!(128));
+        let result = build(vec![])
+            .build_components(&context, cache.clone())
+            .await;
+        assert!(matches!(result, Err(EvmError::Config(_))));
+
+        // Keep the name and endpoint fixed while changing the historical key.
+        let different = genesis.map_values(|_, peer| {
+            ValidatorPeer::symmetric(ed25519::PrivateKey::from_seed(2).public_key(), peer.ingress)
+        });
+        let result = build(vec![different])
+            .build_components(&context, cache.clone())
+            .await;
+        assert!(matches!(result, Err(EvmError::Policy(_))));
+
+        // Restoring the original key makes the checkpoint valid.
+        build(vec![genesis.clone()])
+            .build_components(&context, cache)
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
 fn admin_validator_policy_rotation_via_standard_eip1559_tx() {
     let config = deterministic::Config::default()
         .with_seed(123)
@@ -822,7 +866,7 @@ fn admin_validator_policy_rotation_via_standard_eip1559_tx() {
     let (height, checkpoint) = deterministic::Runner::new(config)
         .start_and_recover(|context| validator_rotation(context, None));
 
-    // The joining validator has never seen the block ending epoch zero.
+    // The joiner has no local blocks from the preceding three epochs.
     deterministic::Runner::from(checkpoint)
         .start(|context| validator_rotation(context, Some(height)));
 }
@@ -851,8 +895,8 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
     let (admin_key, admin) = signing_key_from_seed(0x44);
     let policy = AdminValidatorPolicy::new(admin, genesis.clone());
 
-    // The next handshake key waits for epoch one. A finalized endpoint
-    // change in the same block must reach the still-active old key.
+    // The new key takes effect in epoch three. The endpoint changes in
+    // epoch two, including for the old key in each retained set.
     let rotated = ed25519::PrivateKey::from_seed(99).public_key();
     entries[0].1.ingress = "[2001:db8::1]:5100".parse().unwrap();
     entries[0].1.egress = [192, 0, 2, 7].into();
@@ -922,18 +966,14 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
     let quota = Quota::per_second(NZU32!(10_000));
     let mut nodes: Vec<NodeHandle<deterministic::Context, Sequential>> = Vec::new();
     let mut events = Vec::new();
+    let mut managers = Vec::new();
     let mut outputs = Vec::new();
     let mut handles = Vec::new();
     for (idx, preset) in presets.into_iter().enumerate() {
-        // Delay the newcomer until the previous boundary is behind the sync floor.
-        if idx == 4 && restart.is_none() {
-            while nodes.iter().any(|n| n.finalized_height() < EPOCH + 2) {
-                context.sleep(Duration::from_millis(10)).await;
-            }
-        }
         let ctrl = oracle.control(preset.name());
         ctrl.reset_peer_sets();
         let manager = ctrl.socket_manager();
+        managers.push(manager.clone());
         let mut lookup = lookup_peers(manager.clone(), SimulatedEntry);
         let history = Arc::new(Mutex::new(Vec::new()));
         events.push(history.clone());
@@ -971,13 +1011,42 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
         let mut builder =
             EvmNode::builder(config, preset, policy.clone(), Sequential).with_sink(sink);
         if idx == 4 && restart.is_none() {
-            // Trusted keys match. The synced registry refreshes this stale address.
-            let mut bootstrap = entries.clone();
-            bootstrap[0].1.ingress.set_port(4099);
-            builder = builder.with_bootstrap(Bootstrap {
-                epoch: Epoch::new(1),
-                validators: Map::try_from(bootstrap).unwrap(),
-            });
+            // The admin is untouched until epoch two. Admission needs only its funded account.
+            while nodes.iter().any(|n| n.finalized_height() < 2 * EPOCH + 2) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            for node in &nodes {
+                for tx in &txs {
+                    node.mempool()
+                        .submit_raw_tx_with_db(tx.clone(), &admission, 0)
+                        .unwrap();
+                }
+            }
+
+            // Take a checkpoint at epoch three, then join one epoch later.
+            // Supply stale addresses to distinguish restored state from trusted input.
+            while nodes.iter().any(|n| n.finalized_height() < 3 * EPOCH + 2) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            let snapshot = nodes[0].state().storage_snapshot().unwrap();
+            let mut checkpoint = Bootstrap::from_snapshot(Epoch::new(3), &policy, &snapshot)
+                .await
+                .unwrap();
+            for peers in checkpoint
+                .previous
+                .iter_mut()
+                .chain([&mut checkpoint.validators])
+            {
+                for (_, peer) in peers.iter_pairs_mut() {
+                    peer.ingress.set_port(4099);
+                }
+            }
+            while nodes.iter().any(|n| n.finalized_height() < 4 * EPOCH + 2) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            builder = builder
+                .with_bootstrap(checkpoint)
+                .with_trusted_committee(Epoch::new(4), active.keys().clone());
         }
         let (node, handle) = builder
             .start(
@@ -988,20 +1057,17 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
             )
             .await
             .unwrap();
-        if idx < 4 && restart.is_none() {
-            for tx in &txs {
-                node.mempool()
-                    .submit_raw_tx_with_db(tx.clone(), &admission, 0)
-                    .unwrap();
-            }
-        }
         nodes.push(node);
         outputs.push(output);
         handles.push(handle);
     }
 
     // Require a common finalized block actually proposed by the joining node.
-    let threshold = restart.unwrap_or(EPOCH + 2);
+    let threshold = if restart.is_some() {
+        5 * EPOCH
+    } else {
+        4 * EPOCH + 2
+    };
     let mut proposed = BTreeMap::new();
     let mut edited = false;
     let height = 'wait: loop {
@@ -1017,7 +1083,10 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
                     edited = true;
                 }
                 if i == 4 && restart.is_none() {
-                    assert!(block.number() >= EPOCH, "joining node replayed genesis");
+                    assert!(
+                        block.number() >= 4 * EPOCH,
+                        "joining node replayed old epochs"
+                    );
                 }
                 if block.number() > threshold && block.leader.as_ref() == names[4].as_ref() {
                     let voters = proposed
@@ -1032,33 +1101,61 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
         }
     };
 
-    // Check the exact name, address and key combinations observed at each step.
+    // Check the order of registration and the address refresh of every overlapping set.
+    let current = if restart.is_some() { 5 } else { 4 };
+    assert_eq!((height + 1) / EPOCH, current);
     if restart.is_none() {
         assert!(edited);
         for changes in &events[..4] {
             let changes = changes.lock();
-            assert_eq!(changes[0], (0, genesis.clone()));
-            assert!(changes.contains(&(0, updated.clone())));
-            assert!(
-                changes
-                    .iter()
-                    .filter(|(epoch, _)| *epoch == 0)
-                    .all(|(_, list)| list == &genesis || list == &updated)
-            );
-            assert!(changes.contains(&(1, active.clone())));
+            for epoch in 0..=2 {
+                assert!(changes.contains(&(epoch, genesis.clone())));
+                assert!(changes.contains(&(epoch, updated.clone())));
+            }
+            assert!(changes.contains(&(3, active.clone())));
         }
         let updates = events[4].lock();
-        assert_eq!(updates[0].0, 1);
-        assert_ne!(updates[0].1, active);
-        assert_eq!(updates[1], (1, active.clone()));
-    }
-    for (node, updates) in nodes.iter().zip(&events) {
-        assert_eq!(updates.lock().last().unwrap().1, active);
-        let snapshot = node.state().storage_snapshot().unwrap();
+        for (i, (epoch, peers)) in updates[..4].iter().enumerate() {
+            assert_eq!(*epoch, i as u64);
+            assert!(
+                peers
+                    .values()
+                    .iter()
+                    .all(|peer| peer.ingress.port() == 4099)
+            );
+        }
         assert_eq!(
-            policy.validators(height / EPOCH, &snapshot).await.unwrap(),
-            active
+            updates[4..8].iter().map(|(e, _)| *e).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
         );
+    } else {
+        for changes in &events {
+            let changes = changes.lock();
+            assert_eq!(
+                changes[..4].iter().map(|(e, _)| *e).collect::<Vec<_>>(),
+                [1, 2, 3, 4]
+            );
+        }
+    }
+
+    // Query each P2P manager independently. A callback alone cannot prove
+    // the manager accepted the set or evicted its oldest entry.
+    for ((node, updates), manager) in nodes.iter().zip(&events).zip(&mut managers) {
+        let snapshot = node.state().storage_snapshot().unwrap();
+        for epoch in 0..=current + 1 {
+            let tracked = manager.peer_set(epoch).await;
+            if !(current - 3..=current).contains(&epoch) {
+                assert!(tracked.is_none(), "unexpected retained epoch {epoch}");
+                continue;
+            }
+            let expected = if epoch < 3 { &updated } else { &active };
+            assert_eq!(&tracked.unwrap().primary, expected.keys());
+            let resolved = policy.validators(epoch, &snapshot).await.unwrap();
+            assert_eq!(&resolved, expected);
+            let updates = updates.lock();
+            let (_, last) = updates.iter().rev().find(|(e, _)| *e == epoch).unwrap();
+            assert_eq!(last, expected);
+        }
     }
     height
 }

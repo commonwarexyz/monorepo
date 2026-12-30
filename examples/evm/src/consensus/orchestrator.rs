@@ -7,7 +7,7 @@
 
 use crate::{
     consensus::{EvmApplication, PeerUpdates, SchemeBuilder, application::ValidatorUpdate},
-    node::{BuiltEvmNode, EvmConfig, NodeHandle, StateReader},
+    node::{Bootstrap, BuiltEvmNode, EvmConfig, NodeHandle, StateReader},
     state::{EvmDatabases, QmdbStateSnapshot},
     types::{
         AccountKey, AccountRecord, BlockLimits, EvmBlock, EvmError, StorageSlotValue,
@@ -457,7 +457,7 @@ where
     // Peer refreshes and epoch transitions share one ordered stream.
     let genesis_state = application.genesis.clone();
     let (updates, mut next_update) = mpsc::channel::<ValidatorUpdate<SB::Name, Staking::Peer>>(1);
-    application.set_validator_updates(updates);
+    let startup = application.set_validator_updates(updates);
     let mut on_peers = network.on_peers;
 
     let genesis_commitment = V::commitment(&genesis);
@@ -552,9 +552,7 @@ where
                 "bootstrap does not cover the persisted sync floor".into(),
             ));
         }
-        if let Some(track) = &mut on_peers {
-            track(trusted.epoch, &trusted.validators)?;
-        }
+        trusted.install(&mut on_peers)?;
         minimum_epoch = trusted.epoch;
     }
 
@@ -578,6 +576,7 @@ where
         plan = plan.set_floor(finalization).await;
     }
     let sync_proof = plan.floor().cloned();
+    let completed = plan.completed().unwrap_or_else(Height::zero);
 
     let epoch_len = NonZeroU64::new(config.blocks_per_epoch).unwrap_or(NZU64!(u64::MAX));
     let epocher = FixedEpocher::new(epoch_len);
@@ -726,41 +725,59 @@ where
                     readers = &mut databases => break readers,
                     update = next_update.recv() => {
                         let Some(update) = update else { return };
-                        if provider.verifier(update.epoch).is_none() {
-                            let scheme = scheme_builder.build(update.epoch, update.validators.into_keys())
+                        let epoch = update.peers.epoch;
+                        if provider.verifier(epoch).is_none() {
+                            let scheme = scheme_builder.build(epoch, update.peers.validators.into_keys())
                                 .expect("missing voting keys during sync handoff");
-                            provider.register(update.epoch, scheme);
+                            provider.register(epoch, scheme);
                         }
                         let _ = update.ack.send(());
                     },
                 }
             };
 
-            // The floor block may be present even if its predecessor was
-            // never stored here. A synced database already includes that block.
+            // Recovery takes the later of sync completion and Marshal's anchor.
+            // Finalized suffix blocks can already have advanced the database.
             let Some(progress) = marshal_mailbox.wait_for_floor().await else { return };
-            let height = progress.processed().map_or(Height::zero(), |p| p.anchor())
+            let guard = startup.lock_owned().await;
+            let height = progress.processed().map_or(completed, |p| p.anchor().max(completed))
                 .max(Height::new(applied.get()));
             let mut current_epoch = epocher.containing(height.next()).expect("fixed epoch").epoch();
-            let mut peers = if height == Height::zero() {
-                genesis_state.validators.clone()
+            let recovered = if height == Height::zero() {
+                Bootstrap {
+                    epoch: current_epoch,
+                    validators: genesis_state.validators.clone(),
+                    previous: Vec::new(),
+                }
             } else {
                 let snapshot = QmdbStateSnapshot::new(readers.1.clone());
-                match staking_for_driver.validators(current_epoch.get(), &snapshot).await {
+                match Bootstrap::from_snapshot(current_epoch, &staking_for_driver, &snapshot).await {
                     Ok(peers) => peers,
                     Err(PolicyError::Closed) => return,
                     Err(err) => panic!("failed to resolve validators at height {height}: {err}"),
                 }
             };
+            drop(guard);
+
+            // Lookup already tracks the checkpoint. Every overlapping ID
+            // must still bind the same names and handshake keys.
             if let Some(trusted) = anchor.as_ref() {
                 assert!(current_epoch >= trusted.epoch, "recovered below the trusted epoch");
-                if current_epoch == trusted.epoch {
-                    staking_for_driver.validate_bootstrap(&trusted.validators, Some(&peers))
-                        .expect("trusted committee disagrees with the synced registry");
+                for (epoch, peers) in recovered.sets() {
+                    if let Some((_, known)) = trusted.sets().find(|(e, _)| *e == epoch) {
+                        staking_for_driver.validate_bootstrap(known, Some(peers))
+                            .expect("trusted committee disagrees with the synced registry");
+                    }
                 }
             }
-            assert!(F::supports(peers.len()), "invalid recovered committee size");
-            let mut current_scheme = scheme_builder.build(current_epoch, peers.keys().clone())
+
+            // Restore old handshake credentials before the active voting scheme.
+            if let Err(error) = recovered.install(&mut on_peers) {
+                tracing::error!(%current_epoch, %error, "failed to install validator peers");
+                return;
+            }
+            assert!(F::supports(recovered.validators.len()), "invalid recovered committee size");
+            let mut current_scheme = scheme_builder.build(current_epoch, recovered.validators.into_keys())
                 .expect("missing voting keys for the recovered committee");
             provider.register(current_epoch, current_scheme.clone());
             applied.advance(height.get());
@@ -825,14 +842,6 @@ where
             let mut active_engine: Option<Handle<()>> = None;
 
             loop {
-                // Register the host's credentials before Simplex starts sending.
-                if let Some(track) = &mut on_peers
-                    && let Err(error) = track(current_epoch, &peers)
-                {
-                    tracing::error!(%current_epoch, %error, "failed to install validator peers");
-                    return;
-                }
-
                 let epoch_id = current_epoch.get();
                 let votes_sub = votes_handle
                     .register(epoch_id)
@@ -895,16 +904,16 @@ where
                         _ = engine_ref => return,
                         msg = next_update.recv() => {
                             let Some(update) = msg else { return; };
-                            if update.epoch > current_epoch {
-                                assert_eq!(update.epoch, current_epoch.next(), "skipped validator epoch");
-                                break update;
-                            }
-                            if update.epoch == current_epoch
-                                && let Some(track) = &mut on_peers
-                                && let Err(error) = track(current_epoch, &update.validators)
-                            {
-                                tracing::error!(%current_epoch, %error, "failed to refresh peer addresses");
-                                return;
+                            let epoch = update.peers.epoch;
+                            if epoch >= current_epoch {
+                                if let Err(error) = update.peers.install(&mut on_peers) {
+                                    tracing::error!(%epoch, %error, "failed to update validator peers");
+                                    return;
+                                }
+                                if epoch > current_epoch {
+                                    assert_eq!(epoch, current_epoch.next(), "skipped validator epoch");
+                                    break update;
+                                }
                             }
                             let _ = update.ack.send(());
                         },
@@ -933,11 +942,11 @@ where
                     return;
                 };
                 let next_epoch = current_epoch.next();
-                if !F::supports(transition.validators.len()) {
+                if !F::supports(transition.peers.validators.len()) {
                     tracing::error!(%next_epoch, "unsupported committee size for block delivery");
                     return;
                 }
-                let next_scheme = match scheme_builder.build(next_epoch, transition.validators.keys().clone()) {
+                let next_scheme = match scheme_builder.build(next_epoch, transition.peers.validators.into_keys()) {
                     Ok(scheme) => scheme,
                     Err(error) => {
                         tracing::error!(%next_epoch, %error, "no voting scheme for next committee");
@@ -947,7 +956,6 @@ where
                 provider.register(next_epoch, next_scheme.clone());
                 let _ = transition.ack.send(());
 
-                peers = transition.validators;
                 current_epoch = next_epoch;
                 current_scheme = next_scheme;
                 current_floor = Floor::Genesis(V::commitment(&boundary));

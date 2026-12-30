@@ -1,10 +1,10 @@
 //! Admin calls edit the pending membership and the stable address table.
 
 use super::{
-    CURRENT_IDS_BASE, CwEvmTypes, IValidatorManager as Manager, MAX_KEY_BYTES, MAX_VALIDATORS,
-    Member, PREV_IDS_BASE, SLOT_ADMIN, SLOT_COUNT, SLOT_MIN_COUNT, SLOT_MODIFIED_EPOCH_TAG,
-    SLOT_PREV_COUNT, SLOT_REGISTRY_COUNT, VALIDATOR_PRECOMPILE_ADDRESS, decode_key_words,
-    encode_key_words, endpoint_slots, key_id_lookup_slot, member_id_slot, registry_key_word_slot,
+    CURRENT_IDS_BASE, CwEvmTypes, History, IValidatorManager as Manager, MAX_KEY_BYTES,
+    MAX_VALIDATORS, Member, SLOT_ADMIN, SLOT_COUNT, SLOT_MIN_COUNT, SLOT_REGISTRY_COUNT,
+    VALIDATOR_PRECOMPILE_ADDRESS, decode_key_words, encode_key_words, endpoint_slots,
+    key_id_lookup_slot, member_id_slot, registry_key_word_slot,
 };
 use alloy_primitives::{Address, Bytes, U256};
 use alloy_sol_types::SolCall;
@@ -146,15 +146,19 @@ fn snapshot_before_epoch_mutation(
     gas: &mut GasTracker,
     members: &[Member],
 ) -> Result<(), PrecompileError> {
-    let epoch_tag = U256::from(evm.block().ext) + U256::ONE;
-    let last_tag = read_slot(evm, gas, SLOT_MODIFIED_EPOCH_TAG)?;
-    if last_tag == epoch_tag {
+    // A zero tag denotes a bucket untouched since genesis.
+    let epoch = evm.block().ext;
+    let history = History::for_epoch(epoch);
+    let tag = U256::from(epoch) + U256::ONE;
+    if read_slot(evm, gas, history.tag)? == tag {
         return Ok(());
     }
-    let prev_count = read_count(evm, gas, SLOT_PREV_COUNT)?;
-    write_member_ids(evm, gas, PREV_IDS_BASE, prev_count, members)?;
-    write_slot(evm, gas, SLOT_PREV_COUNT, U256::from(members.len()))?;
-    write_slot(evm, gas, SLOT_MODIFIED_EPOCH_TAG, epoch_tag)?;
+
+    // Keep the active IDs intact through every subsequent edit in this epoch.
+    let old_count = read_count(evm, gas, history.count)?;
+    write_member_ids(evm, gas, history.ids, old_count, members)?;
+    write_slot(evm, gas, history.count, U256::from(members.len()))?;
+    write_slot(evm, gas, history.tag, tag)?;
     Ok(())
 }
 

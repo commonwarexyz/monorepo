@@ -17,7 +17,7 @@ use commonware_evm::{
     ValidatorNetwork, WotsCPreset, channels,
     consensus::wots::{self, Identity, IdentityKey},
     lookup_peers, max_p2p_message_size,
-    rules::{AdminValidatorPolicy, ValidatorPeer, aa::wots::LANES},
+    rules::{AdminValidatorPolicy, PEER_HISTORY, ValidatorPeer, aa::wots::LANES},
     state::PreloadedDb,
     types::P2P_NAMESPACE,
 };
@@ -191,6 +191,7 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
             .expect("valid network budget"),
         NZUsize!(1024),
     );
+    config.tracked_peer_sets = NZUsize!(PEER_HISTORY);
     config.dial_frequency = NZDuration!(Duration::from_millis(100));
     config.peer_connection_cooldown = Duration::from_secs(8);
     let (mut network, oracle) = lookup::Network::new(ctx.child("peers"), config);

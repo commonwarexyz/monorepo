@@ -21,6 +21,9 @@ mod manager;
 /// Maximum number of registered validators per epoch.
 pub const MAX_VALIDATORS: usize = 256;
 
+/// Number of consecutive peer sets retained by the validator network.
+pub const PEER_HISTORY: usize = 4;
+
 /// Committees of at least this size at genesis use erasure coding.
 pub const MIN_CODED_VALIDATORS: usize = 4;
 
@@ -30,20 +33,35 @@ const MAX_KEY_BYTES: usize = ((VALIDATOR_KEY_WORDS - 1) * 32) as usize;
 
 const SLOT_ADMIN: U256 = U256::from_limbs([0, 0, 0, 0]);
 const SLOT_COUNT: U256 = U256::from_limbs([1, 0, 0, 0]);
-const SLOT_MODIFIED_EPOCH_TAG: U256 = U256::from_limbs([2, 0, 0, 0]);
-const SLOT_PREV_COUNT: U256 = U256::from_limbs([3, 0, 0, 0]);
 const SLOT_REGISTRY_COUNT: U256 = U256::from_limbs([4, 0, 0, 0]);
 const SLOT_MIN_COUNT: U256 = U256::from_limbs([5, 0, 0, 0]);
 
-// The first membership or key edit in an epoch saves the active IDs.
-// Both lists share each stable name's latest address.
-//
-//     prev[i] ----> (name ID, old key ID) --+--> immutable key bytes
-//     live[i] ----> (name ID, new key ID) --+
-//                         |
-//                         +--> ingress, port, egress
 const CURRENT_IDS_BASE: u64 = 0x1000;
-const PREV_IDS_BASE: u64 = 0x2000;
+
+// The first edit in epoch e saves the IDs active in e. The next edit
+// in that bucket is at least PEER_HISTORY epochs later.
+//
+//   bucket e % PEER_HISTORY     [e + 1 | count | (name ID, key ID) ...]
+//   current                     [(name ID, key ID) ...]
+//                                      |       |
+//                               live address   immutable key
+struct History {
+    tag: U256,
+    count: U256,
+    ids: u64,
+}
+
+impl History {
+    const fn for_epoch(epoch: u64) -> Self {
+        let index = epoch % PEER_HISTORY as u64;
+        let base = 0x2000 + index * (MAX_VALIDATORS as u64 + 2);
+        Self {
+            tag: member_id_slot(base, 0),
+            count: member_id_slot(base, 1),
+            ids: base + 2,
+        }
+    }
+}
 
 sol! {
     /// Administer the upcoming committee and the live addresses of its peers.
@@ -264,7 +282,7 @@ pub trait StateSnapshot: Send + Sync {
     ) -> impl Future<Output = Result<U256, PolicyError>> + Send;
 }
 
-/// Resolves a committee from a snapshot of the current or just-completed epoch.
+/// Resolves validator names and peer credentials from finalized state.
 pub trait StakingPolicy<P: Array>: Clone + Send + Sync + 'static {
     /// Per-name material handed to the host's peer manager.
     type Peer: Clone + Send + Sync + 'static;
@@ -281,7 +299,8 @@ pub trait StakingPolicy<P: Array>: Clone + Send + Sync + 'static {
     }
 
     /// Resolve the names and credentials that may participate in `epoch`.
-    /// At epoch zero the snapshot contains the full genesis allocation.
+    /// Startup reads the latest [`PEER_HISTORY`] epochs from the same snapshot.
+    /// A new chain resolves epoch zero from the genesis allocation.
     fn validators<R: StateSnapshot>(
         &self,
         epoch: u64,
@@ -520,20 +539,26 @@ impl<P: Array, K: Array> StakingPolicy<P> for AdminValidatorPolicy<P, K> {
         epoch: u64,
         state: &R,
     ) -> Result<Map<P, Self::Peer>, PolicyError> {
-        // Resolve the saved IDs only when an edit is pending for the next epoch.
+        // The first edit at or after the requested epoch saved its roster.
+        // A newer tag in the same bucket means that history was overwritten.
         let read = |slot| state.storage(VALIDATOR_PRECOMPILE_ADDRESS, slot);
-        let tag = read(SLOT_MODIFIED_EPOCH_TAG).await?;
-        let requested = U256::from(epoch) + U256::ONE;
-        if tag > requested {
-            return Err(PolicyError::InvalidCommittee(
-                "epoch predates the registry snapshot".into(),
-            ));
+        let mut base = CURRENT_IDS_BASE;
+        let mut count_slot = SLOT_COUNT;
+        for e in epoch..=epoch.saturating_add(PEER_HISTORY as u64 - 1) {
+            let history = History::for_epoch(e);
+            let tag = read(history.tag).await?;
+            let expected = U256::from(e) + U256::ONE;
+            if tag > expected {
+                return Err(PolicyError::InvalidCommittee(
+                    "epoch predates the registry history".into(),
+                ));
+            }
+            if tag == expected {
+                base = history.ids;
+                count_slot = history.count;
+                break;
+            }
         }
-        let (base, count_slot) = if tag == requested {
-            (PREV_IDS_BASE, SLOT_PREV_COUNT)
-        } else {
-            (CURRENT_IDS_BASE, SLOT_COUNT)
-        };
         let count = read(count_slot).await?;
         if count.is_zero() || count > U256::from(MAX_VALIDATORS) {
             return Err(PolicyError::InvalidCommittee(format!(

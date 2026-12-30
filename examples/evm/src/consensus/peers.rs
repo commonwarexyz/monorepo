@@ -9,7 +9,8 @@ use commonware_utils::{Array, ordered::Map};
 use std::net::SocketAddr;
 
 /// Install an epoch's credentials or refresh its addresses after finalization.
-/// A repeated epoch keeps every name and key fixed.
+/// New sets arrive oldest first. A refresh can revisit any retained set
+/// and keeps every name and handshake key fixed.
 pub type PeerUpdates<N, P> = Box<dyn FnMut(Epoch, &Map<N, P>) -> Result<(), EvmError> + Send>;
 
 fn address<K>(peer: &ValidatorPeer<K>) -> Address {
@@ -35,19 +36,18 @@ where
     Box::new(move |epoch, peers| {
         // Overwrite changes both dialing and inbound IP filtering. The
         // immutable handshake suite only changes on a new set index.
-        let feedback = if tracked == Some(epoch) {
-            manager.overwrite(peers.map_values(|_, peer| address(peer)))
-        } else {
-            if tracked.is_some_and(|previous| epoch < previous) {
-                return Err(EvmError::Config("peer epoch went backwards".into()));
+        if tracked.is_some_and(|latest| epoch <= latest) {
+            let addresses = peers.map_values(|_, peer| address(peer));
+            if !manager.overwrite(addresses).accepted() {
+                return Err(EvmError::Closed);
             }
+        } else {
             let keyed = peers.map_values(|_, peer| (address(peer), peer.network_key.clone()));
-            manager.track(epoch.get(), entry.peers(keyed))
-        };
-        if !feedback.accepted() {
-            return Err(EvmError::Closed);
+            if !manager.track(epoch.get(), entry.peers(keyed)).accepted() {
+                return Err(EvmError::Closed);
+            }
+            tracked = Some(epoch);
         }
-        tracked = Some(epoch);
         Ok(())
     })
 }

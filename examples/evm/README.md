@@ -106,45 +106,62 @@ addValidator(B, ...)          B absent                    B joins
 removeValidator(C)            C still votes               C leaves
 ```
 
-The pending roster includes edits in the last block of an epoch. The first
-membership or key edit saves the active name and key IDs. Both lists read
-addresses by stable name. `getValidators()` returns the pending names and
-`getPeer(name)` returns a pending network key and the live endpoint. Encode
+The last block's edits count toward the next committee. The first membership
+or key edit in an epoch saves the active name and key IDs in authenticated
+storage. Unchanged epochs share the same roster. All retained keys for one
+name use its latest finalized address. `getValidators()` returns the pending
+names and `getPeer(name)` returns the pending key and live endpoint. Encode
 IPv4 as IPv4-mapped IPv6 in the two `bytes16` fields. For `setValidators`,
 concatenate the fixed-width names and keys in endpoint order.
 
+Configure lookup to keep `PEER_HISTORY` sets (four). A restart restores the
+current epoch and up to three preceding epochs in order before Simplex starts.
+Only the current set votes. A rotation pending for the next epoch occupies
+no peer set.
+
+```text
+                      tracked epochs      voting epoch
+epoch 7               4  5  6  7               7
+restart in epoch 7    4  5  6  7               7
+enter epoch 8            5  6  7  8            8
+```
+
 Use `lookup_peers(manager, entry)` for a named handshake suite. It calls
-`AddressableManager::track` with the epoch and its keys, then `overwrite`
-for address changes in the same epoch. Allocate peer and message capacity
-for the largest supported committee, including an extra peer slot if the
-local node can be an observer. Install the private handshake key locally
-before its epoch starts. Hosts may supply their own `on_peers` callback or
-manage the network externally. `StaticCommitteePolicy` takes a fixed set of
+`AddressableManager::track` once per epoch and `overwrite` to update addresses
+across retained sets. Allocate peer and message capacity for the largest
+supported committee, including an extra peer slot if the local node can be
+an observer. Install the private handshake key locally before its epoch
+starts. Hosts may supply their own `on_peers` callback or manage the
+network externally. `StaticCommitteePolicy` takes a fixed set of
 names for externally managed networks. For a switch of signature algorithms,
 see [`examples/upgrade`](../upgrade).
 
 ### Joining a running chain
 
 A fresh store starts at genesis unless the builder receives a trusted
-checkpoint. Supply the same chain configuration and genesis allocation,
-and a recent committee with its peer addresses and handshake keys.
+checkpoint. Supply the same chain configuration and genesis allocation.
+For an epoch 7 checkpoint, take sets 4 through 7 from the same finalized
+state. Lookup accepts only increasing set IDs, so the node installs all
+four in order before probing epoch 7.
 
 ```rust,ignore
-let joining = builder.with_bootstrap(Bootstrap {
-    epoch: Epoch::new(7),
-    validators: trusted_peers,
-});
+let checkpoint = Bootstrap::from_snapshot(Epoch::new(7), &policy, &snapshot).await?;
+let joining = builder.with_bootstrap(checkpoint);
 ```
 
-The node installs the peers before probing. It asks that committee for a
-recent finalization, verifies replies under their signing epochs and takes
+Use a fixed view for `snapshot`. A live `StateReader` follows new blocks
+and can span a registry update across calls.
+
+The node asks the checkpoint's newest committee for a recent finalization.
+It verifies replies under their signing epochs and takes
 the highest verified reply from `f + 1` distinct members. For four validators,
 two must reply. If the tip is already in a later epoch, provide its trusted
 voting names with `with_trusted_committee` and its voting keys to the scheme
 builder. A node cannot authenticate an unknown later committee from a peer's
 claim alone. Keep the checkpoint available until state sync completes.
 
-After sync, the registry supplies the active names, keys and latest addresses.
+After sync, the node verifies every overlapping set's names and handshake
+keys against the registry, refreshes addresses and installs any newer sets.
 An interior finalization can start Simplex without the previous epoch's last
 block. At a boundary the next epoch starts from the finalized block commitment.
 A completed store recovers locally on restart.

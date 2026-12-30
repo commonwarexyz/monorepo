@@ -22,7 +22,7 @@ use commonware_evm::{
     types::P2P_NAMESPACE,
 };
 use commonware_p2p::{
-    Manager as _, Receiver as _, Recipients, Sender as _,
+    Manager as _, Provider as _, Receiver as _, Recipients, Sender as _,
     authenticated::lookup,
     simulated::{Config as SimNetConfig, Link, Network},
 };
@@ -324,7 +324,7 @@ fn coded_wots_votes_renew_behind_stable_names() {
 }
 
 #[test]
-fn lookup_reconnects_on_a_finalized_address_change_with_the_same_epoch_key() {
+fn lookup_refreshes_retained_addresses_and_retires_the_old_handshake_key() {
     deterministic::Runner::timed(Duration::from_secs(30)).start(|context| async move {
         // Names, SLH-DSA handshake keys and listening sockets are independent.
         let names = [11, 12].map(|seed| ed25519::PrivateKey::from_seed(seed).public_key());
@@ -343,8 +343,19 @@ fn lookup_reconnects_on_a_finalized_address_change_with_the_same_epoch_key() {
             peer
         });
 
-        // Neither peer can dial the other at the supplied bootstrap addresses.
-        let epoch = Epoch::new(7);
+        // Only epoch four still names the lagging validator's handshake key.
+        let replacement = wots::IdentityKey::decode(Copying(&[33; 48]))
+            .unwrap()
+            .public_key();
+        let rotate = |name: &ed25519::PublicKey, peer: &ValidatorPeer<wots::Identity>| {
+            let mut peer = peer.clone();
+            if *name == names[1] {
+                peer.network_key = replacement.clone();
+            }
+            peer
+        };
+        let rotated = stale.map_values(rotate);
+        let epoch = Epoch::new(4);
         let mut nodes = signers.into_iter().enumerate().map(|(i, key)| {
             let bound = Duration::from_secs(30);
             let (handshake, entry) =
@@ -359,14 +370,19 @@ fn lookup_reconnects_on_a_finalized_address_change_with_the_same_epoch_key() {
             );
             let (mut network, manager) =
                 lookup::Network::new(context.child("lookup").with_attribute("index", i), network);
-            let mut update = lookup_peers(manager, entry);
+            let mut update = lookup_peers(manager.clone(), entry);
             update(epoch, &stale).unwrap();
+            if i == 0 {
+                for e in 5..=7 {
+                    update(Epoch::new(e), &rotated).unwrap();
+                }
+            }
             let (tx, rx) = network.register(0, Quota::per_second(NZU32!(100)));
             network.start();
-            (tx, rx, update)
+            (tx, rx, update, manager)
         });
-        let (mut sender, _rx, mut first) = nodes.next().unwrap();
-        let (_tx, mut receiver, mut second) = nodes.next().unwrap();
+        let (mut sender, mut replies, mut first, mut manager) = nodes.next().unwrap();
+        let (mut reply, mut receiver, mut second, _) = nodes.next().unwrap();
         context.sleep(Duration::from_secs(2)).await;
         assert!(sender.send(Recipients::All, b"stale", false).is_empty());
 
@@ -382,5 +398,19 @@ fn lookup_reconnects_on_a_finalized_address_change_with_the_same_epoch_key() {
         let (from, message) = receiver.recv().await.unwrap();
         assert_eq!(from, names[0]);
         assert_eq!(message.as_ref(), b"updated");
+        assert!(!reply.send(Recipients::All, b"ack", false).is_empty());
+        let (from, message) = replies.recv().await.unwrap();
+        assert_eq!(from, names[1]);
+        assert_eq!(message.as_ref(), b"ack");
+
+        // Keep the names and corrected addresses. Losing the last set with
+        // the old key must close the connection authenticated under it.
+        first(Epoch::new(8), &peers.map_values(rotate)).unwrap();
+        assert!(manager.peer_set(4).await.is_none());
+        for e in 5..=8 {
+            assert_eq!(&manager.peer_set(e).await.unwrap().primary, peers.keys());
+        }
+        context.sleep(Duration::from_secs(2)).await;
+        assert!(sender.send(Recipients::All, b"expired", false).is_empty());
     });
 }

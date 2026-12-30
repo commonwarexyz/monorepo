@@ -50,7 +50,7 @@ use commonware_evm::{
         compute_merkle_root,
         tx::TX_AA_NATIVE_TYPE,
     },
-    state::{EvmDatabases, EvmUnmerkleized, PreloadedDb, build_genesis_alloc},
+    state::{EvmDatabases, EvmUnmerkleized, GenesisSnapshot, PreloadedDb, build_genesis_alloc},
     types::{AccountRecord, CodeBytes, block::Whole},
 };
 use commonware_glue::stateful::{
@@ -1311,6 +1311,100 @@ fn astra_admin_validator_50_fndsa_rotation_65_disjoint_and_u256_max_get_validato
         !out.receipts[1].status,
         "getValidator(U256::MAX) must revert cleanly instead of panicking"
     );
+}
+
+#[test]
+fn validator_history_preserves_active_keys_through_sparse_and_pending_edits() {
+    deterministic::Runner::default().start(|_| async move {
+        // Begin with one name and a distinct handshake key.
+        let (key, admin) = secp_key(47);
+        let public = |seed| ed25519::PrivateKey::from_seed(seed).public_key();
+        let name = public(1);
+        let mut peer = ValidatorPeer::symmetric(public(10), ([127, 0, 0, 1], 4001).into());
+        let genesis = Map::try_from([(name.clone(), peer.clone())]).unwrap();
+        let policy = AdminValidatorPolicy::new(admin, genesis);
+        let mut alloc = build_genesis_alloc(
+            &base_alloc(),
+            &policy.system_accounts(),
+            &policy.genesis_storage().unwrap(),
+        );
+        fund(&mut alloc, admin);
+        let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+
+        // Each edit is a block. Only the last key written in an epoch becomes active.
+        let mut expected = BTreeMap::from([(0, public(10))]);
+        for (nonce, (epoch, seed)) in [
+            (0u64, 11),
+            (1, 12),
+            (2, 13),
+            (3, 14),
+            (4, 15),
+            (4, 16),
+            (8, 17),
+            (10, 18),
+            (10, 19),
+            (11, 20),
+            (12, 21),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Submit the edit through the registry and apply its actual storage writes.
+            let call = IValidatorManager::setNetworkKeyCall {
+                name: Bytes::copy_from_slice(name.as_ref()),
+                networkKey: Bytes::copy_from_slice(public(seed).as_ref()),
+            };
+            let nonce = nonce as u64;
+            let tx = eip1559(
+                &key,
+                nonce,
+                VALIDATOR_PRECOMPILE_ADDRESS,
+                1_000_000,
+                call.abi_encode().into(),
+            );
+            let block = execute_proposer_with_bal(
+                DEFAULT_CHAIN_ID,
+                &policy,
+                FeePolicy::BurnAll,
+                &db,
+                nonce + 1,
+                B256::repeat_byte(1),
+                1_700_000_001 + nonce,
+                DEFAULT_BLOCK_GAS_LIMIT,
+                DEFAULT_BASE_FEE,
+                BENEFICIARY,
+                epoch,
+                &[(tx, admin)],
+                false,
+                decode_cw_tx,
+            )
+            .unwrap();
+            assert!(block.receipts[0].status);
+            db.apply_diff(&block.diff);
+            for write in block.diff.storage {
+                alloc
+                    .get_mut(&write.address)
+                    .unwrap()
+                    .storage
+                    .insert(write.slot, write.value);
+            }
+
+            // The pending roster coexists with the four most recent active rosters.
+            expected.insert(epoch + 1, public(seed));
+            let snapshot = GenesisSnapshot(&alloc);
+            for requested in epoch.saturating_sub(3)..=epoch + 1 {
+                peer.network_key = expected.range(..=requested).next_back().unwrap().1.clone();
+                let roster = policy.validators(requested, &snapshot).await.unwrap();
+                assert_eq!(
+                    roster,
+                    Map::try_from([(name.clone(), peer.clone())]).unwrap()
+                );
+            }
+            if epoch == 4 {
+                assert!(policy.validators(0, &snapshot).await.is_err());
+            }
+        }
+    });
 }
 
 #[test]
