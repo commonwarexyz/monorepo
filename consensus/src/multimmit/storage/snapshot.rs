@@ -15,7 +15,7 @@ use crate::{
 };
 use commonware_cryptography::Digest;
 use commonware_storage::{
-    Context as StorageContext,
+    Context as StorageContext, Error as StorageError,
     metadata::{Config as MetadataConfig, Error as MetadataError, Metadata},
 };
 use commonware_utils::sequence::U64;
@@ -37,6 +37,12 @@ pub enum SnapshotError {
     /// The stored snapshot belongs to another epoch.
     #[error("checkpoint belongs to epoch {actual}, expected {expected}")]
     EpochMismatch { expected: Epoch, actual: Epoch },
+}
+
+impl StorageError for SnapshotError {
+    fn is_closed_or_aborted(&self) -> bool {
+        matches!(self, Self::Storage(error) if error.is_closed_or_aborted())
+    }
 }
 
 impl<E, S, D> SnapshotStore<E, S, D>

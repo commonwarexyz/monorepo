@@ -38,7 +38,7 @@ use crate::{
 use commonware_cryptography::{Digest, Hasher};
 use commonware_parallel::{Sequential, Strategy};
 use commonware_runtime::{buffer::paged::CacheRef, telemetry::traces::TracedExt as _};
-use commonware_storage::Context as StorageContext;
+use commonware_storage::{Context as StorageContext, Error as StorageError};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use rand::{SeedableRng as _, rngs::StdRng};
 use rand_core::CryptoRng;
@@ -82,7 +82,7 @@ pub(crate) fn valid_partition_prefix(prefix: &str) -> bool {
 #[error(transparent)]
 pub struct CoreInitializationError(CoreError);
 
-/// A failure to open an engine: an invalid configuration, or fatal storage recovery.
+/// A configuration, storage or recovery error while opening the engine.
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
     /// The partition was sealed for transfer and cannot sign.
@@ -121,6 +121,17 @@ pub enum OpenError {
     /// The application did not verify a payload the recovered machine depends on.
     #[error("application recovery verification did not succeed for a recovered payload")]
     RecoveredPayloadUnverified,
+}
+
+impl StorageError for OpenError {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Authority(error) => error.is_closed_or_aborted(),
+            Self::Journal(error) => error.is_closed_or_aborted(),
+            Self::Checkpoint(error) => error.is_closed_or_aborted(),
+            _ => false,
+        }
+    }
 }
 
 impl From<CoreBootstrapError> for OpenError {

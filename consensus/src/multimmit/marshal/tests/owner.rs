@@ -6,7 +6,7 @@ use crate::{
     multimmit::{
         actors::util::Completion,
         marshal::{
-            Bridge, Error, Key, Limits, Mailbox, OutputIndex,
+            Bridge, Error, Key, Limits, Mailbox, OpenError, OutputIndex,
             input::{Delivered, Feed, Message},
             store::Error as StoreError,
             wire,
@@ -22,7 +22,7 @@ use commonware_runtime::{
     Clock as _, Error as RuntimeError, Metrics as _, Runner as _, Spawner as _, Supervisor as _,
     telemetry::metrics::metric_sum,
 };
-use commonware_storage::journal;
+use commonware_storage::{Error as _, journal, metadata};
 use commonware_utils::{NZUsize, channel::mpsc, probability, vec::NonEmptyVec};
 use std::{
     error::Error as _,
@@ -33,6 +33,29 @@ use std::{
     },
     time::Duration,
 };
+
+#[test]
+fn marshal_open_preserves_storage_interruptions() {
+    // Both data and manifest reads must retain the runtime outcome.
+    for error in [
+        RuntimeError::Closed,
+        RuntimeError::Aborted,
+        RuntimeError::ReadFailed,
+        RuntimeError::Exited,
+    ] {
+        let interrupted = error.is_closed_or_aborted();
+        let log = StoreError::Journal(journal::Error::Runtime(error.clone()));
+        let manifest = StoreError::Metadata(metadata::Error::Runtime(error));
+        assert_eq!(OpenError::from(log).is_closed_or_aborted(), interrupted);
+        assert_eq!(
+            OpenError::from(manifest).is_closed_or_aborted(),
+            interrupted
+        );
+    }
+
+    // A contradiction in stored data is always a failure.
+    assert!(!OpenError::from(StoreError::Inconsistent("invalid progress")).is_closed_or_aborted());
+}
 
 #[test]
 fn staging_checks_the_encoded_block_limit_even_when_idle() {

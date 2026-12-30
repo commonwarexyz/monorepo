@@ -25,6 +25,7 @@ use commonware_runtime::{
     buffer::paged::{self, CacheRef},
     tokio,
 };
+use commonware_storage::Error as StorageError;
 use commonware_stream::{
     Entry as _,
     cups::{self, Cups},
@@ -109,6 +110,15 @@ enum Mode {
     Headless,
     /// Run the terminal UI.
     Terminal(Box<Gui<tokio::Context>>),
+}
+
+/// A revoked store ends startup before the node hands it to a running actor.
+fn opened<T>(name: &str, result: Result<T, impl StorageError>) -> Option<T> {
+    match result {
+        Ok(store) => Some(store),
+        Err(error) if error.is_closed_or_aborted() => None,
+        Err(error) => panic!("{name} must open: {error}"),
+    }
 }
 
 /// Runs one node until consensus stops or the user quits the terminal UI.
@@ -236,7 +246,7 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
         Mode::Headless => None,
         Mode::Terminal(gui) => Some(gui.reporter()),
     };
-    let (marshal, relay, mut marshal_services) = marshal::start(
+    let service = marshal::start(
         &context,
         &committee,
         identity,
@@ -250,6 +260,9 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
         application::OutputReporter::new(application_mailbox.clone(), sink),
     )
     .await;
+    let Some((marshal, relay, mut marshal_services)) = opened("marshal", service) else {
+        return;
+    };
 
     // The application gives consensus the body digest. Consensus uses the resulting header
     // digest to tell Marshal which complete block to broadcast.
@@ -283,8 +296,10 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
             mailbox_size: MAILBOX_SIZE,
         },
     )
-    .await
-    .expect("engine must open");
+    .await;
+    let Some(engine) = opened("engine", engine) else {
+        return;
+    };
     let mut running = engine.start(Planes {
         data,
         consensus,
@@ -321,7 +336,34 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_consensus::multimmit::types::PathLimits;
+    use commonware_consensus::multimmit::{
+        JournalError, OpenError, SnapshotError, types::PathLimits,
+    };
+    use commonware_runtime::Error as RuntimeError;
+    use commonware_storage::{journal, metadata};
+
+    #[test]
+    fn interrupted_stores_stop_startup() {
+        for error in [RuntimeError::Closed, RuntimeError::Aborted] {
+            let metadata = metadata::Error::Runtime(error.clone());
+            let checkpoint = SnapshotError::Storage(metadata::Error::Runtime(error.clone()));
+            let journal = JournalError::Storage(journal::Error::Runtime(error));
+            for error in [
+                OpenError::Authority(metadata),
+                OpenError::Checkpoint(checkpoint),
+                OpenError::Journal(journal),
+            ] {
+                assert!(opened::<()>("engine", Err(error)).is_none());
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "read failed")]
+    fn failed_checkpoint_read_is_fatal() {
+        let checkpoint = SnapshotError::Storage(metadata::Error::Runtime(RuntimeError::ReadFailed));
+        let _ = opened::<()>("engine", Err(OpenError::Checkpoint(checkpoint)));
+    }
 
     #[test]
     fn fifty_producers_can_send_a_proposal_with_fresh_certificates() {

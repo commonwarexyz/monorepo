@@ -32,7 +32,7 @@ use commonware_broadcast::buffered;
 use commonware_cryptography::{Digest, Hasher};
 use commonware_resolver::Resolver;
 use commonware_runtime::{Handle, Spawner};
-use commonware_storage::Context;
+use commonware_storage::{Context, Error as StorageError};
 use commonware_utils::{Array, channel::mpsc, sync::Mutex};
 use std::{num::NonZeroUsize, sync::Arc};
 
@@ -78,6 +78,12 @@ pub enum OpenError {
     /// The stored stream used a different genesis, chain configuration or ordering rule.
     #[error("stored progress belongs to another ordering configuration")]
     Ordering,
+}
+
+impl StorageError for OpenError {
+    fn is_closed_or_aborted(&self) -> bool {
+        matches!(self, Self::Storage(error) if error.is_closed_or_aborted())
+    }
 }
 
 impl From<StoreError> for OpenError {
@@ -155,6 +161,11 @@ where
 ///
 /// `buffer` is the broadcast engine whose recently received blocks satisfy subscriptions and
 /// spare fetches.
+///
+/// # Errors
+///
+/// Returns [`OpenError`] for invalid configuration or a store that could not be recovered.
+/// Use [`StorageError::is_closed_or_aborted`] to detect an interrupted open.
 pub async fn open<E, H, S, B, P>(
     context: E,
     config: Config<H::Digest, B::Cfg>,

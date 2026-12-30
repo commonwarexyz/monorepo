@@ -38,10 +38,12 @@ use commonware_runtime::{
     deterministic::{self, Runner as DeterministicRunner},
     telemetry::metrics::count_running_tasks,
 };
+use commonware_storage::Error as _;
 use commonware_utils::{NZU64, NZUsize, channel::oneshot, test_rng};
 use rstest::rstest;
 use std::{
     collections::BTreeSet,
+    net::Ipv4Addr,
     num::{NonZeroU64, NonZeroUsize},
     sync::Arc,
     time::Duration,
@@ -333,6 +335,28 @@ fn readiness_wait_survives_cancellation_and_remembers_failure() {
         sender.send(()).unwrap();
         assert!(readiness.wait().await.is_ok());
         assert!(readiness.wait().await.is_ok());
+    });
+}
+
+#[test]
+fn revoked_storage_interrupts_engine_open() {
+    DeterministicRunner::default().orchestrate(|world| async move {
+        let committee = Committee::<FnDsa>::builder(79, 6).build();
+        let host = world.host(Ipv4Addr::LOCALHOST.into());
+        let context = host.context();
+        host.crash();
+
+        // Configuration still runs before the first storage operation.
+        let invalid = Engine::open(
+            context.child("invalid"),
+            config(&committee, 0, "bad-prefix"),
+        )
+        .await;
+        assert!(invalid.is_err_and(
+            |error| !error.is_closed_or_aborted() && matches!(error, OpenError::Config(_))
+        ));
+        let interrupted = Engine::open(context, config(&committee, 0, "revoked")).await;
+        assert!(interrupted.is_err_and(|error| error.is_closed_or_aborted()));
     });
 }
 
