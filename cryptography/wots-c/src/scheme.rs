@@ -1247,24 +1247,22 @@ impl<V: Variant> PreparedKey<V> {
         let w = V::W;
 
         // Keep each counter's chains together so their tips can be recovered in slot order.
-        let mut jobs = ChainJobs(Vec::with_capacity(count * l));
+        let mut jobs = ChainJobs::with_capacity(count * l);
         let mut starts = [[0u8; MAX_N]; MAX_L];
         for k in 0..count {
             let counter = start_counter + k as u64;
             let key = derive_key_tweak::<V::Hasher>(&label, counter);
             derive_chain_starts::<V>(seed, &label, counter, &mut starts);
-            for (i, &start) in starts.iter().enumerate().take(l) {
-                jobs.0.push(ChainJob {
-                    key,
-                    val: start,
-                    start_pos: chain_tweak(i, 0),
-                    steps: (w - 1) as u32,
-                });
-            }
+            jobs.extend(starts[..l].iter().enumerate().map(|(i, &start)| ChainJob {
+                key,
+                val: start,
+                start_pos: chain_tweak(i, 0),
+                steps: (w - 1) as u32,
+            }));
         }
         starts.zeroize();
 
-        V::Suite::run_chains(&mut jobs.0, n, None);
+        V::Suite::run_chains(&mut jobs, n, None);
 
         // Separate the tips by key before hashing them with their counter.
         let mut pks = Vec::with_capacity(count);
@@ -1272,7 +1270,7 @@ impl<V: Variant> PreparedKey<V> {
         for k in 0..count {
             let counter = start_counter + k as u64;
             for i in 0..l {
-                tips[i] = jobs.0[k * l + i].val;
+                tips[i] = jobs[k * l + i].val;
             }
             pks.push(hash_pk_from_tips::<V>(&label, counter, &tips[..l]));
         }
@@ -1716,22 +1714,24 @@ impl<V: Variant> ChainSigner<V> {
     pub fn sign(&mut self, namespace: &[u8], msg: &[u8]) -> Result<ChainedSignature<V>, Error> {
         let digest = self.next_digest(namespace, &[msg])?;
 
-        // Signing moves a key left over from a paired refill to the front. Without one, the same
-        // scrub covers the refill.
-        let stack = if self.next2.is_some() {
-            V::Suite::SIGN
-        } else {
-            V::Suite::DERIVE
-        };
-        scrubbed(stack, |_| Ok(self.sign_and_prepare_unscrubbed(&digest)))
+        // Signing moves a key left over from a paired refill to the front.
+        if self.next2.is_some() {
+            return scrubbed(V::Suite::SIGN, |_| {
+                Ok(self.sign_deferred_unscrubbed(&digest))
+            });
+        }
+
+        // Without one, the scrub of the refill also covers the signature.
+        const { assert!(V::Suite::DERIVE.size() >= V::Suite::SIGN.size()) };
+        scrubbed(V::Suite::DERIVE, |_| {
+            Ok(self.sign_and_prepare_unscrubbed(&digest))
+        })
     }
 
-    /// Signs a record digest and prepares the next key, for a caller that clears the stack.
+    /// Signs a record digest and derives the next keys, for a caller that clears the stack.
     fn sign_and_prepare_unscrubbed(&mut self, digest: &V::Digest) -> ChainedSignature<V> {
         let sig = self.sign_deferred_unscrubbed(digest);
-        if self.next.is_none() {
-            self.prepare_next_unscrubbed();
-        }
+        self.prepare_next_unscrubbed();
         sig
     }
 }
@@ -1786,7 +1786,7 @@ pub mod bare {
         signer.prepare_next_unscrubbed();
     }
 
-    /// Runs [ChainSigner::sign] on a signer that has a next key.
+    /// Runs [ChainSigner::sign] on a signer that has one more key.
     pub fn sign_record<V: Variant>(
         signer: &mut ChainSigner<V>,
         namespace: &[u8],

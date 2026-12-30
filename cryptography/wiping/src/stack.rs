@@ -3,7 +3,7 @@
 use crate::{
     cases::{self, Case, Scrub},
     scan::{PASSES, Secret, Setup, below, differing, stack},
-    schemes::{self, Call},
+    schemes::{self, Call, callbacks::Site},
 };
 use commonware_cryptography::secret::{Stack, scrubbed};
 use std::{
@@ -72,27 +72,27 @@ fn hashers_leave_no_secret() {
 
 #[test]
 fn ml_kem_leaves_no_secret() {
-    check(schemes::ml_kem());
+    check(schemes::ml_kem::cases());
 }
 
 #[test]
 fn ml_dsa_leaves_no_secret() {
-    check(schemes::ml_dsa());
+    check(schemes::ml_dsa::cases());
 }
 
 #[test]
 fn wots_c_leaves_no_secret() {
-    check(schemes::wots_c());
+    check(schemes::wots_c::cases());
 }
 
 #[test]
 fn wots_c_long_chains_leave_no_secret() {
-    check(schemes::wots_c_long_chains());
+    check(schemes::wots_c::long_chains());
 }
 
 #[test]
 fn wots_c_profiles_leave_no_secret() {
-    check(schemes::wots_c_profiles());
+    check(schemes::wots_c::profiles());
 }
 
 /// Checks that each call clears its stack and that its scrub has room to spare.
@@ -164,37 +164,38 @@ fn assert_clean(calls: Vec<Call>) {
     assert_eq!(residues, []);
 }
 
-/// Unwinding out of a generator must also clear what it left.
+/// The state of a generator that a call owns can be secret before the call.
 #[test]
-fn unwinding_generators_leave_no_secret() {
-    assert_clean(schemes::unwinding_generators());
-}
-
-/// A generator that a call owns can hold the seed in its own state.
-#[test]
-fn owned_generators_leave_no_secret() {
-    assert_clean(schemes::owned_generators());
+fn keyed_generator_leaves_no_secret() {
+    assert_clean(vec![schemes::ml_kem::keyed_generator()]);
 }
 
 /// A call that takes a seed by value must wipe its copy on every path.
 #[test]
 fn seeds_by_value_leave_no_secret() {
-    assert_clean(schemes::seeds_by_value());
+    assert_clean(schemes::wots_c::seeds_by_value());
 }
 
-/// The scrub covers generators and buffers up to the documented depth, and nothing below it.
+/// Checks the stack that each call leaves to a generator or a buffer of its caller.
+fn check_callbacks(sites: Vec<Site>) {
+    let failures: Vec<_> = sites.iter().flat_map(Site::check).collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 #[test]
-fn callbacks_leave_no_secret_up_to_their_allowance() {
-    assert_clean(schemes::deep_callbacks());
-    for (call, bytes) in residues(schemes::too_deep_callbacks()) {
-        assert!(bytes > 0, "{call}");
-    }
+fn ml_kem_covers_callbacks() {
+    check_callbacks(schemes::ml_kem::callbacks());
+}
+
+#[test]
+fn ml_dsa_covers_callbacks() {
+    check_callbacks(schemes::ml_dsa::callbacks());
 }
 
 /// Each thread that builds a subtree must clear its own stack.
 #[test]
 fn workers_leave_no_secret() {
-    for tree in schemes::workers() {
+    for tree in schemes::wots_c::workers() {
         let residue = differing(PASSES, Some(&tree.public), tree.build);
         assert_eq!(residue.len(), 0, "{}", tree.subject);
     }
@@ -204,7 +205,7 @@ fn workers_leave_no_secret() {
 #[test]
 fn check_finds_a_value_of_another_call() {
     let [(_, generating), (_, signing)] =
-        <[_; 2]>::try_from(residues(schemes::stray_signature().into())).unwrap();
+        <[_; 2]>::try_from(residues(schemes::ml_dsa::stray_signature().into())).unwrap();
     // Frames of later calls overwrite a part of the signature.
     assert!(generating >= 1024, "{generating}");
     assert_eq!(signing, 0);

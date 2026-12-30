@@ -204,12 +204,11 @@ macro_rules! impl_kem {
             fn generate(
                 rng: &mut impl CryptoRng,
             ) -> (DecapsulationKey<$variant>, EncapsulationKey<$variant>) {
-                consume(rng, |rng| {
-                    scrubbed(
-                        <Implementation<$variant> as Backend<$variant>>::GENERATE,
-                        |_| generate_unscrubbed::<$variant>(rng),
-                    )
-                })
+                consume(
+                    <Implementation<$variant> as Backend<$variant>>::GENERATE,
+                    rng,
+                    |rng| generate_unscrubbed::<$variant>(rng),
+                )
             }
 
             /// Encapsulates a shared secret and clears the stack that this used, with the first
@@ -220,12 +219,11 @@ macro_rules! impl_kem {
                 rng: &mut impl CryptoRng,
                 ek: &EncapsulationKey<$variant>,
             ) -> Option<(Ciphertext<$variant>, Secret<Self::SharedSecret>)> {
-                consume(rng, |rng| {
-                    scrubbed(
-                        <Implementation<$variant> as Backend<$variant>>::ENCAPSULATE,
-                        |_| encapsulate_unscrubbed::<$variant>(rng, ek),
-                    )
-                })
+                consume(
+                    <Implementation<$variant> as Backend<$variant>>::ENCAPSULATE,
+                    rng,
+                    |rng| encapsulate_unscrubbed::<$variant>(rng, ek),
+                )
             }
 
             /// Decapsulates a shared secret, wipes `dk` and clears the stack that this used. The

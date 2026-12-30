@@ -82,10 +82,10 @@
 //!
 //! The caller chooses the random number generator, so only the caller can bound the stack that it
 //! uses. The cleared part includes the first
-//! [GENERATOR_STACK](commonware_cryptography::secret::GENERATOR_STACK) bytes below each call to it.
-//! A generator that uses more clears the rest itself. A generator that the caller lends keeps its
-//! state, which can hold the seed that it produced. A generator that the caller passes by value is
-//! dropped and wiped, except for memory that it owns elsewhere.
+//! [GENERATOR_STACK](commonware_cryptography::secret::GENERATOR_STACK) bytes below each call to it
+//! or to its destructor. A generator that uses more clears the rest itself. A generator that the
+//! caller lends keeps its state, which can hold the seed that it produced. A generator that the
+//! caller passes by value is dropped and wiped, except for memory that it owns elsewhere.
 //!
 //! The caller owns what an operation returns. A shared secret is a
 //! [commonware_cryptography::Secret], which is zeroized on drop. A decapsulation key holds its

@@ -11,6 +11,7 @@ use commonware_cryptography_blake3::{KeyedBlocks, KeyedCounterBlocks};
 use commonware_cryptography_keccak as keccak;
 use commonware_cryptography_sha2::sha256;
 use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch};
+use core::ops::{Deref, DerefMut};
 #[cfg(feature = "std")]
 use std::vec;
 use zeroize::Zeroize as _;
@@ -48,9 +49,40 @@ pub struct ChainJob {
     pub(crate) steps: u32,
 }
 
-/// Jobs whose nodes are secret, cleared at once on drop. The vector must not grow past its first
-/// allocation.
-pub struct ChainJobs(pub Vec<ChainJob>);
+/// Jobs whose nodes are secret, cleared at once on drop.
+pub struct ChainJobs(Vec<ChainJob>);
+
+impl ChainJobs {
+    /// Returns an empty batch with room for `capacity` jobs.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self(Vec::with_capacity(capacity))
+    }
+
+    /// Adds jobs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the batch has no room for them. Growing it would leave a copy of every job behind.
+    pub fn extend(&mut self, jobs: impl ExactSizeIterator<Item = ChainJob>) {
+        let spare = self.0.capacity() - self.0.len();
+        assert!(jobs.len() <= spare, "the batch must not grow");
+        self.0.extend(jobs);
+    }
+}
+
+impl Deref for ChainJobs {
+    type Target = [ChainJob];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ChainJobs {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 
 impl Drop for ChainJobs {
     fn drop(&mut self) {

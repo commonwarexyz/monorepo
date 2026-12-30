@@ -1,7 +1,7 @@
 //! The secret entry points of the hashers and of transcripts.
 //!
 //! Every function that wraps its work in [scrubbed](commonware_cryptography::secret::scrubbed)
-//! belongs in this list or in the one in [schemes](crate::schemes).
+//! belongs in this list or in one of those in [schemes](crate::schemes).
 //!
 //! Each case also needs the call without its scrub, to show that it leaves something without one. A
 //! hasher supplies the size of its scrub, so [Bare] can replace it. A call with a constant size

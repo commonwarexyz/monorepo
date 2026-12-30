@@ -222,9 +222,7 @@ impl<V: Variant> Random for PrivateKey<V> {
     /// This also wipes an `rng` that is not a reference, but no memory that it owns elsewhere. The
     /// key holds its secrets on the heap.
     fn random(rng: &mut impl CryptoRng) -> Self {
-        consume(rng, |rng| {
-            scrubbed(V::Backend::EXPAND, |_| Self::random_unscrubbed(rng))
-        })
+        consume(V::Backend::EXPAND, rng, |rng| Self::random_unscrubbed(rng))
     }
 }
 

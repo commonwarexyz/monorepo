@@ -225,27 +225,27 @@ fn hashers_free_no_secret() {
 
 #[test]
 fn ml_kem_frees_no_secret() {
-    check(schemes::ml_kem());
+    check(schemes::ml_kem::cases());
 }
 
 #[test]
 fn ml_dsa_frees_no_secret() {
     // The `ml-dsa` crate frees blocks with the public matrix of a key, which it does not expose, so
     // the check cannot tell them from blocks with a secret.
-    let mut cases = schemes::ml_dsa();
+    let mut cases = schemes::ml_dsa::cases();
     cases.retain(|case| !case.subject.starts_with("rustcrypto"));
     check(cases);
 }
 
 #[test]
 fn wots_c_frees_no_secret() {
-    check(schemes::wots_c());
+    check(schemes::wots_c::cases());
 }
 
 #[test]
 fn wots_c_profiles_free_no_secret() {
-    check(schemes::wots_c_long_chains());
-    check(schemes::wots_c_profiles());
+    check(schemes::wots_c::long_chains());
+    check(schemes::wots_c::profiles());
 }
 
 #[test]
