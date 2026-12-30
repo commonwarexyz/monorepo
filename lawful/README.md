@@ -27,6 +27,16 @@ just check-lawful                        # tests, fuzz targets and proofs
 - [BLAKE3 trees](../cryptography/src/blake3/tree/lawful/README.md): hashing across a strategy.
 - [CRC-32C](../cryptography/crc/src/crc32c/lawful/README.md): the emulated implementations.
 
+## Storage model
+
+[PR 6129](metadata/README.md) supplies the model for the Metadata creation law and
+the crash closure law checked by `cargo lawful check -p commonware-storage --part creation`.
+
+## Executable laws awaiting proof
+
+- [Storage interfaces](../storage/src/interfaces/lawful/README.md) cover buffers, the paged writer,
+  Metadata and the fixed journal on healthy runs.
+
 ## Files
 
 - [`STYLE.md`](STYLE.md): what the lawful modules here add to the style of cargo lawful, which gives their

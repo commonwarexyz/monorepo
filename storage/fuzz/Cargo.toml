@@ -343,3 +343,10 @@ path = "fuzz_targets/qmdb_lawful.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "storage_lawful"
+path = "fuzz_targets/storage_lawful.rs"
+test = false
+doc = false
+bench = false

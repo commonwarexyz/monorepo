@@ -16,6 +16,7 @@ release = "build-adc5eea"
 # The proofs: those of a package are the Lean library ../aeneas-models/proofs/<Lib>, such as
 # CommonwareStorage.
 artifacts = "../aeneas-models/proofs"
+lean-models = "../aeneas-models/lean"
 
 # Options of Charon and Aeneas for every package; the tables [package.<name>] add their own.
 #
@@ -152,6 +153,26 @@ aeneas = [
   "-abstract-externals", "prometheus_client::metrics::counter::_::inc",
   "-abstract-externals", "commonware_storage::qmdb::current::proof::operation::_::verify",
 ]
+
+# The creation law takes its synchronous observation as an explicit parameter.
+[package.commonware-storage.part.creation]
+laws = ["metadata::lawful::laws"]
+charon = ["--opaque=commonware_storage::metadata::lawful::environment::harness::create"]
+# Assumption: a fresh deterministic run returns the same observation for the same key.
+# The bridge specializes this parameter to the healthy PR storage model.
+aeneas = ["-abstract-externals", "commonware_storage::metadata::lawful::environment::harness::create"]
+
+# Bind only the external environment. Every Rust input remains universally quantified.
+[package.commonware-storage.part.creation.bindings]
+"commonware_storage::metadata::lawful::laws::metadata_created" = "Creation.fresh"
+"commonware_storage::metadata::lawful::laws::completion_preserves_crash_states" = "Closure.model"
+
+# Keep the runtime-backed laws separate from the Merkle and QMDB proofs.
+[package.commonware-storage.part.interfaces]
+laws = ["interfaces::lawful::laws"]
+# Charon cannot translate async bodies. Each synchronous entry point returns
+# observations, leaving the comparison and expected results in the law.
+charon = ["--opaque=commonware_storage::interfaces::lawful::environment::harness::*"]
 
 # That production's MMR and MMB meet what the laws about Merkle proofs assume of a family
 # (mmr::lawful, mmb::lawful), apart from the other laws because they need more of production inlined.
