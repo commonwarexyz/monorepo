@@ -34,6 +34,7 @@ behaviour.
 | `Prefix` mode | cut at a uniform point of the write | not drawn: the runtime's prefix is a run of kept bytes, ended by the first failed per-byte draw, which below retention 100 almost never changes the journal (below) |
 | Runtime deadline | `runner::runtime_deadline(steps, window_scale)`, plus `STORAGE_IO_EXTRA` under a storage fault plan and `rollback_extra` under an armed rollback | the same deadline: a host crash waits at most `SYNC_SUSPEND_TURNS` ms, less than the tear wait (`single_node_tear::UNSYNCED_WAIT`) the deadline allows for each crash |
 | Storage a storage fault plan reads and flips while its victim is down | a child of the episode's context | the victim's own host, opened for the visit only and crashed again after it (`Crashes::storage`, `Crashes::release`, below) |
+| Storage latency | one episode in four, under a plan drawn from the runtime tape (`storage_latency::scope` in `runner::run`, B37 of `COMPONENTS.md`) | none: no storage operation waits a sampled delay |
 
 Both draw clean, whole and torn crashes with the same odds (clean 1 in 4,
 whole 1 in 4, torn 1 in 2); see "The torn plan per host" in

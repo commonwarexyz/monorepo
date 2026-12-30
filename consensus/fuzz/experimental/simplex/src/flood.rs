@@ -1041,6 +1041,7 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Report {
                 base.term_length,
                 base.optimistic_views,
                 config.can_finalize(),
+                EngineSettings::default().views_per_section,
             );
             let taken = node.taken.lock();
             report.nodes.push(Node {

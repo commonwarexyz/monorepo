@@ -79,6 +79,13 @@
 //! crash, after which it stays down. Such an episode runs its runtime with
 //! caught panics and judges every engine at each step boundary.
 //!
+//! The engines' storage is slow on one episode in four ([`storage_latency`]):
+//! a plan drawn from the input's runtime tape, each byte XORed with
+//! [`storage_latency::STORAGE_LATENCY_TAG`], makes a share of their storage
+//! operations complete up to [`storage_latency::STORAGE_LATENCY_MAX_DELAY`]
+//! late, also after a restart, so a crash can abort an engine while one of its
+//! operations is delayed.
+//!
 //! The loop itself ([`episode`]) does not know how a validator crashes: it
 //! enacts Kill, Start and Reload through a [`Crashes`] backend. [`run`] crashes
 //! a validator inside the episode's one runtime with [`Tears`];
@@ -125,6 +132,7 @@ use commonware_consensus_fuzz_core::{
     simplex_audit::{RecordingReporter, summaries},
     single_node_tear::{self, ShadowStorage, TEAR_TAG, TearPlan},
     slow,
+    storage_latency::{self, StorageLatencyController},
     utils::{BaselineTopology, Partition, SetPartition, longest_latency},
     yielding_sync,
 };
@@ -1191,6 +1199,8 @@ async fn paced_enact<P: Simplex, C: Crashes<P>>(
 pub(crate) fn run<P: Simplex>(input: commonware_consensus_fuzz_core::FuzzInput) {
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     let _tear = single_node_tear::scope();
+    let _latency =
+        storage_latency::scope(StorageLatencyController::from_tape(input.runtime_tape()));
     let steps = episode_steps(&input);
     run_with::<P>(input, steps);
 }
@@ -2186,6 +2196,47 @@ pub(super) mod tests {
             first_log, second_log,
             "a replay must take the same decisions"
         );
+    }
+
+    /// An episode whose engines' storage is slow replays exactly, and each run
+    /// records one label for each operation its controller delayed.
+    #[test]
+    fn a_slow_storage_episode_replays_exactly() {
+        use commonware_consensus_fuzz_core::storage_latency::{
+            STORAGE_LATENCY_MAX_DELAY, STORAGE_LATENCY_MIN_DELAY, StorageLatencyPlan,
+        };
+        use commonware_utils::FuzzRng;
+        use std::sync::Arc;
+        let _episode = crate::chaos::episode_held();
+        let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+        let _tear = single_node_tear::scope();
+        let mut input = chaos_input(7);
+        input.required_containers = PLANTED_STEPS as u64;
+        let plan = StorageLatencyPlan::Sampled {
+            rate_pct: 20,
+            min_delay: STORAGE_LATENCY_MIN_DELAY,
+            max_delay: STORAGE_LATENCY_MAX_DELAY,
+        };
+        let episode = || {
+            let controller = Arc::new(StorageLatencyController::new(
+                plan,
+                FuzzRng::new(input.runtime_tape().to_vec()),
+            ));
+            let _latency = storage_latency::scope(Some(controller.clone()));
+            reach::reset();
+            let state = run_with::<SimplexCertificateMock>(input.clone(), PLANTED_STEPS);
+            let counters = controller.counters();
+            assert_eq!(
+                reach::count(reach::labels::fault::STORAGE_LATENCY_ACTIVE),
+                counters.delayed,
+                "each delayed operation records one label"
+            );
+            (state, log::take(), counters)
+        };
+        let _ = log::take();
+        let first = episode();
+        let second = episode();
+        assert_eq!(first, second, "a replay must reach the same state");
     }
 
     /// The step window, the liveness window and the deadline follow the

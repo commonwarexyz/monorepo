@@ -2893,9 +2893,11 @@ pub(crate) async fn check_honest_blocks_with_corrupted<K: Array>(
 
 /// Checks the bounds on the state peer traffic can make an honest engine hold (see
 /// [`state_bounds`]), for every engine in `engines`, each configured with the
-/// lookahead and view retention `settings` gives its participant. An engine's
-/// gauges belong to its current incarnation, so its log is read from that
-/// incarnation's start ([`simplex_audit::AuditLog::current_incarnation_events`]).
+/// lookahead and view retention `settings` gives its participant and the run's
+/// sections, then the runtime's open blobs against the section blobs of every voter
+/// journal ([`state_bounds::check_journal_open_blobs`]). An engine's gauges belong
+/// to its current incarnation, so its log is read from that incarnation's start
+/// ([`simplex_audit::AuditLog::current_incarnation_events`]).
 ///
 /// Reading the metrics is an auditor event, so a driver calls this last, after it
 /// has taken the auditor state its tests pin.
@@ -2928,6 +2930,7 @@ fn check_state_bounds<P, EC>(
     } else {
         metrics
     };
+    let views_per_section = sizes::views_per_section(VIEWS_PER_SECTION);
     for (node, recorder) in engines {
         let me = recorder.me().expect("an honest engine signs");
         let (optimistic_views, view_retention) = settings(me);
@@ -2945,7 +2948,11 @@ fn check_state_bounds<P, EC>(
             optimistic_views,
             configuration.can_finalize(),
             view_retention,
+            views_per_section,
         );
+    }
+    if let Err(failure) = state_bounds::check_journal_open_blobs(&metrics) {
+        panic!("{failure}");
     }
 }
 
@@ -4553,7 +4560,8 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
     /// Checks the state bounds of the engines `check_invariants` kept.
     ///
     /// Reading the metrics is an auditor event, so this runs after the shared Twins
-    /// driver has returned and not inside `check_invariants`.
+    /// driver has returned and not inside `check_invariants`. A storage-copy run
+    /// stops its copy tasks first (`storage_copy::Setup::quiesce`).
     fn check_state_bounds(&self, context: &deterministic::Context) {
         check_state_bounds::<P, _>(
             context,
@@ -5708,6 +5716,9 @@ fn run_twins_full<P: simplex::Simplex>(
                 hook,
             )
             .await;
+            if let Some(copy) = &backend.copy {
+                copy.quiesce().await;
+            }
             backend.check_state_bounds(&context);
             #[cfg(test)]
             twin_config::observe::auditor(context.auditor().state());
@@ -7279,6 +7290,7 @@ mod tests {
             gray_failure::GRAY_TAG,
             commonware_consensus_fuzz_core::rollback::ROLLBACK_TAG,
             commonware_consensus_fuzz_core::single_node_tear::TEAR_TAG,
+            commonware_consensus_fuzz_core::storage_latency::STORAGE_LATENCY_TAG,
             SCHEME_TAG,
             blackout::SHAPE_TAG,
             block_relay::PER_REQUEST_TAG,
@@ -7323,6 +7335,7 @@ mod tests {
             gray_failure::GRAY_TAG,
             commonware_consensus_fuzz_core::rollback::ROLLBACK_TAG,
             commonware_consensus_fuzz_core::single_node_tear::TEAR_TAG,
+            commonware_consensus_fuzz_core::storage_latency::STORAGE_LATENCY_TAG,
             SCHEME_TAG,
             blackout::SHAPE_TAG,
             block_relay::PER_REQUEST_TAG,

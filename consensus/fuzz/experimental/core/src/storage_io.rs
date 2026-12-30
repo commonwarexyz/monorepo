@@ -60,17 +60,21 @@
 //!
 //! # The engine's storage stack
 //!
-//! [`engine_storage`] puts [`StorageFaultContext`] outermost, over the suspended syncs of
-//! [`crate::yielding_sync`] and the tear shadow of [`crate::single_node_tear`]. Each storage call
-//! of the engine is faulted once, before it reaches either: a failed write, including the
+//! [`engine_storage`] puts [`StorageFaultContext`] outermost, over the sampled delays of
+//! [`crate::storage_latency`], the suspended syncs of [`crate::yielding_sync`] and the tear shadow
+//! of [`crate::single_node_tear`]. Each storage call of the engine is faulted once, before it
+//! reaches any of them: an operation it fails is not delayed, a failed write, including the
 //! durability pass of a synced write, writes and records nothing, a failed sync fails before its
-//! suspension, and the shadow's own reads are never faulted. [`wrap_context`] builds the same
-//! stack without the tear shadow, for each storage-owning part of a Marshal node.
+//! suspension, and the shadow's own reads are never faulted. A started read is the exception: it
+//! draws its failure when its handle is awaited, after any delay of it and the wrapped read.
+//! [`wrap_context`] builds the same stack without the tear shadow, for each storage-owning part
+//! of a Marshal node.
 
 use crate::{
     JOURNAL_RELEASE_PASSES, JournalRecord, PAGE_CACHE_SIZE, PAGE_SIZE,
     framing::{ConfigExtension, Draft},
     single_node_tear::TornShadowContext,
+    storage_latency::StorageLatencyContext,
     yielding_sync::YieldingSyncContext,
 };
 use bytes::BufMut;
@@ -801,17 +805,21 @@ impl StorageFaultController {
 
 /// The storage stack of an engine whose storage partition is `partition`, over `inner`:
 /// [`StorageFaultContext`], with the controller of the [`scope`] in force when `partition` is its
-/// victim's, over [`YieldingSyncContext`] with the suspension turns in force
-/// ([`crate::yielding_sync::turns`]), over [`TornShadowContext`] with the tear scope's shadow
-/// ([`crate::single_node_tear::current`]). See the module documentation.
+/// victim's, over [`StorageLatencyContext`] with the controller of the storage-latency scope in
+/// force ([`crate::storage_latency::current`]), over [`YieldingSyncContext`] with the suspension
+/// turns in force ([`crate::yielding_sync::turns`]), over [`TornShadowContext`] with the tear
+/// scope's shadow ([`crate::single_node_tear::current`]). See the module documentation.
 pub fn engine_storage<E>(
     inner: E,
     partition: &str,
-) -> StorageFaultContext<YieldingSyncContext<TornShadowContext<E>>> {
+) -> StorageFaultContext<StorageLatencyContext<YieldingSyncContext<TornShadowContext<E>>>> {
     StorageFaultContext::new(
-        YieldingSyncContext::new(
-            TornShadowContext::new(inner, crate::single_node_tear::current()),
-            crate::yielding_sync::turns(),
+        StorageLatencyContext::new(
+            YieldingSyncContext::new(
+                TornShadowContext::new(inner, crate::single_node_tear::current()),
+                crate::yielding_sync::turns(),
+            ),
+            crate::storage_latency::current(),
         ),
         victim(partition),
     )
@@ -819,12 +827,20 @@ pub fn engine_storage<E>(
 
 /// The storage stack of a part of a node whose storage partitions are `partition` or start
 /// with `{partition}-`, over `inner`: [`StorageFaultContext`], with the controller of the
-/// [`scope`] in force when `partition` is one of its victim's, over [`YieldingSyncContext`] with
-/// the suspension turns in force ([`crate::yielding_sync::turns`]). Without a matching
-/// controller every call forwards.
-pub fn wrap_context<E>(inner: E, partition: &str) -> StorageFaultContext<YieldingSyncContext<E>> {
+/// [`scope`] in force when `partition` is one of its victim's, over [`StorageLatencyContext`]
+/// with the controller of the storage-latency scope in force
+/// ([`crate::storage_latency::current`]), over [`YieldingSyncContext`] with the suspension turns
+/// in force ([`crate::yielding_sync::turns`]). Without a matching controller and outside a
+/// storage-latency scope every call forwards.
+pub fn wrap_context<E>(
+    inner: E,
+    partition: &str,
+) -> StorageFaultContext<StorageLatencyContext<YieldingSyncContext<E>>> {
     StorageFaultContext::new(
-        YieldingSyncContext::new(inner, crate::yielding_sync::turns()),
+        StorageLatencyContext::new(
+            YieldingSyncContext::new(inner, crate::yielding_sync::turns()),
+            crate::storage_latency::current(),
+        ),
         victim(partition),
     )
 }
@@ -2727,6 +2743,164 @@ mod tests {
             // without a fault.
             victim.open("validator-10-blocks", b"b").await.unwrap();
             assert_eq!(armed.injected(), 1);
+        });
+    }
+
+    /// The fixed delay of [`every_delay`].
+    const LATENCY: Duration = Duration::from_millis(5);
+
+    /// A storage-latency controller that delays every operation by [`LATENCY`].
+    fn every_delay() -> Arc<crate::storage_latency::StorageLatencyController> {
+        Arc::new(crate::storage_latency::StorageLatencyController::new(
+            crate::storage_latency::StorageLatencyPlan::Sampled {
+                rate_pct: 100,
+                min_delay: LATENCY,
+                max_delay: LATENCY,
+            },
+            commonware_utils::FuzzRng::new(vec![7; 32]),
+        ))
+    }
+
+    /// The simulated time `future` takes, with its output.
+    async fn timed<F: Future>(
+        context: &deterministic::Context,
+        future: F,
+    ) -> (Duration, F::Output) {
+        let start = context.current();
+        let output = future.await;
+        let elapsed = context
+            .current()
+            .duration_since(start)
+            .expect("the clock never goes back");
+        (elapsed, output)
+    }
+
+    /// The operations `latency` drew a delay for.
+    fn drawn(latency: &crate::storage_latency::StorageLatencyController) -> u64 {
+        let counters = latency.counters();
+        assert_eq!(counters.ops, counters.delayed);
+        counters.ops
+    }
+
+    /// In the engine's stack, under a storage-latency scope, an operation
+    /// the fault wrapper fails returns at once and draws no delay, and every
+    /// other one waits its delay; a started read waits its delay before its
+    /// failure is drawn.
+    #[test]
+    fn engine_storage_delays_what_its_fault_wrapper_passes() {
+        let controller = controller(&[]);
+        let armed = controller.clone();
+        let latency = every_delay();
+        let _latency = crate::storage_latency::scope(Some(latency.clone()));
+        with_engine_scopes(&controller, move |context| async move {
+            let stack = engine_storage(context.child("victim"), VICTIM);
+            let (elapsed, opened) = timed(&context, stack.open(VICTIM, b"a")).await;
+            let (blob, _) = opened.unwrap();
+            assert!(elapsed >= LATENCY, "the open took {elapsed:?}");
+            let (elapsed, written) = timed(
+                &context,
+                blob.write_at(0, vec![1; 8], WriteOptions::default()),
+            )
+            .await;
+            written.unwrap();
+            assert!(elapsed >= LATENCY, "the write took {elapsed:?}");
+            let (elapsed, synced) = timed(&context, blob.sync()).await;
+            synced.unwrap();
+            assert!(elapsed >= LATENCY, "the sync took {elapsed:?}");
+            assert_eq!(drawn(&latency), 3);
+
+            armed.arm(Ops::READ.union(Ops::WRITE).union(Ops::SYNC), 100);
+            let (elapsed, read) =
+                timed(&context, blob.read_at(0, 8, ReadOptions::DONT_CACHE)).await;
+            assert!(is_io(read));
+            assert_eq!(elapsed, Duration::ZERO);
+            let (elapsed, written) = timed(
+                &context,
+                blob.write_at(0, vec![2; 8], WriteOptions::default()),
+            )
+            .await;
+            assert!(is_io(written));
+            assert_eq!(elapsed, Duration::ZERO);
+            let (elapsed, synced) = timed(&context, blob.sync()).await;
+            assert!(is_io(synced));
+            assert_eq!(elapsed, Duration::ZERO);
+            let (elapsed, synced) = timed(&context, async { blob.start_sync().await.await }).await;
+            assert!(is_io(synced));
+            assert_eq!(elapsed, Duration::ZERO);
+            assert_eq!(drawn(&latency), 3);
+            assert_eq!(armed.injected(), 4);
+
+            let (elapsed, read) = timed(&context, async {
+                blob.start_read_many(&[(0, 8)], ReadOptions::DONT_CACHE)
+                    .await
+                    .await
+            })
+            .await;
+            assert!(is_io(read));
+            assert!(elapsed >= LATENCY, "the started read took {elapsed:?}");
+            assert_eq!(drawn(&latency), 4);
+            assert_eq!(armed.injected(), 5);
+
+            armed.disarm();
+            let (elapsed, read) =
+                timed(&context, blob.read_at(0, 8, ReadOptions::DONT_CACHE)).await;
+            assert_eq!(read.unwrap().coalesce().as_ref(), &[1; 8]);
+            assert!(elapsed >= LATENCY, "the read took {elapsed:?}");
+            assert_eq!(drawn(&latency), 5);
+        });
+    }
+
+    /// In a scope of a prefix controller and a storage-latency scope,
+    /// [`wrap_context`] fails armed operations under its prefix at once,
+    /// with no delay drawn, and delays every other one.
+    #[test]
+    fn wrap_context_delays_what_its_fault_wrapper_passes() {
+        let controller = Arc::new(StorageFaultController::new_prefixes(
+            vec!["validator-1".to_string()],
+            &[],
+        ));
+        let armed = controller.clone();
+        let latency = every_delay();
+        let _scope = scope(controller);
+        let _latency = crate::storage_latency::scope(Some(latency.clone()));
+        deterministic::Runner::default().start(|context| async move {
+            let victim = wrap_context(context.child("victim"), "validator-1");
+            let sibling = wrap_context(context.child("sibling"), "validator-10");
+            armed.arm(Ops::OPEN.union(Ops::SCAN).union(Ops::REMOVE), 100);
+            let (elapsed, opened) = timed(&context, victim.open("validator-1-blocks", b"a")).await;
+            assert!(is_io(opened));
+            let (scan_elapsed, scanned) = timed(&context, victim.scan("validator-1-blocks")).await;
+            assert!(is_io(scanned));
+            let (remove_elapsed, removed) =
+                timed(&context, victim.remove("validator-1-blocks", None)).await;
+            assert!(is_io(removed));
+            assert_eq!(
+                (elapsed, scan_elapsed, remove_elapsed),
+                (Duration::ZERO, Duration::ZERO, Duration::ZERO)
+            );
+            assert_eq!(drawn(&latency), 0);
+            assert_eq!(armed.injected(), 3);
+
+            let (elapsed, opened) =
+                timed(&context, sibling.open("validator-10-blocks", b"a")).await;
+            opened.unwrap();
+            assert!(elapsed >= LATENCY, "the sibling's open took {elapsed:?}");
+            assert_eq!(drawn(&latency), 1);
+
+            armed.disarm();
+            let (elapsed, opened) = timed(&context, victim.open("validator-1-blocks", b"a")).await;
+            let (blob, _) = opened.unwrap();
+            assert!(elapsed >= LATENCY, "the victim's open took {elapsed:?}");
+            drop(blob);
+            let (elapsed, scanned) = timed(&context, victim.scan("validator-1-blocks")).await;
+            assert_eq!(scanned.unwrap(), vec![b"a".to_vec()]);
+            assert!(elapsed >= LATENCY, "the victim's scan took {elapsed:?}");
+            let (elapsed, removed) =
+                timed(&context, victim.remove("validator-1-blocks", None)).await;
+            removed.unwrap();
+            assert!(elapsed >= LATENCY, "the victim's remove took {elapsed:?}");
+            assert_eq!(drawn(&latency), 4);
+            assert_eq!(armed.injected(), 3);
         });
     }
 

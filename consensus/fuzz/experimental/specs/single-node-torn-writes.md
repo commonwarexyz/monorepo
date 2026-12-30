@@ -45,11 +45,18 @@ durable.
 
 ```text
 Simplex engine
-  -> YieldingSyncContext   (durability operations wait `turns` executor turns)
-       -> TornShadowContext  (records a shadow inside a tear scope)
-            -> SubscriberContext (propagates the tracing dispatch)
-                 -> deterministic::Context (faulty in-memory storage)
+  -> StorageFaultContext   (fails the operations a storage fault plan arms)
+    -> StorageLatencyContext (delays a sampled share of storage operations)
+      -> YieldingSyncContext   (durability operations wait `turns` executor turns)
+           -> TornShadowContext  (records a shadow inside a tear scope)
+                -> SubscriberContext (propagates the tracing dispatch)
+                     -> deterministic::Context (faulty in-memory storage)
 ```
+
+The latency wrapper is outside the suspended-sync wrapper: a delayed write or
+sync makes no call before its delay ends, so an abort in the delay leaves it
+unmade, and a delayed started sync waits its delay in a task of its own before
+it starts the suspended sync.
 
 The suspended-sync wrapper must be outside the shadow wrapper:
 

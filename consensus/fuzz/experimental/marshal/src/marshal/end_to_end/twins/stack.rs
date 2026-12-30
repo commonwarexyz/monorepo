@@ -53,6 +53,7 @@ use commonware_consensus_fuzz_core::{
     simplex::Simplex,
     sizes, slow, state_bounds,
     storage_io::{self, StorageFaultContext},
+    storage_latency::StorageLatencyContext,
     yielding_sync::YieldingSyncContext,
 };
 use commonware_cryptography::{
@@ -397,10 +398,13 @@ impl<P: Simplex, A: TwinsBlockBuilder<P>> TwinsMarshal<P, A> for SelectedMarshal
 /// wait [`commonware_consensus_fuzz_core::yielding_sync::turns`] turns, zero
 /// outside a crash run, and the crash
 /// victim's fail as its storage plan says ([`storage_io::wrap_context`]).
-type StorageContext = StorageFaultContext<YieldingSyncContext<deterministic::Context>>;
+type StorageContext =
+    StorageFaultContext<StorageLatencyContext<YieldingSyncContext<deterministic::Context>>>;
 /// The runtime of the marshal actor: a [`StorageContext`] whose
 /// processed-height gauge a [`ProcessedTap`] keeps.
-type ActorContext = StorageFaultContext<YieldingSyncContext<TappedContext<deterministic::Context>>>;
+type ActorContext = StorageFaultContext<
+    StorageLatencyContext<YieldingSyncContext<TappedContext<deterministic::Context>>>,
+>;
 /// The marshal's finalization store, recording its writes into a
 /// [`FinalizedLog`].
 type Finalizations<P> = LoggedCertificates<

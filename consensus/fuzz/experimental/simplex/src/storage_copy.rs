@@ -35,6 +35,11 @@
 //!   instance signs after the copy are not in the copy, so they never conflict
 //!   with it by themselves: the second instance may decide otherwise in a view
 //!   the copy holds no vote for.
+//!
+//! After those checks the run stops the task of E2 to E8 and the running
+//! generations of the copied identity (`Setup::quiesce`) before the state
+//! bounds read the runtime's open blobs, so no copy, read or recovery of theirs
+//! is in flight there.
 
 #[cfg(any(feature = "mocks", test))]
 use crate::{TwinsRole, run_twins_with_copy};
@@ -58,7 +63,7 @@ use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Diges
 use commonware_p2p::{Message, Receiver};
 use commonware_runtime::{
     Blob as _, Clock as _, Error as StorageError, Handle, ReadOptions, Spawner as _, Storage as _,
-    Supervisor as _, WriteOptions, deterministic,
+    Supervisor as _, WriteOptions, deterministic, reschedule,
 };
 use commonware_utils::sync::Mutex;
 use std::{
@@ -534,6 +539,34 @@ struct Progress {
     first_entries_at_e8: usize,
 }
 
+/// The tasks of a storage-copy run that hold storage outside the honest engines:
+/// the task of E2 to E8 and the running generation of each instance of the
+/// copied identity.
+#[derive(Default)]
+struct Tasks {
+    events: Option<Handle<()>>,
+    first: Option<Handle<()>>,
+    second: Option<Handle<()>>,
+}
+
+/// Aborts every task of `handles`, waits for each to end, and returns once the
+/// storage of their descendants is released. A task that ends aborts its
+/// descendants, which the executor destroys at their next poll, in the tick after
+/// the one the task ended in. A handle can end earlier in the tick this task
+/// resumes in, without this task waiting on it, so this task yields twice: it
+/// resumes at least two ticks after the last handle ended, after every
+/// descendant was destroyed.
+async fn stop(handles: Vec<Handle<()>>) {
+    for handle in &handles {
+        handle.abort();
+    }
+    for handle in handles {
+        let _ = handle.await;
+    }
+    reschedule().await;
+    reschedule().await;
+}
+
 /// The storage-copy part of a Twins campaign run.
 pub(crate) struct Setup<P: simplex::Simplex> {
     pub(crate) kind: Kind,
@@ -546,6 +579,7 @@ pub(crate) struct Setup<P: simplex::Simplex> {
     first: Option<Recording<P>>,
     second: Option<Recording<P>>,
     first_engine: Option<(Box<dyn Instance>, Handle<()>)>,
+    tasks: Arc<Mutex<Tasks>>,
     honest: Arc<Mutex<Vec<Recording<P>>>>,
     progress: Arc<Mutex<Progress>>,
     report: Arc<Mutex<Option<Report>>>,
@@ -573,6 +607,7 @@ impl<P: simplex::Simplex> Setup<P> {
             first: None,
             second: None,
             first_engine: None,
+            tasks: Arc::new(Mutex::new(Tasks::default())),
             honest: Arc::new(Mutex::new(Vec::new())),
             progress: Arc::new(Mutex::new(Progress::default())),
             report: Arc::new(Mutex::new(None)),
@@ -621,15 +656,18 @@ impl<P: simplex::Simplex> Setup<P> {
         let progress = self.progress.clone();
         let from = format!("twin_{idx}_primary");
         let to = format!("twin_{idx}_secondary");
-        context.spawn(move |context| async move {
+        let tasks = self.tasks.clone();
+        tasks.lock().first = Some(first_handle);
+        let events = context.spawn(move |context| async move {
             let (mut first, mut second) = (first, second);
             let second_drains = second.drain();
 
             // E2, E3: stop generation 0 once it certified `copy_view`.
             let copy_seen =
                 wait_certified::<P>(&context, first_recording.clone(), plan.copy_view).await;
-            first_handle.abort();
-            let _ = first_handle.await;
+            let handle = tasks.lock().first.take().expect("generation 0 runs");
+            handle.abort();
+            let _ = handle.await;
             wait_idle(&context, first.as_mut()).await;
 
             // E4, E5: copy, read the copy's votes, then generation 1 on the same
@@ -637,7 +675,7 @@ impl<P: simplex::Simplex> Setup<P> {
             let stats = copy_partition(&context, &from, &to).await;
             let copied =
                 journaled_votes::<P>(context.child("copied_votes"), &journal_scheme, &to, 0).await;
-            let mut first_handle = Some(first.start(1));
+            tasks.lock().first = Some(first.start(1));
             {
                 let mut progress = progress.lock();
                 progress.copy_seen = copy_seen;
@@ -653,7 +691,7 @@ impl<P: simplex::Simplex> Setup<P> {
                     wait_certified::<P>(&context, first_recording.clone(), plan.start_view).await;
                 progress.lock().start_seen = start_seen;
                 if kind == Kind::StaleRestart {
-                    let handle = first_handle.take().expect("generation 1 runs");
+                    let handle = tasks.lock().first.take().expect("generation 1 runs");
                     handle.abort();
                     let _ = handle.await;
                     wait_idle(&context, first.as_mut()).await;
@@ -697,10 +735,28 @@ impl<P: simplex::Simplex> Setup<P> {
                 progress.first_entries_at_e8 = entries::<P>(&first_recording);
                 progress.second_started = true;
             }
-            let _second_handle = second.start(0);
-            let _keep = (first_handle, first_drains);
+            tasks.lock().second = Some(second.start(0));
+            let _keep = first_drains;
             futures::future::pending::<()>().await;
         });
+        self.tasks.lock().events = Some(events);
+    }
+
+    /// Stops the task of E2 to E8 and the running generations of the copied
+    /// identity, and returns once the storage they hold is released. Call it after
+    /// [`Self::end`] and before an end-of-run check of the runtime's open blobs
+    /// (`state_bounds::check_journal_open_blobs`): a copy, a read of the copy or the
+    /// recovery of a starting generation can hold blobs that no voter journal
+    /// counts yet.
+    pub(crate) async fn quiesce(&self) {
+        let handles = {
+            let mut tasks = self.tasks.lock();
+            [tasks.events.take(), tasks.first.take(), tasks.second.take()]
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+        stop(handles).await;
     }
 
     /// When the end checks start: applies [`Plant::ConflictInCopiedHistory`], fills
@@ -984,6 +1040,71 @@ mod tests {
     use super::*;
     use commonware_cryptography::Signer as _;
     use commonware_runtime::Runner as _;
+
+    /// A task that holds a blob open and one of its descendants that holds another,
+    /// both forever: after [`stop`] both blobs open again.
+    #[test]
+    fn stopping_a_task_releases_the_blobs_of_its_descendants() {
+        deterministic::Runner::default().start(|context| async move {
+            let task = context.child("holder").spawn(|context| async move {
+                let (parent, _) = context.open("held", b"parent").await.unwrap();
+                let _child = context.child("child").spawn(|context| async move {
+                    let (child, _) = context.open("held", b"child").await.unwrap();
+                    futures::future::pending::<()>().await;
+                    drop(child);
+                });
+                futures::future::pending::<()>().await;
+                drop(parent);
+            });
+            context.sleep(Duration::from_millis(10)).await;
+            for name in [b"parent".as_slice(), b"child"] {
+                assert!(
+                    matches!(
+                        context.open("held", name).await,
+                        Err(StorageError::BlobAlreadyOpen(..))
+                    ),
+                    "the task holds {name:?}"
+                );
+            }
+            stop(vec![task]).await;
+            for name in [b"parent".as_slice(), b"child"] {
+                context
+                    .open("held", name)
+                    .await
+                    .unwrap_or_else(|error| panic!("{name:?} still held: {error}"));
+            }
+        });
+    }
+
+    /// A task that is ready in the tick [`stop`] starts, then a task with a descendant
+    /// that holds a blob forever: under every executor order, the blob opens again once
+    /// [`stop`] returns.
+    #[test]
+    fn stopping_a_ready_task_and_a_holder_releases_the_descendant_blob() {
+        for seed in 0..256 {
+            deterministic::Runner::seeded(seed).start(|context| async move {
+                let ready = context.child("ready").spawn(|_| async move {
+                    loop {
+                        reschedule().await;
+                    }
+                });
+                let holder = context.child("holder").spawn(|context| async move {
+                    let _child = context.child("child").spawn(|context| async move {
+                        let (blob, _) = context.open("held", b"child").await.unwrap();
+                        futures::future::pending::<()>().await;
+                        drop(blob);
+                    });
+                    futures::future::pending::<()>().await;
+                });
+                context.sleep(Duration::from_millis(10)).await;
+                stop(vec![ready, holder]).await;
+                context
+                    .open("held", b"child")
+                    .await
+                    .unwrap_or_else(|error| panic!("seed {seed}: the blob is still held: {error}"));
+            });
+        }
+    }
 
     #[test]
     fn copy_partition_copies_every_blob() {

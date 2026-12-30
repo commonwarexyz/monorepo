@@ -268,6 +268,8 @@ pub mod labels {
         pub const STORAGE_IO_TWO_VICTIMS: &str = "fault_storage_io_two_victims";
         pub const GRAY_FAILURE_ACTIVE: &str = "fault_gray_failure_active";
         pub const ROLLBACK_ACTIVE: &str = "fault_rollback_active";
+        /// One storage operation a storage-latency plan delayed ([`crate::storage_latency`]).
+        pub const STORAGE_LATENCY_ACTIVE: &str = "fault_storage_latency_active";
         /// Every fault label.
         pub const ALL: &[&str] = &[
             CLOG_ACTIVE,
@@ -289,6 +291,7 @@ pub mod labels {
             STORAGE_IO_TWO_VICTIMS,
             GRAY_FAILURE_ACTIVE,
             ROLLBACK_ACTIVE,
+            STORAGE_LATENCY_ACTIVE,
         ];
     }
 
@@ -2559,6 +2562,7 @@ mod tests {
             fault::VERIFY_DELAY_ACTIVE,
             fault::GRAY_FAILURE_ACTIVE,
             fault::ROLLBACK_ACTIVE,
+            fault::STORAGE_LATENCY_ACTIVE,
         ];
         let expected: BTreeSet<&str> = mode::ALL
             .iter()
