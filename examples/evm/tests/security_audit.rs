@@ -1210,7 +1210,7 @@ fn ethereum_and_pq_accounts_share_a_block() {
         keys: vec![BootstrapKey {
             key_type: KeyType::FnDsa512Draft as u8,
             weight: 1,
-            pubkey: pq_pk.clone(),
+            pubkey: pq_pk,
         }],
     };
     let pq_addr = spec.compute_address();

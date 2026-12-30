@@ -272,7 +272,7 @@ where
     finalized_height: FinalizedHeightTracker,
     metrics: EvmMetrics,
     strategy: S,
-    cached_outcomes: Arc<Mutex<AHashMap<blake3::Digest, CachedOutcome>>>,
+    cached_outcomes: Arc<Mutex<AHashMap<blake3::Digest, Arc<CachedOutcome>>>>,
     recent_eth_hashes: Arc<Mutex<BTreeMap<u64, B256>>>,
     last_outbox_height: Arc<Mutex<Option<u64>>>,
     epoch_boundary_tx: Option<mpsc::Sender<EpochTransition<V::Name>>>,
@@ -379,7 +379,7 @@ where
         {
             cache.remove(&oldest_digest);
         }
-        cache.insert(digest, outcome);
+        cache.insert(digest, Arc::new(outcome));
     }
 
     /// Returns the deterministic genesis allocation (including system accounts and EIP-2935).
@@ -912,7 +912,7 @@ where
     type Context = Context<F::Commitment, V::Name>;
     type Block = EvmBlock<V::Name, F>;
     type Databases = EvmDatabases<E, S>;
-    type Captured = Option<CachedOutcome>;
+    type Captured = Option<Arc<CachedOutcome>>;
     type Provider = ();
     type Input = ();
 
@@ -1357,7 +1357,8 @@ where
         _batches: &EvmMerkleized<E, S>,
         _readers: EvmReaders<E, S>,
     ) -> Self::Captured {
-        self.cached_outcomes.lock().remove(&block.digest())
+        // Active builders still need the parent's nonces while its batches apply.
+        self.cached_outcomes.lock().get(&block.digest()).cloned()
     }
 
     async fn finalized(
@@ -1372,7 +1373,14 @@ where
         self.record_eth_hash(height, eth_hash);
         self.finalized_height.advance(height);
 
-        // Prune all cached outcomes for abandoned forks at or below finalized height.
+        // A builder must see the parent's nonce floors or a pool that has
+        // already dropped the corresponding transactions.
+        //
+        //     capture --> apply --> prune pool --> remove floors
+        //     |<---------- cached floors --------->|
+        if let Some(outcome) = &captured {
+            self.mempool.prune_nonces(&outcome.committed_nonces);
+        }
         self.cached_outcomes
             .lock()
             .retain(|_, outcome| outcome.height > height);
@@ -1393,9 +1401,7 @@ where
 
         match captured {
             Some(outcome) => {
-                if !outcome.committed_nonces.is_empty() {
-                    self.mempool.prune_nonces(&outcome.committed_nonces);
-                }
+                let outcome = Arc::unwrap_or_clone(outcome);
                 let extra = match ExtraData::decode(&block.header.extra_data) {
                     Ok(e) => e,
                     Err(err) => {

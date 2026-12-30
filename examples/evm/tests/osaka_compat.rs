@@ -27,10 +27,10 @@ use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address, k
 use alloy_sol_types::SolCall as _;
 use commonware_codec::{Copying, Encode as _, MaxEncodeSize as _, ReadExt as _};
 use commonware_consensus::{
-    simplex::types::Context,
+    simplex::{marshal::ancestry, types::Context},
     types::{Epoch, Round, View},
 };
-use commonware_cryptography::{Digestible as _, Signer as _, blake3, ed25519};
+use commonware_cryptography::{Digested, Digestible as _, Signer as _, blake3, ed25519};
 use commonware_cryptography_wots_c::consensus::EpochCommitment;
 use commonware_evm::{
     ChannelSink, Ed25519Preset, EvmBlock, EvmConfig, EvmNode, FinalizedBlock, GenesisAccount,
@@ -41,7 +41,9 @@ use commonware_evm::{
         EIP2935_HISTORY_ADDRESS, FeePolicy, StaticCommitteePolicy, VALIDATOR_PRECOMPILE_ADDRESS,
         staking::IValidatorManager,
     },
+    state::EvmDatabases,
 };
+use commonware_glue::stateful::{Application as _, Input, db::DatabaseSet as _};
 use commonware_p2p::{
     Manager as _,
     simulated::{Config as SimNetConfig, Link, Network},
@@ -130,6 +132,119 @@ const fn blockhash_test_bytecode() -> Bytes {
 /// Writes `0x77` to slot `1` of the calling/delegated EOA.
 const fn delegate_test_bytecode() -> Bytes {
     Bytes::from_static(&[0x60, 0x77, 0x60, 0x01, 0x55, 0x00])
+}
+
+#[test]
+fn proposal_during_apply_skips_captured_parent_nonce() {
+    type Databases = EvmDatabases<deterministic::Context, Sequential>;
+    deterministic::Runner::default().start(|context| async move {
+        // Each proposal can afford exactly one of the two signed transfers.
+        let (key, sender) = signing_key_from_seed(42);
+        let preset = Ed25519Preset::new(ed25519::PrivateKey::from_seed(1));
+        let leader = preset.name();
+        let members = Set::try_from(vec![leader.clone()]).unwrap();
+        let mut config = EvmConfig::new(members.clone());
+        config.block_gas_limit = 21_000;
+        config.genesis_alloc.insert(
+            sender,
+            GenesisAccount {
+                balance: U256::from(10u128.pow(19)),
+                ..Default::default()
+            },
+        );
+        let built = EvmNode::builder(
+            config,
+            preset,
+            StaticCommitteePolicy::new(members),
+            Sequential,
+        )
+        .build_components(&context, CacheRef::new(NZU16!(4096), NZUsize!(64)))
+        .unwrap();
+        let db = Databases::init(context.child("db"), built.db_config, None).await;
+        let mut app = built.application;
+        let txs = [0, 1].map(|nonce| {
+            sign_eip1559(
+                &key,
+                TxEip1559 {
+                    chain_id: DEFAULT_CHAIN_ID,
+                    nonce,
+                    max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) * 2,
+                    max_priority_fee_per_gas: 1,
+                    gas_limit: 21_000,
+                    to: TxKind::Call(RECIPIENT),
+                    value: U256::ONE,
+                    ..Default::default()
+                },
+            )
+        });
+        for raw in &txs {
+            built.mempool.submit_raw_tx(raw.clone()).unwrap();
+        }
+
+        // Build the parent. Its forkable batch outlives the capture call.
+        let genesis = app.genesis().await;
+        let round = |n, digest| Context {
+            round: Round::new(Epoch::zero(), View::new(n)),
+            leader: leader.clone(),
+            parent: (View::new(n - 1), digest),
+        };
+        let proposal = Box::pin(app.clone().propose(
+            (context.child("parent"), round(1, genesis.digest())),
+            ancestry::from_iter([Digested::compute(genesis, &Sequential).await]),
+            Databases::new_batches(&db.readers()).await.unwrap(),
+            Input {
+                upstream: (),
+                provider: (),
+            },
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(proposal.block.transactions, txs[..1]);
+
+        // A build already in flight can choose transactions after capture
+        // and before the finalized hook prunes the pool.
+        let mut builder = app.clone();
+        let parent = proposal.block;
+        let captured = app
+            .capture(
+                (context.child("capture"), parent.context.clone()),
+                &parent,
+                &proposal.merkleized,
+                db.readers(),
+            )
+            .await;
+        assert!(captured.is_some());
+        assert_eq!(built.mempool.pool_status().0, 2);
+        let child = Box::pin(builder.propose(
+            (context.child("child"), round(2, parent.digest())),
+            ancestry::from_iter([Digested::compute(parent.clone(), &Sequential).await]),
+            Databases::fork_batches(&proposal.merkleized),
+            Input {
+                upstream: (),
+                provider: (),
+            },
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            child.block.transactions,
+            txs[1..],
+            "nonce one must fit during apply"
+        );
+
+        // Applying the parent removes only the first transfer from the shared pool.
+        let db = Box::pin(db.apply(proposal.merkleized)).await;
+        app.finalized(
+            (context.child("applied"), parent.context.clone()),
+            &parent,
+            captured,
+            db.readers(),
+        )
+        .await;
+        assert_eq!(built.mempool.pool_status(), (1, txs[1].len() as u64));
+    });
 }
 
 fn run_osaka_scenario(
