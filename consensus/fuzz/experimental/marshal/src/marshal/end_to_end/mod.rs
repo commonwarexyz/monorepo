@@ -1,10 +1,12 @@
 //! Multi-node end-to-end marshal fuzzing model.
 //!
 //! This fuzzing harness runs three honest validators plus one byzantine validator,
-//! reusing the shared fuzz infrastructure. The honest validators are parametrized by
-//! the *marshal sink* instead of the reporter sink: marshal is the consensus
-//! engine's reporter and delivers ordered finalized blocks to a downstream
-//! application.
+//! reusing the shared fuzz infrastructure; the certificate-mock disrupter
+//! targets also draw `N4F0C4`, `N5F1C4`, `N6F1C5` and `N7F2C5` committees
+//! from their runtime tape (`committee`). The honest validators are
+//! parametrized by the *marshal sink* instead of the reporter sink: marshal is
+//! the consensus engine's reporter and delivers ordered finalized blocks to a
+//! downstream application.
 //!
 //! Safety invariants are checked during execution and after the run completes.
 //!
@@ -32,6 +34,7 @@
 //!   invariants.
 //! - `scenario` replays a templated, fuzzer-extended pre-GST program, heals the
 //!   network at a rigid GST boundary, and measures progress from there.
+//! - `committee` draws and arms the committee of a disrupter run.
 //! - `twins` runs the standard and coding marshal stacks under sampled Simplex
 //!   Twins scenarios and checks post-prefix recovery.
 //! - `invariants` holds the safety invariants and automaton assertions.
@@ -48,6 +51,7 @@ mod cache_pressure;
 mod channel_cut;
 mod coding_disrupter;
 pub mod coding_stack;
+pub mod committee;
 mod compound;
 pub(crate) mod congestion;
 mod crash;

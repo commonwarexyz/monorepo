@@ -9,7 +9,8 @@
 //! clog, slow-link or multi-epoch target, then the runtime tape. Its profile's `prefix_len` is
 //! that prefix, so a nonempty input shorter than the prefix and
 //! `MIN_TAPE_LEN`, whose missing bytes the decoder fills, counts as short. A
-//! decoded input records its modes, the knob plan its entry arms, the size
+//! decoded input records its modes, the committee and the knob plan its entry
+//! arms, the size
 //! plan a run without a continuation arms and the fault plans its compound
 //! preparation arms, with
 //! the runners' own recorders
@@ -22,10 +23,11 @@
 //! with its oracles. The BLS12-381 VRF disrupter target, whose engines elect
 //! each leader from the certificate that unlocks its view, has a space of its
 //! own ([`VRF_DISRUPTER_MODES`]); the ed25519 disrupter target takes the
-//! cells of the deferred disrupter target ([`DEFERRED_MODES`]).
+//! cells of the deferred disrupter target at `N4F1C3`
+//! ([`ED25519_DISRUPTER_MODES`]).
 
 use super::{
-    compound,
+    committee, compound,
     framing::{
         FramedCloggedDisrupter, FramedCompoundDisrupter, FramedCrashedDisrupter, FramedInput,
         FramedMultiEpoch, FramedRingCompoundDisrupter, FramedSlowedDisrupter, MarshalClogExt,
@@ -169,18 +171,47 @@ const fn with_knobs<const N: usize>(
     labels
 }
 
+/// The committee labels a batch of a target whose entry draws its committee
+/// reaches beside `N4F1C3`'s ([`committee::arm`]): the sizes of `N5F1C4`,
+/// `N6F1C5` and `N7F2C5` and the Byzantine counts of `N4F0C4` and `N7F2C5`.
+const COMMITTEE_LABELS: [&str; 5] = [mode::N5, mode::N6, mode::N7, mode::F0, mode::F2];
+
 /// The decode-time labels of the disrupter, compound, multi-epoch, crash,
 /// clog and slow-link targets: those of their fault plans and the knob labels
-/// of their stack.
+/// of their stack, then, on the targets that draw their committee, the
+/// committee labels.
 const STANDARD_DISRUPTER_DECODE: [&str; 11] = with_knobs(DECODE, &STANDARD_KNOBS);
-const CODING_DISRUPTER_DECODE: [&str; 12] = with_knobs(DECODE, &CODING_KNOBS);
+const STANDARD_DISRUPTER_COMMITTEE_DECODE: [&str; 16] =
+    with_knobs(&STANDARD_DISRUPTER_DECODE, &COMMITTEE_LABELS);
+const CODING_DISRUPTER_DECODE: [&str; 17] =
+    with_knobs(&with_knobs::<12>(DECODE, &CODING_KNOBS), &COMMITTEE_LABELS);
 const STANDARD_COMPOUND_DECODE: [&str; 18] = with_knobs(COMPOUND_DECODE, &STANDARD_KNOBS);
-const CODING_COMPOUND_DECODE: [&str; 19] = with_knobs(COMPOUND_DECODE, &CODING_KNOBS);
-const STANDARD_CRASH_DECODE: [&str; 12] = with_knobs(CRASH_DECODE, &STANDARD_KNOBS);
-const CODING_CRASH_DECODE: [&str; 13] = with_knobs(CRASH_DECODE, &CODING_KNOBS);
-const STANDARD_CLOG_DECODE: [&str; 12] = with_knobs(CLOG_DECODE, &STANDARD_KNOBS);
-const CODING_CLOG_DECODE: [&str; 13] = with_knobs(CLOG_DECODE, &CODING_KNOBS);
-const STANDARD_SLOW_DECODE: [&str; 12] = with_knobs(SLOW_DECODE, &STANDARD_KNOBS);
+const STANDARD_COMPOUND_COMMITTEE_DECODE: [&str; 23] =
+    with_knobs(&STANDARD_COMPOUND_DECODE, &COMMITTEE_LABELS);
+const CODING_COMPOUND_DECODE: [&str; 24] = with_knobs(
+    &with_knobs::<19>(COMPOUND_DECODE, &CODING_KNOBS),
+    &COMMITTEE_LABELS,
+);
+const STANDARD_CRASH_DECODE: [&str; 17] = with_knobs(
+    &with_knobs::<12>(CRASH_DECODE, &STANDARD_KNOBS),
+    &COMMITTEE_LABELS,
+);
+const CODING_CRASH_DECODE: [&str; 18] = with_knobs(
+    &with_knobs::<13>(CRASH_DECODE, &CODING_KNOBS),
+    &COMMITTEE_LABELS,
+);
+const STANDARD_CLOG_DECODE: [&str; 17] = with_knobs(
+    &with_knobs::<12>(CLOG_DECODE, &STANDARD_KNOBS),
+    &COMMITTEE_LABELS,
+);
+const CODING_CLOG_DECODE: [&str; 18] = with_knobs(
+    &with_knobs::<13>(CLOG_DECODE, &CODING_KNOBS),
+    &COMMITTEE_LABELS,
+);
+const STANDARD_SLOW_DECODE: [&str; 17] = with_knobs(
+    &with_knobs::<12>(SLOW_DECODE, &STANDARD_KNOBS),
+    &COMMITTEE_LABELS,
+);
 
 /// The decode-time labels of the scenario target: its three templates and the
 /// two forwarding policies at least one input in ten draws.
@@ -381,9 +412,10 @@ const fn stack(variant: Variant) -> Stack {
     }
 }
 
-/// [`record_run`] of `input` under the knob plan the entry of `variant` arms
-/// over it ([`knobs::arm`]).
-fn record_entry(input: MarshalDisrupterInput, variant: Variant) {
+/// [`record_run`] of `input` under the committee and the knob plan the entry
+/// of `variant` arms over it ([`committee::arm`], [`knobs::arm`]).
+fn record_entry(mut input: MarshalDisrupterInput, variant: Variant) {
+    let _committee = committee::arm::<SimplexCertificateMock>(&mut input);
     let _knobs = knobs::arm(&input, stack(variant));
     record_run(input, variant);
 }
@@ -432,7 +464,8 @@ fn record_run(input: MarshalDisrupterInput, variant: Variant) {
 /// decodes it ([`FramedCompoundDisrupter`]), on the runner of `variant`.
 fn decode_compound(data: &[u8], variant: Variant) {
     if let Some(framed) = decode_input::<FramedCompoundDisrupter>(data) {
-        let envelope = framed.into_inner();
+        let mut envelope = framed.into_inner();
+        let _committee = committee::arm::<SimplexCertificateMock>(&mut envelope.inner);
         let _knobs = knobs::arm(&envelope.inner, stack(variant));
         let envelope = if variant == Variant::Coding {
             compound::forged(envelope)
@@ -515,7 +548,8 @@ fn decode_rollback(data: &[u8], variant: Variant) {
 /// temporary congestion plan in either phase.
 fn decode_multi_epoch(data: &[u8], variant: Variant) {
     if let Some(framed) = decode_input::<FramedMultiEpoch>(data) {
-        let envelope = framed.into_inner();
+        let mut envelope = framed.into_inner();
+        let _committee = committee::arm::<SimplexCertificateMock>(&mut envelope.inner.base);
         let _knobs = knobs::arm(&envelope.inner.base, stack(variant));
         let envelope = if variant == Variant::Coding {
             multi_epoch::forged(envelope)
@@ -552,7 +586,7 @@ pub const TARGETS: [Target; 22] = [
         profile: profile(
             "exp_marshal_e2e_standard_deferred_cert_mock_disrupter",
             DISRUPTER_PREFIX,
-            &STANDARD_DISRUPTER_DECODE,
+            &STANDARD_DISRUPTER_COMMITTEE_DECODE,
             DISRUPTER_EXECUTE,
             30,
         ),
@@ -597,7 +631,7 @@ pub const TARGETS: [Target; 22] = [
         profile: profile(
             "exp_marshal_e2e_standard_deferred_cert_mock_compound",
             COMPOUND_PREFIX,
-            &STANDARD_COMPOUND_DECODE,
+            &STANDARD_COMPOUND_COMMITTEE_DECODE,
             DISRUPTER_EXECUTE,
             15,
         ),
@@ -614,7 +648,7 @@ pub const TARGETS: [Target; 22] = [
         profile: profile(
             "exp_marshal_e2e_standard_deferred_cert_mock_multi_epoch",
             MULTI_EPOCH_PREFIX,
-            &STANDARD_COMPOUND_DECODE,
+            &STANDARD_COMPOUND_COMMITTEE_DECODE,
             MULTI_EPOCH_EXECUTE,
             1,
         ),
@@ -695,7 +729,7 @@ pub const TARGETS: [Target; 22] = [
         profile: profile(
             "exp_marshal_e2e_standard_inline_cert_mock_disrupter",
             DISRUPTER_PREFIX,
-            &STANDARD_DISRUPTER_DECODE,
+            &STANDARD_DISRUPTER_COMMITTEE_DECODE,
             DISRUPTER_EXECUTE,
             25,
         ),
@@ -849,7 +883,7 @@ pub const TARGETS: [Target; 22] = [
         profile: profile(
             "exp_marshal_e2e_standard_inline_cert_mock_compound",
             COMPOUND_PREFIX,
-            &STANDARD_COMPOUND_DECODE,
+            &STANDARD_COMPOUND_COMMITTEE_DECODE,
             INLINE_COMPOUND_EXECUTE,
             10,
         ),
@@ -961,8 +995,17 @@ pub const FAULTY: AxisValue = AxisValue {
     none: &[],
     safety_only: true,
 };
-/// Four validators, one of them Byzantine: the only Marshal committee.
+/// Four validators, one of them Byzantine: the committee of every Marshal run
+/// whose entry draws none.
 pub const N4F1C3: AxisValue = when("n4f1c3", &[mode::N4, mode::F1]);
+/// Four honest validators.
+pub const N4F0C4: AxisValue = when("n4f0c4", &[mode::N4, mode::F0]);
+/// Five validators, one of them Byzantine.
+pub const N5F1C4: AxisValue = when("n5f1c4", &[mode::N5, mode::F1]);
+/// Six validators, one of them Byzantine.
+pub const N6F1C5: AxisValue = when("n6f1c5", &[mode::N6, mode::F1]);
+/// Seven validators, two of them Byzantine.
+pub const N7F2C5: AxisValue = when("n7f2c5", &[mode::N7, mode::F2]);
 /// A cyclic elector, the round robin of every Marshal run but those of the
 /// BLS12-381 VRF disrupter target.
 pub const ROUND_ROBIN: AxisValue = when("round_robin", &[audit::ELECTOR_CYCLIC]);
@@ -1180,7 +1223,14 @@ const APPLICATION: JointAxis = JointAxis {
     name: "application",
     values: &[ALWAYS_ACCEPT, FAULTY],
 };
+/// The committees of a target whose entry draws its committee
+/// ([`committee::arm`]).
 const COMMITTEE: JointAxis = JointAxis {
+    name: "committee",
+    values: &[N4F1C3, N4F0C4, N5F1C4, N6F1C5, N7F2C5],
+};
+/// The committee of a target whose entry draws none.
+const PINNED_COMMITTEE: JointAxis = JointAxis {
     name: "committee",
     values: &[N4F1C3],
 };
@@ -1240,9 +1290,13 @@ const SHOWN: &[&str] = &[
 ];
 
 /// The joint profile of the variants `variants` and the array of fault
-/// families `faults`, with the exclusions `excluded`, named `name`.
+/// families `faults`, with the exclusions `excluded`, named `name`, over the
+/// drawn committees ([`COMMITTEE`]) or the committee axis `committee`.
 macro_rules! marshal_modes {
     ($name:literal, [$($variant:expr),+], $faults:expr, $excluded:expr) => {
+        marshal_modes!($name, [$($variant),+], $faults, $excluded, COMMITTEE)
+    };
+    ($name:literal, [$($variant:expr),+], $faults:expr, $excluded:expr, $committee:expr) => {
         JointProfile {
             name: $name,
             axes: &[
@@ -1251,7 +1305,7 @@ macro_rules! marshal_modes {
                     values: &[$($variant),+],
                 },
                 APPLICATION,
-                COMMITTEE,
+                $committee,
                 ELECTOR,
                 JointAxis {
                     name: "fault",
@@ -1271,19 +1325,20 @@ macro_rules! marshal_modes {
 
 /// The Marshal mode space of the disrupter runs: the deferred, inline and
 /// coding marshals, the always-accepting and the faulty application, the
-/// N4F1C3 committee and the round-robin elector (each the only one these
-/// targets run; the BLS12-381 VRF disrupter target has a space of its own,
-/// [`VRF_DISRUPTER_MODES`]), the fault families (a connected network, a static partition,
+/// committees the certificate-mock entries draw (`N4F1C3`, `N4F0C4`,
+/// `N5F1C4`, `N6F1C5` and `N7F2C5`) and the round-robin elector (the only one
+/// these targets run; the BLS12-381 VRF disrupter target has a space of its
+/// own, [`VRF_DISRUPTER_MODES`]), the fault families (a connected network, a static partition,
 /// degraded links, clogs, slow links, a crash, a crash with storage faults,
 /// congestion, heterogeneous settings, a channel cut and a multi-epoch run),
 /// single-view and longer terms, and the three handoff decisions. The inline
 /// marshal runs no multi-epoch target. A faulty application makes a run
 /// safety-only, so its cells take safety-only witnesses and every other cell
 /// a run that checked progress. Gray-failure and rollback runs are not in the
-/// space: their four validators are honest, so they take no committee value,
-/// and their decoders fix the application; the rollback decoder also fixes
-/// single-view terms, no lookahead and handoff `Wait`, which the gray-failure
-/// decoder draws.
+/// space: no joint profile names their targets, whose four validators are
+/// honest and whose decoders fix the application; the rollback decoder also
+/// fixes single-view terms, no lookahead and handoff `Wait`, which the
+/// gray-failure decoder draws.
 pub static MARSHAL_MODES: JointProfile = marshal_modes!(
     "marshal_modes",
     [DEFERRED, INLINE, CODING],
@@ -1303,13 +1358,47 @@ pub static MARSHAL_MODES: JointProfile = marshal_modes!(
     NO_TARGET_EXCLUSIONS
 );
 
-/// The cells of [`MARSHAL_MODES`] each disrupter target takes: its variant
-/// and the fault families it runs.
+/// [`MARSHAL_MODES`] at `N4F1C3` alone: the mode space of a run whose entry
+/// draws no committee, as this crate's tests run every entry
+/// ([`committee::seams`]).
+#[cfg(test)]
+pub(crate) static MARSHAL_N4F1C3_MODES: JointProfile = marshal_modes!(
+    "marshal_modes_n4f1c3",
+    [DEFERRED, INLINE, CODING],
+    [
+        CONNECTED,
+        STATIC_PARTITION,
+        DEGRADED,
+        CLOG,
+        SLOW,
+        CRASH,
+        STORAGE_IO,
+        CONGESTION,
+        HETERO,
+        CHANNEL_CUT,
+        MULTI_EPOCH
+    ],
+    NO_TARGET_EXCLUSIONS,
+    PINNED_COMMITTEE
+);
+
+/// The cells of [`MARSHAL_MODES`] each disrupter target takes: its variant,
+/// the fault families it runs and, on a target whose entry draws none, the
+/// `N4F1C3` committee alone.
 pub static DEFERRED_MODES: JointProfile = marshal_modes!(
     "marshal_modes_deferred",
     [DEFERRED],
     [CONNECTED, STATIC_PARTITION, DEGRADED],
     &[]
+);
+/// The cells of [`DEFERRED_MODES`] at `N4F1C3`, which the production ed25519
+/// scheme runs.
+pub static ED25519_DISRUPTER_MODES: JointProfile = marshal_modes!(
+    "marshal_modes_ed25519_disrupter",
+    [DEFERRED],
+    [CONNECTED, STATIC_PARTITION, DEGRADED],
+    &[],
+    PINNED_COMMITTEE
 );
 pub static INLINE_MODES: JointProfile = marshal_modes!(
     "marshal_modes_inline",
@@ -1363,13 +1452,14 @@ pub static INLINE_RING_COMPOUND_MODES: JointProfile = marshal_modes!(
     "marshal_modes_inline_ring_compound",
     [INLINE],
     compound_families!(),
-    &[]
+    &[],
+    PINNED_COMMITTEE
 );
 pub static MULTI_EPOCH_MODES: JointProfile =
     marshal_modes!("marshal_modes_multi_epoch", [DEFERRED], [MULTI_EPOCH], &[]);
 /// The mode space of the BLS12-381 VRF disrupter target: the cells of
-/// [`DEFERRED_MODES`] with the dynamic elector in place of the round robin,
-/// and the single-view terms and `Wait` handoff its engines run
+/// [`DEFERRED_MODES`] at `N4F1C3` with the dynamic elector in place of the
+/// round robin, and the single-view terms and `Wait` handoff its engines run
 /// (`MarshalDisrupterInput::for_engines`).
 pub static VRF_DISRUPTER_MODES: JointProfile = JointProfile {
     name: "marshal_modes_vrf_disrupter",
@@ -1379,7 +1469,7 @@ pub static VRF_DISRUPTER_MODES: JointProfile = JointProfile {
             values: &[DEFERRED],
         },
         APPLICATION,
-        COMMITTEE,
+        PINNED_COMMITTEE,
         JointAxis {
             name: "elector",
             values: &[DYNAMIC],
@@ -1430,7 +1520,7 @@ pub const JOINTS: [Joint; 18] = [
     },
     Joint {
         target: "exp_marshal_e2e_standard_deferred_ed25519_disrupter",
-        profile: &DEFERRED_MODES,
+        profile: &ED25519_DISRUPTER_MODES,
     },
     Joint {
         target: "exp_marshal_e2e_standard_inline_cert_mock_disrupter",
@@ -1591,6 +1681,7 @@ mod tests {
 
     #[test]
     fn every_decode_profile_passes_on_a_batch() {
+        let _draw = committee::seams::draw();
         let inputs = batch();
         for target in &TARGETS {
             let name = target.profile.target;
@@ -2038,6 +2129,7 @@ mod tests {
     /// only decoded; a target without a joint profile refuses the flag.
     #[test]
     fn the_joint_gate_fails_on_a_decoded_only_corpus() {
+        let _draw = committee::seams::draw();
         let name = "exp_marshal_e2e_standard_deferred_cert_mock_disrupter";
         let seeds: Vec<Vec<u8>> = super::super::seed_gen::covering_seeds()
             .into_iter()
@@ -2160,11 +2252,18 @@ mod tests {
             })
             .collect();
         let pipelined = [TERM_MULTI.name, HANDOFF_STAGE.name, HANDOFF_VOTE.name];
+        let drawn = [N4F0C4.name, N5F1C4.name, N6F1C5.name, N7F2C5.name];
+        let pinned = |cell: &Vec<&str>| !cell.iter().any(|value| drawn.contains(value));
         let deferred: BTreeSet<Vec<&str>> = valid_cells(&DEFERRED_MODES)
             .into_iter()
-            .filter(|cell| !cell.iter().any(|value| pipelined.contains(value)))
+            .filter(|cell| pinned(cell) && !cell.iter().any(|value| pipelined.contains(value)))
             .collect();
         assert_eq!(vrf, deferred);
+        let ed25519: BTreeSet<Vec<&str>> = valid_cells(&DEFERRED_MODES)
+            .into_iter()
+            .filter(pinned)
+            .collect();
+        assert_eq!(valid_cells(&ED25519_DISRUPTER_MODES), ed25519);
         let excluded: Vec<Vec<&str>> = reach::JointWitnesses::new(&MARSHAL_MODES)
             .cells()
             .into_iter()

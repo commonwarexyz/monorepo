@@ -33,6 +33,7 @@ Every framed input type has `decode(raw)`, an `encode` that writes the canonical
 | `0x4a` | `MARSHAL_PLAN_TAG` (every plan extension) | `marshal/end_to_end/framing.rs` |
 | `0x4c` | `MARSHAL_TAPE_PAD_TAG` | `marshal/end_to_end/framing.rs` |
 | `0x4d` | `SPLIT_TAPE_TAG` | `marshal/end_to_end/framing.rs` |
+| `0x75` | `MARSHAL_COMMITTEE_TAG` | `marshal/end_to_end/committee.rs` |
 | `0xc5` | crash `PLAN_TAG` | `marshal/end_to_end/crash.rs` |
 
 The tags differ from each other and from every core tag (`the_tags_are_disjoint_from_every_marshal_and_core_tag`, `hetero.rs`).
@@ -154,4 +155,4 @@ A ring input decodes its basic input from the same bytes as the basic target and
 
 ## 5. Degraded victim
 
-`MarshalDisrupterInput::degraded_victim` and `MarshalScenarioPrefixInput::degraded_victim` name the honest validator whose links a degraded network makes lossy. Every degraded-link site reads it: `apply_degraded_network` (`runner.rs` and `scenarios/runner.rs`), the compound budget's `Fault::Slowed` grant (`compound.rs`, `prepare_with`), `degrade` (`multi_epoch.rs`), the base link of a trusted continuation (`trusted.rs`, `start_runner`) and the scratch input a continuation plans with. The poison bases pin it to the poisoned node (`force_poison`), so that node falls behind and backfills. A hand-built input uses the last validator (`LAST_VALIDATOR`).
+`MarshalDisrupterInput::degraded_victim` and `MarshalScenarioPrefixInput::degraded_victim` name the honest validator whose links a degraded network makes lossy. Every degraded-link site reads it: `apply_degraded_network` (`runner.rs` and `scenarios/runner.rs`), the compound budget's `Fault::Slowed` grant (`compound.rs`, `prepare_with`), `degrade` (`multi_epoch.rs`), the base link of a trusted continuation (`trusted.rs`, `start_runner`) and the scratch input a continuation plans with. The poison bases pin it to the poisoned node (`force_poison`), so that node falls behind and backfills. A hand-built input uses the last validator (`LAST_VALIDATOR`). An entry that draws a committee of more than four validators replaces it, and a static partition, from the committee stream before the run (`committee.rs`, `Draw::widen`): the victim is an honest validator of the committee, and the decoded input is unchanged.

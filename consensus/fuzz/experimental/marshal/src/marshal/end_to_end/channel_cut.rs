@@ -29,10 +29,9 @@
 //! or before it releases the clogs when it reaches its targets first
 //! ([`heal_temporary`]). A persistent cut holds for the whole run.
 
-use super::crash;
-use commonware_consensus::simplex::marshal::mocks::harness::NUM_VALIDATORS;
+use super::{committee, crash};
 use commonware_consensus_fuzz_core::{
-    BYZANTINE_IDX, FAULT_PHASE, FUZZ_LOG_ENV,
+    Configuration, FAULT_PHASE, FUZZ_LOG_ENV,
     channel_cut::{Channel, ChannelCutGate, ChannelCutPlan, ChannelCutReceiver},
     fault_budget::{self, Decision, Fault, FaultBudget, Lifetime, Phase},
     fault_envelope::Axes,
@@ -50,9 +49,6 @@ use std::{
 
 /// Mixed into the envelope's stream for the channel cut plan.
 pub const MARSHAL_CHANNEL_CUT_TAG: u8 = 0x41;
-
-/// The Byzantine participants of a Marshal run: the first one.
-const FAULTS: usize = 1;
 
 /// The drops of a gate on each channel, in [`Channel::ALL`] order.
 type Drops = [usize; Channel::ALL.len()];
@@ -90,12 +86,16 @@ pub(crate) fn plan_of(axes: Axes, raw_bytes: &[u8]) -> ChannelCutPlan {
     ChannelCutPlan::draw_marshal(&mut FuzzRng::new(stream))
 }
 
-/// Asks `budget`, of a run of `n` validators, for the faults of `plan`, and
+/// Asks `budget`, of a run of `committee`, for the faults of `plan`, and
 /// returns the plan the run applies. A persistent cut moves the run to
 /// [`Phase::SafetyOnly`], unless it is there already. A temporary cut makes
 /// each of its honest targets [`Fault::ChannelCut`] until [`FAULT_PHASE`]; if
 /// the budget refuses one, the run gets no cut and keeps no such fault.
-pub(crate) fn admit(plan: ChannelCutPlan, budget: &mut FaultBudget, n: usize) -> ChannelCutPlan {
+pub(crate) fn admit(
+    plan: ChannelCutPlan,
+    budget: &mut FaultBudget,
+    committee: Configuration,
+) -> ChannelCutPlan {
     if plan.is_persistent() {
         if budget.phase() != Phase::SafetyOnly {
             budget.enter(Phase::SafetyOnly);
@@ -106,9 +106,9 @@ pub(crate) fn admit(plan: ChannelCutPlan, budget: &mut FaultBudget, n: usize) ->
         return plan;
     }
     let targets: Vec<usize> = plan
-        .targets(n, FAULTS)
+        .targets(committee.n as usize, committee.faults as usize)
         .into_iter()
-        .filter(|node| *node != BYZANTINE_IDX)
+        .filter(|node| committee::honest(committee).contains(node))
         .collect();
     let until_gst = Lifetime::Temporary {
         heal_by: FAULT_PHASE,
@@ -170,7 +170,8 @@ pub(crate) fn is_persistent() -> bool {
 }
 
 /// Attaches the gate of the armed plan to a run over `participants`, whose
-/// first one is Byzantine, set up now on the clock of `context`: the receivers
+/// first ones are the Byzantine validators of the armed committee
+/// ([`committee::armed`]), set up now on the clock of `context`: the receivers
 /// [`wrap`] builds from then on go through it. A temporary cut ends at
 /// [`FAULT_PHASE`] from now. The gate starts at once, except in a crash run,
 /// which starts it at its cut ([`activate`]). Without an armed cut it does
@@ -180,7 +181,8 @@ pub(crate) fn attach<K: Array>(context: &deterministic::Context, participants: &
     if !plan.is_active() {
         return;
     }
-    let gate = Arc::new(ChannelCutGate::new(&plan, participants, FAULTS));
+    let faults = committee::armed().faults as usize;
+    let gate = Arc::new(ChannelCutGate::new(&plan, participants, faults));
     let counted = gate.clone();
     ACTIVE.set(Some(Attached {
         gate,
@@ -241,7 +243,7 @@ pub(crate) fn heal_temporary<K: Array>() {
     match gate {
         Some(gate) => gate.heal(),
         None => {
-            for node in 0..NUM_VALIDATORS as usize {
+            for node in 0..committee::armed().n as usize {
                 fault_budget::healed(node, Fault::ChannelCut);
             }
         }
@@ -346,7 +348,9 @@ pub(crate) mod seams {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_consensus::simplex::marshal::mocks::harness::NUM_VALIDATORS;
     use commonware_consensus_fuzz_core::{
+        N4F1C3, N7F2C5,
         block_relay::PER_REQUEST_TAG,
         channel_cut::{CHANNEL_CUT_TAG, ChannelCutMode, ChannelMask, Direction, Scope},
         congestion::CONGESTION_TAG,
@@ -371,6 +375,9 @@ mod tests {
             peer_select,
         )
     }
+
+    /// The tolerated faults of an `N4F1C3` run.
+    const FAULTS: usize = N4F1C3.faults as usize;
 
     fn budget() -> FaultBudget {
         FaultBudget::new(NUM_VALIDATORS as usize, FAULTS).with_barrier(FAULT_PHASE)
@@ -452,7 +459,7 @@ mod tests {
             if safety_only {
                 budget.enter(Phase::SafetyOnly);
             }
-            assert_eq!(admit(plan, &mut budget, 4), plan);
+            assert_eq!(admit(plan, &mut budget, N4F1C3), plan);
             assert_eq!(budget.phase(), Phase::SafetyOnly);
             assert_eq!(budget.granted(), 0);
         }
@@ -479,7 +486,7 @@ mod tests {
         ];
         for (plan, targets) in cases {
             let mut budget = budget();
-            assert_eq!(admit(plan, &mut budget, 4), plan);
+            assert_eq!(admit(plan, &mut budget, N4F1C3), plan);
             assert_eq!(budget.phase(), Phase::PreGst);
             for node in 0..4 {
                 let faults = budget.faults(node);
@@ -497,19 +504,50 @@ mod tests {
         }
     }
 
+    /// On `N7F2C5` a temporary cut asks for its honest targets only, the all
+    /// scope included: neither of the two Byzantine validators.
+    #[test]
+    fn a_temporary_cut_of_n7f2c5_leaves_both_byzantine_nodes_out() {
+        let cases = [
+            (
+                temporary(ChannelMask::BLOCK_RELAY, Scope::SingleHonest, 0),
+                vec![2],
+            ),
+            (
+                temporary(ChannelMask::RESOLVER, Scope::SingleHonest, 4),
+                vec![6],
+            ),
+            (
+                temporary(ChannelMask::MARSHAL_BACKFILL, Scope::All, 0),
+                vec![2, 3, 4, 5, 6],
+            ),
+        ];
+        for (plan, targets) in cases {
+            let mut budget = FaultBudget::new(7, 2).with_barrier(FAULT_PHASE);
+            assert_eq!(admit(plan, &mut budget, N7F2C5), plan);
+            for node in 0..7 {
+                assert_eq!(
+                    budget.faults(node).contains(&Fault::ChannelCut),
+                    targets.contains(&node),
+                    "{plan} {node}"
+                );
+            }
+        }
+    }
+
     /// A temporary cut the budget refuses leaves the run without a cut and
     /// without a channel-cut fault; an off plan asks for nothing.
     #[test]
     fn a_refused_cut_is_dropped() {
         let plan = temporary(ChannelMask::PENDING, Scope::All, 0);
         let mut early = FaultBudget::new(4, FAULTS).with_barrier(FAULT_PHASE / 2);
-        assert_eq!(admit(plan, &mut early, 4), ChannelCutPlan::OFF);
+        assert_eq!(admit(plan, &mut early, N4F1C3), ChannelCutPlan::OFF);
         for node in 0..4 {
             assert!(!early.faults(node).contains(&Fault::ChannelCut));
         }
         let mut budget = budget();
         assert_eq!(
-            admit(ChannelCutPlan::OFF, &mut budget, 4),
+            admit(ChannelCutPlan::OFF, &mut budget, N4F1C3),
             ChannelCutPlan::OFF
         );
         assert_eq!((budget.granted(), budget.phase()), (0, Phase::PreGst));

@@ -13,10 +13,10 @@
 //!   before, read from marshal, or the boundary commitment the node read from
 //!   marshal while it held the boundary delivery unacknowledged.
 //!
-//! The Byzantine node runs one coding disrupter per epoch on that epoch's
-//! subchannels, stale on the same draws as the standard runs. The disrupter of
-//! epoch 0 also holds the shard channel: it replays mutated honest shards and,
-//! on the views it leads in epoch 0, proposes faulty coded blocks, forged
+//! Each Byzantine node runs one coding disrupter per epoch on that epoch's
+//! subchannels, stale on its own draws as in the standard runs. Its disrupter
+//! of epoch 0 also holds the shard channel: it replays mutated honest shards
+//! and, on the views it leads in epoch 0, proposes faulty coded blocks, forged
 //! heights in a forged run.
 //!
 //! The checks are those of the standard runs but RD-2, plus the coding shard
@@ -33,7 +33,7 @@ use super::{
             ShardsMailbox, coding_genesis, reset_encode_ledger, sample_shards_mailbox_size,
         },
         runner::{
-            HeldBlocks, byzantine_led, check_eviction, check_shard_engines, end_shard_check,
+            HeldBlocks, check_eviction, check_shard_engines, end_shard_check, led_by,
             spawn_held_blocks,
         },
     },
@@ -92,11 +92,14 @@ type CodingEngineRecord<P> = Arc<
 /// (`forged`). RD-1 is checked as in every coding run, with the precondition
 /// of `fuzz_marshal_coding_compound`; a [`Muxer`] forwards each message it
 /// reads to its subchannel without waiting.
-pub fn fuzz_marshal_coding_multi_epoch<P>(envelope: FaultEnvelope<MarshalMultiEpochInput>) -> Report
+pub fn fuzz_marshal_coding_multi_epoch<P>(
+    mut envelope: FaultEnvelope<MarshalMultiEpochInput>,
+) -> Report
 where
     P: MultiEpochSimplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
+    let _committee = committee::arm::<P>(&mut envelope.inner.base);
     let _knobs = knobs::arm(&envelope.inner.base, Stack::Coding);
     run_envelope(forged(envelope), run_coding_multi_epoch::<P>)
 }
@@ -691,15 +694,17 @@ where
     }
 }
 
-/// Starts the Byzantine node: one coding disrupter per epoch on that epoch's
-/// subchannels, started once an honest node entered the epoch. The disrupter
-/// of a stale epoch above zero signs with the scheme of the epoch before and
-/// names that epoch in its rounds. The disrupter of epoch 0 also holds
-/// `shards`, the Byzantine node's shard channel, with the faults of `input`
-/// drawn from `rng`, and records into `log`.
+/// Starts Byzantine validator `leader`: one coding disrupter per epoch on that
+/// epoch's subchannels, started once an honest node entered the epoch. The
+/// disrupter of a stale epoch above zero signs with the scheme of the epoch
+/// before and names that epoch in its rounds. The disrupter of epoch 0 also holds
+/// `shards`, the shard channel of the Byzantine node `leader`, with the faults
+/// of `input` drawn from `rng`, proposes on the views `leader` leads, and
+/// records into `log`.
 #[allow(clippy::too_many_arguments)]
 async fn start_byzantine<P>(
     context: deterministic::Context,
+    leader: usize,
     schemes: Vec<SchemeOf<P>>,
     input: MarshalDisrupterInput,
     stale: Vec<bool>,
@@ -747,7 +752,7 @@ async fn start_byzantine<P>(
                         epoch,
                         shards: Some((
                             shards,
-                            Box::new(byzantine_led::<P>(&scheme, input.term_length)),
+                            Box::new(led_by::<P>(&scheme, input.term_length, leader)),
                         )),
                         rng: FuzzRng::new(rng.next_u64().to_le_bytes().to_vec()),
                         forged_height: input.height_offset != HeightOffset::Zero,
@@ -790,6 +795,7 @@ where
     coding_disrupter::reset_records();
     coding_disrupter::reset_burst_stats();
     reset_encode_ledger();
+    let committee = committee::armed();
     let base = input.base.clone();
     let target = input.target_height();
     let epocher = input.epocher();
@@ -840,7 +846,7 @@ where
         let (participants, _) = P::setup(
             &mut context,
             commonware_consensus_fuzz_core::NAMESPACE,
-            NUM_VALIDATORS,
+            committee.n,
         );
         let shared = Shared::default();
         let schemes: Vec<Vec<SchemeOf<P>>> = (0..=MAX_EPOCHS)
@@ -945,7 +951,7 @@ where
         let mut honest_shards = Vec::new();
         let mut victim_task = None;
         for (idx, validator) in participants.iter().enumerate() {
-            if idx == BYZANTINE_IDX {
+            if committee::byzantine(committee).contains(&idx) {
                 let control = oracle.control(validator.clone());
                 let (shard_sender, shard_receiver) = control
                     .register(2, TEST_QUOTA)
@@ -960,17 +966,24 @@ where
                 let byzantine = context
                     .child("validator")
                     .with_attribute("public_key", validator);
-                let stale = stale_draws(&base.raw_bytes);
+                let stale = byzantine_stale_draws(&base.raw_bytes, idx);
                 #[cfg(test)]
                 let stale = seams::stale(stale);
+                // The first Byzantine node takes the run's fault stream, every
+                // other one a stream of its own.
+                let rng = match disrupter_rng.take() {
+                    Some(rng) => rng,
+                    None => committee::salted(&base.raw_bytes, idx),
+                };
                 start_byzantine::<P>(
                     byzantine,
+                    idx,
                     schemes.iter().map(|by| by[idx].clone()).collect(),
                     base.clone(),
                     stale,
                     cluster.cluster_epoch.clone(),
                     shards,
-                    disrupter_rng.take().expect("one byzantine node"),
+                    rng,
                     leader_log.clone(),
                     channels,
                 )
@@ -1190,6 +1203,11 @@ where
                 Some(&stack),
             );
             invariants::check_finalized_delivery(&apps, &cluster.finalized, &cluster.log, &stack);
+            // Every proposer of a committee without a Byzantine validator
+            // registers the context of each block it builds.
+            if committee::byzantine(committee).is_empty() {
+                invariants::check_block_contexts_registered(&cluster.header_mismatch);
+            }
             invariants::check_network_blocks(&oracle, &participants, |index| {
                 honest.contains(&index)
             })
@@ -1298,7 +1316,8 @@ mod tests {
         },
         *,
     };
-    use commonware_consensus_fuzz_core::reach::labels::oracle;
+    use commonware_consensus::simplex::marshal::mocks::harness::NUM_VALIDATORS;
+    use commonware_consensus_fuzz_core::{BYZANTINE_IDX, N4F0C4, reach::labels::oracle};
 
     type Mock = SimplexCertificateMock;
 
@@ -1314,6 +1333,22 @@ mod tests {
             .iter()
             .map(|label| reach::count(label))
             .sum()
+    }
+
+    /// Planted control of the block-context check of a committee without a
+    /// Byzantine validator: a refused block without its context fails the
+    /// coding run.
+    #[test]
+    fn an_unregistered_refused_block_fails_an_n4f0c4_coding_run() {
+        let _committee = committee::force(N4F0C4);
+        let _planted = invariants::seams::plant_unregistered_refusal();
+        let message = failure(|| {
+            coding_run(input(2, 1, 1, false, vec![5; 16]));
+        });
+        assert!(
+            message.starts_with(invariants::UNREGISTERED_BLOCK_CONTEXTS),
+            "{message}"
+        );
     }
 
     /// An unpruned run that crosses three boundaries checks liveness: every

@@ -18,7 +18,7 @@ use super::{
     FramedRingCompoundDisrupter, FramedSlowedDisrupter, HeightOffset, MarshalDisrupterInput,
     MarshalTwinsInput, NotarizationBlockSplitScenarioInput, RingDisrupterInput, RingTwinsInput,
     app::ApplicationChoice,
-    compound, crash,
+    committee, compound, crash,
     framing::{
         FramedInput, MarshalClogExt, MarshalCompoundExt, MarshalConfigExt, MarshalConfigTuple,
         MarshalCrashExt, MarshalFramed, MarshalPlanExt, MarshalSlottedFramed, MarshalSlowExt,
@@ -243,6 +243,49 @@ fn framed<C: MarshalConfigTuple, P: MarshalPlanExt>(
         .collect()
 }
 
+/// Arms the committee the certificate-mock entry of a disrupter run draws
+/// from `input`'s tape ([`committee::arm`]).
+fn drawn(input: &mut MarshalDisrupterInput) -> committee::Armed {
+    committee::arm::<SimplexCertificateMock>(input)
+}
+
+/// The most keys [`drawing`] tries for a tape.
+const COMMITTEE_KEYS: usize = 256;
+
+/// The seeds `seeds` of a target whose entry draws its committee from the
+/// tape after its first `prefix` bytes ([`committee::Draw::of`]), with every
+/// committee drawn when there are five seeds or more: for each committee no
+/// seed draws, the last seed whose committee another seed also draws takes,
+/// at its length, the first tape keyed `{name}/1`, `{name}/2` and on that
+/// draws it. Every other seed keeps its bytes.
+fn drawing(name: &str, prefix: usize, mut seeds: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let draws = |seed: &[u8]| committee::Draw::of(&seed[prefix..]).configuration;
+    if seeds.len() < committee::COMMITTEES.len() {
+        return seeds;
+    }
+    for wanted in committee::COMMITTEES {
+        if seeds.iter().any(|seed| draws(seed) == wanted) {
+            continue;
+        }
+        let shared = |i: &usize| {
+            let drawn = draws(&seeds[*i]);
+            seeds.iter().filter(|seed| draws(seed) == drawn).count() > 1
+        };
+        let i = (0..seeds.len())
+            .rev()
+            .find(shared)
+            .expect("five seeds over four committees share one");
+        let len = seeds[i].len() - prefix;
+        let tape = (1..=COMMITTEE_KEYS)
+            .map(|key| SeedRng::new(&format!("{name}/{key}"), i).bytes(len))
+            .find(|tape| committee::Draw::of(tape).configuration == wanted)
+            .expect("a keyed tape draws every committee");
+        seeds[i].truncate(prefix);
+        seeds[i].extend(tape);
+    }
+    seeds
+}
+
 /// Seeds of a target without a plan slot.
 fn plain<C: MarshalConfigTuple>(
     name: &str,
@@ -379,10 +422,17 @@ fn forged(data: &[u8]) -> bool {
         .forged_run()
 }
 
-fn inspect_disrupter<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, String> {
+/// The seed summary of a disrupter input on a runner that forges heights
+/// when `FORGES`, on the committee its entry draws when `DRAWS`
+/// ([`committee::arm`]).
+fn inspect_disrupter<const FORGES: bool, const DRAWS: bool>(
+    data: &[u8],
+) -> Result<SeedSummary, String> {
     let input: MarshalDisrupterInput = decoded(data)?;
+    let mut run = input.clone();
+    let _committee = DRAWS.then(|| drawn(&mut run));
     Ok(SeedSummary {
-        axes: reach_axes(|| record_run::<FORGES>(&input)),
+        axes: reach_axes(|| record_run::<FORGES>(&run)),
         ..resolved(params_of(&input), (), frame_tape::<DisrupterConfig>(data))
     }
     .with(disrupter_values(&input, forged(data))))
@@ -436,7 +486,12 @@ fn inspect_clog<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, String> 
         slotted_tape::<DisrupterConfig, MarshalClogExt>(data),
     );
     let input = clogged.inner.clone();
-    let axes = reach_axes(|| clogged.run(|input| record_run::<FORGES>(&input)));
+    let axes = reach_axes(|| {
+        clogged.run(|mut input| {
+            let _committee = drawn(&mut input);
+            record_run::<FORGES>(&input);
+        });
+    });
     Ok(SeedSummary { axes, ..summary }.with(disrupter_values(&input, forged(data))))
 }
 
@@ -448,7 +503,12 @@ fn inspect_slow(data: &[u8]) -> Result<SeedSummary, String> {
         slotted_tape::<DisrupterConfig, MarshalSlowExt>(data),
     );
     let input = slowed.inner.clone();
-    let axes = reach_axes(|| slowed.run(|input| record_disrupter(&input)));
+    let axes = reach_axes(|| {
+        slowed.run(|mut input| {
+            let _committee = drawn(&mut input);
+            record_disrupter(&input);
+        });
+    });
     Ok(SeedSummary { axes, ..summary }.with(disrupter_values(&input, forged(data))))
 }
 
@@ -460,7 +520,12 @@ fn inspect_crash<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, String>
         slotted_tape::<DisrupterConfig, MarshalCrashExt>(data),
     );
     let input = crashed.inner.clone();
-    let axes = reach_axes(|| crashed.run(|input| record_run::<FORGES>(&input)));
+    let axes = reach_axes(|| {
+        crashed.run(|mut input| {
+            let _committee = drawn(&mut input);
+            record_run::<FORGES>(&input);
+        });
+    });
     Ok(SeedSummary { axes, ..summary }
         .with(disrupter_values(&input, forged(data)))
         .with([start_axis(&input.raw_bytes)]))
@@ -479,13 +544,14 @@ fn start_axis(raw_bytes: &[u8]) -> &'static str {
 /// The labels of a compound seed, as the reach audit decoder of the compound
 /// targets records them.
 fn inspect_compound<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, String> {
-    let envelope = decoded::<FramedCompoundDisrupter>(data)?.into_inner();
+    let mut envelope = decoded::<FramedCompoundDisrupter>(data)?.into_inner();
     let summary = resolved(
         envelope_params(&envelope, params_of(&envelope.inner)),
         (),
         slotted_tape::<DisrupterConfig, MarshalCompoundExt>(data),
     );
     let input = envelope.inner.clone();
+    let _committee = drawn(&mut envelope.inner);
     let envelope = if FORGES {
         compound::forged(envelope)
     } else {
@@ -534,7 +600,7 @@ fn inspect_ring_compound(data: &[u8]) -> Result<SeedSummary, String> {
 /// `FORGES`, which runs the disrupter input forged ([`multi_epoch::forged`]).
 fn inspect_multi_epoch<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: FramedMultiEpoch = decoded(data)?;
-    let envelope = framed.into_inner();
+    let mut envelope = framed.into_inner();
     let input = envelope.inner.clone();
     let inner = MarshalMultiEpochInput {
         base: MarshalDisrupterInput {
@@ -544,6 +610,7 @@ fn inspect_multi_epoch<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, S
         ..input.clone()
     };
     let params = envelope_params(&envelope, format!("{inner:?}"));
+    let _committee = drawn(&mut envelope.inner.base);
     let envelope = if FORGES {
         multi_epoch::forged(envelope)
     } else {
@@ -1389,10 +1456,14 @@ pub const TARGETS: [SeedTarget; 47] = [
         COMPOUND_PREFIX,
         COMPOUND_AXES,
         |count| {
-            slotted::<_, MarshalCompoundExt>(
+            drawing(
                 "exp_marshal_e2e_coding_cert_mock_compound",
-                count,
-                |i| (disrupter(i),),
+                COMPOUND_PREFIX,
+                slotted::<_, MarshalCompoundExt>(
+                    "exp_marshal_e2e_coding_cert_mock_compound",
+                    count,
+                    |i| (disrupter(i),),
+                ),
             )
         },
         inspect_compound::<true>,
@@ -1408,10 +1479,14 @@ pub const TARGETS: [SeedTarget; 47] = [
         CLOG_PREFIX,
         CLOG_AXES,
         |count| {
-            slotted::<_, MarshalClogExt>(
+            drawing(
                 "exp_marshal_e2e_coding_cert_mock_disrupter_clog",
-                count,
-                |i| (disrupter(i),),
+                CLOG_PREFIX,
+                slotted::<_, MarshalClogExt>(
+                    "exp_marshal_e2e_coding_cert_mock_disrupter_clog",
+                    count,
+                    |i| (disrupter(i),),
+                ),
             )
         },
         inspect_clog::<true>,
@@ -1429,10 +1504,14 @@ pub const TARGETS: [SeedTarget; 47] = [
         CRASH_PREFIX,
         CRASH_AXES,
         |count| {
-            slotted::<_, MarshalCrashExt>(
+            drawing(
                 "exp_marshal_e2e_coding_cert_mock_disrupter_crash",
-                count,
-                |i| (disrupter(i),),
+                CRASH_PREFIX,
+                slotted::<_, MarshalCrashExt>(
+                    "exp_marshal_e2e_coding_cert_mock_disrupter_crash",
+                    count,
+                    |i| (disrupter(i),),
+                ),
             )
         },
         inspect_crash::<true>,
@@ -1449,8 +1528,14 @@ pub const TARGETS: [SeedTarget; 47] = [
         "Disrupter",
         DISRUPTER_PREFIX,
         DISRUPTER_AXES,
-        |count| disrupter_seeds("exp_marshal_e2e_coding_cert_mock_disrupter", count),
-        inspect_disrupter::<true>,
+        |count| {
+            drawing(
+                "exp_marshal_e2e_coding_cert_mock_disrupter",
+                DISRUPTER_PREFIX,
+                disrupter_seeds("exp_marshal_e2e_coding_cert_mock_disrupter", count),
+            )
+        },
+        inspect_disrupter::<true, true>,
         |data| {
             run(
                 data,
@@ -1494,7 +1579,7 @@ pub const TARGETS: [SeedTarget; 47] = [
         DISRUPTER_PREFIX,
         DISRUPTER_AXES,
         |count| disrupter_seeds("exp_marshal_e2e_coding_cert_mock_poison", count),
-        inspect_disrupter::<false>,
+        inspect_disrupter::<false, false>,
         |data| {
             run(
                 data,
@@ -1627,7 +1712,7 @@ pub const TARGETS: [SeedTarget; 47] = [
                 count,
             )
         },
-        inspect_disrupter::<true>,
+        inspect_disrupter::<true, false>,
         |data| {
             run(
                 data,
@@ -1643,10 +1728,14 @@ pub const TARGETS: [SeedTarget; 47] = [
         COMPOUND_PREFIX,
         COMPOUND_AXES,
         |count| {
-            slotted::<_, MarshalCompoundExt>(
+            drawing(
                 "exp_marshal_e2e_standard_deferred_cert_mock_compound",
-                count,
-                |i| (disrupter(i),),
+                COMPOUND_PREFIX,
+                slotted::<_, MarshalCompoundExt>(
+                    "exp_marshal_e2e_standard_deferred_cert_mock_compound",
+                    count,
+                    |i| (disrupter(i),),
+                ),
             )
         },
         inspect_compound::<false>,
@@ -1663,10 +1752,14 @@ pub const TARGETS: [SeedTarget; 47] = [
         CLOG_PREFIX,
         CLOG_AXES,
         |count| {
-            slotted::<_, MarshalClogExt>(
+            drawing(
                 "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_clog",
-                count,
-                |i| (disrupter(i),),
+                CLOG_PREFIX,
+                slotted::<_, MarshalClogExt>(
+                    "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_clog",
+                    count,
+                    |i| (disrupter(i),),
+                ),
             )
         },
         inspect_clog::<false>,
@@ -1686,10 +1779,14 @@ pub const TARGETS: [SeedTarget; 47] = [
         CRASH_PREFIX,
         CRASH_AXES,
         |count| {
-            slotted::<_, MarshalCrashExt>(
+            drawing(
                 "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_crash",
-                count,
-                |i| (disrupter(i),),
+                CRASH_PREFIX,
+                slotted::<_, MarshalCrashExt>(
+                    "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_crash",
+                    count,
+                    |i| (disrupter(i),),
+                ),
             )
         },
         inspect_crash::<false>,
@@ -1747,10 +1844,14 @@ pub const TARGETS: [SeedTarget; 47] = [
         SLOW_PREFIX,
         SLOW_AXES,
         |count| {
-            slotted::<_, MarshalSlowExt>(
+            drawing(
                 "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_slow",
-                count,
-                |i| (disrupter(i),),
+                SLOW_PREFIX,
+                slotted::<_, MarshalSlowExt>(
+                    "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_slow",
+                    count,
+                    |i| (disrupter(i),),
+                ),
             )
         },
         inspect_slow,
@@ -1768,12 +1869,16 @@ pub const TARGETS: [SeedTarget; 47] = [
         DISRUPTER_PREFIX,
         DISRUPTER_AXES,
         |count| {
-            disrupter_seeds(
+            drawing(
                 "exp_marshal_e2e_standard_deferred_cert_mock_disrupter",
-                count,
+                DISRUPTER_PREFIX,
+                disrupter_seeds(
+                    "exp_marshal_e2e_standard_deferred_cert_mock_disrupter",
+                    count,
+                ),
             )
         },
-        inspect_disrupter::<false>,
+        inspect_disrupter::<false, true>,
         |data| {
             run(
                 data,
@@ -1806,7 +1911,7 @@ pub const TARGETS: [SeedTarget; 47] = [
         DISRUPTER_PREFIX,
         DISRUPTER_AXES,
         |count| disrupter_seeds("exp_marshal_e2e_standard_deferred_ed25519_disrupter", count),
-        inspect_disrupter::<false>,
+        inspect_disrupter::<false, false>,
         |data| run(data, fuzz_marshal_standard_disrupter::<SimplexEd25519>),
     ),
     guided(
@@ -1836,10 +1941,14 @@ pub const TARGETS: [SeedTarget; 47] = [
         MULTI_EPOCH_PREFIX,
         MULTI_EPOCH_AXES,
         |count| {
-            slotted::<_, MarshalCompoundExt>(
+            drawing(
                 "exp_marshal_e2e_standard_deferred_cert_mock_multi_epoch",
-                count,
-                multi_epoch,
+                MULTI_EPOCH_PREFIX,
+                slotted::<_, MarshalCompoundExt>(
+                    "exp_marshal_e2e_standard_deferred_cert_mock_multi_epoch",
+                    count,
+                    multi_epoch,
+                ),
             )
         },
         inspect_multi_epoch::<false>,
@@ -1856,10 +1965,14 @@ pub const TARGETS: [SeedTarget; 47] = [
         MULTI_EPOCH_PREFIX,
         MULTI_EPOCH_AXES,
         |count| {
-            slotted::<_, MarshalCompoundExt>(
+            drawing(
                 "exp_marshal_e2e_coding_cert_mock_multi_epoch",
-                count,
-                multi_epoch,
+                MULTI_EPOCH_PREFIX,
+                slotted::<_, MarshalCompoundExt>(
+                    "exp_marshal_e2e_coding_cert_mock_multi_epoch",
+                    count,
+                    multi_epoch,
+                ),
             )
         },
         inspect_multi_epoch::<true>,
@@ -1890,7 +2003,7 @@ pub const TARGETS: [SeedTarget; 47] = [
         DISRUPTER_PREFIX,
         DISRUPTER_AXES,
         |count| disrupter_seeds("exp_marshal_e2e_standard_deferred_cert_mock_poison", count),
-        inspect_disrupter::<false>,
+        inspect_disrupter::<false, false>,
         |data| {
             run(
                 data,
@@ -1963,10 +2076,14 @@ pub const TARGETS: [SeedTarget; 47] = [
         COMPOUND_PREFIX,
         COMPOUND_AXES,
         |count| {
-            slotted::<_, MarshalCompoundExt>(
+            drawing(
                 "exp_marshal_e2e_standard_inline_cert_mock_compound",
-                count,
-                |i| (disrupter(i),),
+                COMPOUND_PREFIX,
+                slotted::<_, MarshalCompoundExt>(
+                    "exp_marshal_e2e_standard_inline_cert_mock_compound",
+                    count,
+                    |i| (disrupter(i),),
+                ),
             )
         },
         inspect_compound::<false>,
@@ -1984,10 +2101,14 @@ pub const TARGETS: [SeedTarget; 47] = [
         CRASH_PREFIX,
         CRASH_AXES,
         |count| {
-            slotted::<_, MarshalCrashExt>(
+            drawing(
                 "exp_marshal_e2e_standard_inline_cert_mock_disrupter_crash",
-                count,
-                |i| (disrupter(i),),
+                CRASH_PREFIX,
+                slotted::<_, MarshalCrashExt>(
+                    "exp_marshal_e2e_standard_inline_cert_mock_disrupter_crash",
+                    count,
+                    |i| (disrupter(i),),
+                ),
             )
         },
         inspect_crash::<false>,
@@ -2045,10 +2166,14 @@ pub const TARGETS: [SeedTarget; 47] = [
         SLOW_PREFIX,
         SLOW_AXES,
         |count| {
-            slotted::<_, MarshalSlowExt>(
+            drawing(
                 "exp_marshal_e2e_standard_inline_cert_mock_disrupter_slow",
-                count,
-                |i| (disrupter(i),),
+                SLOW_PREFIX,
+                slotted::<_, MarshalSlowExt>(
+                    "exp_marshal_e2e_standard_inline_cert_mock_disrupter_slow",
+                    count,
+                    |i| (disrupter(i),),
+                ),
             )
         },
         inspect_slow,
@@ -2065,8 +2190,14 @@ pub const TARGETS: [SeedTarget; 47] = [
         "Disrupter",
         DISRUPTER_PREFIX,
         DISRUPTER_AXES,
-        |count| disrupter_seeds("exp_marshal_e2e_standard_inline_cert_mock_disrupter", count),
-        inspect_disrupter::<false>,
+        |count| {
+            drawing(
+                "exp_marshal_e2e_standard_inline_cert_mock_disrupter",
+                DISRUPTER_PREFIX,
+                disrupter_seeds("exp_marshal_e2e_standard_inline_cert_mock_disrupter", count),
+            )
+        },
+        inspect_disrupter::<false, true>,
         |data| {
             run(
                 data,
@@ -2516,9 +2647,10 @@ mod tests {
 
     /// Every batch of every upload size, and the largest batch, decodes to
     /// distinct parameters and raw bytes, lies in the size bounds and reaches
-    /// every required axis.
+    /// every required axis, with the committees its tapes draw.
     #[test]
     fn seed_gen_batches_pass_the_decode_checks() {
+        let _draw = super::super::committee::seams::draw();
         for count in BATCH_COUNTS.chain([MAX_COUNT]) {
             for target in &TARGETS {
                 let name = format!("{} at {count}", target.name);
@@ -2541,9 +2673,10 @@ mod tests {
     }
 
     /// An inspector returns for an input of any length, even one too short to
-    /// hold its prefix or plan slot.
+    /// hold its prefix or plan slot, with the committee its tape draws.
     #[test]
     fn seed_gen_inspectors_take_short_inputs() {
+        let _draw = super::super::committee::seams::draw();
         for target in &TARGETS {
             for len in [0, 1, 4, 5, 16, 20, 21, 32] {
                 let _ = (target.inspect)(&vec![0; len]);
@@ -2556,6 +2689,7 @@ mod tests {
     /// without a short input.
     #[test]
     fn seed_gen_batches_pass_the_reach_audit_decode_gates() {
+        let _draw = super::super::committee::seams::draw();
         for profiled in &reach_audit::TARGETS {
             let name = profiled.profile.target;
             let seeds = (target(name).generate)(DEFAULT_COUNT);
@@ -2631,18 +2765,20 @@ mod tests {
             .expect("a profiled target")
     }
 
-    /// The joint witnesses of the runs `runs` of the covering seeds.
-    fn witnesses(runs: &[Counts]) -> reach::CampaignReport {
-        let mut report = reach::CampaignReport::with_joint("covering", &reach_audit::MARSHAL_MODES);
+    /// The joint witnesses over `profile` of the runs `runs` of the covering
+    /// seeds.
+    fn witnesses(profile: &'static reach::JointProfile, runs: &[Counts]) -> reach::CampaignReport {
+        let mut report = reach::CampaignReport::with_joint("covering", profile);
         for (counts, byzantine) in runs {
             report.record_run(0, None, counts, byzantine);
         }
         report
     }
 
-    /// The valid cells of the Marshal mode space, as the names of their values.
-    fn valid_cells() -> BTreeSet<Vec<&'static str>> {
-        reach::JointWitnesses::new(&reach_audit::MARSHAL_MODES)
+    /// The valid cells of the mode space `profile`, as the names of their
+    /// values.
+    fn valid_cells(profile: &'static reach::JointProfile) -> BTreeSet<Vec<&'static str>> {
+        reach::JointWitnesses::new(profile)
             .cells()
             .into_iter()
             .filter(|cell| cell.excluded.is_none())
@@ -2650,11 +2786,25 @@ mod tests {
             .collect()
     }
 
+    /// The seeds of every covering row of the `N4F1C3` subspace of the
+    /// Marshal mode space ([`reach_audit::MARSHAL_N4F1C3_MODES`]), whose
+    /// tapes decode at `N4F1C3` under the committee the crate's tests arm.
+    fn n4f1c3_covering_seeds() -> Vec<CoveringSeed> {
+        let rows = reach_audit::MARSHAL_N4F1C3_MODES.covering_rows();
+        let count = rows.len();
+        rows.into_iter()
+            .enumerate()
+            .map(|(index, row)| covering_seed(index, count, row))
+            .collect()
+    }
+
     /// Each covering seed decodes, through its target's decoder, to a run
     /// that takes exactly the values of its row, one on each axis of the
-    /// Marshal mode space. The seeds are the same on every call.
+    /// Marshal mode space, every committee included. The seeds are the same
+    /// on every call.
     #[test]
     fn every_marshal_covering_seed_decodes_to_its_row() {
+        let _draw = super::super::committee::seams::draw();
         let seeds = covering_seeds();
         assert_eq!(seeds, covering_seeds());
         for seed in &seeds {
@@ -2682,11 +2832,15 @@ mod tests {
     /// Marshal mode space and witnesses none: a decoded run reaches no oracle.
     #[test]
     fn a_decode_audit_of_the_marshal_covering_seeds_witnesses_no_cell() {
+        let _draw = super::super::committee::seams::draw();
         let runs: Vec<Counts> = covering_seeds()
             .iter()
             .map(|seed| audit::run_one(audit_target(seed), audit::Mode::Decode, &seed.data))
             .collect();
-        let missing = witnesses(&runs).missing_pairs().expect("a joint report");
+        let profile = &reach_audit::MARSHAL_MODES;
+        let missing = witnesses(profile, &runs)
+            .missing_pairs()
+            .expect("a joint report");
         assert!(
             missing
                 .iter()
@@ -2694,13 +2848,14 @@ mod tests {
             "{missing:?}"
         );
         let missing: BTreeSet<Vec<&str>> = missing.into_iter().map(|cell| cell.values).collect();
-        assert_eq!(missing, valid_cells());
+        assert_eq!(missing, valid_cells(profile));
     }
 
-    /// Every covering seed runs through its target's entry, and each valid
-    /// cell of the Marshal mode space has a run that took it and reached its
-    /// oracle: the end-of-run safety checks and the liveness verdict of its
-    /// class. The report prints the pair matrix.
+    /// Every covering seed of the `N4F1C3` subspace of the Marshal mode space
+    /// runs through its target's entry, and each valid cell of that subspace
+    /// has a run that took it and reached its oracle: the end-of-run safety
+    /// checks and the liveness verdict of its class. The report prints the
+    /// pair matrix.
     ///
     /// Planted controls on a liveness-checked row and a safety-only row, each
     /// witnessing cells of its class no other row witnesses: without the
@@ -2714,12 +2869,13 @@ mod tests {
             Gap,
             labels::oracle::{LIVENESS_CHECKED, LIVENESS_SAFETY_ONLY, SAFETY_MEASURED},
         };
-        let seeds = covering_seeds();
+        let profile = &reach_audit::MARSHAL_N4F1C3_MODES;
+        let seeds = n4f1c3_covering_seeds();
         let runs: Vec<Counts> = seeds
             .iter()
             .map(|seed| audit::run_one(audit_target(seed), audit::Mode::Execute, &seed.data))
             .collect();
-        let report = witnesses(&runs);
+        let report = witnesses(profile, &runs);
         let joint = report.joint.as_ref().expect("a joint report");
         println!("{} covering rows\n{}", seeds.len(), joint.format_text());
         assert_eq!(report.missing_pairs(), Some(Vec::new()));
@@ -2746,7 +2902,9 @@ mod tests {
             let class = safety_only(&seeds[row].values);
             pairs(&seeds[row].values)
                 .into_iter()
-                .filter(|cell| valid_cells().contains(cell) && safety_only_cell(cell) == class)
+                .filter(|cell| {
+                    valid_cells(profile).contains(cell) && safety_only_cell(cell) == class
+                })
                 .filter_map(|cell| {
                     let mut witnessed = false;
                     let mut reached = false;
@@ -2766,7 +2924,7 @@ mod tests {
                 .collect()
         };
         let missing = |runs: &[Counts]| -> BTreeMap<Vec<&'static str>, Gap> {
-            witnesses(runs)
+            witnesses(profile, runs)
                 .missing_pairs()
                 .expect("a joint report")
                 .into_iter()
