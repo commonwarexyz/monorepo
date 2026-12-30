@@ -320,7 +320,7 @@ impl<V: Variant> PrivateKey<V> {
 
         Self {
             keys: Arc::new(Keys {
-                seed: Secret::new(*padded),
+                seed: Secret::new_unscrubbed(*padded),
                 public_key,
             }),
         }
@@ -341,7 +341,7 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
         let pk_raw = self.keys.public_key.as_ref();
         let pk_seed = &pk_raw[..n];
         let pk_root = &pk_raw[n..2 * n];
-        let sig = self.keys.seed.expose(|seed| {
+        let sig = self.keys.seed.expose_unscrubbed(|seed| {
             let sk_seed = &seed[..n];
             let sk_prf = &seed[n..2 * n];
             slh_dsa::sign_pure::<V::Suite>(
@@ -379,7 +379,7 @@ impl<V: Variant> Write for PrivateKey<V> {
     fn write(&self, buf: &mut impl BufMut) {
         self.keys
             .seed
-            .expose(|seed| buf.put_slice(&seed[..V::Seed::SIZE]));
+            .expose_unscrubbed(|seed| buf.put_slice(&seed[..V::Seed::SIZE]));
     }
 }
 
@@ -403,7 +403,7 @@ impl<V: Variant> FixedSize for PrivateKey<V> {
 
 impl<V: Variant> PartialEq for PrivateKey<V> {
     fn eq(&self, other: &Self) -> bool {
-        self.keys.seed == other.keys.seed
+        self.keys.seed.eq_unscrubbed(&other.keys.seed)
     }
 }
 

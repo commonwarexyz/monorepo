@@ -63,8 +63,8 @@ impl Kem for X25519 {
     type SharedSecret = [u8; 32];
 
     fn generate(rng: &mut impl CryptoRng) -> (SecretKey, EphemeralPublicKey) {
-        let inner = Secret::new(x25519_dalek::EphemeralSecret::random_from_rng(rng));
-        let public = inner.expose(|secret| EphemeralPublicKey {
+        let inner = Secret::new_unscrubbed(x25519_dalek::EphemeralSecret::random_from_rng(rng));
+        let public = inner.expose_unscrubbed(|secret| EphemeralPublicKey {
             inner: x25519_dalek::PublicKey::from(secret),
         });
         (SecretKey { inner }, public)
@@ -82,11 +82,14 @@ impl Kem for X25519 {
     }
 
     fn decapsulate(dk: SecretKey, ct: &EphemeralPublicKey) -> Option<Secret<Self::SharedSecret>> {
-        let out = dk.inner.expose_unwrap().diffie_hellman(&ct.inner);
+        let out = dk
+            .inner
+            .expose_unwrap_unscrubbed()
+            .diffie_hellman(&ct.inner);
         if !out.was_contributory() {
             return None;
         }
-        Some(Secret::new(*out.as_bytes()))
+        Some(Secret::new_unscrubbed(*out.as_bytes()))
     }
 }
 
@@ -129,8 +132,8 @@ mod tests {
         let (dk, ek) = X25519::generate(&mut rng);
         let (ct, shared) = X25519::encapsulate(&mut rng, &ek).unwrap();
         let received = X25519::decapsulate(dk, &ct).unwrap();
-        shared.expose(|sent| {
-            received.expose(|received| assert_eq!(sent, received));
+        shared.expose_unscrubbed(|sent| {
+            received.expose_unscrubbed(|received| assert_eq!(sent, received));
         });
     }
 }

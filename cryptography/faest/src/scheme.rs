@@ -207,7 +207,7 @@ impl<V: Variant> PrivateKey<V> {
 
         Self {
             keys: Arc::new(Keys {
-                witness: Secret::new(*wit_buf),
+                witness: Secret::new_unscrubbed(*wit_buf),
                 public_key,
             }),
         }
@@ -227,7 +227,7 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
         let owf_in = &pk_raw[..params.owf_input_size];
         let owf_out = &pk_raw[params.owf_input_size..params.pk_size];
         let mut sig = vec![0u8; params.sig_size];
-        self.keys.witness.expose(|wit| {
+        self.keys.witness.expose_unscrubbed(|wit| {
             faest::sign_with_randomness(
                 &mut sig,
                 &message,
@@ -269,7 +269,7 @@ impl<V: Variant> Write for PrivateKey<V> {
         buf.put_slice(&self.keys.public_key.as_ref()[..params.owf_input_size]);
         self.keys
             .witness
-            .expose(|wit| buf.put_slice(&wit[..params.lambda_bytes()]));
+            .expose_unscrubbed(|wit| buf.put_slice(&wit[..params.lambda_bytes()]));
     }
 }
 
@@ -298,7 +298,8 @@ impl<V: Variant> FixedSize for PrivateKey<V> {
 
 impl<V: Variant> PartialEq for PrivateKey<V> {
     fn eq(&self, other: &Self) -> bool {
-        self.keys.public_key == other.keys.public_key && self.keys.witness == other.keys.witness
+        self.keys.public_key == other.keys.public_key
+            && self.keys.witness.eq_unscrubbed(&other.keys.witness)
     }
 }
 

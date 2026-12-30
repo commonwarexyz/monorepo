@@ -47,7 +47,7 @@ const MESSAGES: [usize; 9] = [
 const LABELS: [&[u8]; 2] = [&[7; 1024], &[7; LONG + 1]];
 
 /// Namespace lengths. Three of them end the first packet on a block, rate or chunk boundary.
-const NAMESPACES: [usize; 5] = [32, 134, 1021, 64 << 10, LONG];
+const NAMESPACES: [usize; 5] = [64, 134, 1021, 64 << 10, LONG];
 
 /// Bytes that a [transcript] has absorbed before its open packet: a tag, a namespace, the secret
 /// and the length of the two packets.

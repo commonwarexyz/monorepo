@@ -114,7 +114,7 @@ impl<K: Kem> Exchange for K {
         shared: Self::Response,
         mut transcript: Transcript<H>,
     ) -> (Transcript<H>, Summary) {
-        shared.expose(|secret| transcript.commit(secret.as_ref()));
+        shared.expose_unscrubbed(|secret| transcript.commit(secret.as_ref()));
         let confirmation = transcript.fork(LABEL_CONFIRMATION_L2D).summarize();
         (transcript, confirmation)
     }

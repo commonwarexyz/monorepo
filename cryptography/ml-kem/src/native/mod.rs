@@ -207,7 +207,7 @@ macro_rules! impl_backend {
                     ct,
                     parameters: PhantomData,
                 })?;
-                Some(Secret::new(*secret))
+                Some(Secret::new_unscrubbed(*secret))
             }
 
             fn decapsulate(
@@ -219,7 +219,7 @@ macro_rules! impl_backend {
                     ct,
                     parameters: PhantomData,
                 });
-                Some(Secret::new(*secret))
+                Some(Secret::new_unscrubbed(*secret))
             }
 
             #[cfg(test)]

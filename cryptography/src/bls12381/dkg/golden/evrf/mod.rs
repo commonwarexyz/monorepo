@@ -153,15 +153,25 @@ impl Read for Setup {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct PrivateKey {
     inner: Secret<F>,
+}
+
+impl Clone for PrivateKey {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self
+                .inner
+                .expose_unscrubbed(|inner| Secret::new_unscrubbed(inner.clone())),
+        }
+    }
 }
 
 impl Random for PrivateKey {
     fn random(rng: &mut impl CryptoRng) -> Self {
         Self {
-            inner: Secret::new(F::random(rng)),
+            inner: Secret::new_unscrubbed(F::random(rng)),
         }
     }
 }
@@ -172,7 +182,7 @@ impl crate::Signer for PrivateKey {
 
     fn public_key(&self) -> Self::PublicKey {
         self.inner
-            .expose(|x| PublicKey::from_point(G::generator() * x))
+            .expose_unscrubbed(|x| PublicKey::from_point(G::generator() * x))
     }
 
     fn sign(&self, namespace: &[u8], msg: &[u8]) -> Signature {
@@ -181,7 +191,7 @@ impl crate::Signer for PrivateKey {
         t.commit(namespace).commit(msg).commit(pk.raw.as_slice());
 
         // Derive deterministic nonce from secret key + public transcript state
-        let k = self.inner.expose(|x| {
+        let k = self.inner.expose_unscrubbed(|x| {
             let mut nonce_t = t.fork(b"nonce");
             let x_bytes = Zeroizing::new(x.encode_fixed::<{ F::SIZE }>());
             nonce_t.commit(x_bytes.as_slice());
@@ -194,7 +204,7 @@ impl crate::Signer for PrivateKey {
         let e = F::random(&mut t.noise(b"challenge"));
 
         // s = k + e * x
-        let s = self.inner.expose(|x| e * x + &k);
+        let s = self.inner.expose_unscrubbed(|x| e * x + &k);
 
         let mut raw = [0u8; Signature::SIZE];
         raw[..G::SIZE].copy_from_slice(&k_big_bytes);
@@ -219,7 +229,7 @@ impl PrivateKey {
     /// a random value.
     pub(super) fn vrf_recv(&self, msg: &Summary, sender: &PublicKey) -> Scalar {
         self.inner
-            .expose(|inner| vrf_recv(msg, &sender.point, inner))
+            .expose_unscrubbed(|inner| vrf_recv(msg, &sender.point, inner))
     }
 
     /// Compute the VRF output for each receiver, along with [`VrfCommitments`]
@@ -243,7 +253,7 @@ impl PrivateKey {
         }));
         let (circuit, witness) = self
             .inner
-            .expose(|x| vrf_batch_checked(msg, x, receivers.values()));
+            .expose_unscrubbed(|x| vrf_batch_checked(msg, x, receivers.values()));
         let claim = witness.claim(setup.inner());
         let circuit_proof = prove(
             &mut *rng,
@@ -300,7 +310,7 @@ impl PrivateKey {
 impl Write for PrivateKey {
     fn write(&self, buf: &mut impl BufMut) {
         self.inner
-            .expose(|x| buf.put_slice(&x.encode_fixed::<{ F::SIZE }>()));
+            .expose_unscrubbed(|x| buf.put_slice(&x.encode_fixed::<{ F::SIZE }>()));
     }
 }
 
@@ -311,7 +321,7 @@ impl Read for PrivateKey {
         let raw = Zeroizing::new(<[u8; Self::SIZE]>::read(buf)?);
         let x: F = ReadExt::read(&mut Copying(raw.as_slice()))?;
         Ok(Self {
-            inner: Secret::new(x),
+            inner: Secret::new_unscrubbed(x),
         })
     }
 }

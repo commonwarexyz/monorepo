@@ -153,7 +153,7 @@ impl<V: Variant> PrivateKey<V> {
             .expect("fn-dsa must generate a well formed public key of its degree");
         Self {
             keys: Arc::new(Keys {
-                seed: Secret::new(*seed),
+                seed: Secret::new_unscrubbed(*seed),
                 signer,
                 public_key,
             }),
@@ -198,7 +198,7 @@ impl<V: Variant> Random for PrivateKey<V> {
 
 impl<V: Variant> Write for PrivateKey<V> {
     fn write(&self, buf: &mut impl BufMut) {
-        self.keys.seed.expose(|seed| seed.write(buf));
+        self.keys.seed.expose_unscrubbed(|seed| seed.write(buf));
     }
 }
 
@@ -217,7 +217,7 @@ impl<V: Variant> FixedSize for PrivateKey<V> {
 
 impl<V: Variant> PartialEq for PrivateKey<V> {
     fn eq(&self, other: &Self) -> bool {
-        self.keys.seed == other.keys.seed
+        self.keys.seed.eq_unscrubbed(&other.keys.seed)
     }
 }
 

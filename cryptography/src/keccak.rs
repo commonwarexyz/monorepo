@@ -1,9 +1,9 @@
 //! RustCrypto SHA3-256 and Keccak-256 use distinct digest suffixes and SHAKE256 for noise.
 
 use crate::{
-    Hasher, Secret, SecretHasher,
+    Hasher, SecretHasher,
     keccak256::{Digest as KeccakDigest, Keccak256},
-    secret::{Scrub, Stack, updates},
+    secret::{Scrub, Stack, drop_and_wipe, updates},
     sha3_256::{Digest as Sha3Digest, Sha3_256},
     transcript,
 };
@@ -17,6 +17,7 @@ use core::{
     cmp::Ordering,
     convert::Infallible,
     fmt::{Debug, Display},
+    mem::MaybeUninit,
     ops::Deref,
 };
 use rand_core::{CryptoRng, TryCryptoRng, TryRng, utils::next_word_via_fill};
@@ -113,7 +114,7 @@ macro_rules! impl_variant {
                 for piece in updates(&[label, length]) {
                     shake.0.update(piece);
                 }
-                Noise(Secret::new(shake.0.finalize_xof_reset()))
+                Noise(MaybeUninit::new(shake.0.finalize_xof_reset()))
             }
         }
 
@@ -205,9 +206,18 @@ macro_rules! impl_variant {
 impl_variant!(Keccak256, KeccakDigest);
 impl_variant!(Sha3_256, Sha3Digest);
 
-// The reader stores both the sponge and unread output inline.
-#[derive(ZeroizeOnDrop)]
-struct Noise(Secret<Shake256Reader>);
+// The reader stores both the sponge and unread output inline and has no method that clears them.
+// The wiped bytes need not represent a valid reader.
+struct Noise(MaybeUninit<Shake256Reader>);
+
+impl Drop for Noise {
+    fn drop(&mut self) {
+        // SAFETY: The reader is initialized and this is its only drop.
+        unsafe { drop_and_wipe(self.0.as_mut_ptr()) };
+    }
+}
+
+impl ZeroizeOnDrop for Noise {}
 
 impl TryRng for Noise {
     type Error = Infallible;
@@ -221,7 +231,8 @@ impl TryRng for Noise {
     }
 
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
-        self.0.expose_mut(|reader| reader.read(dest));
+        // SAFETY: The reader stays initialized until the drop.
+        unsafe { self.0.assume_init_mut() }.read(dest);
         Ok(())
     }
 }

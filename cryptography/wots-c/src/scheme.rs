@@ -1519,7 +1519,7 @@ impl<V: Variant> ChainSigner<V> {
             )
         };
         Self {
-            seed: Secret::new(seed),
+            seed: Secret::new_unscrubbed(seed),
             current,
             next: Some(next),
             next2: None,
@@ -1568,16 +1568,16 @@ impl<V: Variant> ChainSigner<V> {
         {
             let b0 = core::mem::take(&mut self.spare0);
             let b1 = core::mem::take(&mut self.spare1);
-            let (k1, k2) = self
-                .seed
-                .expose(|s| PreparedKey::generate_pair_with_tables(s, label, c1, c2, b0, b1));
+            let (k1, k2) = self.seed.expose_unscrubbed(|s| {
+                PreparedKey::generate_pair_with_tables(s, label, c1, c2, b0, b1)
+            });
             self.next = Some(k1);
             self.next2 = Some(k2);
         } else {
             let buf = core::mem::take(&mut self.spare0);
             self.next = Some(
                 self.seed
-                    .expose(|s| PreparedKey::generate_with_table(s, label, c1, buf)),
+                    .expose_unscrubbed(|s| PreparedKey::generate_with_table(s, label, c1, buf)),
             );
         }
     }

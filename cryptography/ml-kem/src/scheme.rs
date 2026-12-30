@@ -343,7 +343,7 @@ mod tests {
 
     /// Returns the bytes of a secret.
     fn exposed(secret: Secret<[u8; SHARED_SECRET_LENGTH]>) -> [u8; SHARED_SECRET_LENGTH] {
-        secret.expose(|secret| *secret)
+        secret.expose_unscrubbed(|secret| *secret)
     }
 
     /// Returns a number below `bound` read from `draws`.

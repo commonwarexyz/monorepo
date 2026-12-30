@@ -129,7 +129,7 @@ impl Random for ChaCha20Poly1305 {
         rng.fill_bytes(key_bytes.as_mut());
         Self {
             nonce: 0,
-            key: Secret::new(Key::from_key(&key_bytes)),
+            key: Secret::new_unscrubbed(Key::from_key(&key_bytes)),
         }
     }
 }
@@ -140,7 +140,9 @@ impl Cipher for ChaCha20Poly1305 {
     #[inline]
     fn seal(mut self, aad: &[u8], data: &mut [u8]) -> Option<(Self, Self::Tag)> {
         let nonce = self.next_nonce()?;
-        let tag = self.key.expose(|key| key.encrypt(&nonce, aad, data))?;
+        let tag = self
+            .key
+            .expose_unscrubbed(|key| key.encrypt(&nonce, aad, data))?;
         Some((self, FixedBytes::new(tag)))
     }
 
@@ -148,7 +150,8 @@ impl Cipher for ChaCha20Poly1305 {
     fn open(mut self, aad: &[u8], data: &mut [u8], tag: &Self::Tag) -> Option<Self> {
         let nonce = self.next_nonce()?;
         let tag: &[u8; TAG_SIZE] = tag.as_ref().try_into().expect("tag size is fixed");
-        self.key.expose(|key| key.decrypt(&nonce, aad, data, tag))?;
+        self.key
+            .expose_unscrubbed(|key| key.decrypt(&nonce, aad, data, tag))?;
         Some(self)
     }
 }

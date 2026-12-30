@@ -112,7 +112,7 @@ fn encapsulate(
     if ok != 1 || ct_len != ct.len() || shared_len != SHARED_SECRET_LENGTH {
         return None;
     }
-    Some(Secret::new(*shared))
+    Some(Secret::new_unscrubbed(*shared))
 }
 
 /// Decapsulates `ct` with the FIPS 203 decapsulation key `dk`, or returns `None` if aws-lc
@@ -143,7 +143,7 @@ fn decapsulate(nid: c_int, dk: &[u8], ct: &[u8]) -> Option<Secret<[u8; SHARED_SE
     if ok != 1 || shared_len != SHARED_SECRET_LENGTH {
         return None;
     }
-    Some(Secret::new(*shared))
+    Some(Secret::new_unscrubbed(*shared))
 }
 
 /// Implements [Backend] for [AwsLc] and the parameter set `$variant`, which aws-lc identifies as

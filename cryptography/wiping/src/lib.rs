@@ -18,6 +18,7 @@ mod cases;
 #[cfg(commonware_scrub_probe)]
 mod depth;
 mod heap;
+mod owners;
 mod scan;
 mod stack;
 mod wrap;

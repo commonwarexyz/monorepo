@@ -14,7 +14,7 @@
 //! at its own boundary.
 
 use super::variant::Variant;
-use crate::Secret;
+use crate::{Secret, secret::Scrub};
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
 use blst::{
@@ -468,37 +468,61 @@ impl GT {
 }
 
 /// The private key type.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Private {
     scalar: Secret<Scalar>,
 }
 
+impl Clone for Private {
+    fn clone(&self) -> Self {
+        self.expose_unscrubbed(|scalar| Self::new(scalar.clone()))
+    }
+}
+
+impl PartialEq for Private {
+    fn eq(&self, other: &Self) -> bool {
+        self.scalar.eq_unscrubbed(&other.scalar)
+    }
+}
+
+impl Eq for Private {}
+
 impl Private {
     /// Creates a new private key from a scalar.
-    pub const fn new(private: Scalar) -> Self {
+    pub fn new(private: Scalar) -> Self {
         Self {
-            scalar: Secret::new(private),
+            scalar: Secret::new_unscrubbed(private),
         }
     }
 
     /// Temporarily exposes the inner scalar to a closure.
     ///
     /// See [`Secret::expose`](crate::Secret::expose) for more details.
-    pub fn expose<R>(&self, f: impl for<'a> FnOnce(&'a Scalar) -> R) -> R {
-        self.scalar.expose(f)
+    pub fn expose<R>(&self, scrub: Scrub<'_>, f: impl for<'a> FnOnce(&'a Scalar) -> R) -> R {
+        self.scalar.expose(scrub, f)
+    }
+
+    /// Works like [Self::expose], for code that does not run inside a scrub yet.
+    pub(crate) fn expose_unscrubbed<R>(&self, f: impl for<'a> FnOnce(&'a Scalar) -> R) -> R {
+        self.scalar.expose_unscrubbed(f)
     }
 
     /// Consumes the private key and returns the inner scalar.
     ///
     /// See [`Secret::expose_unwrap`](crate::Secret::expose_unwrap) for more details.
-    pub fn expose_unwrap(self) -> Scalar {
-        self.scalar.expose_unwrap()
+    pub fn expose_unwrap(self, scrub: Scrub<'_>) -> Scalar {
+        self.scalar.expose_unwrap(scrub)
+    }
+
+    /// Works like [Self::expose_unwrap], for code that does not run inside a scrub yet.
+    pub(crate) fn expose_unwrap_unscrubbed(self) -> Scalar {
+        self.scalar.expose_unwrap_unscrubbed()
     }
 }
 
 impl Write for Private {
     fn write(&self, buf: &mut impl BufMut) {
-        self.expose(|scalar| scalar.write(buf));
+        self.expose_unscrubbed(|scalar| scalar.write(buf));
     }
 }
 
@@ -963,14 +987,14 @@ impl Share {
     /// This can be verified against the public polynomial.
     pub fn public<V: Variant>(&self) -> V::Public {
         self.private
-            .expose(|private| V::Public::generator() * private)
+            .expose_unscrubbed(|private| V::Public::generator() * private)
     }
 }
 
 impl Write for Share {
     fn write(&self, buf: &mut impl BufMut) {
         self.index.write(buf);
-        self.private.expose(|private| private.write(buf));
+        self.private.expose_unscrubbed(|private| private.write(buf));
     }
 }
 
@@ -986,7 +1010,10 @@ impl Read for Share {
 
 impl EncodeSize for Share {
     fn encode_size(&self) -> usize {
-        self.index.encode_size() + self.private.expose(|private| private.encode_size())
+        self.index.encode_size()
+            + self
+                .private
+                .expose_unscrubbed(|private| private.encode_size())
     }
 }
 
@@ -2378,14 +2405,14 @@ mod tests {
         let scalar2 = scalar1.clone();
         let scalar3 = Scalar::random(&mut rng);
 
-        let s1 = Secret::new(scalar1);
-        let s2 = Secret::new(scalar2);
-        let s3 = Secret::new(scalar3);
+        let s1 = Secret::new_unscrubbed(scalar1);
+        let s2 = Secret::new_unscrubbed(scalar2);
+        let s3 = Secret::new_unscrubbed(scalar3);
 
         // Same scalar should be equal
-        assert_eq!(s1, s2);
+        assert!(s1.eq_unscrubbed(&s2));
         // Different scalars should (very likely) be different
-        assert_ne!(s1, s3);
+        assert!(!s1.eq_unscrubbed(&s3));
     }
 
     #[test]

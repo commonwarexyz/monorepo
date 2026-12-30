@@ -1,21 +1,15 @@
-//! A wrapper type for secret values that prevents accidental leakage.
+//! Keeps secret values on the heap and clears the stack that their users leave behind.
 //!
-//! `Secret<T>` redacts `Debug` and `Display` output and wipes the value on drop.
-//! [Secret::expose] limits borrows to a closure. Equality uses the inner type's
-//! constant-time comparison.
-//!
-//! # Type Constraints
-//!
-//! **Important**: `Secret<T>` is designed for flat data types without pointers
-//! (e.g. `[u8; N]`). It does NOT provide full protection for types with
-//! indirection. Types like `Vec<T>`, `String`, or `Box<T>` will only have their
-//! metadata (pointer, length, capacity) zeroized, the referenced data remains
-//! intact. Do not use `Secret` with types that contain pointers.
+//! [Secret] holds a value on the heap, so a move copies no part of it. It wipes the value on drop.
+//! [scrubbed] runs an operation and then clears the stack that it used. Every read of a [Secret]
+//! takes the [Scrub] of such an operation.
 
+#[cfg(not(feature = "std"))]
+use alloc::boxed::Box;
 use core::{
     fmt::{Debug, Display, Formatter},
     marker::PhantomData,
-    mem::MaybeUninit,
+    mem::{ManuallyDrop, MaybeUninit},
 };
 use ctutils::CtEq;
 use zeroize::{ZeroizeOnDrop, optimization_barrier, zeroize_stack};
@@ -34,6 +28,17 @@ impl<T> Drop for WipeStorage<T> {
             optimization_barrier(&*self.0.cast::<MaybeUninit<T>>());
         }
     }
+}
+
+/// Runs the destructor of a value and then wipes its storage, even if the destructor unwinds.
+///
+/// # Safety
+///
+/// `slot` must be valid for writes and hold an initialized value that nothing uses again.
+pub(crate) unsafe fn drop_and_wipe<T>(slot: *mut T) {
+    let slot = WipeStorage(slot);
+    // SAFETY: The caller provides an initialized value and does not use it again.
+    unsafe { slot.0.drop_in_place() };
 }
 
 /// Largest update that a secret operation may pass to a hasher. Use [updates] to apply it.
@@ -310,7 +315,7 @@ fn position() -> usize {
 ///
 /// `stack` must cover the deepest frame of `operation`. Use the size that the provider of the
 /// operation returns, such as [SecretHasher::stack](crate::SecretHasher::stack), or measure the
-/// operation. No size covers every operation.
+/// whole operation with its callbacks. No size covers every operation.
 ///
 /// Bytes that the operation leaves below `stack` remain, so a measured size must hold on every SIMD
 /// backend. Unoptimized builds use far more stack, so sizes hold for `opt-level` 1 and above.
@@ -352,74 +357,173 @@ pub fn scrubbed<R>(stack: Stack, operation: impl for<'s> FnOnce(Scrub<'s>) -> R)
 /// Size of the largest result that a function returns in registers.
 const IN_REGISTERS: usize = 2 * size_of::<usize>();
 
-/// A secret that redacts formatted output and wipes its storage on drop.
+/// A secret on the heap that redacts formatted output and wipes its storage on drop.
 ///
-/// Use [Self::expose] to borrow the value within a closure.
+/// A move copies a pointer and no part of the value. A read or a write can leave copies on the
+/// stack, so both take the [Scrub] of the operation that clears them:
 ///
-/// # Type Constraints
+/// ```
+/// # use commonware_cryptography::{Hasher, Secret, SecretHasher, secret::scrubbed};
+/// # use zeroize::Zeroizing;
+/// fn tag<H: SecretHasher>(key: &Secret<[u8; 32]>) -> H::Digest {
+///     scrubbed(H::stack(32), |scrub| {
+///         key.expose(scrub, |key| {
+///             let mut hasher = Zeroizing::new(H::default());
+///             hasher.update(key);
+///             hasher.snapshot(scrub)
+///         })
+///     })
+/// }
+/// ```
 ///
-/// Only use with flat data types that have no pointers (e.g. `[u8; N]`).
-/// See [module-level documentation](self) for details.
+/// A read outside of a scrub does not compile:
+///
+/// ```compile_fail,E0061
+/// # use commonware_cryptography::Secret;
+/// fn first(key: &Secret<[u8; 32]>) -> u8 {
+///     key.expose(|key: &[u8; 32]| key[0])
+/// }
+/// ```
+///
+/// Neither do `==` and `clone`, which have no place for the token. Use [Self::eq_in] and
+/// [Self::clone_in]:
+///
+/// ```compile_fail,E0369
+/// # use commonware_cryptography::Secret;
+/// fn same(a: &Secret<[u8; 32]>, b: &Secret<[u8; 32]>) -> bool {
+///     *a == *b
+/// }
+/// ```
+///
+/// # Destructors
+///
+/// Dropping a [Secret] runs the destructor of the value, wipes every byte of the storage and then
+/// frees it. It does not clear the stack. The destructor of a `T` stored here must therefore only
+/// overwrite its own storage and wipe the memory that it owns elsewhere, without copying the
+/// secret. Memory that the value owns elsewhere stays as it is if the destructor does not wipe it,
+/// so do not store a `Vec` or a `String`.
 // After extraction the wiped bytes need not represent a valid T.
-#[repr(transparent)]
-pub struct Secret<T>(MaybeUninit<T>);
+pub struct Secret<T>(Box<MaybeUninit<T>>);
 
 impl<T> Secret<T> {
-    /// Creates a new `Secret` wrapping the given value.
+    /// Moves `value` to the heap.
+    ///
+    /// The scrub must clear the frame that `value` comes from.
     #[inline]
-    pub const fn new(value: T) -> Self {
-        Self(MaybeUninit::new(value))
+    pub fn new(_scrub: Scrub<'_>, value: T) -> Self {
+        Self::new_unscrubbed(value)
     }
 
-    /// Exposes the secret value for read-only access within a closure.
+    /// Works like [Self::new] with the result of `init`, which the compiler can write straight to
+    /// the heap.
     ///
-    /// # Note
-    ///
-    /// The closure uses a higher-ranked trait bound (`for<'a>`) to prevent
-    /// the returned value from containing references to the secret data.
-    /// This ensures the reference cannot escape the closure scope. However,
-    /// this does not prevent copying or cloning the secret value within
-    /// the closure (e.g., `secret.expose(|s| s.clone())`). Callers should
-    /// avoid leaking secrets through such patterns.
-    ///
-    /// Additionally, any temporaries derived from the secret (e.g.
-    /// `s.as_slice()`) may leave secret data on the stack that will not be
-    /// automatically zeroized. Callers should wrap such temporaries in
-    /// [`zeroize::Zeroizing`] if they contain sensitive data.
+    /// `init` must not unwind after it wrote a secret, because the storage is then freed as it is.
     #[inline]
-    pub fn expose<R>(&self, f: impl for<'a> FnOnce(&'a T) -> R) -> R {
+    pub(crate) fn init(_scrub: Scrub<'_>, init: impl FnOnce() -> T) -> Self {
+        let mut storage = Box::new_uninit();
+        storage.write(init());
+        Self(storage)
+    }
+
+    /// Works like [Self::new], for code that does not run inside a scrub yet.
+    #[doc(hidden)]
+    #[inline]
+    pub fn new_unscrubbed(value: T) -> Self {
+        Self(Box::new(MaybeUninit::new(value)))
+    }
+
+    /// Lends the value to a closure.
+    ///
+    /// The result cannot borrow from the value. It can hold a copy, which the caller then wipes
+    /// itself. The scrub clears what the closure leaves on the stack.
+    #[inline]
+    pub fn expose<R>(&self, _scrub: Scrub<'_>, f: impl for<'a> FnOnce(&'a T) -> R) -> R {
+        self.expose_unscrubbed(f)
+    }
+
+    /// Works like [Self::expose], for code that does not run inside a scrub yet.
+    #[doc(hidden)]
+    #[inline]
+    pub fn expose_unscrubbed<R>(&self, f: impl for<'a> FnOnce(&'a T) -> R) -> R {
         // SAFETY: The value stays initialized until the wrapper is consumed or dropped.
         f(unsafe { self.0.assume_init_ref() })
     }
 
-    /// Mutate the secret in place without letting the borrow escape.
+    /// Lends the value for a change in its place.
     #[inline]
-    pub(crate) fn expose_mut<R>(&mut self, f: impl for<'a> FnOnce(&'a mut T) -> R) -> R {
+    pub(crate) fn expose_mut<R>(
+        &mut self,
+        _scrub: Scrub<'_>,
+        f: impl for<'a> FnOnce(&'a mut T) -> R,
+    ) -> R {
+        self.expose_mut_unscrubbed(f)
+    }
+
+    /// Works like [Self::expose_mut] for a destructor, which must not copy the secret, and for a
+    /// call whose docs leave the scrub to the caller.
+    #[inline]
+    pub(crate) fn expose_mut_unscrubbed<R>(&mut self, f: impl for<'a> FnOnce(&'a mut T) -> R) -> R {
         // SAFETY: The value is initialized and the caller has exclusive access.
         f(unsafe { self.0.assume_init_mut() })
     }
 
-    /// Returns the inner value and wipes the storage of the consumed [Secret].
+    /// Returns the value, then wipes and frees the storage.
     ///
-    /// Moving the secret before this call or the returned value afterwards may leave copies.
+    /// The value is on the stack from here on. Use it up inside the scrub.
     #[inline]
-    pub fn expose_unwrap(mut self) -> T {
-        let slot = WipeStorage(self.0.as_mut_ptr());
-        // SAFETY: Read the initialized value once, then wipe through the same pointer.
+    pub fn expose_unwrap(self, _scrub: Scrub<'_>) -> T {
+        self.expose_unwrap_unscrubbed()
+    }
+
+    /// Works like [Self::expose_unwrap], for code that does not run inside a scrub yet.
+    #[doc(hidden)]
+    #[inline]
+    pub fn expose_unwrap_unscrubbed(self) -> T {
+        let secret = ManuallyDrop::new(self);
+        // SAFETY: `secret` never drops, so this is the only owner of the box.
+        let mut storage = unsafe { (&raw const secret.0).read() };
+        let slot = WipeStorage(storage.as_mut_ptr());
+        // SAFETY: The value is initialized. The returned value now owns the destructor, since a box
+        // of [MaybeUninit] frees its memory without running one.
         let value = unsafe { slot.0.read() };
         drop(slot);
-
-        // The returned value now owns the destructor. The wiped slot is valid as MaybeUninit.
-        core::mem::forget(self);
         value
+    }
+
+    /// Clones the value into another [Secret].
+    #[inline]
+    pub fn clone_in(&self, scrub: Scrub<'_>) -> Self
+    where
+        T: Clone,
+    {
+        self.expose(scrub, |value| Self::new(scrub, value.clone()))
+    }
+
+    /// Compares two values in constant time.
+    #[inline]
+    pub fn eq_in(&self, _scrub: Scrub<'_>, other: &Self) -> bool
+    where
+        T: CtEq,
+    {
+        self.eq_unscrubbed(other)
+    }
+
+    /// Works like [Self::eq_in], for code that does not run inside a scrub yet.
+    #[doc(hidden)]
+    #[inline]
+    pub fn eq_unscrubbed(&self, other: &Self) -> bool
+    where
+        T: CtEq,
+    {
+        self.expose_unscrubbed(|a| other.expose_unscrubbed(|b| a.ct_eq(b).into()))
     }
 }
 
 impl<T> Drop for Secret<T> {
     fn drop(&mut self) {
-        let slot = WipeStorage(self.0.as_mut_ptr());
-        // SAFETY: Drop the initialized value once, then wipe through the same pointer.
-        unsafe { slot.0.drop_in_place() };
+        // SAFETY: The value is initialized and this is its only drop. The box frees the storage
+        // when this function returns or unwinds.
+        unsafe { drop_and_wipe(self.0.as_mut_ptr()) };
     }
 }
 
@@ -436,20 +540,6 @@ impl<T> Display for Secret<T> {
 }
 
 impl<T> ZeroizeOnDrop for Secret<T> {}
-
-impl<T: Clone> Clone for Secret<T> {
-    fn clone(&self) -> Self {
-        self.expose(|v| Self::new(v.clone()))
-    }
-}
-
-impl<T: CtEq> PartialEq for Secret<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.expose(|a| other.expose(|b| a.ct_eq(b).into()))
-    }
-}
-
-impl<T: CtEq> Eq for Secret<T> {}
 
 #[cfg(test)]
 #[commonware_macros::test_group("miri")]
@@ -512,10 +602,15 @@ mod tests {
         }
     }
 
+    /// A scrub for the values of these tests.
+    const SMALL: Stack = Stack::bytes::<{ 4 << 10 }>();
+
     #[test]
     fn test_drop_runs_inner_destructor_once() {
         let drops = Cell::new(0);
-        drop(Secret::new(CountsDrops(&drops)));
+        let secret = scrubbed(SMALL, |scrub| Secret::new(scrub, CountsDrops(&drops)));
+        assert_eq!(drops.get(), 0);
+        drop(secret);
         assert_eq!(drops.get(), 1);
     }
 
@@ -527,28 +622,11 @@ mod tests {
         }
     }
 
-    fn assert_wiped<T>(value: T, panics: bool) {
-        let mut slot = MaybeUninit::new(Secret::new(value));
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            // SAFETY: `slot` holds an initialized `Secret`. This is its only drop.
-            unsafe { slot.assume_init_drop() };
-        }));
-        assert_eq!(result.is_err(), panics);
-
-        // SAFETY: The slot still owns the storage. The guard initialized every byte of
-        // the inner field, including padding, before control returned here.
-        let bytes = unsafe {
-            let inner = &raw const (*slot.as_ptr()).0;
-            core::slice::from_raw_parts(inner.cast::<u8>(), size_of::<T>())
-        };
-        assert!(bytes.iter().all(|&byte| byte == 0));
-    }
-
+    /// Miri reports the storage as leaked if the unwind skips it.
     #[test]
-    fn test_drop_zeroes_memory() {
-        assert_wiped([0xAAu8; 32], false);
-        assert_wiped((0xAAu8, u32::MAX), false);
-        assert_wiped(([0xAAu8; 32], Panics), true);
+    fn test_drop_frees_when_the_destructor_unwinds() {
+        let secret = Secret::new_unscrubbed(([0xAAu8; 32], Panics));
+        assert!(catch_unwind(AssertUnwindSafe(|| drop(secret))).is_err());
     }
 
     #[test]
@@ -556,79 +634,64 @@ mod tests {
         // A short message leaves part of the SHA3 input buffer uninitialized.
         let mut hasher = Sha3_256::default();
         hasher.update(b"secret");
-        let state = Secret::new(hasher).expose_unwrap();
-        let digest = scrubbed(Sha3_256::stack(0), |scrub| state.snapshot(scrub));
+        let digest = scrubbed(Sha3_256::stack(0), |scrub| {
+            let state = Secret::new(scrub, hasher).expose_unwrap(scrub);
+            let digest = state.snapshot(scrub);
+            drop(Secret::new(scrub, state));
+            digest
+        });
         assert_eq!(digest, Sha3_256::hash(&[b"secret"]));
-        assert_wiped(state, false);
     }
 
+    /// Miri reports storage that this leaks or frees twice.
     #[test]
     fn test_expose_unwrap_does_not_drop_inner() {
         let drops = Cell::new(0);
-        let value = Secret::new(CountsDrops(&drops)).expose_unwrap();
+        let value = scrubbed(SMALL, |scrub| {
+            Secret::new(scrub, (Box::new(7u8), CountsDrops(&drops))).expose_unwrap(scrub)
+        });
         assert_eq!(drops.get(), 0);
+        assert_eq!(*value.0, 7);
         drop(value);
         assert_eq!(drops.get(), 1);
     }
 
     #[test]
-    fn test_debug_redacted() {
-        let secret = Secret::new([1u8, 2, 3, 4]);
-        assert_eq!(format!("{:?}", secret), "Secret([REDACTED])");
-    }
-
-    #[test]
-    fn test_display_redacted() {
-        let secret = Secret::new([1u8, 2, 3, 4]);
-        assert_eq!(format!("{}", secret), "[REDACTED]");
+    fn test_formats_redacted() {
+        let secret = Secret::new_unscrubbed([1u8, 2, 3, 4]);
+        assert_eq!(format!("{secret:?}"), "Secret([REDACTED])");
+        assert_eq!(format!("{secret}"), "[REDACTED]");
     }
 
     #[test]
     fn test_expose() {
-        let mut secret = Secret::new([1u8, 2, 3, 4]);
-        secret.expose_mut(|v| v.reverse());
-        secret.expose(|v| assert_eq!(v, &[4, 3, 2, 1]));
-    }
-
-    #[test]
-    fn test_expose_unwrap() {
-        let secret = Secret::new([1u8, 2, 3, 4]);
-        let value = secret.expose_unwrap();
-        assert_eq!(value, [1u8, 2, 3, 4]);
-    }
-
-    #[test]
-    fn test_clone() {
-        let secret = Secret::new([1u8, 2, 3, 4]);
-        let cloned = secret.clone();
-        secret.expose(|a| {
-            cloned.expose(|b| {
-                assert_eq!(a, b);
-            });
+        scrubbed(SMALL, |scrub| {
+            let mut secret = Secret::new(scrub, [1u8, 2, 3, 4]);
+            secret.expose_mut(scrub, |value| value.reverse());
+            secret.expose_mut_unscrubbed(|value| value[0] = 5);
+            secret.expose(scrub, |value| assert_eq!(value, &[5, 3, 2, 1]));
+            secret.expose_unscrubbed(|value| assert_eq!(value, &[5, 3, 2, 1]));
+            assert_eq!(secret.expose_unwrap(scrub), [5, 3, 2, 1]);
         });
     }
 
     #[test]
-    fn test_equality() {
-        let s1 = Secret::new([1u8, 2, 3, 4]);
-        let s2 = Secret::new([1u8, 2, 3, 4]);
-        let s3 = Secret::new([5u8, 6, 7, 8]);
-        assert_eq!(s1, s2);
-        assert_ne!(s1, s3);
+    fn test_clone_and_equality() {
+        scrubbed(SMALL, |scrub| {
+            let secret = Secret::new(scrub, [1u8, 2, 3, 4]);
+            let mut other = secret.clone_in(scrub);
+            assert!(secret.eq_in(scrub, &other));
+            other.expose_mut(scrub, |value| value[3] = 5);
+            assert!(!secret.eq_in(scrub, &other));
+        });
     }
 
     #[test]
-    fn test_multiple_expose() {
-        let secret = Secret::new([42u8; 32]);
-
-        // First expose
-        secret.expose(|v| {
-            assert_eq!(v[0], 42);
-        });
-
-        // Second expose
-        secret.expose(|v| {
-            assert_eq!(v[31], 42);
-        });
+    fn test_moves_keep_the_address() {
+        let address = |secret: &Secret<[u8; 32]>| secret.expose_unscrubbed(|value| value.as_ptr());
+        let secret = Secret::new_unscrubbed([7u8; 32]);
+        let before = address(&secret);
+        let moved = Box::new(secret);
+        assert_eq!(address(&moved), before);
     }
 }

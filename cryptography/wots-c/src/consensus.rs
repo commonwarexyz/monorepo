@@ -743,7 +743,7 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
         }
 
         Self {
-            seed: Secret::new(seed),
+            seed: Secret::new_unscrubbed(seed),
             label,
             roots,
             active_roots,
@@ -785,7 +785,7 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
             return None;
         }
         Some(Self {
-            seed: Secret::new(seed),
+            seed: Secret::new_unscrubbed(seed),
             label: roots.label,
             roots: roots.roots,
             active_roots,
@@ -1167,7 +1167,7 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
         #[cfg(feature = "std")]
         {
             let mut guard = self.sliding.lock();
-            self.seed.expose(|s| {
+            self.seed.expose_unscrubbed(|s| {
                 guard.step_next_subtree_batch(s, self.label, self.active_roots, max_leaves)
             })
         }
@@ -1197,7 +1197,7 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
             let leaf_idx = slot as usize % per_root;
 
             // A failed root check disables further signing with this tree.
-            let path = self.seed.expose(|s| {
+            let path = self.seed.expose_unscrubbed(|s| {
                 guard
                     .subtree(
                         s,
@@ -1219,7 +1219,7 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
 
             // Prepare the next subtree in batches as signing advances.
             if guard.current.root_idx == root_idx && guard.next_built <= leaf_idx {
-                self.seed.expose(|s| {
+                self.seed.expose_unscrubbed(|s| {
                     guard.step_next_subtree_batch(
                         s,
                         self.label,
@@ -1250,7 +1250,7 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
             let leaf_idx = slot as usize % per_root;
             let subtree = self
                 .seed
-                .expose(|s| FlatSubtree::<V, E>::build(s, self.label, root_idx));
+                .expose_unscrubbed(|s| FlatSubtree::<V, E>::build(s, self.label, root_idx));
             if subtree.root() != self.roots[root_idx] {
                 self.next_slot.store(self.max_slots, AtomicOrdering::SeqCst);
                 return None;
@@ -1259,7 +1259,7 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
         };
 
         // The slot and its path are private to this attempt.
-        let signature = self.seed.expose(|s| {
+        let signature = self.seed.expose_unscrubbed(|s| {
             PreparedKey::<V>::sign_stateless_digest(s, self.label, u64::from(slot), digest)
         });
         Some(VoteSignature {

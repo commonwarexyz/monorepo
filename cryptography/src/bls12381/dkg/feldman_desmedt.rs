@@ -867,7 +867,7 @@ impl<V: Variant, P: PublicKey> Info<V, P> {
         let expected = pub_msg.commitment.eval_msm(&scalar, &Sequential);
         priv_msg
             .share
-            .expose(|share| expected == V::Public::generator() * share)
+            .expose_unscrubbed(|share| expected == V::Public::generator() * share)
     }
 
     fn check_dealer_log<M: Faults>(
@@ -926,7 +926,7 @@ impl<V: Variant, P: PublicKey> Info<V, P> {
                     reveal_eval_points.push((coeff.clone(), player_scalar));
                     priv_msg
                         .share
-                        .expose(|share| reveal_sum += &(coeff * share));
+                        .expose_unscrubbed(|share| reveal_sum += &(coeff * share));
                 }
             }
         }
@@ -1081,16 +1081,31 @@ where
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct DealerPrivMsg {
     share: Secret<Scalar>,
 }
 
+impl Clone for DealerPrivMsg {
+    fn clone(&self) -> Self {
+        self.share
+            .expose_unscrubbed(|share| Self::new(share.clone()))
+    }
+}
+
+impl PartialEq for DealerPrivMsg {
+    fn eq(&self, other: &Self) -> bool {
+        self.share.eq_unscrubbed(&other.share)
+    }
+}
+
+impl Eq for DealerPrivMsg {}
+
 impl DealerPrivMsg {
     /// Creates a new `DealerPrivMsg` with the given share.
-    pub const fn new(share: Scalar) -> Self {
+    pub fn new(share: Scalar) -> Self {
         Self {
-            share: Secret::new(share),
+            share: Secret::new_unscrubbed(share),
         }
     }
 }
@@ -1101,7 +1116,7 @@ impl FixedSize for DealerPrivMsg {
 
 impl Write for DealerPrivMsg {
     fn write(&self, buf: &mut impl bytes::BufMut) {
-        self.share.expose(|share| share.write(buf));
+        self.share.expose_unscrubbed(|share| share.write(buf));
     }
 }
 
@@ -1836,7 +1851,7 @@ impl<V: Variant, S: Signer> Dealer<V, S> {
             // `Poly::new_with_constant` requires an owned value. The extracted scalar is
             // scoped to this function and will be zeroized on drop (i.e. the secret is
             // only exposed for the duration of this function).
-            share.map(|x| x.private.expose_unwrap()),
+            share.map(|x| x.private.expose_unwrap_unscrubbed()),
         )?;
         let my_poly = Poly::new_with_constant(rng, info.degree::<M>(), share);
         let priv_msgs = info
@@ -2205,7 +2220,7 @@ impl<V: Variant, S: Signer> Player<V, S> {
                     None => return Err(Error::MissingPlayerDealing),
                 },
             };
-            Ok(priv_msg.share.clone().expose_unwrap())
+            Ok(priv_msg.share.expose_unscrubbed(Clone::clone))
         })?;
         let Observe { output, weights } =
             Observe::<V, S::PublicKey>::reckon::<M>(self.info, selected, strategy);
@@ -2801,7 +2816,7 @@ mod test_plan {
                             let share = info
                                 .unwrap_or_random_share(
                                     &mut rng,
-                                    share.map(|s| s.private.expose_unwrap()),
+                                    share.map(|s| s.private.expose_unwrap_unscrubbed()),
                                 )
                                 .expect("Failed to generate dealer share");
 

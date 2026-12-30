@@ -1,6 +1,6 @@
 use super::{Blake3, CoreBlake3};
 use crate::{
-    Hasher as _, Secret, SecretHasher,
+    Hasher as _, SecretHasher,
     secret::{Scrub, Stack, updates},
     transcript,
 };
@@ -51,7 +51,7 @@ impl transcript::Hasher for Blake3 {
         for piece in updates(&[label, length]) {
             state.update(piece);
         }
-        state.hasher.finalize_xof().into_rng()
+        state.hasher.finalize_xof().into_rng(scrub)
     }
 }
 
@@ -62,9 +62,14 @@ pub trait XofReader: Zeroize + Send + Sync + Sized {
 
     /// Draw bytes and little-endian integers from the same stream without skipping bytes.
     /// Secret draws require a secret, unpredictable key.
-    fn into_rng(self) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync {
+    ///
+    /// The stream holds its state in place, like the one of [transcript::Hasher::noise].
+    fn into_rng(
+        self,
+        _scrub: Scrub<'_>,
+    ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<Self> {
         Rng {
-            inner: Secret::new(self),
+            inner: self,
             buf: [0; BLOCK_LEN],
             start: BLOCK_LEN,
         }
@@ -79,8 +84,7 @@ impl XofReader for blake3::OutputReader {
 
 /// Buffer small reads so each BLAKE3 output block is compressed only once.
 struct Rng<R: XofReader> {
-    /// The padding of a moved reader can hold bytes of an earlier frame. [Secret] clears it.
-    inner: Secret<R>,
+    inner: R,
     buf: [u8; BLOCK_LEN],
     start: usize,
 }
@@ -90,10 +94,7 @@ impl<R: XofReader> Drop for Rng<R> {
         // Clear the block first, because the reader can unwind.
         self.buf.zeroize();
         self.start.zeroize();
-
-        // [Secret] clears the storage of the reader, even if this unwinds. Only the reader can clear
-        // memory that it keeps elsewhere.
-        self.inner.expose_mut(Zeroize::zeroize);
+        self.inner.zeroize();
     }
 }
 
@@ -120,11 +121,10 @@ impl<R: XofReader> TryRng for Rng<R> {
         // Write whole blocks directly and keep the unused suffix of the last block.
         let (blocks, tail) = dest.as_chunks_mut::<BLOCK_LEN>();
         if !blocks.is_empty() {
-            self.inner
-                .expose_mut(|inner| inner.fill(blocks.as_flattened_mut()));
+            self.inner.fill(blocks.as_flattened_mut());
         }
         if !tail.is_empty() {
-            self.inner.expose_mut(|inner| inner.fill(&mut self.buf));
+            self.inner.fill(&mut self.buf);
             tail.copy_from_slice(&self.buf[..tail.len()]);
             self.start = tail.len();
         }
@@ -137,6 +137,7 @@ impl<R: XofReader> TryCryptoRng for Rng<R> {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{secret::scrubbed, transcript::Hasher as _};
     use commonware_macros::test_group;
     use core::mem::{MaybeUninit, needs_drop};
     use rand_core::Rng as _;
@@ -161,7 +162,9 @@ mod tests {
     fn drop_clears_a_reader_without_destructor() {
         assert!(!needs_drop::<Borrowed<'_>>());
         let mut key = [7u8; 32];
-        let mut rng = Borrowed(&mut key).into_rng();
+        let mut rng = scrubbed(Blake3::label_stack(0), |scrub| {
+            Borrowed(&mut key).into_rng(scrub)
+        });
         assert_eq!(rng.next_u32(), 0x0707_0707);
         drop(rng);
         assert_eq!(key, [0; 32]);
@@ -187,7 +190,7 @@ mod tests {
     #[test]
     fn drop_clears_the_buffer_if_the_reader_unwinds() {
         let mut rng = Rng {
-            inner: Secret::new(Unwinds([7; 32])),
+            inner: Unwinds([7; 32]),
             buf: [0; BLOCK_LEN],
             start: BLOCK_LEN,
         };

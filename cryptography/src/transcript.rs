@@ -22,9 +22,9 @@ use commonware_utils::NZU64;
 use commonware_utils::{Array, Span, Widen};
 #[commonware_macros::stability(ALPHA)]
 use core::num::NonZeroU64;
-use core::{fmt::Display, mem::needs_drop, ops::Deref};
+use core::{convert::Infallible, fmt::Display, mem::needs_drop, ops::Deref};
 use ctutils::CtEq;
-use rand_core::CryptoRng;
+use rand_core::{CryptoRng, TryCryptoRng, TryRng};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// A streaming [crate::Hasher] that can link transcripts and derive randomness.
@@ -61,6 +61,9 @@ pub trait Hasher: crate::SecretHasher<Digest: FixedArray<32>> + Clone {
     ///
     /// Implementations must split the label with [updates]. The scrub must clear what
     /// [Self::label_stack] returns.
+    ///
+    /// The stream holds its state in place and wipes it on drop. Let it end inside the scrub or
+    /// move it into a [Secret] there, because any other move leaves a copy.
     fn noise(
         scrub: Scrub<'_>,
         tag: u8,
@@ -230,7 +233,6 @@ impl Version {
 /// To read a secret from a noise stream, wrap the read in [scrubbed] with [Hasher::label_stack] of
 /// 0, which covers a read of any length.
 pub struct Transcript<H: Hasher = Blake3> {
-    /// The padding of a returned hasher can hold bytes of an earlier frame. [Secret] clears it.
     hasher: Secret<H>,
     pending: u64,
     version: Version,
@@ -238,12 +240,14 @@ pub struct Transcript<H: Hasher = Blake3> {
 
 impl<H: Hasher> Drop for Transcript<H> {
     fn drop(&mut self) {
+        // Clear the count first, because the hasher can unwind.
+        self.pending.zeroize();
+
         // Only the hasher can clear memory outside its storage. Without a destructor it owns none,
         // and the wipe of the storage is enough.
         if needs_drop::<H>() {
-            self.hasher.expose_mut(Zeroize::zeroize);
+            self.hasher.expose_mut_unscrubbed(Zeroize::zeroize);
         }
-        self.pending.zeroize();
     }
 }
 
@@ -265,13 +269,14 @@ impl<H: Hasher> Transcript<H> {
     pub fn new(namespace: &[u8], version: Version) -> Self {
         let len = namespace.len().saturating_add(1 + MAX_U64_VARINT_SIZE);
         scrubbed(H::stack(len), |scrub| {
-            let mut hasher = H::default();
-            hasher.update(&[StartTag::New as u8]);
             let mut out = Self {
-                hasher: Secret::new(hasher),
+                hasher: Secret::init(scrub, H::default),
                 pending: 0,
                 version,
             };
+            out.hasher.expose_mut(scrub, |hasher| {
+                hasher.update(&[StartTag::New as u8]);
+            });
             out.commit_pieces(scrub, namespace);
             out
         })
@@ -300,7 +305,7 @@ impl<H: Hasher> Transcript<H> {
     fn derive(scrub: Scrub<'_>, tag: StartTag, summary: &Summary, version: Version) -> Self {
         scrub.covers(H::stack(1 + Summary::SIZE));
         Self {
-            hasher: Secret::new(H::derive(scrub, tag as u8, &summary.hash)),
+            hasher: Secret::new(scrub, H::derive(scrub, tag as u8, &summary.hash)),
             pending: 0,
             version,
         }
@@ -309,16 +314,19 @@ impl<H: Hasher> Transcript<H> {
     /// Close the current packet, even if empty, and reset the byte count for the next one.
     fn flush(&mut self) {
         self.hasher
-            .expose_mut(|hasher| flush(hasher, self.pending, self.version));
+            .expose_mut_unscrubbed(|hasher| flush(hasher, self.pending, self.version));
         self.pending = 0;
     }
 
-    /// Commits a packet in updates of a bounded size.
-    fn commit_pieces(&mut self, _scrub: Scrub<'_>, data: &[u8]) {
-        for piece in updates(&[data]) {
-            self.append(piece);
-        }
-        self.flush();
+    /// Commits the first packet in updates of a bounded size.
+    fn commit_pieces(&mut self, scrub: Scrub<'_>, data: &[u8]) {
+        let len = Widen::widen(data.len());
+        self.hasher.expose_mut(scrub, |hasher| {
+            for piece in updates(&[data]) {
+                hasher.update(piece);
+            }
+            flush(hasher, len, self.version);
+        });
     }
 
     /// Append `data` and close the current packet, even if it is empty.
@@ -369,7 +377,7 @@ impl<H: Hasher> Transcript<H> {
 
         while data.has_remaining() {
             let chunk = data.chunk();
-            self.hasher.expose_mut(|hasher| {
+            self.hasher.expose_mut_unscrubbed(|hasher| {
                 hasher.update(chunk);
             });
             data.advance(chunk.len());
@@ -407,11 +415,11 @@ impl<H: Hasher> Transcript<H> {
     /// Deriving secret keys requires a secret, unpredictable summary.
     pub fn noise(&self, label: &'static [u8]) -> impl CryptoRng + use<H> {
         scrubbed(H::label_stack(label.len()), |scrub| {
-            self.stream(scrub, label)
+            Noise(Secret::new(scrub, self.stream(scrub, label)))
         })
     }
 
-    /// Starts a noise stream.
+    /// Starts a noise stream, which must not leave the scrub.
     fn stream(&self, scrub: Scrub<'_>, label: &'static [u8]) -> impl CryptoRng + use<H> {
         scrub.covers(H::label_stack(label.len()));
         let mut buf = [0; MAX_U64_VARINT_SIZE];
@@ -502,7 +510,7 @@ impl<H: Hasher> Transcript<H> {
     /// Computes the summary.
     fn summary(&self, scrub: Scrub<'_>) -> Summary {
         scrub.covers(self.summary_stack());
-        self.hasher.expose(|hasher| {
+        self.hasher.expose(scrub, |hasher| {
             let hash = if self.pending == 0 {
                 hasher.snapshot(scrub)
             } else {
@@ -535,6 +543,29 @@ impl<H: Hasher> Transcript<H> {
         })
     }
 }
+
+/// A noise stream that its user can move.
+struct Noise<R>(Secret<R>);
+
+impl<R: CryptoRng> TryRng for Noise<R> {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(self.0.expose_mut_unscrubbed(|stream| stream.next_u32()))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(self.0.expose_mut_unscrubbed(|stream| stream.next_u64()))
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        self.0
+            .expose_mut_unscrubbed(|stream| stream.fill_bytes(dest));
+        Ok(())
+    }
+}
+
+impl<R: CryptoRng> TryCryptoRng for Noise<R> {}
 
 /// Sample a uniform value in `0..bound` from an infallible RNG.
 #[commonware_macros::stability(ALPHA)]
@@ -804,7 +835,9 @@ mod test {
         transcript.pending = u64::MAX - 1;
         let snapshot = |transcript: &Transcript| {
             scrubbed(Blake3::stack(0), |scrub| {
-                transcript.hasher.expose(|hasher| hasher.snapshot(scrub))
+                transcript
+                    .hasher
+                    .expose(scrub, |hasher| hasher.snapshot(scrub))
             })
         };
         let before = snapshot(&transcript);

@@ -28,9 +28,15 @@ const PUBLIC_KEY_LENGTH: usize = 32;
 const SIGNATURE_LENGTH: usize = 64;
 
 /// Ed25519 Private Key.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct PrivateKey {
     key: Secret<ed_core::SigningKey>,
+}
+
+impl Clone for PrivateKey {
+    fn clone(&self) -> Self {
+        self.key.expose_unscrubbed(|key| Self::from(key.clone()))
+    }
 }
 
 impl crate::PrivateKey for PrivateKey {}
@@ -44,7 +50,7 @@ impl crate::Signer for PrivateKey {
     }
 
     fn public_key(&self) -> Self::PublicKey {
-        self.key.expose(|key| Self::PublicKey {
+        self.key.expose_unscrubbed(|key| Self::PublicKey {
             key: key.verification_key().to_owned(),
         })
     }
@@ -56,7 +62,8 @@ impl PrivateKey {
         let payload = namespace
             .map(|namespace| Cow::Owned(union_unique(namespace, msg)))
             .unwrap_or_else(|| Cow::Borrowed(msg));
-        self.key.expose(|key| Signature::from(key.sign(&payload)))
+        self.key
+            .expose_unscrubbed(|key| Signature::from(key.sign(&payload)))
     }
 }
 
@@ -64,14 +71,14 @@ impl Random for PrivateKey {
     fn random(rng: &mut impl CryptoRng) -> Self {
         let key = ed_core::SigningKey::new(rng);
         Self {
-            key: Secret::new(key),
+            key: Secret::new_unscrubbed(key),
         }
     }
 }
 
 impl Write for PrivateKey {
     fn write(&self, buf: &mut impl BufMut) {
-        self.key.expose(|key| key.as_bytes().write(buf));
+        self.key.expose_unscrubbed(|key| key.as_bytes().write(buf));
     }
 }
 
@@ -82,7 +89,7 @@ impl Read for PrivateKey {
         let raw = Zeroizing::new(<[u8; Self::SIZE]>::read(buf)?);
         let key = ed_core::SigningKey::from(*raw);
         Ok(Self {
-            key: Secret::new(key),
+            key: Secret::new_unscrubbed(key),
         })
     }
 }
@@ -94,7 +101,7 @@ impl FixedSize for PrivateKey {
 impl From<ed_core::SigningKey> for PrivateKey {
     fn from(key: ed_core::SigningKey) -> Self {
         Self {
-            key: Secret::new(key),
+            key: Secret::new_unscrubbed(key),
         }
     }
 }
@@ -118,8 +125,11 @@ impl arbitrary::Arbitrary<'_> for PrivateKey {
 #[cfg(test)]
 impl PartialEq for PrivateKey {
     fn eq(&self, other: &Self) -> bool {
-        self.key
-            .expose(|key1| other.key.expose(|key2| key1.as_bytes() == key2.as_bytes()))
+        self.key.expose_unscrubbed(|key1| {
+            other
+                .key
+                .expose_unscrubbed(|key2| key1.as_bytes() == key2.as_bytes())
+        })
     }
 }
 
@@ -134,7 +144,7 @@ pub struct PublicKey {
 
 impl From<PrivateKey> for PublicKey {
     fn from(value: PrivateKey) -> Self {
-        value.key.expose(|key| Self {
+        value.key.expose_unscrubbed(|key| Self {
             key: key.verification_key(),
         })
     }

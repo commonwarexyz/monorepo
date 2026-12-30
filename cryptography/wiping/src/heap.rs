@@ -10,13 +10,15 @@ use crate::{
 use commonware_cryptography::{
     Blake3,
     blake3::XofReader,
-    transcript::{self, Transcript, Version},
+    secret::{self, Stack, scrubbed},
+    transcript::{self, Hasher as _, Transcript, Version},
 };
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
     hint::black_box,
     mem::MaybeUninit,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     ptr, thread,
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -98,34 +100,34 @@ unsafe impl GlobalAlloc for Recorder {
 #[global_allocator]
 static RECORDER: Recorder = Recorder;
 
-/// Returns how many bytes of freed blocks depend on the secret, over the whole life of a case.
-fn residue(setup: &Setup) -> usize {
-    differing(PASSES, |secret| {
-        let mut buffer = vec![MaybeUninit::<u8>::uninit(); CAPACITY];
-        let start = buffer.as_mut_ptr() as usize;
-        let len = thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    LOG.set(Log {
-                        start: start as *mut _,
-                        len: 0,
-                    });
-                    let mut operation = setup(secret);
-                    operation();
-                    drop(operation);
-                    LOG.replace(Log {
-                        start: ptr::null_mut(),
-                        len: 0,
-                    })
-                    .len
+/// Returns the contents of every block that `run` frees, in order.
+fn freed(run: impl FnOnce() + Send) -> Vec<u8> {
+    let mut buffer = vec![MaybeUninit::<u8>::uninit(); CAPACITY];
+    let start = buffer.as_mut_ptr() as usize;
+    let len = thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                LOG.set(Log {
+                    start: start as *mut _,
+                    len: 0,
+                });
+                run();
+                LOG.replace(Log {
+                    start: ptr::null_mut(),
+                    len: 0,
                 })
-                .join()
-                .unwrap()
-        });
-        assert!(len <= CAPACITY, "the log needs {len} bytes");
-        read(start, len).unwrap()
-    })
-    .len()
+                .len
+            })
+            .join()
+            .unwrap()
+    });
+    assert!(len <= CAPACITY, "the log needs {len} bytes");
+    read(start, len).unwrap()
+}
+
+/// Returns how many bytes of freed blocks depend on the secret, over the whole life of a case.
+pub fn residue(setup: &Setup) -> usize {
+    differing(PASSES, |secret| freed(|| setup(secret)())).len()
 }
 
 /// Holds the outputs of a transcript on the heap.
@@ -182,6 +184,67 @@ fn check_finds_a_freed_copy() {
     assert!(residue(&setup) >= size_of::<Secret>());
 }
 
+/// The byte that fills the values of [secrets_wipe_their_block].
+const FILL: u8 = 0xaa;
+
+/// Returns whether a freed block of `size` bytes or more still holds [FILL].
+fn holds_fill(freed: &[u8], size: usize) -> bool {
+    assert!(freed.len() >= size, "the block was not freed");
+    freed.windows(8).any(|bytes| bytes == [FILL; 8])
+}
+
+/// A block holds zeros in every byte when it is freed, however its [secret::Secret] ends.
+#[test]
+fn secrets_wipe_their_block() {
+    /// Has padding after its first field.
+    struct Padded(#[expect(unused)] u8, #[expect(unused)] [u128; 2]);
+
+    /// Unwinds when it drops.
+    struct Panics(#[expect(unused)] [u8; 32]);
+
+    impl Drop for Panics {
+        fn drop(&mut self) {
+            resume_unwind(Box::new(()));
+        }
+    }
+
+    fn wrap<T>(value: T) -> secret::Secret<T> {
+        scrubbed(Stack::bytes::<4096>(), |scrub| {
+            secret::Secret::new(scrub, value)
+        })
+    }
+
+    // Filling a slot of the type sets its padding as well.
+    let padded = || {
+        let mut value = MaybeUninit::<Padded>::uninit();
+        // SAFETY: The write stays within the slot, and any bytes are valid for [MaybeUninit].
+        unsafe { value.as_mut_ptr().write_bytes(FILL, 1) };
+        value
+    };
+    let dropped = freed(|| drop(wrap([FILL; 32])));
+    assert!(!holds_fill(&dropped, 32));
+    let with_padding = freed(|| drop(wrap(padded())));
+    assert!(!holds_fill(&with_padding, size_of::<Padded>()));
+    let unwound = freed(|| {
+        let secret = wrap(Panics([FILL; 32]));
+        assert!(catch_unwind(AssertUnwindSafe(|| drop(secret))).is_err());
+    });
+    assert!(!holds_fill(&unwound, 32));
+    let unwrapped = freed(|| {
+        let secret = wrap([FILL; 32]);
+        scrubbed(Stack::bytes::<4096>(), |scrub| {
+            black_box(secret.expose_unwrap(scrub));
+        });
+    });
+    assert!(!holds_fill(&unwrapped, 32));
+
+    // A plain box leaves the bytes behind.
+    assert!(holds_fill(
+        &freed(|| drop(black_box(Box::new([FILL; 32])))),
+        32
+    ));
+}
+
 /// Dropping a transcript must clear memory that its hasher owns.
 #[test]
 fn transcript_clears_the_heap_memory_of_its_hasher() {
@@ -217,7 +280,9 @@ impl XofReader for HeapReader {
 #[test]
 fn noise_reader_clears_its_heap_memory() {
     let setup: Setup = Box::new(|secret| {
-        let mut noise = Some(HeapReader(secret.to_vec()).into_rng());
+        let mut noise = Some(scrubbed(Blake3::label_stack(0), |scrub| {
+            HeapReader(secret.to_vec()).into_rng(scrub)
+        }));
         Box::new(move || {
             black_box(&mut noise);
             noise = None;

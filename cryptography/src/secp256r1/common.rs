@@ -22,15 +22,28 @@ pub const PRIVATE_KEY_LENGTH: usize = 32;
 pub const PUBLIC_KEY_LENGTH: usize = 33; // Y-Parity || X
 
 /// Internal Secp256r1 Private Key storage.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct PrivateKeyInner {
     raw: Secret<[u8; PRIVATE_KEY_LENGTH]>,
     pub(crate) key: Secret<SigningKey>,
 }
 
+impl Clone for PrivateKeyInner {
+    fn clone(&self) -> Self {
+        Self {
+            raw: self
+                .raw
+                .expose_unscrubbed(|raw| Secret::new_unscrubbed(*raw)),
+            key: self
+                .key
+                .expose_unscrubbed(|key| Secret::new_unscrubbed(key.clone())),
+        }
+    }
+}
+
 impl PartialEq for PrivateKeyInner {
     fn eq(&self, other: &Self) -> bool {
-        self.raw == other.raw
+        self.raw.eq_unscrubbed(&other.raw)
     }
 }
 
@@ -40,14 +53,14 @@ impl PrivateKeyInner {
     pub fn new(key: SigningKey) -> Self {
         let raw = Zeroizing::new(key.to_bytes().into());
         Self {
-            raw: Secret::new(*raw),
-            key: Secret::new(key),
+            raw: Secret::new_unscrubbed(*raw),
+            key: Secret::new_unscrubbed(key),
         }
     }
 
     /// Returns the `VerifyingKey` corresponding to this private key.
     pub fn verifying_key(&self) -> VerifyingKey {
-        self.key.expose(|key| *key.verifying_key())
+        self.key.expose_unscrubbed(|key| *key.verifying_key())
     }
 }
 
@@ -59,7 +72,7 @@ impl Random for PrivateKeyInner {
 
 impl Write for PrivateKeyInner {
     fn write(&self, buf: &mut impl BufMut) {
-        self.raw.expose(|raw| raw.write(buf));
+        self.raw.expose_unscrubbed(|raw| raw.write(buf));
     }
 }
 

@@ -92,7 +92,7 @@ impl transcript::Hasher for Blake3 {
         for piece in updates(&[label, length]) {
             state.update(piece);
         }
-        state.hasher.finalize_xof().into_rng()
+        state.hasher.finalize_xof().into_rng(scrub)
     }
 }
 

@@ -55,15 +55,26 @@ use zeroize::Zeroizing;
 const CURVE_NAME: &str = "bls12381";
 
 /// BLS12-381 private key.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct PrivateKey {
     raw: Secret<[u8; group::PRIVATE_KEY_LENGTH]>,
     key: Private,
 }
 
+impl Clone for PrivateKey {
+    fn clone(&self) -> Self {
+        Self {
+            raw: self
+                .raw
+                .expose_unscrubbed(|raw| Secret::new_unscrubbed(*raw)),
+            key: self.key.clone(),
+        }
+    }
+}
+
 impl PartialEq for PrivateKey {
     fn eq(&self, other: &Self) -> bool {
-        self.raw == other.raw
+        self.raw.eq_unscrubbed(&other.raw)
     }
 }
 
@@ -71,7 +82,7 @@ impl Eq for PrivateKey {}
 
 impl Write for PrivateKey {
     fn write(&self, buf: &mut impl BufMut) {
-        self.raw.expose(|raw| raw.write(buf));
+        self.raw.expose_unscrubbed(|raw| raw.write(buf));
     }
 }
 
@@ -83,7 +94,7 @@ impl Read for PrivateKey {
         let key = Private::decode(Copying(raw.as_ref()))
             .map_err(|e| CodecError::Wrapped(CURVE_NAME, e.into()))?;
         Ok(Self {
-            raw: Secret::new(*raw),
+            raw: Secret::new_unscrubbed(*raw),
             key,
         })
     }
@@ -95,9 +106,9 @@ impl FixedSize for PrivateKey {
 
 impl From<Private> for PrivateKey {
     fn from(key: Private) -> Self {
-        let raw = Zeroizing::new(key.expose(|s| s.encode_fixed()));
+        let raw = Zeroizing::new(key.expose_unscrubbed(|s| s.encode_fixed()));
         Self {
-            raw: Secret::new(*raw),
+            raw: Secret::new_unscrubbed(*raw),
             key,
         }
     }

@@ -102,7 +102,10 @@
 //! #     ))
 //! # ))] // ALPHA
 //! # {
-//! use commonware_cryptography::Kem;
+//! use commonware_cryptography::{
+//!     Kem,
+//!     secret::{Stack, scrubbed},
+//! };
 //! use commonware_cryptography_ml_kem::MlKem768;
 //! use commonware_utils::test_rng;
 //!
@@ -116,7 +119,7 @@
 //!
 //! // The initiator decapsulates the same secret
 //! let received = MlKem768::decapsulate(dk, &ct).unwrap();
-//! sent.expose(|sent| received.expose(|received| assert_eq!(sent, received)));
+//! scrubbed(Stack::bytes::<4096>(), |scrub| assert!(sent.eq_in(scrub, &received)));
 //! # }
 //! ```
 
