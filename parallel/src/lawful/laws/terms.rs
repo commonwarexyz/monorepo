@@ -69,3 +69,19 @@ pub(crate) fn is_fold_tree(term: &Term, items: &[u64]) -> bool {
         None => false,
     }
 }
+
+/// Intended domain of `Sequential::fold` (total over all item sequences).
+pub(crate) const fn fold_domain(_input: &super::inputs::SequentialFoldIsFoldTree) -> bool {
+    true
+}
+
+/// Independent postcondition: `term` is a valid fold tree for `input.items`.
+pub(crate) fn fold_allows(input: &super::inputs::SequentialFoldIsFoldTree, term: &Term) -> bool {
+    is_fold_tree(term, &input.items)
+}
+
+/// Production execution under test for `Sequential::fold`.
+pub(crate) fn fold_run(input: &super::inputs::SequentialFoldIsFoldTree) -> Term {
+    use crate::{Sequential, Strategy};
+    Sequential.fold(input.items.iter(), identity, fold, reduce)
+}

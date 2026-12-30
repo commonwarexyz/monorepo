@@ -335,6 +335,10 @@ charon = [
   "--opaque={impl core::fmt::Display for _}",
 ]
 
+[[package.commonware-parallel.spec]]
+law = "sequential_fold_is_fold_tree"
+unambiguity = "projected"
+
 # Cross-backend equivalence of Operation<S> over all five emulated SIMD backends (simd::lawful).
 [package.commonware-simd]
 charon = [
@@ -343,6 +347,9 @@ charon = [
   "--opaque={impl core::fmt::Debug for _}",
   "--opaque={impl core::fmt::Display for _}",
 ]
+
+[[package.commonware-simd.spec]]
+law = "xor_one_functional_contract"
 
 # Equivalence of table-driven portable CRC-32C and simd::full_words across the four non-scalar
 # emulated SIMD backends (crc32c::lawful).
@@ -523,7 +530,7 @@ reason = "`ReedSolomon` fixes production's backend, so a law through it could no
 # Runtime dispatch and the Native* backends use CPU feature detection and intrinsics, which are unsafe.
 [[coverage.exceptions]]
 module = "commonware_simd::lawful::laws"
-laws = ["xor_one_consistent"]
+laws = ["xor_one_consistent", "xor_one_functional_contract"]
 reason = "calls the five Emulated* Simd impls directly; runtime dispatch and Native* backends use unsafe intrinsics"
 
 [[coverage.exceptions]]

@@ -7,10 +7,9 @@ pub(crate) mod inputs;
 #[path = "laws/terms.rs"]
 pub(crate) mod terms;
 
-use crate::{Sequential, Strategy};
-use terms::{fold, identity, is_fold_tree, reduce};
+use terms::{fold_allows, fold_domain, fold_run};
 
-/// **A sequential fold is a fold tree of its items.** (Safety.) Production's public
+/// **A sequential fold is a fold tree of its items.** (Structural predicate.) Production's public
 /// `Strategy::fold` of `Sequential`, run on `input.items` with the operations that build a
 /// [`terms::Term`] instead of computing a value, returns a fold tree of `input.items`: every
 /// leaf folds a contiguous segment of the items from the identity in order, `reduce_op` combines
@@ -22,6 +21,9 @@ use terms::{fold, identity, is_fold_tree, reduce};
 /// production makes for every accumulator; an implementation that folded an item into a merged
 /// accumulator, or skipped the last item, would return a term that is no fold tree.
 pub(crate) fn sequential_fold_is_fold_tree(input: &inputs::SequentialFoldIsFoldTree) -> bool {
-    let term = Sequential.fold(input.items.iter(), identity, fold, reduce);
-    is_fold_tree(&term, &input.items)
+    if !fold_domain(input) {
+        return true;
+    }
+    let term = fold_run(input);
+    fold_allows(input, &term)
 }

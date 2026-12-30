@@ -63,3 +63,21 @@ impl<S: Simd> Operation<S> for XorOne {
         self.run_neon(simd)
     }
 }
+
+/// Intended domain of `XorOne::run_portable` (total over all `u32` inputs).
+pub(crate) const fn xor_one_domain(_input: &super::inputs::XorOneConsistent) -> bool {
+    true
+}
+
+/// Independent functional specification for `XorOne::run_portable`: output equals `value ^ 1`.
+pub(crate) const fn xor_one_allows(
+    input: &super::inputs::XorOneConsistent,
+    out: &u32,
+) -> bool {
+    *out == (input.value ^ 1)
+}
+
+/// Production execution under test for `XorOne::run_portable` on `EmulatedScalar`.
+pub(crate) fn xor_one_run(input: &super::inputs::XorOneConsistent) -> u32 {
+    XorOne(input.value).run_portable(crate::emulated::EmulatedScalar)
+}
