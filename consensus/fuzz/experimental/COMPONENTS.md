@@ -778,7 +778,7 @@ A harness for a new protocol is usually A1 + A2 + A13 + B3 + B4 + an oracle.
 
 ### F1. Run, reproduce, measure
 - **Goal:** Build, run, reproduce and measure the targets.
-- **Path:** `consensus/fuzz/experimental/justfile`; `consensus/fuzz/experimental/README.md`; `consensus/fuzz/experimental/coverage.sh`
+- **Path:** `consensus/fuzz/experimental/justfile`; `consensus/fuzz/experimental/README.md`; `consensus/fuzz/experimental/coverage.sh`; the root `justfile` (`fuzz-reach-gate`, `fuzz-reach-gate-corpus`); `.github/workflows/fuzz-reach-gate.yml`
 - **When to use:**
   - From `consensus/fuzz/experimental`:
     - `just list`
@@ -787,5 +787,9 @@ A harness for a new protocol is usually A1 + A2 + A13 + B3 + B4 + an oracle.
     - `just features=twins build simplex`
   - Set `CONSENSUS_FUZZ_LOG` to print the input and the ByzzFuzz, Mallory or Chaos decision log on panic, and the fault summary (B17) at the end of a run. The fault summary is printed on every panic.
   - `coverage.sh` builds per-target HTML coverage for the simplex targets.
+  - From the repository root, the campaign gate (B34) runs on the targets of `core/campaign_manifest.json`. Each recipe builds the gate and the reach-audit tool of each suite of the manifest in release, writes the receipt to a path that must not exist yet (default `target/fuzz-reach-receipt.json`), checks it with `--validate-receipt` (with `--require-pass` after a pass) and exits with the gate's code.
+    - `just fuzz-reach-gate [receipt] [count]` also builds each suite's seed generator, writes `count` seeds per target (default 24) and audits them with `joint` off for every target: a seed batch is checked for the required labels, and joint profiles are checked on campaign corpora.
+    - `just fuzz-reach-gate-corpus <corpus_root> [receipt] [limit] [manifest]` audits the corpora under `corpus_root` and keeps the manifest's joint profiles. A `limit` above 0 (default 200) sets the input limit of every target's audit; an empty `limit` or 0 keeps the manifest's own limits.
+  - `.github/workflows/fuzz-reach-gate.yml` runs `just fuzz-reach-gate` and uploads the receipt and a summary table, also when the gate fails. It runs on each push to `fuzzing`, daily and on dispatch (input `count`). A push audits its own commit, and every other run the head of `fuzzing`. Runs wait in one concurrency group, with up to 100 pending runs in order (`queue: max`). GitHub starts the daily and the dispatched runs only from a workflow file on the default branch; a workflow file that is only on `fuzzing` runs on its pushes, and after its first run `gh workflow run fuzz-reach-gate.yml --ref fuzzing` dispatches it.
 - **Example:** `cargo +nightly fuzz run --fuzz-dir consensus/fuzz/experimental/simplex exp_simplex_cert_mock`
 - **Gotchas:** `consensus/fuzz/experimental` has no manifest, so a bare `cargo fuzz` fails; always pass `--fuzz-dir`. Use the nightly pinned as `nightly` under `[tools]` in `.github/toolchains.toml`.

@@ -1,0 +1,104 @@
+name: Fuzz reach gate
+
+# GitHub starts scheduled and dispatched runs only from a workflow file on the default branch. A
+# push to fuzzing runs this file from fuzzing, and once it has run, `gh workflow run
+# fuzz-reach-gate.yml --ref fuzzing` dispatches it there.
+on:
+  push:
+    branches: [ "fuzzing" ]
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "Seeds per target"
+        required: false
+        default: "24"
+
+permissions:
+  contents: read
+
+# Every run audits fuzzing, so runs from any event wait in one group. The default queue keeps one
+# pending run and cancels it for the next; `queue: max` keeps up to 100 pending runs in order.
+concurrency:
+  group: fuzz-reach-gate-fuzzing
+  cancel-in-progress: false
+  queue: max
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  Gate:
+    name: "Fuzz reach gate"
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+    # A push audits its own commit, and a scheduled or dispatched run the head of fuzzing, whichever
+    # branch started it, so no other code runs with the cache credentials.
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.event_name == 'push' && github.sha || 'refs/heads/fuzzing' }}
+    - name: Configure swap
+      uses: ./.github/actions/swap
+    - name: Run setup
+      uses: ./.github/actions/setup
+      with:
+        additional-cache-keys: fuzz-reach-gate
+        kache-r2-bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
+        kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+        kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
+        kache-r2-secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
+    - name: Install just
+      uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      with:
+        tool: just@1.59.0
+    - name: Gate the campaign on a seed batch
+      env:
+        COUNT: ${{ inputs.count || '24' }}
+      run: just fuzz-reach-gate target/fuzz-reach-receipt.json "$COUNT"
+    - name: Upload the receipt
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: fuzz-reach-receipt-${{ github.run_id }}
+        path: target/fuzz-reach-receipt.json
+        retention-days: 30
+        overwrite: true
+    - name: Summarize the receipt
+      if: always()
+      env:
+        RECEIPT: target/fuzz-reach-receipt.json
+      run: |
+        python3 - "$RECEIPT" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+        import json, os, sys
+
+        def cell(value):
+            return " ".join(str(value).split()).replace("|", "\\|")
+
+        if not os.path.isfile(sys.argv[1]):
+            print("No receipt was written.")
+            sys.exit(0)
+        with open(sys.argv[1], encoding="utf-8") as file:
+            receipt = json.load(file)
+        print(f"Reach gate {'passed' if receipt['passed'] else 'failed'}: bundle `{receipt['bundle_commit']}`, corpus `{receipt['corpus_revision'] or 'none'}`")
+        print()
+        print("| Target | Suite | Runs | Liveness checked | Safety only | Passed | Missing labels and cells |")
+        print("|---|---|---|---|---|---|---|")
+        for target in receipt["targets"]:
+            missing = ", ".join(target["missing_required"] + target["missing_joint_cells"])
+            row = [
+                target["target"],
+                target["suite"] or "none",
+                target["runs"],
+                target["oracle_liveness_checked"],
+                target["oracle_liveness_safety_only"],
+                "yes" if target["gate_passed"] else "no",
+                missing or "none",
+            ]
+            print("| " + " | ".join(cell(value) for value in row) + " |")
+        print()
+        for failure in receipt["failures"]:
+            print(f"- {cell(failure)}")
+        EOF
