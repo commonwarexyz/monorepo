@@ -45,6 +45,7 @@ type Staged<E, S, K, V> = CurrentStaged<
 >;
 
 type StorageKey = (Address, U256);
+type Writes<K, V> = (Vec<Slot<V>>, Vec<(K, Option<V>)>);
 
 pub(crate) struct StagedState<E: Context + Spawner, S: Strategy> {
     accounts: Staged<E, S, AccountKey, AccountRecord>,
@@ -243,7 +244,7 @@ fn writes<K: Hash + Eq, V: Clone, D>(
     indices: AHashMap<K, usize>,
     changes: impl Iterator<Item = (K, Option<V>)>,
     db_key: impl Fn(K) -> D,
-) -> (Vec<Slot<V>>, Vec<(D, Option<V>)>) {
+) -> Writes<D, V> {
     let mut slots = vec![Slot::Keep; indices.len()];
     let mut unstaged = Vec::new();
     for (key, value) in changes {

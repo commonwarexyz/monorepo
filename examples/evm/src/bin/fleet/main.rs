@@ -116,7 +116,13 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
     evm.term_length = 10_000;
     evm.blocks_per_epoch = wots::EPOCH_LENGTH;
     evm.max_block_txs = settings.block_txs;
-    evm.block_gas_limit = settings.block_txs as u64 * load::OPEN_GAS;
+    // Opening a wallet installs all eight heads. Reserve fewer openings per
+    // block so their storage changes also fit in the block access list.
+    let gas = match settings.workload {
+        workload::Workload::Transfer => 135_000,
+        workload::Workload::Clob => 200_000,
+    };
+    evm.block_gas_limit = (settings.block_txs as u64 * gas).max(load::OPEN_GAS);
     evm.partition_prefix = settings.tag.clone();
     let wallets = settings.addresses();
     let expected = wallets.len() * LANES * settings.rounds;
@@ -133,7 +139,9 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         })
         .collect();
     assert_eq!(evm.genesis_alloc.len(), wallets.len());
-    let mut check = settings.workload.install(&mut evm.genesis_alloc);
+    let mut check = settings
+        .workload
+        .install(&mut evm.genesis_alloc, wallets.len() * LANES);
     info!(
         index,
         expected,
@@ -308,7 +316,8 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         total += count;
         assert!(total <= expected);
         info!(index, height, epoch = block.epoch, view = block.view, elapsed_us, time_us,
-            count, total, openings, fills, bytes, bal = block.access_list_bytes, gas = block.header.gas_used,
+            count, total, openings, fills, bytes, bal = block.access_list_bytes,
+            encoded = block.encoded_bytes, gas = block.header.gas_used,
             hash = %block.hash, state = %block.header.state_root, next = block.voting_commitment.is_some(), "applied");
         if let Some(load) = &mut load {
             load.advance(&pool, &strategy, &block);

@@ -13,6 +13,7 @@ use commonware_deployer::aws::{Config, InstanceConfig, MonitoringConfig, PortCon
 use commonware_evm::{
     consensus::wots::{self, Committee, Identity, IdentityKey},
     rules::{DEFAULT_CHAIN_ID, aa::wots::wallet::Wallet},
+    types::MAX_BLOCK_TXS,
 };
 use commonware_parallel::{Rayon, Strategy, rayon::ThreadPoolBuilder};
 use commonware_utils::NZUsize;
@@ -38,16 +39,18 @@ pub struct Generate {
     validators: usize,
     #[arg(long, default_value_t = 6)]
     epochs: usize,
-    #[arg(long, default_value_t = 512)]
-    wallets: usize,
+    /// Fund eight independent payment lanes per wallet.
+    #[arg(long)]
+    wallets: Option<usize>,
     /// One independently signed transfer or order per transaction.
     #[arg(long, value_enum, default_value = "transfer")]
     workload: Workload,
     /// Number of transactions per lane, including its first opening.
     #[arg(long, default_value_t = 32)]
     rounds: usize,
-    #[arg(long, default_value_t = 384)]
-    block_txs: usize,
+    /// Transaction count cap. The workload defaults target an 8 MB encoded block.
+    #[arg(long)]
+    block_txs: Option<usize>,
     #[arg(long, default_value_t = 10)]
     workers: usize,
 }
@@ -122,9 +125,15 @@ pub fn wallet(seed: &Secret<[u8; 32]>, index: usize) -> Wallet {
 
 impl Generate {
     pub fn write(self) {
+        let (wallets, block_txs) = match self.workload {
+            Workload::Transfer => (12_500, 14_500),
+            Workload::Clob => (6_250, 9_000),
+        };
+        let wallets = self.wallets.unwrap_or(wallets);
+        let block_txs = self.block_txs.unwrap_or(block_txs);
         assert!((4..=256).contains(&self.validators));
-        assert!(self.epochs >= 2 && self.wallets > 0 && self.rounds >= 2);
-        assert!(self.workers > 0 && (1..=4096).contains(&self.block_txs));
+        assert!(self.epochs >= 2 && wallets > 0 && self.rounds >= 2);
+        assert!(self.workers > 0 && (1..=MAX_BLOCK_TXS).contains(&block_txs));
         assert!(
             !self.tag.is_empty()
                 && self
@@ -163,8 +172,7 @@ impl Generate {
 
         // Share only the resulting addresses with the other voters.
         let seed = Secret::new(rand::random::<[u8; 32]>());
-        let wallets =
-            pool.map_collect_vec(0..self.wallets, |i| wallet(&seed, i).address().to_string());
+        let wallets = pool.map_collect_vec(0..wallets, |i| wallet(&seed, i).address().to_string());
         let mut instances = Vec::new();
         for (i, (key, votes)) in keys.iter().enumerate() {
             let name = peers[i].name.clone();
@@ -178,7 +186,7 @@ impl Generate {
                 load_seed: (i == LEADER).then(|| seed.expose(|key| hex::encode(key))),
                 workload: self.workload,
                 rounds: self.rounds,
-                block_txs: self.block_txs,
+                block_txs,
                 workers: self.workers,
             };
             fs::write(&config, serde_yaml::to_string(&settings).unwrap()).unwrap();

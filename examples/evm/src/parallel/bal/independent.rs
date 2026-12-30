@@ -1,18 +1,18 @@
-//! Speculate by sender. Any overlap with another sender's writes sends the
-//! proposal back to ordered execution. Transaction access lists are hints.
+//! Group transactions by sender and shared storage hints. The hints can
+//! omit accesses, so cross-group conflicts still require ordered execution.
 //!
 //! ```text
-//! block order       A0   B0   A1
-//! worker A          A0 -----> A1
-//! worker B               B0
-//! accept if         writes(A) and reads or writes(B) are disjoint
-//!                   writes(B) and reads or writes(A) are disjoint
+//! position     0      1      2      3
+//! sender       A      B      A      C
+//! slot         x      y      z      x
+//! group 1      A ----------> A ---> C
+//! group 2             B
 //! ```
 
 use super::{ParallelTxOutcome, execute_detached, wots};
 use crate::state::PreloadedDb;
 use ahash::AHashMap;
-use alloy_consensus::transaction::Recovered;
+use alloy_consensus::{Transaction as _, transaction::Recovered};
 use alloy_primitives::{Address, B256, Bytes, U256};
 use commonware_evm_rules::{CwEvmTypes, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, build_evm};
 use commonware_glue::stateful::ExecutionError;
@@ -56,6 +56,44 @@ impl Database for Reads<'_> {
     }
 }
 
+/// Join the transitive set of senders and hinted slots before assigning
+/// workers. Scanning by position at the end preserves the order of every group.
+fn groups(txs: &[Recovered<CwTxEnvelope>]) -> Vec<Vec<usize>> {
+    fn root(parents: &mut [usize], mut i: usize) -> usize {
+        while parents[i] != i {
+            parents[i] = parents[parents[i]];
+            i = parents[i];
+        }
+        i
+    }
+
+    // Join each transaction with the first user of its sender and each slot.
+    let mut parents: Vec<usize> = (0..txs.len()).collect();
+    let mut senders = AHashMap::new();
+    let mut slots = AHashMap::new();
+    for (i, tx) in txs.iter().enumerate() {
+        let sender = *senders.entry(tx.signer()).or_insert(i);
+        let group = root(&mut parents, sender);
+        parents[i] = group;
+        if let Some(list) = tx.inner().access_list() {
+            for item in list.iter() {
+                for &slot in &item.storage_keys {
+                    let first = *slots.entry((item.address, slot)).or_insert(i);
+                    let other = root(&mut parents, first);
+                    parents[other] = group;
+                }
+            }
+        }
+    }
+
+    // A shared slot may have joined two groups after their first transactions.
+    let mut groups = AHashMap::<usize, Vec<usize>>::new();
+    for i in 0..txs.len() {
+        groups.entry(root(&mut parents, i)).or_default().push(i);
+    }
+    groups.into_values().collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute<S: Strategy, F>(
     batch: &wots::Batch<'_>,
@@ -70,12 +108,11 @@ pub(super) fn execute<S: Strategy, F>(
 where
     F: Fn(&Bytes, Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError> + Sync,
 {
-    // A sender's fee balance and nonce always advance in proposal order.
-    let mut by_sender = AHashMap::<Address, Vec<usize>>::new();
-    for (i, (_, sender)) in txs.iter().enumerate() {
-        by_sender.entry(*sender).or_default().push(i);
-    }
-    let groups = by_sender.into_values().collect::<Vec<_>>();
+    // Use the same decoded transaction to choose a group and run the EVM.
+    let txs = strategy
+        .try_map_collect_vec(txs, |(raw, sender)| decode(raw, *sender))
+        .ok()?;
+    let groups = groups(&txs);
     let runs = strategy.map_collect_vec(&groups, |indices| {
         let mut reads = Reads {
             parent,
@@ -90,8 +127,7 @@ where
         );
         let mut results = Vec::with_capacity(indices.len());
         for &i in indices {
-            let (raw, sender) = &txs[i];
-            let out = execute_detached(batch, &mut evm, i, raw, *sender, decode).ok()?;
+            let out = execute_detached(batch, &mut evm, i, &txs[i]).ok()?;
             if Some(&i) != indices.last() {
                 evm.overlay_db_mut().commit_pending(&out.pending_state);
             }
@@ -164,6 +200,7 @@ mod tests {
         parallel::bal::{execute_parallel, execute_proposer_with_bal},
     };
     use alloy_consensus::TxEip1559;
+    use alloy_eips::eip2930::{AccessList, AccessListItem};
     use alloy_primitives::TxKind;
     use commonware_cryptography::{Signer as _, ed25519};
     use commonware_evm_rules::{
@@ -174,6 +211,34 @@ mod tests {
     use commonware_utils::ordered::Set;
     use evm2::ethereum::TxEnvelope;
     use std::{collections::BTreeMap, sync::Arc};
+
+    #[test]
+    fn shared_slot_joins_sender_groups_in_block_order() {
+        let order = |trader, market| {
+            let tx = TxEip1559 {
+                access_list: AccessList(vec![AccessListItem {
+                    address: Address::repeat_byte(12),
+                    storage_keys: vec![B256::repeat_byte(market)],
+                }]),
+                ..Default::default()
+            };
+            Recovered::new_unchecked(
+                CwTxEnvelope::Ethereum(TxEnvelope::Eip1559(tx)),
+                Address::repeat_byte(trader),
+            )
+        };
+
+        // The last order joins two existing groups. A different market
+        // at the same contract can still execute independently.
+        let mut txs = [order(1, 1), order(2, 2), order(3, 3), order(1, 2)];
+        let mut joined = groups(&txs);
+        joined.sort();
+        assert_eq!(joined, [vec![0, 1, 3], vec![2]]);
+        txs[3] = order(1, 1);
+        let mut separate = groups(&txs);
+        separate.sort();
+        assert_eq!(separate, [vec![0, 3], vec![1], vec![2]]);
+    }
 
     #[test]
     fn independent_calls_match_ordered_execution_and_conflicts_retry() {

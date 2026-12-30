@@ -37,11 +37,18 @@ blocks for smaller committees. That choice determines the commitment signed
 by Simplex and stays fixed across epochs. Hosts that drive Marshal directly
 can select `Whole` or `Coded` with `components`.
 
-The proposer groups transactions by sender and runs the groups in parallel.
+The proposer groups transactions by sender and shared storage slots in
+their access lists. It runs each group in order and the groups in parallel.
 It checks actual reads and writes, including reads from reverted calls. If
 groups conflict or the staged snapshot lacks a key, it discards the results
 and executes in order with additional reads. Callers can supply access lists
 to save lookups. An undeclared dependency is valid.
+
+Execution reads the current WOTS+C head and advances the lane in the
+speculative state. Workers verify the signatures in batches while other
+transactions execute. A bad signature discards the entire speculative result.
+The proposer can retry candidates in order and leave invalid ones out.
+A follower rejects a block containing any invalid transaction.
 
 The proposer records an EIP-7928 block access list in transaction order.
 Followers execute over earlier indexed changes and check the reconstructed
@@ -173,14 +180,20 @@ restart in the same directory. It prepares one signature per transaction, then
 waits for authenticated records from all peers. The same physical leader
 opens each epoch's first term. Real epochs, votes and voting keys advance.
 
-The default workload transfers 1 gwei to a distinct recipient per lane.
-Pass `--workload clob` to `generate` to place orders across 4,096 markets.
+The default workload transfers 1 gwei to a distinct recipient on each of
+100,000 lanes. Every validator checks the credited balances. Pass
+`--workload clob` to `generate` for 50,000 traders across 4,096 markets.
 The [order book](src/bin/fleet/workload.rs) runs the same bytecode as the
 [reference contract](https://github.com/commonwarexyz/monorepo/blob/a88a3e168f/examples/evm/src/evm/clob.rs).
 It stores one bid and one ask per market. Each lane alternates sides and
 declares four storage keys. Every replica checks the emitted orders against
 the sequence counters in the applied diff. Count one transaction per order,
 including orders that rest. The `fills` field counts orders with a nonzero fill.
+
+The defaults target about 8 MB per block after the wallets open. Use
+`--block-txs` to adjust the transaction cap. The `applied` event reports
+raw transaction bytes in `bytes`, access-list bytes in `bal` and the full
+consensus block size before erasure coding in `encoded`.
 
 Only the leader submits transactions, using the state after each finalized
 block to authenticate the next request on a lane. Earlier steps pay a higher

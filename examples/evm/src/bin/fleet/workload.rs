@@ -4,9 +4,10 @@
 use alloy_eips::eip2930::{AccessList, AccessListItem};
 use alloy_primitives::{Address, B256, Bytes, U256, address, hex};
 use clap::ValueEnum;
+use commonware_cryptography::{Hasher as _, Sha256};
 use commonware_evm::{FinalizedBlock, GenesisAccount};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 const MARKETS: usize = 4096;
 const BOOK: Address = address!("000000000000000000000000000000000000c10b");
@@ -41,10 +42,22 @@ pub struct Call {
     pub gas: u64,
 }
 
+// Spread the disjoint recipients over the account index. Sequential low
+// addresses all share the same partition and translated key.
+fn recipient(trader: u64) -> Address {
+    let seed = 100_000 + 500_000 + trader;
+    Address::from_slice(&Sha256::hash(&[&seed.to_le_bytes()]).as_ref()[12..])
+}
+
 impl Workload {
-    pub fn install(self, alloc: &mut BTreeMap<Address, GenesisAccount>) -> Check {
+    pub fn install(self, alloc: &mut BTreeMap<Address, GenesisAccount>, traders: usize) -> Check {
         if matches!(self, Self::Transfer) {
-            return Check::Transfers;
+            let balances: HashMap<_, _> = (0..traders)
+                .map(|i| (recipient(i as u64), U256::ZERO))
+                .collect();
+            assert_eq!(balances.len(), traders);
+            assert!(alloc.keys().all(|a| !balances.contains_key(a)));
+            return Check::Transfers(balances);
         }
         assert!(
             alloc
@@ -74,9 +87,7 @@ impl Workload {
     pub fn call(self, trader: u64, step: u64) -> Call {
         if matches!(self, Self::Transfer) {
             return Call {
-                target: Address::from_word(B256::from(U256::from(
-                    (1u128 << 96) | u128::from(trader),
-                ))),
+                target: recipient(trader),
                 value: self.amount(),
                 data: Bytes::new(),
                 access_list: AccessList::default(),
@@ -121,15 +132,30 @@ impl Workload {
 }
 
 pub enum Check {
-    Transfers,
+    Transfers(HashMap<Address, U256>),
     Orders { sequence: Vec<u64>, filled: u64 },
 }
 
 impl Check {
     pub fn applied(&mut self, block: &FinalizedBlock) -> u64 {
-        let Self::Orders { sequence, filled } = self else {
-            assert!(block.receipts.iter().all(|r| r.logs.is_empty()));
-            return 0;
+        let (sequence, filled) = match self {
+            Self::Orders { sequence, filled } => (sequence, filled),
+            Self::Transfers(balances) => {
+                assert!(block.receipts.iter().all(|r| r.logs.is_empty()));
+                let mut credited = U256::ZERO;
+                for write in &block.diff.accounts {
+                    if let Some(balance) = balances.get_mut(&write.address) {
+                        assert!(write.exists && write.balance > *balance);
+                        credited += write.balance - *balance;
+                        *balance = write.balance;
+                    }
+                }
+                assert_eq!(
+                    credited,
+                    Workload::Transfer.amount() * U256::from(block.transactions.len())
+                );
+                return 0;
+            }
         };
 
         // Verify the event and the final sequence number for every market written in this block.
@@ -166,9 +192,15 @@ impl Check {
     }
 
     pub fn finish(&self, total: usize) {
-        if let Self::Orders { sequence, filled } = self {
-            assert_eq!(sequence.iter().sum::<u64>(), total as u64);
-            assert!(*filled > 0, "no orders crossed");
+        match self {
+            Self::Transfers(balances) => {
+                let expected = Workload::Transfer.amount() * U256::from(total / balances.len());
+                assert!(balances.values().all(|&value| value == expected));
+            }
+            Self::Orders { sequence, filled } => {
+                assert_eq!(sequence.iter().sum::<u64>(), total as u64);
+                assert!(*filled > 0, "no orders crossed");
+            }
         }
     }
 }

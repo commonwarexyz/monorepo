@@ -74,6 +74,8 @@ pub struct FinalizedBlock {
     pub leader: Bytes,
     /// Size of the committed block access list in bytes.
     pub access_list_bytes: usize,
+    /// Encoded consensus block size, including the access list and excluding transport framing.
+    pub encoded_bytes: usize,
     /// Consensus epoch of this block.
     pub epoch: u64,
     /// Consensus view of this block.

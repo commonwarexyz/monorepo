@@ -28,7 +28,7 @@ use ahash::AHashMap;
 use alloy_consensus::{Transaction as _, transaction::Recovered};
 use alloy_eips::eip2718::Decodable2718 as _;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
-use commonware_codec::Read;
+use commonware_codec::{EncodeSize as _, Read};
 use commonware_consensus::{
     Handoff, Heightable as _,
     simplex::{marshal::ancestry::Ancestry, types::Context},
@@ -418,54 +418,42 @@ where
 
     /// Recover the standard senders independently of replay. The AA handler
     /// checks its explicit sender and authorizes it against live account state.
-    async fn verify_block_senders(
-        &self,
-        env: &E,
-        pairs: Vec<(Bytes, Address)>,
+    fn verify_block_senders(
+        strategy: &S,
+        chain_id: u64,
+        pairs: &[(Bytes, Address)],
     ) -> Result<(), ExecutionError> {
-        if pairs.is_empty() {
-            return Ok(());
-        }
-        let chain_id = self.config.chain_id;
-        let strategy = self.strategy.clone();
-        env.child("verify_senders")
-            .shared(true)
-            .spawn(move |_| async move {
-                let results = strategy.map_collect_vec(pairs, |(raw, claimed)| {
-                    let mut slice = raw.as_ref();
-                    let envelope = alloy_consensus::TxEnvelope::decode_2718(&mut slice)
-                        .map_err(|e| ExecutionError::Invalid(format!("tx decode failed: {e}")))?;
-                    if !slice.is_empty() {
-                        return Err(ExecutionError::Invalid("trailing tx bytes".into()));
-                    }
-                    if matches!(envelope, alloy_consensus::TxEnvelope::Eip4844(_)) {
-                        return Err(ExecutionError::Invalid(
-                            "EIP-4844 blob transactions (type 0x03) are not enabled".into(),
-                        ));
-                    }
-                    if envelope.chain_id() != Some(chain_id) {
-                        return Err(ExecutionError::Invalid(format!(
-                            "chain_id mismatch: expected Some({chain_id}), got {:?}",
-                            envelope.chain_id()
-                        )));
-                    }
-                    let recovered = recover_eth_tx_sender(&envelope).map_err(|e| {
-                        ExecutionError::Invalid(format!("signature recovery failed: {e}"))
-                    })?;
-                    if recovered != claimed {
-                        return Err(ExecutionError::Invalid(format!(
-                            "sender mismatch: claimed {claimed}, recovered {recovered}"
-                        )));
-                    }
-                    Ok(())
-                });
-                for res in results {
-                    res?;
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|_| ExecutionError::Closed)?
+        let standard = pairs
+            .iter()
+            .filter(|(raw, _)| raw.first() != Some(&TX_AA_NATIVE_TYPE));
+        strategy.try_map_collect_vec(standard, |(raw, claimed)| {
+            let mut slice = raw.as_ref();
+            let envelope = alloy_consensus::TxEnvelope::decode_2718(&mut slice)
+                .map_err(|e| ExecutionError::Invalid(format!("tx decode failed: {e}")))?;
+            if !slice.is_empty() {
+                return Err(ExecutionError::Invalid("trailing tx bytes".into()));
+            }
+            if matches!(envelope, alloy_consensus::TxEnvelope::Eip4844(_)) {
+                return Err(ExecutionError::Invalid(
+                    "EIP-4844 blob transactions (type 0x03) are not enabled".into(),
+                ));
+            }
+            if envelope.chain_id() != Some(chain_id) {
+                return Err(ExecutionError::Invalid(format!(
+                    "chain_id mismatch: expected Some({chain_id}), got {:?}",
+                    envelope.chain_id()
+                )));
+            }
+            let recovered = recover_eth_tx_sender(&envelope)
+                .map_err(|e| ExecutionError::Invalid(format!("signature recovery failed: {e}")))?;
+            if recovered != *claimed {
+                return Err(ExecutionError::Invalid(format!(
+                    "sender mismatch: claimed {claimed}, recovered {recovered}"
+                )));
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// Bind the EVM snapshot and staged writes to one parent batch.
@@ -802,25 +790,34 @@ where
             .child("follow_exec")
             .shared(true)
             .spawn(move |_| async move {
-                execute_follower_parallel_bal(
-                    chain_id,
-                    &staking,
-                    fee_policy,
-                    &strategy,
-                    Arc::new(db),
-                    height,
-                    parent_eth_hash,
-                    timestamp,
-                    gas_limit,
-                    base_fee,
-                    beneficiary,
-                    epoch,
-                    &txs,
-                    &block_bal,
-                    bal_bytes,
-                    bal_hash,
-                    Self::decode_eth_tx,
-                )
+                // Neither branch publishes results. Reject a bad signature even
+                // if replay produces exactly the proposed access list.
+                let (signatures, execution) = strategy.join(
+                    || Self::verify_block_senders(&strategy, chain_id, &txs),
+                    || {
+                        execute_follower_parallel_bal(
+                            chain_id,
+                            &staking,
+                            fee_policy,
+                            &strategy,
+                            Arc::new(db),
+                            height,
+                            parent_eth_hash,
+                            timestamp,
+                            gas_limit,
+                            base_fee,
+                            beneficiary,
+                            epoch,
+                            &txs,
+                            &block_bal,
+                            bal_bytes,
+                            bal_hash,
+                            Self::decode_eth_tx,
+                        )
+                    },
+                );
+                signatures?;
+                execution
             })
             .await
             .map_err(|_| ExecutionError::Closed)??;
@@ -1187,16 +1184,8 @@ where
             .zip(block.senders.iter().copied())
             .collect();
 
-        // Keep both branches provisional until the claimed senders and the
-        // executed state agree. A reverted call is still a valid transaction.
-        let standard = tx_pairs
-            .iter()
-            .filter(|(raw, _)| raw.first() != Some(&TX_AA_NATIVE_TYPE))
-            .cloned()
-            .collect();
-        let ((), (output, staged)) = futures::try_join!(
-            self.verify_block_senders(&env, standard),
-            self.execute_follower_with_bal(
+        let (output, staged) = self
+            .execute_follower_with_bal(
                 &env,
                 batches,
                 block.number(),
@@ -1210,7 +1199,7 @@ where
                 block.bal_bytes.clone(),
                 expected_bal_hash,
             )
-        )?;
+            .await?;
 
         let gas_used = output.gas_used;
         let receipts = output.receipts;
@@ -1349,6 +1338,7 @@ where
                     voting_commitment: block.voting_commitment,
                     leader: Bytes::copy_from_slice(block.context.leader.as_ref()),
                     access_list_bytes: block.bal_bytes.len(),
+                    encoded_bytes: block.encode_size(),
                     epoch: extra.epoch,
                     view: extra.view,
                 });

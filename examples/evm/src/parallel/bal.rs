@@ -531,18 +531,13 @@ struct ParallelTxOutcome {
     sender_nonce: Option<u64>,
 }
 
-fn execute_detached<F>(
+fn execute_detached(
     batch: &wots::Batch<'_>,
     evm: &mut evm2::Evm<'_, CwEvmTypes>,
     i: usize,
-    raw: &Bytes,
-    sender: Address,
-    decode_tx: &F,
-) -> Result<ParallelTxOutcome, ExecutionError>
-where
-    F: Fn(&Bytes, Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError>,
-{
-    let recovered = decode_tx(raw, sender)?;
+    recovered: &Recovered<CwTxEnvelope>,
+) -> Result<ParallelTxOutcome, ExecutionError> {
+    let sender = recovered.signer();
     let tx_type = alloy_eips::eip2718::Typed2718::ty(recovered.inner());
     let tx_gas_limit = recovered.inner().gas_limit();
     evm.overlay_db_mut()
@@ -550,7 +545,7 @@ where
         .set_bal_index(BlockAccessIndex::new((i + 1) as u64));
 
     let detached = batch
-        .transact(evm, &recovered)
+        .transact(evm, recovered)
         .map_err(|e| ExecutionError::Invalid(format!("parallel tx {i} failed: {e}")))?;
 
     let (nonce_key, sender_nonce) = match recovered.inner() {
@@ -712,7 +707,7 @@ where
                     evm.overlay_db_mut()
                         .bal_context
                         .set_bal(Arc::clone(&parsed));
-                    execute_detached(batch, &mut evm, i, raw, *sender, &decode_tx)
+                    execute_detached(batch, &mut evm, i, &decode_tx(raw, *sender)?)
                 })
                 .into_iter()
                 .collect::<Result<Vec<_>, _>>()
