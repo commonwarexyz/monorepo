@@ -241,7 +241,11 @@ pub(super) const SYNC_CONFIG: SyncEngineConfig = SyncEngineConfig {
 };
 
 /// The names of marshal's finalization and block archives ([`archive_config`]).
-const ARCHIVES: [&str; 2] = ["finalizations", "blocks"];
+const ARCHIVES: [&str; 2] = ["finalizations", FINALIZED_BLOCKS];
+
+/// The name of marshal's finalized-block archive, whose key and value
+/// partitions no flip lands in ([`storage_io::Partition::unflipped`]).
+const FINALIZED_BLOCKS: &str = "blocks";
 
 /// The archives of marshal's cache of one epoch.
 const CACHE_ARCHIVES: [&str; 5] = [
@@ -258,13 +262,19 @@ const ARCHIVE_PARTITIONS: [&str; 3] = ["metadata", "key", "value"];
 /// Every storage partition of the engine whose partitions start with
 /// `prefix`, over backend `B`, in epoch zero, with the page size whose
 /// physical page a flip slices its blobs by: [`PAGE_SIZE`] for the Simplex
-/// voter journal and the keys of marshal's archives and its epoch cache, the
-/// page size they are opened with, and for the values of those archives,
-/// framed blobs without pages sliced at the same stride; none for the
-/// metadata of those archives, of marshal's application and epoch cache, and
-/// of the startup plan; and the database's partitions as
+/// voter journal and the keys of marshal's finalization archive and its
+/// epoch cache, the page size they are opened with, and for the values of
+/// those archives, framed blobs without pages sliced at the same stride; none
+/// for the metadata of marshal's archives, its application and epoch cache,
+/// and the startup plan, and for the keys and values of marshal's
+/// finalized-block archive, which no flip lands in
+/// ([`storage_io::Partition::unflipped`]); and the database's partitions as
 /// [`Backend::partitions`] gives them under [`QMDB_PAGE_SIZE`], the page size
 /// of the database's page cache.
+///
+/// The list names every partition of the engine, those no flip lands in
+/// too: a release fixture captures a node's storage from these partitions,
+/// and its restart refuses a partition outside them.
 pub(super) fn partitions<B: Backend>(prefix: &str) -> Vec<storage_io::Partition> {
     node_partitions::<B>(prefix, [format!("{prefix}-simplex")], 0..=0)
 }
@@ -292,9 +302,9 @@ fn node_partitions<B: Backend>(
     journals: impl IntoIterator<Item = String>,
     epochs: RangeInclusive<u64>,
 ) -> Vec<storage_io::Partition> {
-    let archive = |name: String, kind: &str| {
-        if kind == "metadata" {
-            storage_io::Partition::metadata(name)
+    let archive = |archive: &str, name: String, kind: &str| {
+        if kind == "metadata" || archive == FINALIZED_BLOCKS {
+            storage_io::Partition::unflipped(name)
         } else {
             storage_io::Partition::sliced(name, PAGE_SIZE)
         }
@@ -304,19 +314,20 @@ fn node_partitions<B: Backend>(
         .map(|journal| storage_io::Partition::sliced(journal, PAGE_SIZE))
         .collect();
     partitions.extend([
-        storage_io::Partition::metadata(format!("{prefix}-application-metadata")),
-        storage_io::Partition::metadata(format!("{prefix}-cache-metadata")),
-        storage_io::Partition::metadata(format!("{prefix}-state_sync_metadata")),
+        storage_io::Partition::unflipped(format!("{prefix}-application-metadata")),
+        storage_io::Partition::unflipped(format!("{prefix}-cache-metadata")),
+        storage_io::Partition::unflipped(format!("{prefix}-state_sync_metadata")),
     ]);
     for name in ARCHIVES {
         for kind in ARCHIVE_PARTITIONS {
-            partitions.push(archive(format!("{prefix}-{name}-{kind}"), kind));
+            partitions.push(archive(name, format!("{prefix}-{name}-{kind}"), kind));
         }
     }
     for epoch in epochs {
         for name in CACHE_ARCHIVES {
             for kind in ARCHIVE_PARTITIONS {
                 partitions.push(archive(
+                    name,
                     format!("{prefix}-cache-cache-{epoch}-{name}-{kind}"),
                     kind,
                 ));
@@ -1272,6 +1283,81 @@ mod tests {
                 );
             }
         });
+    }
+
+    /// No flip lands in a metadata store or in the keys or values of
+    /// marshal's finalized-block archive, over any backend and in any epoch:
+    /// the partitions no flip lands in are exactly those, and every other
+    /// partition is sliced. The list still names all of them.
+    #[cfg(any(
+        feature = "stateful-cert-mock-restarts-db",
+        feature = "stateful-cert-mock-rollback-db",
+        feature = "stateful-db-sync"
+    ))]
+    #[test]
+    fn no_flip_lands_in_a_metadata_store_or_the_finalized_block_archive() {
+        use crate::stateful::backend::{
+            Any, Current, ImmutableCompact, ImmutableStandard, KeylessCompact, KeylessStandard,
+        };
+        #[allow(unused_mut, reason = "extended by the multi-epoch feature")]
+        let mut lists = vec![
+            partitions::<Any>("engine-2"),
+            partitions::<Current>("engine-2"),
+            partitions::<ImmutableStandard>("engine-2"),
+            partitions::<ImmutableCompact>("engine-2"),
+            partitions::<KeylessStandard>("engine-2"),
+            partitions::<KeylessCompact>("engine-2"),
+        ];
+        #[cfg(feature = "stateful-cert-mock-multi-epoch")]
+        lists.push(epoch_partitions::<Any>("engine-2", 2));
+        let finalized_blocks = ["engine-2-blocks-key", "engine-2-blocks-value"];
+        let listed = [
+            "engine-2-application-metadata",
+            "engine-2-cache-metadata",
+            "engine-2-state_sync_metadata",
+            "engine-2-blocks-metadata",
+            "engine-2-finalizations-metadata",
+            "engine-2-cache-cache-0-verified-metadata",
+        ];
+        for list in lists {
+            let unflipped: BTreeSet<&str> = list
+                .iter()
+                .filter(|partition| partition.page_size.is_none())
+                .map(|partition| partition.name.as_str())
+                .collect();
+            let named: BTreeSet<&str> = list
+                .iter()
+                .map(|partition| partition.name.as_str())
+                .filter(|name| name.ends_with("metadata") || finalized_blocks.contains(name))
+                .collect();
+            assert_eq!(unflipped, named);
+            for name in finalized_blocks.iter().chain(&listed) {
+                assert!(unflipped.contains(name), "{name}");
+            }
+            assert!(
+                unflipped
+                    .iter()
+                    .any(|name| name.starts_with("engine-2-qmdb-")),
+                "{unflipped:?}"
+            );
+            let sliced: Vec<&str> = list
+                .iter()
+                .filter(|partition| partition.page_size.is_some())
+                .map(|partition| partition.name.as_str())
+                .collect();
+            for name in [
+                "engine-2-finalizations-key",
+                "engine-2-finalizations-value",
+                "engine-2-cache-cache-0-verified-key",
+            ] {
+                assert!(sliced.contains(&name), "{name}");
+            }
+            assert!(
+                sliced.iter().all(|name| !name.contains("metadata")
+                    && !name.starts_with("engine-2-blocks-")),
+                "{sliced:?}"
+            );
+        }
     }
 
     /// The partitions of a multi-epoch engine are those of a one-epoch

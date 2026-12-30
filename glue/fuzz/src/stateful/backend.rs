@@ -329,7 +329,7 @@ pub(super) trait Backend: Clone + Send + Sync + 'static {
     /// Every storage partition of the database [`Self::config`] configures
     /// under `prefix`, with the page size of its paged blobs when the
     /// configuration's page cache holds pages of `page_size`; a metadata
-    /// partition is unpaged.
+    /// partition is one no flip lands in ([`Partition::unflipped`]).
     fn partitions(prefix: &str, page_size: NonZeroU16) -> Vec<Partition>;
 
     /// The commitment the genesis block carries, matching a freshly
@@ -1519,9 +1519,9 @@ fn digest_to_u64(digest: &Digest) -> u64 {
 fn standard_partitions(prefix: &str, page_size: NonZeroU16) -> Vec<Partition> {
     let log = log_partition(prefix);
     vec![
-        Partition::metadata(merkle_partition(prefix)),
+        Partition::unflipped(merkle_partition(prefix)),
         Partition::sliced(format!("{log}-blobs"), page_size),
-        Partition::metadata(format!("{log}-metadata")),
+        Partition::unflipped(format!("{log}-metadata")),
         Partition::sliced(log, page_size),
     ]
 }
@@ -1550,7 +1550,7 @@ fn compact_partitions(prefix: &str, page_size: NonZeroU16) -> Vec<Partition> {
         Partition::sliced(format!("{witness}_data"), page_size),
         Partition::sliced(format!("{witness}_offsets"), page_size),
         Partition::sliced(format!("{witness}_offsets-blobs"), page_size),
-        Partition::metadata(format!("{witness}_offsets-metadata")),
+        Partition::unflipped(format!("{witness}_offsets-metadata")),
     ]
 }
 
@@ -1804,7 +1804,7 @@ mod current_backend {
 
         fn partitions(prefix: &str, page_size: NonZeroU16) -> Vec<Partition> {
             let mut partitions = standard_partitions(prefix, page_size);
-            partitions.push(Partition::metadata(grafted_partition(prefix)));
+            partitions.push(Partition::unflipped(grafted_partition(prefix)));
             partitions
         }
 
@@ -3229,8 +3229,7 @@ mod tests {
     /// For every adapter, the live flip selector over an engine's partitions
     /// and page sizes ([`stack::partitions`]) offers at least one closed blob
     /// of the adapter's operation log of two or more physical pages of
-    /// [`QMDB_PAGE_SIZE`] as a multi-page blob. Under [`PAGE_SIZE`], it offers
-    /// none as one.
+    /// [`QMDB_PAGE_SIZE`]. Under [`PAGE_SIZE`], it offers none.
     #[test]
     fn every_adapter_offers_an_operation_log_blob_to_a_flip() {
         deterministic::Runner::default().start(|context| async move {
@@ -3249,7 +3248,7 @@ mod tests {
                 let candidates = storage_io::flip_candidates(context, &partitions).await;
                 assert!(
                     candidates.iter().any(|candidate| candidate.partition == log
-                        && candidate.kind == storage_io::CandidateKind::MultiPage { physical }
+                        && candidate.physical == physical
                         && candidate.len >= 2 * physical),
                     "{}: {candidates:?}",
                     B::NAME
@@ -3263,8 +3262,9 @@ mod tests {
                     .collect();
                 let candidates = storage_io::flip_candidates(context, &engine_sized).await;
                 assert!(
-                    candidates.iter().all(|candidate| candidate.partition != log
-                        || candidate.kind == storage_io::CandidateKind::SinglePage),
+                    candidates
+                        .iter()
+                        .all(|candidate| candidate.partition != log),
                     "{}: {candidates:?}",
                     B::NAME
                 );

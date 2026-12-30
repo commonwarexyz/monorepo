@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The fields an engine's records carry, in the order [`carried`] gives them.
 ///
 /// [`carried`]: EngineObservations::carried
-pub(in crate::stateful) const FIELDS: [&str; 16] = [
+pub(in crate::stateful) const FIELDS: [&str; 14] = [
     "delivered",
     "restarting",
     "blocks",
@@ -28,12 +28,15 @@ pub(in crate::stateful) const FIELDS: [&str; 16] = [
     "floors",
     "max_applied",
     "timeline",
-    "metadata_flipped",
-    "after_metadata_flip",
     "applied",
     "folds",
     "prepared_handoffs",
 ];
+
+/// The fields that the records an earlier release carried hold and no record
+/// has, each with the one value [`EngineObservations::from_carried`] accepts:
+/// the value of a record that never set it, the flag `0` and the empty list.
+const LEGACY_FIELDS: [(&str, &str); 2] = [("metadata_flipped", "0"), ("after_metadata_flip", "")];
 
 /// The largest count a carried field may hold, far above any run's. Summing
 /// it over every node, or over the keys of fewer than `2^32` folds, cannot
@@ -109,8 +112,6 @@ impl EngineObservations {
             floors,
             max_applied,
             timeline,
-            metadata_flipped,
-            after_metadata_flip,
             applied,
             folds,
             // Subscribers of the running engine, not records.
@@ -160,8 +161,6 @@ impl EngineObservations {
             }),
             optional(*max_applied, |height| height.get().to_string()),
             list(timeline, event),
-            flag(*metadata_flipped).to_string(),
-            list(after_metadata_flip, ToString::to_string),
             list(applied, |(height, view)| {
                 format!("{}:{}", height.get(), view.get())
             }),
@@ -192,15 +191,28 @@ impl EngineObservations {
     }
 
     /// The observations whose records [`Self::carried`] gave as `fields`, by
-    /// name. Fails with the name of a missing, unknown or malformed field, a
+    /// name, also with the [`LEGACY_FIELDS`] an earlier release carried.
+    /// Fails with the name of a missing, unknown or malformed field, a legacy
+    /// field with another value than `0` or the empty list, a
     /// count above [`MAX_COUNT`], or an applied history recording could not
     /// have written: each applied event of the `timeline` must hold the
     /// highest height applied up to it and whether it raised that height,
     /// the `applied` heights must be those events' heights in order, and
     /// `max_applied` the highest of them.
     pub(in crate::stateful) fn from_carried(fields: &BTreeMap<&str, &str>) -> Result<Self, String> {
-        if let Some(name) = fields.keys().find(|name| !FIELDS.contains(name)) {
+        if let Some(name) = fields.keys().find(|name| {
+            !FIELDS.contains(name) && LEGACY_FIELDS.iter().all(|(legacy, _)| legacy != *name)
+        }) {
             return Err(format!("unknown field {name}"));
+        }
+        for (name, unset) in LEGACY_FIELDS {
+            if let Some(&text) = fields.get(name)
+                && text != unset
+            {
+                return Err(format!(
+                    "field {name}: {text:?}, not the {unset:?} of a record that never set it"
+                ));
+            }
         }
         let field = |name: &str| -> Result<&str, String> {
             fields
@@ -271,10 +283,6 @@ impl EngineObservations {
             .optional(max_applied.text, Item::height)?;
         for item in parsed("timeline")?.items() {
             records.timeline.push(item.event()?);
-        }
-        records.metadata_flipped = parsed("metadata_flipped")?.flag()?;
-        for item in parsed("after_metadata_flip")?.items() {
-            records.after_metadata_flip.push(item.count(item.text)?);
         }
         for item in parsed("applied")?.items() {
             let [height, view] = item.values()?;
@@ -535,8 +543,6 @@ mod tests {
                     oldest_retained: Some(3),
                 }),
             ],
-            metadata_flipped: false,
-            after_metadata_flip: vec![0, 4],
             applied: vec![(Height::new(1), View::new(6))],
             folds: vec![StateFold {
                 height: 1,
@@ -655,6 +661,45 @@ mod tests {
             changed.insert("applied", applied);
             let error = EngineObservations::from_carried(&changed).err().unwrap();
             assert!(error.contains(field), "{event} {applied}: {error}");
+        }
+    }
+
+    /// The records an earlier release carried hold the two [`LEGACY_FIELDS`]
+    /// unset: they parse as without them, and the records carry neither
+    /// again. Either one set, or not a flag or a list, is refused.
+    #[test]
+    fn a_legacy_field_parses_only_unset() {
+        let observations = EngineObservations(std::sync::Arc::new(
+            commonware_utils::sync::Mutex::new(records()),
+        ));
+        let carried = observations.carried();
+        for (name, _) in &carried {
+            assert!(
+                LEGACY_FIELDS.iter().all(|(legacy, _)| legacy != name),
+                "{name}"
+            );
+        }
+        let mut fields: BTreeMap<&str, &str> = carried
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        fields.insert("metadata_flipped", "0");
+        fields.insert("after_metadata_flip", "");
+        let restored = EngineObservations::from_carried(&fields).unwrap();
+        assert_eq!(restored.carried(), carried);
+        for (name, value) in [
+            ("metadata_flipped", "1"),
+            ("metadata_flipped", ""),
+            ("after_metadata_flip", "0"),
+            ("after_metadata_flip", "0,4"),
+        ] {
+            let mut changed = fields.clone();
+            changed.insert(name, value);
+            let error = EngineObservations::from_carried(&changed).err().unwrap();
+            assert!(
+                error.contains(&format!("field {name}")),
+                "{name}={value}: {error}"
+            );
         }
     }
 
