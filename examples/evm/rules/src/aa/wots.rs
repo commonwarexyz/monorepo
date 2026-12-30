@@ -42,7 +42,7 @@ pub const WITNESS_LEN: usize = PREFIX + Sig::SIZE;
 pub(crate) const INSTALL_GAS: u64 = (LANES as u64 + 1) * 20_000;
 pub(crate) const ADVANCE_GAS: u64 = 2 * 2_100 + 5_000;
 
-fn invalid(reason: &'static str) -> CryptoError {
+const fn invalid(reason: &'static str) -> CryptoError {
     CryptoError::InvalidSignature(reason)
 }
 

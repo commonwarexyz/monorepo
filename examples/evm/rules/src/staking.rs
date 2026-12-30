@@ -576,27 +576,28 @@ impl<P: Array> StakingPolicy<P> for AdminValidatorPolicy<P> {
         initial_validators: &[P],
         minimum: usize,
     ) -> Vec<(Address, U256, U256)> {
-        let mut entries = Vec::new();
-        entries.push((
-            VALIDATOR_PRECOMPILE_ADDRESS,
-            SLOT_MIN_COUNT,
-            U256::from(minimum.max(1)),
-        ));
-        entries.push((
-            VALIDATOR_PRECOMPILE_ADDRESS,
-            SLOT_ADMIN,
-            U256::from_be_bytes(self.admin.into_word().0),
-        ));
-        entries.push((
-            VALIDATOR_PRECOMPILE_ADDRESS,
-            SLOT_COUNT,
-            U256::from(initial_validators.len()),
-        ));
-        entries.push((
-            VALIDATOR_PRECOMPILE_ADDRESS,
-            SLOT_REGISTRY_COUNT,
-            U256::from(initial_validators.len()),
-        ));
+        let mut entries = vec![
+            (
+                VALIDATOR_PRECOMPILE_ADDRESS,
+                SLOT_MIN_COUNT,
+                U256::from(minimum.max(1)),
+            ),
+            (
+                VALIDATOR_PRECOMPILE_ADDRESS,
+                SLOT_ADMIN,
+                U256::from_be_bytes(self.admin.into_word().0),
+            ),
+            (
+                VALIDATOR_PRECOMPILE_ADDRESS,
+                SLOT_COUNT,
+                U256::from(initial_validators.len()),
+            ),
+            (
+                VALIDATOR_PRECOMPILE_ADDRESS,
+                SLOT_REGISTRY_COUNT,
+                U256::from(initial_validators.len()),
+            ),
+        ];
         for (i, pk) in initial_validators.iter().enumerate() {
             let key_id = i as u64;
             let encoded = pk.encode();

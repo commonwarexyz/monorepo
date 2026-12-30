@@ -33,7 +33,14 @@ bench = false
 [features]
 default = []
 cli = ["dep:clap", "dep:tracing-subscriber"]
-fleet = ["dep:clap", "dep:commonware-allocator", "dep:commonware-deployer", "dep:rand", "dep:serde", "dep:serde_yaml"]
+fleet = [
+	"dep:clap",
+	"dep:commonware-allocator",
+	"dep:commonware-deployer",
+	"dep:rand",
+	"dep:serde",
+	"dep:serde_yaml",
+]
 
 [dependencies]
 ahash.workspace = true
