@@ -703,6 +703,10 @@ macro_rules! impl_certificate_mock {
                 self.generic.verify_certificate(rng, subject, certificate)
             }
 
+            fn prefers_certificate_batches(&self) -> bool {
+                BATCHABLE
+            }
+
             fn verify_certificates<'a, R, D>(
                 &self,
                 rng: &mut R,

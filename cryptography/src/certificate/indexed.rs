@@ -449,6 +449,12 @@ macro_rules! impl_certificate_indexed {
                 }
             }
 
+            fn prefers_certificate_batches(&self) -> bool {
+                match &self.era {
+                    $(Era::$variant(scheme) => scheme.prefers_certificate_batches(),)+
+                }
+            }
+
             fn verify_certificates<'a, R, D>(
                 &self,
                 rng: &mut R,
@@ -1118,6 +1124,10 @@ mod tests {
                 .verify_certificate(rng, subject, certificate, strategy)
         }
 
+        fn prefers_certificate_batches(&self) -> bool {
+            self.inner.prefers_certificate_batches()
+        }
+
         fn verify_certificates<'a, R, D>(
             &self,
             rng: &mut R,
@@ -1298,6 +1308,7 @@ mod tests {
 
         // A scope a provider hands out verifies the same way.
         let scoped = Scoped::verifier(verifier);
+        assert!(scoped.prefers_certificate_batches());
         let verified = scoped.verify_certificates(&mut rng, &batch, &Sequential);
         assert_eq!(verified, [true; 4]);
         assert_eq!(committee.ed_calls.get(), (0, 2));
@@ -1385,6 +1396,7 @@ mod tests {
 
         // The BLS verifier gets a single batch and checks each certificate in turn.
         let scoped = Scoped::verifier(committee.bls_verifier());
+        assert!(!scoped.prefers_certificate_batches());
         let verified = scoped.verify_certificates(&mut test_rng(), &batch, &Sequential);
         assert_eq!(verified, [true, false, true, true]);
         assert_eq!(committee.bls_calls.get(), (0, 1));

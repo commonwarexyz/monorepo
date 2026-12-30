@@ -2806,6 +2806,10 @@ macro_rules! impl_certificate_wots_c {
                     .verify_certificate::<$faults>(subject, certificate, strategy)
             }
 
+            fn prefers_certificate_batches(&self) -> bool {
+                true
+            }
+
             fn verify_certificates<'a, R, D>(
                 &self,
                 _rng: &mut R,
@@ -3054,6 +3058,10 @@ macro_rules! impl_certificate_wots_c {
                     &certificate.proof,
                     strategy,
                 )
+            }
+
+            fn prefers_certificate_batches(&self) -> bool {
+                true
             }
 
             fn verify_certificates<'a, R, D>(

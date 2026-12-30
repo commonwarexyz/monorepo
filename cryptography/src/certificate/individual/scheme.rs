@@ -724,6 +724,10 @@ macro_rules! impl_certificate_individual {
                 @mode $mode,
                 single {}
                 batch {
+                    fn prefers_certificate_batches(&self) -> bool {
+                        true
+                    }
+
                     fn verify_certificates<'a, R, D>(
                         &self,
                         rng: &mut R,

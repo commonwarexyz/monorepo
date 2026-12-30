@@ -195,6 +195,10 @@ where
             .verify_certificate(rng, subject, certificate, strategy)
     }
 
+    fn prefers_certificate_batches(&self) -> bool {
+        self.inner.prefers_certificate_batches()
+    }
+
     fn verify_certificates<'a, R, D>(
         &self,
         rng: &mut R,

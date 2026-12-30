@@ -111,6 +111,9 @@ pub enum CoverageError<E> {
 /// Take the epoch, range and namespace-bound verifier from the authenticated
 /// schedule. Keep the archive immutable during the scan. Success covers only
 /// this range. A key shared across ranges requires a successful check of each.
+///
+/// The scan can read ahead by up to seven heights. It reports the first
+/// error in height order, including a bad signature before a later read error.
 pub async fn verify_range<S, D, A>(
     rng: &mut (impl CryptoRng + Send),
     archive: &A,
@@ -127,14 +130,51 @@ where
     if range.is_empty() {
         return Err(CoverageError::Empty);
     }
+    // Batch only if the committee's encoded certificate size bound is at most 8 KiB.
+    const BATCH: usize = 8;
+    let batchable = range.start() != range.end()
+        && verifier.prefers_certificate_batches()
+        && u32::try_from(verifier.participants().len())
+            .is_ok_and(|n| S::max_certificate_size(n) <= 64 * 1024 / BATCH);
     let reader = archive.reader();
+    let mut batch = Vec::new();
     for index in range.start().get()..=range.end().get() {
         let height = Height::new(index);
-        checked(rng, &reader, epoch, height, verifier, strategy)
-            .await?
-            .ok_or(CoverageError::Missing(height))?;
         // In-memory archives can complete every read without yielding.
         reschedule().await;
+        if !batchable {
+            checked(rng, &reader, epoch, height, verifier, strategy)
+                .await?
+                .ok_or(CoverageError::Missing(height))?;
+            continue;
+        }
+
+        let error = match reader.get(height).await {
+            Ok(Some(proof)) if proof.item.epoch == epoch && proof.item.height == height => {
+                batch.push(proof);
+                None
+            }
+            Ok(Some(_)) => Some(CoverageError::Invalid(height)),
+            Ok(None) => Some(CoverageError::Missing(height)),
+            Err(err) => Some(CoverageError::Storage(height, err)),
+        };
+        if batch.len() < BATCH && height != *range.end() && error.is_none() {
+            continue;
+        }
+
+        // Check earlier signatures before returning a read-ahead error.
+        if !batch.is_empty() {
+            let pairs: Vec<_> = batch.iter().map(|p| (&p.item, &p.certificate)).collect();
+            let valid = verifier.verify_certificates::<_, D>(rng, &pairs, strategy);
+            assert_eq!(valid.len(), batch.len());
+            if let Some(i) = valid.iter().position(|ok| !ok) {
+                return Err(CoverageError::Invalid(batch[i].item.height));
+            }
+            batch.clear();
+        }
+        if let Some(err) = error {
+            return Err(err);
+        }
     }
     Ok(())
 }

@@ -876,6 +876,10 @@ impl<N: Array, V: Variant> certificate::Verifier for Scheme<N, V> {
         )
     }
 
+    fn prefers_certificate_batches(&self) -> bool {
+        true
+    }
+
     fn verify_certificates<'a, R, D>(
         &self,
         rng: &mut R,
@@ -930,6 +934,10 @@ impl<V: Variant> certificate::Verifier for CertificateVerifier<V> {
             certificate,
             strategy,
         )
+    }
+
+    fn prefers_certificate_batches(&self) -> bool {
+        true
     }
 
     fn verify_certificates<'a, R, D>(
