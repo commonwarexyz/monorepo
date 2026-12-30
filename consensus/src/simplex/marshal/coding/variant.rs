@@ -79,6 +79,11 @@ where
         block.context().parent.1
     }
 
+    #[commonware_macros::stability(ALPHA)]
+    fn has_consistent_parent(block: &B) -> bool {
+        block.context().parent.1.block() == block.parent()
+    }
+
     fn stored_parent_commitment(block: &Self::StoredBlock) -> Self::Commitment {
         block.context().parent.1
     }

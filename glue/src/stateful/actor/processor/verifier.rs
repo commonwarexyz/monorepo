@@ -175,19 +175,30 @@ where
                     }
                 }
 
-                // A proposal declines missing history. Verification waits for the next
-                // anchor, which can supply a new starting state.
+                // A proposal declines unavailable history. Verification waits for
+                // cached or applied state that lets it resume.
                 let fetch = async {
                     // A queued step can miss a seal before its first poll. Keep
                     // the anchor itself for the digest comparison in join_flight.
                     if let Some(mut path) = prepared.replay.take()
                         && path.previous.0.next() >= execution.branch_anchor().height
                     {
-                        path.acquire().await?;
+                        execution
+                            .read_before_cache(
+                                &prepared.ancestry.blocks,
+                                path.previous.0.next(),
+                                target,
+                                path.acquire::<V>(),
+                            )
+                            .await?;
                         Ok(Some(path))
                     } else {
                         execution
-                            .prepare_replay(&context, &prepared.ancestry.blocks, target.clone())
+                            .prepare_replay::<V>(
+                                &context,
+                                &prepared.ancestry.blocks,
+                                target.clone(),
+                            )
                             .await
                     }
                 };
