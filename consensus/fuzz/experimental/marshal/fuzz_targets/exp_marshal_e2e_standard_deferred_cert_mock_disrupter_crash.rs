@@ -11,6 +11,6 @@ mod fuzz {
     fuzz_target!(|input: FramedCrashedDisrupter| {
         input
             .into_inner()
-            .run(fuzz_marshal_standard_disrupter::<SimplexCertificateMock>);
+            .run_with_starts(fuzz_marshal_standard_disrupter::<SimplexCertificateMock>);
     });
 }

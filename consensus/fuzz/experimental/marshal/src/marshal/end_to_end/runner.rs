@@ -82,18 +82,18 @@ use super::{
     channel_cut,
     coding_disrupter::{self, CodingFaults, ExtendedPoison, LeaderLog, PoisonRecords, ShardBurst},
     coding_stack::{
-        self, CodingB, CodingCtx, CommitmentOf, DigestLookups, ShardsMailbox, coding_genesis,
-        coding_marshaled, sample_shards_mailbox_size, setup_validator_coding_recorded,
-        start_engine_coding_with_networks,
+        self, CodingB, CodingCoded, CodingCtx, CodingVariant, CommitmentOf, DigestLookups,
+        ShardsMailbox, coding_genesis, coding_marshaled, sample_shards_mailbox_size,
+        setup_validator_coding_recorded, start_engine_coding_with_networks,
     },
     congestion,
-    crash::{self, VictimHost},
+    crash::{self, CrashStartMode, VictimHost},
     finalized_log::FinalizedLog,
     gray, hetero,
     input::{MAX_ANCESTRY_DEPTH, MAX_TWINS_ROUNDS, MarshalDisrupterInput},
     invariants::{
         self, CertificationAgreementInvariant, HeaderMismatchInvariant, Liveness, RecoveryBracket,
-        Restart,
+        Restart, StartAt,
     },
     knobs::{self, Stack},
     modes, poison_tape,
@@ -127,6 +127,7 @@ use commonware_consensus::{
                 block::ready,
                 harness::{LINK, NUM_VALIDATORS, TEST_QUOTA},
             },
+            standard::Standard,
         },
         scheme::Scheme as SimplexScheme,
         types::{Activity, Finalization},
@@ -162,7 +163,7 @@ use commonware_consensus_fuzz_core::{
     yielding_sync,
 };
 use commonware_cryptography::{
-    Committable as _, Digest, Digestible,
+    Committable as _, Digest, Digested, Digestible,
     certificate::{Attester as CertificateScheme, ConstantProvider, Roster as _},
     sha256::Digest as Sha256Digest,
 };
@@ -769,6 +770,140 @@ fn restart_victim_host(host: &mut Option<VictimHost>) -> Option<deterministic::C
     host.as_mut().map(|host| host.restart().child("crash"))
 }
 
+/// How an incarnation of an honest node's marshal starts
+/// ([`crash::start_mode`]). Its Simplex engine starts from the genesis floor
+/// under every boot and resumes from its voter journal, which every
+/// incarnation of the node shares.
+pub(super) enum Boot<S: commonware_cryptography::certificate::Verifier, C: Digest, Bk> {
+    /// From genesis, on the node's own Marshal partitions.
+    Genesis,
+    /// From genesis, on the bootstrap partitions of a crash victim
+    /// ([`storage_io::bootstrap_prefix`]).
+    Bootstrap,
+    /// From `Start::Floor` with the finalization, on the node's own
+    /// partitions.
+    Floor(Finalization<S, C>),
+    /// From `Start::Anchor` with the block, on the node's own partitions.
+    Anchor(Bk),
+}
+
+impl<S: commonware_cryptography::certificate::Verifier, C: Digest, Bk: Clone> Boot<S, C, Bk> {
+    /// The start of the marshal, where `genesis` is the genesis block.
+    fn start(&self, genesis: Bk) -> Start<S, C, Bk> {
+        match self {
+            Self::Genesis | Self::Bootstrap => Start::Genesis(genesis),
+            Self::Floor(finalization) => Start::Floor(finalization.clone()),
+            Self::Anchor(block) => Start::Anchor(block.clone()),
+        }
+    }
+
+    /// The partition prefix of the Marshal storage of `validator`; `None` for
+    /// its own.
+    fn prefix(&self, validator: &impl fmt::Display) -> Option<String> {
+        match self {
+            Self::Bootstrap => Some(storage_io::bootstrap_prefix(validator)),
+            Self::Genesis | Self::Floor(_) | Self::Anchor(_) => None,
+        }
+    }
+}
+
+/// The [`Boot`] of an honest node of the standard stack.
+type StandardBoot<P> = Boot<SchemeOf<P>, Sha256Digest, Digested<B<P>>>;
+
+/// The [`Boot`] of an honest node of the coding stack.
+type CodingBoot<P> = Boot<SchemeOf<P>, CommitmentOf<P>, Arc<CodingCoded<P>>>;
+
+/// The block and the finalization at `height` that one of the marshals of
+/// `peers`, by node, stores, once one stores both, waited for at most
+/// [`crash::BOOTSTRAP_CAP`]; `None` past that.
+///
+/// Invariant: finalization_matches_delivery. The finalization a marshal
+/// returns at a height finalizes the block it returns there: its payload is
+/// the commitment of that block.
+async fn bootstrapped<S, V>(
+    context: &deterministic::Context,
+    peers: &[(usize, Mailbox<S, V>)],
+    height: Height,
+    stack: &str,
+) -> Option<(V::Block, Finalization<S, V::Commitment>)>
+where
+    S: CertificateScheme,
+    V: Variant,
+{
+    let deadline = context.current() + crash::BOOTSTRAP_CAP;
+    loop {
+        for (idx, mailbox) in peers {
+            let Some(block) = mailbox.get_block(height).await else {
+                continue;
+            };
+            let Some(finalization) = mailbox.get_finalization(height).await else {
+                continue;
+            };
+            let finalized = finalization.proposal.payload;
+            let stored = V::commitment(&block);
+            assert!(
+                finalized == stored,
+                "Invariant violation: finalization_matches_delivery: node{idx} returned a \
+                 finalization of {finalized:?} at height {}, where it stores {stored:?}; \
+                 stack={stack}",
+                height.get(),
+            );
+            return Some((block, finalization));
+        }
+        let Ok(remaining) = deadline.duration_since(context.current()) else {
+            return None;
+        };
+        if remaining.is_zero() {
+            return None;
+        }
+        context.sleep(POLL.min(remaining)).await;
+    }
+}
+
+/// Where the marshal of `boot`, a start at `height`, starts, and the reach
+/// label of a floor or anchor start.
+fn start_of<S, V>(
+    boot: &Boot<S, V::Commitment, V::Block>,
+    height: Height,
+) -> (StartAt, Option<&'static str>)
+where
+    S: commonware_cryptography::certificate::Verifier,
+    V: Variant,
+    V::Block: Digestible<Digest = Sha256Digest>,
+{
+    match boot {
+        Boot::Genesis | Boot::Bootstrap => (StartAt::Genesis, None),
+        Boot::Floor(finalization) => (
+            StartAt::Floor {
+                height,
+                digest: V::commitment_to_inner(finalization.proposal.payload),
+            },
+            Some(modes::CRASH_START_FLOOR),
+        ),
+        Boot::Anchor(block) => (
+            StartAt::Anchor {
+                height,
+                digest: block.digest(),
+            },
+            Some(modes::E2E_START_ANCHOR),
+        ),
+    }
+}
+
+/// The boot of a crash victim's marshal after its bootstrap toward a start
+/// of `mode`, given what [`bootstrapped`] found: genesis when it found
+/// nothing.
+fn boot_after<S: commonware_cryptography::certificate::Verifier, C: Digest, Bk>(
+    mode: CrashStartMode,
+    found: Option<(Bk, Finalization<S, C>)>,
+) -> Boot<S, C, Bk> {
+    match (mode, found) {
+        (CrashStartMode::Floor, Some((_, finalization))) => Boot::Floor(finalization),
+        (CrashStartMode::Anchor, Some((block, _))) => Boot::Anchor(block),
+        (CrashStartMode::Genesis, _) | (_, None) => Boot::Genesis,
+    }
+}
+
 /// Runs `run` on `executor` under the trace oracle of `profile`: on hosts as
 /// the orchestration future of the world, on the simulator host's root
 /// context, else on the runtime's root context.
@@ -910,6 +1045,7 @@ impl<S: CertificateScheme, C: Digest> Observed<S, C> {
             max_pending_acks,
             delivered,
             finalizations,
+            start: StartAt::Genesis,
         }
     }
 }
@@ -987,15 +1123,32 @@ fn plant_reported<D: Ord + Copy>(
 }
 
 /// What a crash victim's marshal must recover: see [`RecoveryBracket`], its delivered
-/// blocks, and the finalizations it returned before the cut.
+/// blocks, the finalizations it returned before the cut, and the block its
+/// start names.
 pub(super) struct AtCrash<S: CertificateScheme, C: Digest, D> {
     bracket: RecoveryBracket,
     max_pending_acks: NonZeroUsize,
     delivered: Vec<(Height, D)>,
     finalizations: Vec<(Height, Finalization<S, C>)>,
+    start: StartAt,
 }
 
 impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
+    /// What a marshal that started at `start` must recover: its bracket starts
+    /// at the first height of that start and, when `anchored`, judges the
+    /// durability of the anchor of an anchor start
+    /// ([`RecoveryBracket::anchored`]).
+    pub(super) fn starting(self, start: StartAt, anchored: bool) -> Self {
+        Self {
+            bracket: self
+                .bracket
+                .starting_at(start.first())
+                .anchored(start.anchor().filter(|_| anchored)),
+            start,
+            ..self
+        }
+    }
+
     /// Applies a planted [`seams::CrashPlant`] to what [`Self::check`] compares, at a
     /// height above every one the run reaches.
     #[cfg(test)]
@@ -1038,6 +1191,9 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
     /// - The ceiling is the processed height the actor of `earlier` recorded
     ///   last: it records a height before it syncs it, and a handle the sink
     ///   takes after that actor ended advances nothing.
+    /// - The bracket of a retry of an anchor start judges the durability of the
+    ///   anchor: `earlier` recovered above it, so it read back a processed
+    ///   height at or above it.
     pub(super) fn bracket_after<T>(
         &self,
         earlier: Option<&Recovery>,
@@ -1063,6 +1219,8 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
             Reading::Height(height) => Some(height),
         };
         RecoveryBracket::with_ceiling(processed, &handed, ceiling, self.max_pending_acks)
+            .starting_at(self.bracket.first())
+            .anchored(self.start.anchor())
     }
 
     /// Invariant: crash_recovers_durable_state
@@ -1074,7 +1232,8 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
     /// before its crash is in its archive with the delivered digest (the actor
     /// dispatches a block only after a sync covers its write); and every
     /// finalization it returned before the cut is still returned. The archives of
-    /// these stacks are immutable, so nothing was pruned.
+    /// these stacks are immutable, so nothing was pruned. A marshal that started
+    /// at an anchor still returns it ([`StartAt::check_retained`]).
     async fn check<V>(
         &self,
         idx: usize,
@@ -1084,6 +1243,7 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
     ) where
         V: Variant<Commitment = C>,
         V::Block: Digestible<Digest = D>,
+        D: Into<Sha256Digest>,
     {
         self.check_retained(
             idx,
@@ -1093,6 +1253,16 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
             stack,
         )
         .await;
+        if let Some(anchor) = self.start.anchor() {
+            let restored = mailbox
+                .get_block(anchor)
+                .await
+                .map(|block| block.digest().into());
+            #[cfg(test)]
+            let restored =
+                restored.filter(|_| !seams::start_planted(seams::StartPlant::LostAnchor));
+            self.start.check_retained(idx, restored, stack);
+        }
     }
 
     /// [`Self::check`] over finalized stores that may have pruned: a block or a
@@ -1127,8 +1297,8 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
             let restored = mailbox.get_block(*height).await.map(|block| block.digest());
             assert!(
                 restored == Some(*digest) || (restored.is_none() && *height < floors().0),
-                "Invariant violation: node{idx} lost the block it delivered at height {} \
-                 across its crash: {restored:?}; stack={stack}",
+                "Invariant violation: crash_recovers_durable_state: node{idx} lost the block it \
+                 delivered at height {} across its crash: {restored:?}; stack={stack}",
                 height.get(),
             );
         }
@@ -1139,8 +1309,8 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
                     restored.round() == finalization.round()
                         && restored.proposal.payload == finalization.proposal.payload
                 }),
-                "Invariant violation: node{idx} lost the finalization it returned at height {} \
-                 before its crash; stack={stack}",
+                "Invariant violation: crash_recovers_durable_state: node{idx} lost the \
+                 finalization it returned at height {} before its crash; stack={stack}",
                 height.get(),
             );
         }
@@ -1491,6 +1661,12 @@ where
                 &input.raw_bytes,
             )
         });
+        // A floor or anchor start of the crash victim, which bootstraps it from
+        // genesis first (see [`crash`]).
+        let start_mode = crash
+            .filter(|_| gray.is_none() && crash::starts())
+            .map(|_| crash::start_mode(&input.raw_bytes))
+            .filter(|(mode, _)| *mode != CrashStartMode::Genesis);
 
         // Pre-GST network fault held for the bounded fault phase, applied via
         // the simulated-network topology (not byzzfuzz interceptors).
@@ -1582,7 +1758,8 @@ where
                                   application: Option<Application<B<P>>>,
                                   header_mismatch: HeaderMismatchInvariant<P, FaultyConfig>,
                                   ack_delay: Duration,
-                                  durability: Durability<Sha256Digest>| {
+                                  durability: Durability<Sha256Digest>,
+                                  boot: &StandardBoot<P>| {
             let validator = &participants[idx];
             let scheme = schemes[idx].clone();
             let (vote, certificate, resolver) = channel_cut::wrap_engine(validator, channels);
@@ -1622,7 +1799,7 @@ where
                 oracle,
                 validator.clone(),
                 provider,
-                Start::Genesis(ready(genesis_marshal_block.clone())),
+                boot.start(ready(genesis_marshal_block.clone())),
                 None,
                 max_pending_acks,
                 None,
@@ -1630,6 +1807,7 @@ where
                 application,
                 ack_delay,
                 &log,
+                boot.prefix(validator),
             )
             .await;
             if let Some(tap) = tap {
@@ -1745,6 +1923,9 @@ where
                 .as_ref()
                 .is_some_and(|schedule| schedule.crashes(idx))
         };
+        // The marshals of the other honest nodes, which a floor or anchor start
+        // reads its finalization or block from.
+        let mut peers = Vec::new();
         for (idx, validator) in participants.iter().enumerate() {
             let scheme = schemes[idx].clone();
             let (vote, certificate, resolver) = register_engine_networks::<P>(
@@ -1847,6 +2028,12 @@ where
                             Arc::new(Mutex::new(ReportedArtifacts::default())),
                         )
                     });
+                    // A bootstrap incarnation acknowledges at once, and no storage
+                    // plan reaches it.
+                    let (boot, victim_ack_delay) = match start_mode {
+                        Some(_) => (Boot::Bootstrap, Duration::ZERO),
+                        None => (Boot::Genesis, schedule.ack_delay()),
+                    };
                     let (application, _, mailbox, tasks) = start_honest(
                         &mut oracle,
                         &parent,
@@ -1855,11 +2042,12 @@ where
                         tap.as_ref(),
                         None,
                         header_mismatch.clone(),
-                        schedule.ack_delay(),
+                        victim_ack_delay,
                         Some((signer, reported.clone())),
+                        &boot,
                     )
                     .await;
-                    if let Some(faults) = &faults {
+                    if let Some(faults) = faults.as_ref().filter(|_| start_mode.is_none()) {
                         faults.started(&context, tasks);
                     }
                     crashed = Some((
@@ -1874,7 +2062,7 @@ where
                 _ => {
                     let header_mismatch = header_mismatch();
                     header_mismatches.push(header_mismatch.clone());
-                    start_honest(
+                    let (application, _, mailbox, _) = start_honest(
                         &mut oracle,
                         &context,
                         idx,
@@ -1884,9 +2072,13 @@ where
                         header_mismatch,
                         ack_delay,
                         schedule.as_ref().and_then(|schedule| schedule.record(idx)),
+                        &Boot::Genesis,
                     )
-                    .await
-                    .0
+                    .await;
+                    if start_mode.is_some() {
+                        peers.push((idx, mailbox));
+                    }
+                    application
                 }
             };
             honest_apps.push((idx, application));
@@ -1917,12 +2109,94 @@ where
         // recorded as a restart. A rollback takes its steps around the crash of
         // its leader instead (see [`Schedule`]).
         let mut restarts = Vec::new();
+        // Where the crash victim's marshal started, and the sink of its
+        // bootstrap incarnation.
+        let mut victim_start = None;
+        let mut retired: HonestApps<P> = Vec::new();
         if let (Some(schedule), Some((node, application, header_mismatch, mailbox, reported))) =
             (schedule.as_mut(), crashed)
         {
             let idx = schedule.victim();
-            schedule.lead_in(&context, &application).await;
+            let since = context.current();
+            // A floor or anchor start: once another honest marshal holds the
+            // block and the finalization at its height, the bootstrap
+            // incarnation stops and the victim starts on its own partitions from
+            // them, with a new sink, the same voter journal and its storage plan
+            // armed. Past the cap it starts there from genesis.
+            let (node, application, mailbox, boot, start) = match start_mode {
+                None => (node, application, mailbox, Boot::Genesis, StartAt::Genesis),
+                Some((mode, height)) => {
+                    let found = bootstrapped(&context, &peers, height, &stack_label).await;
+                    drop(peers);
+                    // The bootstrap incarnation's counters go with its tasks.
+                    check_ingress_of(
+                        || run_metrics(&context, victim_host.as_ref()),
+                        "public_key",
+                        &[participants[idx].clone()],
+                        Sample::Optional,
+                    );
+                    drop(mailbox);
+                    node.abort();
+                    let _ = node.await;
+                    // The voter journal must hold every vote the node reported. The
+                    // read waits until the aborted engine has released it.
+                    let journaled = journaled_votes::<P>(
+                        host_or(&context, victim_host.as_ref()).child("bootstrap"),
+                        &schemes[idx],
+                        &storage_io::standard_journal(idx),
+                        0,
+                    )
+                    .await;
+                    check_reported_durable(&participants[idx], &reported.lock(), &journaled);
+                    reschedule().await;
+                    retired.push((idx, application));
+                    let boot = boot_after(mode, found);
+                    let (start, label) = start_of::<_, Standard<B<P>>>(&boot, height);
+                    let channels = register_engine_networks::<P>(
+                        host_or(&context, victim_host.as_ref()),
+                        &oracle,
+                        participants[idx].clone(),
+                    )
+                    .await;
+                    let (node, parent) = node_task(host_or(&context, victim_host.as_ref())).await;
+                    let (application, _, mailbox, tasks) = start_honest(
+                        &mut oracle,
+                        &parent,
+                        idx,
+                        channels,
+                        None,
+                        None,
+                        header_mismatch.clone(),
+                        schedule.ack_delay(),
+                        Some((signer_of::<P>(&schemes[idx]), reported.clone())),
+                        &boot,
+                    )
+                    .await;
+                    if let Some(faults) = &faults {
+                        faults.started(&context, tasks);
+                    }
+                    if let Some(label) = label {
+                        reach::record(label);
+                    }
+                    for (node, app) in honest_apps.iter_mut() {
+                        if *node == idx {
+                            *app = application.clone();
+                        }
+                    }
+                    (node, application, mailbox, boot, start)
+                }
+            };
+            victim_start = Some((idx, start));
+            schedule
+                .lead_in(&context, &application, start.height().get(), since)
+                .await;
             let before = Observed::read(&context, &mailbox, &application, idx, &stack_label).await;
+            // Whether the recovery check judges the durability of the anchor
+            // against the processed height read before the cut: only for a
+            // marshal that still answers. One that a storage failure stopped
+            // answers no floor and no processed height, and is not judged on
+            // them.
+            let anchored = start.anchor().is_some() && mailbox.wait_for_floor().await.is_some();
             // A mailbox of an aborted actor would keep the requests queued to it, and
             // their callers waiting, alive.
             drop(mailbox);
@@ -2008,7 +2282,9 @@ where
             }
             crash::note_crash(highest_delivered(&application) > 0);
             #[allow(unused_mut, reason = "planted into by tests")]
-            let mut crashed = before.at_crash(crashed_at, &application, max_pending_acks);
+            let mut crashed = before
+                .at_crash(crashed_at, &application, max_pending_acks)
+                .starting(start, anchored);
             #[cfg(test)]
             crashed.plant(plant);
             schedule.down(&context, &honest_apps, &stack_label).await;
@@ -2016,9 +2292,10 @@ where
                 durable(storage).await;
             }
             // Every incarnation that starts, also one that a storage plan
-            // stops again, continues the delivery log.
+            // stops again, continues the delivery log, from the start of the
+            // incarnation before the crash.
             let mut incarnations = Vec::new();
-            let mut start = async |parent: &deterministic::Context| {
+            let mut restart = async |parent: &deterministic::Context| {
                 let delivered = application.delivered();
                 let at = delivered.len();
                 let bracket = crashed.bracket_after(incarnations.last(), &delivered);
@@ -2052,6 +2329,7 @@ where
                     header_mismatch.clone(),
                     Duration::ZERO,
                     None,
+                    &boot,
                 )
                 .await;
                 // On hosts the victim joins the network only now that every
@@ -2059,8 +2337,10 @@ where
                 if victim_host.is_some() {
                     crash::track(&oracle, &participants, idx).await;
                 }
+                let from = start.recovered(from);
                 #[cfg(test)]
-                let from = seams::recovered(plant, &incarnations, from);
+                let from =
+                    seams::recovered_start(start, seams::recovered(plant, &incarnations, from));
                 incarnations.push(Recovery {
                     restart: Restart { at, from },
                     bracket,
@@ -2070,10 +2350,10 @@ where
             };
             let restarted = match faults.as_ref() {
                 Some(faults) if faults.down() => Restarted::Down,
-                Some(faults) => faults.restart(&context, start).await,
+                Some(faults) => faults.restart(&context, restart).await,
                 None => {
                     let (_node, parent) = node_task(host_or(&context, victim_host.as_ref())).await;
-                    Restarted::Up(start(&parent).await.0)
+                    Restarted::Up(restart(&parent).await.0)
                 }
             };
             if let Restarted::Up((_, mailbox)) = restarted {
@@ -2131,18 +2411,19 @@ where
             // block embeds, so only Deferred's deliveries answer for the
             // application's verdict on the embedded context; Inline answers for
             // it by the rounds it finalizes.
-            invariants::check_all_blocks(
+            let judged = check_started_blocks(
                 &honest_apps,
+                &retired,
+                victim_start,
                 genesis_commitment,
-                commonware_consensus::types::Height::zero(),
                 &restarts,
                 &|context| {
                     marshal == MarshalChoice::Deferred
                         && rejects(application_choice, faulty_config, context)
                 },
-                None,
+                &stack_label,
             );
-            invariants::check_finalized_delivery(&honest_apps, &finalized, &log, &stack_label);
+            invariants::check_finalized_delivery(&judged, &finalized, &log, &stack_label);
             if trace_profile.all_honest {
                 invariants::check_block_contexts_registered(&header_mismatches);
             }
@@ -2258,6 +2539,55 @@ where
         }
     };
     run_on(hosts, trace_profile, executor, run)
+}
+
+/// The block invariants at the end of a crash run: those of
+/// [`invariants::check_all_blocks`] over `honest_apps`, where the crash victim
+/// of `victim_start` started at the first height of its start, which
+/// [`StartAt::check_delivery`] also judges, and those of
+/// [`invariants::check_local_blocks`] from genesis over the `retired` sinks of
+/// bootstrap incarnations, with agreement over every sink. Returns every sink
+/// judged.
+#[allow(clippy::too_many_arguments)]
+fn check_started_blocks<B, D, K>(
+    honest_apps: &[(usize, Application<B>)],
+    retired: &[(usize, Application<B>)],
+    victim_start: Option<(usize, StartAt)>,
+    genesis: Sha256Digest,
+    restarts: &[(usize, Vec<Restart>)],
+    rejects: &dyn Fn(&commonware_consensus::simplex::types::Context<D, K>) -> bool,
+    stack: &str,
+) -> Vec<(usize, Application<B>)>
+where
+    B: commonware_consensus::CertifiableBlock<
+            Digest = Sha256Digest,
+            Context = commonware_consensus::simplex::types::Context<D, K>,
+        >,
+    D: invariants::ConsensusParentDigest,
+    K: commonware_utils::Array,
+{
+    let floor = |node: usize| match victim_start {
+        Some((victim, start)) if victim == node => start.first(),
+        _ => Height::zero(),
+    };
+    invariants::check_all_blocks_from(honest_apps, genesis, &floor, restarts, rejects, Some(stack));
+    if let Some((victim, start)) = victim_start
+        && let Some((_, app)) = honest_apps.iter().find(|(node, _)| *node == victim)
+    {
+        let delivered = app.delivered();
+        let first = invariants::parents_at(app, start.first());
+        #[cfg(test)]
+        let (delivered, first) = seams::planted_delivery(start, delivered, first);
+        start.check_delivery(victim, &delivered, first, stack);
+    }
+    for (idx, app) in retired {
+        invariants::check_local_blocks(*idx, app, genesis, Height::zero(), &[], rejects, stack);
+    }
+    let judged: Vec<_> = honest_apps.iter().chain(retired).cloned().collect();
+    if !retired.is_empty() {
+        invariants::agreement(&judged, stack);
+    }
+    judged
 }
 
 /// The public keys of the nodes of `honest_apps`.
@@ -2724,6 +3054,22 @@ pub(crate) mod seams {
         NoDecodeSample,
     }
 
+    /// A fault planted into what the start checks of a crash victim whose
+    /// marshal started from a floor or an anchor compare.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum StartPlant {
+        /// The victim delivered its anchor block at the anchor height first.
+        DeliveredAnchor,
+        /// The block the victim delivered above its anchor names another
+        /// parent.
+        OtherParent,
+        /// The restarted victim returns no block at its anchor height.
+        LostAnchor,
+        /// Every incarnation the victim starts after its crash recovers the
+        /// height below the first height of its start.
+        BelowStart,
+    }
+
     thread_local! {
         static RAISED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
         static EXTENDED: Cell<u64> = const { Cell::new(0) };
@@ -2732,6 +3078,64 @@ pub(crate) mod seams {
         static INGRESS_PLANT: RefCell<Option<IngressPlant>> = const { RefCell::new(None) };
         static ACCEPTING_PLANT: Cell<bool> = const { Cell::new(false) };
         static SHARD_PLANT: Cell<Option<(ShardPlant, ShardSite)>> = const { Cell::new(None) };
+        static START_PLANT: Cell<Option<StartPlant>> = const { Cell::new(None) };
+    }
+
+    /// The guard of [`plant_start`]: on drop, the plant goes back to the
+    /// state it had before.
+    #[must_use = "the plant clears when the guard drops"]
+    pub(crate) struct StartPlanted(Option<StartPlant>);
+
+    impl Drop for StartPlanted {
+        fn drop(&mut self) {
+            START_PLANT.set(self.0);
+        }
+    }
+
+    /// Plants `plant` into the start checks of the crash runs on this thread,
+    /// for the life of the guard or until [`reset`].
+    pub(crate) fn plant_start(plant: StartPlant) -> StartPlanted {
+        StartPlanted(START_PLANT.replace(Some(plant)))
+    }
+
+    /// Whether `plant` is planted into the start checks on this thread.
+    pub(crate) fn start_planted(plant: StartPlant) -> bool {
+        START_PLANT.get() == Some(plant)
+    }
+
+    /// `delivered` and `first`, the deliveries and the parents of the first
+    /// block of a victim that started at `start`, with a planted
+    /// [`StartPlant::DeliveredAnchor`] or [`StartPlant::OtherParent`] applied.
+    pub(crate) fn planted_delivery(
+        start: super::StartAt,
+        mut delivered: Vec<(super::Height, super::Sha256Digest)>,
+        first: Option<super::invariants::Parents>,
+    ) -> (
+        Vec<(super::Height, super::Sha256Digest)>,
+        Option<super::invariants::Parents>,
+    ) {
+        let other = super::Sha256Digest([0xee; 32]);
+        match (START_PLANT.get(), start) {
+            (Some(StartPlant::DeliveredAnchor), super::StartAt::Anchor { height, digest }) => {
+                delivered.insert(0, (height, digest));
+                (delivered, first)
+            }
+            (Some(StartPlant::OtherParent), _) => {
+                (delivered, first.map(|(_, embedded)| (other, embedded)))
+            }
+            _ => (delivered, first),
+        }
+    }
+
+    /// The height `from` that an incarnation a crash victim that started at
+    /// `start` starts after its crash recovers, with a planted
+    /// [`StartPlant::BelowStart`] applied.
+    pub(crate) fn recovered_start(start: super::StartAt, from: super::Height) -> super::Height {
+        if start_planted(StartPlant::BelowStart) {
+            super::Height::new(start.first().get().saturating_sub(1))
+        } else {
+            from
+        }
     }
 
     /// The guard of [`plant_accepting_application`]: on drop, the plant goes
@@ -2901,14 +3305,15 @@ pub(crate) mod seams {
         EXTENDED.set(heights);
     }
 
-    /// Clears the forced misses, the extension, the crash, RD-2 and shard
-    /// plants and the trace.
+    /// Clears the forced misses, the extension, the crash, RD-2, shard and
+    /// start plants and the trace.
     pub(crate) fn reset() {
         force_phase2_miss(Vec::new());
         extend_phase2(0);
         CRASH_PLANT.with(|planted| *planted.borrow_mut() = None);
         INGRESS_PLANT.with(|planted| *planted.borrow_mut() = None);
         SHARD_PLANT.set(None);
+        START_PLANT.set(None);
     }
 
     /// Takes the steps recorded on this thread so far.
@@ -2959,7 +3364,8 @@ where
 /// Where a labelled shard check ([`check_labelled_shard_engines`]) runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ShardSite {
-    /// Before a floor start stops the floor node's genesis-started engines.
+    /// Before a floor or anchor start stops the node's genesis-started
+    /// engines.
     FloorStart,
     /// At the end of a run.
     End,
@@ -2974,6 +3380,18 @@ pub(super) fn check_labelled_shard_engines<T: std::fmt::Display>(
     label: &str,
     honest: &[T],
     no_dropped_shards: fn(&str),
+    site: ShardSite,
+) {
+    check_labelled_shard_metrics(&context.encode(), label, honest, no_dropped_shards, site);
+}
+
+/// [`check_labelled_shard_engines`] over `metrics`, the current metrics of a
+/// run ([`run_metrics`]).
+pub(super) fn check_labelled_shard_metrics<T: std::fmt::Display>(
+    metrics: &str,
+    label: &str,
+    honest: &[T],
+    no_dropped_shards: fn(&str),
     #[cfg_attr(
         not(test),
         expect(unused_variables, reason = "read by the shard plant")
@@ -2981,8 +3399,7 @@ pub(super) fn check_labelled_shard_engines<T: std::fmt::Display>(
     site: ShardSite,
 ) {
     let honest_line = ingress::labelled(label, honest);
-    let metrics: Vec<String> = context
-        .encode()
+    let metrics: Vec<String> = metrics
         .lines()
         .filter(|line| honest_line(line))
         .map(str::to_string)
@@ -3457,6 +3874,11 @@ where
                 &input.raw_bytes,
             )
         });
+        // A floor or anchor start of the crash victim, as in the standard stack.
+        let start_mode = crash
+            .filter(|_| gray.is_none() && crash::starts())
+            .map(|_| crash::start_mode(&input.raw_bytes))
+            .filter(|(mode, _)| *mode != CrashStartMode::Genesis);
 
         // A continuation applies the partition at its release; a crash run holds its
         // plan's cut, from the end of its lead-in.
@@ -3548,7 +3970,8 @@ where
                    application: Option<Application<CodingB<P>>>,
                    header_mismatch: HeaderMismatchInvariant<P, FaultyConfig, CommitmentOf<P>>,
                    ack_delay: Duration,
-                   durability: Durability<CommitmentOf<P>>| {
+                   durability: Durability<CommitmentOf<P>>,
+                   boot: &CodingBoot<P>| {
                 let validator = &participants[idx];
                 let scheme = schemes[idx].clone();
                 let validator_ctx = parent
@@ -3560,7 +3983,7 @@ where
                     oracle,
                     validator.clone(),
                     provider.clone(),
-                    genesis.clone(),
+                    boot.start(Arc::new(genesis.clone())),
                     max_pending_acks,
                     Some(max_pending_acks),
                     idx,
@@ -3571,6 +3994,7 @@ where
                     application,
                     ack_delay,
                     &log,
+                    boot.prefix(validator),
                 )
                 .await;
                 if let Some(rng) = &claims_rng {
@@ -3690,6 +4114,9 @@ where
                 .as_ref()
                 .is_some_and(|schedule| schedule.crashes(idx))
         };
+        // The marshals of the other honest nodes, which a floor or anchor start
+        // reads its finalization or block from.
+        let mut peers = Vec::new();
         for (idx, validator) in participants.iter().enumerate() {
             let scheme = schemes[idx].clone();
             let validator_ctx = context
@@ -3789,6 +4216,12 @@ where
                                 Arc::new(Mutex::new(ReportedArtifacts::default())),
                             )
                         });
+                        // A bootstrap incarnation acknowledges at once, and no
+                        // storage plan reaches it.
+                        let (boot, victim_ack_delay) = match start_mode {
+                            Some(_) => (Boot::Bootstrap, Duration::ZERO),
+                            None => (Boot::Genesis, schedule.ack_delay()),
+                        };
                         let (application, shards, _, mailbox, tasks) = start_honest(
                             &mut oracle,
                             &parent,
@@ -3797,11 +4230,12 @@ where
                             tap.as_ref(),
                             None,
                             header_mismatch.clone(),
-                            schedule.ack_delay(),
+                            victim_ack_delay,
                             Some((signer, reported.clone())),
+                            &boot,
                         )
                         .await;
-                        if let Some(faults) = &faults {
+                        if let Some(faults) = faults.as_ref().filter(|_| start_mode.is_none()) {
                             faults.started(&context, tasks);
                         }
                         crashed = Some((
@@ -3816,7 +4250,7 @@ where
                     _ => {
                         let header_mismatch = header_mismatch();
                         header_mismatches.push(header_mismatch.clone());
-                        let built = start_honest(
+                        let (application, shards, _, mailbox, _) = start_honest(
                             &mut oracle,
                             &context,
                             idx,
@@ -3826,9 +4260,13 @@ where
                             header_mismatch,
                             ack_delay,
                             schedule.as_ref().and_then(|schedule| schedule.record(idx)),
+                            &Boot::Genesis,
                         )
                         .await;
-                        (built.0, built.1)
+                        if start_mode.is_some() {
+                            peers.push((idx, mailbox));
+                        }
+                        (application, shards)
                     }
                 };
             honest_apps.push((idx, application));
@@ -3872,12 +4310,99 @@ where
             crash.is_some(),
             slow::slowed_run(),
         );
+        // Where the crash victim's marshal started, and the sink of its
+        // bootstrap incarnation.
+        let mut victim_start = None;
+        let mut retired: Vec<(usize, Application<CodingB<P>>)> = Vec::new();
         if let (Some(schedule), Some((node, application, header_mismatch, mailbox, reported))) =
             (schedule.as_mut(), crashed)
         {
             let idx = schedule.victim();
-            schedule.lead_in(&context, &application).await;
+            let since = context.current();
+            // A floor or anchor start switches the victim from its bootstrap
+            // incarnation as in the standard stack. The shard checks judge the
+            // bootstrap incarnation before it stops, as at a crash, and the next
+            // incarnation's shard engine is installed for RB-2.
+            let (node, application, mailbox, boot, start) = match start_mode {
+                None => (node, application, mailbox, Boot::Genesis, StartAt::Genesis),
+                Some((mode, height)) => {
+                    let found = bootstrapped(&context, &peers, height, &stack_label).await;
+                    drop(peers);
+                    let frozen = held.lock().freeze(idx);
+                    let log = leader_log.lock().clone();
+                    check_eviction::<P>(&context, &frozen, &log).await;
+                    drop(frozen);
+                    check_labelled_shard_metrics(
+                        &run_metrics(&context, victim_host.as_ref()),
+                        "public_key",
+                        &[participants[idx].clone()],
+                        coding_disrupter::check_no_dropped_shards_so_far,
+                        ShardSite::FloorStart,
+                    );
+                    drop(mailbox);
+                    node.abort();
+                    let _ = node.await;
+                    // The voter journal must hold every vote the node reported. The
+                    // read waits until the aborted engine has released it.
+                    let journaled = journaled_votes_with_digest::<SchemeOf<P>, CommitmentOf<P>>(
+                        host_or(&context, victim_host.as_ref()).child("bootstrap"),
+                        &schemes[idx],
+                        &storage_io::coding_journal(&participants[idx]),
+                        0,
+                    )
+                    .await;
+                    check_reported_durable(&participants[idx], &reported.lock(), &journaled);
+                    reschedule().await;
+                    retired.push((idx, application));
+                    let boot = boot_after(mode, found);
+                    let (start, label) = start_of::<_, CodingVariant<P>>(&boot, height);
+                    let channels = register_engine_networks::<P>(
+                        host_or(&context, victim_host.as_ref()),
+                        &oracle,
+                        participants[idx].clone(),
+                    )
+                    .await;
+                    let (node, parent) = node_task(host_or(&context, victim_host.as_ref())).await;
+                    let (application, shards, _, mailbox, tasks) = start_honest(
+                        &mut oracle,
+                        &parent,
+                        idx,
+                        channels,
+                        None,
+                        None,
+                        header_mismatch.clone(),
+                        schedule.ack_delay(),
+                        Some((signer_of::<P>(&schemes[idx]), reported.clone())),
+                        &boot,
+                    )
+                    .await;
+                    if let Some(faults) = &faults {
+                        faults.started(&context, tasks);
+                    }
+                    let first_vote = leader_log.lock().finalized.len();
+                    held.lock().install(idx, shards, first_vote);
+                    if let Some(label) = label {
+                        reach::record(label);
+                    }
+                    for (node, app) in honest_apps.iter_mut() {
+                        if *node == idx {
+                            *app = application.clone();
+                        }
+                    }
+                    (node, application, mailbox, boot, start)
+                }
+            };
+            victim_start = Some((idx, start));
+            schedule
+                .lead_in(&context, &application, start.height().get(), since)
+                .await;
             let before = Observed::read(&context, &mailbox, &application, idx, &stack_label).await;
+            // Whether the recovery check judges the durability of the anchor
+            // against the processed height read before the cut: only for a
+            // marshal that still answers. One that a storage failure stopped
+            // answers no floor and no processed height, and is not judged on
+            // them.
+            let anchored = start.anchor().is_some() && mailbox.wait_for_floor().await.is_some();
             // A mailbox of an aborted actor would keep the requests queued to it, and
             // their callers waiting, alive.
             drop(mailbox);
@@ -3967,7 +4492,9 @@ where
             }
             crash::note_crash(highest_delivered(&application) > 0);
             #[allow(unused_mut, reason = "planted into by tests")]
-            let mut crashed = before.at_crash(crashed_at, &application, max_pending_acks);
+            let mut crashed = before
+                .at_crash(crashed_at, &application, max_pending_acks)
+                .starting(start, anchored);
             #[cfg(test)]
             crashed.plant(plant);
             schedule.down(&context, &honest_apps, &stack_label).await;
@@ -3975,9 +4502,10 @@ where
                 durable(storage).await;
             }
             // Every incarnation that starts, also one that a storage plan
-            // stops again, continues the delivery log.
+            // stops again, continues the delivery log, from the start of the
+            // incarnation before the crash.
             let mut incarnations = Vec::new();
-            let mut start = async |parent: &deterministic::Context| {
+            let mut restart = async |parent: &deterministic::Context| {
                 let delivered = application.delivered();
                 let at = delivered.len();
                 let bracket = crashed.bracket_after(incarnations.last(), &delivered);
@@ -3997,6 +4525,7 @@ where
                     header_mismatch.clone(),
                     Duration::ZERO,
                     None,
+                    &boot,
                 )
                 .await;
                 // On hosts the victim joins the network only now that every
@@ -4004,8 +4533,10 @@ where
                 if victim_host.is_some() {
                     crash::track(&oracle, &participants, idx).await;
                 }
+                let from = start.recovered(from);
                 #[cfg(test)]
-                let from = seams::recovered(plant, &incarnations, from);
+                let from =
+                    seams::recovered_start(start, seams::recovered(plant, &incarnations, from));
                 incarnations.push(Recovery {
                     restart: Restart { at, from },
                     bracket,
@@ -4015,10 +4546,10 @@ where
             };
             let restarted = match faults.as_ref() {
                 Some(faults) if faults.down() => Restarted::Down,
-                Some(faults) => faults.restart(&context, start).await,
+                Some(faults) => faults.restart(&context, restart).await,
                 None => {
                     let (_node, parent) = node_task(host_or(&context, victim_host.as_ref())).await;
-                    Restarted::Up(start(&parent).await.0)
+                    Restarted::Up(restart(&parent).await.0)
                 }
             };
             if let Restarted::Up((shards, _, mailbox)) = restarted {
@@ -4074,15 +4605,16 @@ where
             reach::record(reach::labels::oracle::SAFETY_MEASURED);
             // Coding verifies the context a block embeds, so every delivery
             // answers for the application's verdict on it.
-            invariants::check_all_blocks(
+            let judged = check_started_blocks(
                 &honest_apps,
+                &retired,
+                victim_start,
                 genesis_digest,
-                commonware_consensus::types::Height::zero(),
                 &restarts,
                 &|context| rejects(application_choice, faulty_config, context),
-                Some(&stack_label),
+                &stack_label,
             );
-            invariants::check_finalized_delivery(&honest_apps, &finalized, &log, &stack_label);
+            invariants::check_finalized_delivery(&judged, &finalized, &log, &stack_label);
             if trace_profile.all_honest {
                 invariants::check_block_contexts_registered(&header_mismatches);
             }
@@ -4225,6 +4757,7 @@ mod tests {
     use commonware_consensus_fuzz_core::{
         SimplexBls12381ThresholdVrf, SimplexCertificateMock,
         hetero::{HeteroMode, HeteroPlan, Pattern, TIMERS},
+        run_digest,
         simplex::SimplexEd25519,
         storage_io::StorageIoPlan,
         strategy::StrategyChoice,
@@ -4643,12 +5176,13 @@ mod tests {
         Vec<seams::Event>,
     ) {
         let _off = super::storage_io::seams::force(StorageIoPlan::OFF);
+        let _genesis = crash::seams::genesis_unless_planted();
         seams::reset();
         let (_, end, honest) = Crashed {
             inner: input,
             crash: Some(crash),
         }
-        .run(|input| {
+        .run_with_starts(|input| {
             if inline {
                 run_standard_disrupter_with::<SimplexCertificateMock, InlineMarshal>(
                     MarshalChoice::Inline,
@@ -4953,13 +5487,16 @@ mod tests {
             Duration::from_secs(2),
             Duration::from_secs(3),
         );
+        let _genesis = crash::seams::genesis_unless_planted();
         seams::reset();
         seams::plant_crash(plant);
         let _ = Crashed {
             inner: input,
             crash: Some(crash),
         }
-        .run(|input| run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None));
+        .run_with_starts(|input| {
+            run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None)
+        });
     }
 
     #[test]
@@ -5236,12 +5773,15 @@ mod tests {
         crash: Crash,
     ) -> (CodingRun, Vec<seams::Event>, ShardChecks) {
         let _off = super::storage_io::seams::force(StorageIoPlan::OFF);
+        let _genesis = crash::seams::genesis_unless_planted();
         seams::reset();
         let run = Crashed {
             inner: input,
             crash: Some(crash),
         }
-        .run(|input| run_coding_disrupter_observed::<SimplexCertificateMock>(input, false, None));
+        .run_with_starts(|input| {
+            run_coding_disrupter_observed::<SimplexCertificateMock>(input, false, None)
+        });
         let (mut restarts, mut checks) = (Vec::new(), Vec::new());
         for event in seams::take_trace() {
             match event {
@@ -5292,6 +5832,7 @@ mod tests {
         Vec<seams::Event>,
         u64,
     ) {
+        let _genesis = crash::seams::genesis_unless_planted();
         seams::reset();
         if let Some(plant) = plant {
             seams::plant_crash(plant);
@@ -5364,6 +5905,329 @@ mod tests {
         assert_eq!(logs(&honest), logs(&again));
     }
 
+    /// The input and crash of the floor and anchor start runs: those of the
+    /// runs on hosts, with their lead-in of four heights above the start and
+    /// their isolation, or neither, which crashes the victim at once after
+    /// its start, before it acknowledged a height above it.
+    fn start_crash_input(lead_in: bool) -> (MarshalDisrupterInput, Crash) {
+        let (input, crash) = hosts_crash_input();
+        let crash = if lead_in {
+            crash
+        } else {
+            Crash {
+                start: Duration::ZERO,
+                isolate: Duration::ZERO,
+                ..crash
+            }
+        };
+        (input, crash)
+    }
+
+    /// The delivery logs of `honest`, by node.
+    fn delivery_logs(
+        honest: &HonestApps<SimplexCertificateMock>,
+    ) -> Vec<(usize, Vec<(Height, Sha256Digest)>)> {
+        honest
+            .iter()
+            .map(|(idx, app)| (*idx, app.delivered()))
+            .collect()
+    }
+
+    /// The floor and anchor starts the start tests run, at height 1 or 2,
+    /// with a lead-in or with an immediate crash ([`start_crash_input`]).
+    const STARTS: [(CrashStartMode, u64, bool); 4] = [
+        (CrashStartMode::Floor, 1, true),
+        (CrashStartMode::Anchor, 2, false),
+        (CrashStartMode::Floor, 2, false),
+        (CrashStartMode::Anchor, 1, true),
+    ];
+
+    /// A crash run whose victim's marshal starts from a floor or an anchor,
+    /// each after a lead-in and with an immediate crash, replays exactly on
+    /// each standard wrapper: the same end, restarts,
+    /// delivery logs, reach counts and run digests.
+    #[test]
+    fn floor_and_anchor_crash_runs_replay_exactly() {
+        for (inline, (mode, height, lead_in)) in [false, true]
+            .into_iter()
+            .flat_map(|inline| STARTS.map(|start| (inline, start)))
+        {
+            let _start = crash::seams::plant_start_mode(mode, Height::new(height));
+            let (input, crash) = start_crash_input(lead_in);
+            let run = || {
+                run_digest::capture(|| {
+                    let (honest, end, restarts) = crash_run(inline, input.clone(), crash);
+                    (delivery_logs(&honest), end, restarts, reach::snapshot())
+                })
+            };
+            assert_eq!(
+                run(),
+                run(),
+                "inline={inline} {mode:?} at {height} lead_in={lead_in}"
+            );
+        }
+    }
+
+    /// The coding crash run replays exactly with its victim's marshal
+    /// started from a floor or an anchor: the same auditor state, end,
+    /// delivery logs, restarts, shard checks, reach counts and run digests.
+    #[test]
+    fn coding_floor_and_anchor_crash_runs_replay_exactly() {
+        for (mode, height, lead_in) in STARTS {
+            let _start = crash::seams::plant_start_mode(mode, Height::new(height));
+            let (input, crash) = start_crash_input(lead_in);
+            let run = || {
+                run_digest::capture(|| {
+                    let (run, restarts, checks) = coding_crash_run(input.clone(), crash);
+                    (
+                        run.state,
+                        run.end,
+                        run.delivered,
+                        restarts,
+                        checks,
+                        reach::snapshot(),
+                    )
+                })
+            };
+            assert_eq!(run(), run(), "{mode:?} at {height} lead_in={lead_in}");
+        }
+    }
+
+    /// A floor and an anchor start on hosts, whose crash is the crash of the
+    /// victim's host after its bootstrap incarnation stopped on the same
+    /// host, replay exactly, run digests included.
+    #[test]
+    fn floor_and_anchor_crash_runs_on_hosts_replay_exactly() {
+        for (mode, height, lead_in) in [STARTS[0], STARTS[1]] {
+            let _start = crash::seams::plant_start_mode(mode, Height::new(height));
+            let (input, crash) = start_crash_input(lead_in);
+            let run = || {
+                run_digest::capture(|| {
+                    let (honest, end, restarts, torn) = hosts_crash_run(input.clone(), crash, None);
+                    (delivery_logs(&honest), end, restarts, torn)
+                })
+            };
+            assert_eq!(run(), run(), "{mode:?} at {height} lead_in={lead_in}");
+        }
+    }
+
+    /// The coding crash run on hosts replays exactly with its victim's
+    /// marshal started from a floor or an anchor, run digests included.
+    #[test]
+    fn coding_floor_and_anchor_crash_runs_on_hosts_replay_exactly() {
+        for (mode, height, lead_in) in [STARTS[0], STARTS[1]] {
+            let _start = crash::seams::plant_start_mode(mode, Height::new(height));
+            let (input, crash) = start_crash_input(lead_in);
+            let run = || {
+                run_digest::capture(|| {
+                    let (run, restarts, checks) =
+                        hosts_coding_crash_run(input.clone(), crash, None);
+                    (run.state, run.end, run.delivered, restarts, checks)
+                })
+            };
+            assert_eq!(run(), run(), "{mode:?} at {height} lead_in={lead_in}");
+        }
+    }
+
+    /// A floor and an anchor start under each storage plan, armed once the
+    /// victim started on its own partitions, replay exactly on the deferred
+    /// and the coding stack: both starts under the I/O error plan, an anchor
+    /// under the faulty restart and a floor under the bit flip.
+    #[test]
+    fn floor_and_anchor_crash_runs_under_storage_plans_replay_exactly() {
+        let _sizes = sizes::force(sizes::Sizes::default());
+        let plans = super::storage_io::seams::plans();
+        for (plan, mode, height) in [
+            (plans[0], CrashStartMode::Floor, 1),
+            (plans[0], CrashStartMode::Anchor, 2),
+            (plans[1], CrashStartMode::Anchor, 2),
+            (plans[2], CrashStartMode::Floor, 1),
+        ] {
+            let _start = crash::seams::plant_start_mode(mode, Height::new(height));
+            for stack in [0, 2] {
+                let run = || storage_run(stack, smoke_input(vec![0], 3), replaying_crash(), plan);
+                assert_eq!(run(), run(), "stack={stack} {plan} {mode:?}");
+            }
+        }
+    }
+
+    /// The run of [`floor_and_anchor_crash_runs_replay_exactly`] on the
+    /// deferred wrapper with its victim started from `mode` at height 2, after
+    /// a lead-in, and `plant` planted into its start checks or `crash` into
+    /// its crash.
+    fn planted_start_run(
+        mode: CrashStartMode,
+        plant: Option<seams::StartPlant>,
+        crash: Option<seams::CrashPlant>,
+    ) {
+        let _off = super::storage_io::seams::force(StorageIoPlan::OFF);
+        let _start = crash::seams::plant_start_mode(mode, Height::new(2));
+        let (input, schedule) = start_crash_input(true);
+        seams::reset();
+        let _plant = plant.map(seams::plant_start);
+        if let Some(crash) = crash {
+            seams::plant_crash(crash);
+        }
+        let _ = Crashed {
+            inner: input,
+            crash: Some(schedule),
+        }
+        .run_with_starts(|input| {
+            run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None)
+        });
+    }
+
+    /// The panic prefix of the check that each [`seams::CrashPlant`] of a
+    /// crash fails.
+    const CRASH_PLANT_PREFIXES: [(seams::CrashPlant, &str); 3] = [
+        (
+            seams::CrashPlant::LostBlock,
+            "Invariant violation: crash_recovers_durable_state:",
+        ),
+        (
+            seams::CrashPlant::LostFinalization,
+            "Invariant violation: crash_recovers_durable_state:",
+        ),
+        (
+            seams::CrashPlant::UnjournaledVote,
+            "Invariant violation: validator ",
+        ),
+    ];
+
+    /// The panic prefix of the recovery check ([`RecoveryBracket::check`]).
+    const RECOVERY_BRACKET: &str = "Invariant violation: recovery_bracket:";
+
+    /// A planted start fault holds for the life of its guard, also on unwind,
+    /// and a nested one restores the one before it.
+    #[test]
+    fn a_start_plant_clears_when_its_guard_drops() {
+        use seams::StartPlant::{BelowStart, LostAnchor};
+        {
+            let _below = seams::plant_start(BelowStart);
+            {
+                let _lost = seams::plant_start(LostAnchor);
+                assert!(seams::start_planted(LostAnchor));
+            }
+            assert!(seams::start_planted(BelowStart));
+        }
+        assert!(!seams::start_planted(BelowStart));
+        let unwound = std::panic::catch_unwind(|| {
+            let _below = seams::plant_start(BelowStart);
+            panic!("unwinds with the plant held");
+        });
+        assert!(unwound.is_err());
+        assert!(!seams::start_planted(BelowStart));
+    }
+
+    /// The crash checks judge a victim started from a floor as one started
+    /// from genesis: a lost block, a lost finalization or an unjournaled vote
+    /// fails the run.
+    #[test]
+    fn floor_start_crash_checks_reject_each_plant() {
+        for (plant, prefix) in CRASH_PLANT_PREFIXES {
+            let failure = failure(|| planted_start_run(CrashStartMode::Floor, None, Some(plant)));
+            assert!(failure.starts_with(prefix), "{plant:?}: {failure}");
+        }
+    }
+
+    /// A faulty restart of a victim started from a floor whose second
+    /// incarnation recovers below its start fails the recovery check, on the
+    /// standard and the coding stack.
+    #[test]
+    fn floor_start_rejects_a_regressed_retry() {
+        for stack in [0, 2] {
+            let _start = crash::seams::plant_start_mode(CrashStartMode::Floor, Height::new(1));
+            let failure = failure(|| regressed_retry_run(stack));
+            assert!(
+                failure.starts_with(RECOVERY_BRACKET),
+                "stack={stack}: {failure}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "Invariant violation: start_delivery")]
+    fn anchor_start_rejects_a_delivered_anchor() {
+        planted_start_run(
+            CrashStartMode::Anchor,
+            Some(seams::StartPlant::DeliveredAnchor),
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Invariant violation: start_delivery")]
+    fn anchor_start_rejects_another_parent_above_the_anchor() {
+        planted_start_run(
+            CrashStartMode::Anchor,
+            Some(seams::StartPlant::OtherParent),
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Invariant violation: start_anchor_retained")]
+    fn anchor_start_rejects_a_lost_anchor() {
+        planted_start_run(
+            CrashStartMode::Anchor,
+            Some(seams::StartPlant::LostAnchor),
+            None,
+        );
+    }
+
+    /// A restart below the first height of its start fails the recovery
+    /// check under either start.
+    #[test]
+    fn floor_and_anchor_starts_reject_a_restart_below_the_start() {
+        for mode in [CrashStartMode::Floor, CrashStartMode::Anchor] {
+            let failure =
+                failure(|| planted_start_run(mode, Some(seams::StartPlant::BelowStart), None));
+            assert!(failure.starts_with(RECOVERY_BRACKET), "{mode:?}: {failure}");
+        }
+    }
+
+    /// The coding crash run judges the start of its victim the same way: an
+    /// anchor it lost or a restart below its start fails the run, and so does
+    /// a shard dropped before the bootstrap incarnation stopped.
+    #[test]
+    fn coding_floor_and_anchor_starts_reject_each_plant() {
+        let run = |mode, plant: Option<seams::StartPlant>, shards: bool| {
+            let _off = super::storage_io::seams::force(StorageIoPlan::OFF);
+            let _start = crash::seams::plant_start_mode(mode, Height::new(2));
+            let (input, schedule) = start_crash_input(true);
+            seams::reset();
+            let _plant = plant.map(seams::plant_start);
+            let _shards = shards.then(|| {
+                seams::plant_shard_fault(seams::ShardPlant::Dropped, ShardSite::FloorStart)
+            });
+            let _ = Crashed {
+                inner: input,
+                crash: Some(schedule),
+            }
+            .run_with_starts(|input| {
+                run_coding_disrupter_observed::<SimplexCertificateMock>(input, false, None)
+            });
+        };
+        for (mode, plant, shards, prefix) in [
+            (
+                CrashStartMode::Anchor,
+                Some(seams::StartPlant::LostAnchor),
+                false,
+                "Invariant violation: start_anchor_retained:",
+            ),
+            (
+                CrashStartMode::Floor,
+                Some(seams::StartPlant::BelowStart),
+                false,
+                RECOVERY_BRACKET,
+            ),
+            (CrashStartMode::Anchor, None, true, "RD-1 violated"),
+        ] {
+            let failure = failure(|| run(mode, plant, shards));
+            assert!(failure.starts_with(prefix), "{mode:?} {plant:?}: {failure}");
+        }
+    }
+
     /// RD-2 just before the crash of a standard crash run on hosts reads the
     /// victim's host too: every honest node, the victim included, whose
     /// broadcast engine counts its decodes on its own host, has a decode
@@ -5372,6 +6236,7 @@ mod tests {
     /// the victim.
     #[test]
     fn the_ingress_check_before_a_crash_on_hosts_reads_the_victim_host() {
+        let _genesis = crash::seams::genesis_unless_planted();
         let (input, crash) = hosts_crash_input();
         seams::reset();
         ingress::checked(|| {
@@ -5472,6 +6337,7 @@ mod tests {
         crash: Crash,
         plant: Option<seams::CrashPlant>,
     ) -> (CodingRun, Vec<seams::Event>, ShardChecks) {
+        let _genesis = crash::seams::genesis_unless_planted();
         seams::reset();
         if let Some(plant) = plant {
             seams::plant_crash(plant);
@@ -6155,6 +7021,7 @@ mod tests {
         plant: Option<seams::CrashPlant>,
     ) -> Vec<(usize, Vec<Height>)> {
         let _forced = super::storage_io::seams::force(plan);
+        let _genesis = crash::seams::genesis_unless_planted();
         seams::reset();
         if let Some(plant) = plant {
             seams::plant_crash(plant);
@@ -6163,7 +7030,7 @@ mod tests {
             inner: input,
             crash: Some(crash),
         }
-        .run(|input| match stack {
+        .run_with_starts(|input| match stack {
             0 | 1 => {
                 let honest = crash_run_honest(stack == 1, input);
                 honest
@@ -6493,6 +7360,7 @@ mod tests {
             max_pending_acks: BRACKET_WINDOW,
             delivered,
             finalizations: Vec::new(),
+            start: StartAt::Genesis,
         }
     }
 

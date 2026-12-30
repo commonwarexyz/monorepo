@@ -437,23 +437,25 @@ where
         Duration::ZERO,
         reporter,
         log,
+        None,
     )
     .await
 }
 
-/// [`setup_validator_coding`] from the `genesis` coded block, whose resolver
-/// blocks are also recorded into the extended poison records when
+/// [`setup_validator_coding`] whose marshal actor starts from `start`, whose
+/// resolver blocks are also recorded into the extended poison records when
 /// `participants` is given. A restart passes the
 /// node's `application`, so that its sink keeps every delivery; without one the
 /// node gets a new sink. `ack_delay` paces its acknowledgements as
-/// [`spawn_acknowledger`] does.
+/// [`spawn_acknowledger`] does. Its stores are under `prefix`, else under the
+/// validator's own Marshal prefix.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn setup_validator_coding_recorded<P: Simplex>(
     context: deterministic::Context,
     oracle: &mut Oracle<PublicKeyOf<P>, deterministic::Context>,
     validator: PublicKeyOf<P>,
     provider: ConstantProvider<SchemeOf<P>, Epoch>,
-    genesis: CodingCoded<P>,
+    start: CodingStart<P>,
     max_pending_acks: NonZeroUsize,
     pending_ack_invariant_limit: Option<NonZeroUsize>,
     validator_idx: usize,
@@ -464,6 +466,7 @@ pub(crate) async fn setup_validator_coding_recorded<P: Simplex>(
     application: Option<Application<CodingB<P>>>,
     ack_delay: Duration,
     log: &FinalizedLog,
+    prefix: Option<String>,
 ) -> CodingValidator<P>
 where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
@@ -473,7 +476,7 @@ where
         oracle,
         validator,
         provider,
-        Start::Genesis(Arc::new(genesis)),
+        start,
         max_pending_acks,
         pending_ack_invariant_limit,
         validator_idx,
@@ -485,12 +488,13 @@ where
         ack_delay,
         |reporter| reporter,
         log,
+        prefix,
     )
     .await
 }
 
-/// [`setup_validator_coding_recorded`] whose marshal actor starts from `start`
-/// and reports to what `reporter` makes of the validator's delivery reporter.
+/// [`setup_validator_coding_recorded`] whose marshal actor reports to what
+/// `reporter` makes of the validator's delivery reporter.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn setup_validator_coding_reporting<P: Simplex, R>(
     context: deterministic::Context,
@@ -509,6 +513,7 @@ pub(crate) async fn setup_validator_coding_reporting<P: Simplex, R>(
     ack_delay: Duration,
     reporter: impl FnOnce(DeliveryReporter<CodingB<P>>) -> R,
     log: &FinalizedLog,
+    prefix: Option<String>,
 ) -> CodingValidator<P>
 where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
@@ -531,7 +536,7 @@ where
         max_repair: sizes::max_repair(NZUsize!(10)),
         max_pending_acks,
         block_codec_config: (),
-        partition_prefix: super::storage_io::marshal_prefix(&validator),
+        partition_prefix: prefix.unwrap_or_else(|| super::storage_io::marshal_prefix(&validator)),
         prunable_items_per_section: sizes::items_per_section(NZU64!(10)),
         replay_buffer: NZUsize!(1024),
         key_write_buffer: NZUsize!(1024),

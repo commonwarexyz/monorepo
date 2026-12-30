@@ -528,19 +528,21 @@ impl<K: Array, D: Digest> Schedule<K, D> {
     }
 
     /// Until the crash block reads the victim: the crash's lead-in, until
-    /// `victim` has delivered the plan's heights (`lead_in` of [`crash::Plan`]) or
-    /// [`crash::MAX_START`] has passed; or until a node reaches the trigger
-    /// view.
+    /// `victim` has delivered the plan's heights (`lead_in` of [`crash::Plan`])
+    /// above height `above`, or [`crash::MAX_START`] has passed since `since`;
+    /// or until a node reaches the trigger view.
     pub(super) async fn lead_in<BL: Block>(
         &mut self,
         context: &deterministic::Context,
         victim: &Application<BL>,
+        above: u64,
+        since: SystemTime,
     ) {
         match self {
             Self::Crash(plan) => {
                 let target = plan.lead_in;
-                let deadline = context.current() + crash::MAX_START;
-                while highest_delivered(victim) < target {
+                let deadline = since + crash::MAX_START;
+                while highest_delivered(victim).saturating_sub(above) < target {
                     let Ok(remaining) = deadline.duration_since(context.current()) else {
                         break;
                     };
@@ -875,6 +877,18 @@ mod tests {
         start: Duration,
         victim: &Application<B>,
     ) -> Duration {
+        lead_in_from(context, start, victim, 0, context.current()).await
+    }
+
+    /// [`lead_in`], counting the heights `victim` delivers above `above`, with
+    /// its fallback [`crash::MAX_START`] after `since`.
+    async fn lead_in_from<B: Block>(
+        context: &deterministic::Context,
+        start: Duration,
+        victim: &Application<B>,
+        above: u64,
+        since: SystemTime,
+    ) -> Duration {
         let plan = crash::Crash {
             node: 0,
             cut: 0,
@@ -889,8 +903,57 @@ mod tests {
             commonware_cryptography::sha256::Digest,
         >::Crash(plan);
         let begun = context.current();
-        schedule.lead_in(context, victim).await;
+        schedule.lead_in(context, victim, above, since).await;
         context.current().duration_since(begun).unwrap()
+    }
+
+    /// A lead-in above a start counts only the heights above it: here the
+    /// victim delivers 1 to 3 at 200 ms intervals, and two heights above 1 are
+    /// delivered at 600 ms. A lead-in of zero cuts at once above any height,
+    /// and a fallback counted from an earlier time ends that much sooner.
+    #[test]
+    fn a_crash_lead_in_counts_the_heights_above_its_start() {
+        deterministic::Runner::default().start(|context| async move {
+            let since = context.current();
+            let victim = delivering(&context, 3, Duration::from_millis(200));
+            assert_eq!(
+                lead_in_from(&context, Duration::ZERO, &victim, 2, since).await,
+                Duration::ZERO
+            );
+            let waited = lead_in_from(&context, Duration::from_secs(1), &victim, 1, since).await;
+            assert!(
+                waited >= Duration::from_millis(600) && waited <= Duration::from_millis(600) + POLL,
+                "{waited:?}"
+            );
+            let stalled = delivering(&context, 0, Duration::ZERO);
+            let elapsed = context.current().duration_since(since).unwrap();
+            let waited = lead_in_from(&context, crash::MAX_START, &stalled, 5, since).await;
+            assert_eq!(waited, crash::MAX_START - elapsed);
+        });
+    }
+
+    /// A floor start's lead-in counts from the floor height, so a lead-in of
+    /// one height cuts only after a delivery above the floor: here the victim
+    /// delivers 1 to 3 at 200 ms intervals, and a floor at 1 with a lead-in of
+    /// one (a drawn start of one step) ends at the delivery of 2, at 400 ms,
+    /// not at that of 1.
+    #[test]
+    fn a_floor_start_lead_in_waits_for_a_delivery_above_the_floor() {
+        deterministic::Runner::default().start(|context| async move {
+            let since = context.current();
+            let victim = delivering(&context, 3, Duration::from_millis(200));
+            let floor = super::super::invariants::StartAt::Floor {
+                height: Height::new(1),
+                digest: commonware_cryptography::sha256::Digest::from([1; 32]),
+            };
+            let waited =
+                lead_in_from(&context, CLOG_STEP, &victim, floor.height().get(), since).await;
+            assert!(
+                waited >= Duration::from_millis(400) && waited <= Duration::from_millis(400) + POLL,
+                "{waited:?}"
+            );
+            assert_eq!(highest_delivered(&victim), 2);
+        });
     }
 
     /// A crash's lead-in lasts until the victim has delivered the heights its

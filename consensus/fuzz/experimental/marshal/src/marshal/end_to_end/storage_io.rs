@@ -270,6 +270,13 @@ pub(crate) fn marshal_prefix(key: &impl std::fmt::Display) -> String {
     format!("validator-{key}")
 }
 
+/// The partition prefix of the Marshal storage a crash victim, the validator
+/// `key`, runs from genesis on before a floor or anchor start. No victim
+/// prefix covers it, so no storage plan reaches it.
+pub(crate) fn bootstrap_prefix(key: &impl std::fmt::Display) -> String {
+    format!("bootstrap-{key}")
+}
+
 /// The victim prefixes of node `idx`, validator `key`, of a standard run: its
 /// Marshal storage and its voter journal.
 pub(crate) fn standard_prefixes(key: &impl std::fmt::Display, idx: usize) -> Vec<String> {

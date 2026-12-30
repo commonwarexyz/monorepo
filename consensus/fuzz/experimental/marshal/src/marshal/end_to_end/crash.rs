@@ -21,9 +21,19 @@
 //! which stops every task of the host at once, and the runtime keeps all,
 //! part or none of each write the crash finds unsynced under a torn plan
 //! drawn per crash.
+//!
+//! In a run of [`Crashed::run_with_starts`] or [`Crashed::run_on_hosts`], the
+//! victim's marshal starts from genesis, or from `Start::Floor` or
+//! `Start::Anchor` at a low height, as [`start_mode`] draws from the input's
+//! bytes; under [`Crashed::run`] it starts from genesis. A floor or anchor
+//! start first runs the victim from genesis on
+//! partitions of its own for at most [`BOOTSTRAP_CAP`], until the cluster has
+//! finalized that height, then starts it on its own partitions from the
+//! finalization or the block there. Every later incarnation of the victim
+//! starts from the same finalization or block.
 
 use arbitrary::{Arbitrary, Unstructured};
-use commonware_consensus::simplex::marshal::mocks::harness::NUM_VALIDATORS;
+use commonware_consensus::{simplex::marshal::mocks::harness::NUM_VALIDATORS, types::Height};
 use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX, FAULT_PHASE,
     clog::{CLOG_STEP, PLAN_TAIL_BYTES},
@@ -78,6 +88,51 @@ const PLAN_TAG: u8 = 0xc5;
 /// ([`VictimHost`]), so that it differs from the crash stream and the
 /// runtime's stream over the same bytes.
 const HOST_PLAN_TAG: u8 = 0x7b;
+
+/// Mixed into every byte of the start-mode stream ([`start_mode`]), so that it
+/// differs from the runtime's stream and the other streams over the same bytes.
+pub(crate) const START_MODE_TAG: u8 = 0x6a;
+
+/// The longest a floor or anchor start runs its victim from genesis before it
+/// starts it from the finalization or the block at its height. The bootstrap
+/// is part of the connected lead-in, which ends [`MAX_START`] after the setup.
+pub(crate) const BOOTSTRAP_CAP: Duration = Duration::from_millis(1500);
+
+const _: () = assert!(BOOTSTRAP_CAP.as_millis() < MAX_START.as_millis());
+
+/// How the marshal of a crash victim starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CrashStartMode {
+    /// From the genesis block.
+    Genesis,
+    /// From `Start::Floor` with the finalization at the drawn height.
+    Floor,
+    /// From `Start::Anchor` with the block at the drawn height.
+    Anchor,
+}
+
+/// The start of a crash victim's marshal over the bytes `raw_bytes` of the
+/// run's input, with the height of a floor or anchor start: genesis for empty
+/// bytes, else a [`FuzzRng`] stream over the bytes, each XOR
+/// [`START_MODE_TAG`], gives genesis for half its first bytes, a floor or an
+/// anchor for a quarter each, and a height of 1 or 2 from its second byte. A
+/// genesis start has height 0.
+pub(crate) fn start_mode(raw_bytes: &[u8]) -> (CrashStartMode, Height) {
+    #[cfg(test)]
+    if let Some(planted) = seams::PLANTED_START.get() {
+        return planted;
+    }
+    if raw_bytes.is_empty() {
+        return (CrashStartMode::Genesis, Height::zero());
+    }
+    let mut stream = FuzzRng::new(raw_bytes.iter().map(|byte| byte ^ START_MODE_TAG).collect());
+    let mode = match stream.random::<u8>() % 4 {
+        0 | 1 => return (CrashStartMode::Genesis, Height::zero()),
+        2 => CrashStartMode::Floor,
+        _ => CrashStartMode::Anchor,
+    };
+    (mode, Height::new(1 + u64::from(stream.random::<u8>() % 2)))
+}
 
 /// One crash, as drawn: the run is connected after its setup until the victim
 /// has delivered the heights `start` names, one per five clog steps, or for
@@ -263,10 +318,19 @@ impl<I> Crashed<I> {
         f(self.inner)
     }
 
-    /// [`Self::run`] with the victim of the crash on a host of its own
-    /// (`VictimHost`), which `on_hosts` tells the runner.
+    /// [`Self::run`] with the victim's marshal started as `start_mode` draws,
+    /// which `starts` tells the runner.
+    pub fn run_with_starts<R>(self, f: impl FnOnce(I) -> R) -> R {
+        let _armed = Armed::new(self.crash);
+        let _starts = Starts::new();
+        f(self.inner)
+    }
+
+    /// [`Self::run_with_starts`] with the victim of the crash on a host of its
+    /// own (`VictimHost`), which `on_hosts` tells the runner.
     pub fn run_on_hosts<R>(self, f: impl FnOnce(I) -> R) -> R {
         let _armed = Armed::new(self.crash);
+        let _starts = Starts::new();
         let _hosts = OnHosts::new();
         f(self.inner)
     }
@@ -276,6 +340,8 @@ thread_local! {
     static ARMED: Cell<Option<Crash>> = const { Cell::new(None) };
     /// Whether the armed crash runs its victim on a host of its own.
     static ON_HOSTS: Cell<bool> = const { Cell::new(false) };
+    /// Whether the armed crash starts its victim's marshal as drawn.
+    static STARTS: Cell<bool> = const { Cell::new(false) };
     /// Whether the crash of the last [`Crashed::run`] on this thread met a
     /// victim with state; `None` until it crashes.
     static WITH_STATE: Cell<Option<bool>> = const { Cell::new(None) };
@@ -323,6 +389,29 @@ impl Drop for OnHosts {
 /// own ([`Crashed::run_on_hosts`]).
 pub(crate) fn on_hosts() -> bool {
     armed().is_some() && ON_HOSTS.get()
+}
+
+/// Starts the victim's marshal as drawn for the life of the guard, which
+/// restores the setting it found.
+struct Starts(bool);
+
+impl Starts {
+    fn new() -> Self {
+        Self(STARTS.replace(true))
+    }
+}
+
+impl Drop for Starts {
+    fn drop(&mut self) {
+        STARTS.set(self.0);
+    }
+}
+
+/// Whether the crash armed on this thread starts its victim's marshal as
+/// [`start_mode`] draws ([`Crashed::run_with_starts`],
+/// [`Crashed::run_on_hosts`]).
+pub(crate) fn starts() -> bool {
+    armed().is_some() && STARTS.get()
 }
 
 /// The host of a crash victim on a run on hosts: every incarnation of the
@@ -446,10 +535,12 @@ fn next_plan(plans: &mut FuzzRng) -> TornCrash {
     draw_plan(plans, yielding_sync::turns())
 }
 
-/// Test seams: the torn plan of every victim host, and what a victim tracked
-/// when it rejoined.
+/// Test seams: the torn plan of every victim host, what a victim tracked
+/// when it rejoined, and the start of every victim's marshal.
 #[cfg(test)]
 pub(crate) mod seams {
+    use super::CrashStartMode;
+    use commonware_consensus::types::Height;
     use commonware_consensus_fuzz_core::torn_crash::TornCrash;
     use std::cell::Cell;
 
@@ -458,6 +549,31 @@ pub(crate) mod seams {
         /// Whether the last crash victim to rejoin on this thread tracked a
         /// peer set right before it did; `None` until one rejoins.
         pub(crate) static TRACKED_AT_REJOIN: Cell<Option<bool>> = const { Cell::new(None) };
+        /// The start [`super::start_mode`] gives on this thread in place of
+        /// the drawn one.
+        pub(super) static PLANTED_START: Cell<Option<(CrashStartMode, Height)>> =
+            const { Cell::new(None) };
+    }
+
+    /// Makes [`super::start_mode`] give `mode` at `height` on this thread while
+    /// the guard lives, also on unwind; the guard restores the start it found.
+    pub(crate) fn plant_start_mode(mode: CrashStartMode, height: Height) -> impl Drop {
+        struct Planted(Option<(CrashStartMode, Height)>);
+        impl Drop for Planted {
+            fn drop(&mut self) {
+                PLANTED_START.set(self.0);
+            }
+        }
+        Planted(PLANTED_START.replace(Some((mode, height))))
+    }
+
+    /// [`plant_start_mode`] of a genesis start, unless a start is planted
+    /// already, which the guard then keeps.
+    pub(crate) fn genesis_unless_planted() -> impl Drop {
+        let planted = PLANTED_START
+            .get()
+            .unwrap_or((CrashStartMode::Genesis, Height::zero()));
+        plant_start_mode(planted.0, planted.1)
     }
 
     /// Forces `plan` on every victim host this thread starts or restarts
@@ -557,6 +673,56 @@ mod tests {
         assert_eq!(victims.into_iter().collect::<Vec<_>>(), [1, 2, 3]);
         // Every cut but the trivial one and the one isolating only node 0.
         assert_eq!(cuts.len(), 13);
+    }
+
+    /// Empty bytes start from genesis; otherwise every mode is drawn, a
+    /// genesis start at height 0 and a floor or anchor start at height 1 or 2,
+    /// both heights drawn for each, and the same bytes draw the same start.
+    #[test]
+    fn start_mode_draws_every_mode_at_a_low_height() {
+        assert_eq!(start_mode(&[]), (CrashStartMode::Genesis, Height::zero()));
+        let mut drawn = std::collections::BTreeSet::new();
+        for seed in 0u16..512 {
+            let bytes = seed.to_le_bytes();
+            let (mode, height) = start_mode(&bytes);
+            assert_eq!(start_mode(&bytes), (mode, height));
+            match mode {
+                CrashStartMode::Genesis => assert_eq!(height, Height::zero(), "{seed}"),
+                CrashStartMode::Floor | CrashStartMode::Anchor => {
+                    assert!((1..=2).contains(&height.get()), "{seed}: {height:?}")
+                }
+            }
+            drawn.insert(format!("{mode:?}@{}", height.get()));
+        }
+        assert_eq!(
+            drawn.into_iter().collect::<Vec<_>>(),
+            ["Anchor@1", "Anchor@2", "Floor@1", "Floor@2", "Genesis@0"]
+        );
+    }
+
+    /// A planted start overrides the draw until its guard drops, also for
+    /// empty bytes.
+    #[test]
+    fn a_planted_start_mode_overrides_the_draw() {
+        {
+            let _planted = seams::plant_start_mode(CrashStartMode::Anchor, Height::new(2));
+            assert_eq!(start_mode(&[]), (CrashStartMode::Anchor, Height::new(2)));
+        }
+        assert_eq!(start_mode(&[]), (CrashStartMode::Genesis, Height::zero()));
+    }
+
+    /// Only a run that starts as drawn arms the draw: [`Crashed::run`] keeps
+    /// the genesis start, and no run arms it without a crash or after it ends.
+    #[test]
+    fn only_the_start_runs_arm_the_drawn_start() {
+        let crash = Crashed::<[u8; 4]>::crash_of(&[1, 2, 3, 4, 5]);
+        let crashed = |crash| Crashed { inner: (), crash };
+        assert!(!starts());
+        assert!(!crashed(crash).run(|()| starts()));
+        assert!(crashed(crash).run_with_starts(|()| starts()));
+        assert!(crashed(crash).run_on_hosts(|()| starts()));
+        assert!(!crashed(None).run_with_starts(|()| starts()));
+        assert!(!starts());
     }
 
     #[test]

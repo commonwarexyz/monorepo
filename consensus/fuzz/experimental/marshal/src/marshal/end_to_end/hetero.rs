@@ -552,6 +552,7 @@ mod tests {
             framing::MARSHAL_PLAN_TAG,
             framing::MARSHAL_TAPE_PAD_TAG,
             framing::SPLIT_TAPE_TAG,
+            super::super::crash::START_MODE_TAG,
         ];
         assert_eq!(BTreeSet::from(ours).len(), ours.len());
         for tag in ours {
