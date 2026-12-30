@@ -117,7 +117,12 @@ use commonware_utils::{
     iter::NonEmpty,
     ordered::{BiMap, Map},
 };
-use core::{fmt::Debug, hash::Hash, marker::PhantomData, num::NonZeroU32};
+use core::{
+    fmt::Debug,
+    hash::Hash,
+    marker::PhantomData,
+    num::{NonZeroU32, NonZeroUsize},
+};
 pub use light::{Checkpoint, LightVerifier, Prover};
 #[cfg(feature = "mocks")]
 pub use mocks::{fixture, fixture_with_registrations};
@@ -195,7 +200,7 @@ impl ViewHorizon {
 
     /// Creates an aligned horizon spanning the full slot capacity of `E`.
     pub const fn full<E: EpochConfig>() -> Option<Self> {
-        if E::SLOTS == 0 || E::SLOTS > u32::MAX as usize {
+        if E::SLOTS > u32::MAX as usize {
             return None;
         }
         match NonZeroU32::new(E::SLOTS as u32) {
@@ -210,7 +215,7 @@ impl ViewHorizon {
         let Some(total) = term_length.get().checked_mul(terms.get() as u64) else {
             return None;
         };
-        if total == 0 || total > u32::MAX as u64 {
+        if total > u32::MAX as u64 {
             return None;
         }
         match NonZeroU32::new(total as u32) {
@@ -225,17 +230,17 @@ impl ViewHorizon {
     }
 
     /// Minimum number of active subtrees in `EN` needed to cover `1 ..= H1` notarizations.
-    pub const fn notarize_active_roots<EN: EpochConfig>(self) -> Option<usize> {
+    pub const fn notarize_active_roots<EN: EpochConfig>(self) -> Option<NonZeroUsize> {
         let slots = self.0.get() as usize;
         if slots > EN::SLOTS {
             return None;
         }
         let per_root = EN::SLOTS / EN::NUM_ROOTS;
-        Some(slots.div_ceil(per_root))
+        NonZeroUsize::new(slots.div_ceil(per_root))
     }
 
     /// Minimum number of active subtrees in `EQ` needed to cover `2 * H1` finalize/nullify slots.
-    pub const fn quasi_active_roots<EQ: EpochConfig>(self) -> Option<usize> {
+    pub const fn quasi_active_roots<EQ: EpochConfig>(self) -> Option<NonZeroUsize> {
         let Some(slots) = (self.0.get() as usize).checked_mul(2) else {
             return None;
         };
@@ -243,7 +248,7 @@ impl ViewHorizon {
             return None;
         }
         let per_root = EQ::SLOTS / EQ::NUM_ROOTS;
-        Some(slots.div_ceil(per_root))
+        NonZeroUsize::new(slots.div_ceil(per_root))
     }
 
     /// Checks whether `horizon` fits in `EN` (1 slot/view), `EQ` (2 slots/view), and `EC`
@@ -300,7 +305,7 @@ pub(crate) mod private {
         type LightVerifier<P: PublicKey>: Clone + Debug + Send + Sync;
 
         fn write_params(out: &mut [u8; MAX_NOTARIZE_PARAMS]) -> usize;
-        fn supports_committee(participants: u32) -> bool;
+        fn supports_committee(participants: NonZeroU32) -> bool;
         fn tree_max_slots(tree: &N::Tree) -> usize;
         fn vote_slot(vote: &N::Vote) -> u32;
         fn cert_slots_match(cert: &N::Cert, expected_slot: u32) -> bool;
@@ -400,7 +405,7 @@ pub(crate) mod private {
         fn build_mock_tree(
             seed: [u8; commonware_cryptography_wots_c::SEED_LEN],
             label: commonware_cryptography_wots_c::Label,
-            active_roots: usize,
+            active_roots: NonZeroUsize,
             strategy: &impl Strategy,
         ) -> (N::Tree, N::Roots);
     }
@@ -511,7 +516,7 @@ impl<V: WotsVariant, EW: EpochConfig> private::NotarizeEngine<Self> for WotsNota
         p.len()
     }
 
-    fn supports_committee(_participants: u32) -> bool {
+    fn supports_committee(_participants: NonZeroU32) -> bool {
         true
     }
 
@@ -699,7 +704,7 @@ impl<V: WotsVariant, EW: EpochConfig> private::NotarizeEngine<Self> for WotsNota
     fn build_mock_tree(
         seed: [u8; commonware_cryptography_wots_c::SEED_LEN],
         label: commonware_cryptography_wots_c::Label,
-        active_roots: usize,
+        active_roots: NonZeroUsize,
         strategy: &impl Strategy,
     ) -> (Self::Tree, Self::Roots) {
         let tree =
@@ -747,8 +752,9 @@ impl<S: SugarVariant, ES: EpochConfig> private::NotarizeEngine<Self> for SugarNo
         p.len()
     }
 
-    fn supports_committee(participants: u32) -> bool {
-        S::supports_committee_for_slots(participants, ES::SLOTS)
+    fn supports_committee(participants: NonZeroU32) -> bool {
+        let slots = NonZeroUsize::new(ES::SLOTS).expect("SLOTS is non-zero");
+        S::supports_committee_for_slots(participants, slots)
     }
 
     fn tree_max_slots(tree: &Self::Tree) -> usize {
@@ -935,7 +941,7 @@ impl<S: SugarVariant, ES: EpochConfig> private::NotarizeEngine<Self> for SugarNo
     fn build_mock_tree(
         seed: [u8; commonware_cryptography_wots_c::SEED_LEN],
         label: commonware_cryptography_wots_c::Label,
-        active_roots: usize,
+        active_roots: NonZeroUsize,
         strategy: &impl Strategy,
     ) -> (Self::Tree, Self::Roots) {
         let tree =
@@ -1035,10 +1041,7 @@ pub struct Keys<S: Suite, K: Signer> {
 
 /// Validates committee size and [ViewHorizon] compatibility for suite `S` before provisioning
 /// epoch keys.
-pub fn check_config<S: Suite>(participants: u32, horizon: ViewHorizon) -> Result<(), Error> {
-    if participants == 0 {
-        return Err(Error::InvalidCommitteeSize);
-    }
+pub fn check_config<S: Suite>(participants: NonZeroU32, horizon: ViewHorizon) -> Result<(), Error> {
     if !horizon
         .layouts_compatible::<<S::Notarize as Notarizer>::Layout, S::QuasiLayout, S::CounterLayout>(
         )
@@ -1047,13 +1050,14 @@ pub fn check_config<S: Suite>(participants: u32, horizon: ViewHorizon) -> Result
     }
     if !<S::Notarize as private::SealedNotarizer>::Engine::supports_committee(participants) {
         return Err(Error::UnsupportedNotarizeCommittee {
-            participants,
+            participants: participants.get(),
             slots: <S::Notarize as Notarizer>::Layout::SLOTS,
         });
     }
-    if !S::Quasi::supports_committee_for_slots(participants, S::QuasiLayout::SLOTS) {
+    let quasi_slots = NonZeroUsize::new(S::QuasiLayout::SLOTS).expect("SLOTS is non-zero");
+    if !S::Quasi::supports_committee_for_slots(participants, quasi_slots) {
         return Err(Error::UnsupportedQuasiCommittee {
-            participants,
+            participants: participants.get(),
             slots: S::QuasiLayout::SLOTS,
         });
     }

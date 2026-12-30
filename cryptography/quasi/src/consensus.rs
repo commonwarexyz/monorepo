@@ -115,7 +115,13 @@ use commonware_utils::{
     iter::NonEmpty,
     ordered::{BiMap, Map, Set},
 };
-use core::{fmt::Debug, hash::Hash, marker::PhantomData, num::NonZeroU32, ops::Range};
+use core::{
+    fmt::Debug,
+    hash::Hash,
+    marker::PhantomData,
+    num::{NonZeroU32, NonZeroUsize},
+    ops::Range,
+};
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
 use std::{
@@ -153,7 +159,7 @@ pub const fn parameters<V: Variant, E: EpochConfig>() -> [u8; 12] {
 /// Computes the committee-wide 32-byte statement digest bound to variant parameters,
 /// tree dimensions, committee size, namespace and message.
 fn statement_digest<V: QuorumVariant, E: EpochConfig>(
-    participants: u32,
+    participants: NonZeroU32,
     namespace: &[u8],
     msg: &[u8],
 ) -> [u8; DIGEST_LEN] {
@@ -168,7 +174,7 @@ fn statement_digest<V: QuorumVariant, E: EpochConfig>(
     let digest = V::Hasher::hash(&[
         V::Engine::DOMAINS.vote,
         &params[..params_len],
-        &participants.to_le_bytes(),
+        &participants.get().to_le_bytes(),
         &prefix[..prefix_len],
         namespace,
         msg,
@@ -179,9 +185,12 @@ fn statement_digest<V: QuorumVariant, E: EpochConfig>(
 }
 
 #[inline(always)]
-fn check_committee_size<V: QuorumVariant, E: EpochConfig>(participants: usize) -> Option<u32> {
-    let n = u32::try_from(participants).ok()?;
-    V::supports_committee_for_slots(n, E::SLOTS).then_some(n)
+fn check_committee_size<V: QuorumVariant, E: EpochConfig>(
+    participants: usize,
+) -> Option<NonZeroU32> {
+    let n = NonZeroU32::new(u32::try_from(participants).ok()?)?;
+    let slots = NonZeroUsize::new(E::SLOTS).expect("SLOTS is non-zero");
+    V::supports_committee_for_slots(n, slots).then_some(n)
 }
 
 #[inline(always)]
@@ -449,18 +458,19 @@ impl<V: QuorumVariant, E: EpochConfig> EpochTree<V, E> {
 
     /// Builds all subtrees in parallel using strategy.
     pub fn build_parallel(seed: [u8; SEED_LEN], label: Label, strategy: &impl Strategy) -> Self {
-        Self::build_prefix(seed, label, E::NUM_ROOTS, strategy)
+        let active_roots = NonZeroUsize::new(E::NUM_ROOTS).expect("NUM_ROOTS is a power of two");
+        Self::build_prefix(seed, label, active_roots, strategy)
     }
 
     /// Builds `active_roots` subtrees and fills unused entries with distinct empty commitments.
     ///
     /// # Panics
     ///
-    /// Panics if `active_roots` is zero or exceeds `E::NUM_ROOTS`.
+    /// Panics if `active_roots` exceeds `E::NUM_ROOTS`.
     pub fn build_prefix(
         seed: [u8; SEED_LEN],
         label: Label,
-        active_roots: usize,
+        active_roots: NonZeroUsize,
         strategy: &impl Strategy,
     ) -> Self {
         Self {
@@ -470,14 +480,15 @@ impl<V: QuorumVariant, E: EpochConfig> EpochTree<V, E> {
 
     /// Restores a full tree from its seed and registered roots.
     pub fn from_roots(seed: [u8; SEED_LEN], roots: EpochRoots<V, E>) -> Option<Self> {
-        Self::from_roots_prefix(seed, roots, E::NUM_ROOTS)
+        let active_roots = NonZeroUsize::new(E::NUM_ROOTS).expect("NUM_ROOTS is a power of two");
+        Self::from_roots_prefix(seed, roots, active_roots)
     }
 
     /// Restores a tree with signing limited to the first `active_roots` subtrees.
     pub fn from_roots_prefix(
         seed: [u8; SEED_LEN],
         roots: EpochRoots<V, E>,
-        active_roots: usize,
+        active_roots: NonZeroUsize,
     ) -> Option<Self> {
         Some(Self {
             core: EpochTreeCore::from_roots_prefix(seed, roots.label, roots.roots, active_roots)?,
@@ -494,7 +505,7 @@ impl<V: QuorumVariant, E: EpochConfig> EpochTree<V, E> {
     }
 
     /// Returns the number of active subtrees backed by real keys.
-    pub const fn active_roots(&self) -> usize {
+    pub const fn active_roots(&self) -> NonZeroUsize {
         self.core.active_roots()
     }
 
@@ -679,7 +690,7 @@ impl<V: QuorumVariant, E: EpochConfig> arbitrary::Arbitrary<'_> for Certificate<
 /// Recover every slot that the protocol can still request before resuming signing.
 #[derive(Debug)]
 pub struct SlotSigner<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> {
-    participants: u32,
+    participants: NonZeroU32,
     core: SlotSignerCore<QuorumKeyEngine<V>, E>,
     namespace: N,
     _identity: PhantomData<P>,
@@ -688,19 +699,19 @@ pub struct SlotSigner<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N:
 impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> SlotSigner<P, V, E, N> {
     /// Opens a tree at its registered participant index.
     ///
-    /// Returns `None` if the committee size fails `V::supports_committee_for_slots`, `tree` is
-    /// empty, or `tree`'s roots are not registered in `participants`.
+    /// Returns `None` if the committee size fails `V::supports_committee_for_slots` or `tree`'s
+    /// roots are not registered in `participants`.
     pub fn new(
         namespace: &[u8],
         participants: &BiMap<P, EpochRoots<V, E>>,
         tree: EpochTree<V, E>,
     ) -> Option<Self> {
-        let participants_u32 = check_committee_size::<V, E>(participants.len())?;
+        let participants_nz = check_committee_size::<V, E>(participants.len())?;
         let identity = participants.get_key(&tree.roots())?.clone();
         let index = participants.position(&identity)?;
-        let core = SlotSignerCore::new(Participant::from_usize(index), tree.core)?;
+        let core = SlotSignerCore::new(Participant::from_usize(index), tree.core);
         Some(Self {
-            participants: participants_u32,
+            participants: participants_nz,
             core,
             namespace: N::derive(namespace),
             _identity: PhantomData,
@@ -709,17 +720,17 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> SlotS
 
     fn from_index(
         namespace: N,
-        participants: u32,
+        participants: NonZeroU32,
         index: Participant,
         tree: EpochTree<V, E>,
-    ) -> Option<Self> {
-        let core = SlotSignerCore::new(index, tree.core)?;
-        Some(Self {
+    ) -> Self {
+        let core = SlotSignerCore::new(index, tree.core);
+        Self {
             participants,
             core,
             namespace,
             _identity: PhantomData,
-        })
+        }
     }
 
     /// Index of the registered signing tree.
@@ -733,7 +744,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> SlotS
     }
 
     /// Number of registered participants bound by this signer.
-    pub const fn participants(&self) -> u32 {
+    pub const fn participants(&self) -> NonZeroU32 {
         self.participants
     }
 
@@ -809,6 +820,7 @@ fn has_unique_roots<V: QuorumVariant, E: EpochConfig>(roots: &[Option<EpochRoots
 /// epoch tree `E` and subject namespace `N`.
 #[derive(Clone, Debug)]
 pub struct Generic<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> {
+    committee_size: NonZeroU32,
     participants: Arc<Set<P>>,
     roots: Arc<Vec<Option<EpochRoots<V, E>>>>,
     namespace: N,
@@ -819,11 +831,12 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
     ///
     /// Returns `None` if the committee size fails `V::supports_committee_for_slots`.
     pub fn verifier(namespace: &[u8], participants: BiMap<P, EpochRoots<V, E>>) -> Option<Self> {
-        check_committee_size::<V, E>(participants.len())?;
+        let committee_size = check_committee_size::<V, E>(participants.len())?;
         let keys = participants.keys().clone();
         let roots: Vec<Option<EpochRoots<V, E>>> =
             participants.values().iter().cloned().map(Some).collect();
         Some(Self {
+            committee_size,
             participants: Arc::new(keys),
             roots: Arc::new(roots),
             namespace: N::derive(namespace),
@@ -838,13 +851,14 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
         namespace: &[u8],
         participants: Map<P, Option<EpochRoots<V, E>>>,
     ) -> Option<Self> {
-        check_committee_size::<V, E>(participants.len())?;
+        let committee_size = check_committee_size::<V, E>(participants.len())?;
         let keys = participants.keys().clone();
         let roots: Vec<Option<EpochRoots<V, E>>> = participants.values().to_vec();
         if !has_unique_roots(&roots) {
             return None;
         }
         Some(Self {
+            committee_size,
             participants: Arc::new(keys),
             roots: Arc::new(roots),
             namespace: N::derive(namespace),
@@ -868,13 +882,12 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
             .roots
             .iter()
             .position(|entry| entry.as_ref() == Some(&target))?;
-        let n = u32::try_from(self.participants.len()).ok()?;
-        SlotSigner::from_index(
+        Some(SlotSigner::from_index(
             self.namespace.clone(),
-            n,
+            self.committee_size,
             Participant::from_usize(index),
             tree,
-        )
+        ))
     }
 
     #[inline]
@@ -903,10 +916,13 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
         if (vote.slot as usize) >= E::SLOTS {
             return false;
         }
-        let n = self.participants.len() as u32;
-        let digest =
-            statement_digest::<V, E>(n, subject.namespace(&self.namespace), &subject.message());
-        let payload = V::Engine::single_vote_payload(&digest, n, attestation.signer.get());
+        let digest = statement_digest::<V, E>(
+            self.committee_size,
+            subject.namespace(&self.namespace),
+            &subject.message(),
+        );
+        let payload =
+            V::Engine::single_vote_payload(&digest, self.committee_size, attestation.signer.get());
         let pk = V::Engine::recover_key_single(
             roots.label,
             u64::from(vote.slot),
@@ -952,10 +968,12 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
 
         let mut ok_flags = vec![false; items.len()];
         if !candidates.is_empty() {
-            let n = self.participants.len() as u32;
-            let digest =
-                statement_digest::<V, E>(n, subject.namespace(&self.namespace), &subject.message());
-            let prepared = V::Engine::prepare_subject(&digest, n);
+            let digest = statement_digest::<V, E>(
+                self.committee_size,
+                subject.namespace(&self.namespace),
+                &subject.message(),
+            );
+            let prepared = V::Engine::prepare_subject(&digest, self.committee_size);
 
             let mut batch_inputs = Vec::with_capacity(candidates.len());
             for &(_, signer, roots, vote) in &candidates {
@@ -1029,9 +1047,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
             entries.push((att.signer, vote));
         }
 
-        let n = NonZeroU32::new(self.participants.len() as u32)
-            .expect("validated committee must be non-empty");
-        let quorum = F::quorum(n) as usize;
+        let quorum = F::quorum(self.committee_size) as usize;
         if entries.len() < quorum {
             return Err(AssemblyError::InsufficientAttestations(
                 quorum as u32,
@@ -1040,7 +1056,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
         }
 
         entries.sort_by_key(|(signer, _)| *signer);
-        let signers = Signers::new(n.get(), entries.iter().map(|(s, _)| *s))?;
+        let signers = Signers::new(self.committee_size.get(), entries.iter().map(|(s, _)| *s))?;
         let signatures = entries.into_iter().map(|(_, v)| v).collect();
 
         Ok(Certificate {
@@ -1101,10 +1117,12 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
         if !self.check_certificate_structure::<F>(certificate) {
             return false;
         }
-        let n = self.participants.len() as u32;
-        let digest =
-            statement_digest::<V, E>(n, subject.namespace(&self.namespace), &subject.message());
-        let prepared = V::Engine::prepare_subject(&digest, n);
+        let digest = statement_digest::<V, E>(
+            self.committee_size,
+            subject.namespace(&self.namespace),
+            &subject.message(),
+        );
+        let prepared = V::Engine::prepare_subject(&digest, self.committee_size);
         let mut batch_inputs = Vec::with_capacity(certificate.signatures.len());
         self.push_certificate_votes(&prepared, certificate, &mut batch_inputs);
         map_vote_batches::<V, _, _>(&batch_inputs, verify_votes_chunk, strategy)
@@ -1138,7 +1156,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
         S: Subject<Namespace = N>,
         I: IntoIterator<Item = (S, &'a Certificate<V, E>)>,
     {
-        let n = self.participants.len() as u32;
+        let n = self.committee_size;
         let mut digest_index: BTreeMap<[u8; DIGEST_LEN], usize> = BTreeMap::new();
         let mut unique_digests: Vec<[u8; DIGEST_LEN]> = Vec::new();
         let mut staged: Vec<Option<(usize, &'a Certificate<V, E>)>> = Vec::new();
@@ -1185,9 +1203,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
         if certificate.signers.len() != self.participants.len() {
             return false;
         }
-        let n = NonZeroU32::new(self.participants.len() as u32)
-            .expect("validated committee must be non-empty");
-        let quorum = F::quorum(n) as usize;
+        let quorum = F::quorum(self.committee_size) as usize;
         let count = certificate.signers.count();
         if count == 0 || count < quorum || certificate.signatures.len() != count {
             return false;
@@ -1669,7 +1685,8 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace>
     ///
     /// Returns `None` if `commitment.participants` fails `V::supports_committee_for_slots`.
     pub fn new(namespace: &[u8], commitment: AlignedEpochCommitment<V::Digest>) -> Option<Self> {
-        if !V::supports_committee_for_slots(commitment.participants.get(), E::SLOTS) {
+        let slots = NonZeroUsize::new(E::SLOTS).expect("SLOTS is non-zero");
+        if !V::supports_committee_for_slots(commitment.participants, slots) {
             return None;
         }
         Some(Self {
@@ -1730,7 +1747,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace>
         if !self.check_light_structure::<F>(certificate, proof) {
             return false;
         }
-        let participants = self.commitment.participants.get();
+        let participants = self.commitment.participants;
         let digest = statement_digest::<V, E>(
             participants,
             subject.namespace(&self.namespace),
@@ -1780,7 +1797,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace>
             ),
         >,
     {
-        let participants = self.commitment.participants.get();
+        let participants = self.commitment.participants;
         let mut digest_index: BTreeMap<[u8; DIGEST_LEN], usize> = BTreeMap::new();
         let mut unique_digests: Vec<[u8; DIGEST_LEN]> = Vec::new();
         let mut staged: Vec<(
@@ -2472,7 +2489,12 @@ mod tests {
         let trees: Vec<EpochTree<V, E>> = keys
             .iter()
             .map(|(_, seed, label)| {
-                EpochTree::<V, E>::build_prefix(*seed, *label, active_roots, strategy)
+                EpochTree::<V, E>::build_prefix(
+                    *seed,
+                    *label,
+                    NonZeroUsize::new(active_roots).unwrap(),
+                    strategy,
+                )
             })
             .collect();
         let pairs: Vec<(EdPublicKey, EpochRoots<V, E>)> = keys
@@ -2661,13 +2683,15 @@ mod tests {
             tag: b"finalize",
             digest: Sha256Digest::from([0x11; 32]),
         };
+        let n_nz = NonZeroU32::new(n as u32).unwrap();
+        let d_nz = NonZeroUsize::new(1).unwrap();
         let d1 = statement_digest::<QuasiBlake3Q1, SlotMajor64>(
-            n as u32,
+            n_nz,
             m1.namespace(&TestNs::derive(ns)),
             &m1.message(),
         );
         let mut sym1_p0 = [0u8; 1];
-        rs::encode_party(&d1, n as u32, 0, 1, &mut sym1_p0);
+        rs::encode_party(&d1, n_nz, 0, d_nz, &mut sym1_p0);
 
         // Grind M2 != M1 that collides on participant 0's single Q1 symbol byte.
         let mut m2 = m1;
@@ -2679,12 +2703,12 @@ mod tests {
                 digest: Sha256Digest::from(raw),
             };
             let d2 = statement_digest::<QuasiBlake3Q1, SlotMajor64>(
-                n as u32,
+                n_nz,
                 cand.namespace(&TestNs::derive(ns)),
                 &cand.message(),
             );
             let mut sym2_p0 = [0u8; 1];
-            rs::encode_party(&d2, n as u32, 0, 1, &mut sym2_p0);
+            rs::encode_party(&d2, n_nz, 0, d_nz, &mut sym2_p0);
             if sym2_p0 == sym1_p0 && d2 != d1 {
                 m2 = cand;
                 break;

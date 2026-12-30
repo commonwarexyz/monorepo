@@ -19,7 +19,13 @@ use commonware_utils::sync::Mutex;
 use commonware_utils::{Participant, bitmap::BitMap};
 #[cfg(not(feature = "std"))]
 use core::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
-use core::{fmt::Debug, hash::Hash, marker::PhantomData, mem::size_of, num::NonZeroU32};
+use core::{
+    fmt::Debug,
+    hash::Hash,
+    marker::PhantomData,
+    mem::size_of,
+    num::{NonZeroU32, NonZeroUsize},
+};
 #[cfg(feature = "std")]
 use std::{vec, vec::Vec};
 
@@ -318,7 +324,7 @@ pub struct EpochTreeCore<K: EpochKeyEngine, E: EpochConfig> {
     seed: Secret<[u8; SEED_LEN]>,
     label: Label,
     roots: Vec<K::Key>,
-    active_roots: usize,
+    active_roots: NonZeroUsize,
     verified_roots: bool,
     #[cfg(feature = "std")]
     initial_subtree: FlatSubtree<K, E>,
@@ -330,23 +336,24 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
     pub fn build_prefix(
         seed: [u8; SEED_LEN],
         label: Label,
-        active_roots: usize,
+        active_roots: NonZeroUsize,
         strategy: &impl Strategy,
     ) -> Self {
+        let count = active_roots.get();
         assert!(
-            active_roots >= 1 && active_roots <= E::NUM_ROOTS,
-            "active_roots must be in 1..=E::NUM_ROOTS"
+            count <= E::NUM_ROOTS,
+            "active_roots must not exceed E::NUM_ROOTS"
         );
 
         let mut roots = Vec::with_capacity(E::NUM_ROOTS);
         let initial_subtree = if E::SUBTREE_HEIGHT == 0 {
             // Pure slot-major: batch keys in SIMD-wide chunks directly across active slots.
-            let chunk_starts: Vec<(usize, usize)> = (0..active_roots)
+            let chunk_starts: Vec<(usize, usize)> = (0..count)
                 .step_by(KEYGEN_LEAF_CHUNK)
-                .map(|start| (start, (active_roots - start).min(KEYGEN_LEAF_CHUNK)))
+                .map(|start| (start, (count - start).min(KEYGEN_LEAF_CHUNK)))
                 .collect();
-            let chunks = strategy.map_collect_vec(&chunk_starts, |&(start, count)| {
-                K::public_keys_batch(&seed, label, start as u64, count)
+            let chunks = strategy.map_collect_vec(&chunk_starts, |&(start, len)| {
+                K::public_keys_batch(&seed, label, start as u64, len)
             });
             for chunk in chunks {
                 roots.extend(chunk);
@@ -355,8 +362,8 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
         } else {
             let initial_subtree = FlatSubtree::<K, E>::build(&seed, label, 0);
             roots.push(initial_subtree.root());
-            if active_roots > 1 {
-                let rest: Vec<usize> = (1..active_roots).collect();
+            if count > 1 {
+                let rest: Vec<usize> = (1..count).collect();
                 let tail_roots = strategy
                     .map_collect_vec(&rest, |&r| compute_subtree_root::<K, E>(&seed, label, r));
                 roots.extend(tail_roots);
@@ -364,7 +371,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
             initial_subtree
         };
 
-        for r in active_roots..E::NUM_ROOTS {
+        for r in count..E::NUM_ROOTS {
             roots.push(empty_subtree_root::<K>(&label, r as u32));
         }
 
@@ -387,13 +394,14 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
         seed: [u8; SEED_LEN],
         label: Label,
         roots: Vec<K::Key>,
-        active_roots: usize,
+        active_roots: NonZeroUsize,
     ) -> Option<Self> {
+        let count = active_roots.get();
         debug_assert_eq!(roots.len(), E::NUM_ROOTS);
-        if active_roots == 0 || active_roots > E::NUM_ROOTS {
+        if count > E::NUM_ROOTS {
             return None;
         }
-        if (0..active_roots).any(|r| roots[r] == empty_subtree_root::<K>(&label, r as u32)) {
+        if (0..count).any(|r| roots[r] == empty_subtree_root::<K>(&label, r as u32)) {
             return None;
         }
 
@@ -406,7 +414,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
             label,
             roots,
             active_roots,
-            verified_roots: E::SUBTREE_HEIGHT > 0 || active_roots <= 1,
+            verified_roots: E::SUBTREE_HEIGHT > 0 || count == 1,
             #[cfg(feature = "std")]
             initial_subtree,
             _epoch: PhantomData,
@@ -424,13 +432,13 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
     }
 
     /// Returns the number of active subtrees backed by real keys.
-    pub const fn active_roots(&self) -> usize {
+    pub const fn active_roots(&self) -> NonZeroUsize {
         self.active_roots
     }
 
     /// Returns the maximum number of signing slots available in this tree.
     pub const fn max_slots(&self) -> usize {
-        self.active_roots * slots_per_root::<E>()
+        self.active_roots.get() * slots_per_root::<E>()
     }
 }
 
@@ -585,7 +593,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> Debug for SignerStateCore<K, E> {
 impl<K: EpochKeyEngine, E: EpochConfig> SignerStateCore<K, E> {
     fn new(index: Participant, tree: EpochTreeCore<K, E>) -> Self {
         let max_slots = u32::try_from(tree.max_slots()).expect("the slot count must fit in u32");
-        let active_roots = tree.active_roots;
+        let active_roots = tree.active_roots.get();
         #[cfg(feature = "std")]
         let sliding = Mutex::new(SlidingState::new(tree.initial_subtree, active_roots));
         Self {
@@ -852,14 +860,11 @@ impl<K: EpochKeyEngine, E: EpochConfig> Debug for SlotSignerCore<K, E> {
 }
 
 impl<K: EpochKeyEngine, E: EpochConfig> SlotSignerCore<K, E> {
-    /// Initializes an assigned-slot signer from a non-empty validated [EpochTreeCore].
-    pub fn new(index: Participant, tree: EpochTreeCore<K, E>) -> Option<Self> {
-        if tree.max_slots() == 0 {
-            return None;
-        }
+    /// Initializes an assigned-slot signer from a validated [EpochTreeCore].
+    pub fn new(index: Participant, tree: EpochTreeCore<K, E>) -> Self {
         let state = SignerStateCore::new(index, tree);
         let spent = BitMap::zeroes(u64::from(state.max_slots()));
-        Some(Self { state, spent })
+        Self { state, spent }
     }
 
     /// Registered participant index of this signer.

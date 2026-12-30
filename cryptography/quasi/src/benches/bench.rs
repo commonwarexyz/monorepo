@@ -10,7 +10,10 @@ use commonware_cryptography_quasi::{
     verify_batch,
 };
 use criterion::{Criterion, criterion_group, criterion_main};
-use std::hint::black_box;
+use std::{
+    hint::black_box,
+    num::{NonZeroU32, NonZeroUsize},
+};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc::new(mimalloc::Config::DEFAULT);
@@ -18,23 +21,27 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc::new(mimalloc::Config::DE
 fn bench_rs(c: &mut Criterion) {
     let digest = [0x5au8; 32];
     for &(n, d) in &[(100u32, 1usize), (46, 2), (256, 1)] {
-        let mut out = vec![0u8; d * rs::domain_size(n)];
+        let n_nz = NonZeroU32::new(n).unwrap();
+        let d_nz = NonZeroUsize::new(d).unwrap();
+        let mut out = vec![0u8; d * rs::domain_size(n_nz)];
         c.bench_function(
             &format!("{}::rs_encode_all/n={} d={}", module_path!(), n, d),
             |b| {
                 b.iter(|| {
-                    rs::encode_all(black_box(&digest), n, d, black_box(&mut out));
+                    rs::encode_all(black_box(&digest), n_nz, d_nz, black_box(&mut out));
                 });
             },
         );
     }
     for &(n, d) in &[(100u32, 1usize), (46, 2)] {
+        let n_nz = NonZeroU32::new(n).unwrap();
+        let d_nz = NonZeroUsize::new(d).unwrap();
         let mut out = vec![0u8; d];
         c.bench_function(
             &format!("{}::rs_encode_party/n={} d={}", module_path!(), n, d),
             |b| {
                 b.iter(|| {
-                    rs::encode_party(black_box(&digest), n, 37, d, black_box(&mut out));
+                    rs::encode_party(black_box(&digest), n_nz, 37, d_nz, black_box(&mut out));
                 });
             },
         );
@@ -45,8 +52,9 @@ fn bench_qots_variant<V: Variant>(c: &mut Criterion, family: &str, profile: &str
     let seed = [0x42u8; SEED_LEN];
     let label = [0x24u8; 16];
     let digest = [0x77u8; 32];
-    let n = (signers * 3 / 2).max(100) as u32;
-    let cw = rs::Codeword::encode(&digest, n, V::D);
+    let n = NonZeroU32::new((signers * 3 / 2).max(100) as u32).unwrap();
+    let d = NonZeroUsize::new(V::D).unwrap();
+    let cw = rs::Codeword::encode(&digest, n, d);
 
     let mut sym0 = vec![0u8; V::D];
     cw.copy_participant(0, &mut sym0);

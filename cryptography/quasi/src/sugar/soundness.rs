@@ -13,16 +13,14 @@
 //! and fail closed on any overflow.
 
 use super::unrank::binom;
+use core::num::{NonZeroU32, NonZeroUsize};
 
-/// Returns the guaranteed honest intersection `g = 2q - n - f = n - 3f` of two `N3f1` quorums,
-/// or `0` if `participants == 0`.
+/// Returns the guaranteed honest intersection `g = 2q - n - f = n - 3f` of two `N3f1` quorums.
 #[inline(always)]
-pub const fn honest_overlap(participants: u32) -> u32 {
-    if participants == 0 {
-        return 0;
-    }
-    let f = (participants - 1) / 3;
-    participants - 3 * f
+pub const fn honest_overlap(participants: NonZeroU32) -> NonZeroU32 {
+    let n = participants.get();
+    let f = (n - 1) / 3;
+    NonZeroU32::new(n - 3 * f).expect("n - 3*((n-1)/3) is in 1..=3")
 }
 
 /// Exact comparison `a * 2^a_shift <= b * 2^b_shift` for nonnegative `u128` values.
@@ -62,26 +60,22 @@ const fn le_shifted(a: u128, a_shift: u32, b: u128, b_shift: u32) -> bool {
 ///    quantum cost by `K^2` but classical cost by `K`, the `2^-split_margin_bits` split margin
 ///    is checked at `Q = 2^64`, not `W = 2^128`.)
 pub const fn is_sound(
-    participants: u32,
-    views: usize,
-    word_bits: u32,
-    stretch_steps: u32,
+    participants: NonZeroU32,
+    views: NonZeroUsize,
+    word_bits: NonZeroU32,
+    stretch_steps: NonZeroU32,
     min_overlap: u32,
     split_margin_bits: u32,
 ) -> bool {
-    if participants == 0
-        || views == 0
-        || word_bits == 0
-        || word_bits > 128
-        || stretch_steps == 0
-        || min_overlap < 2
-    {
+    let word_bits = word_bits.get();
+    if word_bits > 128 || min_overlap < 2 {
         return false;
     }
 
-    let f = (participants - 1) / 3;
-    let h = participants - f;
-    let g = participants - 3 * f;
+    let n = participants.get();
+    let f = (n - 1) / 3;
+    let h = n - f;
+    let g = n - 3 * f;
     if g < min_overlap {
         return false;
     }
@@ -89,7 +83,7 @@ pub const fn is_sound(
     let Some(comb_g) = binom(h, g) else {
         return false;
     };
-    let k = stretch_steps as u128;
+    let k = stretch_steps.get() as u128;
     let k2 = k * k;
     let gb = match g.checked_mul(word_bits) {
         Some(v) => v,
@@ -108,7 +102,7 @@ pub const fn is_sound(
     }
 
     // 3. Pure passive luck (c = 0) across all views: V * C(H, g) * 2^M <= 2^(g * b).
-    let views_u128 = views as u128;
+    let views_u128 = views.get() as u128;
     let Some(v_comb_g) = views_u128.checked_mul(comb_g) else {
         return false;
     };
@@ -195,21 +189,21 @@ mod tests {
 
     #[test]
     fn honest_overlap_follows_n_mod_3() {
-        assert_eq!(honest_overlap(0), 0);
-        assert_eq!(honest_overlap(1), 1);
-        assert_eq!(honest_overlap(2), 2);
-        assert_eq!(honest_overlap(3), 3);
-        assert_eq!(honest_overlap(4), 1);
-        assert_eq!(honest_overlap(5), 2);
-        assert_eq!(honest_overlap(6), 3);
-        assert_eq!(honest_overlap(50), 2);
-        assert_eq!(honest_overlap(62), 2);
-        assert_eq!(honest_overlap(63), 3);
-        assert_eq!(honest_overlap(64), 1);
-        assert_eq!(honest_overlap(65), 2);
-        assert_eq!(honest_overlap(96), 3);
-        assert_eq!(honest_overlap(100), 1);
-        assert_eq!(honest_overlap(255), 3);
+        let nz = |v: u32| NonZeroU32::new(v).unwrap();
+        assert_eq!(honest_overlap(nz(1)).get(), 1);
+        assert_eq!(honest_overlap(nz(2)).get(), 2);
+        assert_eq!(honest_overlap(nz(3)).get(), 3);
+        assert_eq!(honest_overlap(nz(4)).get(), 1);
+        assert_eq!(honest_overlap(nz(5)).get(), 2);
+        assert_eq!(honest_overlap(nz(6)).get(), 3);
+        assert_eq!(honest_overlap(nz(50)).get(), 2);
+        assert_eq!(honest_overlap(nz(62)).get(), 2);
+        assert_eq!(honest_overlap(nz(63)).get(), 3);
+        assert_eq!(honest_overlap(nz(64)).get(), 1);
+        assert_eq!(honest_overlap(nz(65)).get(), 2);
+        assert_eq!(honest_overlap(nz(96)).get(), 3);
+        assert_eq!(honest_overlap(nz(100)).get(), 1);
+        assert_eq!(honest_overlap(nz(255)).get(), 3);
     }
 
     #[test]
@@ -227,53 +221,61 @@ mod tests {
 
     #[test]
     fn soundness_enforces_overlap_and_horizon() {
+        let nz32 = |v: u32| NonZeroU32::new(v).unwrap();
+        let nz = |v: usize| NonZeroUsize::new(v).unwrap();
+        let v_32k = nz(32_768);
+        let b63 = nz32(63);
+        let b86 = nz32(86);
+        let k1 = nz32(1);
+        let k16k = nz32(16_384);
+
         // S3W1024 (b=63, K=16384, g>=3, M=64): sound for n = 3f+3 <= 258 at V = 32,768.
         for n in [3, 6, 63, 96, 99, 255, 258] {
             assert!(
-                is_sound(n, 32_768, 63, 16_384, 3, 64),
+                is_sound(nz32(n), v_32k, b63, k16k, 3, 64),
                 "expected n={n} sound"
             );
         }
         // Rejects g=1 (square 3f+1) and g=2 (3f+2) committees.
-        for n in [0, 1, 2, 4, 5, 50, 62, 64, 65, 100, 256] {
+        for n in [1, 2, 4, 5, 50, 62, 64, 65, 100, 256] {
             assert!(
-                !is_sound(n, 32_768, 63, 16_384, 3, 64),
+                !is_sound(nz32(n), v_32k, b63, k16k, 3, 64),
                 "expected n={n} rejected for g>=3"
             );
         }
         // S3W1024 QROM active 2-stage split is budget-capped independently of V, while
         // S2W1024Compact relies on the view horizon (passes at V = 32,768, fails past V = 2^18).
-        assert!(is_sound(96, 1usize << 31, 63, 16_384, 3, 64));
-        assert!(is_sound(95, 32_768, 63, 16_384, 2, 40));
-        assert!(!is_sound(95, 1usize << 18, 63, 16_384, 2, 40));
+        assert!(is_sound(nz32(96), nz(1usize << 31), b63, k16k, 3, 64));
+        assert!(is_sound(nz32(95), v_32k, b63, k16k, 2, 40));
+        assert!(!is_sound(nz32(95), nz(1usize << 18), b63, k16k, 2, 40));
         // Classical 2-stage break rejects a tight Condition-1 committee once V exceeds 2^(l*b)/H:
         // at n = 134 (H = 90), C(90, 2) = 4005 <= 4096 passes Condition 1, while
         // C(90, 1) * C(90, 1) = 8100 > 4096 fails classical 2-stage break when V * 90 > 2^63.
-        assert!(is_sound(134, 32_768, 63, 16_384, 2, 0));
+        assert!(is_sound(nz32(134), v_32k, b63, k16k, 2, 0));
         #[cfg(target_pointer_width = "64")]
-        assert!(!is_sound(134, 1usize << 57, 63, 16_384, 2, 0));
+        assert!(!is_sound(nz32(134), nz(1usize << 57), b63, k16k, 2, 0));
         // Rejects overflow-inducing committees and huge margins safely without panicking.
-        assert!(!is_sound(u32::MAX, 32_768, 63, 16_384, 3, 64));
-        assert!(!is_sound(6, 1, 63, 16_384, 3, u32::MAX));
+        assert!(!is_sound(nz32(u32::MAX), v_32k, b63, k16k, 3, 64));
+        assert!(!is_sound(nz32(6), nz(1), b63, k16k, 3, u32::MAX));
 
         // S2W1024 (b=86, K=1, g>=2, M=64): accepts both g=2 and g=3, rejects g=1.
         for n in [2, 3, 5, 6, 50, 62, 63, 65, 96, 255] {
             assert!(
-                is_sound(n, 32_768, 86, 1, 2, 64),
+                is_sound(nz32(n), v_32k, b86, k1, 2, 64),
                 "expected n={n} sound for g>=2"
             );
         }
-        for n in [0, 1, 4, 64, 100, 256] {
+        for n in [1, 4, 64, 100, 256] {
             assert!(
-                !is_sound(n, 32_768, 86, 1, 2, 64),
+                !is_sound(nz32(n), v_32k, b86, k1, 2, 64),
                 "expected n={n} rejected for g>=2"
             );
         }
 
         // Exact g = 2 committee upper bounds at V = 32,768 for S2W1024 and S2W1024Compact.
-        assert!(is_sound(191, 32_768, 86, 1, 2, 64));
-        assert!(!is_sound(194, 32_768, 86, 1, 2, 64));
-        assert!(is_sound(134, 32_768, 63, 16_384, 2, 40));
-        assert!(!is_sound(137, 32_768, 63, 16_384, 2, 40));
+        assert!(is_sound(nz32(191), v_32k, b86, k1, 2, 64));
+        assert!(!is_sound(nz32(194), v_32k, b86, k1, 2, 64));
+        assert!(is_sound(nz32(134), v_32k, b63, k16k, 2, 40));
+        assert!(!is_sound(nz32(137), v_32k, b63, k16k, 2, 40));
     }
 }

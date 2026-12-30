@@ -45,7 +45,7 @@ use core::{
     fmt::{self, Debug, Display},
     hash::Hash,
     marker::PhantomData,
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
     ops::Deref,
 };
 #[cfg(feature = "std")]
@@ -162,12 +162,12 @@ pub trait Variant: QuorumVariant<Hash: StretchFamily> + private::SealedVariant {
     /// Returns whether a committee of size `participants` over `views` views satisfies this
     /// profile's Category 1 Salted Sugar-QUASI soundness bounds under `N3f1`.
     #[inline(always)]
-    fn supports_committee(participants: u32, views: usize) -> bool {
+    fn supports_committee(participants: NonZeroU32, views: NonZeroUsize) -> bool {
         soundness::is_sound(
             participants,
             views,
-            Self::WORD_BITS,
-            Self::STRETCH_STEPS,
+            NonZeroU32::new(Self::WORD_BITS).expect("WORD_BITS >= 1"),
+            NonZeroU32::new(Self::STRETCH_STEPS).expect("STRETCH_STEPS >= 1"),
             Self::MIN_OVERLAP,
             Self::SPLIT_MARGIN_BITS,
         )
@@ -344,7 +344,7 @@ impl<H: StretchFamily, P: Parameters> QuorumVariant for Sugar<H, P> {
     type Sig = Signature<Self>;
 
     #[inline(always)]
-    fn supports_committee_for_slots(participants: u32, slots: usize) -> bool {
+    fn supports_committee_for_slots(participants: NonZeroU32, slots: NonZeroUsize) -> bool {
         <Self as Variant>::supports_committee(participants, slots)
     }
 }
@@ -408,14 +408,17 @@ impl<H: StretchFamily, P: Parameters> engine_private::ConsensusEngine for Sugar<
     #[inline]
     fn single_vote_payload(
         digest: &[u8; DIGEST_LEN],
-        _participants: u32,
+        _participants: NonZeroU32,
         _participant: u32,
     ) -> [u8; DIGEST_LEN] {
         stretch_digest::<Self>(digest)
     }
 
     #[inline]
-    fn prepare_subject(digest: &[u8; DIGEST_LEN], _participants: u32) -> Self::PreparedSubject {
+    fn prepare_subject(
+        digest: &[u8; DIGEST_LEN],
+        _participants: NonZeroU32,
+    ) -> Self::PreparedSubject {
         stretch_digest::<Self>(digest)
     }
 
@@ -647,7 +650,13 @@ fn derive_positions<V: Variant>(
     let raw = u128::from_le_bytes(word.as_ref()[..16].try_into().expect("digest is 32 bytes"));
     let mask = (1u128 << V::WORD_BITS) - 1;
     let rank = raw & mask;
-    unrank_positions(rank, V::L, V::W, V::VERIFY_STEPS, out);
+    unrank_positions(
+        rank,
+        NonZeroUsize::new(V::L).expect("Sugar profile L >= 1"),
+        V::W,
+        V::VERIFY_STEPS,
+        out,
+    );
 }
 
 /// One-time Salted Sugar-QUASI public key (`N`-byte commitment to the secret salt and `L` tips).

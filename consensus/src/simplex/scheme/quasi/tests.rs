@@ -38,7 +38,7 @@ use commonware_cryptography_wots_c::{
 use commonware_math::algebra::Random;
 use commonware_parallel::Sequential;
 use commonware_utils::{
-    Faults as _, N3f1, NZU32, TestRng, TryFromIterator as _, non_empty, ordered::Map,
+    Faults as _, N3f1, NZU32, NZUsize, TestRng, TryFromIterator as _, non_empty, ordered::Map,
 };
 use core::{iter::empty, marker::PhantomData};
 use rand_core::Rng as _;
@@ -1017,10 +1017,6 @@ fn construction_rejects_unsound_committees_incompatible_layouts_duplicates_and_b
     let mut rng = TestRng::new(55);
 
     // 1. Empty committee -> InvalidCommitteeSize.
-    assert_eq!(
-        check_config::<TestWotsSuite>(0, full_horizon()),
-        Err(Error::InvalidCommitteeSize)
-    );
     let empty_map: Map<ed25519::PublicKey, Registration<TestWotsSuite, ed25519::PublicKey>> =
         Map::try_from_iter(empty()).unwrap();
     assert_eq!(
@@ -1036,7 +1032,7 @@ fn construction_rejects_unsound_committees_incompatible_layouts_duplicates_and_b
 
     // 2. Horizon exceeding layout -> IncompatibleHorizon.
     assert_eq!(
-        check_config::<TestWotsSuite>(4, ViewHorizon::new(NZU32!(17))),
+        check_config::<TestWotsSuite>(NZU32!(4), ViewHorizon::new(NZU32!(17))),
         Err(Error::IncompatibleHorizon)
     );
     type TinyCounter = WotsSuite<
@@ -1048,21 +1044,21 @@ fn construction_rejects_unsound_committees_incompatible_layouts_duplicates_and_b
         TreeLayout<1, 0>,
     >;
     assert_eq!(
-        check_config::<TinyCounter>(4, ViewHorizon::new(NZU32!(4))),
+        check_config::<TinyCounter>(NZU32!(4), ViewHorizon::new(NZU32!(4))),
         Err(Error::IncompatibleHorizon)
     );
 
     // 3. Sugar committee soundness -> UnsupportedNotarizeCommittee (n = 4, 5, 94 fail S3*).
-    for bad_n in [4u32, 5, 94] {
+    for bad_n in [NZU32!(4), NZU32!(5), NZU32!(94)] {
         assert_eq!(
             check_config::<TestSugarSuite>(bad_n, full_horizon()),
             Err(Error::UnsupportedNotarizeCommittee {
-                participants: bad_n,
+                participants: bad_n.get(),
                 slots: NotarizeLayout::SLOTS,
             })
         );
     }
-    assert!(check_config::<TestSugarSuite>(6, full_horizon()).is_ok());
+    assert!(check_config::<TestSugarSuite>(NZU32!(6), full_horizon()).is_ok());
 
     // 4. QUASI committee soundness -> UnsupportedQuasiCommittee (Q1 rejects n = 91, Q16 rejects n = 1).
     type Q1Wots = WotsSuite<
@@ -1074,14 +1070,14 @@ fn construction_rejects_unsound_committees_incompatible_layouts_duplicates_and_b
         TreeLayout<2, 1>,
     >;
     assert_eq!(
-        check_config::<Q1Wots>(91, ViewHorizon::new(NZU32!(4))),
+        check_config::<Q1Wots>(NZU32!(91), ViewHorizon::new(NZU32!(4))),
         Err(Error::UnsupportedQuasiCommittee {
             participants: 91,
             slots: 8,
         })
     );
     assert_eq!(
-        check_config::<TestWotsSuite>(1, full_horizon()),
+        check_config::<TestWotsSuite>(NZU32!(1), full_horizon()),
         Err(Error::UnsupportedQuasiCommittee {
             participants: 1,
             slots: QuasiLayout::SLOTS,
@@ -1227,19 +1223,19 @@ fn construction_rejects_unsound_committees_incompatible_layouts_duplicates_and_b
     let short_n = WotsEpochTree::<WotsCBlake3W16, NotarizeLayout>::build_prefix(
         [0x11; 32],
         [0x21; 16],
-        4,
+        NZUsize!(4),
         &Sequential,
     );
     let short_q = QuasiEpochTree::<QuasiBlake3Q16, QuasiLayout>::build_prefix(
         [0x12; 32],
         [0x22; 16],
-        8,
+        NZUsize!(8),
         &Sequential,
     );
     let short_c = WotsEpochTree::<WotsCBlake3W16, CounterLayout>::build_prefix(
         [0x13; 32],
         [0x23; 16],
-        1,
+        NZUsize!(1),
         &Sequential,
     );
     let mut prefix_entries: Vec<_> = good_map
@@ -1771,7 +1767,7 @@ fn slot_major_large_committees_end_to_end_and_exact_sizes() {
         WotsCBlake3W512,
         TreeLayout<4, 1>,
     >;
-    assert!(check_config::<Sugar63>(63, h1).is_ok());
+    assert!(check_config::<Sugar63>(NZU32!(63), h1).is_ok());
     assert!(
         check_config::<
             SugarSuite<
@@ -1782,7 +1778,7 @@ fn slot_major_large_committees_end_to_end_and_exact_sizes() {
                 WotsCBlake3W512,
                 TreeLayout<4, 1>,
             >,
-        >(62, h1)
+        >(NZU32!(62), h1)
         .is_ok()
     );
 }

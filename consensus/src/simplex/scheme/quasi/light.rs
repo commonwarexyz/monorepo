@@ -261,7 +261,7 @@ impl<P: PublicKey, S: Suite, F: PublicKey> LightVerifier<P, S, F> {
         checkpoint: Checkpoint<S::Digest>,
     ) -> Result<Self, Error> {
         let n = checkpoint.participants.get();
-        check_config::<S>(n, checkpoint.horizon)?;
+        check_config::<S>(checkpoint.participants, checkpoint.horizon)?;
 
         let (notarize_ns, quasi_ns, counter_ns, fallback_ns) =
             namespaces::<S>(base, epoch, checkpoint.horizon, &checkpoint.roster);

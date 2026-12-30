@@ -549,18 +549,19 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
 
     /// Builds all subtrees with the given strategy scheduling roots after the first.
     pub fn build_parallel(seed: [u8; SEED_LEN], label: Label, strategy: &impl Strategy) -> Self {
-        Self::build_prefix(seed, label, E::NUM_ROOTS, strategy)
+        let active_roots = NonZeroUsize::new(E::NUM_ROOTS).expect("NUM_ROOTS is a power of two");
+        Self::build_prefix(seed, label, active_roots, strategy)
     }
 
-    /// Builds active_roots subtrees and fills unused entries with distinct empty commitments.
+    /// Builds `active_roots` subtrees and fills unused entries with distinct empty commitments.
     ///
     /// # Panics
     ///
-    /// Panics if active_roots is zero or exceeds E::NUM_ROOTS.
+    /// Panics if `active_roots` exceeds `E::NUM_ROOTS`.
     pub fn build_prefix(
         seed: [u8; SEED_LEN],
         label: Label,
-        active_roots: usize,
+        active_roots: NonZeroUsize,
         strategy: &impl Strategy,
     ) -> Self {
         Self {
@@ -570,21 +571,22 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
 
     /// Restores a full tree from its seed and registered roots.
     pub fn from_roots(seed: [u8; SEED_LEN], roots: EpochRoots<V, E>) -> Option<Self> {
-        Self::from_roots_prefix(seed, roots, E::NUM_ROOTS)
+        let active_roots = NonZeroUsize::new(E::NUM_ROOTS).expect("NUM_ROOTS is a power of two");
+        Self::from_roots_prefix(seed, roots, active_roots)
     }
 
-    /// Restores a tree with signing limited to the first active_roots subtrees.
+    /// Restores a tree with signing limited to the first `active_roots` subtrees.
     pub fn from_roots_prefix(
         seed: [u8; SEED_LEN],
         roots: EpochRoots<V, E>,
-        active_roots: usize,
+        active_roots: NonZeroUsize,
     ) -> Option<Self> {
         Some(Self {
             core: EpochTreeCore::from_roots_prefix(seed, roots.label, roots.roots, active_roots)?,
         })
     }
 
-    /// Returns the public EpochRoots committed to by this tree.
+    /// Returns the public [EpochRoots] committed to by this tree.
     pub fn roots(&self) -> EpochRoots<V, E> {
         EpochRoots {
             label: self.core.label(),
@@ -594,7 +596,7 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
     }
 
     /// Returns the number of active subtrees backed by real WOTS+C keys.
-    pub const fn active_roots(&self) -> usize {
+    pub const fn active_roots(&self) -> NonZeroUsize {
         self.core.active_roots()
     }
 
@@ -823,7 +825,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> SlotSigner<
     ) -> Option<Self> {
         let identity = participants.get_key(&tree.roots())?.clone();
         let index = participants.position(&identity)?;
-        let core = SlotSignerCore::new(Participant::from_usize(index), tree.core)?;
+        let core = SlotSignerCore::new(Participant::from_usize(index), tree.core);
         Some(Self {
             identity,
             core,
@@ -952,11 +954,14 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
 
     /// Creates a read-only verifier when zero or more participants registered WOTS+C roots.
     ///
-    /// Returns `None` if any two registered root sets are identical.
+    /// Returns `None` if `participants` is empty or any two registered root sets are identical.
     pub fn verifier_optional(
         namespace: &[u8],
         participants: Map<P, Option<EpochRoots<V, E>>>,
     ) -> Option<Self> {
+        if participants.is_empty() {
+            return None;
+        }
         let roots: Vec<_> = participants.values().to_vec();
         if !has_unique_roots(&roots) {
             return None;
@@ -985,7 +990,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
             .iter()
             .position(|r| r.as_ref() == Some(&tree_roots))?;
         let identity = self.participants.get(index)?.clone();
-        let core = SlotSignerCore::new(Participant::from_usize(index), tree.core)?;
+        let core = SlotSignerCore::new(Participant::from_usize(index), tree.core);
         Some(SlotSigner {
             identity,
             core,
@@ -3631,7 +3636,7 @@ mod tests {
         let tree = EpochTree::<WotsCBlake3W512, TreeLayout<4, 4>>::build_prefix(
             seed,
             label,
-            2,
+            commonware_utils::NZUsize!(2),
             &Sequential,
         );
         let roots = tree.roots();
@@ -3649,9 +3654,12 @@ mod tests {
         // The matching seed restores all 32 active slots. The next slot is outside the prefix.
         let sk = ed25519::PrivateKey::random(&mut rng);
         let participants = BiMap::try_from(vec![(sk.public_key(), roots.clone())]).unwrap();
-        let rebuilt =
-            EpochTree::<WotsCBlake3W512, TreeLayout<4, 4>>::from_roots_prefix(seed, roots, 2)
-                .unwrap();
+        let rebuilt = EpochTree::<WotsCBlake3W512, TreeLayout<4, 4>>::from_roots_prefix(
+            seed,
+            roots,
+            commonware_utils::NZUsize!(2),
+        )
+        .unwrap();
         let scheme = Scheme::signer(b"prefix-test", participants, rebuilt).unwrap();
         for v in 0..32u64 {
             let att = scheme
@@ -4133,7 +4141,12 @@ mod tests {
             rng.fill_bytes(&mut seed);
             rng.fill_bytes(&mut label);
             let tree = if partial_prefix {
-                EpochTree::<V, E>::build_prefix(seed, label, 2, &Sequential)
+                EpochTree::<V, E>::build_prefix(
+                    seed,
+                    label,
+                    commonware_utils::NZUsize!(2),
+                    &Sequential,
+                )
             } else {
                 EpochTree::<V, E>::build(seed, label)
             };
@@ -4774,7 +4787,12 @@ mod tests {
             let mut label = [0u8; LABEL_LEN];
             rng.fill_bytes(&mut seed);
             rng.fill_bytes(&mut label);
-            let tree = EpochTree::<V, E>::build_prefix(seed, label, 1, &Sequential);
+            let tree = EpochTree::<V, E>::build_prefix(
+                seed,
+                label,
+                commonware_utils::NZUsize!(1),
+                &Sequential,
+            );
             entries.push((id, tree.roots()));
             trees.push(tree);
         }
@@ -4972,7 +4990,7 @@ mod tests {
         let prefix_tree = EpochTree::<WotsCBlake3W16, TreeLayout<2, 3>>::build_prefix(
             seed,
             label,
-            1,
+            commonware_utils::NZUsize!(1),
             &Sequential,
         );
         let prefix_roots = prefix_tree.roots();
@@ -4981,8 +4999,12 @@ mod tests {
                 .is_none()
         );
         assert!(
-            EpochTree::<WotsCBlake3W16, TreeLayout<2, 3>>::from_roots_prefix(seed, prefix_roots, 1)
-                .is_some()
+            EpochTree::<WotsCBlake3W16, TreeLayout<2, 3>>::from_roots_prefix(
+                seed,
+                prefix_roots,
+                commonware_utils::NZUsize!(1),
+            )
+            .is_some()
         );
 
         let full = EpochTree::<WotsCBlake3W16, TreeLayout<2, 3>>::build(seed, label);
@@ -5266,16 +5288,22 @@ mod tests {
     }
 
     #[test]
-    fn empty_optional_verifier_rejects_empty_certificate_without_panic() {
+    fn empty_optional_verifier_rejects_empty_committee_and_empty_bimap_verifier_does_not_panic() {
         type V = WotsCBlake3W16;
         type E = TreeLayout<2, 3>;
 
         let empty: Map<ed25519::PublicKey, Option<EpochRoots<V, E>>> = Map::try_from([]).unwrap();
-        let verifier = Generic::<ed25519::PublicKey, V, E, TestNs>::verifier_optional(
-            b"empty-committee",
-            empty,
-        )
-        .unwrap();
+        assert!(
+            Generic::<ed25519::PublicKey, V, E, TestNs>::verifier_optional(
+                b"empty-committee",
+                empty,
+            )
+            .is_none()
+        );
+
+        let empty_bimap: BiMap<ed25519::PublicKey, EpochRoots<V, E>> = BiMap::try_from([]).unwrap();
+        let verifier =
+            Generic::<ed25519::PublicKey, V, E, TestNs>::verifier(b"empty-committee", empty_bimap);
         let cert = Certificate::<V, E> {
             signers: Signers::new(0, []).unwrap(),
             signatures: Vec::new(),

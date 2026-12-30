@@ -11,7 +11,11 @@ use commonware_codec::{FixedArray, FixedSize};
 use commonware_cryptography::{Digest, SecretHasher};
 use commonware_cryptography_wots_c::chains::MAX_N;
 use commonware_utils::Array;
-use core::{fmt::Debug, hash::Hash, num::NonZeroUsize};
+use core::{
+    fmt::Debug,
+    hash::Hash,
+    num::{NonZeroU32, NonZeroUsize},
+};
 #[cfg(feature = "std")]
 use std::vec::Vec;
 use zeroize::Zeroize;
@@ -36,8 +40,8 @@ pub struct ConsensusDomains {
 
 pub(crate) mod private {
     use super::{
-        ConsensusDomains, EpochConfig, Label, MAX_N, MAX_PARAM_BYTES, NonZeroUsize, QuorumVariant,
-        SEED_LEN, Vec,
+        ConsensusDomains, EpochConfig, Label, MAX_N, MAX_PARAM_BYTES, NonZeroU32, NonZeroUsize,
+        QuorumVariant, SEED_LEN, Vec,
     };
     use crate::rs::DIGEST_LEN;
 
@@ -90,12 +94,15 @@ pub(crate) mod private {
         /// whole committee.
         fn single_vote_payload(
             digest: &[u8; DIGEST_LEN],
-            participants: u32,
+            participants: NonZeroU32,
             participant: u32,
         ) -> [u8; DIGEST_LEN];
 
         /// Prepares shared per-subject state once for a batch or certificate.
-        fn prepare_subject(digest: &[u8; DIGEST_LEN], participants: u32) -> Self::PreparedSubject;
+        fn prepare_subject(
+            digest: &[u8; DIGEST_LEN],
+            participants: NonZeroU32,
+        ) -> Self::PreparedSubject;
 
         /// Extracts one participant's 32-byte verification payload from prepared subject state.
         fn vote_payload(subject: &Self::PreparedSubject, participant: u32) -> [u8; DIGEST_LEN];
@@ -155,5 +162,5 @@ pub trait QuorumVariant:
 
     /// Returns whether a committee of size `participants` over `slots` epoch slots satisfies
     /// this variant's `N3f1` soundness condition.
-    fn supports_committee_for_slots(participants: u32, slots: usize) -> bool;
+    fn supports_committee_for_slots(participants: NonZeroU32, slots: NonZeroUsize) -> bool;
 }

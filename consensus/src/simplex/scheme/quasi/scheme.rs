@@ -161,7 +161,7 @@ impl<P: PublicKey, S: Suite, K: Signer> Scheme<P, S, K> {
     ) -> Result<Self, Error> {
         let n_u32 = u32::try_from(participants.len()).map_err(|_| Error::InvalidCommitteeSize)?;
         let committee_size = NonZeroU32::new(n_u32).ok_or(Error::InvalidCommitteeSize)?;
-        check_config::<S>(n_u32, horizon)?;
+        check_config::<S>(committee_size, horizon)?;
 
         // Unzip the single identity-ordered map into per-tier registration maps so every tier
         // shares the exact same committee indices and rejects duplicate registered roots or keys.

@@ -19,7 +19,7 @@ use core::{
     fmt::{Debug, Display},
     hash::Hash,
     marker::PhantomData,
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
     ops::Deref,
 };
 #[cfg(feature = "std")]
@@ -117,8 +117,11 @@ pub trait Variant: QuorumVariant + private::SealedVariant {
     /// Returns whether a committee of size `participants` satisfies the Deterministic QUASI
     /// `N3f1` soundness condition for this variant.
     #[inline(always)]
-    fn supports_committee(participants: u32) -> bool {
-        rs::is_sound(participants, Self::D)
+    fn supports_committee(participants: NonZeroU32) -> bool {
+        rs::is_sound(
+            participants,
+            NonZeroUsize::new(Self::D).expect("variant symbol width D >= 1"),
+        )
     }
 
     /// Returns the tip position (number of steps from start) of chain `chain < Self::L`.
@@ -278,8 +281,11 @@ impl<H: HashFamily, P: Parameters> QuorumVariant for Quasi<H, P> {
     type Sig = Signature<Self>;
 
     #[inline(always)]
-    fn supports_committee_for_slots(participants: u32, _slots: usize) -> bool {
-        rs::is_sound(participants, P::D)
+    fn supports_committee_for_slots(participants: NonZeroU32, _slots: NonZeroUsize) -> bool {
+        rs::is_sound(
+            participants,
+            NonZeroUsize::new(P::D).expect("variant symbol width D >= 1"),
+        )
     }
 }
 
@@ -346,23 +352,22 @@ impl<H: HashFamily, P: Parameters> engine_private::ConsensusEngine for Quasi<H, 
     #[inline]
     fn single_vote_payload(
         digest: &[u8; DIGEST_LEN],
-        participants: u32,
+        participants: NonZeroU32,
         participant: u32,
     ) -> [u8; DIGEST_LEN] {
         let mut symbols = [0u8; DIGEST_LEN];
-        rs::encode_party(
-            digest,
-            participants,
-            participant,
-            P::D,
-            &mut symbols[..P::D],
-        );
+        let d = NonZeroUsize::new(P::D).expect("variant symbol width D >= 1");
+        rs::encode_party(digest, participants, participant, d, &mut symbols[..P::D]);
         symbols
     }
 
     #[inline]
-    fn prepare_subject(digest: &[u8; DIGEST_LEN], participants: u32) -> Self::PreparedSubject {
-        rs::Codeword::encode(digest, participants, P::D)
+    fn prepare_subject(
+        digest: &[u8; DIGEST_LEN],
+        participants: NonZeroU32,
+    ) -> Self::PreparedSubject {
+        let d = NonZeroUsize::new(P::D).expect("variant symbol width D >= 1");
+        rs::Codeword::encode(digest, participants, d)
     }
 
     #[inline]

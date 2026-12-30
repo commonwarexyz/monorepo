@@ -7,6 +7,8 @@
 //! Cumulative counts use the hockey-stick inclusion-exclusion identity in exact `u128`
 //! arithmetic, requiring zero heap allocations and zero static lookup tables.
 
+use core::num::NonZeroUsize;
+
 /// Factorials `0! ..= 12!` for single-division small-`k` binomial fast paths.
 const FACTORIAL: [u128; 13] = [
     1,
@@ -207,18 +209,18 @@ pub const fn cum_sum(chains: usize, max_sum: i64, radix: usize) -> Option<u128> 
 ///
 /// # Panics
 ///
-/// Panics if `out.len() != chains`, `chains == 0`, `radix < 2`, `radix - 1 > u16::MAX`,
-/// `verify_steps > chains * (radix - 1)`, an intermediate `cum_sum` overflows `u128`, or `rank`
-/// is out of range for `(chains, radix, verify_steps)`.
+/// Panics if `out.len() != chains.get()`, `radix < 2`, `radix - 1 > u16::MAX`,
+/// `verify_steps > chains.get() * (radix - 1)`, an intermediate `cum_sum` overflows `u128`, or
+/// `rank` is out of range for `(chains, radix, verify_steps)`.
 pub fn unrank_positions(
     mut rank: u128,
-    chains: usize,
+    chains: NonZeroUsize,
     radix: usize,
     verify_steps: u32,
     out: &mut [u16],
 ) {
+    let chains = chains.get();
     assert_eq!(out.len(), chains);
-    assert!(chains > 0);
     assert!(radix >= 2 && radix - 1 <= u16::MAX as usize);
 
     let max_digit = (radix - 1) as u32;
@@ -295,8 +297,9 @@ mod tests {
             let mut pos = vec![0u16; chains];
             let max_d = (radix - 1) as u16;
 
+            let chains_nz = NonZeroUsize::new(chains).unwrap();
             for rank in 0..total {
-                unrank_positions(rank, chains, radix, verify_steps, &mut pos);
+                unrank_positions(rank, chains_nz, radix, verify_steps, &mut pos);
                 let y: Vec<u16> = pos.iter().map(|&p| max_d - p).collect();
                 assert!(pos.iter().all(|&p| usize::from(p) < radix));
                 assert_eq!(y.iter().map(|&d| u32::from(d)).sum::<u32>(), verify_steps);
@@ -345,15 +348,16 @@ mod tests {
             let mut first = vec![0u16; chains];
             let mut mid = vec![0u16; chains];
             let mut last = vec![0u16; chains];
-            unrank_positions(0, chains, radix, verify_steps, &mut first);
+            let chains_nz = NonZeroUsize::new(chains).unwrap();
+            unrank_positions(0, chains_nz, radix, verify_steps, &mut first);
             unrank_positions(
                 (1u128 << word_bits) - 1,
-                chains,
+                chains_nz,
                 radix,
                 verify_steps,
                 &mut mid,
             );
-            unrank_positions(total - 1, chains, radix, verify_steps, &mut last);
+            unrank_positions(total - 1, chains_nz, radix, verify_steps, &mut last);
 
             for v in [&first, &mid, &last] {
                 assert!(v.iter().all(|&p| usize::from(p) < radix));
@@ -378,13 +382,13 @@ mod tests {
     fn unrank_panics_on_out_of_range_rank() {
         let total = count_sum(4, 5, 7).unwrap();
         let mut out = [0u16; 4];
-        unrank_positions(total, 4, 5, 7, &mut out);
+        unrank_positions(total, NonZeroUsize::new(4).unwrap(), 5, 7, &mut out);
     }
 
     #[test]
     #[should_panic(expected = "verify_steps out of range")]
     fn unrank_panics_on_out_of_range_verify_steps() {
         let mut out = [0u16; 4];
-        unrank_positions(0, 4, 5, 17, &mut out);
+        unrank_positions(0, NonZeroUsize::new(4).unwrap(), 5, 17, &mut out);
     }
 }

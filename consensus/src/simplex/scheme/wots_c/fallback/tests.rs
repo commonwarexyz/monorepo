@@ -606,7 +606,12 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
         ed25519::PrivateKey::from_seed(4),
     ];
     let tree_full = |count| {
-        EpochTree::<WotsCBlake3W16, Layout>::build_prefix([0; 32], [1; 16], count, &Sequential)
+        EpochTree::<WotsCBlake3W16, Layout>::build_prefix(
+            [0; 32],
+            [1; 16],
+            core::num::NonZeroUsize::new(count).unwrap(),
+            &Sequential,
+        )
     };
     let other = EpochTree::<WotsCBlake3W16, Layout>::build([2; 32], [3; 16]);
     let regs = |w0: Option<_>, w1: Option<_>| {
