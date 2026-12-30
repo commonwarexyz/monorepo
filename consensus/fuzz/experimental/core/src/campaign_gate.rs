@@ -37,12 +37,13 @@
 //! the gate cannot read or that contradicts itself, a corpus the gate cannot
 //! copy); else [`audit::EXIT_GATE`] when any scheduled
 //! target failed (not configured, no run, a missing required label or joint
-//! cell, a tool that exited with another code, as after an input that
-//! panicked); else [`audit::EXIT_OK`]. The gate writes the receipt whenever
+//! cell, fewer liveness-checked runs than the target's floor, a tool that
+//! exited with another code, as after an input that panicked); else
+//! [`audit::EXIT_OK`]. The gate writes the receipt whenever
 //! the command line and the manifest are valid. A receipt with a gate failure
 //! only is valid; a usage failure can leave it without a corpus revision.
 
-use crate::reach::{audit, json_string, labels::oracle};
+use crate::reach::{LivenessFloor, audit, json_string, labels::oracle};
 use commonware_cryptography::{Hasher, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -91,8 +92,9 @@ pub const MAX_ENTRY_BYTES: usize = 64 << 10;
 pub const MAX_FAILURE_CHARS: usize = 1024;
 
 /// The most failures of one target in a receipt: a run with no input, missing
-/// labels, missing joint cells and an exit code the report contradicts.
-const MAX_TARGET_FAILURES: usize = 4;
+/// labels, missing joint cells, a liveness floor the runs missed and an exit
+/// code the report contradicts.
+const MAX_TARGET_FAILURES: usize = 5;
 
 /// The largest receipt the gate writes and reads. A JSON string takes at most
 /// six bytes per character (`\u00XX`), so the metadata, the unaudited
@@ -414,12 +416,18 @@ pub struct TargetReceipt {
     pub oracle_liveness_checked: u64,
     /// The runs that reached [`oracle::LIVENESS_SAFETY_ONLY`], zero when none.
     pub oracle_liveness_safety_only: u64,
+    /// The least share of the runs, in percent (`1..=100`), that must reach
+    /// [`oracle::LIVENESS_CHECKED`], as the audit reported it
+    /// ([`crate::reach::RequiredProfile::min_liveness_checked_pct`]); `None`
+    /// without a floor. A receipt without the key has none.
+    pub min_liveness_checked_pct: Option<u8>,
     /// The required labels no run reached.
     pub missing_required: Vec<String>,
     /// The valid joint cells no run witnessed, as the tool names them.
     pub missing_joint_cells: Vec<String>,
     /// Whether the target passed its gate: the tool ran, read its corpus,
-    /// ran at least one input and reported nothing missing.
+    /// ran at least one input, reported nothing missing and met its liveness
+    /// floor.
     pub gate_passed: bool,
 }
 
@@ -446,10 +454,22 @@ impl TargetReceipt {
             executed_labels: BTreeMap::new(),
             oracle_liveness_checked: 0,
             oracle_liveness_safety_only: 0,
+            min_liveness_checked_pct: None,
             missing_required: Vec::new(),
             missing_joint_cells: Vec::new(),
             gate_passed: false,
         }
+    }
+
+    /// The liveness-checked runs against the entry's floor; `None` without
+    /// one.
+    pub fn liveness_floor(&self) -> Option<LivenessFloor> {
+        self.min_liveness_checked_pct
+            .map(|floor_pct| LivenessFloor {
+                checked: self.oracle_liveness_checked,
+                runs: self.runs,
+                floor_pct,
+            })
     }
 
     fn write_json(&self, out: &mut String) {
@@ -479,6 +499,11 @@ impl TargetReceipt {
             out,
             ",\"oracle_liveness_safety_only\":{}",
             self.oracle_liveness_safety_only
+        );
+        let _ = write!(
+            out,
+            ",\"min_liveness_checked_pct\":{}",
+            optional_json(self.min_liveness_checked_pct.map(u64::from))
         );
         let _ = write!(
             out,
@@ -520,6 +545,10 @@ impl TargetReceipt {
         let missing_joint_cells =
             json::strings(field("missing_joint_cells")?, "missing_joint_cells")?;
         let gate_passed = json::boolean(field("gate_passed")?, "gate_passed")?;
+        let min_liveness_checked_pct = json::optional_percent(
+            object.take("min_liveness_checked_pct"),
+            "min_liveness_checked_pct",
+        )?;
         object.finish()?;
         Ok(Self {
             suite,
@@ -530,6 +559,7 @@ impl TargetReceipt {
             executed_labels,
             oracle_liveness_checked,
             oracle_liveness_safety_only,
+            min_liveness_checked_pct,
             missing_required,
             missing_joint_cells,
             gate_passed,
@@ -682,10 +712,12 @@ fn strings_json(values: &[String]) -> String {
 /// [`SUITES`] or in none for a target the manifest does not configure. Each
 /// entry's oracle counts are those of its executed labels (zero for an absent
 /// label), no label has more runs than the entry, the entry has no more runs
-/// than its limit (above zero), a passed entry has a suite and a run and
-/// misses nothing, an entry without its joint profile misses no joint cell,
-/// and an entry without a suite has no joint profile, no limit, no run and no
-/// label. `passed` holds exactly when no failure is listed and every entry
+/// than its limit (above zero), its liveness floor is 1 to 100, a passed
+/// entry has a suite and a run, misses nothing and has at least the share of
+/// liveness-checked runs its floor names ([`LivenessFloor::passed`]), an
+/// entry without its joint profile misses no joint cell, and an entry without
+/// a suite has no joint profile, no limit, no floor, no run and no label.
+/// `passed` holds exactly when no failure is listed and every entry
 /// passed. A determinism period is above zero (`None` is off), and
 /// determinism checks need one.
 pub fn validate_receipt(receipt: &CampaignReceipt, require_pass: bool) -> Result<(), Vec<String>> {
@@ -783,6 +815,7 @@ fn target_problems(target: &TargetReceipt, problems: &mut Vec<String>) {
         None => {
             let audited = target.joint
                 || target.limit.is_some()
+                || target.min_liveness_checked_pct.is_some()
                 || target.runs > 0
                 || !target.executed_labels.is_empty()
                 || !target.missing_required.is_empty()
@@ -835,6 +868,14 @@ fn target_problems(target: &TargetReceipt, problems: &mut Vec<String>) {
             "{name}: missing_joint_cells without a joint profile"
         ));
     }
+    if let Some(floor) = target
+        .min_liveness_checked_pct
+        .filter(|floor| !(1..=100).contains(floor))
+    {
+        problems.push(format!(
+            "{name}: min_liveness_checked_pct is {floor}, outside 1 to 100"
+        ));
+    }
     if target.gate_passed {
         if target.runs == 0 {
             problems.push(format!("{name}: gate_passed with no run"));
@@ -849,6 +890,11 @@ fn target_problems(target: &TargetReceipt, problems: &mut Vec<String>) {
             problems.push(format!(
                 "{name}: gate_passed with missing_joint_cells {}",
                 target.missing_joint_cells.join(", ")
+            ));
+        }
+        if let Some(floor) = target.liveness_floor().filter(|floor| !floor.passed()) {
+            problems.push(format!(
+                "{name}: gate_passed below its liveness floor, {floor}"
             ));
         }
     }
@@ -1098,13 +1144,20 @@ struct Report {
     labels: BTreeMap<String, u64>,
     missing: Vec<String>,
     missing_cells: Vec<String>,
+    min_liveness_checked_pct: Option<u8>,
 }
 
 /// The report of `entry` on a tool's `stdout`: the report object on its
 /// first line and, for a joint entry, the first later line whose `joint` key
 /// names a profile. Keys the gate does not read are skipped. A report with
 /// more runs than the entry's limit, a label with more runs than the report,
-/// a `missing` list other than the `required` labels no run reached, a joint
+/// a `missing` list other than the `required` labels no run reached, an
+/// `oracle_liveness_checked` or `oracle_liveness_safety_only` count other
+/// than the runs of its label, a `min_liveness_checked_pct` outside 1 to 100,
+/// a floor without [`oracle::LIVENESS_CHECKED`] in `required` or that label
+/// there without a floor, a `liveness_floor_passed` other than the verdict of
+/// its `min_liveness_checked_pct` on those runs ([`LivenessFloor::passed`],
+/// `null` exactly without a floor), a joint
 /// report without cells (a valid joint profile has at least one pair cell), a
 /// joint cell with more runs than the report, more executed runs than its
 /// own or more witnessed runs than executed ones (a valid joint profile's
@@ -1158,6 +1211,66 @@ fn read_report(entry: &Entry, stdout: &[u8]) -> Result<Report, String> {
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
+    }
+    let reached = |label: &str| labels.get(label).copied().unwrap_or(0);
+    for (key, label) in [
+        ("oracle_liveness_checked", oracle::LIVENESS_CHECKED),
+        ("oracle_liveness_safety_only", oracle::LIVENESS_SAFETY_ONLY),
+    ] {
+        let count = json::number(report.required(key)?, key)?;
+        if count != reached(label) {
+            return Err(format!(
+                "{key} is {count}, but {label} has {} runs",
+                reached(label)
+            ));
+        }
+    }
+    let min_liveness_checked_pct = json::optional_percent(
+        Some(report.required("min_liveness_checked_pct")?),
+        "min_liveness_checked_pct",
+    )?;
+    let checks = required
+        .iter()
+        .any(|label| label == oracle::LIVENESS_CHECKED);
+    match (checks, min_liveness_checked_pct) {
+        (true, None) => {
+            return Err(format!(
+                "required lists {} and min_liveness_checked_pct is null",
+                oracle::LIVENESS_CHECKED
+            ));
+        }
+        (false, Some(floor)) => {
+            return Err(format!(
+                "a floor of {floor}% and required does not list {}",
+                oracle::LIVENESS_CHECKED
+            ));
+        }
+        (true, Some(_)) | (false, None) => {}
+    }
+    let floor = min_liveness_checked_pct.map(|floor_pct| LivenessFloor {
+        checked: reached(oracle::LIVENESS_CHECKED),
+        runs,
+        floor_pct,
+    });
+    let verdict = match report.required("liveness_floor_passed")? {
+        json::Value::Null => None,
+        value => Some(json::boolean(value, "liveness_floor_passed")?),
+    };
+    match (floor, verdict) {
+        (None, None) => {}
+        (Some(floor), Some(passed)) if passed == floor.passed() => {}
+        (None, Some(_)) => {
+            return Err("liveness_floor_passed is a verdict without a floor".to_string());
+        }
+        (Some(floor), None) => {
+            return Err(format!(
+                "a floor of {}% and no liveness_floor_passed",
+                floor.floor_pct
+            ));
+        }
+        (Some(floor), Some(passed)) => {
+            return Err(format!("liveness_floor_passed is {passed}, but {floor}"));
+        }
     }
     let mut missing_cells = Vec::new();
     if entry.joint {
@@ -1234,6 +1347,7 @@ fn read_report(entry: &Entry, stdout: &[u8]) -> Result<Report, String> {
         labels,
         missing,
         missing_cells,
+        min_liveness_checked_pct,
     })
 }
 
@@ -1245,8 +1359,8 @@ fn read_report(entry: &Entry, stdout: &[u8]) -> Result<Report, String> {
 /// above [`MAX_ENTRY_BYTES`], gives a usage failure. A tool
 /// that exited with a code other than the three of [`audit`], or was ended
 /// by a signal, gives a gate failure, and so do a report with no run, a
-/// missing required label and a missing joint cell. Each failure names the
-/// target.
+/// missing required label, a missing joint cell and runs below the target's
+/// liveness floor. Each failure names the target.
 pub fn target_receipt(entry: &Entry, output: &AuditOutput) -> TargetOutcome {
     let target = entry.target.as_str();
     let mut outcome = TargetOutcome {
@@ -1314,6 +1428,7 @@ pub fn target_receipt(entry: &Entry, output: &AuditOutput) -> TargetOutcome {
         .get(oracle::LIVENESS_SAFETY_ONLY)
         .copied()
         .unwrap_or(0);
+    receipt.min_liveness_checked_pct = report.min_liveness_checked_pct;
     receipt.executed_labels = report.labels;
     receipt.missing_required = report.missing;
     receipt.missing_joint_cells = report.missing_cells;
@@ -1331,8 +1446,10 @@ pub fn target_receipt(entry: &Entry, output: &AuditOutput) -> TargetOutcome {
         return outcome;
     }
     let receipt = &mut outcome.receipt;
-    let gate_failed =
-        !receipt.missing_required.is_empty() || !receipt.missing_joint_cells.is_empty();
+    let missed_floor = receipt.liveness_floor().filter(|floor| !floor.passed());
+    let gate_failed = !receipt.missing_required.is_empty()
+        || !receipt.missing_joint_cells.is_empty()
+        || missed_floor.is_some();
     let mut failures = Vec::new();
     if receipt.runs == 0 {
         failures.push((audit::EXIT_GATE, format!("{target}: no input ran")));
@@ -1353,6 +1470,12 @@ pub fn target_receipt(entry: &Entry, output: &AuditOutput) -> TargetOutcome {
                 "{target}: joint gate failed, missing {}",
                 receipt.missing_joint_cells.join(", ")
             ),
+        ));
+    }
+    if let Some(floor) = missed_floor {
+        failures.push((
+            audit::EXIT_GATE,
+            format!("{target}: liveness floor failed, {floor}"),
         ));
     }
     if gate_failed != (output.status == Some(audit::EXIT_GATE)) {
@@ -2564,6 +2687,19 @@ mod json {
         }
     }
 
+    /// The percentage of `value`, a count of 1 to 100; `None` when it is
+    /// absent or null.
+    pub(super) fn optional_percent(value: Option<Value>, name: &str) -> Result<Option<u8>, String> {
+        match optional_number(value, name)? {
+            None => Ok(None),
+            Some(pct) => u8::try_from(pct)
+                .ok()
+                .filter(|pct| (1..=100).contains(pct))
+                .map(Some)
+                .ok_or_else(|| format!("{name} is {pct}, outside 1 to 100")),
+        }
+    }
+
     pub(super) fn array(value: Value, name: &str) -> Result<Vec<Value>, String> {
         match value {
             Value::Array(items) => Ok(items),
@@ -2601,6 +2737,7 @@ mod tests {
 
     fn decode(_: &[u8]) {}
 
+    /// A target that requires both oracle labels, with the least floor.
     const fn target(name: &'static str) -> audit::Target {
         audit::Target {
             profile: RequiredProfile {
@@ -2608,15 +2745,23 @@ mod tests {
                 prefix_len: None,
                 decode_required: &[],
                 execute_required: &[oracle::SAFETY_MEASURED, oracle::LIVENESS_CHECKED],
+                min_liveness_checked_pct: Some(1),
             },
             decode,
             execute,
         }
     }
 
+    /// [`target`] with a liveness floor of `floor` percent.
+    const fn floored(name: &'static str, floor: u8) -> audit::Target {
+        let mut target = target(name);
+        target.profile.min_liveness_checked_pct = Some(floor);
+        target
+    }
+
     const SIMPLEX_TOOL: &str = "/fake/simplex_reach_audit";
     const MARSHAL_TOOL: &str = "/fake/marshal_reach_audit";
-    const SIMPLEX_TARGETS: [audit::Target; 2] = [target("fake_a"), target("fake_b")];
+    const SIMPLEX_TARGETS: [audit::Target; 2] = [floored("fake_a", 50), target("fake_b")];
     const MARSHAL_TARGETS: [audit::Target; 1] = [target("fake_joint")];
 
     const fn value(
@@ -2815,6 +2960,7 @@ mod tests {
                 executed_labels,
                 oracle_liveness_checked: 2,
                 oracle_liveness_safety_only: 0,
+                min_liveness_checked_pct: Some(50),
                 missing_required: Vec::new(),
                 missing_joint_cells: Vec::new(),
                 gate_passed: true,
@@ -3002,6 +3148,31 @@ mod tests {
         assert_eq!(validate_receipt(&unseeded, true), Ok(()));
     }
 
+    /// The floor of a receipt entry is a percentage; an entry without the
+    /// key or with `null` has none.
+    #[test]
+    fn a_receipt_entry_reads_its_liveness_floor() {
+        let text = passing_receipt().to_json();
+        let key = "\"min_liveness_checked_pct\":50,";
+        assert!(text.contains(key), "{text}");
+        let floorless = CampaignReceipt::parse(&text.replacen(key, "", 1)).unwrap();
+        assert_eq!(floorless.targets[0].min_liveness_checked_pct, None);
+        assert_eq!(validate_receipt(&floorless, true), Ok(()));
+        let null = text.replacen(key, "\"min_liveness_checked_pct\":null,", 1);
+        assert_eq!(CampaignReceipt::parse(&null), Ok(floorless));
+        for (value, expected) in [
+            ("0", "min_liveness_checked_pct is 0, outside 1 to 100"),
+            ("101", "min_liveness_checked_pct is 101, outside 1 to 100"),
+            ("256", "min_liveness_checked_pct is 256, outside 1 to 100"),
+            ("\"50\"", "min_liveness_checked_pct is not a count"),
+            ("-1", "min_liveness_checked_pct is not a count"),
+        ] {
+            let bad = text.replacen(key, &format!("\"min_liveness_checked_pct\":{value},"), 1);
+            let problem = CampaignReceipt::parse(&bad).unwrap_err();
+            assert!(problem.contains(expected), "{value}: {problem}");
+        }
+    }
+
     #[test]
     fn a_receipt_without_its_metadata_does_not_parse() {
         let text = passing_receipt().to_json();
@@ -3147,6 +3318,34 @@ mod tests {
             false,
             "gate_passed with no run",
         );
+        check(
+            &|r| r.targets[0].min_liveness_checked_pct = Some(67),
+            false,
+            "t: gate_passed below its liveness floor, 2 of 3 runs (66.67%) reached oracle_liveness_checked, floor 67%",
+        );
+        check(
+            &|r| r.targets[0].min_liveness_checked_pct = Some(101),
+            false,
+            "t: min_liveness_checked_pct is 101, outside 1 to 100",
+        );
+        check(
+            &|r| r.targets[0].min_liveness_checked_pct = Some(0),
+            false,
+            "t: min_liveness_checked_pct is 0, outside 1 to 100",
+        );
+        check(
+            &|r| {
+                r.targets[0] = TargetReceipt {
+                    min_liveness_checked_pct: Some(50),
+                    ..TargetReceipt::unconfigured("t")
+                };
+                r.failures
+                    .push("t: scheduled but not configured".to_string());
+                r.passed = false;
+            },
+            false,
+            "t: an audit result without a suite",
+        );
         check(&|r| r.passed = false, false, "passed is false, but");
         check(
             &|r| r.failures.push("t: x".to_string()),
@@ -3206,6 +3405,17 @@ mod tests {
         check(&failed, true, "passed is false");
         check(&failed, true, "t: gate_passed is false");
         check(&failed, true, "failure: t: gate failed");
+        let below = |r: &mut CampaignReceipt| {
+            r.targets[0].min_liveness_checked_pct = Some(67);
+            r.targets[0].gate_passed = false;
+            r.failures.push("t: liveness floor failed".to_string());
+            r.passed = false;
+        };
+        let mut receipt = passing_receipt();
+        below(&mut receipt);
+        assert_eq!(validate_receipt(&receipt, false), Ok(()));
+        check(&below, true, "t: gate_passed is false");
+        check(&below, true, "failure: t: liveness floor failed");
     }
 
     #[test]
@@ -3273,9 +3483,22 @@ mod tests {
         );
     }
 
-    /// The report of runs that reached `labels`, as an audit prints it.
+    /// The report of runs that reached `labels`, as an audit prints it, with
+    /// the least floor when `required` lists [`oracle::LIVENESS_CHECKED`].
     fn report_of(target: &str, runs: &[&[&'static str]], required: &[&'static str]) -> Vec<u8> {
+        let floor = required.contains(&oracle::LIVENESS_CHECKED).then_some(1);
+        floored_report_of(target, runs, required, floor)
+    }
+
+    /// [`report_of`] judged against the liveness floor `floor`.
+    fn floored_report_of(
+        target: &str,
+        runs: &[&[&'static str]],
+        required: &[&'static str],
+        floor: Option<u8>,
+    ) -> Vec<u8> {
         let mut report = CampaignReport::new(target);
+        report.liveness_floor_pct = floor;
         for labels in runs {
             let reach = labels.iter().map(|label| (*label, 1)).collect();
             report.record_run(1, None, &reach, &BTreeMap::new());
@@ -3431,7 +3654,7 @@ mod tests {
         );
         let joint = Entry {
             joint: true,
-            ..entry
+            ..entry.clone()
         };
         let outcome = target_receipt(
             &joint,
@@ -3443,6 +3666,49 @@ mod tests {
             "{:?}",
             outcome.failures
         );
+
+        // One checked run of three reaches every label and misses a floor of
+        // a half, which only the floor fails; two of four meet it.
+        let safety = [oracle::SAFETY_MEASURED, oracle::LIVENESS_SAFETY_ONLY];
+        let below = floored_report_of("t", &[&checked, &safety, &safety], &required, Some(50));
+        let outcome = target_receipt(&entry, &output(Some(1), below.clone(), ""));
+        assert_eq!(outcome.code, audit::EXIT_GATE, "{:?}", outcome.failures);
+        assert_eq!(
+            outcome.failures,
+            [
+                "t: liveness floor failed, 1 of 3 runs (33.33%) reached oracle_liveness_checked, floor 50%"
+            ]
+        );
+        assert!(!outcome.receipt.gate_passed);
+        assert!(outcome.receipt.missing_required.is_empty());
+        assert_eq!(outcome.receipt.min_liveness_checked_pct, Some(50));
+        assert_eq!(
+            (
+                outcome.receipt.oracle_liveness_checked,
+                outcome.receipt.oracle_liveness_safety_only
+            ),
+            (1, 2)
+        );
+        let outcome = target_receipt(&entry, &output(Some(0), below, ""));
+        assert_eq!(outcome.code, audit::EXIT_USAGE);
+        assert!(
+            outcome
+                .failures
+                .iter()
+                .any(|failure| failure.contains("exited with code 0, which its report contradicts")),
+            "{:?}",
+            outcome.failures
+        );
+        let at = floored_report_of(
+            "t",
+            &[&checked, &safety, &checked, &safety],
+            &required,
+            Some(50),
+        );
+        let outcome = target_receipt(&entry, &output(Some(0), at, ""));
+        assert_eq!((outcome.code, outcome.failures.len()), (audit::EXIT_OK, 0));
+        assert!(outcome.receipt.gate_passed);
+        assert_eq!(outcome.receipt.min_liveness_checked_pct, Some(50));
     }
 
     #[test]
@@ -3484,6 +3750,12 @@ mod tests {
             );
         }
         assert_eq!(receipt.targets[0].oracle_liveness_safety_only, 1);
+        let floors: Vec<Option<u8>> = receipt
+            .targets
+            .iter()
+            .map(|target| target.min_liveness_checked_pct)
+            .collect();
+        assert_eq!(floors, [Some(50), Some(1), Some(1)]);
         assert_eq!(receipt.targets[1].limit, Some(8));
         assert!(receipt.targets[2].joint);
         let (again, _, _, _) = gate_on(&root, &[]);
@@ -3513,6 +3785,55 @@ mod tests {
         assert!(
             problems.contains(&"fake_b: gate_passed is false".to_string()),
             "{problems:?}"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A planted collapse of the checked share: `fake_a` keeps every required
+    /// label with one checked run of three, below its floor of a half, so
+    /// only the floor fails it.
+    #[test]
+    fn a_target_below_its_liveness_floor_fails_the_gate() {
+        let root = passing_campaign("floor");
+        corpus(&root, "fake_a", &[("c", &[2])]);
+        let (code, _, err, receipt_file) = gate_on(&root, &[]);
+        assert_eq!(code, audit::EXIT_GATE, "{err}");
+        assert!(
+            err.contains(
+                "campaign_gate: fake_a: liveness floor failed, 1 of 3 runs (33.33%) reached oracle_liveness_checked, floor 50%\n"
+            ),
+            "{err}"
+        );
+        assert!(!err.contains("missing"), "{err}");
+        let receipt = read_receipt(&receipt_file);
+        assert!(!receipt.passed);
+        assert_eq!(
+            receipt.failures,
+            [
+                "fake_a: liveness floor failed, 1 of 3 runs (33.33%) reached oracle_liveness_checked, floor 50%"
+            ]
+        );
+        let fake_a = &receipt.targets[0];
+        assert!(!fake_a.gate_passed);
+        assert!(fake_a.missing_required.is_empty());
+        assert_eq!(fake_a.min_liveness_checked_pct, Some(50));
+        assert_eq!((fake_a.runs, fake_a.oracle_liveness_checked), (3, 1));
+        assert!(receipt.targets[1].gate_passed && receipt.targets[2].gate_passed);
+        assert_eq!(validate_receipt(&receipt, false), Ok(()));
+        let path = receipt_file.to_str().unwrap();
+        let (code, _, err) = gate(&["--validate-receipt", path, "--require-pass"]);
+        assert_eq!(code, audit::EXIT_GATE);
+        assert!(err.contains("fake_a: gate_passed is false"), "{err}");
+        let mut forged = receipt.clone();
+        forged.targets[0].gate_passed = true;
+        forged.failures.clear();
+        forged.passed = true;
+        let problems = validate_receipt(&forged, false).unwrap_err();
+        assert_eq!(
+            problems,
+            [
+                "fake_a: gate_passed below its liveness floor, 1 of 3 runs (33.33%) reached oracle_liveness_checked, floor 50%"
+            ]
         );
         fs::remove_dir_all(&root).unwrap();
     }
@@ -4316,10 +4637,14 @@ mod tests {
             stdout: stdout.into_bytes(),
             ..AuditOutput::default()
         };
-        let report = |labels: &str, required: &str, missing: &str| {
+        let report_with = |labels: &str, keys: &str, required: &str, missing: &str| {
             format!(
-                "{{\"target\":\"t\",\"runs\":2,\"labels\":[{labels}],\"required\":[{required}],\"missing\":[{missing}]}}\n"
+                "{{\"target\":\"t\",\"runs\":2,\"labels\":[{labels}],{keys},\"required\":[{required}],\"missing\":[{missing}]}}\n"
             )
+        };
+        let floorless = "\"oracle_liveness_checked\":0,\"oracle_liveness_safety_only\":0,\"min_liveness_checked_pct\":null,\"liveness_floor_passed\":null";
+        let report = |labels: &str, required: &str, missing: &str| {
+            report_with(labels, floorless, required, missing)
         };
         let safety = "{\"label\":\"oracle_safety_measured\",\"runs_reached\":2}";
         let unreached = "{\"label\":\"oracle_liveness_checked\",\"runs_reached\":0}";
@@ -4350,8 +4675,114 @@ mod tests {
                 assert!(!outcome.receipt.gate_passed);
             }
         }
-        let outcome = target_receipt(&entry, &output(1, report(safety, checked, checked)));
+        // Two runs, neither of them checked: the oracle counts and the floor
+        // verdict must be those of the labels, and a floor comes exactly with
+        // a required checked label (which then is missing).
+        let counts = |checked: u64, floor: &str, passed: &str| {
+            format!(
+                "\"oracle_liveness_checked\":{checked},\"oracle_liveness_safety_only\":0,\"min_liveness_checked_pct\":{floor},\"liveness_floor_passed\":{passed}"
+            )
+        };
+        let outcome = target_receipt(
+            &entry,
+            &output(
+                1,
+                report_with(safety, &counts(0, "1", "false"), checked, checked),
+            ),
+        );
         assert_eq!(outcome.code, audit::EXIT_GATE, "{:?}", outcome.failures);
+        let cases = [
+            (
+                counts(1, "null", "null"),
+                "",
+                "oracle_liveness_checked is 1, but oracle_liveness_checked has 0 runs",
+            ),
+            (
+                counts(0, "null", "null").replace(
+                    "\"oracle_liveness_safety_only\":0",
+                    "\"oracle_liveness_safety_only\":2",
+                ),
+                "",
+                "oracle_liveness_safety_only is 2, but oracle_liveness_safety_only has 0 runs",
+            ),
+            (
+                counts(0, "null", "null"),
+                checked,
+                "required lists oracle_liveness_checked and min_liveness_checked_pct is null",
+            ),
+            (
+                counts(0, "50", "false"),
+                "",
+                "a floor of 50% and required does not list oracle_liveness_checked",
+            ),
+            (
+                counts(0, "50", "null"),
+                checked,
+                "a floor of 50% and no liveness_floor_passed",
+            ),
+            (
+                counts(0, "null", "false"),
+                "",
+                "liveness_floor_passed is a verdict without a floor",
+            ),
+            (
+                counts(0, "50", "true"),
+                checked,
+                "liveness_floor_passed is true, but 0 of 2 runs (0.00%) reached oracle_liveness_checked, floor 50%",
+            ),
+            (
+                counts(0, "0", "true"),
+                checked,
+                "min_liveness_checked_pct is 0, outside 1 to 100",
+            ),
+            (
+                counts(0, "101", "false"),
+                checked,
+                "min_liveness_checked_pct is 101, outside 1 to 100",
+            ),
+            (
+                counts(0, "\"50\"", "false"),
+                checked,
+                "min_liveness_checked_pct is not a count",
+            ),
+            (
+                counts(0, "50", "0"),
+                checked,
+                "liveness_floor_passed is not a boolean",
+            ),
+            (
+                floorless.replacen(",\"liveness_floor_passed\":null", "", 1),
+                "",
+                "report: missing liveness_floor_passed",
+            ),
+            (
+                floorless.replacen("\"oracle_liveness_checked\":0,", "", 1),
+                "",
+                "report: missing oracle_liveness_checked",
+            ),
+        ];
+        for (keys, required, expected) in cases {
+            let stdout = report_with(safety, &keys, required, required);
+            for status in [0, 1] {
+                let outcome = target_receipt(&entry, &output(status, stdout.clone()));
+                assert_eq!(outcome.code, audit::EXIT_USAGE, "{stdout}");
+                assert!(
+                    outcome.failures[0].contains(expected),
+                    "{expected}: {:?}",
+                    outcome.failures
+                );
+                assert!(!outcome.receipt.gate_passed);
+            }
+        }
+        let outcome = target_receipt(
+            &entry,
+            &output(
+                1,
+                report_with(safety, &counts(0, "50", "false"), checked, checked),
+            ),
+        );
+        assert_eq!(outcome.code, audit::EXIT_GATE, "{:?}", outcome.failures);
+        assert_eq!(outcome.receipt.min_liveness_checked_pct, Some(50));
 
         let cells = "{\"values\":[\"a\",\"x\"],\"excluded\":null,\"safety_only\":false,\"runs\":2,\"executed\":2,\"witnessed\":0,\"shown\":{}},\
                      {\"values\":[\"b\",\"x\"],\"excluded\":\"never\",\"runs\":0,\"executed\":0,\"witnessed\":0},\
@@ -4509,7 +4940,7 @@ mod tests {
             })
             .collect();
         let stdout = format!(
-            "{{\"target\":\"t\",\"runs\":1,\"labels\":[{}],\"required\":[],\"missing\":[]}}\n",
+            "{{\"target\":\"t\",\"runs\":1,\"labels\":[{}],\"oracle_liveness_checked\":0,\"oracle_liveness_safety_only\":0,\"min_liveness_checked_pct\":null,\"liveness_floor_passed\":null,\"required\":[],\"missing\":[]}}\n",
             labels.join(",")
         );
         let outcome = target_receipt(
@@ -4538,6 +4969,7 @@ mod tests {
         largest.runs = u64::MAX;
         largest.oracle_liveness_checked = u64::MAX;
         largest.oracle_liveness_safety_only = u64::MAX;
+        largest.min_liveness_checked_pct = Some(100);
         for index in 0.. {
             let mut next = largest.clone();
             next.executed_labels

@@ -480,11 +480,12 @@ pub const JOINTS: [Joint; 5] = [
 ];
 
 /// A cluster target of the tool: `name`, the prefix its decoder reads, its
-/// required labels, its decoder and its entry.
+/// required labels, its liveness floor, its decoder and its entry.
 const fn target(
     name: &'static str,
     prefix_len: usize,
     decode_required: &'static [&'static str],
+    min_liveness_checked_pct: Option<u8>,
     decode: fn(&[u8]),
     execute: fn(&[u8]),
 ) -> Target {
@@ -494,14 +495,15 @@ const fn target(
             prefix_len: Some(prefix_len),
             decode_required,
             execute_required: CLUSTER_EXECUTE,
+            min_liveness_checked_pct,
         },
         decode,
         execute,
     }
 }
 
-/// A target without a liveness verdict: [`target`], whose runs record only
-/// the safety label ([`MEASURED_EXECUTE`]).
+/// A target without a liveness verdict: [`target`] with no liveness floor,
+/// whose runs record only the safety label ([`MEASURED_EXECUTE`]).
 const fn measured(
     name: &'static str,
     prefix_len: usize,
@@ -509,7 +511,7 @@ const fn measured(
     decode: fn(&[u8]),
     execute: fn(&[u8]),
 ) -> Target {
-    let mut target = target(name, prefix_len, decode_required, decode, execute);
+    let mut target = target(name, prefix_len, decode_required, None, decode, execute);
     target.profile.execute_required = MEASURED_EXECUTE;
     target
 }
@@ -520,6 +522,7 @@ pub const TARGETS: [Target; 13] = [
         "stateful_cert_mock_multi_epoch",
         MULTI_EPOCH_PREFIX,
         MULTI_EPOCH_DECODE,
+        Some(10),
         |data| audited(data, decode::multi_epoch),
         |data| audited(data, fuzz_stateful_cert_mock_multi_epoch),
     ),
@@ -527,6 +530,7 @@ pub const TARGETS: [Target; 13] = [
         "stateful_cert_mock_restarts_db_clog",
         DB_RESTARTS_CLOG_PREFIX,
         DB_CLOG_DECODE,
+        Some(15),
         |data| audited(data, decode::restarts_db_clog),
         |data| audited(data, fuzz_stateful_cert_mock_restarts_db_clog),
     ),
@@ -534,6 +538,7 @@ pub const TARGETS: [Target; 13] = [
         "stateful_cert_mock_restarts_db",
         DB_RESTARTS_PREFIX,
         DB_RESTARTS_DECODE,
+        Some(45),
         |data| audited(data, decode::restarts_db),
         |data| audited(data, fuzz_stateful_cert_mock_restarts_db),
     ),
@@ -541,6 +546,7 @@ pub const TARGETS: [Target; 13] = [
         "stateful_cert_mock_torn_crash_db",
         DB_RESTARTS_PREFIX,
         TORN_CRASH_DECODE,
+        Some(20),
         |data| audited(data, decode::torn_crash_db),
         |data| audited(data, fuzz_stateful_cert_mock_torn_crash_db),
     ),
@@ -548,6 +554,7 @@ pub const TARGETS: [Target; 13] = [
         "stateful_cert_mock_restarts",
         RESTARTS_PREFIX,
         RESTARTS_DECODE,
+        Some(30),
         |data| audited(data, decode::restarts),
         |data| audited(data, fuzz_stateful_cert_mock_restarts),
     ),
@@ -555,6 +562,7 @@ pub const TARGETS: [Target; 13] = [
         "stateful_cert_mock_rollback_db",
         ROLLBACK_PREFIX,
         ROLLBACK_DECODE,
+        Some(65),
         |data| audited(data, decode::rollback_db),
         |data| audited(data, fuzz_stateful_cert_mock_rollback_db),
     ),
@@ -562,6 +570,7 @@ pub const TARGETS: [Target; 13] = [
         "stateful_cert_mock_state_sync",
         STATE_SYNC_PREFIX,
         STATE_SYNC_DECODE,
+        Some(40),
         |data| audited(data, decode::state_sync),
         |data| audited(data, fuzz_stateful_cert_mock_state_sync),
     ),
@@ -569,6 +578,7 @@ pub const TARGETS: [Target; 13] = [
         "stateful_cert_mock_twins_coding_db",
         TWINS_DB_PREFIX,
         TWINS_DB_DECODE,
+        Some(20),
         |data| audited(data, decode::twins_db),
         |data| audited(data, fuzz_stateful_cert_mock_twins_coding_db),
     ),
@@ -576,6 +586,7 @@ pub const TARGETS: [Target; 13] = [
         "stateful_cert_mock_twins_coding",
         TWINS_PREFIX,
         TWINS_DECODE,
+        Some(15),
         |data| audited(data, decode::twins),
         |data| audited(data, fuzz_stateful_cert_mock_twins_coding),
     ),
@@ -583,6 +594,7 @@ pub const TARGETS: [Target; 13] = [
         "stateful_cert_mock_twins_db",
         TWINS_DB_PREFIX,
         TWINS_DB_DECODE,
+        Some(15),
         |data| audited(data, decode::twins_db),
         |data| audited(data, fuzz_stateful_cert_mock_twins_db),
     ),
@@ -590,6 +602,7 @@ pub const TARGETS: [Target; 13] = [
         "stateful_cert_mock_twins",
         TWINS_PREFIX,
         TWINS_DECODE,
+        Some(15),
         |data| audited(data, decode::twins),
         |data| audited(data, fuzz_stateful_cert_mock_twins),
     ),
@@ -735,6 +748,15 @@ mod tests {
             String::from_utf8(out).unwrap(),
             String::from_utf8(err).unwrap(),
         )
+    }
+
+    /// A target whose execute profile requires the checked verdict has a
+    /// liveness floor of 1 to 100 percent, and no other target has one.
+    #[test]
+    fn a_target_has_a_floor_exactly_when_it_checks_liveness() {
+        for target in &TARGETS {
+            assert_eq!(target.profile.validate_floor(), Ok(()));
+        }
     }
 
     /// The command line lists every target with its joint profile, and

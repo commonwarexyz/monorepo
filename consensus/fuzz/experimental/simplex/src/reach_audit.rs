@@ -974,6 +974,7 @@ pub const TARGETS: [Target; 15] = [
             prefix_len: Some(N7AuditInput::PREFIX_LEN),
             decode_required: N7_DECODE,
             execute_required: N7_EXECUTE,
+            min_liveness_checked_pct: Some(5),
         },
         decode: decode_n7,
         execute: |data| {
@@ -988,6 +989,7 @@ pub const TARGETS: [Target; 15] = [
             prefix_len: Some(FramedInput::<catalog::Standard>::PREFIX_LEN),
             decode_required: STANDARD_DECODE,
             execute_required: STANDARD_EXECUTE,
+            min_liveness_checked_pct: Some(30),
         },
         decode: decode_standard,
         execute: execute_standard,
@@ -998,6 +1000,7 @@ pub const TARGETS: [Target; 15] = [
             prefix_len: Some(ClogInput::PREFIX_LEN),
             decode_required: CLOG_DECODE,
             execute_required: FAULT_WRAPPED_EXECUTE,
+            min_liveness_checked_pct: Some(5),
         },
         decode: decode_clog,
         execute: |data| {
@@ -1012,6 +1015,7 @@ pub const TARGETS: [Target; 15] = [
             prefix_len: Some(SlowInput::PREFIX_LEN),
             decode_required: SLOW_DECODE,
             execute_required: FAULT_WRAPPED_EXECUTE,
+            min_liveness_checked_pct: Some(5),
         },
         decode: decode_slow,
         execute: |data| {
@@ -1026,6 +1030,7 @@ pub const TARGETS: [Target; 15] = [
             prefix_len: Some(CompoundInput::PREFIX_LEN),
             decode_required: COMPOUND_DECODE,
             execute_required: STANDARD_EXECUTE,
+            min_liveness_checked_pct: Some(15),
         },
         decode: decode_compound,
         execute: |data| {
@@ -1040,6 +1045,7 @@ pub const TARGETS: [Target; 15] = [
             prefix_len: Some(ChaosInput::PREFIX_LEN),
             decode_required: CHAOS_DECODE,
             execute_required: CHAOS_EXECUTE,
+            min_liveness_checked_pct: Some(30),
         },
         decode: decode_chaos,
         execute: |data| {
@@ -1054,6 +1060,7 @@ pub const TARGETS: [Target; 15] = [
             prefix_len: Some(ChaosInput::PREFIX_LEN),
             decode_required: CHAOS_DECODE,
             execute_required: CHAOS_EXECUTE,
+            min_liveness_checked_pct: Some(30),
         },
         decode: decode_chaos,
         execute: |data| {
@@ -1068,6 +1075,7 @@ pub const TARGETS: [Target; 15] = [
             prefix_len: Some(VrfAuditInput::PREFIX_LEN),
             decode_required: VRF_AUDIT_DECODE,
             execute_required: VRF_AUDIT_EXECUTE,
+            min_liveness_checked_pct: Some(5),
         },
         decode: decode_vrf_audit,
         execute: execute_vrf_audit,
@@ -1078,6 +1086,7 @@ pub const TARGETS: [Target; 15] = [
             prefix_len: Some(VrfChaosInput::PREFIX_LEN),
             decode_required: VRF_CHAOS_DECODE,
             execute_required: CHAOS_EXECUTE,
+            min_liveness_checked_pct: Some(30),
         },
         decode: decode_vrf_chaos,
         execute: |data| {
@@ -1092,6 +1101,7 @@ pub const TARGETS: [Target; 15] = [
             prefix_len: Some(TwinsMutatorInput::PREFIX_LEN),
             decode_required: PLANS_DECODE,
             execute_required: TWINS_EXECUTE,
+            min_liveness_checked_pct: Some(5),
         },
         decode: |data| {
             if let Some(input) = decode_input::<TwinsMutatorInput>(data) {
@@ -1112,6 +1122,7 @@ pub const TARGETS: [Target; 15] = [
             prefix_len: Some(CampaignInput::PREFIX_LEN),
             decode_required: NONE,
             execute_required: BYZZFUZZ_EXECUTE,
+            min_liveness_checked_pct: None,
         },
         decode: |data| {
             let _ = decode_input::<CampaignInput>(data);
@@ -1128,6 +1139,7 @@ pub const TARGETS: [Target; 15] = [
             prefix_len: None,
             decode_required: PLANS_DECODE,
             execute_required: PROGRESS_EXECUTE,
+            min_liveness_checked_pct: Some(70),
         },
         decode: |data| {
             if let Some(input) = decode_input::<FloorFuzzInput>(data) {
@@ -1146,6 +1158,7 @@ pub const TARGETS: [Target; 15] = [
             prefix_len: None,
             decode_required: GRAY_DECODE,
             execute_required: PROGRESS_EXECUTE,
+            min_liveness_checked_pct: Some(90),
         },
         decode: decode_gray,
         execute: |data| {
@@ -1160,6 +1173,7 @@ pub const TARGETS: [Target; 15] = [
             prefix_len: None,
             decode_required: NONE,
             execute_required: ROLLBACK_EXECUTE,
+            min_liveness_checked_pct: None,
         },
         decode: |data| {
             let _ = decode_input::<RollbackInput>(data);
@@ -1176,6 +1190,7 @@ pub const TARGETS: [Target; 15] = [
             prefix_len: None,
             decode_required: RELEASE_DECODE,
             execute_required: RELEASE_EXECUTE,
+            min_liveness_checked_pct: Some(90),
         },
         decode: |data| {
             if let Some(input) = decode_input(data) {
@@ -1546,6 +1561,15 @@ mod tests {
             let required = profile.required(audit::Mode::Execute);
             let distinct: BTreeSet<_> = required.iter().collect();
             assert_eq!(distinct.len(), required.len(), "{}", profile.target);
+        }
+    }
+
+    /// A target whose execute profile requires the checked verdict has a
+    /// liveness floor of 1 to 100 percent, and no other target has one.
+    #[test]
+    fn a_target_has_a_floor_exactly_when_it_checks_liveness() {
+        for target in &TARGETS {
+            assert_eq!(target.profile.validate_floor(), Ok(()));
         }
     }
 
