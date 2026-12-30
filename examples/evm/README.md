@@ -119,9 +119,8 @@ neither.
 
 The signature gas prices in this example are provisional.
 The PQ options are FN-DSA-512 and -1024 (draft), ML-DSA-44, -65 and -87,
-SLH-DSA-SHAKE-128s and WOTS+C. The [viem client](viem/README.md) provides
-stateless signers and the transaction codec. Use the Rust
-[`Wallet`](rules/src/aa/wots/wallet.rs) for stateful signing.
+SLH-DSA-SHAKE-128s and WOTS+C. Use [`Wallet`](rules/src/aa/wots/wallet.rs)
+to sign WOTS+C payments.
 
 ### WOTS+C payments
 

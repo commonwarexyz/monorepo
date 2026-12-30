@@ -634,7 +634,7 @@ mod tests {
     use p256::ecdsa::{SigningKey as P256SigningKey, signature::hazmat::PrehashSigner as _};
 
     #[test]
-    fn slh_dsa_shake_128s_matches_viem() {
+    fn slh_dsa_shake_128s_known_answer() {
         let seed: [u8; 48] = std::array::from_fn(|i| i as u8);
         let key = slh::PrivateKey::<SlhDsaShake128s>::decode(Copying(seed.as_slice())).unwrap();
         let digest = B256::repeat_byte(42);
