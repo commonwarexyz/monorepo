@@ -18,7 +18,12 @@
 //! - [`StorageIoMode::Bitflip`]: at the victim's first crash from a drawn step on, one bit of a
 //!   non-final page of one of its closed journal blobs flips. A read of the journal must then
 //!   fail or return the records it held before the flip as [`judge_journal_replay`] allows, and
-//!   the victim stays down.
+//!   the victim stays down. The mode is beyond the durability contract of [`Blob`]: the flip
+//!   changes synced bytes, and the faults of that contract are torn unsynced writes and errors
+//!   the operating system reports. So it tests only error propagation and cluster isolation:
+//!   the corruption surfaces as an error or a truncated replay, and the cluster runs on with
+//!   the damaged victim down. A truncation of the flipped section by the journal's recovery is
+//!   not a defect.
 //! - [`StorageIoMode::IoErrorOnRestart`]: at the victim's first restart from a drawn step on, the
 //!   driver runs three incarnations on its storage. It reads the crashed victim's voter journal
 //!   as the ground truth ([`read_raw_journal`]), then restarts the victim with its opens, reads
@@ -1487,26 +1492,6 @@ async fn open_released(
     }
 }
 
-/// Which truncation of the flipped section [`judge_journal_replay`] accepts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JournalFlipPolicy {
-    /// The flipped section may replay any prefix of the records it held.
-    AllowFlippedPrefix,
-    /// The flipped section may replay a shorter prefix of the records it held only when no later
-    /// section held a record: recovery may truncate only the journal's tail, and damage to an
-    /// earlier section must fail the replay.
-    RejectNonTailTruncation,
-    /// The flipped section must replay every record it held, whether a later section held a
-    /// record or not: a flip lands in a closed blob, whose records are synced, so recovery may
-    /// truncate none of them, and damage to any section must fail the replay.
-    RejectSyncedTruncation,
-}
-
-/// The policy of the live voter-journal flip checks of the Simplex and Marshal drivers. The
-/// journal's recovery truncates a section at a page whose checksum fails, also in a synced
-/// section before the tail, so the live checks accept any prefix of the flipped section.
-pub const VOTER_JOURNAL_FLIP_POLICY: JournalFlipPolicy = JournalFlipPolicy::AllowFlippedPrefix;
-
 /// A replay of a flipped journal that [`judge_journal_replay`] accepts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JournalReplay {
@@ -1554,20 +1539,6 @@ pub enum JournalFlipDivergence {
         replayed: usize,
         held: usize,
     },
-    /// The flipped section `section`, which a later section follows, replays `kept` of the `had`
-    /// records it held.
-    TruncatedNonTail {
-        section: u64,
-        kept: usize,
-        had: usize,
-    },
-    /// The flipped section `section`, a closed section whose records are synced, replays `kept`
-    /// of the `had` records it held.
-    TruncatedSynced {
-        section: u64,
-        kept: usize,
-        had: usize,
-    },
 }
 
 impl fmt::Display for JournalFlipDivergence {
@@ -1601,16 +1572,6 @@ impl fmt::Display for JournalFlipDivergence {
                 "flipped section {section} replays {replayed} records that are not a prefix of \
                  the {held} it held"
             ),
-            Self::TruncatedNonTail { section, kept, had } => write!(
-                f,
-                "flipped section {section}, which a later section follows, replays {kept} of \
-                 the {had} records it held"
-            ),
-            Self::TruncatedSynced { section, kept, had } => write!(
-                f,
-                "flipped closed section {section} replays {kept} of the {had} synced records it \
-                 held"
-            ),
         }
     }
 }
@@ -1620,12 +1581,14 @@ impl fmt::Display for JournalFlipDivergence {
 /// replay that returns records passes only as the journal's recovery may return them: in
 /// strictly increasing (section, offset) order, with no section that held no record, every
 /// other section exactly as held, and the flipped section a prefix of what it held (empty for a
-/// flip in its first page), which `policy` may require to be all of it.
+/// flip in its first page). The flip changes synced bytes, which the durability contract of
+/// [`Blob`] does not cover, and the journal's recovery truncates a section at a page whose
+/// checksum fails, also a section before the journal's tail. So any prefix of the flipped
+/// section passes, the shorter ones included.
 pub fn judge_journal_replay<E: fmt::Display>(
     held: &[JournalRecord],
     flipped: u64,
     replay: Result<Vec<JournalRecord>, E>,
-    policy: JournalFlipPolicy,
 ) -> Result<JournalReplay, JournalFlipDivergence> {
     let tail = held.iter().all(|(section, _, _)| *section <= flipped);
     let after = match replay {
@@ -1667,22 +1630,6 @@ pub fn judge_journal_replay<E: fmt::Display>(
                 section,
                 replayed: again.len(),
                 held: records.len(),
-            });
-        } else if policy == JournalFlipPolicy::RejectSyncedTruncation && again.len() < records.len()
-        {
-            return Err(JournalFlipDivergence::TruncatedSynced {
-                section,
-                kept: again.len(),
-                had: records.len(),
-            });
-        } else if policy == JournalFlipPolicy::RejectNonTailTruncation
-            && !tail
-            && again.len() < records.len()
-        {
-            return Err(JournalFlipDivergence::TruncatedNonTail {
-                section,
-                kept: again.len(),
-                had: records.len(),
             });
         }
     }
@@ -3338,12 +3285,6 @@ mod tests {
         assert!(controllers().is_empty());
     }
 
-    /// Both policies of the journal replay judge.
-    const POLICIES: [JournalFlipPolicy; 2] = [
-        JournalFlipPolicy::AllowFlippedPrefix,
-        JournalFlipPolicy::RejectNonTailTruncation,
-    ];
-
     fn record(section: u64, offset: u64) -> JournalRecord {
         (section, offset, vec![section as u8, offset as u8])
     }
@@ -3365,9 +3306,8 @@ mod tests {
     fn judge(
         flipped: u64,
         after: Vec<JournalRecord>,
-        policy: JournalFlipPolicy,
     ) -> Result<JournalReplay, JournalFlipDivergence> {
-        judge_journal_replay(&held(), flipped, Ok::<_, String>(after), policy)
+        judge_journal_replay(&held(), flipped, Ok::<_, String>(after))
     }
 
     fn kept(kept: usize, tail: bool) -> Result<JournalReplay, JournalFlipDivergence> {
@@ -3390,278 +3330,160 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_or_a_failed_replay_passes_under_both_policies() {
-        for policy in POLICIES {
-            for flipped in 0..=2 {
-                let tail = flipped == 2;
-                assert_eq!(judge(flipped, held(), policy), kept(6, tail), "{policy:?}");
-                let failed = judge_journal_replay(&held(), flipped, Err("checksum"), policy);
-                assert_eq!(
-                    failed,
-                    Ok(JournalReplay {
-                        tail,
-                        held: 6,
-                        kept: Err("checksum".into()),
-                    }),
-                    "{policy:?}"
-                );
-            }
+    fn a_whole_or_a_failed_replay_passes() {
+        for flipped in 0..=2 {
+            let tail = flipped == 2;
+            assert_eq!(judge(flipped, held()), kept(6, tail));
+            let failed = judge_journal_replay(&held(), flipped, Err("checksum"));
+            assert_eq!(
+                failed,
+                Ok(JournalReplay {
+                    tail,
+                    held: 6,
+                    kept: Err("checksum".into()),
+                })
+            );
         }
         let shown = |flipped, replay: Result<Vec<JournalRecord>, &str>| {
-            judge_journal_replay(
-                &held(),
-                flipped,
-                replay,
-                JournalFlipPolicy::AllowFlippedPrefix,
-            )
-            .unwrap()
-            .to_string()
+            judge_journal_replay(&held(), flipped, replay)
+                .unwrap()
+                .to_string()
         };
         assert_eq!(shown(0, Ok(held_at(&[3, 4, 5]))), "kept(3/6) tail=false");
         assert_eq!(shown(2, Err("checksum")), "rejected(checksum) tail=true");
     }
 
     #[test]
-    fn an_out_of_order_replay_diverges_under_both_policies() {
-        for policy in POLICIES {
-            assert_eq!(judge(0, held(), policy), kept(6, false));
-            assert_eq!(
-                judge(0, held_at(&[0, 2, 1, 3, 4, 5]), policy),
-                Err(JournalFlipDivergence::OutOfOrder {
-                    section: 0,
-                    offset: 8,
-                    previous: (0, 16),
-                })
-            );
-            assert_eq!(
-                judge(0, held_at(&[3, 0, 4, 5]), policy),
-                Err(JournalFlipDivergence::OutOfOrder {
-                    section: 0,
-                    offset: 0,
-                    previous: (1, 0),
-                })
-            );
-            assert_eq!(
-                judge(0, held_at(&[0, 0, 3, 4, 5]), policy),
-                Err(JournalFlipDivergence::OutOfOrder {
-                    section: 0,
-                    offset: 0,
-                    previous: (0, 0),
-                })
-            );
-        }
-    }
-
-    #[test]
-    fn a_loss_in_an_unflipped_section_diverges_under_both_policies() {
-        for policy in POLICIES {
-            assert_eq!(judge(1, held(), policy), kept(6, false));
-            assert_eq!(
-                judge(1, held_at(&[0, 1, 3, 4, 5]), policy),
-                Err(JournalFlipDivergence::ChangedSection {
-                    section: 0,
-                    replayed: 2,
-                    held: 3,
-                })
-            );
-            assert_eq!(
-                judge(1, held_at(&[0, 1, 2, 3, 4]), policy),
-                Err(JournalFlipDivergence::ChangedSection {
-                    section: 2,
-                    replayed: 0,
-                    held: 1,
-                })
-            );
-            let mut changed = held();
-            changed[5].2 = vec![9];
-            assert_eq!(
-                judge(1, changed, policy),
-                Err(JournalFlipDivergence::ChangedSection {
-                    section: 2,
-                    replayed: 1,
-                    held: 1,
-                })
-            );
-        }
-    }
-
-    #[test]
-    fn a_gap_inside_the_flipped_section_diverges_under_both_policies() {
-        for policy in POLICIES {
-            assert_eq!(judge(0, held(), policy), kept(6, false));
-            assert_eq!(
-                judge(0, held_at(&[0, 2, 3, 4, 5]), policy),
-                Err(JournalFlipDivergence::NotAPrefix {
-                    section: 0,
-                    replayed: 2,
-                    held: 3,
-                })
-            );
-            let mut changed = held_at(&[0, 1, 3, 4, 5]);
-            changed[1].2 = vec![9];
-            assert_eq!(
-                judge(0, changed, policy),
-                Err(JournalFlipDivergence::NotAPrefix {
-                    section: 0,
-                    replayed: 2,
-                    held: 3,
-                })
-            );
-        }
-    }
-
-    #[test]
-    fn a_section_that_held_no_record_diverges_under_both_policies() {
-        for policy in POLICIES {
-            assert_eq!(judge(2, held(), policy), kept(6, true));
-            let mut after = held();
-            after.push(record(3, 0));
-            assert_eq!(
-                judge(2, after, policy),
-                Err(JournalFlipDivergence::UnheldSection { section: 3 })
-            );
-        }
-    }
-
-    /// A flipped section that a later section follows, truncated to a prefix of what it held (to
-    /// nothing for a flip in its first page), passes only under
-    /// [`JournalFlipPolicy::AllowFlippedPrefix`]; the last section may replay a prefix under both.
-    #[test]
-    fn a_truncated_section_before_the_tail_diverges_only_when_non_tail_truncation_is_rejected() {
-        let allow = JournalFlipPolicy::AllowFlippedPrefix;
-        let reject = JournalFlipPolicy::RejectNonTailTruncation;
-        for (flipped, after, kept_in_section, had) in [
-            (0, held_at(&[0, 3, 4, 5]), 1, 3),
-            (0, held_at(&[3, 4, 5]), 0, 3),
-            (1, held_at(&[0, 1, 2, 5]), 0, 2),
-        ] {
-            assert_eq!(judge(flipped, held(), reject), kept(6, false));
-            assert_eq!(
-                judge(flipped, after.clone(), allow),
-                kept(after.len(), false)
-            );
-            assert_eq!(
-                judge(flipped, after, reject),
-                Err(JournalFlipDivergence::TruncatedNonTail {
-                    section: flipped,
-                    kept: kept_in_section,
-                    had,
-                })
-            );
-        }
-        for policy in POLICIES {
-            assert_eq!(judge(2, held_at(&[0, 1, 2, 3, 4]), policy), kept(5, true));
-        }
-    }
-
-    /// Under [`JournalFlipPolicy::RejectSyncedTruncation`], a whole replay and a failed replay of
-    /// a flipped journal pass, whether the flipped section is the journal's last or not.
-    #[test]
-    fn a_whole_or_a_failed_replay_passes_when_synced_truncation_is_rejected() {
-        let strict = JournalFlipPolicy::RejectSyncedTruncation;
-        for flipped in 0..=2 {
-            let tail = flipped == 2;
-            assert_eq!(judge(flipped, held(), strict), kept(6, tail));
-            assert_eq!(
-                judge_journal_replay(&held(), flipped, Err("checksum mismatch"), strict),
-                Ok(JournalReplay {
-                    tail,
-                    held: 6,
-                    kept: Err("checksum mismatch".into()),
-                })
-            );
-        }
-    }
-
-    /// Under [`JournalFlipPolicy::RejectSyncedTruncation`], a flipped section truncated to a
-    /// prefix of what it held diverges, whether a later section follows it or it is the
-    /// journal's last, where [`JournalFlipPolicy::RejectNonTailTruncation`] accepts it.
-    #[test]
-    fn a_truncated_flipped_section_diverges_when_synced_truncation_is_rejected() {
-        let strict = JournalFlipPolicy::RejectSyncedTruncation;
-        let synced =
-            |section, kept, had| Err(JournalFlipDivergence::TruncatedSynced { section, kept, had });
-        for (flipped, after, kept_in_section, had) in [
-            (0, held_at(&[0, 3, 4, 5]), 1, 3),
-            (0, held_at(&[3, 4, 5]), 0, 3),
-            (1, held_at(&[0, 1, 2, 5]), 0, 2),
-        ] {
-            assert_eq!(
-                judge(flipped, after, strict),
-                synced(flipped, kept_in_section, had)
-            );
-        }
-        let tail_only = held_at(&[0, 1, 2, 3, 4]);
-        for (after, kept_in_section) in [(held_at(&[0, 1, 2]), 0), (held_at(&[0, 1, 2, 3]), 1)] {
-            for policy in POLICIES {
-                assert_eq!(
-                    judge_journal_replay(&tail_only, 1, Ok::<_, String>(after.clone()), policy),
-                    Ok(JournalReplay {
-                        tail: true,
-                        held: 5,
-                        kept: Ok(after.len()),
-                    }),
-                    "{policy:?}"
-                );
-            }
-            assert_eq!(
-                judge_journal_replay(&tail_only, 1, Ok::<_, String>(after), strict),
-                synced(1, kept_in_section, 2)
-            );
-        }
-        assert_eq!(judge(2, held_at(&[0, 1, 2, 3, 4]), strict), synced(2, 0, 1));
+    fn an_out_of_order_replay_diverges() {
+        assert_eq!(judge(0, held()), kept(6, false));
         assert_eq!(
-            synced(1, 0, 2).unwrap_err().to_string(),
-            "flipped closed section 1 replays 0 of the 2 synced records it held"
-        );
-    }
-
-    /// Under [`JournalFlipPolicy::RejectSyncedTruncation`], a replay that changes a record of the
-    /// flipped section, loses or changes a record of another section, returns records out of
-    /// order, or returns a section that held none diverges as under the other policies.
-    #[test]
-    fn every_other_divergence_holds_when_synced_truncation_is_rejected() {
-        let strict = JournalFlipPolicy::RejectSyncedTruncation;
-        let mut changed = held();
-        changed[1].2 = vec![9];
-        assert_eq!(
-            judge(0, changed, strict),
-            Err(JournalFlipDivergence::NotAPrefix {
-                section: 0,
-                replayed: 3,
-                held: 3,
-            })
-        );
-        assert_eq!(
-            judge(0, held_at(&[0, 2, 3, 4, 5]), strict),
-            Err(JournalFlipDivergence::NotAPrefix {
-                section: 0,
-                replayed: 2,
-                held: 3,
-            })
-        );
-        assert_eq!(
-            judge(1, held_at(&[0, 1, 2, 3, 4]), strict),
-            Err(JournalFlipDivergence::ChangedSection {
-                section: 2,
-                replayed: 0,
-                held: 1,
-            })
-        );
-        assert_eq!(
-            judge(0, held_at(&[0, 2, 1, 3, 4, 5]), strict),
+            judge(0, held_at(&[0, 2, 1, 3, 4, 5])),
             Err(JournalFlipDivergence::OutOfOrder {
                 section: 0,
                 offset: 8,
                 previous: (0, 16),
             })
         );
+        assert_eq!(
+            judge(0, held_at(&[3, 0, 4, 5])),
+            Err(JournalFlipDivergence::OutOfOrder {
+                section: 0,
+                offset: 0,
+                previous: (1, 0),
+            })
+        );
+        assert_eq!(
+            judge(0, held_at(&[0, 0, 3, 4, 5])),
+            Err(JournalFlipDivergence::OutOfOrder {
+                section: 0,
+                offset: 0,
+                previous: (0, 0),
+            })
+        );
+    }
+
+    #[test]
+    fn a_loss_in_an_unflipped_section_diverges() {
+        assert_eq!(judge(1, held()), kept(6, false));
+        assert_eq!(
+            judge(1, held_at(&[0, 1, 3, 4, 5])),
+            Err(JournalFlipDivergence::ChangedSection {
+                section: 0,
+                replayed: 2,
+                held: 3,
+            })
+        );
+        assert_eq!(
+            judge(1, held_at(&[0, 1, 2, 3, 4])),
+            Err(JournalFlipDivergence::ChangedSection {
+                section: 2,
+                replayed: 0,
+                held: 1,
+            })
+        );
+        let mut changed = held();
+        changed[5].2 = vec![9];
+        assert_eq!(
+            judge(1, changed),
+            Err(JournalFlipDivergence::ChangedSection {
+                section: 2,
+                replayed: 1,
+                held: 1,
+            })
+        );
+    }
+
+    /// A flipped section that replays a gap or a changed record, at its full length or shorter,
+    /// is not a prefix of what it held.
+    #[test]
+    fn a_gap_or_a_change_inside_the_flipped_section_diverges() {
+        assert_eq!(judge(0, held()), kept(6, false));
+        assert_eq!(
+            judge(0, held_at(&[0, 2, 3, 4, 5])),
+            Err(JournalFlipDivergence::NotAPrefix {
+                section: 0,
+                replayed: 2,
+                held: 3,
+            })
+        );
+        let mut changed = held_at(&[0, 1, 3, 4, 5]);
+        changed[1].2 = vec![9];
+        assert_eq!(
+            judge(0, changed),
+            Err(JournalFlipDivergence::NotAPrefix {
+                section: 0,
+                replayed: 2,
+                held: 3,
+            })
+        );
+        let mut changed = held();
+        changed[1].2 = vec![9];
+        assert_eq!(
+            judge(0, changed),
+            Err(JournalFlipDivergence::NotAPrefix {
+                section: 0,
+                replayed: 3,
+                held: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn a_section_that_held_no_record_diverges() {
+        assert_eq!(judge(2, held()), kept(6, true));
         let mut after = held();
         after.push(record(3, 0));
         assert_eq!(
-            judge(2, after, strict),
+            judge(2, after),
             Err(JournalFlipDivergence::UnheldSection { section: 3 })
         );
+    }
+
+    /// The flipped section may replay any prefix of what it held, also when a later section
+    /// follows it: truncated to some of its records or to none (a flip in its first page), with
+    /// every other section unchanged.
+    #[test]
+    fn a_flipped_section_may_replay_any_prefix_of_what_it_held() {
+        for (flipped, after, tail) in [
+            (0, held_at(&[0, 3, 4, 5]), false),
+            (0, held_at(&[3, 4, 5]), false),
+            (1, held_at(&[0, 1, 2, 5]), false),
+            (1, held_at(&[0, 1, 2, 3, 5]), false),
+            (2, held_at(&[0, 1, 2, 3, 4]), true),
+        ] {
+            assert_eq!(judge(flipped, after.clone()), kept(after.len(), tail));
+        }
+        let tail_only = held_at(&[0, 1, 2, 3, 4]);
+        for after in [held_at(&[0, 1, 2]), held_at(&[0, 1, 2, 3])] {
+            assert_eq!(
+                judge_journal_replay(&tail_only, 1, Ok::<_, String>(after.clone())),
+                Ok(JournalReplay {
+                    tail: true,
+                    held: 5,
+                    kept: Ok(after.len()),
+                })
+            );
+        }
     }
 
     fn readback(after: &[JournalRecord]) -> Result<JournalReadback, JournalReadbackDivergence> {

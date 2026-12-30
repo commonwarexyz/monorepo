@@ -48,9 +48,8 @@
 //!   the journal exists (on every stack), its replay must then fail or return
 //!   the records it held before the flip as the journal recovers them: in
 //!   order, the flipped section a prefix of what it held, every other section
-//!   unchanged ([`judge_journal_replay`] under
-//!   [`VOTER_JOURNAL_FLIP_POLICY`], or [`FLIP_DIVERGED`]). A flip
-//!   in a Marshal partition
+//!   unchanged ([`judge_journal_replay`], or [`FLIP_DIVERGED`]). A flip in a
+//!   Marshal partition
 //!   restarts the victim on the corrupted storage, with every panic of its
 //!   tasks that holds one of the [`CORRUPTION_ERRORS`] or is one of the
 //!   [`CORRUPTION_STOPS`] accepted for the rest of the run: it may stop at the restart or later, when it reads the
@@ -80,8 +79,7 @@ use commonware_consensus_fuzz_core::{
     fault_budget::{self, Phase},
     storage_io::{
         self, Ops, RESTART_OPS, StorageFaultController, StorageIoExt, StorageIoMode, StorageIoPlan,
-        VOTER_JOURNAL_FLIP_POLICY, flip_closed_blob_in, judge_journal_readback,
-        judge_journal_replay,
+        flip_closed_blob_in, judge_journal_readback, judge_journal_replay,
     },
 };
 use commonware_runtime::{
@@ -688,7 +686,7 @@ impl Faults {
             let replay = read(&partition, 2)
                 .await
                 .expect("the journal was read before");
-            outcome = judge_journal_replay(held, section, replay, VOTER_JOURNAL_FLIP_POLICY)
+            outcome = judge_journal_replay(held, section, replay)
             .unwrap_or_else(|divergence| {
                 panic!(
                     "{FLIP_DIVERGED}: node{}, partition {partition}, section {section}, flipped \
