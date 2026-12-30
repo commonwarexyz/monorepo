@@ -2661,6 +2661,80 @@ fn test_runtime_threads_are_named() {
     });
 }
 
+/// Every thread the runtime creates runs the thread start hook once, before it
+/// does any work. The runner's own thread never runs it.
+#[test]
+fn test_thread_start_hook_runs_once_on_each_runtime_thread() {
+    // Each start records the name of its thread.
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let cfg = config()
+        .with_worker_threads(NZUsize!(2))
+        .with_max_blocking_threads(NZU32!(1))
+        .with_max_storage_threads(NZU32!(1))
+        .with_thread_start_hook({
+            let starts = AssertUnwindSafe(starts.clone());
+            move || starts.lock().push(thread_name().unwrap())
+        });
+
+    let observed = starts.clone();
+    Runner::new(cfg).start(|context| async move {
+        // The resident workers start before the root is built.
+        let started = move |name: &str| observed.lock().iter().any(|start| start == name);
+        assert!(started("iou-pool-1"));
+        assert!(started("iou-block-io"));
+
+        // A task finds the start of its thread already recorded. The second
+        // blocking task reuses the first one's thread, while each dedicated
+        // task gets a new one.
+        let on_started_thread = {
+            let started = started.clone();
+            move || started(&thread_name().unwrap())
+        };
+        for _ in 0..2 {
+            for execution in [Execution::Shared(true), Execution::Dedicated] {
+                let on_started_thread = on_started_thread.clone();
+                let task = placed(context.child("probe"), Some(execution));
+                assert!(
+                    task.spawn(|_| async move { on_started_thread() })
+                        .await
+                        .unwrap()
+                );
+            }
+        }
+
+        // A storage thread runs the scan, which fails for a missing partition.
+        assert!(context.scan("missing").await.is_err());
+        assert!(started("iou-fs-0"));
+
+        // Wait for both Rayon workers, since either can run the whole join.
+        let strategy = context.strategy(NZUsize!(2));
+        assert_eq!(
+            strategy.join(&on_started_thread, &on_started_thread),
+            (true, true)
+        );
+        spin_until(
+            || started("iou-rayon-0") && started("iou-rayon-1"),
+            "both Rayon workers",
+        );
+    });
+
+    let mut starts = mem::take(&mut *starts.lock());
+    starts.sort();
+    assert_eq!(
+        starts,
+        [
+            "iou-block-0",
+            "iou-block-io",
+            "iou-dedicated",
+            "iou-dedicated",
+            "iou-fs-0",
+            "iou-pool-1",
+            "iou-rayon-0",
+            "iou-rayon-1",
+        ]
+    );
+}
+
 /// `fail_runner` contains panicking destruction of a secondary failure
 /// payload and still wakes worker zero.
 #[test]

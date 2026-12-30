@@ -1,9 +1,14 @@
-# Builds, tests and docs run in this repository include `WIP` code, because this flag turns it on.
+# Builds, tests and docs run in this repository include `WIP` code, because these flags turn it on.
 # Cargo reads this file only for commands run inside this repository, never for dependents.
 # Cargo uses the first flags it finds: `CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS`, target rustflags,
-# then `build.rustflags` set here. Rustdoc flags work the same way. So when you set your own,
+# then `build.rustflags`. All matching target rustflags are joined, so setting the flag for every
+# target here keeps it when you set `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` or `target.<triple>.rustflags`.
+# Rustdoc flags work the same way. When you set `RUSTFLAGS`, `RUSTDOCFLAGS` or their encoded forms,
 # add `--cfg commonware_stability_WIP` or `--cfg commonware_stability_ALPHA`, or the build errors.
-[build]
+# Cargo ignores `build.rustflags` and `build.rustdocflags` here, including those from your own Cargo
+# config or `CARGO_BUILD_RUSTFLAGS`. Set them under `[target.'cfg(all())']` there to have them joined.
+# Use an array, because Cargo cannot merge a string with the arrays below.
+[target.'cfg(all())']
 rustflags = ["--cfg", "commonware_stability_WIP"]
 rustdocflags = ["--cfg", "commonware_stability_WIP"]
 
