@@ -312,6 +312,14 @@ pub(super) fn note_settings<const N: usize>(nodes: [NodeSettings; N]) -> [NodeSe
     nodes
 }
 
+/// [`note_settings`] for `nodes`, the nodes of identities `first` onward.
+/// Returns `nodes`.
+#[cfg(feature = "stateful-cert-mock-cluster-n7")]
+pub(super) fn note_committee_settings(first: usize, nodes: Vec<NodeSettings>) -> Vec<NodeSettings> {
+    *SETTINGS.lock() = knobs::resolved_summary_from(&nodes, first);
+    nodes
+}
+
 /// The identities, network, and genesis block every driver starts from.
 pub(super) struct Cluster<M: Marshal> {
     pub(super) participants: Arc<[PublicKey]>,
@@ -394,10 +402,16 @@ pub(crate) async fn network_sized(
 pub(super) async fn setup<B: Backend, M: Marshal>(
     context: &mut deterministic::Context,
 ) -> Cluster<M> {
+    setup_sized::<B, M>(context, NUM_IDENTITIES).await
+}
+
+/// [`setup`] over a validator set of `identities` identities.
+pub(super) async fn setup_sized<B: Backend, M: Marshal>(
+    context: &mut deterministic::Context,
+    identities: u32,
+) -> Cluster<M> {
     let fixture = commonware_consensus::simplex::mocks::scheme::fixture_with::<false, true, true, _>(
-        context,
-        NAMESPACE,
-        NUM_IDENTITIES,
+        context, NAMESPACE, identities,
     );
     let participants: Arc<[PublicKey]> = fixture.participants.clone().into();
     let oracle = network(context, &participants).await;
@@ -1005,6 +1019,12 @@ pub(super) fn latest_restart_phase(restarts: u8) -> Duration {
 /// heights.
 pub(super) const DELAY_MS_PER_HEIGHT: u64 = 200;
 
+/// The heights the victim of an event drawn with delay `delay` applies
+/// before its restart ([`paced_restarts`]): `1 + (delay - 50 ms) / 200 ms`.
+pub(super) fn paced_heights(delay: Duration) -> u64 {
+    1 + (delay.as_millis() as u64).saturating_sub(50) / DELAY_MS_PER_HEIGHT
+}
+
 /// How often a progress wait reads the applied heights.
 const PROGRESS_POLL: Duration = Duration::from_millis(10);
 
@@ -1052,8 +1072,7 @@ pub(super) async fn paced_restarts<B, M, EC>(
     EC: ElectorConfig,
 {
     for event in events {
-        let heights = 1 + (event.delay.as_millis() as u64).saturating_sub(50) / DELAY_MS_PER_HEIGHT;
-        let target = observations[event.victim].max_applied() + heights;
+        let target = observations[event.victim].max_applied() + paced_heights(event.delay);
         wait_for_progress(context, MAX_RESTART_WAIT, || {
             observations[event.victim].max_applied() >= target
         })

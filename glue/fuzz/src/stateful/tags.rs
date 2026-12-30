@@ -87,6 +87,17 @@ pub(crate) fn all() -> Vec<(&'static str, u8)> {
         "multi-epoch fallback",
         super::multi_epoch::MultiEpochExt::FALLBACK_TAG,
     ));
+    #[cfg(feature = "stateful-cert-mock-cluster-n7")]
+    tags.extend([
+        (
+            "committee fallback",
+            super::cluster_n7::ClusterExt::FALLBACK_TAG,
+        ),
+        (
+            "disrupter plan",
+            commonware_consensus_fuzz_core::disrupter::PLAN_TAG,
+        ),
+    ]);
     #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
     tags.extend([
         (

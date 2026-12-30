@@ -12,18 +12,20 @@
 
 use crate::{
     stateful::{
-        DatabaseKind, NetFaults, PeerControls, ProbeEvent, PruneControls, RollbackPlan, SetShape,
+        Committee, DatabaseKind, DisrupterStrategy, NetFaults, PeerControls, ProbeEvent,
+        PruneControls, RollbackPlan, SetShape, StatefulClusterN7FuzzInput,
         StatefulDbRestartsClogFuzzInput, StatefulDbRestartsFuzzInput, StatefulDbSyncFuzzInput,
         StatefulMultiEpochClogFuzzInput, StatefulMultiEpochFuzzInput, StatefulProbeFuzzInput,
         StatefulRestartsFuzzInput, StatefulRollbackDbFuzzInput, StatefulStateSyncFuzzInput,
         StatefulTwinsDbFuzzInput, StatefulTwinsFuzzInput, SyncControls,
         framing::{ConfigExtension, FramedInput, MIN_TAPE_LEN, PLAN_SLOT_BYTES},
-        fuzz_stateful_cert_mock_multi_epoch, fuzz_stateful_cert_mock_restarts,
-        fuzz_stateful_cert_mock_restarts_db, fuzz_stateful_cert_mock_restarts_db_clog,
-        fuzz_stateful_cert_mock_rollback_db, fuzz_stateful_cert_mock_state_sync,
-        fuzz_stateful_cert_mock_torn_crash_db, fuzz_stateful_cert_mock_twins,
-        fuzz_stateful_cert_mock_twins_coding, fuzz_stateful_cert_mock_twins_coding_db,
-        fuzz_stateful_cert_mock_twins_db, fuzz_stateful_db_sync, fuzz_stateful_probe,
+        fuzz_stateful_cert_mock_cluster_n7, fuzz_stateful_cert_mock_multi_epoch,
+        fuzz_stateful_cert_mock_restarts, fuzz_stateful_cert_mock_restarts_db,
+        fuzz_stateful_cert_mock_restarts_db_clog, fuzz_stateful_cert_mock_rollback_db,
+        fuzz_stateful_cert_mock_state_sync, fuzz_stateful_cert_mock_torn_crash_db,
+        fuzz_stateful_cert_mock_twins, fuzz_stateful_cert_mock_twins_coding,
+        fuzz_stateful_cert_mock_twins_coding_db, fuzz_stateful_cert_mock_twins_db,
+        fuzz_stateful_db_sync, fuzz_stateful_probe,
         input::{
             DbRestartsLayout, DbSyncLayout, ProbeHeaderExt, RestartsLayout, RollbackDbLayout,
             StateSyncLayout, TwinsDbLayout, TwinsLayout,
@@ -245,6 +247,45 @@ fn rollback_seeds(name: &str, count: usize) -> Vec<Vec<u8>> {
             .encode()
         })
         .collect()
+}
+
+/// The Disrupter strategy of seed `i`: three seeds of every seven a small
+/// scope, one an any scope, one a future scope and two a header scope, with
+/// selectors stepping by blocks of seven seeds.
+fn strategy(i: usize) -> DisrupterStrategy {
+    let (field, rounds) = (byte(i / 7) % 4, byte(i / 7 + i / 2) % 4);
+    match i % 7 {
+        0..=2 => DisrupterStrategy::SmallScope {
+            bound: field,
+            rounds,
+        },
+        3 => DisrupterStrategy::AnyScope,
+        4 => DisrupterStrategy::FutureScope {
+            bound: field,
+            rounds,
+        },
+        _ => DisrupterStrategy::HeaderScope {
+            mutation: byte(i / 7 + i) % 3,
+        },
+    }
+}
+
+/// The committee input of seed `i`: every committee in turn, every database,
+/// term and restart count from zero to three, and pruned on three seeds of
+/// every five. The committee's period 3 is coprime with the term's 4, the
+/// restarts' 8 and the pruning's 5, so the batch crosses each committee with
+/// pruned and unpruned seeds, with and without restarts.
+fn cluster_n7(i: usize, raw_bytes: Vec<u8>) -> StatefulClusterN7FuzzInput {
+    StatefulClusterN7FuzzInput {
+        committee: Committee::ALL[i % Committee::ALL.len()],
+        database: database(i),
+        required_heights: 2 + byte(i * 5 % 9),
+        term_length: term(i),
+        restarts: byte(i / 2) % 4,
+        prune: prune(pick(&[false, true, true, false, true], i), i),
+        strategy: strategy(i),
+        raw_bytes,
+    }
 }
 
 /// Probe events of every kind in turn, starting at kind `start`, with values
@@ -546,6 +587,29 @@ fn inspect_multi_epoch(data: &[u8]) -> Result<SeedSummary, String> {
     ))
 }
 
+fn strategy_axis(strategy: DisrupterStrategy) -> &'static str {
+    match strategy {
+        DisrupterStrategy::SmallScope { .. } => "glue_strategy_small_scope",
+        DisrupterStrategy::AnyScope => "glue_strategy_any_scope",
+        DisrupterStrategy::FutureScope { .. } => "glue_strategy_future_scope",
+        DisrupterStrategy::HeaderScope { .. } => "glue_strategy_header_scope",
+    }
+}
+
+fn inspect_cluster_n7(data: &[u8]) -> Result<SeedSummary, String> {
+    let input: StatefulClusterN7FuzzInput = decoded(data)?;
+    let params = StatefulClusterN7FuzzInput {
+        raw_bytes: Vec::new(),
+        ..input.clone()
+    };
+    Ok(summary(&params, input.raw_bytes.clone())
+        .with([prune_axis(input.prune), strategy_axis(input.strategy)])
+        .with_axis(format!("glue_committee_{}", input.committee))
+        .with_axis(database_axis(input.database))
+        .with_axis(term_axis(input.term_length))
+        .with_axis(restarts_axis(input.restarts)))
+}
+
 /// Database-set seeds: each block of eight seeds takes every shape, one
 /// further on than the block before, with every served height count and
 /// varied sync and peer controls.
@@ -720,6 +784,27 @@ const STATE_SYNC_AXES: &[&str] = &joined::<4, 8, 12>(
     ],
 );
 
+const CLUSTER_N7_LIST: [&str; 13] = [
+    "glue_committee_N5F1C4",
+    "glue_committee_N6F1C5",
+    "glue_committee_N7F2C5",
+    "glue_restarts_0",
+    "glue_restarts_1",
+    "glue_restarts_2",
+    "glue_restarts_3",
+    "glue_prune_none",
+    "glue_prune_some",
+    "glue_strategy_small_scope",
+    "glue_strategy_any_scope",
+    "glue_strategy_future_scope",
+    "glue_strategy_header_scope",
+];
+
+const CLUSTER_N7_AXES: &[&str] = &joined::<17, 6, 23>(
+    joined::<4, 13, 17>(TERM_AXES, CLUSTER_N7_LIST),
+    DATABASE_AXES,
+);
+
 const MULTI_EPOCH_AXES: &[&str] = &joined::<4, 20, 24>(
     TERM_AXES,
     [
@@ -855,11 +940,29 @@ const STATE_SYNC_PREFIX: usize = FramedInput::<StateSyncLayout>::PREFIX_LEN;
 const DB_SYNC_PREFIX: usize = FramedInput::<DbSyncLayout>::PREFIX_LEN;
 const DB_RESTARTS_CLOG_PREFIX: usize = StatefulDbRestartsClogFuzzInput::PREFIX_LEN;
 const MULTI_EPOCH_PREFIX: usize = StatefulMultiEpochClogFuzzInput::PREFIX_LEN;
+const CLUSTER_N7_PREFIX: usize = StatefulClusterN7FuzzInput::PREFIX_LEN;
 // The probe header; the event count follows.
 const PROBE_PREFIX: usize = ProbeHeaderExt::LEN;
 
 /// Every Glue fuzz target.
-pub const TARGETS: [SeedTarget; 14] = [
+pub const TARGETS: [SeedTarget; 15] = [
+    constructed(
+        "stateful_cert_mock_cluster_n7",
+        "GlueClusterN7",
+        CLUSTER_N7_PREFIX,
+        CONSTRUCTED_MAX_BYTES,
+        CLUSTER_N7_AXES,
+        |count| {
+            framed(
+                "stateful_cert_mock_cluster_n7",
+                count,
+                CLUSTER_N7_PREFIX,
+                |i, tape| cluster_n7(i, tape).encode(),
+            )
+        },
+        inspect_cluster_n7,
+        |data| run(data, fuzz_stateful_cert_mock_cluster_n7),
+    ),
     constructed(
         "stateful_cert_mock_multi_epoch",
         "GlueMultiEpochClog",
@@ -1135,6 +1238,10 @@ mod tests {
             empty(StatefulDbSyncFuzzInput::decode(&[]).encode()),
             DB_SYNC_PREFIX
         );
+        assert_eq!(
+            empty(StatefulClusterN7FuzzInput::decode(&[]).encode()),
+            CLUSTER_N7_PREFIX
+        );
         // The probe header, then an event count of zero.
         assert_eq!(
             empty(StatefulProbeFuzzInput::decode(&[]).encode()),
@@ -1181,6 +1288,7 @@ mod tests {
             ("stateful_cert_mock_restarts_db", &DATABASE_AXES[..]),
             ("stateful_cert_mock_restarts_db_clog", &DATABASE_AXES[..]),
             ("stateful_cert_mock_rollback_db", &DATABASE_AXES[..]),
+            ("stateful_cert_mock_cluster_n7", &DATABASE_AXES[..]),
             ("stateful_db_sync", &DB_SYNC_AXES[..8]),
             (
                 "stateful_cert_mock_restarts_db_clog",
@@ -1212,12 +1320,33 @@ mod tests {
 
     /// The smallest upload batch crosses the fields that move independently:
     /// an unpruned seed whose clogs heal at GST on both clogged targets (with
-    /// network faults on the multi-epoch one), and every sustained and abstain
-    /// pair of the Twins lanes.
+    /// network faults on the multi-epoch one), every sustained and abstain
+    /// pair of the Twins lanes, and on the committee target every committee
+    /// with an unpruned seed that restarts, a pruned one that restarts and a
+    /// pruned one that does not.
     #[test]
     fn seed_gen_batches_cross_their_fields() {
         let count = *BATCH_COUNTS.start();
         let seeds = |name: &str| (target(name).generate)(count);
+        let crossed: BTreeSet<(String, bool, bool)> = seeds("stateful_cert_mock_cluster_n7")
+            .iter()
+            .map(|seed| StatefulClusterN7FuzzInput::decode(seed))
+            .map(|input| {
+                (
+                    input.committee.to_string(),
+                    input.prune.is_some(),
+                    input.restarts > 0,
+                )
+            })
+            .collect();
+        for committee in Committee::ALL {
+            for case in [(false, true), (true, true), (true, false)] {
+                assert!(
+                    crossed.contains(&(committee.to_string(), case.0, case.1)),
+                    "{committee} {case:?}"
+                );
+            }
+        }
         assert!(
             seeds("stateful_cert_mock_restarts_db_clog")
                 .iter()

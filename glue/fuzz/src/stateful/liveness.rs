@@ -223,6 +223,44 @@ pub(super) const fn multi_epoch_post_gst_window(
         .saturating_add(epoch_transition_allowance(term_length).saturating_mul(boundaries as u32))
 }
 
+/// Post-GST time one Byzantine-led term adds on the committee target: the
+/// first view of the term (a term stall for multi-view terms, a leader
+/// timeout otherwise) with its certification and one timeout retry, before
+/// the correct nodes nullify past the term, and one fetch and resolver round
+/// a correct node may spend on a Byzantine peer that never answers.
+#[cfg(feature = "stateful-cert-mock-cluster-n7")]
+pub(super) const fn byzantine_term_allowance(term_length: TermLength) -> Duration {
+    let first_view = if term_length.get() > 1 {
+        TERM_STALL_TIMEOUT
+    } else {
+        LEADER_TIMEOUT
+    };
+    first_view
+        .saturating_add(CERTIFICATION_TIMEOUT)
+        .saturating_add(TIMEOUT_RETRY)
+        .saturating_add(FETCH_TIMEOUT)
+        .saturating_add(RESOLVER_TIMEOUT)
+}
+
+/// Timer-aware post-GST recovery window for the committee target, whose
+/// `faults` Byzantine identities lead terms among `correct` correct ones: the
+/// window of `required_heights` heights plus one
+/// [`byzantine_term_allowance`] per Byzantine identity in each leader cycle
+/// the recovery spans, the [`ROTATING_RECOVERY_CYCLES`] of the base window
+/// and one per `correct` required heights, rounded up.
+#[cfg(feature = "stateful-cert-mock-cluster-n7")]
+pub(super) const fn committee_post_gst_window(
+    term_length: TermLength,
+    required_heights: u8,
+    correct: u32,
+    faults: u32,
+) -> Duration {
+    let cycles = ROTATING_RECOVERY_CYCLES + (required_heights as u32).div_ceil(correct);
+    post_gst_window(term_length, required_heights).saturating_add(
+        byzantine_term_allowance(term_length).saturating_mul(faults.saturating_mul(cycles)),
+    )
+}
+
 /// The Phase 2 window of a run in `mode`: `progress`, the target's post-GST
 /// recovery window at the stack's timers, stretched by the run's settings
 /// (`scale`, [`super::knobs::ClusterSettings::window_scale`]) under

@@ -9,6 +9,7 @@ license.workspace = true
 [features]
 default = [ "stateful-all" ]
 stateful-all = [
+	"stateful-cert-mock-cluster-n7",
 	"stateful-cert-mock-multi-epoch",
 	"stateful-cert-mock-restarts",
 	"stateful-cert-mock-restarts-db",
@@ -28,6 +29,10 @@ mocks = [
 	"commonware-cryptography/mocks",
 	"commonware-p2p/mocks",
 	"commonware-resolver/mocks",
+]
+stateful-cert-mock-cluster-n7 = [
+	"dep:commonware-consensus-fuzz-core",
+	"stateful-cert-mock-restarts-db",
 ]
 stateful-cert-mock-multi-epoch = [ "stateful-cert-mock-restarts-db-clog" ]
 stateful-cert-mock-restarts = [ "mocks" ]
@@ -148,6 +153,14 @@ bench = false
 name = "stateful_cert_mock_multi_epoch"
 path = "fuzz_targets/stateful_cert_mock_multi_epoch.rs"
 required-features = [ "stateful-cert-mock-multi-epoch" ]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stateful_cert_mock_cluster_n7"
+path = "fuzz_targets/stateful_cert_mock_cluster_n7.rs"
+required-features = [ "stateful-cert-mock-cluster-n7" ]
 test = false
 doc = false
 bench = false

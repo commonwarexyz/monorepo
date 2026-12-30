@@ -6,7 +6,9 @@
 //! crashes; node `i`'s engine runs on a host of its own ([`node_ip`]). A node's host owns every task the engine started, its
 //! storage and its metrics, so a crash stops every task of the node at once and
 //! the runtime settles the node's storage as at a crash of a whole runtime,
-//! while the other nodes keep running.
+//! while the other nodes keep running. On the committee target the Disrupter
+//! of each Byzantine identity runs on that identity's host, which never
+//! crashes.
 //!
 //! # The crash barrier
 //!
@@ -37,7 +39,7 @@
 //! crate does not depend on them.
 
 use super::{
-    NUM_IDENTITIES, PublicKey,
+    MAX_IDENTITIES, PublicKey,
     tags::{self, HOST_PLAN_TAG},
     torn_crash::{CLEAN_CRASH_ODDS, TornCrash},
 };
@@ -71,10 +73,11 @@ const WHOLE_CRASH_ODDS: u8 = 4;
 ///
 /// # Panics
 ///
-/// Panics when `index` is not a node of the cluster.
+/// Panics when `index` is not a node of the largest cluster
+/// ([`MAX_IDENTITIES`]).
 pub(super) fn node_ip(index: usize) -> IpAddr {
     assert!(
-        index < NUM_IDENTITIES as usize,
+        index < MAX_IDENTITIES as usize,
         "hosts: node {index} has no host address"
     );
     let host = u8::try_from(index + 1).expect("a node index fits a byte");
@@ -389,18 +392,18 @@ pub(super) mod seams {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stateful::{runner, yielding_sync::SYNC_SUSPEND_TURNS};
+    use crate::stateful::{NUM_IDENTITIES, runner, yielding_sync::SYNC_SUSPEND_TURNS};
     use commonware_cryptography::{Signer as _, ed25519};
     use commonware_runtime::{Blob as _, Clock as _, ReadOptions, Storage as _, WriteOptions};
 
     #[test]
     fn node_hosts_have_distinct_addresses_apart_from_the_simulator() {
-        let mut addresses: Vec<IpAddr> = (0..NUM_IDENTITIES as usize).map(node_ip).collect();
+        let mut addresses: Vec<IpAddr> = (0..MAX_IDENTITIES as usize).map(node_ip).collect();
         addresses.push(SIMULATOR);
         addresses.sort();
         addresses.dedup();
-        assert_eq!(addresses.len(), NUM_IDENTITIES as usize + 1);
-        assert!(std::panic::catch_unwind(|| node_ip(NUM_IDENTITIES as usize)).is_err());
+        assert_eq!(addresses.len(), MAX_IDENTITIES as usize + 1);
+        assert!(std::panic::catch_unwind(|| node_ip(MAX_IDENTITIES as usize)).is_err());
     }
 
     #[test]

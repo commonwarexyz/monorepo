@@ -1377,6 +1377,19 @@ pub(super) async fn check_no_correct_blocked(
     check_blocked(&blocked, participants, compromised);
 }
 
+/// I20 on the committee target: no correct identity is blocked on the
+/// network of `oracle`, whose participants are `participants`; the
+/// Byzantine identities at `byzantine` may be.
+#[cfg(feature = "stateful-cert-mock-cluster-n7")]
+pub(super) async fn check_no_correct_blocked_among(
+    oracle: &Oracle<PublicKey, deterministic::Context>,
+    participants: &[PublicKey],
+    byzantine: std::ops::Range<usize>,
+) {
+    let blocked = oracle.blocked().await.expect("network is up");
+    check_blocked_except(&blocked, participants, |index| byzantine.contains(&index));
+}
+
 /// I20 over the network's `(blocker, blocked)` pairs `blocked`: every
 /// blocked peer is the identity at `compromised`, so a run without one
 /// blocks nobody.
@@ -1384,6 +1397,16 @@ fn check_blocked(
     blocked: &[(PublicKey, PublicKey)],
     participants: &[PublicKey],
     compromised: Option<usize>,
+) {
+    check_blocked_except(blocked, participants, |index| Some(index) == compromised);
+}
+
+/// I20 over the network's `(blocker, blocked)` pairs `blocked`: every
+/// blocked peer is a participant whose index `faulty` accepts.
+fn check_blocked_except(
+    blocked: &[(PublicKey, PublicKey)],
+    participants: &[PublicKey],
+    faulty: impl Fn(usize) -> bool,
 ) {
     let name = |key: &PublicKey| {
         participants
@@ -1396,7 +1419,7 @@ fn check_blocked(
             .iter()
             .position(|participant| participant == peer);
         assert!(
-            index.is_some() && index == compromised,
+            index.is_some_and(&faulty),
             "I20 violated: {} blocked the correct {}",
             name(blocker),
             name(peer),
@@ -2502,7 +2525,11 @@ mod tests {
     const _: Option<sha256::Digest> = None;
 
     fn identities() -> Vec<PublicKey> {
-        (0..4)
+        committee(4)
+    }
+
+    fn committee(n: u64) -> Vec<PublicKey> {
+        (0..n)
             .map(|seed| ed25519::PrivateKey::from_seed(seed).public_key())
             .collect()
     }
@@ -2512,16 +2539,18 @@ mod tests {
         participants: &[PublicKey],
         compromised: Option<usize>,
     ) -> Option<String> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            check_blocked(blocked, participants, compromised)
-        }))
-        .err()
-        .map(|payload| {
-            payload
-                .downcast_ref::<String>()
-                .cloned()
-                .expect("a failed check carries its message")
-        })
+        failure_message(|| check_blocked(blocked, participants, compromised))
+    }
+
+    fn failure_message(check: impl FnOnce()) -> Option<String> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(check))
+            .err()
+            .map(|payload| {
+                payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .expect("a failed check carries its message")
+            })
     }
 
     /// I20 on an all-correct run: no block passes, and any block of one
@@ -2558,6 +2587,38 @@ mod tests {
             let message = blocked_message(&pairs, &ids, compromised)
                 .expect("a block of a correct identity fails");
             assert!(message.starts_with("I20 violated"), "{message}");
+        }
+    }
+
+    /// I20 on a committee run of seven identities, the first two Byzantine:
+    /// a block of a Byzantine identity passes, whoever placed it; a block of a
+    /// correct identity fails, by a correct or a Byzantine peer, and so does a
+    /// block of a key outside the committee.
+    #[test]
+    fn i20_allows_only_blocks_of_the_byzantine_identities() {
+        let ids = committee(7);
+        let outsider = ed25519::PrivateKey::from_seed(7).public_key();
+        let byzantine = 0..2;
+        let check = |pairs: &[(PublicKey, PublicKey)]| {
+            failure_message(|| {
+                check_blocked_except(pairs, &ids, |index| byzantine.contains(&index))
+            })
+        };
+        let allowed = [
+            (ids[2].clone(), ids[0].clone()),
+            (ids[6].clone(), ids[1].clone()),
+            (ids[0].clone(), ids[1].clone()),
+        ];
+        assert_eq!(check(&allowed), None);
+        for (wrongful, named) in [
+            ((ids[3].clone(), ids[2].clone()), "identity2"),
+            ((ids[0].clone(), ids[6].clone()), "identity6"),
+            ((ids[1].clone(), outsider.clone()), "the correct "),
+        ] {
+            let pairs = [allowed[0].clone(), wrongful];
+            let message = check(&pairs).expect("a block of a correct identity fails");
+            assert!(message.starts_with("I20 violated"), "{message}");
+            assert!(message.contains(named), "{message}");
         }
     }
 }

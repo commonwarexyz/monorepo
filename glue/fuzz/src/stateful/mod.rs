@@ -20,6 +20,10 @@
 //! identities over every backend class and crashes the whole runtime instead, so
 //! unsynced writes tear. The rollback target runs the same four correct identities
 //! and confines one leader's proposal to one peer, over every backend class.
+//! The committee target runs five to seven identities instead, one or two of
+//! them Byzantine, each running the consensus fuzzers' Disrupter in place of
+//! an engine, and crashes and restarts the correct ones over every backend
+//! class.
 //!
 //! The Twins targets and runs whose clogs or slow links persist past GST
 //! check safety only: the correct nodes must agree on the chain, on the
@@ -35,7 +39,9 @@
 //! identity restarts or joins late, and stay safety-only otherwise; the rollback
 //! target asserts I16 on every run (all four nodes when pruning is disabled or
 //! `L` does not crash, and the surviving 3-node quorum `P`, `O1`, `O2` when
-//! pruning is enabled and `L` crashes). Every cluster target samples per-run
+//! pruning is enabled and `L` crashes). The committee target asserts I16 over
+//! its correct identities whenever it does not both prune and restart. Every
+//! cluster target samples per-run
 //! early handoff (`Application::prepare`), optimistic intra-term lookahead,
 //! and the workload's branch key, which records each block's parent and view
 //! so that siblings leave different states, from a tagged byte stream, and
@@ -88,6 +94,10 @@
 //!   epochs, crossing one to three epoch boundaries under restarts, clogs,
 //!   slow links, pruning and a storage fault plan drawn from the tape, each
 //!   node running one Simplex engine per epoch.
+//! - `cluster_n7` runs a committee of five to seven identities over every
+//!   database backend: one or two Byzantine identities, each running the
+//!   consensus fuzzers' Disrupter on a host of its own, and correct engines
+//!   on the others, crashed and restarted on a schedule.
 //! - `rollback` runs the restart cluster over every database backend with one
 //!   role-aware fault: the leader of a target term reaches one peer alone,
 //!   the other three supersede the term, and the leader crashes and restarts
@@ -134,6 +144,8 @@ mod app;
 mod backend;
 #[cfg(all(test, feature = "stateful-cert-mock-restarts-db"))]
 mod clean_faulty_clean;
+#[cfg(feature = "stateful-cert-mock-cluster-n7")]
+mod cluster_n7;
 #[cfg(feature = "stateful-cert-mock-torn-crash-db")]
 mod cluster_torn_crash;
 #[cfg(feature = "stateful-cert-mock-restarts-db")]
@@ -186,6 +198,11 @@ mod trace_oracle;
 mod twins;
 mod yielding_sync;
 
+#[cfg(feature = "stateful-cert-mock-cluster-n7")]
+pub use cluster_n7::{
+    ClusterN7Report, Committee, DisrupterStrategy, StatefulClusterN7FuzzInput,
+    fuzz_stateful_cert_mock_cluster_n7, run_stateful_cluster_n7,
+};
 #[cfg(feature = "stateful-cert-mock-torn-crash-db")]
 pub use cluster_torn_crash::{fuzz_stateful_cert_mock_torn_crash_db, run_stateful_torn_crash_db};
 use commonware_consensus::simplex::{mocks::scheme::Scheme as MockScheme, types::Context};
@@ -269,8 +286,13 @@ type Ctx<M> = Context<<M as Marshal>::Payload, PublicKey>;
 /// Namespace for the mock certificate scheme fixture.
 pub(crate) const NAMESPACE: &[u8] = b"glue_fuzz_stateful";
 
-/// Identities in the validator set. Quorum is three of four.
+/// Identities in the validator set of every cluster target but the committee
+/// target (`cluster_n7`). Quorum is three of four.
 pub(crate) const NUM_IDENTITIES: u32 = 4;
+
+/// Most identities in the validator set of any cluster target: the largest
+/// committee of the committee target.
+pub(crate) const MAX_IDENTITIES: u32 = 7;
 
 /// Most adversarial twins rounds a run may script before its synchronous
 /// suffix. A run may also script every round and have no suffix.

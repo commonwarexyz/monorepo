@@ -13,7 +13,11 @@ Used throughout this document with exactly these meanings.
 - **Application** — the trait in `glue/src/stateful/mod.rs` that Stateful drives: `genesis`,
   `prepare`, `propose`, `process`, `capture`, `finalized`, `sync_targets`. The system under test
   is Stateful's handling of that trait, not the trait's implementations.
-- **Identity** — one signing key in the validator set. There are four.
+- **Identity** — one signing key in the validator set. There are four, except on the committee
+  target (§7.10), whose committee has five to seven.
+- **Byzantine identity** — on the committee target, one of the identities `0..f` of a committee
+  of `n` identities with `f` faults, which runs the Disrupter of `commonware-consensus-fuzz-core`
+  in place of an engine (§7.10).
 - **Engine** — one running node stack. There are five: three correct identities with one engine
   each, and the compromised identity with two.
 - **Compromised identity** — the single identity that runs two engines, its **primary half** and
@@ -129,7 +133,8 @@ produces, and on whether a block verifies.
   recovery, database-adapter coverage under restart recovery, the same under clogs and slow
   links, the restart cluster across epoch boundaries, rollback over every database adapter,
   whole-cluster torn crashes over every database adapter, late-joiner state sync, database-set
-  state sync, and the Stateful probe protocol.
+  state sync, the Stateful probe protocol, and restart recovery over every database adapter in
+  committees of five to seven identities beside one or two Byzantine identities.
   Targets MAY share library machinery, but each distinct search space MUST retain its own corpus so
   progress in one does not displace inputs for another.
 - **R2 — Thin targets.** Every fuzz-target file MUST only instantiate libFuzzer and invoke a
@@ -242,6 +247,16 @@ produces, and on whether a block verifies.
   runs in `HealMode::SafetyOnly(PruneEnabled)` and waits for all four nodes as a restarted node is
   waited for above. It reads the database-adapter input, so `prune == None` in 1/2 of its inputs.
 
+  `stateful_cert_mock_cluster_n7` (§7.10) runs `n - f` correct identities beside `f` Byzantine
+  ones, and `n - f` is the quorum of its committee. It MUST assert I16 over its `n - f` correct
+  identities, with `TargetPolicy::AdvanceGlobalMax`, on a run that does not both prune and
+  restart (`prune == None`, or a schedule of no event) and whose engine settings are
+  liveness-safe, and is safety-only on every other run: a run that prunes and restarts runs in
+  `HealMode::SafetyOnly(PruneEnabled)`, since the quorum needs every correct identity and a
+  restarted one can legally fall behind the prune boundary, and `liveness::apply_settings` then
+  applies as above. Its schedule ends before GST, so every restart is complete at GST. It reads
+  pruning as the database-adapter input does, so `prune == None` in 1/2 of its inputs.
+
   Every run MUST report whether liveness was checked (including watched count, target height,
   simulated GST-to-target duration, and why a node waited for was not watched, if one was not) or
   skipped with its reason; an empty eligible set, or one with no watched node, is reported as
@@ -252,7 +267,8 @@ produces, and on whether a block verifies.
   other run. The restart-based targets (`restarts`,
   `restarts_db`, `restarts_db_clog`, `state_sync` and `multi_epoch`) check I16 whenever their
   network heals at GST and at most one identity can fall behind the prune boundary, and
-  `rollback_db` on every run; on every target, only a run whose engines run liveness-safe settings.
+  `rollback_db` on every run, and `cluster_n7` on every run that does not both prune and
+  restart; on every target, only a run whose engines run liveness-safe settings.
   The `prune == None` share is 1/4 in the restart and rollback inputs, and 1/2 in the
   database-adapter inputs.
   Empty-plan `restarts_db_clog` runs are exactly equivalent to `restarts_db` under R28, including
@@ -285,6 +301,9 @@ produces, and on whether a block verifies.
   restart crashes the victim's host and tears its unsynced writes while the other identities keep
   running. The whole-cluster torn-crash target crashes the whole runtime instead (§7.9): every
   identity goes down and restarts at once on what its storage kept.
+
+  Decision: a run that restarts no longer needs every identity correct: the committee
+  target (§7.10) restarts its correct identities, one at a time, beside its Byzantine ones.
 - **R13 — Bounded runs.** Every target MUST bound its node count, input consumption, event count,
   simulated duration, and allocated storage so execution remains suitable for continuous fuzzing
   and meets any applicable throughput floor in §10. Within a target, each bound MUST be fixed
@@ -293,10 +312,11 @@ produces, and on whether a block verifies.
   only within those fixed bounds. Distinct targets may use different bounds because they exercise
   different search spaces.
 
-  For the recovery targets (`restarts`, `restarts_db`, `restarts_db_clog`, `rollback_db`, and
-  `state_sync`), the Phase-2 post-GST window and the deterministic runtime deadline are fixed
-  deterministic functions of the decoded liveness mode, `term_length`, `required_heights`,
-  `restarts` (for the restart and state-sync targets), whether a storage fault plan is armed (for
+  For the recovery targets (`restarts`, `restarts_db`, `restarts_db_clog`, `rollback_db`,
+  `state_sync`, and `cluster_n7`), the Phase-2 post-GST window and the deterministic runtime
+  deadline are fixed deterministic functions of the decoded liveness mode, `term_length`,
+  `required_heights`, `restarts` (for the restart, state-sync and committee targets), the
+  committee (for `cluster_n7`), whether a storage fault plan is armed (for
   `restarts_db`, `restarts_db_clog`, `state_sync` and the Twins targets), the rollback plan's
   crash, stage delay, and downtime (for `rollback_db`), and the run's engine settings (§11),
   independent of database adapter, capped by a fixed per-target maximum derived from the stack
@@ -325,6 +345,16 @@ produces, and on whether a block verifies.
     §7.2: 51.0 s Phase 1 + 50.25 s window + 60 s `DEADLINE_MARGIN`), and at most 168.27 s with an
     armed storage fault plan, whose latest GST also counts `storage_io::STORAGE_IO_EXTRA`
     (7.02 s).
+  - `cluster_n7`: post-GST window at most 82.75 s (15 s in `SafetyOnly`): the restart targets'
+    window (`liveness::post_gst_window`) plus, for each of the `3 + ceil(required_heights /
+    (n - f))` leader cycles, an allowance for each of the `f` Byzantine-led terms of a cycle
+    (`liveness::committee_post_gst_window`). The allowance (`byzantine_term_allowance`) is the
+    first view's timeout, `TERM_STALL_TIMEOUT` (3 s) when `term_length > 1` and else
+    `LEADER_TIMEOUT` (250 ms), plus `CERTIFICATION_TIMEOUT` (500 ms), `TIMEOUT_RETRY` (250 ms),
+    `FETCH_TIMEOUT` (500 ms) and `RESOLVER_TIMEOUT` (500 ms): 4.75 s or 2.0 s. The maximum is
+    that of `N7F2C5` with `term_length > 1` and 10 required heights (35.25 s + 5 cycles of two
+    4.75 s allowances). Runtime deadline at most 172.75 s (worst-case 3 restarts, each charged
+    the longest downtime of §7.2: 30 s Phase 1 + 82.75 s window + 60 s `DEADLINE_MARGIN`).
   - `torn_crash_db`: post-GST window at most 35.25 s (15 s in `SafetyOnly`), a function of the
     mode, `term_length` and `required_heights`; runtime deadline at most 105.30 s (worst-case 3
     crashes, each charged a 3 s progress wait and a 16 ms plan wait, + 1 s `PHASE_BOUND_MARGIN`:
@@ -337,8 +367,9 @@ produces, and on whether a block verifies.
     349.465 s, or 366.485 s with an armed storage fault plan); 73.6725 s on `restarts`,
     `restarts_db` and `restarts_db_clog` (deadlines 163.6725 s, 170.6925 s and 186.9425 s);
     77.8525 s on `rollback_db` (163.8025 s); 105.0225 s on `state_sync` (216.0225 s, 223.0425 s
-    with a storage fault plan); and 73.6725 s on `torn_crash_db` (143.7225 s). The multi-epoch
-    window of §7.8 stretches by the same scale.
+    with a storage fault plan); 73.6725 s on `torn_crash_db` (143.7225 s); and 172.9475 s on
+    `cluster_n7` (262.9475 s), whose window scale is taken over its `n - f` correct nodes. The
+    multi-epoch window of §7.8 stretches by the same scale.
 - **R14 — Deterministic execution.** Every target MUST reproduce the same behavior and observations
   from the same input. Scheduling and randomized choices MUST depend only on the input bytes and
   execute under the deterministic runtime, without entropy-backed randomness or wall-clock time.
@@ -354,8 +385,10 @@ produces, and on whether a block verifies.
   uses the consensus fuzzers' clogs and slow links from `commonware-consensus-fuzz-core` as they
   are, through an optional dependency that only its feature enables. The multi-epoch target
   (§7.8) uses the same clogs and slow links through the same dependency, which its own feature
-  also enables. Every other target builds without it. The storage faults of §7.2 are the
-  feature's own and do not use it.
+  also enables. The committee target (§7.10) runs the consensus fuzzers' Disrupter as it is on
+  its Byzantine identities, through the same dependency, which only its feature
+  (`stateful-cert-mock-cluster-n7`) enables. Every other target builds without it. The storage
+  faults of §7.2 are the feature's own and do not use it.
 - **R17 — Non-blocking peer policy.** Simulated networks carrying adversarial traffic MUST set
   `disconnect_on_block` to `false` so blocking one peer does not prevent the harness from continuing
   to explore later faulty messages.
@@ -529,7 +562,7 @@ produces, and on whether a block verifies.
   run whose plans held or slowed nothing is not a failure and is not unmeasured: a clog can start
   after a fast run has ended.
 - **R29 — Early handoff and optimistic lookahead.** Every cluster target (§7.1, §7.2, §7.4,
-  §7.6-§7.9) MUST draw one deterministic per-run pipeline configuration from a tagged byte stream
+  §7.6-§7.10) MUST draw one deterministic per-run pipeline configuration from a tagged byte stream
   seeded by the run's decoded structured knobs followed by its byte tape (each byte XORed with a
   fixed tag distinct from the rollback plan's tag), so inputs with the same tape still vary across
   handoff decisions and optimistic lookahead values. Every non-empty input has a tape of at least
@@ -627,7 +660,8 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   the peer wrapper, and the convergence, prune, replay, crash, reopen, and read-back checks.
 - `torn_crash.rs` — the runtime crash with torn writes of §7.5 and §7.9: the crash plan, its
   fault configuration, and the phase loop that crashes and recovers the runtime.
-- `hosts.rs` — the hosts of a restart run with no storage fault plan (§7.2): one host per node,
+- `hosts.rs` — the hosts of a restart run with no storage fault plan (§7.2) and of the committee
+  target (§7.10): one host per node,
   the host plans, the crash barrier, and the rejoin that tracks the validators again.
 - `cluster_torn_crash.rs` — the whole-cluster torn-crash driver of §7.9: the crash phases, each
   arming its crash plan, pacing its crash and crashing the runtime, and the final phase.
@@ -638,8 +672,11 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   heal at GST of R28, and its report.
 - `multi_epoch.rs` — the multi-epoch target of §7.8: its input, the per-epoch schemes, the epoch
   orchestrator each node runs in place of one Simplex engine, I18, I19, and its report.
+- `cluster_n7.rs` — the committee target of §7.10: its input, the committees, the Disrupter
+  strategies, the Byzantine identities' channels and Disrupters, the paced restarts of its correct
+  identities, and its report.
 - `runner.rs` — deterministic cluster execution and measurement shared by the Twins, restart,
-  database-adapter, torn-crash, and rollback targets.
+  database-adapter, torn-crash, rollback, and committee targets.
 - `soak.rs` — the multi-cycle soak test of §10: repeated network cuts, heals and restarts of the
   restart cluster, then a read-back of every node's reopened database.
 - `clean_faulty_clean.rs` — the clean, faulty, clean sequence test of §10: three stages of the
@@ -674,6 +711,7 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_multi_epoch.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_rollback_db.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_torn_crash_db.rs`
+- `glue/fuzz/fuzz_targets/stateful_cert_mock_cluster_n7.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_state_sync.rs`
 - `glue/fuzz/fuzz_targets/stateful_db_sync.rs`
 - `glue/fuzz/fuzz_targets/stateful_probe.rs`
@@ -699,6 +737,8 @@ The existing infrastructure must be reused as much as possible.
   they wrap in `commonware_storage::qmdb`.
 - The consensus fuzzers' clogs (`clog`) and slow links (`slow`), from
   `commonware-consensus-fuzz-core`, for the clogged database-adapter target only (R16, R28).
+- The consensus fuzzers' Disrupter (`disrupter`) and committee configurations, from
+  `commonware-consensus-fuzz-core`, for the committee target only (R16).
 - The parts of `commonware_glue::simulate`, behind the `test-utils` feature, that fit. Note the
   limit: that harness keys engines one-per-identity and does not split channels, so it cannot host
   Twins and is not the driver.
@@ -738,6 +778,9 @@ cargo run --release -p commonware-glue-fuzz --example glue_seed_gen -- \
   slow plan has a probability of about 4^-24 for any other slot, so the batch requires no
   clog-only or plan-free slot. Without network faults the multi-epoch runner drops the plans,
   and the generator reads such a seed without them.
+- A committee seed steps through the three committees, restart counts 0 to 3, pruning and the
+  four Disrupter strategy kinds; every batch of 20 seeds crosses each committee with an unpruned
+  run that restarts, a pruned run that restarts and a pruned run that does not.
 - A rollback seed's tape is the first keyed tape whose `RollbackPlan` reaches the seed's crash
   and confinement case: a crash on two seeds of every three, confinement on two of every five.
 - The `transfers_invariants` seeds are keyed candidates that `transfers::FuzzInput` decodes,
@@ -777,7 +820,10 @@ probe adversary is limited to R20, R21, and I8. The restart targets, plain and d
 contain no Byzantine participants; their crash schedule is an environment fault. The rollback
 target contains none either: its partition and its leader's crash are environment faults.
 The whole-cluster torn-crash target contains none either: its runtime crashes and the writes they
-tear are environment faults.
+tear are environment faults. The committee target (§7.10) contains `f` Byzantine identities, each
+running the consensus fuzzers' Disrupter, which sends votes, certificates and resolver messages of
+its own choosing under its own key and builds no block; its restarts of correct identities are an
+environment fault.
 
 - **A1 — Message layer.** Each of the compromised identity's channels that carries
   view-addressable traffic MUST be split in two, with the twins scenario deciding, per view, which
@@ -822,7 +868,7 @@ send one to an identity the engine did not address.
 ## 7. Run structures
 
 Every target MUST use its bounded, deterministic structure below. Every cluster target (§7.1,
-§7.2, §7.4, §7.6-§7.9) draws its per-run handoff decision and optimistic lookahead per R29 and
+§7.2, §7.4, §7.6-§7.10) draws its per-run handoff decision and optimistic lookahead per R29 and
 installs them on every engine, then its engine settings (§11), which give every engine its timers
 and may give a correct node its own handoff decision, lookahead and timers. In the Twins targets,
 the fallback elector inside each engine's scripted elector carries that engine's lookahead and term
@@ -1379,6 +1425,53 @@ Input: the 5-byte `DbSyncExt`, with the tape from byte 5.
 Input: the database-adapter target's, `DatabaseExt` first, a 5-byte prefix with the tape from
 byte 5.
 
+### 7.10 Committee target
+
+1. **Setup.** The input selects a committee of `n` identities with `f` faults: five with one
+   (`N5F1C4`), six with one (`N6F1C5`) or seven with two (`N7F2C5`), from
+   `commonware-consensus-fuzz-core`. Its quorum is `n - f`, four or five. Identities `0..f` are
+   Byzantine and `f..n` correct, and every identity runs on a host of its own (§7.2). The correct
+   identities run the database-adapter target's stack over the backend the input selects, with
+   its pruning (R24), its pipeline configuration (R29) and engine settings (§11) drawn for
+   `n - f` nodes; the per-node plan picks its nodes by their position among the correct
+   identities, from identity `f`.
+2. **Byzantine identities.** Each runs the Disrupter of `commonware-consensus-fuzz-core` at epoch
+   zero over its vote, certificate and Simplex resolver channels, under the strategy the input
+   selects (a small, any, future or header-mutation scope) and the Disrupter plan its tape draws,
+   and runs no Glue stack. It registers no other channel, so the network drops what the correct
+   nodes send it on the others. It has no block relay and no publisher, so it builds no block: in
+   a view it leads, the correct nodes receive no block they can verify and nullify the view. No
+   Byzantine identity restarts.
+3. **Restarts (Phases 0 and 1 of R8).** The restart schedule of §7.2, of zero to three events
+   over the correct identities, is drawn from the tape before the runtime starts. Each event
+   crashes its victim's host and restarts it after its downtime, paced and waited for as §7.2
+   paces and waits for a restart, and the events run one after another, so at most one correct
+   identity is down at a time. While one is down, the other correct identities hold no quorum of
+   their own and finalize only with votes a Byzantine identity signs. The completion of the
+   schedule is the run's GST.
+4. **Post-GST recovery and measurement (Phase 2 of R8).** The heal barrier of §7.2 step 3 runs
+   over the `n - f` correct identities with `TargetPolicy::AdvanceGlobalMax`. A run that prunes
+   and restarts runs in `HealMode::SafetyOnly(PruneEnabled)`; every other run in
+   `HealMode::Progress`, before `liveness::apply_settings` (R8). Under `HealMode::Progress` every
+   correct identity is watched and must reach `max(global_max + 1, required_heights)` within the
+   post-GST window, which adds an allowance per Byzantine-led term (R13), or I16 fails. Under
+   `HealMode::SafetyOnly` the tail waits, at most `SAFETY_TAIL_WINDOW`, until every correct
+   identity applies the required heights and every restarted one a height above its baseline at
+   GST, reports `LivenessOutcome::Skipped`, and never fails on timeout.
+5. **End-of-run checks.** The run fails when the network reports a block of a correct identity,
+   with I20's message, while a block of a Byzantine identity fails nothing. Then the forbidden
+   processor events of I17 are checked over every engine: the Byzantine identities build no
+   block, so every block a correct node processes is one a correct node built. Then I1-I3, I9,
+   I13 and I14 are checked over the correct identities as on the database-adapter target, all
+   before a missed post-GST window fails I16. Every correct node's database resolver checks I12.
+   The report names the committee, the number of Byzantine identities, the Disrupter plan and
+   how many Disrupter messages the network accepted.
+
+Input: a 2-byte `ClusterExt` (the restart count, 0 to 3, the committee and the Disrupter
+strategy) first, then `DatabaseExt`, `RunBaseExt` and `PruneExt` as on the database-adapter
+target, which prunes in half of its inputs: a 6-byte prefix with the tape from byte 6. The
+`ClusterExt` fallback draws from tag `0x3b`, and the Disrupter plan from its own tag `0x8e`.
+
 ## 8. Invariants (must hold at the measurement point)
 
 At each target's measurement point, every applicable invariant below MUST hold; a violation is a
@@ -1416,6 +1509,9 @@ multi-epoch and whole-cluster torn-crash targets.
 I1-I3, I9, I13, I14 and I17 apply to the whole-cluster torn-crash target as to the
 database-adapter target, and I16 to its runs in `HealMode::Progress` (`prune == None` and
 liveness-safe engine settings), over all four correct nodes.
+I1-I3, I9, I12, I13, I14, I17 and I20 apply to the correct identities of the committee target as
+to the database-adapter target, and I16 to its runs in `HealMode::Progress` over its `n - f`
+correct identities.
 
 - **I1 — Chain of blocks.** The finalized chains observed at the correct nodes MUST be consistent
   in the sense of the chain-of-blocks method: at most one distinct block per height across all
@@ -1620,7 +1716,9 @@ liveness-safe engine settings), over all four correct nodes.
   is in `HealMode::SafetyOnly`, §7.4), and in the rollback target
   on every run in `HealMode::Progress`, one with liveness-safe engine settings (all four nodes
   when `prune == None` or `!plan.crash`, and `P`, `O1`, `O2` when
-  `prune == Some(_)` and `plan.crash`), every eligible correct node MUST make fresh applied-state
+  `prune == Some(_)` and `plan.crash`), and in the committee target on every run in
+  `HealMode::Progress` (R8: one that does not both prune and restart, with liveness-safe engine
+  settings) over its `n - f` correct identities, every eligible correct node MUST make fresh applied-state
   progress after Phase 1 completes (GST) within the target's timer-derived post-GST recovery
   window.
   - **Completed heal and fresh baselines.** At GST (zero nodes down, all scheduled restarts
@@ -1716,9 +1814,12 @@ liveness-safe engine settings), over all four correct nodes.
   victim left out is a serving node beside a joiner still syncing at GST stay safety-only.
 
 - **I17 — No forbidden processor event.** In the restart, database-adapter, clogged
-  database-adapter, multi-epoch, rollback, and state-sync targets, on every run, an engine MUST NOT emit a
-  tracing event at any of the sites below. Every engine of these targets runs the correct application, so
-  each site is reachable only through a defect in the stack beneath it. A site is matched exactly
+  database-adapter, multi-epoch, rollback, state-sync, and committee targets, on every run, an
+  engine MUST NOT emit a tracing event at any of the sites below. Every engine of these targets
+  runs the correct application (and on the committee target the Byzantine identities run only the
+  consensus disrupter with no block publisher), so every block a correct node processes was built
+  by a correct node and each site is reachable only through a defect in the stack beneath it.
+  A site is matched exactly
   on level, target (`commonware_glue::stateful::actor::processor`), and message; a prefix,
   substring, or field match is not a match.
   - `WARN` `application rejected block`: the correct application declines a candidate only when
@@ -1765,8 +1866,9 @@ liveness-safe engine settings), over all four correct nodes.
 
 - **I20 — No correct identity blocked.** In the cluster targets this section's opening lists, a
   node MUST NOT block a correct identity: every `(blocker, blocked)` pair the network reports
-  (`Oracle::blocked`) MUST name the Twins compromised identity as the blocked peer, so a run
-  without one blocks nobody. A peer blocks another when it judges what that peer sent invalid,
+  (`Oracle::blocked`) MUST name the Twins compromised identity, or on the committee target one of
+  its Byzantine identities, as the blocked peer, so a run without one blocks nobody. A peer
+  blocks another when it judges what that peer sent invalid,
   and a correct identity sends only what its correct stack produces. With `disconnect_on_block`
   off (R17) a block cuts no traffic, so a run with a wrongful block runs on and only this check
   sees it. It is checked with the end-of-run checks of every run, and on the whole-cluster
@@ -1790,12 +1892,13 @@ no exclusion may be introduced in code.
   prune-vulnerable identity of a pruned run, the crashed leader `L` in a pruned crashing rollback
   run, a state-sync joiner still syncing at GST on a run that keeps the tip moving (§7.4), a
   storage fault victim left out of I16, a Twins run whose storage fault plan left its victim out
-  (§7.1), and an unpruned state-sync run whose victim so left is a serving node beside a joiner
-  still syncing at GST (§7.4) remain excluded from I16 per R8;
+  (§7.1), an unpruned state-sync run whose victim so left is a serving node beside a joiner
+  still syncing at GST (§7.4), and committee runs that both prune and restart (§7.10) remain
+  excluded from I16 per R8;
   stalled runs there are healthy.
 - **Contract-violating application faults.** Proposals whose commitments disagree with their
   merkleized result, and replays that disagree with the block replayed, are excluded by A3.
-- **Restarting the compromised identity.** Excluded by R12.
+- **Restarting the compromised identity or a Byzantine identity.** Excluded by R12.
 - **Requiring a rollback to stage, or requiring a crashed pruned leader to recover.** A run whose
   rollback did not stage is reported as vacuous and is not a failure on its own. When a rollback
   run prunes and crashes `L`, `L` is excluded from I16 while the surviving 3-node quorum (`P`,
@@ -1812,8 +1915,8 @@ no exclusion may be introduced in code.
   never attach a finalized floor; the state-sync target (R25) and the database-set target (R26)
   cover the sync path.
 - **Marshal variants other than Standard `Deferred` and Coding `Marshaled`.** `Inline` is
-  unsupported by Stateful. The restart, database-adapter, state-sync, and rollback targets run the
-  standard marshal only.
+  unsupported by Stateful. The restart, database-adapter, state-sync, rollback, and committee
+  targets run the standard marshal only.
 - **Multi-database sets under consensus.** Each cluster node manages a single database; the
   database-set target syncs, prunes, and reopens tuple sets with no consensus above them.
 - **Pruning in the Twins targets.** The restart, database-adapter, state-sync, and rollback
@@ -2192,11 +2295,13 @@ reference implementation and may change without amending this document.
   ratios of a node's recovery cycle (the cycle of the rotating I16 base), per-height timers,
   resolver round and fetch round to those of the defaults, at least 150 % when the node disables
   skips, rounded up to a whole percent and at most 209 %. The Twins round budget at a term length
-  of one, the rollback term tail, the state-sync allowance for resolver timeouts and the
-  epoch-transition allowance, which counts the timeout retry, are not among these ratios, and can
-  grow faster than the scale under some liveness-safe settings. On a Twins target its nodes are
-  those the engines run: both halves of the compromised identity run the run's settings (§7.1). A
-  restarted node keeps its settings. The draw is the same in every build; a test pins a run's
+  of one, the rollback term tail, the state-sync allowance for resolver timeouts, the committee
+  target's allowance per Byzantine-led term and the epoch-transition allowance, the last two of
+  which count the timeout retry, are not among these ratios, and can grow faster than the scale
+  under some liveness-safe settings. On a Twins target its nodes are
+  those the engines run: both halves of the compromised identity run the run's settings (§7.1). On
+  the committee target its nodes are the correct identities by their position from identity `f`
+  (§7.10). A restarted node keeps its settings. The draw is the same in every build; a test pins a run's
   settings only through an explicit test-only override.
 - **Observation.** The oracle MUST record what each engine actually delivered and applied, taken
   from the engine's own reporting path, and MUST NOT infer agreement from harness-side bookkeeping

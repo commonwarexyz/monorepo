@@ -4,7 +4,8 @@
 //! offset from byte 0, and then the run's byte tape. No tag or length goes on
 //! the wire, so a mutation of one field never shifts another. The extensions
 //! live beside the inputs that read them ([`super::input`],
-//! `multi_epoch::MultiEpochExt`, `net_faults::NetFaultsExt`).
+//! `multi_epoch::MultiEpochExt`, `net_faults::NetFaultsExt`,
+//! `cluster_n7::ClusterExt`).
 //!
 //! With `P` the length of the extensions, an input decodes by its length:
 //!
@@ -541,6 +542,11 @@ pub(crate) mod tests {
         tags.push(super::super::rollback::ROLLBACK_TAG);
         #[cfg(feature = "stateful-cert-mock-multi-epoch")]
         tags.push(super::super::multi_epoch::MultiEpochExt::FALLBACK_TAG);
+        #[cfg(feature = "stateful-cert-mock-cluster-n7")]
+        tags.extend([
+            super::super::cluster_n7::ClusterExt::FALLBACK_TAG,
+            commonware_consensus_fuzz_core::disrupter::PLAN_TAG,
+        ]);
         #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
         tags.extend([
             super::super::net_faults::NetFaultsExt::FALLBACK_TAG,
