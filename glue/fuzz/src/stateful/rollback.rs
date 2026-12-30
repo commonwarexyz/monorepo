@@ -53,9 +53,11 @@ use super::{
         Addressing, Routing, backfill_routing, broadcast_routing, certificate_routing,
         simplex_resolver_routing,
     },
+    reach,
     run_digest::RecordedRunner as _,
     runner::{self, CorrectEngine, NodeConfig, Reportable, RunReport},
     stack::{EngineChannels, PipelineConfig, RawChannels, round_robin},
+    storage_io::StorageIoPlan,
     trace_oracle, yielding_sync,
 };
 use commonware_codec::DecodeExt as _;
@@ -640,11 +642,53 @@ fn heal_watch(roles: Roles, crash: bool) -> (Vec<usize>, BTreeSet<usize>) {
     ((0..NUM_IDENTITIES as usize).collect(), restarted)
 }
 
+/// Records what a run of `input` over the backend labelled `backend` decides
+/// before its runtime starts: its pipeline `pipeline`, its rollback plan
+/// `plan` and its heal mode `mode`. Only `L` restarts, when the plan crashes
+/// it, and pruning leaves the run's progress check ([`heal_watch`]).
+fn record_modes(
+    backend: &'static str,
+    input: &StatefulRollbackDbFuzzInput,
+    pipeline: PipelineConfig,
+    plan: &RollbackPlan,
+    mode: HealMode,
+) {
+    let restarts = usize::from(plan.crash);
+    reach::Plan {
+        driver: reach::labels::glue::DRIVER_ROLLBACK,
+        backend,
+        pipeline,
+        term_length: input.term_length,
+        prune: reach::Prune::of(input.prune.is_some(), false, restarts),
+        restarts,
+        torn: false,
+        storage: StorageIoPlan::OFF,
+        mode,
+    }
+    .record();
+}
+
+/// Records what [`run_stateful_rollback_db`] decides for `input` before its
+/// runtime starts, as [`execute`] records it. Nothing starts.
+pub(super) fn record_planned(input: &StatefulRollbackDbFuzzInput) {
+    let plan = RollbackPlan::draw(&input.raw_bytes);
+    let settings = ClusterSettings::draw(&input.raw_bytes);
+    let mode = liveness::apply_settings(HealMode::Progress, &settings);
+    record_modes(
+        reach::database(input.database),
+        input,
+        input.pipeline(),
+        &plan,
+        mode,
+    );
+}
+
 fn execute<B: Backend>(input: StatefulRollbackDbFuzzInput) -> RollbackReport {
     let plan = RollbackPlan::draw(&input.raw_bytes);
     let pipeline = input.pipeline();
     let settings = ClusterSettings::draw(&input.raw_bytes);
     let mode = liveness::apply_settings(HealMode::Progress, &settings);
+    record_modes(reach::backend::<B>(), &input, pipeline, &plan, mode);
     let window = liveness::phase_window(
         mode,
         settings.window_scale(),
@@ -726,6 +770,7 @@ async fn run<B: Backend>(
             observations.iter().all(|node| node.restarts() == 0),
             "R12 violated: an identity restarted before the rollback's leader"
         );
+        runner::check_engines_running(&mut nodes, None);
         runner::restart_observed_with(&context, &cluster, &mut nodes[roles.leader], plan.down)
             .await;
     }
@@ -776,6 +821,7 @@ async fn run<B: Backend>(
 
     trace_oracle::check(&trace);
     invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
+    runner::check_engines_running(&mut nodes, None);
     let counts = runner::check_invariants(&nodes, &observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();
     let run = runner::build_report::<B, Standard>(TARGET, pipeline, outcome, liveness, counts);
@@ -1494,6 +1540,20 @@ mod tests {
             message.starts_with(&plant::violation("application rejected block")),
             "{message}"
         );
+    }
+
+    /// The decoder records what a run records, oracle labels aside, on a
+    /// pruned run whose plan crashes `L`.
+    #[test]
+    fn the_decoder_records_what_a_crashing_run_records() {
+        let input = pruned_crash();
+        assert!(RollbackPlan::draw(&input.raw_bytes).crash);
+        let decoded = reach::plan_labels(|| record_planned(&input));
+        let executed = reach::plan_labels(|| {
+            run_stateful_rollback_db(input);
+        });
+        assert!(decoded.contains_key(reach::labels::glue::RESTARTS_ACTIVE));
+        assert_eq!(decoded, executed);
     }
 
     /// P5: the byte tape never reaches `Debug` output; its length may.

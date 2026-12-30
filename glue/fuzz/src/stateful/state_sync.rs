@@ -59,6 +59,7 @@ use super::{
         self, Heal, HealMode, HealNetwork, LivenessSkip, Phase, TargetPolicy, WaitResult, Watch,
     },
     marshal::Standard,
+    reach,
     run_digest::RecordedRunner as _,
     runner::{self, CorrectEngine, NodeConfig, RestartEvent, RunReport},
     stack::{self, PipelineConfig, SYNC_CONFIG},
@@ -135,15 +136,99 @@ fn execute_planned(
     pipeline: PipelineConfig,
     plan: StorageIoPlan,
 ) -> RunReport {
-    // The joiner crash draws its downtime from the restart stream before the
-    // schedule draws its events.
+    let (joiner, events) = schedule(&input);
+    execute_with_schedule(input, pipeline, joiner, events, plan)
+}
+
+/// The joiner crash (its steps and downtime) and the restart schedule `input`
+/// draws. The joiner crash draws its downtime from the restart stream before
+/// the schedule draws its events.
+fn schedule(input: &StatefulStateSyncFuzzInput) -> (Option<(u8, Duration)>, Vec<RestartEvent>) {
     let mut restart_rng = tags::tagged(&input.raw_bytes, tags::RESTART_SCHEDULE_TAG);
     let joiner = input
         .joiner_crash
         .map(|steps| (steps, runner::draw_downtime(restart_rng.random())));
     let events =
         runner::restart_schedule(&mut restart_rng, input.restarts, NUM_IDENTITIES as usize);
-    execute_with_schedule(input, pipeline, joiner, events, plan)
+    (joiner, events)
+}
+
+/// The identities the restart schedule `events` takes down, and the joiner.
+fn taken_down(events: &[RestartEvent]) -> BTreeSet<usize> {
+    let mut restarted = liveness::prune_vulnerable(events);
+    restarted.insert(JOINER);
+    restarted
+}
+
+/// The heal mode of a run of `input` that takes down the identities
+/// `restarted`, under the cluster settings `settings`.
+fn heal_mode(
+    input: &StatefulStateSyncFuzzInput,
+    restarted: &BTreeSet<usize>,
+    settings: &ClusterSettings,
+) -> HealMode {
+    liveness::apply_settings(
+        liveness::classify_prune_mode(false, false, input.prune.is_some(), restarted.len()),
+        settings,
+    )
+}
+
+/// Records what a run of `input` decides before its runtime starts: its
+/// pipeline `pipeline`, whether its joiner crashes (`joiner_crash`), its
+/// restart schedule `events`, the identities `restarted` it takes down, its
+/// storage fault plan `storage` and its heal mode `mode`.
+fn record_modes(
+    input: &StatefulStateSyncFuzzInput,
+    pipeline: PipelineConfig,
+    joiner_crash: bool,
+    events: &[RestartEvent],
+    restarted: &BTreeSet<usize>,
+    storage: StorageIoPlan,
+    mode: HealMode,
+) {
+    reach::Plan {
+        driver: reach::labels::glue::DRIVER_STATE_SYNC,
+        backend: reach::backend::<Any>(),
+        pipeline,
+        term_length: input.term_length,
+        prune: reach::Prune::of(input.prune.is_some(), false, restarted.len()),
+        restarts: events.len() + usize::from(joiner_crash),
+        torn: false,
+        storage,
+        mode,
+    }
+    .record();
+}
+
+/// Records what [`run_stateful_state_sync`] decides for `input` before its
+/// runtime starts, under the storage fault plan its tape draws, as
+/// [`execute_with_schedule`] records it: after the plan's victim takes over
+/// its event. Nothing starts.
+pub(super) fn record_planned(input: &StatefulStateSyncFuzzInput) {
+    record_planned_with_plan(input, StorageIoPlan::draw(&input.raw_bytes));
+}
+
+/// [`record_planned`] under the storage fault plan `plan` in place of the one
+/// the tape draws, as [`execute_planned`] runs it.
+fn record_planned_with_plan(input: &StatefulStateSyncFuzzInput, plan: StorageIoPlan) {
+    let (joiner, mut events) = schedule(input);
+    let (faults, _scope) = StorageFaults::arm(
+        plan,
+        &input.raw_bytes,
+        &mut events,
+        stack::partitions::<Any>,
+    );
+    let restarted = taken_down(&events);
+    let mode = heal_mode(input, &restarted, &ClusterSettings::draw(&input.raw_bytes));
+    record_modes(
+        input,
+        input.pipeline(),
+        joiner.is_some(),
+        &events,
+        &restarted,
+        faults.plan(),
+        mode,
+    );
 }
 
 /// [`execute_planned`] with the joiner crash `joiner` (its steps and downtime)
@@ -164,12 +249,17 @@ fn execute_with_schedule(
         stack::partitions::<Any>,
     );
     let planned = !faults.plan().is_mild();
-    let mut restarted = liveness::prune_vulnerable(&events);
-    restarted.insert(JOINER);
+    let restarted = taken_down(&events);
     let settings = ClusterSettings::draw(&input.raw_bytes);
-    let mode = liveness::apply_settings(
-        liveness::classify_prune_mode(false, false, input.prune.is_some(), restarted.len()),
-        &settings,
+    let mode = heal_mode(&input, &restarted, &settings);
+    record_modes(
+        &input,
+        pipeline,
+        joiner.is_some(),
+        &events,
+        &restarted,
+        faults.plan(),
+        mode,
     );
     let window = liveness::phase_window(
         mode,
@@ -371,6 +461,7 @@ async fn run(
             usize::from(input.required_heights),
         )
         .await;
+        runner::check_engines_running(&mut correct, Some(&faults));
         runner::restart_observed_with(&context, &cluster, &mut correct[JOINER], downtime).await;
     }
     faults
@@ -500,6 +591,7 @@ async fn run(
     faults.check_end(&context, &mut correct).await;
     invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
     faults.check_settled(&mut correct);
+    runner::check_engines_running(&mut correct, Some(&faults));
     trace_oracle::check(&trace);
     let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();
@@ -1835,6 +1927,48 @@ mod tests {
                 let plan = storage_plan(mode, victim);
                 assert_eq!(planned_run(plan, None), planned_run(plan, None), "{plan}");
             }
+        }
+    }
+
+    /// The decoder records what a pruned run with one restart records, oracle
+    /// labels aside, with no plan and under a plan of each mode that acts, on
+    /// a serving node or on the joiner, whose takeover of the event changes
+    /// the identities the run takes down.
+    #[test]
+    fn the_decoder_records_what_a_run_records_under_each_storage_plan() {
+        use storage_io::StorageIoMode;
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
+        let plans = [
+            StorageIoPlan::OFF,
+            storage_plan(StorageIoMode::IoError, 0),
+            storage_plan(StorageIoMode::Bitflip, 0),
+            storage_plan(StorageIoMode::IoErrorOnRestart, 0),
+            storage_plan(StorageIoMode::IoError, JOINER),
+        ];
+        for plan in plans {
+            let planned = input(
+                3,
+                4,
+                4,
+                1,
+                Some(PruneControls {
+                    maintenance_interval: 2,
+                    retained_marshal_blocks: 4,
+                    retained_qmdb_blocks: 4,
+                }),
+                3,
+            );
+            let decoded = reach::plan_labels(|| record_planned_with_plan(&planned, plan));
+            let executed = reach::plan_labels(|| {
+                let pipeline = planned.pipeline();
+                execute_planned(planned, pipeline, plan);
+            });
+            assert_eq!(
+                decoded.contains_key(reach::labels::fault::STORAGE_IO_ACTIVE),
+                !plan.is_mild(),
+                "{plan}"
+            );
+            assert_eq!(decoded, executed, "{plan}");
         }
     }
 

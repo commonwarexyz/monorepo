@@ -642,7 +642,9 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
 - `input.rs` — the fuzz input types, their config extensions, and their decoders and encoders.
 - `network.rs` — the per-channel split forwarders and routers that realise the twins partition.
 - `stack.rs` — construction of one engine: channels, dissemination, archives, marshal, Stateful,
-  QMDB, and the Simplex engine, plus the restart path.
+  QMDB, and the Simplex engine, plus the restart path. The engine runs as one task, which ends
+  when its marshal, its Stateful actor, its Simplex engine (in the multi-epoch target, its epoch
+  orchestrator, §7.8), its database resolver, its block dissemination engine or its probe ends.
 - `knobs.rs` — the engine settings of §11: the knob registry and its rows, the run's draw, the
   per-node plan, the window scale, the resolved summary a failure prints, and the
   `GLUE_FUZZ_KNOB_OVERRIDE` replay override.
@@ -676,7 +678,13 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   strategies, the Byzantine identities' channels and Disrupters, the paced restarts of its correct
   identities, and its report.
 - `runner.rs` — deterministic cluster execution and measurement shared by the Twins, restart,
-  database-adapter, torn-crash, rollback, and committee targets.
+  database-adapter, torn-crash, rollback, and committee targets, and the check that the task of
+  every correct engine the harness has not stopped still runs: in the Twins, restart,
+  database-adapter, clogged database-adapter, state-sync, rollback, multi-epoch, whole-cluster
+  torn-crash and committee targets, when the harness crashes a correct engine outside a storage
+  fault plan's judgment (§7.2 step 5) or the whole runtime (§7.9), and at the end of the run, a
+  task that ended fails the run with `ACTOR-LIVENESS violated`. A storage fault plan's victim is
+  left to that judgment.
 - `soak.rs` — the multi-cycle soak test of §10: repeated network cuts, heals and restarts of the
   restart cluster, then a read-back of every node's reopened database.
 - `clean_faulty_clean.rs` — the clean, faulty, clean sequence test of §10: three stages of the
@@ -693,7 +701,20 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   its decoding, the controller and the storage wrapper that fail the victim's storage, the panic
   hook that tells the victim's stops from stray panics, the bit flip in a closed blob, and the
   driver that arms the plan and judges every engine's end.
-- `invariants.rs` — the checks in §8.
+- `invariants.rs` — the checks in §8; `invariants/carry.rs` gives an engine's records as text
+  fields and reads them back, so a release fixture carries them to a restart in another process.
+- `reach.rs` — the reach counts of §5.6: the labels of what each audited stateful run decides before
+  its runtime starts and of the oracles its end-of-run checks reach, in a recorder of its own (a run
+  of the committee target records only its oracles there), so no target depends on
+  `commonware-consensus-fuzz-core` for them (R16). Each stateful entry starts from
+  cleared counts (`runner::report_input`).
+- `release.rs` — the restart cluster on a release's storage: the capture, which stops every
+  engine, snapshots their partitions and carries their records, and the restart, which restores
+  them into a fresh runtime and requires new heights. Each runs I20, I17 and the end-of-run checks
+  of `runner::check_invariants` (I1-I3, I9, I10, I13, I14), the restart's over the records of both
+  runs; `release/ledger.rs` records the signatures and certificates of the mock scheme the
+  snapshot's journals hold, and issues every one again, at its recorded id, before a restart's
+  engines start.
 - `tags.rs` — the tags of the byte streams a run draws from its tape: each draw (a restart
   schedule, a fault schedule, a plan, the short-input fallback of each extension) reads the tape
   with every byte XORed with a tag of its own, while the deterministic runtime's seed reads it
@@ -783,9 +804,18 @@ cargo run --release -p commonware-glue-fuzz --example glue_seed_gen -- \
   run that restarts, a pruned run that restarts and a pruned run that does not.
 - A rollback seed's tape is the first keyed tape whose `RollbackPlan` reaches the seed's crash
   and confinement case: a crash on two seeds of every three, confinement on two of every five.
+- Every fourth probe seed, from the first, attaches the three sources, subscribes, and releases
+  two distinct sources that the discovering probe can verify, at heights in the two epochs it
+  knows and not below the minimum epoch: the `f + 1` valid sample a floor needs (§7.3). The
+  release order, the minimum epoch and the released heights step with the seed index; the
+  third source holds any height and is unverifiable on one such seed in three.
 - The `transfers_invariants` seeds are keyed candidates that `transfers::FuzzInput` decodes,
   chosen to reach empty and populated accounts and the `Verify`, `Build` and `Bulk` blocks.
   `glue/fuzz/src/transfers.rs` holds that harness; its fuzz target only wraps `transfers::fuzz`.
+- `covering_seeds` is not a registry batch: one seed per 2-wise covering row of each joint
+  profile of §5.6, the first keyed candidate whose decode-time labels take every value of the row
+  and the planned heal mode of its class. The registry's runs add each run's Glue counts to the
+  shared ones (`reach_audit::bridged`), so `--verify execute` reports the verdicts.
 
 ### 5.5 Unsanitized runner — `glue/fuzz/examples/glue_minifuzz.rs`
 
@@ -811,6 +841,54 @@ glue_minifuzz --target <name> [--budget <secs>] [--limit <N>] [--min-iterations 
   cryptography; `--target` takes any target of `TARGETS`.
 - Each input runs through the target's library entry under the deterministic runtime (R14), so the
   crash file of a failure replays through `--replay-file` and `cargo fuzz run`.
+
+### 5.6 Reach audit — `glue/fuzz/src/reach_audit.rs`
+
+`glue/fuzz/examples/glue_reach_audit.rs` adds up the reach labels of a corpus directory of one
+target through `commonware_consensus_fuzz_core::reach::audit`, with the command line, the reports
+and the exit codes of the Simplex and Marshal reach audits. The audit module builds only with
+`stateful-all`; without that feature the tool exits with the usage code 2. No fuzz target uses it, so R16 holds
+for every target.
+
+```text
+cargo run --release -p commonware-glue-fuzz --example glue_reach_audit -- --list-targets
+cargo run --release -p commonware-glue-fuzz --example glue_reach_audit -- \
+    --target <name> --corpus <dir> [--mode decode|execute] [--limit <N>] [--check-gate] \
+    [--json] [--joint]
+```
+
+- The stateful targets record their labels with the recorder of `stateful/reach.rs`, and the audit
+  copies each run's counts into the counts of `commonware_consensus_fuzz_core::reach`. The labels
+  the consensus fuzzers also record keep their strings.
+- Before its runtime starts, a cluster run of an audited target records its driver, its backend, its
+  handoff and term class, its pruning (off, on, or on and safety-only by the rule of
+  `classify_prune_mode` without a persistent network fault), whether it restarts nodes, whether it
+  crashes the whole runtime (each such crash draws at runtime whether it tears the unsynced writes),
+  a storage plan and a bit flip, armed clogs and slow links, and the heal mode it plans (R8). After
+  the end-of-run checks passed, `runner::build_report` records the I16 verdict
+  (`oracle_liveness_checked` or `oracle_liveness_safety_only`), and `oracle_safety_measured` only
+  when the checks compared something (`Counts::measured`): a run that measured nothing executed its
+  cells and witnesses none. A run of the committee target records only these oracles on that
+  recorder.
+- `stateful_db_sync` and `stateful_probe` run no consensus cluster and have no heal mode or
+  liveness verdict. Before its runtime starts, a database-sync run records its driver and the
+  backend of a single database, or the shape of a pair or a triple; a probe run records its
+  driver. Each records `oracle_safety_measured` after its checks passed, only when its report
+  measured something (`DbSyncReport::measured`, `ProbeReport::measured`), and no other oracle label.
+- Decode mode records the same labels through the drivers' own helpers, without a runtime.
+- `TARGETS` lists the 13 audited targets, every stateful target of §5.2 but the committee target:
+  the Twins, restart, database-adapter, clogged, torn-crash, rollback, state-sync and multi-epoch
+  targets, whose runs require `oracle_safety_measured` and both verdicts, and `stateful_db_sync` and
+  `stateful_probe`, whose runs require `oracle_safety_measured`. No joint profile names the last two.
+  The committee target `stateful_cert_mock_cluster_n7` has no audit entry: its run records only its
+  oracles on the recorder of `stateful/reach.rs` (`runner::build_report`).
+- `GLUE_MODES` is the joint mode space: the six backends, the fault families (restarts alone, a
+  storage plan, crashes of the whole runtime, clogs or slow links) and the pruning (off, on with a
+  progress check, safety-only). Pruning with clogs, slow links or crashes of the whole runtime is
+  safety-only, so those pairs with pruning on are excluded, and a cell with safety-only pruning
+  takes a safety-only witness. `JOINTS` gives the restart, database-adapter, clogged, torn-crash and
+  rollback targets each a profile of the cells they run; together they have the valid cells of
+  `GLUE_MODES`.
 
 ## 6. Adversary model (normative)
 
@@ -1036,10 +1114,14 @@ byte 6. Each draws its storage fault plan and its restart from the tape without 
      kind. The flip slices a blob in the pages its partition is opened with: 128 data
      bytes in the database's partitions, 1024 in the voter journal and marshal's archive keys.
      Marshal's archive values are framed blobs without pages, sliced at the same 1036-byte
-     stride. In a blob of more than one page the flip lands in a non-final page, so recovery
-     cannot take it for a torn tail; a closed blob of every adapter's operation log (its witness
-     journal in a compact adapter) spans more than one page. In a blob of one page or less it
-     lands in any byte, and recovery currently can truncate that page as a torn tail. A metadata
+     stride. In a blob of more than one page the flip lands in a non-final page, which no crash
+     tears, but recovery can still truncate the section there: at or above a section's commit
+     marker, which trails completed syncs, recovery of marshal's archive keys and values
+     truncates the section at the first key page or value that fails its check, in any page, and
+     reports no error, so a flip there can remove synced blocks, the processed one included. A
+     closed blob of every adapter's operation log (its witness journal in a compact adapter)
+     spans more than one page. In a blob of one page or less it lands in any byte, and recovery
+     currently can truncate that page as a torn tail. A metadata
      partition's blobs are unpaged, each a whole copy of its store under one checksum: the flip
      lands in any byte of one copy, and the store's open falls back to the other copy, which
      may be one sync older or empty (I13 exempts the victim's next start from its lower
@@ -1053,9 +1135,17 @@ byte 6. Each draws its storage fault plan and its restart from the tape without 
      data disagree, a database or Merkle structure that fails a consistency check, a database
      that recovers to another target than the one it synced, or a metadata store whose two
      copies both fail validation) or equals a fixed stop message that drops one (an epoch-cache
-     archive that fails to initialize); a victim that stops on one stays down. A victim down
-     after a flip is outside R12's bound of one identity down at a time: the schedule's restarts
-     of the other identities go on. On a run with a flip, I16 watches the other three nodes (R8).
+     archive that fails to initialize, or, only after a flip in the keys or values of marshal's
+     finalized-block archive, whose recovery drops the corruption it truncates, marshal's read of
+     the block that backs its processed position); a victim that stops on one stays down. A
+     victim down after a flip is outside R12's bound of one identity down at a time: the
+     schedule's restarts of the other identities go on. On a run with a flip, I16 watches the
+     other three nodes (R8).
+
+     Decision: a victim panic with marshal's message "processed position must be backed by a
+     stored block" is no longer detected after a flip in a `-blocks-value` or `-blocks-key`
+     partition, because recovery can truncate synced blocks there. This is temporary: it ends
+     when storage recovery reports that damage or marshal fails closed at start.
 
    A panic outside the victim, a victim panic before any delivered failure or flip, a victim
    panic outside a poll that received a failure (such as a failed assertion) whose message
@@ -1352,8 +1442,8 @@ Input: the 5-byte `DbSyncExt`, with the tape from byte 5.
      height stays below the boundary, so neither pruning nor a restart passes the boundary before
      the node entered the next epoch.
 
-   The node ends when its marshal, its Stateful actor, its floor server or the engine of its
-   current epoch ends.
+   The node ends when its marshal, its Stateful actor, its database resolver, its block
+   dissemination engine, its probe or the engine of its current epoch ends.
 3. **Faults.** Paced restarts as in §7.2, and the clogs and slow links of §7.7, healed at GST
    when they are temporary. A run with restarts draws the storage fault plan of §7.2 step 5,
    which takes over one event of its schedule; a run without restarts has none. The plan's
@@ -2251,9 +2341,9 @@ reference implementation and may change without amending this document.
   fixed stop message of a task that joins a victim task that panicked, and an end of any other
   engine fail the run, because a storage failure is fatal and never a miss. A bit flip lands only
   between a crash and a restart, in a closed blob: in a non-final page of a blob of more than one
-  page, where recovery may not truncate it, or in any byte of a blob of one page or less or of a
-  metadata copy, where recovery
-  currently can truncate that page or fall back to the other copy. After a flip in the voter
+  page, which no crash tears, or in any byte of a blob of one page or less or of a metadata copy.
+  Recovery currently can truncate the section at the flipped page or value, in any page (§7.2),
+  or fall back to the other copy. After a flip in the voter
   journal, the journal's replay MUST fail, or return the records it held before the flip in their
   order, with every other section unchanged and the flipped section a prefix of what it held; the
   victim stays down for the rest of the run. A plan that fails a restart MUST crash the faulty

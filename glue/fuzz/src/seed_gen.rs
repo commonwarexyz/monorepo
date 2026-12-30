@@ -11,8 +11,10 @@
 //! decoded values.
 
 use crate::{
+    reach_audit,
     stateful::{
-        Committee, DatabaseKind, DisrupterStrategy, NetFaults, PeerControls, ProbeEvent,
+        Committee, DatabaseKind, DisrupterStrategy, MAX_MINIMUM_EPOCH, MAX_SOURCE_HEIGHT,
+        NUM_SOURCES, NetFaults, PROBE_EPOCH_LENGTH, PROBE_KNOWN_EPOCHS, PeerControls, ProbeEvent,
         PruneControls, RollbackPlan, SetShape, StatefulClusterN7FuzzInput,
         StatefulDbRestartsClogFuzzInput, StatefulDbRestartsFuzzInput, StatefulDbSyncFuzzInput,
         StatefulMultiEpochClogFuzzInput, StatefulMultiEpochFuzzInput, StatefulProbeFuzzInput,
@@ -30,13 +32,14 @@ use crate::{
             DbRestartsLayout, DbSyncLayout, ProbeHeaderExt, RestartsLayout, RollbackDbLayout,
             StateSyncLayout, TwinsDbLayout, TwinsLayout,
         },
+        reach::labels::glue,
     },
     transfers::{self, Block},
 };
 use commonware_consensus::types::TermLength;
 use commonware_consensus_fuzz_core::{
     clog::ClogPlan,
-    reach::decode_input,
+    reach::{AxisValue, audit, decode_input},
     run_digest,
     seed_gen::{
         CONSTRUCTED_MAX_BYTES, MAX_SEED_BYTES, MIN_SEED_BYTES, SeedRng, SeedSummary, SeedTarget,
@@ -45,7 +48,7 @@ use commonware_consensus_fuzz_core::{
     slow::SlowPlan,
 };
 use commonware_utils::{NZU32, NZU64};
-use std::{fmt::Debug, ops::RangeInclusive};
+use std::{collections::BTreeMap, fmt::Debug, ops::RangeInclusive};
 
 /// The byte lengths of the transfers candidates.
 const TRANSFERS_LENGTHS: RangeInclusive<usize> = 96..=MAX_SEED_BYTES;
@@ -323,18 +326,84 @@ fn probe_events(start: usize, count: usize) -> Vec<ProbeEvent> {
         .collect()
 }
 
+/// Whether probe seed `i` is a resolving input ([`resolving_probe`]): every
+/// fourth seed from the first.
+const fn resolves_floor(i: usize) -> bool {
+    i.is_multiple_of(4)
+}
+
+/// The orders in which a resolving probe seed releases two of its sources.
+const RELEASE_ORDERS: [[u8; 2]; 6] = [[0, 1], [1, 2], [2, 0], [1, 0], [2, 1], [0, 2]];
+
+/// The source heights whose finalizations the discovering probe verifies
+/// and does not treat as stale under `minimum_epoch`: heights from 1 in the
+/// epochs its provider knows ([`PROBE_KNOWN_EPOCHS`]) from `minimum_epoch`
+/// on.
+fn fresh_heights(minimum_epoch: u8) -> RangeInclusive<u8> {
+    let epoch_length = PROBE_EPOCH_LENGTH.get();
+    let lowest = (u64::from(minimum_epoch) * epoch_length).max(1);
+    let highest = PROBE_KNOWN_EPOCHS * epoch_length - 1;
+    u8::try_from(lowest).expect("a probe height fits a byte")
+        ..=u8::try_from(highest).expect("a probe height fits a byte")
+}
+
+/// The resolving probe input of resolving seed `r`: every source attached,
+/// a subscription, then the responses of two verifiable sources at fresh
+/// heights ([`fresh_heights`]), released in one of the [`RELEASE_ORDERS`],
+/// which is the `f + 1` sample a floor needs. The order, the minimum epoch
+/// and the released heights step with `r`, so no two resolving seeds share
+/// their parameters; the third source holds any height and is unverifiable
+/// on one seed in three.
+fn resolving_probe(r: usize) -> StatefulProbeFuzzInput {
+    let released = RELEASE_ORDERS[r % RELEASE_ORDERS.len()];
+    let minimum_epoch = byte(r / RELEASE_ORDERS.len()) % (MAX_MINIMUM_EPOCH + 1);
+    let fresh = fresh_heights(minimum_epoch);
+    let third = (0..NUM_SOURCES)
+        .find(|source| !released.contains(source))
+        .expect("a source is not released");
+    let mut sources = [0; NUM_SOURCES as usize];
+    sources[usize::from(released[0])] = if (r / 12).is_multiple_of(2) {
+        *fresh.end()
+    } else {
+        *fresh.start()
+    };
+    sources[usize::from(released[1])] = fresh.start() + byte(r) % (fresh.end() - fresh.start() + 1);
+    sources[usize::from(third)] = byte(r) % (MAX_SOURCE_HEIGHT + 1);
+    let mut unverifiable = [false; NUM_SOURCES as usize];
+    unverifiable[usize::from(third)] = r % 3 == 2;
+    let mut events: Vec<ProbeEvent> = (1..=NUM_SOURCES)
+        .map(|node| ProbeEvent::Attach { node })
+        .collect();
+    events.push(ProbeEvent::Subscribe);
+    events.extend(released.map(|source| ProbeEvent::Release { source }));
+    StatefulProbeFuzzInput {
+        sources,
+        unverifiable,
+        minimum_epoch,
+        events,
+        raw_bytes: Vec::new(),
+    }
+}
+
 /// Probe seeds: varied source heights, unverifiable sources and minimum
 /// epochs, 1 to 12 events of every kind, and a keyed tape of at least
-/// [`MIN_TAPE_LEN`] bytes.
+/// [`MIN_TAPE_LEN`] bytes. Every fourth seed from the first
+/// ([`resolves_floor`]) is a resolving input ([`resolving_probe`]) in place
+/// of those events, so a batch holds inputs that deliver the sample a floor
+/// needs.
 fn probe_seeds(name: &str, count: usize) -> Vec<Vec<u8>> {
     (0..count)
         .map(|i| {
-            let mut input = StatefulProbeFuzzInput {
-                sources: [byte(i) % 6, byte(i / 2) % 6, byte(i / 3 + 1) % 6],
-                unverifiable: [i % 3 == 1, i % 4 == 2, i % 5 == 3],
-                minimum_epoch: byte(i / 2) % 2,
-                events: probe_events(i * 3, 1 + i % 12),
-                raw_bytes: Vec::new(),
+            let mut input = if resolves_floor(i) {
+                resolving_probe(i / 4)
+            } else {
+                StatefulProbeFuzzInput {
+                    sources: [byte(i) % 6, byte(i / 2) % 6, byte(i / 3 + 1) % 6],
+                    unverifiable: [i % 3 == 1, i % 4 == 2, i % 5 == 3],
+                    minimum_epoch: byte(i / 2) % 2,
+                    events: probe_events(i * 3, 1 + i % 12),
+                    raw_bytes: Vec::new(),
+                }
             };
             let header = input.encode().len();
             let total =
@@ -898,18 +967,21 @@ const fn constructed(
 }
 
 /// Runs `data` as a target of input `T` does: nothing when it does not
-/// decode. While a capture of `commonware_consensus_fuzz_core::run_digest` is
-/// open, which the determinism check of `glue_minifuzz` reads, the run
-/// digests of the run (`crate::stateful::run_digest`) go to it.
+/// decode. The run's Glue reach counts are added to the shared ones
+/// ([`reach_audit::bridged`]), which `--verify execute` reads. While a capture
+/// of `commonware_consensus_fuzz_core::run_digest` is open, which the
+/// determinism check of `glue_minifuzz` reads, the run digests of the run
+/// (`crate::stateful::run_digest`) go to it.
 fn run<'a, T: arbitrary::Arbitrary<'a>>(data: &'a [u8], entry: impl FnOnce(T)) {
     let Ok(input) = decoded::<T>(data) else {
         return;
     };
     if !run_digest::capturing() {
-        entry(input);
+        reach_audit::bridged(|| entry(input));
         return;
     }
-    let ((), digests) = crate::stateful::run_digest::capture(|| entry(input));
+    let ((), digests) =
+        crate::stateful::run_digest::capture(|| reach_audit::bridged(|| entry(input)));
     for digest in digests {
         run_digest::record(|| digest);
     }
@@ -931,18 +1003,18 @@ fn twins_db_seeds(name: &str, count: usize) -> Vec<Vec<u8>> {
 
 // The prefix of each framed input, from the layout its decoder reads: the
 // tape starts here.
-const TWINS_PREFIX: usize = FramedInput::<TwinsLayout>::PREFIX_LEN;
-const TWINS_DB_PREFIX: usize = FramedInput::<TwinsDbLayout>::PREFIX_LEN;
-const RESTARTS_PREFIX: usize = FramedInput::<RestartsLayout>::PREFIX_LEN;
-const DB_RESTARTS_PREFIX: usize = FramedInput::<DbRestartsLayout>::PREFIX_LEN;
-const ROLLBACK_PREFIX: usize = FramedInput::<RollbackDbLayout>::PREFIX_LEN;
-const STATE_SYNC_PREFIX: usize = FramedInput::<StateSyncLayout>::PREFIX_LEN;
-const DB_SYNC_PREFIX: usize = FramedInput::<DbSyncLayout>::PREFIX_LEN;
-const DB_RESTARTS_CLOG_PREFIX: usize = StatefulDbRestartsClogFuzzInput::PREFIX_LEN;
-const MULTI_EPOCH_PREFIX: usize = StatefulMultiEpochClogFuzzInput::PREFIX_LEN;
+pub(crate) const TWINS_PREFIX: usize = FramedInput::<TwinsLayout>::PREFIX_LEN;
+pub(crate) const TWINS_DB_PREFIX: usize = FramedInput::<TwinsDbLayout>::PREFIX_LEN;
+pub(crate) const RESTARTS_PREFIX: usize = FramedInput::<RestartsLayout>::PREFIX_LEN;
+pub(crate) const DB_RESTARTS_PREFIX: usize = FramedInput::<DbRestartsLayout>::PREFIX_LEN;
+pub(crate) const ROLLBACK_PREFIX: usize = FramedInput::<RollbackDbLayout>::PREFIX_LEN;
+pub(crate) const STATE_SYNC_PREFIX: usize = FramedInput::<StateSyncLayout>::PREFIX_LEN;
+pub(crate) const DB_SYNC_PREFIX: usize = FramedInput::<DbSyncLayout>::PREFIX_LEN;
+pub(crate) const DB_RESTARTS_CLOG_PREFIX: usize = StatefulDbRestartsClogFuzzInput::PREFIX_LEN;
+pub(crate) const MULTI_EPOCH_PREFIX: usize = StatefulMultiEpochClogFuzzInput::PREFIX_LEN;
 const CLUSTER_N7_PREFIX: usize = StatefulClusterN7FuzzInput::PREFIX_LEN;
 // The probe header; the event count follows.
-const PROBE_PREFIX: usize = ProbeHeaderExt::LEN;
+pub(crate) const PROBE_PREFIX: usize = ProbeHeaderExt::LEN;
 
 /// Every Glue fuzz target.
 pub const TARGETS: [SeedTarget; 15] = [
@@ -1170,11 +1242,206 @@ pub const TARGETS: [SeedTarget; 15] = [
     },
 ];
 
+/// The most keyed candidates [`covering_seed`] tries for one row.
+const COVERING_CANDIDATES: usize = 4096;
+
+/// The tape length of a covering seed.
+const COVERING_TAPE: usize = 96;
+
+/// One row of a covering array of a target's joint profile
+/// ([`reach_audit::JOINTS`]): the target, the row's values and a seed that
+/// takes them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoveringSeed {
+    /// The name of the fuzz target.
+    pub target: &'static str,
+    /// One value of each axis of the target's profile.
+    pub values: Vec<&'static AxisValue>,
+    /// The encoded input.
+    pub data: Vec<u8>,
+}
+
+/// The database each backend value selects.
+const BACKEND_DATABASES: [(&AxisValue, DatabaseKind); 6] = [
+    (&reach_audit::BACKEND_ANY, DatabaseKind::Any),
+    (&reach_audit::BACKEND_CURRENT, DatabaseKind::Current),
+    (
+        &reach_audit::BACKEND_IMMUTABLE_STANDARD,
+        DatabaseKind::ImmutableStandard,
+    ),
+    (
+        &reach_audit::BACKEND_IMMUTABLE_COMPACT,
+        DatabaseKind::ImmutableCompact,
+    ),
+    (
+        &reach_audit::BACKEND_KEYLESS_STANDARD,
+        DatabaseKind::KeylessStandard,
+    ),
+    (
+        &reach_audit::BACKEND_KEYLESS_COMPACT,
+        DatabaseKind::KeylessCompact,
+    ),
+];
+
+/// Whether `row` takes `value`.
+fn takes(row: &[&AxisValue], value: &AxisValue) -> bool {
+    row.iter().any(|taken| taken.name == value.name)
+}
+
+/// The database of `row`: the one its backend value selects, else `any`.
+fn covering_database(row: &[&AxisValue]) -> DatabaseKind {
+    BACKEND_DATABASES
+        .iter()
+        .find(|(value, _)| takes(row, value))
+        .map_or(DatabaseKind::Any, |(_, kind)| *kind)
+}
+
+/// The pruning of `row`'s candidate `candidate`: none for pruning off,
+/// controls varied by the candidate otherwise.
+fn covering_prune(row: &[&AxisValue], candidate: usize) -> Option<PruneControls> {
+    prune(!takes(row, &reach_audit::PRUNE_OFF), candidate)
+}
+
+/// The restart count of `row`'s candidate `candidate`: one under pruning
+/// with a progress check, which holds at most one vulnerable identity, two
+/// or three under safety-only pruning, which needs two, and one to three
+/// otherwise.
+fn covering_restarts(row: &[&AxisValue], candidate: usize) -> u8 {
+    if takes(row, &reach_audit::PRUNE_ON) {
+        1
+    } else if takes(row, &reach_audit::PRUNE_SAFETY_ONLY) {
+        2 + byte(candidate % 2)
+    } else {
+        1 + byte(candidate % 3)
+    }
+}
+
+/// The restart input of `row`'s candidate `candidate` with the tape
+/// `raw_bytes`: two required heights, the term of the row index `index`.
+fn covering_db_restarts(
+    row: &[&AxisValue],
+    index: usize,
+    candidate: usize,
+    raw_bytes: Vec<u8>,
+) -> StatefulDbRestartsFuzzInput {
+    StatefulDbRestartsFuzzInput {
+        database: covering_database(row),
+        required_heights: 2,
+        term_length: term(index),
+        restarts: covering_restarts(row, candidate),
+        prune: covering_prune(row, candidate),
+        raw_bytes,
+    }
+}
+
+/// The encoded candidate `candidate` of row `index` of the target `name`,
+/// `row`, with the keyed tape `tape` and, for a clogged target, a keyed plan
+/// slot.
+fn covering_candidate(
+    name: &str,
+    row: &[&AxisValue],
+    index: usize,
+    candidate: usize,
+    tape: Vec<u8>,
+) -> Vec<u8> {
+    match name {
+        "stateful_cert_mock_restarts_db" | "stateful_cert_mock_torn_crash_db" => {
+            covering_db_restarts(row, index, candidate, tape).encode()
+        }
+        "stateful_cert_mock_restarts_db_clog" => {
+            let mut slot = [0; PLAN_SLOT_BYTES];
+            slot.copy_from_slice(
+                &SeedRng::new(&format!("{name}/covering-slot/{candidate}"), index)
+                    .bytes(PLAN_SLOT_BYTES),
+            );
+            net_faults(covering_db_restarts(row, index, candidate, tape)).encode_with_slot(slot)
+        }
+        "stateful_cert_mock_restarts" => StatefulRestartsFuzzInput {
+            required_heights: 2,
+            term_length: term(index),
+            restarts: covering_restarts(row, candidate),
+            prune: covering_prune(row, candidate),
+            raw_bytes: tape,
+        }
+        .encode(),
+        "stateful_cert_mock_rollback_db" => StatefulRollbackDbFuzzInput {
+            database: covering_database(row),
+            required_heights: 2,
+            term_length: term(index),
+            prune: covering_prune(row, candidate),
+            raw_bytes: tape,
+        }
+        .encode(),
+        _ => unreachable!("{name} has no joint profile"),
+    }
+}
+
+/// Whether the decode-mode labels `labels` take every value of `row` and the
+/// heal mode of its class: safety-only exactly when the row has a
+/// safety-only value.
+fn decodes_to(labels: &BTreeMap<&'static str, u64>, row: &[&AxisValue]) -> bool {
+    let reached = |label: &str| labels.contains_key(label);
+    let heal = if row.iter().any(|value| value.safety_only) {
+        glue::HEAL_SAFETY_ONLY
+    } else {
+        glue::HEAL_PROGRESS
+    };
+    reached(heal) && row.iter().all(|value| value.holds(reached))
+}
+
+/// The seed of row `index` of the target `name`, `row`: its first keyed
+/// candidate whose decode-mode labels take the row ([`decodes_to`]).
+fn covering_seed(name: &'static str, index: usize, row: Vec<&'static AxisValue>) -> CoveringSeed {
+    let target = reach_audit::TARGETS
+        .iter()
+        .find(|target| target.profile.target == name)
+        .expect("a profiled target");
+    for candidate in 0..COVERING_CANDIDATES {
+        let tape =
+            SeedRng::new(&format!("{name}/covering/{candidate}"), index).bytes(COVERING_TAPE);
+        let data = covering_candidate(name, &row, index, candidate, tape);
+        let (labels, _) = audit::run_one(target, audit::Mode::Decode, &data);
+        if decodes_to(&labels, &row) {
+            return CoveringSeed {
+                target: name,
+                values: row,
+                data,
+            };
+        }
+    }
+    panic!("no candidate of {name} takes {row:?}");
+}
+
+/// The covering seeds of every target with a joint profile
+/// ([`reach_audit::JOINTS`]): one seed per row of the profile's 2-wise
+/// covering array ([`JointProfile::covering_rows`]), each the first keyed
+/// candidate that decodes to its row and to the heal mode of its class, so a
+/// batch of the rows' executed runs can witness every valid cell.
+///
+/// [`JointProfile::covering_rows`]: commonware_consensus_fuzz_core::reach::JointProfile::covering_rows
+pub fn covering_seeds() -> Vec<CoveringSeed> {
+    reach_audit::JOINTS
+        .iter()
+        .flat_map(|joint| {
+            joint
+                .profile
+                .covering_rows()
+                .into_iter()
+                .enumerate()
+                .map(|(index, row)| covering_seed(joint.target, index, row))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_consensus_fuzz_core::seed_gen::{
-        BATCH_COUNTS, DEFAULT_COUNT, MAX_COUNT, Verify, check_batch, fuzz_target_names,
+    use crate::stateful::reach::labels::oracle;
+    use commonware_consensus_fuzz_core::{
+        reach::{CampaignReport, Gap, JointProfile, JointWitnesses},
+        seed_gen::{
+            BATCH_COUNTS, DEFAULT_COUNT, MAX_COUNT, Verify, check_batch, fuzz_target_names,
+        },
     };
     use std::{collections::BTreeSet, path::PathBuf};
 
@@ -1318,6 +1585,52 @@ mod tests {
         }
     }
 
+    /// The fresh heights follow the probe target's epoch layout: heights 1 to
+    /// 3 lie in the two epochs the discovering probe verifies, and height 1,
+    /// in epoch 0, is stale under minimum epoch 1. Every fourth probe seed
+    /// from the first of every batch decodes, as the target decodes it, to
+    /// every source attached and a subscription, then the release of two
+    /// distinct verifiable sources at fresh heights, the `f + 1` sample a
+    /// floor needs. Decode only: no run executes.
+    #[test]
+    fn every_fourth_probe_seed_releases_a_floor_sample() {
+        assert_eq!(fresh_heights(0), 1..=3);
+        assert_eq!(fresh_heights(1), 2..=3);
+        let setup = [
+            ProbeEvent::Attach { node: 1 },
+            ProbeEvent::Attach { node: 2 },
+            ProbeEvent::Attach { node: 3 },
+            ProbeEvent::Subscribe,
+        ];
+        for count in BATCH_COUNTS.chain([MAX_COUNT]) {
+            let seeds = (target("stateful_probe").generate)(count);
+            for (i, seed) in seeds.iter().enumerate() {
+                let input: StatefulProbeFuzzInput = decoded(seed).unwrap();
+                if !resolves_floor(i) {
+                    continue;
+                }
+                let (attached, releases) = input.events.split_at(setup.len());
+                assert_eq!(attached, setup, "seed {i} of {count}");
+                let released: BTreeSet<u8> = releases
+                    .iter()
+                    .map(|event| match event {
+                        ProbeEvent::Release { source } => *source,
+                        other => panic!("seed {i} of {count}: {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(released.len(), 2, "seed {i} of {count}");
+                for source in released {
+                    let source = usize::from(source);
+                    assert!(!input.unverifiable[source], "seed {i} of {count}");
+                    assert!(
+                        fresh_heights(input.minimum_epoch).contains(&input.sources[source]),
+                        "seed {i} of {count}"
+                    );
+                }
+            }
+        }
+    }
+
     /// The smallest upload batch crosses the fields that move independently:
     /// an unpruned seed whose clogs heal at GST on both clogged targets (with
     /// network faults on the multi-epoch one), every sustained and abstain
@@ -1425,5 +1738,166 @@ mod tests {
                 target.name
             );
         }
+    }
+
+    /// The valid cells of `profile`: the names of each cell's values, and
+    /// whether the cell has a safety-only value.
+    fn valid_cells(profile: &'static JointProfile) -> BTreeSet<(Vec<&'static str>, bool)> {
+        JointWitnesses::new(profile)
+            .cells()
+            .into_iter()
+            .filter(|cell| cell.excluded.is_none())
+            .map(|cell| (cell.values, cell.safety_only))
+            .collect()
+    }
+
+    /// Whether `row` takes every value of the cell `names`, and has a
+    /// safety-only value exactly when the cell has one (`safety_only`).
+    fn row_witnesses(row: &[&AxisValue], (names, safety_only): &(Vec<&str>, bool)) -> bool {
+        names
+            .iter()
+            .all(|name| row.iter().any(|value| value.name == *name))
+            && row.iter().any(|value| value.safety_only) == *safety_only
+    }
+
+    /// Every target profile is valid and takes its values from the Glue mode
+    /// space, whose valid cells are those of the target profiles together.
+    /// Every covering row of a target profile is valid in the Glue mode
+    /// space, and every valid cell of the profile lies in one of its rows.
+    #[test]
+    fn the_glue_covering_rows_cover_every_valid_cell() {
+        let space = &reach_audit::GLUE_MODES;
+        assert_eq!(space.validate(), Ok(()));
+        let values: Vec<_> = space.axes.iter().flat_map(|axis| axis.values).collect();
+        let mut union = BTreeSet::new();
+        for joint in &reach_audit::JOINTS {
+            let profile = joint.profile;
+            assert_eq!(profile.validate(), Ok(()), "{}", profile.name);
+            for value in profile.axes.iter().flat_map(|axis| axis.values) {
+                assert!(values.contains(&value), "{}: {}", profile.name, value.name);
+            }
+            for exclusion in profile.excluded {
+                assert!(space.excluded.contains(exclusion), "{}", profile.name);
+            }
+            let cells = valid_cells(profile);
+            let rows = profile.covering_rows();
+            for row in &rows {
+                for (index, first) in row.iter().enumerate() {
+                    for second in &row[index + 1..] {
+                        assert!(
+                            space.exclusion(first.name, second.name).is_none(),
+                            "{}: {row:?}",
+                            profile.name
+                        );
+                    }
+                }
+            }
+            for cell in &cells {
+                assert!(
+                    rows.iter().any(|row| row_witnesses(row, cell)),
+                    "no row of {} witnesses {cell:?}",
+                    profile.name
+                );
+            }
+            union.extend(cells);
+        }
+        assert_eq!(union, valid_cells(space));
+    }
+
+    /// The reach counts of a run that takes every value of `row` and passed
+    /// its checks: each value's `all` labels and first `any` label, the
+    /// end-of-run safety label and the verdict of the row's class.
+    fn passed_row(row: &[&AxisValue]) -> BTreeMap<&'static str, u64> {
+        let mut labels: BTreeMap<&'static str, u64> = row
+            .iter()
+            .flat_map(|value| value.all.iter().chain(value.any.first()))
+            .map(|label| (*label, 1))
+            .collect();
+        for value in row {
+            assert!(
+                value.holds(|label| labels.contains_key(label)),
+                "{} of {row:?}",
+                value.name
+            );
+        }
+        let verdict = if row.iter().any(|value| value.safety_only) {
+            oracle::LIVENESS_SAFETY_ONLY
+        } else {
+            oracle::LIVENESS_CHECKED
+        };
+        labels.insert(oracle::SAFETY_MEASURED, 1);
+        labels.insert(verdict, 1);
+        labels
+    }
+
+    /// The cells of `profile` that `runs`, each a run's reach counts, leave
+    /// without a witness, with their gaps.
+    fn missing(
+        profile: &'static JointProfile,
+        runs: impl IntoIterator<Item = BTreeMap<&'static str, u64>>,
+    ) -> BTreeMap<Vec<&'static str>, Gap> {
+        let mut report = CampaignReport::with_joint(profile.name, profile);
+        for run in runs {
+            report.record_run(0, None, &run, &BTreeMap::new());
+        }
+        report
+            .missing_pairs()
+            .expect("a joint report")
+            .into_iter()
+            .map(|cell| (cell.values, cell.gap))
+            .collect()
+    }
+
+    /// Audit-gate unit test on constructed reach counts: one run per covering
+    /// row of the torn-crash profile, each taken as passing its checks
+    /// ([`passed_row`]), witnesses every valid cell. With the runs that both
+    /// crash the whole runtime and run the `current` backend taken as failed,
+    /// so with no oracle label, the gate names the cells only they witness as decoded only, the
+    /// `current` torn-crash cell among them, and without those runs as not
+    /// reached. No run executes.
+    #[test]
+    fn the_joint_gate_names_the_cells_a_corpus_leaves_unwitnessed() {
+        let profile = &reach_audit::TORN_CRASH_MODES;
+        let runs: Vec<_> = profile
+            .covering_rows()
+            .iter()
+            .map(|row| passed_row(row))
+            .collect();
+        assert_eq!(missing(profile, runs.clone()), BTreeMap::new());
+
+        let planted = |labels: &BTreeMap<&str, u64>| {
+            [&reach_audit::BACKEND_CURRENT, &reach_audit::TORN_CRASH]
+                .iter()
+                .all(|value| value.holds(|label| labels.contains_key(label)))
+        };
+        let failed: Vec<_> = runs
+            .iter()
+            .map(|labels| {
+                let mut labels = labels.clone();
+                if planted(&labels) {
+                    labels.retain(|label, _| !label.starts_with("oracle_"));
+                }
+                labels
+            })
+            .collect();
+        let caught = missing(profile, failed);
+        let cell = vec![
+            reach_audit::BACKEND_CURRENT.name,
+            reach_audit::TORN_CRASH.name,
+        ];
+        assert_eq!(caught.get(&cell), Some(&Gap::DecodedOnly), "{caught:?}");
+        assert!(
+            caught.values().all(|gap| *gap == Gap::DecodedOnly),
+            "{caught:?}"
+        );
+        let kept = missing(
+            profile,
+            runs.iter().filter(|labels| !planted(labels)).cloned(),
+        );
+        assert_eq!(
+            kept.keys().collect::<Vec<_>>(),
+            caught.keys().collect::<Vec<_>>()
+        );
+        assert!(kept.values().all(|gap| *gap == Gap::NotReached), "{kept:?}");
     }
 }

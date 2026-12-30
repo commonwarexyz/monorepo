@@ -52,6 +52,7 @@ use super::{
     },
     input::{DatabaseKind, SetShape, StatefulDbSyncFuzzInput},
     knobs,
+    reach::{self, labels::glue},
     runner::{self, Reportable},
     storage_io, tags,
     torn_crash::{self, Phase, TornCrash},
@@ -797,11 +798,26 @@ pub fn fuzz_stateful_db_sync(input: StatefulDbSyncFuzzInput) {
     runner::report(&raw_bytes, || run_stateful_db_sync(input));
 }
 
+/// Records what a run of `input` decides before its runtime starts: the
+/// driver, and the backend of a single database ([`reach::database`]) or the
+/// shape of a set of more.
+pub(super) fn record_planned(input: &StatefulDbSyncFuzzInput) {
+    reach::record(glue::DRIVER_DB_SYNC);
+    reach::record(match input.shape {
+        SetShape::Single(kind) => reach::database(kind),
+        SetShape::Pair => glue::SET_PAIR,
+        SetShape::Triple => glue::SET_TRIPLE,
+    });
+}
+
 /// Run one sync over the selected set shape and return what it measured.
+/// The run records its driver and its set before the runtime starts and,
+/// when its checks compared something, the safety reach label.
 ///
 /// A run is fully determined by its input bytes.
 pub fn run_stateful_db_sync(input: StatefulDbSyncFuzzInput) -> DbSyncReport {
-    match input.shape {
+    record_planned(&input);
+    let report = match input.shape {
         SetShape::Single(DatabaseKind::Any) => execute::<Single<Any>>(input),
         SetShape::Single(DatabaseKind::Current) => execute::<Single<Current>>(input),
         SetShape::Single(DatabaseKind::ImmutableStandard) => {
@@ -816,7 +832,9 @@ pub fn run_stateful_db_sync(input: StatefulDbSyncFuzzInput) -> DbSyncReport {
         SetShape::Single(DatabaseKind::KeylessCompact) => execute::<Single<KeylessCompact>>(input),
         SetShape::Pair => execute::<Pair>(input),
         SetShape::Triple => execute::<Triple>(input),
-    }
+    };
+    reach::record_measured(report.measured());
+    report
 }
 
 fn execute<S: Shape>(input: StatefulDbSyncFuzzInput) -> DbSyncReport {
@@ -1459,6 +1477,29 @@ mod tests {
         }
     }
 
+    /// A run records the labels of its plan once, and the safety reach label
+    /// exactly when its own report measured something, whichever way the run
+    /// went.
+    #[test]
+    fn the_safety_label_follows_the_report() {
+        for shape in [SetShape::Single(DatabaseKind::Any), SetShape::Pair] {
+            let run = input(shape, 4, 0, 4, 0, 0, 1);
+            let plan = reach::plan_labels(|| record_planned(&run));
+            reach::reset();
+            let report = run_stateful_db_sync(run);
+            let labels = reach::snapshot();
+            reach::reset();
+            assert_eq!(
+                labels.get(reach::labels::oracle::SAFETY_MEASURED),
+                report.measured().then_some(&1),
+                "{report}"
+            );
+            for (label, count) in plan {
+                assert_eq!(labels.get(label), Some(&count), "{label}");
+            }
+        }
+    }
+
     /// A compact source serves only its current size, so a served height that
     /// is never announced leaves the coordinator waiting on a target no peer
     /// can answer. The driver therefore always announces the last height it
@@ -1475,6 +1516,31 @@ mod tests {
         assert_eq!(draws.last().map(|byte| byte % 8), Some(0), "{draws:?}");
         let report = measured(input);
         assert_eq!(report.converged, 11, "{report}");
+    }
+
+    /// A run records its driver and the label of its set before its runtime
+    /// starts: the backend of a single database, distinct for each kind, or
+    /// the shape of a pair or a triple.
+    #[test]
+    fn the_plan_records_the_driver_and_the_set() {
+        let mut sets = std::collections::BTreeSet::new();
+        for shape in SetShape::ALL {
+            let set = match shape {
+                SetShape::Single(kind) => reach::database(kind),
+                SetShape::Pair => glue::SET_PAIR,
+                SetShape::Triple => glue::SET_TRIPLE,
+            };
+            let labels = reach::plan_labels(|| record_planned(&input(shape, 1, 0, 1, 0, 0, 0)));
+            let mut expected = vec![glue::DRIVER_DB_SYNC, set];
+            expected.sort_unstable();
+            assert_eq!(
+                labels.into_keys().collect::<Vec<_>>(),
+                expected,
+                "{shape:?}"
+            );
+            sets.insert(set);
+        }
+        assert_eq!(sets.len(), SetShape::ALL.len());
     }
 
     /// The input of [`terminal_tip_is_announced`].

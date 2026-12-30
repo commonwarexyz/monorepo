@@ -314,6 +314,9 @@ pub mod labels {
         pub const LIVENESS_UNMEASURED: &str = "oracle_liveness_unmeasured";
         /// The run was checked as a quiet one, with no nullification.
         pub const QUIET_CHECKED: &str = "oracle_quiet_checked";
+        /// A run whose committee exceeds the fault bound checked the local
+        /// rules of its honest engines.
+        pub const INVALID_COMMITTEE_LOCAL_CHECKED: &str = "oracle_invalid_committee_local_checked";
         /// Every oracle label.
         pub const ALL: &[&str] = &[
             SAFETY_MEASURED,
@@ -321,6 +324,7 @@ pub mod labels {
             LIVENESS_SAFETY_ONLY,
             LIVENESS_UNMEASURED,
             QUIET_CHECKED,
+            INVALID_COMMITTEE_LOCAL_CHECKED,
         ];
     }
 
@@ -484,17 +488,10 @@ pub fn record_fuzz_input_modes(input: &FuzzInput, term_length: TermLength, rejec
     if input.configuration.faults > 0 || matches!(input.partition, Partition::Adaptive(_)) {
         record_strategy(&input.strategy);
     }
-    record_knobs(&input.knobs);
-    if input.congestion.is_temporary() {
-        record(fault::CONGESTION_TEMP);
-    } else if input.congestion.is_persistent() {
-        record(fault::CONGESTION_PERSIST);
-    }
+    record_engine_and_network_plans(input);
     if input.congestion.unclog_burst() {
         record(fault::UNCLOG_BURST);
     }
-    record_hetero(&input.hetero);
-    record_channel_cut(&input.channel_cut);
     if !input.storage_io.is_mild() {
         record(fault::STORAGE_IO_ACTIVE);
         let second = input
@@ -580,6 +577,22 @@ pub fn record_strategy(strategy: &StrategyChoice) {
     }
 }
 
+/// Records the engine and network plans of `input`: its knobs
+/// ([`record_knobs`]), its congestion, as temporary or persistent, its
+/// heterogeneous settings ([`record_hetero`]) and its channel cut
+/// ([`record_channel_cut`]).
+pub fn record_engine_and_network_plans(input: &FuzzInput) {
+    use labels::fault;
+    record_knobs(&input.knobs);
+    if input.congestion.is_temporary() {
+        record(fault::CONGESTION_TEMP);
+    } else if input.congestion.is_persistent() {
+        record(fault::CONGESTION_PERSIST);
+    }
+    record_hetero(&input.hetero);
+    record_channel_cut(&input.channel_cut);
+}
+
 /// Records changed engine knobs, as liveness-safe or aggressive.
 pub fn record_knobs(knobs: &KnobPlan) {
     if knobs.is_default() {
@@ -635,6 +648,10 @@ pub struct CampaignReport {
     /// The joint witnesses of the runs, for a report that tracks a joint
     /// profile ([`Self::with_joint`]); `None` otherwise.
     pub joint: Option<JointWitnesses>,
+    /// The liveness floor the report is judged against
+    /// ([`RequiredProfile::liveness_floor`], [`Self::liveness_floor`]);
+    /// `None` without one.
+    pub liveness_floor_pct: Option<u8>,
 }
 
 /// The input lengths of a [`CampaignReport`]: nearest-rank quantiles over the
@@ -753,9 +770,25 @@ impl CampaignReport {
         self.joint.as_ref().map(JointWitnesses::missing_pairs)
     }
 
+    /// The runs that reached `label`, zero when none did.
+    fn runs_of(&self, label: &str) -> u64 {
+        self.runs_reached.get(label).copied().unwrap_or(0)
+    }
+
+    /// The liveness-checked runs against [`Self::liveness_floor_pct`];
+    /// `None` without a floor.
+    pub fn liveness_floor(&self) -> Option<LivenessFloor> {
+        self.liveness_floor_pct.map(|floor_pct| LivenessFloor {
+            checked: self.runs_of(labels::oracle::LIVENESS_CHECKED),
+            runs: self.runs,
+            floor_pct,
+        })
+    }
+
     /// The report as text: the target, the runs, the lengths, every reached
     /// label with the runs that reached it, their share and its total hits,
-    /// and the labels of `required` no run reached.
+    /// the liveness floor when there is one, and the labels of `required` no
+    /// run reached.
     pub fn format_text(&self, required: &[&'static str]) -> String {
         let lengths = self.length_summary();
         let mut out = String::new();
@@ -784,6 +817,10 @@ impl CampaignReport {
                 self.total_hits.get(label).copied().unwrap_or(0)
             );
         }
+        if let Some(floor) = self.liveness_floor() {
+            let verdict = if floor.passed() { "passed" } else { "failed" };
+            let _ = writeln!(out, "liveness floor: {floor}: {verdict}");
+        }
         let missing = self.missing(required);
         let _ = writeln!(out, "required: {}", required.len());
         if missing.is_empty() {
@@ -795,7 +832,11 @@ impl CampaignReport {
     }
 
     /// The report of [`Self::format_text`] as one JSON object, with its keys
-    /// and its labels in a fixed order.
+    /// and its labels in a fixed order. Beside the labels it gives the runs
+    /// that reached [`labels::oracle::LIVENESS_CHECKED`] and
+    /// [`labels::oracle::LIVENESS_SAFETY_ONLY`], the liveness floor
+    /// (`min_liveness_checked_pct`) and whether the runs met it
+    /// (`liveness_floor_passed`), both `null` without a floor.
     pub fn format_json(&self, required: &[&'static str]) -> String {
         let lengths = self.length_summary();
         let mut out = String::from("{");
@@ -828,6 +869,25 @@ impl CampaignReport {
             );
         }
         out.push(']');
+        let _ = write!(
+            out,
+            ",\"oracle_liveness_checked\":{},\"oracle_liveness_safety_only\":{}",
+            self.runs_of(labels::oracle::LIVENESS_CHECKED),
+            self.runs_of(labels::oracle::LIVENESS_SAFETY_ONLY)
+        );
+        match self.liveness_floor() {
+            Some(floor) => {
+                let _ = write!(
+                    out,
+                    ",\"min_liveness_checked_pct\":{},\"liveness_floor_passed\":{}",
+                    floor.floor_pct,
+                    floor.passed()
+                );
+            }
+            None => {
+                out.push_str(",\"min_liveness_checked_pct\":null,\"liveness_floor_passed\":null")
+            }
+        }
         let _ = write!(out, ",\"required\":{}", json_strings(required));
         let _ = write!(
             out,
@@ -1617,7 +1677,9 @@ impl JointWitnesses {
 }
 
 /// The labels a target's corpus must reach: in decode mode `decode_required`,
-/// in execute mode those and `execute_required`.
+/// in execute mode those and `execute_required`, with at least
+/// `min_liveness_checked_pct` percent of the runs reaching
+/// [`labels::oracle::LIVENESS_CHECKED`].
 #[derive(Clone, Copy, Debug)]
 pub struct RequiredProfile {
     /// The fuzz target.
@@ -1629,6 +1691,13 @@ pub struct RequiredProfile {
     pub decode_required: &'static [&'static str],
     /// Labels the runs must reach on top of `decode_required`.
     pub execute_required: &'static [&'static str],
+    /// The least share of the executed runs, in percent (`1..=100`), that
+    /// must reach [`labels::oracle::LIVENESS_CHECKED`] ([`LivenessFloor`]);
+    /// `None` for a target whose execute profile does not require that label
+    /// ([`Self::validate_floor`]). A label gate passes once one run checked
+    /// progress, so a corpus whose runs turn safety-only almost everywhere
+    /// fails only this floor.
+    pub min_liveness_checked_pct: Option<u8>,
 }
 
 impl RequiredProfile {
@@ -1641,9 +1710,82 @@ impl RequiredProfile {
         required
     }
 
+    /// The liveness floor of `mode`: [`Self::min_liveness_checked_pct`] in
+    /// execute mode, and none in decode mode, which runs no oracle.
+    pub fn liveness_floor(&self, mode: audit::Mode) -> Option<u8> {
+        match mode {
+            audit::Mode::Decode => None,
+            audit::Mode::Execute => self.min_liveness_checked_pct,
+        }
+    }
+
+    /// `Err` naming the problem unless the profile has a floor of 1 to 100
+    /// exactly when its execute mode requires
+    /// [`labels::oracle::LIVENESS_CHECKED`].
+    pub fn validate_floor(&self) -> Result<(), String> {
+        let checks = self
+            .required(audit::Mode::Execute)
+            .contains(&labels::oracle::LIVENESS_CHECKED);
+        match (checks, self.min_liveness_checked_pct) {
+            (true, Some(1..=100)) | (false, None) => Ok(()),
+            (true, None) => Err(format!(
+                "{} requires {} and has no liveness floor",
+                self.target,
+                labels::oracle::LIVENESS_CHECKED
+            )),
+            (true, Some(floor)) => Err(format!(
+                "{} has a liveness floor of {floor}%, outside 1 to 100",
+                self.target
+            )),
+            (false, Some(floor)) => Err(format!(
+                "{} has a liveness floor of {floor}% and does not require {}",
+                self.target,
+                labels::oracle::LIVENESS_CHECKED
+            )),
+        }
+    }
+
     /// `P + MIN_TAPE_LEN`: the shortest input the decoder reads literally.
     pub fn prefix_plus_min_tape(&self) -> Option<usize> {
         self.prefix_len.map(|prefix| prefix + MIN_TAPE_LEN)
+    }
+}
+
+/// The runs of a report that reached [`labels::oracle::LIVENESS_CHECKED`],
+/// against a liveness floor ([`RequiredProfile::min_liveness_checked_pct`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LivenessFloor {
+    /// The runs that reached [`labels::oracle::LIVENESS_CHECKED`].
+    pub checked: u64,
+    /// The runs.
+    pub runs: u64,
+    /// The least share of `runs`, in percent, that `checked` must be.
+    pub floor_pct: u8,
+}
+
+impl LivenessFloor {
+    /// Whether `checked` is at least `floor_pct` percent of `runs`, in exact
+    /// integer arithmetic. A floor of zero always holds; any other floor
+    /// needs a run.
+    pub fn passed(&self) -> bool {
+        self.floor_pct == 0
+            || (self.runs > 0
+                && u128::from(self.checked) * 100
+                    >= u128::from(self.runs) * u128::from(self.floor_pct))
+    }
+}
+
+impl std::fmt::Display for LivenessFloor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} of {} runs ({:.2}%) reached {}, floor {}%",
+            self.checked,
+            self.runs,
+            percent(self.checked, self.runs),
+            labels::oracle::LIVENESS_CHECKED,
+            self.floor_pct
+        )
     }
 }
 
@@ -1681,7 +1823,10 @@ pub mod audit {
     /// The exit code of a finished audit, and of a failed gate without
     /// `--check-gate`.
     pub const EXIT_OK: i32 = 0;
-    /// The exit code of `--check-gate` when a required label was not reached.
+    /// The exit code of `--check-gate` when a required label or, with
+    /// `--joint`, a valid joint cell was not reached, or when in execute mode
+    /// fewer runs than the target's liveness floor reached
+    /// [`super::labels::oracle::LIVENESS_CHECKED`].
     pub const EXIT_GATE: i32 = 1;
     /// The exit code of a bad command line, or of a corpus the audit cannot
     /// read in full.
@@ -1732,18 +1877,16 @@ pub mod audit {
         (super::snapshot(), crate::byzantine::snapshot())
     }
 
-    /// The report of `inputs` read in `mode`.
+    /// The report of `inputs` read in `mode`, judged against the liveness
+    /// floor of `mode` ([`RequiredProfile::liveness_floor`]).
     pub fn audit_inputs<'a>(
         target: &Target,
         mode: Mode,
         inputs: impl IntoIterator<Item = &'a [u8]>,
     ) -> CampaignReport {
-        audit_into(
-            CampaignReport::new(target.profile.target),
-            target,
-            mode,
-            inputs,
-        )
+        let mut report = CampaignReport::new(target.profile.target);
+        report.liveness_floor_pct = target.profile.liveness_floor(mode);
+        audit_into(report, target, mode, inputs)
     }
 
     /// `report` with the runs of `inputs` read in `mode` added.
@@ -1858,6 +2001,9 @@ pub mod audit {
                 "  execute_required: {}",
                 profile.execute_required.join(", ")
             )?;
+            if let Some(floor) = profile.min_liveness_checked_pct {
+                writeln!(out, "  min_liveness_checked_pct: {floor}")?;
+            }
             if let Some(joint) = joint_of(joints, profile.target) {
                 writeln!(out, "  joint: {}", joint.name)?;
             }
@@ -1891,7 +2037,11 @@ pub mod audit {
     /// ends with their matrix ([`super::JointWitnesses::format_text`]), or,
     /// with `--json`, with their JSON object on a line of its own; with
     /// `--check-gate`, a valid cell without an oracle-witnessed run also
-    /// fails the gate.
+    /// fails the gate. In execute mode, `--check-gate` also fails when the
+    /// runs are below the target's liveness floor
+    /// ([`RequiredProfile::liveness_floor`]). A target whose profile fails
+    /// [`RequiredProfile::validate_floor`] is a usage error, before any input
+    /// is read.
     pub fn run_with(
         args: &[String],
         targets: &[Target],
@@ -1919,6 +2069,9 @@ pub mod audit {
         let Some(target) = targets.iter().find(|target| target.profile.target == name) else {
             return usage(err, &format!("unknown target {name}; see --list-targets"));
         };
+        if let Err(problem) = target.profile.validate_floor() {
+            return usage(err, &problem);
+        }
         let joint = match (options.joint, joint_of(joints, target.profile.target)) {
             (false, _) => None,
             (true, Some(joint)) => Some(joint),
@@ -1955,6 +2108,7 @@ pub mod audit {
             Some(joint) => CampaignReport::with_joint(target.profile.target, joint),
             None => CampaignReport::new(target.profile.target),
         };
+        report.liveness_floor_pct = target.profile.liveness_floor(mode);
         for file in files {
             let data = match read_bounded(&file) {
                 Ok(Some(data)) => data,
@@ -2015,6 +2169,10 @@ pub mod audit {
                 "reach_audit: joint gate failed, missing {}",
                 missing.join(", ")
             );
+            code = EXIT_GATE;
+        }
+        if let Some(floor) = report.liveness_floor().filter(|floor| !floor.passed()) {
+            let _ = writeln!(err, "reach_audit: {name}: liveness floor failed, {floor}");
             code = EXIT_GATE;
         }
         code
@@ -2774,7 +2932,9 @@ mod tests {
                 "{\"label\":\"mode_n4\",\"runs_reached\":2,\"pct\":66.67,\"total_hits\":2},",
                 "{\"label\":\"mode_n5\",\"runs_reached\":1,\"pct\":33.33,\"total_hits\":2},",
                 "{\"label\":\"oracle_safety_measured\",\"runs_reached\":1,\"pct\":33.33,\"total_hits\":1}",
-                "],\"required\":[\"mode_n4\",\"mode_n6\"],\"missing\":[\"mode_n6\"]}",
+                "],\"oracle_liveness_checked\":0,\"oracle_liveness_safety_only\":0,",
+                "\"min_liveness_checked_pct\":null,\"liveness_floor_passed\":null,",
+                "\"required\":[\"mode_n4\",\"mode_n6\"],\"missing\":[\"mode_n6\"]}",
             )
         );
     }
@@ -2811,10 +2971,138 @@ mod tests {
             prefix_len: Some(20),
             decode_required: &["a"],
             execute_required: &["b"],
+            min_liveness_checked_pct: None,
         };
         assert_eq!(profile.required(audit::Mode::Decode), vec!["a"]);
         assert_eq!(profile.required(audit::Mode::Execute), vec!["a", "b"]);
         assert_eq!(profile.prefix_plus_min_tape(), Some(20 + MIN_TAPE_LEN));
+    }
+
+    /// The floor holds at its exact share and fails one run below it, at any
+    /// count; a floor above zero needs a run.
+    #[test]
+    fn the_liveness_floor_is_an_exact_integer_share() {
+        let passed = |checked, runs, floor_pct| {
+            LivenessFloor {
+                checked,
+                runs,
+                floor_pct,
+            }
+            .passed()
+        };
+        assert!(passed(20, 100, 20));
+        assert!(!passed(19, 100, 20));
+        assert!(passed(1, 3, 33));
+        assert!(!passed(1, 3, 34));
+        assert!(passed(100, 100, 100));
+        assert!(!passed(99, 100, 100));
+        assert!(!passed(0, 0, 1));
+        assert!(!passed(0, 5, 1));
+        assert!(passed(0, 0, 0));
+        assert!(passed(0, 5, 0));
+        assert!(passed(u64::MAX, u64::MAX, 100));
+        assert!(!passed(u64::MAX - 1, u64::MAX, 100));
+        assert!(passed(u64::MAX / 2 + 1, u64::MAX, 50));
+        assert!(!passed(u64::MAX / 2, u64::MAX, 50));
+    }
+
+    /// A floor applies in execute mode only, and a profile has one exactly
+    /// when its execute mode requires the checked verdict.
+    #[test]
+    fn a_profile_has_a_floor_exactly_when_it_checks_liveness() {
+        let profile = RequiredProfile {
+            target: "t",
+            prefix_len: None,
+            decode_required: &["a"],
+            execute_required: &[labels::oracle::LIVENESS_CHECKED],
+            min_liveness_checked_pct: Some(30),
+        };
+        assert_eq!(profile.liveness_floor(audit::Mode::Decode), None);
+        assert_eq!(profile.liveness_floor(audit::Mode::Execute), Some(30));
+        assert_eq!(profile.validate_floor(), Ok(()));
+        for (floor, expected) in [
+            (
+                None,
+                "t requires oracle_liveness_checked and has no liveness floor",
+            ),
+            (Some(0), "t has a liveness floor of 0%, outside 1 to 100"),
+            (
+                Some(101),
+                "t has a liveness floor of 101%, outside 1 to 100",
+            ),
+        ] {
+            let floored = RequiredProfile {
+                min_liveness_checked_pct: floor,
+                ..profile
+            };
+            assert_eq!(floored.validate_floor(), Err(expected.to_string()));
+        }
+        let unchecked = RequiredProfile {
+            execute_required: &["b"],
+            min_liveness_checked_pct: None,
+            ..profile
+        };
+        assert_eq!(unchecked.validate_floor(), Ok(()));
+        let floored = RequiredProfile {
+            min_liveness_checked_pct: Some(30),
+            ..unchecked
+        };
+        assert_eq!(
+            floored.validate_floor(),
+            Err(
+                "t has a liveness floor of 30% and does not require oracle_liveness_checked"
+                    .to_string()
+            )
+        );
+    }
+
+    /// A report with a floor gives the share of checked runs and its verdict
+    /// in both formats.
+    #[test]
+    fn a_report_gives_its_liveness_floor() {
+        let mut report = CampaignReport::new("t");
+        for verdict in [
+            labels::oracle::LIVENESS_CHECKED,
+            labels::oracle::LIVENESS_SAFETY_ONLY,
+            labels::oracle::LIVENESS_SAFETY_ONLY,
+            labels::oracle::LIVENESS_SAFETY_ONLY,
+        ] {
+            report.record_run(9, None, &counts(&[(verdict, 1)]), &counts(&[]));
+        }
+        assert_eq!(report.liveness_floor(), None);
+        assert!(!report.format_text(&[]).contains("liveness floor"));
+        report.liveness_floor_pct = Some(25);
+        assert_eq!(
+            report.liveness_floor(),
+            Some(LivenessFloor {
+                checked: 1,
+                runs: 4,
+                floor_pct: 25,
+            })
+        );
+        let json = report.format_json(&[]);
+        assert!(
+            json.contains(concat!(
+                ",\"oracle_liveness_checked\":1,\"oracle_liveness_safety_only\":3,",
+                "\"min_liveness_checked_pct\":25,\"liveness_floor_passed\":true,\"required\":[]"
+            )),
+            "{json}"
+        );
+        let text = report.format_text(&[]);
+        assert!(
+            text.contains(
+                "liveness floor: 1 of 4 runs (25.00%) reached oracle_liveness_checked, floor 25%: passed\nrequired: 0\n"
+            ),
+            "{text}"
+        );
+        report.liveness_floor_pct = Some(26);
+        let json = report.format_json(&[]);
+        assert!(
+            json.contains("\"min_liveness_checked_pct\":26,\"liveness_floor_passed\":false"),
+            "{json}"
+        );
+        let text = report.format_text(&[]);
+        assert!(text.contains(", floor 26%: failed\n"), "{text}");
     }
 
     mod joint {
@@ -3431,6 +3719,7 @@ mod tests {
                 prefix_len: Some(2),
                 decode_required: &[DECODED],
                 execute_required: &[EXECUTED],
+                min_liveness_checked_pct: None,
             },
             decode,
             execute,
@@ -3595,6 +3884,201 @@ mod tests {
                 out,
                 "fake prefix_len=2\n  decode_required: decoded_label\n  execute_required: executed_label\n"
             );
+        }
+
+        /// Records [`DECODED`], and the checked verdict for an input that
+        /// starts with 1 or the safety-only verdict for any other.
+        fn verdict(data: &[u8]) {
+            record(DECODED);
+            if data.first() == Some(&1) {
+                record(labels::oracle::LIVENESS_CHECKED);
+            } else {
+                record(labels::oracle::LIVENESS_SAFETY_ONLY);
+            }
+        }
+
+        /// A target that must check progress on a fifth of its runs.
+        const FLOORED: [audit::Target; 1] = [audit::Target {
+            profile: RequiredProfile {
+                target: "floored",
+                prefix_len: None,
+                decode_required: &[DECODED],
+                execute_required: &[labels::oracle::LIVENESS_CHECKED],
+                min_liveness_checked_pct: Some(20),
+            },
+            decode: |_| record(DECODED),
+            execute: verdict,
+        }];
+
+        fn run_floored(args: &[&str]) -> (i32, String, String) {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = audit::run(&args, &FLOORED, &mut out, &mut err);
+            (
+                code,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        }
+
+        /// A planted collapse of the checked share. One checked run of twenty
+        /// reaches every required label, and the floor of 20% fails the
+        /// execute gate, naming the target, the share and the floor; the
+        /// decode gate and a run without `--check-gate` do not fail on it.
+        /// Four checked runs of twenty meet the floor; none fails both gates.
+        #[test]
+        fn the_liveness_floor_fails_a_corpus_below_its_share() {
+            let mut files: Vec<(String, Vec<u8>)> = (0..20)
+                .map(|index| (format!("input-{index:02}"), vec![2]))
+                .collect();
+            files[0].1 = vec![1];
+            let borrowed: Vec<(&str, &[u8])> = files
+                .iter()
+                .map(|(name, data)| (name.as_str(), data.as_slice()))
+                .collect();
+            let dir = corpus("floor", &borrowed);
+            let path = dir.to_str().unwrap();
+            let execute = [
+                "--target",
+                "floored",
+                "--corpus",
+                path,
+                "--mode",
+                "execute",
+                "--check-gate",
+            ];
+            let (code, out, err) = run_floored(&execute);
+            assert_eq!(code, audit::EXIT_GATE, "{out}{err}");
+            assert_eq!(
+                err,
+                "reach_audit: floored: liveness floor failed, 1 of 20 runs (5.00%) reached oracle_liveness_checked, floor 20%\n"
+            );
+            assert!(out.ends_with("missing required: none\n"), "{out}");
+            let (code, out, _) = run_floored(&[&execute[..], &["--json"]].concat());
+            assert_eq!(code, audit::EXIT_GATE);
+            assert!(
+                out.contains(concat!(
+                    "\"oracle_liveness_checked\":1,\"oracle_liveness_safety_only\":19,",
+                    "\"min_liveness_checked_pct\":20,\"liveness_floor_passed\":false,"
+                )),
+                "{out}"
+            );
+            let (code, _, err) = run_floored(&execute[..6]);
+            assert_eq!((code, err.as_str()), (audit::EXIT_OK, ""));
+            let decode = ["--target", "floored", "--corpus", path, "--check-gate"];
+            let (code, out, err) = run_floored(&[&decode[..], &["--json"]].concat());
+            assert_eq!((code, err.as_str()), (audit::EXIT_OK, ""), "{out}");
+            assert!(
+                out.contains("\"min_liveness_checked_pct\":null,\"liveness_floor_passed\":null,"),
+                "{out}"
+            );
+
+            for file in &files[1..4] {
+                fs::write(dir.join(&file.0), [1]).unwrap();
+            }
+            let (code, out, err) = run_floored(&execute);
+            assert_eq!((code, err.as_str()), (audit::EXIT_OK, ""), "{out}");
+            assert!(
+                out.contains(
+                    "liveness floor: 4 of 20 runs (20.00%) reached oracle_liveness_checked, floor 20%: passed\n"
+                ),
+                "{out}"
+            );
+
+            for file in &files[..4] {
+                fs::write(dir.join(&file.0), [2]).unwrap();
+            }
+            let (code, _, err) = run_floored(&execute);
+            assert_eq!(code, audit::EXIT_GATE);
+            assert!(
+                err.contains("reach_audit: gate failed, missing oracle_liveness_checked\n"),
+                "{err}"
+            );
+            assert!(
+                err.contains("liveness floor failed, 0 of 20 runs (0.00%)"),
+                "{err}"
+            );
+            let (code, out, _) = run_floored(&["--list-targets"]);
+            assert_eq!(code, audit::EXIT_OK);
+            assert!(out.ends_with("  min_liveness_checked_pct: 20\n"), "{out}");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// A target named `target` that requires `execute_required` with the
+        /// floor `floor`.
+        const fn profiled(
+            target: &'static str,
+            execute_required: &'static [&'static str],
+            floor: Option<u8>,
+        ) -> audit::Target {
+            audit::Target {
+                profile: RequiredProfile {
+                    target,
+                    prefix_len: None,
+                    decode_required: &[DECODED],
+                    execute_required,
+                    min_liveness_checked_pct: floor,
+                },
+                decode: |_| record(DECODED),
+                execute: verdict,
+            }
+        }
+
+        /// A profile whose floor contradicts its labels is a usage error in
+        /// either mode, before the corpus is read (here a directory that does
+        /// not exist) and before any report.
+        #[test]
+        fn a_profile_with_a_bad_floor_is_refused() {
+            const CHECKED: &[&str] = &[labels::oracle::LIVENESS_CHECKED];
+            const BAD: [audit::Target; 4] = [
+                profiled("floorless", CHECKED, None),
+                profiled("zero", CHECKED, Some(0)),
+                profiled("above", CHECKED, Some(101)),
+                profiled("unchecked", &[EXECUTED], Some(10)),
+            ];
+            let dir = std::env::temp_dir()
+                .join(format!("reach-audit-core-{}-absent", std::process::id()));
+            assert!(!dir.exists());
+            let path = dir.to_str().unwrap();
+            for (target, problem) in [
+                (
+                    "floorless",
+                    "floorless requires oracle_liveness_checked and has no liveness floor",
+                ),
+                ("zero", "zero has a liveness floor of 0%, outside 1 to 100"),
+                (
+                    "above",
+                    "above has a liveness floor of 101%, outside 1 to 100",
+                ),
+                (
+                    "unchecked",
+                    "unchecked has a liveness floor of 10% and does not require oracle_liveness_checked",
+                ),
+            ] {
+                for mode in ["decode", "execute"] {
+                    let args: Vec<String> = [
+                        "--target",
+                        target,
+                        "--corpus",
+                        path,
+                        "--mode",
+                        mode,
+                        "--check-gate",
+                    ]
+                    .iter()
+                    .map(|arg| (*arg).to_string())
+                    .collect();
+                    let (mut out, mut err) = (Vec::new(), Vec::new());
+                    let code = audit::run(&args, &BAD, &mut out, &mut err);
+                    let err = String::from_utf8(err).unwrap();
+                    assert_eq!(code, audit::EXIT_USAGE, "{target} {mode}: {err}");
+                    assert!(out.is_empty(), "{target} {mode}");
+                    assert!(
+                        err.starts_with(&format!("reach_audit: {problem}\nusage: ")),
+                        "{target} {mode}: {err}"
+                    );
+                }
+            }
         }
 
         /// A profile over the length class of an input, witnessed by the

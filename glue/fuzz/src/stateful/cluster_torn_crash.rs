@@ -31,8 +31,10 @@ use super::{
     knobs::ClusterSettings,
     liveness::{self, HealMode, HealNetwork, TargetPolicy},
     marshal::Standard,
+    reach,
     runner::{self, Cluster, CorrectEngine, NodeConfig, RestartEvent, RunReport},
     stack::PipelineConfig,
+    storage_io::StorageIoPlan,
     torn_crash::{self, Phase, TornCrash},
     trace_oracle, yielding_sync,
 };
@@ -83,6 +85,45 @@ fn heal_mode(input: &StatefulDbRestartsFuzzInput, cluster: &ClusterSettings) -> 
     )
 }
 
+/// Records what a run of `input` over the backend labelled `backend` decides
+/// before its runtime starts: its pipeline `pipeline`, its crash schedule
+/// `events` and its heal mode `mode`. Each crash is of the whole runtime and
+/// draws its torn plan when it runs ([`TornCrash::draw`]).
+fn record_modes(
+    backend: &'static str,
+    input: &StatefulDbRestartsFuzzInput,
+    pipeline: PipelineConfig,
+    events: &[RestartEvent],
+    mode: HealMode,
+) {
+    reach::Plan {
+        driver: reach::labels::glue::DRIVER_TORN_CRASH,
+        backend,
+        pipeline,
+        term_length: input.term_length,
+        prune: reach::Prune::of(input.prune.is_some(), false, NUM_IDENTITIES as usize),
+        restarts: events.len(),
+        torn: true,
+        storage: StorageIoPlan::OFF,
+        mode,
+    }
+    .record();
+}
+
+/// Records what [`run_stateful_torn_crash_db`] decides for `input` before its
+/// runtime starts, as [`execute`] records it. Nothing starts.
+pub(super) fn record_planned(input: &StatefulDbRestartsFuzzInput) {
+    let events = runner::tape_schedule(&input.raw_bytes, input.restarts);
+    let mode = heal_mode(input, &ClusterSettings::draw(&input.raw_bytes));
+    record_modes(
+        reach::database(input.database),
+        input,
+        input.pipeline(),
+        &events,
+        mode,
+    );
+}
+
 /// What every phase of a run reads.
 struct Settings {
     input: StatefulDbRestartsFuzzInput,
@@ -116,6 +157,7 @@ fn execute<B: Backend>(input: StatefulDbRestartsFuzzInput) -> RunReport {
     let events = runner::tape_schedule(&input.raw_bytes, input.restarts);
     let cluster = ClusterSettings::draw(&input.raw_bytes);
     let mode = heal_mode(&input, &cluster);
+    record_modes(reach::backend::<B>(), &input, pipeline, &events, mode);
     let window = liveness::phase_window(
         mode,
         cluster.window_scale(),
@@ -249,6 +291,7 @@ async fn phase<B: Backend>(
         // Every phase runs on a network of its own, so each phase is checked
         // before its network ends with the crash.
         invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
+        runner::check_engines_running(&mut correct, None);
         for node in &carry.observations {
             let live = node.live();
             node.note_stopped();
@@ -299,6 +342,7 @@ async fn phase<B: Backend>(
 
     trace_oracle::check(&settings.trace);
     invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
+    runner::check_engines_running(&mut correct, None);
     let counts = runner::check_invariants(&correct, &carry.observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();
     Phase::Done(runner::build_report::<B, Standard>(
@@ -360,6 +404,32 @@ mod tests {
             let first = run_stateful_torn_crash_db(input(DatabaseKind::Current, 2, prune, 7));
             let second = run_stateful_torn_crash_db(input(DatabaseKind::Current, 2, prune, 7));
             assert_eq!(first, second, "replaying an input changed what it measured");
+        }
+    }
+
+    /// A planted control of the liveness check on whole-cluster crashes: node
+    /// 1's block dissemination engine ends once node 1 applied a height, in
+    /// the run's one crash phase, so the check before the crash fails the
+    /// run, and then, in a second run, in the final phase, so the check at the
+    /// end of the run fails it. The same run passes unplanted.
+    #[test]
+    fn actor_liveness_fails_an_ended_dissemination_engine_before_a_crash_and_at_the_end() {
+        use crate::stateful::stack::plant::{Actor, Ended, end};
+        let control = || run_stateful_torn_crash_db(input(DatabaseKind::Any, 1, false, 0));
+        let _ = control();
+        for start in [0, 1] {
+            let message = {
+                let _planted = end(Ended {
+                    engine: 1,
+                    actor: Actor::Dissemination,
+                    start,
+                });
+                runner::failure(control)
+            };
+            assert!(
+                message.starts_with(runner::ACTOR_LIVENESS),
+                "start {start}: {message}"
+            );
         }
     }
 

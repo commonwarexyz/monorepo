@@ -37,11 +37,11 @@ use commonware_consensus_fuzz_core::{
     HANDOFF_DECISIONS, MAX_RAW_BYTES, MAX_TERM_LENGTH, MIN_TERM_LENGTH, ManagedValidator, Mode,
     N4F0C4, N4F1C3, N7F1C6, N7F2C5, NAMESPACE, PublicKeyOf, ReporterWiring, block_relay,
     bounded_fuzz_runtime_config, build_filtered_validator_with_floor,
-    channel_cut::ChannelCutGate,
+    channel_cut::{self, ChannelCutGate},
     genesis_floor,
     hetero::WindowScale,
     journaled_votes,
-    knobs::reject_override,
+    knobs::{KNOB_OVERRIDE_ENV, KnobPlan},
     print_fuzz_input,
     progress::{
         self, FaultPhaseOutcome, HealMode, Phase, PipelineOutcome, PostGstPlan, ThreePhaseDriver,
@@ -121,7 +121,15 @@ pub const RESTART_AFTER_HEAL: &str = "floor harness: the late joiner restarted a
 /// configuration: 70% `N4F0C4` and 30% `N7F1C6` for a late joiner, whose
 /// genesis nodes are then an honest quorum on their own; 60% `N4F1C3`, 20%
 /// `N4F0C4` and 20% `N7F2C5` for a cluster bootstrap. Every selector falls back
-/// to its first arm once the bytes run out.
+/// to its first arm once the bytes run out. The engine knobs, the congestion,
+/// the heterogeneous settings and the channel cut of `base` come from a tagged
+/// stream of the tape (`draw_tagged_plans`), so every field above
+/// decodes from the same bytes whatever they are. A late joiner draws its
+/// engine knobs and heterogeneous settings in the liveness lane, since its
+/// genesis nodes must finalize the floor view before it joins; its congestion
+/// and channel cut, armed after the join, keep their drawn mode. A replay
+/// override that pins a knob value that is not liveness-safe fails a late
+/// joiner as it decodes.
 #[derive(Debug, Clone)]
 pub struct FloorFuzzInput {
     /// How the honest engines start.
@@ -213,39 +221,66 @@ fn decode(u: &mut Unstructured<'_>) -> arbitrary::Result<FloorFuzzInput> {
     let remaining = u.len().min(MAX_RAW_BYTES);
     let raw_bytes = u.bytes(remaining)?.to_vec();
 
+    let mut base = FuzzInput {
+        required_containers,
+        term_length,
+        optimistic_views,
+        slow_certifiers: false,
+        handoff,
+        degraded_network,
+        degraded_victim: configuration.n as usize - 1,
+        configuration,
+        partition,
+        strategy,
+        mailbox_size,
+        forwarding,
+        certify: CertifyChoice::Always,
+        block_filter: BlockFilterChoice::None,
+        reporting,
+        sizes_enable: true,
+        knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
+        congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
+        hetero: commonware_consensus_fuzz_core::hetero::HeteroPlan::default(),
+        channel_cut: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::default(),
+        storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
+        fault_profile: commonware_consensus_fuzz_core::fault_profile::FaultProfilePlan::default(),
+        tape,
+        raw_bytes,
+    };
+    // A late joiner's genesis nodes must finalize the floor view before it
+    // joins, so they run liveness-safe engine settings.
+    let lane = match mode {
+        FloorMode::LateJoiner { .. } => crate::PlansLane::Engines,
+        FloorMode::ClusterBootstrap => crate::PlansLane::Drawn,
+    };
+    crate::draw_tagged_plans(&mut base, lane);
+    check_override(mode, &base.knobs);
     Ok(FloorFuzzInput {
         mode,
         floor_view,
         bootstrap_parent_delta,
         required_above_floor,
-        base: FuzzInput {
-            required_containers,
-            term_length,
-            optimistic_views,
-            slow_certifiers: false,
-            handoff,
-            degraded_network,
-            degraded_victim: configuration.n as usize - 1,
-            configuration,
-            partition,
-            strategy,
-            mailbox_size,
-            forwarding,
-            certify: CertifyChoice::Always,
-            block_filter: BlockFilterChoice::None,
-            reporting,
-            sizes_enable: true,
-            knobs: commonware_consensus_fuzz_core::knobs::KnobPlan::default(),
-            congestion: commonware_consensus_fuzz_core::congestion::CongestionPlan::default(),
-            hetero: commonware_consensus_fuzz_core::hetero::HeteroPlan::default(),
-            channel_cut: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::default(),
-            storage_io: commonware_consensus_fuzz_core::storage_io::StorageIoPlan::default(),
-            fault_profile: commonware_consensus_fuzz_core::fault_profile::FaultProfilePlan::default(
-            ),
-            tape,
-            raw_bytes,
-        },
+        base,
     })
+}
+
+/// Fails a late joiner whose engine knobs are not liveness-safe
+/// ([`KnobPlan::is_liveness_safe`]). Its decoder draws them in the liveness
+/// lane, so only the replay override ([`KNOB_OVERRIDE_ENV`]) sets such a
+/// value. Its genesis nodes could then fail to finalize the floor view before
+/// the join, and the run would report their stall as a liveness failure of a
+/// run that checks safety only.
+///
+/// # Panics
+///
+/// Panics, naming the variable and the plan, on a late joiner whose knobs are
+/// not liveness-safe.
+fn check_override(mode: FloorMode, knobs: &KnobPlan) {
+    assert!(
+        !matches!(mode, FloorMode::LateJoiner { .. }) || knobs.is_liveness_safe(),
+        "{KNOB_OVERRIDE_ENV} pins a value that is not liveness-safe on a floor late joiner, \
+         whose genesis nodes must finalize the floor view before it joins: {knobs}"
+    );
 }
 
 /// The parent view of a cluster bootstrap's floor at `floor_view` (see
@@ -310,15 +345,22 @@ type Recorder<P> = commonware_consensus_fuzz_core::simplex_audit::RecordingRepor
 /// Fuzz the audited Standard harness with honest engines that start from a
 /// finalized floor (see [`FloorMode`]).
 pub fn fuzz_floor_audit<P: simplex::Simplex>(input: FloorFuzzInput) {
-    reject_override("fuzz_floor_audit");
     let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     print_floor_input::<P>(&input);
     let raw_bytes = input.base.raw_bytes.clone();
+    let (knobs, congestion, hetero, channel_cut) = (
+        input.base.knobs,
+        input.base.congestion,
+        input.base.hetero,
+        input.base.channel_cut,
+    );
     let run_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         with_fault_summary(|| run::<P>(input))
     }));
     if let Err(payload) = run_result {
-        eprintln!("Panicked with raw_bytes: {raw_bytes:?}");
+        eprintln!(
+            "Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {hetero} {channel_cut}"
+        );
         panic::resume_unwind(payload);
     }
 }
@@ -357,31 +399,58 @@ pub(crate) struct FloorRun {
 /// [`connected_window`] of the floor view) and, on a connected run, for a
 /// restart ([`RESTART_WAIT`]); then any fault phase (a lead-in, up to
 /// [`SIMPLEX_GST_MAX`] of faults, inside which a restart ends, and the drain
-/// of a heal) and the progress window.
+/// of a heal) and the progress window. Each window and the restart wait
+/// stretch with the slowest engine of the run ([`FuzzInput::window_scale`]).
 fn runtime_config(input: &FloorFuzzInput) -> deterministic::Config {
     let base = &input.base;
+    let scale = base.window_scale();
+    let scaled = |window| scale.scale_window(window);
     let required = base.required_containers + LATE_JOINER_MAX_FLOOR;
     let prefix = match input.mode {
-        FloorMode::LateJoiner { .. } => connected_window(input.floor_view.get()) + RESTART_WAIT,
+        FloorMode::LateJoiner { .. } => {
+            scaled(connected_window(input.floor_view.get())) + scaled(RESTART_WAIT)
+        }
         FloorMode::ClusterBootstrap => Duration::ZERO,
     };
     let faults = crate::LEAD_IN_TIMEOUT + SIMPLEX_GST_MAX + progress::CLOG_DRAIN_BOUND;
-    let window = connected_window(required).max(post_gst_window(required));
+    let window = scaled(connected_window(required).max(post_gst_window(required)));
     bounded_fuzz_runtime_config(base.runtime_tape(), base.required_containers, 0).with_timeout(
         Some(prefix + faults + window + progress::DEADLINE_MARGIN * 2),
     )
 }
 
+/// The mode of a floor run of `input`: [`HealMode::Progress`] while every
+/// engine's settings keep the liveness check ([`FuzzInput::window_scale`]) and
+/// no congestion or channel cut outlasts GST
+/// ([`CongestionPlan::is_liveness_safe`], [`ChannelCutPlan::is_liveness_safe`]),
+/// [`HealMode::SafetyOnly`] otherwise.
+///
+/// [`CongestionPlan::is_liveness_safe`]: commonware_consensus_fuzz_core::congestion::CongestionPlan::is_liveness_safe
+/// [`ChannelCutPlan::is_liveness_safe`]: commonware_consensus_fuzz_core::channel_cut::ChannelCutPlan::is_liveness_safe
+fn run_mode(input: &FuzzInput) -> HealMode {
+    if input.window_scale().is_liveness_safe()
+        && input.congestion.is_liveness_safe()
+        && input.channel_cut.is_liveness_safe()
+    {
+        HealMode::Progress
+    } else {
+        HealMode::SafetyOnly
+    }
+}
+
 /// One floor run, checked by the audited Standard oracles with the floor
-/// extensions.
+/// extensions, after it records the engine and network plans of its input
+/// ([`reach::record_engine_and_network_plans`]).
 fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
+    reach::record_engine_and_network_plans(&input.base);
     // Syncs of every engine suspend, so a restart can land while one is in flight.
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     let _sizes = commonware_consensus_fuzz_core::sizes::arm(input.base.runtime_tape());
-    // The engines take a stall timeout drawn per input for their stable terms.
+    // The engines take a stall timeout drawn per input for their stable terms,
+    // above the certification timeout of every honest engine.
     let _stall = simplex::arm_stall_timeout(
         input.base.runtime_tape(),
-        crate::STANDARD_CERTIFICATION_TIMEOUT,
+        input.base.max_honest_certification_timeout(),
     );
     let executor = deterministic::Runner::new(runtime_config(&input));
     executor.start_recorded(move |mut context| async move {
@@ -411,13 +480,16 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
         let n = config.n as usize;
         let faults = config.faults as usize;
         let term_length = P::effective_term_length(input.term_length);
-        let optimistic_views = input.optimistic_views;
-        let (mailbox_size, forwarding, handoff, reporting) = (
-            input.mailbox_size,
-            input.forwarding,
-            input.handoff,
-            input.reporting,
-        );
+        // Every honest engine runs its own settings (`FuzzInput::node_config`);
+        // the cluster-wide checks allow the largest lookahead any honest engine
+        // runs with, and ask each engine's own handoff decision.
+        let shape = input.clone();
+        let optimistic_views = shape.max_honest_optimistic_views(term_length);
+        let _per_node_handoff = crate::arm_per_node_handoff(&shape, &participants, term_length);
+        let scale = shape.window_scale();
+        let mode_of_run = run_mode(&shape);
+        let (mailbox_size, handoff, reporting) =
+            (input.mailbox_size, input.handoff, input.reporting);
         let elector = || P::elector(term_length, optimistic_views);
 
         // The Byzantine participants. A cluster bootstrap executes no view at
@@ -467,7 +539,9 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
             let ctx = context
                 .child("validator")
                 .with_attribute("public_key", &validator);
-            let (pending, recovered, resolver) = channels;
+            let node = shape.node_config(i, term_length);
+            let (pending, recovered, resolver) =
+                channel_cut::wrap(&channel_cut, &validator, channels);
             build_filtered_validator_with_floor::<P, P::Elector, Recorder<P>, _, _, _, _, _, _>(
                 existing,
                 ctx,
@@ -475,21 +549,21 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
                 &participants,
                 scheme,
                 validator.clone(),
-                elector(),
+                P::elector(term_length, node.optimistic_views),
                 relay.clone(),
-                crate::STANDARD_LEADER_TIMEOUT,
-                crate::STANDARD_CERTIFICATION_TIMEOUT,
+                node.knobs.leader_timeout(),
+                node.knobs.certification_timeout(),
                 mailbox_size,
-                forwarding,
+                node.forwarding,
                 validator.to_string(),
                 pending,
                 recovered,
                 resolver,
                 CertifyChoice::Always,
-                handoff,
+                node.handoff,
                 reporting,
                 floor,
-                EngineSettings::default(),
+                EngineSettings::from_knobs(&node.knobs),
             )
         };
 
@@ -556,7 +630,7 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
                 .await;
                 join_finalizers(
                     &context,
-                    &standard_phase(started, None, floor_view.get(), WindowScale::DEFAULT),
+                    &standard_phase(started, None, floor_view.get(), scale),
                     finalizers,
                     &watches,
                     &participants,
@@ -627,13 +701,14 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
         let restarting = async move |gst: Option<SystemTime>| {
             let joiner = managed.last_mut().expect("an honest engine runs");
             let restarted = if restart {
-                let stop = restart_joiner::<P, _>(
+                let restarted = restart_joiner::<P, _>(
                     restart_context,
                     &mut restart_oracle,
                     joiner,
                     &audited,
                     floor_view,
                     gst.filter(|_| follows_heal),
+                    scale,
                     |oracle, existing, scheme, channels| {
                         build(
                             oracle,
@@ -646,7 +721,7 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
                     },
                 )
                 .await;
-                Some((restart_context.current(), stop))
+                Some(restarted)
             } else {
                 None
             };
@@ -714,12 +789,14 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
                 &context,
                 config,
                 term_length,
-                |_| (optimistic_views, state_bounds::VIEW_RETENTION),
+                crate::node_state_settings(&shape, term_length),
                 &measured,
             );
             run
         };
         let driver = FloorDriver {
+            mode: mode_of_run,
+            scale,
             joined_at,
             schedule,
             restart,
@@ -757,14 +834,37 @@ struct FloorEnd<P: simplex::Simplex> {
     stops: Vec<Vec<usize>>,
 }
 
-/// The [`ThreePhaseDriver`] of a floor run, which always checks progress: its
-/// fault phase ([`start_fault_phase`], [`end_fault_phase`]) runs alongside the
-/// late joiner's restart (`restarting`), which must end by the heal
-/// ([`RESTART_AFTER_HEAL`]). Its honest reporters must then finalize the
-/// target, the heal's ([`Healing::read`]) within [`post_gst_window`] of the
-/// heal, or `required` within [`connected_window`] of `joined_at`. `finish`
-/// runs the end-of-run checks.
+/// A late joiner's restart, as [`restart_joiner`] ends it.
+struct Restart {
+    /// When the restart ended.
+    at: SystemTime,
+    /// The audit-log length of each honest recorder at the crash, a stop point
+    /// of [`invariants::check_with_floor`].
+    stop: Vec<usize>,
+    /// The highest finalization in the joiner's journal read at the crash, at or
+    /// above every finalization it reported before the crash. Replay reports no
+    /// more than the journal holds, so only the restarted incarnation reports a
+    /// finalization above it.
+    journaled: View,
+}
+
+/// The [`ThreePhaseDriver`] of a floor run in `mode` ([`run_mode`]): its fault
+/// phase ([`start_fault_phase`], [`end_fault_phase`]) runs alongside the late
+/// joiner's restart (`restarting`), which must end by the heal
+/// ([`RESTART_AFTER_HEAL`]). Under [`HealMode::Progress`] its honest reporters
+/// must then finalize the target, the heal's ([`Healing::read`]) within
+/// [`post_gst_window`] of the heal, or `required` within [`connected_window`]
+/// of `joined_at`, each window stretched by `scale`; under
+/// [`HealMode::SafetyOnly`] they wait for it at most the safety tail of the run
+/// and never fail. After a restart the target is at least the view after
+/// [`Restart::journaled`], so the restarted joiner runs before `finish`, and a
+/// connected run counts its window from the restart. `finish` runs the
+/// end-of-run checks in both modes.
 struct FloorDriver<'a, P: simplex::Simplex, S, F> {
+    /// The run's mode ([`run_mode`]).
+    mode: HealMode,
+    /// The window scale of the run's slowest engine.
+    scale: WindowScale,
     joined_at: SystemTime,
     schedule: Option<FaultSchedule>,
     restart: bool,
@@ -779,7 +879,7 @@ struct FloorDriver<'a, P: simplex::Simplex, S, F> {
     reporters: Vec<(PublicKeyOf<P>, Recorder<P>)>,
     required: u64,
     /// The late joiner's restart: it takes the fault phase's GST and gives
-    /// back when the restart ended with its stop point, and the honest engines.
+    /// back the restart and the honest engines.
     restarting: Option<S>,
     finish: F,
     /// What the heal leaves to do.
@@ -790,26 +890,21 @@ struct FloorDriver<'a, P: simplex::Simplex, S, F> {
     finalizers: Vec<Handle<()>>,
     /// The honest engines, once the restart gave them back.
     managed: Vec<ManagedValidator<P, Recorder<P>>>,
-    /// When the restart ended, and its stop point.
-    restarted: Option<(SystemTime, Vec<usize>)>,
+    /// The restart, once it ended.
+    restarted: Option<Restart>,
 }
 
 impl<P, S, F, T> ThreePhaseDriver for FloorDriver<'_, P, S, F>
 where
     P: simplex::Simplex,
-    S: AsyncFnOnce(
-        Option<SystemTime>,
-    ) -> (
-        Option<(SystemTime, Vec<usize>)>,
-        Vec<ManagedValidator<P, Recorder<P>>>,
-    ),
+    S: AsyncFnOnce(Option<SystemTime>) -> (Option<Restart>, Vec<ManagedValidator<P, Recorder<P>>>),
     F: AsyncFnOnce(FloorEnd<P>) -> T,
 {
     type Key = PublicKeyOf<P>;
     type EndResult = T;
 
     fn mode(&self) -> HealMode {
-        HealMode::Progress
+        self.mode
     }
 
     fn baseline(&self) -> BaselineTopology {
@@ -862,11 +957,11 @@ where
         // Boxed, so the layout of the run's future stays within the compiler's
         // query depth.
         let ((restarted, managed), healing) = futures::join!(Box::pin(restarting(gst)), healing);
-        if let (Some((restarted_at, _)), Some(healing)) = (&restarted, &healing) {
+        if let (Some(restarted), Some(healing)) = (&restarted, &healing) {
             assert!(
-                *restarted_at <= healing.at,
+                restarted.at <= healing.at,
                 "{RESTART_AFTER_HEAL}: {:?} after it, and the heal came {:?} before the scheduled GST",
-                restarted_at.duration_since(healing.at).unwrap_or_default(),
+                restarted.at.duration_since(healing.at).unwrap_or_default(),
                 gst.and_then(|gst| gst.duration_since(healing.at).ok())
                     .unwrap_or_default(),
             );
@@ -879,7 +974,10 @@ where
                 FaultPhaseOutcome::Heal
             }
             None => FaultPhaseOutcome::Connected {
-                since: self.joined_at,
+                since: self
+                    .restarted
+                    .as_ref()
+                    .map_or(self.joined_at, |restarted| restarted.at),
             },
         }
     }
@@ -887,7 +985,7 @@ where
     async fn after_heal(&mut self, context: &deterministic::Context, _healed_at: SystemTime) {
         if let Some(healing) = &self.healing {
             let honest: Vec<_> = self.reporters.iter().map(|(key, _)| key.clone()).collect();
-            healing.settle(context, &honest, HealMode::Progress).await;
+            healing.settle(context, &honest, self.mode).await;
         }
     }
 
@@ -904,6 +1002,9 @@ where
             );
         }
         let target = self.heal.as_ref().map_or(self.required, |heal| heal.target);
+        let target = self.restarted.as_ref().map_or(target, |restarted| {
+            target.max(restarted.journaled.get().saturating_add(1))
+        });
         #[cfg(test)]
         let target = crate::tests::unreachable_or(target);
         let (finalizers, watches) = spawn_finalizers(
@@ -916,14 +1017,27 @@ where
         )
         .await;
         self.finalizers = finalizers;
-        let progress_window = match healed_at {
+        let progress_window = self.scale.scale_window(match healed_at {
             Some(_) => post_gst_window(self.required),
             None => connected_window(self.required),
+        });
+        let safety_tail = match self.mode {
+            HealMode::Progress => progress_window,
+            HealMode::SafetyOnly => {
+                crate::safety_tail(
+                    false,
+                    self.scale,
+                    self.heal.as_ref(),
+                    BlockFilterChoice::None,
+                    self.required,
+                )
+                .cap
+            }
         };
         PostGstPlan::Wait {
             watches,
             progress_window,
-            safety_tail: progress_window,
+            safety_tail,
         }
     }
 
@@ -953,7 +1067,7 @@ where
         // event can reverse, so the joiner's first incarnation is judged too.
         let stops = self
             .restarted
-            .map(|(_, stop)| stop.into_iter().map(|len| vec![len]).collect())
+            .map(|restarted| restarted.stop.into_iter().map(|len| vec![len]).collect())
             .unwrap_or_default();
         (self.finish)(FloorEnd {
             reporters: self.reporters,
@@ -964,11 +1078,17 @@ where
     }
 }
 
-/// When a late joiner that restarts is crashed at the latest: [`RESTART_WAIT`]
-/// after `now`, and, when a fault phase with GST `gst` runs, [`RESTART_MARGIN`]
-/// before GST (at once if that has passed), so its restart ends before GST.
-pub fn restart_deadline(now: SystemTime, gst: Option<SystemTime>) -> SystemTime {
-    let wait = now + RESTART_WAIT;
+/// When a late joiner that restarts is crashed at the latest: [`RESTART_WAIT`],
+/// stretched by the slowest engine of the run (`scale`,
+/// [`WindowScale::scale_window`]), after `now`, and, when a fault phase with
+/// GST `gst` runs, [`RESTART_MARGIN`] before GST (at once if that has passed),
+/// so its restart ends before GST.
+pub fn restart_deadline(
+    now: SystemTime,
+    gst: Option<SystemTime>,
+    scale: WindowScale,
+) -> SystemTime {
+    let wait = now + scale.scale_window(RESTART_WAIT);
     match gst {
         Some(gst) => {
             let cap = gst
@@ -982,14 +1102,14 @@ pub fn restart_deadline(now: SystemTime, gst: Option<SystemTime>) -> SystemTime 
 
 /// Crashes the late joiner `joiner` once it finalized past its floor at
 /// `floor_view`, or at [`restart_deadline`] (with the fault phase's GST
-/// `gst`), and restarts it over its journal
+/// `gst` and the run's window scale `scale`), and restarts it over its journal
 /// through `rebuild` (with the same recorder, its scheme after a restart and
 /// fresh channels), which starts it from the genesis floor. Before the restart
 /// its journal must hold the floor ([`invariants::check_floor_journal_persisted`])
 /// and everything it reported ([`invariants::check_reported_votes_durable`]),
 /// and must not lose ground ([`ManagedValidator::advance_journal_frontier`]).
-/// Returns the audit-log length of each recorder of `audited` at the crash, a
-/// stop point of [`invariants::check_with_floor`].
+/// Returns the [`Restart`]: the audit-log length of each recorder of `audited`
+/// at the crash and the highest finalization of the journal read then.
 ///
 /// The wait (until a view above the floor, at most [`RESTART_WAIT`], and about
 /// half a second or more when a fault phase runs) also lets the voter finish its
@@ -999,6 +1119,7 @@ pub fn restart_deadline(now: SystemTime, gst: Option<SystemTime>) -> SystemTime 
 /// journal sync is in flight and the durability check judges what the voter
 /// reported before that sync completed; the floor check has its own planted
 /// control (a journal removed before the restart).
+#[allow(clippy::too_many_arguments)]
 async fn restart_joiner<P, F>(
     context: &deterministic::Context,
     oracle: &mut Oracle<PublicKeyOf<P>, deterministic::Context>,
@@ -1006,8 +1127,9 @@ async fn restart_joiner<P, F>(
     audited: &[Recorder<P>],
     floor_view: View,
     gst: Option<SystemTime>,
+    scale: WindowScale,
     rebuild: F,
-) -> Vec<usize>
+) -> Restart
 where
     P: simplex::Simplex,
     F: FnOnce(
@@ -1027,7 +1149,7 @@ where
             }
         }
     };
-    let deadline = restart_deadline(context.current(), gst);
+    let deadline = restart_deadline(context.current(), gst, scale);
     select! {
         _ = past_floor => {},
         _ = context.sleep_until(deadline) => {},
@@ -1056,6 +1178,9 @@ where
         &journaled,
     );
     joiner.advance_journal_frontier(&journaled);
+    let journaled = journaled
+        .max_finalized
+        .expect("the floor check passed, so the journal holds a finalization");
 
     let validator = joiner.validator().clone();
     let channels = utils::register(context, oracle, std::slice::from_ref(&validator))
@@ -1066,7 +1191,13 @@ where
     let rebuilt = rebuild(oracle, joiner.reporter(), scheme, channels);
     joiner.adopt(rebuilt);
     joiner.reporter().set_generation(joiner.generation());
-    stop
+    #[cfg(test)]
+    tests::abort_planted_restart(joiner).await;
+    Restart {
+        at: context.current(),
+        stop,
+        journaled,
+    }
 }
 
 #[cfg(test)]
@@ -1078,7 +1209,13 @@ mod tests {
     };
     use commonware_consensus::{Handoff, simplex::ForwardPolicy};
     use commonware_consensus_fuzz_core::{
-        DEFAULT_MAILBOX_SIZE, simplex::Simplex as _, strategy::StrategyChoice,
+        DEFAULT_MAILBOX_SIZE,
+        channel_cut::{ChannelCutMode, ChannelCutPlan, ChannelMask},
+        congestion::{self, CongestionMode, CongestionPlan},
+        hetero::{HeteroMode, HeteroPlan, LOOKAHEAD, Pattern, TIMERS},
+        knobs::{KnobPlan, KnobsExt},
+        simplex::Simplex as _,
+        strategy::StrategyChoice,
     };
     use commonware_macros::test_group;
     use std::{cell::Cell, num::NonZeroU32};
@@ -1138,6 +1275,22 @@ mod tests {
                 .remove(partition, None)
                 .await
                 .expect("the planted wipe removes the journal");
+        }
+    }
+
+    thread_local! {
+        /// Makes the next late-joiner restart on this thread abort the restarted
+        /// engine before it runs, as an incarnation that never starts.
+        static DEAD_RESTART: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Aborts the restarted joiner's engine before it runs, once, when a test
+    /// planted that ([`DEAD_RESTART`]).
+    pub(super) async fn abort_planted_restart<P: simplex::Simplex, R: Clone>(
+        joiner: &mut ManagedValidator<P, R>,
+    ) {
+        if DEAD_RESTART.take() {
+            lifecycle::abort_tasks(joiner).await;
         }
     }
 
@@ -1297,10 +1450,11 @@ mod tests {
     #[test]
     fn a_restart_crashes_the_joiner_a_margin_before_gst() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
-        assert_eq!(restart_deadline(now, None), now + RESTART_WAIT);
+        let scale = WindowScale::DEFAULT;
+        assert_eq!(restart_deadline(now, None, scale), now + RESTART_WAIT);
         for millis in (0..=20_000).step_by(250) {
             let gst = now + Duration::from_millis(millis);
-            let deadline = restart_deadline(now, Some(gst));
+            let deadline = restart_deadline(now, Some(gst), scale);
             assert!(deadline >= now, "{millis}");
             assert!(deadline <= now + RESTART_WAIT, "{millis}");
             if gst >= now + RESTART_MARGIN {
@@ -1603,6 +1757,283 @@ mod tests {
             message.starts_with(invariants::FLOOR_JOURNAL_PERSISTED),
             "{message}"
         );
+    }
+
+    /// A restarted joiner that never runs fails a connected floor run, whose
+    /// joiner reached the target before its crash: the run must also finalize
+    /// above the joiner's journal.
+    #[test_group("slow")]
+    #[test]
+    fn a_restarted_joiner_that_never_runs_fails_a_connected_floor_run() {
+        let message = failure(&DEAD_RESTART, || {
+            fuzz_floor_audit::<P>(input(RESTART, N4F0C4, 2, 1, Partition::Connected))
+        });
+        assert!(
+            message.starts_with("simplex: no progress within"),
+            "{message}"
+        );
+    }
+
+    /// Liveness-safe knobs that change three settings.
+    fn safe_knobs() -> KnobPlan {
+        let knobs = KnobsExt {
+            raw: [0x3a, 0x11, 0x22, 0x33],
+        }
+        .resolve();
+        assert!(!knobs.is_default() && knobs.is_liveness_safe());
+        knobs
+    }
+
+    /// A congestion of every participant in `mode`.
+    fn congestion_in(mode: CongestionMode) -> CongestionPlan {
+        CongestionPlan {
+            mode,
+            scope: congestion::Scope::All,
+            direction: congestion::Direction::Both,
+            bandwidth: 4_096,
+            backlog: std::num::NonZeroUsize::new(4),
+            peer_select: 0,
+            burst: false,
+        }
+    }
+
+    /// A cut of the pending channel of every participant in `mode`.
+    fn cut_in(mode: ChannelCutMode) -> ChannelCutPlan {
+        ChannelCutPlan {
+            mode,
+            channels: ChannelMask::PENDING,
+            direction: channel_cut::Direction::Bidirectional,
+            scope: channel_cut::Scope::All,
+            peer_select: 0,
+        }
+    }
+
+    /// A late joiner's decode draws liveness-safe engine knobs and
+    /// heterogeneous settings, whose genesis nodes must finalize the floor view
+    /// before it joins, and keeps the drawn mode of its congestion and channel
+    /// cut: over raw bytes that step through every byte value, no late joiner
+    /// draws an aggressive engine setting, some draw a persistent congestion or
+    /// channel cut, and some cluster bootstraps draw aggressive engine
+    /// settings.
+    #[test]
+    fn a_late_joiner_draws_liveness_safe_engine_settings() {
+        let (mut persistent, mut aggressive) = (false, false);
+        for seed in 0..=u8::MAX {
+            let raw: Vec<u8> = (0..64u8)
+                .map(|offset| seed.wrapping_mul(31).wrapping_add(offset.wrapping_mul(7)))
+                .collect();
+            let input = FloorFuzzInput::arbitrary(&mut Unstructured::new(&raw))
+                .expect("a floor input decodes from any bytes");
+            let engines_safe =
+                input.base.knobs.is_liveness_safe() && input.base.hetero.is_liveness_safe();
+            match input.mode {
+                FloorMode::LateJoiner { .. } => {
+                    assert!(engines_safe, "{input:?}");
+                    persistent |= input.base.congestion.is_persistent()
+                        || input.base.channel_cut.is_persistent();
+                }
+                FloorMode::ClusterBootstrap => aggressive |= !engines_safe,
+            }
+        }
+        assert!(persistent && aggressive);
+    }
+
+    /// The check a late joiner's decode makes after the replay override
+    /// ([`check_override`]) accepts the default and a liveness-safe plan in
+    /// every mode, and fails a late joiner, but not a cluster bootstrap, under
+    /// an override that pins an aggressive or an unlisted value.
+    #[test]
+    fn a_late_joiner_refuses_knobs_that_are_not_liveness_safe() {
+        use commonware_consensus_fuzz_core::knobs::KnobOverride;
+        let joiners = [false, true].map(|restart_lower_floor| FloorMode::LateJoiner {
+            restart_lower_floor,
+        });
+        for mode in joiners.into_iter().chain([FloorMode::ClusterBootstrap]) {
+            check_override(mode, &KnobPlan::DEFAULT);
+            check_override(mode, &safe_knobs());
+        }
+        for text in [
+            "leader_timeout=20ms,certification_gap=1ms",
+            "leader_timeout=10ms",
+        ] {
+            let pins = KnobOverride::parse(text).expect("a valid override");
+            let plan = pins.apply(KnobPlan::DEFAULT);
+            assert!(!plan.is_liveness_safe(), "{text}");
+            check_override(FloorMode::ClusterBootstrap, &plan);
+            for mode in joiners {
+                let payload = panic::catch_unwind(|| check_override(mode, &plan))
+                    .expect_err("a late joiner refuses the plan");
+                let text = payload
+                    .downcast_ref::<String>()
+                    .expect("a formatted panic message");
+                assert!(
+                    text.starts_with(&format!(
+                        "{KNOB_OVERRIDE_ENV} pins a value that is not liveness-safe on a floor late joiner"
+                    )),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    /// A run keeps its progress check while every engine's settings and its
+    /// congestion and channel cut keep the liveness check, and checks safety
+    /// only under aggressive knobs or heterogeneous settings or a persistent
+    /// congestion or channel cut.
+    #[test]
+    fn a_floor_run_checks_progress_unless_a_plan_outlasts_gst() {
+        let base = input(JOIN, N4F0C4, 2, 2, Partition::Connected).base;
+        let with = |change: &dyn Fn(&mut FuzzInput)| {
+            let mut input = base.clone();
+            change(&mut input);
+            run_mode(&input)
+        };
+        assert_eq!(with(&|_| {}), HealMode::Progress);
+        assert_eq!(
+            with(&|input| input.knobs = safe_knobs()),
+            HealMode::Progress
+        );
+        assert_eq!(
+            with(&|input| {
+                input.hetero =
+                    HeteroPlan::new(HeteroMode::LivenessSafe, TIMERS, Pattern::Outlier, 0)
+            }),
+            HealMode::Progress
+        );
+        assert_eq!(
+            with(&|input| input.congestion = congestion_in(CongestionMode::Temporary)),
+            HealMode::Progress
+        );
+        assert_eq!(
+            with(&|input| input.channel_cut = cut_in(ChannelCutMode::Temporary)),
+            HealMode::Progress
+        );
+        let aggressive = KnobsExt {
+            raw: [0x0e, 0, 0, 0],
+        }
+        .resolve();
+        assert!(!aggressive.is_liveness_safe());
+        assert_eq!(
+            with(&|input| input.knobs = aggressive),
+            HealMode::SafetyOnly
+        );
+        assert_eq!(
+            with(&|input| {
+                input.hetero = HeteroPlan::new(HeteroMode::Aggressive, TIMERS, Pattern::Outlier, 0)
+            }),
+            HealMode::SafetyOnly
+        );
+        assert_eq!(
+            with(&|input| input.congestion = congestion_in(CongestionMode::Persistent)),
+            HealMode::SafetyOnly
+        );
+        assert_eq!(
+            with(&|input| input.channel_cut = cut_in(ChannelCutMode::Persistent)),
+            HealMode::SafetyOnly
+        );
+    }
+
+    /// Floor runs under liveness-safe plans (changed knobs, heterogeneous
+    /// timers and lookaheads, a temporary congestion and a temporary channel
+    /// cut) pass their progress and end-of-run checks and repeat their end
+    /// state.
+    #[test]
+    fn floor_runs_under_engine_and_network_plans_repeat() {
+        let mut knobs = input(RESTART, N4F0C4, 2, 2, Partition::Connected);
+        knobs.base.knobs = safe_knobs();
+        let mut hetero = input(
+            FloorMode::ClusterBootstrap,
+            N4F1C3,
+            3,
+            2,
+            Partition::Connected,
+        );
+        hetero.base.term_length = TermLength::new(NonZeroU32::new(3).expect("non-zero"));
+        hetero.base.optimistic_views = ViewDelta::new(2);
+        hetero.base.hetero = HeteroPlan::new(
+            HeteroMode::LivenessSafe,
+            TIMERS | LOOKAHEAD,
+            Pattern::Outlier,
+            0,
+        );
+        let mut congested = input(RESTART, N4F0C4, 2, 2, Partition::Connected);
+        congested.base.congestion = congestion_in(CongestionMode::Temporary);
+        let mut cut = input(
+            FloorMode::ClusterBootstrap,
+            N7F2C5,
+            3,
+            2,
+            Partition::Connected,
+        );
+        cut.base.channel_cut = cut_in(ChannelCutMode::Temporary);
+        for input in [knobs, hetero, congested, cut] {
+            assert_eq!(run_mode(&input.base), HealMode::Progress);
+            let state = || {
+                let run = run::<P>(input.clone());
+                (run.auditor, run.floor)
+            };
+            assert_eq!(state(), state(), "{input:?}");
+        }
+    }
+
+    /// Safety-only floor runs (aggressive knobs on a cluster bootstrap, a
+    /// persistent congestion on a restarting late joiner, a persistent channel
+    /// cut on a cluster bootstrap) pass their end-of-run checks.
+    #[test]
+    fn safety_only_floor_runs_pass_their_end_checks() {
+        let mut aggressive = input(
+            FloorMode::ClusterBootstrap,
+            N4F1C3,
+            2,
+            2,
+            Partition::Connected,
+        );
+        aggressive.base.knobs = KnobsExt {
+            raw: [0x0e, 0, 0, 0],
+        }
+        .resolve();
+        let mut congested = input(RESTART, N4F0C4, 2, 2, Partition::Connected);
+        congested.base.congestion = congestion_in(CongestionMode::Persistent);
+        let mut cut = input(
+            FloorMode::ClusterBootstrap,
+            N4F1C3,
+            2,
+            2,
+            Partition::Connected,
+        );
+        cut.base.channel_cut = cut_in(ChannelCutMode::Persistent);
+        for input in [aggressive, congested, cut] {
+            assert_eq!(run_mode(&input.base), HealMode::SafetyOnly);
+            fuzz_floor_audit::<P>(input);
+        }
+    }
+
+    /// A late joiner whose journal lost its floor before the restart fails the
+    /// persistence check of a safety-only run.
+    #[test]
+    fn a_wiped_journal_fails_a_safety_only_floor_run() {
+        let mut input = input(RESTART, N4F0C4, 2, 1, Partition::Connected);
+        input.base.channel_cut = cut_in(ChannelCutMode::Persistent);
+        let message = failure(&WIPE_JOURNAL, || fuzz_floor_audit::<P>(input));
+        assert!(
+            message.starts_with(invariants::FLOOR_JOURNAL_PERSISTED),
+            "{message}"
+        );
+    }
+
+    /// A planted block of an honest peer fails a safety-only cluster bootstrap.
+    #[test]
+    fn an_honest_block_fails_a_safety_only_floor_run() {
+        let mut input = input(
+            FloorMode::ClusterBootstrap,
+            N4F1C3,
+            2,
+            1,
+            Partition::Connected,
+        );
+        input.base.congestion = congestion_in(CongestionMode::Persistent);
+        let message = failure(&PLANT_HONEST_BLOCK, || fuzz_floor_audit::<P>(input));
+        assert!(message.starts_with(invariants::HONEST_BLOCK), "{message}");
     }
 
     /// A planted block of an honest peer fails a cluster bootstrap with a

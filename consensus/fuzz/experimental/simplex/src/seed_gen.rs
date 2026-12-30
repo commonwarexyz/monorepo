@@ -29,7 +29,7 @@ use crate::{
         adversary::AdversaryRole,
         schedule::{PAYLOAD_OFFSET, SCHEDULE_LEN, SCHEDULE_STEPS, Schedule, encode_role},
     },
-    mallory_observe_input, proposal_switch, reach_audit, rollback, storage_copy,
+    mallory_observe_input, proposal_switch, reach_audit, release, rollback, storage_copy,
     twin_config::{self, ConfigPlan, TwinConfigInput},
 };
 use commonware_consensus_fuzz_core::{
@@ -260,9 +260,15 @@ fn channel_cut(i: usize) -> ChannelCutExt {
 /// at a step that moves on by one every five seeds, so the configurations,
 /// which repeat every five, meet each mode.
 fn storage_io(i: usize) -> StorageIoExt {
+    storage_io_ahead(i, 0)
+}
+
+/// The plan of [`storage_io`] with its step `ahead` seeds further on: the
+/// same off plans, and the modes in the same turn.
+fn storage_io_ahead(i: usize, ahead: usize) -> StorageIoExt {
     StorageIoExt {
         raw: [
-            quieted(i, selector(&[0, 4, 5, 6, 7], i + i / 5)),
+            quieted(i, selector(&[0, 4, 5, 6, 7], i + i / 5 + ahead)),
             byte(i * 5),
         ],
     }
@@ -588,7 +594,8 @@ fn strategy_modes<P: Simplex>(input: &FuzzInput) -> BTreeSet<String> {
 
 fn inspect_twins_mutator(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: TwinsMutatorInput = decoded(data)?;
-    let input = framed.into_fuzz_input();
+    let mut input = framed.into_fuzz_input();
+    crate::pin_twins_channel_cut(&mut input);
     Ok(SeedSummary {
         axes: strategy_modes::<SimplexCertificateMock>(&input),
         ..resolved(&input, ())
@@ -607,7 +614,8 @@ fn inspect_vrf_chaos(data: &[u8]) -> Result<SeedSummary, String> {
 
 fn inspect_vrf_twins_mutator(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: VrfTwinsMutatorInput = decoded(data)?;
-    let input = framed.into_fuzz_input();
+    let mut input = framed.into_fuzz_input();
+    crate::pin_twins_channel_cut(&mut input);
     Ok(SeedSummary {
         axes: strategy_modes::<SimplexBls12381ThresholdVrf>(&input),
         ..resolved(&input, ())
@@ -809,6 +817,10 @@ fn blackout_summary(data: &[u8], max_blackouts: usize) -> Option<SeedSummary> {
         }],
     )
     .with_axis(format!("blackouts_{}", input.blackouts.len()));
+    let base = blackout::base_input(input.raw_bytes.clone());
+    summary
+        .axes
+        .extend(reach_axes(|| reach::record_engine_and_network_plans(&base)));
     for blackout in &input.blackouts {
         summary = summary.with([
             if blackout.crash_mask == 0 {
@@ -878,6 +890,7 @@ fn floor_summary(data: &[u8]) -> Option<SeedSummary> {
     let axes = reach_axes(|| {
         reach::record_handoff(input.base.handoff);
         reach::record_partition(&input.base.partition);
+        reach::record_engine_and_network_plans(&input.base);
     });
     Some(
         SeedSummary {
@@ -933,6 +946,32 @@ fn evidence_summary(data: &[u8]) -> Option<SeedSummary> {
         )
         .with_axis(format!("evidence_term_{}", input.term_length.get())),
     )
+}
+
+fn release_summary(data: &[u8]) -> Option<SeedSummary> {
+    let input: release::FuzzInput = decoded(data).ok()?;
+    let mut axes = Vec::new();
+    match &input.network {
+        None => axes.push("release_baseline"),
+        Some(faults) => {
+            axes.push("release_faulted");
+            axes.push(if faults.partition == 0 {
+                "release_partition_connected"
+            } else {
+                "release_partition_split"
+            });
+            axes.push(if faults.success_percent == 100 {
+                "release_links_lossless"
+            } else {
+                "release_links_lossy"
+            });
+        }
+    }
+    Some(SeedSummary::new(
+        format!("{:?}", input.network),
+        input.raw_bytes.clone(),
+        axes,
+    ))
 }
 
 /// The extra steps of a proposal-switch seed.
@@ -1079,6 +1118,10 @@ const AUDIT_AXES: &[&str] = &[
     mode::WITHHOLD_ACTIVE,
     mode::REJECT_CERT_ARMED,
     mode::SIZES_ARMED,
+    fault::KNOBS_SAFE,
+    fault::CONGESTION_TEMP,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
     axes::LIVENESS_BOUND,
     axes::SAFETY_ONLY,
 ];
@@ -1206,6 +1249,10 @@ const TWINS_MUTATOR_AXES: &[&str] = &[
     mode::STRATEGY_SMALL,
     mode::STRATEGY_FUTURE,
     mode::STRATEGY_ANY,
+    fault::KNOBS_SAFE,
+    fault::CONGESTION_TEMP,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
 ];
 
 const VRF_AXES: &[&str] = &[
@@ -1234,6 +1281,10 @@ const VRF_STRATEGY_AXES: &[&str] = &[
     mode::STRATEGY_SMALL,
     mode::STRATEGY_FUTURE,
     mode::STRATEGY_ANY,
+    fault::KNOBS_SAFE,
+    fault::CONGESTION_TEMP,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
 ];
 
 const VRF_AUDIT_AXES: &[&str] = &[
@@ -1360,6 +1411,13 @@ const BLACKOUT_AXES: &[&str] = &[
     "blackouts_1",
     "blackouts_2",
     "blackouts_3",
+    fault::KNOBS_SAFE,
+    fault::KNOBS_AGGRESSIVE,
+    fault::CONGESTION_TEMP,
+    fault::CONGESTION_PERSIST,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
+    fault::CHANNEL_CUT_PERSIST,
 ];
 
 const WOTS_C_BLACKOUT_AXES: &[&str] = &[
@@ -1371,6 +1429,13 @@ const WOTS_C_BLACKOUT_AXES: &[&str] = &[
     "blackout_relink_last",
     "blackouts_1",
     "blackouts_2",
+    fault::KNOBS_SAFE,
+    fault::KNOBS_AGGRESSIVE,
+    fault::CONGESTION_TEMP,
+    fault::CONGESTION_PERSIST,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
+    fault::CHANNEL_CUT_PERSIST,
 ];
 
 const FLOOD_AXES: &[&str] = &[
@@ -1403,6 +1468,13 @@ const FLOOR_AXES: &[&str] = &[
     mode::PARTITION_CONNECTED,
     mode::PARTITION_STATIC,
     mode::PARTITION_ADAPTIVE,
+    fault::KNOBS_SAFE,
+    fault::KNOBS_AGGRESSIVE,
+    fault::CONGESTION_TEMP,
+    fault::CONGESTION_PERSIST,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
+    fault::CHANNEL_CUT_PERSIST,
 ];
 
 const EVIDENCE_AXES: &[&str] = &[
@@ -1415,6 +1487,15 @@ const EVIDENCE_AXES: &[&str] = &[
     "evidence_term_3",
     "evidence_term_4",
     "evidence_term_5",
+];
+
+const RELEASE_AXES: &[&str] = &[
+    "release_baseline",
+    "release_faulted",
+    "release_partition_connected",
+    "release_partition_split",
+    "release_links_lossless",
+    "release_links_lossy",
 ];
 
 const PROPOSAL_SWITCH_AXES: &[&str] = &[
@@ -1492,7 +1573,7 @@ fn run<'a, T: arbitrary::Arbitrary<'a>>(data: &'a [u8], entry: impl FnOnce(T)) {
 }
 
 /// Every Simplex fuzz target.
-pub const TARGETS: [SeedTarget; 46] = [
+pub const TARGETS: [SeedTarget; 47] = [
     constructed(
         "exp_simplex_bls12381_vrf_audit",
         "VrfAudit",
@@ -1554,7 +1635,15 @@ pub const TARGETS: [SeedTarget; 46] = [
         VRF_STRATEGY_AXES,
         |count| {
             framed("exp_simplex_bls12381_vrf_twins_mutator", count, |i| {
-                (base::<LowCapVrfN4>(i, VRF_CONTAINERS), term(i), strategy(i))
+                (
+                    base::<LowCapVrfN4>(i, VRF_CONTAINERS),
+                    term(i),
+                    strategy(i),
+                    knobs(i),
+                    congestion(i),
+                    hetero(i),
+                    channel_cut(i),
+                )
             })
         },
         inspect_vrf_twins_mutator,
@@ -2171,7 +2260,7 @@ pub const TARGETS: [SeedTarget; 46] = [
         "Standard",
         STANDARD_PREFIX,
         STANDARD_AXES,
-        |count| framed("exp_simplex_cert_mock", count, gapped_standard),
+        |count| standard_seeds("exp_simplex_cert_mock", count),
         inspect_standard,
         |data| run(data, fuzz_cert_mock::<Standard, CodeCoverage>),
     ),
@@ -2191,6 +2280,23 @@ pub const TARGETS: [SeedTarget; 46] = [
         },
         |data| found(evidence_summary(data)),
         |data| run(data, evidence::fuzz),
+    ),
+    guided(
+        "exp_simplex_ed25519_release_restart",
+        "ReleaseRestart",
+        MAX_SEED_BYTES,
+        RELEASE_AXES,
+        |count| {
+            select(
+                "exp_simplex_ed25519_release_restart",
+                count,
+                GUIDED_LENGTHS,
+                RELEASE_AXES,
+                release_summary,
+            )
+        },
+        |data| found(release_summary(data)),
+        |data| run(data, release::fuzz),
     ),
     guided(
         "exp_simplex_secp256r1_proposal_switch",
@@ -2238,6 +2344,11 @@ fn audit(i: usize) -> catalog::Audit {
         RejectCertExt {
             reject_cert: pick(&[true, false, true], i),
         },
+        knobs(i),
+        congestion(i),
+        hetero(i),
+        channel_cut(i),
+        fault_profile(i),
     )
 }
 
@@ -2261,7 +2372,15 @@ fn n7(i: usize) -> catalog::N7Audit {
 }
 
 fn twins_mutator(i: usize) -> catalog::TwinsMutator {
-    (base(i, CONTAINERS), term(i), strategy(i))
+    (
+        base(i, CONTAINERS),
+        term(i),
+        strategy(i),
+        knobs(i),
+        congestion(i),
+        hetero(i),
+        channel_cut(i),
+    )
 }
 
 /// A storage-copy plan for every seed: 13 is coprime to the 32 plans, so the
@@ -2294,16 +2413,21 @@ fn twin_config_seeds(name: &str, count: usize) -> Vec<Vec<u8>> {
     })
 }
 
-/// One row of the covering array of the Simplex mode space
-/// ([`reach_audit::SIMPLEX_MODES`]) and its framed seed.
+/// One row of a covering array and its seed: a row of the Simplex mode space
+/// ([`reach_audit::SIMPLEX_MODES`], [`covering_seeds`]) or of the joint
+/// profile of a target in [`reach_audit::JOINTS`] ([`joint_covering_seeds`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoveringSeed {
-    /// The target the seed is for: the standard target for a cyclic elector,
-    /// the BLS12-381 VRF audit target for a dynamic one.
+    /// The target the seed is for. A row of the Simplex mode space is for the
+    /// standard target with a cyclic elector and for the BLS12-381 VRF audit
+    /// target with a dynamic one; a joint row is for its profile's target.
     pub target: &'static str,
     /// The values of the row: one of each axis, in axis order, or the values
-    /// of an extra cell and the mildest value of each other axis.
+    /// of an extra cell and the mildest value of each other axis. A row of a
+    /// stacked pair of the compound profile takes the pair in place of its
+    /// compound value.
     pub values: Vec<&'static AxisValue>,
+    /// The seed of the row on its target.
     pub data: Vec<u8>,
 }
 
@@ -2355,7 +2479,12 @@ fn term_selector(views: u64) -> u8 {
         .expect("a selector of every term length the row takes")
 }
 
-/// The term extension of `row`: its term length, lookahead and handoff.
+/// The term length of a covering row without a term value: two views, so
+/// its handoff can pipeline.
+const COVERING_DEFAULT_TERM: u64 = 2;
+
+/// The term extension of `row`: its term length ([`COVERING_DEFAULT_TERM`]
+/// for a row without one), lookahead and handoff.
 fn covering_term(row: &[&AxisValue]) -> TermExt {
     let views = [
         (&reach_audit::TERM_1, 1),
@@ -2365,8 +2494,7 @@ fn covering_term(row: &[&AxisValue]) -> TermExt {
     ]
     .into_iter()
     .find(|(value, _)| takes(row, value))
-    .map(|(_, views)| views)
-    .expect("a row takes a term length");
+    .map_or(COVERING_DEFAULT_TERM, |(_, views)| views);
     let views_byte = u8::try_from(views).expect("a term fits a byte");
     let class = [
         (&reach_audit::LOOKAHEAD_INSIDE, Lookahead::Inside),
@@ -2416,14 +2544,43 @@ const COVERING_CONTAINERS: u8 = 7;
 /// four containers, the most the VRF seed batches take ([`VRF_CONTAINERS`]).
 const COVERING_VRF_CONTAINERS: u8 = 3;
 
+/// The configuration selector of each committee value on the standard
+/// profile ([`StandardN4`]): four nodes with one fault, five and six nodes.
+const STANDARD_COMMITTEES: [(&AxisValue, u8); 3] = [
+    (&reach_audit::N4, 0),
+    (&reach_audit::N5, 12),
+    (&reach_audit::N6, 13),
+];
+
+/// The configuration selector of each committee value on the seven-node
+/// profile ([`StandardN7`]): five and six nodes, and seven with two faults,
+/// the configuration most of its inputs take.
+const N7_COMMITTEES: [(&AxisValue, u8); 3] = [
+    (&reach_audit::N5, 10),
+    (&reach_audit::N6, 11),
+    (&reach_audit::N7, 0),
+];
+
+/// The configuration selector of the committee value `row` takes in
+/// `committees`, if any.
+fn covering_committee(row: &[&AxisValue], committees: &[(&AxisValue, u8)]) -> Option<u8> {
+    committees
+        .iter()
+        .find(|(value, _)| takes(row, value))
+        .map(|(_, selector)| *selector)
+}
+
 /// The extensions of a cyclic row on the standard target: the row's term,
-/// partition, knobs and channel cut on the mild defaults of every other
-/// field, on four nodes with one fault.
+/// partition, knobs, channel cut and committee on the mild defaults of every
+/// other field, on four nodes with one fault for a row without a committee.
 fn covering_standard(row: &[&AxisValue]) -> catalog::Standard {
     let mut extensions = <catalog::Standard as ConfigTuple>::mild_default();
     extensions.0.containers = COVERING_CONTAINERS;
     extensions.1 = covering_term(row);
     extensions.2.partition = covering_partition(row);
+    if let Some(configuration) = covering_committee(row, &STANDARD_COMMITTEES) {
+        extensions.2.configuration = configuration;
+    }
     extensions.5 = covering_knobs(row);
     if takes(row, &reach_audit::PERSISTENT_CUT) {
         extensions.8 = COVERING_PERSISTENT_CUT;
@@ -2461,6 +2618,310 @@ fn covering_vrf(row: &[&AxisValue]) -> catalog::VrfAudit {
         extensions.8 = COVERING_PERSISTENT_CUT;
     }
     extensions
+}
+
+/// The extensions of a row of the seven-node audit target: the row's
+/// handoff, partition, committee, knobs and channel cut on the mild defaults
+/// of every other field, which reject no certification.
+fn covering_n7(row: &[&AxisValue]) -> catalog::N7Audit {
+    let mut extensions = <catalog::N7Audit as ConfigTuple>::mild_default();
+    extensions.0.containers = COVERING_CONTAINERS;
+    extensions.1 = covering_term(row);
+    extensions.2.partition = covering_partition(row);
+    if let Some(configuration) = covering_committee(row, &N7_COMMITTEES) {
+        extensions.2.configuration = configuration;
+    }
+    extensions.6 = covering_knobs(row);
+    if takes(row, &reach_audit::PERSISTENT_CUT) {
+        extensions.9 = COVERING_PERSISTENT_CUT;
+    }
+    extensions
+}
+
+/// The storage bytes of each storage value but the plan that is off
+/// ([`StorageIoExt`]): I/O errors on reads, writes and syncs at a 20% rate,
+/// I/O errors on restarts at that rate, and a bit flip, each from step 1 on.
+const COVERING_STORAGE_IO: [(&AxisValue, [u8; 2]); 3] = [
+    (&reach_audit::STORAGE_IO_ERROR, [4 | (6 << 3), 2 | (1 << 3)]),
+    (&reach_audit::STORAGE_IO_ON_RESTART, [7, 2 | (1 << 3)]),
+    (&reach_audit::STORAGE_IO_BITFLIP, [6, (1 << 3) | (1 << 6)]),
+];
+
+/// The extensions of a row of the chaos targets: the row's handoff, knobs
+/// and storage plan on the mild defaults of every other field.
+fn covering_chaos(row: &[&AxisValue]) -> catalog::Chaos {
+    let mut extensions = <catalog::Chaos as ConfigTuple>::mild_default();
+    extensions.0.containers = COVERING_CONTAINERS;
+    extensions.1 = covering_term(row);
+    extensions.2 = covering_knobs(row);
+    if let Some((_, raw)) = COVERING_STORAGE_IO
+        .iter()
+        .find(|(value, _)| takes(row, value))
+    {
+        extensions.6 = StorageIoExt { raw: *raw };
+    }
+    extensions
+}
+
+/// The compound plan slot of `row` from the keyed bytes `keyed`: its first
+/// byte arms the axes the row's compound values stack (the decoder arms the
+/// axes `1 + slot[0] % 7`), and the other bytes draw the plans.
+fn covering_compound_slot(row: &[&AxisValue], keyed: &[u8]) -> [u8; PLAN_SLOT_BYTES] {
+    let axes = [
+        (&reach_audit::CLOG, Axes::CLOG),
+        (&reach_audit::SLOW, Axes::SLOW),
+        (&reach_audit::CUT, Axes::THIRD),
+        (&reach_audit::CLOG_AND_SLOW, Axes::CLOG | Axes::SLOW),
+        (&reach_audit::CLOG_AND_CUT, Axes::CLOG | Axes::THIRD),
+        (&reach_audit::SLOW_AND_CUT, Axes::SLOW | Axes::THIRD),
+    ]
+    .into_iter()
+    .filter(|(value, _)| takes(row, value))
+    .fold(0, |stacked, (_, axes)| stacked | axes);
+    assert_ne!(axes, 0, "a compound row stacks an axis");
+    let mut slot: [u8; PLAN_SLOT_BYTES] = std::array::from_fn(|b| keyed[b]);
+    slot[0] = axes - 1;
+    slot
+}
+
+/// The most keyed candidates [`first_taking`] tries for one row.
+const JOINT_COVERING_CANDIDATES: usize = 64;
+
+/// The first of the candidates `candidate(rng)`, each drawn from the keyed
+/// stream `key` and candidate index, whose decode-mode labels on `target`
+/// take every value of `row`, if one does.
+fn first_taking(
+    target: &str,
+    row: &[&AxisValue],
+    key: &str,
+    candidate: impl Fn(&mut SeedRng) -> Vec<u8>,
+) -> Option<Vec<u8>> {
+    let profiled = reach_audit::TARGETS
+        .iter()
+        .find(|profiled| profiled.profile.target == target)
+        .expect("a profiled target");
+    (0..JOINT_COVERING_CANDIDATES)
+        .map(|index| candidate(&mut SeedRng::new(key, index)))
+        .find(|data| {
+            let labels = reach_axes(|| (profiled.decode)(data));
+            row.iter()
+                .all(|value| value.holds(|label| labels.contains(label)))
+        })
+}
+
+/// The framed seed of `extensions` with a tape of `rng`, of the shortest
+/// length a framed seed takes.
+fn keyed_framed<T: ConfigTuple>(extensions: T, rng: &mut SeedRng) -> Vec<u8> {
+    let prefix_len = FramedInput::<T>::PREFIX_LEN;
+    let len = MIN_SEED_BYTES.max(prefix_len + MIN_TAPE_LEN);
+    FramedInput {
+        extensions,
+        tape: rng.bytes(len - prefix_len),
+    }
+    .encode()
+}
+
+/// The seed of row `index`, `row`, of the joint profile of `target`: the row's
+/// extensions, a keyed plan slot on the compound target and a keyed tape,
+/// from the first candidate whose decode-mode labels take every value of
+/// the row ([`first_taking`]).
+fn joint_covering_seed(
+    target: &'static str,
+    index: usize,
+    row: Vec<&'static AxisValue>,
+) -> CoveringSeed {
+    let key = format!("{target}/joint-covering/{index}");
+    let data = first_taking(target, &row, &key, |rng| match target {
+        "exp_simplex_cert_mock" => keyed_framed(covering_standard(&row), rng),
+        "exp_simplex_cert_mock_attributable_n7_audit" => keyed_framed(covering_n7(&row), rng),
+        "exp_simplex_cert_mock_chaos" | "exp_simplex_cert_mock_chaos_hosts" => {
+            keyed_framed(covering_chaos(&row), rng)
+        }
+        "exp_simplex_cert_mock_compound" => {
+            let slot = covering_compound_slot(&row, &rng.bytes(PLAN_SLOT_BYTES));
+            let prefix_len = CompoundInput::PREFIX_LEN;
+            let len = MIN_SEED_BYTES.max(prefix_len + MIN_TAPE_LEN);
+            SlottedFramedInput {
+                extensions: covering_standard(&row),
+                plan: CompoundExt::decode_slot(&slot),
+                tape: rng.bytes(len - prefix_len),
+            }
+            .encode()
+        }
+        _ => unreachable!("{target} has no joint covering seed"),
+    })
+    .unwrap_or_else(|| panic!("no candidate of {target} takes {row:?}"));
+    CoveringSeed {
+        target,
+        values: row,
+        data,
+    }
+}
+
+/// The seeds of the 2-wise covering rows ([`reach::JointProfile::covering_rows`])
+/// of the joint profile of every target in [`reach_audit::JOINTS`] but the
+/// BLS12-381 VRF audit target, whose rows [`covering_seeds`] gives. Each seed
+/// is the first keyed candidate whose decoded labels take every value of its
+/// row. With the standard target's rows of [`covering_seeds`], which take its
+/// extra cells, they take every valid cell of each target's profile.
+pub fn joint_covering_seeds() -> Vec<CoveringSeed> {
+    reach_audit::JOINTS
+        .iter()
+        .filter(|joint| !std::ptr::eq(joint.profile, &reach_audit::DYNAMIC_MODES))
+        .flat_map(|joint| {
+            joint_rows(joint.profile)
+                .into_iter()
+                .enumerate()
+                .map(|(index, row)| joint_covering_seed(joint.target, index, row))
+        })
+        .collect()
+}
+
+/// The rows of `profile` for [`joint_covering_seeds`]: its 2-wise covering
+/// rows and, on the compound profile, one row per stacked pair (its extra
+/// cells) on four nodes, the `Wait` handoff and the default knobs. The extra
+/// cells of the standard target's profile lie in rows of [`covering_seeds`].
+fn joint_rows(profile: &'static reach::JointProfile) -> Vec<Vec<&'static AxisValue>> {
+    let mut rows = profile.covering_rows();
+    if std::ptr::eq(profile, &reach_audit::COMPOUND_MODES) {
+        for cell in profile.extra {
+            let mut row: Vec<&'static AxisValue> = cell.values.iter().collect();
+            row.extend([
+                &reach_audit::N4,
+                &reach_audit::HANDOFF_WAIT,
+                &reach_audit::KNOBS_DEFAULT,
+            ]);
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+/// The rows of the connected seeds of the standard batch, in the axis order
+/// of the standard target's profile ([`reach_audit::COMMITTEE_MODES`]): each
+/// valid cell of that profile with a connected network lies in a row of its
+/// class, the last row's aggressive knob the only safety-only value.
+const CONNECTED_ROWS: [[&AxisValue; 7]; 5] = {
+    use reach_audit::{
+        CONNECTED, ELECTOR_CYCLIC, HANDOFF_STAGE_MODE, HANDOFF_VOTE_MODE, HANDOFF_WAIT,
+        KNOBS_AGGRESSIVE, KNOBS_DEFAULT, KNOBS_LIVENESS_SAFE, LOOKAHEAD_ABOVE, LOOKAHEAD_BOUNDARY,
+        LOOKAHEAD_INSIDE, LOOKAHEAD_ZERO, N4, N5, N6, TERM_1, TERM_2, TERM_4,
+    };
+    [
+        [
+            &TERM_1,
+            &LOOKAHEAD_ZERO,
+            &HANDOFF_WAIT,
+            &ELECTOR_CYCLIC,
+            &CONNECTED,
+            &KNOBS_DEFAULT,
+            &N4,
+        ],
+        [
+            &TERM_2,
+            &LOOKAHEAD_INSIDE,
+            &HANDOFF_STAGE_MODE,
+            &ELECTOR_CYCLIC,
+            &CONNECTED,
+            &KNOBS_LIVENESS_SAFE,
+            &N5,
+        ],
+        [
+            &TERM_4,
+            &LOOKAHEAD_BOUNDARY,
+            &HANDOFF_VOTE_MODE,
+            &ELECTOR_CYCLIC,
+            &CONNECTED,
+            &KNOBS_DEFAULT,
+            &N6,
+        ],
+        [
+            &TERM_2,
+            &LOOKAHEAD_ABOVE,
+            &HANDOFF_WAIT,
+            &ELECTOR_CYCLIC,
+            &CONNECTED,
+            &KNOBS_LIVENESS_SAFE,
+            &N4,
+        ],
+        [
+            &TERM_4,
+            &LOOKAHEAD_ZERO,
+            &HANDOFF_STAGE_MODE,
+            &ELECTOR_CYCLIC,
+            &CONNECTED,
+            &KNOBS_AGGRESSIVE,
+            &N5,
+        ],
+    ]
+};
+
+/// Whether seed `i` of the standard batch is a connected seed: every fourth
+/// from the fourth, so no [`quiet`] seed is one, and a batch of 20 seeds
+/// holds one of each row of [`CONNECTED_ROWS`].
+const fn connected(i: usize) -> bool {
+    i % 4 == 3
+}
+
+/// The row of [`CONNECTED_ROWS`] of connected seed `i`: the rows in turn.
+fn connected_row(i: usize) -> &'static [&'static AxisValue; 7] {
+    &CONNECTED_ROWS[(i / 4) % CONNECTED_ROWS.len()]
+}
+
+/// The extensions of seed `i` of the standard target: those of
+/// [`gapped_standard`] with the storage plan three steps ahead
+/// ([`storage_io_ahead`]). A [`gapped`] seed is quiet, so its plan stays off,
+/// and no connected seed replaces it. Every plan of [`storage_io`] that flips a
+/// bit and that a run of the first 28 seeds admits (`standard_storage::admit`)
+/// falls on a seed a connected seed replaces ([`connected`]), and so does every
+/// admitted plan of I/O errors on restart one step ahead. Three steps ahead,
+/// the seeds that no connected seed replaces admit every storage mode in a
+/// batch of 20 or more: in the first 24, I/O errors on seeds 8, 16 and 20, bit
+/// flips on 13 and 21, and I/O errors on restart on 1 and 5.
+fn standard_target(i: usize) -> catalog::Standard {
+    let mut extensions = gapped_standard(i);
+    extensions.10 = storage_io_ahead(i, 3);
+    extensions
+}
+
+/// `count` seeds of the standard target `name`: those of
+/// [`standard_target`], with a connected seed at each index [`connected`]
+/// picks. A connected seed has the extensions of its row
+/// ([`covering_standard`]) with the container count of its index, and the
+/// first keyed tape whose run takes every value of the row
+/// ([`first_taking`]), or the first keyed tape when none of them does. The
+/// search picks the bytes of a connected seed; the fallback makes generation
+/// total.
+fn standard_seeds(name: &str, count: usize) -> Vec<Vec<u8>> {
+    let mut seeds = framed(name, count, standard_target);
+    for (i, seed) in seeds.iter_mut().enumerate() {
+        if connected(i) {
+            let row = connected_row(i);
+            let mut extensions = covering_standard(row);
+            extensions.0.containers = pick(CONTAINERS, i);
+            let key = format!("{name}/connected/{i}");
+            *seed = first_taking(name, row, &key, |rng| keyed_framed(extensions, rng))
+                .unwrap_or_else(|| keyed_framed(extensions, &mut SeedRng::new(&key, 0)));
+        }
+    }
+    seeds
+}
+
+/// `count` seeds of the target `name` that no search picks: the standard
+/// target's seeds before its connected seeds replace every fourth
+/// ([`standard_seeds`]), and the seeds of every other target. A test that
+/// checks the reach of a batch takes these, so its outcome depends on no
+/// search.
+#[cfg(test)]
+pub(crate) fn unsearched_seeds(name: &str, count: usize) -> Vec<Vec<u8>> {
+    match name {
+        "exp_simplex_cert_mock" => framed(name, count, standard_target),
+        _ => (TARGETS
+            .iter()
+            .find(|target| target.name == name)
+            .expect("a seed target")
+            .generate)(count),
+    }
 }
 
 /// The most tapes [`covering_seed`] draws for one row.
@@ -2533,7 +2994,10 @@ mod tests {
         },
         utils::Partition,
     };
-    use std::{collections::BTreeMap, path::PathBuf};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        path::PathBuf,
+    };
 
     fn target(name: &str) -> &'static SeedTarget {
         TARGETS
@@ -2594,8 +3058,9 @@ mod tests {
     }
 
     /// Every batch of every upload size, and the largest batch, decodes to
-    /// distinct parameters and raw bytes, lies in the size bounds and reaches
-    /// every required axis.
+    /// distinct parameters and raw bytes and lies in the size bounds, and its
+    /// seeds that no search picks ([`unsearched_seeds`]) reach every required
+    /// axis.
     #[test]
     fn seed_gen_batches_pass_the_decode_checks() {
         for count in BATCH_COUNTS.chain([MAX_COUNT]) {
@@ -2603,11 +3068,21 @@ mod tests {
                 let name = format!("{} at {count}", target.name);
                 let seeds = (target.generate)(count);
                 assert_eq!(seeds.len(), count, "{name}");
-                let report = check_batch(target, &seeds, Verify::Decode);
+                let unchecked_axes = SeedTarget {
+                    required_axes: &[],
+                    ..*target
+                };
+                let report = check_batch(&unchecked_axes, &seeds, Verify::Decode);
                 assert!(report.passed(), "{name}: {:?}", report.failures);
                 assert_eq!(report.unique_params, count, "{name}");
                 assert_eq!(report.unique_raw_bytes, count, "{name}");
-                assert!(report.missing_axes.is_empty(), "{name}");
+                let reach = check_batch(
+                    target,
+                    &unsearched_seeds(target.name, count),
+                    Verify::Decode,
+                );
+                assert!(reach.passed(), "{name}: {:?}", reach.failures);
+                assert!(reach.missing_axes.is_empty(), "{name}");
                 for seed in &seeds {
                     assert!(
                         (MIN_SEED_BYTES..=MAX_SEED_BYTES).contains(&seed.len()),
@@ -2631,13 +3106,14 @@ mod tests {
         }
     }
 
-    /// The batch of every profiled target passes its reach audit decode gate,
-    /// without a short input.
+    /// The batch of every profiled target, without the seeds a search picks
+    /// ([`unsearched_seeds`]), passes its reach audit decode gate, without a
+    /// short input.
     #[test]
     fn seed_gen_batches_pass_the_reach_audit_decode_gates() {
         for profiled in &reach_audit::TARGETS {
             let name = profiled.profile.target;
-            let seeds = (target(name).generate)(DEFAULT_COUNT);
+            let seeds = unsearched_seeds(name, DEFAULT_COUNT);
             assert_eq!(
                 target(name).prefix_len,
                 profiled.profile.prefix_len,
@@ -2701,6 +3177,24 @@ mod tests {
         }
     }
 
+    /// The connected seeds replace only every fourth seed of the standard
+    /// batch from the fourth: each other seed is the seed no search picks
+    /// ([`unsearched_seeds`]).
+    #[test]
+    fn the_connected_seeds_replace_only_their_indices() {
+        let name = "exp_simplex_cert_mock";
+        for count in BATCH_COUNTS.chain([DEFAULT_COUNT, MAX_COUNT]) {
+            let seeds = (target(name).generate)(count);
+            let unsearched = unsearched_seeds(name, count);
+            assert_eq!(seeds.len(), unsearched.len(), "{count}");
+            for (i, (seed, unsearched)) in seeds.iter().zip(&unsearched).enumerate() {
+                if !connected(i) {
+                    assert_eq!(seed, unsearched, "seed {i} of {count}");
+                }
+            }
+        }
+    }
+
     /// The first seed of fast targets runs through the target's entry.
     #[test]
     fn seed_gen_first_seeds_execute() {
@@ -2740,8 +3234,8 @@ mod tests {
 
     /// Every row of the covering array is valid, and every valid cell of the
     /// Simplex mode space, pair or extra, lies in some row of its class; so
-    /// does every valid cell of each target's profile, in a row of that
-    /// target.
+    /// does every valid cell of the cyclic and the dynamic profile, in a row
+    /// of its target.
     #[test]
     fn the_covering_rows_cover_every_valid_cell() {
         let profile = &reach_audit::SIMPLEX_MODES;
@@ -2764,15 +3258,20 @@ mod tests {
             );
         }
         let seeds = covering_seeds();
-        for joint in &reach_audit::JOINTS {
-            for cell in valid_cells(joint.profile) {
+        let profiles = [
+            ("exp_simplex_cert_mock", &reach_audit::CYCLIC_MODES),
+            (
+                "exp_simplex_bls12381_vrf_audit",
+                &reach_audit::DYNAMIC_MODES,
+            ),
+        ];
+        for (target, profile) in profiles {
+            for cell in valid_cells(profile) {
                 assert!(
                     seeds
                         .iter()
-                        .any(|seed| seed.target == joint.target
-                            && row_witnesses(&seed.values, &cell)),
-                    "no row of {} witnesses {cell:?}",
-                    joint.target
+                        .any(|seed| seed.target == target && row_witnesses(&seed.values, &cell)),
+                    "no row of {target} witnesses {cell:?}"
                 );
             }
         }
@@ -3091,5 +3590,211 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Every row of each joint profile but the dynamic one ([`joint_rows`])
+    /// is valid in its profile, and every valid cell of the profile, pair or
+    /// extra, lies in a row of its class: on the standard target, a row of
+    /// its profile or of the covering array, which takes its extra cells.
+    #[test]
+    fn the_joint_rows_cover_every_valid_cell_of_their_profiles() {
+        for joint in &reach_audit::JOINTS {
+            let profile = joint.profile;
+            if std::ptr::eq(profile, &reach_audit::DYNAMIC_MODES) {
+                continue;
+            }
+            assert_eq!(profile.validate(), Ok(()), "{}", profile.name);
+            let mut rows = joint_rows(profile);
+            for row in &rows {
+                for (index, first) in row.iter().enumerate() {
+                    for second in &row[index + 1..] {
+                        assert!(
+                            profile.exclusion(first.name, second.name).is_none(),
+                            "{}: {row:?}",
+                            profile.name
+                        );
+                    }
+                }
+            }
+            if std::ptr::eq(profile, &reach_audit::COMMITTEE_MODES) {
+                rows.extend(covering_rows());
+            }
+            for cell in valid_cells(profile) {
+                assert!(
+                    rows.iter().any(|row| row_witnesses(row, &cell)),
+                    "no row of {} witnesses {cell:?}",
+                    profile.name
+                );
+            }
+        }
+    }
+
+    /// Each connected row takes one value of each axis of the standard
+    /// target's profile, in axis order, with no excluded pair, and every
+    /// valid cell of the profile with a connected network lies in a connected
+    /// row of its class. The connected seeds of a batch of 20 take each row
+    /// once, and no quiet seed is a connected one.
+    #[test]
+    fn the_connected_rows_cover_every_connected_cell() {
+        let profile = &reach_audit::COMMITTEE_MODES;
+        for row in &CONNECTED_ROWS {
+            assert_eq!(row.len(), profile.axes.len());
+            for (axis, value) in profile.axes.iter().zip(row) {
+                assert!(
+                    axis.values.iter().any(|known| known.name == value.name),
+                    "{} on {}",
+                    value.name,
+                    axis.name
+                );
+            }
+            for (index, first) in row.iter().enumerate() {
+                for second in &row[index + 1..] {
+                    assert!(
+                        profile.exclusion(first.name, second.name).is_none(),
+                        "{row:?}"
+                    );
+                }
+            }
+        }
+        for cell in valid_cells(profile)
+            .into_iter()
+            .filter(|(names, _)| names.contains(&reach_audit::CONNECTED.name))
+        {
+            assert!(
+                CONNECTED_ROWS.iter().any(|row| row_witnesses(row, &cell)),
+                "no connected row witnesses {cell:?}"
+            );
+        }
+        let taken: BTreeSet<usize> = (0..20)
+            .filter(|&i| connected(i))
+            .map(|i| {
+                let names =
+                    |row: &[&AxisValue]| row.iter().map(|value| value.name).collect::<Vec<_>>();
+                CONNECTED_ROWS
+                    .iter()
+                    .position(|row| names(row) == names(connected_row(i)))
+                    .expect("a connected row")
+            })
+            .collect();
+        assert_eq!(taken.len(), CONNECTED_ROWS.len());
+        assert!((0..MAX_COUNT).all(|i| !(connected(i) && quiet(i))));
+    }
+
+    /// The reach counts of a run that takes every value of `row` and passed
+    /// its checks: each value's `all` labels and first `any` label, the
+    /// end-of-run safety label and the verdict of the row's class.
+    fn passed_row(row: &[&AxisValue]) -> BTreeMap<&'static str, u64> {
+        let mut labels: BTreeMap<&'static str, u64> = row
+            .iter()
+            .flat_map(|value| value.all.iter().chain(value.any.first()))
+            .map(|label| (*label, 1))
+            .collect();
+        for value in row {
+            assert!(
+                value.holds(|label| labels.contains_key(label)),
+                "{} of {row:?}",
+                value.name
+            );
+        }
+        let verdict = if row.iter().any(|value| value.safety_only) {
+            reach::labels::oracle::LIVENESS_SAFETY_ONLY
+        } else {
+            reach::labels::oracle::LIVENESS_CHECKED
+        };
+        labels.insert(reach::labels::oracle::SAFETY_MEASURED, 1);
+        labels.insert(verdict, 1);
+        labels
+    }
+
+    /// The cells of `profile` that `runs`, each a run's reach counts, leave
+    /// without a witness, with their gaps.
+    fn missing_cells(
+        profile: &'static JointProfile,
+        runs: impl IntoIterator<Item = BTreeMap<&'static str, u64>>,
+    ) -> BTreeMap<Vec<&'static str>, reach::Gap> {
+        let mut report = CampaignReport::with_joint(profile.name, profile);
+        for run in runs {
+            report.record_run(0, None, &run, &BTreeMap::new());
+        }
+        report
+            .missing_pairs()
+            .expect("a joint report")
+            .into_iter()
+            .map(|cell| (cell.values, cell.gap))
+            .collect()
+    }
+
+    /// Audit-gate unit test on constructed reach counts: one run per row of
+    /// the seven-node profile ([`joint_rows`]), each taken as passing its
+    /// checks ([`passed_row`]), witnesses every valid cell. Without the runs
+    /// that take seven nodes, the gate names every seven-node cell as not
+    /// reached. With the runs that take seven nodes and a persistent cut
+    /// taken as failed, so with no oracle label, it names the cells only they
+    /// witness as decoded only, the seven-node persistent-cut cell among
+    /// them, and without those runs as not reached. No run executes.
+    #[test]
+    fn the_joint_gate_names_the_cells_a_corpus_leaves_unwitnessed() {
+        let profile = &reach_audit::N7_MODES;
+        let runs: Vec<_> = joint_rows(profile)
+            .iter()
+            .map(|row| passed_row(row))
+            .collect();
+        assert_eq!(missing_cells(profile, runs.clone()), BTreeMap::new());
+        let holds = |value: &AxisValue, labels: &BTreeMap<&str, u64>| {
+            value.holds(|label| labels.contains_key(label))
+        };
+
+        let removed = missing_cells(
+            profile,
+            runs.iter()
+                .filter(|labels| !holds(&reach_audit::N7, labels))
+                .cloned(),
+        );
+        let seven: Vec<_> = valid_cells(profile)
+            .into_iter()
+            .map(|(names, _)| names)
+            .filter(|names| names.contains(&reach_audit::N7.name))
+            .collect();
+        assert!(!seven.is_empty());
+        for cell in &seven {
+            assert_eq!(removed.get(cell), Some(&reach::Gap::NotReached), "{cell:?}");
+        }
+
+        let planted = |labels: &BTreeMap<&str, u64>| {
+            holds(&reach_audit::N7, labels) && holds(&reach_audit::PERSISTENT_CUT, labels)
+        };
+        let failed: Vec<_> = runs
+            .iter()
+            .map(|labels| {
+                let mut labels = labels.clone();
+                if planted(&labels) {
+                    labels.retain(|label, _| !reach::labels::oracle::ALL.contains(label));
+                }
+                labels
+            })
+            .collect();
+        let caught = missing_cells(profile, failed);
+        let cell = vec![reach_audit::N7.name, reach_audit::PERSISTENT_CUT.name];
+        assert_eq!(
+            caught.get(&cell),
+            Some(&reach::Gap::DecodedOnly),
+            "{caught:?}"
+        );
+        assert!(
+            caught.values().all(|gap| *gap == reach::Gap::DecodedOnly),
+            "{caught:?}"
+        );
+        let kept = missing_cells(
+            profile,
+            runs.iter().filter(|labels| !planted(labels)).cloned(),
+        );
+        assert_eq!(
+            kept.keys().collect::<Vec<_>>(),
+            caught.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            kept.values().all(|gap| *gap == reach::Gap::NotReached),
+            "{kept:?}"
+        );
     }
 }

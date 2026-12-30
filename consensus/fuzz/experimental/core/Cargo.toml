@@ -47,7 +47,9 @@ futures.workspace = true
 rand.workspace = true
 rand_core.workspace = true
 rand_distr.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 commonware-cryptography-crc = { workspace = true, features = ["std"] }
+tempfile.workspace = true

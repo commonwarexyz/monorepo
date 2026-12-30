@@ -48,8 +48,8 @@
 //! over one restart event, and its faults hit every partition of the victim
 //! ([`stack::epoch_partitions`]), the voter journal of each epoch's engine
 //! among them. The orchestrator ends with its epoch's engine, and the node
-//! with its orchestrator or any of its storage-owning actors, so a stop on a
-//! storage failure ends the node. A victim on a flipped blob, left down, or
+//! with its orchestrator or any of its other actors (`stack::spawn_engine`),
+//! so a stop on a storage failure ends the node. A victim on a flipped blob, left down, or
 //! with a failure that had not reached its code at GST is held to neither
 //! I16 nor I18.
 
@@ -64,6 +64,7 @@ use super::{
     liveness::{self, HealMode, HealNetwork, Phase, TargetPolicy, WaitResult},
     marshal::{Marshal, Standard},
     net_faults::{self, NetFaults, NetFaultsReport},
+    reach,
     run_digest::RecordedRunner as _,
     runner::{self, CorrectEngine, NodeConfig, Reportable, RestartEvent, RunReport},
     stack::{self, PipelineConfig, SimplexConfig, start_simplex},
@@ -921,6 +922,87 @@ struct Measured {
     certificates: usize,
 }
 
+/// The heal mode of a run of `input` whose restart schedule takes down the
+/// identities `restarted`, under the cluster settings `settings` and the
+/// network plans armed on this thread.
+fn heal_mode(
+    input: &StatefulMultiEpochFuzzInput,
+    restarted: &BTreeSet<usize>,
+    settings: &ClusterSettings,
+) -> HealMode {
+    liveness::apply_settings(
+        liveness::classify_prune_mode(
+            net_faults::persistent_degraded(),
+            net_faults::any_armed(),
+            input.prune.is_some(),
+            restarted.len(),
+        ),
+        settings,
+    )
+}
+
+/// Records what a run of `input` decides before its runtime starts: its
+/// pipeline `pipeline`, its restart schedule `events`, which takes down the
+/// identities `restarted`, its storage fault plan `storage` and its heal mode
+/// `mode`, under the network plans armed on this thread.
+fn record_modes(
+    input: &StatefulMultiEpochFuzzInput,
+    pipeline: PipelineConfig,
+    events: &[RestartEvent],
+    restarted: &BTreeSet<usize>,
+    storage: StorageIoPlan,
+    mode: HealMode,
+) {
+    reach::Plan {
+        driver: reach::labels::glue::DRIVER_MULTI_EPOCH,
+        backend: reach::backend::<Any>(),
+        pipeline,
+        term_length: input.term_length,
+        prune: reach::Prune::of(
+            input.prune.is_some(),
+            net_faults::any_armed(),
+            restarted.len(),
+        ),
+        restarts: events.len(),
+        torn: false,
+        storage,
+        mode,
+    }
+    .record();
+}
+
+/// Records what [`run_stateful_multi_epoch`] decides for `input` before its
+/// runtime starts, under its plans and the storage fault plan its tape draws,
+/// as [`execute`] records it: after the plan's victim takes over its event.
+/// Nothing starts.
+pub(super) fn record_planned(input: StatefulMultiEpochClogFuzzInput) {
+    record_planned_with_plan(input, None);
+}
+
+/// [`record_planned`] under the storage fault plan `plan`, or under the plan
+/// its tape draws when `plan` is `None`, as [`run_planned`] runs it.
+fn record_planned_with_plan(input: StatefulMultiEpochClogFuzzInput, plan: Option<StorageIoPlan>) {
+    let _ = with_network_faults(input).armed(|input| {
+        let mut events = runner::tape_schedule(&input.raw_bytes, input.restarts);
+        let (faults, _scope) = StorageFaults::arm(
+            plan.unwrap_or_else(|| StorageIoPlan::draw(&input.raw_bytes)),
+            &input.raw_bytes,
+            &mut events,
+            |prefix| stack::epoch_partitions::<Any>(prefix, MAX_EPOCHS),
+        );
+        let restarted = liveness::prune_vulnerable(&events);
+        let mode = heal_mode(&input, &restarted, &ClusterSettings::draw(&input.raw_bytes));
+        record_modes(
+            &input,
+            input.pipeline(),
+            &events,
+            &restarted,
+            faults.plan(),
+            mode,
+        );
+    });
+}
+
 /// Runs one case over the cluster of four correct nodes under the storage
 /// fault plan `plan`, whose victim takes over one restart event before the
 /// run's mode is decided, and returns its report and what it measured of the
@@ -934,15 +1016,8 @@ fn execute(input: StatefulMultiEpochFuzzInput, plan: StorageIoPlan) -> (RunRepor
     let planned = !faults.plan().is_mild();
     let restarted = liveness::prune_vulnerable(&events);
     let settings = ClusterSettings::draw(&input.raw_bytes);
-    let mode = liveness::apply_settings(
-        liveness::classify_prune_mode(
-            net_faults::persistent_degraded(),
-            net_faults::any_armed(),
-            input.prune.is_some(),
-            restarted.len(),
-        ),
-        &settings,
-    );
+    let mode = heal_mode(&input, &restarted, &settings);
+    record_modes(&input, pipeline, &events, &restarted, faults.plan(), mode);
     // The longest post-GST window any run of this input waits: under
     // Progress, the one for the last height with a scheme.
     let window = liveness::phase_window(
@@ -1177,6 +1252,7 @@ async fn run(
     faults.check_end(&context, &mut correct).await;
     invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
     faults.check_settled(&mut correct);
+    runner::check_engines_running(&mut correct, Some(&faults));
     net_faults::check_ingress(|| context.encode(), &watched, Sample::Required);
     trace_oracle::check(&trace);
     let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);
@@ -1783,6 +1859,32 @@ mod tests {
         );
     }
 
+    /// A planted control of the liveness check on the epoch orchestrator's
+    /// node: node 1's block dissemination engine, and then in a second run its
+    /// probe, ends once node 1 applied its first height, so node 1's engine
+    /// ends with it, and the run, which restarts no node, fails at its end.
+    /// The same run passes unplanted.
+    #[test]
+    fn actor_liveness_fails_an_ended_actor_beside_the_orchestrator() {
+        use crate::stateful::stack::plant::{Actor, Ended, end};
+        let control = || run_stateful_multi_epoch(connected(input(2, 1, 1, 0, None, 9)));
+        let _ = control();
+        for actor in [Actor::Dissemination, Actor::Probe] {
+            let message = {
+                let _planted = end(Ended {
+                    engine: 1,
+                    actor,
+                    start: 0,
+                });
+                runner::failure(control)
+            };
+            assert!(
+                message.starts_with(runner::ACTOR_LIVENESS),
+                "{actor:?}: {message}"
+            );
+        }
+    }
+
     /// Control of I18: a node record that drops the entry into epoch 1 fails
     /// the checked run.
     #[test]
@@ -1996,6 +2098,48 @@ mod tests {
                 epoch_journal_run(plan, None),
                 "{plan}"
             );
+        }
+    }
+
+    /// The decoder records what a pruned run of two restarts records, oracle
+    /// labels aside, with no plan and under a plan of each mode that acts.
+    /// Each plan's victim takes over the event that changes the identities
+    /// the schedule takes down from one to two or from two to one: a pruned
+    /// run checks progress with one and safety only with two, so the takeover
+    /// decides the pruning and heal labels.
+    #[test]
+    fn the_decoder_records_what_a_run_records_under_each_storage_plan() {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
+        let inner = input(2, 2, 1, 2, Some(AGGRESSIVE_PRUNE), 3);
+        let events = runner::tape_schedule(&inner.raw_bytes, inner.restarts);
+        let (first, second) = (events[0].victim, events[1].victim);
+        // Distinct victims become one, and one victim becomes two.
+        let (victim, step) = if first == second {
+            ((first + 1) % NUM_IDENTITIES as usize, 0)
+        } else {
+            (first, 1)
+        };
+        let takeover = |plan: StorageIoPlan| StorageIoPlan {
+            victim_select: u8::try_from(victim).expect("an identity fits in a byte"),
+            trigger_step: step,
+            ..plan
+        };
+        let plans = [StorageIoPlan::OFF]
+            .into_iter()
+            .chain(epoch_journal_plans().map(takeover));
+        for plan in plans {
+            let planned = connected(inner.clone());
+            let decoded =
+                reach::plan_labels(|| record_planned_with_plan(planned.clone(), Some(plan)));
+            let executed = reach::plan_labels(|| {
+                run_planned(planned, Some(plan));
+            });
+            assert_eq!(
+                decoded.contains_key(reach::labels::fault::STORAGE_IO_ACTIVE),
+                !plan.is_mild(),
+                "{plan}"
+            );
+            assert_eq!(decoded, executed, "{plan}");
         }
     }
 

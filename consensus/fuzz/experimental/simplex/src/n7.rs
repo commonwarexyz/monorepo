@@ -28,9 +28,9 @@ pub const N7_MAX_REQUIRED_CONTAINERS: u64 = 16;
 /// draws at most [`N7_MAX_REQUIRED_CONTAINERS`] containers, `N7F2C5` (two
 /// Byzantine participants, five correct) for 10 of 16 configuration values,
 /// `N5F1C4`, `N6F1C5`, `N7F1C6`, the `N7F0C7` quiet pair, plain `N7F0C7` and
-/// `N7F5C2` (an adversarial majority: the audited runner checks only its state
-/// bounds) for one each, and static partitions of the run's nodes with at least
-/// two blocks.
+/// `N7F5C2` (an adversarial majority: the audited runner checks its state bounds
+/// and the local rules of its honest engines) for one each, and static
+/// partitions of the run's nodes with at least two blocks.
 pub type N7AuditInput = FramedInput<catalog::N7Audit>;
 
 /// Fuzz the audited Standard harness on seven nodes, or five or six:
@@ -118,7 +118,10 @@ mod tests {
     use super::*;
     use crate::{
         FuzzInput, SimplexCertificateMockAttributable, invariants, run_audited_standard_once_with,
-        tests::{AUDIT_REJECTED, PLANT_HONEST_BLOCK, UNREACHABLE, failure, with_lead_in},
+        tests::{
+            AUDIT_REJECTED, PLANT_CORRUPT_CERTIFICATE, PLANT_HONEST_BLOCK,
+            PLANT_HONEST_EQUIVOCATION, UNREACHABLE, catch_panic, failure, with_lead_in,
+        },
     };
     use commonware_consensus::{
         Handoff,
@@ -126,8 +129,8 @@ mod tests {
     };
     use commonware_consensus_fuzz_core::{
         BlockFilterChoice, CertifyChoice, Configuration, DEFAULT_MAILBOX_SIZE,
-        MIN_REQUIRED_CONTAINERS, N4F0C4, N4F1C3, N5F1C4, N6F1C5, N7F0C7, N7F1C6, N7F2C5, N7F5C2,
-        ReporterWiring,
+        MIN_REQUIRED_CONTAINERS, N4F0C4, N4F1C3, N4F3C1, N5F1C4, N6F1C5, N7F0C7, N7F1C6, N7F2C5,
+        N7F5C2, ReporterWiring,
         fault_profile::{FaultProfilePlan, Profile},
         utils::{Partition, SetPartition},
     };
@@ -378,6 +381,54 @@ mod tests {
             audit(input(N7F2C5, Partition::Connected, 2))
         });
         assert!(message.starts_with(invariants::HONEST_BLOCK), "{message}");
+    }
+
+    /// Audited runs whose Byzantine participants can form a quorum alone,
+    /// `N7F5C2` and `N4F3C1`, connected and under a cut, pass the local checks
+    /// of their honest engines.
+    #[test]
+    fn invalid_committee_runs_pass_their_local_checks() {
+        let n7_cut = Partition::Static(SetPartition::from_blocks(&[0, 0, 0, 0, 1, 1, 1]));
+        let n4_cut = Partition::Static(SetPartition::from_blocks(&[0, 0, 1, 1]));
+        for input in [
+            input(N7F5C2, n7_cut, 2),
+            input(N4F3C1, Partition::Connected, 2),
+            input(N4F3C1, n4_cut, 2),
+        ] {
+            with_lead_in(0, || audit(input));
+        }
+    }
+
+    /// An honest participant's two notarize votes for one view fail a
+    /// seven-node run with five Byzantine participants.
+    #[test]
+    fn an_honest_equivocation_fails_an_invalid_committee_run() {
+        let message = failure(&PLANT_HONEST_EQUIVOCATION, || {
+            audit(input(N7F5C2, Partition::Connected, 2))
+        });
+        assert!(message.starts_with(invariants::HONEST_LOCAL), "{message}");
+    }
+
+    /// A notarization an honest engine reports whose certificate does not
+    /// verify fails a seven-node run with five Byzantine participants.
+    #[test]
+    fn a_corrupt_certificate_fails_an_invalid_committee_run() {
+        let message = failure(&PLANT_CORRUPT_CERTIFICATE, || {
+            audit(input(N7F5C2, Partition::Connected, 2))
+        });
+        assert!(message.starts_with(invariants::HONEST_LOCAL), "{message}");
+    }
+
+    /// An honest engine that returns before the run ends fails a seven-node
+    /// run with five Byzantine participants.
+    #[test]
+    fn an_engine_return_fails_an_invalid_committee_run() {
+        let _plant = invariants::plant(invariants::Plant::EngineReturned, 0);
+        let message = catch_panic(|| audit(input(N7F5C2, Partition::Connected, 2)));
+        assert!(
+            message.starts_with(invariants::ENGINE_RETURNED),
+            "{message}"
+        );
     }
 
     /// An unreachable progress target fails a connected seven-node run within

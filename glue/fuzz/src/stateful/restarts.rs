@@ -48,6 +48,7 @@ use super::{
     knobs::ClusterSettings,
     liveness::{self, HealMode, HealNetwork, Phase, TargetPolicy, WaitResult},
     marshal::Standard,
+    reach,
     run_digest::RecordedRunner as _,
     runner::{self, CorrectEngine, NodeConfig, RestartEvent, RunReport},
     stack::{self, PipelineConfig},
@@ -156,6 +157,15 @@ fn execute_planned<B: Backend>(
     let restarted = liveness::prune_vulnerable(&events);
     let settings = ClusterSettings::draw(&input.raw_bytes);
     let mode = heal_mode(&input, &restarted, &settings);
+    record_modes(
+        reach::backend::<B>(),
+        &input,
+        pipeline,
+        &events,
+        &restarted,
+        faults.plan(),
+        mode,
+    );
     let window = liveness::phase_window(
         mode,
         settings.window_scale(),
@@ -213,6 +223,22 @@ fn execute_planned<B: Backend>(
     })
 }
 
+/// Whether the network plans armed on this thread persist past GST, and
+/// whether any is armed.
+#[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+fn network_plans() -> (bool, bool) {
+    (
+        super::net_faults::persistent_degraded(),
+        super::net_faults::any_armed(),
+    )
+}
+
+/// No network plan is armed without the clogged target.
+#[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
+const fn network_plans() -> (bool, bool) {
+    (false, false)
+}
+
 /// The heal mode of a run of `input` whose restart schedule takes down the
 /// identities `restarted`, under the cluster settings `settings` and the
 /// network plans armed on this thread.
@@ -221,13 +247,7 @@ fn heal_mode(
     restarted: &BTreeSet<usize>,
     settings: &ClusterSettings,
 ) -> HealMode {
-    #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
-    let (net_persistent, net_any) = (
-        super::net_faults::persistent_degraded(),
-        super::net_faults::any_armed(),
-    );
-    #[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
-    let (net_persistent, net_any) = (false, false);
+    let (net_persistent, net_any) = network_plans();
     liveness::apply_settings(
         liveness::classify_prune_mode(
             net_persistent,
@@ -237,6 +257,59 @@ fn heal_mode(
         ),
         settings,
     )
+}
+
+/// Records what a run of `input` over the backend labelled `backend` decides
+/// before its runtime starts: its pipeline `pipeline`, its restart schedule
+/// `events`, which takes down the identities `restarted`, its storage fault
+/// plan `storage` and its heal mode `mode`, under the network plans armed on
+/// this thread.
+fn record_modes(
+    backend: &'static str,
+    input: &StatefulRestartsFuzzInput,
+    pipeline: PipelineConfig,
+    events: &[RestartEvent],
+    restarted: &BTreeSet<usize>,
+    storage: StorageIoPlan,
+    mode: HealMode,
+) {
+    reach::Plan {
+        driver: reach::labels::glue::DRIVER_RESTARTS,
+        backend,
+        pipeline,
+        term_length: input.term_length,
+        prune: reach::Prune::of(input.prune.is_some(), network_plans().1, restarted.len()),
+        restarts: events.len(),
+        torn: false,
+        storage,
+        mode,
+    }
+    .record();
+}
+
+/// Records what a run of `input` under the storage fault plan `plan` over the
+/// backend labelled `backend` decides before its runtime starts, as
+/// [`execute_planned`] records it, under the network plans armed on this
+/// thread. Nothing starts.
+pub(super) fn record_planned(
+    backend: &'static str,
+    input: &StatefulRestartsFuzzInput,
+    plan: StorageIoPlan,
+) {
+    let mut events = schedule(input);
+    let (faults, _scope) = StorageFaults::arm(plan, &input.raw_bytes, &mut events, |_| Vec::new());
+    let restarted = liveness::prune_vulnerable(&events);
+    let settings = ClusterSettings::draw(&input.raw_bytes);
+    let mode = heal_mode(input, &restarted, &settings);
+    record_modes(
+        backend,
+        input,
+        input.pipeline(),
+        &events,
+        &restarted,
+        faults.plan(),
+        mode,
+    );
 }
 
 /// The heal mode a run of `input` under its tape's storage fault plan
@@ -447,6 +520,7 @@ async fn run<B: Backend>(
     storage_io::seams::release_after_end(&context).await;
     invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
     faults.check_settled(&mut correct);
+    runner::check_engines_running(&mut correct, Some(&faults));
     #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
     super::net_faults::check_ingress(
         || {
@@ -633,6 +707,63 @@ mod tests {
             runner::failure(|| run_stateful_restarts(control()))
         };
         assert!(message.starts_with("I20 violated"), "{message}");
+    }
+
+    /// Runs `control` once as it is, then with `ended` planted, which must
+    /// fail the run with [`runner::ACTOR_LIVENESS`].
+    fn assert_ended_actor_fails(ended: stack::plant::Ended, control: impl Fn() -> RunReport) {
+        let _ = control();
+        let message = {
+            let _planted = stack::plant::end(ended);
+            runner::failure(control)
+        };
+        assert!(message.starts_with(runner::ACTOR_LIVENESS), "{message}");
+    }
+
+    /// A planted control of the liveness check at a planned crash: node 1's
+    /// block dissemination engine ends once node 1 applied its first height,
+    /// so node 1's engine ends with it before the run's one restart, of node
+    /// 1, which comes when the wait for node 1's progress ends.
+    #[test]
+    fn actor_liveness_fails_an_ended_dissemination_engine_at_the_next_crash() {
+        use stack::plant::{Actor, Ended};
+        assert_ended_actor_fails(
+            Ended {
+                engine: 1,
+                actor: Actor::Dissemination,
+                start: 0,
+            },
+            || {
+                let input = input(2, 1, 1, 0);
+                let pipeline = input.pipeline();
+                let events = vec![RestartEvent {
+                    delay: Duration::from_millis(250),
+                    victim: 1,
+                    downtime: Duration::ZERO,
+                }];
+                execute_with_schedule::<Any>(TARGET, input, pipeline, events)
+            },
+        );
+    }
+
+    /// A planted control of the liveness check at the end of a run: node 2's
+    /// probe ends once node 2 applied its first height, so node 2's engine
+    /// ends with it, and no restart crashes it before the run ends.
+    #[test]
+    fn actor_liveness_fails_an_ended_probe_at_the_end_of_the_run() {
+        use stack::plant::{Actor, Ended};
+        assert_ended_actor_fails(
+            Ended {
+                engine: 2,
+                actor: Actor::Probe,
+                start: 0,
+            },
+            || {
+                let input = input(2, 1, 0, 0);
+                let pipeline = input.pipeline();
+                execute_with_schedule::<Any>(TARGET, input, pipeline, Vec::new())
+            },
+        );
     }
 
     /// I6: a replayed input fails, or passes, identically.

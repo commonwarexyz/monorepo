@@ -41,6 +41,9 @@ enum ExactVoteScope {
 
 type ExactVotes = BTreeMap<(ExactVoteScope, Round, Vec<u8>), BTreeSet<Proposal<Sha256Digest>>>;
 
+/// The exact proposals of one vote kind by round, honest signer and scope.
+type HonestProposals = BTreeMap<(Round, usize, ExactVoteScope), BTreeSet<Proposal<Sha256Digest>>>;
+
 /// Safety-observation forms accepted by [`check`].
 ///
 /// Extracted replica states and consensus mock Reporter slices run the basic
@@ -1384,6 +1387,181 @@ pub fn check_no_honest_accusations<E, S, L>(
     }
 }
 
+/// The start of the failure messages of [`check_honest_local`].
+pub const HONEST_LOCAL: &str = "HONEST-LOCAL violated";
+
+/// Invariant: honest_local_rules
+/// The rules every honest engine keeps on its own, whatever the other
+/// participants do: the safety checks of a committee whose Byzantine
+/// participants can form a quorum without an honest one
+/// ([`Configuration::is_valid`] is false), where conflicting certificates can
+/// exist and no cross-node agreement or progress holds. Over the honest
+/// `recorders`, with every participant outside `byzantine` honest:
+///
+/// 1. No honest engine reported a certificate (notarization, certification,
+///    nullification or finalization) that does not verify under the run's
+///    scheme: its audit log, which verifies every activity it records, holds
+///    none, and its reporter counted none ([`check_no_invalid_certificates`]).
+/// 2. No honest signer equivocates, in the votes any honest audit log holds as
+///    valid and, for an attributable scheme, in the signers of the
+///    certificates it holds: two notarized or two finalized proposals in one
+///    round, where a proposal is its round, parent and payload, or a nullify
+///    and a finalize in one round. A notarize and a nullify in one round is
+///    legal (a timeout after the notarize). A signer's evidence in every other
+///    honest log and in its own log's last recorded incarnation is judged
+///    together; its own evidence of an incarnation a later one replaced is
+///    judged in that incarnation alone, as in `check_exact_proposals`.
+/// 3. No fault report names an honest signer ([`check_no_honest_accusations`]).
+///
+/// Source: an honest engine verifies every certificate before it reports one,
+/// or builds it from verified votes, and never votes both nullify and finalize
+/// in one view (`consensus/src/simplex/actors/voter/round.rs`, `Decision`);
+/// the batcher reports a fault only for a vote whose signer is the
+/// authenticated sender. None of this depends on how many participants are
+/// Byzantine.
+pub fn check_honest_local<E, S, L>(
+    byzantine: &HashSet<usize>,
+    recorders: &[RecordingReporter<E, S, L, Sha256Digest>],
+) where
+    E: CryptoRng + Send + Sync + 'static,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
+    for recorder in recorders {
+        let me = usize::from(recorder.me().expect("an honest engine signs"));
+        for recorded in recorder.audit().events() {
+            let Event::Activity {
+                valid: false,
+                activity,
+            } = recorded.event
+            else {
+                continue;
+            };
+            let (kind, view) = match &activity {
+                Activity::Notarization(certificate) => {
+                    ("notarization", certificate.proposal.round.view())
+                }
+                Activity::Certification(certificate) => {
+                    ("certification", certificate.proposal.round.view())
+                }
+                Activity::Nullification(certificate) => ("nullification", certificate.round.view()),
+                Activity::Finalization(certificate) => {
+                    ("finalization", certificate.proposal.round.view())
+                }
+                _ => continue,
+            };
+            panic!(
+                "{HONEST_LOCAL}: honest participant {me} reported a {kind} at view {view} that does not verify"
+            );
+        }
+    }
+    check_no_invalid_certificates(recorders);
+
+    // The exact proposals each honest signer notarized and finalized, and the
+    // rounds it nullified, from the valid activities of every honest audit
+    // log. The voter publishes a vote only after its journal sync, so a
+    // copy in another log, and the signer's own evidence of the last
+    // incarnation its log recorded, meet in one scope. Its own evidence of an
+    // incarnation a later one replaced keeps that incarnation's scope, as in
+    // `check_exact_proposals`.
+    let mut notarized: HonestProposals = BTreeMap::new();
+    let mut finalized: HonestProposals = BTreeMap::new();
+    let mut nullified: BTreeSet<(Round, usize, ExactVoteScope)> = BTreeSet::new();
+    for recorder in recorders {
+        let me = recorder.me().map(usize::from);
+        let participants = recorder.inner().participants.len();
+        let events = recorder.audit().events();
+        let last = events
+            .iter()
+            .map(|recorded| recorded.generation)
+            .max()
+            .unwrap_or(0);
+        for recorded in events {
+            let Event::Activity {
+                valid: true,
+                activity,
+            } = recorded.event
+            else {
+                continue;
+            };
+            let scope = |signer: usize| {
+                if Some(signer) == me && recorded.generation < last {
+                    ExactVoteScope::Own(recorded.generation)
+                } else {
+                    ExactVoteScope::Peer
+                }
+            };
+            let signers_of = |certificate: &S::Certificate| {
+                get_signers::<S>(certificate, participants)
+                    .map(|signers| signers.iter().map(usize::from).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            };
+            let (votes, signers, proposal) = match &activity {
+                Activity::Notarize(vote) => (
+                    &mut notarized,
+                    vec![usize::from(vote.signer())],
+                    &vote.proposal,
+                ),
+                Activity::Notarization(certificate) | Activity::Certification(certificate) => (
+                    &mut notarized,
+                    signers_of(&certificate.certificate),
+                    &certificate.proposal,
+                ),
+                Activity::Finalize(vote) => (
+                    &mut finalized,
+                    vec![usize::from(vote.signer())],
+                    &vote.proposal,
+                ),
+                Activity::Finalization(certificate) => (
+                    &mut finalized,
+                    signers_of(&certificate.certificate),
+                    &certificate.proposal,
+                ),
+                Activity::Nullify(vote) => {
+                    let signer = usize::from(vote.signer());
+                    if !byzantine.contains(&signer) {
+                        nullified.insert((vote.round, signer, scope(signer)));
+                    }
+                    continue;
+                }
+                Activity::Nullification(certificate) => {
+                    for signer in signers_of(&certificate.certificate) {
+                        if !byzantine.contains(&signer) {
+                            nullified.insert((certificate.round, signer, scope(signer)));
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            for signer in signers {
+                if !byzantine.contains(&signer) {
+                    votes
+                        .entry((proposal.round, signer, scope(signer)))
+                        .or_default()
+                        .insert(proposal.clone());
+                }
+            }
+        }
+    }
+    for (votes, kind) in [(&notarized, "notarized"), (&finalized, "finalized")] {
+        if let Some(((round, signer, scope), proposals)) =
+            votes.iter().find(|(_, proposals)| proposals.len() > 1)
+        {
+            panic!(
+                "{HONEST_LOCAL}: honest signer {signer} {kind} {} proposals in round {round} ({scope:?}): {proposals:?}",
+                proposals.len()
+            );
+        }
+    }
+    if let Some((round, signer, scope)) = finalized.keys().find(|key| nullified.contains(key)) {
+        panic!(
+            "{HONEST_LOCAL}: honest signer {signer} nullified and finalized round {round} ({scope:?})"
+        );
+    }
+    check_no_honest_accusations(recorders, byzantine, &HashSet::new());
+}
+
 /// [`check_exact_proposals`] for every participant whose index is not in
 /// `byzantine`.
 fn check_correct_exact_proposals<E, S, L>(
@@ -1601,6 +1779,21 @@ pub fn check_reported_votes_durable<E, S, L>(
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
+    check_reported_durable(me, &reported_artifacts(me, reporter), journaled);
+}
+
+/// The own votes of `me` (notarize, nullify, finalize), every notarization,
+/// nullification and finalization certificate, and every successful
+/// certification that `reporter` holds.
+pub fn reported_artifacts<E, S, L>(
+    me: &S::Name,
+    reporter: &Reporter<E, S, L, Sha256Digest>,
+) -> ReportedArtifacts<Sha256Digest>
+where
+    E: CryptoRng,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
     let mut reported = ReportedArtifacts::default();
     for (view, payloads) in reporter.notarizes.lock().iter() {
         for (payload, signers) in payloads {
@@ -1637,7 +1830,7 @@ pub fn check_reported_votes_durable<E, S, L>(
             .finalizations
             .insert((*view, certificate.proposal.payload));
     }
-    check_reported_durable(me, &reported, journaled);
+    reported
 }
 
 pub fn check_no_invalid_reports_if_no_faults<E, S, L>(
@@ -11660,6 +11853,228 @@ mod tests {
             .map(|&signer| Notarize::sign(&schemes[signer], proposal(5, 4, payload)).unwrap())
             .collect();
         SimplexNotarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential).unwrap()
+    }
+
+    /// A recorder of the attributable base.
+    type AttributableRecorder =
+        RecordingReporter<TestRng, AttributableScheme, RoundRobin, Sha256Digest>;
+
+    /// Recorders of the attributable base observing as `observers`.
+    fn honest_local_recorders(
+        observers: &[usize],
+    ) -> (Vec<AttributableRecorder>, Vec<AttributableScheme>) {
+        let (participants, schemes) = attributable_vote_fixture();
+        let recorders = observers
+            .iter()
+            .map(|&observer| vote_recorder(observer, &participants, &schemes))
+            .collect();
+        (recorders, schemes)
+    }
+
+    /// A nullification of view 5 signed by `signers`.
+    fn attributable_nullification(
+        schemes: &[AttributableScheme],
+        signers: &[usize],
+    ) -> SimplexNullification<AttributableScheme> {
+        let votes: Vec<_> = signers
+            .iter()
+            .map(|&signer| Nullify::sign::<Sha256Digest>(&schemes[signer], round(5)).unwrap())
+            .collect();
+        SimplexNullification::from_nullifies(&schemes[0], non_empty![@&votes], &Sequential).unwrap()
+    }
+
+    /// Three Byzantine participants of four sign conflicting votes and
+    /// certificates; the honest participant 3 notarizes and then nullifies
+    /// view 5, which is legal.
+    #[test]
+    fn byzantine_conflicts_pass_the_honest_local_checks() {
+        let byzantine = HashSet::from([0, 1, 2]);
+        let (mut recorders, schemes) = honest_local_recorders(&[3]);
+        let recorder = &mut recorders[0];
+        for payload in [0xA, 0xB] {
+            recorder.report(Activity::Notarize(
+                Notarize::sign(&schemes[0], proposal(5, 4, payload)).unwrap(),
+            ));
+            recorder.report(Activity::Finalize(
+                Finalize::sign(&schemes[1], proposal(5, 4, payload)).unwrap(),
+            ));
+        }
+        recorder.report(Activity::Nullify(
+            Nullify::sign::<Sha256Digest>(&schemes[1], round(5)).unwrap(),
+        ));
+        recorder.report(Activity::Notarization(attributable_notarization(
+            &schemes,
+            &[0, 1, 2],
+            0xB,
+        )));
+        recorder.report(Activity::Notarize(
+            Notarize::sign(&schemes[3], proposal(5, 4, 0xA)).unwrap(),
+        ));
+        recorder.report(Activity::Nullify(
+            Nullify::sign::<Sha256Digest>(&schemes[3], round(5)).unwrap(),
+        ));
+        recorder.report(Activity::Nullification(attributable_nullification(
+            &schemes,
+            &[0, 1, 3],
+        )));
+        check_honest_local(&byzantine, &recorders);
+    }
+
+    /// Honest signer 3 appears in notarizations of two payloads of view 5,
+    /// retained by two other honest recorders.
+    #[test]
+    #[should_panic(expected = "HONEST-LOCAL violated")]
+    fn an_honest_signer_of_two_notarizations_of_a_view_fails_the_honest_local_checks() {
+        let (mut recorders, schemes) = honest_local_recorders(&[1, 2]);
+        for (recorder, (signers, payload)) in recorders
+            .iter_mut()
+            .zip([([0, 1, 3], 0xA), ([0, 2, 3], 0xB)])
+        {
+            recorder.report(Activity::Notarization(attributable_notarization(
+                &schemes, &signers, payload,
+            )));
+        }
+        check_honest_local(&HashSet::from([0]), &recorders);
+    }
+
+    /// Honest signer 3 finalizes two payloads of view 5.
+    #[test]
+    #[should_panic(expected = "HONEST-LOCAL violated")]
+    fn an_honest_signer_finalizing_two_payloads_fails_the_honest_local_checks() {
+        let (mut recorders, schemes) = honest_local_recorders(&[3]);
+        for payload in [0xA, 0xB] {
+            recorders[0].report(Activity::Finalize(
+                Finalize::sign(&schemes[3], proposal(5, 4, payload)).unwrap(),
+            ));
+        }
+        check_honest_local(&HashSet::from([0, 1, 2]), &recorders);
+    }
+
+    /// Honest signer 3 finalizes view 5 and signs a nullification of it, both
+    /// retained by honest recorder 2.
+    #[test]
+    #[should_panic(expected = "HONEST-LOCAL violated")]
+    fn an_honest_signer_nullifying_and_finalizing_fails_the_honest_local_checks() {
+        let (mut recorders, schemes) = honest_local_recorders(&[2, 3]);
+        recorders[0].report(Activity::Finalize(
+            Finalize::sign(&schemes[3], proposal(5, 4, 0xA)).unwrap(),
+        ));
+        recorders[0].report(Activity::Nullification(attributable_nullification(
+            &schemes,
+            &[0, 1, 3],
+        )));
+        check_honest_local(&HashSet::from([0, 1]), &recorders);
+    }
+
+    /// Honest signer 3 notarizes two proposals of view 5 with one payload and
+    /// different parents.
+    #[test]
+    #[should_panic(expected = "HONEST-LOCAL violated")]
+    fn an_honest_signer_notarizing_two_parents_fails_the_honest_local_checks() {
+        let (mut recorders, schemes) = honest_local_recorders(&[2, 3]);
+        for parent in [4, 3] {
+            recorders[0].report(Activity::Notarize(
+                Notarize::sign(&schemes[3], proposal(5, parent, 0xA)).unwrap(),
+            ));
+        }
+        check_honest_local(&HashSet::from([0, 1]), &recorders);
+    }
+
+    /// The only honest recorder of a committee of four with three Byzantine
+    /// participants retains two notarizations of view 5, for two payloads,
+    /// that both carry its own signature.
+    #[test]
+    #[should_panic(expected = "HONEST-LOCAL violated")]
+    fn one_recorder_with_two_notarizations_of_its_signer_fails_the_honest_local_checks() {
+        let (mut recorders, schemes) = honest_local_recorders(&[3]);
+        for payload in [0xA, 0xB] {
+            recorders[0].report(Activity::Notarization(attributable_notarization(
+                &schemes,
+                &[0, 1, 3],
+                payload,
+            )));
+        }
+        check_honest_local(&HashSet::from([0, 1, 2]), &recorders);
+    }
+
+    /// The only honest recorder finalizes view 5 and retains a nullification of
+    /// it that carries its own signature, followed by a nullification of the
+    /// three Byzantine participants alone.
+    #[test]
+    #[should_panic(expected = "HONEST-LOCAL violated")]
+    fn a_later_byzantine_nullification_keeps_an_honest_nullify_and_finalize_detected() {
+        let (mut recorders, schemes) = honest_local_recorders(&[3]);
+        recorders[0].report(Activity::Finalize(
+            Finalize::sign(&schemes[3], proposal(5, 4, 0xA)).unwrap(),
+        ));
+        for signers in [[0, 1, 3], [0, 1, 2]] {
+            recorders[0].report(Activity::Nullification(attributable_nullification(
+                &schemes, &signers,
+            )));
+        }
+        check_honest_local(&HashSet::from([0, 1, 2]), &recorders);
+    }
+
+    /// Honest signer 3 notarizes a proposal of view 5 in its own log, and
+    /// honest recorder 2 holds its notarize of another proposal of view 5,
+    /// with no restart.
+    #[test]
+    #[should_panic(expected = "HONEST-LOCAL violated")]
+    fn a_vote_split_across_two_honest_logs_fails_the_honest_local_checks() {
+        let (mut recorders, schemes) = honest_local_recorders(&[2, 3]);
+        recorders[1].report(Activity::Notarize(
+            Notarize::sign(&schemes[3], proposal(5, 4, 0xA)).unwrap(),
+        ));
+        recorders[0].report(Activity::Notarize(
+            Notarize::sign(&schemes[3], proposal(5, 4, 0xB)).unwrap(),
+        ));
+        check_honest_local(&HashSet::from([0, 1]), &recorders);
+    }
+
+    /// Honest signer 3 finalizes view 5 in its own log, and honest recorder 2
+    /// holds its nullify of view 5, with no restart.
+    #[test]
+    #[should_panic(expected = "HONEST-LOCAL violated")]
+    fn a_finalize_and_a_nullify_split_across_two_honest_logs_fail_the_honest_local_checks() {
+        let (mut recorders, schemes) = honest_local_recorders(&[2, 3]);
+        recorders[1].report(Activity::Finalize(
+            Finalize::sign(&schemes[3], proposal(5, 4, 0xA)).unwrap(),
+        ));
+        recorders[0].report(Activity::Nullify(
+            Nullify::sign::<Sha256Digest>(&schemes[3], round(5)).unwrap(),
+        ));
+        check_honest_local(&HashSet::from([0, 1]), &recorders);
+    }
+
+    /// Honest signer 3's own log holds a notarize of view 5 from an
+    /// incarnation a restart replaced, then a notarize of another proposal of
+    /// view 5 from the next incarnation, which honest recorder 2 also holds:
+    /// the replaced incarnation keeps its own scope.
+    #[test]
+    fn an_own_vote_of_a_replaced_incarnation_passes_the_honest_local_checks() {
+        let (mut recorders, schemes) = honest_local_recorders(&[2, 3]);
+        recorders[1].report(Activity::Notarize(
+            Notarize::sign(&schemes[3], proposal(5, 4, 0xA)).unwrap(),
+        ));
+        recorders[1].set_generation(1);
+        for recorder in &mut recorders {
+            recorder.report(Activity::Notarize(
+                Notarize::sign(&schemes[3], proposal(5, 4, 0xB)).unwrap(),
+            ));
+        }
+        check_honest_local(&HashSet::from([0, 1]), &recorders);
+    }
+
+    /// An honest recorder holds a notarization whose payload no longer matches
+    /// its certificate.
+    #[test]
+    #[should_panic(expected = "HONEST-LOCAL violated")]
+    fn an_unverifiable_certificate_fails_the_honest_local_checks() {
+        let (mut recorders, schemes) = honest_local_recorders(&[3]);
+        let mut notarization = attributable_notarization(&schemes, &[0, 1, 2], 0xA);
+        notarization.proposal.payload = digest(0xB);
+        recorders[0].report(Activity::Notarization(notarization));
+        check_honest_local(&HashSet::from([0, 1, 2]), &recorders);
     }
 
     #[test]

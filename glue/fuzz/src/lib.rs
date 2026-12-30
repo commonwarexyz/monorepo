@@ -6,6 +6,8 @@
 #![recursion_limit = "256"]
 
 #[cfg(feature = "stateful-all")]
+pub mod reach_audit;
+#[cfg(feature = "stateful-all")]
 pub mod seed_gen;
 pub mod stateful;
 pub mod transfers;

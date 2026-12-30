@@ -578,8 +578,17 @@ pub mod catalog {
         StorageIoExt,
         FaultProfileExt,
     );
-    /// The VRF Twins mutator target (5 bytes).
-    pub type VrfTwinsMutator = (BaseExt<LowCapVrfN4>, TermExt, StrategyExt);
+    /// The VRF Twins mutator target (15 bytes): the extensions of
+    /// [`TwinsMutator`] on the VRF base.
+    pub type VrfTwinsMutator = (
+        BaseExt<LowCapVrfN4>,
+        TermExt,
+        StrategyExt,
+        KnobsExt,
+        CongestionExt,
+        HeteroExt,
+        ChannelCutExt,
+    );
     /// The notarize-omission audit target (3 bytes).
     pub type NotarizeOmission = (BaseExt<StandardN4>, NotarizeOmissionExt);
     /// The fast target (4 bytes).
@@ -600,8 +609,18 @@ pub mod catalog {
         StorageIoExt,
         FaultProfileExt,
     );
-    /// The Twins mutator targets (5 bytes).
-    pub type TwinsMutator = (BaseExt<StandardN4>, TermExt, StrategyExt);
+    /// The Twins mutator targets (15 bytes): the base, the term, the
+    /// Disrupter's strategy, the engine knobs, the congestion, the
+    /// heterogeneous settings and the channel cut.
+    pub type TwinsMutator = (
+        BaseExt<StandardN4>,
+        TermExt,
+        StrategyExt,
+        KnobsExt,
+        CongestionExt,
+        HeteroExt,
+        ChannelCutExt,
+    );
     /// The storage copy targets (5 bytes).
     pub type StorageCopy = (BaseExt<StandardN4>, TermExt, StorageCopyExt);
     /// The VRF audit target (22 bytes): the extensions of [`Standard`] but
@@ -637,7 +656,7 @@ pub mod catalog {
         FaultProfileExt,
         StorageIoExt,
     );
-    /// The audit targets on the standard profile (11 bytes): four nodes, or
+    /// The audit targets on the standard profile (23 bytes): four nodes, or
     /// five or six for one configuration selector each.
     pub type Audit = (
         BaseExt<StandardN4>,
@@ -646,6 +665,11 @@ pub mod catalog {
         StrategyExt,
         WithholdExt,
         RejectCertExt,
+        KnobsExt,
+        CongestionExt,
+        HeteroExt,
+        ChannelCutExt,
+        FaultProfileExt,
     );
     /// The seven-node audit target (25 bytes): seven nodes, or five or six
     /// for one configuration selector each.
@@ -724,18 +748,18 @@ mod tests {
     #[test]
     fn the_catalog_tuples_have_their_prefix_lengths() {
         assert_eq!(FramedInput::<VrfChaos>::PREFIX_LEN, 18);
-        assert_eq!(FramedInput::<VrfTwinsMutator>::PREFIX_LEN, 5);
+        assert_eq!(FramedInput::<VrfTwinsMutator>::PREFIX_LEN, 15);
         assert_eq!(FramedInput::<NotarizeOmission>::PREFIX_LEN, 3);
         assert_eq!(FramedInput::<Fast>::PREFIX_LEN, 4);
         assert_eq!(FramedInput::<Campaign>::PREFIX_LEN, 4);
         assert_eq!(FramedInput::<Chaos>::PREFIX_LEN, 18);
-        assert_eq!(FramedInput::<TwinsMutator>::PREFIX_LEN, 5);
+        assert_eq!(FramedInput::<TwinsMutator>::PREFIX_LEN, 15);
         assert_eq!(FramedInput::<StorageCopy>::PREFIX_LEN, 5);
         assert_eq!(FramedInput::<VrfAudit>::PREFIX_LEN, 22);
         assert_eq!(FramedInput::<Ghost>::PREFIX_LEN, 8);
         assert_eq!(FramedInput::<TwinConfig>::PREFIX_LEN, 10);
         assert_eq!(FramedInput::<Standard>::PREFIX_LEN, 24);
-        assert_eq!(FramedInput::<Audit>::PREFIX_LEN, 11);
+        assert_eq!(FramedInput::<Audit>::PREFIX_LEN, 23);
         assert_eq!(FramedInput::<N7Audit>::PREFIX_LEN, 25);
         assert_eq!(SlottedFramedInput::<Campaign, ClogExt>::PREFIX_LEN, 20);
         assert_eq!(SlottedFramedInput::<Standard, ClogExt>::PREFIX_LEN, 40);
@@ -1405,14 +1429,24 @@ mod tests {
                     .knobs,
                 plan(10)
             );
-            assert_eq!(
+            for knobs in [
                 FramedInput::<N7Audit>::decode(&raw).into_fuzz_input().knobs,
-                plan(11)
-            );
+                FramedInput::<Audit>::decode(&raw).into_fuzz_input().knobs,
+            ] {
+                assert_eq!(knobs, plan(11));
+            }
+            for knobs in [
+                FramedInput::<TwinsMutator>::decode(&raw)
+                    .into_fuzz_input()
+                    .knobs,
+                FramedInput::<VrfTwinsMutator>::decode(&raw)
+                    .into_fuzz_input()
+                    .knobs,
+            ] {
+                assert_eq!(knobs, plan(5));
+            }
             let campaign = FramedInput::<Campaign>::decode(&raw).into_fuzz_input();
             assert!(campaign.knobs.is_default());
-            let audit = FramedInput::<Audit>::decode(&raw).into_fuzz_input();
-            assert!(audit.knobs.is_default());
             changed += usize::from(!standard.knobs.is_default());
         }
         assert!(changed > 0);
@@ -1453,18 +1487,28 @@ mod tests {
                     .congestion,
                 plan(14, 10)
             );
-            assert_eq!(
+            for congestion in [
                 FramedInput::<N7Audit>::decode(&raw)
                     .into_fuzz_input()
                     .congestion,
-                plan(15, 11)
-            );
-            for input in [
-                FramedInput::<Campaign>::decode(&raw).into_fuzz_input(),
-                FramedInput::<Audit>::decode(&raw).into_fuzz_input(),
+                FramedInput::<Audit>::decode(&raw)
+                    .into_fuzz_input()
+                    .congestion,
             ] {
-                assert!(input.congestion.is_mild());
+                assert_eq!(congestion, plan(15, 11));
             }
+            for congestion in [
+                FramedInput::<TwinsMutator>::decode(&raw)
+                    .into_fuzz_input()
+                    .congestion,
+                FramedInput::<VrfTwinsMutator>::decode(&raw)
+                    .into_fuzz_input()
+                    .congestion,
+            ] {
+                assert_eq!(congestion, plan(9, 5));
+            }
+            let campaign = FramedInput::<Campaign>::decode(&raw).into_fuzz_input();
+            assert!(campaign.congestion.is_mild());
             congested += usize::from(standard.congestion.has_bandwidth_fault());
         }
         assert!(congested > 0);
@@ -1504,18 +1548,26 @@ mod tests {
                     .hetero,
                 plan(16, 10)
             );
-            assert_eq!(
+            for hetero in [
                 FramedInput::<N7Audit>::decode(&raw)
                     .into_fuzz_input()
                     .hetero,
-                plan(17, 11)
-            );
-            for input in [
-                FramedInput::<Campaign>::decode(&raw).into_fuzz_input(),
-                FramedInput::<Audit>::decode(&raw).into_fuzz_input(),
+                FramedInput::<Audit>::decode(&raw).into_fuzz_input().hetero,
             ] {
-                assert!(input.hetero.is_homogeneous());
+                assert_eq!(hetero, plan(17, 11));
             }
+            for hetero in [
+                FramedInput::<TwinsMutator>::decode(&raw)
+                    .into_fuzz_input()
+                    .hetero,
+                FramedInput::<VrfTwinsMutator>::decode(&raw)
+                    .into_fuzz_input()
+                    .hetero,
+            ] {
+                assert_eq!(hetero, plan(11, 5));
+            }
+            let campaign = FramedInput::<Campaign>::decode(&raw).into_fuzz_input();
+            assert!(campaign.hetero.is_homogeneous());
             varied += usize::from(!standard.hetero.is_homogeneous());
         }
         assert!(varied > 0);
@@ -1556,18 +1608,28 @@ mod tests {
                     .channel_cut,
                 plan(18, 10)
             );
-            assert_eq!(
+            for channel_cut in [
                 FramedInput::<N7Audit>::decode(&raw)
                     .into_fuzz_input()
                     .channel_cut,
-                plan(19, 11)
-            );
-            for input in [
-                FramedInput::<Campaign>::decode(&raw).into_fuzz_input(),
-                FramedInput::<Audit>::decode(&raw).into_fuzz_input(),
+                FramedInput::<Audit>::decode(&raw)
+                    .into_fuzz_input()
+                    .channel_cut,
             ] {
-                assert!(input.channel_cut.is_mild());
+                assert_eq!(channel_cut, plan(19, 11));
             }
+            for channel_cut in [
+                FramedInput::<TwinsMutator>::decode(&raw)
+                    .into_fuzz_input()
+                    .channel_cut,
+                FramedInput::<VrfTwinsMutator>::decode(&raw)
+                    .into_fuzz_input()
+                    .channel_cut,
+            ] {
+                assert_eq!(channel_cut, plan(13, 5));
+            }
+            let campaign = FramedInput::<Campaign>::decode(&raw).into_fuzz_input();
+            assert!(campaign.channel_cut.is_mild());
             cut += usize::from(standard.channel_cut.is_active());
         }
         assert!(cut > 0);
@@ -1595,6 +1657,7 @@ mod tests {
                 FramedInput::<VrfAudit>::decode(&raw).into_fuzz_input(),
                 FramedInput::<Campaign>::decode(&raw).into_fuzz_input(),
                 FramedInput::<Audit>::decode(&raw).into_fuzz_input(),
+                FramedInput::<TwinsMutator>::decode(&raw).into_fuzz_input(),
             ] {
                 assert!(input.storage_io.is_mild());
             }
@@ -1641,15 +1704,19 @@ mod tests {
                     .fault_profile,
                 plan(20, 10)
             );
-            assert_eq!(
+            for fault_profile in [
                 FramedInput::<N7Audit>::decode(&raw)
                     .into_fuzz_input()
                     .fault_profile,
-                plan(21, 11)
-            );
+                FramedInput::<Audit>::decode(&raw)
+                    .into_fuzz_input()
+                    .fault_profile,
+            ] {
+                assert_eq!(fault_profile, plan(21, 11));
+            }
             for input in [
                 FramedInput::<Campaign>::decode(&raw).into_fuzz_input(),
-                FramedInput::<Audit>::decode(&raw).into_fuzz_input(),
+                FramedInput::<TwinsMutator>::decode(&raw).into_fuzz_input(),
             ] {
                 assert!(input.fault_profile.is_mild());
             }
