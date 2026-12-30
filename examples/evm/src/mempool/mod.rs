@@ -508,15 +508,12 @@ impl Mempool {
                 return Err(MempoolError::Full);
             }
             let queue = &shards[i].by_sender[&lane].entries;
-            let nonce = match cursor {
-                Some(nonce) => nonce,
-                None => {
-                    if let Some(&(fee, next)) = tails[i].next() {
-                        bids.push(Reverse((fee, next, i, None)));
-                    }
-                    *queue.last_key_value().expect("indexed tail").0
+            let nonce = cursor.unwrap_or_else(|| {
+                if let Some(&(fee, next)) = tails[i].next() {
+                    bids.push(Reverse((fee, next, i, None)));
                 }
-            };
+                *queue.last_key_value().expect("indexed tail").0
+            });
             victims.push((i, lane, nonce));
             count -= 1;
             bytes -= queue[&nonce].raw.len();

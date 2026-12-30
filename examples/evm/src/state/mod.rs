@@ -510,10 +510,10 @@ impl PreloadedDb {
 
     // The outer option distinguishes a missing read from a known empty value.
     pub(crate) fn loaded_account(&self, address: &Address) -> Option<Option<AccountInfo>> {
-        match self.accounts.get(address) {
-            Some(record) => Some(record.map(|r| r.to_account_info())),
-            None => self.complete.then_some(None),
-        }
+        self.accounts
+            .get(address)
+            .map(|record| record.map(|r| r.to_account_info()))
+            .or(self.complete.then_some(None))
     }
 
     pub(crate) fn loaded_code(&self, hash: &B256) -> Option<Bytecode> {
