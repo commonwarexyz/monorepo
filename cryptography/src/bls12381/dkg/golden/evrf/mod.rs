@@ -703,7 +703,7 @@ impl VrfCommitments {
                         per_sender.push(None);
                         continue;
                     };
-                    let mut sender_acc = circuit_synth * &Scalar::random(&mut *rng);
+                    let mut sender_acc = circuit_synth * &Scalar::random(rng);
 
                     // Pedersen-to-plain proofs were appended in the same order
                     // as `commitments.iter_pairs()` on the prover side.
@@ -719,7 +719,7 @@ impl VrfCommitments {
                         let pp_synth = pedersen_to_plain::verify(
                             &mut *rng, &mut t, &pp_setup, &pp_claim, pp_proof,
                         );
-                        sender_acc += &(pp_synth * &Scalar::random(&mut *rng));
+                        sender_acc += &(pp_synth * &Scalar::random(rng));
                     }
                     per_sender.push(Some(sender_acc));
                 }

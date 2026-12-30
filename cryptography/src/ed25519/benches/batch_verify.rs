@@ -15,7 +15,7 @@ const NAMESPACE: &[u8] = b"constantinople-tx";
 fn signed(rng: &mut TestRng, n: usize, msg_len: usize) -> Vec<(PublicKey, Vec<u8>, Signature)> {
     (0..n)
         .map(|_| {
-            let signer = PrivateKey::random(&mut *rng);
+            let signer = PrivateKey::random(rng);
             let mut msg = vec![0u8; msg_len];
             rng.fill(&mut msg[..]);
             let sig = signer.sign(NAMESPACE, &msg);

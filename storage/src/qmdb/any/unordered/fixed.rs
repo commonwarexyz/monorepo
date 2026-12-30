@@ -1574,7 +1574,7 @@ pub(crate) mod test {
                 for _ in 0..4 {
                     let mut batch = db.new_batch();
                     for key in &keys {
-                        batch = batch.write(*key, Some(Digest::random(&mut *rng)));
+                        batch = batch.write(*key, Some(Digest::random(rng)));
                     }
                     let merkleized = batch.merkleize(&db).await.unwrap();
                     db = db.apply_batch(merkleized).await.unwrap();

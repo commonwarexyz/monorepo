@@ -143,7 +143,7 @@ impl Variant for MinPk {
 
         // Generate 128-bit random scalars (sufficient for batch verification security).
         let scalars: Vec<SmallScalar> = (0..publics.len())
-            .map(|_| SmallScalar::random(&mut *rng))
+            .map(|_| SmallScalar::random(rng))
             .collect();
 
         let (s_agg, scaled_pks) = par.join(
@@ -251,7 +251,7 @@ impl Variant for MinSig {
 
         // Generate 128-bit random scalars (sufficient for batch verification security).
         let scalars: Vec<SmallScalar> = (0..publics.len())
-            .map(|_| SmallScalar::random(&mut *rng))
+            .map(|_| SmallScalar::random(rng))
             .collect();
 
         let (s_agg, scaled_hms) = par.join(

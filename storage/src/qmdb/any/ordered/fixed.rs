@@ -1387,7 +1387,7 @@ pub(crate) mod test {
                 {
                     let mut batch = db.new_batch();
                     for i in 0..1000 {
-                        let key = Digest::random(&mut *rng);
+                        let key = Digest::random(rng);
                         keys.insert(key, i);
                         batch = batch.write(key, Some(i));
                     }
@@ -1443,7 +1443,7 @@ pub(crate) mod test {
                 }
                 assert_eq!(keys.len(), 0);
                 assert!(db.is_empty());
-                assert_eq!(db.get_span(&Digest::random(&mut *rng)).await.unwrap(), None);
+                assert_eq!(db.get_span(&Digest::random(rng)).await.unwrap(), None);
                 db
             }
 

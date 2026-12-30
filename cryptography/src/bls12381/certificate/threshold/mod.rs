@@ -1077,9 +1077,7 @@ mod tests {
         Sharing<V>,
     ) {
         // Generate identity keys (ed25519)
-        let identity_keys: Vec<_> = (0..n)
-            .map(|_| Ed25519PrivateKey::random(&mut *rng))
-            .collect();
+        let identity_keys: Vec<_> = (0..n).map(|_| Ed25519PrivateKey::random(rng)).collect();
         let participants: Set<ed25519::PublicKey> = identity_keys
             .iter()
             .map(|sk| sk.public_key())
@@ -1088,7 +1086,7 @@ mod tests {
 
         // Generate threshold polynomial and shares using DKG
         let (polynomial, shares) =
-            dkg::deal_anonymous::<V, N3f1>(&mut *rng, Mode::NonZeroCounter, NZU32!(n));
+            dkg::deal_anonymous::<V, N3f1>(rng, Mode::NonZeroCounter, NZU32!(n));
 
         let signers = shares
             .into_iter()
@@ -1857,7 +1855,7 @@ mod tests {
 
     fn make_participants<R: rand_core::CryptoRng>(rng: &mut R, n: u32) -> Set<ed25519::PublicKey> {
         (0..n)
-            .map(|_| Ed25519PrivateKey::random(&mut *rng).public_key())
+            .map(|_| Ed25519PrivateKey::random(rng).public_key())
             .try_collect()
             .expect("participants are unique")
     }

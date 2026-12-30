@@ -144,7 +144,7 @@ macro_rules! certificate_tests {
             rng: &mut impl CryptoRng,
             n: u32,
         ) -> (Vec<PrivateKey>, BiMap<PublicKey, PublicKey>) {
-            let private_keys: Vec<_> = (0..n).map(|_| PrivateKey::random(&mut *rng)).collect();
+            let private_keys: Vec<_> = (0..n).map(|_| PrivateKey::random(rng)).collect();
 
             // The signing keys double as identity keys.
             let participants = BiMap::from(

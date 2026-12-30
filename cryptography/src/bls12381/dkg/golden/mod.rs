@@ -479,16 +479,16 @@ pub fn deal(
     info.dealer_index(&me_pub)?;
 
     let share = info.unwrap_or_random_share(
-        &mut *rng,
+        rng,
         // We are extracting the private scalar from `Secret` protection because
         // `Poly::new_with_constant` requires an owned value. The extracted scalar is
         // scoped to this function and will be zeroized on drop (i.e. the secret is
         // only exposed for the duration of this function).
         share.map(|x| x.private.expose_unwrap()),
     )?;
-    let poly = Poly::new_with_constant(&mut *rng, info.degree(), share);
+    let poly = Poly::new_with_constant(rng, info.degree(), share);
 
-    let nonce = Summary::random(&mut *rng);
+    let nonce = Summary::random(rng);
     let (masks, commitments) = me.vrf_batch_checked(
         &mut *rng,
         setup,
@@ -988,7 +988,7 @@ impl Dealing {
                 if p == dealer {
                     continue;
                 }
-                r.push(SmallScalar::random(&mut *rng));
+                r.push(SmallScalar::random(rng));
                 let z_i = self
                     .masked_shares
                     .get_value(p)

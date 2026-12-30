@@ -15,7 +15,7 @@ where
 {
     (0..n)
         .map(|_| {
-            let private_key = PrivateKey::random(&mut *rng);
+            let private_key = PrivateKey::random(rng);
             let public_key = private_key.public_key();
             (public_key, private_key)
         })

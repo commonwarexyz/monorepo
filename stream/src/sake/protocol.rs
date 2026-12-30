@@ -3032,13 +3032,15 @@ mod test {
                 dialer_handshake.name(),
                 sake::Version::V1,
             );
+            let mut dialer_rng = context.child("dialer");
             let (_, syn) = dial_start(
-                &mut context.child("dialer"),
+                &mut dialer_rng,
                 dialer_context,
                 Names::new(&dialer_name, &listener_name),
             );
+            let mut listener_rng = context.child("listener");
             let (_, syn_ack) = listen_start(
-                &mut context.child("listener"),
+                &mut listener_rng,
                 listener_context,
                 Names::new(&listener_name, &dialer_name),
                 syn,

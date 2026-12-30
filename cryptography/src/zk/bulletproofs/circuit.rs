@@ -539,7 +539,7 @@ mod zkc {
                 || vec![F::zero(); self.committed_indices.len()],
                 |rng| {
                     (0..self.committed_indices.len())
-                        .map(|_| F::random(&mut *rng))
+                        .map(|_| F::random(rng))
                         .collect::<Vec<_>>()
                 },
             );
@@ -1002,7 +1002,7 @@ impl<G> Setup<G> {
         // contribute to any subset sum.
         let scaled: Vec<Option<Synthetic<F, G>>> = synths
             .into_iter()
-            .map(|opt| opt.map(|s| s * &F::random(&mut *rng)))
+            .map(|opt| opt.map(|s| s * &F::random(rng)))
             .collect();
 
         // Indices of items eligible for batched checking.
@@ -1484,14 +1484,14 @@ pub fn prove<F: Field + Encode + Random, G: CryptoGroup<Scalar = F> + Encode>(
     //
     // First, let's commit to our internal variables, and to our masks:
     let l_tilde = (0..circuit.internal_vars)
-        .map(|_| F::random(&mut *rng))
+        .map(|_| F::random(rng))
         .collect::<Vec<_>>();
     let r_tilde = (0..circuit.internal_vars)
-        .map(|_| F::random(&mut *rng))
+        .map(|_| F::random(rng))
         .collect::<Vec<_>>();
-    let m = F::random(&mut *rng);
-    let o_tilde = F::random(&mut *rng);
-    let m_tilde = F::random(&mut *rng);
+    let m = F::random(rng);
+    let o_tilde = F::random(rng);
+    let m_tilde = F::random(rng);
     let g_internal = &setup.ipa.g()[..circuit.internal_vars];
     let h_internal = &setup.ipa.h()[..circuit.internal_vars];
     let m_big = G::msm(g_internal, &witness.left, strategy)
@@ -1622,7 +1622,7 @@ pub fn prove<F: Field + Encode + Random, G: CryptoGroup<Scalar = F> + Encode>(
         if i == 1 {
             -<F as Space<F>>::msm(&theta, &witness.blinding, strategy)
         } else {
-            F::random(&mut *rng)
+            F::random(rng)
         }
     });
     let t_big = std::array::from_fn::<_, 5, _>(|i| {
@@ -1854,8 +1854,7 @@ pub fn verify<F: Field + Encode + Random, G: CryptoGroup<Scalar = F> + Encode>(
 
     let ipa_check = ipa::verify(transcript, &setup.ipa, &ipa_claim, ipa_proof)?;
 
-    let final_check =
-        ipa_check + &(p_check * &F::random(&mut *rng)) + &(t_check * &F::random(&mut *rng));
+    let final_check = ipa_check + &(p_check * &F::random(rng)) + &(t_check * &F::random(rng));
     Some(final_check)
 }
 

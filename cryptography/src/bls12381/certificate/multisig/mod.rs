@@ -763,10 +763,8 @@ mod tests {
         n: u32,
     ) -> (Vec<Private>, BiMap<ed25519::PublicKey, V::Public>) {
         // Generate identity keys (ed25519) and consensus keys (BLS)
-        let identity_keys: Vec<_> = (0..n)
-            .map(|_| Ed25519PrivateKey::random(&mut *rng))
-            .collect();
-        let consensus_keys: Vec<Private> = (0..n).map(|_| Private::random(&mut *rng)).collect();
+        let identity_keys: Vec<_> = (0..n).map(|_| Ed25519PrivateKey::random(rng)).collect();
+        let consensus_keys: Vec<Private> = (0..n).map(|_| Private::random(rng)).collect();
 
         // Build BiMap of identity public keys -> consensus public keys
         let participants = identity_keys

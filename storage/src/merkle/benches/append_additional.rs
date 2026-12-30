@@ -17,7 +17,7 @@ fn n_leaves() -> &'static [usize] {
 fn make_elements(n: usize, sampler: &mut TestRng) -> Vec<sha256::Digest> {
     let mut elements = Vec::with_capacity(n);
     for _ in 0..n {
-        elements.push(sha256::Digest::random(&mut *sampler));
+        elements.push(sha256::Digest::random(sampler));
     }
     elements
 }

@@ -65,7 +65,7 @@ pub(crate) fn signing_keys<K: Signer>(
     rng: &mut TestRng,
     network_keys: &[ed25519::PrivateKey],
 ) -> (Vec<K>, BiMap<ed25519::PublicKey, K::PublicKey>) {
-    let keys: Vec<K> = network_keys.iter().map(|_| K::random(&mut *rng)).collect();
+    let keys: Vec<K> = network_keys.iter().map(|_| K::random(rng)).collect();
     let participants = BiMap::try_from_iter(
         identities(network_keys)
             .into_iter()

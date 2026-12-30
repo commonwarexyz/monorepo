@@ -37,10 +37,10 @@ struct Bench {
 
 impl Bench {
     fn new(rng: &mut impl CryptoRng, n: u32) -> Self {
-        let me = PrivateKey::random(&mut *rng);
+        let me = PrivateKey::random(rng);
         let dealers: Set<PublicKey> = std::iter::once(me.public()).try_collect().unwrap();
         let players: Set<PublicKey> = (0..n)
-            .map(|_| PrivateKey::random(&mut *rng).public())
+            .map(|_| PrivateKey::random(rng).public())
             .try_collect()
             .unwrap();
         let info = Info::new::<N3f1>(BENCH_NAMESPACE, 0, None, dealers, players).unwrap();

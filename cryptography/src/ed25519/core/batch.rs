@@ -92,7 +92,7 @@ where
     // shape, so either shape can use it. Each batch derives its own
     // randomizers from the seed and its ordinal.
     let total = items.len();
-    let seed = Summary::random(&mut *rng);
+    let seed = Summary::random(rng);
 
     strategy.try_run_batches(total, NonZeroUsize::MIN, 1, |batches| {
         // Serial verification checks the whole batch as one equation, so

@@ -38,7 +38,7 @@ where
         .collect();
 
     // Generate signing keys and pair them with the identity keys.
-    let signing_privates: Vec<_> = (0..n).map(|_| K::random(&mut *rng)).collect();
+    let signing_privates: Vec<_> = (0..n).map(|_| K::random(rng)).collect();
     let signing_publics: Vec<_> = signing_privates.iter().map(|sk| sk.public_key()).collect();
     let signers: BiMap<_, _> = participants
         .into_iter()

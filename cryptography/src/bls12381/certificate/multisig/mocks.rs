@@ -37,7 +37,7 @@ where
         })
         .collect();
 
-    let bls_privates: Vec<_> = (0..n).map(|_| Private::random(&mut *rng)).collect();
+    let bls_privates: Vec<_> = (0..n).map(|_| Private::random(rng)).collect();
     let bls_public: Vec<_> = bls_privates
         .iter()
         .map(|sk| compute_public::<V>(sk))

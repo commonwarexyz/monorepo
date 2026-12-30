@@ -314,8 +314,8 @@ where
     // which is exactly what verify checks directly.
     transcript.commit(claim.encode());
 
-    let value_mask = F::random(&mut *rng);
-    let blinding_mask = F::random(&mut *rng);
+    let value_mask = F::random(rng);
+    let blinding_mask = F::random(rng);
     let plain_mask = setup.value_generator.clone() * &value_mask;
     let pedersen_mask = plain_mask.clone() + &(setup.blinding_generator.clone() * &blinding_mask);
 
@@ -365,7 +365,7 @@ where
         (challenge, claim.pedersen.clone()),
     ]) - &(setup.value_generator.clone() * &value_response)
         - &(setup.blinding_generator.clone() * &blinding_response);
-    pedersen_valid + &(plain_valid * &F::random(&mut *rng))
+    pedersen_valid + &(plain_valid * &F::random(rng))
 }
 
 #[cfg(all(test, feature = "arbitrary"))]

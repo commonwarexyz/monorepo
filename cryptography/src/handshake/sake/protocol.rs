@@ -705,7 +705,7 @@ mod test {
             let wrong = Transcript::<Blake3>::new(b"wrong", version.transcript()).summarize();
             let start = |rng: &mut _| {
                 let (d_state, msg1) = dial_start(
-                    &mut *rng,
+                    rng,
                     Context::<_, _, K>::new(
                         b"test_namespace",
                         0,
@@ -717,7 +717,7 @@ mod test {
                     DIALER_NAMES,
                 );
                 let (l_state, msg2) = listen_start(
-                    &mut *rng,
+                    rng,
                     Context::<_, _, K>::new(
                         b"test_namespace",
                         0,

@@ -203,9 +203,7 @@ where
     let (pks, sigs) = entries.into_iter().collect::<(Vec<_>, Vec<_>)>();
 
     // Generate 128-bit random scalars (sufficient for batch verification security)
-    let scalars: Vec<SmallScalar> = (0..pks.len())
-        .map(|_| SmallScalar::random(&mut *rng))
-        .collect();
+    let scalars: Vec<SmallScalar> = (0..pks.len()).map(|_| SmallScalar::random(rng)).collect();
 
     // Compute MSMs for pk and sig in parallel using 128-bit scalars.
     let (sum_pk, sum_sig) = par.join(
@@ -252,7 +250,7 @@ where
 
     // Generate 128-bit random scalars (sufficient for batch verification security)
     let scalars: Vec<SmallScalar> = (0..entries.len())
-        .map(|_| SmallScalar::random(&mut *rng))
+        .map(|_| SmallScalar::random(rng))
         .collect();
 
     // Hash all messages and collect signatures

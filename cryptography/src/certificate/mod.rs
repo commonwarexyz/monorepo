@@ -1919,11 +1919,11 @@ mod tests {
         n: u32,
     ) -> Vec<threshold::Scheme<crate::ed25519::PublicKey, V>> {
         let participants: Set<crate::ed25519::PublicKey> = (0..n)
-            .map(|_| PrivateKey::random(&mut *rng).public_key())
+            .map(|_| PrivateKey::random(rng).public_key())
             .try_collect()
             .unwrap();
         let (polynomial, shares) =
-            dkg::deal_anonymous::<V, N3f1>(&mut *rng, Mode::NonZeroCounter, NZU32!(n));
+            dkg::deal_anonymous::<V, N3f1>(rng, Mode::NonZeroCounter, NZU32!(n));
         shares
             .into_iter()
             .map(|share| {
@@ -1943,8 +1943,8 @@ mod tests {
         rng: &mut impl CryptoRng,
         n: u32,
     ) -> Vec<multisig::Scheme<crate::ed25519::PublicKey, V>> {
-        let identity_keys: Vec<_> = (0..n).map(|_| PrivateKey::random(&mut *rng)).collect();
-        let signing_keys: Vec<_> = (0..n).map(|_| BlsPrivate::random(&mut *rng)).collect();
+        let identity_keys: Vec<_> = (0..n).map(|_| PrivateKey::random(rng)).collect();
+        let signing_keys: Vec<_> = (0..n).map(|_| BlsPrivate::random(rng)).collect();
         let signing_publics: Vec<_> = signing_keys.iter().map(compute_public::<V>).collect();
 
         for (private, public) in signing_keys.iter().zip(&signing_publics) {

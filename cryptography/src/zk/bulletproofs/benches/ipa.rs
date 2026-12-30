@@ -27,7 +27,7 @@ fn make_setup(len: usize) -> Setup<G1> {
 fn make_elements(rng: &mut impl CryptoRng, len: usize) -> Vec<(Scalar, Scalar)> {
     let mut elements = Vec::with_capacity(len);
     for _ in 0..len {
-        elements.push((Scalar::random(&mut *rng), Scalar::random(&mut *rng)));
+        elements.push((Scalar::random(rng), Scalar::random(rng)));
     }
     elements
 }

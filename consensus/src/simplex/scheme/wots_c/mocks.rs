@@ -29,7 +29,7 @@ impl<V: Variant, E: EpochConfig> Committee<V, E> {
         // Each identity registers a separate tree for the epoch.
         let mut entries: Vec<_> = (0..n)
             .map(|_| {
-                let sk = PrivateKey::random(&mut *rng);
+                let sk = PrivateKey::random(rng);
                 let mut seed = [0u8; SEED_LEN];
                 let mut label = [0u8; LABEL_LEN];
                 rng.fill_bytes(&mut seed);
@@ -92,7 +92,7 @@ pub fn fallback<V: Variant, E: EpochConfig, K: Signer, R: CryptoRng>(
         roots,
         trees,
     } = Committee::new(rng, n);
-    let secrets: Vec<_> = (0..n).map(|_| K::random(&mut *rng)).collect();
+    let secrets: Vec<_> = (0..n).map(|_| K::random(rng)).collect();
     let keys = BiMap::try_from(
         roots
             .keys()

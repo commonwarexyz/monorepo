@@ -921,7 +921,7 @@ impl<V: Variant, P: PublicKey> Info<V, P> {
                     let coeff = if reveal_count == 1 {
                         Scalar::one()
                     } else {
-                        Scalar::random(&mut *rng)
+                        Scalar::random(rng)
                     };
                     reveal_eval_points.push((coeff.clone(), player_scalar));
                     priv_msg
@@ -1635,7 +1635,7 @@ impl<V: Variant, P: PublicKey, M: Faults> Logs<V, P, M> {
         P: BatchVerifier,
     {
         let checks = dealers.into_iter().map(|(dealer, log)| {
-            let seed = Summary::random(&mut *rng);
+            let seed = Summary::random(rng);
             ((*dealer).clone(), log, seed)
         });
 
