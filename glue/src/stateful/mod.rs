@@ -270,9 +270,9 @@ pub struct Input<Upstream, Provider> {
 /// must live in the supplied database batches.
 ///
 /// Returned state must support descendants before its block is applied, including during
-/// [`capture`](Self::capture). [`Stateful`] retains the batches it receives. If a call
-/// seals additional intermediate QMDB batches, keep those alive while descendants can
-/// still need them for [merkleization](commonware_storage::qmdb#batch-validity).
+/// [`capture`](Self::capture). [`Stateful`] retains the batches it receives. A call may drop any
+/// intermediate QMDB batches it seals, because each batch retains what it needs of its
+/// [ancestors](commonware_storage::qmdb#batch-validity).
 ///
 /// [`Stateful`] keeps one instance for [`capture`](Self::capture), [`finalized`](Self::finalized)
 /// and [`process`](Self::process) with [`Finality::Finalized`]. Each [`prepare`](Self::prepare),
