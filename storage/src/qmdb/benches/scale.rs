@@ -24,8 +24,9 @@
 //! `keyspace`-key index space, sampling each key uniformly or via Zipf -- there is no separate seed
 //! phase, so the populated set fills organically as keys are sampled. The optional `zipf_exponent`
 //! arg selects the distribution -- omitted is the default Zipf (`KEY_ZIPF_EXPONENT`), `0` is uniform
-//! -- so a uniform and a skewed database differ only in that distribution. It then prunes and syncs,
-//! reporting the total build time.
+//! -- so a uniform and a skewed database differ only in that distribution. Each periodic commit
+//! overlaps with prefetching the next batch's inactivity floor. The reported time includes the
+//! final prune and sync.
 //!
 //! `init` reopens it (read-only) and times one `init` at the given `concurrency` (`1` builds on
 //! the init task, larger values are the number of build tasks). It reports the replay-region size
@@ -273,7 +274,8 @@ fn generate(
     /// Time the build itself (updates + prune + sync). Opening the empty db is done by the
     /// caller and is cheap.
     #[commonware_macros::boxed]
-    async fn populate<M: DbAny<Family = Mmr, Key = Digest, Value = Digest>>(
+    async fn populate<M: DbAny<Family = Mmr, Key = Digest, Value = Digest, Merkleized: Clone>>(
+        ctx: &Context,
         db: M,
         keyspace: u64,
         num_updates: u64,
@@ -281,6 +283,7 @@ fn generate(
     ) -> Duration {
         let start = Instant::now();
         let db = gen_random_kv::<Mmr, _>(
+            ctx,
             db,
             0, // num_elements: no seed phase; the keyspace fills organically as updates sample it
             num_updates,
@@ -308,14 +311,14 @@ fn generate(
                 let db = AnyOFixP3Db::<Mmr>::init(ctx.child("storage"), config, None)
                     .await
                     .unwrap();
-                populate(db, keyspace, num_updates, zipf_exponent).await
+                populate(&ctx, db, keyspace, num_updates, zipf_exponent).await
             }
             IndexKind::Unordered => {
                 let config = any_fix_cfg_full(&ctx, ITEMS_PER_BLOB, PAGE_CACHE_SIZE, NZUsize!(1));
                 let db = AnyUFixP64kDb::<Mmr>::init(ctx.child("storage"), config, None)
                     .await
                     .unwrap();
-                populate(db, keyspace, num_updates, zipf_exponent).await
+                populate(&ctx, db, keyspace, num_updates, zipf_exponent).await
             }
         }
     });

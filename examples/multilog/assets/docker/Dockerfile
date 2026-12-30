@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-ARG RUST_IMAGE=rust:1.95-bookworm
+ARG RUST_IMAGE=rust:1.96-bookworm
 FROM ${RUST_IMAGE} AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

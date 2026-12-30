@@ -18,13 +18,17 @@ use crate::{
         CounterFamily, GaugeFamily, Metric, Register, Registered, Registry, add_attribute, raw,
         task::Label, validate_label,
     },
-    utils::{self, FactoryGuard, Panicker, signal::Stopper, supervision::Tree},
+    utils::{
+        self, FactoryGuard, Panicker, signal::Stopper, supervision::Tree, thread::ThreadStartHook,
+    },
 };
 use commonware_macros::{select, stability};
 #[stability(BETA)]
 use commonware_parallel::{Rayon, RayonPools, rayon::ThreadPoolBuilder};
 use commonware_utils::{NZDuration, NZUsize, NonZeroDuration, sync::Mutex, sys_rng};
 use rand_core::{Rng, TryCryptoRng, TryRng};
+#[stability(ALPHA)]
+use std::panic::RefUnwindSafe;
 use std::{
     convert::Infallible,
     env,
@@ -32,7 +36,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     num::{NonZeroU32, NonZeroUsize},
     ops::RangeInclusive,
-    panic::{AssertUnwindSafe, RefUnwindSafe, catch_unwind, resume_unwind},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::PathBuf,
     pin::pin,
     sync::Arc,
@@ -111,10 +115,6 @@ impl Default for NetworkConfig {
     }
 }
 
-/// Each thread the runtime creates calls this hook once before running user work.
-/// Threads that start together can call it concurrently.
-type ThreadStartHook = Arc<dyn Fn() + Send + Sync + RefUnwindSafe>;
-
 /// Configuration for the `tokio` runtime.
 #[derive(Clone)]
 pub struct Config {
@@ -153,7 +153,11 @@ pub struct Config {
     ///
     /// See [utils::thread::system_thread_stack_size].
     thread_stack_size: usize,
-    thread_start_hook: Option<ThreadStartHook>,
+
+    /// Hook that each thread the runtime creates runs as it starts.
+    ///
+    /// Unset by default.
+    thread_start_hook: ThreadStartHook,
 
     /// Whether or not to catch panics.
     catch_panics: bool,
@@ -184,7 +188,7 @@ impl Config {
             global_queue_interval: None,
             max_blocking_threads: NZUsize!(512),
             thread_stack_size: utils::thread::system_thread_stack_size(),
-            thread_start_hook: None,
+            thread_start_hook: ThreadStartHook::default(),
             catch_panics: false,
             storage_directory,
             storage_blob_layouts: BlobLayout::ALL,
@@ -218,13 +222,13 @@ impl Config {
     /// The thread calling [crate::Runner::start] is already running and is excluded.
     ///
     /// The callback may run concurrently. It must return promptly and must not panic.
-    /// A panic on a Rayon worker can abort the process.
+    /// A panic aborts the process.
     #[stability(ALPHA)]
     pub fn with_thread_start_hook(
         mut self,
         hook: impl Fn() + Send + Sync + RefUnwindSafe + 'static,
     ) -> Self {
-        self.thread_start_hook = Some(Arc::new(hook));
+        self.thread_start_hook = ThreadStartHook::new(hook);
         self
     }
     /// See [Config]
@@ -334,7 +338,7 @@ pub struct Executor {
     shutdown: Mutex<Stopper>,
     panicker: Panicker,
     thread_stack_size: usize,
-    thread_start_hook: Option<ThreadStartHook>,
+    thread_start_hook: ThreadStartHook,
 }
 
 /// Closes task admission and tracks wrappers through user-future drop and descendant cleanup.
@@ -422,14 +426,13 @@ impl crate::Runner for Runner {
         // Initialize runtime
         let metrics = Arc::new(Metrics::init(&mut runtime_registry));
         let mut builder = Builder::new_multi_thread();
+        let hook = self.cfg.thread_start_hook.clone();
         builder
             .worker_threads(self.cfg.worker_threads.get())
             .max_blocking_threads(self.cfg.max_blocking_threads.get())
             .thread_stack_size(self.cfg.thread_stack_size)
+            .on_thread_start(move || hook.run())
             .enable_all();
-        if let Some(hook) = self.cfg.thread_start_hook.clone() {
-            builder.on_thread_start(move || hook());
-        }
         if let Some(global_queue_interval) = self.cfg.global_queue_interval {
             builder.global_queue_interval(global_queue_interval.get());
         }
@@ -634,9 +637,7 @@ impl crate::Spawner for Context {
                 let handle = executor.runtime.clone();
                 let hook = executor.thread_start_hook.clone();
                 move || {
-                    if let Some(hook) = hook {
-                        hook();
-                    }
+                    hook.run();
                     handle.block_on(f);
                 }
             });
@@ -683,14 +684,14 @@ impl crate::Spawner for Context {
 #[stability(BETA)]
 impl crate::Strategizer for Context {
     fn strategy(&self, parallelism: NonZeroUsize) -> Rayon {
-        let mut builder =
-            ThreadPoolBuilder::new(parallelism).stack_size(self.executor.thread_stack_size);
-        if let Some(hook) = self.executor.thread_start_hook.clone() {
-            builder = builder.start_handler(move |_| hook());
-        }
+        let hook = self.executor.thread_start_hook.clone();
         self.executor
             .rayon
-            .build(builder)
+            .build(
+                ThreadPoolBuilder::new(parallelism)
+                    .stack_size(self.executor.thread_stack_size)
+                    .start_handler(move |_| hook.run()),
+            )
             .expect("the Tokio Rayon thread pool must build")
     }
 }

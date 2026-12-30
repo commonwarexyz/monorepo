@@ -360,7 +360,10 @@ use crate::{
         CounterFamily, Gauge, GaugeFamily, GaugeValue, Metric, Register, Registered, Registry,
         add_attribute, raw, task::Label, validate_label,
     },
-    utils::{self, FactoryGuard, MetricHandle, Panicker, signal::Stopper, supervision::Tree},
+    utils::{
+        self, FactoryGuard, MetricHandle, Panicker, signal::Stopper, supervision::Tree,
+        thread::ThreadStartHook,
+    },
 };
 use commonware_macros::select;
 use commonware_parallel::{Rayon, RayonPools, rayon::ThreadPoolBuilder};
@@ -375,7 +378,7 @@ use std::{
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     num::{NonZeroU32, NonZeroUsize},
     ops::RangeInclusive,
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    panic::{AssertUnwindSafe, RefUnwindSafe, catch_unwind, resume_unwind},
     path::PathBuf,
     pin::{Pin, pin},
     rc::Rc,
@@ -443,6 +446,9 @@ pub struct Config {
     /// Stack size for pool, dedicated, blocking, blocking I/O, and Rayon
     /// threads.
     thread_stack_size: usize,
+    /// Hook that each thread the runtime creates runs as it starts, unset by
+    /// default.
+    thread_start_hook: ThreadStartHook,
     /// Whether spawned-task panics and the failures of dedicated and blocking
     /// workers are caught. Task-disposal panics during worker execution
     /// are contained with either setting.
@@ -484,6 +490,7 @@ impl Config {
             storage_queue_depth: NZU32!(1024),
             idle_spinner: SpinnerConfig::default(),
             thread_stack_size: utils::thread::system_thread_stack_size(),
+            thread_start_hook: ThreadStartHook::default(),
             catch_panics: false,
             storage_directory: env::temp_dir().join(format!("commonware_iouring_runtime_{suffix}")),
             storage_blob_layouts: BlobLayout::ALL,
@@ -639,6 +646,23 @@ impl Config {
     /// threads. Worker zero runs on the calling thread and keeps its stack.
     pub const fn with_thread_stack_size(mut self, size: usize) -> Self {
         self.thread_stack_size = size;
+        self
+    }
+
+    /// Set a hook that runs once on each thread the runtime creates, before the
+    /// thread does any work.
+    ///
+    /// It runs on pool, dedicated, blocking, blocking I/O, storage, and Rayon
+    /// threads. Worker zero runs on the thread calling
+    /// [`crate::Runner::start`], which already exists and does not run it.
+    ///
+    /// Threads can run the hook concurrently. It must return promptly and must
+    /// not panic. A panic aborts the process.
+    pub fn with_thread_start_hook(
+        mut self,
+        hook: impl Fn() + Send + Sync + RefUnwindSafe + 'static,
+    ) -> Self {
+        self.thread_start_hook = ThreadStartHook::new(hook);
         self
     }
 
@@ -1171,12 +1195,14 @@ impl crate::Spawner for Context {
 
 impl crate::Strategizer for Context {
     fn strategy(&self, parallelism: NonZeroUsize) -> Rayon {
+        let hook = self.shared.cfg.thread_start_hook.clone();
         self.shared
             .rayon
             .build(
                 ThreadPoolBuilder::new(parallelism)
                     .thread_name(|position| format!("iou-rayon-{}", position.index))
-                    .stack_size(self.shared.cfg.thread_stack_size),
+                    .stack_size(self.shared.cfg.thread_stack_size)
+                    .start_handler(move |_| hook.run()),
             )
             .expect("the io_uring Rayon thread pool must build")
     }
@@ -2173,6 +2199,9 @@ impl Resident {
         parker: Parker,
         ready: mpsc::Sender<Result<(), Panic>>,
     ) {
+        // Run the hook before the worker starts and reports that it is ready.
+        shared.cfg.thread_start_hook.run();
+
         // Keep the pool so a failure during cleanup can still wake worker zero.
         let pool = shared.pool.clone();
         let (role, mailbox) = match &self {
@@ -2298,29 +2327,6 @@ impl crate::Runner for Runner {
         Scope::assert_vacant();
         self.cfg.validate();
 
-        // On Linux 6.16 and later without upstream fix 3eff68bce255, a private
-        // futex wait that io_uring queues before the process has created its
-        // first thread lands in the global futex hash. The first thread
-        // created afterwards installs the process's private hash, where every
-        // later wake looks instead, so that ring wait never completes. Worker
-        // zero runs on this thread, and with one worker the process can have
-        // no other thread. Creating a thread before any worker can queue a
-        // ring wait installs the private hash first, and the hash outlives the
-        // thread. This runs on every start, since one thread costs little and
-        // needs no reasoning about which threads exist already. Upstream commit
-        // 3eff68bce255 ("io_uring/futex: allocate private hash before
-        // waiting", merged for 7.4 and backported to 6.18.60, 7.2.14 and
-        // 7.3.2) fixes the kernel. Remove this once the documented kernel
-        // target excludes every release without that fix.
-        let hash = thread::Builder::new()
-            .name("iou-futex".into())
-            .spawn(|| {})
-            .unwrap_or_else(|error| {
-                panic!("failed to create the io_uring futex hash thread: {error}")
-            });
-
-        hash.join().expect("an empty thread cannot panic");
-
         let mut registry = Registry::new();
         let mut runtime_registry = registry.sub_registry(METRICS_PREFIX);
         let metrics = TaskMetrics::new(&mut runtime_registry);
@@ -2336,6 +2342,7 @@ impl crate::Runner for Runner {
             blob_layouts: self.cfg.storage_blob_layouts.clone(),
             max_threads: self.cfg.max_storage_threads,
             keep_alive: self.cfg.storage_keep_alive,
+            thread_start_hook: self.cfg.thread_start_hook.clone(),
         });
 
         // Storage construction acquires the directory hold first. This sync
