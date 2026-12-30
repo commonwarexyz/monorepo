@@ -1036,10 +1036,14 @@ byte 6. Each draws its storage fault plan and its restart from the tape without 
      kind. The flip slices a blob in the pages its partition is opened with: 128 data
      bytes in the database's partitions, 1024 in the voter journal and marshal's archive keys.
      Marshal's archive values are framed blobs without pages, sliced at the same 1036-byte
-     stride. In a blob of more than one page the flip lands in a non-final page, so recovery
-     cannot take it for a torn tail; a closed blob of every adapter's operation log (its witness
-     journal in a compact adapter) spans more than one page. In a blob of one page or less it
-     lands in any byte, and recovery currently can truncate that page as a torn tail. A metadata
+     stride. In a blob of more than one page the flip lands in a non-final page, which no crash
+     tears, but recovery can still truncate the section there: at or above a section's commit
+     marker, which trails completed syncs, recovery of marshal's archive keys and values
+     truncates the section at the first key page or value that fails its check, in any page, and
+     reports no error, so a flip there can remove synced blocks, the processed one included. A
+     closed blob of every adapter's operation log (its witness journal in a compact adapter)
+     spans more than one page. In a blob of one page or less it lands in any byte, and recovery
+     currently can truncate that page as a torn tail. A metadata
      partition's blobs are unpaged, each a whole copy of its store under one checksum: the flip
      lands in any byte of one copy, and the store's open falls back to the other copy, which
      may be one sync older or empty (I13 exempts the victim's next start from its lower
@@ -1053,9 +1057,17 @@ byte 6. Each draws its storage fault plan and its restart from the tape without 
      data disagree, a database or Merkle structure that fails a consistency check, a database
      that recovers to another target than the one it synced, or a metadata store whose two
      copies both fail validation) or equals a fixed stop message that drops one (an epoch-cache
-     archive that fails to initialize); a victim that stops on one stays down. A victim down
-     after a flip is outside R12's bound of one identity down at a time: the schedule's restarts
-     of the other identities go on. On a run with a flip, I16 watches the other three nodes (R8).
+     archive that fails to initialize, or, only after a flip in the keys or values of marshal's
+     finalized-block archive, whose recovery drops the corruption it truncates, marshal's read of
+     the block that backs its processed position); a victim that stops on one stays down. A
+     victim down after a flip is outside R12's bound of one identity down at a time: the
+     schedule's restarts of the other identities go on. On a run with a flip, I16 watches the
+     other three nodes (R8).
+
+     Decision: a victim panic with marshal's message "processed position must be backed by a
+     stored block" is no longer detected after a flip in a `-blocks-value` or `-blocks-key`
+     partition, because recovery can truncate synced blocks there. This is temporary: it ends
+     when storage recovery reports that damage or marshal fails closed at start.
 
    A panic outside the victim, a victim panic before any delivered failure or flip, a victim
    panic outside a poll that received a failure (such as a failed assertion) whose message
@@ -2251,9 +2263,9 @@ reference implementation and may change without amending this document.
   fixed stop message of a task that joins a victim task that panicked, and an end of any other
   engine fail the run, because a storage failure is fatal and never a miss. A bit flip lands only
   between a crash and a restart, in a closed blob: in a non-final page of a blob of more than one
-  page, where recovery may not truncate it, or in any byte of a blob of one page or less or of a
-  metadata copy, where recovery
-  currently can truncate that page or fall back to the other copy. After a flip in the voter
+  page, which no crash tears, or in any byte of a blob of one page or less or of a metadata copy.
+  Recovery currently can truncate the section at the flipped page or value, in any page (§7.2),
+  or fall back to the other copy. After a flip in the voter
   journal, the journal's replay MUST fail, or return the records it held before the flip in their
   order, with every other section unchanged and the flipped section a prefix of what it held; the
   victim stays down for the rest of the run. A plan that fails a restart MUST crash the faulty
