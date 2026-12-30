@@ -1,5 +1,7 @@
 use crate::merkle::{Family, Location};
-use commonware_codec::{Buf, EncodeSize, Error as CodecError, Read, ReadExt as _, Write};
+use commonware_codec::{
+    Buf, EncodeSize, Error as CodecError, MaxEncodeSize, Read, ReadExt as _, Write,
+};
 use commonware_cryptography::Digest;
 use commonware_runtime::BufMut;
 use commonware_utils::range::NonEmptyRange;
@@ -60,6 +62,11 @@ impl<F: Family, D: Digest> EncodeSize for Target<F, D> {
     fn encode_size(&self) -> usize {
         self.root.encode_size() + self.range.encode_size()
     }
+}
+
+impl<F: Family, D: Digest> MaxEncodeSize for Target<F, D> {
+    const MAX_ENCODE_SIZE: usize =
+        D::MAX_ENCODE_SIZE + NonEmptyRange::<Location<F>>::MAX_ENCODE_SIZE;
 }
 
 impl<F: Family, D: Digest> Read for Target<F, D> {
