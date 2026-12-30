@@ -587,6 +587,7 @@ async fn paced_restarts<B: Backend>(
             victim.max_applied() >= target
         })
         .await;
+        runner::check_engines_running(correct, None);
         runner::restart_observed_with(
             context,
             cluster,
@@ -708,6 +709,7 @@ async fn run<B: Backend>(
     // of the run.
     invariants::check_no_correct_blocked_among(&cluster.oracle, &cluster.participants, 0..faults)
         .await;
+    runner::check_engines_running(&mut correct, None);
     trace_oracle::check(&trace);
     let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();

@@ -38,7 +38,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{Digest as DigestTrait, Digested, certificate::ConstantProvider};
 use commonware_p2p::{Sender as SenderTrait, simulated::Oracle};
-use commonware_runtime::deterministic;
+use commonware_runtime::{Handle, deterministic};
 use futures::future::BoxFuture;
 
 /// The epoch-scoped scheme provider every marshal wrapper is built with.
@@ -81,14 +81,15 @@ pub(super) trait Marshal: Clone + Send + Sync + 'static {
     /// The genesis block as marshal stores it.
     fn stored_genesis(genesis: &Block<Self>) -> <Self::Variant as Variant>::Block;
 
-    /// Start block dissemination on the broadcast channel.
+    /// Start block dissemination on the broadcast channel: the mailbox marshal
+    /// reads blocks from, and the task of the engine that serves it.
     fn start_dissemination(
         context: deterministic::Context,
         oracle: &Oracle<PublicKey, deterministic::Context>,
         identity: PublicKey,
         provider: Provider,
         channel: (impl SenderTrait<Name = PublicKey>, ChannelReceiver),
-    ) -> Self::Buffer;
+    ) -> (Self::Buffer, Handle<()>);
 
     /// Wrap the erased stateful mailbox into the Simplex automaton, relay, and
     /// reporter, which place heights in epochs by `epocher`.
@@ -345,7 +346,7 @@ mod standard {
             identity: PublicKey,
             _provider: Provider,
             channel: (impl SenderTrait<Name = PublicKey>, ChannelReceiver),
-        ) -> Self::Buffer {
+        ) -> (Self::Buffer, Handle<()>) {
             let (engine, buffer) = buffered::Engine::new(
                 context,
                 buffered::Config {
@@ -359,8 +360,7 @@ mod standard {
                     strategy: Sequential,
                 },
             );
-            engine.start(channel);
-            buffer
+            (buffer, engine.start(channel))
         }
 
         fn automaton(
@@ -483,7 +483,7 @@ mod coding {
             identity: PublicKey,
             provider: Provider,
             channel: (impl SenderTrait<Name = PublicKey>, ChannelReceiver),
-        ) -> Self::Buffer {
+        ) -> (Self::Buffer, Handle<()>) {
             let (engine, shards) = shards::Engine::new(
                 context,
                 shards::Config {
@@ -497,8 +497,7 @@ mod coding {
                     peer_provider: oracle.manager(),
                 },
             );
-            engine.start(channel);
-            shards
+            (shards, engine.start(channel))
         }
 
         fn automaton(

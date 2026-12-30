@@ -371,6 +371,7 @@ async fn run(
             usize::from(input.required_heights),
         )
         .await;
+        runner::check_engines_running(&mut correct, Some(&faults));
         runner::restart_observed_with(&context, &cluster, &mut correct[JOINER], downtime).await;
     }
     faults
@@ -500,6 +501,7 @@ async fn run(
     faults.check_end(&context, &mut correct).await;
     invariants::check_no_correct_blocked(&cluster.oracle, &cluster.participants, None).await;
     faults.check_settled(&mut correct);
+    runner::check_engines_running(&mut correct, Some(&faults));
     trace_oracle::check(&trace);
     let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();
