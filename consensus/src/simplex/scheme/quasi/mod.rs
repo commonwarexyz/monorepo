@@ -40,9 +40,24 @@
 //!   fixed-size.
 //! - **Zero-delay smallest-quorum assembly and shrinking**: Assembly builds an exact `2f + 1`
 //!   quorum immediately without waiting, preferring Tier-1, then Counter WOTS+C, then stateless
-//!   fallback. Inbound or local certificates carrying fallback or overflow votes shrink as smaller
-//!   Tier-1 or Counter votes arrive locally, collapsing hybrid certificates back to pure Tier-1 and
-//!   dropping the light-client [FallbackProof] roster whenever fallback signatures are eliminated.
+//!   fallback. Inbound or local certificates carrying fallback or overflow votes shrink using
+//!   matching local votes without waiting:
+//!
+//! ```text
+//!   priority order (smallest -> largest, exact 2f + 1):
+//!     Tier-1 (Notarize / Det-QUASI)  >  Counter WOTS+C  >  stateless fallback (K)
+//!
+//!   Overflow (Counter + K) or Hybrid (Tier-1 + Overflow)
+//!     |
+//!     +-- merge verified local Tier-1 / Counter votes (free)
+//!     +-- verify pending Tier-1 if Tier-1 < 2f+1, then pending Counter if Tier-1+Counter < 2f+1
+//!     |   (never verify pending fallback votes, return bad pending signers to block)
+//!     |
+//!     v
+//!   Tier-1 >= 2f+1?              -> pure Notarize / Quasi (0 Counter proof, 0 FallbackProof roster)
+//!   Tier-1 + Counter >= 2f+1?    -> Hybrid / Overflow without FallbackProof roster
+//!   else                         -> all valid Tier-1 + Counter + minimum K to reach 2f+1
+//! ```
 //! - **Tier-1 slot exclusion**: Once a validator holding a Tier-1 tree spends a slot (or either
 //!   half of a `Finalize`/`Nullify` pair), it returns `None` rather than falling back to Counter or
 //!   `K` on that slot. Once any Counter vote is emitted, its highest slot pins that journal section
