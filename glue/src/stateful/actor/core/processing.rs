@@ -483,6 +483,7 @@ mod tests {
         task::{Context, Poll},
         time::Duration,
     };
+    use tokio::task;
     use tracing::Span;
 
     /// Returns the selected branch through `tip`, owning `bodies` so every acquisition of one
@@ -8491,14 +8492,16 @@ mod tests {
         });
     }
 
-    /// A parent can enter and leave the cache before a queued job runs.
+    /// A queued job can lose its cached parent before acquisition, even across a budget yield.
     #[rstest::rstest]
-    #[case::parent(3, false)]
-    #[case::predecessor(2, false)]
-    #[case::predecessor_in_progress(2, true)]
+    #[case::parent(3, false, false)]
+    #[case::predecessor(2, false, false)]
+    #[case::predecessor_in_progress(2, true, false)]
+    #[case::cooperative_yield(2, false, true)]
     fn queued_replay_checks_its_cached_parent(
         #[case] cached: usize,
         #[case] late: bool,
+        #[case] budget_yield: bool,
         #[values(false, true)] rival: bool,
     ) {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
@@ -8556,6 +8559,18 @@ mod tests {
             jobs.verify(verify);
             if let Some(publish) = publish {
                 publish.await.unwrap();
+            }
+
+            // The first poll can yield before either select branch runs.
+            if budget_yield {
+                with_last_budget_unit(async {
+                    task::consume_budget().await;
+                    jobs.complete_ready();
+
+                    // Let Tokio wake the queued job before this runtime exits.
+                    task::yield_now().await;
+                });
+                assert!(poll!(&mut request).is_pending());
             }
 
             // Sealing a rival discards the cached branch before the job can use it.
