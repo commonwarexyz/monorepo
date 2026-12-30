@@ -37,9 +37,6 @@ struct Entry<V> {
 
     /// The value's encoded size, before any compression.
     bytes: usize,
-
-    /// Whether the value entered after a read missed it, rather than when appended.
-    filled: bool,
 }
 
 /// Bounds on what a [ValueCache] holds.
@@ -59,9 +56,6 @@ pub struct Capacity {
 pub struct Stats {
     /// Reads served from the cache.
     pub hits: u64,
-
-    /// Reads served by values that entered after a read missed them.
-    pub filled_hits: u64,
 
     /// Reads the cache could not serve.
     pub misses: u64,
@@ -259,9 +253,6 @@ impl<V> Lease<V> {
             return None;
         };
         stats.hits += 1;
-        if entry.filled {
-            stats.filled_hits += 1;
-        }
         Some((self.cache.clone)(&entry.value))
     }
 
@@ -272,7 +263,6 @@ impl<V> Lease<V> {
         let entry = (bytes <= self.cache.max_bytes).then(|| Entry {
             value: (self.cache.clone)(value),
             bytes,
-            filled: false,
         });
 
         // Take the values this one displaces, if any, and drop them after releasing the lock.
@@ -315,7 +305,6 @@ impl<V> Lease<V> {
         let entry = Entry {
             value: (self.cache.clone)(value),
             bytes,
-            filled: true,
         };
 
         // Take the values this one displaces, if any, and drop them after releasing the lock.
@@ -384,7 +373,7 @@ mod tests {
     use super::*;
     use commonware_utils::{NZUsize, test_rng};
     use rand::RngExt as _;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     /// The frame size of every value these tests cache.
     const SIZE: u32 = 12;
@@ -406,6 +395,10 @@ mod tests {
         });
         let mut leases = [cache.lease(), cache.lease()];
         let mut stored = HashMap::new();
+
+        // The locations whose last value entered after a miss, and the hits they served.
+        let mut filled = HashSet::new();
+        let mut filled_hits = 0;
         for value in 0..20_000u64 {
             let journal = rng.random_range(0..leases.len());
             let section = rng.random_range(0..4);
@@ -418,13 +411,18 @@ mod tests {
                     let bytes = rng.random_range(1..MAX_BYTES + 20);
                     lease.append(section, offset, SIZE, bytes, &value);
                     stored.insert(location, value);
+                    filled.remove(&location);
                 }
                 40..90 => match lease.get(section, offset, SIZE) {
-                    Some(hit) => assert_eq!(Some(&hit), stored.get(&location)),
+                    Some(hit) => {
+                        assert_eq!(Some(&hit), stored.get(&location));
+                        filled_hits += usize::from(filled.contains(&location));
+                    }
                     None => {
                         let bytes = rng.random_range(1..40);
                         let value = *stored.entry(location).or_insert(value);
                         lease.fill(section, offset, SIZE, bytes, &value);
+                        filled.insert(location);
                     }
                 },
                 90..95 => lease.remove_section(section),
@@ -449,7 +447,7 @@ mod tests {
             assert!(state.stats.bytes <= MAX_BYTES);
         }
         let stats = cache.stats();
-        assert!(stats.evictions > 0 && stats.filled_hits > 0);
+        assert!(stats.evictions > 0 && filled_hits > 0);
     }
 
     #[test]
@@ -475,7 +473,6 @@ mod tests {
             cache.stats(),
             Stats {
                 hits: 3,
-                filled_hits: 1,
                 misses: 2,
                 appended: 3,
                 filled: 1,

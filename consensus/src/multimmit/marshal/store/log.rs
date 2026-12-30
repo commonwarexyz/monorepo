@@ -1172,7 +1172,7 @@ mod tests {
                 assert_eq!(read(&mut log, 0, rows[0].1).await, 10);
             }
             let stats = cache.stats();
-            assert_eq!((stats.filled, stats.filled_hits, stats.misses), (1, 1, 1));
+            assert_eq!((stats.filled, stats.hits, stats.misses), (1, 4, 1));
         });
     }
 

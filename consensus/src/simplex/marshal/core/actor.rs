@@ -86,17 +86,6 @@ struct Written {
 type ReaderTask<E, V, FC, FB, T> =
     Reader<E, V, <FC as Certificates>::Reader, <FB as Blocks>::Reader, T>;
 
-// The configuration an actor of variant `V` takes.
-type ConfigFor<P, ES, T, V> = Config<
-    P,
-    ES,
-    T,
-    <V as Variant>::ApplicationBlock,
-    <V as Variant>::Block,
-    <V as Variant>::StoredBlock,
-    <V as Variant>::Commitment,
->;
-
 /// Decode a certificate from the front of `value`, leaving a copy of the rest in `value`.
 ///
 /// The certificate and the block that follows it keep no view of the delivery, so caching either
@@ -260,7 +249,7 @@ where
         context: E,
         finalizations_by_height: FC,
         mut finalized_blocks: FB,
-        config: ConfigFor<P, ES, T, V>,
+        config: Config<P, ES, T, V::ApplicationBlock, V::Block, V::StoredBlock, V::Commitment>,
     ) -> (Self, Mailbox<P::Verifier, V, N>, Floor) {
         // Initialize cache
         let prunable_config = cache::Config {
