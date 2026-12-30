@@ -886,6 +886,30 @@ impl ClMul for NativeX86V4C {
 }
 
 impl X86V4C for NativeX86V4C {
+    #[cfg(all(feature = "std", not(miri)))]
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn demote_lines<'a>(self, lines: impl Iterator<Item = &'a u8>) {
+        // CLDEMOTE is optional even on CPUs with the full vector profile.
+        static SUPPORTED: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| __cpuid_count(7, 0).ecx & (1 << 25) != 0);
+        if !*SUPPORTED {
+            return;
+        }
+
+        // Issue one hint for each address the caller supplied.
+        for byte in lines {
+            // SAFETY: CPUID established CLDEMOTE support and the reference is valid for one byte.
+            unsafe {
+                core::arch::asm!(
+                    "cldemote [{p}]",
+                    p = in(reg) core::ptr::from_ref(byte),
+                    options(nostack, preserves_flags, readonly),
+                );
+            }
+        }
+    }
+
     #[inline]
     fn u32_load_be(self, input: &[u8]) -> __m512i {
         assert!(input.len() >= 64);
@@ -926,6 +950,22 @@ impl X86V4C for NativeX86V4C {
     fn u64_eq_mask(self, a: __m512i, b: __m512i) -> u8 {
         // SAFETY: The token guarantees AVX-512F.
         unsafe { _mm512_cmpeq_epi64_mask(a, b) }
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn u32x4_ternary<const MASK: i32>(self, a: __m128i, b: __m128i, c: __m128i) -> __m128i {
+        assert!((0..256).contains(&MASK));
+        // SAFETY: Token construction established AVX-512F and AVX-512VL.
+        unsafe { _mm_ternarylogic_epi32::<MASK>(a, b, c) }
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn u32x4_rotate_left64<const N: u32>(self, value: __m128i) -> __m128i {
+        assert!(N < 64);
+        // SAFETY: Token construction established AVX-512F and AVX-512VL.
+        unsafe { _mm_rolv_epi64(value, _mm_set1_epi64x(N as i64)) }
     }
 
     #[inline]

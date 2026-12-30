@@ -860,6 +860,15 @@ impl Simd for NativeNeon {
     #[inline]
     fn u32_rotate_right<const N: u32>(self, value: uint32x4_t) -> uint32x4_t {
         assert!(N < 32);
+
+        // A byte rotation needs one table lookup on little-endian lanes.
+        // Each group of four indices stays within its original word.
+        #[cfg(target_endian = "little")]
+        if N == 8 {
+            let indices = self.u8_load(&[1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12]);
+            return self.u8_as_u32(self.u8_table_lookup(self.u32_as_u8(value), indices));
+        }
+
         macro_rules! rot_imm {
             ($($k:literal => $rev:literal),* $(,)?) => {
                 // SAFETY: Construction of this token established NEON support.
@@ -1085,6 +1094,48 @@ impl ClMul for NativeNeon {
 }
 
 impl Neon for NativeNeon {
+    #[commonware_macros::stability(ALPHA)]
+    #[inline(always)]
+    fn xor_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64 {
+        assert!(N < 64);
+        let result;
+
+        // SAFETY: AArch64 EOR reads two integer registers and writes only
+        // its destination. The rotation is a six-bit immediate.
+        unsafe {
+            core::arch::asm!(
+                "eor {out}, {a}, {b}, ror #{n}",
+                a = in(reg) a,
+                b = in(reg) b,
+                n = const N % 64,
+                out = lateout(reg) result,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        result
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[inline(always)]
+    fn andnot_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64 {
+        assert!(N < 64);
+        let result;
+
+        // SAFETY: AArch64 BIC reads two integer registers and writes only
+        // its destination. The rotation is a six-bit immediate.
+        unsafe {
+            core::arch::asm!(
+                "bic {out}, {a}, {b}, ror #{n}",
+                a = in(reg) a,
+                b = in(reg) b,
+                n = const N % 64,
+                out = lateout(reg) result,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        result
+    }
+
     #[commonware_macros::stability(ALPHA)]
     #[inline]
     fn u64_ext(self, a: Self::U64, b: Self::U64) -> Self::U64 {
