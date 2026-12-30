@@ -13,7 +13,7 @@ use commonware_runtime::telemetry::metrics::{Counter, Gauge};
 const MUST_CALL_NEXT: &str = "must call Cursor::next()";
 const NO_ACTIVE_ITEM: &str = "no active item in Cursor";
 
-/// A cursor starts before its first item. An edit determines where iteration resumes.
+/// Public cursors start before the first item. An edit determines where iteration resumes.
 ///
 /// ```text
 /// NeedNext(i) -- next --> Active(i) -- delete --> NeedNext(i)
@@ -52,6 +52,18 @@ impl<'a, K: Ord + Copy, V, G, C> Cursor<'a, K, V, G, C> {
             slot: Some(slot),
             state: State::NeedNext { from: 0 },
         }
+    }
+
+    /// Continue a lookup with the first value already selected.
+    pub(super) const fn at_head(
+        partition: &'a mut Partition<K, V>,
+        index: &'a mut IndexState<G, C>,
+        key: K,
+        slot: usize,
+    ) -> Self {
+        let mut cursor = Self::new(partition, index, key, slot);
+        cursor.state = State::Active { offset: 0 };
+        cursor
     }
 
     fn active(&self) -> usize {

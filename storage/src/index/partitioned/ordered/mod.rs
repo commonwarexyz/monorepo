@@ -115,13 +115,13 @@ impl<G: GaugeHandle, C: CounterHandle> IndexState<G, C> {
     ) {
         match (update.old, update.new) {
             (Some(old), new) => {
-                let (slot, _) = partition
+                let (slot, &head) = partition
                     .heads()
                     .get_with_slot(&key)
                     .expect("key should be known to exist");
-                let mut cursor = Cursor::new(partition, self, key, slot);
+                let mut cursor = Cursor::at_head(partition, self, key, slot);
                 assert!(
-                    cursor.find(|value| *value == old),
+                    head == old || cursor.find(|value| *value == old),
                     "known key with given old value should have been found"
                 );
                 match new {
