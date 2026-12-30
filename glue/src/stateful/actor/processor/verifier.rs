@@ -47,6 +47,9 @@ pub(in crate::stateful::actor) enum Next<B: Block> {
     Complete,
 }
 
+/// A verification keeps the candidate's seal evidence until processing starts.
+type Candidate<A, E> = (Digested<<A as Application<E>>::Block>, CacheWait<A, E>);
+
 /// A request's acquired ancestry and the execution steps that remain before it completes.
 ///
 /// Each step checks its parent's state again when it forks batches.
@@ -57,8 +60,7 @@ pub(in crate::stateful::actor) struct Prepared<E, A: Application<E>> {
     held: [CacheWait<A, E>; 2],
     /// Selected positions and the current range dependency survive between reads.
     watched: ReplayWatch<A, E>,
-    /// Keep the candidate's seal evidence until it enters processing.
-    block: Option<(Digested<A::Block>, CacheWait<A, E>)>,
+    block: Option<Candidate<A, E>>,
     /// Missing blocks up to and including the parent.
     replay: Option<ReplayPath<A::Block>>,
     /// Verification timer, observed only when the verification accepts its block.
