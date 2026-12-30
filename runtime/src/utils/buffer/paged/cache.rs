@@ -20,9 +20,11 @@
 //!
 //! A warm ([CacheRef::warm]) joins and starts batches like a batched miss. It caches the pages
 //! its own batch reads as expected entries, and marks each page it joins expected as it arrives.
-//! A warm for a single read ([Expectation::Once]) leaves a page it joins as its source cached
-//! it, and caches it again as an expected entry only if it was evicted before the warm received
-//! it. A reader that joins the batch can finish as soon as it receives the pages it selected.
+//! A warm for a single read ([Expectation::Once]) leaves a page another read supplies as that
+//! read cached it, whether the warm joined the read or the read cached the page while the warm's
+//! own batch read it. It caches a page it joined again as an expected entry only if the page was
+//! evicted before the warm received it. A reader that joins the batch can finish as soon as it
+//! receives the pages it selected.
 //!
 //! A reader joins everything it needs before driving any of it, examining its misses over a few
 //! holds of the cache's write lock and registering its own batch only at the end of the last
@@ -1858,17 +1860,19 @@ impl Cache {
             .link(index, blob_id, prior.map(|(prior, _)| prior));
     }
 
-    /// Like [Self::cache_expected], for a page read ahead of a single request. A resident page is
-    /// marked as [cache::Cache::expect_once] marks it, and a missing one is cached as a demand miss
-    /// would be ([Self::cache]) and then marked the same way.
+    /// Like [Self::cache_expected], for a page read ahead of a single request. A missing page is
+    /// cached as a demand miss would be ([Self::cache]) and then marked as
+    /// [cache::Cache::expect_once] marks it. A resident page is left as its source cached it,
+    /// since that source either requested the page or was another warm.
     fn cache_expected_once(&mut self, blob_id: u64, page: &[u8], page_num: u64) {
         let key = (blob_id, page_num);
-        if !self.cache.expect_once(&key) {
-            self.cache(blob_id, page, page_num);
-
-            // A page admitted to Main does not count its first request as use either.
-            self.cache.expect_once(&key);
+        if self.cache.contains(&key) {
+            return;
         }
+        self.cache(blob_id, page, page_num);
+
+        // A page admitted to Main does not count its first request as use.
+        self.cache.expect_once(&key);
     }
 
     /// [Self::expect] when `expectation` is [Expectation::Soon]. Otherwise marks the page as
@@ -4831,6 +4835,31 @@ mod tests {
 
             // The reader requested page 0, so the warm neither marked it expected nor recorded
             // use, and its next request references it.
+            assert!(!cache_ref.cache.read().cache.is_referenced(&(0, 0)));
+            assert!(is_cached(&cache_ref, 0, 0));
+            assert!(cache_ref.cache.read().cache.is_referenced(&(0, 0)));
+        });
+    }
+
+    #[test_traced]
+    fn test_warm_once_leaves_a_page_cached_during_its_read_unmarked() {
+        let executor = deterministic::Runner::default();
+        executor.start(|_| async move {
+            let (blob, mut opens) = GatedBlob::new(1);
+
+            // A one-page cache has no probation queue, so every insert enters Main.
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(1));
+
+            // A warm for a single read blocks in its own read of page 0. A reader that missed the
+            // page before the warm registered that read caches it from a read of its own.
+            let mut warm = pin!(cache_ref.warm(&blob, 0, &[0], Expectation::Once));
+            assert!(poll!(warm.as_mut()).is_pending());
+            assert_eq!(cache_ref.cache(0, &[0; PAGE_SIZE.get() as usize], 0), 0);
+            open(&mut opens);
+            assert_eq!(warm.await.unwrap(), 1);
+
+            // The reader requested page 0, so the warm did not mark it expected, and its next
+            // request references it.
             assert!(!cache_ref.cache.read().cache.is_referenced(&(0, 0)));
             assert!(is_cached(&cache_ref, 0, 0));
             assert!(cache_ref.cache.read().cache.is_referenced(&(0, 0)));
