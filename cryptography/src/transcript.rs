@@ -465,13 +465,9 @@ impl<H: Hasher> Transcript<H> {
     /// ```
     #[commonware_macros::stability(ALPHA)]
     pub fn sample(&self, label: &'static [u8], bound: NonZeroU64) -> u64 {
-        // The compiler can save a returned value in this frame while the scrub runs, so use a place
-        // that is wiped.
-        let mut value = Zeroizing::new(0);
         scrubbed(H::label_stack(label.len()), |scrub| {
-            *value = sample(&mut self.stream(scrub, label), bound);
-        });
-        *value
+            sample(&mut self.stream(scrub, label), bound)
+        })
     }
 
     /// Return a commitment to the history so far without closing the current packet.

@@ -34,9 +34,9 @@ struct WipeStorage<T>(*mut T);
 
 impl<T> Drop for WipeStorage<T> {
     fn drop(&mut self) {
-        // SAFETY: The guard drops before the enclosing Secret releases its storage, so the pointer
-        // is valid for a write of `size_of::<T>()` bytes. Only this pointer accesses the slot after
-        // the value is moved or dropped. The slot is then read as [MaybeUninit], which any bytes
+        // SAFETY: The guard drops before its owner releases the storage, so the pointer is valid
+        // for a write of `size_of::<T>()` bytes. Only this pointer accesses the slot after the
+        // value is moved or dropped. The slot is then read as [MaybeUninit], which any bytes
         // satisfy.
         unsafe {
             self.0.write_bytes(0, 1);
@@ -233,8 +233,8 @@ fn position() -> usize {
 /// overflows the stack of a thread that has less left, which aborts the process.
 ///
 /// Capture secrets by reference, because a moved capture leaves a copy with the caller. Return the
-/// result directly for the same reason. Write a secret of a few words to a place that the caller
-/// wipes, because the compiler can save such a result in the frame of the caller during the scrub.
+/// result directly for the same reason. A result of any size leaves no other copy in the frame of
+/// the caller.
 #[inline(always)]
 pub fn scrubbed<R>(stack: Stack, operation: impl for<'s> FnOnce(Scrub<'s>) -> R) -> R {
     // An inlined operation would keep its values in the frame of the caller, above the scrub.
@@ -243,9 +243,28 @@ pub fn scrubbed<R>(stack: Stack, operation: impl for<'s> FnOnce(Scrub<'s>) -> R)
         operation(scrub)
     }
 
-    let _scrub = ScrubOnDrop(stack);
-    run(Scrub::below(stack), operation)
+    // A larger result goes straight to the place where the caller keeps it. A smaller one comes
+    // back in registers, which the compiler has to save in the frame of the caller while the scrub
+    // runs. Keep it in a slot instead and wipe the slot.
+    if size_of::<R>() == 0 || size_of::<R>() > IN_REGISTERS {
+        let _scrub = ScrubOnDrop(stack);
+        return run(Scrub::below(stack), operation);
+    }
+    let mut result = MaybeUninit::uninit();
+    {
+        let _scrub = ScrubOnDrop(stack);
+        run(Scrub::below(stack), |scrub| {
+            result.write(operation(scrub));
+        });
+    }
+    let slot = WipeStorage(result.as_mut_ptr());
+
+    // SAFETY: The operation returned, so the slot holds its result. This reads it once.
+    unsafe { slot.0.read() }
 }
+
+/// Size of the largest result that a function returns in registers.
+const IN_REGISTERS: usize = 2 * size_of::<usize>();
 
 /// A secret that redacts formatted output and wipes its storage on drop.
 ///
@@ -363,6 +382,23 @@ mod tests {
             scrubbed(stack, |_| resume_unwind(Box::new(secret[0])))
         }));
         assert_eq!(*unwound.unwrap_err().downcast::<u8>().unwrap(), 7);
+    }
+
+    #[test]
+    fn scrubbed_returns_results_of_every_size() {
+        let stack = Stack::bytes::<{ 4 << 10 }>();
+        scrubbed(stack, |_| ());
+        assert!(scrubbed(stack, |_| true));
+        assert_eq!(scrubbed(stack, |_| 7u64), 7);
+        assert_eq!(scrubbed(stack, |_| (7u64, 8u8)), (7, 8));
+        assert_eq!(scrubbed(stack, |_| [7u8; 17]), [7; 17]);
+
+        // A small result keeps its destructor.
+        let drops = Cell::new(0);
+        let result = scrubbed(stack, |_| CountsDrops(&drops));
+        assert_eq!(drops.get(), 0);
+        drop(result);
+        assert_eq!(drops.get(), 1);
     }
 
     #[test]
