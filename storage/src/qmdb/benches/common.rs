@@ -4,7 +4,7 @@
 use commonware_cryptography::{DigestOf, Hasher as _, Sha256};
 use commonware_parallel::Rayon;
 use commonware_runtime::{
-    BLOB_PAGE_SIZE, Strategizer,
+    BLOB_PAGE_SIZE, Handle, Spawner as _, Strategizer, Supervisor as _,
     buffer::paged::{CacheRef, page_size},
     tokio::Context,
 };
@@ -609,7 +609,8 @@ macro_rules! define_vec_variants {
 pub(crate) use define_vec_variants;
 
 /// Seed a database with `num_elements` entries, then perform `num_operations` random
-/// updates/deletes. Commits periodically when `commit_frequency` is `Some`.
+/// updates/deletes. When `commit_frequency` is `Some`, commit periodically and prefetch the
+/// operations the next batch is likely to read when advancing the inactivity floor.
 ///
 /// `seed_batch` caps how many seeds accumulate before each merkleize+apply+commit (bounding peak
 /// memory); `None` seeds in a single batch. `prune_frequency` prunes to the inactivity floor every
@@ -625,6 +626,7 @@ pub(crate) use define_vec_variants;
 /// some updates land on unseeded keys and grow the keyspace by inserting them.
 #[allow(clippy::too_many_arguments)]
 pub async fn gen_random_kv<F, M>(
+    ctx: &Context,
     mut db: M,
     num_elements: u64,
     num_operations: u64,
@@ -637,7 +639,7 @@ pub async fn gen_random_kv<F, M>(
 ) -> M
 where
     F: Family,
-    M: DbAny<Family = F, Key = Digest>,
+    M: DbAny<Family = F, Key = Digest, Merkleized: Clone>,
 {
     let mut rng = TestRng::new(42);
 
@@ -682,6 +684,7 @@ where
         let space = keyspace.unwrap_or(num_elements);
         let zipf =
             key_zipf_exponent.map(|s| Zipf::new(space as f64, s).expect("valid zipf parameters"));
+        let mut prefetch: Option<Handle<()>> = None;
         let mut batch = db.new_batch();
         for _ in 0u64..num_operations {
             let idx = match &zipf {
@@ -698,18 +701,34 @@ where
                 && rng.next_u32().is_multiple_of(freq)
             {
                 let merkleized = batch.merkleize(&db).await.unwrap();
-                db = db.apply_batch(merkleized).await.unwrap();
+                db = db.apply_batch(merkleized.clone()).await.unwrap();
+
+                // Overlap the next floor read with this commit and the next batch. Keep only
+                // one prefetch in flight and finish it before pruning or returning the database.
+                if let Some(task) = prefetch.take() {
+                    task.await.unwrap();
+                }
+                let pages = db.prefetch_child_floor(&merkleized);
+                let task = ctx
+                    .child("prefetch")
+                    .spawn(move |_| async move { pages.await.unwrap() });
                 db = db.commit().await.unwrap();
                 commits += 1;
                 if prune_frequency.is_some_and(|n| commits.is_multiple_of(n)) {
+                    task.await.unwrap();
                     let boundary = db.sync_boundary();
                     db = db.prune(boundary).await.unwrap();
+                } else {
+                    prefetch = Some(task);
                 }
                 batch = db.new_batch();
             }
         }
         let merkleized = batch.merkleize(&db).await.unwrap();
         db = db.apply_batch(merkleized).await.unwrap();
+        if let Some(task) = prefetch {
+            task.await.unwrap();
+        }
         db = db.commit().await.unwrap();
     }
 
