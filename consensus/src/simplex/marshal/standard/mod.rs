@@ -18166,6 +18166,9 @@ mod tests {
             for (acquisition, block) in acquisitions.into_iter().zip(&unrelated) {
                 assert_eq!(acquisition.await.unwrap().digest(), block.digest());
             }
+
+            // Marshal answers the floor query only after the batch's gap repair pass.
+            mailbox.wait_for_floor().await.unwrap();
             let reads = ops
                 .lock()
                 .iter()

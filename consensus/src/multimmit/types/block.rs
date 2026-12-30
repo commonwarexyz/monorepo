@@ -1132,6 +1132,7 @@ impl<S: Scheme, D: Digest> LeaderBlock<S, D> {
     }
 
     /// Only a certificate carries the producer header behind a proposed anchor.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::multimmit) fn anchor_headers(
         &self,
     ) -> impl Iterator<Item = &TransactionBlockHeader<D>> {
