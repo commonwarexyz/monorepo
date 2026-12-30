@@ -512,6 +512,20 @@ pub trait Attester: Roster {
     /// Replaces larger signatures in `certificate` with smaller valid attestations from
     /// `pending` and `verified`, and drops surplus signers beyond quorum.
     ///
+    /// ```text
+    ///   verified certificate (has large or surplus sigs)
+    ///        |
+    ///        v  merge verified smaller votes (free)
+    ///   enough small votes for quorum?
+    ///        |-- yes -> trim to exact quorum, skip pending
+    ///        +-- no  -> verify only smaller pending candidates
+    ///                     |-- bad pending signer -> collect in invalid
+    ///                     +-- valid small vote   -> swap out large sig
+    ///        |
+    ///        v
+    ///   (smallest valid certificate, invalid pending signers)
+    /// ```
+    ///
     /// `certificate` and `verified` must already be valid for `subject` under this scheme.
     /// Signers must be unique across `pending` and `verified`. Only `pending` attestations
     /// that can shrink `certificate` need verification. Any checked `pending` signer that fails

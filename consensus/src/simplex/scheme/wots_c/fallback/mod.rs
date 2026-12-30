@@ -17,8 +17,17 @@
 //! switches to the fallback key. A quorum can mix both signature types from distinct signers.
 //!
 //! Certificate assembly and shrinking prefer WOTS+C signatures up to quorum and drop unneeded
-//! fallback signatures without waiting for extra votes. When a quorum of WOTS+C votes is
-//! available, the fallback part and its light-client roster are omitted entirely.
+//! fallback signatures without waiting for extra votes.
+//!
+//! ```text
+//!   local votes + verified/inbound cert (zero delay, exact 2f + 1):
+//!
+//!   optimistic_assemble / shrink_certificate
+//!     |-- verify WOTS+C first -> WOTS+C >= 2f+1?
+//!     |     |-- yes -> pure WOTS+C cert (skip pending fallback, drop light-client roster)
+//!     |     +-- no  -> all valid WOTS+C + minimum fallback to reach 2f+1
+//!     +-- bad pending candidate -> returned to caller for peer blocking
+//! ```
 //!
 //! The WOTS+C hasher commits to the ordered fallback roster and derives two namespaces.
 //! Both schemes sign the encoded proposal or round under their own namespace.

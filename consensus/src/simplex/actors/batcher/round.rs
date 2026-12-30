@@ -130,6 +130,21 @@ impl<
 
     /// Shrinks a verified inbound certificate using matching local votes with zero delay.
     ///
+    /// ```text
+    ///   verified inbound cert
+    ///        |
+    ///        +--> !can_shrink_certificate? -> return immediately (zero work)
+    ///        |
+    ///        v  take matching (pending, verified) from Verifier
+    ///           + recover filtered votes from VoteTracker on leader equivocation
+    ///        |
+    ///        +--> pending empty?  -> run inline (no offload)
+    ///        +-- pending present? -> offload verify of smaller candidates only
+    ///        |
+    ///        v
+    ///   (shrunk cert, invalid pending signers to block) -> record_certificate -> voter
+    /// ```
+    ///
     /// Returns the (possibly smaller) certificate and any pending signers found invalid while
     /// checking candidate replacements. Call before [`Self::record_certificate`].
     pub async fn shrink_certificate<E: CryptoRng>(
