@@ -421,7 +421,7 @@ impl<K: Hash + Eq, V> Cache<K, V> {
         let hash = self.hasher.hash_one(&key);
         let slot = match self.find_slot_hashed(&key, hash) {
             Some(slot) => {
-                self.expect_resident(slot, Expectation::Soon);
+                self.expect_resident(slot);
                 slot
             }
             None => {
@@ -451,12 +451,10 @@ impl<K: Hash + Eq, V> Cache<K, V> {
         let hash = self.hasher.hash_one(&key);
         let (slot, prior, evicted) = match self.find_slot_hashed(&key, hash) {
             Some(slot) => {
-                let evicted = self
-                    .expect_resident(slot, Expectation::Soon)
-                    .map(|freed| Evicted {
-                        slot: freed,
-                        key: self.slots[freed].key.clone(),
-                    });
+                let evicted = self.expect_resident(slot).map(|freed| Evicted {
+                    slot: freed,
+                    key: self.slots[freed].key.clone(),
+                });
                 (slot, Some(key), evicted)
             }
             None => {
@@ -486,7 +484,7 @@ impl<K: Hash + Eq, V> Cache<K, V> {
         let Some(slot) = self.find_slot(key) else {
             return false;
         };
-        self.expect_resident(slot, Expectation::Soon);
+        self.expect_resident(slot);
         true
     }
 
@@ -502,12 +500,10 @@ impl<K: Hash + Eq, V> Cache<K, V> {
         let Some(slot) = self.find_slot(key) else {
             return (false, None);
         };
-        let evicted = self
-            .expect_resident(slot, Expectation::Soon)
-            .map(|freed| Evicted {
-                slot: freed,
-                key: self.slots[freed].key.clone(),
-            });
+        let evicted = self.expect_resident(slot).map(|freed| Evicted {
+            slot: freed,
+            key: self.slots[freed].key.clone(),
+        });
         (true, evicted)
     }
 
@@ -523,7 +519,15 @@ impl<K: Hash + Eq, V> Cache<K, V> {
         let Some(slot) = self.find_slot(key) else {
             return false;
         };
-        self.expect_resident(slot, Expectation::Once);
+        if self.topology[slot].location() == Location::Main {
+            self.main.unlink(&mut self.topology, slot);
+            self.main.push(&mut self.topology, slot);
+
+            // A caller that expects a single request does not count it as use. One that expects a
+            // request soon may expect every request of a key it reads repeatedly, so `expect`
+            // leaves a resident unmarked and it still earns the usual second chance.
+            self.slots[slot].state.mark_expected();
+        }
         true
     }
 
@@ -819,16 +823,15 @@ impl<K: Hash + Eq, V> Cache<K, V> {
         }
     }
 
-    /// Marks the resident at `slot` with `expectation` (see [Self::expect] and
-    /// [Self::expect_once]). Returns the slot of the Main resident evicted to make room, if any.
-    /// The freed slot keeps its key.
-    fn expect_resident(&mut self, slot: Slot, expectation: Expectation) -> Option<Slot> {
+    /// Moves the resident at `slot` immediately before the Main hand (see [Self::expect]).
+    /// Returns the slot of the Main resident evicted to make room, if any. The freed slot keeps
+    /// its key.
+    fn expect_resident(&mut self, slot: Slot) -> Option<Slot> {
         let victim = match self.topology[slot].location() {
             Location::Main => {
                 self.main.unlink(&mut self.topology, slot);
                 None
             }
-            Location::Small if expectation == Expectation::Once => return None,
             Location::Small => {
                 self.small.unlink(&mut self.topology, slot);
                 self.slots[slot].state.reset();
@@ -846,13 +849,6 @@ impl<K: Hash + Eq, V> Cache<K, V> {
             Location::Free => unreachable!("resident slot cannot be free"),
         };
         self.main.push(&mut self.topology, slot);
-
-        // A caller that expects a single request does not count it as use. One that expects a
-        // request soon may expect every request of a key it reads repeatedly, so a resident is left
-        // unmarked and still earns the usual second chance.
-        if expectation == Expectation::Once {
-            self.slots[slot].state.mark_expected();
-        }
         victim
     }
 
@@ -1015,16 +1011,6 @@ enum Admission {
     Small,
     /// Admit immediately before the hand in the Main CLOCK ring.
     Main,
-}
-
-/// What a caller that marks a key expected expects of it (see [Cache::expect_resident]).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Expectation {
-    /// A request soon, so the entry waits in Main (see [Cache::expect]).
-    Soon,
-    /// A single request soon, so a Small entry waits where a request would leave it (see
-    /// [Cache::expect_once]).
-    Once,
 }
 
 /// Storage action selected for one confirmed-miss insertion.
