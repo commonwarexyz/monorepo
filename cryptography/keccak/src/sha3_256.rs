@@ -6,7 +6,7 @@ use crate::{
 };
 use commonware_cryptography::{
     StridedLayout,
-    secret::{Stack, updates},
+    secret::{Scrub, Stack, updates},
     strided,
 };
 use commonware_simd::{ArmV9, Operation, Simd, X86V4C, dispatch};
@@ -90,7 +90,7 @@ impl Hasher {
     }
 }
 
-pub(super) fn noise(parts: &[&[u8]]) -> impl CryptoRng + ZeroizeOnDrop + use<> {
+pub(super) fn noise(_scrub: Scrub<'_>, parts: &[&[u8]]) -> impl CryptoRng + ZeroizeOnDrop + use<> {
     let mut shake = Shake::<SHAKE256>::new();
     for part in updates(parts) {
         shake.update(part);

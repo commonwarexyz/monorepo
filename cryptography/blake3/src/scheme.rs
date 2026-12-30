@@ -7,7 +7,7 @@ use commonware_cryptography::{
     Hasher, SecretHasher, StridedLayout,
     blake3::{self, Digest, XofReader},
     hash::hash_many_bytes,
-    secret::{Stack, updates},
+    secret::{Scrub, Stack, updates},
     strided, transcript,
 };
 use commonware_parallel::Strategy;
@@ -60,7 +60,7 @@ impl SecretHasher for Blake3 {
         }
     }
 
-    fn snapshot(&self) -> Self::Digest {
+    fn snapshot(&self, _: Scrub<'_>) -> Self::Digest {
         Digest(*self.hasher.finalize().as_bytes())
     }
 }
@@ -73,7 +73,7 @@ impl transcript::Hasher for Blake3 {
         }
     }
 
-    fn derive(tag: u8, parent: &[u8; 32]) -> Self {
+    fn derive(_: Scrub<'_>, tag: u8, parent: &[u8; 32]) -> Self {
         // BLAKE3 keys each branch with its parent and absorbs the operation tag first.
         let mut state = Self {
             hasher: crate::Hasher::new_keyed(parent),
@@ -83,11 +83,12 @@ impl transcript::Hasher for Blake3 {
     }
 
     fn noise(
+        scrub: Scrub<'_>,
         tag: u8,
         parent: &[u8; 32],
         [label, length]: [&[u8]; 2],
     ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<> {
-        let mut state = Zeroizing::new(Self::derive(tag, parent));
+        let mut state = Zeroizing::new(Self::derive(scrub, tag, parent));
         for piece in updates(&[label, length]) {
             state.update(piece);
         }
@@ -198,7 +199,7 @@ mod tests {
     use super::*;
     use crate::{BLOCK_LEN, CHUNK_LEN};
     use commonware_cryptography::{
-        secret::MAX_UPDATE,
+        secret::{MAX_UPDATE, scrubbed},
         test,
         transcript::{Transcript, Version},
     };
@@ -256,7 +257,9 @@ mod tests {
         let mut expected = [0; 100];
         reference.finalize_xof().fill(&mut expected);
         let mut actual = [0; 100];
-        H::noise(3, &[9; 32], [&label, b"length"]).fill_bytes(&mut actual);
+        scrubbed(H::label_stack(label.len()), |scrub| {
+            H::noise(scrub, 3, &[9; 32], [&label, b"length"]).fill_bytes(&mut actual);
+        });
         assert_eq!(actual, expected);
     }
 

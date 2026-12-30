@@ -14,6 +14,7 @@
 
 use core::{
     fmt::{Debug, Display, Formatter},
+    marker::PhantomData,
     mem::MaybeUninit,
 };
 use ctutils::CtEq;
@@ -92,7 +93,126 @@ impl Drop for ScrubOnDrop {
     }
 }
 
+/// Proof that the caller runs inside [scrubbed], on the thread that does.
+///
+/// Every function that works on a secret and leaves the clearing of the stack to its caller takes
+/// this token. [scrubbed] is the only source of one, so such a function cannot run without a scrub:
+///
+/// ```compile_fail,E0061
+/// # use commonware_cryptography::{Blake3, Hasher, SecretHasher};
+/// let mut hasher = Blake3::default();
+/// hasher.update(b"secret");
+/// hasher.snapshot();
+/// ```
+///
+/// The token cannot leave the closure:
+///
+/// ```compile_fail,E0521
+/// # use commonware_cryptography::secret::{Stack, scrubbed};
+/// let mut kept = None;
+/// scrubbed(Stack::bytes::<4096>(), |scrub| kept = Some(scrub));
+/// ```
+///
+/// It cannot go to another thread either, because the scrub clears only the stack of this one. Work
+/// on another thread calls [scrubbed] itself:
+///
+/// ```compile_fail,E0277
+/// # use commonware_cryptography::{Blake3, Hasher, SecretHasher, secret::scrubbed};
+/// # let mut hasher = Blake3::default();
+/// # hasher.update(b"secret");
+/// scrubbed(Blake3::stack(0), |scrub| {
+///     std::thread::scope(|scope| {
+///         scope.spawn(|| hasher.snapshot(scrub));
+///     });
+/// });
+/// ```
+///
+/// ```
+/// # use commonware_cryptography::{Blake3, Hasher, SecretHasher, secret::scrubbed};
+/// # let mut hasher = Blake3::default();
+/// # hasher.update(b"secret");
+/// std::thread::scope(|scope| {
+///     scope.spawn(|| scrubbed(Blake3::stack(0), |scrub| hasher.snapshot(scrub)));
+/// });
+/// ```
+///
+/// The token has no size in builds without debug assertions.
+#[derive(Clone, Copy)]
+pub struct Scrub<'s> {
+    /// The scrub clears every byte from here up to the frame that called [scrubbed].
+    #[cfg(all(debug_assertions, not(miri)))]
+    floor: usize,
+    #[cfg(debug_assertions)]
+    size: usize,
+    /// Invariant in `'s`, so no other lifetime fits.
+    _scope: PhantomData<fn(&'s ()) -> &'s ()>,
+    /// Neither [Send] nor [Sync].
+    _thread: PhantomData<*const ()>,
+}
+
+#[cfg(not(debug_assertions))]
+const _: () = assert!(size_of::<Scrub<'_>>() == 0);
+
+impl Scrub<'_> {
+    /// Describes a scrub of `stack` that starts below the frame of the caller.
+    #[inline(always)]
+    fn below(_stack: Stack) -> Self {
+        Self {
+            #[cfg(all(debug_assertions, not(miri)))]
+            floor: position().saturating_sub(_stack.size),
+            #[cfg(debug_assertions)]
+            size: _stack.size,
+            _scope: PhantomData,
+            _thread: PhantomData,
+        }
+    }
+
+    /// Asserts in debug builds that the scrub clears at least `bytes` of stack below the caller.
+    ///
+    /// The scrub can clear up to 64 bytes more than this counts, but never less.
+    ///
+    /// Call this before code of unknown depth, such as a callback, to check that it has the room
+    /// that it may use.
+    #[inline(always)]
+    #[track_caller]
+    pub fn reserve(self, _bytes: usize) {
+        // Miri gives every local an address of its own, so it has no stack to measure.
+        #[cfg(all(debug_assertions, not(miri)))]
+        {
+            let left = position().saturating_sub(self.floor);
+            assert!(
+                _bytes <= left,
+                "the scrub clears {left} of {_bytes} bytes below this call"
+            );
+        }
+    }
+
+    /// Asserts in debug builds that the scrub clears at least `stack`.
+    #[inline(always)]
+    #[track_caller]
+    pub fn covers(self, _stack: Stack) {
+        #[cfg(debug_assertions)]
+        assert!(
+            _stack.size <= self.size,
+            "the scrub clears {} of {} bytes",
+            self.size,
+            _stack.size
+        );
+    }
+}
+
+/// Returns an address right below the frame of the caller, where the next call starts.
+#[cfg(all(debug_assertions, not(miri)))]
+#[inline(never)]
+fn position() -> usize {
+    let local = 0u8;
+    optimization_barrier(&local);
+    &raw const local as usize
+}
+
 /// Runs a secret operation, then clears the stack that it used.
+///
+/// The operation receives a [Scrub], which it passes to the functions that need one.
 ///
 /// Nothing that the operation left on the stack remains when this function returns or unwinds. This
 /// includes copies that the compiler made. The caller owns the captures and the returned value, and
@@ -116,15 +236,15 @@ impl Drop for ScrubOnDrop {
 /// result directly for the same reason. Write a secret of a few words to a place that the caller
 /// wipes, because the compiler can save such a result in the frame of the caller during the scrub.
 #[inline(always)]
-pub fn scrubbed<R>(stack: Stack, operation: impl FnOnce() -> R) -> R {
+pub fn scrubbed<R>(stack: Stack, operation: impl for<'s> FnOnce(Scrub<'s>) -> R) -> R {
     // An inlined operation would keep its values in the frame of the caller, above the scrub.
     #[inline(never)]
-    fn run<R>(operation: impl FnOnce() -> R) -> R {
-        operation()
+    fn run<R>(scrub: Scrub<'_>, operation: impl for<'s> FnOnce(Scrub<'s>) -> R) -> R {
+        operation(scrub)
     }
 
     let _scrub = ScrubOnDrop(stack);
-    run(operation)
+    run(Scrub::below(stack), operation)
 }
 
 /// A secret that redacts formatted output and wipes its storage on drop.
@@ -238,11 +358,27 @@ mod tests {
     fn scrubbed_returns_and_unwinds() {
         let secret = [7u8; 32];
         let stack = Stack::bytes::<{ 4 << 10 }>();
-        assert_eq!(scrubbed(stack, || secret.map(|byte| byte + 1)), [8; 32]);
+        assert_eq!(scrubbed(stack, |_| secret.map(|byte| byte + 1)), [8; 32]);
         let unwound = catch_unwind(AssertUnwindSafe(|| {
-            scrubbed(stack, || resume_unwind(Box::new(secret[0])))
+            scrubbed(stack, |_| resume_unwind(Box::new(secret[0])))
         }));
         assert_eq!(*unwound.unwrap_err().downcast::<u8>().unwrap(), 7);
+    }
+
+    #[test]
+    #[cfg(all(debug_assertions, not(miri)))]
+    fn scrub_reports_missing_room() {
+        const SIZE: usize = 16 << 10;
+        let stack = Stack::bytes::<SIZE>();
+        scrubbed(stack, |scrub| {
+            scrub.reserve(SIZE - 1024);
+            scrub.covers(stack);
+        });
+        let panics = |operation: fn(Scrub<'_>)| {
+            catch_unwind(AssertUnwindSafe(|| scrubbed(stack, operation))).is_err()
+        };
+        assert!(panics(|scrub| scrub.reserve(SIZE + 1024)));
+        assert!(panics(|scrub| scrub.covers(Stack::bytes::<{ SIZE + 1 }>())));
     }
 
     /// Counts how many times it is dropped.
@@ -299,7 +435,8 @@ mod tests {
         let mut hasher = Sha3_256::default();
         hasher.update(b"secret");
         let state = Secret::new(hasher).expose_unwrap();
-        assert_eq!(state.snapshot(), Sha3_256::hash(&[b"secret"]));
+        let digest = scrubbed(Sha3_256::stack(0), |scrub| state.snapshot(scrub));
+        assert_eq!(digest, Sha3_256::hash(&[b"secret"]));
         assert_wiped(state, false);
     }
 

@@ -1,6 +1,10 @@
 //! Hashers that change how a case runs and leave every digest as it is.
 
-use commonware_cryptography::{Hasher, SecretHasher, secret::Stack, transcript};
+use commonware_cryptography::{
+    Hasher, SecretHasher,
+    secret::{Scrub, Stack},
+    transcript,
+};
 use commonware_parallel::Strategy;
 use rand_core::CryptoRng;
 use std::panic::resume_unwind;
@@ -94,8 +98,8 @@ impl<H: Hasher, C: Change> Hasher for Wrap<H, C> {
 }
 
 impl<H: SecretHasher, C: Change> SecretHasher for Wrap<H, C> {
-    fn snapshot(&self) -> Self::Digest {
-        self.0.snapshot()
+    fn snapshot(&self, scrub: Scrub<'_>) -> Self::Digest {
+        self.0.snapshot(scrub)
     }
 
     fn stack(len: usize) -> Stack {
@@ -108,17 +112,18 @@ impl<H: transcript::Hasher, C: Change> transcript::Hasher for Wrap<H, C> {
         C::stack(H::label_stack(len))
     }
 
-    fn derive(tag: u8, parent: &[u8; 32]) -> Self {
-        let mut hasher = H::derive(tag, parent);
+    fn derive(scrub: Scrub<'_>, tag: u8, parent: &[u8; 32]) -> Self {
+        let mut hasher = H::derive(scrub, tag, parent);
         C::derived(&mut hasher);
         Self(hasher, C::default())
     }
 
     fn noise(
+        scrub: Scrub<'_>,
         tag: u8,
         parent: &[u8; 32],
         label: [&[u8]; 2],
     ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<H, C> {
-        H::noise(tag, parent, label)
+        H::noise(scrub, tag, parent, label)
     }
 }

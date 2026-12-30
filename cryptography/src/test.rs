@@ -1,6 +1,6 @@
 //! Shared checks for implementations of [Hasher].
 
-use crate::{Digest as _, Hasher, SecretHasher, StridedLayout};
+use crate::{Digest as _, Hasher, SecretHasher, StridedLayout, secret::scrubbed};
 use commonware_codec::{DecodeExt, FixedSize};
 use commonware_parallel::mocks::explore;
 
@@ -46,9 +46,10 @@ pub fn secret_hasher<H: SecretHasher>() {
         // A snapshot leaves the prefix available for more input.
         let mut state = H::default();
         state.update(a);
-        assert_eq!(state.snapshot(), H::hash(&[a]));
+        let snapshot = |state: &H| scrubbed(H::stack(0), |scrub| state.snapshot(scrub));
+        assert_eq!(snapshot(&state), H::hash(&[a]));
         state.update(b);
-        assert_eq!(state.snapshot(), expected);
+        assert_eq!(snapshot(&state), expected);
         state.zeroize();
     }
 }
@@ -133,7 +134,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Blake3, blake3::Digest};
+    use crate::{Blake3, blake3::Digest, secret::Scrub};
     use commonware_parallel::Strategy;
     use std::{cell::Cell, panic::catch_unwind};
     use zeroize::Zeroize;
@@ -148,7 +149,8 @@ mod tests {
 
     impl Zeroize for Tracked {
         fn zeroize(&mut self) {
-            WIPED.set(Some(self.snapshot()));
+            let digest = scrubbed(Self::stack(0), |scrub| self.snapshot(scrub));
+            WIPED.set(Some(digest));
             self.0.zeroize();
         }
     }
@@ -177,8 +179,8 @@ mod tests {
     }
 
     impl SecretHasher for Tracked {
-        fn snapshot(&self) -> Digest {
-            self.0.snapshot()
+        fn snapshot(&self, scrub: Scrub<'_>) -> Digest {
+            self.0.snapshot(scrub)
         }
     }
 

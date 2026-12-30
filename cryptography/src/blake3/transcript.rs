@@ -1,7 +1,7 @@
 use super::{Blake3, CoreBlake3};
 use crate::{
     Hasher as _, Secret, SecretHasher,
-    secret::{Stack, updates},
+    secret::{Scrub, Stack, updates},
     transcript,
 };
 use blake3::BLOCK_LEN;
@@ -19,7 +19,7 @@ impl SecretHasher for Blake3 {
         }
     }
 
-    fn snapshot(&self) -> Self::Digest {
+    fn snapshot(&self, _: Scrub<'_>) -> Self::Digest {
         self.hasher.finalize().into()
     }
 }
@@ -32,7 +32,7 @@ impl transcript::Hasher for Blake3 {
         }
     }
 
-    fn derive(tag: u8, parent: &[u8; 32]) -> Self {
+    fn derive(_: Scrub<'_>, tag: u8, parent: &[u8; 32]) -> Self {
         // The parent serves as the BLAKE3 key, leaving the first block for data.
         let mut state = Self {
             hasher: CoreBlake3::new_keyed(parent),
@@ -42,11 +42,12 @@ impl transcript::Hasher for Blake3 {
     }
 
     fn noise(
+        scrub: Scrub<'_>,
         tag: u8,
         parent: &[u8; 32],
         [label, length]: [&[u8]; 2],
     ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<> {
-        let mut state = Zeroizing::new(Self::derive(tag, parent));
+        let mut state = Zeroizing::new(Self::derive(scrub, tag, parent));
         for piece in updates(&[label, length]) {
             state.update(piece);
         }

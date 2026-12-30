@@ -18,7 +18,10 @@ use crate::sha3_256::{LANES, strided_layout};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use commonware_cryptography::{
-    Hasher, SecretHasher, StridedLayout, hash::hash_many_bytes, secret::Stack, sha3_256::Digest,
+    Hasher, SecretHasher, StridedLayout,
+    hash::hash_many_bytes,
+    secret::{Scrub, Stack},
+    sha3_256::Digest,
     strided, transcript,
 };
 use commonware_parallel::Strategy;
@@ -35,7 +38,7 @@ impl SecretHasher for Sha3_256 {
         crate::sha3_256::stack(len)
     }
 
-    fn snapshot(&self) -> Self::Digest {
+    fn snapshot(&self, _: Scrub<'_>) -> Self::Digest {
         Digest(self.0.finalize())
     }
 }
@@ -46,11 +49,12 @@ impl transcript::Hasher for Sha3_256 {
     }
 
     fn noise(
+        scrub: Scrub<'_>,
         tag: u8,
         parent: &[u8; 32],
         [label, length]: [&[u8]; 2],
     ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<> {
-        crate::sha3_256::noise(&[&[tag], parent, label, length])
+        crate::sha3_256::noise(scrub, &[&[tag], parent, label, length])
     }
 }
 
@@ -107,7 +111,7 @@ mod tests {
     use crate::Keccak256;
     use commonware_codec::{DecodeExt, Encode};
     use commonware_cryptography::{
-        secret::MAX_UPDATE,
+        secret::{MAX_UPDATE, scrubbed},
         test,
         transcript::{Summary, Transcript, Version},
     };
@@ -193,7 +197,9 @@ mod tests {
         let mut expected = [0; 200];
         reference.finalize_xof().read(&mut expected);
         let mut actual = [0; 200];
-        H::noise(3, &[9; 32], [&label, b"length"]).fill_bytes(&mut actual);
+        scrubbed(H::label_stack(label.len()), |scrub| {
+            H::noise(scrub, 3, &[9; 32], [&label, b"length"]).fill_bytes(&mut actual);
+        });
         assert_eq!(actual, expected);
     }
 

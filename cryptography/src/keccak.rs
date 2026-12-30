@@ -3,7 +3,7 @@
 use crate::{
     Hasher, Secret, SecretHasher,
     keccak256::{Digest as KeccakDigest, Keccak256},
-    secret::{Stack, updates},
+    secret::{Scrub, Stack, updates},
     sha3_256::{Digest as Sha3Digest, Sha3_256},
     transcript,
 };
@@ -91,7 +91,7 @@ macro_rules! impl_variant {
                 Stack::bytes::<{ 5 << 10 }>()
             }
 
-            fn snapshot(&self) -> Self::Digest {
+            fn snapshot(&self, _: Scrub<'_>) -> Self::Digest {
                 let state = WipeOnDrop(&mut self.0.clone());
                 $digest(state.0.finalize_reset().into())
             }
@@ -103,6 +103,7 @@ macro_rules! impl_variant {
             }
 
             fn noise(
+                _: Scrub<'_>,
                 tag: u8,
                 parent: &[u8; 32],
                 [label, length]: [&[u8]; 2],

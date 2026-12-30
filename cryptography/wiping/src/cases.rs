@@ -139,7 +139,7 @@ fn commit<H: transcript::Hasher>(len: usize) -> Setup {
         let mut transcript = transcript::<H>(secret, 0);
         let packet = message(secret, len);
         Box::new(move || {
-            scrubbed(H::stack(len + LENGTH), || {
+            scrubbed(H::stack(len + LENGTH), |_| {
                 transcript.commit(&packet[..]);
             });
         })
@@ -151,7 +151,7 @@ fn read<H: transcript::Hasher>(len: usize) -> Setup {
     Box::new(move |secret| {
         let mut noise = Box::new(transcript::<H>(secret, 0).noise(b"label"));
         let mut output = Zeroizing::new(vec![0; len]);
-        Box::new(move || scrubbed(H::label_stack(0), || noise.fill_bytes(&mut output)))
+        Box::new(move || scrubbed(H::label_stack(0), |_| noise.fill_bytes(&mut output)))
     })
 }
 

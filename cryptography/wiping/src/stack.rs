@@ -51,7 +51,7 @@ fn scrub_last(secret: &Secret) {
     }
     START.store(scratch[start % scratch.len()].into(), Ordering::Relaxed);
 
-    scrubbed(COVERS, || leave::<{ 7 << 10 }>(secret));
+    scrubbed(COVERS, |_| leave::<{ 7 << 10 }>(secret));
 }
 
 fn setup(operation: impl Fn(&Secret) + Copy + Sync + 'static) -> Setup {
@@ -151,7 +151,7 @@ fn scan_finds_a_copy() {
 fn scan_finds_a_copy_below_the_scrub() {
     let found = stack(
         PASSES,
-        &setup(|secret| scrubbed(COVERS, || leave::<{ 16 << 10 }>(secret))),
+        &setup(|secret| scrubbed(COVERS, |_| leave::<{ 16 << 10 }>(secret))),
     );
     assert!(found.residue.len() >= size_of::<Secret>(), "{found:?}");
 }
@@ -160,7 +160,7 @@ fn scan_finds_a_copy_below_the_scrub() {
 fn scrub_clears_after_return_and_unwind() {
     let returned = stack(
         PASSES,
-        &setup(|secret| scrubbed(COVERS, || leave::<1024>(secret))),
+        &setup(|secret| scrubbed(COVERS, |_| leave::<1024>(secret))),
     );
     assert_eq!(returned.residue, []);
 
@@ -169,7 +169,7 @@ fn scrub_clears_after_return_and_unwind() {
         PASSES,
         &setup(|secret| {
             let result = catch_unwind(AssertUnwindSafe(|| {
-                scrubbed(COVERS, || {
+                scrubbed(COVERS, |_| {
                     leave::<1024>(secret);
                     resume_unwind(Box::new(()))
                 })

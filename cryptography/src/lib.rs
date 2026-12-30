@@ -595,9 +595,8 @@ commonware_macros::stability_scope!(BETA {
         /// Returns the current digest without changing the running state.
         /// Implementations must wipe any temporary hashers used for the snapshot.
         ///
-        /// This leaves the stack as it is. Call it inside [`secret::scrubbed`] with at least
-        /// `Self::stack(0)`.
-        fn snapshot(&self) -> Self::Digest;
+        /// The scrub must clear at least `Self::stack(0)`.
+        fn snapshot(&self, scrub: secret::Scrub<'_>) -> Self::Digest;
 
         /// Returns the stack that a secret operation may use if it absorbs `len` bytes and takes a
         /// snapshot.
@@ -621,12 +620,12 @@ commonware_macros::stability_scope!(BETA {
             let len = parts
                 .iter()
                 .fold(0, |len: usize, part| len.saturating_add(part.len()));
-            secret::scrubbed(Self::stack(len), || {
+            secret::scrubbed(Self::stack(len), |scrub| {
                 let mut state = zeroize::Zeroizing::new(Self::default());
                 for piece in secret::updates(parts) {
                     state.update(piece);
                 }
-                state.snapshot()
+                state.snapshot(scrub)
             })
         }
     }
@@ -1145,7 +1144,8 @@ mod tests {
         let message = [0x42; 2 * 136 - 1];
         let mut hasher = H::default();
         hasher.update(&message);
-        assert_eq!(hasher.snapshot(), H::hash(&[&message]));
+        let digest = secret::scrubbed(H::stack(0), |scrub| hasher.snapshot(scrub));
+        assert_eq!(digest, H::hash(&[&message]));
 
         // After zeroization, the next digest must depend only on the new message.
         hasher.zeroize();
