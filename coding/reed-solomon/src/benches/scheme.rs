@@ -1,10 +1,12 @@
-//! Use the same SHA-256 implementation for both authenticated schemes.
+//! Compare codecs with the same SHA-256 backend, then vary the hasher on the SIMD codec.
 
 use super::{cases, input};
 use commonware_bench::Inputs;
 use commonware_coding::{Config, ReedSolomon as Reference, Scheme};
 use commonware_coding_reed_solomon::ReedSolomon;
 use commonware_cryptography::Sha256;
+use commonware_cryptography_blake3::Blake3;
+use commonware_cryptography_sha2::Sha256 as NativeSha256;
 use commonware_parallel::{Rayon, Sequential, rayon::ThreadPoolBuilder};
 use commonware_utils::{NZU16, NZUsize};
 use criterion::{BatchSize, Criterion, criterion_group};
@@ -36,12 +38,15 @@ fn sequential<C: Scheme>(c: &mut Criterion, implementation: &str, cfg: &Config, 
         })
     });
 
-    // Verify the first k parity shards once. Decode still has to rebuild and check the root.
+    // Check independent proofs for the first k parity shards against one commitment.
     let k = cfg.minimum_shards.get();
     let (root, shards) = C::encode(cfg, data, &Sequential).unwrap();
-    let checked: Vec<_> = (k..2 * k)
-        .map(|i| C::check(cfg, &root, i, &shards[usize::from(i)], &Sequential).unwrap())
-        .collect();
+    let parity: Vec<_> = (k..2 * k).map(|i| (i, &shards[usize::from(i)])).collect();
+    let check = || C::check_many(cfg, &root, &parity, &Sequential);
+    c.bench_function(&name("check_many"), |b| b.iter(check));
+
+    // Recovery starts with checked shards and still has to recompute the root.
+    let checked: Vec<_> = check().into_iter().map(Result::unwrap).collect();
     c.bench_function(&name("decode"), |b| {
         b.iter(|| {
             black_box(C::decode(cfg, &root, checked.iter(), &Sequential).unwrap());
@@ -118,10 +123,12 @@ fn benchmark(c: &mut Criterion) {
             let cfg = config(k as u16, m as u16);
             sequential::<Reference<Sha256>>(c, "coding", &cfg, &data);
             sequential::<ReedSolomon<Sha256>>(c, "simd", &cfg, &data);
+            sequential::<ReedSolomon<NativeSha256>>(c, "simd_sha256", &cfg, &data);
+            sequential::<ReedSolomon<Blake3>>(c, "simd_blake3", &cfg, &data);
         }
     }
 
-    // Share the same worker pool and payload across both implementations.
+    // Use the same worker pool and payload for every codec and hasher.
     let (bytes, workers): (_, &[usize]) = match Inputs::current() {
         Inputs::Smoke => (1024, &[2]),
         Inputs::Standard => (1 << 23, &[16]),
@@ -132,6 +139,8 @@ fn benchmark(c: &mut Criterion) {
         let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(workers))).unwrap();
         parallel::<Reference<Sha256>>(c, "coding", &data, workers, &strategy);
         parallel::<ReedSolomon<Sha256>>(c, "simd", &data, workers, &strategy);
+        parallel::<ReedSolomon<NativeSha256>>(c, "simd_sha256", &data, workers, &strategy);
+        parallel::<ReedSolomon<Blake3>>(c, "simd_blake3", &data, workers, &strategy);
     }
 }
 
