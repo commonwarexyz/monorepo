@@ -1,6 +1,6 @@
 //! The checkpoint driver.
 
-use super::{Checkpoints, Stopped};
+use super::{Checkpoints, Stopped, mailbox::Guard};
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
     Buf, Decode as _, Encode as _, EncodeSize, Error as CodecError, Read, ReadExt as _, Write,
@@ -117,6 +117,7 @@ enum Proposal {
 struct Slot<S: Scheme<D>, D: Digest> {
     /// Collects votes and certificates until it reports an outcome.
     aggregator: Option<Aggregator<S, D>>,
+    _guard: Guard<D>,
     /// The executed block's item, once a certificate for it was reported.
     certified: Option<Item<D>>,
     proposal: Proposal,
@@ -126,9 +127,19 @@ struct Slot<S: Scheme<D>, D: Digest> {
 
 impl<S: Scheme<D>, D: Digest> Slot<S, D> {
     /// Returns a slot without votes for the checkpoint at `position` of `epoch`.
-    fn new(epoch: Epoch, position: Height, scheme: &S) -> Self {
+    fn new<B: Block<Digest = D>>(
+        checkpoints: &Checkpoints<S, B>,
+        position: Height,
+        scheme: &S,
+    ) -> Self {
+        let height = checkpoints
+            .height(position)
+            .expect("invalid checkpoint position");
+        let aggregator = Aggregator::new(checkpoints.epoch(), position, scheme);
+        let guard = checkpoints.chain.guard(height, aggregator.guard());
         Self {
-            aggregator: Some(Aggregator::new(epoch, position, scheme)),
+            aggregator: Some(aggregator),
+            _guard: guard,
             certified: None,
             proposal: Proposal::Unasked,
             vote: None,
@@ -254,9 +265,9 @@ impl Peer {
 /// the executor for an active checkpoint, a match being written to storage or the
 /// newest durable checkpoint.
 ///
-/// For each registered checkpoint the executor checks the evidence already verified
+/// For each active checkpoint the executor checks the evidence already verified
 /// by the driver before it archives or delivers that block. Earlier blocks in the
-/// interval may already have reached the consumer. For a registered checkpoint,
+/// interval may already have reached the consumer. For an active checkpoint,
 /// the driver checks the evidence again before signing. For a request above the
 /// window, the driver signs the retained digest only if the position still has
 /// no slot and no durable checkpoint covers it. The driver reports later conflicts
@@ -433,24 +444,20 @@ where
             }
             self.slots
                 .entry(position)
-                .or_insert_with(|| Slot::new(self.epoch, position, &self.scheme));
+                .or_insert_with(|| Slot::new(&self.checkpoints, position, &self.scheme));
         }
         self.subscribe();
         Ok(())
     }
 
-    /// Register each new checkpoint before waiting for its digest.
+    /// Request the digest of each new checkpoint.
     fn subscribe(&mut self) {
         for (&position, slot) in &mut self.slots {
             if !matches!(slot.proposal, Proposal::Unasked) {
                 continue;
             }
             slot.proposal = Proposal::Pending;
-            let aggregator = slot
-                .aggregator
-                .as_ref()
-                .expect("new checkpoint has an aggregator");
-            let digest = self.checkpoints.subscribe(position, aggregator.guard());
+            let digest = self.checkpoints.subscribe(position);
             self.digests
                 .push(async move { Ok((position, digest.await.map_err(|_| Stopped)?)) });
         }
@@ -751,7 +758,7 @@ where
         let slot = self
             .slots
             .entry(position)
-            .or_insert_with(|| Slot::new(self.epoch, position, &self.scheme));
+            .or_insert_with(|| Slot::new(&self.checkpoints, position, &self.scheme));
         let Some(aggregator) = slot.aggregator.as_mut() else {
             return Ok(());
         };
@@ -988,7 +995,7 @@ mod tests {
                         for (height, subscriber) in executed {
                             // Deliver the digest directly to exercise the driver's own recheck.
                             let digest = (height.get() >= first).then(|| block(height).digest());
-                            let _ = subscriber.response.send(digest);
+                            let _ = subscriber.send(digest);
                         }
                     }
                 }
@@ -1233,8 +1240,13 @@ mod tests {
             assert!(driver.slots.is_empty());
             assert!(requests.try_recv().is_err());
 
+            // The executor can finish storage before it reads the queued subscription.
+            let height = Height::new(TIP);
+            let other = Executed { height, fork: 1 }.digest();
+            assert!(!driver.checkpoints.chain.conflicts(height, other));
             let valid = validators.certificate(NEWEST.get());
             driver.proof(peers[2].clone(), valid).unwrap();
+            assert!(driver.checkpoints.chain.conflicts(height, other));
             assert_eq!(driver.ahead, Some(NEWEST));
             assert!(matches!(requests.try_recv(), Ok(Request::Subscribe { height, .. }) if height == Height::new(TIP)));
         });
@@ -1248,9 +1260,10 @@ mod tests {
             let control = validators.oracle.control(peers[0].clone());
             let (mut driver, _requests) = validators.driver(&context, control);
             let position = Height::zero();
-            driver
-                .slots
-                .insert(position, Slot::new(driver.epoch, position, &driver.scheme));
+            driver.slots.insert(
+                position,
+                Slot::new(&driver.checkpoints, position, &driver.scheme),
+            );
             let votes = validators.votes(0);
             let mut stale = votes[1].clone();
             stale.item.epoch = Epoch::new(1);
@@ -1323,7 +1336,7 @@ mod tests {
             assert_eq!(driver.ahead, Some(NEWEST));
 
             while let Ok(Request::Subscribe { subscriber, .. }) = requests.try_recv() {
-                subscriber.response.send(None).unwrap();
+                subscriber.send(None).unwrap();
             }
             let (position, digest) = driver.digests.next_completed().await.unwrap();
             driver.executed(position, digest, &mut sender).unwrap();
@@ -1357,7 +1370,7 @@ mod tests {
             let covered = Height::new(1);
             let fresh = Height::new(2);
             for position in [covered, fresh] {
-                let mut slot = Slot::new(driver.epoch, position, &driver.scheme);
+                let mut slot = Slot::new(&driver.checkpoints, position, &driver.scheme);
                 slot.proposal = Proposal::Pending;
                 driver.slots.insert(position, slot);
             }
@@ -1520,8 +1533,8 @@ mod tests {
             let Some(Request::Subscribe { subscriber, .. }) = requests.recv().await else {
                 panic!("expected the certificate to register a check");
             };
-            assert!((subscriber.conflicts)(digest));
-            subscriber.response.send(Some(digest)).unwrap();
+            assert!(driver.checkpoints.chain.conflicts(height, digest));
+            subscriber.send(Some(digest)).unwrap();
             let (position, local) = driver.digests.next_completed().await.unwrap();
             assert!(driver.executed(position, local, &mut sender).is_err());
             let report = requests.recv().await;
@@ -1800,7 +1813,7 @@ mod tests {
             );
             while receiver.recv().await.unwrap().1 != proof[..] {}
             // The chain processes earlier reports before it answers this request.
-            let digest = || node.checkpoints.subscribe(matched.item.height, |_| false);
+            let digest = || node.checkpoints.subscribe(matched.item.height);
             assert_eq!(digest().await.unwrap(), Some(matched.item.digest));
             assert!(node.diverged.lock().is_empty());
 

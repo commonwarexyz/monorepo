@@ -2,7 +2,7 @@
 
 use super::{
     Mailbox, Stopped,
-    mailbox::{Certified, JoinProgress, Subscriber},
+    mailbox::{Certified, JoinProgress},
 };
 use crate::checkpoint::{Pin, block_height};
 use bytes::Bytes;
@@ -201,22 +201,11 @@ impl<S: Verifier, B: Block> Checkpoints<S, B> {
         self.latest.lock().matched.clone()
     }
 
-    /// Checks early evidence before the executor archives the checkpoint block.
     /// A missing block returns None. A closed response means the executor stopped.
-    pub(super) fn subscribe(
-        &self,
-        checkpoint: Height,
-        conflicts: impl Fn(B::Digest) -> bool + Send + 'static,
-    ) -> oneshot::Receiver<Option<B::Digest>> {
+    pub(super) fn subscribe(&self, checkpoint: Height) -> oneshot::Receiver<Option<B::Digest>> {
         let (response, receiver) = oneshot::channel();
         if let Some(height) = self.height(checkpoint) {
-            self.chain.subscribe(
-                height,
-                Subscriber {
-                    conflicts: Box::new(conflicts),
-                    response,
-                },
-            );
+            self.chain.subscribe(height, response);
         } else {
             let _ = response.send(None);
         }

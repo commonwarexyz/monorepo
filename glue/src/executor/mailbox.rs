@@ -12,9 +12,9 @@ use commonware_consensus::{
     types::{Epoch, Height, OutputIndex, Round},
 };
 use commonware_cryptography::{Digested, Digestible};
-use commonware_utils::{Acknowledgement as _, channel::oneshot};
+use commonware_utils::{Acknowledgement as _, channel::oneshot, sync::Mutex};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque, btree_map::Entry},
     future::Future,
     num::NonZeroUsize,
     sync::{
@@ -23,10 +23,20 @@ use std::{
     },
 };
 
-/// Checks verified evidence before archiving a new block and returns its digest afterward.
-pub(super) struct Subscriber<B: Digestible> {
-    pub conflicts: Box<dyn Fn(B::Digest) -> bool + Send>,
-    pub response: oneshot::Sender<Option<B::Digest>>,
+pub(super) type Subscriber<B> = oneshot::Sender<Option<<B as Digestible>::Digest>>;
+
+type Guards<D> = Arc<Mutex<BTreeMap<Height, Box<dyn Fn(D) -> bool + Send>>>>;
+
+/// A driver slot owns the check for its block until the slot is discarded.
+pub(super) struct Guard<D> {
+    guards: Guards<D>,
+    height: Height,
+}
+
+impl<D> Drop for Guard<D> {
+    fn drop(&mut self) {
+        self.guards.lock().remove(&self.height);
+    }
 }
 
 pub(super) type Publish<B> = Box<dyn FnOnce(&Digested<B>) + Send>;
@@ -211,6 +221,7 @@ pub struct Stopped;
 /// its parent is the block at height `h - 1`.
 pub struct Mailbox<B: Block> {
     sender: Sender<Message<B>>,
+    guards: Guards<B::Digest>,
     ack_window: NonZeroUsize,
     /// The epoch for new checkpoints.
     epoch: Epoch,
@@ -220,6 +231,7 @@ impl<B: Block> Clone for Mailbox<B> {
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
+            guards: Arc::clone(&self.guards),
             ack_window: self.ack_window,
             epoch: self.epoch,
         }
@@ -227,13 +239,10 @@ impl<B: Block> Clone for Mailbox<B> {
 }
 
 impl<B: Block> Mailbox<B> {
-    pub(super) const fn new(
-        sender: Sender<Message<B>>,
-        ack_window: NonZeroUsize,
-        epoch: Epoch,
-    ) -> Self {
+    pub(super) fn new(sender: Sender<Message<B>>, ack_window: NonZeroUsize, epoch: Epoch) -> Self {
         Self {
             sender,
+            guards: Arc::default(),
             ack_window,
             epoch,
         }
@@ -251,7 +260,31 @@ impl<B: Block> Mailbox<B> {
         receiver.await.ok().flatten()
     }
 
-    /// Registers a checkpoint check and a request for the executed digest.
+    /// Register before collecting evidence, even while the executor waits for storage.
+    pub(super) fn guard(
+        &self,
+        height: Height,
+        conflicts: impl Fn(B::Digest) -> bool + Send + 'static,
+    ) -> Guard<B::Digest> {
+        let mut guards = self.guards.lock();
+        let Entry::Vacant(entry) = guards.entry(height) else {
+            panic!("duplicate checkpoint slot");
+        };
+        entry.insert(Box::new(conflicts));
+        Guard {
+            guards: Arc::clone(&self.guards),
+            height,
+        }
+    }
+
+    pub(super) fn conflicts(&self, height: Height, digest: B::Digest) -> bool {
+        self.guards
+            .lock()
+            .get(&height)
+            .is_some_and(|check| check(digest))
+    }
+
+    /// Requests the executed digest.
     pub(super) fn subscribe(&self, height: Height, subscriber: Subscriber<B>) {
         let _ = self
             .sender

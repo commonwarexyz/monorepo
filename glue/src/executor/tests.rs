@@ -1315,10 +1315,11 @@ fn the_executor_rechecks_evidence_after_storage_before_delivery() {
         let (executor, mut inbox, mailbox) = parts.start(&context).await;
         let checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(1));
         // The executor publishes the height after the archive write. Only then does
-        // the subscriber report a conflict.
-        let digest = checkpoints.subscribe(Height::new(1), move |_| {
+        // the guard report a conflict.
+        let _guard = mailbox.guard(Height::new(1), move |_| {
             has_metric_value(&context.encode(), "executed_height", 1)
         });
+        let digest = checkpoints.subscribe(Height::new(1));
         // Wait for the executor to register the subscriber before supplying the input.
         mailbox.block_at(Height::zero()).await.unwrap();
         report(&mut inbox, &[(1, 5)]);
@@ -1464,10 +1465,7 @@ fn checkpoint_clones_share_the_newest_certificate_and_ignore_unrepresentable_hei
         let out_of_range = u64::MAX / 2;
         let height = Height::new(out_of_range);
         let digest = parts.consumer.block(3).digest();
-        assert_eq!(
-            checkpoints.subscribe(height, |_| false).await.unwrap(),
-            None
-        );
+        assert_eq!(checkpoints.subscribe(height).await.unwrap(), None);
         let invalid = certificate(&schemes, out_of_range, digest);
         assert_eq!(
             reporter.report(Activity::Diverged(invalid.item.clone())),
@@ -1504,7 +1502,7 @@ fn checkpoints_answer_once_the_block_is_executed() {
         let checkpoints = TestCheckpoints::new(mailbox, NZU64!(2));
 
         // Checkpoint zero certifies height one, which is not executed yet.
-        let mut digest = checkpoints.subscribe(Height::zero(), |_| false);
+        let mut digest = checkpoints.subscribe(Height::zero());
         context.sleep(Duration::from_millis(10)).await;
         assert!((&mut digest).now_or_never().is_none());
         report(&mut inbox, &[(1, 5)]);
@@ -1513,13 +1511,7 @@ fn checkpoints_answer_once_the_block_is_executed() {
         assert_eq!(digest, Some(parts.consumer.block(1).digest()));
 
         // An executed block answers at once.
-        assert_eq!(
-            checkpoints
-                .subscribe(Height::zero(), |_| false)
-                .await
-                .unwrap(),
-            digest
-        );
+        assert_eq!(checkpoints.subscribe(Height::zero()).await.unwrap(), digest);
     });
 }
 
@@ -1567,8 +1559,8 @@ fn checkpoint_start_executes_after_the_synced_block() {
         };
         let (_executor, mut inbox, mailbox) = parts.start(&context).await;
         let checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(2));
-        let below = checkpoints.subscribe(Height::zero(), |_| false);
-        let at = checkpoints.subscribe(Height::new(1), |_| false);
+        let below = checkpoints.subscribe(Height::zero());
+        let at = checkpoints.subscribe(Height::new(1));
 
         // Inputs from marshal's floor are held until the chain has a base.
         let mut waiters = report(&mut inbox, &[(2, 1), (3, 2), (4, 3), (5, 4)]);
@@ -1648,7 +1640,7 @@ fn checkpoint_voting_starts_at_the_installed_base_even_after_restart() {
                 .unwrap();
             assert_eq!(first, Height::new(6));
             assert_eq!(
-                checkpoints.subscribe(first, |_| false).await.unwrap(),
+                checkpoints.subscribe(first).await.unwrap(),
                 Some(base.digest())
             );
             assert!(checkpoints.latest().is_none());
@@ -1715,16 +1707,10 @@ fn checkpoint_driver_votes_above_a_proofless_sync_base() {
         let first = checkpoints.first();
         assert_eq!(checkpoints.height(first), Some(Height::new(3)));
         assert_eq!(
-            checkpoints.subscribe(first, |_| false).await.unwrap(),
+            checkpoints.subscribe(first).await.unwrap(),
             Some(earlier.digest())
         );
-        assert_eq!(
-            checkpoints
-                .subscribe(first.next(), |_| false)
-                .await
-                .unwrap(),
-            None
-        );
+        assert_eq!(checkpoints.subscribe(first.next()).await.unwrap(), None);
 
         let (network, oracle) = Network::new_with_peers(
             context.child("network"),

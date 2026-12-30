@@ -730,7 +730,7 @@ where
         for (subscribed, subscribers) in mem::replace(&mut self.subscribers, later) {
             let digest = (subscribed == height).then(|| base.digest());
             for subscriber in subscribers {
-                subscriber.response.send_lossy(digest);
+                subscriber.send_lossy(digest);
             }
         }
         for input in mem::take(&mut self.inputs) {
@@ -794,7 +794,7 @@ where
         Ok(())
     }
 
-    /// Register a check for a future block or return a retained digest to the driver.
+    /// Subscribe to a future block or return a retained digest to the driver.
     async fn subscribe(&mut self, height: Height, subscriber: Subscriber<X::Block>) {
         let executed = self
             .line
@@ -806,7 +806,7 @@ where
             return;
         }
         let digest = self.block(height).await.map(|block| block.digest());
-        subscriber.response.send_lossy(digest);
+        subscriber.send_lossy(digest);
     }
 
     /// Queues an input for execution, or acknowledges one the consumer already applied.
@@ -978,10 +978,8 @@ where
         );
 
         // Reject a known conflict before writing the block or delivering it to the consumer.
-        let subscribers = self.subscribers.remove(&height).unwrap_or_default();
         let digest = block.digest();
-        let conflicts = |s: &Subscriber<X::Block>| !s.response.is_closed() && (s.conflicts)(digest);
-        if subscribers.iter().any(conflicts) {
+        if self.chain.conflicts(height, digest) {
             return Err(Halt::Diverged(height));
         }
 
@@ -1015,8 +1013,8 @@ where
         };
 
         let _ = self.executed_height.try_set(height.get());
-        // Subscribers can collect more evidence while storage is pending.
-        if subscribers.iter().any(conflicts) {
+        // The driver can open a new slot or verify more evidence during storage.
+        if self.chain.conflicts(height, digest) {
             return Err(Halt::Diverged(height));
         }
         if let (Some(recover), Some(proof)) = (&mut self.recover, recovered) {
@@ -1025,8 +1023,10 @@ where
         if self.store.matched().is_some_and(|(at, _)| at == height) {
             self.execute.certified(block.clone());
         }
-        for subscriber in subscribers {
-            subscriber.response.send_lossy(Some(block.digest()));
+        if let Some(subscribers) = self.subscribers.remove(&height) {
+            for subscriber in subscribers {
+                subscriber.send_lossy(Some(digest));
+            }
         }
         self.line.push_back(block.clone());
         let (applied, waiter) = Exact::handle();
