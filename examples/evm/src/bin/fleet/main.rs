@@ -42,6 +42,10 @@ use std::{
     fs,
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tracing::info;
@@ -207,18 +211,37 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
     let (mut tx, mut rx) = network.register(READY, quota);
     let _network = network.start();
 
-    // Require an authenticated record from every remote validator before starting consensus.
+    // A validator can reach every peer while two of those peers are still dialing.
+    // Start the view timer only after every validator has seen the full committee.
+    let connected = Arc::new(AtomicBool::new(false));
+    let announced = connected.clone();
     let beacon = ctx.child("ready").spawn(move |ctx| async move {
         loop {
-            tx.send(Recipients::All, b"ready".as_slice(), false);
+            let status = if announced.load(Ordering::Relaxed) {
+                b"ready"
+            } else {
+                b"hello"
+            };
+            tx.send(Recipients::All, status.as_slice(), false);
             ctx.sleep(Duration::from_millis(250)).await;
         }
     });
+    let mut seen = BTreeSet::new();
     let mut ready = BTreeSet::<Identity>::new();
     info!(index, "waiting for authenticated peers");
     while ready.len() + 1 < names.len() {
-        let (sender, _) = rx.recv().await.expect("readiness channel");
-        if sender != name && names.position(&sender).is_some() {
+        let (sender, status) = rx.recv().await.expect("readiness channel");
+        if sender == name || names.position(&sender).is_none() {
+            continue;
+        }
+        if !matches!(status.as_ref(), b"hello" | b"ready") {
+            continue;
+        }
+        seen.insert(sender.clone());
+        if seen.len() + 1 == names.len() {
+            connected.store(true, Ordering::Relaxed);
+        }
+        if status.as_ref() == b"ready" {
             ready.insert(sender);
         }
     }

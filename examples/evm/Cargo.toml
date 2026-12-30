@@ -32,7 +32,7 @@ bench = false
 
 [features]
 default = []
-cli = ["dep:clap", "dep:tracing-subscriber"]
+cli = [ "dep:clap", "dep:tracing-subscriber" ]
 fleet = [
 	"dep:clap",
 	"dep:commonware-allocator",
