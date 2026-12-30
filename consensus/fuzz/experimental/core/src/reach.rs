@@ -273,6 +273,8 @@ pub mod labels {
         pub const ROLLBACK_ACTIVE: &str = "fault_rollback_active";
         /// One storage operation a storage-latency plan delayed ([`crate::storage_latency`]).
         pub const STORAGE_LATENCY_ACTIVE: &str = "fault_storage_latency_active";
+        /// One engine timer a late-timer plan delayed ([`crate::late_timers`]).
+        pub const LATE_TIMER_ACTIVE: &str = "fault_late_timer_active";
         /// Every fault label.
         pub const ALL: &[&str] = &[
             CLOG_ACTIVE,
@@ -296,6 +298,7 @@ pub mod labels {
             GRAY_FAILURE_ACTIVE,
             ROLLBACK_ACTIVE,
             STORAGE_LATENCY_ACTIVE,
+            LATE_TIMER_ACTIVE,
         ];
     }
 
@@ -2568,6 +2571,7 @@ mod tests {
             fault::GRAY_FAILURE_ACTIVE,
             fault::ROLLBACK_ACTIVE,
             fault::STORAGE_LATENCY_ACTIVE,
+            fault::LATE_TIMER_ACTIVE,
         ];
         let expected: BTreeSet<&str> = mode::ALL
             .iter()

@@ -7291,6 +7291,7 @@ mod tests {
             commonware_consensus_fuzz_core::rollback::ROLLBACK_TAG,
             commonware_consensus_fuzz_core::single_node_tear::TEAR_TAG,
             commonware_consensus_fuzz_core::storage_latency::STORAGE_LATENCY_TAG,
+            commonware_consensus_fuzz_core::late_timers::LATE_TIMER_TAG,
             SCHEME_TAG,
             blackout::SHAPE_TAG,
             block_relay::PER_REQUEST_TAG,
@@ -7336,6 +7337,7 @@ mod tests {
             commonware_consensus_fuzz_core::rollback::ROLLBACK_TAG,
             commonware_consensus_fuzz_core::single_node_tear::TEAR_TAG,
             commonware_consensus_fuzz_core::storage_latency::STORAGE_LATENCY_TAG,
+            commonware_consensus_fuzz_core::late_timers::LATE_TIMER_TAG,
             SCHEME_TAG,
             blackout::SHAPE_TAG,
             block_relay::PER_REQUEST_TAG,
@@ -10906,6 +10908,7 @@ mod tests {
         }
     }
 
+    mod late_timers;
     mod slow_spells;
 
     /// A quiet input is not checked as quiet in a run with slow links.

@@ -501,7 +501,7 @@ mod tests {
                 FAULT_PROFILE_TAG, FP_CLOG_TAG, FP_CUT_TAG, FP_GRAY_TAG, FP_ROLLBACK_TAG,
                 FP_SLOW_TAG,
             },
-            gray_failure, rollback, simplex, single_node_tear, sizes, slow,
+            gray_failure, late_timers, rollback, simplex, single_node_tear, sizes, slow,
         };
         // The tags of the marshal crash plan and of the stale multi-epoch
         // disrupters, private to their modules.
@@ -532,6 +532,7 @@ mod tests {
             gray_failure::GRAY_TAG,
             rollback::ROLLBACK_TAG,
             single_node_tear::TEAR_TAG,
+            late_timers::LATE_TIMER_TAG,
             block_relay::PER_REQUEST_TAG,
             simplex::STALL_TAG,
             sizes::SIZES_TAG,

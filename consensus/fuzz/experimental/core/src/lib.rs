@@ -20,6 +20,7 @@ pub mod hetero;
 pub mod hosts;
 pub mod ingress;
 pub mod knobs;
+pub mod late_timers;
 #[cfg(feature = "minifuzz")]
 pub mod minifuzz;
 pub mod mode_liveness;
@@ -1856,7 +1857,8 @@ pub fn genesis_floor<P: simplex::Simplex>() -> Floor<P::Scheme, Sha256Digest> {
 
 /// [`start_validator_engine_with_settings`] that starts the engine from `floor`
 /// instead of the epoch genesis: a [`Floor::Finalized`] engine enters the view
-/// after that finalization and journals it.
+/// after that finalization and journals it. Inside a [`late_timers::scope`] the
+/// engine's timers take the delays of the scope's controller.
 #[allow(clippy::too_many_arguments)]
 pub fn start_validator_engine_with_floor<
     P,
@@ -1938,9 +1940,12 @@ where
         forward: forwarding,
         track_historical_votes: settings.track_historical_votes,
     };
-    let storage = storage_io::engine_storage(
-        SubscriberContext::new(context.child("engine")),
-        &engine_cfg.partition,
+    let storage = late_timers::LateTimerContext::new(
+        storage_io::engine_storage(
+            SubscriberContext::new(context.child("engine")),
+            &engine_cfg.partition,
+        ),
+        late_timers::current(),
     );
     let engine = Engine::new(storage, engine_cfg);
     engine.start(
