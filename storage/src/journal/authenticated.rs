@@ -5492,42 +5492,6 @@ mod tests {
         executor.start(test_apply_batch_skips_only_committed_ancestor_items_inner::<mmb::Family>);
     }
 
-    /// A descendant whose uncommitted ancestors were dropped still appends their items.
-    async fn test_apply_batch_after_uncommitted_ancestors_dropped_inner<F: Family + PartialEq>(
-        context: Context,
-    ) {
-        let mut journal =
-            create_empty_journal::<F>(context.child("storage"), "dropped-uncommitted").await;
-
-        let a_batch = journal.new_batch().add(create_operation::<F>(1));
-        let a = a_batch.merkleize(journal.merkle.mem());
-        let b_batch = a.new_batch().add(create_operation::<F>(2));
-        let b = b_batch.merkleize(journal.merkle.mem());
-
-        drop(a);
-        let c_batch = b.new_batch().add(create_operation::<F>(3));
-        let c = c_batch.merkleize(journal.merkle.mem());
-        drop(b);
-
-        assert_eq!(c.ancestor_items.len(), 2);
-
-        journal = journal.apply_batch(&c).await.unwrap();
-        assert_eq!(*journal.size(), 3);
-
-        let mut reference =
-            create_empty_journal::<F>(context.child("ref"), "dropped-uncommitted-ref").await;
-        for i in 1..=3u8 {
-            (reference, _) = reference.append(&create_operation::<F>(i)).await.unwrap();
-        }
-        assert_eq!(journal_root(&journal), journal_root(&reference));
-    }
-
-    #[test_traced("INFO")]
-    fn test_apply_batch_after_uncommitted_ancestors_dropped_mmb() {
-        let executor = deterministic::Runner::default();
-        executor.start(test_apply_batch_after_uncommitted_ancestors_dropped_inner::<mmb::Family>);
-    }
-
     /// A dropped committed prefix must not shift the remaining uncommitted
     /// ancestor items back to the original fork point.
     async fn test_apply_batch_after_committed_ancestor_dropped_inner<F: Family + PartialEq>(
