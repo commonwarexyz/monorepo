@@ -30,8 +30,8 @@ impl<S: Simd> Operation<S> for Layout {
         S: X86V4C,
     {
         match self {
-            // Short positions and digests fit the direct leaf kernel.
-            Self::Sha256Pairs(36 | 40) => None,
+            // Bind four-byte positions directly for binary Merkle tree leaves.
+            Self::Sha256Pairs(36) => None,
             Self::Sha256(len) | Self::Sha256Pairs(len) => {
                 strided::layout(len, S::U32_LANES, sha256::x86_v4c_min_width(len))
             }
@@ -185,14 +185,12 @@ mod tests {
         test::strided_layout(EmulatedArmV9.execute(Layout::Sha512(136)), 136, 2, 2);
 
         // Positions occupy four or eight bytes before a 32-byte digest.
-        for len in [36, 40] {
-            assert_eq!(EmulatedX86V4C.execute(Layout::Sha256Pairs(len)), None);
-        }
+        assert_eq!(EmulatedX86V4C.execute(Layout::Sha256Pairs(36)), None);
         for len in [36, 40, 64, 72] {
             assert_eq!(EmulatedNeon.execute(Layout::Sha256Pairs(len)), None);
             assert_eq!(EmulatedArmV9.execute(Layout::Sha256Pairs(len)), None);
         }
-        for len in [64, 72] {
+        for len in [40, 64, 72] {
             assert_eq!(
                 EmulatedX86V4C.execute(Layout::Sha256Pairs(len)),
                 EmulatedX86V4C.execute(Layout::Sha256(len))

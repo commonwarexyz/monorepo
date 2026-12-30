@@ -430,6 +430,9 @@ impl Worker {
 /// which has no ring, closes the task's registrations, and is renewed before
 /// the thread takes the next task, or replaced if it failed.
 fn run_thread(shared: Arc<Shared>, number: u64, parker: Parker, mut listed_idle: bool) {
+    // Run the hook before the thread takes its first task.
+    shared.cfg.thread_start_hook.run();
+
     let mut worker = Worker::ringless(shared.clone(), parker);
     while let Some(launch) = shared.blocking.next(
         &worker.parker,

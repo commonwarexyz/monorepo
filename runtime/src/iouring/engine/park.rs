@@ -240,12 +240,6 @@ impl ArmGuard<'_> {
     /// so that the ring holds at most one live wait, and keeps an [`Unparker`]
     /// of the word until the wait completes or is cancelled, so that no wait
     /// stays queued at a freed word's address.
-    ///
-    /// On kernels without upstream fix 3eff68bce255, a private wait queued
-    /// before the process creates its first thread lands in the global futex
-    /// hash, while every wake after that thread looks in the process's private
-    /// hash. So [`Runner`](crate::iouring::Runner) creates and joins a guard
-    /// thread on every start, before any worker can install a wait.
     #[cfg(not(feature = "loom"))]
     pub fn ring_target(&self) -> RingTarget<'_> {
         assert!(
