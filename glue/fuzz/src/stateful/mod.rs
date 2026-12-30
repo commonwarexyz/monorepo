@@ -125,6 +125,9 @@
 //!   and holds the checks.
 //! - `liveness` implements the unified three-phase GST heal barrier and the
 //!   post-GST liveness gate (I16).
+//! - `reach` counts the labels of what each audited stateful run decides
+//!   before its runtime starts and of the oracles it reached, for the reach
+//!   audit; a run of the committee target records only its oracles there.
 //! - `trace_oracle` collects the `WARN` and `ERROR` events of an all-honest
 //!   cluster run and fails it on a forbidden processor event (I17).
 //! - `torn_crash` crashes a whole runtime so unsynced writes can tear, keeping a
@@ -172,6 +175,7 @@ pub(crate) mod network;
 pub(crate) mod observe;
 #[cfg(feature = "stateful-probe")]
 mod probe;
+pub(crate) mod reach;
 #[cfg(any(
     feature = "stateful-cert-mock-restarts",
     feature = "stateful-cert-mock-restarts-db"

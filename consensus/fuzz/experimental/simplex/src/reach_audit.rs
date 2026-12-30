@@ -17,12 +17,15 @@
 //!
 //! The standard and BLS12-381 VRF audit targets also record the audit labels
 //! of a run ([`Exact`]) in both modes, in execute mode after the entry
-//! returns, and carry a joint profile ([`JOINTS`]): a run of either witnesses
-//! the cells of the Simplex mode space ([`SIMPLEX_MODES`]) it took, with its
-//! end-of-run oracles.
+//! returns. Six targets carry a joint profile ([`JOINTS`]): a run of the
+//! standard or the BLS12-381 VRF audit target witnesses the cells of the
+//! Simplex mode space ([`SIMPLEX_MODES`]) it took, the standard one with its
+//! committee ([`COMMITTEE_MODES`]); a run of the seven-node audit, compound or
+//! chaos targets the cells of its own profile ([`N7_MODES`],
+//! [`COMPOUND_MODES`], [`CHAOS_MODES`]); each with its end-of-run oracles.
 
 use crate::{
-    Byzzfuzz, Chaos, CodeCoverage, FloorFuzzInput, FuzzInput, N7AuditInput,
+    Byzzfuzz, Chaos, CodeCoverage, FloorFuzzInput, FuzzInput, N7AuditInput, STORAGE_IO_RESTART,
     SimplexBls12381ThresholdVrf, SimplexCertificateMock, SimplexCertificateMockAttributable,
     Standard, TwinsMutator, chaos, compound, fuzz, fuzz_audit_with, fuzz_cert_mock,
     fuzz_chaos_hosts, fuzz_floor_audit, fuzz_n7_audit, gray,
@@ -200,6 +203,7 @@ const CHAOS_DECODE: &[&str] = &[
     fault::CHANNEL_CUT_TEMP,
     fault::STORAGE_IO_ACTIVE,
     fault::STORAGE_IO_BITFLIP,
+    STORAGE_IO_RESTART,
 ];
 
 /// The runtime labels of the chaos target.
@@ -434,6 +438,71 @@ pub const KNOBS_AGGRESSIVE: AxisValue = AxisValue {
     ..run_wide("knobs_aggressive", &[fault::KNOBS_AGGRESSIVE])
 };
 
+pub const N4: AxisValue = when("n4", &[mode::N4]);
+pub const N5: AxisValue = when("n5", &[mode::N5]);
+pub const N6: AxisValue = when("n6", &[mode::N6]);
+pub const N7: AxisValue = when("n7", &[mode::N7]);
+/// Clogs, alone or with the other axes of a compound run.
+pub const CLOG: AxisValue = when("clog", &[fault::CLOG_ACTIVE]);
+/// Slow links, alone or with the other axes of a compound run.
+pub const SLOW: AxisValue = when("slow", &[fault::SLOW_ACTIVE]);
+/// A cut that heals at GST: the compound cut of a connected input, or the
+/// input's own partition.
+pub const CUT: AxisValue = AxisValue {
+    name: "cut",
+    all: &[],
+    any: &[mode::PARTITION_STATIC, mode::PARTITION_ADAPTIVE],
+    none: &[],
+    safety_only: false,
+};
+/// Clogs and slow links stacked on one compound run.
+pub const CLOG_AND_SLOW: AxisValue =
+    when("clog_and_slow", &[fault::CLOG_ACTIVE, fault::SLOW_ACTIVE]);
+/// Clogs and a cut that heals at GST stacked on one compound run.
+pub const CLOG_AND_CUT: AxisValue = AxisValue {
+    name: "clog_and_cut",
+    all: &[fault::CLOG_ACTIVE],
+    ..CUT
+};
+/// Slow links and a cut that heals at GST stacked on one compound run.
+pub const SLOW_AND_CUT: AxisValue = AxisValue {
+    name: "slow_and_cut",
+    all: &[fault::SLOW_ACTIVE],
+    ..CUT
+};
+
+/// The pairs of compound axes one run stacks, which no pair cell names, as
+/// [`CLOG`], [`SLOW`] and [`CUT`] are values of one axis. Each checks
+/// progress, as the compound runner admits every stack through its fault
+/// budget before GST.
+const STACKED_PAIRS: &[ExtraCell] = &[
+    ExtraCell {
+        values: &[CLOG_AND_SLOW],
+        events: &[],
+    },
+    ExtraCell {
+        values: &[CLOG_AND_CUT],
+        events: &[],
+    },
+    ExtraCell {
+        values: &[SLOW_AND_CUT],
+        events: &[],
+    },
+];
+pub const STORAGE_OFF: AxisValue = AxisValue {
+    none: &[fault::STORAGE_IO_ACTIVE],
+    ..when("storage_off", &[])
+};
+/// I/O errors from the plan's trigger step on.
+pub const STORAGE_IO_ERROR: AxisValue = AxisValue {
+    none: &[fault::STORAGE_IO_BITFLIP, STORAGE_IO_RESTART],
+    ..when("storage_io_error", &[fault::STORAGE_IO_ACTIVE])
+};
+/// I/O errors during the victim's restarts.
+pub const STORAGE_IO_ON_RESTART: AxisValue = when("storage_io_restart", &[STORAGE_IO_RESTART]);
+/// A bit flip in a closed blob at a crash.
+pub const STORAGE_IO_BITFLIP: AxisValue = when("storage_io_bitflip", &[fault::STORAGE_IO_BITFLIP]);
+
 const NO_LOOKAHEAD: &str = "a single-view term has no lookahead";
 const SINGLE_VIEW: &str = "a dynamic elector runs single-view terms";
 const NO_DYNAMIC_LOOKAHEAD: &str = "a dynamic elector runs single-view terms, with no lookahead";
@@ -621,15 +690,129 @@ pub static DYNAMIC_MODES: JointProfile = JointProfile {
     shown: SHOWN,
 };
 
+/// The committees of the standard and compound targets.
+const COMMITTEE: JointAxis = JointAxis {
+    name: "committee",
+    values: &[N4, N5, N6],
+};
+
+/// The cells of [`CYCLIC_MODES`] and the committees the standard target
+/// draws: four, five and six nodes.
+pub static COMMITTEE_MODES: JointProfile = JointProfile {
+    name: "simplex_modes_committee",
+    axes: &[
+        TERM,
+        LOOKAHEAD,
+        HANDOFF,
+        JointAxis {
+            name: "elector",
+            values: &[ELECTOR_CYCLIC],
+        },
+        FAULT_SCHEDULE,
+        KNOBS,
+        COMMITTEE,
+    ],
+    excluded: SINGLE_VIEW_EXCLUSIONS,
+    extra: TRIPLES,
+    oracle: WITNESS,
+    safety_only_oracle: SAFETY_ONLY_WITNESS,
+    shown: SHOWN,
+};
+
+/// The modes of the seven-node audit target: the committees it draws (five,
+/// six and seven nodes), the handoffs, the fault schedules and the knob
+/// classes. Its decoder records no audit label, so it has no term axis.
+pub static N7_MODES: JointProfile = JointProfile {
+    name: "simplex_modes_n7",
+    axes: &[
+        JointAxis {
+            name: "committee",
+            values: &[N5, N6, N7],
+        },
+        HANDOFF,
+        FAULT_SCHEDULE,
+        KNOBS,
+    ],
+    excluded: &[],
+    extra: &[],
+    oracle: WITNESS,
+    safety_only_oracle: SAFETY_ONLY_WITNESS,
+    shown: SHOWN,
+};
+
+/// The modes of the compound target: the committees it draws, the axes a run
+/// stacks (clogs, slow links and a cut, each with any of the others), the
+/// handoffs and the knob classes, and an extra cell for each pair of stacked
+/// axes on one run.
+pub static COMPOUND_MODES: JointProfile = JointProfile {
+    name: "simplex_modes_compound",
+    axes: &[
+        COMMITTEE,
+        JointAxis {
+            name: "compound",
+            values: &[CLOG, SLOW, CUT],
+        },
+        HANDOFF,
+        KNOBS,
+    ],
+    excluded: &[],
+    extra: STACKED_PAIRS,
+    oracle: WITNESS,
+    safety_only_oracle: SAFETY_ONLY_WITNESS,
+    shown: SHOWN,
+};
+
+/// The modes of the chaos targets, whose episodes pin four correct nodes on
+/// a connected network: the storage plans, the handoffs and the knob
+/// classes. An episode checks liveness whatever its storage plan
+/// (`checks_liveness`), so only an aggressive knob makes a cell safety-only.
+pub static CHAOS_MODES: JointProfile = JointProfile {
+    name: "simplex_modes_chaos",
+    axes: &[
+        JointAxis {
+            name: "storage_io",
+            values: &[
+                STORAGE_OFF,
+                STORAGE_IO_ERROR,
+                STORAGE_IO_ON_RESTART,
+                STORAGE_IO_BITFLIP,
+            ],
+        },
+        HANDOFF,
+        KNOBS,
+    ],
+    excluded: &[],
+    extra: &[],
+    oracle: WITNESS,
+    safety_only_oracle: SAFETY_ONLY_WITNESS,
+    shown: SHOWN,
+};
+
 /// The joint profile of each target that has one, for `--joint`.
-pub const JOINTS: [Joint; 2] = [
+pub const JOINTS: [Joint; 6] = [
     Joint {
         target: "exp_simplex_cert_mock",
-        profile: &CYCLIC_MODES,
+        profile: &COMMITTEE_MODES,
     },
     Joint {
         target: "exp_simplex_bls12381_vrf_audit",
         profile: &DYNAMIC_MODES,
+    },
+    Joint {
+        target: "exp_simplex_cert_mock_attributable_n7_audit",
+        profile: &N7_MODES,
+    },
+    Joint {
+        target: "exp_simplex_cert_mock_compound",
+        profile: &COMPOUND_MODES,
+    },
+    Joint {
+        target: "exp_simplex_cert_mock_chaos",
+        profile: &CHAOS_MODES,
+    },
+    Joint {
+        target: "exp_simplex_cert_mock_chaos_hosts",
+        profile: &CHAOS_MODES,
     },
 ];
 
@@ -1613,11 +1796,15 @@ mod tests {
     }
 
     /// The profiles are well formed, the standard and VRF audit profiles
-    /// together have the valid cells of the Simplex mode space, and each joint
-    /// names a profiled target.
+    /// together have the valid cells of the Simplex mode space, the standard
+    /// target's joint profile has the cells of the cyclic one and those of
+    /// its committees, and each joint names a profiled target.
     #[test]
     fn the_target_profiles_split_the_simplex_modes() {
-        for profile in [&SIMPLEX_MODES, &CYCLIC_MODES, &DYNAMIC_MODES] {
+        for profile in [&SIMPLEX_MODES, &CYCLIC_MODES, &DYNAMIC_MODES]
+            .into_iter()
+            .chain(JOINTS.iter().map(|joint| joint.profile))
+        {
             assert_eq!(profile.validate(), Ok(()), "{}", profile.name);
         }
         let union: BTreeSet<_> = valid_cells(&CYCLIC_MODES)
@@ -1625,6 +1812,13 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(valid_cells(&SIMPLEX_MODES), union);
+        let committees = [N4.name, N5.name, N6.name];
+        let (with_committee, without): (BTreeSet<_>, BTreeSet<_>) = valid_cells(&COMMITTEE_MODES)
+            .into_iter()
+            .partition(|cell| cell.iter().any(|name| committees.contains(name)));
+        assert_eq!(without, valid_cells(&CYCLIC_MODES));
+        assert!(with_committee.iter().all(|cell| cell.len() == 2
+            && cell.iter().filter(|name| committees.contains(name)).count() == 1));
         for joint in &JOINTS {
             assert!(
                 TARGETS
@@ -1714,6 +1908,85 @@ mod tests {
         assert_eq!(safety_only, ["persistent_cut", "knobs_aggressive"]);
     }
 
+    /// Each storage value holds on the plans of its mode alone, a cut on a
+    /// static or adaptive partition, each stacked pair on every stack of both
+    /// its axes, and no value of the new profiles is safety-only beside those
+    /// of the Simplex mode space.
+    #[test]
+    fn the_storage_and_compound_values_hold_on_their_runs() {
+        let holds =
+            |value: &AxisValue, labels: &[&str]| value.holds(|label| labels.contains(&label));
+        let active = fault::STORAGE_IO_ACTIVE;
+        let plans: [(&AxisValue, &[&str]); 4] = [
+            (&STORAGE_OFF, &[]),
+            (&STORAGE_IO_ERROR, &[active]),
+            (&STORAGE_IO_ON_RESTART, &[active, STORAGE_IO_RESTART]),
+            (&STORAGE_IO_BITFLIP, &[active, fault::STORAGE_IO_BITFLIP]),
+        ];
+        for (value, labels) in plans {
+            for (other, other_labels) in plans {
+                assert_eq!(
+                    holds(value, other_labels),
+                    value.name == other.name,
+                    "{} on {labels:?}",
+                    value.name
+                );
+            }
+        }
+        for partition in [mode::PARTITION_STATIC, mode::PARTITION_ADAPTIVE] {
+            assert!(holds(&CUT, &[partition]));
+        }
+        assert!(!holds(&CUT, &[mode::PARTITION_CONNECTED]));
+        let (clog, slow, cut) = (
+            fault::CLOG_ACTIVE,
+            fault::SLOW_ACTIVE,
+            mode::PARTITION_STATIC,
+        );
+        let stacks: [&[&str]; 7] = [
+            &[clog],
+            &[slow],
+            &[cut],
+            &[clog, slow],
+            &[clog, cut],
+            &[slow, cut],
+            &[clog, slow, cut],
+        ];
+        let pairs: [(&AxisValue, &[&str]); 3] = [
+            (&CLOG_AND_SLOW, &[clog, slow]),
+            (&CLOG_AND_CUT, &[clog, cut]),
+            (&SLOW_AND_CUT, &[slow, cut]),
+        ];
+        for (value, pair) in pairs {
+            for stack in stacks {
+                assert_eq!(
+                    holds(value, stack),
+                    pair.iter().all(|label| stack.contains(label)),
+                    "{} on {stack:?}",
+                    value.name
+                );
+            }
+        }
+        assert_eq!(
+            COMPOUND_MODES
+                .extra
+                .iter()
+                .map(|cell| cell.values.iter().map(|value| value.name).collect())
+                .collect::<Vec<Vec<_>>>(),
+            [["clog_and_slow"], ["clog_and_cut"], ["slow_and_cut"]]
+        );
+        let safety_only: BTreeSet<&str> = JOINTS
+            .iter()
+            .flat_map(|joint| joint.profile.axes)
+            .flat_map(|axis| axis.values)
+            .filter(|value| value.safety_only)
+            .map(|value| value.name)
+            .collect();
+        assert_eq!(
+            safety_only,
+            BTreeSet::from(["persistent_cut", "knobs_aggressive"])
+        );
+    }
+
     fn run_joint(args: &[&str]) -> (i32, String, String) {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -1726,8 +1999,10 @@ mod tests {
     }
 
     /// A decode audit of the standard covering seeds with `--joint` prints
-    /// the cyclic matrix and fails the gate on cells it only decoded; a
-    /// target without a joint profile refuses the flag.
+    /// the committee matrix and fails the gate on cells it only decoded; it
+    /// reaches every cell but those of the five- and six-node committees,
+    /// which no covering seed takes. A target without a joint profile
+    /// refuses the flag.
     #[test]
     fn the_joint_gate_fails_on_a_decoded_only_corpus() {
         let name = "exp_simplex_cert_mock";
@@ -1747,20 +2022,34 @@ mod tests {
             "--check-gate",
         ]);
         assert_eq!(code, audit::EXIT_GATE, "{out}{err}");
-        assert!(out.contains("joint: simplex_modes_cyclic\n"), "{out}");
+        assert!(out.contains("joint: simplex_modes_committee\n"), "{out}");
         assert!(out.contains("pair term x lookahead:\n"), "{out}");
         assert!(out.contains(" DECODED-ONLY"), "{out}");
-        assert!(
-            out.lines()
-                .filter(|line| line.starts_with("  "))
-                .all(|row| !row.contains("EMPTY")),
-            "{out}"
-        );
+        let mut pair = "";
+        for line in out.lines() {
+            if line.starts_with("pair ") {
+                pair = line;
+            } else if line.starts_with("  ") && !pair.contains("committee") {
+                assert!(!line.contains("EMPTY"), "{pair} {line}");
+            }
+        }
+        assert!(out.contains("pair term x committee:\n"), "{out}");
         assert!(
             err.contains("joint gate failed, missing term_1 x lookahead_zero (decoded only), "),
             "{err}"
         );
-        assert!(!err.contains("not reached"), "{err}");
+        let missing = err
+            .lines()
+            .find_map(|line| line.split("joint gate failed, missing ").nth(1))
+            .expect("a joint gate line");
+        for cell in missing.split(", ") {
+            assert!(
+                cell.ends_with("(decoded only)")
+                    || (cell.ends_with("(not reached)")
+                        && (cell.contains("n5") || cell.contains("n6"))),
+                "{cell}"
+            );
+        }
         assert!(!err.contains("unwitnessed"), "{err}");
         let (code, _, err) = run_joint(&[
             "--target",
@@ -1774,13 +2063,10 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The seed batch of the target named `name`.
+    /// The seed batch of the target named `name`, without the seeds a search
+    /// picks ([`crate::seed_gen::unsearched_seeds`]).
     fn seeds(name: &str) -> Vec<Vec<u8>> {
-        crate::seed_gen::TARGETS
-            .iter()
-            .find(|seed| seed.name == name)
-            .map(|seed| (seed.generate)(DEFAULT_COUNT))
-            .expect("a seed target")
+        crate::seed_gen::unsearched_seeds(name, DEFAULT_COUNT)
     }
 
     /// Every decoder records what its runner records before the run: on the
@@ -1802,9 +2088,9 @@ mod tests {
         }
     }
 
-    /// Every execute profile is reachable: the target's seed batch, executed
-    /// in order until its runs reach every label the profile requires, passes
-    /// the execute gate.
+    /// Every execute profile is reachable: the target's seed batch without the
+    /// seeds a search picks, executed in order until its runs reach every
+    /// label the profile requires, passes the execute gate.
     #[commonware_macros::test_group("slow")]
     #[test]
     fn every_execute_profile_passes_on_its_seed_batch() {

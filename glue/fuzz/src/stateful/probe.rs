@@ -44,6 +44,7 @@ use super::{
     knobs,
     marshal::Standard as StandardMarshal,
     observe::{Acking, Observed, ObservedBlocker, Witness, certify, inject, prefix},
+    reach::{self, labels::glue},
     run_digest::RecordedRunner as _,
     runner::{self, Reportable},
     stack::{TEST_QUOTA, archive_config},
@@ -165,12 +166,23 @@ pub fn fuzz_stateful_probe(input: StatefulProbeFuzzInput) {
     runner::report(&raw_bytes, || run_stateful_probe(input));
 }
 
-/// Run one event program and return what it observed.
+/// Records what a run of `input` decides before its runtime starts: the
+/// driver.
+pub(super) fn record_planned(_input: &StatefulProbeFuzzInput) {
+    reach::record(glue::DRIVER_PROBE);
+}
+
+/// Run one event program and return what it observed. The run records its
+/// driver before the runtime starts and, when its checks compared something,
+/// the safety reach label.
 ///
 /// A run is fully determined by its input bytes.
 pub fn run_stateful_probe(input: StatefulProbeFuzzInput) -> ProbeReport {
+    record_planned(&input);
     let config = deterministic::Config::new().with_rng(FuzzRng::new(input.raw_bytes.clone()));
-    deterministic::Runner::new(config).start_recorded(|context| run(context, input))
+    let report = deterministic::Runner::new(config).start_recorded(|context| run(context, input));
+    reach::record_measured(report.measured());
+    report
 }
 
 /// Why a probe run stopped.
@@ -1855,6 +1867,27 @@ mod tests {
         let report = run_stateful_probe(input([1, 1, 1], Vec::new(), 24));
         assert!(!report.measured());
         assert_eq!(report.events, 0);
+    }
+
+    /// A run records its driver, and the safety reach label exactly when its
+    /// own report selected and checked a floor, whichever way the run went.
+    #[test]
+    fn the_safety_label_follows_the_report() {
+        for run in [
+            input([1, 3, 2], program(&[0, 2, 1]), 1),
+            input([1, 1, 1], Vec::new(), 24),
+        ] {
+            reach::reset();
+            let report = run_stateful_probe(run);
+            let labels = reach::snapshot();
+            reach::reset();
+            assert_eq!(labels.get(glue::DRIVER_PROBE), Some(&1), "{report}");
+            assert_eq!(
+                labels.get(reach::labels::oracle::SAFETY_MEASURED),
+                report.measured().then_some(&1),
+                "{report}"
+            );
+        }
     }
 
     /// I6: a replayed input observes the same thing.
