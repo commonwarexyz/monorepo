@@ -1,12 +1,14 @@
 use super::{
-    Digest, Driver, EPOCH, EXACT, Proof, Scheme, Vote, archive, bls12381_threshold, connect,
-    digest, network, proof, proof_at, runner,
+    Digest, Driver, EPOCH, EXACT, PublicKey, Vote, archive, bls12381_threshold, connect, digest,
+    network, proof, proof_at, runner,
 };
 use commonware_codec::Encode as _;
 use commonware_consensus::{
     aggregation::{
         History,
         driver::{Archive, CoverageError, Reader, verify_range},
+        scheme::bls12381_multisig,
+        types::Certificate,
     },
     types::{Epoch, Height},
 };
@@ -156,7 +158,10 @@ fn coverage_reports_a_bad_signature_before_a_later_gap() {
 }
 
 #[test]
-fn coverage_rejects_a_misindexed_proof_and_a_failed_read() {
+fn coverage_stops_at_the_first_multisig_error_without_reading_ahead() {
+    type Scheme = bls12381_multisig::Scheme<PublicKey, MinSig>;
+    type Proof = Certificate<Scheme, Digest>;
+
     #[derive(Clone, Copy, Debug, thiserror::Error)]
     #[error("archive read failed")]
     struct ReadError;
@@ -167,7 +172,8 @@ fn coverage_rejects_a_misindexed_proof_and_a_failed_read() {
     impl Reader<Scheme, Digest> for ArchiveRead {
         type Error = ReadError;
 
-        async fn get(&self, _: Height) -> Result<Option<Proof>, Self::Error> {
+        async fn get(&self, height: Height) -> Result<Option<Proof>, Self::Error> {
+            assert_eq!(height, Height::new(2));
             self.0.clone().map(Some)
         }
     }
@@ -186,21 +192,28 @@ fn coverage_rejects_a_misindexed_proof_and_a_failed_read() {
     }
 
     runner().start(|mut context| async move {
-        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let committee = bls12381_multisig::fixture::<MinSig, _>(&mut context, EXACT, 4);
         let height = Height::new(2);
         let mut check = async |read| {
             verify_range(
                 &mut context,
                 &ArchiveRead(read),
                 EPOCH,
-                height..=height,
+                height..=Height::new(3),
                 &committee.verifier,
                 &Sequential,
             )
             .await
         };
         assert!(matches!(
-            check(Ok(proof(&committee, 1))).await,
+            check(Ok(proof_at(&committee, EPOCH, 1))).await,
+            Err(CoverageError::Invalid(h)) if h == height
+        ));
+        // Multisig batches votes but verifies certificates one at a time.
+        let mut forged = proof_at(&committee, EPOCH, 2);
+        forged.item.digest = digest(99);
+        assert!(matches!(
+            check(Ok(forged)).await,
             Err(CoverageError::Invalid(h)) if h == height
         ));
         assert!(matches!(

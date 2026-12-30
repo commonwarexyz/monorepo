@@ -130,11 +130,10 @@ where
     if range.is_empty() {
         return Err(CoverageError::Empty);
     }
-    // Limit each group to 64 KiB of encoded certificates. Use the vote
-    // batching preference as a hint to avoid reading ahead for scalar schemes.
+    // Limit each group to 64 KiB of encoded certificates.
     const BATCH: usize = 8;
     let batchable = range.start() != range.end()
-        && S::is_batchable()
+        && verifier.prefers_certificate_batches()
         && u32::try_from(verifier.participants().len())
             .is_ok_and(|n| S::max_certificate_size(n) <= 64 * 1024 / BATCH);
     let reader = archive.reader();

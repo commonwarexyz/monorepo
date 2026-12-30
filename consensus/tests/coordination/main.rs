@@ -17,7 +17,7 @@ use archive::Archive;
 use commonware_consensus::{
     aggregation::{
         History,
-        scheme::bls12381_threshold,
+        scheme::{self, bls12381_threshold},
         types::{Ack, Certificate, Item},
     },
     types::{Epoch, Height},
@@ -61,7 +61,11 @@ fn proof(committee: &Fixture<Scheme>, height: u64) -> Proof {
     proof_at(committee, EPOCH, height)
 }
 
-fn proof_at(committee: &Fixture<Scheme>, epoch: Epoch, height: u64) -> Proof {
+fn proof_at<S: scheme::Scheme<Digest>>(
+    committee: &Fixture<S>,
+    epoch: Epoch,
+    height: u64,
+) -> Certificate<S, Digest> {
     let item = Item {
         epoch,
         height: Height::new(height),
@@ -69,9 +73,9 @@ fn proof_at(committee: &Fixture<Scheme>, epoch: Epoch, height: u64) -> Proof {
     };
     let votes = committee.schemes[..3]
         .iter()
-        .map(|scheme| Vote::sign(scheme, item.clone()).unwrap())
+        .map(|scheme| Ack::sign(scheme, item.clone()).unwrap())
         .collect::<Vec<_>>();
-    Proof::from_acks(&committee.verifier, non_empty![@&votes], &Sequential).unwrap()
+    Certificate::from_acks(&committee.verifier, non_empty![@&votes], &Sequential).unwrap()
 }
 
 async fn network(context: &Context, peers: &[PublicKey]) -> Peers {

@@ -183,6 +183,11 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Verifier for Scheme<P,
         self.verify_certificates(rng, &[(subject, certificate)], strategy)[0]
     }
 
+    fn prefers_certificate_batches(&self) -> bool {
+        // Pool WOTS+C chains across certificates even when some votes use fallback keys.
+        self.wots.prefers_certificate_batches()
+    }
+
     fn verify_certificates<'a, R: CryptoRng, D: Digest>(
         &self,
         rng: &mut R,

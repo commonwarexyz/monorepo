@@ -295,6 +295,15 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
         R: CryptoRng,
         D: Digest;
 
+    /// Returns whether callers should collect certificates for [Self::verify_certificates].
+    ///
+    /// Return true when verifying several certificates together saves work.
+    /// Wrappers should forward the active verifier's preference.
+    /// Callers may still verify individual certificates to limit latency or memory use.
+    fn prefers_certificate_batches(&self) -> bool {
+        false
+    }
+
     /// Verifies certificates and returns a per-item result.
     ///
     /// The default verifies each certificate once, in order, with [`Self::verify_certificate`].
@@ -957,6 +966,10 @@ impl<S: Verifier> Verifier for Scoped<S> {
     {
         self.verifier
             .verify_certificate(rng, subject, certificate, strategy)
+    }
+
+    fn prefers_certificate_batches(&self) -> bool {
+        self.verifier.prefers_certificate_batches()
     }
 
     fn verify_certificates<'a, R, D>(

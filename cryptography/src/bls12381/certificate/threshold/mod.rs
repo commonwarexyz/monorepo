@@ -814,6 +814,10 @@ macro_rules! impl_certificate_bls12381_threshold {
                     .verify_certificate(rng, subject, certificate)
             }
 
+            fn prefers_certificate_batches(&self) -> bool {
+                true
+            }
+
             fn verify_certificates<'a, R, D>(
                 &self,
                 rng: &mut R,
@@ -871,6 +875,10 @@ macro_rules! impl_certificate_bls12381_threshold {
             {
                 self.generic
                     .verify_certificate(rng, subject, certificate)
+            }
+
+            fn prefers_certificate_batches(&self) -> bool {
+                true
             }
 
             fn verify_certificates<'a, R, D>(
@@ -1678,6 +1686,8 @@ mod tests {
         let cert_verifier = scheme::CertificateVerifier::<V>::new(NAMESPACE, *identity);
 
         assert_eq!(cert_verifier.identity(), identity);
+        assert!(cert_verifier.prefers_certificate_batches());
+        assert!(schemes[0].prefers_certificate_batches());
 
         // It verifies a certificate, alone and in a batch, as the scheme does.
         let subject = TestSubject {
