@@ -162,7 +162,7 @@ fn hash_general(parts: &[&[u8]]) -> Digest {
         return Digest(finalize_fixed_fresh(&mut scratch, len));
     }
 
-    // Switch to streaming only when the next part would overflow scratch.
+    // Switch to streaming when the message and its padding no longer fit.
     let mut len = 0usize;
     let mut parts = parts.iter();
     loop {

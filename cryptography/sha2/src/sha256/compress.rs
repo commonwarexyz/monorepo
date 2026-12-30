@@ -454,10 +454,10 @@ pub(super) fn arm_rounds<S: Neon, const L: usize, const FIXED: bool, const REPEA
         efgh[s] = state[s][1];
     }
 
-    // SHA256H overwrites ABCD and SHA256H2 still needs the original. Hide
-    // the zero so LLVM copies the input for SHA256H2 without a move between
-    // dependent SHA256H instructions. Inside the block loop, hide a single
-    // word and broadcast it to avoid spilling a vector on every iteration.
+    // SHA256H overwrites ABCD and SHA256H2 still needs the original. For
+    // one or two streams, hide the zero so LLVM copies ABCD without a move
+    // between dependent SHA256H instructions. In the one-shot block loop,
+    // broadcast one word to avoid spilling a vector on every iteration.
     //
     //     ABCD ---------> SHA256H  -> next ABCD
     //        +-> copy --> SHA256H2 -> next EFGH
