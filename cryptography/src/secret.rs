@@ -415,13 +415,15 @@ impl<T> Secret<T> {
     }
 
     /// Works like [Self::new] with the result of `init`, which the compiler can write straight to
-    /// the heap.
-    ///
-    /// `init` must not unwind after it wrote a secret, because the storage is then freed as it is.
+    /// the heap. If `init` unwinds, this wipes the storage before it is freed.
     #[inline]
     pub(crate) fn init(_scrub: Scrub<'_>, init: impl FnOnce() -> T) -> Self {
-        let mut storage = Box::new_uninit();
-        storage.write(init());
+        let mut storage = Box::<T>::new_uninit();
+        let slot = WipeStorage(storage.as_mut_ptr());
+        // SAFETY: The box is valid for a write and outlives the guard, which holds the only pointer
+        // in use.
+        unsafe { slot.0.write(init()) };
+        core::mem::forget(slot);
         Self(storage)
     }
 
@@ -627,6 +629,21 @@ mod tests {
     fn test_drop_frees_when_the_destructor_unwinds() {
         let secret = Secret::new_unscrubbed(([0xAAu8; 32], Panics));
         assert!(catch_unwind(AssertUnwindSafe(|| drop(secret))).is_err());
+    }
+
+    /// Miri reports the storage as leaked if the unwind skips it.
+    #[test]
+    fn test_init_writes_or_unwinds() {
+        scrubbed(SMALL, |scrub| {
+            let secret = Secret::init(scrub, || [7u8; 32]);
+            secret.expose(scrub, |value| assert_eq!(value, &[7; 32]));
+        });
+        let unwound = catch_unwind(|| {
+            scrubbed(SMALL, |scrub| {
+                Secret::<[u8; 32]>::init(scrub, || resume_unwind(Box::new(())))
+            })
+        });
+        assert!(unwound.is_err());
     }
 
     #[test]

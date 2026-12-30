@@ -63,7 +63,8 @@ pub trait XofReader: Zeroize + Send + Sync + Sized {
     /// Draw bytes and little-endian integers from the same stream without skipping bytes.
     /// Secret draws require a secret, unpredictable key.
     ///
-    /// The stream holds its state in place, like the one of [transcript::Hasher::noise].
+    /// The stream holds its state in place and wipes it on drop. Let it end inside the scrub or
+    /// move it into a [Secret](crate::Secret) there, because any other move leaves a copy.
     fn into_rng(
         self,
         _scrub: Scrub<'_>,
@@ -162,11 +163,10 @@ mod tests {
     fn drop_clears_a_reader_without_destructor() {
         assert!(!needs_drop::<Borrowed<'_>>());
         let mut key = [7u8; 32];
-        let mut rng = scrubbed(Blake3::label_stack(0), |scrub| {
-            Borrowed(&mut key).into_rng(scrub)
+        scrubbed(Blake3::label_stack(0), |scrub| {
+            let mut rng = Borrowed(&mut key).into_rng(scrub);
+            assert_eq!(rng.next_u32(), 0x0707_0707);
         });
-        assert_eq!(rng.next_u32(), 0x0707_0707);
-        drop(rng);
         assert_eq!(key, [0; 32]);
     }
 

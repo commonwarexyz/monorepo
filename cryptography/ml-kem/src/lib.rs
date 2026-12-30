@@ -119,6 +119,8 @@
 //!
 //! // The initiator decapsulates the same secret
 //! let received = MlKem768::decapsulate(dk, &ct).unwrap();
+//!
+//! // This scrub covers only a comparison of 32 bytes
 //! scrubbed(Stack::bytes::<4096>(), |scrub| assert!(sent.eq_in(scrub, &received)));
 //! # }
 //! ```

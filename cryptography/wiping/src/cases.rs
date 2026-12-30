@@ -46,7 +46,11 @@ const MESSAGES: [usize; 9] = [
 /// Labels of the longest length for the smaller scrub, and of a length that takes two updates.
 const LABELS: [&[u8]; 2] = [&[7; 1024], &[7; LONG + 1]];
 
-/// Namespace lengths. Three of them end the first packet on a block, rate or chunk boundary.
+/// Namespace lengths.
+///
+/// A new transcript absorbs a tag of one byte, the namespace and its encoded length. For the first
+/// three these are 66, 137 and 1,024 bytes. The first two cross the end of a BLAKE3 block and of a
+/// SHA-3 block, and the third fills a BLAKE3 chunk. The last two need the largest scrub.
 const NAMESPACES: [usize; 5] = [64, 134, 1021, 64 << 10, LONG];
 
 /// Bytes that a [transcript] has absorbed before its open packet: a tag, a namespace, the secret

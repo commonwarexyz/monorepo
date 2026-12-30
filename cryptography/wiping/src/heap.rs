@@ -5,7 +5,7 @@
 use crate::{
     cases,
     scan::{PASSES, Secret, Setup, differing, read},
-    wrap::{OwnsHeap, Wrap},
+    wrap::{Change, OwnsHeap, Wrap},
 };
 use commonware_cryptography::{
     Blake3,
@@ -15,13 +15,16 @@ use commonware_cryptography::{
 };
 use std::{
     alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
+    cell::{Cell, UnsafeCell},
     hint::black_box,
     mem::MaybeUninit,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     ptr, thread,
 };
 use zeroize::{Zeroize, Zeroizing};
+
+/// Fills new blocks and the values of [secrets_wipe_their_block].
+const FILL: u8 = 0xaa;
 
 /// Bytes that the log of one run can hold.
 const CAPACITY: usize = 8 << 20;
@@ -33,10 +36,26 @@ struct Log {
     start: *mut MaybeUninit<u8>,
     /// Bytes of all blocks so far, including those that did not fit.
     len: usize,
+    /// Address of the only block to log, or 0 for every block.
+    only: usize,
+    /// Address of the newest block.
+    newest: usize,
+}
+
+impl Log {
+    /// Logs every block to a buffer at `start`, or none if it is null.
+    const fn new(start: *mut MaybeUninit<u8>) -> Self {
+        Self {
+            start,
+            len: 0,
+            only: 0,
+            newest: 0,
+        }
+    }
 }
 
 thread_local! {
-    static LOG: Cell<Log> = const { Cell::new(Log { start: ptr::null_mut(), len: 0 }) };
+    static LOG: Cell<Log> = const { Cell::new(Log::new(ptr::null_mut())) };
 }
 
 struct Recorder;
@@ -53,6 +72,9 @@ impl Recorder {
     /// `block` must be valid for reads of `len` bytes, which can be uninitialized.
     unsafe fn log(block: *const u8, len: usize) {
         let log = LOG.get();
+        if log.only != 0 && log.only != block as usize {
+            return;
+        }
         if log.len + len <= CAPACITY {
             // SAFETY: The caller provides the block, the log has space for it, and the two are
             // different allocations. Copying as [MaybeUninit] allows uninitialized bytes.
@@ -68,13 +90,19 @@ impl Recorder {
 // SAFETY: Every block comes from and returns to [System] with the layout of the caller.
 unsafe impl GlobalAlloc for Recorder {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if Self::logs() {
-            // A cleared block cannot show what an earlier owner of the memory left in it.
-            // SAFETY: The caller upholds the contract of [GlobalAlloc].
-            return unsafe { System.alloc_zeroed(layout) };
-        }
         // SAFETY: The caller upholds the contract of [GlobalAlloc].
-        unsafe { System.alloc(layout) }
+        let block = unsafe { System.alloc(layout) };
+        if Self::logs() && !block.is_null() {
+            // A painted block cannot show what an earlier owner of the memory left in it, and it
+            // shows every byte that nobody wrote.
+            // SAFETY: The block is new and has `layout.size()` bytes.
+            unsafe { block.write_bytes(FILL, layout.size()) };
+            LOG.set(Log {
+                newest: block as usize,
+                ..LOG.get()
+            });
+        }
+        block
     }
 
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
@@ -100,23 +128,25 @@ unsafe impl GlobalAlloc for Recorder {
 #[global_allocator]
 static RECORDER: Recorder = Recorder;
 
-/// Returns the contents of every block that `run` frees, in order.
+/// Restricts the log of this thread to the block at `address`.
+fn watch(address: usize) {
+    LOG.set(Log {
+        len: 0,
+        only: address,
+        ..LOG.get()
+    });
+}
+
+/// Returns the contents of the blocks that `run` frees, in order. A call to [watch] selects one.
 fn freed(run: impl FnOnce() + Send) -> Vec<u8> {
     let mut buffer = vec![MaybeUninit::<u8>::uninit(); CAPACITY];
     let start = buffer.as_mut_ptr() as usize;
     let len = thread::scope(|scope| {
         scope
             .spawn(|| {
-                LOG.set(Log {
-                    start: start as *mut _,
-                    len: 0,
-                });
+                LOG.set(Log::new(start as *mut _));
                 run();
-                LOG.replace(Log {
-                    start: ptr::null_mut(),
-                    len: 0,
-                })
-                .len
+                LOG.replace(Log::new(ptr::null_mut())).len
             })
             .join()
             .unwrap()
@@ -184,65 +214,107 @@ fn check_finds_a_freed_copy() {
     assert!(residue(&setup) >= size_of::<Secret>());
 }
 
-/// The byte that fills the values of [secrets_wipe_their_block].
-const FILL: u8 = 0xaa;
-
-/// Returns whether a freed block of `size` bytes or more still holds [FILL].
-fn holds_fill(freed: &[u8], size: usize) -> bool {
-    assert!(freed.len() >= size, "the block was not freed");
-    freed.windows(8).any(|bytes| bytes == [FILL; 8])
+/// Returns how many bytes of the only freed block are not zero.
+fn unwiped(freed: &[u8], size: usize) -> usize {
+    assert_eq!(freed.len(), size, "the block was not freed once");
+    freed.iter().filter(|&&byte| byte != 0).count()
 }
 
 /// A block holds zeros in every byte when it is freed, however its [secret::Secret] ends.
 #[test]
 fn secrets_wipe_their_block() {
-    /// Has padding after its first field.
-    struct Padded(#[expect(unused)] u8, #[expect(unused)] [u128; 2]);
+    /// Has padding after its first field. `E` takes no space.
+    #[expect(dead_code)]
+    struct Padded<E>(u8, [u128; 2], E);
+
+    impl<E> Padded<E> {
+        /// Lets [paint] write to a value that its owner lends.
+        const fn new(end: E) -> UnsafeCell<Self> {
+            const { assert!(size_of::<E>() == 0) }
+            UnsafeCell::new(Self(0, [0; 2], end))
+        }
+    }
 
     /// Unwinds when it drops.
-    struct Panics(#[expect(unused)] [u8; 32]);
+    struct Unwinds;
 
-    impl Drop for Panics {
+    impl Drop for Unwinds {
         fn drop(&mut self) {
             resume_unwind(Box::new(()));
         }
     }
 
-    fn wrap<T>(value: T) -> secret::Secret<T> {
+    /// Fills the block that holds `value`, with its padding, and selects it for the log.
+    fn paint<E>(value: &UnsafeCell<Padded<E>>) {
+        let block = value.get();
+        // SAFETY: The cell allows the write, and nothing else borrows the value. Its integers
+        // accept any bytes.
+        unsafe { block.write_bytes(FILL, 1) };
+        let address = block as usize;
+        let painted = read(address, size_of::<Padded<E>>()).unwrap();
+        assert!(painted.iter().all(|&byte| byte == FILL));
+        watch(address);
+    }
+
+    fn secret<E>(end: E) -> secret::Secret<UnsafeCell<Padded<E>>> {
         scrubbed(Stack::bytes::<4096>(), |scrub| {
-            secret::Secret::new(scrub, value)
+            let secret = secret::Secret::new(scrub, Padded::new(end));
+            secret.expose(scrub, paint);
+            secret
         })
     }
 
-    // Filling a slot of the type sets its padding as well.
-    let padded = || {
-        let mut value = MaybeUninit::<Padded>::uninit();
-        // SAFETY: The write stays within the slot, and any bytes are valid for [MaybeUninit].
-        unsafe { value.as_mut_ptr().write_bytes(FILL, 1) };
-        value
-    };
-    let dropped = freed(|| drop(wrap([FILL; 32])));
-    assert!(!holds_fill(&dropped, 32));
-    let with_padding = freed(|| drop(wrap(padded())));
-    assert!(!holds_fill(&with_padding, size_of::<Padded>()));
+    const SIZE: usize = size_of::<Padded<()>>();
+    let dropped = freed(|| drop(secret(())));
+    assert_eq!(unwiped(&dropped, SIZE), 0, "drop");
     let unwound = freed(|| {
-        let secret = wrap(Panics([FILL; 32]));
+        let secret = secret(Unwinds);
         assert!(catch_unwind(AssertUnwindSafe(|| drop(secret))).is_err());
     });
-    assert!(!holds_fill(&unwound, 32));
+    assert_eq!(unwiped(&unwound, SIZE), 0, "unwinding drop");
     let unwrapped = freed(|| {
-        let secret = wrap([FILL; 32]);
+        let secret = secret(());
         scrubbed(Stack::bytes::<4096>(), |scrub| {
             black_box(secret.expose_unwrap(scrub));
         });
     });
-    assert!(!holds_fill(&unwrapped, 32));
+    assert_eq!(unwiped(&unwrapped, SIZE), 0, "expose_unwrap");
 
-    // A plain box leaves the bytes behind.
-    assert!(holds_fill(
-        &freed(|| drop(black_box(Box::new([FILL; 32])))),
-        32
-    ));
+    // A plain box leaves every byte behind.
+    let plain = freed(|| {
+        let plain = Box::new(Padded::new(()));
+        paint(&plain);
+        drop(black_box(plain));
+    });
+    assert_eq!(unwiped(&plain, SIZE), SIZE);
+}
+
+/// A hasher that unwinds while a transcript creates it must leave a wiped block.
+#[test]
+fn unwinding_constructor_wipes_the_block() {
+    /// Selects the newest block, which waits for the hasher, and then unwinds.
+    #[derive(Clone, Zeroize)]
+    struct Unwinds;
+
+    impl Default for Unwinds {
+        fn default() -> Self {
+            watch(LOG.get().newest);
+
+            // The compiler drops a block that it knows nobody uses, so hide that this unwinds.
+            if black_box(true) {
+                resume_unwind(Box::new(()));
+            }
+            Self
+        }
+    }
+
+    impl Change for Unwinds {}
+
+    type Hasher = Wrap<Blake3, Unwinds>;
+    let unwound = freed(|| {
+        assert!(catch_unwind(|| Transcript::<Hasher>::new(b"wiping", Version::V1)).is_err());
+    });
+    assert_eq!(unwiped(&unwound, size_of::<Hasher>()), 0);
 }
 
 /// Dropping a transcript must clear memory that its hasher owns.
@@ -280,12 +352,11 @@ impl XofReader for HeapReader {
 #[test]
 fn noise_reader_clears_its_heap_memory() {
     let setup: Setup = Box::new(|secret| {
-        let mut noise = Some(scrubbed(Blake3::label_stack(0), |scrub| {
-            HeapReader(secret.to_vec()).into_rng(scrub)
-        }));
+        let secret = Zeroizing::new(*secret);
         Box::new(move || {
-            black_box(&mut noise);
-            noise = None;
+            scrubbed(Blake3::label_stack(0), |scrub| {
+                black_box(&mut HeapReader(secret.to_vec()).into_rng(scrub));
+            });
         })
     });
     assert_eq!(residue(&setup), 0);
