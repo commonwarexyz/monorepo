@@ -8,7 +8,7 @@
 //!
 //! let mut t = Transcript::<Sha3_256>::new(b"example", Version::V1);
 //! t.commit(b"message".as_slice());
-//! let resumed = Transcript::<Sha3_256>::resume(t.summarize(), Version::V1);
+//! let resumed = Transcript::<Sha3_256>::resume(&t.summarize(), Version::V1);
 //! assert_ne!(t.summarize(), resumed.summarize());
 //! ```
 

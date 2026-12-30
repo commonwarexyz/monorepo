@@ -1577,7 +1577,7 @@ where
 }
 
 fn transcript_for_round<V: Variant, P: PublicKey>(info: &Info<V, P>) -> Transcript {
-    Transcript::resume(info.summary, TRANSCRIPT_VERSION)
+    Transcript::resume(&info.summary, TRANSCRIPT_VERSION)
 }
 
 fn transcript_for_ack<V: Variant, P: PublicKey>(
@@ -1646,7 +1646,7 @@ impl<V: Variant, P: PublicKey, M: Faults> Logs<V, P, M> {
         // path can easily be exercised by an adversary.
         strategy.map_collect_vec(checks, |(dealer, log, seed)| {
             let mut local_rng =
-                Transcript::<Blake3>::resume(seed, TRANSCRIPT_VERSION).noise(NOISE_PRE_VERIFY);
+                Transcript::<Blake3>::resume(&seed, TRANSCRIPT_VERSION).noise(NOISE_PRE_VERIFY);
             let result =
                 info.check_dealer_log::<M>(&mut local_rng, strategy, transcript, &dealer, log);
             (dealer, result)
@@ -2339,7 +2339,7 @@ mod test_plan {
             let mut summary_bs = info.summary.encode_mut();
             let modified = apply_mask(&mut summary_bs, &self.info_summary);
             let summary = Summary::read(&mut summary_bs)?;
-            Ok((modified, Transcript::resume(summary, TRANSCRIPT_VERSION)))
+            Ok((modified, Transcript::resume(&summary, TRANSCRIPT_VERSION)))
         }
 
         fn transcript_for_player_ack<V: Variant, P: PublicKey>(

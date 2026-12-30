@@ -113,33 +113,6 @@ fn entry_points_leave_no_secret() {
     );
 }
 
-/// Unwinding must also clear the summary that the caller passed.
-#[test]
-fn unwound_resume_leaves_no_secret() {
-    use commonware_cryptography as external;
-
-    for (hasher, setup) in [
-        (
-            "blake3",
-            cases::resume_unwinds::<commonware_cryptography_blake3::Blake3>(),
-        ),
-        (
-            "sha3_256",
-            cases::resume_unwinds::<commonware_cryptography_keccak::Sha3_256>(),
-        ),
-        (
-            "external blake3",
-            cases::resume_unwinds::<external::Blake3>(),
-        ),
-        (
-            "external sha3_256",
-            cases::resume_unwinds::<external::Sha3_256>(),
-        ),
-    ] {
-        assert_eq!(stack(PASSES, &setup).residue, [], "{hasher}");
-    }
-}
-
 #[test]
 fn scan_finds_a_copy() {
     let found = stack(PASSES, &setup(leave::<1024>));

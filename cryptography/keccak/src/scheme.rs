@@ -149,7 +149,7 @@ mod tests {
 
         // Resume and fork with the same packet. Only the operation tag differs.
         let saved = Summary::decode(summary.encode()).unwrap();
-        let mut resumed = Transcript::<H>::resume(saved, version);
+        let mut resumed = Transcript::<H>::resume(&saved, version);
         let derived = |tag| [&[tag][..], parent.as_slice(), LABEL, &len].concat();
         assert_eq!(
             resumed.commit(LABEL).summarize().as_ref(),

@@ -171,7 +171,7 @@ fn verify_shard<'a>(
 ) -> Result<(), Error> {
     // Each batch commits its ordinal, so batches of one call draw distinct
     // randomizers from the shared seed.
-    let mut rng = Transcript::<Blake3>::resume(seed, Version::V1)
+    let mut rng = Transcript::<Blake3>::resume(&seed, Version::V1)
         .commit(batch.encode())
         .noise(NOISE_BATCH_VERIFY);
 

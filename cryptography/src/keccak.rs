@@ -38,8 +38,7 @@ fn wipe<H: CoreProxy<Core: Default>>(hasher: &mut H) {
     zeroize::optimization_barrier(hasher);
 }
 
-// Borrow the working state so installing the guard does not move a second copy. The shared guard in
-// [crate::secret] needs [Zeroize], which these types implement only with the feature above.
+// Borrow the working state so installing the guard does not move a second copy.
 struct WipeOnDrop<'a, H: CoreProxy<Core: Default>>(&'a mut H);
 
 impl<H: CoreProxy<Core: Default>> Drop for WipeOnDrop<'_, H> {

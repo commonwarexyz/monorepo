@@ -7,7 +7,6 @@ use commonware_cryptography::{
 };
 use commonware_parallel::Strategy;
 use rand_core::CryptoRng;
-use std::panic::resume_unwind;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// What a [Wrap] changes. The value is part of the hasher state.
@@ -16,9 +15,6 @@ pub trait Change: Clone + Default + Zeroize + Send + Sync + 'static {
     fn stack(stack: Stack) -> Stack {
         stack
     }
-
-    /// Runs after the hasher derived a state from a summary.
-    fn derived(_hasher: &mut impl Zeroize) {}
 
     /// Runs after the hasher absorbed `bytes`.
     fn updated(&mut self, _bytes: &[u8]) {}
@@ -34,18 +30,6 @@ pub struct Bare;
 impl Change for Bare {
     fn stack(_: Stack) -> Stack {
         Stack::bytes::<0>()
-    }
-}
-
-/// Unwinds out of every derivation. A panic hook would run on the scanned stack, so there is none.
-#[derive(Clone, Default, Zeroize)]
-pub struct Unwinds;
-
-impl Change for Unwinds {
-    fn derived(hasher: &mut impl Zeroize) {
-        // A hasher clears its own state before it unwinds.
-        hasher.zeroize();
-        resume_unwind(Box::new(()));
     }
 }
 
@@ -113,9 +97,7 @@ impl<H: transcript::Hasher, C: Change> transcript::Hasher for Wrap<H, C> {
     }
 
     fn derive(scrub: Scrub<'_>, tag: u8, parent: &[u8; 32]) -> Self {
-        let mut hasher = H::derive(scrub, tag, parent);
-        C::derived(&mut hasher);
-        Self(hasher, C::default())
+        Self(H::derive(scrub, tag, parent), C::default())
     }
 
     fn noise(

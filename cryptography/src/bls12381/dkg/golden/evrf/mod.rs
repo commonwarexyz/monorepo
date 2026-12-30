@@ -595,7 +595,7 @@ impl VrfCommitments {
     /// `msg` is the same nonce ([`Summary`]) the dealer passed to
     /// [`PrivateKey::vrf_batch_checked`], and `commitments` is what they
     /// produced. `transcript` must match the outer transcript the dealers used
-    /// when proving (typically `Transcript::resume(*info.summary(), Version::V1)`).
+    /// when proving (typically `Transcript::resume(info.summary(), Version::V1)`).
     ///
     /// `players` is the set of receiver public keys relevant to this round.
     /// Senders whose commitment map references any receiver outside `players`

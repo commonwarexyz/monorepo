@@ -18,16 +18,7 @@ use core::{
     mem::MaybeUninit,
 };
 use ctutils::CtEq;
-use zeroize::{Zeroize, ZeroizeOnDrop, optimization_barrier, zeroize_stack};
-
-/// Wipes a borrowed value on drop. Moving the value into a guard would leave a copy behind.
-pub struct WipeOnDrop<'a, T: Zeroize>(pub &'a mut T);
-
-impl<T: Zeroize> Drop for WipeOnDrop<'_, T> {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
-}
+use zeroize::{ZeroizeOnDrop, optimization_barrier, zeroize_stack};
 
 // Wipe the storage even if the inner destructor unwinds.
 struct WipeStorage<T>(*mut T);

@@ -10,7 +10,7 @@
 
 use crate::{
     Blake3, Secret, Signer, Verifier,
-    secret::{Scrub, Stack, WipeOnDrop, scrubbed, updates},
+    secret::{Scrub, Stack, scrubbed, updates},
 };
 use commonware_codec::{
     Buf, EncodeSize, FixedArray, FixedSize, Read, ReadExt, Write,
@@ -282,15 +282,12 @@ impl<H: Hasher> Transcript<H> {
     /// let mut original = Transcript::<Blake3>::new(b"test", Version::V1);
     /// original.commit(b"A".as_slice());
     /// let summary = original.summarize();
-    /// let resumed = Transcript::<Blake3>::resume(summary, Version::V1);
+    /// let resumed = Transcript::<Blake3>::resume(&summary, Version::V1);
     /// assert_ne!(summary, resumed.summarize());
     /// ```
-    #[inline(never)]
-    pub fn resume(mut summary: Summary, version: Version) -> Self {
-        // The caller cannot reach the argument, which is a copy. Inlining could add another.
-        let summary = WipeOnDrop(&mut summary);
+    pub fn resume(summary: &Summary, version: Version) -> Self {
         scrubbed(H::stack(1 + Summary::SIZE), |scrub| {
-            Self::derive(scrub, StartTag::Resume, summary.0, version)
+            Self::derive(scrub, StartTag::Resume, summary, version)
         })
     }
 
@@ -763,10 +760,10 @@ mod test {
         assert_eq!(v0.fork(b"fork").summarize(), v1.fork(b"fork").summarize());
 
         let summary = v0.summarize();
-        let resumed_v0 = Transcript::<Blake3>::resume(summary, Version::V0)
+        let resumed_v0 = Transcript::<Blake3>::resume(&summary, Version::V0)
             .commit(b"x".as_slice())
             .summarize();
-        let resumed_v1 = Transcript::<Blake3>::resume(summary, Version::V1)
+        let resumed_v1 = Transcript::<Blake3>::resume(&summary, Version::V1)
             .commit(b"x".as_slice())
             .summarize();
         assert_eq!(resumed_v0, resumed_v1);
@@ -879,7 +876,7 @@ mod test {
     fn test_summarize_resume_is_different_than_new() {
         let s = v0(b"test").summarize();
         let s1 = v0(s.as_ref()).summarize();
-        let s2 = Transcript::<Blake3>::resume(s, V0_VERSION).summarize();
+        let s2 = Transcript::<Blake3>::resume(&s, V0_VERSION).summarize();
         assert_ne!(s1, s2);
     }
 
@@ -1039,7 +1036,7 @@ mod test {
                     .summarize()
                     .encode(),
             );
-            let resumed = Transcript::<H>::resume(transcript.summarize(), version);
+            let resumed = Transcript::<H>::resume(&transcript.summarize(), version);
             log.extend(resumed.summarize().encode());
             log.extend(transcript.fork(b"left").summarize().encode());
             log.extend(transcript.fork(b"right").summarize().encode());

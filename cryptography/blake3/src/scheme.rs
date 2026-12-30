@@ -229,8 +229,8 @@ mod tests {
         assert_eq!(branch, expected);
 
         // Each backend can resume the other's summary.
-        let resumed = Transcript::<Blake3>::resume(expected, version);
-        let reference: Transcript = Transcript::resume(branch, version);
+        let resumed = Transcript::<Blake3>::resume(&expected, version);
+        let reference: Transcript = Transcript::resume(&branch, version);
         assert_eq!(resumed.summarize(), reference.summarize());
 
         // A word straddles the first output block. The final read also includes whole blocks.

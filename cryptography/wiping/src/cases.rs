@@ -13,7 +13,7 @@
 
 use crate::{
     scan::{Secret, Setup, stream},
-    wrap::{Bare, Unwinds, Wrap},
+    wrap::{Bare, Wrap},
 };
 use commonware_codec::varint::MAX_U64_VARINT_SIZE;
 use commonware_cryptography::{
@@ -24,10 +24,7 @@ use commonware_cryptography::{
 use commonware_math::algebra::Random;
 use commonware_utils::NZU64;
 use rand_core::{CryptoRng, Rng as _};
-use std::{
-    hint::black_box,
-    panic::{AssertUnwindSafe, catch_unwind},
-};
+use std::hint::black_box;
 use zeroize::{Zeroize as _, Zeroizing};
 
 /// Length from which a case costs much, because a scan repeats it for every secret and pass.
@@ -159,21 +156,8 @@ fn resume<H: transcript::Hasher>() -> Setup {
     Box::new(move |secret| {
         let summary = Box::new(Zeroizing::new(transcript::<H>(secret, 0).summarize()));
         Box::new(move || {
-            let mut resumed = Transcript::<H>::resume(**summary, Version::V1);
+            let mut resumed = Transcript::<H>::resume(&summary, Version::V1);
             black_box(&mut resumed);
-        })
-    })
-}
-
-/// Resumes with a hasher that unwinds after it derived the state.
-pub fn resume_unwinds<H: transcript::Hasher>() -> Setup {
-    Box::new(move |secret| {
-        let summary = Box::new(Zeroizing::new(transcript::<H>(secret, 0).summarize()));
-        Box::new(move || {
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                Transcript::<Wrap<H, Unwinds>>::resume(**summary, Version::V1)
-            }));
-            assert!(result.is_err());
         })
     })
 }
