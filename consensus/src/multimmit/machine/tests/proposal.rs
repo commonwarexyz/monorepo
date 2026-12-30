@@ -89,7 +89,7 @@ fn a_skipped_view_must_be_nullified_even_after_retirement() {
 
     // View 1 is retired without ever being nullified. A view-2 proposal parented at genesis skips
     // view 1, and a view-3 proposal parented at view 1 skips view 2.
-    views.retire_transitions_through(View::new(1));
+    views.retire_transitions_through(View::new(1), |_| {});
     assert!(
         !views.gap_is_nullified(View::zero(), View::new(2)),
         "a retired view that was never nullified must not be skippable"

@@ -6,6 +6,7 @@ use crate::{
         machine::{
             artifact::Dependency,
             durability::Cursor,
+            finality::PoolKey,
             util::remove_indexed,
             verification::{Observation, VerificationTicket},
         },
@@ -57,6 +58,19 @@ pub(crate) struct ArtifactEntry<S: Scheme, D: Digest> {
     pub(crate) view_observed: bool,
     /// Set while the artifact holds one of the bounded dependency-waiter slots.
     pub(crate) dependency_slot: bool,
+}
+
+impl<S: Scheme, D: Digest> ArtifactEntry<S, D> {
+    /// Only a signed proposal authenticates the anchors of its leader.
+    pub(super) fn proposal_pool(&self) -> Option<PoolKey<D>> {
+        if !matches!(self.artifact.as_ref(), Artifact::LeaderBlock(_)) {
+            return None;
+        }
+        let [Dependency::Leader { round, digest }] = self.provisions.as_ref() else {
+            unreachable!("a signed proposal provides its leader identity");
+        };
+        Some(PoolKey::new(*round, *digest))
+    }
 }
 
 /// Where an artifact entering the store sits against the retention floors.

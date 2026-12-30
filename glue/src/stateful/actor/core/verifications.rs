@@ -86,10 +86,7 @@ where
 
 /// A completed step returns the request and the work remaining on its acquired path.
 /// Cancellation and terminal builds leave no further work.
-type Completion<E, A> = Option<(
-    Request<E, A>,
-    Result<Prepared<<A as Application<E>>::Block>, PrepareBatchesError>,
-)>;
+type Completion<E, A> = Option<(Request<E, A>, Result<Prepared<E, A>, PrepareBatchesError>)>;
 
 /// Runs speculative requests concurrently, each through its phases.
 pub(super) struct Handler<E, A, V, T, N>
@@ -163,7 +160,7 @@ where
         self.fetch(request, prepared);
     }
 
-    fn fetch(&mut self, request: Request<E, A>, prepared: Prepared<A::Block>) {
+    fn fetch(&mut self, request: Request<E, A>, prepared: Prepared<E, A>) {
         let phase = self.verifier.acquire(
             self.context.child("acquire"),
             self.marshal.clone(),
@@ -176,7 +173,7 @@ where
     fn push(
         &mut self,
         mut request: Request<E, A>,
-        phase: impl Future<Output = Result<Prepared<A::Block>, PrepareBatchesError>> + Send + 'static,
+        phase: impl Future<Output = Result<Prepared<E, A>, PrepareBatchesError>> + Send + 'static,
     ) {
         let span = request.process_span();
         self.jobs.push(
@@ -240,7 +237,7 @@ where
 
     /// Starts the request's next execution step. Once no step remains, answers a verification
     /// and starts a proposal's build.
-    fn advance(&mut self, request: Request<E, A>, mut prepared: Prepared<A::Block>) {
+    fn advance(&mut self, request: Request<E, A>, mut prepared: Prepared<E, A>) {
         if request.is_cancelled() {
             return;
         }

@@ -218,7 +218,7 @@ pub struct Block<D: Digest, C> {
     pub timestamp: u64,
 
     /// Pre-computed digest of the block.
-    digest: D,
+    pub(super) digest: D,
 }
 
 impl<D: Digest, C: Codec> Block<D, C> {

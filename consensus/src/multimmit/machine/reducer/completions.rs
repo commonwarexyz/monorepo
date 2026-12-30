@@ -108,11 +108,17 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         &mut self,
         completion: CustodyCompletion<H::Digest>,
     ) -> Result<Step<S, H::Digest>, StepError> {
-        if !self.chain.complete_custody(completion)? {
-            return Ok(Step::stale());
+        let issued = completion.issued;
+        if self.chain.complete_custody(completion)? {
+            self.wake_components();
+            return Ok(Step::from(StepStatus::Accepted));
         }
-        self.wake_components();
-        Ok(Step::from(StepStatus::Accepted))
+
+        // A result queued before cancellation also proves the task has stopped.
+        // Release only its own slot. The discarded header stays ineligible for signing.
+        let mut step = self.complete_custody_cancellation(CustodyCancellation::new(issued))?;
+        step.status = StepStatus::StaleCompletion;
+        Ok(step)
     }
 
     pub(super) fn complete_custody_cancellation(

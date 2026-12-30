@@ -6405,30 +6405,491 @@ mod tests {
         });
     }
 
-    /// A queued range can miss the cache notification before its first poll.
-    #[test]
-    fn queued_replay_skips_a_newly_cached_block() {
+    /// A finished read can still be superseded by the state it failed to acquire.
+    #[rstest::rstest]
+    #[case::direct(false, false)]
+    #[case::sparse(true, false)]
+    #[case::evicted_metadata(false, true)]
+    fn cached_ancestor_releases_an_unavailable_read(#[case] sparse: bool, #[case] evict: bool) {
         deterministic::Runner::default().start(|context| async move {
+            // The request holds block 4. Its source cannot serve block 1.
+            let genesis = TestBlock::new(0, 0);
+            let chain = successors(&genesis, 5);
+            let app = ReplayGatedApp::new(Height::zero(), []);
+            let (_mailbox, _guards, driver) =
+                application_processing(&context, "exhausted-cache", app, test_databases()).await;
+            let verifier = driver.processor.verifier();
+            let parent = digested(chain[3].clone());
+            let block = digested(chain[4].clone());
+            let absent = Arc::new(AtomicBool::new(sparse));
+            let invisible = absent.clone();
+            let prefix: Vec<_> = chain[..=usize::from(sparse)]
+                .iter()
+                .cloned()
+                .map(digested)
+                .collect();
+            let digests: Vec<_> = chain.iter().map(|block| block.digest()).collect();
+            let (seen, mut started) = oneshot::channel();
+            let seen = Mutex::new(Some(seen));
+            let blocks = Blocks::new(
+                parent.height(),
+                NZUsize!(1),
+                move |height| {
+                    height
+                        .previous()
+                        .filter(|h| !invisible.load(Ordering::Relaxed) || *h != Height::zero())
+                        .map(|h| digests[h.get() as usize])
+                },
+                move |height| {
+                    if height == Height::new(1) {
+                        seen.lock()
+                            .take()
+                            .expect("repeated missing read")
+                            .send(())
+                            .unwrap();
+                    }
+                    let result = (height > Height::new(1))
+                        .then(|| digested(chain[height.get() as usize - 1].clone()));
+                    async move { result }
+                },
+            );
+            let prepared = verifier.prepare(&context, Some(block), Ancestry { parent, blocks });
+            let prepared = verifier
+                .acquire(context.child("search"), driver.marshal.clone(), prepared)
+                .await
+                .unwrap();
+            let mut read = futures::stream::FuturesUnordered::from_iter([verifier.acquire(
+                context.child("read"),
+                driver.marshal,
+                prepared,
+            )]);
+            assert!(poll!(read.next()).is_pending());
+            assert_eq!(started.try_recv(), Ok(()));
+
+            if evict {
+                absent.store(true, Ordering::Relaxed);
+            }
+
+            // Supplying only that state must let replay resume without a seal or prune.
+            for block in prefix {
+                let parent = block.height().previous().unwrap();
+                verifier
+                    .process(
+                        context.child("cache"),
+                        block,
+                        fixtures::pending_blocks(parent),
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert!(matches!(
+                poll!(read.next()),
+                std::task::Poll::Ready(Some(Ok(_)))
+            ));
+        });
+    }
+
+    /// An observed digest cannot move to another height on the selected branch.
+    #[rstest::rstest]
+    #[case::next(2, 2, false)]
+    #[case::queued(3, 3, false)]
+    #[case::interior(3, 2, false)]
+    #[case::sparse(3, 2, true)]
+    fn replay_checks_the_position_of_a_missing_body(
+        #[case] position: u8,
+        #[case] first: u8,
+        #[case] sparse: bool,
+        #[values(false, true)] misplaced: bool,
+    ) {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Apply block 1 and let its execution leave the cache.
+            let genesis = TestBlock::new(0, 0);
+            let one = TestBlock::child(&genesis, 1);
+            let app = ReplayGatedApp::new(Height::zero(), []);
+            let (_mailbox, _guards, mut driver) =
+                application_processing(&context, "missing-position", app, test_databases()).await;
+            let applied = driver
+                .processor
+                .finalize(
+                    &context,
+                    |tip| driver.marshal.finalized_blocks(tip),
+                    &digested(one.clone()),
+                    true,
+                )
+                .await
+                .unwrap();
+            assert!(applied.barrier.unwrap().durable().await);
+
+            // An unrelated cached branch makes the search sample height 3.
+            // With a hole at 4 the search samples the cached heights directly.
+            let verifier = driver.processor.verifier();
+            let interior = position > first;
+            if interior {
+                let other = TestBlock::child(&one, 10);
+                for block in [other.clone(), TestBlock::child(&other, 11)] {
+                    let tip = block.height().previous().unwrap();
+                    verifier
+                        .process(
+                            context.child("cache"),
+                            digested(block),
+                            fixtures::pending_blocks(tip),
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+
+            // Substitute A1 at the marked position or leave the branch intact.
+            //
+            //     next       A1 -> [2] ->  3  -> P4 -> C5
+            //     queued     A1 ->  2  -> [3] -> P4 -> C5
+            //     interior   A1 ->  2  -> [3] ->  4 -> 5 -> P6 -> C7
+            //     sparse     A1 ->  2  -> [3] ->  ? -> 5 -> P6 -> C7
+            let tip = if interior { 6 } else { 4 };
+            let mut parent = one.clone();
+            let mut selected = BTreeMap::new();
+            for index in 2..=tip {
+                let height = u64::from(index);
+                parent = if misplaced && index == position {
+                    one.clone()
+                } else {
+                    TestBlock::child(&parent, index)
+                        .with_height(height)
+                        .with_view(height)
+                };
+                if first <= index && index < tip && !(sparse && index == 4) {
+                    selected.insert(Height::new(height), parent.digest());
+                }
+            }
+            let block = TestBlock::child(&parent, tip + 1);
+            let requested = Arc::new(AtomicBool::new(false));
+            let seen = requested.clone();
+            let blocks = Blocks::new(
+                parent.height(),
+                NZUsize!(1),
+                move |height| selected.get(&height).copied(),
+                move |height| {
+                    assert_eq!(height, Height::new(u64::from(first)));
+                    seen.store(true, Ordering::Relaxed);
+                    async { None }
+                },
+            );
+
+            // In the queued case, advance past A1 before the first poll.
+            let ancestry = Ancestry {
+                parent: digested(parent),
+                blocks,
+            };
+            let prepared = verifier.prepare(&context, Some(digested(block)), ancestry);
+            let search =
+                verifier.acquire(context.child("search"), driver.marshal.clone(), prepared);
+            if first == 3 {
+                let next = driver
+                    .processor
+                    .finalize(
+                        &context,
+                        |tip| driver.marshal.finalized_blocks(tip),
+                        &digested(TestBlock::child(&one, 2)),
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                assert!(next.barrier.unwrap().durable().await);
+            }
+
+            // Only an unknown position permits a read of the missing body.
+            let result = async {
+                let prepared = search.await?;
+                verifier
+                    .acquire(context.child("read"), driver.marshal, prepared)
+                    .await
+            }
+            .now_or_never();
+            assert_eq!(requested.load(Ordering::Relaxed), !misplaced);
+            if misplaced {
+                assert!(matches!(
+                    result,
+                    Some(Err(
+                        crate::stateful::actor::processor::PrepareBatchesError::Invalid
+                    ))
+                ));
+            } else {
+                assert!(result.is_none());
+            }
+        });
+    }
+
+    /// An ancestor's round can disprove a selected link even at the expected height.
+    #[rstest::rstest]
+    fn replay_checks_a_sampled_round_before_requesting_a_lower_body(
+        #[values(false, true)] selected: bool,
+    ) {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Apply A1 and cache A2. The sparse reader cannot identify A2.
             let genesis = TestBlock::new(0, 0);
             let one = TestBlock::child(&genesis, 1);
             let two = TestBlock::child(&one, 2);
             let app = ReplayGatedApp::new(Height::zero(), []);
+            let (mut mailbox, _guards, mut driver) =
+                application_processing(&context, "sampled-round", app, test_databases()).await;
+            let applied = driver
+                .processor
+                .finalize(
+                    &context,
+                    |tip| driver.marshal.finalized_blocks(tip),
+                    &digested(one.clone()),
+                    true,
+                )
+                .await
+                .unwrap();
+            assert!(applied.barrier.unwrap().durable().await);
+            let verifier = driver.processor.verifier();
+            verifier
+                .process(
+                    context.child("cache"),
+                    digested(two.clone()),
+                    fixtures::pending_blocks(one.height()),
+                )
+                .await
+                .unwrap();
+
+            // The queued reader sees only X3 above the missing body at height 2.
+            let three = TestBlock::child(&two, 3).with_view(1);
+            let four = TestBlock::child(&three, 4);
+            let five = TestBlock::child(&four, 5);
+            let six = TestBlock::child(&five, 6);
+            let digest = three.digest();
+            let requested = Arc::new(AtomicBool::new(false));
+            let seen = requested.clone();
+            let blocks = Blocks::new(
+                five.height(),
+                NZUsize!(1),
+                move |height| (height == Height::new(3)).then_some(digest),
+                move |height| {
+                    assert_eq!(height, Height::new(2));
+                    seen.store(true, Ordering::Relaxed);
+                    async { None }
+                },
+            );
+            let ancestry = Ancestry {
+                parent: digested(five),
+                blocks,
+            };
+            let prepared = verifier.prepare(&context, Some(digested(six)), ancestry);
+            let prepared = verifier
+                .acquire(context.child("search"), driver.marshal.clone(), prepared)
+                .await
+                .unwrap();
+            let read = verifier.acquire(context.child("read"), driver.marshal.clone(), prepared);
+
+            // Independent replay establishes the stale round of X3 or of its sibling.
+            let stale = if selected {
+                three
+            } else {
+                TestBlock::child(&two, 9).with_view(1)
+            };
+            let parent = TestBlock::child(&stale, 10);
+            let child = TestBlock::child(&parent, 11);
+            let actor = spawn_cell!(driver.context, driver.run());
+            assert!(
+                !verify_with(
+                    &mut mailbox,
+                    (context.child("prove"), child.context()),
+                    [child, parent, stale, two].into_iter().map(digested),
+                )
+                .await
+            );
+
+            // A different stale block says nothing about the selected commitment.
+            let result = read.now_or_never();
+            assert_eq!(requested.load(Ordering::Relaxed), !selected);
+            if selected {
+                assert!(matches!(
+                    result,
+                    Some(Err(
+                        crate::stateful::actor::processor::PrepareBatchesError::Invalid
+                    ))
+                ));
+            } else {
+                assert!(result.is_none());
+            }
+            actor.abort();
+        });
+    }
+
+    /// An execution can disprove a sampled position before or during the first read.
+    #[rstest::rstest]
+    #[case::matching(0, 0)]
+    #[case::at_gap(3, 0)]
+    #[case::above_gap(4, 0)]
+    #[case::known_first(4, 1)]
+    #[case::resident(4, 2)]
+    #[case::unrelated(0, 2)]
+    fn replay_rechecks_sampled_positions_after_a_fill(
+        #[values(false, true)] parked: bool,
+        #[case] misplaced: u8,
+        #[case] prefix: u8,
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            // An unrelated entry starts a search through the resident commitments.
+            let genesis = TestBlock::new(0, 0);
+            let chain = successors(&genesis, 4);
+            let app = ReplayGatedApp::new(Height::zero(), []);
             let (_mailbox, _guards, driver) =
+                application_processing(&context, "sampled-position", app, test_databases()).await;
+            let verifier = driver.processor.verifier();
+            let cache = async |block: &TestBlock| {
+                verifier
+                    .process(
+                        context.child("cache"),
+                        digested(block.clone()),
+                        fixtures::pending_blocks(block.height().previous().unwrap()),
+                    )
+                    .await
+                    .unwrap();
+            };
+            cache(&TestBlock::child(&genesis, 9)).await;
+
+            // The first two positions can both be missing, just the second
+            // can be missing, or Marshal can hold the entire suffix.
+            //
+            //     selected   Y1 -> Y2 -> Y3 -> Y4 -> Q5 -> P6 -> C7
+            //     cached     A1 -> X2     ^     ^
+            //                         substitute X2 at either height
+            let mut selected = Vec::new();
+            let mut parent = genesis.clone();
+            for index in 1..=6 {
+                let height = u64::from(index);
+                let id = if prefix == 0 { index } else { 10 + index };
+                parent = if index == misplaced {
+                    chain[1].clone()
+                } else {
+                    TestBlock::child(&parent, id)
+                        .with_height(height)
+                        .with_view(height)
+                };
+                selected.push(parent.digest());
+            }
+            let block = TestBlock::child(&parent, 7);
+
+            // The callback also observes whether a body was requested.
+            let (seen, mut sampled) = oneshot::channel();
+            let seen = Mutex::new(Some(seen));
+            let (begin, mut started) = oneshot::channel();
+            let begin = Mutex::new(Some(begin));
+            let blocks = if prefix == 2 {
+                let history = History::suffix(selected);
+                driver
+                    .marshal
+                    .blocks_with_parent(parent.height(), parent.digest(), history)
+            } else {
+                Blocks::new(
+                    parent.height(),
+                    NZUsize!(1),
+                    move |height| match height.get() {
+                        1 if prefix == 1 => Some(selected[0]),
+                        4 => Some(selected[3]),
+                        3 => {
+                            seen.lock().take().unwrap().send(()).unwrap();
+                            Some(selected[2])
+                        }
+                        _ => None,
+                    },
+                    move |height| {
+                        assert_eq!(height, Height::new(1));
+                        begin.lock().take().unwrap().send(()).unwrap();
+                        async { None }
+                    },
+                )
+            };
+
+            // Complete the search and optionally park its first range read.
+            let ancestry = Ancestry {
+                parent: digested(parent),
+                blocks,
+            };
+            let prepared = verifier.prepare(&context, Some(digested(block)), ancestry);
+            let prepared = verifier
+                .acquire(context.child("search"), driver.marshal.clone(), prepared)
+                .await
+                .unwrap();
+            if prefix != 2 {
+                assert_eq!(sampled.try_recv(), Ok(()));
+            }
+            let mut read = futures::stream::FuturesUnordered::from_iter([verifier.acquire(
+                context.child("read"),
+                driver.marshal,
+                prepared,
+            )]);
+            if parked {
+                assert!(poll!(read.next()).is_pending());
+            }
+
+            // Fill before the first read or while it waits without a body.
+            for block in &chain[..2] {
+                cache(block).await;
+            }
+            let result = poll!(read.next());
+            if prefix != 2 {
+                assert_eq!(started.try_recv().is_ok(), parked || misplaced == 0);
+            }
+            if misplaced != 0 {
+                assert!(matches!(
+                    result,
+                    Poll::Ready(Some(Err(
+                        crate::stateful::actor::processor::PrepareBatchesError::Invalid
+                    )))
+                ));
+            } else {
+                assert!(result.is_pending());
+                if prefix == 0 {
+                    cache(&chain[2]).await;
+                    assert!(matches!(poll!(read.next()), Poll::Ready(Some(Ok(_)))));
+                }
+            }
+        });
+    }
+
+    /// A queued range can miss the cache notification before its first poll.
+    #[rstest::rstest]
+    #[case::adjacent(2, 1, false)]
+    #[case::sealed(2, 1, true)]
+    #[case::across_gap(3, 2, false)]
+    #[case::unknown_lower_link(3, 1, false)]
+    fn queued_replay_skips_a_newly_cached_block(
+        #[case] height: usize,
+        #[case] cached: usize,
+        #[case] seal: bool,
+        #[values(false, true)] verify: bool,
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            let genesis = TestBlock::new(0, 0);
+            let chain = successors(&genesis, 4);
+            let parent = &chain[height - 1];
+            let app = ReplayGatedApp::new(Height::zero(), []);
+            let (_mailbox, _guards, mut driver) =
                 application_processing(&context, "queued-replay", app, test_databases()).await;
             let verifier = driver.processor.verifier();
 
             // Finish the search, leaving the read of block 1 queued.
+            let requested = Arc::new(AtomicBool::new(false));
+            let seen = requested.clone();
             let blocks = Blocks::new(
-                two.height(),
+                parent.height(),
                 NZUsize!(1),
                 |_| None,
-                |_| async { panic!("the cached block must not be requested") },
+                move |height| {
+                    assert_eq!(height, Height::new(1));
+                    assert!(!seen.swap(true, Ordering::Relaxed));
+                    std::future::pending()
+                },
             );
             let ancestry = Ancestry {
-                parent: digested(two.clone()),
+                parent: digested(parent.clone()),
                 blocks,
             };
-            let prepared = verifier.prepare(&context, None, ancestry);
+            let candidate = verify.then(|| digested(chain[height].clone()));
+            let prepared = verifier.prepare(&context, candidate, ancestry);
             let mut prepared = verifier
                 .acquire(context.child("search"), driver.marshal.clone(), prepared)
                 .await
@@ -6438,22 +6899,45 @@ mod tests {
                 Ok(Next::Acquire)
             ));
 
-            // Another job supplies the exact state before the read gets a chance to run.
-            verifier
-                .process(
-                    context.child("supply"),
-                    digested(one),
-                    fixtures::pending_blocks(genesis.height()),
-                )
-                .await
-                .unwrap();
-            let mut prepared = verifier
+            // Another job supplies the prefix before the read gets a chance to run.
+            for block in &chain[..cached] {
+                verifier
+                    .process(
+                        context.child("supply"),
+                        digested(block.clone()),
+                        fixtures::pending_blocks(block.height().previous().unwrap()),
+                    )
+                    .await
+                    .unwrap();
+            }
+            if seal {
+                let applied = driver
+                    .processor
+                    .finalize(
+                        &context,
+                        |tip| driver.marshal.finalized_blocks(tip),
+                        &digested(chain[0].clone()),
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                assert!(applied.barrier.unwrap().durable().await);
+            }
+
+            // Only the held parent's immediate predecessor is identified across the gap.
+            let result = verifier
                 .acquire(context.child("read"), driver.marshal, prepared)
-                .await
-                .unwrap();
+                .now_or_never();
+            let missing = cached < height - 1;
+            assert_eq!(requested.load(Ordering::Relaxed), missing);
+            if missing {
+                assert!(result.is_none());
+                return;
+            }
+            let mut prepared = result.unwrap().unwrap();
             assert!(matches!(
                 verifier.next(&context, &mut prepared),
-                Ok(Next::Process(block, _)) if block.digest() == two.digest()
+                Ok(Next::Process(block, _)) if block.digest() == parent.digest()
             ));
         });
     }
@@ -7032,9 +7516,8 @@ mod tests {
         });
     }
 
-    /// A verification whose block arrives only after the block finalized answers from the
-    /// canonical chain without processing it, while a held competing execution does not delay
-    /// the finalization.
+    /// A competing execution cannot delay finalization. A late verification
+    /// recognizes the applied winner without another execution.
     #[test]
     fn late_block_verifies_after_its_finalization() {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
@@ -7051,8 +7534,7 @@ mod tests {
                 spawn_replay_gated_processing(&context, "late-block-verification", &genesis, app)
                     .await;
 
-            // The gate holds the losing request's execution while the winner's verification waits
-            // for its block.
+            // Hold the competing execution until after the winner is acknowledged.
             let mut losing_request = send_managed(
                 &context,
                 &mailbox,
@@ -7063,20 +7545,23 @@ mod tests {
             started
                 .await
                 .expect("losing request must execute its block");
-            let mut verifier = mailbox.clone();
-            let verification = verifier.verify(
-                (context.child("winner"), winner.context()),
-                digested(winner.clone()),
-                fixtures::ancestry(digested(genesis)),
-            );
 
+            // Finalize the winner before submitting its verification.
+            let winner = digested(winner);
             let (acknowledgement, receipt) = Exact::handle();
-            let _ = mailbox.report(Update::Block(digested(winner), acknowledgement));
+            let _ = mailbox.report(Update::Block(winner.clone(), acknowledgement));
             receipt.await.expect("winner must be acknowledged");
 
-            // The block then arrives, and the acquisition finds the winner applied and verifies
-            // it without processing it as a candidate. The losing execution goes stale.
-            assert!(verification.await);
+            // Only the applied branch can still verify.
+            assert!(
+                mailbox
+                    .verify(
+                        (context.child("winner"), winner.context()),
+                        winner,
+                        fixtures::ancestry(digested(genesis)),
+                    )
+                    .await
+            );
             release.send(()).unwrap();
             assert!(!losing_request.await);
             assert_eq!(process_calls.at(height), 2);
@@ -7207,8 +7692,93 @@ mod tests {
         });
     }
 
-    #[test]
-    fn missing_canonical_block_leaves_verification_pending() {
+    /// A lookup can report a miss after another job has located the predecessor.
+    #[rstest::rstest]
+    fn historical_lookup_rechecks_live_processing(#[values(false, true)] misplaced: bool) {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // The applied chain extends through A4. The archive has no copy of C3.
+            let mut signing = context.child("signing");
+            let scheme =
+                scheme_mocks::fixture(&mut signing, b"live-predecessor", 1).schemes[0].clone();
+            let marshal = fixtures::marshal_fixture(
+                context.child("marshal"),
+                "live-predecessor",
+                scheme,
+                None,
+                NZUsize!(1),
+                true,
+            )
+            .await;
+            let (gate, started, _release) = application_gate();
+            let processor = Processor::new(
+                ReplayGatedApp::new(Height::new(5), [gate]),
+                test_databases(),
+                anchor(4, 4),
+                StatefulMetrics::new(&context),
+                None,
+                Publisher::new(&context).0,
+            );
+            let verifier = processor.verifier();
+
+            // Park C3 on its canonical lookup before the predecessor is known.
+            let five = TestBlock::child(&TestBlock::new(4, 4), 5);
+            let predecessor = if misplaced {
+                five.clone()
+            } else {
+                TestBlock::new(1, 9)
+            };
+            let parent = TestBlock::child(&predecessor, 10)
+                .with_height(2)
+                .with_view(6);
+            let child = TestBlock::child(&parent, 11).with_view(7);
+            let ancestry = Ancestry {
+                blocks: fixtures::pending_blocks(parent.height()),
+                parent: digested(parent),
+            };
+            let prepared = verifier.prepare(&context, Some(digested(child)), ancestry);
+            let mut lookup = futures::stream::FuturesUnordered::from_iter([verifier.acquire(
+                context.child("lookup"),
+                marshal.mailbox.clone(),
+                prepared,
+            )]);
+            assert!(poll!(lookup.next()).is_pending());
+
+            // Start B5 without a cache fill or seal. Its height is already known.
+            let mut processing = Box::pin(verifier.process(
+                context.child("processing"),
+                digested(five),
+                fixtures::pending_blocks(Height::new(4)),
+            ));
+            assert!(poll!(&mut processing).is_pending());
+            started.await.unwrap();
+
+            // Only the historical request naming B5 at height 1 has been disproved.
+            select! {
+                result = lookup.next() => {
+                    assert!(misplaced);
+                    assert!(matches!(
+                        result,
+                        Some(Err(crate::stateful::actor::processor::PrepareBatchesError::Invalid))
+                    ));
+                },
+                _ = context.sleep(Duration::from_secs(1)) => {
+                    assert!(!misplaced, "missed the known predecessor position");
+                },
+            }
+            assert!(poll!(&mut processing).is_pending());
+            marshal.abort().await;
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::pending_then_cached(false, false)]
+    #[case::missing_then_cached(true, false)]
+    #[case::pending_then_sealed(false, true)]
+    #[case::missing_then_sealed(true, true)]
+    fn missing_canonical_block_leaves_verification_pending_unless_disproved(
+        #[case] responds: bool,
+        #[case] seal: bool,
+    ) {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
             let mut signing = context.child("signing");
             let scheme =
@@ -7219,15 +7789,10 @@ mod tests {
                 scheme,
                 None,
                 NZUsize!(1),
-                true,
+                responds,
             )
             .await;
-            let app = GatedApp {
-                process_gates: Arc::default(),
-                proposal_gate: Arc::default(),
-                process_valid: true,
-                observed_contexts: Arc::default(),
-            };
+            let app = ReplayGatedApp::new(Height::zero(), []);
             let processor = Processor::new(
                 app,
                 test_databases(),
@@ -7249,20 +7814,17 @@ mod tests {
             let actor = spawn_cell!(processing.context, processing.run());
             let mut mailbox = Mailbox::new(sender);
 
-            // Apply two finalized blocks that marshal does not store, so the branch anchor is
-            // at height 2.
+            // Apply four blocks without retaining their bodies in Marshal.
             let genesis = TestBlock::new(0, 0);
-            let block1 = TestBlock::child(&genesis, 1);
-            let block2 = TestBlock::child(&block1, 1);
-            for block in [block1, block2] {
+            let chain = successors(&genesis, 5);
+            for block in &chain[..4] {
                 let (acknowledgement, waiter) = Exact::handle();
-                let _ = mailbox.report(Update::Block(digested(block), acknowledgement));
+                let _ = mailbox.report(Update::Block(digested(block.clone()), acknowledgement));
                 waiter.await.expect("finalized block must be acknowledged");
             }
 
-            // A different block at height 1 stays pending after marshal reports it has no
-            // canonical block there.
-            let conflicting = TestBlock::child(&genesis, 2);
+            // A different block at height 1 stays pending without the canonical body.
+            let conflicting = TestBlock::child(&genesis, 8);
             let mut verify = Box::pin(verify_with(
                 &mut mailbox,
                 (context.child("verify"), conflicting.context()),
@@ -7271,11 +7833,65 @@ mod tests {
             assert!(poll!(&mut verify).is_pending());
             context.sleep(Duration::from_secs(1)).await;
             assert!(poll!(&mut verify).is_pending());
-
             drop(verify);
+
+            // C3 and P2 agree. Their predecessor may contradict a known position.
+            //
+            //     applied    G -> A1 -> A2 -> A3 -> A4 -> B5 (executed later)
+            //     selected        ?  -> P2 -> C3
+            let historical = |id, predecessor: &TestBlock| {
+                let parent = TestBlock::child(predecessor, id)
+                    .with_height(2)
+                    .with_view(6);
+                let child = TestBlock::child(&parent, id + 1).with_view(7);
+                let mut verifier = mailbox.clone();
+                let call = (context.child("historical"), child.context());
+                Box::pin(async move {
+                    verify_with(&mut verifier, call, [digested(child), digested(parent)]).await
+                })
+            };
+            let mut unknown = historical(10, &TestBlock::new(1, 9));
+            let mut applied = historical(12, &chain[3]);
+            let mut waiting = historical(14, &chain[4]);
+            assert!(poll!(&mut unknown).is_pending());
+            assert!(poll!(&mut applied).is_pending());
+            assert!(poll!(&mut waiting).is_pending());
+            context.sleep(Duration::from_secs(1)).await;
+            assert_eq!(poll!(&mut applied), Poll::Ready(false));
+            assert!(poll!(&mut waiting).is_pending());
+            assert!(poll!(&mut unknown).is_pending());
+
+            // Both speculative execution and direct finalization locate B5 at height 5.
+            if seal {
+                let (acknowledgement, waiter) = Exact::handle();
+                let _ = mailbox
+                    .clone()
+                    .report(Update::Block(digested(chain[4].clone()), acknowledgement));
+                waiter.await.expect("finalized block must be acknowledged");
+            } else {
+                assert!(
+                    verify_with(
+                        &mut mailbox.clone(),
+                        (context.child("cache"), chain[4].context()),
+                        [digested(chain[4].clone()), digested(chain[3].clone())],
+                    )
+                    .await
+                );
+            }
+
+            // The proof settles both an existing request and a new one.
+            let mut late = historical(16, &chain[4]);
+            assert!(poll!(&mut late).is_pending());
+            context.sleep(Duration::from_secs(1)).await;
+            assert_eq!(poll!(&mut late), Poll::Ready(false));
+            assert_eq!(poll!(&mut waiting), Poll::Ready(false));
+            assert!(poll!(&mut unknown).is_pending());
+
             actor.abort();
             let _ = actor.await;
-            marshal.abort().await;
+            if responds {
+                marshal.abort().await;
+            }
         });
     }
 
@@ -7628,18 +8244,9 @@ mod tests {
             assert!(verify_owner.await);
             assert_eq!(harness.process_calls.at(block.height()), 1);
             assert_eq!(harness.finalized_calls.at(block.height()), 0);
-            match covering {
-                Covering::Block => assert_eq!(harness.process_calls.at(child.height()), 1),
-                Covering::Descendant => {
-                    // The child's finalization may reuse the grandchild's recovery of it or
-                    // process it once.
-                    assert_eq!(
-                        harness.process_calls.at(child.height())
-                            + harness.finalized_calls.at(child.height()),
-                        1
-                    );
-                    assert_eq!(harness.process_calls.at(grandchild.height()), 1);
-                }
+            assert_eq!(harness.process_calls.at(child.height()), 1);
+            if matches!(covering, Covering::Descendant) {
+                assert_eq!(harness.process_calls.at(grandchild.height()), 1);
             }
 
             harness.stop().await;
@@ -7718,11 +8325,7 @@ mod tests {
             assert!(verify_live.await);
             assert_eq!(harness.process_calls.at(shared.height()), 1);
             assert_eq!(harness.finalized_calls.at(shared.height()), 0);
-            assert_eq!(
-                harness.process_calls.at(winning.height())
-                    + harness.finalized_calls.at(winning.height()),
-                1
-            );
+            assert_eq!(harness.process_calls.at(winning.height()), 1);
 
             harness.stop().await;
         });
@@ -7791,6 +8394,903 @@ mod tests {
             chain.push(parent.clone());
         }
         chain
+    }
+
+    /// A finalized sibling rules out the selected branch even if the next body never arrives.
+    #[rstest::rstest]
+    #[case::before_replay(false, false, false)]
+    #[case::during_replay(true, false, false)]
+    #[case::matching_prefix(true, true, false)]
+    #[case::opaque_rival(true, false, true)]
+    #[case::opaque_match(true, true, true)]
+    fn replay_compares_the_selected_anchor_before_fetching(
+        #[case] in_progress: bool,
+        #[case] matches: bool,
+        #[case] opaque: bool,
+    ) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            // The request holds block 3. Nothing can serve block 2.
+            let genesis = TestBlock::new(0, 0);
+            let chain = successors(&genesis, 4);
+            let [one, two, three, four] = &chain[..] else {
+                unreachable!()
+            };
+            let rival = TestBlock::child(&genesis, 9);
+            let winner = if matches { one } else { &rival };
+            let app = ReplayGatedApp::new(Height::zero(), []);
+            let harness = HeldRead::with_app(&context, "replay-anchor", app, &[one, &rival]).await;
+            let mut verify = if opaque {
+                // Only the processed body can identify the branch at height 1.
+                let marshal = harness.marshal.mailbox.clone();
+                let digests = [genesis.digest(), one.digest(), two.digest(), three.digest()];
+                let blocks = Blocks::new(
+                    three.height(),
+                    NZUsize!(1),
+                    |_| None,
+                    move |height| {
+                        let body = marshal.subscribe(digests[height.get() as usize]);
+                        async move { body.await.ok() }
+                    },
+                );
+                let request = (context.child("verify"), four.context());
+                let ancestry = Ancestry {
+                    parent: digested(three.clone()),
+                    blocks,
+                };
+                let mut mailbox = harness.mailbox.clone();
+                let block = digested(four.clone());
+                Box::pin(async move { mailbox.verify(request, block, ancestry).await })
+                    as PendingRequest
+            } else {
+                let history = History::anchored([
+                    genesis.digest(),
+                    one.digest(),
+                    two.digest(),
+                    three.digest(),
+                ]);
+                harness.verification(context.child("verify"), four, three, history)
+            };
+
+            // Let replay process block 1 before the winner is known.
+            if in_progress {
+                assert!(poll!(&mut verify).is_pending());
+                while harness.process_calls.at(one.height()) == 0 {
+                    reschedule().await;
+                }
+                await_marshal_replies(&harness.mailbox, &harness.marshal.mailbox).await;
+                assert!(poll!(&mut verify).is_pending());
+            }
+
+            // Apply the winner and let the verification run without another finalization.
+            harness.report(winner);
+            harness.processed(&context, winner.height()).await;
+            if !in_progress {
+                let _ = poll!(&mut verify);
+            }
+            processing_fence(&harness.mailbox).await;
+            assert_eq!(harness.process_calls.at(two.height()), 0);
+            if matches {
+                assert!(poll!(&mut verify).is_pending());
+                assert!(
+                    harness
+                        .marshal
+                        .mailbox
+                        .verified(two.context().round, digested(two.clone()))
+                        .await
+                );
+                assert!(verify.await);
+                assert_eq!(harness.process_calls.at(one.height()), 1);
+            } else {
+                assert_eq!(
+                    verify.now_or_never(),
+                    Some(false),
+                    "a proven conflict must not wait for block 2"
+                );
+            }
+            harness.stop().await;
+        });
+    }
+
+    /// A parent can enter and leave the cache before a queued job runs.
+    #[rstest::rstest]
+    #[case::parent(3, false)]
+    #[case::predecessor(2, false)]
+    #[case::predecessor_in_progress(2, true)]
+    fn queued_replay_checks_its_cached_parent(
+        #[case] cached: usize,
+        #[case] late: bool,
+        #[values(false, true)] rival: bool,
+    ) {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // The parent names block 2. Neither history nor Marshal can supply its body.
+            let genesis = TestBlock::new(0, 0);
+            let chain = successors(&genesis, 4);
+            let app = ReplayGatedApp::new(Height::zero(), []);
+            let (mut mailbox, _guards, mut driver) =
+                application_processing(&context, "queued-parent", app, test_databases()).await;
+            let verifier = driver.processor.verifier();
+            let cache = |block: &TestBlock| {
+                verifier.process(
+                    context.child("cache"),
+                    digested(block.clone()),
+                    fixtures::pending_blocks(block.height().previous().unwrap()),
+                )
+            };
+            let (last, prefix) = chain[..cached].split_last().unwrap();
+            for block in prefix {
+                cache(block).await.unwrap();
+            }
+
+            // Register the final execution now and let it publish on either side of admission.
+            let mut publish = Some(cache(last));
+            if !late {
+                publish.take().unwrap().await.unwrap();
+            }
+
+            // Admit the request without polling its first acquisition.
+            let mut jobs = Verifications::new(
+                driver.marshal.clone(),
+                verifier,
+                (),
+                Sequential,
+                context.child("jobs"),
+            );
+            let parent = digested(chain[2].clone());
+            let ancestry = Ancestry {
+                blocks: driver.marshal.blocks_with_parent(
+                    parent.height(),
+                    parent.digest(),
+                    History::suffix([parent.digest()]),
+                ),
+                parent,
+            };
+            let mut request = std::pin::pin!(mailbox.verify(
+                (context.child("request"), chain[3].context()),
+                digested(chain[3].clone()),
+                ancestry,
+            ));
+            assert!(poll!(&mut request).is_pending());
+            let Some(Message::Verify(verify)) = driver.mailbox.recv().await else {
+                panic!("expected a verification");
+            };
+            jobs.verify(verify);
+            if let Some(publish) = publish {
+                publish.await.unwrap();
+            }
+
+            // Sealing a rival discards the cached branch before the job can use it.
+            let winner = if rival {
+                TestBlock::child(&genesis, 9)
+            } else {
+                chain[0].clone()
+            };
+            let applied = driver
+                .processor
+                .finalize(
+                    &context,
+                    |tip| driver.marshal.finalized_blocks(tip),
+                    &digested(winner),
+                    true,
+                )
+                .await
+                .unwrap();
+            assert!(applied.barrier.unwrap().durable().await);
+            jobs.complete_ready();
+            if rival {
+                assert_eq!(poll!(request), Poll::Ready(false), "the cached parent lost");
+            } else {
+                assert!(jobs.drive(request).await);
+            }
+        });
+    }
+
+    /// The admission anchor and later seals can disprove either held block.
+    #[rstest::rstest]
+    #[case::parent(1, Some(1), true)]
+    #[case::candidate(2, Some(2), true)]
+    #[case::overtaken_candidate(1, Some(2), true)]
+    #[case::matching_parent(1, None, false)]
+    #[case::already_overtaken(3, Some(1), false)]
+    fn queued_replay_remembers_the_admission_anchor(
+        #[case] admit_at: u8,
+        #[case] fork: Option<u8>,
+        #[case] reject: bool,
+    ) {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // The selected blocks have heights 1 and 2. Marshal has no canonical copy of 2.
+            let genesis = TestBlock::new(0, 0);
+            let parent = TestBlock::child(&genesis, 1);
+            let block = TestBlock::child(&parent, 2);
+            let app = ReplayGatedApp::new(Height::zero(), []);
+            let (_mailbox, _guards, mut driver) =
+                application_processing(&context, "admission-anchor", app, test_databases()).await;
+            let verifier = driver.processor.verifier();
+
+            // Queue the request at the selected cut, but let height 3 seal before it runs.
+            let mut winner = genesis;
+            let mut queued = None;
+            for height in 1..=3 {
+                let byte = if fork.is_some_and(|first| height >= first) {
+                    height + 8
+                } else {
+                    height
+                };
+                winner = TestBlock::child(&winner, byte);
+                let applied = driver
+                    .processor
+                    .finalize(
+                        &context,
+                        |tip| driver.marshal.finalized_blocks(tip),
+                        &digested(winner.clone()),
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                assert!(applied.barrier.unwrap().durable().await);
+                if height == admit_at {
+                    let prepared = verifier.prepare(
+                        &context,
+                        Some(digested(block.clone())),
+                        fixtures::ancestry(digested(parent.clone())),
+                    );
+                    queued = Some(verifier.acquire(
+                        context.child("queued"),
+                        driver.marshal.clone(),
+                        prepared,
+                    ));
+                }
+            }
+
+            // A missing canonical body cannot erase a contradiction or establish one.
+            let result = queued.unwrap().now_or_never();
+            if reject {
+                assert!(
+                    matches!(
+                        result,
+                        Some(Err(
+                            crate::stateful::actor::processor::PrepareBatchesError::Invalid
+                        ))
+                    ),
+                    "missed a conflict while the request was queued"
+                );
+            } else {
+                assert!(result.is_none());
+            }
+        });
+    }
+
+    /// A losing branch remains invalid after the candidate is overtaken.
+    #[rstest::rstest]
+    fn overtaken_replay_remembers_its_cached_prefix(#[values(false, true)] rival: bool) {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Only block 1 has a cached execution. Block 2 cannot be served.
+            let genesis = TestBlock::new(0, 0);
+            let chain = successors(&genesis, 5);
+            let [one, two, three, four, _] = &chain[..] else {
+                unreachable!()
+            };
+            let app = ReplayGatedApp::new(Height::zero(), []);
+            let (_mailbox, _guards, mut driver) =
+                application_processing(&context, "queued-prefix", app, test_databases()).await;
+            let verifier = driver.processor.verifier();
+            verifier
+                .process(
+                    context.child("cache"),
+                    digested(one.clone()),
+                    fixtures::pending_blocks(genesis.height()),
+                )
+                .await
+                .unwrap();
+
+            // Select the cached prefix and queue the read above it.
+            let blocks = driver.marshal.blocks_with_parent(
+                three.height(),
+                three.digest(),
+                History::anchored([genesis.digest(), one.digest(), two.digest(), three.digest()]),
+            );
+            let ancestry = Ancestry {
+                parent: digested(three.clone()),
+                blocks,
+            };
+            let prepared = verifier.prepare(&context, Some(digested(four.clone())), ancestry);
+            let mut prepared = verifier
+                .acquire(context.child("search"), driver.marshal.clone(), prepared)
+                .await
+                .unwrap();
+            assert!(matches!(
+                verifier.next(&context, &mut prepared),
+                Ok(Next::Acquire)
+            ));
+            let queued = verifier.acquire(context.child("read"), driver.marshal.clone(), prepared);
+
+            // Advance past block 4 without giving Marshal a canonical copy.
+            let mut parent = genesis;
+            for (index, block) in chain.into_iter().enumerate() {
+                parent = if rival {
+                    TestBlock::child(&parent, 8 + index as u8)
+                } else {
+                    block
+                };
+                let applied = driver
+                    .processor
+                    .finalize(
+                        &context,
+                        |tip| driver.marshal.finalized_blocks(tip),
+                        &digested(parent.clone()),
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                assert!(applied.barrier.unwrap().durable().await);
+            }
+
+            // A matching prefix alone cannot prove that the candidate won.
+            let result = queued.now_or_never();
+            if rival {
+                assert!(
+                    matches!(
+                        result,
+                        Some(Err(
+                            crate::stateful::actor::processor::PrepareBatchesError::Invalid
+                        ))
+                    ),
+                    "the known conflict must decide the request without a canonical body"
+                );
+            } else {
+                assert!(result.is_none());
+            }
+        });
+    }
+
+    /// A watched ancestor can still be executing when its parent loses.
+    #[rstest::rstest]
+    fn replay_checks_the_parent_of_an_active_ancestor(#[values(false, true)] rival: bool) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            // Another caller starts executing block 2 on the cached state of block 1.
+            let genesis = TestBlock::new(0, 0);
+            let chain = successors(&genesis, 5);
+            let [one, two, three, four, five] = &chain[..] else {
+                unreachable!()
+            };
+            let other = TestBlock::child(&genesis, 8);
+            let (gate, started, release) = application_gate();
+            let app = ReplayGatedApp::new(two.height(), [gate]);
+            let harness = HeldRead::with_app(&context, "flight-parent", app, &[one, &other]).await;
+            let history = History::anchored([genesis.digest()]);
+            assert!(
+                harness
+                    .verification(context.child("first"), one, &genesis, history)
+                    .await
+            );
+            let history = History::anchored([genesis.digest(), one.digest()]);
+            let mut processing = harness.verification(context.child("second"), two, one, history);
+            assert!(poll!(&mut processing).is_pending());
+            started.await.unwrap();
+
+            // To discover block 1, this reader needs the unavailable body of block 2.
+            let history = History::suffix([two.digest(), three.digest(), four.digest()]);
+            let mut request = harness.verification(context.child("read"), five, four, history);
+            assert!(poll!(&mut request).is_pending());
+            await_marshal_replies(&harness.mailbox, &harness.marshal.mailbox).await;
+            assert!(poll!(&mut request).is_pending());
+
+            // A competing seal decides the reader without finishing the shared work.
+            harness.report(if rival { &other } else { one });
+            harness.processed(&context, one.height()).await;
+            processing_fence(&harness.mailbox).await;
+            assert!(poll!(&mut processing).is_pending());
+            assert_eq!(request.now_or_never(), rival.then_some(false));
+            release.send(()).unwrap();
+            assert_eq!(processing.await, !rival);
+            harness.stop().await;
+        });
+    }
+
+    /// A canceled execution can reveal the parent of a body the reader still lacks.
+    #[rstest::rstest]
+    fn replay_remembers_the_parent_after_cancellation_and_a_matching_seal(
+        #[values(4, 5)] held: usize,
+        #[values(false, true)] rival: bool,
+    ) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            // The held parent names block 3 directly or through the supplied suffix.
+            //
+            //     0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6
+            //           \        ^
+            //            2'      missing
+            let genesis = TestBlock::new(0, 0);
+            let chain = successors(&genesis, 6);
+            let [one, two, three, ..] = &chain[..] else {
+                unreachable!()
+            };
+            let other = TestBlock::child(one, 8);
+            let (gate, started, mut release) = application_gate();
+            let app = ReplayGatedApp::new(three.height(), [gate]);
+            let harness =
+                HeldRead::with_app(&context, "flight-retry", app, &[one, two, &other]).await;
+            let history = History::anchored([genesis.digest()]);
+            assert!(
+                harness
+                    .verification(context.child("one"), one, &genesis, history)
+                    .await
+            );
+            let history = History::anchored([genesis.digest(), one.digest()]);
+            assert!(
+                harness
+                    .verification(context.child("two"), two, one, history)
+                    .await
+            );
+
+            // Only the other request has block 3. Stop it before it can publish state.
+            let history = History::suffix(
+                chain[2..held]
+                    .iter()
+                    .map(TestBlock::digest)
+                    .collect::<Vec<_>>(),
+            );
+            let mut read = harness.verification(
+                context.child("read"),
+                &chain[held],
+                &chain[held - 1],
+                history,
+            );
+            assert!(poll!(&mut read).is_pending());
+            await_marshal_replies(&harness.mailbox, &harness.marshal.mailbox).await;
+            let mut processing = harness.verification(
+                context.child("three"),
+                three,
+                two,
+                History::suffix([two.digest()]),
+            );
+            assert!(poll!(&mut processing).is_pending());
+            started.await.unwrap();
+            drop(processing);
+            release.closed().await;
+
+            // Block 1 leaves both branches possible. Let the read restart before deciding 2.
+            harness.report(one);
+            harness.processed(&context, one.height()).await;
+            await_marshal_replies(&harness.mailbox, &harness.marshal.mailbox).await;
+            assert!(poll!(&mut read).is_pending());
+            harness.report(if rival { &other } else { two });
+            harness.processed(&context, two.height()).await;
+            processing_fence(&harness.mailbox).await;
+            assert_eq!(read.now_or_never(), rival.then_some(false));
+            harness.stop().await;
+        });
+    }
+
+    /// A watched link can lose while its reader is ready but has not run again.
+    #[rstest::rstest]
+    #[case::evicted_rival(true, 1, Some(1), None)]
+    #[case::retained_matching(true, 1, None, None)]
+    #[case::overtaken_rival(false, 2, Some(1), None)]
+    #[case::overtaken_matching(false, 2, None, None)]
+    #[case::overtaken_parent(false, 6, Some(4), None)]
+    #[case::overtaken_without_conflict(false, 6, None, None)]
+    #[case::queued_rival(false, 2, Some(1), Some(1))]
+    #[case::queued_matching(false, 2, None, Some(1))]
+    #[case::queued_eviction(true, 1, Some(1), Some(2))]
+    #[case::queued_survivor(true, 1, None, Some(2))]
+    #[case::queued_cancelled(false, 1, Some(1), Some(2))]
+    #[case::queued_cancelled_compatible(false, 1, None, Some(2))]
+    fn replay_preserves_a_watched_link_across_seals(
+        #[case] cached: bool,
+        #[case] through: u8,
+        #[case] fork: Option<u8>,
+        #[case] queued: Option<u8>,
+    ) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            let genesis = TestBlock::new(0, 0);
+            let chain = successors(&genesis, 6);
+            let [one, two, three, four, five, _] = &chain[..] else {
+                unreachable!()
+            };
+            let app = ReplayGatedApp::new(Height::zero(), []);
+            let (_mailbox, _guards, mut driver) =
+                application_processing(&context, "watch-seal", app, test_databases()).await;
+            let verifier = driver.processor.verifier();
+
+            // A cached sibling makes the search inspect the selected commitment
+            // before the first range poll. A sibling alone cannot rule it out.
+            if queued.is_some() {
+                verifier
+                    .process(
+                        context.child("sibling"),
+                        digested(TestBlock::child(&genesis, 9)),
+                        fixtures::pending_blocks(Height::zero()),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            // A suffix needs block 2 to discover block 1. The sparse source
+            // knows one commitment and can never deliver its body.
+            let blocks = if cached && queued.is_none() {
+                driver.marshal.blocks_with_parent(
+                    four.height(),
+                    four.digest(),
+                    History::suffix([two.digest(), three.digest(), four.digest()]),
+                )
+            } else {
+                let index = queued.unwrap_or(1);
+                let selected = chain[usize::from(index - 1)].digest();
+                Blocks::new(
+                    four.height(),
+                    NZUsize!(1),
+                    move |height| (height.get() == u64::from(index)).then_some(selected),
+                    |_| async { None },
+                )
+            };
+            let ancestry = Ancestry {
+                parent: digested(four.clone()),
+                blocks,
+            };
+            let prepared = verifier.prepare(&context, Some(digested(five.clone())), ancestry);
+            let prepared = verifier
+                .acquire(context.child("search"), driver.marshal.clone(), prepared)
+                .await
+                .unwrap();
+            let mut read = futures::stream::FuturesUnordered::from_iter([verifier.acquire(
+                context.child("read"),
+                driver.marshal.clone(),
+                prepared,
+            )]);
+            if queued.is_none() {
+                assert!(poll!(read.next()).is_pending());
+            }
+
+            // Processing may finish or lose its last caller before the reader runs.
+            // Both orders establish which parent block 2 builds on.
+            if cached || queued == Some(2) {
+                for block in [one, two] {
+                    let processing = verifier.process(
+                        context.child("cache"),
+                        digested(block.clone()),
+                        fixtures::pending_blocks(block.height().previous().unwrap()),
+                    );
+                    if !cached && block.height() == two.height() {
+                        drop(processing);
+                    } else {
+                        processing.await.unwrap();
+                    }
+                }
+            }
+
+            // Seal the intervening heights without polling the reader.
+            let mut winner = genesis;
+            for height in 1..=through {
+                winner = if fork.is_some_and(|fork| height >= fork) {
+                    TestBlock::child(&winner, 8 + height)
+                } else {
+                    chain[usize::from(height) - 1].clone()
+                };
+                let applied = driver
+                    .processor
+                    .finalize(
+                        &context,
+                        |tip| driver.marshal.finalized_blocks(tip),
+                        &digested(winner.clone()),
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                assert!(applied.barrier.unwrap().durable().await);
+            }
+
+            // With no canonical body, a matching parent alone cannot settle
+            // an overtaken candidate. A conflicting parent still rules it out.
+            let outcome = poll!(read.next());
+            if fork.is_some() {
+                assert!(
+                    matches!(
+                        outcome,
+                        Poll::Ready(Some(Err(
+                            crate::stateful::actor::processor::PrepareBatchesError::Invalid
+                        )))
+                    ),
+                    "lost the watched conflict"
+                );
+            } else if through > 5 {
+                assert!(outcome.is_pending());
+            } else {
+                assert!(matches!(outcome, Poll::Ready(Some(Ok(_)))));
+            }
+        });
+    }
+
+    /// Sealing an earlier block need not discard work on a later, still live state.
+    #[rstest::rstest]
+    fn replay_keeps_a_processed_prefix_without_metadata(#[values(false, true)] rival: bool) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            // Process two ancestors and withhold the third. The source cannot name
+            // any of them without acquiring a body.
+            let genesis = TestBlock::new(0, 0);
+            let chain = successors(&genesis, 5);
+            let winner = if rival {
+                TestBlock::child(&genesis, 8)
+            } else {
+                chain[0].clone()
+            };
+            let app = ReplayGatedApp::new(Height::zero(), []);
+            let harness = HeldRead::with_app(
+                &context,
+                "opaque-prefix",
+                app,
+                &[&winner, &chain[0], &chain[1]],
+            )
+            .await;
+            let reads = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&reads);
+            let digests: Vec<_> = chain.iter().map(|b| b.digest()).collect();
+            let marshal = harness.marshal.mailbox.clone();
+            let blocks = Blocks::new(
+                chain[3].height(),
+                NZUsize!(1),
+                |_| None,
+                move |height| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    let receiver = marshal.subscribe(digests[height.get() as usize - 1]);
+                    async move { receiver.await.ok() }
+                },
+            );
+            let mut mailbox = harness.mailbox.clone();
+            let mut verify = Box::pin(mailbox.verify(
+                (context.child("verify"), chain[4].context()),
+                digested(chain[4].clone()),
+                Ancestry {
+                    parent: digested(chain[3].clone()),
+                    blocks,
+                },
+            ));
+            assert!(poll!(&mut verify).is_pending());
+            while reads.load(Ordering::Relaxed) < 3 {
+                reschedule().await;
+            }
+
+            // The cached block 2 either survives or is discarded. Neither result
+            // needs a second delivery of a processed ancestor.
+            harness.report(&winner);
+            harness.processed(&context, winner.height()).await;
+            processing_fence(&harness.mailbox).await;
+            assert_eq!(reads.load(Ordering::Relaxed), 3);
+            if rival {
+                assert_eq!(verify.now_or_never(), Some(false));
+            } else {
+                assert!(poll!(&mut verify).is_pending());
+                assert!(
+                    harness
+                        .marshal
+                        .mailbox
+                        .verified(chain[2].context().round, digested(chain[2].clone()))
+                        .await
+                );
+                assert!(verify.await);
+            }
+            harness.stop().await;
+        });
+    }
+
+    /// A range can reveal the held block's predecessor after the initial search.
+    #[rstest::rstest]
+    #[case::digest(true, false)]
+    #[case::body(false, false)]
+    #[case::above_gap(true, true)]
+    fn replay_checks_the_predecessor_revealed_after_search(
+        #[case] metadata: bool,
+        #[case] gap: bool,
+        #[values(false, true)] rival: bool,
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            let genesis = TestBlock::new(0, 0);
+            let app = ReplayGatedApp::new(Height::zero(), []);
+            let (_mailbox, _guards, driver) =
+                application_processing(&context, "late-parent", app, test_databases()).await;
+            let verifier = driver.processor.verifier();
+
+            // A cached sibling makes the sparse search sample height two above a gap at one.
+            let base = if gap {
+                let one = TestBlock::child(&genesis, 5);
+                let two = TestBlock::child(&one, 6);
+                for block in [one, two] {
+                    let tip = block.height().previous().unwrap();
+                    verifier
+                        .process(
+                            context.child("cache"),
+                            digested(block),
+                            fixtures::pending_blocks(tip),
+                        )
+                        .await
+                        .unwrap();
+                }
+                TestBlock::child(&genesis, 1)
+            } else {
+                genesis
+            };
+
+            // Search without any metadata for the selected branch.
+            let expected = TestBlock::child(&base, 2);
+            let parent = TestBlock::child(&expected, 3);
+            let block = digested(TestBlock::child(&parent, 4));
+            let selected = if rival {
+                TestBlock::child(&base, 9)
+            } else {
+                expected
+            };
+            let digest = selected.digest();
+            let position = selected.height();
+            let visible = Arc::new(AtomicBool::new(false));
+            let requested = Arc::new(AtomicBool::new(false));
+            let reveal = visible.clone();
+            let seen = requested.clone();
+            let blocks = Blocks::new(
+                parent.height(),
+                NZUsize!(1),
+                move |height| {
+                    (height == position && visible.swap(false, Ordering::Relaxed)).then_some(digest)
+                },
+                move |height| {
+                    assert_eq!(height, Height::new(1));
+                    assert!(!seen.swap(true, Ordering::Relaxed));
+                    let body = (!metadata).then(|| digested(selected.clone()));
+                    async move { body }
+                },
+            );
+            let ancestry = Ancestry {
+                parent: digested(parent),
+                blocks,
+            };
+            let prepared = verifier.prepare(&context, Some(block), ancestry);
+            let mut prepared = verifier
+                .acquire(context.child("search"), driver.marshal.clone(), prepared)
+                .await
+                .unwrap();
+            assert!(matches!(
+                verifier.next(&context, &mut prepared),
+                Ok(Next::Acquire)
+            ));
+
+            // A contradictory digest rules out the read. A contradictory body must
+            // never reach processing, even when it extends the applied state.
+            reveal.store(metadata, Ordering::Relaxed);
+            let next = verifier
+                .acquire(context.child("read"), driver.marshal, prepared)
+                .now_or_never()
+                .map(|result| result.and_then(|mut ready| verifier.next(&context, &mut ready)));
+            assert!(!reveal.load(Ordering::Relaxed));
+            assert_eq!(requested.load(Ordering::Relaxed), !metadata || !rival);
+            match next {
+                Some(Err(crate::stateful::actor::processor::PrepareBatchesError::Invalid)) => {
+                    assert!(rival)
+                }
+                Some(Ok(Next::Process(block, _))) => {
+                    assert_eq!(block.digest(), digest);
+                    assert!(
+                        !metadata && !rival,
+                        "replay scheduled the wrong predecessor"
+                    );
+                }
+                None => assert!(metadata && !rival),
+                _ => panic!("unexpected replay step"),
+            }
+        });
+    }
+
+    /// A held block names one parent, even across a gap in resident metadata.
+    #[rstest::rstest]
+    fn replay_checks_the_selected_parent_before_retrying(#[values(false, true)] rival: bool) {
+        deterministic::Runner::default().start(|context| async move {
+            // Only height 3 has metadata. The cache contains the entire valid prefix.
+            let genesis = TestBlock::new(0, 0);
+            let chain = successors(&genesis, 5);
+            let app = ReplayGatedApp::new(Height::zero(), []);
+            let (_mailbox, _guards, driver) =
+                application_processing(&context, "mismatched-cache", app, test_databases()).await;
+            let verifier = driver.processor.verifier();
+            for block in &chain[..3] {
+                verifier
+                    .process(
+                        context.child("cache"),
+                        digested(block.clone()),
+                        fixtures::pending_blocks(block.height().previous().unwrap()),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let selected = if rival {
+                TestBlock::child(&chain[1], 9).digest()
+            } else {
+                chain[2].digest()
+            };
+            let parent = digested(chain[3].clone());
+            let block = digested(chain[4].clone());
+            let blocks = Blocks::new(
+                parent.height(),
+                NZUsize!(1),
+                move |height| (height == Height::new(3)).then_some(selected),
+                |_| async { panic!("the held parent and cached state settle this request") },
+            );
+
+            // An inconsistent digest must fail before reselecting the same cached state.
+            let mut prepared = verifier.prepare(&context, Some(block), Ancestry { parent, blocks });
+            for _ in 0..3 {
+                match verifier
+                    .acquire(context.child("replay"), driver.marshal.clone(), prepared)
+                    .await
+                {
+                    Err(crate::stateful::actor::processor::PrepareBatchesError::Invalid)
+                        if rival =>
+                    {
+                        return;
+                    }
+                    Ok(next) => prepared = next,
+                    _ => panic!("unexpected replay outcome"),
+                }
+                match verifier.next(&context, &mut prepared).unwrap() {
+                    Next::Process(block, _) if !rival && block.height() == Height::new(4) => return,
+                    Next::Acquire => (),
+                    _ => panic!("unexpected replay step"),
+                }
+            }
+            panic!("replayed the same contradictory suffix");
+        });
+    }
+
+    /// Sparse metadata can identify a cached prefix below a missing digest.
+    #[test]
+    fn replay_progresses_past_a_sparse_cache_hit() {
+        deterministic::Runner::default().start(|context| async move {
+            // Cache block 1 and leave the digests between it and block 4 unknown.
+            let genesis = TestBlock::new(0, 0);
+            let chain = successors(&genesis, 5);
+            let app = ReplayGatedApp::new(Height::zero(), []);
+            let (_mailbox, _guards, driver) =
+                application_processing(&context, "sparse-cache", app, test_databases()).await;
+            let verifier = driver.processor.verifier();
+            verifier
+                .process(
+                    context.child("cache"),
+                    digested(chain[0].clone()),
+                    fixtures::pending_blocks(genesis.height()),
+                )
+                .await
+                .unwrap();
+            let parent = digested(chain[3].clone());
+            let block = digested(chain[4].clone());
+            let digest = chain[0].digest();
+            let tip = parent.digest();
+            let blocks = Blocks::new(
+                parent.height(),
+                NZUsize!(1),
+                move |height| match height.get() {
+                    1 => Some(digest),
+                    4 => Some(tip),
+                    _ => None,
+                },
+                move |height| {
+                    let body = digested(chain[height.get() as usize - 1].clone());
+                    async move { Some(body) }
+                },
+            );
+
+            // Both the search and the body read can complete immediately.
+            let mut prepared = verifier.prepare(&context, Some(block), Ancestry { parent, blocks });
+            for _ in 0..3 {
+                prepared = verifier
+                    .acquire(context.child("replay"), driver.marshal.clone(), prepared)
+                    .await
+                    .unwrap();
+                match verifier.next(&context, &mut prepared).unwrap() {
+                    Next::Process(block, _) => {
+                        assert_eq!(block.height(), Height::new(2));
+                        return;
+                    }
+                    Next::Acquire => (),
+                    Next::Complete => panic!("the candidate needs its missing ancestors"),
+                }
+            }
+            panic!("replay restarted the same search without reading block 2");
+        });
     }
 
     /// A verification whose history is a suffix recovers every block between the applied state

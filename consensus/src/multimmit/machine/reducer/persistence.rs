@@ -297,6 +297,21 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if target == BatchTarget::New && self.pipeline.staged.len() >= MAX_STAGED_BARRIERS {
             return Err(StepError::PersistenceCapacity);
         }
+
+        // Publish earlier observations before the advance can absorb a late link
+        // behind them. Leave custody work queued with any cancellation it causes.
+        let mut capabilities = Capabilities::new();
+        if let Change::DaCertificateAdvanced { artifact, .. } = event.change()
+            && let Artifact::DaCertificate(certificate) = artifact.as_ref()
+        {
+            let chain = certificate.header().chain();
+            capabilities.extend(self.chain.capabilities.extract_if(
+                ..,
+                |command| matches!(command, Capability::Validator(id, _) if *id == chain),
+            ));
+        }
+
+        // Applying the event can queue the next validator anchor.
         if let Err(source) = self.apply_event(&event) {
             // A change the machine derived and its own validator rejects is internal corruption.
             return Err(StepError::DurableTransition {
@@ -306,7 +321,6 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
 
         // Prune the resolver and wake the components the applied transition affects.
-        let mut capabilities = Capabilities::new();
         if self.durable.state.retired_view > retired_before {
             capabilities.push(Capability::Resolver(ResolverCommand::Prune(
                 self.durable.state.retired_view,
@@ -774,7 +788,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             self.claim_finality(*id, *observation, Arc::clone(artifact))?;
             self.validate_finality(*id, *observation, artifact, None)?;
             self.chain.observe::<H>(*id, *observation, artifact)?;
-            self.views.observe::<H>(*id, *observation, artifact, None)?;
+            self.observe_view(*id, *observation, artifact, None)?;
 
             // Certificates installed from leader blocks are volatile until a durable advance, so a
             // restart installs them again. A leader block's anchors were verified with the block,
@@ -890,6 +904,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .effect_ids
             .remove(&id)
             .ok_or(ReplayError::Transition(TransitionReason::References))?;
+        effect.visit_retained(|item| self.chain.da.release_history::<H>(item));
         for artifact in ids {
             self.release_durable_artifact(artifact)?;
         }

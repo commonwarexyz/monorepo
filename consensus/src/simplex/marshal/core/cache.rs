@@ -1,10 +1,14 @@
 use super::{
-    durability::{Interrupted, written},
-    reader::read_error,
+    durability::{Interrupted, storage_error, written},
+    reader::prepared,
 };
 use crate::{
+    Heightable,
     simplex::{
-        marshal::core::{Buffer, Variant},
+        marshal::{
+            core::{Buffer, Variant},
+            store,
+        },
         types::{Finalization, Notarization},
     },
     types::{Epoch, Height, Round, View},
@@ -106,8 +110,34 @@ where
     V: Variant,
     S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
+    /// Only a write of this commitment at this view survives every prune
+    /// that retains the corresponding notarization.
+    async fn has_verified(
+        &self,
+        view: u64,
+        commitment: V::Commitment,
+    ) -> Result<bool, Interrupted> {
+        let digest = V::commitment_to_inner(commitment);
+        let verified = &self.verified_blocks;
+        if V::DIGEST_IS_COMMITMENT {
+            return verified
+                .has_at(view, &digest)
+                .await
+                .map_err(|err| storage_error("failed to check verified blocks", err));
+        }
+
+        // Before a verdict, two encodings at one view can share an inner digest.
+        let found = verified
+            .find_map_by_key(&digest, Some(view), |stored| {
+                (V::commitment(&V::restore(stored, digest)) == commitment).then_some(())
+            })
+            .await
+            .map_err(|err| storage_error("failed to read verified blocks", err))?;
+        Ok(found.is_some())
+    }
+
     /// Prune view-indexed archives to the given view.
-    async fn prune_by_view(mut self, min_view: View) -> Self {
+    async fn prune_by_view(mut self, min_view: View) -> Result<Self, Interrupted> {
         // Each archive keeps the completion for epoch teardown.
         (
             (self.verified_blocks, _),
@@ -120,9 +150,9 @@ where
             self.notarizations.start_prune(min_view.get()),
             self.finalizations.start_prune(min_view.get()),
         )
-        .unwrap_or_else(|e| panic!("failed to prune archives: {e}"));
+        .map_err(|e| storage_error("failed to prune archives", e))?;
         debug!(min_view = %min_view, "pruned archives");
-        self
+        Ok(self)
     }
 
     /// First view of the oldest section that pruning keeps in any view-indexed archive.
@@ -137,17 +167,17 @@ where
     }
 
     /// Prune height-indexed archives to the given height.
-    async fn prune_by_height(mut self, min_height: Height) -> Self {
+    async fn prune_by_height(mut self, min_height: Height) -> Result<Self, Interrupted> {
         self.certified_blocks = self
             .certified_blocks
             .prune(min_height.get())
             .await
-            .expect("failed to prune certified blocks");
-        self
+            .map_err(|e| storage_error("failed to prune certified blocks", e))?;
+        Ok(self)
     }
 
     /// Destroy this epoch only after all four view archives have finished pruning.
-    async fn destroy(self) {
+    async fn destroy(self) -> Result<(), Interrupted> {
         let Self {
             verified_blocks: vb,
             notarized_blocks: nb,
@@ -164,14 +194,25 @@ where
             nv.wait_for_removals(),
             fv.wait_for_removals(),
         )
-        .expect("view sections must be removed before epoch teardown");
+        .map_err(|e| storage_error("view sections must be removed before epoch teardown", e))?;
 
         // The manager raises the persisted floor only after all five destroys succeed.
-        vb.destroy().await.expect("failed to destroy vb");
-        nb.destroy().await.expect("failed to destroy nb");
-        cb.destroy().await.expect("failed to destroy cb");
-        nv.destroy().await.expect("failed to destroy nv");
-        fv.destroy().await.expect("failed to destroy fv");
+        vb.destroy()
+            .await
+            .map_err(|e| storage_error("failed to destroy vb", e))?;
+        nb.destroy()
+            .await
+            .map_err(|e| storage_error("failed to destroy nb", e))?;
+        cb.destroy()
+            .await
+            .map_err(|e| storage_error("failed to destroy cb", e))?;
+        nv.destroy()
+            .await
+            .map_err(|e| storage_error("failed to destroy nv", e))?;
+        fv.destroy()
+            .await
+            .map_err(|e| storage_error("failed to destroy fv", e))?;
+        Ok(())
     }
 }
 
@@ -269,15 +310,15 @@ where
     ///
     /// Opening an epoch creates its archives on disk, so this opens only the epochs in the metadata
     /// range that already have a partition.
-    pub(crate) async fn load_persisted_epochs(mut self) -> Self {
+    pub(crate) async fn load_persisted_epochs(mut self) -> Result<Self, Interrupted> {
         let (floor, ceiling) = self.get_metadata();
         for e in floor.get()..=ceiling.get() {
             let epoch = Epoch::new(e);
             if !self.caches.contains_key(&epoch) && self.epoch_persisted(epoch).await {
-                self.init_epoch(epoch).await;
+                self.init_epoch(epoch).await?;
             }
         }
-        self
+        Ok(self)
     }
 
     /// Whether any partition of `epoch`'s archives exists on disk.
@@ -312,13 +353,13 @@ where
     }
 
     /// Set the epoch range that may have data.
-    async fn set_metadata(mut self, floor: Epoch, ceiling: Epoch) -> Self {
+    async fn set_metadata(mut self, floor: Epoch, ceiling: Epoch) -> Result<Self, Interrupted> {
         self.metadata = self
             .metadata
             .put_sync(CACHED_EPOCHS_KEY, (floor, ceiling))
             .await
-            .expect("failed to write metadata");
-        self
+            .map_err(|e| storage_error("failed to write metadata", e))?;
+        Ok(self)
     }
 
     /// Runs `op` on the cache for `epoch`, initializing the epoch if it doesn't exist and
@@ -347,11 +388,11 @@ where
 
             // Update the metadata (metadata-first is safe; init is idempotent)
             if epoch > ceiling {
-                self = self.set_metadata(floor, epoch).await;
+                self = self.set_metadata(floor, epoch).await?;
             }
 
             // Initialize the epoch
-            self.init_epoch(epoch).await;
+            self.init_epoch(epoch).await?;
             self.caches.remove(&epoch).expect("epoch just initialized")
         };
         let (cache, out) = op(cache).await?;
@@ -361,7 +402,7 @@ where
 
     /// Helper to initialize the cache for a given epoch.
     #[boxed]
-    async fn init_epoch(&mut self, epoch: Epoch) {
+    async fn init_epoch(&mut self, epoch: Epoch) -> Result<(), Interrupted> {
         let context = self.context.child("cache").with_attribute("epoch", epoch);
         let (verified_blocks, notarized_blocks, certified_blocks, notarizations, finalizations) = futures::join!(
             Self::init_archive(
@@ -413,10 +454,11 @@ where
         if let Some(floor) = self.view_floor
             && floor.epoch() == epoch
         {
-            cache = cache.prune_by_view(floor.view()).await;
+            cache = cache.prune_by_view(floor.view()).await?;
         }
         let existing = self.caches.insert(epoch, cache);
         assert!(existing.is_none(), "cache already exists for epoch {epoch}");
+        Ok(())
     }
 
     /// Metadata, key, and value partitions of the `name` archive for `epoch`.
@@ -467,9 +509,8 @@ where
     /// can land one block at this view while consensus later verifies a
     /// different one. Candidates are stored with multi-put semantics so a
     /// same-view collision cannot silently drop the new block while the
-    /// returned handle vouches only for the old one. A digest already stored
-    /// at this view is not duplicated, and the covering handle reports the
-    /// durability of its existing write.
+    /// returned handle vouches only for the old one. A repeated commitment at
+    /// this view shares the existing write's durability barrier.
     pub(crate) async fn put_verified(
         mut self,
         round: Round,
@@ -480,20 +521,11 @@ where
         let handle;
         (self, handle) = self
             .with_epoch(round.epoch(), |mut cache| async move {
-                // Deduplicate against this view only: the same digest may legitimately
-                // be stored again at a later view (boundary re-proposal), and each view
-                // needs its own copy to survive per-view retention pruning.
-                let exists = match cache.verified_blocks.has_at(view, &digest).await {
-                    Ok(exists) => exists,
-                    Err(e) => panic!("failed to check verified blocks: {e}"),
-                };
+                let exists = cache.has_verified(view, V::commitment(block)).await?;
                 let handle;
                 if exists {
-                    (cache.verified_blocks, handle) = Self::handle_start_result(
-                        cache.verified_blocks.start_sync().await,
-                        round,
-                        "verified",
-                    );
+                    (cache.verified_blocks, handle) =
+                        written(cache.verified_blocks.start_sync().await, "verified")?;
                 } else {
                     let stored: V::StoredBlock = block.clone().into();
                     let result = cache
@@ -532,10 +564,11 @@ where
             .with_epoch(epoch, |mut cache| async move {
                 // A digest determines its height, so scoping the dedup to this height
                 // is exact and avoids fetching values.
-                let exists = match cache.certified_blocks.has_at(height.get(), &digest).await {
-                    Ok(exists) => exists,
-                    Err(e) => panic!("failed to check certified block: {e}"),
-                };
+                let exists = cache
+                    .certified_blocks
+                    .has_at(height.get(), &digest)
+                    .await
+                    .map_err(|err| storage_error("failed to check certified block", err))?;
                 if exists {
                     return Ok((cache, None));
                 }
@@ -584,16 +617,19 @@ where
     ///
     /// An absent epoch has nothing to observe (it never accepted a write or was
     /// pruned below the epoch floor), so its handle resolves immediately.
-    pub(crate) async fn start_sync_verified(mut self, round: Round) -> (Self, Handle<()>) {
+    pub(crate) async fn start_sync_verified(
+        mut self,
+        round: Round,
+    ) -> Result<(Self, Handle<()>), Interrupted> {
         let epoch = round.epoch();
         let Some(mut cache) = self.caches.remove(&epoch) else {
-            return (self, Handle::ready(Ok(())));
+            return Ok((self, Handle::ready(Ok(()))));
         };
         let handle;
         (cache.verified_blocks, handle) =
-            Self::handle_start_result(cache.verified_blocks.start_sync().await, round, "verified");
+            written(cache.verified_blocks.start_sync().await, "verified")?;
         self.caches.insert(epoch, cache);
-        (self, handle)
+        Ok((self, handle))
     }
 
     /// Returns a handle covering every write accepted by the round's notarization
@@ -601,43 +637,33 @@ where
     ///
     /// An absent epoch has nothing to observe (it never accepted a write or was
     /// pruned below the epoch floor), so its handle resolves immediately.
-    pub(crate) async fn start_sync_notarizations(mut self, round: Round) -> (Self, Handle<()>) {
+    pub(crate) async fn start_sync_notarizations(
+        mut self,
+        round: Round,
+    ) -> Result<(Self, Handle<()>), Interrupted> {
         let epoch = round.epoch();
         let Some(mut cache) = self.caches.remove(&epoch) else {
-            return (self, Handle::ready(Ok(())));
+            return Ok((self, Handle::ready(Ok(()))));
         };
         let handle;
-        (cache.notarizations, handle) = Self::handle_start_result(
-            cache.notarizations.start_sync().await,
-            round,
-            "notarization",
-        );
+        (cache.notarizations, handle) =
+            written(cache.notarizations.start_sync().await, "notarization")?;
         self.caches.insert(epoch, cache);
-        (self, handle)
+        Ok((self, handle))
     }
 
     /// Add a notarization to the prunable archive and start syncing it.
     #[cfg(test)]
     pub(crate) async fn put_notarization(
-        mut self,
+        self,
         round: Round,
         digest: <V::Block as Digestible>::Digest,
         notarization: &Notarization<S, V::Commitment>,
     ) -> Result<(Self, Handle<()>), Interrupted> {
-        let view = round.view().get();
-        let handle;
-        (self, handle) = self
-            .with_epoch(round.epoch(), |mut cache| async move {
-                let result = cache
-                    .notarizations
-                    .put_start_sync(view, digest, notarization)
-                    .await;
-                let handle;
-                (cache.notarizations, handle) = written(result, "notarization")?;
-                Ok((cache, handle))
-            })
-            .await?;
-        Ok((self, handle.unwrap_or_else(|| Handle::ready(Ok(())))))
+        self.buffer_notarization(round, digest, notarization)
+            .await?
+            .start_sync_notarizations(round)
+            .await
     }
 
     /// Wait for the certificate to be durable before returning the cache.
@@ -728,19 +754,19 @@ where
     }
 
     /// Returns a handle covering every notarized block accepted for the round's epoch.
-    pub(super) async fn start_sync_notarized(mut self, round: Round) -> (Self, Handle<()>) {
+    pub(super) async fn start_sync_notarized(
+        mut self,
+        round: Round,
+    ) -> Result<(Self, Handle<()>), Interrupted> {
         let epoch = round.epoch();
         let Some(mut cache) = self.caches.remove(&epoch) else {
-            return (self, Handle::ready(Ok(())));
+            return Ok((self, Handle::ready(Ok(()))));
         };
         let handle;
-        (cache.notarized_blocks, handle) = Self::handle_start_result(
-            cache.notarized_blocks.start_sync().await,
-            round,
-            "notarized",
-        );
+        (cache.notarized_blocks, handle) =
+            written(cache.notarized_blocks.start_sync().await, "notarized")?;
         self.caches.insert(epoch, cache);
-        (self, handle)
+        Ok((self, handle))
     }
 
     /// Buffer a finalization. [Self::start_sync_finalizations] makes it durable.
@@ -765,49 +791,34 @@ where
 
     /// Returns a handle covering every finalization accepted for the round's epoch before this
     /// call. A pruned epoch holds none, so its handle resolves immediately.
-    pub(super) async fn start_sync_finalizations(mut self, round: Round) -> (Self, Handle<()>) {
+    pub(super) async fn start_sync_finalizations(
+        mut self,
+        round: Round,
+    ) -> Result<(Self, Handle<()>), Interrupted> {
         let epoch = round.epoch();
         let Some(mut cache) = self.caches.remove(&epoch) else {
-            return (self, Handle::ready(Ok(())));
+            return Ok((self, Handle::ready(Ok(()))));
         };
         let handle;
-        (cache.finalizations, handle) = Self::handle_start_result(
-            cache.finalizations.start_sync().await,
-            round,
-            "finalization",
-        );
+        (cache.finalizations, handle) =
+            written(cache.finalizations.start_sync().await, "finalization")?;
         self.caches.insert(epoch, cache);
-        (self, handle)
-    }
-
-    /// Helper to debug cache sync start results.
-    fn handle_start_result<A>(
-        result: Result<(A, Handle<()>), archive::Error>,
-        round: Round,
-        name: &str,
-    ) -> (A, Handle<()>) {
-        match result {
-            Ok((archive, handle)) => {
-                debug!(?round, name, "cache sync started");
-                (archive, handle)
-            }
-            Err(e) => {
-                panic!("failed to persist {name}: {e}");
-            }
-        }
+        Ok((self, handle))
     }
 
     /// Get a notarization from the prunable archive by round.
     pub(crate) async fn get_notarization(
         &self,
         round: Round,
-    ) -> Option<Notarization<S, V::Commitment>> {
-        let cache = self.caches.get(&round.epoch())?;
+    ) -> Result<Option<Notarization<S, V::Commitment>>, Interrupted> {
+        let Some(cache) = self.caches.get(&round.epoch()) else {
+            return Ok(None);
+        };
         cache
             .notarizations
             .get(Identifier::Index(round.view().get()))
             .await
-            .expect("failed to get notarization")
+            .map_err(|err| storage_error("failed to get notarization", err))
     }
 
     /// Get a notarization from the prunable archive by block digest.
@@ -820,7 +831,7 @@ where
                 .notarizations
                 .get(Identifier::Key(&digest))
                 .await
-                .map_err(|err| read_error("failed to read cached notarization", err))?
+                .map_err(|err| storage_error("failed to read cached notarization", err))?
             {
                 return Ok(Some(notarization));
             }
@@ -828,20 +839,15 @@ where
         Ok(None)
     }
 
-    /// Returns whether the verified archive holds `digest` at `round`.
-    pub(crate) async fn has_verified(
+    pub(super) async fn has_verified(
         &self,
         round: Round,
-        digest: &<V::Block as Digestible>::Digest,
-    ) -> bool {
+        commitment: V::Commitment,
+    ) -> Result<bool, Interrupted> {
         let Some(cache) = self.caches.get(&round.epoch()) else {
-            return false;
+            return Ok(false);
         };
-        cache
-            .verified_blocks
-            .has_at(round.view().get(), digest)
-            .await
-            .expect("failed to check verified blocks")
+        cache.has_verified(round.view().get(), commitment).await
     }
 
     /// Get the block previously persisted in the verified archive for `round`.
@@ -851,32 +857,37 @@ where
     /// proposes several), and this returns the first stored. Callers must not
     /// assume it is the most recently verified candidate: look up by digest for
     /// a particular one.
-    pub(crate) async fn get_verified(&self, round: Round) -> Option<V::StoredBlock> {
-        let cache = self.caches.get(&round.epoch())?;
+    pub(crate) async fn get_verified(
+        &self,
+        round: Round,
+    ) -> Result<Option<V::StoredBlock>, Interrupted> {
+        let Some(cache) = self.caches.get(&round.epoch()) else {
+            return Ok(None);
+        };
         cache
             .verified_blocks
             .get(Identifier::Index(round.view().get()))
             .await
-            .expect("failed to get verified block")
+            .map_err(|err| storage_error("failed to get verified block", err))
     }
 
-    /// Get a finalization from the prunable archive by block digest.
-    ///
-    /// SAFETY: For blocks/certificates admitted by marshal verification, a block digest
-    /// maps to exactly one consensus payload commitment for the active marshal
-    /// [`Variant`] instance.
+    /// Finalized blocks with the same digest have the same commitment. Callers
+    /// matching a pre-verdict candidate must compare the full commitment.
     pub(crate) async fn get_finalization_for(
         &self,
         digest: <V::Block as Digestible>::Digest,
-    ) -> Option<Finalization<S, V::Commitment>> {
+    ) -> Result<Option<Finalization<S, V::Commitment>>, Interrupted> {
         for cache in self.caches.values().rev() {
-            match cache.finalizations.get(Identifier::Key(&digest)).await {
-                Ok(Some(finalization)) => return Some(finalization),
-                Ok(None) => continue,
-                Err(e) => panic!("failed to get cached finalization: {e}"),
+            if let Some(finalization) = cache
+                .finalizations
+                .get(Identifier::Key(&digest))
+                .await
+                .map_err(|err| storage_error("failed to get cached finalization", err))?
+            {
+                return Ok(Some(finalization));
             }
         }
-        None
+        Ok(None)
     }
 
     /// Search recent epochs first, in the same order for live and prepared reads.
@@ -916,43 +927,78 @@ where
         &self,
         round: Round,
         buffer: &impl Buffer<V>,
+        finalized: &impl store::Blocks<Block = V::StoredBlock>,
     ) -> Option<
-        impl Future<Output = Result<Option<NotarizedBlock<V, S>>, archive::Error>> + Send + 'static,
+        impl Future<Output = Result<Option<NotarizedBlock<V, S>>, Interrupted>> + Send + 'static,
     > {
         // Select both records while the actor still owns the cache.
         let cache = self.caches.get(&round.epoch())?;
         let view = round.view().get();
         let (digest, proof) = cache.notarizations.prepare_read_by_index(view)?;
-        let (key, block) = cache
-            .notarized_blocks
-            .prepare_read_by_index(view)
-            .or_else(|| cache.verified_blocks.prepare_read_by_index(view))?;
+        let (key, block) = if let Some(pair) = cache.notarized_blocks.prepare_read_by_index(view) {
+            pair
+        } else {
+            // A second record with the same digest may encode a different commitment.
+            // A matching index prefix alone cannot distinguish the two.
+            let pair = cache.verified_blocks.prepare_read_by_index(view)?;
+            if !V::DIGEST_IS_COMMITMENT {
+                let mut candidates = 0;
+                for archive in self.block_archives() {
+                    candidates += archive.count_key_candidates(&digest, 2 - candidates);
+                    if candidates == 2 {
+                        return None;
+                    }
+                }
+            }
+            pair
+        };
         if digest != key {
             return None;
         }
 
         // Check the buffer before handing the read to the reader task.
         let buffered = buffer.find_by_digest(digest).await;
+        let buffer = buffer.clone();
+        let finalized = (!V::DIGEST_IS_COMMITMENT).then(|| finalized.reader());
         Some(async move {
             // On a miss the two reads can start together. A hit must match the proof.
             let (proof, block) = if let Some(hit) = buffered {
-                let proof = proof.await?;
+                let proof = prepared(proof.await)?;
                 let block = if V::commitment(&hit) == proof.proposal.payload {
                     hit
                 } else {
-                    V::restore(block.await?, digest)
+                    V::restore(prepared(block.await)?, digest)
                 };
                 (proof, block)
             } else {
-                let (proof, stored) = futures::try_join!(proof, block)?;
+                let (proof, stored) = prepared(futures::try_join!(proof, block))?;
                 (proof, V::restore(stored, digest))
             };
 
-            // A coded commitment binds more than the digest used by the index.
-            Ok(
-                (proof.round() == round && V::commitment(&block) == proof.proposal.payload)
-                    .then_some((proof, block)),
-            )
+            if proof.round() != round {
+                return Ok(None);
+            }
+            if V::commitment(&block) == proof.proposal.payload {
+                return Ok(Some((proof, block)));
+            }
+
+            // A verified encoding can share the requested digest. The digest
+            // fixes the height, so the reader can check the finalized copy
+            // without holding the writer or trusting the competing encoding.
+            if let Some(hit) = buffer.find_by_commitment(proof.proposal.payload).await {
+                return Ok(Some((proof, hit)));
+            }
+            if let Some(finalized) = finalized
+                && let Some(stored) =
+                    prepared(store::BlockReader::get(&finalized, block.height()).await)?
+                && stored.digest() == digest
+            {
+                let alternate = V::restore(stored, digest);
+                if V::commitment(&alternate) == proof.proposal.payload {
+                    return Ok(Some((proof, alternate)));
+                }
+            }
+            Ok(None)
         })
     }
 
@@ -965,7 +1011,7 @@ where
             if archive
                 .has(Identifier::Key(&digest))
                 .await
-                .map_err(|err| read_error("failed to check cached block", err))?
+                .map_err(|err| storage_error("failed to check cached block", err))?
             {
                 return Ok(true);
             }
@@ -980,19 +1026,22 @@ where
         &self,
         digest: <V::Block as Digestible>::Digest,
         mut predicate: impl FnMut(&V::Block) -> bool,
-    ) -> Option<V::Block> {
+    ) -> Result<Option<V::Block>, Interrupted> {
         for archive in self.block_archives() {
+            // A boundary block can occupy several views. An earlier encoding
+            // may share its digest without matching the selected commitment.
             if let Some(block) = archive
-                .get(Identifier::Key(&digest))
+                .find_map_by_key(&digest, None, |stored| {
+                    let block = V::restore(stored, digest);
+                    predicate(&block).then_some(block)
+                })
                 .await
-                .expect("failed to get cached block")
-                .map(|stored| V::restore(stored, digest))
-                && predicate(&block)
+                .map_err(|err| storage_error("failed to get cached block", err))?
             {
-                return Some(block);
+                return Ok(Some(block));
             }
         }
-        None
+        Ok(None)
     }
 
     /// Prune the view-indexed caches below the given round.
@@ -1009,26 +1058,26 @@ where
     /// after restart    deleted   deleted     kept     | kept
     ///                                        ^ view floor
     /// ```
-    pub(crate) async fn prune_by_view(mut self, round: Round) -> Self {
+    pub(crate) async fn prune_by_view(mut self, round: Round) -> Result<Self, Interrupted> {
         // Finish destroying older epochs before publishing the new floor.
         let new_floor = round.epoch();
         while let Some(entry) = self.caches.first_entry()
             && *entry.key() < new_floor
         {
-            entry.remove().destroy().await;
+            entry.remove().destroy().await?;
         }
 
         // Update metadata if necessary
         let (floor, ceiling) = self.get_metadata();
         if new_floor > floor {
             let new_ceiling = max(ceiling, new_floor);
-            self = self.set_metadata(new_floor, new_ceiling).await;
+            self = self.set_metadata(new_floor, new_ceiling).await?;
         }
 
         // Prune archives for the given epoch
         let min_view = round.view();
         if let Some(prunable) = self.caches.remove(&round.epoch()) {
-            let prunable = prunable.prune_by_view(min_view).await;
+            let prunable = prunable.prune_by_view(min_view).await?;
             let retained = prunable.retained_view();
             self.caches.insert(round.epoch(), prunable);
 
@@ -1040,15 +1089,15 @@ where
                     .max(Some(Round::new(round.epoch(), retained)));
             }
         }
-        self
+        Ok(self)
     }
 
     /// Prune height-indexed certified blocks below the given height.
-    pub(crate) async fn prune_by_height(mut self, height: Height) -> Self {
+    pub(crate) async fn prune_by_height(mut self, height: Height) -> Result<Self, Interrupted> {
         for (epoch, cache) in std::mem::take(&mut self.caches) {
-            let cache = cache.prune_by_height(height).await;
+            let cache = cache.prune_by_height(height).await?;
             self.caches.insert(epoch, cache);
         }
-        self
+        Ok(self)
     }
 }

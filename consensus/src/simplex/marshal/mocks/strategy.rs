@@ -61,7 +61,7 @@ impl GatedStrategy {
         self.forks.load(atomic::Ordering::Relaxed)
     }
 
-    /// Gates exactly the next call to `spawn`.
+    /// Holds the next submitted job before it starts.
     pub fn arm(&self) -> Gate {
         let (started_tx, started) = oneshot::channel();
         let (release, release_rx) = oneshot::channel();
@@ -73,6 +73,44 @@ impl GatedStrategy {
         });
         Gate { started, release }
     }
+
+    // Detached jobs continue after their caller leaves. A queued fallible job
+    // belongs only to the future waiting for it.
+    fn submit<F, T>(
+        &self,
+        f: F,
+        cancel: bool,
+    ) -> impl Future<Output = T> + Send + 'static + use<F, T>
+    where
+        F: FnOnce(Self) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let pending = self.pending.lock().take();
+        let strategy = self.clone();
+        let (mut result_tx, result_rx) = oneshot::channel();
+        self.context
+            .child("job")
+            .shared(true)
+            .spawn(move |_| async move {
+                if let Some(pending) = pending {
+                    pending.started.send_lossy(());
+                    if cancel {
+                        commonware_macros::select! {
+                            _ = result_tx.closed() => return,
+                            released = pending.release => released.expect("job release dropped"),
+                        }
+                    } else {
+                        pending.release.await.expect("job release dropped");
+                    }
+                }
+                if cancel && result_tx.is_closed() {
+                    return;
+                }
+                let result = f(strategy);
+                result_tx.send_lossy(result);
+            });
+        async move { result_rx.await.expect("job result dropped") }
+    }
 }
 
 impl Strategy for GatedStrategy {
@@ -81,26 +119,12 @@ impl Strategy for GatedStrategy {
         F: FnOnce(Self) -> T + Send + 'static,
         T: Send + 'static,
     {
-        let pending = self.pending.lock().take();
-        let strategy = self.clone();
-        let (result_tx, result_rx) = oneshot::channel();
-        self.context
-            .child("job")
-            .shared(true)
-            .spawn(move |_| async move {
-                if let Some(pending) = pending {
-                    pending.started.send_lossy(());
-                    pending.release.await.expect("job release dropped");
-                }
-                let result = f(strategy);
-                result_tx.send_lossy(result);
-            });
-        async move { result_rx.await.expect("job result dropped") }
+        self.submit(f, false)
     }
 
     fn try_spawn<F, R, E>(
         &self,
-        len: usize,
+        _len: usize,
         f: F,
     ) -> impl Future<Output = Result<R, E>> + Send + 'static + use<F, R, E>
     where
@@ -109,11 +133,14 @@ impl Strategy for GatedStrategy {
         E: Send + 'static,
     {
         let failures = self.failures.clone();
-        self.spawn(len, move |strategy| {
-            f(strategy).inspect_err(|_| {
-                failures.fetch_add(1, atomic::Ordering::Relaxed);
-            })
-        })
+        self.submit(
+            move |strategy| {
+                f(strategy).inspect_err(|_| {
+                    failures.fetch_add(1, atomic::Ordering::Relaxed);
+                })
+            },
+            true,
+        )
     }
 
     fn fork(&self) -> Self {

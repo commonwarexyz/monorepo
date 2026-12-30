@@ -92,7 +92,10 @@ use std::{
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     panic::AssertUnwindSafe,
     pin::pin,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tracing::info;
@@ -121,6 +124,13 @@ impl CodingB {
         timestamp: u64,
     ) -> Self {
         Self(Block::new::<H>(context, parent, height, timestamp))
+    }
+
+    /// Assign a synthetic key for archive lookup tests.
+    #[cfg(test)]
+    pub(crate) fn with_digest(mut self, digest: D) -> Self {
+        self.0.digest = digest;
+        self
     }
 }
 
@@ -4515,11 +4525,11 @@ pub fn subscribe_blocks_from_different_sources<H: TestHarness>() {
             n,
         );
 
-        let sub1_rx = handle.mailbox.acquire(H::commitment(&block1));
-        let sub2_rx = handle.mailbox.acquire(H::commitment(&block2));
-        let sub3_rx = handle.mailbox.acquire(H::commitment(&block3));
-        let sub4_rx = handle.mailbox.acquire(H::commitment(&block4));
-        let sub5_rx = handle.mailbox.acquire(H::commitment(&block5));
+        let sub1_rx = handle.mailbox.subscribe(H::commitment(&block1));
+        let sub2_rx = handle.mailbox.subscribe(H::commitment(&block2));
+        let sub3_rx = handle.mailbox.subscribe(H::commitment(&block3));
+        let sub4_rx = handle.mailbox.subscribe(H::commitment(&block4));
+        let sub5_rx = handle.mailbox.subscribe(H::commitment(&block5));
 
         // Block1: Broadcasted by the actor
         H::propose(
@@ -5873,6 +5883,7 @@ where
 
 /// A buffer that serves the blocks a case inserted and never resolves a subscription.
 pub struct HeldBlocks<H: TestHarness> {
+    pub(crate) lookups: Arc<AtomicUsize>,
     blocks: Arc<Mutex<Vec<VariantBlock<H>>>>,
 }
 
@@ -5880,6 +5891,7 @@ impl<H: TestHarness> Clone for HeldBlocks<H> {
     fn clone(&self) -> Self {
         Self {
             blocks: self.blocks.clone(),
+            lookups: self.lookups.clone(),
         }
     }
 }
@@ -5887,6 +5899,7 @@ impl<H: TestHarness> Clone for HeldBlocks<H> {
 impl<H: TestHarness> Default for HeldBlocks<H> {
     fn default() -> Self {
         Self {
+            lookups: Arc::default(),
             blocks: Arc::default(),
         }
     }
@@ -5911,6 +5924,7 @@ impl<H: TestHarness> Buffer<H::Variant> for HeldBlocks<H> {
     }
 
     async fn find_by_commitment(&self, commitment: H::Commitment) -> Option<VariantBlock<H>> {
+        self.lookups.fetch_add(1, Ordering::Relaxed);
         self.blocks
             .lock()
             .iter()
@@ -6081,9 +6095,14 @@ pub async fn assert_cached_finalization<H: TestHarness>(
     let cache = seed_cache::<H>(context, partition_prefix)
         .await
         .load_persisted_epochs()
-        .await;
+        .await
+        .unwrap();
     assert_eq!(
-        cache.get_finalization_for(H::digest(block)).await.as_ref(),
+        cache
+            .get_finalization_for(H::digest(block))
+            .await
+            .unwrap()
+            .as_ref(),
         Some(finalization),
         "the finalization must be in the cache before marshal starts"
     );
@@ -8398,7 +8417,7 @@ pub fn late_notarized_reply_reuses_verified_block<H: TestHarness>() {
             let held = reuse.then(|| next_pending_sync(&writes));
             writes.unblock();
 
-            // The reply joins a matching verified write through the sync pool.
+            // Deliver the reply while the matching verified write is still in flight.
             let block: VariantBlock<H> = block.into();
             let value = block.encode();
             assert_eq!(

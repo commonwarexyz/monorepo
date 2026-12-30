@@ -753,7 +753,7 @@ fn forged_pending_blocks_cannot_crowd_out_the_honest_block() {
                     block,
                     custodied,
                 }),
-            ) => Some((*id, *observation, Arc::clone(block), *custodied)),
+            ) => Some((*id, *observation, Arc::clone(block), custodied.clone())),
             _ => None,
         })
         .expect("the verified honest block must route to its chain plane");

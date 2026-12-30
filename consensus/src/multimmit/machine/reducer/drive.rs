@@ -101,6 +101,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         &mut self,
         outputs: Vec<FinalityOutput<S, H::Digest>>,
     ) -> Result<(), StepError> {
+        for header in self.finality.released_history.drain(..) {
+            self.chain.da.release_link::<H>(&header);
+        }
+
         for output in outputs {
             self.report_certificate_history(
                 &output.certificate,
@@ -259,6 +263,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             }
         }
 
+        // Give a ready certificate its turn before issuing new producer work.
         let mut capabilities = Capabilities::new();
         let order = take(&mut self.da_order);
         if order == DaOrder::CertificateFirst && self.advance_da_certificate(&mut capabilities)? {
@@ -266,7 +271,6 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
 
         // Drive the producer chain with this turn's production credit and carry limit.
-        capabilities.extend(self.chain.take_capabilities());
         let production_credit = !closing && self.can_reserve_build_credit();
         let carry_limit = self.profile.ordinary_producer_chain().and_then(|chain| {
             let horizon = self.profile.carry_horizon()? as u64;
@@ -864,6 +868,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             retired_publications: retired,
             artifact,
         };
+
         capabilities.extend(self.reserve_change(change)?);
         self.da_order = DaOrder::ChainFirst;
 

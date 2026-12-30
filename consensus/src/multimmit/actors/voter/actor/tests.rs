@@ -2,7 +2,7 @@
 
 use super::{
     ChainUpdate, Fatal, Planes, TestEvent, TestHooks,
-    app::AppExecutor,
+    app::{AppExecutor, AppOutcome},
     chains::ChainTasks,
     crypto::{CryptoExecutor, CryptoOutcome},
     live::Live,
@@ -34,8 +34,8 @@ use crate::{
             Capability, CertificateCompletion, CertificateJob, ChainCommand, CoreState, CoreTurn,
             Cursor, DaVotesOffer, DurableEffect, DurableJob, EffectId, Generation, Input, Issued,
             JobId, Lane, Observation, PersistJob, Publication, ResolutionCompletion, ResolutionJob,
-            ResolverCommand, SendRequest, SigningCompletion, TimerCommand, VerificationItem,
-            VerificationTicket, VerifyJob,
+            ResolverCommand, SendRequest, SignRequest, SigningCompletion, TimerCommand,
+            VerificationItem, VerificationTicket, VerifyJob, testing::CapabilitiesExt as _,
         },
         mocks::{Committee, Fixture, FnDsa, MockApplication, RecordingRelay, RecordingReporter},
         scheme::Error as SchemeError,
@@ -1357,14 +1357,16 @@ impl CheckedSender for RecordingCheck {
     }
 }
 
-/// Builds a voter driver over fresh stores at validator 0 of `committee` that transmits through
-/// `sender`. The core is never started, and the driver only executes the capabilities it is handed.
+/// Returns validator 0 before startup and the receiver for its resolver commands.
 async fn transmitting_driver<S: Fixture>(
     context: &deterministic::Context,
     committee: &Committee<S>,
     partition_prefix: &str,
     sender: RecordingSender,
-) -> Live<TestTypes<S>, RecordingSender> {
+) -> (
+    Live<TestTypes<S>, RecordingSender>,
+    mailbox::Receiver<resolver::Message<S, Sha256Digest>>,
+) {
     let profile = Profile::new::<S>(
         committee.config.clone(),
         Role::Validator(Participant::new(0)),
@@ -1420,7 +1422,7 @@ async fn transmitting_driver<S: Fixture>(
     };
     let (ingress, _) = mailbox::new(context.child("ingress"), capacity);
     let (verifier, _) = mailbox::new(context.child("verifier"), capacity);
-    let (resolver, _) = mailbox::new(context.child("resolver"), capacity);
+    let (resolver, resolver_rx) = mailbox::new(context.child("resolver"), capacity);
     let (queries, _) = mailbox::new_unreliable(context.child("queries"), capacity);
     let inbox_context = context.child("inbox");
     let (_, inbox) = Mailbox::new(&inbox_context, context, NonZeroUsize::new(4).unwrap());
@@ -1432,7 +1434,7 @@ async fn transmitting_driver<S: Fixture>(
         TaskLimits::derive(machine.machine().profile()),
     )
     .unwrap();
-    Live {
+    let driver = Live {
         context: context.child("driver"),
         tasks,
         epoch,
@@ -1477,6 +1479,120 @@ async fn transmitting_driver<S: Fixture>(
         correlation: Correlation::default(),
         hooks: TestHooks::default(),
         machine,
+    };
+    (driver, resolver_rx)
+}
+
+#[test]
+fn custody_finishing_before_cancel_dispatch_releases_the_producer() {
+    for queued in [true, false] {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            // Prepare one block and let its custody task finish without collecting the result.
+            let committee = Committee::<FnDsa>::builder(109, 6)
+                .limits(PathLimits::new(1, 1))
+                .build();
+            let (mut driver, mut resolver_rx) = transmitting_driver(
+                &context,
+                &committee,
+                "custody_race",
+                RecordingSender::default(),
+            )
+            .await;
+            for input in [Input::Start, Input::ProducerWake] {
+                driver.track_in_round(|core| core.enqueue(input)).unwrap();
+                settle(&mut driver).await;
+            }
+            let built = poll_fn(|cx| driver.app.poll_completed(cx)).await;
+            driver
+                .handle_runtime_event(RuntimeEvent::Application(built))
+                .unwrap();
+            settle(&mut driver).await;
+            assert_eq!(driver.tasks.local_custody_active(), 1);
+
+            // Verify a competing certificate and reach the data-availability turn.
+            let chain = ChainId::new(0);
+            let sibling = committee.transaction_header(chain, Sha256::hash(&[b"sibling"]));
+            let artifact = Artifact::DaCertificate(committee.da_certificate(sibling.clone()))
+                .identify::<Sha256>(&mut Vec::new());
+            let bytes = artifact.id.encode_size() + artifact.artifact.encode_size();
+            driver
+                .machine
+                .observe(vec![artifact.clone()], bytes)
+                .unwrap();
+            let CoreTurn::Input(observed) = driver.machine.next_action(|_| {}).unwrap() else {
+                panic!("the certificate must be the next input");
+            };
+            let verified = verify::<Sha256, _, _>(
+                &observed.transition.verify_job(),
+                &mut test_rng(),
+                &committee.verifier,
+                &Sequential,
+            );
+            driver
+                .track_in_round(|core| core.enqueue(Input::Verified(verified)))
+                .unwrap();
+            driver.drive_core_cycle().await.unwrap();
+            driver.drive_core_cycle().await.unwrap();
+            let produced = |driver: &Live<TestTypes, RecordingSender>| {
+                driver
+                    .machine
+                    .machine()
+                    .inspect()
+                    .producer()
+                    .unwrap()
+                    .produced()
+            };
+            assert!(produced(&driver) < sibling.height());
+
+            // A duplicate peer observation can win the next input turn while the
+            // custody result waits in the local lane. Otherwise collect the result
+            // in the yield after the certificate replaces the tip.
+            if queued {
+                driver
+                    .track_in_round(|core| core.observe(vec![artifact], bytes))
+                    .unwrap();
+            } else {
+                driver.drive_core_cycle().await.unwrap();
+            }
+            let completed = poll_fn(|cx| driver.app.poll_completed(cx)).await;
+            assert!(matches!(
+                completed.outcome,
+                Ok(AppOutcome::Custodied {
+                    verdict: Some(true),
+                    ..
+                })
+            ));
+            driver
+                .handle_runtime_event(RuntimeEvent::Application(completed))
+                .unwrap();
+            if queued {
+                driver.drive_core_cycle().await.unwrap();
+            }
+            assert_eq!(produced(&driver), sibling.height());
+            assert!(driver.machine.has_pending_inputs());
+            assert_eq!(driver.tasks.local_custody_active(), 0);
+
+            // Superseded custody frees the slot without signing the discarded header.
+            settle(&mut driver).await;
+            assert!(driver.tasks.local_build_active());
+            let next = poll_fn(|cx| driver.app.poll_completed(cx)).await;
+            let AppOutcome::Built { parent, .. } = next.outcome.unwrap() else {
+                panic!("the producer must resume after superseded custody");
+            };
+            assert_eq!(parent, sibling.block_ref::<Sha256>());
+            assert!(std::iter::from_fn(|| resolver_rx.try_recv().ok()).any(|command| matches!(
+                command, resolver::Message::RetainCertificate { certificate } if certificate.header() == &sibling
+            )));
+            assert!(
+                !driver
+                    .hooks
+                    .durable_effects()
+                    .values()
+                    .flatten()
+                    .flat_map(|attempt| attempt.effect.sign_requests().unwrap_or_default())
+                    .any(|request| matches!(request, SignRequest::TransactionBlock(_)))
+            );
+        });
     }
 }
 
@@ -1518,7 +1634,7 @@ fn every_da_vote_goes_to_its_producer_alone() {
         // publication in a new generation and frames it the same way.
         for (generation, partition) in [(1, "mixed_first"), (2, "mixed_restarted")] {
             let sender = RecordingSender::default();
-            let mut driver =
+            let (mut driver, _resolver_rx) =
                 transmitting_driver(&context, &committee, partition, sender.clone()).await;
             let job = DurableJob::new(
                 Issued::new(id, Generation::new(generation)),

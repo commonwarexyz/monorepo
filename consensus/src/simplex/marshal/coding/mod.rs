@@ -84,6 +84,7 @@ mod tests {
             Plan,
             marshal::{
                 Identifier,
+                blocks::{Ancestry, Blocks},
                 coding::{
                     Coding, Marshaled, MarshaledConfig, shards,
                     types::{
@@ -105,6 +106,7 @@ mod tests {
                         setup_network_links, setup_network_with_participants, take_proposed,
                     },
                     store::{Op, Recording},
+                    strategy::GatedStrategy,
                     verifying::{
                         GatedVerifyingApp, MockVerifyingApp, RecordingVerifyingApp, Verification,
                         WalkingVerifyingApp,
@@ -138,7 +140,7 @@ mod tests {
             DelayedSyncContext, PendingSyncs, drive_pending_syncs, next_pending_sync,
             release_next_pending_syncs,
         },
-        telemetry::metrics::has_metric_value,
+        telemetry::metrics::{has_metric_value, metric_samples},
         utils::reschedule,
     };
     use commonware_storage::archive::{Archive as _, Identifier as ArchiveID, immutable};
@@ -598,6 +600,20 @@ mod tests {
         (candidate_ctx, coded_candidate)
     }
 
+    fn alternate_encoding(block: &TestCodedBlock) -> TestCodedBlock {
+        let config = block.config();
+        let other: TestCodedBlock = encode_block(
+            block.inner().clone(),
+            CodingConfig {
+                minimum_shards: config.minimum_shards.checked_add(1).unwrap(),
+                extra_shards: NZU16!(config.extra_shards.get() - 1),
+            },
+        );
+        assert_eq!(block.digest(), other.digest());
+        assert_ne!(block.commitment(), other.commitment());
+        other
+    }
+
     /// Rebinds the shards of [`missing_candidate`] to a commitment that claims another digest.
     /// The shards verify against the commitment's coding root, but the decoded block fails
     /// validation.
@@ -644,6 +660,87 @@ mod tests {
             chain.push((round, coded));
         }
         chain
+    }
+
+    /// An earlier or later encoding at the same digest cannot hide a re-proposal.
+    #[rstest]
+    #[test_traced("WARN")]
+    fn test_coding_reproposal_survives_a_verified_alias(#[values(false, true)] alias_first: bool) {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            // A boundary block can be kept at two views of the same epoch.
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let (mut mailbox, resolver, _actor_handle) = start_coding_actor_with_recording(
+                context.child("validator"),
+                "reproposal-alias",
+                ConstantProvider::new(schemes[0].clone()),
+                RecordingCodingBuffer::default(),
+            )
+            .await;
+            let (original, exact) =
+                coding_chain(participants[0].clone(), BLOCKS_PER_EPOCH.get() - 1)
+                    .pop()
+                    .unwrap();
+            let other = alternate_encoding(&exact);
+            let round = Round::new(original.epoch(), original.view().next());
+
+            // The verified archive can also hold a pre-verdict encoding.
+            if alias_first {
+                assert!(mailbox.verified(original, other.clone()).await);
+            }
+            let earlier = CodingHarness::make_notarization(
+                Proposal::new(
+                    original,
+                    original.view().previous().unwrap(),
+                    exact.commitment(),
+                ),
+                &schemes,
+                QUORUM,
+            );
+            mailbox.report(Activity::Notarization(earlier.clone()));
+            assert!(mailbox.verified(round, exact.clone()).await);
+            let proof = CodingHarness::make_notarization(
+                Proposal::new(round, original.view(), exact.commitment()),
+                &schemes,
+                QUORUM,
+            );
+            mailbox.report(Activity::Notarization(proof.clone()));
+            assert!(mailbox.certified(round, exact.clone()).await);
+            if !alias_first {
+                assert!(mailbox.verified(original, other).await);
+            }
+
+            // Check both peer protocols without a buffer hit, then a direct local read.
+            for (key, expected) in [
+                (
+                    handler::Key::Notarized { round },
+                    (proof, exact.clone()).encode(),
+                ),
+                (handler::Key::Block(exact.commitment()), exact.encode()),
+                (
+                    handler::Key::Notarized { round: original },
+                    (earlier, exact.clone()).encode(),
+                ),
+            ] {
+                let (response, rx) = oneshot::channel();
+                assert!(
+                    resolver
+                        .sender
+                        .as_ref()
+                        .unwrap()
+                        .enqueue(handler::Message::Produce { key, response })
+                        .accepted()
+                );
+                assert_eq!(rx.await.expect("missing exact body"), expected);
+            }
+            let acquired = mailbox.acquire(exact.commitment());
+            let _ = mailbox.get_processed().await;
+            assert!(resolver.fetches().is_empty());
+            assert_eq!(acquired.await.unwrap().commitment(), exact.commitment());
+        });
     }
 
     /// An exact-commitment delivery decodes under the coding configuration its commitment names,
@@ -814,6 +911,10 @@ mod tests {
                 // A linked parent leads the walk to genesis, and the application reads the branch
                 // from there. A mismatched one ends the walk at the parent, so the read fails
                 // before it yields a block. Nothing is requested from peers in either case.
+                assert_eq!(
+                    *application.error.lock(),
+                    (!linked).then_some(crate::simplex::marshal::blocks::Error::InvalidParent)
+                );
                 let walked = if linked {
                     vec![genesis.digest(), parent.digest(), candidate.digest()]
                 } else {
@@ -842,6 +943,7 @@ mod tests {
         OtherBlock,
         OtherRoot,
         SameAfterProposal,
+        SameAfterAlias,
     }
 
     /// The notarization finds B while a local verification is waiting for a block.
@@ -851,10 +953,14 @@ mod tests {
     #[case::verifying_a(LocalCandidate::OtherBlock)]
     #[case::different_coding_root(LocalCandidate::OtherRoot)]
     #[case::stored_a_first(LocalCandidate::SameAfterProposal)]
+    #[case::stored_alias(LocalCandidate::SameAfterAlias)]
     #[test_traced("WARN")]
     fn test_notarization_during_coded_verification(#[case] local: LocalCandidate) {
         const PREFIX: &str = "notarized-during-verify";
-        let proposed_a = matches!(local, LocalCandidate::SameAfterProposal);
+        let proposed_a = matches!(
+            local,
+            LocalCandidate::SameAfterProposal | LocalCandidate::SameAfterAlias
+        );
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         let ((provider, proof, a, b, first), checkpoint) =
             runner.start_and_recover(move |mut context| async move {
@@ -871,10 +977,19 @@ mod tests {
                 let provider = ConstantProvider::new(schemes[0].clone());
                 let (ctx, b) = missing_candidate(participants[1].clone());
                 let round = ctx.round;
-                let a: TestCodedBlock = encode_block(
-                    make_coding_block(ctx.clone(), genesis_block().digest(), Height::new(1), 101),
-                    coding_config_for_participants(NUM_VALIDATORS as u16),
-                );
+                let a: TestCodedBlock = if matches!(local, LocalCandidate::SameAfterAlias) {
+                    alternate_encoding(&b)
+                } else {
+                    encode_block(
+                        make_coding_block(
+                            ctx.clone(),
+                            genesis_block().digest(),
+                            Height::new(1),
+                            101,
+                        ),
+                        coding_config_for_participants(NUM_VALIDATORS as u16),
+                    )
+                };
                 assert_ne!(a.commitment(), b.commitment());
                 let proof = CodingHarness::make_notarization(
                     Proposal::new(round, View::zero(), b.commitment()),
@@ -932,7 +1047,9 @@ mod tests {
                 );
                 let winner = b.commitment();
                 let candidate = match local {
-                    LocalCandidate::Same | LocalCandidate::SameAfterProposal => winner,
+                    LocalCandidate::Same
+                    | LocalCandidate::SameAfterProposal
+                    | LocalCandidate::SameAfterAlias => winner,
                     LocalCandidate::OtherBlock => a.commitment(),
                     LocalCandidate::OtherRoot => TestCommitment::from((
                         b.digest(),
@@ -943,7 +1060,9 @@ mod tests {
                 };
                 let verify_b = matches!(
                     local,
-                    LocalCandidate::Same | LocalCandidate::SameAfterProposal
+                    LocalCandidate::Same
+                        | LocalCandidate::SameAfterProposal
+                        | LocalCandidate::SameAfterAlias
                 );
                 assert_eq!(candidate == winner, verify_b);
                 let history = History::anchored([ctx.parent.1]);
@@ -1023,10 +1142,10 @@ mod tests {
                 first
             );
             assert_eq!(mailbox.get_block(&a.digest()).await.is_some(), proposed_a);
-            assert_eq!(
-                mailbox.get_block(&b.digest()).await.unwrap().commitment(),
-                b.commitment()
-            );
+            let acquired = mailbox.acquire(b.commitment());
+            let _ = mailbox.get_processed().await;
+            assert!(marshal.resolver.fetches().is_empty());
+            assert_eq!(acquired.await.unwrap().commitment(), b.commitment());
             let (response, rx) = oneshot::channel();
             assert!(
                 marshal
@@ -1038,6 +1157,141 @@ mod tests {
                     .accepted()
             );
             assert_eq!(rx.await.unwrap(), (proof, b).encode());
+        });
+    }
+
+    /// Missing history leaves a verification open even after the range has ended.
+    #[test]
+    fn walking_verifier_waits_on_unavailable_history() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut chain = coding_chain(default_leader(), 2).into_iter();
+            let (_, parent) = chain.next().unwrap();
+            let (_, child) = chain.next().unwrap();
+            let mut application = WalkingVerifyingApp::<CodingB, S>::default();
+            let blocks = Blocks::new(parent.height(), NZUsize!(1), |_| None, |_| async { None });
+            let ancestry = Ancestry {
+                parent: parent.inner_digested(),
+                blocks,
+            };
+
+            // The first read completes with Unavailable without yielding a body.
+            let verdict = crate::Application::verify(
+                &mut application,
+                (context, child.context()),
+                child.inner_digested(),
+                ancestry,
+            );
+            assert_eq!(verdict.now_or_never(), None);
+            assert_eq!(
+                *application.error.lock(),
+                Some(crate::simplex::marshal::blocks::Error::Unavailable)
+            );
+        });
+    }
+
+    /// The child write survives gate cancellation. Its missing parent has no other owner.
+    #[test_traced("WARN")]
+    fn test_coding_cancel_releases_parent_before_child_sync() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // Leave both the local candidate and its peer-fetched parent outstanding.
+            let Fixture {
+                schemes,
+                participants,
+                ..
+            } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let (marshal, mut held) = held_marshal::<TestCodingVariant>(context.child("marshal"));
+            let mut wrapper = child_proposer(context.child("wrapper"), marshal, schemes[0].clone());
+            let (_, child) = coding_chain(participants[1].clone(), 2).pop().unwrap();
+            let ctx = child.context();
+            let _vote = wrapper.verify(
+                ctx.clone(),
+                child.commitment(),
+                History::suffix([ctx.parent.1]),
+            );
+            let Some(core::Message::Acquire {
+                response: candidate,
+                fetch: false,
+                ..
+            }) = held.recv().await
+            else {
+                panic!("missing candidate subscription")
+            };
+            let Some(core::Message::Acquire {
+                response: parent,
+                fetch: true,
+                commitment,
+                ..
+            }) = held.recv().await
+            else {
+                panic!("missing parent acquisition")
+            };
+            assert_eq!(commitment, ctx.parent.1);
+
+            // Supply the child but keep its write outstanding through finalization.
+            assert!(candidate.send(Arc::new(child)).is_ok());
+            let Some(core::Message::Verified { ack, .. }) = held.recv().await else {
+                panic!("missing child write")
+            };
+            assert!(!parent.is_closed());
+            wrapper.gates().retain_after(ctx.round);
+            context.sleep(Duration::from_millis(10)).await;
+            assert!(
+                parent.is_closed(),
+                "the child write kept the parent request open"
+            );
+            assert!(!ack.is_closed());
+            assert!(ack.send(commonware_runtime::Handle::ready(Ok(()))).is_ok());
+        });
+    }
+
+    /// A canceled prepare or proposal releases its queued encoding job.
+    #[rstest]
+    #[test_traced("WARN")]
+    fn test_coding_cancel_during_seal(#[values(false, true)] prepare: bool) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // Hold the encoding after the application has supplied its block.
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let (marshal, mut held) = held_marshal::<TestCodingVariant>(context.child("marshal"));
+            let (sender, _) = mailbox::new(context.child("shards"), NZUsize!(1));
+            let strategy = GatedStrategy::new(context.child("strategy"));
+            let mut wrapper = Marshaled::new(
+                context.child("wrapper"),
+                MarshaledConfig {
+                    application: MockVerifyingApp::<CodingB, S>::new()
+                        .with_build(build_child)
+                        .with_handoff(Handoff::Stage(())),
+                    marshal,
+                    shards: shards::Mailbox::new(sender),
+                    verifier_provider: ConstantProvider::new(schemes[0].clone()),
+                    epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
+                    strategy: strategy.clone(),
+                },
+            );
+            let config = coding_config_for_participants(NUM_VALIDATORS as u16);
+            let genesis: Arc<TestCodedBlock> = Arc::new(encode_block(genesis_block(), config));
+            let round = Round::new(Epoch::zero(), View::new(1));
+            let ctx = CodingCtx {
+                round,
+                leader: default_leader(),
+                parent: (View::zero(), genesis.commitment()),
+            };
+            let mut gate = strategy.arm();
+            let history = History::anchored([genesis.commitment()]);
+            let request = if prepare {
+                wrapper.prepare(ctx, history).map(|_| ()).boxed()
+            } else {
+                wrapper.propose(ctx, history).map(|_| ()).boxed()
+            };
+            let Some(core::Message::Acquire { response, .. }) = held.recv().await else {
+                panic!("missing genesis request")
+            };
+            assert!(response.send(genesis).is_ok());
+            gate.started.await.unwrap();
+
+            // A canceled request must leave the queue before the worker starts encoding.
+            drop(request);
+            gate.release.closed().await;
         });
     }
 
@@ -1333,6 +1587,7 @@ mod tests {
             );
             assert!(marshal.get_block(Height::new(1)).await.is_none());
             assert!(marshal.get_finalization(Height::new(1)).await.is_none());
+            assert!(marshal.get_block(&delivered.digest()).await.is_none());
         });
     }
 
@@ -3543,6 +3798,73 @@ mod tests {
         })
     }
 
+    /// A re-proposal and its certification can receive the same transient delivery.
+    #[rstest]
+    #[test_traced("WARN")]
+    fn certification_keeps_the_delivered_boundary_block(#[values(false, true)] cancel: bool) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // Re-propose the last block of the epoch in the following view.
+            let Fixture {
+                schemes,
+                participants,
+                ..
+            } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let (marshal, mut held) = held_marshal::<TestCodingVariant>(context.child("marshal"));
+            let mut wrapper = child_proposer(context.child("wrapper"), marshal, schemes[0].clone());
+            let (original, block) =
+                coding_chain(participants[1].clone(), BLOCKS_PER_EPOCH.get() - 1)
+                    .pop()
+                    .unwrap();
+            let block = Arc::new(block);
+            let payload = block.commitment();
+            let round = Round::new(original.epoch(), original.view().next());
+            let ctx = CodingCtx {
+                round,
+                leader: participants[1].clone(),
+                parent: (original.view(), payload),
+            };
+            let history = History::suffix([payload]);
+            let verify = wrapper.verify(ctx, payload, history.clone());
+            let mut certify = wrapper.certify(round, payload, history);
+
+            // Both owners receive the block before either worker can consume it.
+            let requests = [held.recv().await, held.recv().await];
+            for request in requests {
+                let Some(core::Message::Acquire {
+                    commitment,
+                    fetch: true,
+                    response,
+                    ..
+                }) = request
+                else {
+                    panic!("expected an acquisition of the boundary block")
+                };
+                assert_eq!(commitment, payload);
+                assert!(response.send(block.clone()).is_ok());
+            }
+            if cancel {
+                drop(verify);
+            }
+
+            // The surviving owner must persist this copy without another acquisition.
+            let message = held.recv().await.unwrap();
+            let (stored_round, stored, ack) = match message {
+                core::Message::Certified {
+                    round, block, ack, ..
+                } if cancel => (round, block, ack),
+                core::Message::Verified {
+                    round, block, ack, ..
+                } if !cancel => (round, block, ack),
+                other => panic!("expected a write, received {}", other.name()),
+            };
+            assert_eq!(stored_round, round);
+            assert_eq!(stored.commitment(), payload);
+            assert_eq!(certify.try_recv(), Err(TryRecvError::Empty));
+            assert!(ack.send(commonware_runtime::Handle::ready(Ok(()))).is_ok());
+            assert!(certify.await.unwrap());
+        });
+    }
+
     #[test_traced("WARN")]
     fn test_reproposal_certify_recovers_after_verify_receiver_drop() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
@@ -5197,8 +5519,7 @@ mod tests {
         })
     }
 
-    /// A write that storage deduplicates against another commitment's body with the same digest
-    /// leaves the ready prefetched body in its slot.
+    /// A ready slot stays occupied until storage can serve the exact commitment.
     #[test_traced("WARN")]
     fn test_coding_prefetch_retains_ready_body_after_mismatched_storage() {
         const PARTITION: &str = "prefetch-ready-mismatched-storage";
@@ -5228,77 +5549,163 @@ mod tests {
             // A and B encode one block under two configurations, so they share a digest but not
             // a commitment.
             let (candidate_context, candidate_a) = missing_candidate(participants[0].clone());
-            let config_a = candidate_a.config();
-            let config_b = CodingConfig {
-                minimum_shards: config_a.minimum_shards.checked_add(1).unwrap(),
-                extra_shards: NZU16!(config_a.extra_shards.get() - 1),
-            };
-            let candidate_b: TestCodedBlock = encode_block(
-                make_coding_block(
-                    candidate_context.clone(),
-                    genesis_block().digest(),
-                    Height::new(1),
-                    100,
-                ),
-                config_b,
-            );
+            let candidate_b = alternate_encoding(&candidate_a);
             let commitment_a = candidate_a.commitment();
             let commitment_b = candidate_b.commitment();
             let digest = candidate_a.digest();
-            assert_eq!(digest, candidate_b.digest());
-            assert_ne!(commitment_a, commitment_b);
             let missing = coding_chain(participants[0].clone(), 2)[1].1.commitment();
             assert_ne!(missing, commitment_a);
 
             // Only the ready slot retains A after prefetch consumes the transient buffer entry.
             buffer.insert_transient(candidate_a.clone());
-            let _lease = mailbox.prefetch(Arc::from([commitment_a, missing]), 0..2);
+            let lease = mailbox.prefetch(Arc::from([commitment_a, missing]), 0..2);
             while buffer.contains(commitment_a) {
                 reschedule().await;
             }
             let _ = mailbox.get_processed().await;
             assert!(resolver.fetches().is_empty());
 
-            // B occupies the digest at this round. Persisting A deduplicates against B,
-            // so a successful durable handle does not establish exact availability of A.
+            // The stored encoding B cannot replace the ready body of A.
             assert!(mailbox.verified(candidate_context.round, candidate_b).await);
-            assert!(mailbox.verified(candidate_context.round, candidate_a).await);
             assert_eq!(
                 mailbox.get_block(&digest).await.unwrap().commitment(),
-                commitment_b,
-                "the deduplicated write must leave B in storage"
+                commitment_b
             );
             context.sleep(Duration::from_millis(10)).await;
-            assert!(
-                resolver.fetches().is_empty(),
-                "mismatched storage must not release A's only slot for queued demand"
-            );
+            assert!(resolver.fetches().is_empty());
 
-            // Acquiring A takes the ready body without a peer fetch.
-            let acquired = mailbox.acquire(commitment_a);
-            let _ = mailbox.get_processed().await;
+            // A's own receipt covers its exact encoding. A duplicate needs no third record.
             assert!(
-                !resolver
-                    .fetches()
-                    .iter()
-                    .any(|fetch| fetch.key == handler::Key::Block(commitment_a)),
-                "acquire must use Ready A without fetching it from peers"
+                mailbox
+                    .verified(candidate_context.round, candidate_a.clone())
+                    .await
             );
-            select! {
-                result = acquired => {
-                    assert_eq!(result.expect("acquire must resolve").commitment(), commitment_a);
-                },
-                _ = context.sleep(Duration::from_secs(1)) => {
-                    panic!("acquire must find Ready A promptly");
-                },
+            assert!(mailbox.verified(candidate_context.round, candidate_a).await);
+            assert!(has_metric_value(
+                &context.encode(),
+                "cache_verified_keys_tracked",
+                2
+            ));
+
+            // The durable copy releases A's slot for queued demand. Both encodings
+            // remain available locally after the prefetch lease ends.
+            context.sleep(Duration::from_millis(10)).await;
+            assert_eq!(resolver.fetches().len(), 1);
+            assert_eq!(resolver.fetches()[0].key, handler::Key::Block(missing));
+            drop(lease);
+            for commitment in [commitment_a, commitment_b] {
+                let acquired = mailbox.acquire(commitment);
+                let _ = mailbox.get_processed().await;
+                assert_eq!(resolver.fetches().len(), 1);
+                assert_eq!(acquired.await.unwrap().commitment(), commitment);
             }
         });
     }
 
-    /// A certified delivery whose cache write is dropped keeps the prefetched body in its slot,
-    /// because storage cannot serve it. A later acquire needs no second request.
+    /// A certified write may outlive the last lease on its prefetched body.
+    #[rstest]
     #[test_traced("WARN")]
-    fn test_coding_prefetch_retains_ready_body_after_dropped_certified_write() {
+    fn certified_write_releases_the_prefetch_slot_without_rereading(
+        #[values(false, true)] cancel: bool,
+    ) {
+        const PREFIX: &str = "certified-read-back";
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            // Certifying the child also certifies the parent's commitment.
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let (certs, blocks) = <Prunable as Stores<CodingHarness>>::open(&context, PREFIX).await;
+            let writes = PendingSyncs::default();
+            writes.unblock();
+            let cache = DelayedSyncContext {
+                inner: context.child("cache"),
+                pending: writes.clone(),
+            };
+            let mut config = test_config(PREFIX, ConstantProvider::new(schemes[0].clone()));
+            config.max_repair = NZUsize!(1);
+            let mut marshal = harness::start_actor::<CodingHarness, _, _, _>(
+                &cache,
+                certs,
+                blocks,
+                config,
+                Application::<CodingB>::default(),
+                None,
+            )
+            .await;
+            let [(parent_round, parent), (round, child), (_, next)] =
+                &coding_chain(participants[1].clone(), 3)[..]
+            else {
+                unreachable!()
+            };
+            assert!(marshal.mailbox.verified(*round, child.clone()).await);
+            marshal
+                .mailbox
+                .report(Activity::Certification(CodingHarness::make_notarization(
+                    Proposal::new(*round, parent_round.view(), child.commitment()),
+                    &schemes,
+                    QUORUM,
+                )));
+
+            // Stop the actor after it accepts the prefetched parent and starts its write.
+            let mut lease = Some(
+                marshal
+                    .mailbox
+                    .prefetch(Arc::from([parent.commitment(), next.commitment()]), 0..2),
+            );
+            while marshal.resolver.fetches().is_empty() {
+                reschedule().await;
+            }
+            let key = handler::Key::Block(parent.commitment());
+            assert_eq!(marshal.resolver.fetches()[0].key, key);
+            writes.arm();
+            let held = next_pending_sync(&writes);
+            assert_eq!(
+                harness::deliver(
+                    &marshal,
+                    key,
+                    handler::Annotation::Subscription,
+                    parent.encode()
+                )
+                .await,
+                Outcome::Resolved(Resolution::Complete)
+            );
+            held.blocked.await.unwrap();
+
+            // The completed write supplies the exact body without another storage read.
+            let reads = || {
+                let metrics = context.encode();
+                metric_samples(&metrics, "cache_certified_gets_total")
+                    .next()
+                    .expect("missing certified archive")
+                    .1
+                    .parse::<u64>()
+                    .unwrap()
+            };
+            let before = reads();
+            if cancel {
+                drop(lease.take());
+            }
+            held.release.send(Ok(())).unwrap();
+            let _ = marshal.mailbox.get_processed().await;
+            context.sleep(Duration::from_millis(10)).await;
+            assert_eq!(reads(), before, "a fresh write needs no second read");
+            let fetches = marshal.resolver.fetches();
+            assert_eq!(fetches.len(), if cancel { 1 } else { 2 });
+            if !cancel {
+                assert_eq!(fetches[1].key, handler::Key::Block(next.commitment()));
+            }
+        });
+    }
+
+    /// A skipped certified write leaves the prefetched body available for acquisition,
+    /// even when storage holds another encoding of the same block.
+    #[rstest]
+    #[test_traced("WARN")]
+    fn test_coding_prefetch_retains_ready_body_after_dropped_certified_write(
+        #[values(false, true)] stored_alias: bool,
+    ) {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
             let Fixture {
@@ -5347,17 +5754,30 @@ mod tests {
                 QUORUM,
             )));
 
-            // A lease on the parent fetches it speculatively, and a peer serves it.
+            // Start the fetch before storage has any encoding of the parent.
             let _lease = mailbox.prefetch(Arc::from([parent.commitment()]), 0..1);
             while resolver.fetches().is_empty() {
                 reschedule().await;
             }
             let fetch = resolver.fetches().remove(0);
             assert_eq!(fetch.key, handler::Key::Block(parent.commitment()));
+
+            // The verified archive uses the consensus round. A digest hit there
+            // cannot replace the commitment the peer delivers.
+            let alias = stored_alias.then(|| alternate_encoding(&parent));
+            if let Some(other) = &alias {
+                assert!(mailbox.verified(parent_round, other.clone()).await);
+            }
             assert!(resolver.deliver(fetch, parent.encode()).await);
 
-            // The certified write was dropped, so storage does not hold the parent.
-            assert!(mailbox.get_block(&parent.digest()).await.is_none());
+            // The skipped write leaves the stored encodings unchanged.
+            assert_eq!(
+                mailbox
+                    .get_block(&parent.digest())
+                    .await
+                    .map(|b| b.commitment()),
+                alias.map(|b| b.commitment())
+            );
             assert_eq!(opened_cache_epochs(&context, "validator_actor_cache"), [0]);
 
             // An acquire takes the body from its slot without another request.
@@ -5406,11 +5826,23 @@ mod tests {
             );
             CodingHarness::report_finalization(&mut mailbox, finalization).await;
             let _ = mailbox.get_processed().await;
-            let fetch = resolver
-                .fetches()
+            let fetches = resolver.fetches();
+            let key = handler::Key::Block(commitment);
+            assert!(
+                fetches.iter().any(|fetch| {
+                    fetch.key == key
+                        && fetch.subscriber == handler::Annotation::Round(candidate_ctx.round)
+                }),
+                "missing round subscription for the finalized commitment"
+            );
+
+            // Deliver the earlier subscription, which has no proof of its own.
+            let fetch = fetches
                 .into_iter()
-                .find(|fetch| fetch.key == handler::Key::Block(commitment))
-                .expect("commitment fetch must be requested");
+                .find(|fetch| {
+                    fetch.key == key && fetch.subscriber == handler::Annotation::Subscription
+                })
+                .expect("missing subscription request");
             assert!(resolver.deliver(fetch, candidate.encode()).await);
 
             let delivered = subscription.await.expect("subscription dropped");
@@ -5418,16 +5850,6 @@ mod tests {
             assert!(
                 delivered.shard(0).is_none(),
                 "finalized delivery should not recompute shards"
-            );
-            assert!(
-                resolver.fetches().iter().any(|fetch| matches!(
-                    (&fetch.key, &fetch.subscriber),
-                    (
-                        handler::Key::Block(requested),
-                        handler::Annotation::Subscription | handler::Annotation::Round(_),
-                    ) if *requested == commitment
-                )),
-                "finalization should fetch the block by commitment"
             );
             assert!(mailbox.get_block(Height::new(1)).await.is_some());
         });
@@ -6058,14 +6480,12 @@ mod tests {
 
     /// Regression test for https://github.com/commonwarexyz/monorepo/issues/5716.
     ///
-    /// A coding validator votes on its assigned shard, so with optimistic validation it verifies
-    /// a block whose parent has not been checked against a grandparent the validator does not
-    /// hold. The walk below the parent requests the grandparent by commitment. The request lives
-    /// as long as a verification gate waits on it. A finalization below a gate's round keeps the
-    /// gate and its wait, and a finalization at or above that round ends both. The request ends
-    /// with the last gate that waits on it.
+    /// The voter can supply a path to genesis before checking the heights of
+    /// optimistic ancestors. A misplaced genesis rules out a lower read. With
+    /// just the parent commitment, both gates wait on the withheld block.
+    #[rstest]
     #[test_traced("WARN")]
-    fn issue_5716_regression() {
+    fn issue_5716_regression(#[values(true, false)] anchored: bool) {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
             let Fixture {
@@ -6133,20 +6553,25 @@ mod tests {
                     strategy: Sequential,
                 },
             );
-            let _parent_shard_verdict = marshaled.verify(
-                parent.context(),
-                parent.commitment(),
-                History::suffix([parent.context().parent.1]),
-            );
-            let _shard_verdict = marshaled.verify(
-                candidate.context(),
-                candidate.commitment(),
-                History::suffix([candidate.context().parent.1]),
-            );
+            let gates = marshaled.gates().clone();
+            let (first, second) = if anchored {
+                (
+                    History::anchored([genesis, withheld.commitment()]),
+                    History::anchored([genesis, withheld.commitment(), parent.commitment()]),
+                )
+            } else {
+                (
+                    History::suffix([withheld.commitment()]),
+                    History::suffix([parent.commitment()]),
+                )
+            };
+            let _parent_shard_verdict =
+                marshaled.verify(parent.context(), parent.commitment(), first);
+            let _shard_verdict =
+                marshaled.verify(candidate.context(), candidate.commitment(), second);
 
-            // Verification of the parent requests the withheld block by commitment. The
-            // application reads the candidate's ancestry from genesis, and the walk below the
-            // parent joins that request. The read yields nothing while the walk waits.
+            // Verification of the parent needs the withheld block in both cases.
+            // Only the suffix also needs it for the candidate's ancestry.
             let active = |resolver: &RecordingResolver| {
                 let mut active: Vec<_> = resolver
                     .active_fetches()
@@ -6166,6 +6591,10 @@ mod tests {
             context.sleep(Duration::from_millis(100)).await;
             assert_eq!(active(&resolver), [withheld_request]);
             assert!(application.blocks.lock().is_empty());
+            assert_eq!(
+                *application.error.lock(),
+                anchored.then_some(crate::simplex::marshal::blocks::Error::InvalidHeight)
+            );
 
             // Reports a finalization through the wrapper. The wrapper discards the gates at or
             // below its round and forwards the finalization to marshal. Marshal then processes
@@ -6190,23 +6619,23 @@ mod tests {
                 let _ = mailbox.get_processed().await;
             };
 
-            // Another block of view 2 finalizes at height 1. The parent's gate is for that round,
-            // so the wrapper discards it and with it the parent's wait on the withheld block. The
-            // candidate's gate is for a later round, so the wrapper keeps it, and the request
-            // stays for the candidate's read alone.
+            // Finalizing view 2 retires its gate and preserves the gate at view 3.
             let (_, winner) = block(2, (0, genesis), 1, 150);
             finalize(&winner, parent_round, View::zero()).await;
-            assert_eq!(
-                active(&resolver),
-                [withheld_request],
-                "a gate above the finalized round must keep its request"
-            );
+            assert!(gates.take(parent_round, parent.commitment()).is_none());
+            let expected = if anchored {
+                Vec::new()
+            } else {
+                vec![withheld_request]
+            };
+            assert_eq!(active(&resolver), expected);
 
             // A block built on the winner finalizes in view 4. The candidate was proposed in
             // view 3, so it can never be finalized. The wrapper discards its gate, and the
             // request ends with the read that waited on it.
             let (finalized_round, finalized) = block(4, (2, winner.commitment()), 2, 400);
             finalize(&finalized, finalized_round, parent_round.view()).await;
+            assert!(gates.take(round, candidate.commitment()).is_none());
             assert_eq!(
                 active(&resolver),
                 [],
@@ -8495,8 +8924,11 @@ mod tests {
 
     /// An acquired block is stored under a held notarization only when that notarization names
     /// the block's own commitment. Two encodings of one block share its digest.
+    #[rstest::rstest]
     #[test_traced("WARN")]
-    fn test_coding_acquired_block_is_stored_only_under_its_notarization() {
+    fn test_coding_acquired_block_is_stored_only_under_its_notarization(
+        #[values(false, true)] stage_other: bool,
+    ) {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
             let Fixture {
@@ -8514,23 +8946,8 @@ mod tests {
 
             // The same block is encoded under two configurations.
             let (candidate_ctx, notarized) = missing_candidate(participants[0].clone());
-            let config = notarized.config();
-            let other_config = CodingConfig {
-                minimum_shards: config.minimum_shards.checked_add(1).unwrap(),
-                extra_shards: NZU16!(config.extra_shards.get() - 1),
-            };
-            let other: TestCodedBlock = encode_block(
-                make_coding_block(
-                    candidate_ctx.clone(),
-                    genesis_block().digest(),
-                    Height::new(1),
-                    100,
-                ),
-                other_config,
-            );
+            let other = alternate_encoding(&notarized);
             let digest = notarized.digest();
-            assert_eq!(digest, other.digest());
-            assert_ne!(notarized.commitment(), other.commitment());
 
             // Marshal holds a notarization for one encoding and acquires the other.
             let notarization = CodingHarness::make_notarization(
@@ -8538,7 +8955,7 @@ mod tests {
                 &schemes,
                 QUORUM,
             );
-            mailbox.report(Activity::Notarization(notarization));
+            mailbox.report(Activity::Notarization(notarization.clone()));
             resolver.respond_to_next_fetch(other.encode());
             let acquired = mailbox.acquire(other.commitment()).await;
             assert_eq!(acquired.unwrap().commitment(), other.commitment());
@@ -8548,15 +8965,38 @@ mod tests {
                 "a block must not be stored under a notarization for another commitment"
             );
 
-            // The notarized encoding is stored once it arrives.
+            // A verification receipt for the other encoding cannot cover this notarization.
+            if stage_other {
+                assert!(mailbox.verified(candidate_ctx.round, other).await);
+            }
             resolver.respond_to_next_fetch(notarized.encode());
             let acquired = mailbox.acquire(notarized.commitment()).await;
             assert_eq!(acquired.unwrap().commitment(), notarized.commitment());
             assert!(resolver.wait_for_delivery_response().await);
-            assert_eq!(
-                mailbox.get_block(&digest).await.unwrap().commitment(),
-                notarized.commitment()
+            if !stage_other {
+                assert_eq!(
+                    mailbox.get_block(&digest).await.unwrap().commitment(),
+                    notarized.commitment()
+                );
+            }
+
+            // A legacy peer must receive the exact body named by the proof.
+            let _ = mailbox.get_processed().await;
+            let (response, rx) = oneshot::channel();
+            assert!(
+                resolver
+                    .sender
+                    .as_ref()
+                    .unwrap()
+                    .enqueue(handler::Message::Produce {
+                        key: handler::Key::Notarized {
+                            round: candidate_ctx.round
+                        },
+                        response,
+                    })
+                    .accepted()
             );
+            assert_eq!(rx.await.unwrap(), (notarization, notarized).encode());
         });
     }
 
@@ -8581,22 +9021,7 @@ mod tests {
 
             // The same block is encoded under two configurations.
             let (candidate_ctx, finalized) = missing_candidate(participants[0].clone());
-            let config = finalized.config();
-            let other_config = CodingConfig {
-                minimum_shards: config.minimum_shards.checked_add(1).unwrap(),
-                extra_shards: NZU16!(config.extra_shards.get() - 1),
-            };
-            let other: TestCodedBlock = encode_block(
-                make_coding_block(
-                    candidate_ctx.clone(),
-                    genesis_block().digest(),
-                    Height::new(1),
-                    100,
-                ),
-                other_config,
-            );
-            assert_eq!(finalized.digest(), other.digest());
-            assert_ne!(finalized.commitment(), other.commitment());
+            let other = alternate_encoding(&finalized);
 
             // Marshal holds a finalization for one encoding and acquires the other.
             let finalization = CodingHarness::make_finalization(
@@ -8628,7 +9053,14 @@ mod tests {
             );
             assert!(mailbox.get_finalization(Height::new(1)).await.is_none());
 
-            // The finalized encoding is archived once it arrives.
+            // The proof precedes its body. Finality puts the body only in
+            // the finalized archive when it arrives.
+            let proof = CodingHarness::make_notarization(
+                Proposal::new(candidate_ctx.round, View::zero(), finalized.commitment()),
+                &schemes,
+                QUORUM,
+            );
+            CodingHarness::report_notarization(&mut mailbox, proof.clone()).await;
             let fetch = resolver
                 .fetches()
                 .into_iter()
@@ -8643,6 +9075,35 @@ mod tests {
                     .commitment(),
                 finalized.commitment()
             );
+
+            // A later candidate with the same digest cannot replace the finalized encoding.
+            assert!(mailbox.verified(candidate_ctx.round, other).await);
+            assert_eq!(
+                mailbox
+                    .get_block(Identifier::Latest)
+                    .await
+                    .unwrap()
+                    .commitment(),
+                finalized.commitment()
+            );
+
+            // A peer requesting the proof must get the finalized encoding,
+            // even though the verified archive holds only its competitor.
+            let (response, rx) = oneshot::channel();
+            assert!(
+                resolver
+                    .sender
+                    .as_ref()
+                    .unwrap()
+                    .enqueue(handler::Message::Produce {
+                        key: handler::Key::Notarized {
+                            round: candidate_ctx.round
+                        },
+                        response,
+                    })
+                    .accepted()
+            );
+            assert_eq!(rx.await.unwrap(), (proof, finalized).encode());
         });
     }
 
