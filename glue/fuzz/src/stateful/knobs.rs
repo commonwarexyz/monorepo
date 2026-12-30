@@ -581,8 +581,9 @@ impl EngineKnobs {
     /// round and a fetch round to theirs under the defaults, rounded up, 150
     /// when skips are disabled, at least 100 and at most [`MAX_SCALE_PCT`].
     /// The Twins round budget at a term length of one, the rollback term
-    /// tail, the state-sync allowance for resolver timeouts and the
-    /// epoch-transition allowance, which counts the timeout retry, are not
+    /// tail, the state-sync allowance for resolver timeouts, the committee
+    /// target's allowance per Byzantine-led term and the epoch-transition
+    /// allowance, the last two of which count the timeout retry, are not
     /// among these ratios, and can grow faster than the factor under some
     /// liveness-safe knobs.
     fn scale_pct(&self) -> u32 {
@@ -890,10 +891,16 @@ impl HeteroPlan {
         }
     }
 
-    /// The shift of node `index`, added to every choice index of the plan, or
-    /// `None` when the node keeps the run's settings.
+    /// `shift_among` of node `index` of a four-node run.
+    #[cfg(test)]
     const fn shift(&self, index: usize) -> Option<usize> {
-        let nodes = NUM_IDENTITIES as usize;
+        self.shift_among(index, NUM_IDENTITIES as usize)
+    }
+
+    /// The shift of node `index` of a run with `nodes` correct nodes, indexed
+    /// `0..nodes`, added to every choice index of the plan, or `None` when the
+    /// node keeps the run's settings.
+    const fn shift_among(&self, index: usize, nodes: usize) -> Option<usize> {
         if self.is_homogeneous() || index >= nodes {
             return None;
         }
@@ -942,7 +949,19 @@ impl HeteroPlan {
     /// - the forwarding policy and the handoff decision, among their three
     ///   values.
     fn node(&self, index: usize, term_length: TermLength, base: NodeSettings) -> NodeSettings {
-        let Some(shift) = self.shift(index) else {
+        self.node_among(index, NUM_IDENTITIES as usize, term_length, base)
+    }
+
+    /// [`Self::node`] of node `index` of a run with `nodes` correct nodes,
+    /// indexed `0..nodes`.
+    fn node_among(
+        &self,
+        index: usize,
+        nodes: usize,
+        term_length: TermLength,
+        base: NodeSettings,
+    ) -> NodeSettings {
+        let Some(shift) = self.shift_among(index, nodes) else {
             return base;
         };
         let axes = self.axes_at(term_length);
@@ -1282,11 +1301,36 @@ impl ClusterSettings {
     /// vary the forwarding policy in place of the lookahead, and neither
     /// enters the scale.
     pub(super) fn window_scale(&self) -> WindowScale {
-        let pct = (0..NUM_IDENTITIES as usize)
+        self.committee_window_scale(NUM_IDENTITIES as usize)
+    }
+
+    /// The settings of the `correct` correct nodes of a run of pipeline
+    /// configuration `base` and `term_length`, by their position among the
+    /// correct nodes: [`Self::nodes`] for `correct` nodes in place of four.
+    /// The per-node plan picks its nodes among those `correct` positions.
+    pub(super) fn committee_nodes(
+        &self,
+        correct: usize,
+        base: PipelineConfig,
+        term_length: TermLength,
+    ) -> Vec<NodeSettings> {
+        (0..correct)
             .map(|index| {
                 self.hetero
-                    .node(
+                    .node_among(index, correct, term_length, self.cluster_node(base))
+            })
+            .collect()
+    }
+
+    /// [`Self::window_scale`] of a run of `correct` correct nodes
+    /// ([`Self::committee_nodes`]).
+    pub(super) fn committee_window_scale(&self, correct: usize) -> WindowScale {
+        let pct = (0..correct)
+            .map(|index| {
+                self.hetero
+                    .node_among(
                         index,
+                        correct,
                         TermLength::new(commonware_utils::NZU32!(1)),
                         NodeSettings {
                             knobs: self.knobs,
@@ -1315,11 +1359,18 @@ impl fmt::Display for ClusterSettings {
 /// with one space between nodes: the value of every knob of the registry,
 /// default or not, then the node's lookahead and handoff decision.
 pub(super) fn resolved_summary(nodes: &[NodeSettings]) -> String {
+    resolved_summary_from(nodes, 0)
+}
+
+/// [`resolved_summary`] of `nodes`, the nodes of identities `first` onward:
+/// the first is named `node{first}`.
+pub(super) fn resolved_summary_from(nodes: &[NodeSettings], first: usize) -> String {
     let mut summary = String::with_capacity(nodes.len() * 320);
-    for (index, node) in nodes.iter().enumerate() {
-        if index > 0 {
+    for (position, node) in nodes.iter().enumerate() {
+        if position > 0 {
             summary.push(' ');
         }
+        let index = first + position;
         let _ = write!(summary, "node{index}[");
         for knob in GlueKnob::ALL {
             let _ = write!(summary, "{knob}={},", knob.value(node.knobs.pick(knob)));
