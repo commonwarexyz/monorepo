@@ -18,7 +18,7 @@ use super::{
     FramedRingCompoundDisrupter, FramedSlowedDisrupter, HeightOffset, MarshalDisrupterInput,
     MarshalTwinsInput, NotarizationBlockSplitScenarioInput, RingDisrupterInput, RingTwinsInput,
     app::ApplicationChoice,
-    compound,
+    compound, crash,
     framing::{
         FramedInput, MarshalClogExt, MarshalCompoundExt, MarshalConfigExt, MarshalConfigTuple,
         MarshalCrashExt, MarshalFramed, MarshalPlanExt, MarshalSlottedFramed, MarshalSlowExt,
@@ -461,7 +461,19 @@ fn inspect_crash<const FORGES: bool>(data: &[u8]) -> Result<SeedSummary, String>
     );
     let input = crashed.inner.clone();
     let axes = reach_axes(|| crashed.run(|input| record_run::<FORGES>(&input)));
-    Ok(SeedSummary { axes, ..summary }.with(disrupter_values(&input, forged(data))))
+    Ok(SeedSummary { axes, ..summary }
+        .with(disrupter_values(&input, forged(data)))
+        .with([start_axis(&input.raw_bytes)]))
+}
+
+/// The axis of the start of a crash victim's marshal over the input bytes
+/// `raw_bytes` ([`crash::start_mode`]).
+fn start_axis(raw_bytes: &[u8]) -> &'static str {
+    match crash::start_mode(raw_bytes).0 {
+        crash::CrashStartMode::Genesis => "crash_start_genesis",
+        crash::CrashStartMode::Floor => "crash_start_floor",
+        crash::CrashStartMode::Anchor => "crash_start_anchor",
+    }
 }
 
 /// The labels of a compound seed, as the reach audit decoder of the compound
@@ -1015,7 +1027,14 @@ const CLOG_AXES: &[&str] = &joined::<29, 1, 30>(DISRUPTER_LIST, [fault::CLOG_ACT
 
 const SLOW_AXES: &[&str] = &joined::<29, 1, 30>(DISRUPTER_LIST, [fault::SLOW_ACTIVE]);
 
-const CRASH_AXES: &[&str] = &joined::<29, 1, 30>(DISRUPTER_LIST, [fault::CRASH_ACTIVE]);
+const CRASH_AXES: &[&str] = &joined::<30, 3, 33>(
+    joined::<29, 1, 30>(DISRUPTER_LIST, [fault::CRASH_ACTIVE]),
+    [
+        "crash_start_genesis",
+        "crash_start_floor",
+        "crash_start_anchor",
+    ],
+);
 
 /// The fault labels of the compound decode labels of the reach audit.
 const COMPOUND_FAULTS: [&str; 7] = [
@@ -1421,7 +1440,7 @@ pub const TARGETS: [SeedTarget; 47] = [
             run(data, |input: FramedCrashedDisrupter| {
                 input
                     .into_inner()
-                    .run(fuzz_marshal_coding_disrupter::<SimplexCertificateMock>);
+                    .run_with_starts(fuzz_marshal_coding_disrupter::<SimplexCertificateMock>);
             });
         },
     ),
@@ -1678,7 +1697,7 @@ pub const TARGETS: [SeedTarget; 47] = [
             run(data, |input: FramedCrashedDisrupter| {
                 input
                     .into_inner()
-                    .run(fuzz_marshal_standard_disrupter::<SimplexCertificateMock>);
+                    .run_with_starts(fuzz_marshal_standard_disrupter::<SimplexCertificateMock>);
             });
         },
     ),
@@ -1974,9 +1993,9 @@ pub const TARGETS: [SeedTarget; 47] = [
         inspect_crash::<false>,
         |data| {
             run(data, |input: FramedCrashedDisrupter| {
-                input
-                    .into_inner()
-                    .run(fuzz_marshal_standard_inline_disrupter::<SimplexCertificateMock>);
+                input.into_inner().run_with_starts(
+                    fuzz_marshal_standard_inline_disrupter::<SimplexCertificateMock>,
+                );
             });
         },
     ),

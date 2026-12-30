@@ -696,7 +696,8 @@ pub(crate) struct Restart {
     /// The index in the log of the first delivery of the new incarnation.
     pub(crate) at: usize,
     /// The height the recovered marshal dispatches first: one above its
-    /// processed height, or 0 when it had processed nothing.
+    /// processed height, or the first height of its start when it had
+    /// processed nothing ([`StartAt::recovered`]).
     pub(crate) from: Height,
 }
 
@@ -712,10 +713,17 @@ pub(crate) struct Restart {
 /// since an acknowledgement only signals the actor, which syncs it later; for a
 /// retry ([`Self::with_ceiling`]) it is the processed height the earlier
 /// incarnation's actor recorded, which it records before it syncs it.
+/// `first` is the first height of the marshal's start ([`StartAt::first`]): a
+/// marshal dispatches nothing below it, and dispatches it first when nothing
+/// above it is durable or acknowledged. `anchor` is the height of the anchor
+/// of a marshal started at an anchor whose durable processed height
+/// `min_durable` is judged ([`Self::anchored`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RecoveryBracket {
     min_durable: Option<Height>,
     max_acked: Option<Height>,
+    first: Height,
+    anchor: Option<Height>,
 }
 
 /// The highest height an application acknowledged, given the blocks it was
@@ -752,6 +760,8 @@ impl RecoveryBracket {
         Self {
             min_durable: processed.max(backpressure_floor(delivered, max_pending_acks)),
             max_acked: max_acked(delivered, pending),
+            first: Height::zero(),
+            anchor: None,
         }
     }
 
@@ -767,30 +777,238 @@ impl RecoveryBracket {
         Self {
             min_durable: processed.max(backpressure_floor(delivered, max_pending_acks)),
             max_acked: ceiling,
+            first: Height::zero(),
+            anchor: None,
         }
+    }
+
+    /// This bracket for a marshal whose start's first height is `first`
+    /// ([`StartAt::first`]).
+    pub(crate) const fn starting_at(self, first: Height) -> Self {
+        Self { first, ..self }
+    }
+
+    /// This bracket for a marshal started at an anchor at height `anchor`
+    /// (`None` for none): an anchor start records its anchor as processed and
+    /// syncs it before its actor serves a call, so the durable processed
+    /// height is at least the anchor.
+    pub(crate) const fn anchored(self, anchor: Option<Height>) -> Self {
+        Self { anchor, ..self }
+    }
+
+    /// The first height of the marshal's start.
+    pub(crate) const fn first(&self) -> Height {
+        self.first
     }
 
     /// Invariant: recovery_bracket
     ///
-    /// The first height node `idx` dispatches after its crash, `from`, is at least
-    /// one above `min_durable` (0 when nothing was durable) and at most one above
-    /// `max_acked` (0 when nothing was acknowledged).
+    /// The first height node `idx` dispatches after its crash, `from`, is at
+    /// least the first height of its start, at least one above `min_durable`
+    /// (that first height when nothing was durable) and at most one above
+    /// `max_acked` (that first height when nothing above it was acknowledged).
+    /// With an anchor ([`Self::anchored`]), `min_durable` is at least the
+    /// anchor: a missing or lower durable height fails, and the first height
+    /// of the start does not stand in for it.
     pub(crate) fn check(&self, idx: usize, from: Height, stack: &str) {
-        let lowest = self.min_durable.map_or(Height::zero(), Height::next);
+        if let Some(anchor) = self.anchor {
+            assert!(
+                self.min_durable >= Some(anchor),
+                "Invariant violation: recovery_bracket: node{idx} durable processed height {:?} \
+                 is below its anchor at height {}; stack={stack}",
+                self.min_durable.map(Height::get),
+                anchor.get(),
+            );
+        }
+        assert!(
+            from >= self.first,
+            "Invariant violation: recovery_bracket: node{idx} recovered height {} is below the \
+             first height {} of its start; stack={stack}",
+            from.get(),
+            self.first.get(),
+        );
+        let lowest = self.min_durable.map_or(self.first, Height::next);
         assert!(
             from >= lowest,
-            "Invariant violation: node{idx} recovered height {} is below its durable processed \
-             height {:?}; stack={stack}",
+            "Invariant violation: recovery_bracket: node{idx} recovered height {} is below its \
+             durable processed height {:?}; stack={stack}",
             from.get(),
             self.min_durable.map(Height::get),
         );
-        let highest = self.max_acked.map_or(Height::zero(), Height::next);
+        let highest = self
+            .max_acked
+            .map_or(self.first, Height::next)
+            .max(self.first);
         assert!(
             from <= highest,
-            "Invariant violation: node{idx} recovered height {} is above its highest \
-             acknowledged delivery {:?}; stack={stack}",
+            "Invariant violation: recovery_bracket: node{idx} recovered height {} is above its \
+             highest acknowledged delivery {:?}; stack={stack}",
             from.get(),
             self.max_acked.map(Height::get),
+        );
+    }
+}
+
+/// The parent and the embedded consensus parent of a block.
+pub(crate) type Parents = (Sha256Digest, Sha256Digest);
+
+/// The parent and the embedded consensus parent of the block `app` was handed
+/// at `height`, if any.
+pub(crate) fn parents_at<B, D, K>(app: &Application<B>, height: Height) -> Option<Parents>
+where
+    B: CertifiableBlock<Digest = Sha256Digest, Context = SimplexContext<D, K>>,
+    D: ConsensusParentDigest,
+    K: Array,
+{
+    app.blocks()
+        .get(&height)
+        .map(|block| (block.parent(), block.context().parent.1.block_digest()))
+}
+
+/// Where a node's marshal starts: from genesis, or from the block at a height
+/// above it that a `Start::Floor` finalization or a `Start::Anchor` block
+/// names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartAt {
+    /// `Start::Genesis`.
+    Genesis,
+    /// `Start::Floor` from the finalization of the block `digest` at `height`.
+    Floor {
+        height: Height,
+        digest: Sha256Digest,
+    },
+    /// `Start::Anchor` from the block `digest` at `height`.
+    Anchor {
+        height: Height,
+        digest: Sha256Digest,
+    },
+}
+
+impl StartAt {
+    /// The first height the marshal dispatches when nothing above its start is
+    /// durable: 0, where a genesis start dispatches the genesis block; the
+    /// floor height, whose block a floor start stores and dispatches; or the
+    /// height above the anchor, which an anchor start records as processed.
+    pub(crate) fn first(&self) -> Height {
+        match self {
+            Self::Genesis => Height::zero(),
+            Self::Floor { height, .. } => *height,
+            Self::Anchor { height, .. } => height.next(),
+        }
+    }
+
+    /// The height an incarnation dispatches first, given `dispatch_from`, one
+    /// above the processed height its marshal read back, or 0 when it read
+    /// none: a floor start that read none installs its floor and dispatches
+    /// the floor height first.
+    pub(crate) fn recovered(&self, dispatch_from: Height) -> Height {
+        match self {
+            Self::Floor { height, .. } if dispatch_from.is_zero() => *height,
+            _ => dispatch_from,
+        }
+    }
+
+    /// The height of the start: 0 for genesis, else the floor's or the
+    /// anchor's height. A crash's lead-in counts the heights delivered above
+    /// it.
+    pub(crate) const fn height(&self) -> Height {
+        match self {
+            Self::Genesis => Height::zero(),
+            Self::Floor { height, .. } | Self::Anchor { height, .. } => *height,
+        }
+    }
+
+    /// The height of the anchor of an anchor start.
+    pub(crate) const fn anchor(&self) -> Option<Height> {
+        match self {
+            Self::Anchor { height, .. } => Some(*height),
+            Self::Genesis | Self::Floor { .. } => None,
+        }
+    }
+
+    /// Invariant: start_delivery
+    ///
+    /// Node `idx`, whose marshal started at `self`, was handed `delivered` (in
+    /// order), and `first` holds the parents of the block it was handed at the
+    /// first height of its start ([`parents_at`]). A floor start delivers
+    /// nothing below its floor height, delivers that height first, and
+    /// delivers there the block its finalization finalizes. An anchor start
+    /// delivers nothing at or below its anchor, delivers the height above it
+    /// first, and the block there names the anchor as its parent and as its
+    /// embedded consensus parent. A genesis start is judged by
+    /// [`check_local_blocks`] alone.
+    pub(crate) fn check_delivery(
+        &self,
+        idx: usize,
+        delivered: &[(Height, Sha256Digest)],
+        first: Option<Parents>,
+        stack: &str,
+    ) {
+        let (Self::Floor { digest, .. } | Self::Anchor { digest, .. }) = self else {
+            return;
+        };
+        let lowest = self.first();
+        for (height, delivered) in delivered {
+            assert!(
+                *height >= lowest,
+                "Invariant violation: start_delivery: node{idx} delivered height {} below the \
+                 first height {} of its {self:?}; stack={stack}",
+                height.get(),
+                lowest.get(),
+            );
+            if let Self::Floor { height: floor, .. } = self {
+                assert!(
+                    height != floor || delivered == digest,
+                    "Invariant violation: start_delivery: node{idx} delivered {delivered:?} at \
+                     its floor height {}, where its floor finalization finalizes {digest:?}; \
+                     stack={stack}",
+                    floor.get(),
+                );
+            }
+        }
+        let Some((height, _)) = delivered.first() else {
+            return;
+        };
+        assert!(
+            *height == lowest,
+            "Invariant violation: start_delivery: node{idx} first delivered height {}, not the \
+             first height {} of its {self:?}; stack={stack}",
+            height.get(),
+            lowest.get(),
+        );
+        if let Self::Anchor { .. } = self {
+            let Some((parent, consensus_parent)) = first else {
+                panic!(
+                    "Invariant violation: start_delivery: node{idx} delivered height {} with no \
+                     block handed there; stack={stack}",
+                    lowest.get(),
+                );
+            };
+            assert!(
+                parent == *digest && consensus_parent == *digest,
+                "Invariant violation: start_delivery: node{idx} delivered at height {} a block \
+                 with parent {parent:?} and embedded consensus parent {consensus_parent:?} above \
+                 its anchor {digest:?}; stack={stack}",
+                lowest.get(),
+            );
+        }
+    }
+
+    /// Invariant: start_anchor_retained
+    ///
+    /// Node `idx`, whose marshal started at `self` and restarted, returned the
+    /// block whose digest is `restored` at the height of its anchor: an anchor
+    /// start stores and syncs its anchor before the actor runs, so a restarted
+    /// marshal still holds it.
+    pub(crate) fn check_retained(&self, idx: usize, restored: Option<Sha256Digest>, stack: &str) {
+        let Self::Anchor { height, digest } = self else {
+            return;
+        };
+        assert!(
+            restored == Some(*digest),
+            "Invariant violation: start_anchor_retained: node{idx} returned {restored:?} at its \
+             anchor height {} after its crash, where its anchor is {digest:?}; stack={stack}",
+            height.get(),
         );
     }
 }
@@ -814,13 +1032,30 @@ pub(crate) fn check_all_blocks<B, D, K>(
     D: ConsensusParentDigest,
     K: Array,
 {
+    check_all_blocks_from(honest_apps, genesis, &|_| floor, restarts, rejects, stack);
+}
+
+/// [`check_all_blocks`] where `floor` gives the height each honest node
+/// started from, by index.
+pub(crate) fn check_all_blocks_from<B, D, K>(
+    honest_apps: &[(usize, Application<B>)],
+    genesis: Sha256Digest,
+    floor: &dyn Fn(usize) -> Height,
+    restarts: &[(usize, Vec<Restart>)],
+    rejects: &dyn Fn(&SimplexContext<D, K>) -> bool,
+    stack: Option<&str>,
+) where
+    B: CertifiableBlock<Digest = Sha256Digest, Context = SimplexContext<D, K>>,
+    D: ConsensusParentDigest,
+    K: Array,
+{
     let stack = stack.unwrap_or("unspecified");
     for (idx, app) in honest_apps {
         let own = restarts
             .iter()
             .find(|(node, _)| node == idx)
             .map_or(&[][..], |(_, restarts)| restarts.as_slice());
-        check_local_blocks(*idx, app, genesis, floor, own, rejects, stack);
+        check_local_blocks(*idx, app, genesis, floor(*idx), own, rejects, stack);
     }
     agreement(honest_apps, stack);
 }
@@ -3132,5 +3367,194 @@ mod tests {
     fn recovery_bracket_rejects_processing_without_an_acknowledgement() {
         let bracket = RecoveryBracket::new(None, &delivered_through(0), 1, NZUsize!(1));
         bracket.check(0, Height::new(1), "test");
+    }
+
+    /// Heights `first..=last`, delivered in order.
+    fn delivered_from(first: u64, last: u64) -> Vec<(Height, Sha256Digest)> {
+        (first..=last)
+            .map(|height| (Height::new(height), digest(height as u8)))
+            .collect()
+    }
+
+    /// A marshal started at height 2 that crashed before any durable progress
+    /// recovers height 2 and nothing else; one that acknowledged 2 and 3
+    /// recovers 3 or 4, as a genesis start does above its durable height.
+    #[test]
+    fn recovery_bracket_starts_at_the_first_height_of_its_start() {
+        let first = Height::new(2);
+        let none: [(Height, Sha256Digest); 0] = [];
+        let bracket = RecoveryBracket::new(None, &none, 0, NZUsize!(4)).starting_at(first);
+        assert_eq!(bracket.first(), first);
+        bracket.check(0, first, "test");
+        let bracket =
+            RecoveryBracket::new(Some(Height::new(2)), &delivered_from(2, 3), 0, NZUsize!(4))
+                .starting_at(first);
+        for from in 3..=4 {
+            bracket.check(0, Height::new(from), "test");
+        }
+        assert_eq!(
+            RecoveryBracket::new(None, &none, 0, NZUsize!(4)).first(),
+            Height::zero()
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "node0 recovered height 0 is below the first height 3 of its start")]
+    fn recovery_bracket_rejects_a_restart_below_its_start() {
+        let none: [(Height, Sha256Digest); 0] = [];
+        RecoveryBracket::new(Some(Height::new(2)), &none, 0, NZUsize!(4))
+            .starting_at(Height::new(3))
+            .check(0, Height::zero(), "test");
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "node0 recovered height 3 is above its highest acknowledged delivery"
+    )]
+    fn recovery_bracket_rejects_a_floor_restart_past_an_unacknowledged_floor() {
+        RecoveryBracket::new(None, &delivered_from(2, 2), 1, NZUsize!(4))
+            .starting_at(Height::new(2))
+            .check(0, Height::new(3), "test");
+    }
+
+    /// The block a floor or anchor start of these tests names.
+    const START_DIGEST: Sha256Digest = Sha256Digest([0xaa; 32]);
+    const FLOOR: StartAt = StartAt::Floor {
+        height: Height::new(2),
+        digest: START_DIGEST,
+    };
+    const ANCHOR: StartAt = StartAt::Anchor {
+        height: Height::new(2),
+        digest: START_DIGEST,
+    };
+
+    /// The first height of each start, and the height a restart recovers: a
+    /// floor start that read back no processed height dispatches its floor,
+    /// every other start the height it read back.
+    #[test]
+    fn a_start_recovers_its_first_height_or_the_processed_one() {
+        assert_eq!(StartAt::Genesis.first(), Height::zero());
+        assert_eq!(FLOOR.first(), Height::new(2));
+        assert_eq!(ANCHOR.first(), Height::new(3));
+        assert_eq!(FLOOR.recovered(Height::zero()), Height::new(2));
+        assert_eq!(FLOOR.recovered(Height::new(4)), Height::new(4));
+        for start in [StartAt::Genesis, ANCHOR] {
+            for from in [0, 3, 4] {
+                assert_eq!(start.recovered(Height::new(from)), Height::new(from));
+            }
+        }
+        assert_eq!(ANCHOR.anchor(), Some(Height::new(2)));
+        assert_eq!(FLOOR.anchor(), None);
+        assert_eq!(StartAt::Genesis.height(), Height::zero());
+        assert_eq!(FLOOR.height(), Height::new(2));
+        assert_eq!(ANCHOR.height(), Height::new(2));
+    }
+
+    /// The deliveries of a floor start from its finalized block up, of an
+    /// anchor start from the block above its anchor up, and of a genesis start
+    /// from genesis, pass; so do no deliveries at all.
+    #[test]
+    fn start_delivery_accepts_each_start_from_its_first_height() {
+        let mut floor = delivered_from(2, 4);
+        floor[0].1 = START_DIGEST;
+        FLOOR.check_delivery(0, &floor, None, "test");
+        let anchor = Some((START_DIGEST, START_DIGEST));
+        ANCHOR.check_delivery(0, &delivered_from(3, 5), anchor, "test");
+        StartAt::Genesis.check_delivery(0, &delivered_through(3), None, "test");
+        for start in [FLOOR, ANCHOR] {
+            start.check_delivery(0, &[], None, "test");
+        }
+        ANCHOR.check_retained(0, Some(START_DIGEST), "test");
+        FLOOR.check_retained(0, None, "test");
+    }
+
+    #[test]
+    #[should_panic(expected = "Invariant violation: start_delivery: node0 delivered height 0")]
+    fn start_delivery_rejects_genesis_under_a_floor() {
+        FLOOR.check_delivery(0, &delivered_through(2), None, "test");
+    }
+
+    #[test]
+    #[should_panic(expected = "Invariant violation: start_delivery: node0 delivered")]
+    fn start_delivery_rejects_another_block_at_the_floor() {
+        FLOOR.check_delivery(0, &delivered_from(2, 3), None, "test");
+    }
+
+    #[test]
+    #[should_panic(expected = "Invariant violation: start_delivery: node0 delivered height 2")]
+    fn start_delivery_rejects_the_anchor_delivered() {
+        ANCHOR.check_delivery(0, &delivered_from(2, 3), None, "test");
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "Invariant violation: start_delivery: node0 first delivered height 4"
+    )]
+    fn start_delivery_rejects_a_first_delivery_past_the_start() {
+        ANCHOR.check_delivery(0, &delivered_from(4, 5), None, "test");
+    }
+
+    #[test]
+    #[should_panic(expected = "Invariant violation: start_delivery: node0 delivered at height 3")]
+    fn start_delivery_rejects_a_block_above_another_anchor() {
+        let parents = Some((START_DIGEST, Sha256Digest([9; 32])));
+        ANCHOR.check_delivery(0, &delivered_from(3, 4), parents, "test");
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "Invariant violation: start_delivery: node0 delivered height 3 with \
+                               no block handed there"
+    )]
+    fn start_delivery_rejects_an_anchor_delivery_without_its_block() {
+        ANCHOR.check_delivery(0, &delivered_from(3, 4), None, "test");
+    }
+
+    /// The bracket of an anchor start at height 2 that delivered and
+    /// acknowledged height 3, whose durable processed height is
+    /// `min_durable`, judging the anchor's durability when `anchored`.
+    fn anchor_bracket(min_durable: Option<u64>, anchored: bool) -> RecoveryBracket {
+        let delivered = [(Height::new(3), ())];
+        RecoveryBracket::new(min_durable.map(Height::new), &delivered, 0, NZUsize!(4))
+            .starting_at(ANCHOR.first())
+            .anchored(anchored.then(|| ANCHOR.height()))
+    }
+
+    /// An anchored bracket passes a recovery above a durable anchor; a
+    /// bracket that does not judge the anchor, as for a marshal that stopped
+    /// before the cut, passes a recovery at the first height of its start
+    /// with nothing durable.
+    #[test]
+    fn an_anchored_bracket_accepts_a_durable_anchor() {
+        for durable in [2, 3] {
+            anchor_bracket(Some(durable), true).check(0, Height::new(durable + 1), "test");
+        }
+        anchor_bracket(None, false).check(0, Height::new(3), "test");
+    }
+
+    /// An anchored bracket with no durable processed height fails, even for a
+    /// recovery at the first height of its start.
+    #[test]
+    #[should_panic(
+        expected = "Invariant violation: recovery_bracket: node0 durable processed \
+                               height None is below its anchor at height 2"
+    )]
+    fn an_anchored_bracket_rejects_a_missing_durable_height() {
+        anchor_bracket(None, true).check(0, Height::new(3), "test");
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "Invariant violation: recovery_bracket: node0 durable processed \
+                               height Some(1) is below its anchor at height 2"
+    )]
+    fn an_anchored_bracket_rejects_a_durable_height_below_the_anchor() {
+        anchor_bracket(Some(1), true).check(0, Height::new(3), "test");
+    }
+
+    #[test]
+    #[should_panic(expected = "Invariant violation: start_anchor_retained: node0")]
+    fn start_anchor_retained_rejects_a_lost_anchor() {
+        ANCHOR.check_retained(0, None, "test");
     }
 }

@@ -265,6 +265,19 @@ const VRF_EXECUTE: &[&str] = &[
     audit::ELECTOR_DYNAMIC,
 ];
 
+/// [`DISRUPTER_EXECUTE`] and the floor and anchor starts of a crash victim's
+/// marshal, which the crash runners record once that marshal was built.
+const CRASH_EXECUTE: &[&str] = &[
+    oracle::SAFETY_MEASURED,
+    oracle::LIVENESS_CHECKED,
+    PREPARE_WAIT,
+    PREPARE_STAGE,
+    PREPARE_VOTE,
+    POST_GST_MEASURED,
+    modes::CRASH_START_FLOOR,
+    modes::E2E_START_ANCHOR,
+];
+
 /// [`DISRUPTER_EXECUTE`] and the label the inline compound entry records once
 /// its runner returned.
 const INLINE_COMPOUND_EXECUTE: &[&str] = &[
@@ -443,13 +456,14 @@ fn decode_ring_compound(data: &[u8], variant: Variant) {
     }
 }
 
-/// Records the decode-time labels of a crash input under its crash, on the
-/// runner of `variant`.
+/// Records the decode-time labels of a crash input under its crash and its
+/// drawn start, armed as the crash targets arm them (`run_with_starts`), on
+/// the runner of `variant`.
 fn decode_crash(data: &[u8], variant: Variant) {
     if let Some(framed) = decode_input::<FramedCrashedDisrupter>(data) {
         framed
             .into_inner()
-            .run(|input| record_entry(input, variant));
+            .run_with_starts(|input| record_entry(input, variant));
     }
 }
 
@@ -685,14 +699,14 @@ pub const TARGETS: [Target; 22] = [
             "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_crash",
             CRASH_PREFIX,
             &STANDARD_CRASH_DECODE,
-            DISRUPTER_EXECUTE,
+            CRASH_EXECUTE,
         ),
         decode: |data| decode_crash(data, Variant::Deferred),
         execute: |data| {
             if let Some(framed) = decode_input::<FramedCrashedDisrupter>(data) {
                 framed
                     .into_inner()
-                    .run(fuzz_marshal_standard_disrupter::<SimplexCertificateMock>);
+                    .run_with_starts(fuzz_marshal_standard_disrupter::<SimplexCertificateMock>);
             }
         },
     },
@@ -701,14 +715,14 @@ pub const TARGETS: [Target; 22] = [
             "exp_marshal_e2e_standard_inline_cert_mock_disrupter_crash",
             CRASH_PREFIX,
             &STANDARD_CRASH_DECODE,
-            DISRUPTER_EXECUTE,
+            CRASH_EXECUTE,
         ),
         decode: |data| decode_crash(data, Variant::Inline),
         execute: |data| {
             if let Some(framed) = decode_input::<FramedCrashedDisrupter>(data) {
-                framed
-                    .into_inner()
-                    .run(fuzz_marshal_standard_inline_disrupter::<SimplexCertificateMock>);
+                framed.into_inner().run_with_starts(
+                    fuzz_marshal_standard_inline_disrupter::<SimplexCertificateMock>,
+                );
             }
         },
     },
@@ -717,14 +731,14 @@ pub const TARGETS: [Target; 22] = [
             "exp_marshal_e2e_coding_cert_mock_disrupter_crash",
             CRASH_PREFIX,
             &CODING_CRASH_DECODE,
-            DISRUPTER_EXECUTE,
+            CRASH_EXECUTE,
         ),
         decode: |data| decode_crash(data, Variant::Coding),
         execute: |data| {
             if let Some(framed) = decode_input::<FramedCrashedDisrupter>(data) {
                 framed
                     .into_inner()
-                    .run(fuzz_marshal_coding_disrupter::<SimplexCertificateMock>);
+                    .run_with_starts(fuzz_marshal_coding_disrupter::<SimplexCertificateMock>);
             }
         },
     },

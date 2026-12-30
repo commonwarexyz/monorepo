@@ -583,6 +583,7 @@ pub(crate) async fn setup_validator<P: Simplex>(
         None,
         Duration::ZERO,
         log,
+        None,
     )
     .await
 }
@@ -642,7 +643,8 @@ pub(crate) fn spawn_acknowledger<Bk: Block>(
 /// delivery; without one the node gets a new sink. With a zero `ack_delay` the sink
 /// acknowledges each delivery at once; otherwise it is a slow application that
 /// acknowledges one pending delivery per `ack_delay`. The marshal's finalized
-/// stores record their writes into `log`.
+/// stores record their writes into `log`. Its stores are under `prefix`, else
+/// under the validator's own Marshal prefix.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn setup_validator_tapped<P: Simplex>(
     context: deterministic::Context,
@@ -657,6 +659,7 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
     application: Option<Application<B<P>>>,
     ack_delay: Duration,
     log: &FinalizedLog,
+    prefix: Option<String>,
 ) -> Validator<P> {
     let application = application.unwrap_or_else(Application::<B<P>>::manual_ack);
     spawn_acknowledger(&context, &application, ack_delay);
@@ -669,7 +672,8 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
         max_repair: sizes::max_repair(NZUsize!(10)),
         max_pending_acks,
         block_codec_config: (),
-        partition_prefix: super::super::storage_io::marshal_prefix(&validator),
+        partition_prefix: prefix
+            .unwrap_or_else(|| super::super::storage_io::marshal_prefix(&validator)),
         prunable_items_per_section: sizes::items_per_section(NZU64!(10)),
         replay_buffer: NZUsize!(1024),
         key_write_buffer: NZUsize!(1024),

@@ -45,6 +45,12 @@ pub(crate) const INLINE_COMPOUND: &str = "marshal_inline_compound";
 /// A rollback run of the inline standard marshal that finished, recorded
 /// after its runner returned.
 pub(crate) const INLINE_ROLLBACK: &str = "marshal_inline_rollback";
+/// A crash run whose victim started its marshal from `Start::Floor`, recorded
+/// once that marshal was built ([`crash::start_mode`]).
+pub(crate) const CRASH_START_FLOOR: &str = "marshal_crash_start_floor";
+/// A crash run whose victim started its marshal from `Start::Anchor`, recorded
+/// once that marshal was built ([`crash::start_mode`]).
+pub(crate) const E2E_START_ANCHOR: &str = "marshal_e2e_start_anchor";
 
 /// The marshal of a disrupter run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
