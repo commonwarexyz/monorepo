@@ -565,6 +565,7 @@ jobs:
           -p commonware-cryptography-keccak \
           -p commonware-cryptography-ml-dsa \
           -p commonware-cryptography-ml-kem \
+          -p commonware-cryptography-quasi \
           -p commonware-cryptography-sha2 \
           -p commonware-cryptography-slh-dsa \
           -p commonware-cryptography-wots-c \
@@ -1044,6 +1045,8 @@ jobs:
       run: cargo rustc --target wasm32-unknown-unknown --release --manifest-path cryptography/ml-dsa/Cargo.toml --crate-type cdylib && du -h "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/commonware_cryptography_ml_dsa.wasm"
     - name: Build cryptography-ml-kem
       run: cargo rustc --target wasm32-unknown-unknown --release --manifest-path cryptography/ml-kem/Cargo.toml --crate-type cdylib && du -h "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/commonware_cryptography_ml_kem.wasm"
+    - name: Build cryptography-quasi
+      run: cargo rustc --target wasm32-unknown-unknown --release --manifest-path cryptography/quasi/Cargo.toml --crate-type cdylib && du -h "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/commonware_cryptography_quasi.wasm"
     - name: Build cryptography-sha2
       run: cargo rustc --target wasm32-unknown-unknown --release --manifest-path cryptography/sha2/Cargo.toml --crate-type cdylib && du -h "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/commonware_cryptography_sha2.wasm"
     - name: Build cryptography-slh-dsa
