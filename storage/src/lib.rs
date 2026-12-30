@@ -133,6 +133,7 @@ commonware_macros::stability_scope!(BETA {
     extern crate alloc;
 
     pub mod bmt;
+    mod hash_batch;
     pub mod merkle;
     pub use merkle::{mmb, mmr};
     pub mod translator;
