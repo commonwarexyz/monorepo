@@ -65,7 +65,7 @@ impl<S: Simd> Operation<S> for Permute<'_> {
         S: Neon,
     {
         // Reuse the 136-byte absorb kernel for padding and squeezing at every rate.
-        super::permutation::arm_blocks::<S, SHAKE256>(simd, self.0, &[]);
+        super::permutation::arm_blocks::<S, SHAKE256>(simd, self.0, &[], None);
     }
 }
 
@@ -289,7 +289,7 @@ impl<S: Simd, const RATE: usize> Operation<S> for AbsorbBlocks<'_, RATE> {
     where
         S: Neon,
     {
-        super::permutation::arm_blocks(simd, self.state, self.blocks);
+        super::permutation::arm_blocks(simd, self.state, self.blocks, None);
     }
 }
 
@@ -386,6 +386,36 @@ impl<S: Simd> Operation<S> for Sha3<'_, 32> {
     fn portable(self, simd: S) {
         self.hash::<S, 136>(simd);
     }
+
+    #[inline(always)]
+    fn neon(self, simd: S)
+    where
+        S: Neon,
+    {
+        // Only a complete slice can supply every block in one pass.
+        let [input] = self.parts else {
+            return self.portable(simd);
+        };
+        let (blocks, tail) = input.as_chunks::<SHAKE256>();
+        if blocks.is_empty() {
+            return self.portable(simd);
+        }
+
+        // The suffix can share the last byte with the final padding bit.
+        let mut last = [0; SHAKE256];
+        last[..tail.len()].copy_from_slice(tail);
+        last[tail.len()] = SHA3_SUFFIX;
+        last[SHAKE256 - 1] |= 0x80;
+
+        // Keep the lanes rotated until the padded block has been absorbed.
+        let mut state = Shake::<SHAKE256>::new();
+        super::permutation::arm_blocks(simd, &mut state.state, blocks, Some(&last));
+
+        // Clear the padded block in one pass and keep the stores observable.
+        last.fill(0);
+        zeroize::optimization_barrier(&last);
+        copy_bytes(&state.state, 0, self.output);
+    }
 }
 
 impl<S: Simd> Operation<S> for Sha3<'_, 64> {
@@ -431,6 +461,18 @@ mod tests {
             let parts: &[&[u8]] = &[left, &[], right];
             let expected: [u8; 32] = sha3::Sha3_256::digest(bytes).into();
             assert_eq!(sha3_256(parts), expected);
+
+            // Compare a contiguous message and its multipart form on the same backend.
+            for message in [&[bytes][..], parts] {
+                let mut digest = [0; 32];
+                EmulatedNeon.execute(Sha3 {
+                    parts: message,
+                    output: &mut digest,
+                });
+                assert_eq!(digest, expected);
+            }
+
+            // SHA3-512 absorbs the same parts at a different rate.
             let expected = sha3::Sha3_512::digest(bytes);
             let mut digest = [0; 64];
             dispatch(Sha3 {

@@ -102,10 +102,18 @@ impl TryCryptoRng for Noise {}
 
 /// Computes SHA3-256 over one byte slice.
 pub fn hash(input: &[u8]) -> [u8; 32] {
-    let mut state = Shake::<RATE>::new();
-    state.update(input);
+    // A rotated state can absorb the padding before returning to word order.
     let mut out = [0; 32];
-    state.digest(SHA3_SUFFIX, &mut out, |a| dispatch(Permute(a)));
+    if crate::permutation::ROTATED_LANES && input.len() >= RATE {
+        dispatch(crate::Sha3 {
+            parts: &[input],
+            output: &mut out,
+        });
+    } else {
+        let mut state = Shake::<RATE>::new();
+        state.update(input);
+        state.digest(SHA3_SUFFIX, &mut out, |a| dispatch(Permute(a)));
+    }
     out
 }
 
@@ -338,14 +346,11 @@ impl<M: AsRef<[u8]>> Many<'_, M> {
         mut permute: impl FnMut(&mut [S::U64; WORDS], &mut [u64; WORDS]),
     ) {
         for (inputs, out) in self.inputs.chunks(width).zip(self.out.chunks_mut(width)) {
-            // The single-message SHA3 path uses the FIPS 202 suffix.
-            if let [input] = inputs
-                && self.suffix == SHA3_SUFFIX
-            {
+            if let [input] = inputs {
                 let mut state = Shake::<RATE>::new();
                 state.absorb(simd, input.as_ref());
                 state.digest(
-                    SHA3_SUFFIX,
+                    self.suffix,
                     &mut out[0],
                     #[inline(always)]
                     |a| simd.execute(Permute(a)),
