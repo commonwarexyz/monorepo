@@ -7,9 +7,9 @@ use crate::{
     types::Epoch,
 };
 use bytes::BufMut;
-use commonware_codec::{Buf, EncodeSize, Error, Read, Write};
+use commonware_codec::{Buf, Encode, EncodeSize, Error, Read, Write};
 use commonware_cryptography::{
-    Digest, PublicKey, Signer,
+    Digest, Hasher, PublicKey, Signer,
     certificate::{UnboundedCodec, Verifier, individual},
 };
 use commonware_cryptography_wots_c::{
@@ -32,9 +32,38 @@ pub struct FallbackProof<P: PublicKey, F: PublicKey> {
 }
 
 impl<P: PublicKey, F: PublicKey> FallbackProof<P, F> {
-    fn max_encode_size(participants: u32) -> usize {
+    pub(crate) const fn new(
+        roster: BiMap<P, F>,
+        certificate: individual::Certificate<F::Signature>,
+    ) -> Self {
+        Self {
+            roster,
+            certificate,
+        }
+    }
+
+    pub(crate) const fn certificate(&self) -> &individual::Certificate<F::Signature> {
+        &self.certificate
+    }
+
+    pub(crate) fn max_encode_size(participants: u32) -> usize {
         Map::<P, F>::max_encode_size(participants as usize, F::SIZE)
             + individual::Certificate::<F::Signature>::max_encode_size(participants)
+    }
+
+    pub(crate) fn verify_with<H: Hasher, D: Digest>(
+        &self,
+        expected_participants: usize,
+        roster_domain: &[u8],
+        roster_digest: &H::Digest,
+        fallback_ns: &Namespace,
+        subject: Subject<'_, D>,
+    ) -> bool {
+        self.roster.len() == expected_participants
+            && H::hash(&[roster_domain, &self.roster.encode()]) == *roster_digest
+            && self
+                .certificate
+                .verify::<Part, _>(&self.roster, fallback_ns, subject)
     }
 }
 
@@ -144,11 +173,13 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> LightVerifier<P, V,
         subject: Subject<'_, D>,
         proof: &FallbackProof<P, F>,
     ) -> bool {
-        proof.roster.len() == self.certificate_codec_config()
-            && roster_commitment::<V::Hasher>(&proof.roster) == self.roster_digest
-            && proof
-                .certificate
-                .verify::<Part, _>(&proof.roster, &self.fallback_ns, subject)
+        proof.verify_with::<V::Hasher, _>(
+            self.certificate_codec_config(),
+            super::ROSTER_DOMAIN,
+            &self.roster_digest,
+            &self.fallback_ns,
+            subject,
+        )
     }
 
     /// Opens a trusted checkpoint produced by [Prover::checkpoint].

@@ -57,7 +57,7 @@ mod tests {
             },
             scheme::{
                 Scheme, bls12381_multisig, bls12381_threshold, ed25519, faest, fn_dsa, ml_dsa,
-                secp256r1, slh_dsa, wots_c,
+                quasi, secp256r1, slh_dsa, wots_c,
             },
             types::{Finalization, Notarization, Proposal, Subject},
         },
@@ -69,18 +69,19 @@ mod tests {
         Committable, Sha256 as Sha256Hasher,
         bls12381::primitives::variant::{MinPk, MinSig},
         certificate::{Scoped, mocks::Fixture},
-        ed25519::PublicKey,
+        ed25519::{PrivateKey, PublicKey},
         sha256::Digest as Sha256,
     };
     use commonware_cryptography_faest::FaestEm128f;
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
+    use commonware_cryptography_quasi::{QuasiBlake3Q16, sugar::SugarBlake3S2W1024Compact};
     use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
     use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16};
     use commonware_math::algebra::Random as _;
     use commonware_parallel::Sequential;
     use commonware_resolver::p2p::{MAX_RESPONSE_OVERHEAD, REQUEST_OVERHEAD};
-    use commonware_utils::{Widen, non_empty, ordered::Quorum, test_rng};
+    use commonware_utils::{NZU32, Widen, non_empty, ordered::Quorum, test_rng};
     use std::sync::Arc;
 
     /// Signing namespace for the certificates these tests assemble.
@@ -396,6 +397,105 @@ mod tests {
             assert_eq!(buffer, expected);
             assert_eq!(widest.1, n);
         }
+    }
+
+    /// Checks that epoch-bound WOTS+C fallback and QUASI (pure and hybrid) certificates fit
+    /// within their declared max certificate and backfill response sizes.
+    #[test]
+    fn epoch_bound_tiered_certificate_overhead() {
+        let mut rng = test_rng();
+        let epoch = Epoch::new(7);
+        let horizon = quasi::ViewHorizon::new(NZU32!(4));
+
+        fn check_fixed_epoch<S: Scheme<Sha256>>(fixture: Fixture<S>, epoch: Epoch) {
+            let schemes = fixture.schemes;
+            let participants = u32::try_from(schemes.len()).unwrap();
+            let max_cert = S::max_certificate_size(participants);
+            let scoped = Scoped::verifier(Arc::new(fixture.verifier));
+            let backfill = max_backfill_size::<StandardVariant, S>(participants, 0);
+            let block = StandardVariant::max_backfill_block_size(0);
+
+            for view in [1u64, 5, 20] {
+                let proposal = Proposal::new(
+                    Round::new(epoch, View::new(view)),
+                    View::new(view - 1),
+                    Sha256::random(test_rng()),
+                );
+                let attestations = schemes.iter().map(|scheme| {
+                    scheme
+                        .sign_after::<Sha256>(
+                            Subject::Notarize {
+                                proposal: &proposal,
+                            },
+                            0,
+                        )
+                        .unwrap()
+                });
+                let cert = schemes[0]
+                    .assemble(non_empty![@attestations], &Sequential)
+                    .unwrap();
+                let encoded = cert.encode();
+                assert!(encoded.len() <= max_cert);
+                assert!(
+                    S::Certificate::decode_cfg(encoded, &scoped.certificate_codec_config()).is_ok()
+                );
+                let notarization = Notarization::<S, Sha256> {
+                    proposal,
+                    certificate: cert,
+                };
+                assert!(notarization.encode().len() + block + MAX_RESPONSE_OVERHEAD <= backfill);
+            }
+        }
+
+        type WotsS = quasi::WotsSuite<
+            WotsCBlake3W16,
+            TreeLayout<4, 0>,
+            QuasiBlake3Q16,
+            TreeLayout<8, 0>,
+            WotsCBlake3W16,
+            TreeLayout<2, 1>,
+        >;
+        type SugarS = quasi::SugarSuite<
+            SugarBlake3S2W1024Compact,
+            TreeLayout<4, 0>,
+            QuasiBlake3Q16,
+            TreeLayout<8, 0>,
+            WotsCBlake3W16,
+            TreeLayout<2, 1>,
+        >;
+        check_fixed_epoch(
+            wots_c::fallback::fixture::<WotsCBlake3W16, TreeLayout<2, 2>, PrivateKey, _>(
+                &mut rng,
+                NAMESPACE,
+                epoch,
+                wots_c::fallback::Policy::Counter,
+                4,
+            ),
+            epoch,
+        );
+        check_fixed_epoch(
+            quasi::fixture::<WotsS, PrivateKey, _>(&mut rng, NAMESPACE, epoch, horizon, 4),
+            epoch,
+        );
+        check_fixed_epoch(
+            quasi::fixture::<SugarS, PrivateKey, _>(&mut rng, NAMESPACE, epoch, horizon, 5),
+            epoch,
+        );
+        check_fixed_epoch(
+            quasi::fixture_with_registrations::<WotsS, PrivateKey, _>(
+                &mut rng,
+                NAMESPACE,
+                epoch,
+                horizon,
+                &[
+                    (true, true, true),
+                    (true, true, false),
+                    (false, false, true),
+                    (false, false, false),
+                ],
+            ),
+            epoch,
+        );
     }
 
     #[test]

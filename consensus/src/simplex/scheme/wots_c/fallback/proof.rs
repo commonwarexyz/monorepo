@@ -126,7 +126,7 @@ impl<W: Read<Cfg = usize>, F: Read<Cfg = usize>> Read for Certificate<W, F> {
 
 // The same membership check applies to full and light proofs. A duplicate
 // across bitmaps must fail even if the remaining signers still form a quorum.
-pub(super) fn quorum(
+pub(crate) fn quorum(
     participants: NonZeroU32,
     wots: Option<&Signers>,
     fallback: Option<&Signers>,

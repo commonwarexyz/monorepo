@@ -402,6 +402,38 @@ hash = "a9fce1350322f848f62aaa67572eb6d510d88ebfa272b6b13371084aae1c3e51"
 n_cases = 65536
 hash = "16b2dec188a1bd12146d62909bffdbb560f5a54e81de57aec8ec4aef2e8a5e88"
 
+["commonware_consensus::simplex::scheme::quasi::tests::conformance::CodecConformance<<SugarSchemeasVerifier>::Certificate>"]
+n_cases = 65536
+hash = "198c4ec0e7a2d7636913003836c898ddf263e982f4bfd1c4bbf724bb777e6d9f"
+
+["commonware_consensus::simplex::scheme::quasi::tests::conformance::CodecConformance<<WotsSchemeasVerifier>::Certificate>"]
+n_cases = 65536
+hash = "c3cf9356ef3f46d507e9d1bb631d7cbdbfdc2a89cfb1f891cea09c7db131579b"
+
+["commonware_consensus::simplex::scheme::quasi::tests::conformance::CodecConformance<Checkpoint<Hash>>"]
+n_cases = 65536
+hash = "f4dc100aec733c61a9c0c12ef8d893c57b04682ac2d5e0c3a5b1d1af7ef901cc"
+
+["commonware_consensus::simplex::scheme::quasi::tests::conformance::CodecConformance<Proof<SugarVote,QuasiVote,CounterVote,ed25519::\nSignature>>"]
+n_cases = 65536
+hash = "7f5b861f357b8789680e77f7e997df0704d854733079f5fac22c0c2ae1064f5a"
+
+["commonware_consensus::simplex::scheme::quasi::tests::conformance::CodecConformance<Proof<WotsVote,QuasiVote,CounterVote,ed25519::\nSignature>>"]
+n_cases = 65536
+hash = "8333dda06e5ed4392b66e96f1bb8276c50f9c41b8a12fcb644b2cfc7b188a77c"
+
+["commonware_consensus::simplex::scheme::quasi::tests::conformance::CodecConformance<SugarLightCert>"]
+n_cases = 65536
+hash = "4d030aafedef9241bd9f3523b7bb17418c547da73a020b8bdac63f61a95add5c"
+
+["commonware_consensus::simplex::scheme::quasi::tests::conformance::CodecConformance<ViewHorizon>"]
+n_cases = 65536
+hash = "505d2870142542a0a694544ace6649dabb39189fbbf064e7efaa3b9b4196479a"
+
+["commonware_consensus::simplex::scheme::quasi::tests::conformance::CodecConformance<WotsLightCert>"]
+n_cases = 65536
+hash = "e58548aaee6c421309ae1693d448d532bfb0a2696171e0e15021be13c8d20734"
+
 ["commonware_consensus::simplex::scheme::wots_c::fallback::tests::conformance::CodecConformance<Artifact<TestScheme,Hash>>"]
 n_cases = 64
 hash = "1b722b33d685894e2082caad285b96b5459fc0e641f09d34247088d3b3f56374"

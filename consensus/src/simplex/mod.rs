@@ -1054,7 +1054,7 @@ mod tests {
                     standard as bls12381_threshold_std,
                     vrf::{self as bls12381_threshold_vrf, Seedable},
                 },
-                ed25519, faest, fn_dsa, ml_dsa, secp256r1, slh_dsa, wots_c,
+                ed25519, faest, fn_dsa, ml_dsa, quasi, secp256r1, slh_dsa, wots_c,
             },
             types::{
                 Certificate, Finalization as TFinalization, Finalize as TFinalize,
@@ -1075,8 +1075,9 @@ mod tests {
     use commonware_cryptography_faest::FaestEm128f;
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
+    use commonware_cryptography_quasi::{QuasiBlake3Q16, sugar::SugarBlake3S2W1024Compact};
     use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
-    use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W512};
+    use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16, WotsCBlake3W512};
     use commonware_macros::{select, test_group, test_traced};
     use commonware_p2p::{
         Manager as _, Recipients, Sender as _, TrackedPeers, max_message_size,
@@ -1759,6 +1760,99 @@ mod tests {
             wots_c::fixture::<WotsCBlake3W512, TreeLayout<4, 8>, _>,
             RoundRobin::default(),
             |_| Sequential,
+        );
+    }
+
+    type WotsQuasi = quasi::WotsSuite<
+        WotsCBlake3W16,
+        TreeLayout<32, 0>,
+        QuasiBlake3Q16,
+        TreeLayout<64, 0>,
+        WotsCBlake3W16,
+        TreeLayout<2, 1>,
+    >;
+    type SugarQuasi = quasi::SugarSuite<
+        SugarBlake3S2W1024Compact,
+        TreeLayout<32, 0>,
+        QuasiBlake3Q16,
+        TreeLayout<64, 0>,
+        WotsCBlake3W16,
+        TreeLayout<2, 1>,
+    >;
+
+    /// Checks that an online committee reaches consensus across all three zones under WotsSuite.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_online_wots_quasi() {
+        all_online::<_, _, RoundRobin, _>(
+            |ctx, ns, n| {
+                quasi::fixture::<WotsQuasi, PrivateKey, _>(
+                    ctx,
+                    ns,
+                    Epoch::new(333),
+                    quasi::ViewHorizon::full::<TreeLayout<32, 0>>().unwrap(),
+                    n,
+                )
+            },
+            RoundRobin::default(),
+            |_| Sequential,
+        );
+    }
+
+    /// Checks crash recovery after nullifying across Tier 1 and overflow with a prefix k * T
+    /// horizon under WotsSuite (H1 = 6 inside 32-slot tree, 10 views total).
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_crash_after_nullify_wots_quasi() {
+        all_crash_after_nullify::<_, _, RoundRobin>(
+            |ctx, ns, n| {
+                quasi::fixture::<WotsQuasi, PrivateKey, _>(
+                    ctx,
+                    ns,
+                    Epoch::new(333),
+                    quasi::ViewHorizon::terms(TermLength::new(NZU32!(3)), NZU32!(2)).unwrap(),
+                    n,
+                )
+            },
+            RoundRobin::default(),
+        );
+    }
+
+    /// Checks that an online committee reaches consensus across all three zones under SugarSuite.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_online_sugar_quasi() {
+        all_online::<_, _, RoundRobin, _>(
+            |ctx, ns, n| {
+                quasi::fixture::<SugarQuasi, PrivateKey, _>(
+                    ctx,
+                    ns,
+                    Epoch::new(333),
+                    quasi::ViewHorizon::full::<TreeLayout<32, 0>>().unwrap(),
+                    n,
+                )
+            },
+            RoundRobin::default(),
+            |_| Sequential,
+        );
+    }
+
+    /// Checks timeouts, nullifications, and overflow with a prefix k * T horizon under
+    /// SugarSuite (n = 5, H1 = 24 inside 32-slot tree, 100 views total).
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_one_offline_sugar_quasi() {
+        one_offline::<_, _, RoundRobin>(
+            |ctx, ns, n| {
+                quasi::fixture::<SugarQuasi, PrivateKey, _>(
+                    ctx,
+                    ns,
+                    Epoch::new(333),
+                    quasi::ViewHorizon::terms(TermLength::new(NZU32!(6)), NZU32!(4)).unwrap(),
+                    n,
+                )
+            },
+            RoundRobin::default(),
         );
     }
 

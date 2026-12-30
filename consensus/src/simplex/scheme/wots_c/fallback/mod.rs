@@ -49,7 +49,7 @@
 //! WOTS+C tree was lost. Direct callers must recover retained signatures before signing.
 
 mod light;
-mod proof;
+pub(crate) mod proof;
 mod scheme;
 #[cfg(test)]
 mod tests;
@@ -72,7 +72,7 @@ pub use proof::{Certificate, Proof};
 pub use scheme::Scheme;
 use stateless::{Part, Scheme as Fallback};
 
-mod stateless {
+pub(crate) mod stateless {
     use super::{Namespace, Signer, Subject};
     use commonware_utils::Faults;
     use core::num::NonZeroU32;
@@ -92,7 +92,7 @@ mod stateless {
     );
 
     impl<P: commonware_utils::Array, K: Signer> Scheme<P, K> {
-        pub(super) const fn roster(&self) -> &commonware_utils::ordered::BiMap<P, K::PublicKey> {
+        pub(crate) const fn roster(&self) -> &commonware_utils::ordered::BiMap<P, K::PublicKey> {
             &self.generic.participants
         }
     }
