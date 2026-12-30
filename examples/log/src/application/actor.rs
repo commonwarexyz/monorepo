@@ -45,6 +45,10 @@ impl<R: Rng + Spawner + Metrics, H: Hasher> Application<R, H> {
         while let Some(message) = self.mailbox.recv().await {
             match message {
                 Message::Propose { response } => {
+                    if response.is_closed() {
+                        continue;
+                    }
+
                     // Generate a random message (secret to us)
                     let mut msg = vec![0; 16];
                     self.context.fill_bytes(&mut msg);
@@ -65,5 +69,43 @@ impl<R: Rng + Spawner + Metrics, H: Hasher> Application<R, H> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_cryptography::sha256::{Digest, Sha256};
+    use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+    use commonware_utils::{NZUsize, channel::oneshot};
+
+    #[test]
+    fn abandoned_proposal_does_not_consume_randomness() {
+        fn first_live_proposal(abandon: bool) -> Digest {
+            deterministic::Runner::seeded(11).start(|context| async move {
+                // Queue both requests before polling the application.
+                let (sender, mailbox) = mailbox::new(context.child("mailbox"), NZUsize!(2));
+                let propose = || {
+                    let (response, receiver) = oneshot::channel();
+                    assert!(sender.enqueue(Message::Propose { response }).accepted());
+                    receiver
+                };
+                if abandon {
+                    drop(propose());
+                }
+                let live = propose();
+                drop(sender);
+
+                // A canceled request must leave the first draw for the live proposal.
+                let application = Application::<_, Sha256> {
+                    context: ContextCell::new(context),
+                    mailbox,
+                };
+                application.run().await;
+                live.await.unwrap()
+            })
+        }
+
+        assert_eq!(first_live_proposal(true), first_live_proposal(false));
     }
 }

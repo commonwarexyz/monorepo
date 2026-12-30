@@ -200,6 +200,67 @@ fn matching_certificate_preserves_a_custodied_prepared_descendant() {
     ));
 }
 
+/// Applying a certificate before the producer turn leaves queued custody and its
+/// cancellation together for dispatch.
+#[test]
+fn certificate_keeps_queued_custody_and_cancellation_together() {
+    // Hold the application build while a competing certificate goes to verification.
+    let mut machine = active_machine(Role::Validator(Participant::new(0)));
+    let issued = machine.step(Input::ProducerWake).unwrap();
+    let build = machine.settle(issued, Until::CursorAdvance).build_job();
+    let sibling = build
+        .context(machine.profile().protocol().epoch())
+        .header(digest(b"sibling"));
+    let verification = observe(
+        &mut machine,
+        Artifact::DaCertificate(symbolic_da_certificate(sibling.clone(), 2)),
+    );
+
+    // Finish both jobs before the next DA turn. No custody task is running yet.
+    let built = machine
+        .step(Input::BlockBuilt(BuildCompletion::new(
+            build.issued(),
+            build.parent(),
+            Some(digest(b"local")),
+        )))
+        .unwrap();
+    assert!(built.capabilities().is_empty());
+    let advanced = machine.verify(&verification, true, Until::CursorAdvance);
+
+    // The application can finish custody between any two driver turns.
+    let persisted = machine.persist(&advanced.persist_job(), Until::Step);
+    let mut turns = [advanced, persisted]
+        .into_iter()
+        .map(|step| step.into_capabilities());
+    let cancel = loop {
+        let effects = turns.next().unwrap_or_else(|| {
+            assert!(machine.work_remaining(), "missing custody cancellation");
+            machine.poll(NZUsize!(1)).unwrap().into_capabilities()
+        });
+        let mut jobs = effects.iter().filter_map(|effect| match effect {
+            Capability::Application(job) => Some(job),
+            _ => None,
+        });
+        let Some(job) = jobs.next() else {
+            continue;
+        };
+        let AppJob::Custody(job) = job else {
+            panic!("custody must precede cancellation");
+        };
+        assert_eq!(job.issued(), build.issued());
+        let Some(AppJob::CancelCustody(cancel)) = jobs.next() else {
+            panic!("superseded custody must be canceled in the same turn");
+        };
+        assert_eq!(cancel.issued(), build.issued());
+        break *cancel;
+    };
+
+    // Releasing the canceled slot lets the producer extend the certified sibling.
+    let ack = machine.step(Input::CustodyCancelled(cancel)).unwrap();
+    let next = machine.settle(ack, Until::CursorAdvance).build_job();
+    assert_eq!(next.parent(), sibling.block_ref::<Sha256>());
+}
+
 #[test]
 fn divergent_certificate_discards_the_prepared_suffix() {
     let mut machine = active_machine(Role::Validator(Participant::new(0)));
@@ -594,6 +655,72 @@ fn crash_recovery_rejects_mismatched_old_resolution_completions_as_stale() {
     assert_eq!(restored.inspect().resolution_jobs(), keys.len() + 1);
 }
 
+/// A certificate can cover a producer reservation before the signer completes.
+#[rstest::rstest]
+fn certified_producer_history_keeps_an_outstanding_header(
+    #[values(false, true)] signed: bool,
+    #[values(false, true)] restart: bool,
+) {
+    // Leave B1's signature outstanding in an epoch without a carry ledger.
+    let profile = Harness::validator(0).profile();
+    let mut machine = active_machine(profile.role());
+    assert!(profile.ordinary_producer_chain().is_none());
+    let wake = machine.step(Input::ProducerWake).unwrap();
+    let build = machine.settle(wake, Until::CursorAdvance).build_job();
+    let ready = prepare_block(&mut machine, &build, digest(b"reserved"));
+    let first = ready.custody_job();
+    let reserved = complete_custody(&mut machine, &first);
+    let sign = super::fixtures::sign_job(&reserved);
+    machine.drain_persisting(reserved);
+
+    // Another instance of this producer certifies B2 on the same B1.
+    let header = first.header();
+    let second = TransactionBlockHeader::new(
+        machine.profile().protocol().epoch(),
+        header.chain(),
+        Height::new(2),
+        header.digest::<Sha256>(),
+        digest(b"certified"),
+    )
+    .unwrap();
+    let tip = second.block_ref::<Sha256>();
+    let certificate = Artifact::DaCertificate(symbolic_da_certificate(second, 0));
+    let job = observe(&mut machine, certificate);
+    let advanced = machine.verify(&job, true, Until::CursorAdvance);
+    machine.drain_persisting(advanced);
+    assert_eq!(machine.certified_anchor(tip.chain()), tip);
+    if signed {
+        let block = SignedTransactionBlock::new(header.clone(), attestation(0));
+        let completed = machine
+            .step(Input::SigningCompleted(SigningCompletion::new(
+                sign.issued(),
+                vec![Arc::new(Artifact::TransactionBlock(block))],
+            )))
+            .unwrap();
+        assert_eq!(completed.status(), &StepStatus::Accepted);
+        let signed = machine.settle(completed, Until::CursorAdvance);
+        machine.drain_persisting(signed);
+    }
+
+    // B1 is still held by the signing request or its signed local artifact.
+    if restart {
+        machine =
+            Machine::<Sha256, FnDsa>::restore(profile, machine.live_snapshot_for_test()).unwrap();
+    }
+    assert!(machine.recovered_payloads().is_empty());
+    let history = machine.parent_history(tip);
+    assert_eq!(
+        history.commitments().as_ref(),
+        &[
+            build.parent().digest(),
+            header.digest::<Sha256>(),
+            tip.digest()
+        ],
+        "missing covered producer header"
+    );
+    assert!(history.is_anchored());
+}
+
 #[test]
 fn producer_window_stops_before_the_third_uncertified_block() {
     let mut machine = active_machine(Role::Validator(Participant::new(0)));
@@ -909,7 +1036,7 @@ fn recovered_payloads_are_the_exact_local_producer_and_da_union() {
             Capability::Validator(
                 _,
                 ValidatorCommand::Observe(ObservedBlock {
-                    custodied: true,
+                    custodied: Some(_),
                     ..
                 })
             )

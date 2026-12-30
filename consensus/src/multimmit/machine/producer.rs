@@ -119,7 +119,8 @@ impl<D: Digest> CustodyJob<D> {
 /// Successful validation and durable custody of one locally prepared block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CustodyCompletion<D: Digest> {
-    issued: Issued<BuildId>,
+    /// The task that finished, even if its block has since been superseded.
+    pub(super) issued: Issued<BuildId>,
     header: TransactionBlockHeader<D>,
 }
 
@@ -292,8 +293,10 @@ pub(crate) struct ProducerState<D: Digest> {
     pub(super) chain: ChainId,
     /// The newest block of this node's chain that it produced or adopted.
     pub(super) produced: BlockRef<D>,
-    /// This node's signed producer headers above its newest durable certificate, by height.
+    /// The contiguous producer reservations above the newest durable certificate.
     pub(super) headers: BTreeMap<Height, TransactionBlockHeader<D>>,
+    /// Highest local header already sent to the validator, directly or as an ancestor.
+    routed_through: Height,
     /// The armed production timer, if any.
     deadline: Option<ProductionTimer<D>>,
     /// The build waiting for its application completion.
@@ -323,6 +326,7 @@ impl<D: Digest> ProducerState<D> {
             chain,
             produced: genesis,
             headers: BTreeMap::new(),
+            routed_through: genesis.height(),
             deadline: None,
             pending_build: None,
             prepared: VecDeque::new(),
@@ -357,28 +361,34 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
                 return Some(previous);
             }
 
+            if let Some(header) = self.accountability.producer_header(chain, block.height())
+                && header.block_ref::<H>() == block
+            {
+                return Some(header.parent_ref());
+            }
+
             // A prepared parent may still be awaiting custody. The queue begins
             // immediately above the last produced header.
             let producer = self.producer.as_ref().filter(|p| p.chain == chain)?;
             let height = block.height();
-            let header = if height > producer.produced.height() {
-                let index = height.get() - producer.produced.height().get() - 1;
-                &producer.prepared.get(usize::try_from(index).ok()?)?.header
-            } else {
-                // Certification can retire a producer header before the ordered
-                // floor releases it from this epoch's carry ledger.
-                producer
-                    .headers
-                    .get(&height)
-                    .or_else(|| carry.produced_at(height).map(|entry| entry.header()))
-                    .or_else(|| {
-                        self.imported
-                            .as_ref()?
-                            .produced
-                            .get(&(chain, height))
-                            .map(|(header, _)| header)
-                    })?
-            };
+            let prepared = height
+                .previous()?
+                .delta_from(producer.produced.height())
+                .and_then(|delta| usize::try_from(delta.get()).ok())
+                .and_then(|index| producer.prepared.get(index))
+                .map(|entry| &entry.header);
+
+            // An imported header may already be certified when local production
+            // resumes. A carried header can also outlive its active slot.
+            let header = prepared
+                .or_else(|| carry.produced_at(height).map(|entry| entry.header()))
+                .or_else(|| {
+                    self.imported
+                        .as_ref()?
+                        .produced
+                        .get(&(chain, height))
+                        .map(|(header, _)| header)
+                })?;
             (header.block_ref::<H>() == block).then(|| header.parent_ref())
         })
     }
@@ -575,8 +585,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         true
     }
 
-    /// Rebuilds the producer's signed headers from recovered `headers`, failing if they do not
-    /// form one chain above the newest certificate.
+    /// Restores the contiguous producer suffix above the newest certificate.
     pub(crate) fn reconcile<H: Hasher<Digest = D>>(
         &mut self,
         headers: impl IntoIterator<Item = TransactionBlockHeader<D>>,
@@ -600,14 +609,23 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
                 _ => {}
             }
         }
-        let mut tip = self.da.chains[own_chain.index()]
+        let certified = self.da.chains[own_chain.index()]
             .certified
             .last_key_value()
             .map(|(_, certified)| certified.block)
             .ok_or(ChainError::Context)?;
+
+        // Covered signing requests and late signatures still supply history.
+        // Only the suffix above the certificate needs custody on restart.
+        selected.retain(|height, _| *height > certified.height());
+
+        // A later certificate can displace the first reservation's parent.
+        // Genesis and links between active reservations must still match.
+        let mut tip = certified;
         for header in selected.values() {
-            if tip.height().get().checked_add(1) != Some(header.height().get())
-                || header.parent() != tip.digest()
+            let must_extend = tip != certified || tip == self.da.genesis[own_chain.index()];
+            if header.height().previous() != Some(tip.height())
+                || (must_extend && header.parent() != tip.digest())
             {
                 return Err(ChainError::ProducerConflict);
             }
@@ -662,12 +680,42 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             .is_some_and(|producer| producer.chain == chain)
     }
 
-    /// Returns whether `header` is one this node signed for its own chain.
+    /// Returns whether this node reserved this exact producer header.
     pub(crate) fn is_producer_header(&self, header: &TransactionBlockHeader<D>) -> bool {
         self.producer.as_ref().is_some_and(|producer| {
             producer.chain == header.chain()
                 && producer.headers.get(&header.height()) == Some(header)
         })
+    }
+
+    /// A custodied block can arrive before its signed predecessors. Supply
+    /// any missing links once, newest first, in validator command order.
+    ///
+    /// ```text
+    /// reservations       G -> B1 -> B2 -> B3 -> B4
+    /// prior delivery          B1
+    /// B4's header names B3    B3 -> B2 -> B1  (two extra links)
+    /// ```
+    pub(super) fn custody_ancestors(
+        &mut self,
+        header: &TransactionBlockHeader<D>,
+    ) -> Option<Vec<BlockRef<D>>> {
+        if !self.is_producer_header(header) {
+            return None;
+        }
+        let producer = self
+            .producer
+            .as_mut()
+            .expect("a local block has a producer");
+        let ancestors = producer
+            .headers
+            .range(..header.height())
+            .rev()
+            .take_while(|(height, _)| **height > producer.routed_through)
+            .map(|(_, earlier)| earlier.parent_ref())
+            .collect();
+        producer.routed_through = producer.routed_through.max(header.height());
+        Some(ancestors)
     }
 
     /// Moves the produced tip to `tip`, discarding the prepared prefix it covers.
