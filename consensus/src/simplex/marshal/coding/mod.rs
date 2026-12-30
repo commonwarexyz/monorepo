@@ -3691,6 +3691,73 @@ mod tests {
         })
     }
 
+    /// A re-proposal and its certification can receive the same transient delivery.
+    #[rstest]
+    #[test_traced("WARN")]
+    fn certification_keeps_the_delivered_boundary_block(#[values(false, true)] cancel: bool) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // Re-propose the last block of the epoch in the following view.
+            let Fixture {
+                schemes,
+                participants,
+                ..
+            } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let (marshal, mut held) = held_marshal::<TestCodingVariant>(context.child("marshal"));
+            let mut wrapper = child_proposer(context.child("wrapper"), marshal, schemes[0].clone());
+            let (original, block) =
+                coding_chain(participants[1].clone(), BLOCKS_PER_EPOCH.get() - 1)
+                    .pop()
+                    .unwrap();
+            let block = Arc::new(block);
+            let payload = block.commitment();
+            let round = Round::new(original.epoch(), original.view().next());
+            let ctx = CodingCtx {
+                round,
+                leader: participants[1].clone(),
+                parent: (original.view(), payload),
+            };
+            let history = History::suffix([payload]);
+            let verify = wrapper.verify(ctx, payload, history.clone());
+            let mut certify = wrapper.certify(round, payload, history);
+
+            // Both owners receive the block before either worker can consume it.
+            let requests = [held.recv().await, held.recv().await];
+            for request in requests {
+                let Some(core::Message::Acquire {
+                    commitment,
+                    fetch: true,
+                    response,
+                    ..
+                }) = request
+                else {
+                    panic!("expected an acquisition of the boundary block")
+                };
+                assert_eq!(commitment, payload);
+                assert!(response.send(block.clone()).is_ok());
+            }
+            if cancel {
+                drop(verify);
+            }
+
+            // The surviving owner must persist this copy without another acquisition.
+            let message = held.recv().await.unwrap();
+            let (stored_round, stored, ack) = match message {
+                core::Message::Certified {
+                    round, block, ack, ..
+                } if cancel => (round, block, ack),
+                core::Message::Verified {
+                    round, block, ack, ..
+                } if !cancel => (round, block, ack),
+                other => panic!("expected a write, received {}", other.name()),
+            };
+            assert_eq!(stored_round, round);
+            assert_eq!(stored.commitment(), payload);
+            assert_eq!(certify.try_recv(), Err(TryRecvError::Empty));
+            assert!(ack.send(commonware_runtime::Handle::ready(Ok(()))).is_ok());
+            assert!(certify.await.unwrap());
+        });
+    }
+
     #[test_traced("WARN")]
     fn test_reproposal_certify_recovers_after_verify_receiver_drop() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
@@ -5652,11 +5719,23 @@ mod tests {
             );
             CodingHarness::report_finalization(&mut mailbox, finalization).await;
             let _ = mailbox.get_processed().await;
-            let fetch = resolver
-                .fetches()
+            let fetches = resolver.fetches();
+            let key = handler::Key::Block(commitment);
+            assert!(
+                fetches.iter().any(|fetch| {
+                    fetch.key == key
+                        && fetch.subscriber == handler::Annotation::Round(candidate_ctx.round)
+                }),
+                "missing round subscription for the finalized commitment"
+            );
+
+            // Deliver the earlier subscription, which has no proof of its own.
+            let fetch = fetches
                 .into_iter()
-                .find(|fetch| fetch.key == handler::Key::Block(commitment))
-                .expect("commitment fetch must be requested");
+                .find(|fetch| {
+                    fetch.key == key && fetch.subscriber == handler::Annotation::Subscription
+                })
+                .expect("missing subscription request");
             assert!(resolver.deliver(fetch, candidate.encode()).await);
 
             let delivered = subscription.await.expect("subscription dropped");
@@ -5664,16 +5743,6 @@ mod tests {
             assert!(
                 delivered.shard(0).is_none(),
                 "finalized delivery should not recompute shards"
-            );
-            assert!(
-                resolver.fetches().iter().any(|fetch| matches!(
-                    (&fetch.key, &fetch.subscriber),
-                    (
-                        handler::Key::Block(requested),
-                        handler::Annotation::Subscription | handler::Annotation::Round(_),
-                    ) if *requested == commitment
-                )),
-                "finalization should fetch the block by commitment"
             );
             assert!(mailbox.get_block(Height::new(1)).await.is_some());
         });

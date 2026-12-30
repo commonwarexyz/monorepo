@@ -1526,11 +1526,11 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
                 // its payload, so it binds no payload below.
                 (true, Some(proposal)) => (proposal, Some(Link::BelowCertificate)),
 
-                // Above the first certificate, a round contributes the proposal this node
-                // verified and voted for. The parent payload that vote was verified against
-                // binds the link below. A genesis parent needs no binding because its view
-                // identifies it. After replay, a successor can identify this vote even when
-                // the vote's own parent binding is missing. Stop at that vote.
+                // Above the first certificate, use the locally verified proposal once
+                // notarization has been reserved. Signing can still fail. The parent
+                // checked during verification binds the link below, except at genesis
+                // where the view suffices. A replayed vote may have lost that binding
+                // even when a successor still identifies the vote.
                 (false, Some(proposal))
                     if !matches!(link, Link::BelowCertificate)
                         && round.broadcast_notarize()
@@ -1539,8 +1539,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
                     match round.verifying() {
                         Some((_, parent)) => (proposal, Some(Link::Bound(*parent))),
                         None if proposal.parent == GENESIS_VIEW => (proposal, Some(Link::Start)),
-                        None if matches!(link, Link::Bound(_)) => (proposal, None),
-                        None => break false,
+                        None => (proposal, None),
                     }
                 }
 
@@ -7842,6 +7841,9 @@ mod tests {
             let request = restarted.try_propose().expect("handoff request on a5");
             assert!(request.is_handoff());
             assert_eq!(request.context().parent, (a5.view(), a5.payload));
+            let history = restarted.parent_history(request.context().parent.0);
+            assert_eq!(history.commitments().as_ref(), &[a5.payload]);
+            assert!(!history.is_anchored());
             let contents = (request.context().round, a5.payload, 66u64).encode();
             let c = Proposal::new(
                 request.context().round,
@@ -10899,9 +10901,8 @@ mod tests {
         });
     }
 
-    /// A replayed vote counts when its parent is genesis or a replayed proposal with no
-    /// certificate, and stops the history when its parent round already held a certificate. Its
-    /// own certificate restores the link, below which only certificates count.
+    /// A replayed vote identifies the selected tip. Without its parent binding,
+    /// the walk includes the tip and stops there unless the parent is genesis.
     #[test]
     fn history_stops_at_replayed_vote_without_binding() {
         deterministic::Runner::default().start(|mut context| async move {
@@ -10943,13 +10944,16 @@ mod tests {
                 (vec![test_genesis(), ancestor.payload, parent.payload], true)
             );
 
-            // Replay records no binding for a vote whose parent round already holds a
-            // certificate, so the history stops above that vote.
+            // A certificate in the parent round prevents replay from recovering
+            // the binding below the vote.
             let notarization = build_notarization(&verifier, &schemes, &parent);
             assert!(state.add_notarization(&notarization).0);
             let vote = Notarize::sign(&schemes[1], child.clone()).unwrap();
             state.replay(&Vote::Notarize(vote));
-            assert_eq!(parts(state.parent_history(child.view())), (vec![], false));
+            assert_eq!(
+                parts(state.parent_history(child.view())),
+                (vec![child.payload], false)
+            );
 
             // The vote's own certificate restores the link. Below it only certificates count.
             assert!(

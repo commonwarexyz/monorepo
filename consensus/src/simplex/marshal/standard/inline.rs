@@ -398,6 +398,11 @@ where
         );
         runtime_context.spawn(move |runtime_context| {
             async move {
+                // The request can close before this worker first runs.
+                if tx.is_closed() {
+                    return;
+                }
+
                 // Acquire the parent concurrently with the candidate, except when they coincide.
                 let parent_request = (digest != context.parent.1).then(|| {
                     let (_, parent_commitment) = context.parent;

@@ -10429,14 +10429,21 @@ mod tests {
             .await;
 
             // Marshal accepts the block in the form `body_only` selects and dispatches it.
-            let (key, value) = if body_only {
+            let (key, subscriber, value) = if body_only {
                 let mut reporter = mailbox.clone();
                 StandardHarness::report_finalization(&mut reporter, finalization.clone()).await;
                 let _ = mailbox.get_processed().await;
-                (handler::Key::Block(block.digest()), block.encode())
+                let [fetch] = resolver.fetches().try_into().expect("one block request");
+                assert_eq!(fetch.key, handler::Key::Block(block.digest()));
+                assert_eq!(fetch.subscriber, handler::Annotation::Round(round));
+                (fetch.key, fetch.subscriber, block.encode())
             } else {
                 let value = (finalization.clone(), block.clone()).encode();
-                (handler::Key::Finalized { height }, value)
+                (
+                    handler::Key::Finalized { height },
+                    handler::Annotation::Height(height),
+                    value,
+                )
             };
             let (response, response_rx) = oneshot::channel();
             assert!(
@@ -10444,10 +10451,7 @@ mod tests {
                     .enqueue(handler::Message::Deliver {
                         delivery: Delivery {
                             key,
-                            subscribers: NonEmptyVec::new((
-                                handler::Annotation::Height(height),
-                                tracing::Span::none(),
-                            )),
+                            subscribers: NonEmptyVec::new((subscriber, tracing::Span::none(),)),
                         },
                         value,
                         response,
@@ -13620,6 +13624,51 @@ mod tests {
         stager
     }
 
+    /// A direct certification can arrive before lock-in has persisted the leader's block.
+    #[rstest]
+    #[case::inline(WrapperKind::Inline)]
+    #[case::deferred(WrapperKind::Deferred)]
+    #[test_traced("WARN")]
+    fn certification_claims_the_staged_block_before_acquiring(#[case] kind: WrapperKind) {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            // The staged proposal is the only local copy.
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let (mailbox, _, resolver, _actor) = start_standard_actor(
+                context.child("validator"),
+                "claim-before-fetch",
+                ConstantProvider::new(schemes[0].clone()),
+                Application::<B>::manual_ack(),
+                None::<RecordingBuffer>,
+                Start::Genesis(StandardHarness::genesis_block(NUM_VALIDATORS as u16)),
+            )
+            .await;
+            let round = Round::new(Epoch::zero(), View::new(1));
+            let block = make_raw_block(Sha256::hash(&[b""]), Height::new(1), 100);
+            let digest = block.digest();
+            let mut wrapper = Wrapper::new(
+                kind,
+                context.child("wrapper"),
+                MockVerifyingApp::new(),
+                mailbox.clone(),
+            );
+            stage_block(&context, wrapper.gates(), round, block).await;
+
+            // The mailbox read fences the acquisition even if the gate answered immediately.
+            assert!(
+                wrapper
+                    .certify(round, digest, History::suffix([]))
+                    .await
+                    .unwrap()
+            );
+            assert!(mailbox.get_verified(round).await.is_some());
+            assert!(
+                resolver.fetches().is_empty(),
+                "a staged proposal needs no peer request"
+            );
+        });
+    }
+
     /// A candidate that a prepare relay sent and that certification claimed before the lock-in
     /// goes out once. The propose relay that follows finds nothing staged and sends nothing.
     #[test_traced("WARN")]
@@ -16640,6 +16689,64 @@ mod tests {
     fn build_child(context: Ctx, parent: &B) -> B {
         let height = parent.height().next();
         B::new::<Sha256>(context, parent.digest(), height, height.get())
+    }
+
+    /// A verification canceled before the worker starts needs no parent fetch.
+    #[rstest]
+    #[case::inline(WrapperKind::Inline)]
+    #[case::deferred(WrapperKind::Deferred)]
+    #[test_traced("WARN")]
+    fn verification_acquires_the_parent_only_while_live(
+        #[case] kind: WrapperKind,
+        #[values(false, true)] cancel: bool,
+    ) {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Hold the candidate subscription without yielding to the worker.
+            let (marshal, mut held) = held_marshal::<Standard<B>>(context.child("marshal"));
+            let mut wrapper = Wrapper::new(
+                kind,
+                context.child("wrapper"),
+                MockVerifyingApp::new(),
+                marshal,
+            );
+            let parent = Sha256::hash(&[b"parent"]);
+            let candidate = Sha256::hash(&[b"candidate"]);
+            let request = wrapper.verify(
+                Ctx {
+                    round: Round::new(Epoch::zero(), View::new(2)),
+                    leader: default_leader(),
+                    parent: (View::new(1), parent),
+                },
+                candidate,
+                History::suffix([parent]),
+            );
+            let Ok(Message::Acquire {
+                fetch: false,
+                commitment,
+                mut response,
+                ..
+            }) = held.try_recv()
+            else {
+                panic!("expected the candidate subscription");
+            };
+            assert_eq!(commitment, candidate);
+
+            // A live worker must acquire the parent while the candidate is still missing.
+            if !cancel {
+                let Some(Message::Acquire {
+                    fetch: true,
+                    commitment,
+                    ..
+                }) = held.recv().await
+                else {
+                    panic!("expected a parent acquisition");
+                };
+                assert_eq!(commitment, parent);
+            }
+            drop(request);
+            response.closed().await;
+            assert!(held.try_recv().is_err(), "unexpected parent acquisition");
+        });
     }
 
     /// Propose and prepare build on this wrapper's previous proposal without a marshal request,

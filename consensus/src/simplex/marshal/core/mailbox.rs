@@ -46,6 +46,8 @@ pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
         span: Span,
         /// The identifier of the block to get the information of.
         identifier: Identifier<<V::Block as Digestible>::Digest>,
+        /// An ancestry walk must distinguish a confirmed miss from an interrupted read.
+        walk: bool,
         /// A channel to send the retrieved `(height, digest)`.
         response: oneshot::Sender<Option<(Height, <V::Block as Digestible>::Digest)>>,
     },
@@ -318,9 +320,10 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
             // Best-effort reads may be discarded below a requested prune height.
             Self::GetInfo {
                 identifier: Identifier::Height(height),
+                walk,
                 ..
-            }
-            | Self::GetBlock {
+            } => !walk && Some(*height) < current,
+            Self::GetBlock {
                 identifier: Identifier::Height(height),
                 ..
             }
@@ -781,7 +784,18 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
         &self,
         identifier: impl Into<Identifier<<V::Block as Digestible>::Digest>>,
     ) -> Option<(Height, <V::Block as Digestible>::Digest)> {
-        let identifier = identifier.into();
+        self.lookup_info(identifier.into(), false)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// A walk may follow a parent only after a confirmed miss. A closed reply stops the walk.
+    pub(in crate::simplex::marshal) async fn lookup_info(
+        &self,
+        identifier: Identifier<<V::Block as Digestible>::Digest>,
+        walk: bool,
+    ) -> Result<Option<(Height, <V::Block as Digestible>::Digest)>, oneshot::error::RecvError> {
         let span = info_span!("marshal.mailbox.get_info");
         if let Identifier::Height(height) = identifier
             && let Some(info) = self
@@ -790,18 +804,18 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
                     height,
                     response,
                 })
-                .await
-                .ok()?
+                .await?
         {
-            return Some(info);
+            return Ok(Some(info));
         }
         let (response, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::GetInfo {
             span,
             identifier,
+            walk,
             response,
         });
-        receiver.await.ok().flatten()
+        receiver.await
     }
 
     /// A best-effort attempt to retrieve a given block from local
@@ -1319,6 +1333,7 @@ mod tests {
         (
             TestMessage::GetInfo {
                 span: Span::none(),
+                walk: false,
                 identifier: Identifier::Height(Height::new(height)),
                 response,
             },
@@ -1521,19 +1536,25 @@ mod tests {
         let mut overflow = pending();
         let first = PrivateKey::from_seed(1).public_key();
         let second = PrivateKey::from_seed(2).public_key();
-        for target in [first.clone(), first.clone(), second.clone()] {
-            <TestMessage as Policy>::handle(
-                &mut overflow,
-                TestMessage::HintFinalized {
-                    span: Span::none(),
-                    height: Height::new(10),
-                    targets: NonEmptyVec::new(target),
-                },
-            );
+        let (read, _rx) = get_info(10);
+        let hint = |target| TestMessage::HintFinalized {
+            span: Span::none(),
+            height: Height::new(10),
+            targets: NonEmptyVec::new(target),
+        };
+        for message in [
+            hint(first.clone()),
+            read,
+            hint(first.clone()),
+            hint(second.clone()),
+        ] {
+            <TestMessage as Policy>::handle(&mut overflow, message);
         }
-        assert_eq!(overflow.messages.len(), 1);
+
+        // Merging targets preserves the first hint's place ahead of the read.
         let drained = drain(&mut overflow);
-        assert_eq!(drained.len(), 1);
+        assert_eq!(drained.len(), 2);
+        assert!(matches!(&drained[1], TestMessage::GetInfo { .. }));
         let TestMessage::HintFinalized {
             height, targets, ..
         } = &drained[0]
@@ -1544,6 +1565,31 @@ mod tests {
         assert_eq!(targets.len().get(), 2);
         assert!(targets.contains(&first));
         assert!(targets.contains(&second));
+    }
+
+    #[test]
+    fn prune_removes_covered_hints_but_keeps_the_boundary_read() {
+        // Hints at the boundary are obsolete. Reads there are still useful.
+        let mut overflow = pending();
+        let (read, _rx) = get_info(10);
+        <TestMessage as Policy>::handle(&mut overflow, read);
+        for height in 9..=11 {
+            <TestMessage as Policy>::handle(
+                &mut overflow,
+                TestMessage::HintFinalized {
+                    span: Span::none(),
+                    height: Height::new(height),
+                    targets: NonEmptyVec::new(PrivateKey::from_seed(1).public_key()),
+                },
+            );
+        }
+
+        // The peer sets and their queue markers must disappear together.
+        <TestMessage as Policy>::handle(&mut overflow, prune(10));
+        assert_eq!(overflow.hints.len(), 1);
+        assert!(overflow.hints.contains_key(&Height::new(11)));
+        assert_eq!(overflow.messages.len(), 2);
+        assert!(has_get_info(&overflow, 10));
     }
 
     #[test]

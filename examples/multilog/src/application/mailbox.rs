@@ -62,7 +62,7 @@ pub(super) enum Message {
 
 impl Message {
     /// Returns whether the requester stopped waiting for the answer.
-    fn is_obsolete(&self) -> bool {
+    pub(super) fn is_obsolete(&self) -> bool {
         match self {
             Self::Propose { response, .. } => response.is_closed(),
             Self::Verify { response, .. } => response.is_closed(),

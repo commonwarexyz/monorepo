@@ -7694,6 +7694,14 @@ mod tests {
                 }
             }
 
+            // Only a prepare response records a handoff candidate.
+            let events =
+                labeled_metric_snapshot(&context.encode(), "actor", "handoff_events", "event");
+            assert_eq!(
+                events.get("CandidateReturned").copied().unwrap_or_default(),
+                u64::from(prepare),
+            );
+
             // Fetches still queued after the vote must not request the missing certificate for it.
             while let Some(message) = resolver.recv().now_or_never().flatten() {
                 assert!(
@@ -7762,8 +7770,9 @@ mod tests {
             // Verifying the view 3 candidate must see the whole path from genesis, and certifying
             // the parent must see the path below it.
             let verified = Arc::new(Mutex::new(false));
-            let certified = Arc::new(Mutex::new(false));
-            let (verify_observer, certify_observer) = (verified.clone(), certified.clone());
+            let certification_requested = Arc::new(Mutex::new(false));
+            let (verify_observer, certify_observer) =
+                (verified.clone(), certification_requested.clone());
             let complete = [genesis, first.payload, parent.payload];
 
             // Start validator 1 to verify the view 3 proposal and certify its parent.
@@ -7823,10 +7832,9 @@ mod tests {
             );
             mailbox.proposal(candidate);
 
-            // Run until the parent certifies and this node votes at view 3 after the observed
-            // verification.
+            // Wait for the parent's certification request and the view 3 vote.
             let mut voted = false;
-            while !(voted && *certified.lock()) {
+            while !(voted && *certification_requested.lock()) {
                 select! {
                     message = batcher.recv() => {
                         if let batcher::Message::Constructed(Vote::Notarize(vote)) =
@@ -7838,7 +7846,7 @@ mod tests {
                         }
                     },
                     _ = context.sleep(Duration::from_secs(10)) =>
-                        panic!("the candidate must be verified and its parent certified"),
+                        panic!("expected the parent certification request and the view 3 vote"),
                 }
             }
         });
@@ -9537,12 +9545,8 @@ mod tests {
         dropped_verify_still_votes_after_prior_participation(secp256r1::fixture);
     }
 
-    /// Tests that after replay, we do not re-certify views that have already
-    /// been certified or finalized. Tests both scenarios in the same journal:
-    /// 1. Finalization at view 2 (certify never called)
-    /// 2. Notarization at view 3 with certification (certify called once)
-    ///
-    /// After restart, certify should not be called for either view.
+    /// View 2 was finalized directly. View 3 was certified once.
+    /// Neither view needs another certification request after restart.
     fn no_recertification_after_replay<S, F, L>(mut fixture: F, elector: L)
     where
         S: Scheme<Sha256Digest, Name = PublicKey>,
@@ -9564,10 +9568,6 @@ mod tests {
                 start_test_network_with_peers(context.child("network"), participants.clone(), true)
                     .await;
 
-            // Track certify calls across restarts
-            let certify_calls: Arc<Mutex<Vec<Sha256Digest>>> = Arc::new(Mutex::new(Vec::new()));
-            let tracker = certify_calls.clone();
-
             let reporter_cfg = mocks::reporter::Config {
                 participants: participants.clone().try_into().unwrap(),
                 scheme: schemes[0].clone(),
@@ -9577,21 +9577,29 @@ mod tests {
             let relay = Arc::new(mocks::relay::Relay::<Sha256Digest, _>::new());
             let me = participants[0].clone();
 
-            // Create application with certify tracking
-            let app_cfg = mocks::application::Config::<Sha256, _> {
-                relay: relay.clone(),
-                me: me.clone(),
-                propose_latency: (1.0, 0.0),
-                verify_latency: (1.0, 0.0),
-                certify_latency: (1.0, 0.0),
-                should_certify: mocks::application::Certifier::Custom(Box::new(move |_, d| {
-                    tracker.lock().push(d);
-                    true
-                })),
+            // Count receipt on both runs. Cancellation can skip the verdict callback.
+            let certify_calls = Arc::new(Mutex::new(Vec::new()));
+            let start_app = |runtime| {
+                let app_cfg = mocks::application::Config::<Sha256, _> {
+                    relay: relay.clone(),
+                    me: me.clone(),
+                    propose_latency: (1.0, 0.0),
+                    verify_latency: (1.0, 0.0),
+                    certify_latency: (1.0, 0.0),
+                    should_certify: Certifier::Always,
+                };
+                let (mut actor, application) =
+                    mocks::application::Application::new(runtime, app_cfg);
+                let calls = certify_calls.clone();
+                actor.set_history_observer(Box::new(move |round, candidate, _| {
+                    if candidate.is_some() {
+                        calls.lock().push(round.view());
+                    }
+                }));
+                actor.start();
+                application
             };
-            let (actor, application) =
-                mocks::application::Application::new(context.child("app"), app_cfg);
-            actor.start();
+            let application = start_app(context.child("app"));
 
             let voter_cfg = Config {
                 scheme: schemes[0].clone(),
@@ -9640,7 +9648,7 @@ mod tests {
             // Wait for initial batcher notification
             if let batcher::Message::Update { .. } = batcher_receiver.recv().await.unwrap() {}
 
-            // Step 1: Send finalization for view 2 (certify should NOT be called)
+            // Direct finalization skips certification.
             let view2 = View::new(2);
             let proposal2 = Proposal::new(
                 Round::new(Epoch::new(333), view2),
@@ -9666,7 +9674,7 @@ mod tests {
                 "certify should not be called for finalization"
             );
 
-            // Step 2: Send notarization for view 3 (certify SHOULD be called)
+            // A notarization requires one certification before advancing.
             let view3 = View::new(3);
             let digest3 = Sha256::hash(&[b"payload_for_certification"]);
             let proposal3 = Proposal::new(Round::new(Epoch::new(333), view3), view2, digest3);
@@ -9691,32 +9699,14 @@ mod tests {
             }
 
             assert_eq!(
-                certify_calls.lock().len(),
-                1,
+                certify_calls.lock().as_slice(),
+                &[view3],
                 "certify should be called once for notarization"
             );
 
-            // Restart voter
+            // Replay the same journal with a fresh application.
             handle.abort();
-
-            // Create new application with same tracker
-            let tracker = certify_calls.clone();
-            let app_cfg = mocks::application::Config::<Sha256, _> {
-                relay: relay.clone(),
-                me: me.clone(),
-                propose_latency: (1.0, 0.0),
-                verify_latency: (1.0, 0.0),
-                certify_latency: (1.0, 0.0),
-                should_certify: mocks::application::Certifier::Custom(Box::new(move |_, d| {
-                    tracker.lock().push(d);
-                    true
-                })),
-            };
-            let (actor, application) = mocks::application::Application::new(
-                context.child("app").with_attribute("index", 2),
-                app_cfg,
-            );
-            actor.start();
+            let application = start_app(context.child("app").with_attribute("index", 2));
 
             let voter_cfg = Config {
                 scheme: schemes[0].clone(),
@@ -9765,13 +9755,12 @@ mod tests {
             // Wait for replay to complete
             if let batcher::Message::Update { .. } = batcher_receiver.recv().await.unwrap() {}
 
-            // Give time for any erroneous certification attempts
+            // Allow the application to receive requests queued during replay.
             context.sleep(Duration::from_millis(100)).await;
 
-            // Verify no additional certify calls after replay
             assert_eq!(
-                certify_calls.lock().len(),
-                1,
+                certify_calls.lock().as_slice(),
+                &[view3],
                 "certify should not be called again after replay"
             );
         });

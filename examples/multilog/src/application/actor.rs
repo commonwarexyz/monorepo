@@ -221,6 +221,9 @@ impl<E: Clock + Spawner + Metrics> Actor<E> {
     }
 
     fn handle(&mut self, marshal: &Marshal, message: Message) {
+        if message.is_obsolete() {
+            return;
+        }
         match message {
             Message::Propose { context, response } => self.propose(context, response),
             Message::Verify {
@@ -785,11 +788,20 @@ mod tests {
             };
             let mut harness = Harness::new(&context, production).await;
             let first = harness.context(0);
+
+            // A request canceled in the mailbox must not reserve the first interval.
+            let start = context.current();
+            drop(
+                harness
+                    .mailbox
+                    .propose(first, History::anchored([first.parent()])),
+            );
             let body = harness
                 .mailbox
                 .propose(first, History::anchored([first.parent()]))
                 .await
                 .unwrap();
+            assert!(context.current().duration_since(start).unwrap() < Duration::from_secs(60));
             let next = Context::new(
                 first.epoch(),
                 first.chain(),
@@ -799,11 +811,11 @@ mod tests {
             .unwrap();
 
             // Dropping the request cancels the next build while it waits out the interval.
-            drop(
-                harness
-                    .mailbox
-                    .propose(next, History::anchored([first.parent(), next.parent()])),
-            );
+            let pending = harness
+                .mailbox
+                .propose(next, History::anchored([first.parent(), next.parent()]));
+            context.sleep(Duration::from_secs(1)).await;
+            drop(pending);
             context.sleep(Duration::from_secs(120)).await;
             assert_eq!(metric(&context, "application_proposal_started_total"), 1);
             assert!(

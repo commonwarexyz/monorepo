@@ -42,13 +42,14 @@ trait Source<B: Block>: Send + Sync {
 
 /// Adapts the callback constructor to a branch source.
 #[cfg(any(test, feature = "mocks"))]
-struct CallbackSource<D, F> {
+struct CallbackSource<D, F, C> {
+    known: Mutex<BTreeMap<Height, C>>,
     digest: D,
     fetch: F,
 }
 
 #[cfg(any(test, feature = "mocks"))]
-impl<B, D, F, Fut> Source<B> for CallbackSource<D, F>
+impl<B, D, F, Fut> Source<B> for CallbackSource<D, F, B::Digest>
 where
     B: Block,
     D: Fn(Height) -> Option<B::Digest> + Send + Sync + 'static,
@@ -56,7 +57,13 @@ where
     Fut: Future<Output = Option<Digested<B>>> + Send + 'static,
 {
     fn digest(&self, height: Height) -> Option<B::Digest> {
-        (self.digest)(height)
+        // A source selects one branch. A callback can evict metadata after
+        // discovery, including while a reader waits for the selected state.
+        if let Some(digest) = self.known.lock().get(&height) {
+            return Some(*digest);
+        }
+        let digest = (self.digest)(height)?;
+        Some(*self.known.lock().entry(height).or_insert(digest))
     }
 
     fn fetch(self: Arc<Self>, height: Height) -> BoxFuture<'static, Result<Digested<B>, Error>> {
@@ -197,8 +204,8 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// With no finalized block recorded there, the step checks the body at that commitment.
     /// A suffix walk follows the parent commitment it carries. If the header names a
     /// different parent, the walk ends and reads of lower heights return
-    /// [`Error::InvalidParent`]. A full mailbox may discard a sample for a height below a pending
-    /// prune, and the step treats that as no block recorded.
+    /// [`Error::InvalidParent`]. If the sample is interrupted, the step ends with
+    /// [`Error::Unavailable`].
     ///
     /// A polled range keeps the part of its remaining heights that `history` covers prefetched
     /// in forward order, within the capacity shared by all ranges
@@ -353,10 +360,13 @@ impl<V: Variant> Walk<V> {
         // when it matches and a conflict otherwise. Without one, the body establishes
         // the anchor height or supplies the next parent link.
         let (height, commitment) = walk.lock().lowest();
-        let outcome = match marshal.get_info(height).await {
-            Some((_, digest)) if digest == V::commitment_to_inner(commitment) => Err(End::Junction),
-            Some(_) => Err(End::Failed(Error::InvalidDigest)),
-            None => match marshal.acquire(commitment).await {
+        let outcome = match marshal.lookup_info(height.into(), true).await {
+            Err(_) => Err(End::Failed(Error::Unavailable)),
+            Ok(Some((_, digest))) if digest == V::commitment_to_inner(commitment) => {
+                Err(End::Junction)
+            }
+            Ok(Some(_)) => Err(End::Failed(Error::InvalidDigest)),
+            Ok(None) => match marshal.acquire(commitment).await {
                 Ok(block) if block.height() == height => Ok(block),
                 Ok(_) => Err(End::Failed(Error::InvalidHeight)),
                 Err(_) => Err(End::Failed(Error::Unavailable)),
@@ -552,10 +562,9 @@ impl<B: Block> Blocks<B> {
     /// can no longer complete. The closures must share their metadata. Bodies a closure retains
     /// live as long as the source and its clones.
     ///
-    /// `digest` is consulted again when a fetched block arrives, so metadata that becomes
-    /// resident during the request is still enforced. [`resolve_digest`](Self::resolve_digest)
-    /// returns what `digest` returns and fetches nothing, so its `None` says only that `digest`
-    /// has none for the height.
+    /// All clones remember each selected digest once observed. A miss is provisional.
+    /// When a body arrives, the source checks for any digest that became available
+    /// during the request. [`resolve_digest`](Self::resolve_digest) fetches no bodies.
     ///
     /// Each range holds at most `window` pending or buffered body acquisitions.
     #[cfg(any(test, feature = "mocks"))]
@@ -567,7 +576,11 @@ impl<B: Block> Blocks<B> {
     {
         Self {
             tip,
-            source: Arc::new(CallbackSource { digest, fetch }),
+            source: Arc::new(CallbackSource {
+                known: Mutex::default(),
+                digest,
+                fetch,
+            }),
             window: window.get(),
         }
     }
@@ -612,7 +625,7 @@ impl<B: Block> Blocks<B> {
     /// the lookup follows parent links until it reaches `height` or finds a finalized block.
     /// The digests it discovers stay resident.
     ///
-    /// It returns [`Error::InvalidDigest`] if the branch conflicts with finalized history,
+    /// It returns [`Error::InvalidDigest`] below a conflict with finalized history,
     /// [`Error::InvalidHeight`] if a walked body is not at its commitment's height, and
     /// [`Error::InvalidParent`] if a walked body's header names another parent than the parent
     /// commitment it carries. It returns [`Error::Unavailable`] if its history did not end at the

@@ -107,8 +107,9 @@ pub(crate) struct ObservedBlock<S: Scheme, D: Digest> {
     pub(crate) observation: Observation,
     /// The authenticated block.
     pub(crate) block: Arc<SignedTransactionBlock<S, D>>,
-    /// Whether this is the local producer's own custodied block, valid without a check.
-    pub(crate) custodied: bool,
+    /// A locally custodied block is valid without an application check.
+    /// Its earlier producer headers supply links even before their signatures arrive.
+    pub(crate) custodied: Option<Vec<BlockRef<D>>>,
 }
 
 /// The certified tip and the known branches through its height.
@@ -119,6 +120,25 @@ pub(crate) struct ObservedBlock<S: Scheme, D: Digest> {
 pub(crate) struct ValidatorAnchor<D: Digest> {
     pub(crate) block: BlockRef<D>,
     pub(crate) prefixes: BTreeMap<BlockRef<D>, History<D>>,
+}
+
+impl<D: Digest> ValidatorAnchor<D> {
+    /// Extend existing snapshots only at the same certified block. An older
+    /// snapshot may still hold a rival branch whose headers have retired.
+    pub(crate) fn extend(&mut self, other: Self) {
+        if self.block != other.block {
+            return;
+        }
+        for (tip, history) in other.prefixes {
+            if self
+                .prefixes
+                .get(&tip)
+                .is_none_or(|held| history.commitments().len() > held.commitments().len())
+            {
+                self.prefixes.insert(tip, history);
+            }
+        }
+    }
 }
 
 #[cfg(any(test, feature = "mocks"))]
@@ -142,7 +162,7 @@ impl<D: Digest> ValidatorAnchor<D> {
 pub(crate) enum ValidatorCommand<S: Scheme, D: Digest> {
     /// Route an authenticated block to the plane.
     Observe(ObservedBlock<S, D>),
-    /// The chain's certified anchor advanced to this block, so blocks at or below it are settled.
+    /// Settle through a new certified block or extend the history of the current one.
     AnchorAdvanced(ValidatorAnchor<D>),
     /// Replace the plane's read-copy of the machine's durable DA choices above the anchor.
     Chosen(Vec<DaChoice<D>>),

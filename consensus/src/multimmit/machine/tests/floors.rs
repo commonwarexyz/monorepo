@@ -347,7 +347,9 @@ fn parent_retirement_preserves_history_for_a_retained_leader() {
     // After view two's transitions retire, the parent is released exactly once and the leader's
     // history goes with it.
     let parent_id = parent.id::<Sha256>();
-    machine.views.retire_transitions_through(View::new(2));
+    machine
+        .views
+        .retire_transitions_through(View::new(2), |_| {});
     assert!(
         machine
             .views
