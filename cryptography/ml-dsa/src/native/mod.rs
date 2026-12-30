@@ -87,6 +87,7 @@ pub use crate::scheme::native::{MlDsa44, MlDsa65, MlDsa87};
 use crate::scheme::{SEED_LENGTH, private::Backend};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
+use commonware_cryptography::secret::Stack;
 use commonware_simd::{Operation, Simd, dispatch};
 use core::marker::PhantomData;
 use dsa::SigningKey;
@@ -176,11 +177,14 @@ impl<S: Simd, P: Parameters, const K: usize, const L: usize> Operation<S> for De
 }
 
 /// Implements [Backend] for [Native] and the parameter set `$variant`, whose matrix has `$k` rows
-/// and `$l` columns.
+/// and `$l` columns. The last argument gives the KiB of stack that each operation clears.
 macro_rules! impl_backend {
-    ($variant:ty, $k:literal, $l:literal) => {
+    ($variant:ty, $k:literal, $l:literal, [$expand:literal, $sign:literal]) => {
         impl Backend<$variant> for Native {
             type SigningKey = SigningKey<$k, $l>;
+
+            const EXPAND: Stack = Stack::bytes::<{ $expand << 10 }>();
+            const SIGN: Stack = Stack::bytes::<{ $sign << 10 }>();
 
             fn expand(seed: &[u8; SEED_LENGTH]) -> (Self::SigningKey, Vec<u8>) {
                 dispatch(Generate::<$variant, $k, $l>(seed, PhantomData))
@@ -205,6 +209,11 @@ macro_rules! impl_backend {
                 })
             }
 
+            #[cfg(feature = "fuzz")]
+            fn public(key: &Self::SigningKey) -> Vec<Vec<u8>> {
+                key.public()
+            }
+
             #[cfg(test)]
             fn decode(signing_key: &[u8]) -> Self::SigningKey {
                 dispatch(Decode::<$variant, $k, $l>(signing_key, PhantomData))
@@ -218,6 +227,6 @@ macro_rules! impl_backend {
     };
 }
 
-impl_backend!(MlDsa44, 4, 4);
-impl_backend!(MlDsa65, 6, 5);
-impl_backend!(MlDsa87, 8, 7);
+impl_backend!(MlDsa44, 4, 4, [34, 56]);
+impl_backend!(MlDsa65, 6, 5, [46, 72]);
+impl_backend!(MlDsa87, 8, 7, [61, 92]);

@@ -5,7 +5,10 @@ use commonware_codec::{
     Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
     FixedSize, Read, ReadExt, Write,
 };
-use commonware_cryptography::Secret;
+use commonware_cryptography::{
+    Secret,
+    secret::{Stack, scrubbed},
+};
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_utils::{Array, Span, sequence::FixedBytes, union_unique};
@@ -23,6 +26,9 @@ use zeroize::Zeroizing;
 
 pub(super) const SEED_LENGTH: usize = 32;
 
+/// Stack that encoding a seed or comparing two may use.
+const SEED: Stack = Stack::bytes::<{ 1 << 10 }>();
+
 /// A FIPS 204 parameter set, on one implementation of FIPS 204.
 ///
 /// The trait is sealed, so the variants of this crate are its only implementations.
@@ -38,12 +44,19 @@ pub(super) mod private {
     use super::SEED_LENGTH;
     #[cfg(not(feature = "std"))]
     use alloc::vec::Vec;
+    use commonware_cryptography::secret::Stack;
     use zeroize::ZeroizeOnDrop;
 
     /// An implementation of FIPS 204 for the parameter set `V`.
     pub trait Backend<V> {
         /// Private key expanded from a seed.
         type SigningKey: ZeroizeOnDrop + Send + Sync + 'static;
+
+        /// Stack that key generation may use, from the draw of the seed on.
+        const EXPAND: Stack;
+
+        /// Stack that signing may use for a message of any length.
+        const SIGN: Stack;
 
         /// Expands `seed` with `ML-DSA.KeyGen_internal` and returns the private key and the
         /// encoded public key.
@@ -56,6 +69,10 @@ pub(super) mod private {
         /// Verifies `signature` over `message` under `context`, of at most 255 bytes, with pure
         /// `ML-DSA.Verify`. `public_key` and `signature` are encodings of the sizes of `V`.
         fn verify(public_key: &[u8], context: &[u8], message: &[u8], signature: &[u8]) -> bool;
+
+        /// Returns the bytes of the public values that a private key holds and does not wipe.
+        #[cfg(feature = "fuzz")]
+        fn public(key: &Self::SigningKey) -> Vec<Vec<u8>>;
 
         /// Decodes the FIPS 204 private key `sk`.
         #[cfg(test)]
@@ -90,8 +107,8 @@ struct Keys<V: Variant> {
 }
 
 impl<V: Variant> PrivateKey<V> {
-    /// Expands `seed` with FIPS 204 `ML-DSA.KeyGen_internal`.
-    fn expand(seed: &[u8; SEED_LENGTH]) -> Self {
+    /// Expands `seed` with FIPS 204 `ML-DSA.KeyGen_internal`, for a caller that clears the stack.
+    pub(crate) fn expand(seed: &[u8; SEED_LENGTH]) -> Self {
         let (signing_key, public_key) = V::Backend::expand(seed);
         let public_key = PublicKey::decode(public_key)
             .expect("the backend must derive a public key of the size of its parameter set");
@@ -103,15 +120,27 @@ impl<V: Variant> PrivateKey<V> {
             }),
         }
     }
-}
 
-impl<V: Variant> commonware_cryptography::PrivateKey for PrivateKey<V> {}
+    /// Draws a seed and expands it, for a caller that clears the stack.
+    pub(crate) fn draw(rng: &mut impl CryptoRng) -> Self {
+        let mut seed = Zeroizing::new([0u8; SEED_LENGTH]);
+        rng.fill_bytes(&mut *seed);
+        Self::expand(&seed)
+    }
 
-impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
-    type Signature = Signature<V>;
-    type PublicKey = PublicKey<V>;
+    /// Decodes a seed and expands it, for a caller that clears the stack.
+    pub(crate) fn import(buf: &mut impl Buf) -> Result<Self, CodecError> {
+        let seed = Zeroizing::new(<[u8; SEED_LENGTH]>::read(buf)?);
+        Ok(Self::expand(&seed))
+    }
 
-    fn sign(&self, namespace: &[u8], msg: &[u8]) -> Self::Signature {
+    /// Encodes the seed, for a caller that clears the stack.
+    pub(crate) fn export(&self, buf: &mut impl BufMut) {
+        self.keys.seed.expose_unscrubbed(|seed| seed.write(buf));
+    }
+
+    /// Signs `msg` under `namespace`, for a caller that clears the stack.
+    pub(crate) fn sign_unscrubbed(&self, namespace: &[u8], msg: &[u8]) -> Signature<V> {
         // FIPS 204 caps the context string at 255 bytes and permits an empty default (`0x00 ||
         // 0x00` still separates pure ML-DSA from HashML-DSA). Because `namespace` is unbounded,
         // domain separation lives in `union_unique(namespace, msg)` under an empty context.
@@ -123,6 +152,59 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
             _variant: PhantomData,
         }
     }
+}
+
+/// The secret operations of [PrivateKey] without their scrub.
+#[cfg(feature = "fuzz")]
+pub mod bare {
+    use super::*;
+
+    /// Runs [Random::random].
+    pub fn random<V: Variant>(rng: &mut impl CryptoRng) -> PrivateKey<V> {
+        PrivateKey::draw(rng)
+    }
+
+    /// Runs [Read::read_cfg].
+    pub fn read<V: Variant>(buf: &mut impl Buf) -> Result<PrivateKey<V>, CodecError> {
+        PrivateKey::import(buf)
+    }
+
+    /// Runs [Write::write].
+    pub fn write<V: Variant>(key: &PrivateKey<V>, buf: &mut impl BufMut) {
+        key.export(buf);
+    }
+
+    /// Runs [PartialEq::eq].
+    pub fn eq<V: Variant>(a: &PrivateKey<V>, b: &PrivateKey<V>) -> bool {
+        a.keys.seed.eq_unscrubbed(&b.keys.seed)
+    }
+
+    /// Runs [commonware_cryptography::Signer::sign].
+    pub fn sign<V: Variant>(key: &PrivateKey<V>, namespace: &[u8], msg: &[u8]) -> Signature<V> {
+        key.sign_unscrubbed(namespace, msg)
+    }
+
+    /// Returns the bytes of the public values that `key` holds and does not wipe when it drops.
+    pub fn public<V: Variant>(key: &PrivateKey<V>) -> Vec<Vec<u8>> {
+        V::Backend::public(&key.keys.signing_key)
+    }
+
+    /// Returns the stack that generation or decoding, signing, and encoding or comparison clear.
+    pub fn stacks<V: Variant>() -> [Stack; 3] {
+        [V::Backend::EXPAND, V::Backend::SIGN, SEED]
+    }
+}
+
+impl<V: Variant> commonware_cryptography::PrivateKey for PrivateKey<V> {}
+
+impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
+    type Signature = Signature<V>;
+    type PublicKey = PublicKey<V>;
+
+    /// Signs `msg` under `namespace` and clears the stack that this used.
+    fn sign(&self, namespace: &[u8], msg: &[u8]) -> Self::Signature {
+        scrubbed(V::Backend::SIGN, |_| self.sign_unscrubbed(namespace, msg))
+    }
 
     fn public_key(&self) -> Self::PublicKey {
         self.keys.public_key.clone()
@@ -130,25 +212,27 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
 }
 
 impl<V: Variant> Random for PrivateKey<V> {
+    /// Generates a key and clears the stack that this used, including that of `rng`. The key holds
+    /// its secrets on the heap.
     fn random(rng: &mut impl CryptoRng) -> Self {
-        let mut seed = Zeroizing::new([0u8; SEED_LENGTH]);
-        rng.fill_bytes(&mut *seed);
-        Self::expand(&seed)
+        scrubbed(V::Backend::EXPAND, |_| Self::draw(rng))
     }
 }
 
 impl<V: Variant> Write for PrivateKey<V> {
+    /// Writes the seed and clears the stack that this used. The caller owns the bytes in `buf`.
     fn write(&self, buf: &mut impl BufMut) {
-        self.keys.seed.expose_unscrubbed(|seed| seed.write(buf));
+        scrubbed(SEED, |_| self.export(buf));
     }
 }
 
 impl<V: Variant> Read for PrivateKey<V> {
     type Cfg = ();
 
+    /// Reads and expands a seed and clears the stack that this used. The caller owns the bytes in
+    /// `buf`.
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let seed = Zeroizing::new(<[u8; SEED_LENGTH]>::read(buf)?);
-        Ok(Self::expand(&seed))
+        scrubbed(V::Backend::EXPAND, |_| Self::import(buf))
     }
 }
 
@@ -157,8 +241,9 @@ impl<V: Variant> FixedSize for PrivateKey<V> {
 }
 
 impl<V: Variant> PartialEq for PrivateKey<V> {
+    /// Compares two seeds in constant time and clears the stack that this used.
     fn eq(&self, other: &Self) -> bool {
-        self.keys.seed.eq_unscrubbed(&other.keys.seed)
+        scrubbed(SEED, |_| self.keys.seed.eq_unscrubbed(&other.keys.seed))
     }
 }
 
@@ -491,7 +576,10 @@ commonware_macros::stability_scope!(ALPHA {
 
 // The tests run the `ml-dsa` crate through these variants on targets where the variants of the
 // crate run aws-lc.
-#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    any(test, feature = "fuzz"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 variant!(
     /// ML-DSA-44 on the `ml-dsa` crate.
     MlDsa44RustCrypto,
@@ -500,7 +588,10 @@ variant!(
     2420
 );
 
-#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    any(test, feature = "fuzz"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 variant!(
     /// ML-DSA-65 on the `ml-dsa` crate.
     MlDsa65RustCrypto,
@@ -509,7 +600,10 @@ variant!(
     3309
 );
 
-#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    any(test, feature = "fuzz"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 variant!(
     /// ML-DSA-87 on the `ml-dsa` crate.
     MlDsa87RustCrypto,

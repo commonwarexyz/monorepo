@@ -3,6 +3,7 @@
 use crate::{
     cases::{self, Case, Scrub},
     scan::{PASSES, Secret, Setup, stack},
+    schemes,
 };
 use commonware_cryptography::secret::{Stack, scrubbed};
 use std::{
@@ -14,6 +15,9 @@ use zeroize::optimization_barrier;
 
 /// A size that covers [leave] with a depth of 1 KiB.
 const COVERS: Stack = Stack::bytes::<{ 8 << 10 }>();
+
+/// A window for calls that use less than [COVERS].
+const SMALL: usize = 64 << 10;
 
 /// Leaves a copy of the secret below `DEPTH` bytes of other stack.
 #[inline(never)]
@@ -62,7 +66,32 @@ fn setup(operation: impl Fn(&Secret) + Copy + Sync + 'static) -> Setup {
 }
 
 #[test]
-fn entry_points_leave_no_secret() {
+fn hashers_leave_no_secret() {
+    check(cases::hashers());
+}
+
+#[test]
+fn ml_kem_leaves_no_secret() {
+    check(schemes::ml_kem());
+}
+
+#[test]
+fn ml_dsa_leaves_no_secret() {
+    check(schemes::ml_dsa());
+}
+
+#[test]
+fn wots_c_leaves_no_secret() {
+    check(schemes::wots_c());
+}
+
+#[test]
+fn wots_c_profiles_leave_no_secret() {
+    check(schemes::wots_c_profiles());
+}
+
+/// Checks that each call clears its stack and that its scrub has room to spare.
+fn check(cases: Vec<Case>) {
     let mut failures = Vec::new();
     let mut leaves = BTreeMap::new();
     for Case {
@@ -71,11 +100,18 @@ fn entry_points_leave_no_secret() {
         scrub: Scrub { method, size },
         scrubbed,
         bare,
-    } in cases::all()
+        public,
+    } in cases
     {
-        let bare = stack(1, &bare);
-        let clean = stack(PASSES, &scrubbed);
-        let report = format!("{subject} {call}: `{method}` clears {size} bytes.");
+        // The call returns some outputs above its scrub.
+        let window = size + (32 << 10);
+        let bare = stack(1, &bare, window, Some(&public));
+        let clean = stack(PASSES, &scrubbed, window, Some(&public));
+        let report = format!(
+            "{subject} {call}: `{method}` clears {size} bytes and touches the stack down to {}. \
+             Without the scrub, the call reaches an estimated {}.",
+            clean.least, bare.most
+        );
         println!("{report}");
         if let (Some(low), Some(high)) = (clean.residue.iter().max(), clean.residue.iter().min()) {
             failures.push(format!(
@@ -83,13 +119,13 @@ fn entry_points_leave_no_secret() {
                 clean.residue.len()
             ));
         }
-        *leaves.entry(call).or_insert(false) |= !bare.residue.is_empty();
+        *leaves.entry(method).or_insert(false) |= !bare.residue.is_empty();
     }
 
-    // A call that never leaves anything without its scrub would not test the scrub.
-    for (call, _) in leaves.iter().filter(|(_, leaves)| !**leaves) {
+    // Calls that never leave anything without their scrub would not test the scrub.
+    for (method, _) in leaves.iter().filter(|(_, leaves)| !**leaves) {
         failures.push(format!(
-            "{call}: leaves nothing in any implementation without a scrub"
+            "`{method}`: no call leaves anything without this scrub"
         ));
     }
     assert!(
@@ -104,8 +140,15 @@ fn entry_points_leave_no_secret() {
 }
 
 #[test]
+fn unwound_schemes_leave_no_secret() {
+    for (call, setup) in schemes::unwound() {
+        assert_eq!(stack(PASSES, &setup, SMALL, None).residue, [], "{call}");
+    }
+}
+
+#[test]
 fn scan_finds_a_copy() {
-    let found = stack(PASSES, &setup(leave::<1024>));
+    let found = stack(PASSES, &setup(leave::<1024>), SMALL, None);
     assert!(found.residue.len() >= size_of::<Secret>(), "{found:?}");
     assert!(found.least > 1024, "{found:?}");
 }
@@ -115,6 +158,8 @@ fn scan_finds_a_copy_below_the_scrub() {
     let found = stack(
         PASSES,
         &setup(|secret| scrubbed(COVERS, |_| leave::<{ 16 << 10 }>(secret))),
+        SMALL,
+        None,
     );
     assert!(found.residue.len() >= size_of::<Secret>(), "{found:?}");
 }
@@ -124,6 +169,8 @@ fn scrub_clears_after_return_and_unwind() {
     let returned = stack(
         PASSES,
         &setup(|secret| scrubbed(COVERS, |_| leave::<1024>(secret))),
+        SMALL,
+        None,
     );
     assert_eq!(returned.residue, []);
 
@@ -139,11 +186,13 @@ fn scrub_clears_after_return_and_unwind() {
             }));
             assert!(result.is_err());
         }),
+        SMALL,
+        None,
     );
     assert_eq!(unwound.residue, []);
 }
 
 #[test]
 fn scrub_starts_below_a_caller_that_ends_in_it() {
-    assert_eq!(stack(PASSES, &setup(scrub_last)).residue, []);
+    assert_eq!(stack(PASSES, &setup(scrub_last), SMALL, None).residue, []);
 }

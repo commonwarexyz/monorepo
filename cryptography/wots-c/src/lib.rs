@@ -30,6 +30,19 @@
 //! - [commonware-stream-wots-c](https://docs.rs/commonware-stream-wots-c) authenticates ordered
 //!   records with chained signatures.
 //!
+//! # Zeroization
+//!
+//! Deriving keys and signing clear the stack that they used when they return or unwind. No seed,
+//! chain node, salt key, or copy that the compiler made of one remains there. This holds for builds
+//! with `opt-level` 1 and above. Work that a [Strategy](commonware_parallel::Strategy) moves to
+//! another thread clears the stack of that thread. A thread needs as much free stack as an
+//! operation clears, which is at most 46 KiB.
+//!
+//! A function that takes a seed by value wipes its copy. The caller owns the original. A
+//! [PreparedKey], a [ChainSigner] and an [EpochTree](consensus::EpochTree) hold their secrets on
+//! the heap, so moving one copies none, and dropping one wipes them. Hashing a message is a public
+//! operation and clears nothing.
+//!
 //! # Preparing a signature
 //!
 //! The message digest and salt determine one digit per chain for a given key. The signer searches
@@ -95,6 +108,8 @@ extern crate alloc;
 )))] // ALPHA
 pub mod consensus;
 commonware_macros::stability_mod!(ALPHA, mod scheme);
+#[cfg(feature = "fuzz")]
+commonware_macros::stability_mod!(ALPHA, pub mod fuzz);
 commonware_macros::stability_mod!(ALPHA, mod simd);
 
 commonware_macros::stability_scope!(ALPHA {

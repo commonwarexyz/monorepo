@@ -15,6 +15,7 @@ use ::ml_dsa::{
 };
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
+use commonware_cryptography::secret::Stack;
 
 /// Backend that signs and verifies with the `ml-dsa` crate.
 pub struct RustCrypto;
@@ -22,8 +23,7 @@ pub struct RustCrypto;
 /// Expands `seed` with FIPS 204 `ML-DSA.KeyGen_internal` into the private key and the encoded
 /// public key.
 fn expand<P: MlDsaParams>(seed: &[u8; SEED_LENGTH]) -> (ExpandedSigningKey<P>, Vec<u8>) {
-    // The key zeroizes when it drops. `ml-dsa` leaves the values it derives the key from on the
-    // stack.
+    // The key zeroizes when it drops. The caller clears the values that it was derived from.
     let seed: &Seed = seed.into();
     let key = ExpandedSigningKey::<P>::from_seed(seed);
     let public_key = key.verifying_key().encode().to_vec();
@@ -58,11 +58,14 @@ fn verify<P: MlDsaParams>(
 }
 
 /// Implements [Backend] for [RustCrypto] and the parameter set `$variant` with the `ml-dsa`
-/// parameters `$params`.
+/// parameters `$params`. The last argument gives the KiB of stack that each operation clears.
 macro_rules! impl_backend {
-    ($variant:ty, $params:ty) => {
+    ($variant:ty, $params:ty, [$expand:literal, $sign:literal]) => {
         impl Backend<$variant> for RustCrypto {
             type SigningKey = ExpandedSigningKey<$params>;
+
+            const EXPAND: Stack = Stack::bytes::<{ $expand << 10 }>();
+            const SIGN: Stack = Stack::bytes::<{ $sign << 10 }>();
 
             fn expand(seed: &[u8; SEED_LENGTH]) -> (Self::SigningKey, Vec<u8>) {
                 expand::<$params>(seed)
@@ -79,6 +82,11 @@ macro_rules! impl_backend {
                 signature: &[u8],
             ) -> bool {
                 verify::<$params>(public_key, context, message, signature)
+            }
+
+            #[cfg(feature = "fuzz")]
+            fn public(_: &Self::SigningKey) -> Vec<Vec<u8>> {
+                Vec::new()
             }
 
             #[cfg(test)]
@@ -104,6 +112,6 @@ macro_rules! impl_backend {
     };
 }
 
-impl_backend!(MlDsa44, ::ml_dsa::MlDsa44);
-impl_backend!(MlDsa65, ::ml_dsa::MlDsa65);
-impl_backend!(MlDsa87, ::ml_dsa::MlDsa87);
+impl_backend!(MlDsa44, ::ml_dsa::MlDsa44, [360, 104]);
+impl_backend!(MlDsa65, ::ml_dsa::MlDsa65, [504, 138]);
+impl_backend!(MlDsa87, ::ml_dsa::MlDsa87, [664, 182]);

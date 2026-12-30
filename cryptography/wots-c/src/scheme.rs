@@ -1,13 +1,16 @@
 use crate::simd::{self, ChainJob, MAX_N, extract_digits};
 #[cfg(not(feature = "std"))]
-use alloc::{vec, vec::Vec};
+use alloc::{boxed::Box, vec, vec::Vec};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
     FixedArray, FixedSize, Read, ReadExt, Write,
     varint::{MAX_U64_VARINT_SIZE, UInt},
 };
-use commonware_cryptography::{Digest, DigestOf, Hasher, Secret, SecretHasher};
+use commonware_cryptography::{
+    Digest, DigestOf, Hasher, Secret, SecretHasher,
+    secret::{Stack, scrubbed},
+};
 use commonware_cryptography_blake3::Hasher as Blake3Hasher;
 use commonware_cryptography_keccak::shake256;
 use commonware_cryptography_sha2::sha256;
@@ -148,9 +151,15 @@ pub trait Variant:
 pub(crate) mod private {
     use super::{ChainJob, DigestOf, HashFamily, Variant};
     use crate::simd::{Grind, MAX_N};
-    use commonware_cryptography::Hasher as _;
+    use commonware_cryptography::{Hasher as _, secret::Stack};
 
     pub trait HashSuite: HashFamily {
+        /// Stack that deriving one-time keys may use, for any number of them.
+        const DERIVE: Stack;
+
+        /// Stack that signing with a prepared key may use.
+        const SIGN: Stack;
+
         /// Hashes concatenated parts into `n <= 32` bytes.
         fn hash_n(parts: &[&[u8]], n: usize) -> [u8; MAX_N] {
             let full = Self::Hasher::hash(parts);
@@ -210,6 +219,9 @@ pub(crate) mod private {
 pub struct Blake3;
 
 impl private::HashSuite for Blake3 {
+    const DERIVE: Stack = Stack::bytes::<{ 46 << 10 }>();
+    const SIGN: Stack = Stack::bytes::<{ 26 << 10 }>();
+
     fn salt_hash(base_key: &DigestOf<Self::Hasher>, salt: &[u8], n: usize) -> [u8; MAX_N] {
         // The low counter bits select one slot in a 64-byte keyed output block.
         //
@@ -274,6 +286,9 @@ impl HashFamily for Blake3 {
 pub struct Sha256;
 
 impl private::HashSuite for Sha256 {
+    const DERIVE: Stack = Stack::bytes::<{ 37 << 10 }>();
+    const SIGN: Stack = Stack::bytes::<{ 25 << 10 }>();
+
     fn salt_hash(base_key: &DigestOf<Self::Hasher>, salt: &[u8], n: usize) -> [u8; MAX_N] {
         // The zero-padded key occupies the entire first block.
         Self::hash_n(&[base_key, &[0; 32], &salt[..n]], n)
@@ -315,6 +330,9 @@ impl HashFamily for Sha256 {
 pub struct Sha3;
 
 impl private::HashSuite for Sha3 {
+    const DERIVE: Stack = Stack::bytes::<{ 33 << 10 }>();
+    const SIGN: Stack = Stack::bytes::<{ 27 << 10 }>();
+
     fn salt_hash(base_key: &DigestOf<Self::Hasher>, salt: &[u8], n: usize) -> [u8; MAX_N] {
         Self::hash_n(&[base_key, &salt[..n]], n)
     }
@@ -605,13 +623,10 @@ fn compute_base_key<H: Hasher>(label: &Label, counter: u64, msg_digest: &H::Dige
     H::hash(&[DOMAIN_BASE_KEY, label, &counter.to_le_bytes(), msg_digest])
 }
 
+/// Derives the salt key. The caller clears the stack, so this can use the faster public hash.
 #[inline]
-fn compute_salt_key<H: SecretHasher>(
-    seed: &[u8; SEED_LEN],
-    label: &Label,
-    counter: u64,
-) -> H::Digest {
-    H::hash_secret(&[DOMAIN_SALT_KEY, seed, label, &counter.to_le_bytes()])
+fn compute_salt_key<H: Hasher>(seed: &[u8; SEED_LEN], label: &Label, counter: u64) -> H::Digest {
+    H::hash(&[DOMAIN_SALT_KEY, seed, label, &counter.to_le_bytes()])
 }
 
 /// Writes the message-specific salt and returns the chain positions it selects.
@@ -629,7 +644,7 @@ fn grind_salt<V: Variant>(
 ) -> [u16; MAX_L] {
     // The secret salt key prevents precomputing chain positions for chosen messages.
     let (prefix, suffix) = salt.split_at_mut(V::N - 4);
-    let mut full = V::Hasher::hash_secret(&[
+    let mut full = V::Hasher::hash(&[
         DOMAIN_SALT_PREFIX,
         salt_key,
         label,
@@ -1002,8 +1017,9 @@ pub struct PreparedKey<V: Variant> {
     /// Commitment to all chain tips.
     #[zeroize(skip)]
     public_key: PublicKey<V>,
-    /// Secret salt derivation key for this counter.
-    salt_key: V::Digest,
+    /// Secret salt derivation key for this counter. Like the table it is on the heap, so moving the
+    /// key copies no secret.
+    salt_key: Box<V::Digest>,
     /// Each row holds one word from the same position in all chains.
     ///
     /// ```text
@@ -1015,7 +1031,14 @@ pub struct PreparedKey<V: Variant> {
 
 impl<V: Variant> PreparedKey<V> {
     /// Generates a precomputed key table and its `PublicKey<V>` for `(seed, label, counter)`.
+    ///
+    /// This clears the stack that it used. The caller owns the seed and the returned key.
     pub fn generate(seed: &[u8; SEED_LEN], label: Label, counter: u64) -> Self {
+        scrubbed(V::Suite::DERIVE, |_| Self::derive(seed, label, counter))
+    }
+
+    /// Derives a prepared key for a caller that clears the stack.
+    pub(crate) fn derive(seed: &[u8; SEED_LEN], label: Label, counter: u64) -> Self {
         let table = vec![0u32; V::W * (V::N / 4) * V::L];
         Self::generate_with_table(seed, label, counter, table)
     }
@@ -1069,7 +1092,7 @@ impl<V: Variant> PreparedKey<V> {
             label,
             counter,
             public_key,
-            salt_key: compute_salt_key::<V::Hasher>(seed, &label, counter),
+            salt_key: Box::new(compute_salt_key::<V::Hasher>(seed, &label, counter)),
             table,
         }
     }
@@ -1147,21 +1170,34 @@ impl<V: Variant> PreparedKey<V> {
                 label,
                 counter: c0,
                 public_key: pk0,
-                salt_key: compute_salt_key::<V::Hasher>(seed, &label, c0),
+                salt_key: Box::new(compute_salt_key::<V::Hasher>(seed, &label, c0)),
                 table: tbl0,
             },
             Self {
                 label,
                 counter: c1,
                 public_key: pk1,
-                salt_key: compute_salt_key::<V::Hasher>(seed, &label, c1),
+                salt_key: Box::new(compute_salt_key::<V::Hasher>(seed, &label, c1)),
                 table: tbl1,
             },
         )
     }
 
     /// Computes only the `PublicKey<V>` for `(seed, label, counter)` without retaining the table.
+    ///
+    /// This clears the stack that it used. The caller owns the seed.
     pub fn public_key_only(seed: &[u8; SEED_LEN], label: Label, counter: u64) -> PublicKey<V> {
+        scrubbed(V::Suite::DERIVE, |_| {
+            Self::derive_public_key(seed, label, counter)
+        })
+    }
+
+    /// Derives a public key for a caller that clears the stack.
+    pub(crate) fn derive_public_key(
+        seed: &[u8; SEED_LEN],
+        label: Label,
+        counter: u64,
+    ) -> PublicKey<V> {
         let n = V::N;
         let l = V::L;
         let w = V::W;
@@ -1196,7 +1232,7 @@ impl<V: Variant> PreparedKey<V> {
     }
 
     /// Derives public keys for `count` consecutive counters starting at `start_counter`. Chains
-    /// from different keys can share a batch.
+    /// from different keys can share a batch. The caller clears the stack.
     pub(crate) fn public_keys_batch(
         seed: &[u8; SEED_LEN],
         label: Label,
@@ -1208,7 +1244,7 @@ impl<V: Variant> PreparedKey<V> {
         let w = V::W;
 
         // Keep each counter's chains together so their tips can be recovered in slot order.
-        let mut jobs = Vec::with_capacity(count * l);
+        let mut jobs = Zeroizing::new(Vec::with_capacity(count * l));
         let mut starts = [[0u8; MAX_N]; MAX_L];
         for k in 0..count {
             let counter = start_counter + k as u64;
@@ -1258,6 +1294,9 @@ impl<V: Variant> PreparedKey<V> {
     /// Deterministically signs one message and consumes the prepared key. Save the signature for
     /// retries. Recreating the key from the same seed, label and counter bypasses this protection.
     ///
+    /// This wipes the key and clears the stack that it used. Hashing the message is a public
+    /// operation.
+    ///
     /// ```compile_fail,E0382
     /// use commonware_cryptography_wots_c::{PreparedKey, WotsCBlake3W256};
     ///
@@ -1268,9 +1307,14 @@ impl<V: Variant> PreparedKey<V> {
     pub fn sign(self, namespace: &[u8], msg: &[u8]) -> Signature<V> {
         // Bind the namespace and message before deriving the salt.
         let digest = hash_message_digest::<V::Hasher>(namespace, msg);
+        scrubbed(V::Suite::SIGN, |_| self.sign_digest(&digest))
+    }
+
+    /// Signs a message digest for a caller that clears the stack.
+    pub(crate) fn sign_digest(&self, digest: &V::Digest) -> Signature<V> {
         let mut buf = [0u8; (MAX_L + 1) * MAX_N];
         let signature = &mut buf[..V::Signature::SIZE];
-        self.write_signature(&digest, signature);
+        self.write_signature(digest, signature);
         Signature::decode(Copying(signature))
             .expect("constructed signature must match variant size")
     }
@@ -1297,6 +1341,9 @@ impl<V: Variant> PreparedKey<V> {
 
     /// Signs directly from `(seed, label, counter)`. Use this tuple for only one message and
     /// variant.
+    ///
+    /// This clears the stack that it used. The caller owns the seed. Hashing the message is a
+    /// public operation.
     pub fn sign_stateless(
         seed: &[u8; SEED_LEN],
         label: Label,
@@ -1305,9 +1352,12 @@ impl<V: Variant> PreparedKey<V> {
         msg: &[u8],
     ) -> Signature<V> {
         let msg_digest = hash_message_digest::<V::Hasher>(namespace, msg);
-        Self::sign_stateless_digest(seed, label, counter, &msg_digest)
+        scrubbed(V::Suite::DERIVE, |_| {
+            Self::sign_stateless_digest(seed, label, counter, &msg_digest)
+        })
     }
 
+    /// Signs a message digest for a caller that clears the stack.
     pub(crate) fn sign_stateless_digest(
         seed: &[u8; SEED_LEN],
         label: Label,
@@ -1483,7 +1533,8 @@ fn chained_digest_parts<V: Variant>(
 /// [Self::sign] prepares the next key before returning if a counter remains. [Self::sign_deferred]
 /// lets the sender transmit a signature before calling [Self::prepare_next] to replenish the cache.
 pub struct ChainSigner<V: Variant> {
-    seed: Secret<[u8; SEED_LEN]>,
+    /// On the heap, so that moving the signer copies no secret.
+    seed: Box<Secret<[u8; SEED_LEN]>>,
     current: PreparedKey<V>,
     next: Option<PreparedKey<V>>,
     next2: Option<PreparedKey<V>>,
@@ -1500,12 +1551,23 @@ impl<V: Variant> Drop for ChainSigner<V> {
 
 impl<V: Variant> ChainSigner<V> {
     /// Prepares keys 0 and 1. Use a fresh secret seed for each chain, including after a restart.
+    ///
+    /// This wipes its copy of the seed and clears the stack that it used. The caller owns the
+    /// original seed and the returned signer.
+    #[inline(never)]
     pub fn new(seed: [u8; SEED_LEN], label: Label) -> Self {
+        // The caller cannot reach the argument, which is a copy. Inlining could add another.
+        let seed = Zeroizing::new(seed);
+        scrubbed(V::Suite::DERIVE, |_| Self::derive(&seed, label))
+    }
+
+    /// Prepares keys 0 and 1 for a caller that clears the stack.
+    pub(crate) fn derive(seed: &[u8; SEED_LEN], label: Label) -> Self {
         // The first signature needs both the current key and the next public key.
         let needed = V::W * (V::N / 4) * V::L;
         let (current, next) = if V::N == 16 && V::L == 16 {
             PreparedKey::generate_pair_with_tables(
-                &seed,
+                seed,
                 label,
                 0,
                 1,
@@ -1514,12 +1576,12 @@ impl<V: Variant> ChainSigner<V> {
             )
         } else {
             (
-                PreparedKey::generate(&seed, label, 0),
-                PreparedKey::generate(&seed, label, 1),
+                PreparedKey::derive(seed, label, 0),
+                PreparedKey::derive(seed, label, 1),
             )
         };
         Self {
-            seed: Secret::new_unscrubbed(seed),
+            seed: Box::new(Secret::new_unscrubbed(*seed)),
             current,
             next: Some(next),
             next2: None,
@@ -1545,16 +1607,16 @@ impl<V: Variant> ChainSigner<V> {
 
     /// Prepares the next key if one exists. For 16 chains of 16-byte nodes, a refill can generate
     /// two keys together and reuse the consumed tables.
+    ///
+    /// This clears the stack that it used.
     pub fn prepare_next(&mut self) {
-        // Use a key left over from a paired refill before deriving more keys.
-        if self.next.is_some() {
-            return;
+        if self.next.is_none() {
+            scrubbed(V::Suite::DERIVE, |_| self.refill());
         }
-        if let Some(k) = self.next2.take() {
-            self.next = Some(k);
-            return;
-        }
+    }
 
+    /// Derives the next keys for a caller that clears the stack.
+    pub(crate) fn refill(&mut self) {
         // At the last counter there is no successor to prepare.
         let Some(c1) = self.current.counter().checked_add(1) else {
             return;
@@ -1594,6 +1656,8 @@ impl<V: Variant> ChainSigner<V> {
 
     /// Signs the concatenation of `parts` under `namespace` without assembling a contiguous
     /// message. Advances one key on success.
+    ///
+    /// This clears the stack that it used. Hashing the message is a public operation.
     pub fn sign_deferred_parts(
         &mut self,
         namespace: &[u8],
@@ -1601,21 +1665,30 @@ impl<V: Variant> ChainSigner<V> {
     ) -> Result<ChainedSignature<V>, Error> {
         // Reserve the next key before using the current one to sign.
         self.prepare_next();
-        let next = self.next.take().ok_or(Error::CounterExhausted)?;
-        let next_public_key = next.public_key();
+        let next_public_key = self
+            .next
+            .as_ref()
+            .ok_or(Error::CounterExhausted)?
+            .public_key();
         let digest = chained_digest_parts::<V>(&next_public_key, namespace, parts);
+        scrubbed(V::Suite::SIGN, |_| Ok(self.advance(&digest)))
+    }
 
+    /// Signs a record digest and moves to the next key, for a caller that clears the stack.
+    pub(crate) fn advance(&mut self, digest: &V::Digest) -> ChainedSignature<V> {
         // Prefix the salted signature with the next key it authenticates.
         let mut buf = [0u8; (MAX_L + 2) * MAX_N];
         let record = &mut buf[..V::ChainedSignature::SIZE];
-        record[..V::N].copy_from_slice(next_public_key.as_ref());
-        self.current.write_signature(&digest, &mut record[V::N..]);
+        let next = self.next.take().expect("the next key must be prepared");
+        record[..V::N].copy_from_slice(next.public_key.as_ref());
+        self.current.write_signature(digest, &mut record[V::N..]);
         let sig = ChainedSignature::decode(Copying(record))
             .expect("constructed chained signature must match variant size");
 
         // Keep up to two consumed tables for the next refill. The signer wipes spare storage on
         // drop.
         let mut old = core::mem::replace(&mut self.current, next);
+        self.next = self.next2.take();
         let recycled = core::mem::take(&mut old.table);
         if self.spare0.is_empty() {
             self.spare0 = recycled;
@@ -1624,7 +1697,7 @@ impl<V: Variant> ChainSigner<V> {
         } else {
             old.table = recycled;
         }
-        Ok(sig)
+        sig
     }
 
     /// Signs `(namespace, msg)`, advances one key and prepares its successor if one exists.
@@ -1632,6 +1705,82 @@ impl<V: Variant> ChainSigner<V> {
         let sig = self.sign_deferred(namespace, msg)?;
         self.prepare_next();
         Ok(sig)
+    }
+}
+
+/// The secret operations of [PreparedKey] and [ChainSigner] without their scrub.
+#[cfg(feature = "fuzz")]
+pub mod bare {
+    use super::*;
+
+    /// Runs [PreparedKey::generate].
+    pub fn generate<V: Variant>(
+        seed: &[u8; SEED_LEN],
+        label: Label,
+        counter: u64,
+    ) -> PreparedKey<V> {
+        PreparedKey::derive(seed, label, counter)
+    }
+
+    /// Runs [PreparedKey::public_key_only].
+    pub fn public_key_only<V: Variant>(
+        seed: &[u8; SEED_LEN],
+        label: Label,
+        counter: u64,
+    ) -> PublicKey<V> {
+        PreparedKey::derive_public_key(seed, label, counter)
+    }
+
+    /// Runs [PreparedKey::sign].
+    pub fn sign<V: Variant>(key: PreparedKey<V>, namespace: &[u8], msg: &[u8]) -> Signature<V> {
+        key.sign_digest(&hash_message_digest::<V::Hasher>(namespace, msg))
+    }
+
+    /// Runs [PreparedKey::sign_stateless].
+    pub fn sign_stateless<V: Variant>(
+        seed: &[u8; SEED_LEN],
+        label: Label,
+        counter: u64,
+        namespace: &[u8],
+        msg: &[u8],
+    ) -> Signature<V> {
+        let digest = hash_message_digest::<V::Hasher>(namespace, msg);
+        PreparedKey::sign_stateless_digest(seed, label, counter, &digest)
+    }
+
+    /// Runs [ChainSigner::new].
+    pub fn chain<V: Variant>(seed: &[u8; SEED_LEN], label: Label) -> ChainSigner<V> {
+        ChainSigner::derive(seed, label)
+    }
+
+    /// Runs [ChainSigner::prepare_next] on a signer that has no next key.
+    pub fn prepare_next<V: Variant>(signer: &mut ChainSigner<V>) {
+        signer.refill();
+    }
+
+    /// Runs [ChainSigner::sign_deferred] on a signer that has a next key.
+    pub fn sign_deferred<V: Variant>(
+        signer: &mut ChainSigner<V>,
+        namespace: &[u8],
+        msg: &[u8],
+    ) -> ChainedSignature<V> {
+        let next = signer.next.as_ref().expect("the next key must be prepared");
+        let digest = chained_digest_parts::<V>(&next.public_key(), namespace, &[msg]);
+        signer.advance(&digest)
+    }
+
+    /// Returns the public digest that a chained signature covers.
+    pub fn chained_digest<V: Variant>(
+        next: &PublicKey<V>,
+        namespace: &[u8],
+        msg: &[u8],
+    ) -> V::Digest {
+        chained_digest_parts::<V>(next, namespace, &[msg])
+    }
+
+    /// Returns the stack that deriving keys and signing with a prepared key clear.
+    pub fn stacks<V: Variant>() -> [Stack; 2] {
+        [V::Suite::DERIVE, V::Suite::SIGN]
     }
 }
 
@@ -2028,9 +2177,9 @@ mod tests {
     #[case::sha3(PhantomData::<WotsCSha3W16>)]
     fn prepared_key_wipes_salt_key<V: Variant>(#[case] _v: PhantomData<V>) {
         let mut key = PreparedKey::<V>::generate(&SEED, LABEL, 7);
-        assert_ne!(key.salt_key, V::Digest::EMPTY);
+        assert_ne!(*key.salt_key, V::Digest::EMPTY);
         key.zeroize();
-        assert_eq!(key.salt_key, V::Digest::EMPTY);
+        assert_eq!(*key.salt_key, V::Digest::EMPTY);
     }
 
     #[test]

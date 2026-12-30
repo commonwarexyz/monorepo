@@ -13,7 +13,7 @@ use commonware_cryptography_sha2::sha256;
 use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch};
 #[cfg(feature = "std")]
 use std::vec;
-use zeroize::Zeroize as _;
+use zeroize::Zeroize;
 
 /// Largest node in bytes across the supported profiles.
 pub(crate) const MAX_N: usize = 32;
@@ -46,6 +46,13 @@ pub struct ChainJob {
     pub(crate) start_pos: u32,
     /// Number of chain steps to execute.
     pub(crate) steps: u32,
+}
+
+impl Zeroize for ChainJob {
+    fn zeroize(&mut self) {
+        *self = Self::default();
+        zeroize::optimization_barrier(self);
+    }
 }
 
 /// Writes the digits from low to high and returns their sum. Profiles whose digits do not fill

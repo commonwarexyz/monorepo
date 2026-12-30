@@ -97,6 +97,18 @@ struct Expanded<const K: usize> {
     z: [u8; SEED],
 }
 
+#[cfg(feature = "fuzz")]
+impl<const K: usize> DecapsulationKey<K> {
+    /// Returns the bytes of the matrix, of `t`, and of `h` as the key holds them.
+    pub fn public(&self) -> Vec<Vec<u8>> {
+        let polys = self.0.a.as_flattened().iter().chain(&self.0.t);
+        polys
+            .map(|poly| poly.0.iter().flat_map(|c| c.to_ne_bytes()).collect())
+            .chain([self.0.h.to_vec()])
+            .collect()
+    }
+}
+
 impl<const K: usize> Expanded<K> {
     /// Returns a key with every part zero.
     fn zero() -> Box<Self> {

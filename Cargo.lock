@@ -2412,11 +2412,15 @@ dependencies = [
 name = "commonware-cryptography-wiping"
 version = "2026.12.0"
 dependencies = [
+ "bytes",
  "commonware-codec",
  "commonware-cryptography",
  "commonware-cryptography-blake3",
  "commonware-cryptography-keccak",
+ "commonware-cryptography-ml-dsa",
+ "commonware-cryptography-ml-kem",
  "commonware-cryptography-sha2",
+ "commonware-cryptography-wots-c",
  "commonware-math",
  "commonware-parallel",
  "commonware-utils",

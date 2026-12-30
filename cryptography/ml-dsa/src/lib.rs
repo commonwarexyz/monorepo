@@ -64,17 +64,24 @@
 //!
 //! # Zeroization
 //!
-//! Clones of a private key share one expansion, and the last clone to drop zeroizes the seed and
-//! the secret parts of the expansion. The `ml-dsa` crate does not wipe the intermediate values
-//! of key generation and signing from the stack.
+//! Generating, decoding, encoding, and comparing a private key and signing with it clear the stack
+//! that they used when they return or unwind. No seed, private vector, mask, or copy that the
+//! compiler made of one remains there. This holds on every implementation, for builds with
+//! `opt-level` 1 and above. The random number generator runs inside the cleared part. A thread
+//! needs as much free stack as an operation clears:
 //!
-//! In the implementation of this crate, key generation and signing also zeroize the buffers that
-//! hold seeds, private vectors, masks, and values computed from a mask. Signing leaves only what a
-//! signature reveals: the `z` and the hint of the attempt that passed, which the signature holds,
-//! and the `w1` of that attempt, which any verifier recomputes. A kernel does not clear the copies
-//! that it works on, such as a Keccak state while it permutes it or the coefficients that it packs.
-//! Temporaries that the compiler spills on the stack and values left in vector registers are not
-//! cleared either.
+//! ```text
+//!   implementation   key generation, decoding   signing
+//!   --------------   ------------------------   -------
+//!   this crate            at most  61 KiB          92 KiB
+//!   aws-lc                at most 138 KiB         156 KiB
+//!   ml-dsa crate          at most 664 KiB         182 KiB
+//! ```
+//!
+//! The caller owns the bytes that a key encodes to or decodes from. A private key holds its secrets
+//! on the heap, so moving it copies none. Clones share one expansion, and the last clone to drop
+//! zeroizes the seed and the secret parts of the expansion. The `ml-dsa` crate also computes in
+//! heap blocks of its own, which this crate cannot clear.
 //!
 //! # Example
 //! ```rust
@@ -158,7 +165,11 @@ commonware_macros::stability_scope!(BETA, cfg(any(
     mod aws_lc;
 
     // Tests also exercise RustCrypto on the targets that use AWS-LC.
-    #[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(any(
+        test,
+        feature = "fuzz",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     mod rustcrypto;
 
     mod scheme;

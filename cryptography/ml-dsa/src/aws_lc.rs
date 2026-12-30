@@ -18,6 +18,7 @@ use aws_lc_rs::{
 // Ensure aws-lc-sys is linked directly for the prefixed signing and verification symbols below.
 use aws_lc_sys as _;
 use commonware_codec::FixedSize as _;
+use commonware_cryptography::secret::Stack;
 use core::ffi::c_int;
 use zeroize::Zeroizing;
 
@@ -273,11 +274,15 @@ fn verify(
 }
 
 /// Implements [Backend] for [AwsLc] and the parameter set `$variant` with the aws-lc functions
-/// and sizes of that parameter set.
+/// and sizes of that parameter set. The second argument gives the KiB of stack that each operation
+/// clears.
 macro_rules! impl_backend {
-    ($variant:ty, $algorithm:expr) => {
+    ($variant:ty, [$expand:literal, $sign:literal], $algorithm:expr) => {
         impl Backend<$variant> for AwsLc {
             type SigningKey = Zeroizing<Box<[u8]>>;
+
+            const EXPAND: Stack = Stack::bytes::<{ $expand << 10 }>();
+            const SIGN: Stack = Stack::bytes::<{ $sign << 10 }>();
 
             fn expand(seed: &[u8; SEED_LENGTH]) -> (Self::SigningKey, Vec<u8>) {
                 expand(&$algorithm, seed)
@@ -289,6 +294,11 @@ macro_rules! impl_backend {
 
             fn verify(public_key: &[u8], context: &[u8], message: &[u8], signature: &[u8]) -> bool {
                 verify(&$algorithm, public_key, context, message, signature)
+            }
+
+            #[cfg(feature = "fuzz")]
+            fn public(_: &Self::SigningKey) -> Vec<Vec<u8>> {
+                Vec::new()
             }
 
             #[cfg(test)]
@@ -306,6 +316,7 @@ macro_rules! impl_backend {
 
 impl_backend!(
     MlDsa44,
+    [60, 72],
     Algorithm {
         signing_key_length: 2560,
         public_key_length: PublicKey::<MlDsa44>::SIZE,
@@ -317,6 +328,7 @@ impl_backend!(
 );
 impl_backend!(
     MlDsa65,
+    [90, 104],
     Algorithm {
         signing_key_length: 4032,
         public_key_length: PublicKey::<MlDsa65>::SIZE,
@@ -328,6 +340,7 @@ impl_backend!(
 );
 impl_backend!(
     MlDsa87,
+    [138, 156],
     Algorithm {
         signing_key_length: 4896,
         public_key_length: PublicKey::<MlDsa87>::SIZE,

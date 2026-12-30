@@ -14,7 +14,7 @@ use aws_lc_sys::{
     EVP_PKEY_kem_new_raw_public_key, EVP_PKEY_kem_new_raw_secret_key,
     EVP_PKEY_keygen_deterministic, EVP_PKEY_keygen_init, NID_MLKEM512, NID_MLKEM768, NID_MLKEM1024,
 };
-use commonware_cryptography::Secret;
+use commonware_cryptography::{Secret, secret::Stack};
 use core::{
     ffi::c_int,
     ptr::{self, NonNull},
@@ -147,11 +147,19 @@ fn decapsulate(nid: c_int, dk: &[u8], ct: &[u8]) -> Option<Secret<[u8; SHARED_SE
 }
 
 /// Implements [Backend] for [AwsLc] and the parameter set `$variant`, which aws-lc identifies as
-/// `$nid` and whose decapsulation key `dk` holds `$dk_len` bytes.
+/// `$nid` and whose decapsulation key `dk` holds `$dk_len` bytes. The last argument gives the KiB
+/// of stack that each operation clears.
 macro_rules! impl_backend {
-    ($variant:ty, $nid:expr, $dk_len:literal) => {
+    (
+        $variant:ty, $nid:expr, $dk_len:literal,
+        [$generate:literal, $encapsulate:literal, $decapsulate:literal]
+    ) => {
         impl Backend<$variant> for AwsLc {
             type DecapsulationKey = Zeroizing<Box<[u8]>>;
+
+            const GENERATE: Stack = Stack::bytes::<{ $generate << 10 }>();
+            const ENCAPSULATE: Stack = Stack::bytes::<{ $encapsulate << 10 }>();
+            const DECAPSULATE: Stack = Stack::bytes::<{ $decapsulate << 10 }>();
 
             fn generate(seed: &[u8; KEY_SEED_LENGTH], ek: &mut [u8]) -> Self::DecapsulationKey {
                 generate($nid, $dk_len, seed, ek)
@@ -172,6 +180,11 @@ macro_rules! impl_backend {
                 decapsulate($nid, &dk, ct)
             }
 
+            #[cfg(feature = "fuzz")]
+            fn public(_: &Self::DecapsulationKey) -> Vec<Vec<u8>> {
+                Vec::new()
+            }
+
             #[cfg(test)]
             fn decode(dk: &[u8]) -> Self::DecapsulationKey {
                 Zeroizing::new(dk.into())
@@ -185,9 +198,9 @@ macro_rules! impl_backend {
     };
 }
 
-impl_backend!(MlKem512, NID_MLKEM512, 1632);
-impl_backend!(MlKem768, NID_MLKEM768, 2400);
-impl_backend!(MlKem1024, NID_MLKEM1024, 3168);
+impl_backend!(MlKem512, NID_MLKEM512, 1632, [18, 23, 26]);
+impl_backend!(MlKem768, NID_MLKEM768, 2400, [25, 30, 33]);
+impl_backend!(MlKem1024, NID_MLKEM1024, 3168, [32, 39, 44]);
 
 /// Owned reference to an aws-lc key, released on drop.
 ///

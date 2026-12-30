@@ -11,11 +11,15 @@ description = "Checks that secret operations leave nothing on the stack or the h
 workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
 commonware-codec.workspace = true
 commonware-cryptography = { workspace = true, features = ["fuzz", "std"] }
 commonware-cryptography-blake3 = { workspace = true, features = ["std"] }
 commonware-cryptography-keccak = { workspace = true, features = ["std"] }
+commonware-cryptography-ml-dsa = { workspace = true, features = ["fuzz"] }
+commonware-cryptography-ml-kem = { workspace = true, features = ["fuzz"] }
 commonware-cryptography-sha2 = { workspace = true, features = ["std"] }
+commonware-cryptography-wots-c = { workspace = true, features = ["fuzz"] }
 commonware-math.workspace = true
 commonware-parallel.workspace = true
 commonware-utils = { workspace = true, features = ["std"] }

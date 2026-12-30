@@ -737,12 +737,15 @@ jobs:
         cargo-nextest nextest run --archive-file "$RUNNER_TEMP/tests-simd/tests-simd.tar.zst"
         --workspace-remap "$GITHUB_WORKSPACE"
         -E 'package(commonware-simd) & test(=fuzz::test_selected_profile)' --verbose
+    # The wiping tests of every WOTS+C profile take minutes under emulation. Tests and Tests-Subset
+    # run them natively.
     - name: Run SIMD tests
       env:
         COMMONWARE_SIMD_EXPECT_BACKEND: ${{ matrix.simd-backend }}
       run: >-
         cargo-nextest nextest run --archive-file "$RUNNER_TEMP/tests-simd/tests-simd.tar.zst"
         --workspace-remap "$GITHUB_WORKSPACE"
+        -E 'not (package(commonware-cryptography-wiping) & test(wots_c_profiles))'
         ${{ matrix.partition && format('--partition slice:{0}', matrix.partition) || '' }} --verbose
 
   Tests-SIMD-arm:

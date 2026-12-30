@@ -20,5 +20,6 @@ mod depth;
 mod heap;
 mod owners;
 mod scan;
+mod schemes;
 mod stack;
 mod wrap;

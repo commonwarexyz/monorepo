@@ -1,7 +1,7 @@
 #[cfg(not(feature = "std"))]
 use alloc::vec;
 use commonware_codec::{DecodeExt as _, FixedSize};
-use commonware_cryptography::{Kem, Secret};
+use commonware_cryptography::{Kem, Secret, secret::scrubbed};
 use commonware_utils::{Array, sequence::FixedBytes};
 use core::hash::Hash;
 use private::Backend;
@@ -40,7 +40,7 @@ pub trait Variant:
 
 pub(super) mod private {
     use super::{ENCAPSULATION_SEED_LENGTH, KEY_SEED_LENGTH, SHARED_SECRET_LENGTH};
-    use commonware_cryptography::Secret;
+    use commonware_cryptography::{Secret, secret::Stack};
     use zeroize::ZeroizeOnDrop;
 
     /// An implementation of FIPS 203 for the parameter set `V`.
@@ -49,6 +49,15 @@ pub(super) mod private {
     pub trait Backend<V> {
         /// Decapsulation key as the implementation holds it.
         type DecapsulationKey: ZeroizeOnDrop + Send + Sync + 'static;
+
+        /// Stack that key generation may use, from the draw of the seed on.
+        const GENERATE: Stack;
+
+        /// Stack that encapsulation may use, from the draw of the seed on.
+        const ENCAPSULATE: Stack;
+
+        /// Stack that decapsulation may use.
+        const DECAPSULATE: Stack;
 
         /// Derives a key pair from the seed `d || z` with `ML-KEM.KeyGen_internal`. Writes the
         /// encapsulation key to `ek` and returns the decapsulation key.
@@ -70,6 +79,10 @@ pub(super) mod private {
             ct: &[u8],
         ) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>>;
 
+        /// Returns the bytes of the public values that a decapsulation key holds and does not wipe.
+        #[cfg(feature = "fuzz")]
+        fn public(dk: &Self::DecapsulationKey) -> Vec<Vec<u8>>;
+
         /// Decodes the FIPS 203 decapsulation key `dk`, without the hash check of FIPS 203
         /// (Section 7.3).
         #[cfg(test)]
@@ -87,6 +100,9 @@ pub(super) mod private {
     }
 }
 
+/// Implementation of FIPS 203 that the variant `V` runs.
+type Implementation<V> = <V as private::Sealed>::Backend;
+
 /// Encapsulation key of the parameter set `V`.
 pub type EncapsulationKey<V> = <V as Variant>::EncapsulationKey;
 
@@ -99,6 +115,33 @@ pub type Ciphertext<V> = <V as Variant>::Ciphertext;
 /// the implementation of `V` decapsulates with, whose size the crate documentation gives.
 /// [Kem::decapsulate] consumes the key, so a key decapsulates one ciphertext.
 pub struct DecapsulationKey<V: Variant>(<V::Backend as Backend<V>>::DecapsulationKey);
+
+/// Draws a seed and derives a key pair, for a caller that clears the stack.
+pub fn generate<V: Variant>(
+    rng: &mut impl CryptoRng,
+) -> (DecapsulationKey<V>, EncapsulationKey<V>) {
+    let mut seed = Zeroizing::new([0u8; KEY_SEED_LENGTH]);
+    rng.fill_bytes(&mut *seed);
+    generate_from_seed::<V>(&seed)
+}
+
+/// Draws a seed and encapsulates a shared secret to `ek`, for a caller that clears the stack.
+pub fn encapsulate<V: Variant>(
+    rng: &mut impl CryptoRng,
+    ek: &EncapsulationKey<V>,
+) -> Option<(Ciphertext<V>, Secret<[u8; SHARED_SECRET_LENGTH]>)> {
+    let mut seed = Zeroizing::new([0u8; ENCAPSULATION_SEED_LENGTH]);
+    rng.fill_bytes(&mut *seed);
+    encapsulate_from_seed::<V>(ek, &seed)
+}
+
+/// Decapsulates `ct`, for a caller that clears the stack.
+pub fn decapsulate<V: Variant>(
+    dk: DecapsulationKey<V>,
+    ct: &Ciphertext<V>,
+) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>> {
+    V::Backend::decapsulate(dk.0, ct.as_ref())
+}
 
 /// Derives the key pair of the parameter set `V` from the FIPS 203 seed `d || z`.
 fn generate_from_seed<V: Variant>(
@@ -124,6 +167,22 @@ fn encapsulate_from_seed<V: Variant>(
     Some((ct, shared))
 }
 
+/// Returns the bytes of the public values that `dk` holds and does not wipe when it drops.
+#[cfg(feature = "fuzz")]
+pub fn public<V: Variant>(dk: &DecapsulationKey<V>) -> Vec<Vec<u8>> {
+    V::Backend::public(&dk.0)
+}
+
+/// Returns the stack that key generation, encapsulation, and decapsulation clear.
+#[cfg(feature = "fuzz")]
+pub fn stacks<V: Variant>() -> [commonware_cryptography::secret::Stack; 3] {
+    [
+        V::Backend::GENERATE,
+        V::Backend::ENCAPSULATE,
+        V::Backend::DECAPSULATE,
+    ]
+}
+
 macro_rules! impl_kem {
     ($variant:ty) => {
         impl Kem for $variant {
@@ -132,30 +191,38 @@ macro_rules! impl_kem {
             type Ciphertext = Ciphertext<$variant>;
             type SharedSecret = [u8; SHARED_SECRET_LENGTH];
 
+            /// Generates a key pair and clears the stack that this used, including that of `rng`.
+            /// The caller owns the returned key, which holds its secrets on the heap.
             fn generate(
                 rng: &mut impl CryptoRng,
             ) -> (DecapsulationKey<$variant>, EncapsulationKey<$variant>) {
-                let mut seed = Zeroizing::new([0u8; KEY_SEED_LENGTH]);
-                rng.fill_bytes(&mut *seed);
-                generate_from_seed::<$variant>(&seed)
+                scrubbed(
+                    <Implementation<$variant> as Backend<$variant>>::GENERATE,
+                    |_| generate::<$variant>(rng),
+                )
             }
 
+            /// Encapsulates a shared secret and clears the stack that this used, including that of
+            /// `rng`. The caller owns the returned secret, which it should not move.
             fn encapsulate(
                 rng: &mut impl CryptoRng,
                 ek: &EncapsulationKey<$variant>,
             ) -> Option<(Ciphertext<$variant>, Secret<Self::SharedSecret>)> {
-                let mut seed = Zeroizing::new([0u8; ENCAPSULATION_SEED_LENGTH]);
-                rng.fill_bytes(&mut *seed);
-                encapsulate_from_seed::<$variant>(ek, &seed)
+                scrubbed(
+                    <Implementation<$variant> as Backend<$variant>>::ENCAPSULATE,
+                    |_| encapsulate::<$variant>(rng, ek),
+                )
             }
 
+            /// Decapsulates a shared secret, wipes `dk` and clears the stack that this used. The
+            /// caller owns the returned secret, which it should not move.
             fn decapsulate(
                 dk: DecapsulationKey<$variant>,
                 ct: &Ciphertext<$variant>,
             ) -> Option<Secret<Self::SharedSecret>> {
-                <<$variant as private::Sealed>::Backend as Backend<$variant>>::decapsulate(
-                    dk.0,
-                    ct.as_ref(),
+                scrubbed(
+                    <Implementation<$variant> as Backend<$variant>>::DECAPSULATE,
+                    |_| decapsulate::<$variant>(dk, ct),
                 )
             }
         }

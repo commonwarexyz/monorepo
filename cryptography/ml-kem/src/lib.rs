@@ -75,18 +75,17 @@
 //!
 //! # Zeroization
 //!
-//! Key generation and encapsulation zeroize the seeds that they draw. A shared secret is a
-//! [commonware_cryptography::Secret], which is zeroized on drop. Dropping a decapsulation key
-//! zeroizes its secret parts: the whole FIPS 203 `dk` with aws-lc, and the secret vector and the
-//! seed `z` with the implementation of this crate. aws-lc also cleanses the copy of a key that it
-//! makes for an operation when it frees that copy.
+//! Key generation, encapsulation, and decapsulation clear the stack that they used when they return
+//! or unwind. No seed, polynomial, message, or copy that the compiler made of one remains there.
+//! This holds on every implementation, for builds with `opt-level` 1 and above. The random number
+//! generator runs inside the cleared part. A thread needs as much free stack as an operation
+//! clears, which is at most 47 KiB.
 //!
-//! In the implementation of this crate, the three operations also zeroize the buffers that hold
-//! hashes of seeds, the polynomials of the secret, of the noise, and of their products, the
-//! message, and the ciphertext that decapsulation encrypts to compare. A kernel does not clear the
-//! copies that it works on, such as a Keccak state while it permutes it or the coefficients that
-//! it packs. Temporaries that the compiler spills on the stack and values left in vector registers
-//! are not cleared either.
+//! The caller owns what an operation returns. A shared secret is a
+//! [commonware_cryptography::Secret], which is zeroized on drop. A decapsulation key holds its
+//! secrets on the heap, so moving it copies none. Dropping it zeroizes the whole FIPS 203 `dk` with
+//! aws-lc, and the secret vector and the seed `z` with the implementation of this crate. aws-lc
+//! also cleanses the copy of a key that it makes for an operation when it frees that copy.
 //!
 //! # Example
 //! ```rust

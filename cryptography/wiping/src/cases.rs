@@ -1,7 +1,7 @@
-//! The secret entry points of the workspace.
+//! The secret entry points of the hashers and of transcripts.
 //!
 //! Every function that wraps its work in [scrubbed](commonware_cryptography::secret::scrubbed)
-//! belongs in this list.
+//! belongs in this list or in the one in [schemes](crate::schemes).
 //!
 //! Each case also needs the call without its scrub, to show that it leaves something without one. A
 //! hasher supplies the size of its scrub, so [Bare] can replace it. A call with a constant size
@@ -12,7 +12,7 @@
 //! such as [drop] would move it and leave a copy in the frame of the case.
 
 use crate::{
-    scan::{Secret, Setup, stream},
+    scan::{Public, Secret, Setup, stream},
     wrap::{Bare, Wrap},
 };
 use commonware_codec::varint::MAX_U64_VARINT_SIZE;
@@ -24,7 +24,7 @@ use commonware_cryptography::{
 use commonware_math::algebra::Random;
 use commonware_utils::NZU64;
 use rand_core::{CryptoRng, Rng as _};
-use std::hint::black_box;
+use std::{hint::black_box, sync::Arc};
 use zeroize::{Zeroize as _, Zeroizing};
 
 /// Length from which a case costs much, because a scan repeats it for every secret and pass.
@@ -280,6 +280,8 @@ pub struct Case {
     pub scrubbed: Setup,
     /// The same call without the scrub.
     pub bare: Setup,
+    /// Values that are public although they depend on the secret, which the checks do not count.
+    pub public: Arc<Public>,
 }
 
 type Call = (String, Scrub, Setup);
@@ -380,8 +382,8 @@ fn transcripts<H: transcript::Hasher>(longest: usize) -> Vec<Call> {
     calls
 }
 
-/// Returns every scanned call.
-pub fn all() -> Vec<Case> {
+/// Returns the calls that hash a secret or use a transcript.
+pub fn hashers() -> Vec<Case> {
     use commonware_cryptography as external;
     use commonware_cryptography_blake3 as blake3;
     use commonware_cryptography_keccak as keccak;
@@ -395,6 +397,8 @@ pub fn all() -> Vec<Case> {
             )
         };
     }
+    // No output of these calls is public.
+    let public = Public::new(|_| Vec::new());
     [
         ("sha256", calls!(hasher, sha2::Sha256)),
         ("blake3", calls!(transcripts, blake3::Blake3)),
@@ -409,6 +413,7 @@ pub fn all() -> Vec<Case> {
     ]
     .into_iter()
     .flat_map(|(subject, (scrubbed, bare))| {
+        let public = public.clone();
         scrubbed
             .into_iter()
             .zip(bare)
@@ -420,6 +425,7 @@ pub fn all() -> Vec<Case> {
                     scrub,
                     scrubbed,
                     bare,
+                    public: public.clone(),
                 }
             })
     })

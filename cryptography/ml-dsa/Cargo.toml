@@ -35,6 +35,12 @@ zeroize = { workspace = true, features = ["zeroize_derive"] }
 aws-lc-rs.workspace = true
 aws-lc-sys = { version = "=0.47.0", default-features = false }
 
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies.ml-dsa]
+# The fuzz feature runs the implementation of the other targets here too.
+workspace = true
+optional = true
+features = ["alloc", "zeroize"]
+
 [target.'cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies.ml-dsa]
 # RustCrypto supplies all three parameter sets on other targets. Its alloc feature keeps large
 # values off the stack in unoptimized WebAssembly builds.
@@ -79,7 +85,7 @@ arbitrary = [
 	"dep:arbitrary",
 	"std",
 ]
-fuzz = [ "arbitrary", "arbitrary/derive", "dep:arbitrary", "dep:sha3", "std" ]
+fuzz = [ "arbitrary", "arbitrary/derive", "dep:arbitrary", "dep:ml-dsa", "dep:sha3", "std" ]
 std = [
 	"bytes/std",
 	"commonware-codec/std",

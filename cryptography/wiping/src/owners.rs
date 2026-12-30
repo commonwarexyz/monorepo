@@ -4,7 +4,7 @@
 
 use crate::{
     heap,
-    scan::{self, PASSES, Secret, Setup},
+    scan::{self, PASSES, Secret, Setup, WINDOW},
     stack::leave,
 };
 use commonware_cryptography::{
@@ -35,8 +35,8 @@ struct Residue {
 fn residue(Case { name, setup }: Case) -> Residue {
     Residue {
         name,
-        stack: scan::stack(PASSES, &setup).residue.len(),
-        heap: heap::residue(&setup),
+        stack: scan::stack(PASSES, &setup, WINDOW, None).residue.len(),
+        heap: heap::residue(&setup, None),
     }
 }
 

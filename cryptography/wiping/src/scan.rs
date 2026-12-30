@@ -1,6 +1,13 @@
 //! Compares what an operation leaves in memory for different secrets.
 
-use std::{fs::File, io, os::unix::fs::FileExt as _, sync::mpsc, thread};
+use std::{
+    collections::HashSet,
+    fs::File,
+    io,
+    os::unix::fs::FileExt as _,
+    sync::{Arc, OnceLock, mpsc},
+    thread,
+};
 use zeroize::optimization_barrier;
 
 /// The secret of one run.
@@ -18,8 +25,11 @@ pub const SECRETS: usize = 8;
 /// function of the secret.
 pub const PASSES: usize = 6;
 
-/// Bytes of stack that a scan reads below the call.
-pub const WINDOW: usize = 256 << 10;
+/// Bytes that a comparison of runs skips at once if they are all the same.
+const BLOCK: usize = 4 << 10;
+
+/// Largest number of bytes that a scan can read below the call.
+pub const WINDOW: usize = 1 << 20;
 
 /// Stack between the call and the frames that the thread uses after it.
 const MARGIN: usize = 64 << 10;
@@ -47,11 +57,54 @@ pub fn stream(seed: u64) -> impl Iterator<Item = u8> {
     })
 }
 
+/// The public values that depend on a secret.
+pub struct Public {
+    values: fn(&Secret) -> Vec<Vec<u8>>,
+    /// Every byte of the values, as it reads for each secret.
+    bytes: OnceLock<HashSet<Column>>,
+}
+
+/// What one position holds for each secret.
+type Column = [Option<u8>; SECRETS];
+
+impl Public {
+    pub fn new(values: fn(&Secret) -> Vec<Vec<u8>>) -> Arc<Self> {
+        Arc::new(Self {
+            values,
+            bytes: OnceLock::new(),
+        })
+    }
+
+    /// Returns whether a position holds the same byte of a public value for every secret. A byte
+    /// that is not public has no more than a negligible chance to match.
+    fn covers(&self, column: &Column) -> bool {
+        let bytes = self.bytes.get_or_init(|| {
+            let values: Vec<_> = (0..SECRETS)
+                .map(|index| (self.values)(&secret(index)).concat())
+                .collect();
+            (0..values[0].len())
+                .map(|at| std::array::from_fn(|index| values[index].get(at).copied()))
+                .collect()
+        });
+        bytes.contains(column)
+    }
+}
+
+/// Returns the bytes of the block at `start`, which a short run may not reach.
+fn block(run: &[u8], start: usize) -> &[u8] {
+    &run[start.min(run.len())..(start + BLOCK).min(run.len())]
+}
+
 /// Returns the positions whose byte depends on the secret.
 ///
 /// `run` returns what one call leaves behind. A byte depends on the secret if it differs between
-/// secrets and every one of `passes` passes gives the same byte for the same secret.
-pub fn differing(passes: usize, mut run: impl FnMut(&Secret) -> Vec<u8>) -> Vec<usize> {
+/// secrets and every one of `passes` passes gives the same byte for the same secret. The result has
+/// no position that holds part of a `public` value.
+pub fn differing(
+    passes: usize,
+    public: Option<&Public>,
+    mut run: impl FnMut(&Secret) -> Vec<u8>,
+) -> Vec<usize> {
     let mut pass = |number: usize| {
         let mut order: [usize; SECRETS] = std::array::from_fn(|index| index);
         order.sort_by_key(|index| secret(SECRETS * (number + 1) + index));
@@ -61,8 +114,8 @@ pub fn differing(passes: usize, mut run: impl FnMut(&Secret) -> Vec<u8>) -> Vec<
         }
         runs
     };
-    let bytes = |runs: &[Vec<u8>; SECRETS], at: usize| {
-        std::array::from_fn::<_, SECRETS, _>(|index| runs[index].get(at).copied())
+    let bytes = |runs: &[Vec<u8>; SECRETS], at: usize| -> Column {
+        std::array::from_fn(|index| runs[index].get(at).copied())
     };
 
     // The first call can initialize state that later calls only read.
@@ -71,7 +124,15 @@ pub fn differing(passes: usize, mut run: impl FnMut(&Secret) -> Vec<u8>) -> Vec<
     // Start with every byte that varies, then drop those that another pass does not repeat.
     let first = pass(0);
     let len = first.iter().map(Vec::len).max().unwrap();
+    let varies = |start: &usize| {
+        first
+            .iter()
+            .any(|run| block(run, *start) != block(&first[0], *start))
+    };
     let mut positions: Vec<_> = (0..len)
+        .step_by(BLOCK)
+        .filter(varies)
+        .flat_map(|start| start..len.min(start + BLOCK))
         .filter(|&at| bytes(&first, at) != [bytes(&first, at)[0]; SECRETS])
         .collect();
     for number in 1..passes {
@@ -80,6 +141,9 @@ pub fn differing(passes: usize, mut run: impl FnMut(&Secret) -> Vec<u8>) -> Vec<
         }
         let runs = pass(number);
         positions.retain(|&at| bytes(&runs, at) == bytes(&first, at));
+    }
+    if let Some(public) = public {
+        positions.retain(|&at| !public.covers(&bytes(&first, at)));
     }
     positions
 }
@@ -100,9 +164,11 @@ pub struct Stack {
     pub residue: Vec<usize>,
     /// How far below the call the deepest touched byte lies, in the run that touched the least.
     pub least: usize,
+    /// How far below the call the deepest touched byte lies, in the run that touched the most.
+    pub most: usize,
 }
 
-/// Scans the stack below a call.
+/// Scans the `window` bytes of stack below a call.
 ///
 /// ```text
 ///     high   call        returns before the scan
@@ -113,8 +179,15 @@ pub struct Stack {
 ///
 /// One thread makes every call, so that the same frame has the same address each time. It waits while
 /// this thread reads its stack.
-pub fn stack(passes: usize, setup: &Setup) -> Stack {
-    let mut least = WINDOW;
+///
+/// The residue has no `public` value.
+///
+/// # Panics
+///
+/// Panics if `window` is larger than [WINDOW] or the call touches the end of it.
+pub fn stack(passes: usize, setup: &Setup, window: usize, public: Option<&Public>) -> Stack {
+    assert!(window <= WINDOW);
+    let (mut least, mut most) = (window, 0);
     let residue = thread::scope(|scope| {
         let (start, secrets) = mpsc::channel::<Secret>();
         let (called, tops) = mpsc::channel();
@@ -129,19 +202,22 @@ pub fn stack(passes: usize, setup: &Setup) -> Stack {
                 }
             })
             .unwrap();
-        differing(passes, |secret| {
+        differing(passes, public, |secret| {
             start.send(*secret).unwrap();
-            let window = read(tops.recv().unwrap() - WINDOW, WINDOW).unwrap();
+            let bytes = read(tops.recv().unwrap() - window, window).unwrap();
             finish.send(()).unwrap();
-            let deepest = window.iter().position(|&byte| byte != UNTOUCHED);
-            let depth = deepest.map_or(0, |at| WINDOW - at);
+            let deepest = bytes.iter().position(|&byte| byte != UNTOUCHED);
+            let depth = deepest.map_or(0, |at| window - at);
+            assert!(depth < window, "the call reaches the end of the window");
             least = least.min(depth);
-            window
+            most = most.max(depth);
+            bytes
         })
     });
     Stack {
-        residue: residue.into_iter().map(|at| WINDOW - at).collect(),
+        residue: residue.into_iter().map(|at| window - at).collect(),
         least,
+        most,
     }
 }
 

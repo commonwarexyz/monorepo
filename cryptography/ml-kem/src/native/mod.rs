@@ -97,7 +97,7 @@ pub use crate::scheme::native::{MlKem512, MlKem768, MlKem1024};
 use crate::scheme::{
     ENCAPSULATION_SEED_LENGTH, KEY_SEED_LENGTH, SHARED_SECRET_LENGTH, private::Backend,
 };
-use commonware_cryptography::Secret;
+use commonware_cryptography::{Secret, secret::Stack};
 use commonware_simd::{Operation, Simd, dispatch};
 use core::marker::PhantomData;
 use kem::DecapsulationKey;
@@ -182,11 +182,18 @@ impl<S: Simd, const K: usize> Operation<S> for Decode<'_, K> {
 }
 
 /// Implements [Backend] for [Native] and the parameter set `$variant`, whose matrix has `$k`
-/// rows.
+/// rows. The last argument gives the KiB of stack that each operation clears.
 macro_rules! impl_backend {
-    ($variant:ty, $k:literal) => {
+    (
+        $variant:ty, $k:literal,
+        [$generate:literal, $encapsulate:literal, $decapsulate:literal]
+    ) => {
         impl Backend<$variant> for Native {
             type DecapsulationKey = DecapsulationKey<$k>;
+
+            const GENERATE: Stack = Stack::bytes::<{ $generate << 10 }>();
+            const ENCAPSULATE: Stack = Stack::bytes::<{ $encapsulate << 10 }>();
+            const DECAPSULATE: Stack = Stack::bytes::<{ $decapsulate << 10 }>();
 
             fn generate(seed: &[u8; KEY_SEED_LENGTH], ek: &mut [u8]) -> Self::DecapsulationKey {
                 dispatch(Generate::<$variant, $k> {
@@ -222,6 +229,11 @@ macro_rules! impl_backend {
                 Some(Secret::new_unscrubbed(*secret))
             }
 
+            #[cfg(feature = "fuzz")]
+            fn public(dk: &Self::DecapsulationKey) -> Vec<Vec<u8>> {
+                dk.public()
+            }
+
             #[cfg(test)]
             fn decode(dk: &[u8]) -> Self::DecapsulationKey {
                 dispatch(Decode::<$k>(dk))
@@ -235,6 +247,6 @@ macro_rules! impl_backend {
     };
 }
 
-impl_backend!(MlKem512, 2);
-impl_backend!(MlKem768, 3);
-impl_backend!(MlKem1024, 4);
+impl_backend!(MlKem512, 2, [30, 32, 30]);
+impl_backend!(MlKem768, 3, [37, 39, 32]);
+impl_backend!(MlKem1024, 4, [44, 47, 34]);

@@ -57,6 +57,7 @@ arbitrary = [
 	"dep:arbitrary",
 	"std",
 ]
+fuzz = [ "std" ]
 std = [
 	"bytes/std",
 	"commonware-codec/std",

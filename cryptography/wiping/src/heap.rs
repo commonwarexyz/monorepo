@@ -3,8 +3,9 @@
 //! The global allocator of the test binary copies each block that it frees or replaces into a log.
 
 use crate::{
-    cases,
-    scan::{PASSES, Secret, Setup, differing, read},
+    cases::{self, Case},
+    scan::{PASSES, Public, Secret, Setup, differing, read},
+    schemes,
     wrap::{Change, OwnsHeap, Wrap},
 };
 use commonware_cryptography::{
@@ -156,8 +157,9 @@ fn freed(run: impl FnOnce() + Send) -> Vec<u8> {
 }
 
 /// Returns how many bytes of freed blocks depend on the secret, over the whole life of a case.
-pub fn residue(setup: &Setup) -> usize {
-    differing(PASSES, |secret| freed(|| setup(secret)())).len()
+/// Bytes of a `public` value do not count.
+pub fn residue(setup: &Setup, public: Option<&Public>) -> usize {
+    differing(PASSES, public, |secret| freed(|| setup(secret)())).len()
 }
 
 /// Holds the outputs of a transcript on the heap.
@@ -173,34 +175,76 @@ fn outputs<H: transcript::Hasher>() -> Setup {
     })
 }
 
-#[test]
-fn freed_blocks_hold_no_secret() {
-    let mut cases: Vec<_> = cases::all()
-        .into_iter()
-        .map(|case| (format!("{} {}", case.subject, case.call), case.scrubbed))
-        .collect();
-    macro_rules! outputs {
-        ($($hasher:ty),* $(,)?) => {
-            $(cases.push((stringify!($hasher).into(), outputs::<$hasher>()));)*
-        };
-    }
-    outputs!(
-        commonware_cryptography_blake3::Blake3,
-        commonware_cryptography_keccak::Sha3_256,
-        commonware_cryptography_keccak::Keccak256,
-        commonware_cryptography::Blake3,
-        commonware_cryptography::Sha3_256,
-        commonware_cryptography::Keccak256,
-    );
+/// Checks the blocks that each call frees.
+fn check(cases: Vec<Case>) {
     let failures: Vec<_> = cases
         .iter()
-        .map(|(name, setup)| (name, residue(setup)))
-        .filter(|(_, bytes)| *bytes > 0)
+        .map(|case| {
+            let bytes = residue(&case.scrubbed, Some(&case.public));
+            (case.subject, &case.call, bytes)
+        })
+        .filter(|(.., bytes)| *bytes > 0)
         .collect();
     assert!(
         failures.is_empty(),
         "secret bytes in freed blocks: {failures:#?}"
     );
+}
+
+#[test]
+fn hashers_free_no_secret() {
+    check(cases::hashers());
+    assert_eq!(
+        residue(&outputs::<commonware_cryptography_blake3::Blake3>(), None),
+        0
+    );
+    assert_eq!(
+        residue(&outputs::<commonware_cryptography_keccak::Sha3_256>(), None),
+        0
+    );
+    assert_eq!(
+        residue(
+            &outputs::<commonware_cryptography_keccak::Keccak256>(),
+            None
+        ),
+        0
+    );
+    assert_eq!(
+        residue(&outputs::<commonware_cryptography::Blake3>(), None),
+        0
+    );
+    assert_eq!(
+        residue(&outputs::<commonware_cryptography::Sha3_256>(), None),
+        0
+    );
+    assert_eq!(
+        residue(&outputs::<commonware_cryptography::Keccak256>(), None),
+        0
+    );
+}
+
+#[test]
+fn ml_kem_frees_no_secret() {
+    check(schemes::ml_kem());
+}
+
+#[test]
+fn ml_dsa_frees_no_secret() {
+    // The `ml-dsa` crate frees blocks with the public matrix of a key, which it does not expose, so
+    // the check cannot tell them from blocks with a secret.
+    let mut cases = schemes::ml_dsa();
+    cases.retain(|case| !case.subject.starts_with("rustcrypto"));
+    check(cases);
+}
+
+#[test]
+fn wots_c_frees_no_secret() {
+    check(schemes::wots_c());
+}
+
+#[test]
+fn wots_c_profiles_free_no_secret() {
+    check(schemes::wots_c_profiles());
 }
 
 #[test]
@@ -211,7 +255,7 @@ fn check_finds_a_freed_copy() {
             black_box(secret.to_vec());
         })
     });
-    assert!(residue(&setup) >= size_of::<Secret>());
+    assert!(residue(&setup, None) >= size_of::<Secret>());
 }
 
 /// Returns how many bytes of the only freed block are not zero.
@@ -331,7 +375,7 @@ fn transcript_clears_the_heap_memory_of_its_hasher() {
             transcript = None;
         })
     });
-    assert_eq!(residue(&setup), 0);
+    assert_eq!(residue(&setup, None), 0);
 }
 
 /// A BLAKE3 reader that keeps its key on the heap and clears it only in [Zeroize::zeroize].
@@ -359,7 +403,7 @@ fn noise_reader_clears_its_heap_memory() {
             });
         })
     });
-    assert_eq!(residue(&setup), 0);
+    assert_eq!(residue(&setup, None), 0);
 }
 
 /// Growing a vector leaves its first block behind, even if the vector is cleared at the end.
@@ -374,5 +418,5 @@ fn check_finds_a_moved_block() {
             black_box(&copy);
         })
     });
-    assert!(residue(&setup) >= size_of::<Secret>());
+    assert!(residue(&setup, None) >= size_of::<Secret>());
 }

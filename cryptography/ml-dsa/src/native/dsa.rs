@@ -85,6 +85,18 @@ pub struct SigningKey<const K: usize, const L: usize> {
     vectors: Box<[Poly]>,
 }
 
+#[cfg(feature = "fuzz")]
+impl<const K: usize, const L: usize> SigningKey<K, L> {
+    /// Returns the bytes of the matrix and of `tr` as the key holds them.
+    pub fn public(&self) -> Vec<Vec<u8>> {
+        let polys = self.a.as_flattened().iter();
+        polys
+            .map(|poly| poly.0.iter().flat_map(|c| c.to_ne_bytes()).collect())
+            .chain([self.tr.to_vec()])
+            .collect()
+    }
+}
+
 /// Returns SHAKE256 of the concatenation of `parts`, the function `H` of FIPS 204.
 fn h<S: Simd, const LEN: usize>(simd: S, parts: &[&[u8]]) -> [u8; LEN] {
     let mut shake = Shake::<SHAKE256>::new();

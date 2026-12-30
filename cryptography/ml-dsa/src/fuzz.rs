@@ -35,3 +35,17 @@ impl Plan {
         }
     }
 }
+
+/// The secret operations without their scrub, which show how much stack a scrub has to cover.
+pub mod bare {
+    pub use crate::scheme::bare::*;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub use crate::scheme::{
+        MlDsa44RustCrypto as RustCrypto44, MlDsa65RustCrypto as RustCrypto65,
+        MlDsa87RustCrypto as RustCrypto87,
+    };
+    // The variants that run the `ml-dsa` crate. Targets without aws-lc ship them under the root
+    // names.
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    pub use crate::{MlDsa44 as RustCrypto44, MlDsa65 as RustCrypto65, MlDsa87 as RustCrypto87};
+}

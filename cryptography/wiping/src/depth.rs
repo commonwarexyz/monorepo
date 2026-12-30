@@ -135,7 +135,7 @@ fn scrubs_cover_their_operations() {
         scrub: Scrub { method, size },
         scrubbed,
         ..
-    } in cases::all()
+    } in cases::hashers()
     {
         let measured = measure(&scrubbed);
         assert_eq!(measured.size, size, "{subject} {call}");
