@@ -22,9 +22,9 @@ use commonware_consensus::{
     types::{TermLength, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    FuzzInput, HANDOFF_DECISIONS,
+    EngineSettings, FuzzInput, HANDOFF_DECISIONS,
     framing::{FramedInput, catalog},
-    knobs::reject_override,
+    knobs::{Knob, KnobOverride, KnobPlan, Pick, reject_override},
     simplex,
 };
 use commonware_utils::NonZeroDuration;
@@ -174,6 +174,84 @@ impl HalfSettings {
             optimistic_views: input.optimistic_views,
         }
     }
+
+    /// The settings of the engine, a twin half or an honest engine, in slot
+    /// `node` of the plans of a Twins run of `input` whose effective term
+    /// length is `term_length` (the compromised participants take the first
+    /// slots, the honest ones the rest, each in index order): the timers, the
+    /// retry and skip policy, the fetch timing, the view retention and the
+    /// historical vote tracking of its knobs, its forwarding policy, its
+    /// handoff decision and its lookahead ([`FuzzInput::node_config`]). An
+    /// engine whose knobs hold the leader timeout and the certification gap at
+    /// their defaults, neither pinned by the replay override
+    /// ([`KnobOverride::from_env`]), keeps the primary's leader and
+    /// certification timeouts ([`Self::primary`]); any other value of either,
+    /// a pinned default included, gives it the timers of its knobs. Every other
+    /// field of a default knob equals the primary's, so an engine whose plans
+    /// change nothing takes the primary's settings.
+    pub fn of_node(input: &FuzzInput, node: usize, term_length: TermLength) -> Self {
+        Self::of_node_under(input, node, term_length, KnobOverride::from_env())
+    }
+
+    /// [`Self::of_node`] under the replay override `pins`.
+    fn of_node_under(
+        input: &FuzzInput,
+        node: usize,
+        term_length: TermLength,
+        pins: Option<&KnobOverride>,
+    ) -> Self {
+        let config = input.node_config(node, term_length);
+        let knobs = &config.knobs;
+        let primary_timers = [Knob::LeaderTimeout, Knob::CertificationGap]
+            .into_iter()
+            .all(|knob| {
+                knobs.pick(knob) == Pick::Default && !pins.is_some_and(|pins| pins_knob(pins, knob))
+            });
+        let (leader_timeout, certification_timeout) = if primary_timers {
+            let primary = Self::primary(input, term_length);
+            (primary.leader_timeout, primary.certification_timeout)
+        } else {
+            (knobs.leader_timeout(), knobs.certification_timeout())
+        };
+        Self {
+            leader_timeout,
+            certification_timeout,
+            timeout_retry: knobs.timeout_retry(),
+            skip: knobs.skip(),
+            fetch_timeout: NonZeroDuration::new_panic(knobs.fetch_timeout()),
+            fetch_retry_delay: knobs.fetch_retry_delay(),
+            view_retention: ViewDelta::new(knobs.view_retention()),
+            forward: config.forwarding,
+            track_historical_votes: knobs.track_historical_votes(),
+            handoff: config.handoff,
+            term_length,
+            optimistic_views: config.optimistic_views,
+        }
+    }
+
+    /// The engine settings of these settings that are not timers or the
+    /// application's: the timeout retry, the fetch timing, the view retention,
+    /// the skip policy and the historical vote tracking, with the default
+    /// sizes.
+    pub fn engine_settings(&self) -> EngineSettings {
+        EngineSettings {
+            timeout_retry: self.timeout_retry,
+            fetch_timeout: self.fetch_timeout,
+            fetch_retry_delay: self.fetch_retry_delay,
+            view_retention: self.view_retention,
+            skip: self.skip,
+            track_historical_votes: self.track_historical_votes,
+            ..EngineSettings::default()
+        }
+    }
+}
+
+/// Whether `pins` pins `knob`: it then gives two plans that hold different
+/// values of `knob` the same value.
+fn pins_knob(pins: &KnobOverride, knob: Knob) -> bool {
+    let [held, other] = [Pick::Default, Pick::Safe(0)]
+        .map(|pick| pins.apply(KnobPlan::DEFAULT.with(knob, pick)).pick(knob));
+    held == other
 }
 
 /// Settings of the secondary twin half, the Twins case it runs, and the run
@@ -1018,6 +1096,198 @@ mod tests {
         assert_eq!(scenario(0x7f), Some((false, 0x7f)));
         assert_eq!(scenario(0x80), Some((true, 0)));
         assert_eq!(scenario(0xff), Some((true, 0x7f)));
+    }
+
+    /// The fields of `settings`, the skip policy as its debug text, for
+    /// comparison.
+    fn engine_fields(
+        settings: EngineSettings,
+    ) -> (Duration, NonZeroDuration, Duration, ViewDelta, String, bool) {
+        (
+            settings.timeout_retry,
+            settings.fetch_timeout,
+            settings.fetch_retry_delay,
+            settings.view_retention,
+            format!("{:?}", settings.skip),
+            settings.track_historical_votes,
+        )
+    }
+
+    /// Every engine of an input with default knobs and homogeneous settings
+    /// takes the primary's settings, whose engine settings are the defaults.
+    /// A knob plan that holds the leader timeout and the certification gap at
+    /// their defaults keeps the primary's timers on every engine; one that
+    /// changes either gives every engine the timers of its knobs. Every
+    /// engine's other engine settings are those of its knobs.
+    #[test]
+    fn an_engine_keeps_the_primary_timers_unless_its_knobs_change_them() {
+        let term_length = TermLength::new(NonZeroU32::new(3).expect("non-zero"));
+        let base = FuzzInput {
+            optimistic_views: ViewDelta::new(2),
+            ..base_input()
+        };
+        let primary = HalfSettings::primary(&base, term_length);
+        assert_eq!(primary.leader_timeout, Duration::from_secs(1));
+        assert_eq!(primary.certification_timeout, Duration::from_millis(1_500));
+        for node in 0..4 {
+            let settings = HalfSettings::of_node_under(&base, node, term_length, None);
+            assert_eq!(settings, primary);
+            assert_eq!(
+                engine_fields(settings.engine_settings()),
+                engine_fields(EngineSettings::default())
+            );
+        }
+        for (knob, pick, timers) in [
+            (Knob::ViewRetention, Pick::Safe(0), (1_000, 1_500)),
+            (Knob::FetchTimeout, Pick::Safe(0), (1_000, 1_500)),
+            (Knob::TrackHistoricalVotes, Pick::Safe(0), (1_000, 1_500)),
+            (Knob::LeaderTimeout, Pick::Safe(1), (2_000, 3_000)),
+            (Knob::CertificationGap, Pick::Safe(0), (1_000, 1_250)),
+        ] {
+            let input = FuzzInput {
+                knobs: KnobPlan::DEFAULT.with(knob, pick),
+                ..base.clone()
+            };
+            for node in 0..4 {
+                let config = input.node_config(node, term_length);
+                let settings = HalfSettings::of_node_under(&input, node, term_length, None);
+                let what = format!("{knob} node {node}");
+                assert_eq!(
+                    (settings.leader_timeout, settings.certification_timeout),
+                    (
+                        Duration::from_millis(timers.0),
+                        Duration::from_millis(timers.1)
+                    ),
+                    "{what}"
+                );
+                assert_eq!(
+                    engine_fields(settings.engine_settings()),
+                    engine_fields(EngineSettings::from_knobs(&config.knobs)),
+                    "{what}"
+                );
+                assert_legal(&settings, &what);
+            }
+        }
+    }
+
+    /// A heterogeneous plan changes only the engines it selects, and on them
+    /// only its axes: under a lookahead-only plan every engine keeps the
+    /// primary's settings but its lookahead, and some engine's lookahead
+    /// changes; under a timer plan every engine it leaves alone keeps the
+    /// primary's settings.
+    #[test]
+    fn a_heterogeneous_plan_changes_only_its_axes_on_its_engines() {
+        use commonware_consensus_fuzz_core::hetero::{
+            HeteroMode, HeteroPlan, LOOKAHEAD, Pattern, TIMERS,
+        };
+        let term_length = TermLength::new(NonZeroU32::new(3).expect("non-zero"));
+        let base = FuzzInput {
+            optimistic_views: ViewDelta::new(2),
+            ..base_input()
+        };
+        let primary = HalfSettings::primary(&base, term_length);
+        let lookahead = FuzzInput {
+            hetero: HeteroPlan::new(HeteroMode::LivenessSafe, LOOKAHEAD, Pattern::Outlier, 0),
+            ..base.clone()
+        };
+        let mut changed = false;
+        for node in 0..4 {
+            let config = lookahead.node_config(node, term_length);
+            let settings = HalfSettings::of_node_under(&lookahead, node, term_length, None);
+            assert_eq!(
+                settings,
+                HalfSettings {
+                    optimistic_views: config.optimistic_views,
+                    ..primary
+                },
+                "node {node}"
+            );
+            changed |= config.optimistic_views != base.optimistic_views;
+        }
+        assert!(changed, "the plan changes no lookahead");
+        let timers = FuzzInput {
+            hetero: HeteroPlan::new(HeteroMode::LivenessSafe, TIMERS, Pattern::Outlier, 0),
+            ..base.clone()
+        };
+        let mut selected = 0;
+        for node in 0..4 {
+            let config = timers.node_config(node, term_length);
+            let settings = HalfSettings::of_node_under(&timers, node, term_length, None);
+            if config.knobs == timers.knobs {
+                assert_eq!(settings, primary, "node {node}");
+            } else {
+                selected += 1;
+                assert_eq!(
+                    engine_fields(settings.engine_settings()),
+                    engine_fields(EngineSettings::from_knobs(&config.knobs)),
+                    "node {node}"
+                );
+            }
+            assert_legal(&settings, &format!("node {node}"));
+        }
+        assert_eq!(selected, 1);
+    }
+
+    /// The replay override pins a knob's value as its pick, the default value
+    /// as the default pick. An override that pins the leader timeout or the
+    /// certification gap, to its default value too, gives every engine the
+    /// timers of its knobs, the values the knob vector prints; one that pins
+    /// only other knobs keeps the primary's timers.
+    #[test]
+    fn a_pinned_default_timer_takes_the_timers_of_the_knobs() {
+        let term_length = TermLength::new(NonZeroU32::new(3).expect("non-zero"));
+        for (text, timers) in [
+            ("certification_gap=1000ms", (1_000, 2_000)),
+            ("leader_timeout=1000ms", (1_000, 2_000)),
+            ("view_retention=10", (1_000, 1_500)),
+            (
+                "fetch_timeout=1000ms,track_historical_votes=false",
+                (1_000, 1_500),
+            ),
+        ] {
+            let pins = KnobOverride::parse(text).expect("a valid override");
+            let knobs = pins.apply(KnobPlan::DEFAULT);
+            assert!(knobs.is_default(), "{text}");
+            let input = FuzzInput {
+                knobs,
+                ..base_input()
+            };
+            let primary = HalfSettings::primary(&input, term_length);
+            for node in 0..4 {
+                let settings = HalfSettings::of_node_under(&input, node, term_length, Some(&pins));
+                let what = format!("{text} node {node}");
+                assert_eq!(
+                    (settings.leader_timeout, settings.certification_timeout),
+                    (
+                        Duration::from_millis(timers.0),
+                        Duration::from_millis(timers.1)
+                    ),
+                    "{what}"
+                );
+                assert_eq!(
+                    HalfSettings {
+                        leader_timeout: primary.leader_timeout,
+                        certification_timeout: primary.certification_timeout,
+                        ..settings
+                    },
+                    primary,
+                    "{what}"
+                );
+                assert_legal(&settings, &what);
+                assert_eq!(
+                    HalfSettings::of_node_under(&input, node, term_length, None),
+                    primary,
+                    "{what}"
+                );
+            }
+        }
+        let pinned = |text: &str, knob| {
+            pins_knob(&KnobOverride::parse(text).expect("a valid override"), knob)
+        };
+        assert!(pinned("certification_gap=250ms", Knob::CertificationGap));
+        assert!(pinned("certification_gap=1000ms", Knob::CertificationGap));
+        assert!(!pinned("certification_gap=1000ms", Knob::LeaderTimeout));
+        assert!(!pinned("", Knob::CertificationGap));
     }
 
     #[test]

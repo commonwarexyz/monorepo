@@ -594,7 +594,8 @@ fn strategy_modes<P: Simplex>(input: &FuzzInput) -> BTreeSet<String> {
 
 fn inspect_twins_mutator(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: TwinsMutatorInput = decoded(data)?;
-    let input = framed.into_fuzz_input();
+    let mut input = framed.into_fuzz_input();
+    crate::pin_twins_channel_cut(&mut input);
     Ok(SeedSummary {
         axes: strategy_modes::<SimplexCertificateMock>(&input),
         ..resolved(&input, ())
@@ -613,7 +614,8 @@ fn inspect_vrf_chaos(data: &[u8]) -> Result<SeedSummary, String> {
 
 fn inspect_vrf_twins_mutator(data: &[u8]) -> Result<SeedSummary, String> {
     let framed: VrfTwinsMutatorInput = decoded(data)?;
-    let input = framed.into_fuzz_input();
+    let mut input = framed.into_fuzz_input();
+    crate::pin_twins_channel_cut(&mut input);
     Ok(SeedSummary {
         axes: strategy_modes::<SimplexBls12381ThresholdVrf>(&input),
         ..resolved(&input, ())
@@ -815,6 +817,10 @@ fn blackout_summary(data: &[u8], max_blackouts: usize) -> Option<SeedSummary> {
         }],
     )
     .with_axis(format!("blackouts_{}", input.blackouts.len()));
+    let base = blackout::base_input(input.raw_bytes.clone());
+    summary
+        .axes
+        .extend(reach_axes(|| reach::record_engine_and_network_plans(&base)));
     for blackout in &input.blackouts {
         summary = summary.with([
             if blackout.crash_mask == 0 {
@@ -884,6 +890,7 @@ fn floor_summary(data: &[u8]) -> Option<SeedSummary> {
     let axes = reach_axes(|| {
         reach::record_handoff(input.base.handoff);
         reach::record_partition(&input.base.partition);
+        reach::record_engine_and_network_plans(&input.base);
     });
     Some(
         SeedSummary {
@@ -1085,6 +1092,10 @@ const AUDIT_AXES: &[&str] = &[
     mode::WITHHOLD_ACTIVE,
     mode::REJECT_CERT_ARMED,
     mode::SIZES_ARMED,
+    fault::KNOBS_SAFE,
+    fault::CONGESTION_TEMP,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
     axes::LIVENESS_BOUND,
     axes::SAFETY_ONLY,
 ];
@@ -1212,6 +1223,10 @@ const TWINS_MUTATOR_AXES: &[&str] = &[
     mode::STRATEGY_SMALL,
     mode::STRATEGY_FUTURE,
     mode::STRATEGY_ANY,
+    fault::KNOBS_SAFE,
+    fault::CONGESTION_TEMP,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
 ];
 
 const VRF_AXES: &[&str] = &[
@@ -1240,6 +1255,10 @@ const VRF_STRATEGY_AXES: &[&str] = &[
     mode::STRATEGY_SMALL,
     mode::STRATEGY_FUTURE,
     mode::STRATEGY_ANY,
+    fault::KNOBS_SAFE,
+    fault::CONGESTION_TEMP,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
 ];
 
 const VRF_AUDIT_AXES: &[&str] = &[
@@ -1366,6 +1385,13 @@ const BLACKOUT_AXES: &[&str] = &[
     "blackouts_1",
     "blackouts_2",
     "blackouts_3",
+    fault::KNOBS_SAFE,
+    fault::KNOBS_AGGRESSIVE,
+    fault::CONGESTION_TEMP,
+    fault::CONGESTION_PERSIST,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
+    fault::CHANNEL_CUT_PERSIST,
 ];
 
 const WOTS_C_BLACKOUT_AXES: &[&str] = &[
@@ -1377,6 +1403,13 @@ const WOTS_C_BLACKOUT_AXES: &[&str] = &[
     "blackout_relink_last",
     "blackouts_1",
     "blackouts_2",
+    fault::KNOBS_SAFE,
+    fault::KNOBS_AGGRESSIVE,
+    fault::CONGESTION_TEMP,
+    fault::CONGESTION_PERSIST,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
+    fault::CHANNEL_CUT_PERSIST,
 ];
 
 const FLOOD_AXES: &[&str] = &[
@@ -1409,6 +1442,13 @@ const FLOOR_AXES: &[&str] = &[
     mode::PARTITION_CONNECTED,
     mode::PARTITION_STATIC,
     mode::PARTITION_ADAPTIVE,
+    fault::KNOBS_SAFE,
+    fault::KNOBS_AGGRESSIVE,
+    fault::CONGESTION_TEMP,
+    fault::CONGESTION_PERSIST,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
+    fault::CHANNEL_CUT_PERSIST,
 ];
 
 const EVIDENCE_AXES: &[&str] = &[
@@ -1560,7 +1600,15 @@ pub const TARGETS: [SeedTarget; 46] = [
         VRF_STRATEGY_AXES,
         |count| {
             framed("exp_simplex_bls12381_vrf_twins_mutator", count, |i| {
-                (base::<LowCapVrfN4>(i, VRF_CONTAINERS), term(i), strategy(i))
+                (
+                    base::<LowCapVrfN4>(i, VRF_CONTAINERS),
+                    term(i),
+                    strategy(i),
+                    knobs(i),
+                    congestion(i),
+                    hetero(i),
+                    channel_cut(i),
+                )
             })
         },
         inspect_vrf_twins_mutator,
@@ -2244,6 +2292,11 @@ fn audit(i: usize) -> catalog::Audit {
         RejectCertExt {
             reject_cert: pick(&[true, false, true], i),
         },
+        knobs(i),
+        congestion(i),
+        hetero(i),
+        channel_cut(i),
+        fault_profile(i),
     )
 }
 
@@ -2267,7 +2320,15 @@ fn n7(i: usize) -> catalog::N7Audit {
 }
 
 fn twins_mutator(i: usize) -> catalog::TwinsMutator {
-    (base(i, CONTAINERS), term(i), strategy(i))
+    (
+        base(i, CONTAINERS),
+        term(i),
+        strategy(i),
+        knobs(i),
+        congestion(i),
+        hetero(i),
+        channel_cut(i),
+    )
 }
 
 /// A storage-copy plan for every seed: 13 is coprime to the 32 plans, so the

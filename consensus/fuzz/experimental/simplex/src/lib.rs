@@ -58,6 +58,7 @@ use commonware_consensus_fuzz_core::{
     fault_budget::{self, Fault, FaultBudget},
     fault_log,
     fault_profile::{self, Admission, Admitted, Outer, ProfileRunner},
+    framing::FramedInput,
     fuzz_runtime_timeout,
     gray_failure::{self, GrayController},
     hetero::WindowScale,
@@ -437,6 +438,70 @@ fn gst_after(tape: &[u8]) -> Duration {
         1..=SHORT_GST_MAX.as_secs()
     };
     Duration::from_secs(stream.random_range(range))
+}
+
+/// Mixed into every byte of the plans stream of an unframed runner
+/// ([`draw_tagged_plans`]), so that it differs from the runtime's stream and
+/// every other tagged stream over the same bytes.
+const PLANS_TAG: u8 = 0xf3;
+
+/// The extensions an unframed runner draws its engine and network plans from
+/// ([`draw_tagged_plans`]).
+type TaggedPlans = (
+    commonware_consensus_fuzz_core::knobs::KnobsExt,
+    congestion::CongestionExt,
+    commonware_consensus_fuzz_core::hetero::HeteroExt,
+    channel_cut::ChannelCutExt,
+);
+
+/// Which plans [`draw_tagged_plans`] draws in the liveness lane
+/// ([`KnobsExt::liveness_lane`]) whatever the lane bit; the others draw in it
+/// when the bit is set.
+///
+/// [`KnobsExt::liveness_lane`]: commonware_consensus_fuzz_core::knobs::KnobsExt::liveness_lane
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlansLane {
+    /// None of them.
+    Drawn,
+    /// The engine knobs and the heterogeneous settings.
+    Engines,
+}
+
+/// Sets the engine knobs, the congestion, the heterogeneous settings and the
+/// channel cut of `input`, for an unframed runner whose decoder reads none of
+/// them: the extensions of [`TaggedPlans`] decoded from bytes drawn from the
+/// runtime tape (each byte XOR [`PLANS_TAG`]) through a [`FuzzRng`] of their
+/// own, so the input decodes as before, and resolved as a framed input
+/// resolves them ([`FramedInput::into_fuzz_input`]), those `lane` names in
+/// the liveness lane. An empty tape decodes the all-zero bytes, the default
+/// plans. On either tape the knobs take the replay override
+/// ([`KnobPlan::with_env_override`]), as a framed input's do.
+///
+/// [`KnobPlan::with_env_override`]: commonware_consensus_fuzz_core::knobs::KnobPlan::with_env_override
+pub(crate) fn draw_tagged_plans(input: &mut FuzzInput, lane: PlansLane) {
+    let tape = input.runtime_tape();
+    let mut bytes = [0; FramedInput::<TaggedPlans>::PREFIX_LEN];
+    if !tape.is_empty() {
+        let mut stream = FuzzRng::new(tape.iter().map(|byte| byte ^ PLANS_TAG).collect());
+        rand::Rng::fill_bytes(&mut stream, &mut bytes);
+    }
+    let resolve = |in_lane: bool| {
+        let mut framed = FramedInput::<TaggedPlans>::decode(&bytes);
+        if in_lane {
+            framed.extensions.0.raw[0] |= commonware_consensus_fuzz_core::knobs::LIVENESS_LANE;
+        }
+        framed.into_fuzz_input()
+    };
+    let drawn = resolve(false);
+    input.congestion = drawn.congestion;
+    input.channel_cut = drawn.channel_cut;
+    (input.knobs, input.hetero) = match lane {
+        PlansLane::Drawn => (drawn.knobs, drawn.hetero),
+        PlansLane::Engines => {
+            let engines = resolve(true);
+            (engines.knobs, engines.hetero)
+        }
+    };
 }
 
 /// Mixed into every byte of the scheme stream, so that it differs from the
@@ -2851,6 +2916,22 @@ pub(crate) fn check_managed_engines<'a, P, R>(
     invariants::check_engines_running(&returned);
 }
 
+/// The safety checks of a run whose committee exceeds the fault bound, over its
+/// honest recorders `honest` (every participant outside `byzantine`): the
+/// local rules of the honest engines ([`invariants::check_honest_local`]).
+/// The Byzantine participants can form a quorum there, so no cross-node
+/// agreement or progress is checked.
+fn check_invalid_committee<P: simplex::Simplex>(
+    byzantine: &HashSet<usize>,
+    honest: &[AuditedRecorder<P>],
+) {
+    if honest.is_empty() {
+        return;
+    }
+    invariants::check_honest_local(byzantine, honest);
+    reach::record(reach::labels::oracle::INVALID_COMMITTEE_LOCAL_CHECKED);
+}
+
 /// Reads the blocks of the network of `oracle` and judges them with
 /// [`invariants::check_no_honest_blocks`]; `byzantine` holds the indices in
 /// `participants` that are not honest.
@@ -3691,9 +3772,22 @@ fn run_standard_once_armed<P: simplex::Simplex>(
             } else {
                 None
             };
+            let byzantine = (0..config.faults as usize).collect();
             if config.is_valid() {
-                let byzantine = (0..config.faults as usize).collect();
                 check_honest_blocks(&oracle, &participants, &byzantine).await;
+            } else {
+                // The Byzantine participants can form a quorum on their own, so
+                // only the local rules of the honest engines hold.
+                let honest: Vec<_> = reporters
+                    .iter()
+                    .map(|(_, r)| r.recording().clone())
+                    .collect();
+                let mut returned = invariants::returned_engines(&honest);
+                if let Some(runner) = &runner {
+                    returned.extend(runner.returned_engines());
+                }
+                invariants::check_engines_running(&returned);
+                check_invalid_committee::<P>(&byzantine, &honest);
             }
             check_state_bounds::<P, _>(
                 &context,
@@ -4192,6 +4286,17 @@ fn run_audited_standard_once_armed<P: simplex::Simplex>(
                 |r| r,
             );
             if !config.is_valid() {
+                // The Byzantine participants can form a quorum on their own, so
+                // only the local rules of the honest engines hold.
+                let honest: Vec<_> = reporters.iter().map(|(_, r)| r.clone()).collect();
+                let mut returned = invariants::returned_engines(&honest);
+                if let Some(runner) = &runner {
+                    returned.extend(runner.returned_engines());
+                }
+                invariants::check_engines_running(&returned);
+                #[cfg(test)]
+                tests::plant_honest_local::<P>(&schemes, &honest);
+                check_invalid_committee::<P>(&byzantine, &honest);
                 let run = AuditRun {
                     valid: false,
                     rejected: false,
@@ -4461,7 +4566,8 @@ enum TwinsRole {
 /// without stopping them. As in the table, the term length, the lookahead and
 /// the handoff decide nothing under a cyclic or a dynamic elector: a `Vote`
 /// handoff loses at most two consecutive terms to the Byzantine outgoing
-/// leader.
+/// leader. The honest engines keep the Twins timers or longer ones
+/// ([`twins_timers_hold`]).
 fn should_check_twins_mutator_liveness<P: simplex::Simplex>(input: &FuzzInput) -> bool {
     input.configuration == N4F1C3
         && matches!(
@@ -4470,6 +4576,24 @@ fn should_check_twins_mutator_liveness<P: simplex::Simplex>(input: &FuzzInput) -
         )
         && !matches!(input.certify, CertifyChoice::RejectView { .. })
         && should_bound_standard_liveness_for::<P>(input)
+        && twins_timers_hold::<P>(input)
+}
+
+/// Whether no honest engine of a Twins run of `input` under scheme `P` runs a
+/// leader, certification or fetch timeout below the primary's
+/// ([`twin_config::HalfSettings::primary`]): the liveness-safe knob values are
+/// safe on 10 ms links, while a hop on [`TWINS_LINK`] takes up to a second,
+/// so a shorter timer can time out most views.
+fn twins_timers_hold<P: simplex::Simplex>(input: &FuzzInput) -> bool {
+    let term_length = P::effective_term_length(input.term_length);
+    let primary = twin_config::HalfSettings::primary(input, term_length);
+    let honest = input.configuration.faults as usize..input.configuration.n as usize;
+    honest.into_iter().all(|slot| {
+        let settings = twin_config::HalfSettings::of_node(input, slot, term_length);
+        settings.leader_timeout >= primary.leader_timeout
+            && settings.certification_timeout >= primary.certification_timeout
+            && settings.fetch_timeout >= primary.fetch_timeout
+    })
 }
 
 fn run_with_twins_mutator<P: simplex::Simplex>(
@@ -4477,7 +4601,6 @@ fn run_with_twins_mutator<P: simplex::Simplex>(
     state_coverage: bool,
     happens_before: bool,
 ) {
-    reject_override("TwinsMutator");
     let _ = run_twins::<P>(
         input,
         TwinsRole::Mutator,
@@ -4535,6 +4658,12 @@ struct MockTwinsBackend<P: simplex::Simplex> {
     /// The participants that are not honest, as the end checks of a valid
     /// configuration judged them; `None` until then.
     judged_byzantine: Option<HashSet<usize>>,
+    /// The slot of each participant in the run's engine and network plans
+    /// ([`FuzzInput::node_config`] and the honest targets of the congestion
+    /// and the channel cut): the compromised participants first, then the
+    /// honest ones, each in index order, once the case is chosen
+    /// ([`TwinsBackend::configure_topology`]).
+    slots: Vec<usize>,
     _marker: std::marker::PhantomData<fn() -> P>,
 }
 
@@ -4554,7 +4683,27 @@ struct MockTwinsState<P: simplex::Simplex> {
     /// When the run started: the progress window of a campaign, and of a
     /// checked mutator run, counts from it.
     started: SystemTime,
+    /// The run's channel cut, on the receivers of its honest engines.
+    channel_cut: Arc<ChannelCutGate<PublicKeyOf<P>>>,
+    /// The static handoff decision of each engine, for the checks, while the
+    /// engines decide differently ([`arm_per_node_handoff`]).
+    _per_node_handoff: Option<block_relay::PerNodeHandoffGuard>,
+    /// The context and the network that arm the run's congestion and channel
+    /// cut once the case is chosen, and the GST of temporary ones.
+    plans: (
+        deterministic::Context,
+        Oracle<PublicKeyOf<P>, deterministic::Context>,
+        SystemTime,
+    ),
+    /// Whether the run's congestion is in force, which every engine the
+    /// backend starts requires.
+    congestion_installed: bool,
 }
+
+/// The start of the panic of a Twins engine started before the run's
+/// congestion was in force.
+const CONGESTION_NOT_INSTALLED: &str =
+    "twins: an engine started before the congestion was in force";
 
 impl<P: simplex::Simplex> MockTwinsBackend<P> {
     fn new(
@@ -4566,6 +4715,7 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
         warn_dispatch: Option<Dispatch>,
         plan: Option<twin_config::ConfigPlan>,
     ) -> Self {
+        let slots = (0..input.configuration.n as usize).collect();
         Self {
             input,
             role,
@@ -4578,8 +4728,73 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
             terms: false,
             copy: None,
             judged_byzantine: None,
+            slots,
             _marker: std::marker::PhantomData,
         }
+    }
+
+    /// The settings of the engine of participant `node`: those of its slot
+    /// ([`Self::slots`], [`twin_config::HalfSettings::of_node`]).
+    fn settings_of(&self, node: usize) -> twin_config::HalfSettings {
+        twin_config::HalfSettings::of_node(
+            &self.input,
+            self.slots[node],
+            P::effective_term_length(self.input.term_length),
+        )
+    }
+
+    /// Orders the slots of the case whose `compromised` participants
+    /// [`TwinsBackend::select_case`] chose ([`Self::slots`]) and
+    /// arms the run's channel cut, its congestion and the per-node handoff
+    /// decisions over them, so a plan's honest targets are honest engines. The
+    /// congestion is in force when this returns, before any engine starts; a
+    /// task spawned here lifts a temporary one at the run's GST.
+    async fn arm_plans(
+        &mut self,
+        state: &mut MockTwinsState<P>,
+        compromised: &HashSet<usize>,
+        participants: &[PublicKeyOf<P>],
+    ) {
+        let n = participants.len();
+        let order: Vec<usize> = (0..n)
+            .filter(|node| compromised.contains(node))
+            .chain((0..n).filter(|node| !compromised.contains(node)))
+            .collect();
+        for (slot, &node) in order.iter().enumerate() {
+            self.slots[node] = slot;
+        }
+        let ordered: Vec<_> = order
+            .iter()
+            .map(|&node| participants[node].clone())
+            .collect();
+        let (context, oracle, gst) = &state.plans;
+        let channel_cut = ChannelCutGate::new(&self.input.channel_cut, &ordered, compromised.len());
+        if self.input.channel_cut.is_temporary() {
+            channel_cut.activate_until(context, *gst);
+        } else if self.input.channel_cut.is_active() {
+            channel_cut.activate();
+        }
+        state.channel_cut = Arc::new(channel_cut);
+        let congestion = self.input.congestion;
+        if congestion.has_bandwidth_fault() {
+            congestion::apply(oracle, &ordered, &congestion, self.input.configuration).await;
+            state.congestion_installed = true;
+            if congestion.is_temporary() {
+                let (oracle, ordered, gst) = (oracle.clone(), ordered.clone(), *gst);
+                context
+                    .child("congestion")
+                    .spawn(move |context| async move {
+                        context.sleep_until(gst).await;
+                        congestion::clear(&oracle, &ordered).await;
+                    });
+            }
+        }
+        state._per_node_handoff = arm_per_node_handoff(
+            &self.input,
+            &ordered,
+            P::effective_term_length(self.input.term_length),
+        );
+        state.congestion_installed |= !congestion.has_bandwidth_fault();
     }
 
     /// Checks the state bounds of the engines `check_invariants` kept.
@@ -4588,13 +4803,29 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
     /// driver has returned and not inside `check_invariants`. A storage-copy run
     /// stops its copy tasks first (`storage_copy::Setup::quiesce`).
     fn check_state_bounds(&self, context: &deterministic::Context) {
+        let term_length = P::effective_term_length(self.input.term_length);
         check_state_bounds::<P, _>(
             context,
             self.input.configuration,
-            P::effective_term_length(self.input.term_length),
-            |_| (self.input.optimistic_views, state_bounds::VIEW_RETENTION),
+            term_length,
+            |me| {
+                let settings = self.settings_of(me.get() as usize);
+                (settings.optimistic_views, settings.view_retention)
+            },
             &self.measured,
         );
+    }
+
+    /// The largest lookahead of an honest engine of the run, outside
+    /// `compromised` (`base` when there is none): the lookahead the
+    /// cluster-wide checks of the honest engines allow, which the audited
+    /// electors of their recorders carry.
+    fn max_honest_lookahead(&self, compromised: &HashSet<usize>, base: ViewDelta) -> ViewDelta {
+        (0..self.input.configuration.n as usize)
+            .filter(|node| !compromised.contains(node))
+            .map(|node| self.settings_of(node).optimistic_views)
+            .max()
+            .unwrap_or(base)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4651,7 +4882,7 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
             Some(plan) if relay_tag == block_relay::RELAY_TAG_TWIN_SECONDARY => {
                 plan.secondary(&self.input, term_length, self.terms)
             }
-            _ => twin_config::HalfSettings::primary(&self.input, term_length),
+            _ => self.settings_of(idx),
         };
         actor.set_handoff(settings.handoff);
         actor.start();
@@ -4852,6 +5083,13 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
             self.input.partition.set_partition(),
         )
         .await;
+        let started = context.current();
+        // The congestion and the channel cut hold from the start; temporary
+        // ones until the run's GST ([`twins_gst`]). Their honest targets are
+        // known once the case is chosen (`configure_topology`).
+        let gst = started + twins_gst(&self.input);
+        let plans = (context.child("plans"), oracle.clone(), gst);
+        let channel_cut = Arc::new(ChannelCutGate::new(&ChannelCutPlan::OFF, &participants, 0));
         TwinsSetup {
             oracle,
             participants,
@@ -4866,7 +5104,11 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
                 actors: commonware_utils::sync::Mutex::new(Vec::new()),
                 honest_before: 0,
                 twins_finished: false,
-                started: context.current(),
+                started,
+                channel_cut,
+                _per_node_handoff: None,
+                plans,
+                congestion_installed: false,
             },
         }
     }
@@ -4927,7 +5169,9 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
         state: &mut Self::State,
         topology: &TwinsTopology<P, Self::Case>,
         participants: &Arc<[PublicKeyOf<P>]>,
-    ) {
+    ) -> impl std::future::Future<Output = ()> + Send {
+        let compromised = topology.compromised.clone();
+        let armed_participants = participants.clone();
         let scenario = topology.scenario.clone();
         let term_length = topology.term_length;
         let participants = participants.clone();
@@ -4963,6 +5207,10 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
                 }
             },
         );
+        async move {
+            self.arm_plans(state, &compromised, &armed_participants)
+                .await;
+        }
     }
 
     fn spawn_primary(
@@ -4988,6 +5236,7 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
             impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
         ),
     ) {
+        assert!(state.congestion_installed, "{CONGESTION_NOT_INSTALLED}");
         if self.copy.is_some() {
             let (reporter, mut instance) = self.copy_engine(
                 context,
@@ -5085,6 +5334,7 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
             matches!(self.role, TwinsRole::Campaign),
             "mock secondary engine is only used by TwinsCampaign"
         );
+        assert!(state.congestion_installed, "{CONGESTION_NOT_INSTALLED}");
         if self.copy.is_some() {
             let events = context.child("storage_copy");
             let (reporter, instance) = self.copy_engine(
@@ -5145,6 +5395,7 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
         topology: &TwinsTopology<P, Self::Case>,
         channels: NetworkChannels<PublicKeyOf<P>>,
     ) {
+        assert!(state.congestion_installed, "{CONGESTION_NOT_INSTALLED}");
         if !state.twins_finished {
             state.honest_before += 1;
         }
@@ -5158,7 +5409,8 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
             indices.sort_unstable();
             indices.into()
         };
-        let (pending, recovered, resolver) = channels;
+        let (pending, recovered, resolver) =
+            channel_cut::wrap(&state.channel_cut, &validator, channels);
         let pending = {
             let (vote_sender, vote_receiver) = pending;
             let sink = sniff_sink(&self.hb_log, idx as u32, participants, &ambiguous);
@@ -5186,17 +5438,21 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
                 SniffingReceiver::<P, _>::new(backfill_receiver, SniffChannel::Resolver, cfg, sink),
             )
         };
+        let settings = self.settings_of(idx);
         let (leader_timeout, certification_timeout) =
-            (Duration::from_secs(1), Duration::from_millis(1_500));
+            (settings.leader_timeout, settings.certification_timeout);
+        let elector = if settings.optimistic_views != topology.optimistic_views {
+            twins::Elector::new(
+                P::elector(settings.term_length, settings.optimistic_views),
+                &topology.scenario,
+                participants.len(),
+            )
+        } else {
+            topology.elector.clone()
+        };
         #[cfg(test)]
         {
-            let mut settings = twin_config::HalfSettings::primary(
-                &self.input,
-                P::effective_term_length(self.input.term_length),
-            );
-            settings.leader_timeout = leader_timeout;
-            settings.certification_timeout = certification_timeout;
-            let terms = twin_config::observe::terms::<P>(&topology.elector, participants);
+            let terms = twin_config::observe::terms::<P>(&elector, participants);
             twin_config::observe::engine(
                 twin_config::observe::Engine::Honest,
                 settings,
@@ -5214,23 +5470,23 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
                         participants.as_ref(),
                         scheme,
                         validator,
-                        topology.elector.clone(),
+                        elector,
                         state.relay.clone(),
                         leader_timeout,
                         certification_timeout,
                         self.input.mailbox_size,
-                        self.input.forwarding,
+                        settings.forward,
                         pending,
                         recovered,
                         resolver,
                         self.input.certify,
-                        self.input.handoff,
+                        settings.handoff,
                         self.input.reporting,
-                        EngineSettings::default(),
+                        settings.engine_settings(),
                     ),
                 )
             } else {
-                TwinsReporter::Activities(continuation::spawn_validator::<
+                TwinsReporter::Activities(continuation::spawn_validator_with_settings::<
                     P,
                     _,
                     ActivityRecorder<
@@ -5252,18 +5508,19 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
                     participants.as_ref(),
                     scheme,
                     validator,
-                    topology.elector.clone(),
+                    elector,
                     state.relay.clone(),
                     leader_timeout,
                     certification_timeout,
                     self.input.mailbox_size,
-                    self.input.forwarding,
+                    settings.forward,
                     pending,
                     recovered,
                     resolver,
                     self.input.certify,
-                    self.input.handoff,
+                    settings.handoff,
                     self.input.reporting,
+                    settings.engine_settings(),
                 ))
             }
         };
@@ -5487,12 +5744,15 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
             optimistic_views: topology.optimistic_views,
             handoff: self.input.handoff,
         });
+        // The cluster-wide checks allow the largest lookahead of an honest
+        // engine.
+        let lookahead = self.max_honest_lookahead(&topology.compromised, topology.optimistic_views);
         invariants::check_recorded_vote_invariants_with_byzantine(
             &byzantine,
             topology.elector.clone(),
             Epoch::new(EPOCH),
             topology.term_length,
-            topology.optimistic_views,
+            lookahead,
             self.input.handoff,
             &observers,
         );
@@ -5514,7 +5774,7 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
             invariants::check::<P>(
                 config,
                 topology.term_length,
-                topology.optimistic_views,
+                lookahead,
                 recordings.as_slice(),
             );
         } else {
@@ -5526,7 +5786,7 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
             invariants::check::<P>(
                 config,
                 topology.term_length,
-                topology.optimistic_views,
+                lookahead,
                 invariants::extract(honest_summaries, config.n as usize),
             );
         }
@@ -5623,12 +5883,34 @@ fn run_twins_with_copy<P: simplex::Simplex>(
     )
 }
 
+/// Pins the channel cut of a Twins run of `input` to the P2P channels
+/// ([`ChannelCutPlan::for_p2p_only`]): the cut acts on the receivers of the
+/// honest engines, not on the block relay, whose filter carries the Twins
+/// routes.
+pub(crate) fn pin_twins_channel_cut(input: &mut FuzzInput) {
+    input.channel_cut = input.channel_cut.for_p2p_only();
+}
+
+/// How long after its start a Twins run of `input` lifts its temporary
+/// congestion and channel cut: [`gst_after`] of its runtime tape when it has
+/// either, else zero.
+fn twins_gst(input: &FuzzInput) -> Duration {
+    let congested = input.congestion.is_temporary() && input.congestion.has_bandwidth_fault();
+    if congested || input.channel_cut.is_temporary() {
+        gst_after(input.runtime_tape())
+    } else {
+        Duration::ZERO
+    }
+}
+
 /// The scripted prefix views of a Twins run of `input` (with a storage copy
 /// when `copied`) and its progress window: the computed deadline
-/// ([`fuzz_runtime_timeout`]), doubled for a run with a twin config plan
-/// (`planned`), because a secondary engine on its own settings (timers,
-/// lookahead or term length) slows the honest quorum's finalizations after the
-/// prefix. The window stays finite so a real stall fails.
+/// ([`fuzz_runtime_timeout`]), stretched by the slowest engine
+/// ([`FuzzInput::window_scale`]) and moved past the GST of a temporary
+/// congestion or channel cut ([`twins_gst`]), doubled for a run with a twin
+/// config plan (`planned`), because a secondary engine on its own settings
+/// (timers, lookahead or term length) slows the honest quorum's finalizations
+/// after the prefix. The window stays finite so a real stall fails.
 fn twins_window<P: simplex::Simplex>(
     input: &FuzzInput,
     copied: bool,
@@ -5641,7 +5923,10 @@ fn twins_window<P: simplex::Simplex>(
         } else {
             0
         };
-    let window = fuzz_runtime_timeout(input.required_containers, prefix_views);
+    let window = input.window_scale().scale_window(fuzz_runtime_timeout(
+        input.required_containers,
+        prefix_views,
+    )) + twins_gst(input);
     (
         prefix_views,
         if planned {
@@ -5681,6 +5966,15 @@ fn run_twins_full<P: simplex::Simplex>(
     // The Twins setup replaces every link with `TWINS_LINK` before any engine
     // starts, so a degraded link drawn by the decode has no meaning here.
     input.degraded_network = false;
+    pin_twins_channel_cut(&mut input);
+    if hook.is_some() {
+        // A trusted continuation runs every engine on the Twins settings over
+        // the Twins links: its prefix and its taps describe those.
+        input.knobs = commonware_consensus_fuzz_core::knobs::KnobPlan::default();
+        input.congestion = CongestionPlan::default();
+        input.hetero = commonware_consensus_fuzz_core::hetero::HeteroPlan::default();
+        input.channel_cut = ChannelCutPlan::OFF;
+    }
     let mode = match role {
         TwinsRole::Mutator => Mode::TwinsMutator,
         TwinsRole::Campaign => Mode::TwinsCampaign,
@@ -5690,6 +5984,9 @@ fn run_twins_full<P: simplex::Simplex>(
         && std::env::var_os(FUZZ_LOG_ENV).is_some()
     {
         eprintln!("consensus fuzz twin config: {plan:?} terms: {terms}");
+    }
+    if matches!(role, TwinsRole::Mutator) {
+        reach::record_engine_and_network_plans(&input);
     }
 
     let (prefix_views, window) = twins_window::<P>(&input, copy.is_some(), plan.is_some());
@@ -6170,8 +6467,8 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
     #[cfg(test)]
     let _episode = matches!(M::MODE, Mode::Chaos | Mode::ChaosTwins).then(chaos::episode_held);
     // A run that draws unclog bursts releases its clogs and drains its
-    // receivers unpaced; only the Standard, faulty-network and chaos inputs
-    // draw them.
+    // receivers unpaced; the Standard, faulty-network and chaos inputs draw
+    // them, and so does a Twins mutator input, whose runner holds no clogs.
     let run_result = clog::with_burst_release(congestion.unclog_burst(), || match M::MODE {
         Mode::Standard => panic::catch_unwind(panic::AssertUnwindSafe(|| {
             with_fault_summary(|| run::<P>(input, C::STATE, C::HAPPENS_BEFORE, true, None))
@@ -6388,7 +6685,10 @@ pub fn fuzz_audit_notarize_omission_with<P: simplex::Simplex>(mut input: FuzzInp
 /// history for correct engines. Compromised twin halves retain the ordinary
 /// summary Reporter and participate only in signer-filtered vote checks.
 pub fn fuzz_twins_audit<P: simplex::Simplex, M: FuzzMode>(input: FuzzInput) {
-    reject_override("fuzz_twins_audit");
+    // A Twins mutator input carries `KnobsExt`, which applies the override.
+    if M::MODE != Mode::TwinsMutator {
+        reject_override("fuzz_twins_audit");
+    }
     let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     let role = match M::MODE {
         Mode::TwinsMutator => TwinsRole::Mutator,
@@ -6397,11 +6697,19 @@ pub fn fuzz_twins_audit<P: simplex::Simplex, M: FuzzMode>(input: FuzzInput) {
     };
 
     let raw_bytes = input.raw_bytes.clone();
+    let (knobs, congestion, hetero, channel_cut) = (
+        input.knobs,
+        input.congestion,
+        input.hetero,
+        input.channel_cut,
+    );
     let run_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         let _ = run_twins::<P>(input, role, false, false, true, None, None);
     }));
     if let Err(payload) = run_result {
-        eprintln!("Panicked with raw_bytes: {:?}", raw_bytes);
+        eprintln!(
+            "Panicked with raw_bytes: {raw_bytes:?} {knobs} {congestion} {hetero} {channel_cut}"
+        );
         panic::resume_unwind(payload);
     }
 }
@@ -6510,6 +6818,16 @@ mod tests {
             const { std::cell::Cell::new(false) };
         pub(super) static PLANT_HONEST_BLOCK: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+        /// Makes the next invalid-committee audited run on this thread report,
+        /// through its last honest recorder, two notarize votes its own
+        /// participant signed for one view (see [`plant_honest_local`]).
+        pub(super) static PLANT_HONEST_EQUIVOCATION: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+        /// Makes the next invalid-committee audited run on this thread report,
+        /// through its last honest recorder, a notarization whose certificate
+        /// does not verify for its proposal (see [`plant_honest_local`]).
+        pub(super) static PLANT_CORRUPT_CERTIFICATE: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
         /// The leader of each term start the last valid audited run on this thread
         /// recorded, as a participant index.
         pub(super) static AUDITED_LEADERS: std::cell::Cell<BTreeMap<u64, usize>> =
@@ -6574,6 +6892,64 @@ mod tests {
             relay.set_filter(move |sender, _, recipient, _, _, _| {
                 sender != &leader || recipient == &leader
             });
+        }
+    }
+
+    /// Places the fault of [`PLANT_HONEST_EQUIVOCATION`] or
+    /// [`PLANT_CORRUPT_CERTIFICATE`], once, in the last of the honest
+    /// `recordings`: two notarize votes its own participant signed for view
+    /// 1,000,000, or a notarization of that view that every participant signed,
+    /// with its payload replaced after assembly.
+    pub(super) fn plant_honest_local<P: simplex::Simplex>(
+        schemes: &[P::Scheme],
+        recordings: &[RecordingReporter<
+            deterministic::Context,
+            P::Scheme,
+            P::Elector,
+            Sha256Digest,
+        >],
+    ) {
+        use commonware_consensus::{
+            Reporter as _,
+            simplex::types::{Activity, Notarize, Proposal},
+            types::Round,
+        };
+        let Some(reporter) = recordings.last() else {
+            return;
+        };
+        let mut reporter = reporter.clone();
+        if PLANT_HONEST_EQUIVOCATION.take() {
+            let me = usize::from(reporter.me().expect("an honest engine signs"));
+            let view = 1_000_000;
+            for payload in [0x5e, 0x5f] {
+                let proposal = Proposal::new(
+                    Round::new(Epoch::new(EPOCH), View::new(view)),
+                    View::new(view - 1),
+                    Sha256Digest::from([payload; 32]),
+                );
+                let vote = Notarize::sign(&schemes[me], proposal).expect("an honest engine signs");
+                let _ = reporter.report(Activity::Notarize(vote));
+            }
+        }
+        if PLANT_CORRUPT_CERTIFICATE.take() {
+            let view = 1_000_000;
+            let proposal = Proposal::new(
+                Round::new(Epoch::new(EPOCH), View::new(view)),
+                View::new(view - 1),
+                Sha256Digest::from([0x5e; 32]),
+            );
+            let votes: Vec<_> = schemes
+                .iter()
+                .map(|scheme| Notarize::sign(scheme, proposal.clone()).expect("a scheme signs"))
+                .collect();
+            let mut corrupt = commonware_consensus::simplex::types::Notarization::from_notarizes(
+                &schemes[0],
+                commonware_utils::non_empty![@votes.iter()],
+                &Sequential,
+            )
+            .expect("every participant assembles a notarization");
+            corrupt.proposal.payload = Sha256Digest::from([0xc0; 32]);
+            let _ = reporter.report(Activity::Notarization(corrupt));
         }
     }
 
@@ -7373,6 +7749,7 @@ mod tests {
             simplex::STALL_TAG,
             sizes::SIZES_TAG,
             disrupter::PLAN_TAG,
+            PLANS_TAG,
         ];
         assert!(!tags.contains(&LEAD_IN_TAG), "{tags:?}");
     }
@@ -7419,6 +7796,7 @@ mod tests {
             simplex::STALL_TAG,
             sizes::SIZES_TAG,
             disrupter::PLAN_TAG,
+            PLANS_TAG,
             FP_CLOG_TAG,
             FP_SLOW_TAG,
             FP_GRAY_TAG,
@@ -7872,7 +8250,7 @@ mod tests {
     }
 
     /// The message of the panic of `run`, which must panic.
-    fn catch_panic(run: impl FnOnce()) -> String {
+    pub(super) fn catch_panic(run: impl FnOnce()) -> String {
         let payload =
             panic::catch_unwind(panic::AssertUnwindSafe(run)).expect_err("the run must panic");
         payload
@@ -10163,6 +10541,200 @@ mod tests {
         }
     }
 
+    /// A TwinsMutator run checks liveness only while every honest engine keeps
+    /// the Twins timers or longer ones: a liveness-safe knob value below them
+    /// (a 500 ms leader timeout, a 250 ms certification gap, a fetch timeout
+    /// under 1 s) leaves the run to safety, a longer one keeps the check.
+    #[test]
+    fn twins_mutator_liveness_needs_the_twins_timers() {
+        use commonware_consensus_fuzz_core::knobs::{Knob, Pick};
+        let mock = should_check_twins_mutator_liveness::<SimplexCertificateMock>;
+        let base = checked_mutator_input();
+        let with = |knob, pick| {
+            let knobs = KnobPlan::default().with(knob, pick);
+            assert!(knobs.is_liveness_safe(), "{knobs}");
+            FuzzInput {
+                knobs,
+                ..base.clone()
+            }
+        };
+        for (knob, pick) in [
+            (Knob::LeaderTimeout, Pick::Safe(0)),
+            (Knob::CertificationGap, Pick::Safe(0)),
+            (Knob::FetchTimeout, Pick::Safe(0)),
+            (Knob::FetchTimeout, Pick::Safe(1)),
+        ] {
+            assert!(!mock(&with(knob, pick)), "{knob} {pick:?}");
+        }
+        for (knob, pick) in [
+            (Knob::LeaderTimeout, Pick::Safe(1)),
+            (Knob::CertificationGap, Pick::Safe(1)),
+            (Knob::CertificationGap, Pick::Safe(2)),
+            (Knob::FetchTimeout, Pick::Safe(2)),
+        ] {
+            assert!(mock(&with(knob, pick)), "{knob} {pick:?}");
+        }
+    }
+
+    /// The end state of a TwinsMutator run of `input`, audited when
+    /// `record_audit`.
+    fn twins_mutator_end(input: &FuzzInput, record_audit: bool) -> String {
+        twin_config::observe::start();
+        let _ = run_twins::<simplex::SimplexCertificateMock>(
+            input.clone(),
+            TwinsRole::Mutator,
+            false,
+            false,
+            record_audit,
+            None,
+            None,
+        );
+        twin_config::observe::take()
+            .auditor
+            .expect("a Twins run records its end state")
+    }
+
+    /// Checked TwinsMutator runs with liveness-safe engine and network plans
+    /// (changed knobs, heterogeneous timers and lookaheads, a temporary
+    /// congestion and a temporary channel cut) pass and repeat their end
+    /// state.
+    #[test]
+    fn twins_mutator_runs_apply_their_engine_and_network_plans() {
+        use commonware_consensus_fuzz_core::{
+            hetero::{HeteroMode, LOOKAHEAD, Pattern, TIMERS},
+            knobs::KnobsExt,
+        };
+        let knobs = KnobsExt {
+            raw: [0x3a, 0x11, 0x22, 0x33],
+        }
+        .resolve();
+        assert!(!knobs.is_default() && knobs.is_liveness_safe());
+        let base = checked_mutator_input();
+        let long_terms = FuzzInput {
+            term_length: TermLength::new(NZU32!(3)),
+            optimistic_views: ViewDelta::new(2),
+            ..base.clone()
+        };
+        let inputs = [
+            FuzzInput {
+                knobs,
+                ..base.clone()
+            },
+            FuzzInput {
+                hetero: HeteroPlan::new(
+                    HeteroMode::LivenessSafe,
+                    TIMERS | LOOKAHEAD,
+                    Pattern::Outlier,
+                    0,
+                ),
+                ..long_terms
+            },
+            FuzzInput {
+                congestion: congestion_of(
+                    CongestionMode::Temporary,
+                    64,
+                    NonZeroUsize::new(1),
+                    false,
+                ),
+                ..base.clone()
+            },
+            FuzzInput {
+                channel_cut: channel_cut_of(
+                    channel_cut::ChannelCutMode::Temporary,
+                    channel_cut::ChannelMask::PENDING,
+                    channel_cut::Direction::Bidirectional,
+                    channel_cut::Scope::All,
+                ),
+                ..base
+            },
+        ];
+        for input in inputs {
+            assert!(
+                should_check_twins_mutator_liveness::<simplex::SimplexCertificateMock>(&input),
+                "{input:?}"
+            );
+            let ends = [0, 1].map(|_| twins_mutator_end(&input, false));
+            assert_eq!(ends[0], ends[1], "{input:?}");
+        }
+    }
+
+    /// Audited TwinsMutator runs whose honest engines take lookaheads that
+    /// differ from the run's own, and runs the liveness predicate leaves to
+    /// safety (aggressive knobs, aggressive heterogeneous timers, a persistent
+    /// congestion of one honest node and a persistent inbound cut of one
+    /// honest node), pass and repeat their end state.
+    #[test]
+    fn audited_and_safety_only_twins_mutator_runs_repeat() {
+        use commonware_consensus_fuzz_core::{
+            hetero::{HeteroMode, LOOKAHEAD, Pattern, TIMERS},
+            knobs::KnobsExt,
+        };
+        let base = checked_mutator_input();
+        let two_view_terms = FuzzInput {
+            term_length: TermLength::new(NZU32!(2)),
+            ..base.clone()
+        };
+        let audited = [
+            FuzzInput {
+                optimistic_views: ViewDelta::new(4),
+                hetero: HeteroPlan::new(
+                    HeteroMode::LivenessSafe,
+                    LOOKAHEAD,
+                    Pattern::AllDistinct,
+                    0,
+                ),
+                ..two_view_terms.clone()
+            },
+            FuzzInput {
+                hetero: HeteroPlan::new(HeteroMode::LivenessSafe, LOOKAHEAD, Pattern::Outlier, 0),
+                ..two_view_terms
+            },
+        ];
+        for input in &audited {
+            let ends = [0, 1].map(|_| twins_mutator_end(input, true));
+            assert_eq!(ends[0], ends[1], "{input:?}");
+        }
+        let knobs = KnobsExt {
+            raw: [0x0e, 0, 0, 0],
+        }
+        .resolve();
+        assert!(!knobs.is_liveness_safe());
+        let safety_only = [
+            FuzzInput {
+                knobs,
+                ..base.clone()
+            },
+            FuzzInput {
+                hetero: HeteroPlan::new(HeteroMode::Aggressive, TIMERS, Pattern::Outlier, 0),
+                ..base.clone()
+            },
+            FuzzInput {
+                congestion: CongestionPlan {
+                    scope: Scope::SingleHonest,
+                    ..congestion_of(CongestionMode::Persistent, 64, None, false)
+                },
+                ..base.clone()
+            },
+            FuzzInput {
+                channel_cut: channel_cut_of(
+                    channel_cut::ChannelCutMode::Persistent,
+                    channel_cut::ChannelMask::PENDING,
+                    channel_cut::Direction::Inbound,
+                    channel_cut::Scope::SingleHonest,
+                ),
+                ..base
+            },
+        ];
+        for input in &safety_only {
+            assert!(
+                !should_check_twins_mutator_liveness::<simplex::SimplexCertificateMock>(input),
+                "{input:?}"
+            );
+            let ends = [0, 1].map(|_| twins_mutator_end(input, false));
+            assert_eq!(ends[0], ends[1], "{input:?}");
+        }
+    }
+
     /// The window of a checked mutator run grows with its term length: its
     /// prefix holds `term_length` views per scripted round, and each prefix
     /// view adds to the window above its floor.
@@ -12267,6 +12839,20 @@ mod tests {
                     || fuzz::<SimplexCertificateMock, TwinsCampaign, CodeCoverage>(input()),
                 );
             assert!(message.starts_with("C6-I1:"), "{message}");
+        }
+
+        /// A Standard run whose three Byzantine participants of four can form a
+        /// quorum alone still checks that its honest engine runs.
+        #[test]
+        fn an_invalid_committee_standard_run_checks_that_engines_run() {
+            let input = FuzzInput {
+                configuration: commonware_consensus_fuzz_core::N4F3C1,
+                ..input()
+            };
+            let _plant = plant(Plant::EngineReturned, 0);
+            let message =
+                catch_panic(|| fuzz::<SimplexCertificateMock, Standard, CodeCoverage>(input));
+            assert!(message.contains(ENGINE_RETURNED), "{message}");
         }
     }
 }

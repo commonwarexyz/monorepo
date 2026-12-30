@@ -6,7 +6,7 @@ use commonware_consensus_fuzz_simplex::blackout::{
     LEADER_TIMEOUT, LIVENESS_WINDOW, MAX_BLACKOUTS, MAX_CRASH_MASK, MAX_DOWN_MS, MAX_ISOLATE_MS,
     MAX_JITTER_MS, MAX_LATENCY_MS, MAX_RAW_BYTES, MAX_STAGGER_MS, MAX_START_MS, MIN_BLACKOUTS,
     MIN_LATENCY_MS, Observation, Observed, PARTICIPANTS, Plant, Report, all_nullified, fuzz,
-    live_validators, own_nullify_at, run, run_observed,
+    live_validators, own_nullify_at, run, run_observed, with_default_plans,
 };
 use commonware_macros::test_group;
 use std::{
@@ -396,7 +396,7 @@ fn blackout_fixed_matrix_fresh_progress_and_safety() {
         for seed in 0..FIXED_SEEDS {
             let input = fixed_input(shape, seed);
             let expected_blackouts = input.blackouts.len();
-            let (report, events) = run_observed(input, Plant::None);
+            let (report, events) = with_default_plans(|| run_observed(input, Plant::None));
             assert_report_consistent(&report, expected_blackouts);
             largest_recovery = largest_recovery.max(report.recovery);
             if shape == 1 {

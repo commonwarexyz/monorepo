@@ -13,7 +13,10 @@
 //! armed by [`fault_profile::run`]), the per-request handoff answers
 //! (`arm_per_request`) and the size plan. Then it records them with the
 //! runner's own recorder (`record_run_modes`). The Twins, ByzzFuzz, floor and
-//! rollback runners record no mode label, so their decoders record none.
+//! rollback runners record no mode label, so their decoders record none; the
+//! decoders of the Twins mutator and floor targets record the engine and
+//! network plans their runners record before their runs
+//! ([`record_engine_and_network_plans`]).
 //!
 //! The standard and BLS12-381 VRF audit targets also record the audit labels
 //! of a run ([`Exact`]) in both modes, in execute mode after the entry
@@ -51,7 +54,7 @@ use commonware_consensus_fuzz_core::{
         audit::{Joint, Target},
         decode_input,
         labels::{audit as exact, fault, mode, oracle},
-        record_audit_modes,
+        record_audit_modes, record_engine_and_network_plans,
     },
     rollback::RollbackInput,
     simplex::Simplex,
@@ -271,6 +274,16 @@ const GRAY_DECODE: &[&str] = &[
 /// The runtime labels of the floor and gray-failure targets.
 const PROGRESS_EXECUTE: &[&str] = &[oracle::SAFETY_MEASURED, oracle::LIVENESS_CHECKED];
 
+/// The decode-time labels of the Twins mutator and floor targets, whose
+/// runners record the engine and network plans they apply before their runs
+/// ([`record_engine_and_network_plans`]).
+const PLANS_DECODE: &[&str] = &[
+    fault::KNOBS_SAFE,
+    fault::CONGESTION_TEMP,
+    fault::HETERO_ACTIVE,
+    fault::CHANNEL_CUT_TEMP,
+];
+
 /// The runtime labels of the Twins mutator target, whose runner records its
 /// liveness verdict and no end-of-run safety label.
 const TWINS_EXECUTE: &[&str] = &[oracle::LIVENESS_CHECKED, oracle::LIVENESS_SAFETY_ONLY];
@@ -283,8 +296,8 @@ const BYZZFUZZ_EXECUTE: &[&str] = &[HANDOFF_STAGE, HANDOFF_VOTE, OPTIMISTIC_VOTE
 /// label.
 const ROLLBACK_EXECUTE: &[&str] = &[OPTIMISTIC_VOTE];
 
-/// No label: the Twins, ByzzFuzz, floor and rollback runners record no mode
-/// label before their runs.
+/// No label: the ByzzFuzz and rollback runners record no mode label before
+/// their runs.
 const NONE: &[&str] = &[];
 
 /// The values the audit labels name for a run ([`labels::audit`]): its
@@ -1069,11 +1082,15 @@ pub const TARGETS: [Target; 14] = [
         profile: RequiredProfile {
             target: "exp_simplex_cert_mock_twins_mutator",
             prefix_len: Some(TwinsMutatorInput::PREFIX_LEN),
-            decode_required: NONE,
+            decode_required: PLANS_DECODE,
             execute_required: TWINS_EXECUTE,
         },
         decode: |data| {
-            let _ = decode_input::<TwinsMutatorInput>(data);
+            if let Some(input) = decode_input::<TwinsMutatorInput>(data) {
+                let mut input = input.into_fuzz_input();
+                crate::pin_twins_channel_cut(&mut input);
+                record_engine_and_network_plans(&input);
+            }
         },
         execute: |data| {
             if let Some(input) = decode_input::<TwinsMutatorInput>(data) {
@@ -1101,11 +1118,13 @@ pub const TARGETS: [Target; 14] = [
         profile: RequiredProfile {
             target: "exp_simplex_cert_mock_floor_audit",
             prefix_len: None,
-            decode_required: NONE,
+            decode_required: PLANS_DECODE,
             execute_required: PROGRESS_EXECUTE,
         },
         decode: |data| {
-            let _ = decode_input::<FloorFuzzInput>(data);
+            if let Some(input) = decode_input::<FloorFuzzInput>(data) {
+                record_engine_and_network_plans(&input.base);
+            }
         },
         execute: |data| {
             if let Some(input) = decode_input(data) {
@@ -1431,7 +1450,15 @@ mod tests {
                 }
                 .encode(),
                 "exp_simplex_cert_mock_twins_mutator" => FramedInput {
-                    extensions: (base::<StandardN4>(i), term(i), strategy(i)),
+                    extensions: (
+                        base::<StandardN4>(i),
+                        term(i),
+                        strategy(i),
+                        knobs(i),
+                        congestion(i),
+                        hetero(i),
+                        channel_cut(i),
+                    ),
                     tape: tape(i),
                 }
                 .encode(),
