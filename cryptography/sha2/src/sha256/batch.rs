@@ -1,6 +1,10 @@
 //! Single-threaded hashing of independent messages.
 
-use super::{IV, check_length, compress::batch_block, message::equal};
+use super::{
+    IV, check_length,
+    compress::{batch_block, batch_padding},
+    message::equal,
+};
 use crate::batch::for_each_group;
 use commonware_simd::{
     Neon, Operation, Simd, X86V4C, dispatch,
@@ -13,14 +17,19 @@ use commonware_simd::{
 /// # Panics
 ///
 /// Panics if the number of destinations differs from the number of inputs.
-// Keep the singleton dispatch out of each caller's batch loop.
-#[inline(never)]
+#[inline]
 pub fn hash_many<M: AsRef<[u8]>>(inputs: &[M], out: &mut [[u8; 32]]) {
     if let ([message], [digest]) = (inputs, &mut *out) {
-        *digest = super::hash(message.as_ref());
+        *digest = single(message.as_ref());
         return;
     }
     for_each_group::<16, _>(inputs, out, hash_group);
+}
+
+// Keep the single-message kernel out of the group loop.
+#[inline(never)]
+fn single(message: &[u8]) -> [u8; 32] {
+    super::hash(message)
 }
 
 /// Hash one nonempty group of at most 16 equal-length messages.
@@ -184,7 +193,7 @@ fn wide<S: X86V4C>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
     let full = len / 64;
     for i in 0..full {
         let rows = rows!(m => simd.u32_load_be(&m[i * 64..]));
-        state = batch_block(simd, &state, Some(transpose_16x16(simd, rows)));
+        state = batch_block(simd, &state, transpose_16x16(simd, rows));
     }
 
     // Masked loads zero the bytes beyond the input before the delimiter is added.
@@ -202,16 +211,16 @@ fn wide<S: X86V4C>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
         });
         tail = transpose_16x16(simd, rows);
         if rem >= 56 {
-            state = batch_block(simd, &state, Some(tail));
+            state = batch_block(simd, &state, tail);
             tail = [simd.u32_splat(0); 16];
         }
     }
     tail[14] = simd.u32_splat(((len as u64) >> 29) as u32);
     tail[15] = simd.u32_splat((len as u32) << 3);
     state = if len == 64 {
-        batch_block(simd, &state, None)
+        batch_padding(simd, &state)
     } else {
-        batch_block(simd, &state, Some(tail))
+        batch_block(simd, &state, tail)
     };
 
     // Convert digest words to big-endian bytes before storing in message order.
