@@ -1,8 +1,26 @@
 //! Signing for a single writer with durable per-key reservations.
 //!
-//! Persist a reservation before returning true to the wallet. Return true on
-//! a retry only if the stored message matches. If that record is unavailable,
-//! restore the seed and relay [`Wallet::reset`] before signing any new payments.
+//! A transaction can leave the device without reaching the chain. Before
+//! signing, bind each position to one message across every wallet copy.
+//! On lane 7 the first signature commits to K15, the public key for
+//! position 15. The caller must reserve position 7 before that signature
+//! can leave the wallet.
+//!
+//! ```text
+//!   caller             Wallet                   journal
+//!      |                  |                        |
+//!      |-- payment ------>|                        |
+//!      |                  |-- reserve position 7 ->|
+//!      |                  |   message binds K15    |
+//!      |                  |                        +-- persist and flush
+//!      |                  |<-- true ---------------+
+//!      |                  +-- sign at position 7   |
+//!      |<-- signed tx ----|                        |
+//! ```
+//!
+//! Return true on a retry only for the same message. If the journal is
+//! missing or stale, restore the seed, relay [`Wallet::reset`] and wait
+//! for finality before signing a payment in the new generation.
 
 use super::{
     CryptoError, Head, KeyType, LANES, MAINTENANCE, Opening, PAYMENT_NS, Profile, RESET_NS,

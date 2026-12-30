@@ -193,23 +193,30 @@ uses an immutable on-chain registry for these names and peer endpoints.
 
 ## Account keys
 
-An ordinary Ethereum account starts with its secp256k1 key in slot 0.
-The owner can call `0x0201` directly. Adding or rotating a key requires
-a proof of possession from the new signer. The address stays the same.
+An account keeps its address when its signers change. The account manager
+at `0x0201` assigns each signer a slot. The current owners authorize edits
+with a direct, zero-value call. Adding or rotating a key also requires
+proof of possession from the new signer.
+
+An Ethereum account starts with its secp256k1 key in slot 0. The owner
+can replace that key with `K` or keep both signers.
 
 ```text
-                                  Slot 0        Slot 1
-Ethereum account                  Ethereum      -
-  rotateKey(0, newKey, proof)     newKey        -
-
-Ethereum account                  Ethereum      -
-  addFullAccessKey(newKey, ...)   Ethereum      newKey
-  revokeKey(0)                    -             newKey
-
-Direct PQ account                 -             first PQ key
+                     slot 0 = Ethereum
+                      /              \
+          rotateKey(0, K)         addFullAccessKey(K)
+                |                         |
+                v                         v
+           slot 0 = K             slot 0 = Ethereum
+                                  slot 1 = K
+                                          |
+                                     revokeKey(0)
+                                          |
+                                          v
+                                  slot 1 = K
 ```
 
-For a new PQ account, fund
+For a new post-quantum (PQ) account, fund
 `keccak256("_COMMONWARE_EVM_PQ_ADDR_V1" || rlp(spec))[12:]`.
 The first `0x7a` transaction installs exactly the PQ keys in the spec,
 starting at slot 1. It needs no Ethereum signer. All accounts can later
@@ -225,7 +232,8 @@ EIP-7702 also requires a key without an expiry. Removing that authority
 clears any delegation. The owner can add the key back with a new proof.
 
 The sender pays gas. A reverted call consumes its signing position and
-gas. Failed authentication consumes neither.
+gas. Failed authentication leaves both unchanged on chain. A one-time
+key that signed the rejected message still cannot sign a different one.
 
 The signature gas prices in this example are provisional.
 The PQ options are FN-DSA-512 and -1024 (draft), ML-DSA-44, -65 and -87,
@@ -234,30 +242,45 @@ to sign WOTS+C payments.
 
 ### WOTS+C payments
 
-Each W512 credential contains eight independent lanes and one maintenance
-key. For mode `0x03` inside `0x7a`, a full-access slot must meet the threshold
-by itself. It can call a contract or send value. Contract creation uses the
-ordinary account nonce. Session keys and multisig use the registered mode.
+The [illustrated wallet guide](WALLET.md) follows eight payments through
+activation, a reverted call, a delayed payment and recovery.
+
+A WOTS+C slot has eight independent payment lanes and one maintenance
+key. All lanes share the slot's permissions and the account's balance.
+A payment advances one lane. A reset replaces the keys for all eight
+lanes and the maintenance key. The position numbers start over under
+fresh keys.
 
 ```text
-slot 1, lane 0    nonce 0 -> 1 -> 2
-slot 1, lane 1    nonce 0 --------> 1
-maintenance       generation 0 -> generation 1, eight fresh lanes
+                  generation 0              generation 1
+                                     |
+lane 0            0 --> 8            |      0 --> 8
+lane 1            1                  |      1 --> 9
+  ...                                |        ...
+lane 7            7 --> 15 --> 23    |      7
+                                     |
+maintenance       M0 ----- reset ----+----> M1
 ```
 
-Each lane's first payment carries the original public opening. Any one can
-activate the wallet. A payment signs its own successor and advances just
-that lane in `0x0201`. A registration proof consumes one position too.
-The high 32 nonce bits select the generation, the low 32 select the step.
+In mode `0x03` inside `0x7a`, one full-access slot must meet the threshold
+by itself. It can call a contract or send value. Contract creation uses the
+ordinary account nonce. Session keys and multisig use registered mode.
+
+Each native lane's first payment in generation zero carries the original
+public opening. Any one can activate the wallet. A payment signs its own
+successor key. A registration proof consumes one position too.
+The high 32 nonce bits select the generation and the low 32 select the step.
 
 A signer must durably reserve each position for one exact message before
 signing. Retry the same bytes. To recover after losing the record, derive
 the same wallet from the seed and have a funded relayer send
-`Wallet::reset(slot, generation)` to `0x0201`. This retires all outstanding
-payments and replaces the maintenance key even if the first payment never
-landed. Wait for finality before using the new generation. A reset cannot
-restore revoked authority or change a slot's permissions. Read-only contract
-signature checks cannot consume one-time keys.
+`Wallet::reset(slot, generation)` to `0x0201`. The wallet derives the same
+reset regardless of which payments have executed. A successful reset
+retires every key in the old generation. It works even if the wallet
+has never sent a payment. Earlier transfers stand. Wait for finality
+before using the new generation. A reset cannot restore revoked authority
+or change a slot's permissions. Read-only contract signature checks
+cannot consume one-time keys.
 
 ## RPC and indexing
 

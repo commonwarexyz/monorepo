@@ -1,17 +1,36 @@
-//! WOTS+C account keys. The key ID identifies the original opening for the
-//! lifetime of a slot. Only the addressed lane changes during a payment.
+//! One WOTS+C credential occupies one signer slot. Its original opening
+//! determines a stable key ID. A reset changes the live keys under that ID.
+//!
+//! The account manager indexes nine 32-byte words by owner and key ID.
+//! A lane's head is the public key that must verify its next payment.
 //!
 //! ```text
-//!                   generation g                     generation g + 1
-//!   lane 0          0 ->  8 -> 16 -> ...          +-> 0 ->  8 -> ...
-//!   lane 1          1 ->  9 -> 17 -> ...          |   1 ->  9 -> ...
-//!     ...                                         |     ...
-//!   lane 7          7 -> 15 -> 23 -> ...          |   7 -> 15 -> ...
-//!   maintenance     MAX -------- reset -----------+   MAX
+//!   (owner, key ID)
+//!         |
+//!         +-- header   [ label (16 B) | maintenance public key (16 B) ]
+//!         |
+//!         +-- lane 0   [ version | reserved | generation | step | head ]
+//!         |               1 B        7 B         4 B        4 B   16 B
+//!         ...
+//!         +-- lane 7   [ version | reserved | generation | step | head ]
 //! ```
 //!
-//! The maintenance signature replaces all nine keys. It never authorizes a
-//! transfer, and the relayer pays the gas for the reset.
+//! For an enrolled credential, a payment reads the header and one lane,
+//! then replaces that lane's nonce and head. The step and lane select
+//! the signing position within a generation.
+//!
+//! ```text
+//!                  step 0     step 1     step 2
+//!   lane 0            0 -------> 8 ------> 16
+//!   lane 1            1 -------> 9 ------> 17
+//!     ...
+//!   lane 7            7 ------> 15 ------> 23
+//!   maintenance    u64::MAX
+//! ```
+//!
+//! The maintenance key signs a replacement opening. A reset installs
+//! all nine fresh keys at once. It transfers no funds and the relayer
+//! pays for the call.
 
 mod batch;
 pub mod wallet;
@@ -153,9 +172,7 @@ fn put(evm: &mut Evm<'_, CwEvmTypes>, slot: U256, word: U256) -> DbResult<()> {
     Ok(())
 }
 
-// A version byte distinguishes an installed lane from an absent storage slot.
-//   version | reserved | generation | step | public key
-//    1 byte | 7 bytes  |  4 bytes   |  4 B |   16 B
+// The version byte distinguishes an installed lane from an absent slot.
 fn lane_word(nonce: u64, key: Head) -> U256 {
     let mut out = [0; 32];
     out[0] = 1;
