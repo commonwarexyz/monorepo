@@ -9,13 +9,15 @@ use commonware_cryptography::sha256::Digest;
 use commonware_utils::bitmap::Prunable;
 use std::collections::{BTreeMap, VecDeque};
 
-/// Age thresholds in blocks. One batch must be appended even for an empty block.
+/// Age thresholds and the block-wide witness budget. Append one batch per block.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Policy {
     /// Renew a record when a read reaches this age.
     pub renewal: u64,
     /// Require a witness when a record reaches this age.
     pub lifetime: u64,
+    /// Maximum sum of distinct encoded witness sizes, excluding block framing.
+    pub max_witness_bytes: u32,
 }
 
 impl Default for Policy {
@@ -23,6 +25,7 @@ impl Default for Policy {
         Self {
             renewal: 500_000,
             lifetime: 1_000_000,
+            max_witness_bytes: 4 * 1024 * 1024,
         }
     }
 }
@@ -51,12 +54,20 @@ pub struct Header {
     pub height: u64,
     /// First location live for execution of the next block.
     pub live_boundary: u64,
-    /// The chain's age thresholds.
+    /// The chain's age thresholds and witness budget.
     pub policy: Policy,
     /// Inactivity floor of the last pre-activation commit.
     pub activation_floor: u64,
     /// Exclusive end of the pre-activation log, or one for a new database.
     pub activation_size: u64,
+}
+
+impl Header {
+    /// End of the whole cold chunks that have immutable MMB subtree roots.
+    pub(super) fn prune_bound<const N: usize>(&self) -> u64 {
+        let width = Summary::<N>::WIDTH;
+        (self.live_boundary / width * width).min(super::format::root_end::<N>(self.size))
+    }
 }
 
 /// An untrusted, point-in-time sync response. The header comes from consensus
@@ -67,6 +78,8 @@ pub struct Snapshot<const N: usize = 512> {
     pub bits: Prunable<N>,
     /// One immutable ops-tree digest per omitted chunk, in order.
     pub roots: Vec<Digest>,
+    /// MMB peaks pinned at the start of the retained operations, in tree order.
+    pub pinned_nodes: Vec<Digest>,
     /// The contiguous remaining operations, ending with the tip commit.
     pub log: VecDeque<Operation>,
 }
@@ -103,6 +116,11 @@ impl<const N: usize> Batch<N> {
         self.header
     }
 
+    /// Log start after applying this block with immediate in-memory pruning.
+    pub fn prunable_end(&self) -> u64 {
+        self.header.prune_bound::<N>()
+    }
+
     /// Outcomes in transaction order, including transactions that reverted.
     pub fn receipts(&self) -> &[Receipt] {
         &self.receipts
@@ -127,6 +145,7 @@ pub struct Db<const N: usize = 512> {
     pub(super) log: VecDeque<Operation>,
     pub(super) index: BTreeMap<Digest, u64>,
     pub(super) active: u64,
+    live: usize,
     ends: VecDeque<u64>,
 }
 
@@ -140,6 +159,7 @@ impl<const N: usize> Db<N> {
             Snapshot {
                 bits,
                 roots: Vec::new(),
+                pinned_nodes: Vec::new(),
                 log: VecDeque::from([Operation::Commit(None, Location::new(0))]),
             },
             None,
@@ -170,18 +190,27 @@ impl<const N: usize> Db<N> {
             activation_size: size,
         };
         let mut db = Self::restore(header, state, trusted)?;
-        let next = db.cutoff(policy.lifetime, None, floor);
-        db.expire(next);
+        db.advance_to(Header {
+            live_boundary: db.cutoff(policy.lifetime, None, floor),
+            ..db.header
+        });
+        db.prune_to(db.header.prune_bound::<N>());
         Ok(db)
     }
 
     /// Verify the downloaded summary, suffix, and canonical root against consensus.
     pub fn sync(header: Header, state: Snapshot<N>) -> Result<Self, Error> {
-        let mut db = Self::restore(header, state, Some(header.root))?;
+        let mut db = Self::recover(header, state)?;
+        db.prune_to(header.prune_bound::<N>());
+        Ok(db)
+    }
+
+    // A durable store may be retaining more log for a bounded reopen.
+    pub(super) fn recover(header: Header, state: Snapshot<N>) -> Result<Self, Error> {
+        let db = Self::restore(header, state, Some(header.root))?;
         if db.cutoff(header.policy.lifetime, None, db.floor()) != header.live_boundary {
             return Err(Error::Snapshot);
         }
-        db.expire(header.live_boundary);
         Ok(db)
     }
 
@@ -191,7 +220,12 @@ impl<const N: usize> Db<N> {
         trusted: Option<Digest>,
     ) -> Result<Self, Error> {
         header.policy.validate()?;
-        let Snapshot { bits, roots, log } = state;
+        let Snapshot {
+            bits,
+            roots,
+            pinned_nodes,
+            log,
+        } = state;
         let floor = tip_floor(&log)?;
         let start = header
             .size
@@ -211,7 +245,8 @@ impl<const N: usize> Db<N> {
         {
             return Err(Error::Snapshot);
         }
-        let (summary, root) = Summary::rebuild(bits, roots, &log, Location::new(floor))?;
+        let (summary, root) =
+            Summary::rebuild(bits, roots, pinned_nodes, &log, Location::new(floor))?;
         if trusted.is_some_and(|expected| expected != root) {
             return Err(Error::Snapshot);
         }
@@ -232,6 +267,7 @@ impl<const N: usize> Db<N> {
         }
         let mut ends = VecDeque::new();
         let mut index = BTreeMap::new();
+        let mut live = 0;
         for (loc, op) in (start..).zip(&log) {
             if let Operation::Commit(_, _) = op
                 && loc >= header.activation_size
@@ -241,7 +277,8 @@ impl<const N: usize> Db<N> {
                     ends.pop_front();
                 }
             }
-            if loc >= header.live_boundary && loc + 1 < header.size && summary.bits.get_bit(loc) {
+            if loc + 1 < header.size && summary.bits.get_bit(loc) {
+                live += usize::from(loc >= header.live_boundary);
                 let Operation::Update(record) = op else {
                     return Err(Error::Snapshot);
                 };
@@ -262,6 +299,7 @@ impl<const N: usize> Db<N> {
             log,
             index,
             active,
+            live,
             ends,
         })
     }
@@ -272,6 +310,7 @@ impl<const N: usize> Db<N> {
         Snapshot {
             bits: self.summary.bits.clone(),
             roots: self.summary.roots[..pruned].to_vec(),
+            pinned_nodes: self.summary.pinned_nodes().to_vec(),
             log: self.log.clone(),
         }
     }
@@ -286,8 +325,13 @@ impl<const N: usize> Db<N> {
         self.active
     }
 
-    /// Number of keys in the live index.
-    pub fn live_keys(&self) -> usize {
+    /// Current keys young enough to use without a witness.
+    pub const fn live_keys(&self) -> usize {
+        self.live
+    }
+
+    /// All current records in the retained log, including cold records.
+    pub fn indexed_keys(&self) -> usize {
         self.index.len()
     }
 
@@ -349,7 +393,8 @@ impl<const N: usize> Db<N> {
         end.max(floor)
     }
 
-    /// Check every lookup and compute a speculative Current root.
+    /// Check every lookup and compute a speculative Current root. Supply only
+    /// needed cold records, once each in strictly increasing record-key order.
     pub fn prepare(&self, txs: &[Transaction], witnesses: &[Witness]) -> Result<Batch<N>, Error> {
         self.execute(txs, witnesses)?.merkleize()
     }
@@ -366,7 +411,8 @@ impl<const N: usize> Db<N> {
         })
     }
 
-    /// Simulate the block with an archive to discover the required witnesses.
+    /// Simulate a block and return its distinct witnesses in record-key order.
+    /// Fails with [Error::WitnessBudget] if they exceed the block limit.
     pub fn build(&self, txs: &[Transaction], archive: &Archive<N>) -> Result<Vec<Witness>, Error> {
         if archive.header != self.header {
             return Err(Error::Stale);
@@ -414,6 +460,12 @@ impl<const N: usize> Db<N> {
 
     /// Commit a prepared block and discard any whole, settled cold chunks.
     pub fn apply(&mut self, batch: Batch<N>) -> Result<(), Error> {
+        self.apply_retained(batch)?;
+        self.prune_to(self.header.prune_bound::<N>());
+        Ok(())
+    }
+
+    pub(super) fn apply_retained(&mut self, batch: Batch<N>) -> Result<(), Error> {
         if batch.parent != self.header {
             return Err(Error::Stale);
         }
@@ -421,10 +473,20 @@ impl<const N: usize> Db<N> {
         for (loc, op) in (self.header.size..).zip(batch.items) {
             match &op {
                 Operation::Update(record) => {
-                    self.index.insert(record.key, loc);
+                    let old = self.index.insert(record.key, loc);
+                    if old.is_none_or(|prev| prev < self.header.live_boundary) {
+                        self.live += 1;
+                    }
                 }
                 Operation::Delete(key) => {
-                    self.index.remove(key);
+                    // A witnessed delete can still have a retained index entry.
+                    if self
+                        .index
+                        .remove(key)
+                        .is_some_and(|prev| prev >= self.header.live_boundary)
+                    {
+                        self.live -= 1;
+                    }
                 }
                 Operation::Commit(..) => {}
             }
@@ -435,27 +497,31 @@ impl<const N: usize> Db<N> {
         if self.ends.len() as u64 > self.header.policy.lifetime {
             self.ends.pop_front();
         }
-        self.header = Header {
-            live_boundary: self.header.live_boundary,
-            ..batch.header
-        };
-        self.expire(batch.header.live_boundary);
+        self.advance_to(batch.header);
         Ok(())
     }
 
-    fn expire(&mut self, next: u64) {
-        for loc in self.header.live_boundary..next {
-            if self.summary.bits.get_bit(loc)
-                && let Some(record) = self.record(loc)
-            {
-                let key = record.key;
-                self.index.remove(&key);
+    fn advance_to(&mut self, next: Header) {
+        // Crossing the live boundary changes the count without evicting
+        // records. The new tip commit is outside this half-open range.
+        self.live -= (self.header.live_boundary..next.live_boundary)
+            .filter(|&loc| self.summary.bits.get_bit(loc))
+            .count();
+        self.header = next;
+    }
+
+    pub(super) fn prune_to(&mut self, prune: u64) {
+        let start = self.log_start();
+        debug_assert!(start <= prune && prune <= self.header.prune_bound::<N>());
+        let remove = prune - start;
+        for loc in start..prune {
+            if self.summary.bits.get_bit(loc) {
+                let key = self.record(loc).expect("active retained update").key;
+                let removed = self.index.remove(&key);
+                debug_assert_eq!(removed, Some(loc));
             }
         }
-        self.header.live_boundary = next;
-        let width = Summary::<N>::WIDTH;
-        let prune = (next / width).min(self.summary.roots.len() as u64) * width;
-        let remove = prune - self.log_start();
+        self.summary.prune((remove / Summary::<N>::WIDTH) as usize);
         self.log.drain(..remove as usize);
         if self.log.len() < self.log.capacity() / 4 {
             self.log.shrink_to(self.log.len() * 2);

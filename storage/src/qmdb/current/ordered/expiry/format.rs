@@ -1,7 +1,7 @@
 //! Private checkpoint and write-ahead formats. Journal frames already have a checksum.
 
 use super::{Batch, Db, Error, Header, Operation, Policy, Snapshot, auth::Summary};
-use crate::{mmb, qmdb::current::grafting};
+use crate::{merkle::Family as _, mmb, qmdb::current::grafting};
 use bytes::{Buf as _, Bytes};
 use commonware_codec::{Buf, Copying, FixedSize, ReadExt as _, Write as _, varint::UInt};
 use commonware_cryptography::sha256::Digest;
@@ -15,11 +15,18 @@ pub(super) struct Checkpoint {
     pub digest: Digest,
 }
 
-#[derive(Clone, Copy)]
 pub(super) struct Manifest {
     pub tip: Header,
     pub checkpoint: Checkpoint,
     pub start: u64,
+    pub pinned_nodes: Vec<Digest>,
+}
+
+// A validated start fixes both the positions and the number of digests.
+fn read_pins(buf: &mut impl Buf, start: u64) -> Result<Vec<Digest>, Error> {
+    mmb::Family::nodes_to_pin(mmb::Location::new(start))
+        .map(|_| Ok(Digest::read(buf)?))
+        .collect()
 }
 
 fn write_tip(header: Header, dst: &mut Vec<u8>) {
@@ -52,9 +59,12 @@ fn read_tip(buf: &mut impl Buf, header: Header) -> Result<Header, Error> {
 impl Manifest {
     pub fn encode<const N: usize>(&self) -> Bytes {
         let mut out = Vec::new();
+        // Version 1 diffs include all inactive locations, including new deletes.
+        1u8.write(&mut out);
         (N as u64).write(&mut out);
         self.tip.policy.renewal.write(&mut out);
         self.tip.policy.lifetime.write(&mut out);
+        self.tip.policy.max_witness_bytes.write(&mut out);
         self.tip.activation_floor.write(&mut out);
         self.tip.activation_size.write(&mut out);
         self.start.write(&mut out);
@@ -62,16 +72,23 @@ impl Manifest {
         write_tip(self.checkpoint.header, &mut out);
         self.checkpoint.slot.write(&mut out);
         self.checkpoint.digest.write(&mut out);
+        for pin in &self.pinned_nodes {
+            pin.write(&mut out);
+        }
         out.into()
     }
 
     pub fn decode<const N: usize>(mut buf: Bytes) -> Result<Self, Error> {
+        if u8::read(&mut buf)? != 1 {
+            return Err(Error::Storage("unsupported expiry format"));
+        }
         if u64::read(&mut buf)? != N as u64 {
             return Err(Error::Storage("chunk width mismatch"));
         }
         let policy = Policy {
             renewal: u64::read(&mut buf)?,
             lifetime: u64::read(&mut buf)?,
+            max_witness_bytes: u32::read(&mut buf)?,
         };
         policy.validate()?;
         let base = Header {
@@ -91,11 +108,15 @@ impl Manifest {
         if slot > 1
             || header.height > tip.height
             || header.size > tip.size
-            || start > tip.live_boundary
+            || start > header.live_boundary
+            || header.live_boundary > tip.live_boundary
             || !start.is_multiple_of(Summary::<N>::WIDTH)
             || start > root_end::<N>(header.size)
-            || buf.has_remaining()
         {
+            return Err(Error::Snapshot);
+        }
+        let pinned_nodes = read_pins(&mut buf, start)?;
+        if buf.has_remaining() {
             return Err(Error::Snapshot);
         }
         Ok(Self {
@@ -106,6 +127,7 @@ impl Manifest {
                 digest,
             },
             start,
+            pinned_nodes,
         })
     }
 }
@@ -138,7 +160,12 @@ impl<const N: usize> Batch<N> {
     pub fn diff(&self) -> Bytes {
         let mut out = Vec::new();
         write_tip(self.header, &mut out);
-        gaps(self.clears.iter().copied(), &mut out);
+        // Prior clears end with the old commit. New deletes are the only
+        // operations born inactive, and follow that commit in location order.
+        let deletes = (self.parent.size..)
+            .zip(&self.items)
+            .filter_map(|(loc, op)| matches!(op, Operation::Delete(_)).then_some(loc));
+        gaps(self.clears.iter().copied().chain(deletes), &mut out);
         out.into()
     }
 }
@@ -154,34 +181,37 @@ pub(super) fn diff_header(buf: &mut Bytes, parent: Header) -> Result<Header, Err
     Ok(tip)
 }
 
+/// Merge a complete diff without reading operation bytes. The target bounds
+/// expansion even if a corrupted frame advertises an impossible jump.
 pub(super) fn roll_forward<const N: usize>(
     bits: &mut Prunable<N>,
     mut buf: Bytes,
     parent: Header,
-    start: u64,
-    log: &VecDeque<Operation>,
+    target: Header,
 ) -> Result<Header, Error> {
     let tip = diff_header(&mut buf, parent)?;
+    if bits.len() != parent.size || tip.size > target.size || tip.height > target.height {
+        return Err(Error::Snapshot);
+    }
     let mut next = 0;
-    while buf.has_remaining() {
+    // Old locations end at the previous commit, which must be cleared.
+    while next < parent.size {
         let loc = next_bit(&mut buf, &mut next, parent.size)?;
         if !bits.get_bit(loc) {
             return Err(Error::Snapshot);
         }
         bits.set_bit(loc, false);
     }
-    // The previous commit is always the last clear.
-    if next != parent.size {
-        return Err(Error::Snapshot);
-    }
-    for loc in parent.size..tip.size {
-        let offset = usize::try_from(loc.checked_sub(start).ok_or(Error::Snapshot)?)
-            .map_err(|_| Error::Size)?;
-        let op = log.get(offset).ok_or(Error::Snapshot)?;
-        if matches!(op, Operation::Commit(..)) != (loc + 1 == tip.size) {
-            return Err(Error::Snapshot);
+    // Every remaining gap names a delete. The new commit is always set.
+    while buf.has_remaining() {
+        let delete = next_bit(&mut buf, &mut next, tip.size - 1)?;
+        while bits.len() < delete {
+            bits.push(true);
         }
-        bits.push(!matches!(op, Operation::Delete(_)));
+        bits.push(false);
+    }
+    while bits.len() < tip.size {
+        bits.push(true);
     }
     Ok(tip)
 }
@@ -213,28 +243,37 @@ pub(super) fn pack<const N: usize>(chunk: &[u8; N], out: &mut Vec<u8>) {
     out.extend_from_slice(data);
 }
 
-fn encode_summary<const N: usize>(roots: &[Digest], bits: &Prunable<N>) -> Vec<u8> {
-    let mut out = Vec::new();
+pub(super) fn encode_summary<const N: usize>(
+    roots: &[Digest],
+    bits: &Prunable<N>,
+    out: &mut Vec<u8>,
+) {
     for root in roots {
-        root.write(&mut out);
+        root.write(out);
     }
     for i in 0..bits.chunks_len() {
-        pack(bits.get_chunk(i), &mut out);
+        pack(bits.get_chunk(i), out);
     }
-    out
 }
 
 impl<const N: usize> Snapshot<N> {
-    /// Encode the immutable roots of omitted chunks followed by the complete
-    /// activity bitmap. Each chunk uses the shorter of dense and gap coding.
+    /// Encode the pins, immutable roots of omitted chunks and full activity
+    /// bitmap. Each chunk uses the shorter of dense and gap coding.
     pub fn summary_bytes(&self) -> Bytes {
-        encode_summary(&self.roots, &self.bits).into()
+        let mut out = Vec::new();
+        for pin in &self.pinned_nodes {
+            pin.write(&mut out);
+        }
+        encode_summary(&self.roots, &self.bits, &mut out);
+        out.into()
     }
 }
 
 impl<const N: usize> Db<N> {
     pub(super) fn checkpoint_bytes(&self) -> Vec<u8> {
-        encode_summary(&self.summary.roots, &self.summary.bits)
+        let mut out = Vec::new();
+        encode_summary(&self.summary.roots, &self.summary.bits, &mut out);
+        out
     }
 
     /// Sync from a packed summary and the matching log suffix. The header
@@ -255,8 +294,18 @@ impl<const N: usize> Db<N> {
         {
             return Err(Error::Snapshot);
         }
-        let (bits, roots) = unpack(data, header.size, start, start)?;
-        Self::sync(header, Snapshot { bits, roots, log })
+        let mut buf = Copying(data);
+        let pinned_nodes = read_pins(&mut buf, start)?;
+        let (bits, roots) = unpack(buf.0, header.size, start, start)?;
+        Self::sync(
+            header,
+            Snapshot {
+                bits,
+                roots,
+                pinned_nodes,
+                log,
+            },
+        )
     }
 }
 
@@ -311,4 +360,45 @@ pub(super) fn unpack<const N: usize>(
         return Err(Error::Snapshot);
     }
     Ok((bits, prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qmdb::current::ordered::expiry::{Action, Transaction};
+
+    #[test]
+    fn diffs_rebuild_activity_without_operations() {
+        let mut db = Db::<1>::new(Policy::default()).unwrap();
+        let mut bits = db.snapshot().bits;
+        let key = |n| Digest([n; 32]);
+        let put = |n| Action::Put(key(n), Bytes::new());
+        for actions in [
+            (1..=16).map(put).collect(),
+            vec![Action::Delete(key(2)), Action::Delete(key(3)), put(9)],
+            vec![],
+            vec![Action::Delete(key(12)), put(2)],
+        ] {
+            let tx = Transaction {
+                actions,
+                revert: false,
+            };
+            let parent = db.header();
+            let batch = db.prepare(&[tx], &[]).unwrap();
+            let tip = batch.header();
+            let diff = batch.diff();
+            // A missing old tip or a cleared new tip is never a complete diff.
+            let mut invalid = Vec::new();
+            write_tip(tip, &mut invalid);
+            assert!(roll_forward(&mut bits.clone(), invalid.clone().into(), parent, tip).is_err());
+            gaps([parent.size - 1, tip.size - 1], &mut invalid);
+            assert!(roll_forward(&mut bits.clone(), invalid.into(), parent, tip).is_err());
+            assert!(roll_forward(&mut bits.clone(), diff.clone(), parent, parent).is_err());
+            db.apply(batch).unwrap();
+            assert_eq!(roll_forward(&mut bits, diff, parent, tip).unwrap(), tip);
+            let actual = db.snapshot().bits;
+            assert_eq!(bits.len(), actual.len());
+            assert!((0..tip.size).all(|loc| bits.get_bit(loc) == actual.get_bit(loc)));
+        }
+    }
 }

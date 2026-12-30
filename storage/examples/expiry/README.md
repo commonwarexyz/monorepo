@@ -81,7 +81,8 @@ error summarizes the blocks starting when the initial block first expires and
 gives the final state and root. Any two replays at **the same width** must agree
 on the root. Width changes the grafted tree and the root.
 
-- `live` includes ordered predecessor repairs. `direct_only` tracks the same
+- `live` includes ordered predecessor repairs. `indexed` also counts cold
+  updates still current in the retained log. `direct_only` tracks the same
   writes and read renewals, including renewals on misses, without link repairs.
 - Creates and deletes are gross membership changes after in-block cancellation.
   A cold predecessor is the strict cyclic predecessor in the parent ring below
@@ -94,20 +95,24 @@ on the root. Width changes the grafted tree and the root.
 - Build time covers archive discovery. Validation covers transaction execution,
   witness checks and ordered link repair. Merkleization covers the operation
   frontier, dirty bitmap chunks, grafted tree and canonical root. Apply includes
-  aging and pruning. `sweep_us` separately times a second index removing the same
-  expiring records. Do not add that time to apply.
+  aging and pruning. `sweep_us` separately times an independent index removing
+  current records when whole chunks leave the log. Do not add it to apply.
 - `failed_alone` and `failure_us` measure cold transactions rejected when tried
   individually against the parent without any witnesses. This excludes VM work.
-- `diff_bytes` includes the recovery tip and delta-coded clears, before journal
-  framing. Disk timings use a separate append and commit per diff.
-- The two rebuilds stream the live suffix into ordered maps and compare both
-  with the live key locations. `control_staging_bytes` measures the payload
+- `diff_bytes` includes the recovery tip, delta-coded clears and the new block's
+  delete locations, before journal framing. Disk timings use a separate append
+  and commit per diff.
+- The two rebuilds stream the retained log into ordered maps and check every
+  indexed location. The index can include cold records in a retained chunk, so
+  its size can exceed `live`. `control_staging_bytes` measures the payload
   of a separate vector of full key and location pairs. The prototype skips
   this vector. Process RSS, map overhead and native Current's compressed index
   builder are outside this metric.
-- The old summary includes one root per omitted chunk plus its shorter dense or
-  sparse bitmap encoding. The packed sync summary adds the tail bits. Sync time
-  includes rebuilding both authenticated trees and verifying the header.
+- The old summary includes the pinned MMB nodes at the log start, one root per
+  omitted chunk and the shorter of dense or sparse bitmap encoding for each
+  chunk. Dense chunks cost one bit per operation. The packed sync summary adds
+  the tail bits. Sync time includes rebuilding both trees and checking the root
+  against the authenticated header.
 
 ## Validator contract
 
@@ -129,10 +134,19 @@ precedence. Deleting an absent key alone never renews the span.
 
 Validate absence and deletion edges against the parent before filtering deleted
 keys. Derive final links only after rollback and last-write resolution. A
-create followed by a delete leaves the predecessor's age unchanged. Identical
-puts still append an update. The inactivity floor advances only when the
-**global** active count reaches zero. The last commit has a set activity bit
-but is excluded from that count.
+create followed by a delete leaves the predecessor's age unchanged. Deleting
+an existing key and recreating it still requires evidence for the delete.
+The final operation is an update, including when the value is unchanged.
+The floor follows Current's `Hold` policy. It advances only when the **global**
+active count reaches zero. The number of set bits minus the tip commit gives
+that count, so sync needs no separate counter.
+
+The index holds exactly the current updates in the retained log. A lookup
+checks the live boundary even when it finds an index entry. Superseding a
+record immediately replaces or removes its entry, including when the old
+record came from a witness. Pruning drops the remaining entries in each
+discarded chunk. This prevents a deleted key from hiding a live predecessor
+on a replica that has retained more history.
 
 Consensus must authenticate the **entire header**. It includes the Current
 root, policy, activation bounds, height since activation, exclusive tip and
@@ -150,26 +164,51 @@ leaf-to-root sibling digests. A proof for a grafted chunk can be saved while
 live and reused until the activity bit clears. MMB delays some merges. If a
 record expires in a pending or partial chunk, supply its record with an empty
 path while the validator still has its exact bytes. Generate the lasting path
-once its chunk root exists. Stale, redundant, duplicate and unused witnesses
-are rejected. Builders should refresh or remove them before inclusion.
-Values are capped at 256 bytes. Larger values and their availability belong
-to the application, which can store their digest inline.
+once its chunk root exists. A block must list witnesses in strictly increasing
+record-key order, and each must be current, cold and used. Builders should
+refresh or remove stale witnesses before inclusion. The authenticated
+`Policy::max_witness_bytes` caps the sum of encoded witness sizes, excluding
+block framing. The prototype defaults to 4 MiB. Sharing a witness across
+transactions consumes the block budget once. Both builder and validator
+reject an over-budget block. Values are capped at 256 bytes. The application
+can store a digest inline and supply larger objects separately.
 
-`Store::commit` persists a sorted list of every cleared location, including the
-previous tip, before appending the operations and publishing the new manifest.
-`stage_checkpoint` writes an exact image in the other slot and starts its
-sync. Further commits can proceed before `publish_checkpoint` waits for that
-sync and switches the manifest. Publication retires covered diff sections.
-`prune` releases only complete cold chunks whose roots are already in that
-checkpoint. Publish and prune at finalized heights. Bounded reopen cannot
-select a tip before the published checkpoint or one that needs pruned log
-bytes. Recovery replays operation kinds and delta-coded clears, rebuilds the
-frontier and grafted tree and checks the canonical root. It never re-executes
-transactions.
+## Recovery and sync
 
-This is a prototype. The running validator caches the retained log and full
-bitmap in memory, uses a B-tree of full live keys, and supports competing
-batches on the current parent. The durable store uses a dedicated partition
-prefix. It has no migration tool, network transport, background checkpoint
-scheduler, or pipelined chain of unapplied batches. Packed sync is a single
-pinned snapshot and relies on a separately authenticated header.
+`Store::commit` syncs a diff, then the operations, then publishes the new tip
+in the manifest. Each diff records the new header and an increasing list of
+locations. It includes every prior clear, the previous tip and every delete
+in the new block. All other new bits start set. Reconstructing the bitmap
+requires only a checkpoint and diffs. Reopening still reads the retained
+operations to verify the root and rebuild the index.
+
+Pass the **oldest commit the application may reopen** to
+`Store::stage_checkpoint(oldest)`. For a coordinated set of databases, use
+the recovery point shared by the set, even if this database is further ahead.
+The caller owns this decision. The store verifies the supplied header against
+its published history, merges the previous checkpoint with diffs through that
+commit and copies only subtree roots already complete there. It writes the
+exact image to the inactive slot. Later commits can proceed while it syncs.
+
+`publish_checkpoint` waits for the image, switches the manifest and retires
+covered diff sections. `prune` releases only whole chunks that were cold and
+grafted at the **published checkpoint**. A staged image never authorizes a
+prune. A bounded `Store::open` selects the last published commit within the
+operation limit and discards later commits. A limit before the checkpoint
+returns `Error::Pruned`. Unpublished journal tails and checkpoint slots have
+no effect on the selected state.
+
+A sync response includes MMB pins at the log start, the omitted chunks' roots,
+the full bitmap and the retained operations. Replaying the operations on the
+pins reconstructs the operations root. The validator checks delayed merges
+against the corresponding omitted roots and rebuilds the grafted tree. The
+canonical root also binds pending and partial chunks. The validator compares
+it with the trusted header before accepting the snapshot.
+
+This prototype caches the retained log, its boundary pins, a B-tree of full
+retained keys and the entire bitmap in memory. It supports competing batches
+on one parent. The durable store uses a dedicated partition prefix. Its
+versioned manifest and diff format require a fresh store or a new snapshot
+when upgrading from the unversioned prototype. Network transport, coordinated
+checkpoint scheduling and pipelined chains of unapplied batches are outside
+the experiment.

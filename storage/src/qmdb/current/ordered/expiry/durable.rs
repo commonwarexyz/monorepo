@@ -1,9 +1,9 @@
-//! The manifest is the publication point. A commit syncs its clear list, then
+//! The manifest is the publication point. A commit syncs its bitmap diff, then
 //! the operations it describes, then publishes the new tip. Neither a torn write
 //! nor a synced but unpublished suffix can change the recovered bitmap.
 
 use super::{
-    Batch, Db, Error, MAX_VALUE, Operation, Snapshot,
+    Batch, Db, Error, Header, MAX_VALUE, Operation, Snapshot,
     auth::Summary,
     format::{self, Checkpoint, Manifest},
 };
@@ -22,16 +22,16 @@ use bytes::Bytes;
 use commonware_codec::{FixedSize, RangeCfg};
 use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest};
 use commonware_runtime::{Blob as _, Handle, ReadOptions, WriteOptions, buffer::paged::CacheRef};
-use commonware_utils::{NZU16, NZU64, NZUsize, sequence::U64};
+use commonware_utils::{NZU16, NZU64, NZUsize, bitmap::Prunable, sequence::U64};
 use futures::{TryStreamExt as _, pin_mut};
 use std::{collections::VecDeque, num::NonZeroU64};
 
 type Publisher<E> = Metadata<E, U64, Bytes>;
 const KEY: U64 = U64::new(0);
 
-/// Durable validator backed by separate Current operation and clear journals.
-/// Checkpoint and prune explicitly at finalized heights. Every mutating I/O
-/// operation consumes the handle, which must be reopened after an interruption.
+/// Durable validator backed by separate Current operation and bitmap diff journals.
+/// Checkpoint at the oldest commit the coordinator can reopen. Every mutating
+/// I/O operation consumes the handle. Reopen after an interruption.
 pub struct Store<E: Context, const N: usize = 512> {
     context: E,
     name: String,
@@ -69,19 +69,20 @@ async fn publisher<E: Context>(context: &E, name: &str) -> Result<Publisher<E>, 
         context.child("manifest"),
         metadata::Config {
             partition: format!("{name}-manifest"),
-            codec_config: (0..=512).into(),
+            // Fixed fields, followed by the MMB pins at the log start.
+            codec_config: (0..=512 + crate::merkle::MAX_PINNED_NODES * Digest::SIZE).into(),
         },
     )
     .await?)
 }
 
-async fn start_checkpoint<E: Context, const N: usize>(
+async fn start_checkpoint<E: Context>(
     context: &E,
     name: &str,
     slot: u8,
-    db: &Db<N>,
+    header: Header,
+    bytes: Vec<u8>,
 ) -> Result<(Checkpoint, Handle<()>), Error> {
-    let bytes = db.checkpoint_bytes();
     let digest = Sha256::hash(&[&bytes]);
     let (blob, len) = context.open(&format!("{name}-bitmap"), &[slot]).await?;
     if len > bytes.len() as u64 {
@@ -91,12 +92,67 @@ async fn start_checkpoint<E: Context, const N: usize>(
     let synced = blob.start_sync().await;
     Ok((
         Checkpoint {
-            header: db.header,
+            header,
             slot,
             digest,
         },
         synced,
     ))
+}
+
+// Shared by bounded recovery and checkpoint construction. No operation log
+// or mutable view of the latest bitmap is needed to materialize an older tip.
+async fn load_image<E: Context, const N: usize>(
+    context: &E,
+    name: &str,
+    checkpoint: Checkpoint,
+    start: u64,
+    diffs: &Journal<E, Bytes>,
+    tip: Header,
+) -> Result<(Prunable<N>, Vec<Digest>), Error> {
+    let (blob, len) = context
+        .open(&format!("{name}-bitmap"), &[checkpoint.slot])
+        .await?;
+    let size = checkpoint.header.size;
+    let chunks = size.div_ceil(Summary::<N>::WIDTH);
+    let max_len = chunks.saturating_mul((N + Digest::SIZE + 10) as u64);
+    if len == 0 || len > max_len {
+        return Err(Error::Storage("invalid checkpoint length"));
+    }
+    let bytes = blob
+        .read_at(
+            0,
+            usize::try_from(len).map_err(|_| Error::Size)?,
+            ReadOptions::default(),
+        )
+        .await?
+        .coalesce();
+    if Sha256::hash(&[bytes.as_ref()]) != checkpoint.digest {
+        return Err(Error::Storage("checkpoint checksum mismatch"));
+    }
+    let (mut bits, roots) =
+        format::unpack(bytes.as_ref(), size, format::root_end::<N>(size), start)?;
+    drop(bytes);
+    let mut parent = checkpoint.header;
+    {
+        let batches = diffs
+            .replay(
+                parent.height..tip.height,
+                NZUsize!(65536),
+                ReadOptions::default(),
+            )
+            .await?;
+        pin_mut!(batches);
+        while let Some(batch) = batches.try_next().await? {
+            for bytes in batch.items {
+                parent = format::roll_forward(&mut bits, bytes, parent, tip)?;
+            }
+        }
+    }
+    if parent != tip {
+        return Err(Error::Snapshot);
+    }
+    Ok((bits, roots))
 }
 
 impl<E: Context, const N: usize> Store<E, N> {
@@ -123,12 +179,14 @@ impl<E: Context, const N: usize> Store<E, N> {
         let (a, b) = db.log.as_slices();
         let (log, _) = log.append_many(Many::Nested(&[a, b])).await?;
         let log = log.sync().await?;
-        let (checkpoint, synced) = start_checkpoint(&context, &name, 0, &db).await?;
+        let (checkpoint, synced) =
+            start_checkpoint(&context, &name, 0, db.header, db.checkpoint_bytes()).await?;
         synced.await?;
         let manifest = Manifest {
             tip: db.header,
             checkpoint,
             start,
+            pinned_nodes: db.summary.pinned_nodes().to_vec(),
         };
         let publisher = publisher.put_sync(KEY, manifest.encode::<N>()).await?;
         Ok(Self {
@@ -179,9 +237,6 @@ impl<E: Context, const N: usize> Store<E, N> {
                 }
                 selected = next;
             }
-            if selected.live_boundary < start {
-                return Err(Error::Pruned);
-            }
             // A crash while discarding either suffix must select the same bound again.
             manifest.tip = selected;
             publisher = publisher.put_sync(KEY, manifest.encode::<N>()).await?;
@@ -197,29 +252,8 @@ impl<E: Context, const N: usize> Store<E, N> {
         if log.bounds().start > start || log.size() != tip.size {
             return Err(Error::Storage("missing durable operations"));
         }
-        let (blob, len) = context
-            .open(&format!("{name}-bitmap"), &[checkpoint.slot])
-            .await?;
-        let size = checkpoint.header.size;
-        let chunks = size.div_ceil(Summary::<N>::WIDTH);
-        let max_len = chunks.saturating_mul((N + Digest::SIZE + 10) as u64);
-        if len == 0 || len > max_len {
-            return Err(Error::Storage("invalid checkpoint length"));
-        }
-        let bytes = blob
-            .read_at(
-                0,
-                usize::try_from(len).map_err(|_| Error::Size)?,
-                ReadOptions::default(),
-            )
-            .await?
-            .coalesce();
-        if Sha256::hash(&[bytes.as_ref()]) != checkpoint.digest {
-            return Err(Error::Storage("checkpoint checksum mismatch"));
-        }
-        let (mut bits, roots) =
-            format::unpack(bytes.as_ref(), size, format::root_end::<N>(size), start)?;
-        drop(bytes);
+        let (bits, roots) =
+            load_image::<_, N>(&context, &name, checkpoint, start, &diffs, tip).await?;
         let mut tail = VecDeque::new();
         {
             let batches = log
@@ -230,30 +264,12 @@ impl<E: Context, const N: usize> Store<E, N> {
                 tail.extend(batch.items);
             }
         }
-        let mut parent = checkpoint.header;
-        {
-            let batches = diffs
-                .replay(
-                    parent.height..tip.height,
-                    NZUsize!(65536),
-                    ReadOptions::default(),
-                )
-                .await?;
-            pin_mut!(batches);
-            while let Some(batch) = batches.try_next().await? {
-                for bytes in batch.items {
-                    parent = format::roll_forward(&mut bits, bytes, parent, start, &tail)?;
-                }
-            }
-        }
-        if parent != tip {
-            return Err(Error::Storage("clear lists do not reach the published tip"));
-        }
-        let db = Db::sync(
+        let db = Db::recover(
             tip,
             Snapshot {
                 bits,
                 roots,
+                pinned_nodes: manifest.pinned_nodes.clone(),
                 log: tail,
             },
         )?;
@@ -277,13 +293,12 @@ impl<E: Context, const N: usize> Store<E, N> {
         &self.db
     }
 
-    /// First operation still required on disk. The durable journal may trail
-    /// in-memory pruning until the next checkpoint.
+    /// First operation retained by the durable journal and its in-memory index.
     pub const fn log_start(&self) -> u64 {
         self.manifest.start
     }
 
-    /// Sync a complete clear list before appending even the first operation.
+    /// Sync the complete bitmap diff before appending even the first operation.
     async fn write_diff(mut self, batch: &Batch<N>) -> Result<Self, Error> {
         if self.db.header != batch.parent {
             return Err(Error::Stale);
@@ -307,18 +322,34 @@ impl<E: Context, const N: usize> Store<E, N> {
             .publisher
             .put_sync(KEY, store.manifest.encode::<N>())
             .await?;
-        store.db.apply(batch)?;
+        store.db.apply_retained(batch)?;
         Ok(store)
     }
 
-    /// Write the inactive checkpoint slot. Further commits may be published
-    /// before this checkpoint is published. Its immutable image stays at this tip.
-    pub async fn stage_checkpoint(mut self) -> Result<Self, Error> {
+    /// Stage the exact image at the oldest commit the coordinator may reopen.
+    /// The supplied header must belong to this chain. Further commits can be
+    /// published while the inactive slot syncs without changing that image.
+    pub async fn stage_checkpoint(mut self, oldest: Header) -> Result<Self, Error> {
         if self.pending.is_some() {
             return Err(Error::Storage("checkpoint already in progress"));
         }
-        let slot = 1 - self.manifest.checkpoint.slot;
-        self.pending = Some(start_checkpoint(&self.context, &self.name, slot, &self.db).await?);
+        let previous = self.manifest.checkpoint;
+        if oldest.height < previous.header.height {
+            return Err(Error::Pruned);
+        }
+        if oldest.height > self.manifest.tip.height || oldest.size > self.manifest.tip.size {
+            return Err(Error::Stale);
+        }
+        let (bits, _) =
+            load_image::<_, N>(&self.context, &self.name, previous, 0, &self.diffs, oldest).await?;
+        // Completed subtree roots never change. Only the prefix already
+        // graftable at the selected commit belongs to this checkpoint.
+        let count = (format::root_end::<N>(oldest.size) / Summary::<N>::WIDTH) as usize;
+        let mut bytes = Vec::new();
+        format::encode_summary(&self.db.summary.roots[..count], &bits, &mut bytes);
+        self.pending = Some(
+            start_checkpoint(&self.context, &self.name, 1 - previous.slot, oldest, bytes).await?,
+        );
         Ok(self)
     }
 
@@ -338,14 +369,14 @@ impl<E: Context, const N: usize> Store<E, N> {
         Ok(self)
     }
 
-    /// Release only cold chunks whose immutable roots are in the published
-    /// checkpoint. The retained suffix always covers every post-checkpoint write.
-    /// Bounded recovery can no longer select a tip whose live range was pruned.
+    /// Release only chunks already cold and grafted at the published checkpoint.
+    /// The latest live boundary and a staged checkpoint cannot advance pruning.
     pub async fn prune(mut self) -> Result<Self, Error> {
-        let end = format::root_end::<N>(self.manifest.checkpoint.header.size);
-        let start = self.db.log_start().min(end);
+        let start = self.manifest.checkpoint.header.prune_bound::<N>();
         if start > self.manifest.start {
+            self.db.prune_to(start);
             self.manifest.start = start;
+            self.manifest.pinned_nodes = self.db.summary.pinned_nodes().to_vec();
             self.publisher = self
                 .publisher
                 .put_sync(KEY, self.manifest.encode::<N>())

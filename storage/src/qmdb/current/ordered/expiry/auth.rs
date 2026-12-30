@@ -2,8 +2,8 @@
 
 use super::{Error, MAX_VALUE, Operation};
 use crate::{
-    merkle::{Family as _, Readable, hasher::Hasher as _},
-    mmb::{Family, Location, MerkleizedBatch, Position, mem::Mmb},
+    merkle::{Family as _, Readable},
+    mmb::{Family, Location, MerkleizedBatch, mem::Mmb},
     qmdb::{
         self,
         current::{
@@ -13,7 +13,6 @@ use crate::{
         },
     },
 };
-use commonware_codec::Encode as _;
 use commonware_cryptography::{Sha256, sha256::Digest};
 use commonware_parallel::Sequential;
 use commonware_utils::bitmap::{Prunable, Readable as _};
@@ -25,6 +24,10 @@ pub(super) struct Summary<const N: usize> {
     pub bits: Prunable<N>,
     pub roots: Vec<Digest>,
     pub frontier: Mmb<Digest>,
+    // MMB can split the last chunk into multiple peaks at a pruning
+    // boundary. Keep the pins from the original hashes until that boundary
+    // is retired, so advancing the log never rehashes expired operations.
+    pins: VecDeque<Vec<Digest>>,
     grafted: Mmb<Digest>,
 }
 
@@ -148,13 +151,35 @@ impl<const N: usize> Summary<N> {
         })
     }
 
+    /// Only the current log start's pins travel with a snapshot. Subsequent
+    /// boundaries are reconstructed from the retained operations on replay.
+    pub fn pinned_nodes(&self) -> &[Digest] {
+        self.pins.front().expect("pins at the log start")
+    }
+
+    pub fn prune(&mut self, chunks: usize) {
+        self.pins.drain(..chunks);
+    }
+
+    fn append_ops(
+        frontier: &mut Mmb<Digest>,
+        pins: &mut VecDeque<Vec<Digest>>,
+        ops: &TreeBatch,
+    ) -> Result<(), Error> {
+        let first = *frontier.leaves() / Self::WIDTH + 1;
+        for i in first..=*ops.leaves() / Self::WIDTH {
+            pins.push_back(ops.pinned_nodes_at(frontier, Location::new(i * Self::WIDTH))?);
+        }
+        frontier.apply_batch(ops)?;
+        frontier.prune_all();
+        frontier.shrink_if_sparse();
+        Ok(())
+    }
+
     pub fn apply(&mut self, changes: Changes<N>) {
         // The parent header was checked before mutation.
-        self.frontier
-            .apply_batch(&changes.ops)
+        Self::append_ops(&mut self.frontier, &mut self.pins, &changes.ops)
             .expect("matching operation frontier");
-        self.frontier.prune_all();
-        self.frontier.shrink_if_sparse();
         self.grafted
             .apply_batch(&changes.grafted)
             .expect("matching grafted parent");
@@ -165,11 +190,12 @@ impl<const N: usize> Summary<N> {
         }
     }
 
-    /// Rebuild the ops frontier from aligned subtree roots and the entire retained
-    /// suffix. A pruned chunk must already be graftable, so no peak splits it.
+    /// Replay the suffix on the supplied MMB pins. The canonical root binds
+    /// both the resulting operations root and the independently rebuilt grafts.
     pub fn rebuild(
         bits: Prunable<N>,
         mut roots: Vec<Digest>,
+        pinned_nodes: Vec<Digest>,
         log: &VecDeque<Operation>,
         floor: Location,
     ) -> Result<(Self, Digest), Error> {
@@ -185,17 +211,44 @@ impl<const N: usize> Summary<N> {
         {
             return Err(Error::Snapshot);
         }
-        let leaves = Location::new(size);
-        let mut first = 0;
-        let mut peaks = Vec::new();
-        for (pos, h) in Family::peaks(Family::location_to_position(leaves)) {
-            let digest = subtree::<N>(pos, h, first, start, log, &mut roots)?;
-            peaks.push(digest);
-            first += 1 << h;
-        }
-        let frontier = Mmb::from_components(Vec::new(), leaves, peaks)?;
         let hasher = qmdb::hasher::<Sha256>();
-        let ops_root = frontier.root(&hasher, Family::inactive_peaks(leaves, floor))?;
+        let mut frontier = Mmb::from_components(Vec::new(), Location::new(start), pinned_nodes)?;
+        let mut pins = VecDeque::from([frontier.peaks().collect()]);
+        let (a, b) = log.as_slices();
+        for page in a.chunks(4096).chain(b.chunks(4096)) {
+            for op in page {
+                match op {
+                    Operation::Update(record) if record.value.len() > MAX_VALUE => {
+                        return Err(Error::Value);
+                    }
+                    Operation::Commit(Some(metadata), _) if metadata.len() > MAX_VALUE => {
+                        return Err(Error::Value);
+                    }
+                    _ => {}
+                }
+            }
+            let ops = frontier
+                .new_batch()
+                .add_many(&hasher, page)
+                .merkleize(&frontier, &hasher);
+            let before = grafting::graftable_chunks::<Family>(*frontier.leaves(), height);
+            let after = grafting::graftable_chunks::<Family>(*ops.leaves(), height);
+            for idx in before..after {
+                let pos = Family::subtree_root_position(Location::new(idx * Self::WIDTH), height);
+                let root = ops.get_node(pos).ok_or(Error::Snapshot)?;
+                // A root omitted from the log can still be pending at the
+                // cut. Its delayed merge must agree with the supplied root.
+                if let Some(expected) = roots.get(idx as usize) {
+                    if root != *expected {
+                        return Err(Error::Snapshot);
+                    }
+                } else {
+                    roots.push(root);
+                }
+            }
+            Self::append_ops(&mut frontier, &mut pins, &ops)?;
+        }
+        let ops_root = frontier.root(&hasher, Family::inactive_peaks(frontier.leaves(), floor))?;
         let mut grafted = Mmb::new();
         // Bound temporary chunk staging independently of the length of history.
         for (page, group) in roots.chunks(1024).enumerate() {
@@ -212,57 +265,10 @@ impl<const N: usize> Summary<N> {
                 bits,
                 roots,
                 frontier,
+                pins,
                 grafted,
             },
             root,
         ))
     }
-}
-
-fn subtree<const N: usize>(
-    pos: Position,
-    height: u32,
-    first: u64,
-    start: u64,
-    log: &VecDeque<Operation>,
-    roots: &mut Vec<Digest>,
-) -> Result<Digest, Error> {
-    let hasher = qmdb::hasher::<Sha256>();
-    if height == grafting::height::<N>() && first < start {
-        return roots
-            .get((first / Summary::<N>::WIDTH) as usize)
-            .copied()
-            .ok_or(Error::Snapshot);
-    }
-    if height == 0 {
-        let offset = first.checked_sub(start).ok_or(Error::Snapshot)?;
-        let item = log
-            .get(usize::try_from(offset).map_err(|_| Error::Size)?)
-            .ok_or(Error::Snapshot)?;
-        match item {
-            Operation::Update(record) if record.value.len() > MAX_VALUE => {
-                return Err(Error::Value);
-            }
-            Operation::Commit(Some(metadata), _) if metadata.len() > MAX_VALUE => {
-                return Err(Error::Value);
-            }
-            _ => {}
-        }
-        return Ok(hasher.leaf_digest(pos, &item.encode()));
-    }
-    let (left, right) = Family::children(pos, height);
-    let a = subtree::<N>(left, height - 1, first, start, log, roots)?;
-    let b = subtree::<N>(
-        right,
-        height - 1,
-        first + (1 << (height - 1)),
-        start,
-        log,
-        roots,
-    )?;
-    let digest = hasher.node_digest(pos, &a, &b);
-    if height == grafting::height::<N>() {
-        roots.push(digest);
-    }
-    Ok(digest)
 }

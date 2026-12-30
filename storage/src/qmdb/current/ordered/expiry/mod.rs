@@ -1,8 +1,9 @@
 //! Opt-in state expiry for ordered, variable-value Current on MMB.
 //!
-//! A validator holds the recent operation log, a live-only index, and the activity
-//! bitmap and immutable chunk roots for the entire history. The optional builder
-//! archive can disappear without preventing blocks that touch only live state.
+//! A validator indexes the current records in its retained operation log.
+//! It keeps the activity bitmap and immutable chunk roots for the entire history.
+//! The optional builder archive can disappear without preventing blocks that
+//! touch only live state.
 //!
 //! Execute one batch per block, including empty blocks. Authenticate the entire
 //! [Header] in consensus. Its root is the ordinary Current root, which alone does
@@ -72,6 +73,9 @@ pub enum Error {
     /// A witness was malformed, stale, redundant, or unused.
     #[error("invalid block witness")]
     Witness,
+    /// The distinct witnesses exceed the block's encoded byte limit.
+    #[error("block witness budget exceeded")]
+    WitnessBudget,
     /// The application must store this value by digest.
     #[error("inline value exceeds {MAX_VALUE} bytes")]
     Value,

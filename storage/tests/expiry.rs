@@ -37,6 +37,7 @@ use std::{collections::BTreeMap, env, fs::File, io::BufReader};
 const SHORT: Policy = Policy {
     renewal: 2,
     lifetime: 4,
+    max_witness_bytes: 4 * 1024 * 1024,
 };
 
 const fn k(n: u8) -> Digest {
@@ -63,7 +64,11 @@ fn step<const N: usize>(db: &mut Db<N>, archive: &mut Archive<N>, actions: Vec<A
 }
 
 fn cold() -> (Db<1>, Archive<1>) {
-    let mut db = Db::new(SHORT).unwrap();
+    cold_with_policy(SHORT)
+}
+
+fn cold_with_policy(policy: Policy) -> (Db<1>, Archive<1>) {
+    let mut db = Db::new(policy).unwrap();
     let mut archive = Archive::new(&db).unwrap();
     step(
         &mut db,
@@ -117,6 +122,75 @@ fn gate_parent_edges_before_splicing() {
     ));
     step(&mut db, &mut archive, vec![put(5)]);
     assert_eq!(db.live(&k(80)).unwrap().1.next_key, k(5));
+}
+
+#[test]
+fn a_witnessed_delete_cannot_shadow_the_next_live_span() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut eager = Db::<1>::new(SHORT).unwrap();
+        let mut archive = Archive::new(&eager).unwrap();
+        let mut delayed = Store::create(
+            context.child("new"),
+            "lag".into(),
+            Db::<1>::new(SHORT).unwrap(),
+        )
+        .await
+        .unwrap();
+        for actions in [
+            (1..=8).map(|i| put(i * 10)).collect(),
+            vec![put(10), put(40)],
+            vec![put(10), put(40)],
+            vec![put(10), put(40)],
+            vec![Delete(k(20))],
+            vec![put(25)],
+        ] {
+            let txs = [tx(actions)];
+            let proof = eager.build(&txs, &archive).unwrap();
+            assert_eq!(delayed.db().build(&txs, &archive).unwrap(), proof);
+            if eager.header().height == 4 {
+                // The slow replica still indexes 20. Both need the same full proof.
+                assert_eq!((eager.log_start(), delayed.log_start()), (8, 0));
+                assert_eq!((eager.indexed_keys(), delayed.db().indexed_keys()), (3, 8));
+                assert_eq!(proof.len(), 1);
+                assert_eq!(proof[0].siblings.len(), 3);
+                assert!(delayed.db().prepare(&txs, &[]).is_err());
+            } else if eager.header().height == 5 {
+                // A lingering entry for 20 would hide the live span 10 -> 30.
+                assert_eq!(delayed.db().indexed_keys(), 7);
+                assert!(proof.is_empty());
+            }
+            let a = eager.prepare(&txs, &proof).unwrap();
+            let b = delayed.db().prepare(&txs, &proof).unwrap();
+            assert_eq!(a.header(), b.header());
+            archive.apply(&a).unwrap();
+            eager.apply(a).unwrap();
+            delayed = delayed.commit(b).await.unwrap();
+            assert_eq!(eager.live_keys(), delayed.db().live_keys());
+        }
+        // Opening the unpruned suffix rebuilds exactly the retained active set.
+        drop(delayed);
+        let delayed = Store::<_, 1>::open(context.child("reopen"), "lag".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(delayed.db().indexed_keys(), 8);
+        let delayed = delayed
+            .stage_checkpoint(eager.header())
+            .await
+            .unwrap()
+            .publish_checkpoint()
+            .await
+            .unwrap()
+            .prune()
+            .await
+            .unwrap();
+        assert_eq!(delayed.log_start(), eager.log_start());
+        assert_eq!(delayed.db().indexed_keys(), eager.indexed_keys());
+        assert_eq!(
+            delayed.db().snapshot().summary_bytes(),
+            eager.snapshot().summary_bytes()
+        );
+        assert_eq!(delayed.db().live(&k(10)).unwrap().1.next_key, k(25));
+    });
 }
 
 #[test]
@@ -175,6 +249,44 @@ fn cached_witness_is_location_bound_and_invalidated_by_repair() {
         db.prepare(&reads, &[archive.witness(&k(20)).unwrap()])
             .is_ok()
     );
+}
+
+#[test]
+fn canonical_witnesses_share_one_block_budget() {
+    let (db, archive) = cold();
+    // An existing cold key and its cold predecessor are both needed.
+    let txs = [tx(vec![Delete(k(30))]), tx(vec![Read(k(20))])];
+    let proofs = db.build(&txs, &archive).unwrap();
+    assert_eq!(proofs.len(), 2);
+    assert_eq!((proofs[0].record.key, proofs[1].record.key), (k(20), k(30)));
+    let bytes = proofs
+        .iter()
+        .map(|w| w.to_bytes().len() as u32)
+        .sum::<u32>();
+    let mut backwards = proofs.clone();
+    backwards.reverse();
+    assert!(matches!(db.prepare(&txs, &backwards), Err(Error::Witness)));
+    for limit in [bytes - 1, bytes, bytes + 1] {
+        let (db, archive) = cold_with_policy(Policy {
+            max_witness_bytes: limit,
+            ..SHORT
+        });
+        if limit < bytes {
+            assert!(matches!(
+                db.build(&txs, &archive),
+                Err(Error::WitnessBudget)
+            ));
+            assert!(matches!(
+                db.prepare(&txs, &proofs),
+                Err(Error::WitnessBudget)
+            ));
+        } else {
+            assert_eq!(db.build(&txs, &archive).unwrap(), proofs);
+            let batch = db.prepare(&txs, &proofs).unwrap();
+            assert_eq!(batch.receipts()[0].charged_bytes, bytes as usize);
+            assert_eq!(batch.receipts()[1].charged_bytes, proofs[0].size());
+        }
+    }
 }
 
 #[test]
@@ -288,6 +400,24 @@ fn missing_read_preserves_pending_changes_and_rolls_back() {
 }
 
 #[test]
+fn delete_then_recreate_still_checks_the_parent_edge() {
+    let (db, archive) = cold();
+    let actions = [tx(vec![Delete(k(30))]), tx(vec![Read(k(30)), put(30)])];
+    let proofs = db.build(&actions, &archive).unwrap();
+    assert_eq!(proofs.len(), 2);
+    assert!(matches!(
+        db.prepare(&actions, &proofs[1..]),
+        Err(Error::Predecessor(_))
+    ));
+    let batch = db.prepare(&actions, &proofs).unwrap();
+    assert_eq!(batch.receipts()[1].reads, [None]);
+    // Net membership never changed. The predecessor stays cold.
+    let put_only = db.prepare(&[tx(vec![put(30)])], &proofs[1..]).unwrap();
+    assert_eq!(batch.operations(), put_only.operations());
+    assert_eq!(batch.header(), put_only.header());
+}
+
+#[test]
 fn repeated_absence_proofs_are_charged_after_cancellation() {
     let (db, archive) = cold();
     let txs = [
@@ -342,12 +472,24 @@ fn empty_live_index_is_not_an_empty_ring() {
 #[test]
 fn sync_authenticates_pruned_chunks_pending_and_partial_tail() {
     let (mut db, mut archive) = cold();
-    while db.header().size % 8 != 1 {
-        step(&mut db, &mut archive, vec![]);
+    // Six more operations put the tip in a partial chunk with a pending
+    // chunk before it. Keep every cold key in a fully grafted chunk.
+    for _ in 0..2 {
+        step(&mut db, &mut archive, vec![put(10), put(40)]);
     }
     let header = db.header();
+    assert_eq!((header.size, header.live_boundary), (25, 16));
     let state = db.snapshot();
     assert!(state.roots.len() >= 2);
+    assert!(!state.pinned_nodes.is_empty());
+    for i in 0..state.pinned_nodes.len() {
+        let mut bad = state.clone();
+        bad.pinned_nodes[i] = k(0);
+        assert!(Db::sync(header, bad).is_err());
+    }
+    let mut bad = state.clone();
+    bad.pinned_nodes.pop();
+    assert!(Db::sync(header, bad).is_err());
     let packed = state.summary_bytes();
     let mut synced = Db::<1>::sync_packed(header, &packed, state.log.clone()).unwrap();
     for i in 0..packed.len() {
@@ -372,8 +514,10 @@ fn sync_authenticates_pruned_chunks_pending_and_partial_tail() {
     let mut bad = state;
     bad.log[0] = Operation::Delete(k(2));
     assert!(Db::sync(header, bad).is_err());
-    let txs = [tx(vec![put(25), Read(k(40))])];
+    let txs = [tx(vec![put(25), Read(k(30))])];
     let witnesses = db.build(&txs, &archive).unwrap();
+    assert_eq!(witnesses.len(), 2);
+    assert!(witnesses.iter().all(|w| w.siblings.len() == 3));
     let batch = synced.prepare(&txs, &witnesses).unwrap();
     assert_eq!(
         batch.header(),
@@ -420,6 +564,7 @@ fn recorded_trace_agrees_with_full_current() {
     let policy = Policy {
         renewal: 64,
         lifetime: 128,
+        ..Policy::default()
     };
     let blocks = || {
         let mut trace = input::Trace::new(BufReader::new(File::open(&path).unwrap())).unwrap();
@@ -571,38 +716,61 @@ fn oracle<const N: usize>(
 }
 
 #[test]
-fn pruned_live_clear_survives_unpublished_checkpoint_and_cold_revival() {
-    let ((expected, saved, old_size, mut archive), checkpoint) = deterministic::Runner::default()
+fn pruning_preserves_the_oldest_recoverable_commit() {
+    let (oldest, checkpoint) =
+        deterministic::Runner::default().start_and_recover(|context| async move {
+            let mut db = Db::<1>::new(SHORT).unwrap();
+            let mut archive = Archive::new(&db).unwrap();
+            step(&mut db, &mut archive, (1..=20).map(put).collect());
+            let oldest = db.header();
+            let mut store = Store::create(context, "rollback".into(), db).await.unwrap();
+            for actions in [vec![put(1), Delete(k(2))], vec![], vec![]] {
+                let batch = store.db().prepare(&[tx(actions)], &[]).unwrap();
+                store = store.commit(batch).await.unwrap();
+            }
+            assert!(store.db().header().live_boundary >= 16);
+            let store = store.prune().await.unwrap();
+            assert_eq!(store.log_start(), 0);
+            oldest
+        });
+    deterministic::Runner::from(checkpoint).start(move |context| async move {
+        let store = Store::<_, 1>::open(context, "rollback".into(), Some(oldest.size))
+            .await
+            .unwrap();
+        assert_eq!(store.db().header(), oldest);
+        assert_eq!(store.db().live(&k(1)).unwrap().0, 1);
+        assert!(store.db().live(&k(2)).is_some());
+    });
+}
+
+#[test]
+fn unpublished_checkpoint_preserves_live_clear_and_cold_revival() {
+    let ((expected, saved, mut archive), checkpoint) = deterministic::Runner::default()
         .start_and_recover(|context| async move {
             let mut db = Db::<1>::new(SHORT).unwrap();
             let mut archive = Archive::new(&db).unwrap();
             step(&mut db, &mut archive, (1..=20).map(put).collect());
             let saved = archive.witness(&k(1)).unwrap();
-            let old_size = db.header().size;
             let mut store = Store::create(context, "test".into(), db).await.unwrap();
-            // The old location is still live at this clear. Its bytes are
-            // pruned before another checkpoint is published.
+            // The old location is live at the clear and cold by the crash.
+            // An unpublished checkpoint cannot authorize dropping its log.
             for i in 2..=4 {
                 let actions = if i == 2 { vec![put(1)] } else { vec![] };
                 let batch = store.db().prepare(&[tx(actions)], &[]).unwrap();
                 archive.apply(&batch).unwrap();
                 store = store.commit(batch).await.unwrap();
                 if i == 3 {
-                    store = store.stage_checkpoint().await.unwrap();
+                    let oldest = store.db().header();
+                    store = store.stage_checkpoint(oldest).await.unwrap();
                 }
             }
             store = store.prune().await.unwrap();
-            assert_eq!(store.log_start(), 16);
-            assert!(saved.location < store.log_start());
+            assert_eq!(store.log_start(), 0);
             assert!(!store.db().verify(&saved));
-            (store.db().header(), saved, old_size, archive)
+            (store.db().header(), saved, archive)
         });
     let (after_revival, checkpoint) =
         deterministic::Runner::from(checkpoint).start_and_recover(move |context| async move {
-            assert!(matches!(
-                Store::<_, 1>::open(context.child("bounded"), "test".into(), Some(old_size)).await,
-                Err(Error::Pruned)
-            ));
             let store = Store::<_, 1>::open(context.child("restored"), "test".into(), None)
                 .await
                 .unwrap();
@@ -610,6 +778,17 @@ fn pruned_live_clear_survives_unpublished_checkpoint_and_cold_revival() {
             assert!(!store.db().verify(&saved));
             assert_eq!(store.db().active_keys(), 20);
             assert_eq!(store.db().live_keys(), 1);
+            let store = store
+                .stage_checkpoint(expected)
+                .await
+                .unwrap()
+                .publish_checkpoint()
+                .await
+                .unwrap()
+                .prune()
+                .await
+                .unwrap();
+            assert!(saved.location < store.log_start());
             let txs = [tx(vec![Read(k(4))])];
             let proof = store.db().build(&txs, &archive).unwrap();
             assert!(proof[0].location < store.log_start());
@@ -629,6 +808,78 @@ fn pruned_live_clear_survives_unpublished_checkpoint_and_cold_revival() {
 }
 
 #[test]
+fn exact_checkpoint_behind_tip_survives_prune_and_reopen() {
+    let ((oldest, latest), checkpoint) =
+        deterministic::Runner::default().start_and_recover(|context| async move {
+            let db = Db::<1>::new(SHORT).unwrap();
+            let mut archive = Archive::new(&db).unwrap();
+            let mut store = Store::create(context, "exact".into(), db).await.unwrap();
+            let mut tips = vec![store.db().header()];
+            for actions in [
+                (1..=20).map(put).collect(),
+                vec![Delete(k(2)), put(5)],
+                vec![put(6)],
+                vec![put(7)],
+                vec![Delete(k(5)), put(6)],
+                vec![put(8)],
+                vec![Delete(k(7))],
+                vec![put(9)],
+            ] {
+                let txs = [tx(actions)];
+                let proofs = store.db().build(&txs, &archive).unwrap();
+                let batch = store.db().prepare(&txs, &proofs).unwrap();
+                archive.apply(&batch).unwrap();
+                store = store.commit(batch).await.unwrap();
+                tips.push(store.db().header());
+                if tips.len() == 7 {
+                    store = store.stage_checkpoint(tips[4]).await.unwrap();
+                }
+            }
+            // No pin or bitmap from a later commit may leak into this image.
+            let oldest = tips[4];
+            let latest = store.db().header();
+            assert!(latest.live_boundary > oldest.live_boundary);
+            let store = store
+                .publish_checkpoint()
+                .await
+                .unwrap()
+                .prune()
+                .await
+                .unwrap();
+            assert_eq!(store.log_start(), 16);
+            assert_eq!(store.db().active_keys(), 17);
+            (oldest, latest)
+        });
+    deterministic::Runner::from(checkpoint).start(move |context| async move {
+        let store = Store::<_, 1>::open(context.child("tip"), "exact".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(store.db().header(), latest);
+        assert_eq!(store.db().active_keys(), 17);
+        drop(store);
+        let store = Store::<_, 1>::open(context.child("bound"), "exact".into(), Some(oldest.size))
+            .await
+            .unwrap();
+        assert_eq!(store.db().header(), oldest);
+        assert_eq!(store.db().active_keys(), 19);
+        assert_eq!(
+            store.db().live(&k(5)).unwrap().1.value,
+            Bytes::from(vec![5; 32])
+        );
+        assert!(store.db().live(&k(7)).is_some());
+        assert_eq!(store.log_start(), 16);
+        // The fork can reuse journal positions freed by the bounded reopen.
+        let fork = store.db().prepare(&[tx(vec![put(7)])], &[]).unwrap();
+        let head = fork.header();
+        drop(store.commit(fork).await.unwrap());
+        let store = Store::<_, 1>::open(context.child("fork"), "exact".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(store.db().header(), head);
+    });
+}
+
+#[test]
 fn publish_keeps_intervening_diffs_and_bounded_reopen_discards_the_suffix() {
     deterministic::Runner::default().start(|context| async move {
         let db = Db::<32>::new(SHORT).unwrap();
@@ -643,8 +894,8 @@ fn publish_keeps_intervening_diffs_and_bounded_reopen_discards_the_suffix() {
                 .unwrap();
             store = store.commit(batch).await.unwrap();
             tips.push(store.db().header());
-            if h == 2 {
-                store = store.stage_checkpoint().await.unwrap();
+            if h == 3 {
+                store = store.stage_checkpoint(tips[2]).await.unwrap();
             }
             if h == 4 {
                 store = store.publish_checkpoint().await.unwrap();
@@ -677,6 +928,75 @@ fn publish_keeps_intervening_diffs_and_bounded_reopen_discards_the_suffix() {
             .await
             .unwrap();
         assert_eq!(store.db().header(), fork_tip);
+    });
+}
+
+#[test]
+fn checkpoints_cross_diff_sections_and_reject_a_fork() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut eager = Db::<32>::new(SHORT).unwrap();
+        let mut archive = Archive::new(&eager).unwrap();
+        let mut store = Store::create(
+            context.child("writer"),
+            "sections".into(),
+            Db::<32>::new(SHORT).unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut tips = vec![eager.header()];
+        for txs in random_blocks(530) {
+            let witnesses = eager.build(&txs, &archive).unwrap();
+            let batch = eager.prepare(&txs, &witnesses).unwrap();
+            let other = store.db().prepare(&txs, &witnesses).unwrap();
+            assert_eq!(batch.header(), other.header());
+            archive.apply(&batch).unwrap();
+            eager.apply(batch).unwrap();
+            store = store.commit(other).await.unwrap();
+            tips.push(eager.header());
+            let h = eager.header().height as usize;
+            // Each publication retires a complete 256-diff journal section.
+            if h == 264 || h == 520 {
+                store = store
+                    .stage_checkpoint(tips[h - 8])
+                    .await
+                    .unwrap()
+                    .publish_checkpoint()
+                    .await
+                    .unwrap()
+                    .prune()
+                    .await
+                    .unwrap();
+                drop(store);
+                store = Store::open(context.child("reopen"), "sections".into(), None)
+                    .await
+                    .unwrap();
+                assert_eq!(store.db().header(), eager.header());
+                assert_eq!(store.db().live_keys(), eager.live_keys());
+            }
+        }
+        let mut fork = tips[525];
+        fork.root = k(0);
+        assert!(matches!(
+            store.stage_checkpoint(fork).await,
+            Err(Error::Snapshot)
+        ));
+        // Every published commit back to the checkpoint must be recoverable.
+        // Walk backwards because each bounded reopen discards its suffix.
+        for tip in tips[512..].iter().rev() {
+            let restored =
+                Store::<_, 32>::open(context.child("rewind"), "sections".into(), Some(tip.size))
+                    .await
+                    .unwrap();
+            assert_eq!(restored.db().header(), *tip);
+        }
+        let store = Store::<_, 32>::open(context.child("last"), "sections".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(store.db().header(), tips[512]);
+        assert!(matches!(
+            store.stage_checkpoint(tips[511]).await,
+            Err(Error::Pruned)
+        ));
     });
 }
 

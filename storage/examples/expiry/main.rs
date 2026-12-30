@@ -59,7 +59,7 @@ struct Control {
     direct: HashMap<Digest, u64>,
     // Sizes of the latest records, for a compact single-copy comparison.
     sizes: HashMap<Digest, usize>,
-    live: BTreeMap<Digest, u64>,
+    retained: BTreeMap<Digest, u64>,
 }
 
 impl Control {
@@ -121,7 +121,7 @@ impl Control {
         for (loc, op) in (db.header().size..).zip(batch.operations()) {
             let changed = match op {
                 Operation::Update(r) => {
-                    self.live.insert(r.key, loc);
+                    self.retained.insert(r.key, loc);
                     if self.sizes.insert(r.key, op.encode_size()).is_some() {
                         continue;
                     }
@@ -129,7 +129,7 @@ impl Control {
                     r.key
                 }
                 Operation::Delete(k) => {
-                    self.live.remove(k);
+                    self.retained.remove(k);
                     self.sizes.remove(k).expect("parent key");
                     totals.deletes += 1;
                     *k
@@ -143,19 +143,14 @@ impl Control {
                 totals.cold_predecessors += 1;
             }
         }
-        // Time the same boundary on an independent live index, outside the
-        // validator. A stale location must never remove a newer update.
+        // Mirror whole-chunk removals. Never evict a replacement at the tip.
         let before = Instant::now();
-        let from = db.header().live_boundary;
-        for (loc, op) in db
-            .operations()
-            .skip((from - db.log_start()) as usize)
-            .take((header.live_boundary - from) as usize)
-        {
+        let count = (batch.prunable_end() - db.log_start()) as usize;
+        for (loc, op) in db.operations().take(count) {
             if let Operation::Update(record) = op
-                && self.live.get(&record.key) == Some(&loc)
+                && self.retained.get(&record.key) == Some(&loc)
             {
-                self.live.remove(&record.key);
+                self.retained.remove(&record.key);
                 totals.expired += 1;
             }
         }
@@ -202,6 +197,7 @@ fn replay<const N: usize>(source: &str, lifetime: u64, directory: Option<PathBuf
     let mut db = Db::<N>::new(Policy {
         renewal: lifetime / 2,
         lifetime,
+        ..Policy::default()
     })?;
     let mut archive = Archive::new(&db)?;
     let mut control = Control::default();
@@ -256,7 +252,7 @@ fn replay<const N: usize>(source: &str, lifetime: u64, directory: Option<PathBuf
         let before = Instant::now();
         db.apply(batch)?;
         totals.apply += before.elapsed();
-        assert_eq!(control.live.len(), db.live_keys());
+        assert_eq!(control.retained.len(), db.indexed_keys());
         assert_eq!(control.direct.len() as u64, db.active_keys());
         println!(
             "{},{},{},{},{},{},{},{},{},{}",
@@ -334,9 +330,10 @@ fn report<const N: usize>(db: &Db<N>, control: &Control, t: &Totals) -> Result<(
         header.policy.lifetime, header.root, t.blocks, t.txs
     );
     eprintln!(
-        "keys={} live={} direct_only={live_direct} creates={} deletes={} cold_predecessors={}",
+        "keys={} live={} indexed={} direct_only={live_direct} creates={} deletes={} cold_predecessors={}",
         db.active_keys(),
         db.live_keys(),
+        db.indexed_keys(),
         t.creates,
         t.deletes,
         t.cold_predecessors
@@ -374,7 +371,7 @@ fn report<const N: usize>(db: &Db<N>, control: &Control, t: &Totals) -> Result<(
     for bitmap in [false, true] {
         let records = || {
             db.operations().filter_map(|(loc, op)| {
-                if loc < header.live_boundary || (bitmap && !state.bits.get_bit(loc)) {
+                if bitmap && !state.bits.get_bit(loc) {
                     return None;
                 }
                 let key = match op {
@@ -405,7 +402,7 @@ fn report<const N: usize>(db: &Db<N>, control: &Control, t: &Totals) -> Result<(
             }
         }
         let elapsed = begin.elapsed();
-        assert_eq!(index, control.live);
+        assert_eq!(index, control.retained);
         eprintln!(
             "bitmap={bitmap} keyed_records={count} control_staging_bytes={staging} rebuild_us={}",
             elapsed.as_micros()

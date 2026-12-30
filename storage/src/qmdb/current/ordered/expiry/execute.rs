@@ -68,6 +68,7 @@ struct Resolver<'a, const N: usize> {
     // Only the parent records actually used by this block.
     used: BTreeMap<Digest, Located>,
     charged: BTreeSet<Digest>,
+    remaining: usize,
 }
 
 impl<const N: usize> Resolver<'_, N> {
@@ -78,18 +79,29 @@ impl<const N: usize> Resolver<'_, N> {
         found
     }
 
-    fn exact(&mut self, key: Digest) -> Option<Located> {
+    fn exact(&mut self, key: Digest) -> Result<Option<Located>, Error> {
         if let Some((loc, record)) = self.db.live(&key) {
-            return Some(self.remember((loc, record.clone())));
+            return Ok(Some(self.remember((loc, record.clone()))));
         }
         if let Some(archive) = self.archive
             && let std::collections::btree_map::Entry::Vacant(slot) = self.witnesses.entry(key)
         {
-            slot.insert(archive.witness(&key)?);
+            let Some(witness) = archive.witness(&key) else {
+                return Ok(None);
+            };
+            self.remaining = self
+                .remaining
+                .checked_sub(witness.size())
+                .ok_or(Error::WitnessBudget)?;
+            slot.insert(witness);
         }
-        let witness = self.witnesses.get(&key)?;
+        let Some(witness) = self.witnesses.get(&key) else {
+            return Ok(None);
+        };
         self.charged.insert(key);
-        Some(self.remember((witness.location, witness.record.clone())))
+        Ok(Some(
+            self.remember((witness.location, witness.record.clone())),
+        ))
     }
 
     fn predecessor(&mut self, key: Digest, delete: bool) -> Result<Located, Error> {
@@ -100,11 +112,11 @@ impl<const N: usize> Resolver<'_, N> {
                 record.key != key && contains_cyclic(&record.key..&record.next_key, &key)
             }
         };
-        let live = &self.db.index;
-        if let Some((&prev, _)) = live
+        let retained = &self.db.index;
+        if let Some((&prev, _)) = retained
             .range(..key)
             .next_back()
-            .or_else(|| live.last_key_value())
+            .or_else(|| retained.last_key_value())
             && let Some((loc, record)) = self.db.live(&prev)
             && covers(record)
         {
@@ -119,13 +131,17 @@ impl<const N: usize> Resolver<'_, N> {
                 .or_else(|| self.witnesses.last_key_value())
                 .map(|(&k, _)| k)
         };
-        prev.and_then(|k| self.exact(k))
-            .filter(|(_, record)| covers(record))
-            .ok_or(if delete {
-                Error::Predecessor(key)
-            } else {
-                Error::Missing(key)
-            })
+        if let Some(prev) = prev
+            && let Some(found) = self.exact(prev)?
+            && covers(&found.1)
+        {
+            return Ok(found);
+        }
+        Err(if delete {
+            Error::Predecessor(key)
+        } else {
+            Error::Missing(key)
+        })
     }
 
     fn transaction(&mut self, tx: &Transaction, writes: &mut Writes) -> Result<Receipt, Error> {
@@ -136,7 +152,7 @@ impl<const N: usize> Resolver<'_, N> {
             let overlay = local.get(&key).or_else(|| writes.get(&key));
             // A prior use changes the application value, but fees are based on
             // the record's age in the parent. New in-block keys have no such record.
-            let parent = self.exact(key);
+            let parent = self.exact(key)?;
             let value = overlay
                 .cloned()
                 .unwrap_or_else(|| parent.as_ref().map(|(_, record)| record.value.clone()));
@@ -196,6 +212,7 @@ pub(super) fn run<const N: usize>(
         witnesses: BTreeMap::new(),
         used: BTreeMap::new(),
         charged: BTreeSet::new(),
+        remaining: db.header.policy.max_witness_bytes as usize,
     };
     // Each access can need at most its own record and one predecessor.
     if witnesses.len()
@@ -207,16 +224,26 @@ pub(super) fn run<const N: usize>(
     {
         return Err(Error::Witness);
     }
+    // Reject oversized or noncanonical blocks before any Merkle verification.
+    if !witnesses.is_sorted_by(|a, b| a.record.key < b.record.key) {
+        return Err(Error::Witness);
+    }
     for witness in witnesses {
-        if witness.location >= db.header.live_boundary
-            || !db.verify(witness)
-            || resolver
-                .witnesses
-                .insert(witness.record.key, witness.clone())
-                .is_some()
-        {
+        if witness.record.value.len() > MAX_VALUE {
             return Err(Error::Witness);
         }
+        resolver.remaining = resolver
+            .remaining
+            .checked_sub(witness.size())
+            .ok_or(Error::WitnessBudget)?;
+    }
+    for witness in witnesses {
+        if witness.location >= db.header.live_boundary || !db.verify(witness) {
+            return Err(Error::Witness);
+        }
+        resolver
+            .witnesses
+            .insert(witness.record.key, witness.clone());
     }
     let mut writes = Writes::new();
     let mut receipts = Vec::with_capacity(txs.len());
