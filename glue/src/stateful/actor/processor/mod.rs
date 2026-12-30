@@ -282,7 +282,7 @@ impl Interest {
         }
     }
 
-    fn is_empty(&self) -> bool {
+    const fn is_empty(&self) -> bool {
         self.waiters == 0 && self.samples.is_empty()
     }
 }
