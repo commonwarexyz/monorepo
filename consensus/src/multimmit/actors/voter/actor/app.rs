@@ -175,13 +175,14 @@ impl<T: VoterTypes> AppExecutor<T> {
         });
     }
 
-    /// Cancels a running custody check.
-    pub(crate) fn cancel(&mut self, id: BuildId) -> Result<(), TaskError> {
-        let custody = self.custody.get_mut(&id).ok_or(TaskError::Accounting)?;
-        if let Custody::Running(cancel) = mem::replace(custody, Custody::CancelRequested) {
+    /// Stops a running check. If it already finished, its result in the
+    /// local completion lane releases the producer instead.
+    pub(crate) fn cancel(&mut self, id: BuildId) {
+        if let Some(custody) = self.custody.get_mut(&id)
+            && let Custody::Running(cancel) = mem::replace(custody, Custody::CancelRequested)
+        {
             let _ = cancel.send(());
         }
-        Ok(())
     }
 
     /// Returns whether the machine cancelled the custody check for `id`.

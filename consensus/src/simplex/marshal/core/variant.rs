@@ -62,6 +62,9 @@ pub trait Variant: Clone + Send + Sync + 'static {
     /// The [`Digest`] type used by consensus.
     type Commitment: Digest;
 
+    /// Whether a digest identifies the full commitment even before consensus validation.
+    const DIGEST_IS_COMMITMENT: bool = false;
+
     /// Returns the consensus commitment of a block.
     ///
     /// The commitment is what validators sign over during consensus.

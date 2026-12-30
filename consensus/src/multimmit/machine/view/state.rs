@@ -358,8 +358,12 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
 
     /// Applies every retirement floor in dependency order and returns the retired proposal
     /// parents.
-    pub(crate) fn retire(&mut self, floors: RetireFloors<D>) -> Vec<CertificateId<D>> {
-        self.retire_transitions_through(floors.transitions);
+    pub(crate) fn retire(
+        &mut self,
+        floors: RetireFloors<D>,
+        release: impl FnMut(&Arc<Artifact<S, D>>),
+    ) -> Vec<CertificateId<D>> {
+        self.retire_transitions_through(floors.transitions, release);
         let retired = self.retire_parents_through(floors.parents, floors.anchor);
         self.retire_forwarded_through(floors.transitions);
         self.history.retire_parents(&retired);
@@ -394,14 +398,22 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
     }
 
     /// Drops every view entry, claim, certificate job, and certificate scan at or below `floor`.
-    pub(crate) fn retire_transitions_through(&mut self, floor: View) {
+    pub(crate) fn retire_transitions_through(
+        &mut self,
+        floor: View,
+        mut release: impl FnMut(&Arc<Artifact<S, D>>),
+    ) {
         if floor <= self.retired_transitions {
             return;
         }
         self.retired_transitions = floor;
         let retained = |view: &View| *view > floor;
 
-        drain_prefix(&mut self.views, |view| !retained(view)).for_each(drop);
+        for (_, entry) in drain_prefix(&mut self.views, |view| !retained(view)) {
+            for (_, proposal) in entry.proposals.iter() {
+                release(proposal.value.arc());
+            }
+        }
         self.claims.retire_through(floor);
         self.certificate_jobs.retain(|job| retained(&job.view()));
         for views in [
@@ -566,23 +578,25 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
 
     /// Records a verified artifact and releases its claim.
     ///
-    /// Artifacts too old to change view state are dropped after their claim is released.
+    /// Returns whether the view acquired a new signed proposal. An old
+    /// artifact can release its claim without entering the view.
     pub(crate) fn observe<H: Hasher<Digest = D>>(
         &mut self,
         id: ArtifactId<D>,
         observation: Observation,
         artifact: &Arc<Artifact<S, D>>,
         validated_vqc: Option<ValidatedVqc<D>>,
-    ) -> Result<(), ViewError> {
+    ) -> Result<bool, ViewError> {
         let claim = Claim::for_artifact(artifact);
         if let Some(claim) = claim {
             self.claims.remove(claim, id);
         }
         if self.ignores_retired(artifact) {
-            return Ok(());
+            return Ok(false);
         }
+        let mut added = false;
         if let Some(block) = Held::<LeaderBlockKind, S, D>::try_new(artifact) {
-            self.observe_proposal::<H>(id, observation, block);
+            added = self.observe_proposal::<H>(id, observation, block);
         } else if let Some(message) = Held::<ViewMessageKind, S, D>::try_new(artifact) {
             let (view, signer) = message.author();
             self.observe_message(id, observation, message);
@@ -597,7 +611,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         if let Some(claim) = claim {
             self.refresh_view(claim.view);
         }
-        Ok(())
+        Ok(added)
     }
 
     /// Applies a durably reserved signing request to the slot of its view.
@@ -799,7 +813,7 @@ mod tests {
         let mut retired = View::zero();
         for floor in [0, 1, 1, 0, 2, u64::MAX] {
             let floor = View::new(floor);
-            views.retire_transitions_through(floor);
+            views.retire_transitions_through(floor, |_| {});
             retired = retired.max(floor);
             expected_messages.retain(|_, (view, _)| *view > floor);
             let mut expected_claims = ClaimIndex::default();

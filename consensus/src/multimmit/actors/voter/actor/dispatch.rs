@@ -16,9 +16,9 @@ use crate::{
             },
         },
         machine::{
-            AppJob, Capabilities, Capability, CryptoJob, CustodyCancellation, DurableEffect,
-            DurableJob, EffectId, Generation, Publication, ResolverCommand, SendRequest,
-            SignRequest, StepError, TimerCommand, VerifyJob,
+            AppJob, Capabilities, Capability, CryptoJob, DurableEffect, DurableJob, EffectId,
+            Generation, Publication, ResolverCommand, SendRequest, SignRequest, StepError,
+            TimerCommand, VerifyJob,
         },
         types::{Artifact, DaCertificate, ViewProof},
     },
@@ -292,7 +292,12 @@ where
                     .parent_history(job.header().parent_ref());
                 self.app.custody(&self.context, permit, &job, history, root);
             }
-            AppJob::CancelCustody(cancellation) => self.cancel_custody(cancellation)?,
+            AppJob::CancelCustody(cancellation) => {
+                let issued = cancellation.issued();
+                if !self.tasks.is_stale(issued.generation()) {
+                    self.app.cancel(issued.id());
+                }
+            }
         }
         Ok(())
     }
@@ -327,14 +332,6 @@ where
                 );
             }
         }
-    }
-
-    fn cancel_custody(&mut self, cancellation: CustodyCancellation) -> Result<(), Fatal> {
-        if self.tasks.is_stale(cancellation.issued().generation()) {
-            return Ok(());
-        }
-        self.app.cancel(cancellation.issued().id())?;
-        Ok(())
     }
 
     fn execute_resolver(&mut self, command: ResolverCommand, root: &Span) -> Result<(), Fatal> {

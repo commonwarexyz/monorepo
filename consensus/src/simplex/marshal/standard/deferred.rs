@@ -350,8 +350,9 @@ where
         block_rx: oneshot::Receiver<Digested<B>>,
         history: History<B::Digest>,
     ) -> oneshot::Receiver<bool> {
-        // No in-progress task means we never verified this proposal locally. We can use the
-        // block's embedded context to help complete finalization when Byzantine validators
+        // A restart can erase a local verdict. A live gate can also request
+        // recovery if its verdict does not apply to the notarized proposal.
+        // The embedded context helps complete finalization when Byzantine validators
         // withhold their finalize votes. If a Byzantine proposer embedded a malicious context,
         // the f+1 honest validators from the notarizing quorum will verify against the proper
         // context and reject the mismatch, preventing a 2f+1 finalization quorum.
@@ -610,6 +611,11 @@ where
             .with_attribute("round", round);
         runtime_context.spawn(move |_| {
             async move {
+                // The request can close before this worker first runs.
+                if tx.is_closed() || task_tx.is_closed() {
+                    return;
+                }
+
                 // Acquire the parent concurrently with the candidate, except when they coincide.
                 let parent_request = (digest != context.parent.1).then(|| {
                     let (_, parent_commitment) = context.parent;
@@ -806,15 +812,14 @@ where
         digest: Self::Digest,
         history: History<Self::Digest>,
     ) -> oneshot::Receiver<bool> {
-        // A pending verification waits only for local delivery. The notarization behind this
-        // request shows the block is available, so acquire it from peers for the existing gate
-        // or for recovery from the block's embedded context.
-        let block_rx = self.marshal.acquire(digest);
-
-        // Attempt to retrieve the existing certification gate task for this round/digest.
+        // Queue persistence of a staged proposal before looking for a missing body.
         let task = self.gates.claim(round, digest, |block, ack| {
             self.marshal.verified_deferred(round, block, ack)
         });
+
+        // A pending verification waits only for local delivery. Acquire for that
+        // gate or for recovery from the block's embedded context.
+        let block_rx = self.marshal.acquire(digest);
         if let Some(task) = task {
             return self.certify_from_existing_task(round, digest, task, block_rx, history);
         }

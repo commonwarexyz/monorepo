@@ -171,7 +171,7 @@ fn unplaced_certificates_are_forwarded_after_a_full_view() {
         let header = header(&profile, id, 1, genesis[id.get() as usize].digest());
         let certificate = symbolic_da_certificate(header, u64::from(id.get()));
         chain_state
-            .compact_certified::<Sha256>(&certificate, Height::new(1), &Default::default())
+            .compact_certified::<Sha256>(&certificate, Height::new(1), Some(&Default::default()))
             .unwrap();
         certificate
     };

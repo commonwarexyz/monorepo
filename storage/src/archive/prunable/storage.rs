@@ -652,9 +652,27 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
             })
     }
 
+    /// Limit a translated key lookup to the records at one index.
+    fn candidates_at<'a>(
+        &'a self,
+        index: u64,
+        key: &K,
+    ) -> impl Iterator<Item = (u64, u64)> + use<'a, T, E, K, V> {
+        let translated = self.translator.transform(key.as_ref());
+        let section = self.section_of(index);
+        self.iter_positions(index).filter_map(move |position| {
+            let section = section?;
+            (section.keys[position as usize] == translated).then_some((section.start, position))
+        })
+    }
+
     /// Confirm the full key in the index journal without reading values.
-    async fn find(&self, key: &K) -> Result<Option<(u64, Record<K>)>, Error> {
-        for (section, position) in self.candidates(key) {
+    async fn find(
+        &self,
+        key: &K,
+        candidates: &mut impl Iterator<Item = (u64, u64)>,
+    ) -> Result<Option<(u64, Record<K>)>, Error> {
+        for (section, position) in candidates {
             let entry = self.oversized.get(section, position).await?;
             if entry.key.as_ref() == key.as_ref() {
                 return Ok(Some((section, entry)));
@@ -664,26 +682,28 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
         Ok(None)
     }
 
-    async fn get_key(&self, key: &K) -> Result<Option<V>, Error> {
-        // Update metrics
+    async fn get_key<U>(
+        &self,
+        key: &K,
+        mut candidates: impl Iterator<Item = (u64, u64)>,
+        mut select: impl FnMut(V) -> Option<U>,
+    ) -> Result<Option<U>, Error> {
         self.gets.inc();
 
-        let Some((section, entry)) = self.find(key).await? else {
-            return Ok(None);
-        };
-
-        // Fetch value directly from blob storage (bypasses page cache)
-        let (value_offset, value_size) = entry.value_location();
-        let value = self
-            .oversized
-            .get_value(section, value_offset, value_size)
-            .await?;
-        Ok(Some(value))
+        // A key may name several live records. Read each full match at most once.
+        while let Some((section, entry)) = self.find(key, &mut candidates).await? {
+            let (offset, size) = entry.value_location();
+            let value = self.oversized.get_value(section, offset, size).await?;
+            if let Some(selected) = select(value) {
+                return Ok(Some(selected));
+            }
+        }
+        Ok(None)
     }
 
     /// Check whether any retained index stores `key`.
     async fn has_key(&self, key: &K) -> Result<bool, Error> {
-        Ok(self.find(key).await?.is_some())
+        Ok(self.find(key, &mut self.candidates(key)).await?.is_some())
     }
 
     fn has_index(&self, index: u64) -> bool {
@@ -857,7 +877,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
     async fn get(&self, identifier: Identifier<'_, K>) -> Result<Option<V>, Error> {
         match identifier {
             Identifier::Index(index) => self.get_index(index).await,
-            Identifier::Key(key) => self.get_key(key).await,
+            Identifier::Key(key) => self.get_key(key, self.candidates(key), Some).await,
         }
     }
 
@@ -986,23 +1006,8 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
     async fn has_at(&self, index: u64, key: &K) -> Result<bool, Error> {
         self.has.inc();
 
-        // The records at `index` are filtered by translated key in memory and the rest confirmed
-        // against the stored key (reads index journal entries, never values).
-        let Some(section) = self.section_of(index) else {
-            return Ok(false);
-        };
-        let translated = self.translator.transform(key.as_ref());
-        for position in self.iter_positions(index) {
-            if section.keys[position as usize] != translated {
-                continue;
-            }
-            let entry = self.oversized.get(section.start, position).await?;
-            if entry.key.as_ref() == key.as_ref() {
-                return Ok(true);
-            }
-            self.unnecessary_reads.inc();
-        }
-        Ok(false)
+        let mut candidates = self.candidates_at(index, key);
+        Ok(self.find(key, &mut candidates).await?.is_some())
     }
 }
 
@@ -1075,6 +1080,41 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
     /// Wait for all submitted deletions. A failure is fatal to the archive.
     pub async fn wait_for_removals(&self) -> Result<(), Error> {
         finish_removals(self.0.removal.clone()).await
+    }
+
+    /// Apply `select` to retained values under `key` until it returns `Some`.
+    /// With an index, read only matches at that index. The order is unspecified.
+    /// An error reading a candidate ends the lookup.
+    pub async fn find_map_by_key<U>(
+        &self,
+        key: &K,
+        index: Option<u64>,
+        select: impl FnMut(V) -> Option<U>,
+    ) -> Result<Option<U>, Error> {
+        let inner = &self.0;
+        if let Some(index) = index {
+            inner
+                .get_key(key, inner.candidates_at(index, key), select)
+                .await
+        } else {
+            inner.get_key(key, inner.candidates(key), select).await
+        }
+    }
+
+    /// Count up to `limit` retained records that may match `key` without starting I/O.
+    /// A cold index entry counts as a candidate until its full key is available.
+    pub fn count_key_candidates(&self, key: &K, limit: usize) -> usize {
+        let inner = &self.0;
+        inner
+            .candidates(key)
+            .filter(|&(section, position)| {
+                inner
+                    .oversized
+                    .try_get_sync(section, position)
+                    .is_none_or(|entry| entry.key.as_ref() == key.as_ref())
+            })
+            .take(limit)
+            .count()
     }
 
     /// Select a single flushed candidate for `key` without I/O. The read checks the full key

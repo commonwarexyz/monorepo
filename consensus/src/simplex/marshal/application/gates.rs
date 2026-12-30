@@ -373,14 +373,45 @@ pub(crate) async fn forward<T, U>(
     }
 }
 
-/// Drives a certification gate `task` to a certify verdict, recovering through `fallback` when the
-/// gate cannot speak for the notarized proposal.
-///
-/// A ready verdict is published on `tx`. [`GateOutcome::Recover`] or a dropped sender triggers
-/// `fallback`, whose receiver is awaited and published instead. A consensus-dropped receiver
-/// (`tx.closed()`) abandons the work.
-pub(crate) async fn drive<D, F>(
+/// Publish a ready verdict or return the reply channel to the recovery caller.
+/// Closing the receiver cancels the gate wait.
+pub(crate) async fn wait_for_recovery<D: Digest>(
     mut tx: oneshot::Sender<bool>,
+    task: oneshot::Receiver<GateOutcome>,
+    round: Round,
+    digest: D,
+) -> Option<oneshot::Sender<bool>> {
+    let result = select! {
+        _ = tx.closed() => {
+            debug!(
+                reason = "consensus dropped receiver",
+                "skipping certification"
+            );
+            return None;
+        },
+        result = task => result,
+    };
+
+    // A dropped task and an inapplicable verdict both require recovery.
+    match result {
+        Ok(GateOutcome::Ready(result)) => {
+            tx.send_lossy(result);
+            None
+        }
+        Ok(GateOutcome::Recover) | Err(_) => {
+            debug!(
+                ?round,
+                ?digest,
+                "certification gate requires recovery, falling back to embedded context"
+            );
+            Some(tx)
+        }
+    }
+}
+
+/// Use the embedded context only if the local gate cannot supply a verdict.
+pub(crate) async fn drive<D, F>(
+    tx: oneshot::Sender<bool>,
     task: oneshot::Receiver<GateOutcome>,
     round: Round,
     digest: D,
@@ -389,41 +420,8 @@ pub(crate) async fn drive<D, F>(
     D: Digest,
     F: FnOnce() -> oneshot::Receiver<bool>,
 {
-    let result = select! {
-        _ = tx.closed() => {
-            debug!(
-                reason = "consensus dropped receiver",
-                "skipping certification"
-            );
-            return;
-        },
-        result = task => result,
-    };
-    match result {
-        Ok(GateOutcome::Ready(result)) => {
-            tx.send_lossy(result);
-        }
-        Ok(GateOutcome::Recover) | Err(_) => {
-            debug!(
-                ?round,
-                ?digest,
-                "certification gate requires recovery, falling back to embedded context"
-            );
-            let fallback = fallback();
-            let result = select! {
-                _ = tx.closed() => {
-                    debug!(
-                        reason = "consensus dropped receiver",
-                        "skipping certification"
-                    );
-                    return;
-                },
-                result = fallback => result,
-            };
-            if let Ok(result) = result {
-                tx.send_lossy(result);
-            }
-        }
+    if let Some(tx) = wait_for_recovery(tx, task, round, digest).await {
+        forward(tx, fallback(), Some).await;
     }
 }
 

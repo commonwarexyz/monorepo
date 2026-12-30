@@ -392,9 +392,13 @@ pub(crate) struct Controls {
     pub(crate) read: Gate,
     /// Holds the actor's block lookup before it reaches the archive.
     pub(crate) block_lookup: Gate,
-    /// Fails the next reader lookup or block presence check.
+    /// Interrupts the next sync submission.
+    pub(crate) close_sync: Arc<AtomicBool>,
+    /// Interrupts the next prune.
+    pub(crate) close_prune: Arc<AtomicBool>,
+    /// Fails the next store or reader lookup.
     pub(crate) fail_read: Arc<AtomicBool>,
-    /// Interrupts the next reader lookup or block presence check.
+    /// Interrupts the next store or reader lookup.
     pub(crate) close_read: Arc<AtomicBool>,
     /// Counts the reader `get` calls.
     pub(crate) reads: Arc<AtomicUsize>,
@@ -530,12 +534,16 @@ impl<T: Blocks> Blocks for Held<T> {
 
     async fn start_sync(mut self) -> Result<(Self, Handle<()>), Self::Error> {
         self.controls.sync.pass().await;
+        if self.controls.close_sync.swap(false, Ordering::AcqRel) {
+            return Err(ReadError::Closed);
+        }
         let handle;
         (self.inner, handle) = self.inner.start_sync().await?;
         Ok((self, handle))
     }
 
     async fn has(&self, digest: &<Self::Block as Digestible>::Digest) -> Result<bool, Self::Error> {
+        self.controls.block_lookup.pass().await;
         self.controls.fail()?;
         self.inner.has(digest).await.map_err(ReadError::Store)
     }
@@ -545,11 +553,15 @@ impl<T: Blocks> Blocks for Held<T> {
         id: Identifier<'_, <Self::Block as Digestible>::Digest>,
     ) -> Result<Option<Self::Block>, Self::Error> {
         self.controls.block_lookup.pass().await;
+        self.controls.fail()?;
         self.inner.get(id).await.map_err(ReadError::Store)
     }
 
     async fn prune(mut self, min: Height) -> Result<Self, Self::Error> {
         self.controls.prune.pass().await;
+        if self.controls.close_prune.swap(false, Ordering::AcqRel) {
+            return Err(ReadError::Closed);
+        }
         self.inner = self.inner.prune(min).await?;
         Ok(self)
     }
@@ -572,7 +584,7 @@ impl<T: Certificates> Certificates for Held<T> {
     type Commitment = T::Commitment;
     type Verifier = T::Verifier;
     type Reader = HeldReader<T::Reader>;
-    type Error = T::Error;
+    type Error = ReadError<T::Error>;
 
     fn reader(&self) -> Self::Reader {
         HeldReader::new(self.inner.reader(), self.controls.clone())
@@ -605,11 +617,14 @@ impl<T: Certificates> Certificates for Held<T> {
         &self,
         id: Identifier<'_, Self::BlockDigest>,
     ) -> Result<Option<Finalization<Self::Verifier, Self::Commitment>>, Self::Error> {
-        self.inner.get(id).await
+        self.inner.get(id).await.map_err(ReadError::Store)
     }
 
     async fn prune(mut self, min: Height) -> Result<Self, Self::Error> {
         self.controls.prune.pass().await;
+        if self.controls.close_prune.swap(false, Ordering::AcqRel) {
+            return Err(ReadError::Closed);
+        }
         self.inner = self.inner.prune(min).await?;
         Ok(self)
     }

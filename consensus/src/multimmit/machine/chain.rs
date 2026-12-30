@@ -7,6 +7,7 @@
 //! [`ValidatorCommand::Observe`].
 
 use super::{
+    accountability::AccountabilityState,
     capability::{
         Capabilities, Capability, ChainCommand, ObservedBlock, ValidatorAnchor, ValidatorCommand,
     },
@@ -53,11 +54,36 @@ pub(super) fn parent_history<D: Digest>(
     //
     //     G +-- L1 (certified)
     //       +-- R1 -- R2 -- R3 (pending)
-    let anchored = if let Some(prefix) = prefixes.and_then(|branches| branches.get(&block)) {
-        if commitments.is_empty() {
+    let anchored = if let Some(branches) = prefixes
+        && let Some(mut prefix) = branches.get(&block)
+    {
+        // A late header can connect the selected branch to a link retained
+        // only on a rival. All paths end at the same height. Visit longer
+        // paths in order so one match can expose the next.
+        //
+        //     retained    G -> B1 -> L2
+        //     selected         B1 -> R2 -> R3
+        let mut longer: Vec<&History<D>> = Vec::new();
+        if !prefix.is_anchored() {
+            let len = prefix.commitments().len();
+            longer.extend(branches.values().filter(|p| p.commitments().len() > len));
+            longer.sort_unstable_by_key(|p| p.commitments().len());
+        }
+        if commitments.is_empty() && longer.is_empty() {
             return prefix.clone();
         }
+
+        // Each match contributes only the links below the shared header.
         commitments.extend(prefix.commitments().iter().rev().copied());
+        for path in longer {
+            let held = path.commitments();
+            let selected = prefix.commitments();
+            let shared = held.len() - selected.len();
+            if held[shared] == selected[0] {
+                commitments.extend(held[..shared].iter().rev().copied());
+                prefix = path;
+            }
+        }
         prefix.is_anchored()
     } else {
         commitments.push(block.digest());
@@ -142,6 +168,9 @@ pub(crate) struct ChainState<S: Scheme, D: Digest> {
     /// Whether any chain's placement implies a certificate (`d = 0` and `e = 0`), so that
     /// certificates may need to be recovered from peers.
     implies_certificates: bool,
+    /// The first authenticated producer header at each retained position
+    /// supplies ancestry even after DA has settled it.
+    pub(super) accountability: AccountabilityState<D>,
     /// The per-chain DA state.
     pub(super) da: DaState<S, D>,
     /// The local producer's pipeline, when this node produces a chain.
@@ -193,6 +222,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
                 .chain_limits()
                 .iter()
                 .any(|limits| limits.certified_only() && limits.extension_bound() == 0),
+            accountability: AccountabilityState::new(profile.resources().max_cached_artifacts()),
             da: DaState::new(genesis),
             producer,
             signing: ReservationBook::new(profile.resources().max_outbox_effects()),
@@ -307,7 +337,29 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
     ) -> ValidatorAnchor<D> {
         let da = &self.da.chains[block.chain().index()];
         let mut prefixes = BTreeMap::new();
-        for tip in std::iter::once(block).chain(da.branches_at(block.height())) {
+
+        // A custodied child can name a rival that the validator never received.
+        // After recovery only the child may remain in the producer's active run.
+        //
+        //     G -> L1 (certified)
+        //      \-> R1 -> R2 (custodied)
+        let local = self
+            .producer
+            .as_ref()
+            .filter(|p| p.chain == block.chain())
+            .and_then(|p| p.headers.range(block.height()..).next())
+            .map(|(height, header)| {
+                if *height == block.height() {
+                    header.block_ref::<H>()
+                } else {
+                    header.parent_ref()
+                }
+            })
+            .filter(|tip| tip.height() == block.height());
+        for tip in std::iter::once(block)
+            .chain(da.branches_at(block.height()))
+            .chain(local)
+        {
             prefixes
                 .entry(tip)
                 .or_insert_with(|| self.parent_history::<H>(tip, carry));
@@ -315,12 +367,116 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         ValidatorAnchor { block, prefixes }
     }
 
+    /// Preserve the incomplete paths a validator receives at settlement or restart.
+    pub(super) fn remember_branches(&mut self, anchor: &ValidatorAnchor<D>) {
+        self.da.chains[anchor.block.chain().index()].suffixes = anchor
+            .prefixes
+            .iter()
+            .filter(|(_, history)| !history.is_anchored())
+            .map(|(&tip, history)| (tip, Arc::clone(history.commitments())))
+            .collect();
+    }
+
+    /// Publish the exact branches that pending descendants can still reference.
+    pub(super) fn emit_validator_anchor<H: Hasher<Digest = D>>(
+        &mut self,
+        block: BlockRef<D>,
+        carry: &OrdinaryCarry<S, D>,
+    ) {
+        let mut position = self.capabilities.len();
+        let index = block.chain().index();
+        let mut anchor;
+        if block.height() > self.da.chains[index].data_retired_through {
+            anchor = self.validator_anchor::<H>(block, carry);
+            self.remember_branches(&anchor);
+        } else {
+            // A complete path cannot grow. Each incomplete path already
+            // includes every link from its tip down to the first gap.
+            anchor = ValidatorAnchor {
+                block,
+                prefixes: BTreeMap::new(),
+            };
+
+            // A late link may outlive its proposal in the validator. Remember up
+            // to one pipeline of links below the certified header. Older links
+            // can still come from live holders, but successive retired proposals
+            // cannot grow this snapshot for the rest of the epoch.
+            let limit = (self.pipeline_window(block.chain()) as usize).saturating_add(2);
+            let mut suffixes = std::mem::take(&mut self.da.chains[index].suffixes);
+
+            // Join at the oldest exact reference of each surviving path.
+            //
+            //    late proof   settled paths
+            //    G -> B1      B1 -> B2 +-> L3 (certified)
+            //                          +-> R3 (retired) -> R4 (pending)
+            suffixes.retain_mut(|(tip, suffix)| {
+                let (&oldest, tail) = suffix.split_first().expect("a branch includes its tip");
+                let height = tip
+                    .height()
+                    .get()
+                    .checked_sub(tail.len() as u64)
+                    .expect("a branch cannot extend below height zero");
+                let first = BlockRef::new(tip.chain(), Height::new(height), oldest);
+                let prefix = self.parent_history::<H>(first, carry);
+                if prefix.commitments().len() == 1 {
+                    return true;
+                }
+                let joined =
+                    Arc::<[D]>::from_iter(prefix.commitments().iter().chain(tail).copied());
+                let history = if prefix.is_anchored() {
+                    History::anchored(joined)
+                } else {
+                    let keep = joined.len().min(limit);
+                    if keep > suffix.len() {
+                        *suffix = if keep == joined.len() {
+                            Arc::clone(&joined)
+                        } else {
+                            Arc::from(&joined[joined.len() - keep..])
+                        };
+                    }
+                    History::suffix(joined)
+                };
+                anchor.prefixes.insert(*tip, history);
+                !prefix.is_anchored()
+            });
+            self.da.chains[index].suffixes = suffixes;
+            if anchor.prefixes.is_empty() {
+                return;
+            }
+
+            // A plane can dispatch after each command. Fold a refresh into
+            // the queued advance, or publish it before this chain's children.
+            // Actual advances and vote choices keep their original order.
+            for (i, capability) in self.capabilities.iter_mut().enumerate().rev() {
+                let Capability::Validator(chain, command) = capability else {
+                    continue;
+                };
+                if *chain != block.chain() {
+                    continue;
+                }
+                match command {
+                    ValidatorCommand::AnchorAdvanced(queued) => {
+                        assert_eq!(queued.block, block, "a refresh must name the settled tip");
+                        queued.extend(anchor);
+                        return;
+                    }
+                    ValidatorCommand::Observe(_) => position = i,
+                    ValidatorCommand::Chosen(_) => {}
+                }
+            }
+        }
+        self.capabilities.insert(
+            position,
+            Capability::Validator(block.chain(), ValidatorCommand::AnchorAdvanced(anchor)),
+        );
+    }
+
     /// Prunes chain work made obsolete by a durably recorded DA certificate.
     pub(crate) fn compact_certified<H: Hasher<Digest = D>>(
         &mut self,
         certificate: &DaCertificate<S, D>,
         retired: Height,
-        carry: &OrdinaryCarry<S, D>,
+        live_carry: Option<&OrdinaryCarry<S, D>>,
     ) -> Result<(), ChainError> {
         let block = certificate.block_ref::<H>();
         let applied = self
@@ -333,10 +489,13 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             return Err(ChainError::Context);
         }
 
-        // Retirement drops observed parent links, including headers still awaiting validation.
+        // Capture live branches before retirement. Recovery seeds each plane once
+        // from the authenticated state at the end of replay.
         let window = self.pipeline_window(block.chain());
         self.da.install_certificate(block, certificate.clone())?;
-        let anchor = self.validator_anchor::<H>(block, carry);
+        if let Some(carry) = live_carry {
+            self.emit_validator_anchor::<H>(block, carry);
+        }
         self.da.retire(block, retired, window);
         if let Some(producer) = self
             .producer
@@ -351,14 +510,10 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             }
         }
 
-        // The chain plane owns the block store and its validations. Route the new certified anchor
-        // so the plane settles them, and the surviving DA choices so its eligibility read-copy
-        // tracks this durable retirement.
-        self.capabilities.push(Capability::Validator(
-            block.chain(),
-            ValidatorCommand::AnchorAdvanced(anchor),
-        ));
-        self.emit_validator_chosen(block.chain());
+        // Only surviving choices belong in the live plane's eligibility check.
+        if live_carry.is_some() {
+            self.emit_validator_chosen(block.chain());
+        }
         Ok(())
     }
 
@@ -458,7 +613,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
                 if !self.permits_vote::<H>(block.header()) {
                     return Ok(());
                 }
-                let custodied = self.is_producer_header(block.header());
+                let custodied = self.custody_ancestors(block.header());
                 self.capabilities.push(Capability::Validator(
                     block.header().chain(),
                     ValidatorCommand::Observe(ObservedBlock {

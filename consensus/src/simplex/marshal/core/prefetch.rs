@@ -135,12 +135,26 @@ impl<V: Variant> Prefetches<V> {
         if !self.can_dispatch() {
             return None;
         }
+
+        // An earlier lookup in this batch may have outlived the next lease.
+        // Leave it queued for the actor's normal cancellation pass.
+        if !self.wanted(self.queue.first_key_value()?.1) {
+            return None;
+        }
         let (_, commitment) = self.queue.pop_first()?;
         self.entries
             .get_mut(&commitment)
             .expect("queued commitment must have demand")
             .phase = Phase::Active;
         Some(commitment)
+    }
+
+    /// A lookup can outlast every lease that asked for the block.
+    pub(super) fn wanted(&self, commitment: &V::Commitment) -> bool {
+        self.entries[commitment]
+            .owners
+            .iter()
+            .any(|id| !self.leases[id].sender.is_closed())
     }
 
     /// Removes demand for `commitment` in any phase, along with its queue position.
@@ -256,6 +270,22 @@ mod tests {
         let range = 0..commitments.len();
         prefetch.lease(Arc::from(commitments), range, sender, |_| false);
         receiver
+    }
+
+    /// A dispatch batch can outlive a lease before the actor next removes closed owners.
+    #[test]
+    fn canceled_batch_does_not_start_another_lookup() {
+        let mut prefetch = TestPrefetches::new(2);
+        let first = block(1).digest();
+        let second = block(2).digest();
+        let receiver = lease(&mut prefetch, &[first, second]);
+        assert_eq!(prefetch.next(), Some(first));
+
+        // The second lookup has capacity but no longer has a caller.
+        drop(receiver);
+        assert_eq!(prefetch.next(), None);
+        assert_eq!(prefetch.retain_open(), vec![first]);
+        assert!(prefetch.entries.is_empty());
     }
 
     /// Active fetches and ready bodies share the capacity, so a completed body holds its slot until

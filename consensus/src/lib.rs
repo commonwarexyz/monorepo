@@ -209,14 +209,12 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         ///
         /// Honest participants must agree on validity for the same `(context, payload)`.
         ///
-        /// This request is single-shot for the given `(context, payload)`. Once the returned
-        /// channel resolves or closes, consensus treats verification as concluded and will not
-        /// retry the same request. After a restart, however, consensus may request verification
-        /// for the same `(context, payload)` again if the result was not durably recorded before
-        /// shutdown.
+        /// Each request ends when its channel resolves or closes. Simplex can request
+        /// the same verification again after a restart. Multimmit can also check the
+        /// same payload separately for recovery, custody and peer validation.
         ///
-        /// Implementations should therefore keep the request pending while the verdict may still
-        /// change. Return `false` only when the payload is permanently invalid for this context.
+        /// Keep the request pending while the verdict may still change. Return `false` only
+        /// when the payload is permanently invalid for this context.
         /// For example, temporary conditions such as time skew, missing dependencies, or data
         /// that may arrive later should not conclude verification with `false`.
         ///
@@ -229,8 +227,8 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         /// The future-context requirement on [`Self::propose`] applies here
         /// too: the context's dependencies may not be resolvable locally yet.
         ///
-        /// `history` is the selected parent branch as in [`Self::propose`], ending at
-        /// `payload`'s parent.
+        /// A nonempty `history` ends at the selected proposal parent, as in [`Self::propose`].
+        /// For a boundary re-proposal that parent can be `payload` itself.
         fn verify(
             &mut self,
             context: Self::Context,
@@ -355,18 +353,15 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         /// payload this participant was never asked to verify. Once certification is requested
         /// for a round, [`Automaton::verify`] is not requested for that round until a restart.
         ///
-        /// `history` is the selected parent branch as in [`Automaton::propose`], ending at
-        /// `payload`'s parent.
+        /// A nonempty `history` ends at the selected proposal parent, as in [`Automaton::propose`].
+        /// For a boundary re-proposal that parent can be `payload` itself.
         ///
-        /// Like [`Automaton::verify`], payloads produced by [`Automaton::propose`] are certifiable-by-construction.
-        /// Also like [`Automaton::verify`], certification is single-shot for the given
-        /// `(round, payload)`. Once the returned channel resolves or closes, consensus treats
-        /// certification as concluded and will not retry the same request. After a restart,
-        /// however, consensus may request certification for the same `(round, payload)` again
-        /// if the result was not durably recorded before shutdown. Until that repeated request
-        /// resolves, the proposal is pending again, exactly as before the first request
-        /// completed, so consensus may still verify or build upon proposals that build upon
-        /// it. A `false` result takes effect once consensus records it.
+        /// Payloads produced by [`Automaton::propose`] are certifiable by construction.
+        /// Consensus requests certification at most once per `(round, payload)` per run.
+        /// Resolving or closing the channel ends the request. After a restart, consensus may
+        /// ask again if it did not durably record the result. While that request is pending,
+        /// consensus may still verify or build on descendants. A `false` result takes effect
+        /// once consensus records it.
         ///
         /// Implementations should therefore keep the request pending while the verdict may still
         /// change. Return `false` only when the payload is permanently uncertifiable for that

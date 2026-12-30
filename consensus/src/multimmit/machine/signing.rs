@@ -10,7 +10,7 @@ use super::{
     job::{Generation, Issued},
 };
 use crate::multimmit::scheme::Scheme;
-use commonware_cryptography::Digest;
+use commonware_cryptography::{Digest, Hasher};
 use std::{collections::BTreeMap, sync::Arc};
 
 /// One reserved signing subject and the generation of its issued capability, if any.
@@ -164,7 +164,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
     }
 
     /// Reserves the durable DA signing subject represented by a signing-reservation row.
-    pub(crate) fn reserve_signing(
+    pub(crate) fn reserve_signing<H: Hasher<Digest = D>>(
         &mut self,
         id: EffectId,
         effect: &SignEffect<S, D>,
@@ -174,7 +174,14 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         };
         self.signing
             .reserve(id.get(), subject)
-            .map_err(ChainError::Reservation)
+            .map_err(ChainError::Reservation)?;
+
+        // A producer reservation owns its header even if another instance
+        // certifies a descendant before the signature arrives.
+        if let [SignRequest::TransactionBlock(header)] = effect.requests() {
+            self.da.retain_link::<H>(header);
+        }
+        Ok(())
     }
 
     /// Issues a volatile capability without changing the durable subject.

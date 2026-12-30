@@ -88,13 +88,13 @@ impl<S: Scheme, D: Digest> Policy for ChainPlaneCommand<S, D> {
 
 /// The commands waiting behind a full plane queue, reduced to what the plane would still act on.
 ///
-/// The plane settles every block at or below its certified anchor, ignores an anchor that does not
-/// advance it, replaces its DA-choice read-copy wholesale, and drops all volatile state on a
-/// reconfiguration. The overflow applies the same rules as commands arrive:
+/// The plane settles blocks through its certified anchor. A refresh at the same tip can
+/// extend a branch's history without changing the settled height.
 ///
 /// - A reconfiguration discards every command queued before it.
-/// - An anchor at or below the highest queued anchor is dropped. A higher one replaces the queued
-///   anchor on its side of the queued choices and drops the observed blocks it settles.
+/// - A refresh at the exact queued tip adds missing or longer prefixes. Other anchors at or
+///   below that height are dropped. A higher anchor replaces the one on its side of the
+///   queued choices and drops the observed blocks it settles.
 /// - New choices replace the queued choices, and the highest anchor queued so far moves ahead of
 ///   them.
 /// - An observed block at or below the highest queued anchor is dropped.
@@ -155,7 +155,14 @@ impl<S: Scheme, D: Digest> PlaneOverflow<S, D> {
                 self.reconfiguration = Some(reconfiguration);
             }
             ChainPlaneCommand::Validator(ValidatorCommand::AnchorAdvanced(anchor)) => {
-                if self.settles(anchor.block.height()) {
+                if let Some(queued) = self
+                    .anchor_after_choices
+                    .as_mut()
+                    .or(self.anchor.as_mut())
+                    .or_else(|| self.reconfiguration.as_mut().map(|r| &mut r.anchor))
+                    && anchor.block.height() <= queued.block.height()
+                {
+                    queued.extend(anchor);
                     return;
                 }
                 self.observed
@@ -652,7 +659,14 @@ mod tests {
     }
 
     fn observe(height: u64, fork: u8, index: u32) -> Command {
-        let header = header(height, fork);
+        observe_header(header(height, fork), index, false)
+    }
+
+    fn observe_header(
+        header: TransactionBlockHeader<Sha256Digest>,
+        index: u32,
+        custodied: bool,
+    ) -> Command {
         ChainPlaneCommand::Validator(ValidatorCommand::Observe(ObservedBlock {
             id: ArtifactId::new(header.digest::<Sha256>()),
             observation: Observation::new(0, index),
@@ -663,7 +677,7 @@ mod tests {
                     signature: Lazy::from(keys::signature(0)),
                 },
             )),
-            custodied: false,
+            custodied: custodied.then(Vec::new),
         }))
     }
 
@@ -776,6 +790,110 @@ mod tests {
             + usize::from(overflow.anchor.is_some())
             + usize::from(overflow.choices.is_some())
             + usize::from(overflow.anchor_after_choices.is_some())
+    }
+
+    /// Deliver each update immediately or let the plane drain them after a stall.
+    fn deliver_anchors(
+        stalled: bool,
+        anchors: impl IntoIterator<Item = ValidatorAnchor<Sha256Digest>>,
+    ) -> ChainEligibility<FnDsa, Sha256Digest> {
+        let mut plane = eligibility();
+        let mut overflow = Overflowed::default();
+        for anchor in anchors {
+            let command = ChainPlaneCommand::Validator(ValidatorCommand::AnchorAdvanced(anchor));
+            if stalled {
+                overflow.push(command);
+            } else {
+                apply(&mut plane, command);
+            }
+        }
+        while let Some(command) = overflow.pop() {
+            apply(&mut plane, command);
+        }
+        plane
+    }
+
+    /// New links can reach the plane while its certified block stays the same.
+    #[rstest::rstest]
+    #[case::live(false)]
+    #[case::overflow(true)]
+    fn refresh_preserves_the_rival_and_extends_the_tip(#[case] stalled: bool) {
+        // Keep a pending rival at the same height as the certified tip.
+        let mut original = snapshot(1);
+        let rival = BlockRef::new(CHAIN, Height::new(1), digest(1, 1));
+        original.prefixes.insert(
+            rival,
+            crate::History::anchored([digest(0, 0), rival.digest()]),
+        );
+        let mut fresh = snapshot(1);
+        fresh.prefixes.insert(
+            fresh.block,
+            crate::History::anchored([digest(0, 0), digest(1, 0)]),
+        );
+
+        // The update must work both in delivery order and while the first command is queued.
+        let plane = deliver_anchors(stalled, [original, fresh, snapshot(1)]);
+
+        // The rival keeps its own prefix across refreshes.
+        let retained = plane.parent_history(rival);
+        assert!(retained.is_anchored());
+        assert_eq!(
+            retained.commitments().as_ref(),
+            &[digest(0, 0), rival.digest()]
+        );
+        assert!(plane.parent_history(anchor_at(1)).is_anchored());
+    }
+
+    /// A new link can meet a prefix retained for a different tip at the settled height.
+    #[rstest::rstest]
+    #[case::shared(true)]
+    #[case::unrelated(false)]
+    fn rival_refresh_uses_only_an_exact_shared_prefix(
+        #[case] shared: bool,
+        #[values(false, true)] stalled: bool,
+    ) {
+        // Recovery knows the certified path and the parent of a custodied block.
+        //
+        //     G -> B1 -> L2 (certified)
+        //          ?  -> R2 -> R3 (custodied) -> R4
+        let genesis = digest(0, 0);
+        let one = digest(1, 0);
+        let tip = BlockRef::new(CHAIN, Height::new(2), digest(2, 1));
+        let rival = anchor_at(2);
+        let original = ValidatorAnchor {
+            block: tip,
+            prefixes: [
+                (tip, crate::History::anchored([genesis, one, tip.digest()])),
+                (rival, crate::History::suffix([rival.digest()])),
+            ]
+            .into(),
+        };
+
+        // The signed R2 arrives after the machine has retired the header of B1.
+        let parent = if shared { one } else { digest(1, 1) };
+        let refresh = ValidatorAnchor {
+            block: tip,
+            prefixes: [(rival, crate::History::suffix([parent, rival.digest()]))].into(),
+        };
+        let mut plane = deliver_anchors(stalled, [original, refresh]);
+
+        // Custody lets R4 dispatch without making the rival eligible for a vote.
+        let three = header(3, 1);
+        let third = three.digest::<Sha256>();
+        let four =
+            TransactionBlockHeader::new(Epoch::new(1), CHAIN, Height::new(4), third, digest(4, 1))
+                .unwrap();
+        apply(&mut plane, observe_header(three, 0, true));
+        apply(&mut plane, observe_header(four, 1, false));
+        let job = plane.ready_validation().unwrap();
+        let path = plane.parent_history(job.block_arc().header().parent_ref());
+        let expected = [genesis, parent, rival.digest(), third];
+        assert_eq!(
+            path.commitments().as_ref(),
+            &expected[usize::from(!shared)..]
+        );
+        assert_eq!(path.is_anchored(), shared);
+        assert!(plane.eligible_run(2).run.is_empty());
     }
 
     #[test]

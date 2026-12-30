@@ -190,19 +190,20 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         })
     }
 
-    /// Records a verified proposal and the leader block it designates.
+    /// Records the designated leader and reports whether this view gained a proposal.
     pub(super) fn observe_proposal<H: Hasher<Digest = D>>(
         &mut self,
         id: ArtifactId<D>,
         observation: Observation,
         block: Held<LeaderBlockKind, S, D>,
-    ) {
+    ) -> bool {
         let leader = block.get().block();
         let key = (leader.view(), leader.digest::<H>());
         self.record_leader(observation, block.widen(), key);
-        self.entry_mut(key.0)
-            .proposals
-            .upsert_min(id, observation, || block);
+        let proposals = &mut self.entry_mut(key.0).proposals;
+        let before = proposals.len();
+        proposals.upsert_min(id, observation, || block);
+        proposals.len() != before
     }
 
     /// Records the earliest `source` designating the leader block `key` names.
