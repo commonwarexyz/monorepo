@@ -131,6 +131,31 @@ fn coverage_requires_the_scheduled_range_and_verifier() {
 }
 
 #[test]
+fn coverage_reports_a_bad_signature_before_a_later_gap() {
+    runner().start(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let mut proofs: Vec<_> = (1..=11).map(|h| proof(&committee, h)).collect();
+        proofs[9].item.digest = digest(99);
+        proofs[10].item.digest = digest(99);
+        let archive = archive(&context, 0).await.commit(proofs).await;
+        // Starting at 1 puts both bad proofs in the partial group before the gap.
+        // Starting at 4 puts them in the first full group.
+        for start in [1, 4] {
+            let result = verify_range(
+                &mut context,
+                &archive,
+                EPOCH,
+                Height::new(start)..=Height::new(12),
+                &committee.verifier,
+                &Sequential,
+            )
+            .await;
+            assert!(matches!(result, Err(CoverageError::Invalid(h)) if h == Height::new(10)));
+        }
+    });
+}
+
+#[test]
 fn coverage_rejects_a_misindexed_proof_and_a_failed_read() {
     #[derive(Clone, Copy, Debug, thiserror::Error)]
     #[error("archive read failed")]
