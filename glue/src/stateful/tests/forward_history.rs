@@ -129,7 +129,7 @@ enum Kind {
     Cold,
     /// Odd heights and the parent are local, and the remaining bodies are fetched.
     Mixed,
-    /// As `Cold`, but the lowest missing body is held until a higher body has been answered.
+    /// As `Cold`, but the node must receive the second body before the first.
     OutOfOrder,
     /// As `Cold`, but the missing body at index [`WINDOW`] of the missing heights, or the last
     /// one, is held until the application executes a block below it, so only a forward prefix
@@ -202,8 +202,8 @@ struct Observations {
     other_requests: usize,
     /// The held request's response channel and the body it is answered with.
     held: Option<(oneshot::Sender<Bytes>, Bytes)>,
-    /// Why the held request was released, once it has been.
-    hold_release: Option<&'static str>,
+    /// Whether a peer already released the first held request.
+    released: bool,
     /// Highest view the gate certified without reaching [`Deferred`].
     stub_certified: u64,
     /// History of each candidate verification that reached [`Deferred`].
@@ -219,11 +219,11 @@ struct Observations {
 }
 
 impl Observations {
-    /// Answers the held request, if any, and records why it was released.
-    fn release(&mut self, reason: &'static str) {
+    /// Answers the held request, if any.
+    fn release(&mut self) {
         if let Some((sender, body)) = self.held.take() {
             let _ = sender.send(body);
-            self.hold_release = Some(reason);
+            self.released = true;
         }
     }
 
@@ -234,57 +234,12 @@ impl Observations {
             .iter()
             .any(|execution| execution.height < hold && execution.ok.is_some());
         if prefix_applied {
-            self.release("prefix_applied");
+            self.release();
         }
     }
 }
 
 type Shared = Arc<Mutex<Observations>>;
-
-/// Values the assertions read, derived from the observations of one run.
-struct Outcome<'a> {
-    /// Executions of `B1..BD` in observed order.
-    replay: Vec<&'a Execution>,
-    /// Heights of `B1..BD` in execution order.
-    apply_order: Vec<u64>,
-    /// Whether the candidate's execution matched its state root.
-    correct_root: bool,
-    /// Distinct requested heights.
-    distinct: BTreeSet<u64>,
-}
-
-impl<'a> Outcome<'a> {
-    /// Derives the outcome of a finished run, panicking if the candidate was never executed.
-    fn derive(observations: &'a Observations) -> Self {
-        let replay = observations
-            .executions
-            .iter()
-            .filter(|execution| execution.height <= DEPTH)
-            .collect::<Vec<_>>();
-        let apply_order = replay
-            .iter()
-            .map(|execution| execution.height)
-            .collect::<Vec<_>>();
-        let candidate_execution = observations
-            .executions
-            .iter()
-            .find(|execution| execution.height == DEPTH + 1)
-            .expect("the candidate must be executed");
-        let correct_root = candidate_execution.ok == Some(true);
-        let distinct = observations
-            .requests
-            .iter()
-            .map(|request| request.height)
-            .collect();
-
-        Self {
-            replay,
-            apply_order,
-            correct_root,
-            distinct,
-        }
-    }
-}
 
 /// Wraps the single-database application and records every application execution.
 #[derive(Clone)]
@@ -554,9 +509,8 @@ impl resolver_p2p::Producer for ScriptedProducer {
         // The first request for the hold height is held, once per run. A `Tail` hold is
         // released at once if a block below it has already executed, and otherwise when the
         // first such execution ends.
-        let hold = self.hold == Some(height)
-            && observations.held.is_none()
-            && observations.hold_release.is_none();
+        let hold =
+            self.hold == Some(height) && observations.held.is_none() && !observations.released;
         if hold {
             observations.held = Some((sender, body));
             if self.kind == Kind::Tail {
@@ -565,11 +519,7 @@ impl resolver_p2p::Producer for ScriptedProducer {
             return receiver;
         }
 
-        // Answer at once, and release an `OutOfOrder` hold once a higher body has been answered.
         let _ = sender.send(body);
-        if self.kind == Kind::OutOfOrder && self.hold.is_some_and(|hold| hold < height) {
-            observations.release("higher_body_answered");
-        }
         receiver
     }
 }
@@ -989,7 +939,11 @@ fn run(scenario: Scenario) {
             assert!(guard.target_verifies.is_empty());
         }
 
-        // Public input event: the leader's proposal and the candidate's notarization.
+        // A local subscription observes delivery without starting a peer request.
+        let second =
+            (scenario.kind == Kind::OutOfOrder).then(|| marshal.subscribe(selected[1].digest()));
+
+        // Submit the leader's proposal and the candidate's notarization.
         let leader_vote = Vote::Notarize(
             Notarize::sign(&schemes[candidate_leader], proposal(&candidate)).unwrap(),
         );
@@ -1004,6 +958,16 @@ fn run(scenario: Scenario) {
             certificate.encode(),
             true,
         );
+
+        // Only the recipient can establish the arrival order.
+        if let Some(second) = second {
+            let body = second.await.expect("the second body must arrive");
+            assert_eq!(body.digest(), selected[1].digest());
+            let mut guard = observations.lock();
+            assert!(guard.executions.is_empty());
+            assert!(guard.held.is_some());
+            guard.release();
+        }
 
         // Wait for the node's finalize vote and the candidate's certification.
         loop {
@@ -1027,11 +991,6 @@ fn run(scenario: Scenario) {
         // The candidate verifies and certifies once, on one forward replay of `B1..BD` that
         // requests exactly the missing bodies and finalizes nothing.
         let guard = observations.lock();
-        let outcome = Outcome::derive(&guard);
-        assert!(
-            outcome.correct_root,
-            "candidate QMDB root must match its block"
-        );
         assert_eq!(
             processed_height, 0,
             "scripted ancestors must not advance the processed floor"
@@ -1054,31 +1013,33 @@ fn run(scenario: Scenario) {
             1,
             "candidate certification must reach Deferred once"
         );
-        assert_eq!(
-            guard.executions.len(),
-            depth as usize + 1,
-            "the application must execute only one replay of B1..BD and the candidate"
-        );
-        assert!(
-            outcome
-                .replay
-                .iter()
-                .all(|execution| execution.ok == Some(true)),
-            "replayed QMDB roots must match the selected blocks"
-        );
         assert!(guard.certified, "the candidate must certify");
-        assert!(
-            outcome.distinct.is_disjoint(&local),
-            "local bodies must not be requested"
-        );
+
+        // Check each root as well as the order, including the candidate at the tip.
+        let order: Vec<_> = guard.executions.iter().map(|step| step.height).collect();
         assert_eq!(
-            outcome.distinct, missing,
+            order,
+            (1..=depth + 1).collect::<Vec<_>>(),
+            "replay must execute each ancestor and then the candidate exactly once"
+        );
+        for step in &guard.executions {
+            assert_eq!(
+                step.ok,
+                Some(true),
+                "wrong QMDB root at height {}",
+                step.height
+            );
+        }
+
+        // A request for any local height would also violate this equality.
+        let distinct: BTreeSet<_> = guard
+            .requests
+            .iter()
+            .map(|request| request.height)
+            .collect();
+        assert_eq!(
+            distinct, missing,
             "requested bodies must equal the missing bodies"
-        );
-        assert_eq!(
-            outcome.apply_order,
-            (1..=depth).collect::<Vec<_>>(),
-            "replay must execute every selected block once in forward order"
         );
 
         // Verification and certification receive the voter's history. It ends at the parent
@@ -1140,17 +1101,9 @@ fn run(scenario: Scenario) {
             );
         }
 
-        // The held body is released by the event its scenario waits for.
+        // Without a held request the tail scenario could pass as a cold read.
         if scenario.kind == Kind::Tail {
-            let reason = guard.hold_release.expect("tail body must be released");
-            assert_eq!(
-                reason, "prefix_applied",
-                "replay must start before the held body arrives"
-            );
-        }
-        if scenario.kind == Kind::OutOfOrder {
-            let reason = guard.hold_release.expect("held body must be released");
-            assert_eq!(reason, "higher_body_answered");
+            assert!(guard.released, "the peer never released the held tail");
         }
     });
 }
