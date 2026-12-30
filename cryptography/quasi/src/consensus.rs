@@ -26,6 +26,15 @@
 //! `N3f1` (`f = (n - 1) / 3`). All votes in a certificate must share one protocol-assigned slot.
 //! Sign individual votes with [SlotSigner].
 //!
+//! Deterministic QUASI variants (`Quasi<H, Qd>`) are sound only when every honest signer of a
+//! slot signs the same pre-validated statement (such as Simplex `Finalize`/`Nullify`). Use
+//! Salted Sugar-QUASI (`Sugar<H, P>`) or WOTS+C when honest signers can sign conflicting
+//! proposals in the same slot.
+//!
+//! Standalone callers of [Generic] or `QuorumVerifier` must check `vote.slot == expected_slot`
+//! before treating individual votes as valid for a subject, and must bind the slot or view
+//! inside `Subject::message()` (required for Salted Sugar-QUASI's per-view stretching bound).
+//!
 //! Individual shares are non-attributable on their own (`Generic::is_attributable() == false`).
 //! Unforgeability holds at the quorum level.
 //!
@@ -997,6 +1006,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
     {
         let mut entries: Vec<(Participant, VoteSignature<V, E>)> = Vec::new();
         let mut seen = BTreeSet::new();
+        let mut common_slot: Option<u32> = None;
 
         for att in attestations {
             if self.roots_of(att.signer).is_none() {
@@ -1008,6 +1018,14 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
             let Some(vote) = att.signature.get().cloned() else {
                 return Err(AssemblyError::MalformedSignature(att.signer));
             };
+            if (vote.slot as usize) >= E::SLOTS {
+                return Err(AssemblyError::MalformedSignature(att.signer));
+            }
+            match common_slot {
+                Some(slot) if slot != vote.slot => return Err(AssemblyError::RecoveryFailed),
+                None => common_slot = Some(vote.slot),
+                _ => {}
+            }
             entries.push((att.signer, vote));
         }
 
@@ -1171,7 +1189,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
             .expect("validated committee must be non-empty");
         let quorum = F::quorum(n) as usize;
         let count = certificate.signers.count();
-        if count < quorum || certificate.signatures.len() != count {
+        if count == 0 || count < quorum || certificate.signatures.len() != count {
             return false;
         }
 
@@ -1843,7 +1861,11 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace>
         }
         let quorum = F::quorum(self.commitment.participants) as usize;
         let count = certificate.signers.count();
-        if count < quorum || certificate.signatures.len() != count || proof.signers.len() != count {
+        if count == 0
+            || count < quorum
+            || certificate.signatures.len() != count
+            || proof.signers.len() != count
+        {
             return false;
         }
 
@@ -1885,23 +1907,29 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace>
 pub mod __private {
     #[cfg(not(feature = "std"))]
     pub use alloc::vec::Vec;
-    pub use commonware_utils::N3f1;
+    pub use commonware_cryptography;
+    pub use commonware_parallel;
+    pub use commonware_utils::{self, N3f1};
+    pub use rand_core;
     #[cfg(feature = "std")]
     pub use std::vec::Vec;
 }
 
-/// Generates a read-only `N3f1` [QuorumVerifier] and [AlignedLightVerifier] for a
-/// [QuorumVariant]($crate::QuorumVariant) and protocol `Subject` / `Namespace`.
+/// Generates a read-only `N3f1` `QuorumVerifier` and `AlignedLightVerifier` for a
+/// [QuorumVariant](crate::QuorumVariant) and protocol `Subject` / `Namespace`.
 ///
-/// Sign assigned-slot votes directly with [SlotSigner]($crate::consensus::SlotSigner).
+/// Sign assigned-slot votes directly with [SlotSigner](crate::consensus::SlotSigner). Callers
+/// must enforce the protocol-assigned slot per subject and bind the slot or view in
+/// `Subject::message()`. Deterministic QUASI variants require every honest signer of a slot to
+/// sign the same statement.
 #[macro_export]
 macro_rules! impl_certificate_quasi {
     ($subject:ty, $namespace:ty) => {
         /// Protocol-specific `N3f1` quorum verifier and certificate assembler for a
-        /// [QuorumVariant]($crate::QuorumVariant).
+        /// `QuorumVariant`.
         #[derive(Clone, Debug)]
         pub struct QuorumVerifier<
-            P: commonware_cryptography::PublicKey,
+            P: $crate::consensus::__private::commonware_cryptography::PublicKey,
             V: $crate::QuorumVariant,
             E: $crate::consensus::EpochConfig,
         > {
@@ -1909,7 +1937,7 @@ macro_rules! impl_certificate_quasi {
         }
 
         impl<
-            P: commonware_cryptography::PublicKey,
+            P: $crate::consensus::__private::commonware_cryptography::PublicKey,
             V: $crate::QuorumVariant,
             E: $crate::consensus::EpochConfig,
         > QuorumVerifier<P, V, E>
@@ -1918,12 +1946,12 @@ macro_rules! impl_certificate_quasi {
             /// `V::supports_committee_for_slots`.
             pub fn new(
                 namespace: &[u8],
-                participants: commonware_utils::ordered::BiMap<
+                participants: $crate::consensus::__private::commonware_utils::ordered::BiMap<
                     P,
                     $crate::consensus::EpochRoots<V, E>,
                 >,
-            ) -> Option<Self> {
-                Some(Self {
+            ) -> ::core::option::Option<Self> {
+                ::core::option::Option::Some(Self {
                     generic: $crate::consensus::Generic::verifier(namespace, participants)?,
                 })
             }
@@ -1931,12 +1959,12 @@ macro_rules! impl_certificate_quasi {
             /// Creates a quorum verifier when zero or more participants registered epoch roots.
             pub fn new_optional(
                 namespace: &[u8],
-                participants: commonware_utils::ordered::Map<
+                participants: $crate::consensus::__private::commonware_utils::ordered::Map<
                     P,
-                    Option<$crate::consensus::EpochRoots<V, E>>,
+                    ::core::option::Option<$crate::consensus::EpochRoots<V, E>>,
                 >,
-            ) -> Option<Self> {
-                Some(Self {
+            ) -> ::core::option::Option<Self> {
+                ::core::option::Option::Some(Self {
                     generic: $crate::consensus::Generic::verifier_optional(
                         namespace,
                         participants,
@@ -1945,30 +1973,36 @@ macro_rules! impl_certificate_quasi {
             }
 
             /// Returns whether `signer` registered epoch roots in this committee.
-            pub fn has_roots(&self, signer: commonware_utils::Participant) -> bool {
+            pub fn has_roots(
+                &self,
+                signer: $crate::consensus::__private::commonware_utils::Participant,
+            ) -> bool {
                 self.generic.has_roots(signer)
             }
 
-            /// Opens a [SlotSigner]($crate::consensus::SlotSigner) matching `tree` under this
-            /// committee's namespace and registered roots.
+            /// Opens a `SlotSigner` matching `tree` under this committee's namespace and
+            /// registered roots.
             pub fn slot_signer(
                 &self,
                 tree: $crate::consensus::EpochTree<V, E>,
-            ) -> Option<$crate::consensus::SlotSigner<P, V, E, $namespace>> {
+            ) -> ::core::option::Option<$crate::consensus::SlotSigner<P, V, E, $namespace>> {
                 self.generic.slot_signer(tree)
             }
 
-            /// Assembles a certificate meeting fault threshold `F` from unique registered signers.
+            /// Assembles a certificate meeting fault threshold `F` from unique registered signers
+            /// sharing one slot.
             pub fn assemble_with<F, I>(
                 &self,
-                attestations: commonware_utils::iter::NonEmpty<I>,
-            ) -> Result<
+                attestations: $crate::consensus::__private::commonware_utils::iter::NonEmpty<I>,
+            ) -> ::core::result::Result<
                 $crate::consensus::Certificate<V, E>,
-                commonware_cryptography::certificate::AssemblyError,
+                $crate::consensus::__private::commonware_cryptography::certificate::AssemblyError,
             >
             where
-                F: commonware_utils::Faults,
-                I: Iterator<Item = commonware_cryptography::certificate::Attestation<Self>>,
+                F: $crate::consensus::__private::commonware_utils::Faults,
+                I: ::core::iter::Iterator<
+                    Item = $crate::consensus::__private::commonware_cryptography::certificate::Attestation<Self>,
+                >,
             {
                 self.generic.assemble_with::<F, Self, I>(attestations)
             }
@@ -1977,35 +2011,35 @@ macro_rules! impl_certificate_quasi {
             pub fn verify_certificates_with<'a, F, D>(
                 &self,
                 certificates: &[(
-                    <Self as commonware_cryptography::certificate::Verifier>::Subject<'a, D>,
+                    <Self as $crate::consensus::__private::commonware_cryptography::certificate::Verifier>::Subject<'a, D>,
                     &'a $crate::consensus::Certificate<V, E>,
                 )],
-                strategy: &impl commonware_parallel::Strategy,
+                strategy: &impl $crate::consensus::__private::commonware_parallel::Strategy,
             ) -> $crate::consensus::__private::Vec<bool>
             where
-                F: commonware_utils::Faults,
-                D: commonware_cryptography::Digest,
+                F: $crate::consensus::__private::commonware_utils::Faults,
+                D: $crate::consensus::__private::commonware_cryptography::Digest,
             {
                 self.generic
                     .verify_certificates_with::<F, _, _>(certificates.iter().cloned(), strategy)
             }
 
-            /// Builds an [AlignedEpochSuperTree]($crate::consensus::AlignedEpochSuperTree)
-            /// committing all participants for light-client proofs. Unregistered positions hash to
-            /// empty chunk leaves.
+            /// Builds an `AlignedEpochSuperTree` committing all participants for light-client
+            /// proofs. Unregistered positions hash to empty chunk leaves.
             pub fn aligned_epoch_super_tree(
                 &self,
-                strategy: &impl commonware_parallel::Strategy,
-            ) -> Option<$crate::consensus::AlignedEpochSuperTree<P, V, E>> {
+                strategy: &impl $crate::consensus::__private::commonware_parallel::Strategy,
+            ) -> ::core::option::Option<$crate::consensus::AlignedEpochSuperTree<P, V, E>> {
                 self.generic.aligned_epoch_super_tree(strategy)
             }
         }
 
         impl<
-            P: commonware_cryptography::PublicKey,
+            P: $crate::consensus::__private::commonware_cryptography::PublicKey,
             V: $crate::QuorumVariant,
             E: $crate::consensus::EpochConfig,
-        > commonware_cryptography::certificate::UnboundedCodec for QuorumVerifier<P, V, E>
+        > $crate::consensus::__private::commonware_cryptography::certificate::UnboundedCodec
+            for QuorumVerifier<P, V, E>
         {
             fn certificate_codec_config_unbounded() -> usize {
                 $crate::consensus::Generic::<P, V, E, $namespace>::certificate_codec_config_unbounded()
@@ -2013,12 +2047,14 @@ macro_rules! impl_certificate_quasi {
         }
 
         impl<
-            P: commonware_cryptography::PublicKey,
+            P: $crate::consensus::__private::commonware_cryptography::PublicKey,
             V: $crate::QuorumVariant,
             E: $crate::consensus::EpochConfig,
-        > commonware_cryptography::certificate::Verifier for QuorumVerifier<P, V, E>
+        > $crate::consensus::__private::commonware_cryptography::certificate::Verifier
+            for QuorumVerifier<P, V, E>
         {
-            type Subject<'a, D: commonware_cryptography::Digest> = $subject;
+            type Subject<'a, D: $crate::consensus::__private::commonware_cryptography::Digest> =
+                $subject;
             type Faults = $crate::consensus::__private::N3f1;
             type Certificate = $crate::consensus::Certificate<V, E>;
 
@@ -2027,11 +2063,11 @@ macro_rules! impl_certificate_quasi {
                 _rng: &mut R,
                 subject: Self::Subject<'_, D>,
                 certificate: &Self::Certificate,
-                strategy: &impl commonware_parallel::Strategy,
+                strategy: &impl $crate::consensus::__private::commonware_parallel::Strategy,
             ) -> bool
             where
-                R: rand_core::CryptoRng,
-                D: commonware_cryptography::Digest,
+                R: $crate::consensus::__private::rand_core::CryptoRng,
+                D: $crate::consensus::__private::commonware_cryptography::Digest,
             {
                 self.generic
                     .verify_certificate(subject, certificate, strategy)
@@ -2041,11 +2077,11 @@ macro_rules! impl_certificate_quasi {
                 &self,
                 _rng: &mut R,
                 certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
-                strategy: &impl commonware_parallel::Strategy,
+                strategy: &impl $crate::consensus::__private::commonware_parallel::Strategy,
             ) -> $crate::consensus::__private::Vec<bool>
             where
-                R: rand_core::CryptoRng,
-                D: commonware_cryptography::Digest,
+                R: $crate::consensus::__private::rand_core::CryptoRng,
+                D: $crate::consensus::__private::commonware_cryptography::Digest,
             {
                 self.generic
                     .verify_certificates(certificates.iter().cloned(), strategy)
@@ -2063,27 +2099,35 @@ macro_rules! impl_certificate_quasi {
         }
 
         impl<
-            P: commonware_cryptography::PublicKey,
+            P: $crate::consensus::__private::commonware_cryptography::PublicKey,
             V: $crate::QuorumVariant,
             E: $crate::consensus::EpochConfig,
-        > commonware_cryptography::certificate::Roster for QuorumVerifier<P, V, E>
+        > $crate::consensus::__private::commonware_cryptography::certificate::Roster
+            for QuorumVerifier<P, V, E>
         {
             type Name = P;
 
-            fn me(&self) -> Option<commonware_cryptography::certificate::Membership> {
-                None
+            fn me(
+                &self,
+            ) -> ::core::option::Option<
+                $crate::consensus::__private::commonware_cryptography::certificate::Membership,
+            > {
+                ::core::option::Option::None
             }
 
-            fn participants(&self) -> &commonware_utils::ordered::Set<Self::Name> {
+            fn participants(
+                &self,
+            ) -> &$crate::consensus::__private::commonware_utils::ordered::Set<Self::Name> {
                 self.generic.participants()
             }
         }
 
         impl<
-            P: commonware_cryptography::PublicKey,
+            P: $crate::consensus::__private::commonware_cryptography::PublicKey,
             V: $crate::QuorumVariant,
             E: $crate::consensus::EpochConfig,
-        > commonware_cryptography::certificate::Attester for QuorumVerifier<P, V, E>
+        > $crate::consensus::__private::commonware_cryptography::certificate::Attester
+            for QuorumVerifier<P, V, E>
         {
             type Signature = $crate::consensus::VoteSignature<V, E>;
 
@@ -2091,12 +2135,12 @@ macro_rules! impl_certificate_quasi {
                 &self,
                 _rng: &mut R,
                 subject: Self::Subject<'_, D>,
-                attestation: &commonware_cryptography::certificate::Attestation<Self>,
-                _strategy: &impl commonware_parallel::Strategy,
+                attestation: &$crate::consensus::__private::commonware_cryptography::certificate::Attestation<Self>,
+                _strategy: &impl $crate::consensus::__private::commonware_parallel::Strategy,
             ) -> bool
             where
-                R: rand_core::CryptoRng,
-                D: commonware_cryptography::Digest,
+                R: $crate::consensus::__private::rand_core::CryptoRng,
+                D: $crate::consensus::__private::commonware_cryptography::Digest,
             {
                 self.generic.verify_attestation::<Self>(subject, attestation)
             }
@@ -2106,12 +2150,14 @@ macro_rules! impl_certificate_quasi {
                 rng: &mut R,
                 subject: Self::Subject<'_, D>,
                 attestations: I,
-                strategy: &impl commonware_parallel::Strategy,
-            ) -> commonware_cryptography::certificate::Verification<Self>
+                strategy: &impl $crate::consensus::__private::commonware_parallel::Strategy,
+            ) -> $crate::consensus::__private::commonware_cryptography::certificate::Verification<Self>
             where
-                R: rand_core::CryptoRng,
-                D: commonware_cryptography::Digest,
-                I: IntoIterator<Item = commonware_cryptography::certificate::Attestation<Self>>,
+                R: $crate::consensus::__private::rand_core::CryptoRng,
+                D: $crate::consensus::__private::commonware_cryptography::Digest,
+                I: ::core::iter::IntoIterator<
+                    Item = $crate::consensus::__private::commonware_cryptography::certificate::Attestation<Self>,
+                >,
             {
                 self.generic
                     .verify_attestations::<Self, _, _>(rng, subject, attestations, strategy)
@@ -2123,17 +2169,21 @@ macro_rules! impl_certificate_quasi {
                 subject: Self::Subject<'_, D>,
                 pending: I,
                 verified: J,
-                strategy: &impl commonware_parallel::Strategy,
-            ) -> Result<
+                strategy: &impl $crate::consensus::__private::commonware_parallel::Strategy,
+            ) -> ::core::result::Result<
                 Self::Certificate,
-                commonware_cryptography::certificate::Verification<Self>,
+                $crate::consensus::__private::commonware_cryptography::certificate::Verification<Self>,
             >
             where
-                R: rand_core::CryptoRng,
-                D: commonware_cryptography::Digest,
-                I: IntoIterator<Item = commonware_cryptography::certificate::Attestation<Self>>,
-                I::IntoIter: ExactSizeIterator,
-                J: IntoIterator<Item = &'a commonware_cryptography::certificate::Attestation<Self>>,
+                R: $crate::consensus::__private::rand_core::CryptoRng,
+                D: $crate::consensus::__private::commonware_cryptography::Digest,
+                I: ::core::iter::IntoIterator<
+                    Item = $crate::consensus::__private::commonware_cryptography::certificate::Attestation<Self>,
+                >,
+                I::IntoIter: ::core::iter::ExactSizeIterator,
+                J: ::core::iter::IntoIterator<
+                    Item = &'a $crate::consensus::__private::commonware_cryptography::certificate::Attestation<Self>,
+                >,
             {
                 self.generic.optimistic_assemble::<Self, _, _, _>(
                     rng, subject, pending, verified, strategy,
@@ -2142,11 +2192,16 @@ macro_rules! impl_certificate_quasi {
 
             fn assemble<I>(
                 &self,
-                attestations: commonware_utils::iter::NonEmpty<I>,
-                _strategy: &impl commonware_parallel::Strategy,
-            ) -> Result<Self::Certificate, commonware_cryptography::certificate::AssemblyError>
+                attestations: $crate::consensus::__private::commonware_utils::iter::NonEmpty<I>,
+                _strategy: &impl $crate::consensus::__private::commonware_parallel::Strategy,
+            ) -> ::core::result::Result<
+                Self::Certificate,
+                $crate::consensus::__private::commonware_cryptography::certificate::AssemblyError,
+            >
             where
-                I: Iterator<Item = commonware_cryptography::certificate::Attestation<Self>>,
+                I: ::core::iter::Iterator<
+                    Item = $crate::consensus::__private::commonware_cryptography::certificate::Attestation<Self>,
+                >,
             {
                 self.generic.assemble::<Self, _>(attestations)
             }
@@ -2160,11 +2215,11 @@ macro_rules! impl_certificate_quasi {
             }
         }
 
-        /// Verifies aligned certificates against an authenticated
-        /// [AlignedEpochCommitment]($crate::consensus::AlignedEpochCommitment) under `N3f1`.
+        /// Verifies aligned certificates against an authenticated `AlignedEpochCommitment`
+        /// under `N3f1`.
         #[derive(Clone, Debug)]
         pub struct AlignedLightVerifier<
-            P: commonware_cryptography::PublicKey,
+            P: $crate::consensus::__private::commonware_cryptography::PublicKey,
             V: $crate::QuorumVariant,
             E: $crate::consensus::EpochConfig,
         > {
@@ -2172,7 +2227,7 @@ macro_rules! impl_certificate_quasi {
         }
 
         impl<
-            P: commonware_cryptography::PublicKey,
+            P: $crate::consensus::__private::commonware_cryptography::PublicKey,
             V: $crate::QuorumVariant,
             E: $crate::consensus::EpochConfig,
         > AlignedLightVerifier<P, V, E>
@@ -2182,8 +2237,8 @@ macro_rules! impl_certificate_quasi {
             pub fn new(
                 namespace: &[u8],
                 commitment: $crate::consensus::AlignedEpochCommitment<V::Digest>,
-            ) -> Option<Self> {
-                Some(Self {
+            ) -> ::core::option::Option<Self> {
+                ::core::option::Option::Some(Self {
                     generic: $crate::consensus::AlignedLightClientVerifier::new(
                         namespace, commitment,
                     )?,
@@ -2197,29 +2252,26 @@ macro_rules! impl_certificate_quasi {
                 self.generic.commitment()
             }
 
-            /// Returns the decoding limit for
-            /// [AlignedCertificateProof]($crate::consensus::AlignedCertificateProof).
+            /// Returns the decoding limit for `AlignedCertificateProof`.
             pub const fn proof_codec_config(&self) -> usize {
                 self.generic.proof_codec_config()
             }
 
-            /// Bounds the encoded size of an
-            /// [AlignedCertificateProof]($crate::consensus::AlignedCertificateProof).
+            /// Bounds the encoded size of an `AlignedCertificateProof`.
             pub fn max_proof_size(participants: u32) -> usize {
                 $crate::consensus::AlignedLightClientVerifier::<P, V, E, $namespace>::max_proof_size(
                     participants,
                 )
             }
 
-            /// Verifies an unmodified [Certificate]($crate::consensus::Certificate) paired with a
-            /// borrowed [AlignedCertificateProof]($crate::consensus::AlignedCertificateProof)
-            /// without cloning.
-            pub fn verify_proof<D: commonware_cryptography::Digest>(
+            /// Verifies an unmodified `Certificate` paired with a borrowed
+            /// `AlignedCertificateProof` without cloning.
+            pub fn verify_proof<D: $crate::consensus::__private::commonware_cryptography::Digest>(
                 &self,
-                subject: <Self as commonware_cryptography::certificate::Verifier>::Subject<'_, D>,
+                subject: <Self as $crate::consensus::__private::commonware_cryptography::certificate::Verifier>::Subject<'_, D>,
                 certificate: &$crate::consensus::Certificate<V, E>,
                 proof: &$crate::consensus::AlignedCertificateProof<P, V, E>,
-                strategy: &impl commonware_parallel::Strategy,
+                strategy: &impl $crate::consensus::__private::commonware_parallel::Strategy,
             ) -> bool {
                 self.generic
                     .verify_certificate(subject, certificate, proof, strategy)
@@ -2229,14 +2281,14 @@ macro_rules! impl_certificate_quasi {
             pub fn verify_certificates_with<'a, F, D>(
                 &self,
                 certificates: &[(
-                    <Self as commonware_cryptography::certificate::Verifier>::Subject<'a, D>,
+                    <Self as $crate::consensus::__private::commonware_cryptography::certificate::Verifier>::Subject<'a, D>,
                     &'a $crate::consensus::AlignedLightCertificate<P, V, E>,
                 )],
-                strategy: &impl commonware_parallel::Strategy,
+                strategy: &impl $crate::consensus::__private::commonware_parallel::Strategy,
             ) -> $crate::consensus::__private::Vec<bool>
             where
-                F: commonware_utils::Faults,
-                D: commonware_cryptography::Digest,
+                F: $crate::consensus::__private::commonware_utils::Faults,
+                D: $crate::consensus::__private::commonware_cryptography::Digest,
             {
                 self.generic.verify_certificates_with::<F, _, _>(
                     certificates
@@ -2249,10 +2301,11 @@ macro_rules! impl_certificate_quasi {
         }
 
         impl<
-            P: commonware_cryptography::PublicKey,
+            P: $crate::consensus::__private::commonware_cryptography::PublicKey,
             V: $crate::QuorumVariant,
             E: $crate::consensus::EpochConfig,
-        > commonware_cryptography::certificate::UnboundedCodec for AlignedLightVerifier<P, V, E>
+        > $crate::consensus::__private::commonware_cryptography::certificate::UnboundedCodec
+            for AlignedLightVerifier<P, V, E>
         {
             fn certificate_codec_config_unbounded() -> usize {
                 u32::MAX as usize
@@ -2260,12 +2313,14 @@ macro_rules! impl_certificate_quasi {
         }
 
         impl<
-            P: commonware_cryptography::PublicKey,
+            P: $crate::consensus::__private::commonware_cryptography::PublicKey,
             V: $crate::QuorumVariant,
             E: $crate::consensus::EpochConfig,
-        > commonware_cryptography::certificate::Verifier for AlignedLightVerifier<P, V, E>
+        > $crate::consensus::__private::commonware_cryptography::certificate::Verifier
+            for AlignedLightVerifier<P, V, E>
         {
-            type Subject<'a, D: commonware_cryptography::Digest> = $subject;
+            type Subject<'a, D: $crate::consensus::__private::commonware_cryptography::Digest> =
+                $subject;
             type Faults = $crate::consensus::__private::N3f1;
             type Certificate = $crate::consensus::AlignedLightCertificate<P, V, E>;
 
@@ -2274,11 +2329,11 @@ macro_rules! impl_certificate_quasi {
                 _rng: &mut R,
                 subject: Self::Subject<'_, D>,
                 certificate: &Self::Certificate,
-                strategy: &impl commonware_parallel::Strategy,
+                strategy: &impl $crate::consensus::__private::commonware_parallel::Strategy,
             ) -> bool
             where
-                R: rand_core::CryptoRng,
-                D: commonware_cryptography::Digest,
+                R: $crate::consensus::__private::rand_core::CryptoRng,
+                D: $crate::consensus::__private::commonware_cryptography::Digest,
             {
                 self.generic.verify_certificate(
                     subject,
@@ -2292,11 +2347,11 @@ macro_rules! impl_certificate_quasi {
                 &self,
                 _rng: &mut R,
                 certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
-                strategy: &impl commonware_parallel::Strategy,
+                strategy: &impl $crate::consensus::__private::commonware_parallel::Strategy,
             ) -> $crate::consensus::__private::Vec<bool>
             where
-                R: rand_core::CryptoRng,
-                D: commonware_cryptography::Digest,
+                R: $crate::consensus::__private::rand_core::CryptoRng,
+                D: $crate::consensus::__private::commonware_cryptography::Digest,
             {
                 self.generic.verify_certificates(
                     certificates
@@ -2851,13 +2906,40 @@ mod tests {
                 signature: s2.sign(1, subject).unwrap().into(),
             },
         ];
-        let mixed_cert = verifier
-            .assemble(
-                NonEmpty::try_new(mixed_atts.into_iter()).unwrap(),
+        assert_eq!(
+            verifier.assemble(
+                NonEmpty::try_new(mixed_atts.clone().into_iter()).unwrap(),
                 &Sequential,
-            )
-            .unwrap();
+            ),
+            Err(AssemblyError::RecoveryFailed)
+        );
         let mut rng = test_rng();
+        let pending_err = verifier
+            .optimistic_assemble(&mut rng, subject, mixed_atts.clone(), [], &strategy)
+            .unwrap_err();
+        assert_eq!(pending_err.verified.len(), 3);
+        assert!(pending_err.invalid.is_empty());
+        let split_err = verifier
+            .optimistic_assemble(
+                &mut rng,
+                subject,
+                mixed_atts[1..].to_vec(),
+                &mixed_atts[..1],
+                &strategy,
+            )
+            .unwrap_err();
+        assert_eq!(split_err.verified.len(), 2);
+        assert!(split_err.invalid.is_empty());
+
+        let mut mixed_entries: Vec<_> = mixed_atts
+            .into_iter()
+            .map(|a| (a.signer, a.signature.get().unwrap().clone()))
+            .collect();
+        mixed_entries.sort_by_key(|(s, _)| *s);
+        let mixed_cert = Certificate {
+            signers: Signers::new(4, mixed_entries.iter().map(|(s, _)| *s)).unwrap(),
+            signatures: mixed_entries.into_iter().map(|(_, v)| v).collect(),
+        };
         assert!(!verifier.verify_certificate(&mut rng, subject, &mixed_cert, &strategy));
 
         let super_tree = verifier.aligned_epoch_super_tree(&strategy).unwrap();
@@ -3019,7 +3101,7 @@ mod tests {
                 TreeLayout<4096, 0>,
                 TestNs,
             >::max_proof_size(100),
-            7_234
+            7_242
         );
         assert_eq!(
             AlignedLightClientVerifier::<
@@ -3028,7 +3110,7 @@ mod tests {
                 TreeLayout<32768, 0>,
                 TestNs,
             >::max_proof_size(100),
-            7_330
+            7_338
         );
     }
 
@@ -3388,13 +3470,29 @@ mod tests {
                 signature: s.sign(i as u32, subject).unwrap().into(),
             })
             .collect();
-        let mixed_cert = verifier
-            .assemble(
-                NonEmpty::try_new(mixed_atts.into_iter()).unwrap(),
+        assert_eq!(
+            verifier.assemble(
+                NonEmpty::try_new(mixed_atts.clone().into_iter()).unwrap(),
                 &strategy,
-            )
-            .unwrap();
+            ),
+            Err(AssemblyError::RecoveryFailed)
+        );
         let mut rng = test_rng();
+        let opt_err = verifier
+            .optimistic_assemble(&mut rng, subject, mixed_atts.clone(), [], &strategy)
+            .unwrap_err();
+        assert_eq!(opt_err.verified.len(), mixed_atts.len());
+        assert!(opt_err.invalid.is_empty());
+
+        let mut mixed_entries: Vec<_> = mixed_atts
+            .into_iter()
+            .map(|a| (a.signer, a.signature.get().unwrap().clone()))
+            .collect();
+        mixed_entries.sort_by_key(|(s, _)| *s);
+        let mixed_cert = Certificate {
+            signers: Signers::new(p.len() as u32, mixed_entries.iter().map(|(s, _)| *s)).unwrap(),
+            signatures: mixed_entries.into_iter().map(|(_, v)| v).collect(),
+        };
         assert!(!verifier.verify_certificate(&mut rng, subject, &mixed_cert, &strategy));
 
         let super_tree = verifier.aligned_epoch_super_tree(&strategy).unwrap();
@@ -3418,6 +3516,64 @@ mod tests {
             Vec::new(),
         );
         assert!(!lc.verify_certificate(subject, &mixed_cert, &fake_proof, &strategy));
+    }
+
+    #[test]
+    fn empty_certificate_rejected_even_for_zero_quorum_faults() {
+        #[derive(Clone, Copy, Debug)]
+        struct ZeroFaults;
+
+        impl Faults for ZeroFaults {
+            fn quorum(_total: NonZeroU32) -> u32 {
+                0
+            }
+
+            fn max_faults(_total: NonZeroU32) -> u32 {
+                0
+            }
+        }
+
+        let strategy = Sequential;
+        let ns = b"zero-faults-empty-cert";
+        let (p, _) = build_committee::<QuasiBlake3Q16, SlotMajor64>(4, 4, 830, &strategy);
+        let generic =
+            Generic::<EdPublicKey, QuasiBlake3Q16, SlotMajor64, TestNs>::verifier(ns, p.clone())
+                .unwrap();
+        let super_tree = generic.aligned_epoch_super_tree(&strategy).unwrap();
+        let lc =
+            AlignedLightClientVerifier::<EdPublicKey, QuasiBlake3Q16, SlotMajor64, TestNs>::new(
+                ns,
+                super_tree.commitment(),
+            )
+            .unwrap();
+        let subject = TestSubject {
+            tag: b"empty",
+            digest: Sha256Digest::from([0u8; 32]),
+        };
+        let empty_cert = Certificate::<QuasiBlake3Q16, SlotMajor64> {
+            signers: Signers::new(4, []).unwrap(),
+            signatures: Vec::new(),
+        };
+        let empty_proof = AlignedCertificateProof::new(Vec::new(), Vec::new());
+
+        assert!(!generic.verify_certificate_with::<ZeroFaults>(subject, &empty_cert, &strategy));
+        assert!(!lc.verify_certificate_with::<ZeroFaults>(
+            subject,
+            &empty_cert,
+            &empty_proof,
+            &strategy
+        ));
+    }
+
+    #[allow(dead_code)]
+    mod macro_hygiene {
+        // Shadow Result and Option to verify impl_certificate_quasi! qualifies core types.
+        type Result<T> = ::core::result::Result<T, ()>;
+        type Option<T> = ::core::option::Option<T>;
+
+        use super::{TestNs, TestSubject};
+
+        crate::impl_certificate_quasi!(TestSubject<'a, D>, TestNs);
     }
 
     #[cfg(feature = "arbitrary")]

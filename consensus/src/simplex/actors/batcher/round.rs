@@ -256,10 +256,21 @@ impl<
                 self.set_authoritative_proposal(&notarization.proposal)
             }
             Certificate::Finalization(finalization) => {
-                // A finalization may replace the leader-selected proposal, but its
-                // certificate makes reprocessing buffered finalize votes unnecessary.
-                self.verifier
+                // A finalization may replace the leader-selected proposal. Its certificate
+                // completes finalization, while matching notarizes filtered by the conflicting
+                // leader proposal are restored so a later notarization can still shrink.
+                let update = self
+                    .verifier
                     .set_proposal(ProposalState::Certificate(finalization.proposal.clone()));
+                if update.replaced {
+                    for notarize in self
+                        .votes
+                        .iter_notarizes()
+                        .filter(|notarize| notarize.proposal == finalization.proposal)
+                    {
+                        self.verifier.add(Vote::Notarize(notarize.clone()), false);
+                    }
+                }
                 false
             }
             Certificate::Nullification(_) => false,

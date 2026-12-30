@@ -2389,7 +2389,6 @@ dependencies = [
  "commonware-cryptography-wots-c",
  "commonware-formatting",
  "commonware-macros",
- "commonware-math",
  "commonware-parallel",
  "commonware-simd",
  "commonware-utils",

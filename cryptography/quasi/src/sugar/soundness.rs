@@ -50,13 +50,17 @@ const fn le_shifted(a: u128, a_shift: u32, b: u128, b_shift: u32) -> bool {
 /// NIST Category 1 Salted Sugar-QUASI soundness conditions under `N3f1`:
 ///
 /// 1. Honest overlap `g = n - 3f >= min_overlap` (with `min_overlap >= 2`).
-/// 2. Classical break cost `>= 2^128` across adaptive honest pool `H = n - f`:
-///    `C(H, g) * 2^128 <= K * 2^(g * b)`.
+/// 2. Classical single-stage and 2-stage break cost `>= 2^128` across adaptive honest pool
+///    `H = n - f`: `C(H, g) * 2^128 <= K * 2^(g * b)` and, for every 2-stage split
+///    `1 <= c < g, l = g - c`, either `V * C(H, l) <= 2^(l * b)` or
+///    `C(H, c) * C(H, l) * 2^128 <= K * 2^(g * b)`.
 /// 3. Depth-unbounded QROM break cost `Q >= 2^64` (conservative constant `8`, which also bounds
 ///    NIST `MAXDEPTH = 2^40` failure to `<= 2^-24`):
 ///    `8 * C(H, g) * 2^128 <= K^2 * 2^(g * b)`.
 /// 4. Multi-view passive-luck and 2-stage active-passive split probability across `views` views
-///    at `Q = 2^64` stays at most `2^-split_margin_bits`.
+///    at `Q = 2^64` stays at most `2^-split_margin_bits`. (Because stretching `K` multiplies
+///    quantum cost by `K^2` but classical cost by `K`, the `2^-split_margin_bits` split margin
+///    is checked at `Q = 2^64`, not `W = 2^128`.)
 pub const fn is_sound(
     participants: u32,
     views: usize,
@@ -121,6 +125,22 @@ pub const fn is_sound(
         };
         let cb = c * word_bits;
         let lb = l * word_bits;
+
+        // Classical 2-stage break bound at W = 2^128: either saturating all V views still keeps
+        // passive success <= 1 (V * C(H, l) <= 2^(l * b)), or classical 2-stage cost >= 2^128
+        // (C(H, c) * C(H, l) * 2^128 <= K * 2^(g * b)).
+        let cond_v_classical_break = match views_u128.checked_mul(comb_l) {
+            Some(v_comb_l) => le_shifted(v_comb_l, 0, 1, lb),
+            None => false,
+        };
+        if !cond_v_classical_break {
+            let Some(comb_cl) = comb_c.checked_mul(comb_l) else {
+                return false;
+            };
+            if !le_shifted(comb_cl, 128, k, gb) {
+                return false;
+            }
+        }
 
         // One-view active saturation cost Q_sat <= 2^64 iff K^2 * 2^(c*b) <= 8 * C(H, c) * 2^128.
         let saturated = le_shifted(k2, cb, comb_c, 131);
@@ -221,11 +241,17 @@ mod tests {
                 "expected n={n} rejected for g>=3"
             );
         }
-        // S3W1024 active 2-stage split is budget-capped independently of V, while S2W1024Compact
-        // relies on the view horizon (passes at V = 32,768, fails past V = 2^18).
+        // S3W1024 QROM active 2-stage split is budget-capped independently of V, while
+        // S2W1024Compact relies on the view horizon (passes at V = 32,768, fails past V = 2^18).
         assert!(is_sound(96, 1usize << 31, 63, 16_384, 3, 64));
         assert!(is_sound(95, 32_768, 63, 16_384, 2, 40));
         assert!(!is_sound(95, 1usize << 18, 63, 16_384, 2, 40));
+        // Classical 2-stage break rejects a tight Condition-1 committee once V exceeds 2^(l*b)/H:
+        // at n = 134 (H = 90), C(90, 2) = 4005 <= 4096 passes Condition 1, while
+        // C(90, 1) * C(90, 1) = 8100 > 4096 fails classical 2-stage break when V * 90 > 2^63.
+        assert!(is_sound(134, 32_768, 63, 16_384, 2, 0));
+        #[cfg(target_pointer_width = "64")]
+        assert!(!is_sound(134, 1usize << 57, 63, 16_384, 2, 0));
         // Rejects overflow-inducing committees and huge margins safely without panicking.
         assert!(!is_sound(u32::MAX, 32_768, 63, 16_384, 3, 64));
         assert!(!is_sound(6, 1, 63, 16_384, 3, u32::MAX));

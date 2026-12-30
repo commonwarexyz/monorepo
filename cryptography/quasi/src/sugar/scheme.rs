@@ -920,12 +920,10 @@ impl<V: Variant> PreparedKey<V> {
         let total_jobs = count.checked_mul(l).expect("batch size overflow");
         let max_pos = (V::W - 1) as u32;
         let mut jobs = Vec::with_capacity(total_jobs);
-        let mut salts = Zeroizing::new(Vec::with_capacity(count));
         let mut starts = [[0u8; MAX_N]; MAX_L];
 
         for k in 0..count {
             let counter = start_counter + k as u64;
-            salts.push(*derive_salt::<V>(seed, &label, counter));
             let key = derive_key_tweak::<V::Hasher>(&label, counter);
             derive_chain_starts::<V>(seed, &label, counter, &mut starts);
             for (i, &start) in starts.iter().enumerate().take(l) {
@@ -942,13 +940,15 @@ impl<V: Variant> PreparedKey<V> {
 
         let mut out = Vec::with_capacity(count);
         let mut tips = [[0u8; MAX_N]; MAX_L];
-        for ((k, salt), chunk) in salts.iter().enumerate().zip(jobs.chunks_exact(l)) {
+        for (k, chunk) in jobs.chunks_exact(l).enumerate() {
+            let counter = start_counter + k as u64;
+            let salt = derive_salt::<V>(seed, &label, counter);
             for (i, job) in chunk.iter().enumerate() {
                 tips[i] = job.val;
             }
             out.push(hash_pk_from_tips_and_salt::<V>(
                 &label,
-                start_counter + k as u64,
+                counter,
                 &salt[..n],
                 &tips[..l],
                 true,

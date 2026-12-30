@@ -20,12 +20,12 @@
 //! fallback signatures without waiting for extra votes.
 //!
 //! ```text
-//!   local votes + verified/inbound cert (zero delay, exact 2f + 1):
+//!   local votes + verified/inbound cert (zero delay, exact q = n - f):
 //!
 //!   optimistic_assemble / shrink_certificate
-//!     |-- verify WOTS+C first -> WOTS+C >= 2f+1?
+//!     |-- verify WOTS+C first -> WOTS+C >= q?
 //!     |     |-- yes -> pure WOTS+C cert (skip pending fallback, drop light-client roster)
-//!     |     +-- no  -> all valid WOTS+C + minimum fallback to reach 2f+1
+//!     |     +-- no  -> all valid WOTS+C + minimum fallback to reach q
 //!     +-- bad pending candidate -> returned to caller for peer blocking
 //! ```
 //!
@@ -46,10 +46,13 @@
 //!
 //! Simplex syncs each signed vote before publication. On restart, open a fresh signer with
 //! the same tree and replay the journal, or open a fallback-only signer (`tree: None`) if the
-//! WOTS+C tree was lost. Direct callers must recover retained signatures before signing.
+//! WOTS+C tree was lost. Under [Policy::Counter], restarting with `tree: None` stops pinning
+//! spent WOTS+C journal sections, which permanently retires that tree for the epoch unless the
+//! highest spent slot is recovered independently. Direct callers must recover retained signatures
+//! before signing.
 
 mod light;
-pub(crate) mod proof;
+mod proof;
 mod scheme;
 #[cfg(test)]
 mod tests;

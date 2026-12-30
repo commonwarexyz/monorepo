@@ -501,34 +501,38 @@ pub trait Attester: Roster {
     /// are verified as they arrive.
     fn is_batchable() -> bool;
 
-    /// Returns whether `certificate` could be made smaller by swapping larger signatures
-    /// for smaller attestations or dropping surplus signers beyond quorum.
+    /// Returns whether `certificate` can be improved by replacing lower-priority signatures
+    /// with preferred local attestations or dropping surplus signers beyond quorum.
     ///
     /// The default returns `false` so callers skip extra work for uniform or fixed-size schemes.
     fn can_shrink_certificate(&self, _certificate: &Self::Certificate) -> bool {
         false
     }
 
-    /// Replaces larger signatures in `certificate` with smaller valid attestations from
-    /// `pending` and `verified`, and drops surplus signers beyond quorum.
+    /// Replaces lower-priority signatures in `certificate` with preferred valid attestations
+    /// from `pending` and `verified`, and drops surplus signers beyond quorum.
+    ///
+    /// Schemes order signatures by their own tier preference (for example, one-time signatures
+    /// before large stateless fallback signatures such as SLH-DSA), reducing wire size whenever
+    /// preferred signatures are smaller than replaced ones.
     ///
     /// ```text
-    ///   verified certificate (has large or surplus sigs)
+    ///   verified certificate (has lower-priority or surplus sigs)
     ///        |
-    ///        v  merge verified smaller votes (free)
-    ///   enough small votes for quorum?
+    ///        v  merge verified preferred votes (free)
+    ///   enough preferred votes for quorum?
     ///        |-- yes -> trim to exact quorum, skip pending
-    ///        +-- no  -> verify only smaller pending candidates
+    ///        +-- no  -> verify only preferred pending candidates
     ///                     |-- bad pending signer -> collect in invalid
-    ///                     +-- valid small vote   -> swap out large sig
+    ///                     +-- valid preferred    -> swap out lower-priority sig
     ///        |
     ///        v
-    ///   (smallest valid certificate, invalid pending signers)
+    ///   (preferred exact-quorum certificate, invalid pending signers)
     /// ```
     ///
     /// `certificate` and `verified` must already be valid for `subject` under this scheme.
     /// Signers must be unique across `pending` and `verified`. Only `pending` attestations
-    /// that can shrink `certificate` need verification. Any checked `pending` signer that fails
+    /// that can improve `certificate` need verification. Any checked `pending` signer that fails
     /// verification is returned alongside the certificate.
     fn shrink_certificate<'a, R, D, I, J>(
         &self,
@@ -578,8 +582,8 @@ pub trait Signer: Attester {
 pub trait StatefulSigner: Attester {
     /// Signs using the caller's last finalized position. Pass zero if it is unknown.
     ///
-    /// Wrappers must forward the position so the signer can reserve keys for earlier votes.
-    /// Verification is independent of the caller's position.
+    /// The position is advisory. Wrappers forward it so signers that track finalization progress
+    /// can observe it. Verification is independent of the caller's position.
     fn sign_after<D: Digest>(
         &self,
         subject: Self::Subject<'_, D>,

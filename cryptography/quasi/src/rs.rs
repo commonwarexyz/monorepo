@@ -39,8 +39,8 @@ pub const fn coordinate(participants: u32, index: u32) -> u8 {
     (index % m) as u8
 }
 
-/// Returns the minimum number of distinct honest coordinates covered by any `N3f1` quorum
-/// (`f = (n - 1) / 3`, `h = n - 2f`, maximum multiplicity `ceil(n / min(n, 256))`).
+/// Returns a guaranteed lower bound on the number of distinct honest coordinates covered by any
+/// `N3f1` quorum (`f = (n - 1) / 3`, `h = n - 2f`, maximum multiplicity `ceil(n / min(n, 256))`).
 /// Returns `0` if `participants == 0`.
 #[inline(always)]
 pub const fn min_honest_coordinates(participants: u32) -> u32 {

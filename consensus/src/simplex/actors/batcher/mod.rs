@@ -8107,6 +8107,57 @@ mod tests {
             assert!(shrunk_n.certificate.fallback.is_none());
             assert!(shrunk_n.verify(&mut context, &verifier, &Sequential));
 
+            // 1b. Finalization(B) arriving before Notarization(B) replaces conflicting leader
+            // proposal A and restores filtered Notarize(B) votes so shrinking still succeeds.
+            let round1b_id = Round::new(epoch, View::new(2));
+            let prop1b = Proposal::new(round1b_id, View::zero(), Sha256::hash(&[b"real2"]));
+            let bad_prop1b = Proposal::new(round1b_id, View::zero(), Sha256::hash(&[b"equiv2"]));
+            let mut round1b = super::Round::new(
+                round1b_id,
+                Arc::new(verifier.clone()),
+                RecordingBlocker(Arc::new(Mutex::new(Vec::new()))),
+                NoopReporter(PhantomData),
+                false,
+            );
+            round1b.set_leader(Participant::new(4));
+            let equiv_lead_b = Notarize::sign(&schemes[4], bad_prop1b).unwrap();
+            assert!(round1b.add_network(participants[4].clone(), Vote::Notarize(equiv_lead_b)));
+            let w2_b = Notarize::sign(&schemes[2], prop1b.clone()).unwrap();
+            assert!(round1b.add_network(participants[2].clone(), Vote::Notarize(w2_b)));
+
+            let fin_votes: Vec<_> = schemes[..4]
+                .iter()
+                .map(|s| Finalize::sign(s, prop1b.clone()).unwrap())
+                .collect();
+            let fin_cert = Certificate::Finalization(
+                Finalization::from_finalizes(&verifier, non_empty![@&fin_votes], &Sequential)
+                    .unwrap(),
+            );
+            round1b.record_certificate(&fin_cert);
+
+            let w0_b = Notarize::sign(&schemes[0], prop1b.clone()).unwrap();
+            let w1_b = Notarize::sign(&schemes[1], prop1b.clone()).unwrap();
+            let w3_b = Notarize::sign(&schemes[3], prop1b.clone()).unwrap();
+            let f4_b = Notarize::sign(&schemes[4], prop1b.clone()).unwrap();
+            let inbound_b = Certificate::Notarization(
+                Notarization::from_notarizes(
+                    &verifier,
+                    non_empty![&w0_b, &w1_b, &w3_b, &f4_b],
+                    &Sequential,
+                )
+                .unwrap(),
+            );
+            let (shrunk_b, invalid_b) = round1b
+                .shrink_certificate(&mut context, &Sequential, inbound_b)
+                .await;
+            assert!(invalid_b.is_empty());
+            let Certificate::Notarization(shrunk_bn) = shrunk_b else {
+                panic!("expected notarization");
+            };
+            assert_eq!(shrunk_bn.certificate.wots.as_ref().unwrap().signatures.len(), 4);
+            assert!(shrunk_bn.certificate.fallback.is_none());
+            assert!(shrunk_bn.verify(&mut context, &verifier, &Sequential));
+
             // 2. End-to-end Actor test with 7 validators (quorum = 5):
             // 0..4 have WOTS+C, 4..7 are fallback-only.
             // Neither validator 1 (valid pending WOTS+C) nor validator 2 (corrupted pending

@@ -1295,7 +1295,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         out: &mut Vec<VoteCheckItem<'a, V, E>>,
     ) -> bool {
         // Check the roster size, quorum and signature count before pairing votes with signers.
-        if certificate.signers.len() != self.participants.len() {
+        if self.participants.is_empty() || certificate.signers.len() != self.participants.len() {
             return false;
         }
         let quorum = self.participants.quorum::<F>() as usize;
@@ -2601,7 +2601,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
     }
 
     /// Verifies an unmodified consensus [Certificate] and its upper [AlignedCertificateProof]
-    /// against this verifier's [EpochCommitment].
+    /// against this verifier's [AlignedEpochCommitment].
     pub fn verify_certificate<F: Faults>(
         &self,
         subject: impl Subject<Namespace = N>,
@@ -4806,18 +4806,18 @@ mod tests {
             .assemble(NonEmpty::try_new(atts.into_iter()).unwrap(), &Sequential)
             .unwrap();
 
-        // Validator-major proof: 67 * (48 + 12*16) + 2 + 5*32 = 16,242 B. Static max is 26,050 B.
+        // Validator-major proof: 67 * (48 + 12*16) + 2 + 5*32 = 16,242 B. Static max is 26,058 B.
         let val_light = val_tree.prove_certificate(cert.clone()).unwrap();
         assert_eq!(SignerProof::<ed25519::PublicKey, V, E>::SIZE, 48 + 12 * 16);
         assert_eq!(val_light.proof.validator_proof.len(), 5);
         assert_eq!(val_light.proof.encode_size(), 16_242);
         assert_eq!(
             LightVerifier::<ed25519::PublicKey, V, E>::max_proof_size(100),
-            26_050
+            26_058
         );
         assert!(val_lc.verify_certificate(&mut rng, subject, &val_light, &Sequential));
 
-        // Aligned single-chunk proof: 67*48 + 2 + (5 + 12)*32 = 3,762 B. Static max is 7,234 B.
+        // Aligned single-chunk proof: 67*48 + 2 + (5 + 12)*32 = 3,762 B. Static max is 7,242 B.
         let aligned_light = aligned_tree.prove_certificate(cert).unwrap();
         assert_eq!(AlignedSignerProof::<ed25519::PublicKey>::SIZE, 48);
         assert_eq!(aligned_light.proof.proof.len(), 5 + 12);
@@ -4826,13 +4826,13 @@ mod tests {
         assert_eq!(aligned_light.encode_size(), 27_635);
         assert_eq!(
             AlignedLightVerifier::<ed25519::PublicKey, V, E>::max_proof_size(100),
-            7_234
+            7_242
         );
         assert_eq!(
             AlignedLightVerifier::<ed25519::PublicKey, V, TreeLayout<32768, 0>>::max_proof_size(
                 100
             ),
-            7_330
+            7_338
         );
 
         let decoded = AlignedLightCertificate::<ed25519::PublicKey, V, E>::decode_cfg(
@@ -5263,6 +5263,33 @@ mod tests {
             &full_aligned_proof,
             &Sequential,
         ));
+    }
+
+    #[test]
+    fn empty_optional_verifier_rejects_empty_certificate_without_panic() {
+        type V = WotsCBlake3W16;
+        type E = TreeLayout<2, 3>;
+
+        let empty: Map<ed25519::PublicKey, Option<EpochRoots<V, E>>> = Map::try_from([]).unwrap();
+        let verifier = Generic::<ed25519::PublicKey, V, E, TestNs>::verifier_optional(
+            b"empty-committee",
+            empty,
+        )
+        .unwrap();
+        let cert = Certificate::<V, E> {
+            signers: Signers::new(0, []).unwrap(),
+            signatures: Vec::new(),
+        };
+        let payload = Sha256Digest::from([0u8; 32]);
+        let subject = TestSubject::Notarize {
+            view: 1,
+            payload: &payload,
+        };
+        assert!(!verifier.verify_certificate::<N3f1>(subject, &cert, &Sequential));
+        assert_eq!(
+            verifier.verify_certificates::<N3f1, _, _>([(subject, &cert)], &Sequential),
+            vec![false]
+        );
     }
 
     #[cfg(feature = "arbitrary")]

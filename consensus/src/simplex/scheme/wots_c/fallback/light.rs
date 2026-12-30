@@ -7,7 +7,7 @@ use crate::{
     types::Epoch,
 };
 use bytes::BufMut;
-use commonware_codec::{Buf, Encode, EncodeSize, Error, Read, Write};
+use commonware_codec::{Buf, Encode, EncodeSize, Error, MaxEncodeSize, Read, Write, varint::UInt};
 use commonware_cryptography::{
     Digest, Hasher, PublicKey, Signer,
     certificate::{UnboundedCodec, Verifier, individual},
@@ -17,10 +17,7 @@ use commonware_cryptography_wots_c::{
     consensus::{self, EpochCommitment, EpochConfig, EpochSuperTree},
 };
 use commonware_parallel::Strategy;
-use commonware_utils::{
-    N3f1,
-    ordered::{BiMap, Map},
-};
+use commonware_utils::{N3f1, ordered::BiMap};
 use rand_core::CryptoRng;
 use std::marker::PhantomData;
 
@@ -47,8 +44,13 @@ impl<P: PublicKey, F: PublicKey> FallbackProof<P, F> {
     }
 
     pub(crate) fn max_encode_size(participants: u32) -> usize {
-        Map::<P, F>::max_encode_size(participants as usize, F::SIZE)
-            + individual::Certificate::<F::Signature>::max_encode_size(participants)
+        let n = participants as usize;
+        let prefix = UInt::<u32>::MAX_ENCODE_SIZE;
+        let keys = prefix.saturating_add(n.saturating_mul(P::SIZE));
+        let values = prefix.saturating_add(n.saturating_mul(F::SIZE));
+        keys.saturating_add(values).saturating_add(
+            individual::Certificate::<F::Signature>::max_encode_size(participants),
+        )
     }
 
     pub(crate) fn verify_with<H: Hasher, D: Digest>(
@@ -259,7 +261,9 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Verifier
 
     fn max_certificate_size(participants: u32) -> usize {
         let wots = super::super::LightVerifier::<P, V, E>::max_certificate_size(participants);
-        2 + wots + FallbackProof::<P, F>::max_encode_size(participants)
+        2usize
+            .saturating_add(wots)
+            .saturating_add(FallbackProof::<P, F>::max_encode_size(participants))
     }
 
     fn certificate_codec_config(&self) -> usize {

@@ -1165,17 +1165,366 @@ fn construction_rejects_unsound_committees_incompatible_layouts_duplicates_and_b
             NS,
             EPOCH,
             full_horizon(),
-            good_map,
+            good_map.clone(),
             Keys {
                 notarize: Some(nt0),
                 quasi: Some(qt0),
                 counter: Some(ct0),
+                fallback: fb1.clone(),
+            },
+        )
+        .unwrap_err(),
+        Error::InvalidLocalKeys
+    );
+
+    // 7. Duplicate Some(notarize), Some(quasi), and Some(counter) roots fail on BOTH verifier and
+    // signer with DuplicateRegistration.
+    for dup_kind in ["notarize", "quasi", "counter"] {
+        let mut modified: Vec<_> = good_map
+            .keys()
+            .iter()
+            .cloned()
+            .zip(good_map.values().iter().cloned())
+            .collect();
+        match dup_kind {
+            "notarize" => modified[1].1.notarize = modified[0].1.notarize.clone(),
+            "quasi" => modified[1].1.quasi = modified[0].1.quasi.clone(),
+            "counter" => modified[1].1.counter = modified[0].1.counter.clone(),
+            _ => unreachable!(),
+        }
+        let dup_tier_map = Map::try_from_iter(modified).unwrap();
+        assert_eq!(
+            Scheme::<ed25519::PublicKey, TestWotsSuite, ed25519::PrivateKey>::verifier(
+                NS,
+                EPOCH,
+                full_horizon(),
+                dup_tier_map.clone(),
+            )
+            .unwrap_err(),
+            Error::DuplicateRegistration,
+            "verifier must reject duplicate {dup_kind} roots"
+        );
+        assert_eq!(
+            Scheme::<ed25519::PublicKey, TestWotsSuite, ed25519::PrivateKey>::signer(
+                NS,
+                EPOCH,
+                full_horizon(),
+                dup_tier_map,
+                Keys {
+                    notarize: None,
+                    quasi: None,
+                    counter: None,
+                    fallback: fb1.clone(),
+                },
+            )
+            .unwrap_err(),
+            Error::DuplicateRegistration,
+            "signer must reject duplicate {dup_kind} roots"
+        );
+    }
+
+    // 8. Prefix local trees below horizon/capacity fail with InvalidLocalKeys.
+    let short_n = WotsEpochTree::<WotsCBlake3W16, NotarizeLayout>::build_prefix(
+        [0x11; 32],
+        [0x21; 16],
+        4,
+        &Sequential,
+    );
+    let short_q = QuasiEpochTree::<QuasiBlake3Q16, QuasiLayout>::build_prefix(
+        [0x12; 32],
+        [0x22; 16],
+        8,
+        &Sequential,
+    );
+    let short_c = WotsEpochTree::<WotsCBlake3W16, CounterLayout>::build_prefix(
+        [0x13; 32],
+        [0x23; 16],
+        1,
+        &Sequential,
+    );
+    let mut prefix_entries: Vec<_> = good_map
+        .keys()
+        .iter()
+        .cloned()
+        .zip(good_map.values().iter().cloned())
+        .collect();
+    prefix_entries[1].1.notarize = Some(short_n.roots());
+    prefix_entries[1].1.quasi = Some(short_q.roots());
+    prefix_entries[1].1.counter = Some(short_c.roots());
+    let prefix_map = Map::try_from_iter(prefix_entries).unwrap();
+    assert_eq!(
+        Scheme::<ed25519::PublicKey, TestWotsSuite, ed25519::PrivateKey>::signer(
+            NS,
+            EPOCH,
+            full_horizon(),
+            prefix_map.clone(),
+            Keys {
+                notarize: Some(short_n),
+                quasi: None,
+                counter: None,
+                fallback: fb1.clone(),
+            },
+        )
+        .unwrap_err(),
+        Error::InvalidLocalKeys
+    );
+    assert_eq!(
+        Scheme::<ed25519::PublicKey, TestWotsSuite, ed25519::PrivateKey>::signer(
+            NS,
+            EPOCH,
+            full_horizon(),
+            prefix_map.clone(),
+            Keys {
+                notarize: None,
+                quasi: Some(short_q),
+                counter: None,
+                fallback: fb1.clone(),
+            },
+        )
+        .unwrap_err(),
+        Error::InvalidLocalKeys
+    );
+    assert_eq!(
+        Scheme::<ed25519::PublicKey, TestWotsSuite, ed25519::PrivateKey>::signer(
+            NS,
+            EPOCH,
+            full_horizon(),
+            prefix_map,
+            Keys {
+                notarize: None,
+                quasi: None,
+                counter: Some(short_c),
                 fallback: fb1,
             },
         )
         .unwrap_err(),
         Error::InvalidLocalKeys
     );
+}
+
+/// Checks view 0 rejection, empty-overflow and overlapping-signer Hybrid rejection, tampered
+/// light checkpoint rejection, pooled mixed batches, shrink transitions, optimistic_assemble
+/// error reporting, zero-root can_shrink_certificate, and saturating max_certificate_size bounds.
+#[test]
+fn negative_boundaries_pooled_batches_shrink_and_bounds() {
+    let mut rng = TestRng::new(91);
+    let h1 = ViewHorizon::new(NZU32!(4));
+    // 4 validators (quorum = 3): validators 0, 1 have Tier-1 + Counter, validator 2 has Counter
+    // only, validator 3 is fallback-only.
+    let Fixture {
+        schemes, verifier, ..
+    } = fixture_with_registrations::<TestWotsSuite, ed25519::PrivateKey, _>(
+        &mut rng,
+        NS,
+        EPOCH,
+        h1,
+        &[
+            (true, true, true),
+            (true, true, true),
+            (false, false, true),
+            (false, false, false),
+        ],
+    );
+    let prover = verifier.prover(&Sequential).unwrap();
+    let cp = prover.checkpoint();
+    let light =
+        LightVerifier::<ed25519::PublicKey, TestWotsSuite, ed25519::PublicKey>::new(NS, EPOCH, cp)
+            .unwrap();
+
+    // 1. View 0 rejected on sign, attest verification, and full/light certificate verification.
+    let p0 = proposal(0);
+    let s0 = Subject::Notarize { proposal: &p0 };
+    assert!(schemes[0].sign_after(s0, 0).is_none());
+    let p1 = proposal(1);
+    let s1 = Subject::Notarize { proposal: &p1 };
+    let v0 = schemes[0].sign_after(s1, 0).unwrap();
+    let v1 = schemes[1].sign_after(s1, 0).unwrap();
+    let v2 = schemes[2].sign_after(s1, 0).unwrap();
+    let v3 = schemes[3].sign_after(s1, 0).unwrap();
+    assert!(!verifier.verify_attestation(&mut rng, s0, &v0, &Sequential));
+
+    let hybrid_notarize = verifier
+        .assemble(non_empty![v0.clone(), v1.clone(), v2.clone()], &Sequential)
+        .unwrap();
+    assert!(matches!(hybrid_notarize, Certificate::HybridNotarize(_, _)));
+    assert!(!verifier.verify_certificate(&mut rng, s0, &hybrid_notarize, &Sequential));
+    let hybrid_notarize_light = prover.prove(hybrid_notarize.clone()).unwrap();
+    assert!(!light.verify_certificate(&mut rng, s0, &hybrid_notarize_light, &Sequential));
+    assert!(
+        hybrid_notarize_light.encode_size()
+            <= LightVerifier::<ed25519::PublicKey, TestWotsSuite, ed25519::PublicKey>::max_certificate_size(4)
+    );
+
+    // 2. HybridNotarize with empty overflow or cross-tier duplicate signer is rejected everywhere.
+    let Certificate::HybridNotarize(ref n_part, ref o_part) = hybrid_notarize else {
+        panic!("expected HybridNotarize");
+    };
+    let empty_overflow_hybrid = Certificate::HybridNotarize(
+        n_part.clone(),
+        crate::simplex::scheme::wots_c::fallback::Certificate {
+            wots: None,
+            fallback: None,
+        },
+    );
+    assert!(!verifier.verify_certificate(&mut rng, s1, &empty_overflow_hybrid, &Sequential));
+    assert!(prover.prove(empty_overflow_hybrid).is_none());
+
+    // Tampered checkpoint roster digest rejects FallbackProof light certificates.
+    let mut bad_cp = cp;
+    let mut raw = [0u8; 32];
+    raw.copy_from_slice(bad_cp.roster.as_ref());
+    raw[0] ^= 0xff;
+    bad_cp.roster = commonware_cryptography::blake3::Digest::from(raw);
+    let bad_light = LightVerifier::<ed25519::PublicKey, TestWotsSuite, ed25519::PublicKey>::new(
+        NS, EPOCH, bad_cp,
+    )
+    .unwrap();
+    let fb_hybrid = verifier
+        .assemble(non_empty![v0.clone(), v1.clone(), v3.clone()], &Sequential)
+        .unwrap();
+    let fb_hybrid_light = prover.prove(fb_hybrid.clone()).unwrap();
+    assert!(light.verify_certificate(&mut rng, s1, &fb_hybrid_light, &Sequential));
+    assert!(!bad_light.verify_certificate(&mut rng, s1, &fb_hybrid_light, &Sequential));
+
+    // 3. Pooled verify_certificates isolates valid and invalid certificates on full and light.
+    let p2 = proposal(2);
+    let s2 = Subject::Notarize { proposal: &p2 };
+    let t1 = timeout(1);
+    let q_votes: Vec<_> = schemes[..3]
+        .iter()
+        .map(|s| s.sign_after(t1, 0).unwrap())
+        .collect();
+    let hybrid_quasi = verifier
+        .assemble(non_empty![@q_votes], &Sequential)
+        .unwrap();
+    assert!(matches!(hybrid_quasi, Certificate::HybridQuasi(_, _)));
+    let hybrid_quasi_light = prover.prove(hybrid_quasi.clone()).unwrap();
+
+    // Wrong-slot HybridNotarize: valid at view 1, verified against view 2 -> false.
+    let full_results = verifier.verify_certificates(
+        &mut rng,
+        &[
+            (s1, &hybrid_notarize),
+            (s2, &hybrid_notarize),
+            (t1, &hybrid_quasi),
+            (s1, &fb_hybrid),
+        ],
+        &Sequential,
+    );
+    assert_eq!(full_results, vec![true, false, true, true]);
+    let light_results = light.verify_certificates(
+        &mut rng,
+        &[
+            (s1, &hybrid_notarize_light),
+            (s2, &hybrid_notarize_light),
+            (t1, &hybrid_quasi_light),
+            (s1, &fb_hybrid_light),
+        ],
+        &Sequential,
+    );
+    assert_eq!(light_results, vec![true, false, true, true]);
+
+    // 4. optimistic_assemble Err preserves results across all pending votes including fallback.
+    let bad_v0 = Attestation {
+        signer: v0.signer,
+        signature: schemes[0].sign_after(s2, 0).unwrap().signature,
+    };
+    let opt_err = verifier
+        .optimistic_assemble(
+            &mut rng,
+            s1,
+            vec![bad_v0, v3.clone()],
+            [&v1, &v2],
+            &Sequential,
+        )
+        .unwrap_err();
+    assert_eq!(opt_err.invalid, vec![v0.signer]);
+    assert_eq!(opt_err.verified.len(), 1);
+    assert_eq!(opt_err.verified[0].signer, v3.signer);
+
+    // 5. Shrink transitions: Hybrid(Tier-1 + Fallback) -> Hybrid(Tier-1 + Counter), and pure
+    // Counter Overflow past H1 is a no-op. Zero-root committee can_shrink_certificate is false
+    // for exact-quorum pure fallback.
+    let (shrunk_fb, invalid) =
+        verifier.shrink_certificate(&mut rng, s1, fb_hybrid, vec![v2], empty(), &Sequential);
+    assert!(invalid.is_empty());
+    let Certificate::HybridNotarize(_, ref shrunk_o) = shrunk_fb else {
+        panic!("expected HybridNotarize");
+    };
+    assert!(shrunk_o.wots.is_some());
+    assert!(shrunk_o.fallback.is_none());
+    assert!(verifier.verify_certificate(&mut rng, s1, &shrunk_fb, &Sequential));
+
+    // Past H1 (view 5 > 4): exact-quorum pure Counter Overflow does not shrink.
+    let s5 = timeout(5);
+    let c5_votes: Vec<_> = schemes[..3]
+        .iter()
+        .map(|s| s.sign_after(s5, 0).unwrap())
+        .collect();
+    let counter_cert = verifier
+        .assemble(non_empty![@c5_votes], &Sequential)
+        .unwrap();
+    let (after_noop, inv_noop) = verifier.shrink_certificate(
+        &mut rng,
+        s5,
+        counter_cert.clone(),
+        empty(),
+        empty(),
+        &Sequential,
+    );
+    assert!(inv_noop.is_empty());
+    assert_eq!(after_noop, counter_cert);
+
+    // Zero one-time roots: exact-quorum pure fallback cannot shrink.
+    let zero_fx = fixture_with_registrations::<TestWotsSuite, ed25519::PrivateKey, _>(
+        &mut rng,
+        NS,
+        EPOCH,
+        h1,
+        &[(false, false, false); 4],
+    );
+    let z_votes: Vec<_> = zero_fx.schemes[..3]
+        .iter()
+        .map(|s| s.sign_after(s1, 0).unwrap())
+        .collect();
+    let z_cert = zero_fx
+        .verifier
+        .assemble(non_empty![@z_votes], &Sequential)
+        .unwrap();
+    assert!(!zero_fx.verifier.can_shrink_certificate(&z_cert));
+
+    // 6. Static max_certificate_size and Notarization::max_encode_size saturate without overflow.
+    assert!(SlhScheme::max_certificate_size(u32::MAX) > 0);
+    assert!(
+        LightVerifier::<
+            ed25519::PublicKey,
+            SlhSuite,
+            commonware_cryptography_slh_dsa::PublicKey<SlhDsaSha2_128s>,
+        >::max_certificate_size(u32::MAX)
+            > 0
+    );
+    assert!(Notarization::<SlhScheme, Hash>::max_encode_size(u32::MAX) > 0);
+    assert!(
+        crate::simplex::scheme::wots_c::fallback::Scheme::<
+            ed25519::PublicKey,
+            WotsCBlake3W16,
+            TreeLayout<2, 3>,
+            SlhPrivateKey<SlhDsaSha2_128s>,
+        >::max_certificate_size(u32::MAX)
+            > 0
+    );
+    assert!(
+        crate::simplex::scheme::wots_c::fallback::LightVerifier::<
+            ed25519::PublicKey,
+            WotsCBlake3W16,
+            TreeLayout<2, 3>,
+            commonware_cryptography_slh_dsa::PublicKey<SlhDsaSha2_128s>,
+        >::max_certificate_size(u32::MAX)
+            > 0
+    );
+
+    // Silence unused o_part binding check while keeping HybridNotarize extraction clear.
+    assert!(o_part.wots.is_some());
 }
 
 /// Checks that non-attributable QUASI schemes suppress per-vote activity and fault proofs in

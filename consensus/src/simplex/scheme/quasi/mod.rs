@@ -38,30 +38,34 @@
 //!   Counter roots at epoch start, or restart with `None` for a lost tree mid-epoch. Unregistered
 //!   positions hash to empty leaves in the epoch super-trees, keeping the 136-byte [Checkpoint]
 //!   fixed-size.
-//! - **Zero-delay smallest-quorum assembly and shrinking**: Assembly builds an exact `2f + 1`
-//!   quorum immediately without waiting, preferring Tier-1, then Counter WOTS+C, then stateless
-//!   fallback. Inbound or local certificates carrying fallback or overflow votes shrink using
-//!   matching local votes without waiting:
+//! - **Zero-delay tier-priority assembly and shrinking**: Let `q = N3f1::quorum(n) = n - f`
+//!   (where `f = (n - 1) / 3`). Assembly builds an exact `q`-signer quorum immediately without
+//!   waiting, ordering tiers by preference: Tier-1, then Counter WOTS+C, then stateless fallback.
+//!   Inbound or local certificates carrying lower-priority or surplus votes shrink using matching
+//!   local votes without waiting (dropping fallback signatures and light-client rosters whenever
+//!   preferred votes replace them):
 //!
 //! ```text
-//!   priority order (smallest -> largest, exact 2f + 1):
+//!   tier priority order (preferred -> fallback, exact q = n - f):
 //!     Tier-1 (Notarize / Det-QUASI)  >  Counter WOTS+C  >  stateless fallback (K)
 //!
 //!   Overflow (Counter + K) or Hybrid (Tier-1 + Overflow)
 //!     |
 //!     +-- merge verified local Tier-1 / Counter votes (free)
-//!     +-- verify pending Tier-1 if Tier-1 < 2f+1, then pending Counter if Tier-1+Counter < 2f+1
+//!     +-- verify pending Tier-1 if Tier-1 < q, then pending Counter if Tier-1 + Counter < q
 //!     |   (never verify pending fallback votes, return bad pending signers to block)
 //!     |
 //!     v
-//!   Tier-1 >= 2f+1?              -> pure Notarize / Quasi (0 Counter proof, 0 FallbackProof roster)
-//!   Tier-1 + Counter >= 2f+1?    -> Hybrid / Overflow without FallbackProof roster
-//!   else                         -> all valid Tier-1 + Counter + minimum K to reach 2f+1
+//!   Tier-1 >= q?              -> pure Notarize / Quasi (0 Counter proof, 0 FallbackProof roster)
+//!   Tier-1 + Counter >= q?    -> Hybrid / Overflow without FallbackProof roster
+//!   else                      -> all valid Tier-1 + Counter + minimum K to reach q
 //! ```
-//! - **Tier-1 slot exclusion**: Once a validator holding a Tier-1 tree spends a slot (or either
-//!   half of a `Finalize`/`Nullify` pair), it returns `None` rather than falling back to Counter or
-//!   `K` on that slot. Once any Counter vote is emitted, its highest slot pins that journal section
-//!   for recovery until epoch end.
+//! - **Tier-1 slot exclusion & Counter retirement**: Once a validator holding a Tier-1 tree spends
+//!   a slot (or either half of a `Finalize`/`Nullify` pair), it returns `None` rather than falling
+//!   back to Counter or `K` on that slot. While a local Counter tree is held, its highest spent
+//!   slot pins that journal section for recovery until epoch end. Restarting with
+//!   `keys.counter = None` drops that pin and permanently retires the Counter tree for the epoch
+//!   unless the highest spent slot is recovered independently.
 //!
 //! Never share epoch tree seeds or roots across tiers or epochs.
 //!
@@ -163,6 +167,9 @@ pub enum Error {
     #[error("committee of size {participants} is not sound for Tier-1 QUASI over {slots} slots")]
     UnsupportedQuasiCommittee { participants: u32, slots: usize },
     /// Two validators registered identical epoch roots or fallback public keys.
+    ///
+    /// Applications must resolve colliding registrations deterministically before constructing a
+    /// committee (for example, by setting the later registrant's colliding tier to `None`).
     #[error("duplicate epoch roots or fallback key across validators")]
     DuplicateRegistration,
     /// Local signing keys do not match one registered participant or lack required slot capacity.
@@ -1017,6 +1024,10 @@ pub struct Keys<S: Suite, K: Signer> {
     /// Optional Tier-1 Deterministic QUASI epoch tree (covering at least `2 * horizon` slots).
     pub quasi: Option<quasi_consensus::EpochTree<S::Quasi, S::QuasiLayout>>,
     /// Optional Tier-2 Counter WOTS+C epoch tree (full tree covering `CounterLayout::SLOTS`).
+    ///
+    /// Once a validator restarts with `counter: None` in an epoch, its journal stops pinning spent
+    /// counter slots. Do not re-supply the same tree later in that epoch unless the highest spent
+    /// slot is recovered independently.
     pub counter: Option<wots_consensus::EpochTree<S::Counter, S::CounterLayout>>,
     /// Mandatory Tier-3 stateless fallback signer.
     pub fallback: K,

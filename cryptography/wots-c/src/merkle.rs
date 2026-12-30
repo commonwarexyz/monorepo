@@ -9,7 +9,7 @@ use crate::{
 use alloc::{vec, vec::Vec};
 use bytes::BufMut;
 use commonware_codec::{
-    Buf, EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read, ReadExt, Write,
+    Buf, Error as CodecError, FixedSize, MaxEncodeSize, RangeCfg, Read, ReadExt, Write,
     varint::{MAX_U64_VARINT_SIZE, UInt},
 };
 use commonware_cryptography::{Digest, Hasher, PublicKey as IdentityPublicKey, Secret};
@@ -37,7 +37,7 @@ pub const fn slots_per_root<E: EpochConfig>() -> usize {
 }
 
 /// Scheme-specific key derivation, signing, and recovery hooks for [EpochTreeCore] and
-/// [SignerStateCore].
+/// `SignerStateCore`.
 pub trait EpochKeyEngine: Sized + Send + Sync + 'static {
     /// Fixed-width one-time public key and subtree node representation.
     type Key: Clone
@@ -952,12 +952,11 @@ pub(crate) const fn tree_depth(leaves: u32) -> usize {
     }
 }
 
-/// Saturating encoded-size bound for a length-prefixed sequence of `count` fixed-width items.
+/// Saturating encoded-size bound for a length-prefixed sequence of `count` fixed-width items,
+/// reserving the maximum `UInt<u32>` length-prefix width.
 #[inline]
 pub(crate) fn max_items_size_saturating(count: usize, item_size: usize) -> usize {
-    UInt(count as u64)
-        .encode_size()
-        .saturating_add(count.saturating_mul(item_size))
+    UInt::<u32>::MAX_ENCODE_SIZE.saturating_add(count.saturating_mul(item_size))
 }
 
 /// Upper bound on deduplicated multiproof siblings for `queried` distinct leaves in a complete

@@ -2481,7 +2481,7 @@ mod tests {
         let mut batcher_verifier = Verifier::<_, Sha256>::new(round, verifier.clone(), quorum);
 
         // Buffer a verified quorum containing 3 fallback votes and 1 WOTS+C vote,
-        // plus 1 valid pending WOTS+C vote (validator 1) and 1 invalid pending WOTS+C vote.
+        // plus 1 valid pending WOTS+C vote (validator 1).
         let proposal = Proposal::new(round, View::zero(), Sha256::from([1u8; 32]));
         let leader_vote = Notarize::sign(&schemes[0], proposal.clone()).unwrap();
         batcher_verifier.set_leader(leader_vote.signer(), Some(&leader_vote));

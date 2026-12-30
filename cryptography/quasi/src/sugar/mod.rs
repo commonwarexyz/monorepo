@@ -6,8 +6,9 @@
 //! `Notarize` whenever two `N3f1` quorums share at least `g = n - 3f >= 2` honest voters
 //! (`n = 3f + 2` or `n = 3f + 3`, including `n = 63` and `n = 96`).
 //!
-//! Profiles suffixed with `Compact` target a `2^-40` multi-view split margin. Unsuffixed profiles
-//! target a flat `2^-64` margin.
+//! Profiles suffixed with `Compact` target a `2^-40` multi-view split margin at `Q = 2^64`
+//! quantum queries (and equivalent classical budgets), while unsuffixed profiles target a flat
+//! `2^-64` margin. All profiles keep classical single-stage and 2-stage break costs `>= 2^128`.
 //!
 //! ```text
 //!   profile                    g_min  split    K      L     W   Vsteps   b   sig bytes

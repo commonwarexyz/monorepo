@@ -75,6 +75,7 @@ pub struct Scheme<P: PublicKey, S: Suite, K: Signer> {
     horizon: ViewHorizon,
     committee_size: NonZeroU32,
     has_tier1_roots: bool,
+    has_counter_roots: bool,
     pub(super) notarize:
         <NotarizeEngineOf<S> as super::private::NotarizeEngine<S::Notarize>>::Verifier<P>,
     pub(super) quasi: quorum::QuorumVerifier<P, S::Quasi, S::QuasiLayout>,
@@ -91,6 +92,7 @@ impl<P: PublicKey, S: Suite, K: Signer> Clone for Scheme<P, S, K> {
             horizon: self.horizon,
             committee_size: self.committee_size,
             has_tier1_roots: self.has_tier1_roots,
+            has_counter_roots: self.has_counter_roots,
             notarize: self.notarize.clone(),
             quasi: self.quasi.clone(),
             counter: self.counter.clone(),
@@ -114,6 +116,11 @@ impl<P: PublicKey, S: Suite, K: Signer> fmt::Debug for Scheme<P, S, K> {
 
 impl<P: PublicKey, S: Suite, K: Signer> Scheme<P, S, K> {
     /// Builds a signing scheme for one registered participant.
+    ///
+    /// Any omitted one-time tree in `keys` degrades to the next tier (`Tier-1 -> Counter ->
+    /// Fallback`). Once a validator runs with `keys.counter = None` in an epoch, its journal stops
+    /// pinning spent counter slots. Do not re-supply that counter tree in the same epoch unless
+    /// its highest spent slot is recovered independently.
     pub fn signer(
         base: &[u8],
         epoch: Epoch,
@@ -158,21 +165,27 @@ impl<P: PublicKey, S: Suite, K: Signer> Scheme<P, S, K> {
 
         // Unzip the single identity-ordered map into per-tier registration maps so every tier
         // shares the exact same committee indices and rejects duplicate registered roots or keys.
+        let mut seen_counter = BTreeSet::new();
+        let mut has_tier1_roots = false;
+        let mut has_counter_roots = false;
+        for reg in participants.values() {
+            if reg.notarize.is_some() || reg.quasi.is_some() {
+                has_tier1_roots = true;
+            }
+            if let Some(roots) = &reg.counter {
+                has_counter_roots = true;
+                if !seen_counter.insert(roots) {
+                    return Err(Error::DuplicateRegistration);
+                }
+            }
+        }
+        drop(seen_counter);
+
         let mut notarize_pairs = Vec::with_capacity(participants.len());
         let mut quasi_pairs = Vec::with_capacity(participants.len());
         let mut counter_pairs = Vec::with_capacity(participants.len());
         let mut fallback_pairs = Vec::with_capacity(participants.len());
-        let mut seen_counter = BTreeSet::new();
-        let mut has_tier1_roots = false;
         for (id, reg) in participants.into_iter() {
-            if reg.notarize.is_some() || reg.quasi.is_some() {
-                has_tier1_roots = true;
-            }
-            if let Some(roots) = &reg.counter
-                && !seen_counter.insert(roots.clone())
-            {
-                return Err(Error::DuplicateRegistration);
-            }
             notarize_pairs.push((id.clone(), reg.notarize));
             quasi_pairs.push((id.clone(), reg.quasi));
             counter_pairs.push((id.clone(), reg.counter));
@@ -267,6 +280,7 @@ impl<P: PublicKey, S: Suite, K: Signer> Scheme<P, S, K> {
             horizon,
             committee_size,
             has_tier1_roots,
+            has_counter_roots,
             notarize,
             quasi,
             counter: counter_scheme,
@@ -361,11 +375,6 @@ impl<P: PublicKey, S: Suite, K: Signer> Scheme<P, S, K> {
             Tier1Votes::Notarize(mut votes) => {
                 votes.sort_by_key(|(signer, _)| *signer);
                 votes.truncate(t1_take);
-                if votes.is_empty() {
-                    return Ok(Certificate::Overflow(overflow.expect(
-                        "non-empty quorum without tier-1 votes requires overflow",
-                    )));
-                }
                 let cert =
                     NotarizeEngineOf::<S>::assemble_partial(&self.notarize, votes, strategy)?;
                 match overflow {
@@ -376,11 +385,6 @@ impl<P: PublicKey, S: Suite, K: Signer> Scheme<P, S, K> {
             Tier1Votes::Quasi(mut votes) => {
                 votes.sort_by_key(|(signer, _)| *signer);
                 votes.truncate(t1_take);
-                if votes.is_empty() {
-                    return Ok(Certificate::Overflow(overflow.expect(
-                        "non-empty quorum without tier-1 votes requires overflow",
-                    )));
-                }
                 let atts = NonEmpty::try_new(votes.into_iter().map(|(signer, vote)| Attestation {
                     signer,
                     signature: vote.into(),
@@ -1092,9 +1096,11 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
             Certificate::Notarize(c) => NotarizeEngineOf::<S>::cert_len(c) > quorum,
             Certificate::Quasi(c) => c.signatures.len() > quorum,
             Certificate::Overflow(o) => {
-                o.fallback.is_some()
-                    || o.wots.as_ref().is_some_and(|w| w.signatures.len() > quorum)
-                    || self.has_tier1_roots
+                let total = o.wots.as_ref().map_or(0, |w| w.signatures.len())
+                    + o.fallback.as_ref().map_or(0, |f| f.signatures().len());
+                total > quorum
+                    || (o.fallback.is_some() && (self.has_tier1_roots || self.has_counter_roots))
+                    || (o.wots.is_some() && self.has_tier1_roots)
             }
             Certificate::HybridNotarize(_, _) | Certificate::HybridQuasi(_, _) => true,
         }
@@ -1272,7 +1278,8 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
                         }
                     }
                     (_, Some(Proof::Counter(sig))) => {
-                        if !notarize_map.contains_key(&att.signer)
+                        if need_counter_initially
+                            && !notarize_map.contains_key(&att.signer)
                             && !quasi_map.contains_key(&att.signer)
                             && !counter_map.contains_key(&att.signer)
                         {

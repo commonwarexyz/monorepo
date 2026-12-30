@@ -366,7 +366,10 @@ impl<S: Verifier, D: Digest> Certificate<S, D> {
         let notarization = Notarization::<S, D>::max_encode_size(participants);
         let nullification = Nullification::<S>::max_encode_size(participants);
         let finalization = Finalization::<S, D>::max_encode_size(participants);
-        notarization.max(nullification).max(finalization) + u8::SIZE
+        notarization
+            .max(nullification)
+            .max(finalization)
+            .saturating_add(u8::SIZE)
     }
 
     /// Returns this certificate's type.
@@ -969,7 +972,7 @@ impl<S: Verifier, D: Digest> Notarization<S, D> {
     /// Returns an upper bound on the encoded size of a notarization for a committee of at most
     /// `participants`.
     pub fn max_encode_size(participants: u32) -> usize {
-        S::max_certificate_size(participants) + Proposal::<D>::MAX_ENCODE_SIZE
+        S::max_certificate_size(participants).saturating_add(Proposal::<D>::MAX_ENCODE_SIZE)
     }
 
     /// Builds a notarization certificate from non-empty owned notarize votes for the same
@@ -1244,7 +1247,7 @@ impl<S: Verifier> Nullification<S> {
     /// Returns an upper bound on the encoded size of a nullification for a committee of at most
     /// `participants`.
     pub fn max_encode_size(participants: u32) -> usize {
-        S::max_certificate_size(participants) + Round::MAX_ENCODE_SIZE
+        S::max_certificate_size(participants).saturating_add(Round::MAX_ENCODE_SIZE)
     }
 
     /// Builds a nullification certificate from non-empty owned nullify votes from the same round,
@@ -1527,7 +1530,7 @@ impl<S: Verifier, D: Digest> Finalization<S, D> {
     /// Returns an upper bound on the encoded size of a finalization for a committee of at most
     /// `participants`.
     pub fn max_encode_size(participants: u32) -> usize {
-        S::max_certificate_size(participants) + Proposal::<D>::MAX_ENCODE_SIZE
+        S::max_certificate_size(participants).saturating_add(Proposal::<D>::MAX_ENCODE_SIZE)
     }
 
     /// Builds a finalization certificate from non-empty owned finalize votes for the same proposal,

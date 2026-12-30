@@ -66,8 +66,11 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
     /// Builds a signer for a registered participant.
     ///
     /// Pass `tree: Some(tree)` when this validator registered matching WOTS+C roots and still
-    /// holds its signing tree. Pass `tree: None` to sign directly with `key` (for example,
-    /// when WOTS+C roots were not registered in time or local WOTS+C state was lost).
+    /// holds its full signing tree. Pass `tree: None` to sign directly with `key` (for example,
+    /// when WOTS+C roots were not registered in time or local WOTS+C state was lost). Under
+    /// [Policy::Counter], running with `tree: None` releases journal pinning for spent WOTS+C
+    /// slots, so that tree must not be reopened later in the same epoch unless its highest spent
+    /// slot is recovered independently.
     pub fn signer(
         base: &[u8],
         epoch: Epoch,
@@ -128,6 +131,9 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
 
         // The policy gives at most one signer ownership of the local WOTS+C tree.
         let (wots, assigned, fallback) = if let Some((tree, key)) = local {
+            if tree.as_ref().is_some_and(|t| t.max_slots() != E::SLOTS) {
+                return None;
+            }
             let fallback = Fallback::signer(&fallback_ns, roster, key)?;
             let index = fallback.me()?.signer()?;
             match (policy, tree) {
@@ -140,9 +146,6 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
                     (wots, Some(Arc::new(Mutex::new(signer))), fallback)
                 }
                 (Policy::Counter, Some(tree)) => {
-                    if tree.max_slots() != E::SLOTS {
-                        return None;
-                    }
                     let wots = Wots::signer_optional(&wots_ns, wots_roots, tree)?;
                     if wots.me()?.signer()? != index {
                         return None;
@@ -308,8 +311,9 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Verifier for Scheme<P,
     }
 
     fn max_certificate_size(participants: u32) -> usize {
-        2 + Wots::<P, V, E>::max_certificate_size(participants)
-            + Fallback::<P, K>::max_certificate_size(participants)
+        2usize
+            .saturating_add(Wots::<P, V, E>::max_certificate_size(participants))
+            .saturating_add(Fallback::<P, K>::max_certificate_size(participants))
     }
 
     fn certificate_codec_config(&self) -> usize {
