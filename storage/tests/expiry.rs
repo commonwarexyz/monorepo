@@ -944,11 +944,38 @@ fn checkpoints_cross_diff_sections_and_reject_a_fork() {
         .await
         .unwrap();
         let mut tips = vec![eager.header()];
+        let mut saw_retained_witness = false;
         for txs in random_blocks(530) {
+            let delayed = store.db();
             let witnesses = eager.build(&txs, &archive).unwrap();
+            let mut other_witnesses = delayed.build(&txs, &archive).unwrap();
+            assert_eq!(witnesses, other_witnesses);
             let batch = eager.prepare(&txs, &witnesses).unwrap();
-            let other = store.db().prepare(&txs, &witnesses).unwrap();
+            let other = delayed.prepare(&txs, &other_witnesses).unwrap();
             assert_eq!(batch.header(), other.header());
+            assert_eq!(batch.receipts(), other.receipts());
+            assert_eq!(batch.operations(), other.operations());
+            assert_eq!(batch.clears(), other.clears());
+
+            // Even a replica that still holds a cold record must require its proof.
+            for i in 0..witnesses.len() {
+                let omitted = other_witnesses.remove(i);
+                saw_retained_witness |=
+                    (delayed.log_start()..eager.log_start()).contains(&omitted.location);
+                for db in [&eager, delayed] {
+                    assert!(
+                        matches!(
+                            db.prepare(&txs, &other_witnesses),
+                            Err(Error::Missing(_) | Error::Predecessor(_))
+                        ),
+                        "block {}, omitted location {}, log start {}",
+                        batch.header().height,
+                        omitted.location,
+                        db.log_start()
+                    );
+                }
+                other_witnesses.insert(i, omitted);
+            }
             archive.apply(&batch).unwrap();
             eager.apply(batch).unwrap();
             store = store.commit(other).await.unwrap();
@@ -974,6 +1001,7 @@ fn checkpoints_cross_diff_sections_and_reject_a_fork() {
                 assert_eq!(store.db().live_keys(), eager.live_keys());
             }
         }
+        assert!(saw_retained_witness);
         let mut fork = tips[525];
         fork.root = k(0);
         assert!(matches!(

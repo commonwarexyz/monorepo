@@ -512,13 +512,13 @@ impl<const N: usize> Db<N> {
 
     pub(super) fn prune_to(&mut self, prune: u64) {
         let start = self.log_start();
-        debug_assert!(start <= prune && prune <= self.header.prune_bound::<N>());
+        assert!(start <= prune && prune <= self.header.prune_bound::<N>());
         let remove = prune - start;
         for loc in start..prune {
             if self.summary.bits.get_bit(loc) {
                 let key = self.record(loc).expect("active retained update").key;
                 let removed = self.index.remove(&key);
-                debug_assert_eq!(removed, Some(loc));
+                assert_eq!(removed, Some(loc));
             }
         }
         self.summary.prune((remove / Summary::<N>::WIDTH) as usize);
