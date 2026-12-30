@@ -454,8 +454,6 @@ where
             let mut selection = candidates.select(&mut self.participants.weights);
             while let Some(index) = selection.next(&mut self.context, retries) {
                 let peer = self.participants.peers[index].0.clone();
-
-                // Only an accepted send spends quota
                 let id = self.request_id.unwrap_or_else(|| self.context.next_u64());
                 self.request_id = Some(id.wrapping_add(1));
                 let message = wire::Message {
@@ -3272,9 +3270,9 @@ mod tests {
         });
     }
 
-    // Mock sender that accepts every request and submits it to one fixed peer
+    // Accepts every request and returns the same list of recipients
     #[derive(Clone, Debug)]
-    struct RedirectMockSender(PublicKey);
+    struct RedirectMockSender(Vec<PublicKey>);
 
     impl Sender for RedirectMockSender {
         type Name = PublicKey;
@@ -3285,33 +3283,36 @@ mod tests {
             _message: impl Into<IoBufs> + Send,
             _priority: bool,
         ) -> Result<Vec<Self::Name>, SendError> {
-            Ok(vec![self.0.clone()])
+            Ok(self.0.clone())
         }
     }
 
     /// The resolver treats an accepted send as a failure if it omits the selected peer.
     #[test]
     fn test_accepted_submission_without_selected_peer_fails() {
-        Runner::default().start(|context| async move {
-            let mut fetcher = create_test_fetcher(context.child("fetcher"));
-            let peer = PrivateKey::from_seed(1).public_key();
-            let other = PrivateKey::from_seed(2).public_key();
-            fetcher.reconcile(slice::from_ref(&peer));
+        // The sender accepts the request and returns another peer or no peers
+        let other = PrivateKey::from_seed(2).public_key();
+        for recipients in [vec![other], Vec::new()] {
+            Runner::default().start(|context| async move {
+                let mut fetcher = create_test_fetcher(context.child("fetcher"));
+                let peer = PrivateKey::from_seed(1).public_key();
+                fetcher.reconcile(slice::from_ref(&peer));
 
-            // Give the peer a score that a failure penalty would lower.
-            fetcher.record_response(&peer, Duration::from_millis(1), 1_024);
-            let before = peer_weight(&fetcher, &peer);
-            let mut sender = WrappedSender::new(RedirectMockSender(other));
+                // Give the peer a score that a failure penalty would lower.
+                fetcher.record_response(&peer, Duration::from_millis(1), 1_024);
+                let before = peer_weight(&fetcher, &peer);
+                let mut sender = WrappedSender::new(RedirectMockSender(recipients));
 
-            fetcher.add_ready(MockKey(1));
-            fetcher.fetch(&mut sender);
-            assert_eq!(fetcher.len_active(), 0);
-            assert_eq!(fetcher.len_pending(), 1);
-            assert_eq!(
-                fetcher.get_pending_deadline(),
-                Some(context.current() + fetcher.retry_delay)
-            );
-            assert_eq!(peer_weight(&fetcher, &peer), before);
-        });
+                fetcher.add_ready(MockKey(1));
+                fetcher.fetch(&mut sender);
+                assert_eq!(fetcher.len_active(), 0);
+                assert_eq!(fetcher.len_pending(), 1);
+                assert_eq!(
+                    fetcher.get_pending_deadline(),
+                    Some(context.current() + fetcher.retry_delay)
+                );
+                assert_eq!(peer_weight(&fetcher, &peer), before);
+            });
+        }
     }
 }

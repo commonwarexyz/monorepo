@@ -100,7 +100,8 @@ impl<N: Array, E: Clock> State<N, E> {
                 filter_rate_limited(unique(peers).iter(), &mut self.rate_limit)
             }
             recipients @ (Recipients::All | Recipients::AllBut(_)) => {
-                // Prune refilled entries on list changes even below the size threshold
+                // After the list shrinks, sends can reuse existing keys indefinitely. The map
+                // may never reach prune_at, leaving refilled entries for peers that left.
                 let (version, peers) = self.peers.get();
                 if version != self.peers_version {
                     self.peers_version = version;
@@ -189,9 +190,10 @@ where
         Self { sender, state }
     }
 
-    /// Checks quota for the requested peers. If `selected` filters out all remaining peers,
-    /// returns [`SendError::Rejected`]. Otherwise, the wrapped sender gets only the peers
-    /// that remain. An accepted send charges and returns every requested peer with quota.
+    /// Checks quota before filtering and returns [`SendError::Limited`] when the request has at
+    /// least one peer and all are over quota. Returns [`SendError::Rejected`] if `selected` is
+    /// `Some` and leaves no peers. Otherwise, the wrapped sender gets only the remaining peers.
+    /// An accepted send charges and returns every requested peer with quota.
     pub(crate) fn submit(
         &mut self,
         recipients: Recipients<S::Name>,
