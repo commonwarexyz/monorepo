@@ -5,7 +5,7 @@
 //! extra state runs in integer registers alongside the two vector lanes.
 
 #[cfg(not(feature = "std"))]
-use alloc::vec;
+use alloc::{vec, vec::Vec};
 use commonware_cryptography::hash::{LaneKernel, find_counter, run_chains, run_lockstep};
 use commonware_cryptography_blake3::{KeyedBlocks, KeyedCounterBlocks};
 use commonware_cryptography_keccak as keccak;
@@ -13,7 +13,7 @@ use commonware_cryptography_sha2::sha256;
 use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch};
 #[cfg(feature = "std")]
 use std::vec;
-use zeroize::Zeroize;
+use zeroize::Zeroize as _;
 
 /// Largest node in bytes across the supported profiles.
 pub(crate) const MAX_N: usize = 32;
@@ -48,10 +48,14 @@ pub struct ChainJob {
     pub(crate) steps: u32,
 }
 
-impl Zeroize for ChainJob {
-    fn zeroize(&mut self) {
-        *self = Self::default();
-        zeroize::optimization_barrier(self);
+/// Jobs whose nodes are secret, cleared at once on drop. The vector must not grow past its first
+/// allocation.
+pub struct ChainJobs(pub Vec<ChainJob>);
+
+impl Drop for ChainJobs {
+    fn drop(&mut self) {
+        self.0.fill(ChainJob::default());
+        zeroize::optimization_barrier(self.0.as_slice());
     }
 }
 

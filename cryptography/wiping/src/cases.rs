@@ -6,7 +6,8 @@
 //! Each case also needs the call without its scrub, to show that it leaves something without one. A
 //! hasher supplies the size of its scrub, so [Bare] can replace it. A call with a constant size
 //! cannot do that. Its crate keeps the work in an unscrubbed function and exports that function
-//! under a test feature such as `fuzz`. The shipped call then has no branch that turns the scrub off.
+//! under a test feature such as `fuzz`. The shipped call then has no branch that turns the scrub
+//! off.
 //!
 //! A case wipes an output in the place where the call returned it. Passing the output to a function
 //! such as [drop] would move it and leave a copy in the frame of the case.
@@ -282,6 +283,9 @@ pub struct Case {
     pub bare: Setup,
     /// Values that are public although they depend on the secret, which the checks do not count.
     pub public: Arc<Public>,
+    /// Why the call may leave nothing even without its scrub. The check of the scrub is then
+    /// vacuous.
+    pub leaves_nothing: Option<&'static str>,
 }
 
 type Call = (String, Scrub, Setup);
@@ -426,6 +430,7 @@ pub fn hashers() -> Vec<Case> {
                     scrubbed,
                     bare,
                     public: public.clone(),
+                    leaves_nothing: None,
                 }
             })
     })

@@ -475,8 +475,9 @@ impl<V: Variant, E: EpochConfig> FlatSubtree<V, E> {
     }
 }
 
-/// Computes only the `PublicKey<V>` root of subtree `root_idx` using bounded working memory.
-fn compute_subtree_root<V: Variant, E: EpochConfig>(
+/// Computes only the `PublicKey<V>` root of subtree `root_idx` using bounded working memory, for a
+/// caller that clears the stack.
+fn compute_subtree_root_unscrubbed<V: Variant, E: EpochConfig>(
     seed: &[u8; SEED_LEN],
     label: Label,
     root_idx: usize,
@@ -713,7 +714,7 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
     /// Builds all subtrees with `strategy` scheduling the roots after the first.
     ///
     /// This wipes its copy of the seed and clears the stack that it used on every thread. The
-    /// caller owns the original seed.
+    /// caller owns the original seed. `strategy` receives only public roots.
     #[inline(never)]
     pub fn build_parallel(seed: [u8; SEED_LEN], label: Label, strategy: &impl Strategy) -> Self {
         // The caller cannot reach the argument, which is a copy. Inlining could add another.
@@ -726,7 +727,7 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
     /// `active_roots * (E::SLOTS / E::NUM_ROOTS)` slots can sign.
     ///
     /// This wipes its copy of the seed and clears the stack that it used on every thread. The
-    /// caller owns the original seed.
+    /// caller owns the original seed. `strategy` receives only public roots.
     ///
     /// # Panics
     ///
@@ -756,7 +757,8 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
         );
 
         // Keep the first subtree ready for signing when caching is enabled.
-        let (seed, initial_subtree) = scrubbed(V::Suite::DERIVE, |_| Self::open(seed, label));
+        let (seed, initial_subtree) =
+            scrubbed(V::Suite::DERIVE, |_| Self::open_unscrubbed(seed, label));
         let mut roots = Vec::with_capacity(E::NUM_ROOTS);
         roots.push(initial_subtree.root());
 
@@ -766,7 +768,7 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
             let tail_roots = strategy.map_collect_vec(&rest, |&r| {
                 seed.expose_unscrubbed(|seed| {
                     scrubbed(V::Suite::DERIVE, |_| {
-                        compute_subtree_root::<V, E>(seed, label, r)
+                        compute_subtree_root_unscrubbed::<V, E>(seed, label, r)
                     })
                 })
             });
@@ -791,7 +793,7 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
 
     /// Copies the seed to the heap and builds the first subtree, for a caller that clears the
     /// stack.
-    fn open(
+    fn open_unscrubbed(
         seed: &[u8; SEED_LEN],
         label: Label,
     ) -> (Box<Secret<[u8; SEED_LEN]>>, FlatSubtree<V, E>) {
@@ -850,7 +852,7 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
 
         // Check the seed against the first root before handing the tree to a signer.
         scrubbed(V::Suite::DERIVE, |_| {
-            let (seed, initial_subtree) = Self::open(seed, roots.label);
+            let (seed, initial_subtree) = Self::open_unscrubbed(seed, roots.label);
             (initial_subtree.root() == roots.roots[0]).then_some(Self {
                 seed,
                 label: roots.label,
@@ -1234,7 +1236,9 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
     fn prepare_next_subtree(&self, max_leaves: usize) -> usize {
         #[cfg(feature = "std")]
         {
-            scrubbed(V::Suite::DERIVE, |_| self.extend_next_subtree(max_leaves))
+            scrubbed(V::Suite::DERIVE, |_| {
+                self.prepare_next_subtree_unscrubbed(max_leaves)
+            })
         }
         #[cfg(not(feature = "std"))]
         {
@@ -1245,14 +1249,14 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
 
     /// Builds leaves of the next subtree for a caller that clears the stack.
     #[cfg(feature = "std")]
-    fn extend_next_subtree(&self, max_leaves: usize) -> usize {
+    fn prepare_next_subtree_unscrubbed(&self, max_leaves: usize) -> usize {
         let mut guard = self.sliding.lock();
         self.seed.expose_unscrubbed(|s| {
             guard.step_next_subtree_batch(s, self.label, self.active_roots, max_leaves)
         })
     }
 
-    /// Signs a digest and clears the stack that this used. [Self::reserve_and_sign] describes
+    /// Signs a digest and clears the stack that this used. [Self::sign_digest_unscrubbed] describes
     /// `requested`.
     fn sign_digest(
         &self,
@@ -1260,13 +1264,13 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
         digest: &V::Digest,
     ) -> Option<VoteSignature<V, E>> {
         scrubbed(V::Suite::DERIVE, |_| {
-            self.reserve_and_sign(requested, digest)
+            self.sign_digest_unscrubbed(requested, digest)
         })
     }
 
     /// Reserve the next counter slot for `None`. For `Some(slot)`, the caller must
     /// already have marked that slot spent. The caller clears the stack.
-    fn reserve_and_sign(
+    fn sign_digest_unscrubbed(
         &self,
         requested: Option<u32>,
         digest: &V::Digest,
@@ -1346,7 +1350,7 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
 
         // The slot and its path are private to this attempt.
         let signature = self.seed.expose_unscrubbed(|s| {
-            PreparedKey::<V>::sign_stateless_digest(s, self.label, u64::from(slot), digest)
+            PreparedKey::<V>::sign_stateless_unscrubbed(s, self.label, u64::from(slot), digest)
         });
         Some(VoteSignature {
             slot,
@@ -2859,9 +2863,9 @@ pub mod bare {
 
     /// Runs the derivations of [EpochTree::build] on this thread.
     pub fn build<V: Variant, E: EpochConfig>(seed: &[u8; SEED_LEN], label: Label) {
-        EpochTree::<V, E>::open(seed, label);
+        EpochTree::<V, E>::open_unscrubbed(seed, label);
         for root in 1..E::NUM_ROOTS {
-            compute_subtree_root::<V, E>(seed, label, root);
+            compute_subtree_root_unscrubbed::<V, E>(seed, label, root);
         }
     }
 
@@ -2872,7 +2876,21 @@ pub mod bare {
         subject: impl Subject<Namespace = N>,
     ) -> Option<VoteSignature<V, E>> {
         let digest = signer.digest(subject);
-        signer.signer.reserve_and_sign(Some(slot), &digest)
+        signer.signer.sign_digest_unscrubbed(Some(slot), &digest)
+    }
+
+    /// Runs [Generic::sign].
+    pub fn sign_next<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>(
+        generic: &Generic<P, V, E, N>,
+        subject: impl Subject<Namespace = N>,
+    ) -> Option<VoteSignature<V, E>> {
+        let signer = generic.signer.as_ref()?;
+        let digest = vote_message_digest::<P, V, E>(
+            subject.namespace(&generic.namespace),
+            &subject.message(),
+            generic.participants.get(signer.index.into())?,
+        );
+        signer.sign_digest_unscrubbed(None, &digest)
     }
 
     /// Runs [Generic::prepare_next_subtree].
@@ -2881,7 +2899,7 @@ pub mod bare {
         max_leaves: usize,
     ) -> usize {
         let signer = signer.signer.as_ref().expect("a verifier has no subtree");
-        signer.extend_next_subtree(max_leaves)
+        signer.prepare_next_subtree_unscrubbed(max_leaves)
     }
 }
 
@@ -3405,7 +3423,8 @@ mod tests {
         }
     }
 
-    /// Exercises 64-slot sliding, subtree boundary transitions, quorum certificates, and exhaustion.
+    /// Exercises 64-slot sliding, subtree boundary transitions, quorum certificates, and
+    /// exhaustion.
     fn run_full_lifecycle<V: Variant>(check_all_views: bool) {
         // Give each validator 64 slots and keep a second payload for negative checks.
         let mut rng = TestRng::new(7);

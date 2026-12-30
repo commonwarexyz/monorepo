@@ -7,7 +7,7 @@ use commonware_codec::{
 };
 use commonware_cryptography::{
     Secret,
-    secret::{Stack, scrubbed},
+    secret::{BUFFER_STACK, Stack, consume, scrubbed},
 };
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
@@ -26,8 +26,11 @@ use zeroize::Zeroizing;
 
 pub(super) const SEED_LENGTH: usize = 32;
 
-/// Stack that encoding a seed or comparing two may use.
-const SEED: Stack = Stack::bytes::<{ 1 << 10 }>();
+/// Stack that comparing two seeds may use.
+const COMPARE: Stack = Stack::bytes::<{ 1 << 10 }>();
+
+/// Stack that encoding a seed may use, with the buffer of the caller.
+const ENCODE: Stack = Stack::bytes::<{ BUFFER_STACK + (1 << 10) }>();
 
 /// A FIPS 204 parameter set, on one implementation of FIPS 204.
 ///
@@ -108,7 +111,7 @@ struct Keys<V: Variant> {
 
 impl<V: Variant> PrivateKey<V> {
     /// Expands `seed` with FIPS 204 `ML-DSA.KeyGen_internal`, for a caller that clears the stack.
-    pub(crate) fn expand(seed: &[u8; SEED_LENGTH]) -> Self {
+    pub(crate) fn expand_unscrubbed(seed: &[u8; SEED_LENGTH]) -> Self {
         let (signing_key, public_key) = V::Backend::expand(seed);
         let public_key = PublicKey::decode(public_key)
             .expect("the backend must derive a public key of the size of its parameter set");
@@ -122,20 +125,20 @@ impl<V: Variant> PrivateKey<V> {
     }
 
     /// Draws a seed and expands it, for a caller that clears the stack.
-    pub(crate) fn draw(rng: &mut impl CryptoRng) -> Self {
+    pub(crate) fn random_unscrubbed(rng: &mut impl CryptoRng) -> Self {
         let mut seed = Zeroizing::new([0u8; SEED_LENGTH]);
         rng.fill_bytes(&mut *seed);
-        Self::expand(&seed)
+        Self::expand_unscrubbed(&seed)
     }
 
     /// Decodes a seed and expands it, for a caller that clears the stack.
-    pub(crate) fn import(buf: &mut impl Buf) -> Result<Self, CodecError> {
+    pub(crate) fn read_unscrubbed(buf: &mut impl Buf) -> Result<Self, CodecError> {
         let seed = Zeroizing::new(<[u8; SEED_LENGTH]>::read(buf)?);
-        Ok(Self::expand(&seed))
+        Ok(Self::expand_unscrubbed(&seed))
     }
 
     /// Encodes the seed, for a caller that clears the stack.
-    pub(crate) fn export(&self, buf: &mut impl BufMut) {
+    pub(crate) fn write_unscrubbed(&self, buf: &mut impl BufMut) {
         self.keys.seed.expose_unscrubbed(|seed| seed.write(buf));
     }
 
@@ -156,22 +159,23 @@ impl<V: Variant> PrivateKey<V> {
 
 /// The secret operations of [PrivateKey] without their scrub.
 #[cfg(feature = "fuzz")]
+#[commonware_macros::stability(ALPHA)]
 pub mod bare {
     use super::*;
 
     /// Runs [Random::random].
     pub fn random<V: Variant>(rng: &mut impl CryptoRng) -> PrivateKey<V> {
-        PrivateKey::draw(rng)
+        PrivateKey::random_unscrubbed(rng)
     }
 
     /// Runs [Read::read_cfg].
     pub fn read<V: Variant>(buf: &mut impl Buf) -> Result<PrivateKey<V>, CodecError> {
-        PrivateKey::import(buf)
+        PrivateKey::read_unscrubbed(buf)
     }
 
     /// Runs [Write::write].
     pub fn write<V: Variant>(key: &PrivateKey<V>, buf: &mut impl BufMut) {
-        key.export(buf);
+        key.write_unscrubbed(buf);
     }
 
     /// Runs [PartialEq::eq].
@@ -189,9 +193,9 @@ pub mod bare {
         V::Backend::public(&key.keys.signing_key)
     }
 
-    /// Returns the stack that generation or decoding, signing, and encoding or comparison clear.
-    pub fn stacks<V: Variant>() -> [Stack; 3] {
-        [V::Backend::EXPAND, V::Backend::SIGN, SEED]
+    /// Returns the stack that generation or decoding, signing, encoding, and comparison clear.
+    pub fn stacks<V: Variant>() -> [Stack; 4] {
+        [V::Backend::EXPAND, V::Backend::SIGN, ENCODE, COMPARE]
     }
 }
 
@@ -212,27 +216,33 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
 }
 
 impl<V: Variant> Random for PrivateKey<V> {
-    /// Generates a key and clears the stack that this used, including that of `rng`. The key holds
-    /// its secrets on the heap.
+    /// Generates a key and clears the stack that this used, with the first
+    /// [GENERATOR_STACK](commonware_cryptography::secret::GENERATOR_STACK) bytes that `rng` used.
+    ///
+    /// This also wipes an `rng` that is not a reference, but no memory that it owns elsewhere. The
+    /// key holds its secrets on the heap.
     fn random(rng: &mut impl CryptoRng) -> Self {
-        scrubbed(V::Backend::EXPAND, |_| Self::draw(rng))
+        consume(rng, |rng| {
+            scrubbed(V::Backend::EXPAND, |_| Self::random_unscrubbed(rng))
+        })
     }
 }
 
 impl<V: Variant> Write for PrivateKey<V> {
-    /// Writes the seed and clears the stack that this used. The caller owns the bytes in `buf`.
+    /// Writes the seed and clears the stack that this used, with the first [BUFFER_STACK] bytes
+    /// that `buf` used. The caller owns the bytes in `buf`.
     fn write(&self, buf: &mut impl BufMut) {
-        scrubbed(SEED, |_| self.export(buf));
+        scrubbed(ENCODE, |_| self.write_unscrubbed(buf));
     }
 }
 
 impl<V: Variant> Read for PrivateKey<V> {
     type Cfg = ();
 
-    /// Reads and expands a seed and clears the stack that this used. The caller owns the bytes in
-    /// `buf`.
+    /// Reads and expands a seed and clears the stack that this used, with the first [BUFFER_STACK]
+    /// bytes that `buf` used. The caller owns the bytes in `buf`.
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        scrubbed(V::Backend::EXPAND, |_| Self::import(buf))
+        scrubbed(V::Backend::EXPAND, |_| Self::read_unscrubbed(buf))
     }
 }
 
@@ -243,7 +253,7 @@ impl<V: Variant> FixedSize for PrivateKey<V> {
 impl<V: Variant> PartialEq for PrivateKey<V> {
     /// Compares two seeds in constant time and clears the stack that this used.
     fn eq(&self, other: &Self) -> bool {
-        scrubbed(SEED, |_| self.keys.seed.eq_unscrubbed(&other.keys.seed))
+        scrubbed(COMPARE, |_| self.keys.seed.eq_unscrubbed(&other.keys.seed))
     }
 }
 
@@ -264,8 +274,10 @@ impl<V: Variant> Display for PrivateKey<V> {
 #[cfg(feature = "arbitrary")]
 impl<V: Variant> arbitrary::Arbitrary<'_> for PrivateKey<V> {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let seed = Zeroizing::new(u.arbitrary::<[u8; SEED_LENGTH]>()?);
-        Ok(Self::expand(&seed))
+        scrubbed(V::Backend::EXPAND, |_| {
+            let seed = Zeroizing::new(u.arbitrary::<[u8; SEED_LENGTH]>()?);
+            Ok(Self::expand_unscrubbed(&seed))
+        })
     }
 }
 

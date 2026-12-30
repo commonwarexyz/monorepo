@@ -23,6 +23,7 @@ commonware-cryptography-wots-c = { workspace = true, features = ["fuzz"] }
 commonware-math.workspace = true
 commonware-parallel.workspace = true
 commonware-utils = { workspace = true, features = ["std"] }
+rand_chacha.workspace = true
 rand_core.workspace = true
 zeroize.workspace = true
 

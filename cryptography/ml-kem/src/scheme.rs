@@ -1,7 +1,10 @@
 #[cfg(not(feature = "std"))]
 use alloc::vec;
 use commonware_codec::{DecodeExt as _, FixedSize};
-use commonware_cryptography::{Kem, Secret, secret::scrubbed};
+use commonware_cryptography::{
+    Kem, Secret,
+    secret::{consume, scrubbed},
+};
 use commonware_utils::{Array, sequence::FixedBytes};
 use core::hash::Hash;
 use private::Backend;
@@ -117,7 +120,7 @@ pub type Ciphertext<V> = <V as Variant>::Ciphertext;
 pub struct DecapsulationKey<V: Variant>(<V::Backend as Backend<V>>::DecapsulationKey);
 
 /// Draws a seed and derives a key pair, for a caller that clears the stack.
-pub fn generate<V: Variant>(
+pub fn generate_unscrubbed<V: Variant>(
     rng: &mut impl CryptoRng,
 ) -> (DecapsulationKey<V>, EncapsulationKey<V>) {
     let mut seed = Zeroizing::new([0u8; KEY_SEED_LENGTH]);
@@ -126,7 +129,7 @@ pub fn generate<V: Variant>(
 }
 
 /// Draws a seed and encapsulates a shared secret to `ek`, for a caller that clears the stack.
-pub fn encapsulate<V: Variant>(
+pub fn encapsulate_unscrubbed<V: Variant>(
     rng: &mut impl CryptoRng,
     ek: &EncapsulationKey<V>,
 ) -> Option<(Ciphertext<V>, Secret<[u8; SHARED_SECRET_LENGTH]>)> {
@@ -136,7 +139,7 @@ pub fn encapsulate<V: Variant>(
 }
 
 /// Decapsulates `ct`, for a caller that clears the stack.
-pub fn decapsulate<V: Variant>(
+pub fn decapsulate_unscrubbed<V: Variant>(
     dk: DecapsulationKey<V>,
     ct: &Ciphertext<V>,
 ) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>> {
@@ -169,12 +172,14 @@ fn encapsulate_from_seed<V: Variant>(
 
 /// Returns the bytes of the public values that `dk` holds and does not wipe when it drops.
 #[cfg(feature = "fuzz")]
+#[commonware_macros::stability(ALPHA)]
 pub fn public<V: Variant>(dk: &DecapsulationKey<V>) -> Vec<Vec<u8>> {
     V::Backend::public(&dk.0)
 }
 
 /// Returns the stack that key generation, encapsulation, and decapsulation clear.
 #[cfg(feature = "fuzz")]
+#[commonware_macros::stability(ALPHA)]
 pub fn stacks<V: Variant>() -> [commonware_cryptography::secret::Stack; 3] {
     [
         V::Backend::GENERATE,
@@ -191,27 +196,36 @@ macro_rules! impl_kem {
             type Ciphertext = Ciphertext<$variant>;
             type SharedSecret = [u8; SHARED_SECRET_LENGTH];
 
-            /// Generates a key pair and clears the stack that this used, including that of `rng`.
-            /// The caller owns the returned key, which holds its secrets on the heap.
+            /// Generates a key pair and clears the stack that this used, with the first
+            /// [GENERATOR_STACK](commonware_cryptography::secret::GENERATOR_STACK) bytes that
+            /// `rng` used. This also wipes an `rng` that is not a reference, but no memory that it
+            /// owns elsewhere. The caller owns the returned key, which holds its secrets on the
+            /// heap.
             fn generate(
                 rng: &mut impl CryptoRng,
             ) -> (DecapsulationKey<$variant>, EncapsulationKey<$variant>) {
-                scrubbed(
-                    <Implementation<$variant> as Backend<$variant>>::GENERATE,
-                    |_| generate::<$variant>(rng),
-                )
+                consume(rng, |rng| {
+                    scrubbed(
+                        <Implementation<$variant> as Backend<$variant>>::GENERATE,
+                        |_| generate_unscrubbed::<$variant>(rng),
+                    )
+                })
             }
 
-            /// Encapsulates a shared secret and clears the stack that this used, including that of
-            /// `rng`. The caller owns the returned secret, which it should not move.
+            /// Encapsulates a shared secret and clears the stack that this used, with the first
+            /// [GENERATOR_STACK](commonware_cryptography::secret::GENERATOR_STACK) bytes that
+            /// `rng` used. This also wipes an `rng` that is not a reference, but no memory that it
+            /// owns elsewhere. The caller owns the returned secret, which it should not move.
             fn encapsulate(
                 rng: &mut impl CryptoRng,
                 ek: &EncapsulationKey<$variant>,
             ) -> Option<(Ciphertext<$variant>, Secret<Self::SharedSecret>)> {
-                scrubbed(
-                    <Implementation<$variant> as Backend<$variant>>::ENCAPSULATE,
-                    |_| encapsulate::<$variant>(rng, ek),
-                )
+                consume(rng, |rng| {
+                    scrubbed(
+                        <Implementation<$variant> as Backend<$variant>>::ENCAPSULATE,
+                        |_| encapsulate_unscrubbed::<$variant>(rng, ek),
+                    )
+                })
             }
 
             /// Decapsulates a shared secret, wipes `dk` and clears the stack that this used. The
@@ -222,7 +236,7 @@ macro_rules! impl_kem {
             ) -> Option<Secret<Self::SharedSecret>> {
                 scrubbed(
                     <Implementation<$variant> as Backend<$variant>>::DECAPSULATE,
-                    |_| decapsulate::<$variant>(dk, ct),
+                    |_| decapsulate_unscrubbed::<$variant>(dk, ct),
                 )
             }
         }

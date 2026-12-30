@@ -2,8 +2,8 @@
 
 use crate::{
     cases::{self, Case, Scrub},
-    scan::{PASSES, Secret, Setup, stack},
-    schemes,
+    scan::{PASSES, Secret, Setup, below, differing, stack},
+    schemes::{self, Call},
 };
 use commonware_cryptography::secret::{Stack, scrubbed};
 use std::{
@@ -19,6 +19,9 @@ const COVERS: Stack = Stack::bytes::<{ 8 << 10 }>();
 /// A window for calls that use less than [COVERS].
 const SMALL: usize = 64 << 10;
 
+/// A window for every call of a scheme.
+const LARGE: usize = 768 << 10;
+
 /// Leaves a copy of the secret below `DEPTH` bytes of other stack.
 #[inline(never)]
 pub fn leave<const DEPTH: usize>(secret: &Secret) {
@@ -28,10 +31,7 @@ pub fn leave<const DEPTH: usize>(secret: &Secret) {
         optimization_barrier(&copy);
     }
 
-    let other = [0u8; DEPTH];
-    optimization_barrier(&other);
-    copy(secret);
-    optimization_barrier(&other);
+    below::<DEPTH, _>(|| copy(secret));
 }
 
 /// Uses a few KiB of its own frame and then ends in a scrub.
@@ -86,6 +86,11 @@ fn wots_c_leaves_no_secret() {
 }
 
 #[test]
+fn wots_c_long_chains_leave_no_secret() {
+    check(schemes::wots_c_long_chains());
+}
+
+#[test]
 fn wots_c_profiles_leave_no_secret() {
     check(schemes::wots_c_profiles());
 }
@@ -101,6 +106,7 @@ fn check(cases: Vec<Case>) {
         scrubbed,
         bare,
         public,
+        leaves_nothing,
     } in cases
     {
         // The call returns some outputs above its scrub.
@@ -119,13 +125,15 @@ fn check(cases: Vec<Case>) {
                 clean.residue.len()
             ));
         }
-        *leaves.entry(method).or_insert(false) |= !bare.residue.is_empty();
+        if leaves_nothing.is_none() {
+            *leaves.entry(call).or_insert(false) |= !bare.residue.is_empty();
+        }
     }
 
-    // Calls that never leave anything without their scrub would not test the scrub.
-    for (method, _) in leaves.iter().filter(|(_, leaves)| !**leaves) {
+    // A call that never leaves anything without its scrub would not test the scrub.
+    for (call, _) in leaves.iter().filter(|(_, leaves)| !**leaves) {
         failures.push(format!(
-            "`{method}`: no call leaves anything without this scrub"
+            "{call}: leaves nothing in any implementation without a scrub"
         ));
     }
     assert!(
@@ -139,11 +147,67 @@ fn check(cases: Vec<Case>) {
     );
 }
 
+/// Returns how many secret bytes each call leaves.
+fn residues(calls: Vec<Call>) -> Vec<(&'static str, usize)> {
+    calls
+        .into_iter()
+        .map(|call| {
+            let found = stack(PASSES, &call.setup, LARGE, Some(&call.public));
+            (call.name, found.residue.len())
+        })
+        .collect()
+}
+
+fn assert_clean(calls: Vec<Call>) {
+    let mut residues = residues(calls);
+    residues.retain(|(_, bytes)| *bytes > 0);
+    assert_eq!(residues, []);
+}
+
+/// Unwinding out of a generator must also clear what it left.
 #[test]
-fn unwound_schemes_leave_no_secret() {
-    for (call, setup) in schemes::unwound() {
-        assert_eq!(stack(PASSES, &setup, SMALL, None).residue, [], "{call}");
+fn unwinding_generators_leave_no_secret() {
+    assert_clean(schemes::unwinding_generators());
+}
+
+/// A generator that a call owns can hold the seed in its own state.
+#[test]
+fn owned_generators_leave_no_secret() {
+    assert_clean(schemes::owned_generators());
+}
+
+/// A call that takes a seed by value must wipe its copy on every path.
+#[test]
+fn seeds_by_value_leave_no_secret() {
+    assert_clean(schemes::seeds_by_value());
+}
+
+/// The scrub covers generators and buffers up to the documented depth, and nothing below it.
+#[test]
+fn callbacks_leave_no_secret_up_to_their_allowance() {
+    assert_clean(schemes::deep_callbacks());
+    for (call, bytes) in residues(schemes::too_deep_callbacks()) {
+        assert!(bytes > 0, "{call}");
     }
+}
+
+/// Each thread that builds a subtree must clear its own stack.
+#[test]
+fn workers_leave_no_secret() {
+    for tree in schemes::workers() {
+        let residue = differing(PASSES, Some(&tree.public), tree.build);
+        assert_eq!(residue.len(), 0, "{}", tree.subject);
+    }
+}
+
+/// A public value counts in a call that does not release it.
+#[test]
+fn check_finds_a_value_of_another_call() {
+    let [(_, generating), (_, signing)] =
+        <[_; 2]>::try_from(residues(schemes::stray_signature().into())).unwrap();
+    // Frames of later calls overwrite a part of the signature.
+    assert!(generating >= 1024, "{generating}");
+    assert_eq!(signing, 0);
 }
 
 #[test]

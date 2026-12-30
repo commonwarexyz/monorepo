@@ -14,7 +14,7 @@ use core::{
 use ctutils::CtEq;
 use zeroize::{ZeroizeOnDrop, optimization_barrier, zeroize_stack};
 
-// Wipe the storage even if the inner destructor unwinds.
+/// Clears storage on drop, even if the destructor of the value that it held unwinds.
 struct WipeStorage<T>(*mut T);
 
 impl<T> Drop for WipeStorage<T> {
@@ -141,6 +141,18 @@ pub mod probe {
         }
     }
 }
+
+/// Stack that an entry point clears below a call to a random number generator of its caller.
+///
+/// This covers every generator of this workspace. A generator that uses more clears the rest
+/// itself.
+pub const GENERATOR_STACK: usize = 12 << 10;
+
+/// Stack that an entry point clears below a call to a buffer of its caller.
+///
+/// This covers the buffers of this workspace and of the bytes crate. A buffer that uses more, such
+/// as one that encrypts, clears the rest itself.
+pub const BUFFER_STACK: usize = 2 << 10;
 
 /// Clears the stack below the frame that owns it, even if the operation unwinds.
 struct ScrubOnDrop(Stack);
@@ -319,6 +331,8 @@ fn position() -> usize {
 ///
 /// Bytes that the operation leaves below `stack` remain, so a measured size must hold on every SIMD
 /// backend. Unoptimized builds use far more stack, so sizes hold for `opt-level` 1 and above.
+/// On WebAssembly, this clears only the stack in linear memory. The engine keeps other local
+/// variables where no program can clear them.
 ///
 /// The caller needs `stack` bytes of free stack, even if the operation uses less. The scrub
 /// overflows the stack of a thread that has less left, which aborts the process.
@@ -356,6 +370,24 @@ pub fn scrubbed<R>(stack: Stack, operation: impl for<'s> FnOnce(Scrub<'s>) -> R)
 
 /// Size of the largest result that a function returns in registers.
 const IN_REGISTERS: usize = 2 * size_of::<usize>();
+
+/// Runs an operation on a value that the caller moved in, then drops the value and wipes its
+/// storage.
+///
+/// This happens when the operation returns or unwinds. Use it for a value such as a random number
+/// generator, which can keep the secrets that it produced. Memory that the value owns elsewhere
+/// stays the responsibility of its destructor.
+///
+/// A mutable reference is a value of a few bytes, and what it refers to stays with the caller.
+#[inline(never)]
+pub fn consume<T, R>(mut value: T, operation: impl FnOnce(&mut T) -> R) -> R {
+    let argument = &raw mut value;
+    let mut value = Secret::new_unscrubbed(value);
+
+    // The move can leave a copy in the argument.
+    drop(WipeStorage(argument));
+    value.expose_mut_unscrubbed(operation)
+}
 
 /// A secret on the heap that redacts formatted output and wipes its storage on drop.
 ///
@@ -593,6 +625,23 @@ mod tests {
         };
         assert!(panics(|scrub| scrub.reserve(SIZE + 1024)));
         assert!(panics(|scrub| scrub.covers(Stack::bytes::<{ SIZE + 1 }>())));
+    }
+
+    #[test]
+    fn consume_drops_once() {
+        let drops = Cell::new(0);
+        let result = consume((CountsDrops(&drops), 7u8), |value| {
+            assert_eq!(drops.get(), 0);
+            value.1 += 1;
+            value.1
+        });
+        assert_eq!((result, drops.get()), (8, 1));
+
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            consume(CountsDrops(&drops), |_| resume_unwind(Box::new(())))
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(drops.get(), 2);
     }
 
     /// Counts how many times it is dropped.

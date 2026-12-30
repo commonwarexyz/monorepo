@@ -66,8 +66,7 @@
 //!
 //! Generating, decoding, encoding, and comparing a private key and signing with it clear the stack
 //! that they used when they return or unwind. No seed, private vector, mask, or copy that the
-//! compiler made of one remains there. This holds on every implementation, for builds with
-//! `opt-level` 1 and above. The random number generator runs inside the cleared part. A thread
+//! compiler made of one remains there. This holds for builds with `opt-level` 1 and above. A thread
 //! needs as much free stack as an operation clears:
 //!
 //! ```text
@@ -77,6 +76,19 @@
 //!   aws-lc                at most 138 KiB         156 KiB
 //!   ml-dsa crate          at most 664 KiB         182 KiB
 //! ```
+//!
+//! The sizes of the `ml-dsa` crate were measured with builds for x86_64 and AArch64, which do not
+//! ship it. They are not verified on the targets that do. On WebAssembly, an operation can clear
+//! only the stack in linear memory. The engine keeps other local variables where no program can
+//! clear them.
+//!
+//! The caller chooses the random number generator and the buffers, so only the caller can bound the
+//! stack that they use. The cleared part includes the first
+//! [GENERATOR_STACK](commonware_cryptography::secret::GENERATOR_STACK) bytes below each call to a
+//! generator and [BUFFER_STACK](commonware_cryptography::secret::BUFFER_STACK) bytes below each
+//! call to a buffer. A generator or buffer that uses more clears the rest itself. A generator that
+//! the caller lends keeps its state, which can hold the seed that it produced. A generator that the
+//! caller passes by value is dropped and wiped, except for memory that it owns elsewhere.
 //!
 //! The caller owns the bytes that a key encodes to or decodes from. A private key holds its secrets
 //! on the heap, so moving it copies none. Clones share one expansion, and the last clone to drop

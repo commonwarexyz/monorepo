@@ -38,5 +38,8 @@ impl Plan {
 
 /// The secret operations without their scrub, which show how much stack a scrub has to cover.
 pub mod bare {
-    pub use crate::scheme::{decapsulate, encapsulate, generate, public, stacks};
+    pub use crate::scheme::{
+        decapsulate_unscrubbed as decapsulate, encapsulate_unscrubbed as encapsulate,
+        generate_unscrubbed as generate, public, stacks,
+    };
 }

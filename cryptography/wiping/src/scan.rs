@@ -177,8 +177,8 @@ pub struct Stack {
 ///     low    untouched
 /// ```
 ///
-/// One thread makes every call, so that the same frame has the same address each time. It waits while
-/// this thread reads its stack.
+/// One thread makes every call, so that the same frame has the same address each time. It waits
+/// while this thread reads its stack.
 ///
 /// The residue has no `public` value.
 ///
@@ -219,6 +219,22 @@ pub fn stack(passes: usize, setup: &Setup, window: usize, public: Option<&Public
         least,
         most,
     }
+}
+
+/// Runs `operation` on the stack of this thread and returns the `window` bytes below it.
+pub fn watched(window: usize, operation: &mut dyn FnMut()) -> Vec<u8> {
+    // The frames of the read fit above the window.
+    read(call(operation) - window, window).unwrap()
+}
+
+/// Runs `operation` below `DEPTH` bytes of other stack.
+#[inline(never)]
+pub fn below<const DEPTH: usize, R>(operation: impl FnOnce() -> R) -> R {
+    let other = [0u8; DEPTH];
+    optimization_barrier(&other);
+    let result = operation();
+    optimization_barrier(&other);
+    result
 }
 
 /// Runs `operation` on a marked stack and returns the address that its frames lie below.

@@ -244,6 +244,7 @@ fn wots_c_frees_no_secret() {
 
 #[test]
 fn wots_c_profiles_free_no_secret() {
+    check(schemes::wots_c_long_chains());
     check(schemes::wots_c_profiles());
 }
 
