@@ -12,7 +12,9 @@
 //!
 //! Each round requests up to one missing proof per authority. Each authority
 //! answers at most once per peer per round. Only queue replies for proofs that are
-//! already durable. The oldest such request takes precedence over a vote.
+//! already durable. The driver keeps one queued reply per peer. An explicit
+//! request takes priority over a vote. For two requests or two votes, the
+//! lower height wins.
 //! Budget for round trips, signature checks and storage when sizing the window.
 //! Startup verifies the archive from the beginning of the supplied range.
 //! The driver checks at most one window between event polls. It checks a

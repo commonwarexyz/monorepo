@@ -182,8 +182,14 @@ fn verifier_blocks_a_forged_proof_then_repairs_over_a_long_round_trip() {
 
 #[test]
 fn a_server_prioritizes_only_requests_it_can_answer() {
-    // A request for the gap at 1 leaves the vote for 2 eligible. A request for 3 wins.
-    for (requested, expected) in [(1, 2), (3, 3)] {
+    // The gap at 1 leaves the vote for 2 eligible. A durable request for 3
+    // takes priority over that vote. Requests for 2 and 3 select 2 in either order.
+    for (send_vote, requests, expected) in [
+        (true, &[1][..], 2),
+        (true, &[3][..], 3),
+        (false, &[3, 2][..], 2),
+        (false, &[2, 3][..], 2),
+    ] {
         runner().start(|mut context| async move {
             let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
             let peers = &committee.participants[..2];
@@ -198,12 +204,19 @@ fn a_server_prioritizes_only_requests_it_can_answer() {
                 .commit(vec![second, super::proof(&committee, 3)])
                 .await;
             let to = Recipients::One(peers[0].clone());
-            client.driver.votes.0.send(to.clone(), vote.encode(), false);
-            client
-                .driver
-                .requests
-                .0
-                .send(to, (EPOCH, Height::new(requested)).encode(), false);
+            if send_vote {
+                client.driver.votes.0.send(to.clone(), vote.encode(), false);
+            }
+            for &requested in requests {
+                let sent = client.driver.requests.0.send(
+                    to.clone(),
+                    (EPOCH, Height::new(requested)).encode(),
+                    false,
+                );
+                assert_eq!(sent, vec![peers[0].clone()]);
+            }
+            // Deliver the ordered requests before starting the server's retry clock.
+            context.sleep(Duration::from_millis(10)).await;
             let mut history = History::new(
                 EPOCH,
                 Height::new(1)..=Height::new(3),
