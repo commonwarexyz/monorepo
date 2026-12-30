@@ -50,7 +50,7 @@ use crate::{
         scheme::{CertificateVotes, Error as SchemeError, Scheme},
         types::{
             Artifact, ArtifactId, CodecConfig, DigestedLeader, FinalityFact, FinalityId,
-            LeaderBlock, Lqc, LqcProof, PoolSummary, Vote, VoteBody, Vqc,
+            LeaderBlock, Lqc, LqcProof, PoolSummary, TransactionBlockHeader, Vote, VoteBody, Vqc,
         },
     },
     types::{Attributable, Height, Participant, Round, View},
@@ -79,7 +79,7 @@ pub(super) struct PoolKey<D: Digest> {
 }
 
 impl<D: Digest> PoolKey<D> {
-    const fn new(round: Round, leader: D) -> Self {
+    pub(super) const fn new(round: Round, leader: D) -> Self {
         Self { round, leader }
     }
 
@@ -266,6 +266,14 @@ impl<S: Scheme, D: Digest> Default for PoolEntry<S, D> {
 }
 
 impl<S: Scheme, D: Digest> PoolEntry<S, D> {
+    fn drop_direct(&mut self, released: &mut Vec<TransactionBlockHeader<D>>) {
+        if let Some(pool) = self.direct.take()
+            && pool.holds_history
+        {
+            released.extend(pool.leader.anchor_headers().cloned());
+        }
+    }
+
     /// Returns whether the pool knows its leader, directly or through an L-QC.
     const fn has_leader(&self) -> bool {
         self.direct.is_some() || self.certified.is_some()
@@ -278,6 +286,8 @@ impl<S: Scheme, D: Digest> PoolEntry<S, D> {
 
 /// Finality state for one epoch.
 pub(crate) struct FinalityState<S: Scheme, D: Digest> {
+    /// The reducer drops these history references after the finality step.
+    pub(super) released_history: Vec<TransactionBlockHeader<D>>,
     /// The epoch's codec configuration.
     config: CodecConfig,
     /// The bounded pool tiers.
@@ -428,6 +438,8 @@ pub(super) struct FinalityClaim<S: Scheme, D: Digest> {
     pub(super) artifact: Arc<Artifact<S, D>>,
     /// The pools the claim reserves.
     reservations: PoolReservations<D>,
+    /// The artifact store retired this verified leader before its claim drained.
+    holds_history: bool,
     /// The verification verdict, once known.
     verdict: ClaimVerdict,
     /// Vote and tip derivations produced while verifying a certificate. Observing the claim
@@ -445,6 +457,7 @@ impl<S: Scheme, D: Digest> FinalityClaim<S, D> {
             observation,
             artifact,
             reservations,
+            holds_history: false,
             verdict: ClaimVerdict::Pending,
             derivations: None,
         }
@@ -456,6 +469,14 @@ impl<S: Scheme, D: Digest> FinalityClaim<S, D> {
 
     fn retains(&self, key: PoolKey<D>) -> bool {
         self.reservations.retains(key)
+    }
+
+    fn release_history(&self, released: &mut Vec<TransactionBlockHeader<D>>) {
+        if self.holds_history
+            && let Artifact::LeaderBlock(block) = self.artifact.as_ref()
+        {
+            released.extend(block.block().anchor_headers().cloned());
+        }
     }
 
     /// Returns the leader-block digest off-pool verification already derived for this claim.
@@ -997,6 +1018,8 @@ enum Inserted {
 struct DirectPool<S: Scheme, D: Digest> {
     /// The leader block the votes answer.
     leader: LeaderBlock<S, D>,
+    /// The store transferred its history reference for this signed proposal.
+    holds_history: bool,
     /// The earliest observation of the leader block.
     leader_observation: Observation,
     /// Each participant's first vote, indexed by participant.
@@ -1022,6 +1045,7 @@ impl<S: Scheme, D: Digest> DirectPool<S, D> {
             PoolExtractor::new::<H, S>(&leader, config).map_err(|_| FinalityError::Invariant)?;
         Ok(Self {
             leader,
+            holds_history: false,
             leader_observation: observation,
             votes: vec![None; config.participants()],
             signers: Vec::with_capacity(config.view_quorum()),
@@ -1283,6 +1307,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             ),
             pools: BTreeMap::new(),
             claims: BTreeMap::new(),
+            released_history: Vec::new(),
             claim_order: BTreeMap::new(),
             ready_lqcs: BTreeSet::new(),
             lqc_aggregate_jobs: JobTable::new(),
@@ -1357,6 +1382,25 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
         if self.proof.as_ref().is_some_and(|proof| proof.view <= floor) {
             self.proof = None;
         }
+    }
+
+    /// Takes a history reference only from a caller that verified the signed leader.
+    /// A dependency rejection can override the verdict while the claim is queued.
+    ///
+    /// ```text
+    /// verified proposal -> ordered claim -> direct pool -> release
+    ///                   +-----------------> direct pool -> release
+    /// ```
+    pub(super) fn take_leader_history(&mut self, id: ArtifactId<D>, key: PoolKey<D>) -> bool {
+        if let Some(claim) = self.claims.get_mut(&id) {
+            return !replace(&mut claim.holds_history, true);
+        }
+        self.take_pool_history(key)
+    }
+
+    fn take_pool_history(&mut self, key: PoolKey<D>) -> bool {
+        self.direct_pool_mut(key)
+            .is_some_and(|pool| !replace(&mut pool.holds_history, true))
     }
 
     /// Reserves the pools `artifact` votes in before its verification completes.
@@ -1735,6 +1779,16 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
         }
         for reservation in claim.reservations.as_slice() {
             self.release_capacity_if_unused(reservation.key);
+        }
+
+        // A dropped reservation may have left no direct pool.
+        if claim.holds_history {
+            let [reservation] = claim.reservations.as_slice() else {
+                unreachable!("a signed proposal reserves exactly its own pool");
+            };
+            if !self.take_pool_history(reservation.key) {
+                claim.release_history(&mut self.released_history);
+            }
         }
         Ok(())
     }
@@ -2193,13 +2247,17 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             .collect::<Vec<_>>();
         let mut released_owners = BTreeSet::new();
         for (id, observation, owner) in retired_claims {
-            self.claims.remove(&id);
+            if let Some(claim) = self.claims.remove(&id) {
+                claim.release_history(&mut self.released_history);
+            }
             released_owners.insert(owner);
             self.remove_claim_order(owner, observation, id);
         }
 
         let retained = |key: &PoolKey<D>| key.view() > floor;
-        self.pools.retain(|key, _| retained(key));
+        for (_, mut entry) in self.pools.extract_if(.., |key, _| !retained(key)) {
+            entry.drop_direct(&mut self.released_history);
+        }
         self.ready_lqcs.retain(|(_, key)| retained(key));
         self.lqc_aggregate_jobs
             .retain(|record| retained(&record.key));
@@ -2625,7 +2683,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
         let Some(entry) = self.pools.get_mut(&key) else {
             return;
         };
-        entry.direct = None;
+        entry.drop_direct(&mut self.released_history);
         if entry.certified.is_none() && entry.claims.is_empty() {
             self.capacity.release_unfinalized(key);
         }
@@ -2651,7 +2709,9 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
         if self.pool_holds_evidence(key) {
             return Err(FinalityError::Invariant);
         }
-        self.pools.remove(&key);
+        if let Some(mut entry) = self.pools.remove(&key) {
+            entry.drop_direct(&mut self.released_history);
+        }
         Ok(())
     }
 

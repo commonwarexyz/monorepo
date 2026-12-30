@@ -857,6 +857,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         step.activities.extend(recorded);
         step.activities.extend(self.restore_ready_artifacts()?);
         if recovery {
+            // A restored validator can outlive the holders that supplied its first snapshot.
+            for tip in &self.durable.state.certified_tips {
+                let anchor = self.validator_anchor(tip.chain());
+                self.chain.remember_branches(&anchor);
+            }
+
             // Retained exits advance startup without peer input. Resolve the first remaining
             // proof requirement, including a finality-floor probe at the current view.
             let mut view = self.durable.state.view;

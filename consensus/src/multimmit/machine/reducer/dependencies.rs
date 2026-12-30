@@ -220,11 +220,33 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 derivations: prepared,
                 vqc: validated_vqc,
             } = validated.into();
+
+            // Accountability can learn a link on a settled branch even when
+            // the validator no longer accepts observations at that height.
+            let refresh = match artifact.as_ref() {
+                Artifact::TransactionBlock(block) => {
+                    let header = block.header();
+                    self.chain.da.chains[header.chain().index()]
+                        .settled_at_or_above(header.height())
+                        .filter(|_| {
+                            self.chain
+                                .accountability
+                                .producer_header(header.chain(), header.height())
+                                .is_none()
+                        })
+                }
+                _ => None,
+            };
             let mut proven = self
+                .chain
                 .accountability
                 .observe::<H, S>(&artifact, prepared.as_ref());
+            if let Some(tip) = refresh {
+                self.chain
+                    .emit_validator_anchor::<H>(tip, &self.durable.state.carry);
+            }
             if let Some(participant) = da_equivocator
-                && self.accountability.record_fault(participant)
+                && self.chain.accountability.record_fault(participant)
             {
                 proven.push(participant);
             }
@@ -304,6 +326,30 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .dependency()
             .filter(|dependency| !self.dependencies.available.contains(dependency));
 
+        if let Some(missing) = dependency
+            && !dependency_protected
+            && (self.dependencies.invalid.contains(&missing)
+                || self.dependencies.rejections_saturated && !self.has_retained_provider(missing))
+        {
+            // A signed proposal can still supply finality's copy of the
+            // leader even when it never enters the dependency wait list.
+            let pool = entry.proposal_pool();
+            let artifact = Arc::clone(&entry.artifact);
+            self.remove_terminal_artifact(id)?;
+            if let Some(key) = pool
+                && self.finality.take_leader_history(id, key)
+            {
+                self.retain_history(Retained::Artifact(&artifact));
+            }
+            return Ok(());
+        }
+
+        // Authentication proves these exact links independently of the parent
+        // quorum needed to admit the proposal into the view protocol.
+        if matches!(entry.artifact.as_ref(), Artifact::LeaderBlock(_)) {
+            let artifact = Arc::clone(&entry.artifact);
+            self.retain_history(Retained::Artifact(&artifact));
+        }
         let Some(dependency) = dependency else {
             return self.make_ready(id, validated_vqc);
         };
@@ -311,14 +357,6 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             validated_vqc.is_none(),
             "an artifact with a missing dependency must not carry V-QC validation derivations"
         );
-        if !dependency_protected
-            && (self.dependencies.invalid.contains(&dependency)
-                || self.dependencies.rejections_saturated
-                    && !self.has_retained_provider(dependency))
-        {
-            self.remove_terminal_artifact(id)?;
-            return Ok(());
-        }
         self.wait_on(id, dependency);
         self.note_retirement_candidate(id);
         Ok(())
@@ -540,6 +578,24 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Ok(ready)
     }
 
+    /// A view can keep a signed proposal after its gossip and finality records
+    /// are evicted. Redelivery of the same proposal adds no new holder.
+    pub(super) fn observe_view(
+        &mut self,
+        id: ArtifactId<H::Digest>,
+        observation: Observation,
+        artifact: &Arc<Artifact<S, H::Digest>>,
+        validated_vqc: Option<ValidatedVqc<H::Digest>>,
+    ) -> Result<(), StepError> {
+        if self
+            .views
+            .observe::<H>(id, observation, artifact, validated_vqc)?
+        {
+            self.retain_history(Retained::Artifact(artifact));
+        }
+        Ok(())
+    }
+
     /// Hands a newly ready artifact to resolution, the chain partition, and the view partition.
     fn observe_ready(
         &mut self,
@@ -598,8 +654,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             self.chain.da.install_anchors::<H>(anchors)?;
         }
         if !self.store.artifacts[&id].view_observed {
-            self.views
-                .observe::<H>(id, observation, artifact, validated_vqc)?;
+            self.observe_view(id, observation, artifact, validated_vqc)?;
             self.store
                 .artifacts
                 .get_mut(&id)
@@ -778,27 +833,19 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 existing.artifact.as_ref() == artifact.as_ref(),
                 "distinct artifacts must not share an identifier"
             );
-            let state = {
-                let existing = self
-                    .store
-                    .artifacts
-                    .get_mut(&id)
-                    .expect("the existing artifact must be retained");
-                let ready = matches!(existing.state, ArtifactState::Ready);
-                if observation < existing.observation {
-                    existing.observation = observation;
-                    if ready && self.lifecycle == Lifecycle::Live {
-                        self.views.observe::<H>(
-                            id,
-                            observation,
-                            &artifact,
-                            validated_vqc.take(),
-                        )?;
-                    }
-                }
-                existing.local_exposure = Some(exposure);
-                existing.state.clone()
-            };
+            let earlier = observation < existing.observation;
+            let state = existing.state.clone();
+            if earlier && matches!(state, ArtifactState::Ready) && self.lifecycle == Lifecycle::Live
+            {
+                self.observe_view(id, observation, &artifact, validated_vqc.take())?;
+            }
+            let existing = self
+                .store
+                .artifacts
+                .get_mut(&id)
+                .expect("the existing artifact must be retained");
+            existing.observation = existing.observation.min(observation);
+            existing.local_exposure = Some(exposure);
             self.release_dependency_slot(id);
             let observation = self.store.artifacts[&id].observation;
             self.validate_finality(id, observation, &artifact, derivations)?;
@@ -852,6 +899,19 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         id: ArtifactId<H::Digest>,
     ) -> Option<ArtifactEntry<S, H::Digest>> {
         let entry = self.store.remove(id)?;
+
+        // Finality can still hold the signed proposal after the artifact
+        // leaves the dependency store. Transfer its existing reference.
+        if matches!(
+            entry.state,
+            ArtifactState::Waiting(_) | ArtifactState::Ready
+        ) && let Some(key) = entry.proposal_pool()
+            && !self.finality.take_leader_history(id, key)
+        {
+            self.chain
+                .da
+                .release_history::<H>(Retained::Artifact(&entry.artifact));
+        }
         if entry.dependency_slot {
             self.dependencies.release_slot();
         }

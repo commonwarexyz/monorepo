@@ -1,6 +1,6 @@
 use super::*;
 use crate::multimmit::{
-    machine::{Change, Cursor, DurableEffect, EffectId, SignRequest},
+    machine::{Change, Cursor, DurableEffect, EffectId, Machine, SignRequest},
     mocks::MockBody,
 };
 use commonware_codec::{DecodeExt as _, RangeCfg};
@@ -299,6 +299,24 @@ fn isolated_ordinary_producer_resumes_its_sealed_tail() {
                 .verify_carried(&other, original.clone(), &mut test_rng(), &Sequential)
                 .is_err()
         );
+
+        // A certificate can advance the returning producer's validator before
+        // production resumes. Its parent is already in the sealed tail.
+        let imported = next.config.clone().import(&seals[0]).unwrap();
+        let profile = Profile::new::<Next>(
+            imported,
+            Role::Validator(Participant::new(0)),
+            Tuning::default(),
+        )
+        .unwrap();
+        let machine = Machine::<Sha256, Next>::new(profile);
+        let history = machine.parent_history(carried.block_ref::<Sha256>());
+        assert_eq!(
+            history.commitments().as_ref(),
+            &[carried.parent_ref().digest(), carried.digest::<Sha256>()]
+        );
+        assert!(history.is_anchored());
+        assert!(machine.recovered_payloads().is_empty());
 
         // Validators without the envelope fetch it from the producer, and the producer validates
         // with its sealed copy. The producer then restarts and recovers its import from storage.

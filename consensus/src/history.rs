@@ -7,8 +7,10 @@ use std::sync::Arc;
 ///
 /// Simplex supplies payload commitments, counting consecutive re-proposals once.
 /// Multimmit supplies the producer chain's header digests, including prepared parents.
-/// Each digest identifies a complete header even when two positions have the same body.
-/// The last commitment names the request's parent.
+/// Equal bodies at different heights have distinct headers. A configured epoch
+/// genesis tip can be a synthetic anchor with no corresponding block.
+/// A nonempty history ends at the selected proposal parent. On a Simplex boundary
+/// re-proposal, that parent can have the same payload as the candidate.
 ///
 /// An anchored history begins at a finalized or genesis anchor, so
 /// every block below its first commitment is canonical. A suffix holds only the newest
@@ -20,7 +22,7 @@ use std::sync::Arc;
 /// and [`prepare`](crate::CertifiableAutomaton::prepare), the request's context still names the
 /// parent when the engine's context carries one, as simplex's does.
 /// [`certify`](crate::CertifiableAutomaton::certify) receives only a round and the candidate
-/// payload, so only the candidate's block names its parent.
+/// payload. With an empty history, the proposal parent can be unknown.
 ///
 /// A history never changes after it is built, and clones share its commitments.
 #[derive(Clone, Debug)]

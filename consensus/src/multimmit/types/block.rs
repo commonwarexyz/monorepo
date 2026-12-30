@@ -1131,6 +1131,18 @@ impl<S: Scheme, D: Digest> LeaderBlock<S, D> {
         &self.proposals
     }
 
+    /// Only a certificate carries the producer header behind a proposed anchor.
+    pub(in crate::multimmit) fn anchor_headers(
+        &self,
+    ) -> impl Iterator<Item = &TransactionBlockHeader<D>> {
+        self.proposals
+            .iter()
+            .filter_map(|proposal| match proposal.anchor() {
+                Anchor::Tip(_) => None,
+                Anchor::Certificate(certificate) => Some(certificate.header()),
+            })
+    }
+
     /// Returns each chain's proposed tip height, the anchor height plus the payloads above it.
     pub fn proposed_heights(&self) -> Vec<Height> {
         self.proposals
