@@ -111,8 +111,8 @@ enum ReplayStart<D: Digest> {
 /// Missing blocks between cached or applied state and a recovery target, acquired forward from
 /// the selected branch and processed oldest first.
 ///
-/// The range yields each block at its requested height, so the path checks only that each block
-/// names the preceding one as its parent.
+/// The range checks heights. Replay checks that all parent references in each block agree
+/// and name the preceding block, even when it starts on cached state.
 ///
 /// The path holds at most the range's window of acquired bodies, plus the held target and the
 /// block awaiting processing. The branch it reads may retain a further window of bodies below a
@@ -148,7 +148,9 @@ impl<B: Block> ReplayPath<B> {
     ///
     /// Returns [`PrepareBatchesError::Invalid`] if the block does not extend the preceding one,
     /// and otherwise the range's error as a [`PrepareBatchesError`].
-    async fn acquire(&mut self) -> Result<(), PrepareBatchesError> {
+    async fn acquire<V: MarshalVariant<ApplicationBlock = B>>(
+        &mut self,
+    ) -> Result<(), PrepareBatchesError> {
         assert!(
             self.next.is_none(),
             "acquired block must be processed first"
@@ -166,6 +168,9 @@ impl<B: Block> ReplayPath<B> {
             .expect("a retained range must yield a block through the target's parent");
 
         let block = acquired?;
+        if !V::has_consistent_parent(block.inner()) {
+            return Err(PrepareBatchesError::Invalid);
+        }
         self.extend(&block)?;
 
         // The range ends at the target's parent, so its last block releases the range.
@@ -249,6 +254,8 @@ where
 #[derive(Default)]
 struct Interest {
     waiters: usize,
+    /// Only acquisitions waiting on this digest need to reconsider their starting state.
+    cached: Arc<Notify>,
     /// A second request or finalization can establish the missing block's position.
     position: Option<(Height, Round)>,
     /// The block's own loss or the flag of the parent it used for processing.
@@ -376,36 +383,28 @@ where
     }
 }
 
-/// Registers the two digests a parked acquisition can already identify.
-///
-/// ```text
-///      missing parent <--- held child
-///            |                 |
-///      either discarded -> reject
-/// ```
-struct ParentWait<'a, A, E>
+/// A blocked read keeps evidence for each digest it watches until it resumes or is cancelled.
+struct CacheWait<'a, A, E>
 where
     A: Application<E>,
 {
     state: &'a Mutex<ExecutionState<A, E>>,
-    digests: &'a [BlockDigest<A, E>; 2],
+    digest: BlockDigest<A, E>,
 }
 
-impl<A, E> Drop for ParentWait<'_, A, E>
+impl<A, E> Drop for CacheWait<'_, A, E>
 where
     A: Application<E>,
 {
     fn drop(&mut self) {
         let mut state = self.state.lock();
-        for digest in self.digests {
-            let interest = state
-                .interests
-                .get_mut(digest)
-                .expect("waiting acquisition must be registered");
-            interest.waiters -= 1;
-            if interest.waiters == 0 {
-                state.interests.remove(digest);
-            }
+        let interest = state
+            .interests
+            .get_mut(&self.digest)
+            .expect("waiting acquisition must be registered");
+        interest.waiters -= 1;
+        if interest.waiters == 0 {
+            state.interests.remove(&self.digest);
         }
     }
 }
@@ -448,7 +447,7 @@ pub(super) enum PrepareBatchesError {
     Invalid,
     /// Ancestry ended before the required state could be recovered.
     Incomplete,
-    /// The anchor advanced beyond the requested state. A verification can still
+    /// The starting state changed. A verification overtaken by the anchor can still
     /// compare its block with canonical history. A build needs forkable state.
     Stale,
     /// Storage or the application task was interrupted. The request ends without a verdict.
@@ -757,18 +756,6 @@ where
         self.execution.fork_batches(parent).await
     }
 
-    #[cfg(test)]
-    async fn rebuild_pending(
-        &self,
-        context: &E,
-        blocks: Blocks<A::Block>,
-        target: Digested<A::Block>,
-    ) -> Result<(), PrepareBatchesError> {
-        self.execution
-            .rebuild_pending(&self.app, context, blocks, target)
-            .await
-    }
-
     /// Returns whether `block` is at or below the branch anchor's height.
     ///
     /// Panics if `block` conflicts with the branch anchor at the same height.
@@ -930,8 +917,7 @@ where
             .as_mut()
             .and_then(|pruning| pruning.observe(height, sync_targets));
 
-        // Another request may have cached a descendant during apply or the hook.
-        // Give acquisitions waiting on that state a final check before returning.
+        // Release the sealed root once the databases can serve its state.
         let (retained, advanced) = {
             let mut state = self.execution.state.lock();
             (state.pending.remove(&digest), state.advanced.clone())
@@ -1122,7 +1108,11 @@ where
             },
         );
         let pending = state.speculative_len();
+        let cached = state.interests.get(&digest).map(|i| i.cached.clone());
         drop(state);
+        if let Some(cached) = cached {
+            cached.notify_waiters();
+        }
         let _ = self.metrics.pending_blocks.try_set(pending);
         Ok(Some(discarded))
     }
@@ -1346,9 +1336,31 @@ where
             .map_err(|_| PrepareBatchesError::Invalid)
     }
 
+    /// Register before the first poll so a cooperative yield cannot lose an eviction.
+    fn watch_cache(&self, digest: BlockDigest<A, E>) -> impl Future<Output = ()> + Send {
+        let mut state = self.state.lock();
+        let interest = state.interests.entry(digest).or_default();
+        interest.waiters += 1;
+        let cached = interest.cached.clone().notified_owned();
+        let guard = CacheWait {
+            state: &self.state,
+            digest,
+        };
+        async move {
+            let _guard = guard;
+            cached.await;
+        }
+    }
+
     /// Waits for a step on the selected branch while tracking the target and its parent.
     /// A cached target needs no replay. An advancing anchor can settle the request or
     /// change the first height it needs, so the caller resumes from the new anchor.
+    ///
+    /// ```text
+    ///      missing parent <--- held child
+    ///            |                 |
+    ///      either discarded -> reject
+    /// ```
     async fn acquire_missing<T>(
         &self,
         child: &Digested<A::Block>,
@@ -1356,8 +1368,7 @@ where
         fetch: impl Future<Output = Result<T, PrepareBatchesError>>,
         verify: bool,
     ) -> Result<Option<T>, PrepareBatchesError> {
-        // A seal can move the replay start. A caller that finishes during the
-        // finalized hook can also supply the exact state this step needs.
+        // A seal can move the replay start. Cache fills wake only their own waiters.
         let (advanced, anchor) = {
             let state = self.state.lock();
             (state.advanced.clone(), state.branch.height)
@@ -1391,7 +1402,13 @@ where
         // path to Pending. A cooperative yield can precede both select branches.
         let height = child.height();
         let digests = [child.digest(), child.parent()];
-        let mut waiting = None;
+        let mut cached = pin!(async {
+            let [child, parent] = digests.map(|digest| self.watch_cache(digest));
+            select! {
+                _ = child => (),
+                _ = parent => (),
+            }
+        });
         poll_fn(|cx| {
             let state = self.state.lock();
 
@@ -1451,18 +1468,66 @@ where
 
             // The actor alone drives acquisition and finalization. No eviction can
             // interleave between this poll and registration, even on cancellation.
-            let result = fetched.as_mut().poll(cx);
-            if result.is_pending() && waiting.is_none() {
-                let mut state = self.state.lock();
-                for &digest in &digests {
-                    state.interests.entry(digest).or_default().waiters += 1;
-                }
-                waiting = Some(ParentWait {
-                    state: &self.state,
-                    digests: &digests,
-                });
+            if let Poll::Ready(result) = fetched.as_mut().poll(cx) {
+                return Poll::Ready(result);
             }
-            result
+
+            // Keep the original read live across unrelated cache fills. Either the held
+            // block or its parent can make this read obsolete.
+            cached
+                .as_mut()
+                .poll(cx)
+                .map(|()| Err(PrepareBatchesError::Stale))
+        })
+        .await
+    }
+
+    /// A queued read can miss a cache fill before its first poll. While it waits,
+    /// follow the lowest known link as marshal discovers the missing prefix.
+    async fn read_before_cache<T>(
+        &self,
+        blocks: &Blocks<A::Block>,
+        first: Height,
+        target: &Digested<A::Block>,
+        read: impl Future<Output = Result<T, PrepareBatchesError>>,
+    ) -> Result<T, PrepareBatchesError> {
+        // A state higher on this branch also requires the lowest selected state.
+        // The held target names its parent even before the walk reads that link.
+        let dependency = || {
+            blocks
+                .digest(first)
+                .or_else(|| {
+                    let (height, digest) = blocks.lowest_known()?;
+                    (height >= first && height < target.height()).then_some(digest)
+                })
+                .unwrap_or_else(|| target.parent())
+        };
+        let mut read = pin!(read);
+        let mut watching = None;
+        let mut cached = pin!(None);
+        poll_fn(|cx| {
+            // Check before issuing the read and again if the read discovers a new link.
+            let before = dependency();
+            if self.state.lock().pending.contains_key(&before) {
+                return Poll::Ready(Err(PrepareBatchesError::Stale));
+            }
+            if let Poll::Ready(result) = read.as_mut().poll(cx) {
+                return Poll::Ready(result);
+            }
+            let digest = dependency();
+            if watching != Some(digest) {
+                if before != digest && self.state.lock().pending.contains_key(&digest) {
+                    return Poll::Ready(Err(PrepareBatchesError::Stale));
+                }
+                watching = Some(digest);
+                cached.set(Some(self.watch_cache(digest)));
+            }
+            cached
+                .as_mut()
+                .as_pin_mut()
+                .unwrap()
+                .poll(cx)
+                .map(|()| Err(PrepareBatchesError::Stale))
         })
         .await
     }
@@ -1539,26 +1604,22 @@ where
         Ok(ReplayStart::Above(state.branch))
     }
 
-    /// Returns the path of missing blocks through `target`, or [`None`] if `target`'s state is
-    /// cached or is the branch anchor. Forks no database batches.
+    /// Selects the missing path above the nearest cached ancestor or the applied state.
+    /// A known target needs no replay. The range stops below the held target.
     ///
-    /// `blocks` is the selected branch ending at `target`. The caller holds `target`, so the
-    /// path's range ends below it. When cached states exist and the search reaches a height whose
-    /// commitment is not resident, `blocks` discovers that digest and the search continues from
-    /// that height against the current cache, so recovery starts above the nearest cached
-    /// ancestor. When `blocks` selects no digest there, recovery starts above the branch anchor.
-    ///
-    /// For any other `target`, returns [`PrepareBatchesError::Invalid`] if it is at or below the
-    /// branch anchor's height, above the tip of `blocks`, or not the selected block at its
-    /// height, if a cached ancestor has a different height, or if discovery fails with an error
-    /// other than [`BlocksError::Unavailable`]. Returns [`PrepareBatchesError::Incomplete`] if
-    /// the selected history is unavailable.
-    async fn prepare_replay(
+    /// A contradictory link or position is invalid. Unavailable history is incomplete.
+    /// A cache fill during discovery can make the starting point stale.
+    async fn prepare_replay<V: MarshalVariant<ApplicationBlock = A::Block>>(
         &self,
         context: &E,
         blocks: &Blocks<A::Block>,
         target: Digested<A::Block>,
     ) -> Result<Option<ReplayPath<A::Block>>, PrepareBatchesError> {
+        // A cache hit can skip the walk that checks the target's parent commitment.
+        if !V::has_consistent_parent(target.inner()) {
+            return Err(PrepareBatchesError::Invalid);
+        }
+
         // A target whose state is known needs no recovery. Only a recovery is timed, from the
         // search that first finds the state missing.
         let mut start = self.replay_start(blocks, &target, None)?;
@@ -1572,10 +1633,17 @@ where
             match start {
                 ReplayStart::Known => return Ok(None),
                 ReplayStart::Above(anchor) => break anchor,
-                ReplayStart::Missing(height) => match blocks.resolve_digest(height).await? {
-                    Some(_) => start = self.replay_start(blocks, &target, Some(height))?,
-                    None => break self.branch_anchor(),
-                },
+                ReplayStart::Missing(height) => {
+                    let discovered = self
+                        .read_before_cache(blocks, height.next(), &target, async {
+                            Ok(blocks.resolve_digest(height).await?)
+                        })
+                        .await?;
+                    match discovered {
+                        Some(_) => start = self.replay_start(blocks, &target, Some(height))?,
+                        None => break self.branch_anchor(),
+                    }
+                }
             }
         };
 
@@ -1607,31 +1675,6 @@ where
         let _ = self.metrics.rebuild_pending_depth.try_set(depth);
         timer.observe(context);
     }
-
-    #[cfg(test)]
-    async fn rebuild_pending(
-        &self,
-        app: &A,
-        context: &E,
-        blocks: Blocks<A::Block>,
-        target: Digested<A::Block>,
-    ) -> Result<(), PrepareBatchesError> {
-        let Some(mut path) = self.prepare_replay(context, &blocks, target).await? else {
-            return Ok(());
-        };
-
-        // Each block forks from its predecessor's state, so the path is processed in height order.
-        while !path.exhausted() {
-            let Some((block, selected)) = path.take(&blocks)? else {
-                path.acquire().await?;
-                continue;
-            };
-            self.join_flight(app, context.child("replay"), block, selected)
-                .await?;
-        }
-        self.finish_replay(context, path);
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -1644,14 +1687,18 @@ mod tests {
         tests::{fixtures, mocks::digested},
     };
     use commonware_codec::{Encode, EncodeSize, Error as CodecError, Read, ReadExt as _, Write};
+    use commonware_coding::ReedSolomon;
     use commonware_consensus::{
         Block as ConsensusBlock, CertifiableBlock, Handoff, Heightable,
         simplex::{
-            marshal::blocks::{Ancestry, Blocks},
+            marshal::{
+                blocks::{Ancestry, Blocks},
+                coding::{Coding, types::coding_config_for_participants},
+            },
             mocks::scheme::Scheme as MockScheme,
             types::Context as ConsensusContext,
         },
-        types::{Epoch, Height, Round, View},
+        types::{Epoch, Height, Round, View, coding::Commitment},
     };
     use commonware_cryptography::{
         Digest as _, Digested, Digestible, Hasher, Sha256, Signer as _, ed25519, sha256::Digest,
@@ -1699,7 +1746,9 @@ mod tests {
         );
     }
 
-    type TestContext = ConsensusContext<Digest, ed25519::PublicKey>;
+    type TestVariant = Coding<Block, ReedSolomon<Sha256>, Sha256, ed25519::PublicKey>;
+    type TestCommitment = Commitment<Block, ReedSolomon<Sha256>, Sha256>;
+    type TestContext = ConsensusContext<TestCommitment, ed25519::PublicKey>;
 
     const PAGE_SIZE: std::num::NonZeroU16 = NZU16!(1024);
     const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(8);
@@ -1808,7 +1857,12 @@ mod tests {
                 } else {
                     View::new(view.get() - 1)
                 },
-                parent,
+                TestCommitment::from((
+                    parent,
+                    Digest::EMPTY,
+                    Digest::EMPTY,
+                    coding_config_for_participants(4),
+                )),
             ),
         }
     }
@@ -2274,8 +2328,12 @@ mod tests {
         /// Returns a selected branch ending at `target` whose only resident commitments are
         /// `target` and its parent, and whose acquisitions answer with the pushed responses.
         fn source(&self, target: &Block) -> Blocks<Block> {
+            self.suffix(target, Some(target.parent()))
+        }
+
+        fn suffix(&self, target: &Block, parent: Option<Digest>) -> Blocks<Block> {
             let provider = self.clone();
-            let (tip, digest, parent) = (target.height(), target.digest(), target.parent());
+            let (tip, digest) = (target.height(), target.digest());
             Blocks::new(
                 tip,
                 NZUsize!(1),
@@ -2283,7 +2341,7 @@ mod tests {
                     if height == tip {
                         Some(digest)
                     } else if height.next() == tip {
-                        Some(parent)
+                        parent
                     } else {
                         None
                     }
@@ -2294,6 +2352,48 @@ mod tests {
                     async move { block.map(digested) }
                 },
             )
+        }
+    }
+
+    impl Processor<deterministic::Context, ExecutionApp> {
+        async fn rebuild_pending(
+            &self,
+            context: &deterministic::Context,
+            blocks: Blocks<Block>,
+            target: Digested<Block>,
+        ) -> Result<(), PrepareBatchesError> {
+            self.execution
+                .rebuild_pending(&self.app, context, blocks, target)
+                .await
+        }
+    }
+
+    impl Execution<deterministic::Context, ExecutionApp> {
+        async fn rebuild_pending(
+            &self,
+            app: &ExecutionApp,
+            context: &deterministic::Context,
+            blocks: Blocks<Block>,
+            target: Digested<Block>,
+        ) -> Result<(), PrepareBatchesError> {
+            let Some(mut path) = self
+                .prepare_replay::<TestVariant>(context, &blocks, target)
+                .await?
+            else {
+                return Ok(());
+            };
+
+            // Process in height order so each block can fork from its predecessor.
+            while !path.exhausted() {
+                let Some((block, selected)) = path.take(&blocks)? else {
+                    path.acquire::<TestVariant>().await?;
+                    continue;
+                };
+                self.join_flight(app, context.child("replay"), block, selected)
+                    .await?;
+            }
+            self.finish_replay(context, path);
+            Ok(())
         }
     }
 
@@ -3377,6 +3477,94 @@ mod tests {
         });
     }
 
+    #[derive(Clone, Copy)]
+    enum ReplayBase {
+        Cached,
+        Applied,
+        Cold,
+    }
+
+    /// Replay checks the context and header before using either to select state.
+    #[rstest::rstest]
+    #[case::cached(ReplayBase::Cached, false)]
+    #[case::applied(ReplayBase::Applied, false)]
+    #[case::cold(ReplayBase::Cold, false)]
+    #[case::from_range(ReplayBase::Applied, true)]
+    fn replay_checks_coded_parent(
+        #[case] base: ReplayBase,
+        #[case] from_range: bool,
+        #[values(true, false)] linked: bool,
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            // The header and state root of P agree with A. Only its context can name B.
+            //
+            //     genesis -> A -> P -> child
+            //             -> B ---^
+            let mut harness = Harness::new(context).await;
+            let genesis = Block::genesis();
+            let a = harness.stage_pending_child(&genesis, View::new(1)).await;
+            let (b, _) = harness.build_child(&genesis, View::new(2)).await;
+            let mut p = harness.stage_pending_child(&a, View::new(3)).await;
+            let (mut child, _) = harness.build_child(&p, View::new(4)).await;
+            harness
+                .processor
+                .execution
+                .state
+                .lock()
+                .pending
+                .remove(&p.digest());
+            if linked {
+                p.context.parent.0 = a.context.round.view();
+            } else {
+                p.context = consensus_context(b.digest(), p.context.round.view());
+            }
+
+            // Hold P directly or read it from a range. Only the held digest is resident.
+            let probe = ApplicationProbe::new(p.digest(), []);
+            harness.processor.app.process_probe = Some(probe.clone());
+            let source = ScriptedSource::default();
+            let target = if from_range {
+                child.parent = p.digest();
+                child.context = consensus_context(p.digest(), child.context.round.view());
+                source.push([Some(p.clone())]);
+                child
+            } else {
+                p.clone()
+            };
+            match base {
+                ReplayBase::Applied => assert!(harness.finalize(a).await),
+                ReplayBase::Cold => {
+                    harness.processor.clear_pending();
+                    source.push([Some(a)]);
+                }
+                ReplayBase::Cached => {}
+            }
+
+            // A disagreement must never reach the application or its cache.
+            let result = harness
+                .processor
+                .rebuild_pending(
+                    harness.context_cell.as_present(),
+                    source.suffix(&target, None),
+                    digested(target.clone()),
+                )
+                .await;
+            assert_eq!(probe.calls(), usize::from(linked));
+            assert_eq!(harness.processor.pending_contains(&p.digest()), linked);
+            assert_eq!(harness.processor.pending_contains(&target.digest()), linked);
+            assert_eq!(
+                result,
+                if linked {
+                    Ok(())
+                } else {
+                    Err(PrepareBatchesError::Invalid)
+                }
+            );
+            let read_a = linked && matches!(base, ReplayBase::Cold);
+            assert_eq!(source.fetches(), usize::from(from_range || read_a));
+        });
+    }
+
     #[test]
     fn execution_rebuild_pending_restores_missing_chain() {
         deterministic::Runner::default().start(|context| async move {
@@ -4008,6 +4196,7 @@ mod tests {
                 ..block2
             };
             let child = Block {
+                context: consensus_context(parent.digest(), block3.context.round.view()),
                 parent: parent.digest(),
                 ..block3
             };
@@ -4635,7 +4824,11 @@ mod tests {
             }
             let selected = harness.provider.source(target.inner());
             let path = execution
-                .prepare_replay(harness.context_cell.as_present(), &selected, target.clone())
+                .prepare_replay::<TestVariant>(
+                    harness.context_cell.as_present(),
+                    &selected,
+                    target.clone(),
+                )
                 .await
                 .unwrap();
             if overtaken {

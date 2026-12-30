@@ -425,7 +425,7 @@ mod tests {
         actor::{
             core::mailbox::{AncestrySlot, Mailbox},
             metrics::Metrics as StatefulMetrics,
-            processor::{Processor, Pruning},
+            processor::{Next, Processor, Pruning},
         },
         db::{DatabaseSet, Publisher, Reader, Single, SnapshotsOf, Subscriber},
         tests::{
@@ -923,6 +923,17 @@ mod tests {
         ) -> Self {
             self.gates.lock().entry(height).or_default().extend(gates);
             self
+        }
+
+        /// Hold the request's application call once its parent is ready.
+        fn gate_request(kind: Managed, height: Height, gate: ApplicationGate) -> Self {
+            match kind {
+                Managed::Verify => Self::new(height, [gate]),
+                Managed::Prepare | Managed::Propose => Self {
+                    proposal_gate: Arc::new(Mutex::new(Some(gate))),
+                    ..Self::new(height, [])
+                },
+            }
         }
     }
 
@@ -6292,6 +6303,7 @@ mod tests {
         });
     }
 
+    /// Holds one body request. A second acquisition would abandon the original read.
     fn gated_blocks(
         tip: Height,
         body: Digested<TestBlock>,
@@ -6301,18 +6313,15 @@ mod tests {
         oneshot::Receiver<()>,
     ) {
         let (release, gate) = oneshot::channel();
-        let gate = futures::FutureExt::shared(gate);
         let (acquired, acquiring) = oneshot::channel();
-        let acquired = Mutex::new(Some(acquired));
+        let request = Mutex::new(Some((acquired, gate)));
         let blocks = Blocks::new(
             tip,
             NZUsize!(1),
             |_| None,
             move |height| {
-                if let Some(acquired) = acquired.lock().take() {
-                    let _ = acquired.send(());
-                }
-                let gate = gate.clone();
+                let (acquired, gate) = request.lock().take().expect("read restarted");
+                let _ = acquired.send(());
                 let body = (height == body.height()).then(|| body.clone());
                 async move {
                     gate.await.ok()?;
@@ -6321,6 +6330,132 @@ mod tests {
             },
         );
         (blocks, release, acquiring)
+    }
+
+    /// Caching a missing ancestor releases replay without another body delivery
+    /// or a finalization. A sibling at the same height leaves the read in place.
+    #[rstest::rstest]
+    #[case::verify(Managed::Verify)]
+    #[case::prepare(Managed::Prepare)]
+    #[case::propose(Managed::Propose)]
+    fn replay_wakes_when_another_request_caches_the_missing_state(#[case] kind: Managed) {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            let genesis = TestBlock::new(0, 0);
+            let one = TestBlock::child(&genesis, 1);
+            let sibling = TestBlock::child(&genesis, 7);
+            let two = TestBlock::child(&one, 2);
+            let three = TestBlock::child(&two, 3);
+            let (gate, started, release) = application_gate();
+            let app = ReplayGatedApp::gate_request(kind, three.height(), gate);
+            let calls = app.process_calls.clone();
+            let (mut mailbox, _, guards, actor) =
+                spawn_replay_gated_processing(&context, "cache-wake", &genesis, app).await;
+
+            // Hold the only reply for block 1 until the request drops the read.
+            let (blocks, held, acquiring) = gated_blocks(two.height(), digested(one.clone()));
+            let ancestry = Ancestry {
+                parent: digested(two.clone()),
+                blocks,
+            };
+            let runtime = context.child("waiting");
+            let mut waiter = mailbox.clone();
+            let mut request = std::pin::pin!(async move {
+                match kind {
+                    Managed::Verify => {
+                        waiter
+                            .verify((runtime, three.context()), digested(three), ancestry)
+                            .await
+                    }
+                    Managed::Propose => waiter
+                        .propose((runtime, three.context()), ancestry, ())
+                        .await
+                        .is_some(),
+                    Managed::Prepare => matches!(
+                        waiter
+                            .prepare((runtime, three.context()), ancestry, ())
+                            .await,
+                        Handoff::Vote(_)
+                    ),
+                }
+            });
+            assert!(poll!(&mut request).is_pending());
+            acquiring.await.unwrap();
+
+            // Only the matching state lets the original request reach the application.
+            for block in [sibling, one] {
+                assert!(!held.is_closed());
+                assert!(
+                    verify_with(
+                        &mut mailbox,
+                        (context.child("supply"), block.context()),
+                        [digested(block), digested(genesis.clone())],
+                    )
+                    .await
+                );
+                processing_fence(&mailbox).await;
+            }
+            started.await.unwrap();
+            assert!(held.is_closed());
+            assert_eq!(calls.at(Height::new(1)), 2);
+            assert_eq!(calls.at(two.height()), 1);
+            release.send(()).unwrap();
+            assert!(request.await);
+            actor.abort();
+            drop(guards);
+        });
+    }
+
+    /// A queued range can miss the cache notification before its first poll.
+    #[test]
+    fn queued_replay_skips_a_newly_cached_block() {
+        deterministic::Runner::default().start(|context| async move {
+            let genesis = TestBlock::new(0, 0);
+            let one = TestBlock::child(&genesis, 1);
+            let two = TestBlock::child(&one, 2);
+            let app = ReplayGatedApp::new(Height::zero(), []);
+            let (_mailbox, _guards, driver) =
+                application_processing(&context, "queued-replay", app, test_databases()).await;
+            let verifier = driver.processor.verifier();
+
+            // Finish the search, leaving the read of block 1 queued.
+            let blocks = Blocks::new(
+                two.height(),
+                NZUsize!(1),
+                |_| None,
+                |_| async { panic!("the cached block must not be requested") },
+            );
+            let ancestry = Ancestry {
+                parent: digested(two.clone()),
+                blocks,
+            };
+            let prepared = verifier.prepare(&context, None, ancestry);
+            let mut prepared = verifier
+                .acquire(context.child("search"), driver.marshal.clone(), prepared)
+                .await
+                .unwrap();
+            assert!(matches!(
+                verifier.next(&context, &mut prepared),
+                Ok(Next::Acquire)
+            ));
+
+            // Another job supplies the exact state before the read gets a chance to run.
+            verifier
+                .process(
+                    context.child("supply"),
+                    digested(one),
+                    fixtures::pending_blocks(genesis.height()),
+                )
+                .await
+                .unwrap();
+            let mut prepared = verifier
+                .acquire(context.child("read"), driver.marshal, prepared)
+                .await
+                .unwrap();
+            assert!(matches!(
+                verifier.next(&context, &mut prepared),
+                Ok(Next::Process(block, _)) if block.digest() == two.digest()
+            ));
+        });
     }
 
     /// While one caller waits for a body, another proves the step. The next
@@ -6338,9 +6473,10 @@ mod tests {
             let two = TestBlock::child(&one, 2);
             let three = TestBlock::child(&two, 3);
             let four = TestBlock::child(&three, 4);
-            let app = ReplayGatedApp::new(one.height(), []);
+            let (gate, started, release) = application_gate();
+            let app = ReplayGatedApp::gate_request(kind, four.height(), gate);
             let calls = app.process_calls.clone();
-            let (mut mailbox, marshal, guards, actor) =
+            let (mut mailbox, _, guards, actor) =
                 spawn_replay_gated_processing(&context, "retained-verdict", &genesis, app).await;
 
             // The request holds block 3 and waits on block 2. Another caller supplies
@@ -6361,11 +6497,12 @@ mod tests {
             };
             let mut request = send_managed(&context, &mailbox, kind, blocks);
             assert!(poll!(&mut request).is_pending());
-            await_marshal_replies(&mailbox, &marshal).await;
+            processing_fence(&mailbox).await;
 
-            // Only independent verifications receive the missing body.
+            // Hold the request above the recovered state while finalization selects a fork.
             assert!(verify(&two, &one).await);
             assert!(verify(&three, &two).await);
+            started.await.unwrap();
             let winner = if retained {
                 one
             } else {
@@ -6376,6 +6513,7 @@ mod tests {
             receipt.await.unwrap();
 
             // Leave block 2 unavailable and send no further finalizations.
+            release.send(()).unwrap();
             assert_eq!(request.await, retained);
             assert_eq!(calls.at(three.height()), 1);
             actor.abort();
@@ -6547,7 +6685,7 @@ mod tests {
     #[rstest::rstest]
     #[case::candidate(true)]
     #[case::missing_ancestor(false)]
-    fn finalization_rechecks_a_verdict_cached_during_the_hook(#[case] candidate: bool) {
+    fn replay_uses_state_cached_during_the_finalization_hook(#[case] candidate: bool) {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
             let genesis = TestBlock::new(0, 0);
             let winner = TestBlock::child(&genesis, 1);
@@ -6604,17 +6742,16 @@ mod tests {
             let (acknowledgement, receipt) = Exact::handle();
             let _ = mailbox.report(Update::Block(digested(winner), acknowledgement));
             entered.await.unwrap();
-            release.send(()).unwrap();
-            assert!(second.await);
-            assert!(poll!(&mut first).is_pending());
             let after_seal = reads.load(Ordering::SeqCst);
             assert!(after_seal > 0);
+            release.send(()).unwrap();
+            assert!(second.await);
+            assert!(first.await);
 
-            // The hook wakes the request that can reuse the new state.
-            // The unrelated read keeps its place.
+            // Both requests completed before the hook returned. The unrelated read keeps
+            // its place through both the cache fills and the end of the hook.
             finish.send(()).unwrap();
             receipt.await.unwrap();
-            assert!(first.await);
             assert_eq!(calls.at(missing.height()), 1);
             assert_eq!(calls.at(block.height()), 1);
             assert_eq!(reads.load(Ordering::SeqCst), after_seal);
@@ -7730,6 +7867,73 @@ mod tests {
                     .verification(context.child("verify"), block, parent, history)
                     .await
             );
+            for block in &chain {
+                assert_eq!(harness.process_calls.at(block.height()), 1);
+            }
+            harness.stop().await;
+        });
+    }
+
+    /// A cached intermediate state can replace a body needed by either discovery or a range.
+    #[rstest::rstest]
+    #[case::discover(2, true)]
+    #[case::cold_suffix(2, false)]
+    #[case::walk_in_progress(3, false)]
+    #[case::range(0, true)]
+    fn replay_wakes_for_a_cached_intermediate_ancestor(#[case] start: usize, #[case] cached: bool) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            // Marshal has only block 3. Optionally start with block 1 cached.
+            let genesis = TestBlock::new(0, 0);
+            let chain = successors(&genesis, 5);
+            let [one, two, three, four, five] = &chain[..] else {
+                unreachable!()
+            };
+            let app = ReplayGatedApp::new(Height::zero(), []);
+            let harness = HeldRead::with_app(&context, "cache-intermediate", app, &[three]).await;
+            if cached {
+                assert!(
+                    harness
+                        .verification(
+                            context.child("first"),
+                            one,
+                            &genesis,
+                            History::anchored([genesis.digest()])
+                        )
+                        .await
+                );
+            }
+
+            // The range needs block 2 or its state. A suffix may reveal that
+            // dependency only after the walk has read block 3.
+            let digests = [
+                genesis.digest(),
+                one.digest(),
+                two.digest(),
+                three.digest(),
+                four.digest(),
+            ];
+            let history = if start == 0 {
+                History::anchored(digests)
+            } else {
+                History::suffix(&digests[start..])
+            };
+            let mut request = harness.verification(context.child("waiting"), five, four, history);
+            assert!(poll!(&mut request).is_pending());
+            await_marshal_replies(&harness.mailbox, &harness.marshal.mailbox).await;
+            assert!(poll!(&mut request).is_pending());
+
+            // Only the processor sees block 2. Resume above it and execute each block once.
+            assert!(
+                harness
+                    .verification(
+                        context.child("supply"),
+                        two,
+                        one,
+                        History::suffix([one.digest()])
+                    )
+                    .await
+            );
+            assert!(request.await);
             for block in &chain {
                 assert_eq!(harness.process_calls.at(block.height()), 1);
             }

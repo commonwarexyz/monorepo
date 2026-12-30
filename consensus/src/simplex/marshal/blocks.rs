@@ -25,6 +25,12 @@ trait Source<B: Block>: Send + Sync {
     /// Returns the resident digest selected at `height`.
     fn digest(&self, height: Height) -> Option<B::Digest>;
 
+    /// The bottom of the contiguous suffix tracked by marshal, if any.
+    #[commonware_macros::stability(ALPHA)]
+    fn lowest(&self) -> Option<(Height, B::Digest)> {
+        None
+    }
+
     /// Acquires the selected block at `height` and checks it against the resident digest.
     fn fetch(self: Arc<Self>, height: Height) -> BoxFuture<'static, Result<Digested<B>, Error>>;
 
@@ -530,6 +536,19 @@ impl<S: Verifier, V: Variant, N: Array> SelectedSource<S, V, N> {
 }
 
 impl<S: Verifier, V: Variant, N: Array> Source<V::ApplicationBlock> for SelectedSource<S, V, N> {
+    #[commonware_macros::stability(ALPHA)]
+    fn lowest(&self) -> Option<(Height, <V::ApplicationBlock as Digestible>::Digest)> {
+        let (height, commitment) = match &self.below {
+            Below::Walked(walk) => walk.lock().lowest(),
+            Below::Canonical => (
+                Height::new(suffix_start(self.parent_height, self.commitments.len())?),
+                *self.commitments.first()?,
+            ),
+            Below::Unknown => return None,
+        };
+        Some((height, V::commitment_to_inner(commitment)))
+    }
+
     fn digest(&self, height: Height) -> Option<<V::ApplicationBlock as Digestible>::Digest> {
         suffix_at(self.parent_height, &self.commitments, height)
             .or_else(|| match &self.below {
@@ -676,6 +695,16 @@ impl<B: Block> Blocks<B> {
             return None;
         }
         self.source.digest(height)
+    }
+
+    /// Returns the height and digest at the bottom of marshal's known suffix, without
+    /// starting a read. A walk can extend this suffix while a range is pending.
+    /// Canonical-only and callback sources do not track a suffix.
+    #[commonware_macros::stability(ALPHA)]
+    pub fn lowest_known(&self) -> Option<(Height, B::Digest)> {
+        self.source
+            .lowest()
+            .filter(|(height, _)| *height <= self.tip)
     }
 
     /// Returns the selected digest at `height`, discovering it if it is not resident.
@@ -1654,6 +1683,10 @@ mod tests {
                 History::suffix(resident.clone()),
             );
             for source in [&anchored, &suffix] {
+                assert_eq!(
+                    source.lowest_known(),
+                    Some((Height::new(7), blocks[7].digest()))
+                );
                 let digest = source.resolve_digest(Height::new(8)).now_or_never();
                 assert_eq!(digest, Some(Ok(Some(blocks[8].digest()))));
                 let digest = source.resolve_digest(Height::new(10)).now_or_never();
@@ -1676,7 +1709,12 @@ mod tests {
             let digest = scripted.drive(&mut receiver, suffix.resolve_digest(Height::new(5)));
             assert_eq!(digest, Ok(Some(blocks[5].digest())));
             assert_eq!(suffix.digest(Height::new(5)), Some(blocks[5].digest()));
+            assert_eq!(
+                suffix.lowest_known(),
+                Some((Height::new(5), blocks[5].digest()))
+            );
             let above = suffix.ending_at(Height::new(4));
+            assert_eq!(above.lowest_known(), None);
             let digest = above.resolve_digest(Height::new(5)).now_or_never();
             assert_eq!(digest, Some(Ok(None)));
 

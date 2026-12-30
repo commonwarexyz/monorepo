@@ -1502,13 +1502,14 @@ fn out_of_order_certifications_complete_on_qmdb() {
 }
 
 /// On a real QMDB, finalizations and the out-of-order certifications queued after them
-/// complete while a proposal still waits for its parent.
+/// complete while a proposal still waits for an uncached ancestor.
 #[test]
 fn finalizations_and_certifications_complete_during_proposal_parent_lookup_on_qmdb() {
-    // The runner budget is only a hang guard. The proposal's parent never arrives, so a
-    // finalization or certification waiting for the proposal would never complete.
+    // Keep block 7 out of both marshal and the execution cache. Certifying the first
+    // six blocks cannot release the proposal's wait for it.
     deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
-        let (genesis, blocks) = build_chain(&context, 6).await;
+        let (genesis, chain) = build_chain(&context, 9).await;
+        let blocks = &chain[..6];
         let ancestor_commitments = blocks.iter().map(|block| block.parent).collect::<Vec<_>>();
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
         let mut signing_context = context.child("signing");
@@ -1598,7 +1599,7 @@ fn finalizations_and_certifications_complete_during_proposal_parent_lookup_on_qm
         let stateful_actor = stateful.start();
         let databases = stateful_mailbox.subscribe_databases().await;
 
-        for block in &blocks {
+        for block in blocks {
             assert!(
                 marshal
                     .verified(block.context.round, digested(block.clone()))
@@ -1634,11 +1635,11 @@ fn finalizations_and_certifications_complete_during_proposal_parent_lookup_on_qm
             );
         }
 
-        // Start a proposal with an unavailable history, then report the first three finalizations.
+        // Build on block 8 without access to block 7, then report the first three finalizations.
         let mut proposer = stateful_mailbox.clone();
         let mut proposal = Box::pin(proposer.propose(
-            (context.child("propose"), blocks[5].context.clone()),
-            fixtures::ancestry(digested(blocks[4].clone())),
+            (context.child("propose"), chain[8].context.clone()),
+            fixtures::ancestry(digested(chain[7].clone())),
             (),
         ));
         assert!(futures::poll!(&mut proposal).is_pending());
