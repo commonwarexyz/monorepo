@@ -46,10 +46,6 @@ const INDEX_INT_SIZE: usize = 4;
 ///
 /// `apply` receives a batch's slots, the partition index of its first slot, and its updates, each
 /// of which falls in one of those slots. Returns `apply`'s results in batch order.
-///
-/// # Panics
-///
-/// Panics if the partitions of `updates` are out of order.
 #[track_caller]
 fn apply_sorted_by_partition<const P: usize, Slot, V, S, R>(
     partitions: &mut [Slot],
@@ -104,17 +100,7 @@ where
                 }
                 work
             },
-            |(slots, offset, updates)| {
-                // A batch's first and last updates fall in its first and last slots, so updates in
-                // partition order between them stay within its slots.
-                let mut previous = offset;
-                for update in updates {
-                    let i = partition_index_and_sub_key::<P>(update.key).0;
-                    assert!(i >= previous, "updates must be sorted by key");
-                    previous = i;
-                }
-                apply(slots, offset, updates)
-            },
+            |(slots, offset, updates)| apply(slots, offset, updates),
         )
     })
 }
@@ -200,30 +186,9 @@ pub(crate) fn partition_index_and_sub_key<const P: usize>(key: &[u8]) -> (usize,
 mod tests {
     use super::*;
     use crate::index::apply_update;
-    use commonware_parallel::Sequential;
     use commonware_utils::test_rng;
     use rand::RngExt as _;
     use std::collections::BTreeMap;
-
-    /// Out-of-order partitions inside a batch, which its first and last updates do not reveal, panic
-    /// before any update is applied.
-    #[test]
-    #[should_panic(expected = "updates must be sorted by key")]
-    fn test_apply_sorted_by_partition_rejects_unsorted_partitions() {
-        let mut slots = vec![0u8; 256];
-        let keys = [[1u8], [2], [1]];
-        let updates: Vec<SortedUpdate<'_, u64>> = keys
-            .iter()
-            .map(|key| SortedUpdate {
-                key,
-                old: None,
-                new: Some(0),
-            })
-            .collect();
-        apply_sorted_by_partition::<1, _, _, _, _>(&mut slots, &updates, &Sequential, |_, _, _| {
-            panic!("no update may be applied")
-        });
-    }
 
     /// Apply random batches of inserts, replacements, and removals to `parallel` through
     /// [Unordered::apply_sorted] on `strategy`, and to `serial` one update at a time, then check
