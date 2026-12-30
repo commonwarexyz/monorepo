@@ -75,12 +75,14 @@ impl<E: Context + Spawner, S: Strategy> StagedState<E, S> {
         // Keep the EVM keys so writes can find their slots without hashing storage keys again.
         let mut hashes = BTreeSet::new();
         let mut account_slots = AHashMap::with_capacity(addresses.len());
+        db.accounts.reserve(addresses.len());
         for (index, (address, record)) in addresses.into_iter().zip(records).enumerate() {
             account_slots.insert(address, index);
             collect_code(record.as_ref(), &mut hashes);
             db.insert_account(address, record);
         }
         let mut storage_slots = AHashMap::with_capacity(slots.len());
+        db.storage.reserve(slots.len());
         for (index, (key, value)) in slots.into_iter().zip(values).enumerate() {
             storage_slots.insert(key, index);
             db.insert_storage(

@@ -4,7 +4,7 @@
 
 use crate::{
     consensus::FinalizedHeightTracker,
-    mempool::Mempool,
+    mempool::{Mempool, PoolTx},
     metrics::EvmMetrics,
     node::EvmConfig,
     outbox::OutboxSender,
@@ -112,17 +112,51 @@ pub struct CachedOutcome {
     committed_nonces: Vec<((Address, u32), u64)>,
 }
 
-/// The first read resolves each WOTS+C key ID before the second read looks
-/// up the corresponding payment head and generation.
+/// A rotation between admission and proposal can change the key in this slot.
+struct PaymentLane {
+    owner: Address,
+    id_slot: U256,
+    lane: u8,
+    hint: Option<B256>,
+}
+
+impl PaymentLane {
+    fn slots(&self, id: B256) -> [(Address, U256); 2] {
+        [
+            wots::slot_header(self.owner, id),
+            wots::slot_lane(self.owner, id, self.lane),
+        ]
+        .map(|slot| (ACCOUNT_MANAGER_ADDRESS, slot))
+    }
+
+    fn missing(&self, parent: &PreloadedDb) -> Option<[(Address, U256); 2]> {
+        let word = parent.storage[&(ACCOUNT_MANAGER_ADDRESS, self.id_slot)];
+        let id = B256::from(word.to_be_bytes::<32>());
+        if word.is_zero() || self.hint == Some(id) {
+            return None;
+        }
+        Some(self.slots(id))
+    }
+}
+
 #[derive(Default)]
 struct Preload {
     accounts: Vec<Address>,
     storage: Vec<(Address, U256)>,
-    lanes: Vec<(Address, U256, u8)>,
+    lanes: Vec<PaymentLane>,
 }
 
 impl Preload {
-    fn add(&mut self, (raw, sender): &(Bytes, Address)) {
+    fn payment(&mut self, lane: PaymentLane) {
+        if let Some(id) = lane.hint {
+            self.storage.extend(lane.slots(id));
+        }
+        self.lanes.push(lane);
+    }
+
+    fn add(&mut self, tx: &PoolTx) {
+        let PoolTx { raw, sender, .. } = tx;
+
         // Every sender has an account policy, including implicit Ethereum signers.
         self.accounts.push(*sender);
         self.storage
@@ -180,7 +214,12 @@ impl Preload {
                         self.storage.push((ACCOUNT_MANAGER_ADDRESS, id_slot));
                         if aa_tx.is_wots_payment() {
                             if let Ok(proof) = wots::Witness::parse(&w.signature) {
-                                self.lanes.push((*sender, id_slot, proof.lane()));
+                                self.payment(PaymentLane {
+                                    owner: *sender,
+                                    id_slot,
+                                    lane: proof.lane(),
+                                    hint: tx.wots_key_id,
+                                });
                             }
                         } else if aa_tx.nonce_key != 0 {
                             for slot in [slot_key_target, slot_key_selectors, slot_key_escrow] {
@@ -448,10 +487,10 @@ where
     /// deduplicated keys are passed to the staged QMDB batches.
     fn collect_preload_keys(
         &self,
-        txs: &[(Bytes, Address)],
+        txs: &[Arc<PoolTx>],
         beneficiary: Address,
         height: u64,
-        lanes: &mut Vec<(Address, U256, u8)>,
+        lanes: &mut Vec<PaymentLane>,
     ) -> (Vec<Address>, Vec<(Address, U256)>) {
         // Compute slot hashes and decode access lists on the worker pool.
         let mut keys = self.strategy.fold(
@@ -574,7 +613,7 @@ where
         base_fee: u64,
         beneficiary: Address,
         epoch: u64,
-        txs: &[(Bytes, Address)],
+        txs: &[Arc<PoolTx>],
     ) -> Result<(BalBlockExecution, StagedState<E, S>), ExecutionError> {
         let max_block_txs = self.config.max_block_txs.min(MAX_BLOCK_TXS);
         let prefix = &txs[..txs.len().min(max_block_txs)];
@@ -585,32 +624,23 @@ where
             })
             .await?;
 
-        // Once key IDs are known, fetch all live payment heads in one expansion.
+        // Resolve missing or stale hints together against the proposal parent.
         if !lanes.is_empty() {
             let heads = self
                 .strategy
-                .map_collect_vec(lanes, |(owner, id_slot, lane)| {
-                    let id = parent_db.storage[&(ACCOUNT_MANAGER_ADDRESS, id_slot)];
-                    if id.is_zero() {
-                        return None;
-                    }
-                    let id = B256::from(id.to_be_bytes::<32>());
-                    Some([
-                        wots::slot_header(owner, id),
-                        wots::slot_lane(owner, id, lane),
-                    ])
-                });
+                .map_collect_vec(lanes, |lane| lane.missing(&parent_db));
             let missing = StateMisses {
                 storage: heads
                     .into_iter()
                     .flatten()
                     .flatten()
-                    .map(|slot| (ACCOUNT_MANAGER_ADDRESS, slot))
                     .filter(|key| !parent_db.storage.contains_key(key))
                     .collect(),
                 ..Default::default()
             };
-            staged = staged.expand(&mut parent_db, None, missing).await?;
+            if !missing.is_empty() {
+                staged = staged.expand(&mut parent_db, None, missing).await?;
+            }
         }
 
         // A missing read or a conflict discards the entire speculative pass.
@@ -621,7 +651,10 @@ where
         let strategy = self.strategy.clone();
         let db = Arc::new(parent_db);
         let snapshot = Arc::clone(&db);
-        let candidates = prefix.to_vec();
+        let candidates = prefix
+            .iter()
+            .map(|tx| (tx.raw.clone(), tx.sender))
+            .collect::<Vec<_>>();
         let result = env
             .child("parallel_proposal")
             .shared(true)
@@ -691,7 +724,8 @@ where
         let mut included = 0;
         let mut ready_txs: Vec<(Bytes, Address)> = Vec::with_capacity(txs.len());
         let mut preload_evicted: Vec<B256> = Vec::new();
-        for (raw, sender) in txs {
+        for tx in txs {
+            let PoolTx { raw, sender, .. } = tx.as_ref();
             if included == max_block_txs {
                 break;
             }
@@ -1053,11 +1087,6 @@ where
             MAX_BLOCK_BODY_BYTES,
             base_fee,
         );
-        let candidate_pairs: Vec<(Bytes, Address)> = candidates
-            .iter()
-            .map(|tx| (tx.raw.clone(), tx.sender))
-            .collect();
-
         let (output, staged) = self
             .execute_proposer_with_preload(
                 &env,
@@ -1069,7 +1098,7 @@ where
                 base_fee,
                 self.config.beneficiary,
                 epoch,
-                &candidate_pairs,
+                &candidates,
             )
             .await?;
         self.mempool.evict_hashes(&output.rejected_hashes);
@@ -1493,5 +1522,49 @@ where
         self.metrics
             .outbox_pending
             .set(self.outbox.pending() as i64);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payment_preload_follows_the_parent_after_rotation() {
+        // The transaction names slot two and lane three. Only the parent knows the live ID.
+        let owner = Address::repeat_byte(1);
+        let id_slot = slot_key_id(owner, 2);
+        let live = B256::repeat_byte(2);
+        let old = B256::repeat_byte(3);
+        let mut parent = PreloadedDb::default();
+        parent.insert_storage(
+            ACCOUNT_MANAGER_ADDRESS,
+            id_slot,
+            U256::from_be_bytes(live.0),
+        );
+        let slots = |id| {
+            [
+                (ACCOUNT_MANAGER_ADDRESS, wots::slot_header(owner, id)),
+                (ACCOUNT_MANAGER_ADDRESS, wots::slot_lane(owner, id, 3)),
+            ]
+        };
+
+        // A matching hint puts both reads in the first batch. A stale or
+        // missing hint must expand that batch with the parent's slots.
+        for hint in [Some(live), Some(old), None] {
+            let mut keys = Preload::default();
+            keys.payment(PaymentLane {
+                owner,
+                id_slot,
+                lane: 3,
+                hint,
+            });
+            assert_eq!(
+                keys.storage,
+                hint.into_iter().flat_map(slots).collect::<Vec<_>>()
+            );
+            let missing = keys.lanes[0].missing(&parent);
+            assert_eq!(missing, (hint != Some(live)).then(|| slots(live)));
+        }
     }
 }

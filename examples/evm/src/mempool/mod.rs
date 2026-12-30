@@ -138,6 +138,9 @@ pub struct PoolTx {
     pub max_priority_fee_per_gas: u128,
     /// EIP-2718 type byte.
     pub tx_type: u8,
+    /// Optional hint for preloading a WOTS+C payment. The parent state
+    /// determines which key and lane actually authorize the transaction.
+    pub wots_key_id: Option<B256>,
 }
 
 impl PoolTx {
@@ -320,13 +323,14 @@ impl Mempool {
         if tx.gas_limit < 21_000 || tx.gas_limit > self.config.max_tx_gas_limit {
             return Err(MempoolError::InvalidGasLimit(tx.gas_limit));
         }
-        // A stateless check cannot authenticate a registered slot.
+        // Retain the key ID only as a hint for the proposer's first read.
+        let mut wots_key_id = None;
         if !tx
             .authenticate_stateless()
             .map_err(MempoolError::InvalidSignature)?
         {
             let (state, timestamp) = snapshot.ok_or(MempoolError::StateAuthenticationRequired)?;
-            prepare_registered_aa(&tx, state, timestamp, payments)
+            wots_key_id = prepare_registered_aa(&tx, state, timestamp, payments)
                 .map_err(MempoolError::InvalidSignature)?;
         } else if tx.auth_mode == AaAuthMode::ImplicitSecp256k1 as u8
             && let Some((state, _)) = snapshot
@@ -345,6 +349,7 @@ impl Mempool {
             max_fee_per_gas: tx.max_fee_per_gas,
             max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
             tx_type: TX_AA_NATIVE_TYPE,
+            wots_key_id,
         })
     }
 
@@ -408,6 +413,7 @@ impl Mempool {
             max_fee_per_gas: max_fee,
             max_priority_fee_per_gas: max_priority,
             tx_type,
+            wots_key_id: None,
         })
     }
 
@@ -808,7 +814,7 @@ fn prepare_slot(
     witness: &AaSignerWitness,
     kind: KeyType,
     payments: &mut Vec<wots::Payment>,
-) -> Result<(), String> {
+) -> Result<Option<B256>, String> {
     let word = |slot| {
         db.storage
             .get(&(ACCOUNT_MANAGER_ADDRESS, slot))
@@ -825,7 +831,7 @@ fn prepare_slot(
                 .payment(digest, header, lane)
                 .map_err(|e| e.to_string())?,
         );
-        return Ok(());
+        return Ok(tx.is_wots_payment().then_some(id));
     }
     if tx.is_wots_payment() {
         return Err("payment lane requires WOTS+C".into());
@@ -840,7 +846,8 @@ fn prepare_slot(
     if stored != kind {
         return Err("key blob type mismatch".into());
     }
-    verify_signature(kind, pk, digest, &witness.signature).map_err(|e| e.to_string())
+    verify_signature(kind, pk, digest, &witness.signature).map_err(|e| e.to_string())?;
+    Ok(None)
 }
 
 /// Check account policy and bind any outstanding WOTS+C checks to this snapshot.
@@ -849,7 +856,7 @@ fn prepare_registered_aa(
     db: &PreloadedDb,
     timestamp: u64,
     payments: &mut Vec<wots::Payment>,
-) -> Result<(), String> {
+) -> Result<Option<B256>, String> {
     let caller = tx.sender;
     let acc = db
         .accounts
@@ -891,13 +898,16 @@ fn prepare_registered_aa(
             && acc.nonce == 0
             && (acc.code_hash == B256::ZERO || acc.code_hash == alloy_primitives::KECCAK256_EMPTY)
         {
-            return tx.authenticate_opening();
+            tx.authenticate_opening()?;
+            return Ok(None);
         }
         return Err("AA not enabled on account".into());
     }
 
     let digest = tx.signing_digest();
     if tx.nonce_key == 0 || tx.is_wots_payment() {
+        // Only a single-witness payment has a lane to preload.
+        let mut wots_key_id = None;
         let mut total_weight: u16 = 0;
         for w in &tx.signers {
             let kword = db
@@ -913,7 +923,7 @@ fn prepare_registered_aa(
             {
                 return Err(format!("key slot {} unauthorized", w.key_slot));
             }
-            prepare_slot(tx, db, digest, w, kmeta.key_type, payments)?;
+            wots_key_id = prepare_slot(tx, db, digest, w, kmeta.key_type, payments)?;
             total_weight = total_weight
                 .checked_add(kmeta.weight)
                 .ok_or_else(|| "weight overflow".to_string())?;
@@ -921,7 +931,7 @@ fn prepare_registered_aa(
         if total_weight < meta.threshold.max(1) {
             return Err("insufficient multisig weight".into());
         }
-        Ok(())
+        Ok(wots_key_id)
     } else {
         let slot = tx.nonce_key;
         let kword = db
@@ -1071,6 +1081,7 @@ mod tests {
                 max_fee_per_gas: fee,
                 max_priority_fee_per_gas: fee,
                 tx_type: TX_AA_NATIVE_TYPE,
+                wots_key_id: None,
             })
             .unwrap();
         }
@@ -1104,6 +1115,7 @@ mod tests {
                 max_fee_per_gas: u128::from(DEFAULT_BASE_FEE),
                 max_priority_fee_per_gas: 0,
                 tx_type: TX_AA_NATIVE_TYPE,
+                wots_key_id: None,
             })
             .unwrap();
         }

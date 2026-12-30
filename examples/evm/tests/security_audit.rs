@@ -1147,6 +1147,7 @@ fn astra_mempool_enforces_max_tx_bytes_and_replacement_byte_cap() {
         max_fee_per_gas: 10_000_000_000,
         max_priority_fee_per_gas: 1_000_000_000,
         tx_type: 2,
+        wots_key_id: None,
     };
     assert!(matches!(
         pool.insert_validated(huge),
@@ -1164,6 +1165,7 @@ fn astra_mempool_enforces_max_tx_bytes_and_replacement_byte_cap() {
         max_fee_per_gas: 10_000_000_000,
         max_priority_fee_per_gas: 1_000_000_000,
         tx_type: 2,
+        wots_key_id: None,
     };
     pool.insert_validated(base_tx).expect("initial insert fits");
 
@@ -1177,6 +1179,7 @@ fn astra_mempool_enforces_max_tx_bytes_and_replacement_byte_cap() {
         max_fee_per_gas: 20_000_000_000,
         max_priority_fee_per_gas: 2_000_000_000,
         tx_type: 2,
+        wots_key_id: None,
     };
     assert!(matches!(
         pool.insert_validated(bloated_replacement),
@@ -1338,6 +1341,7 @@ fn mempool_per_sender_limit() {
                     max_fee_per_gas: 10_000_000_000,
                     max_priority_fee_per_gas: 1_000_000_000,
                     tx_type: 0x7a,
+                    wots_key_id: None,
                 };
                 match pool.insert_validated(tx) {
                     Ok(_) => accepted += 1,
@@ -1565,8 +1569,13 @@ fn wots_openings_are_independent_and_reverts_retire_the_signing_key() {
             .is_err()
     );
     assert!(propose(&db, 2, &[(forged.encode_2718(), owner)], false).is_err());
-    pool.submit_raw_tx_with_db(later.encode_2718(), &db, 0)
+    let hash = pool
+        .submit_raw_tx_with_db(later.encode_2718(), &db, 0)
         .unwrap();
+    assert_eq!(
+        pool.get_tx(hash).unwrap().wots_key_id,
+        Some(wallet.key_id())
+    );
     apply_checked(
         &mut db,
         2,
