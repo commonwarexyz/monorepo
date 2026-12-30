@@ -455,14 +455,13 @@ fn rounds<W: Words>(words: W, a: &mut [W::Word; WORDS]) {
 #[inline(never)]
 pub(super) fn arm_blocks<S: Neon, const RATE: usize>(
     simd: S,
-    state: &mut [u64; WORDS],
+    lanes: &mut [u64; WORDS],
     blocks: &[[u8; RATE]],
     mut last: Option<&[u8; RATE]>,
 ) {
     const { assert!(RATE.is_multiple_of(8) && RATE <= 8 * WORDS) };
 
     // Combine the first block with the canonical state before rotating the lanes.
-    let mut lanes = *state;
     let mut blocks = blocks.iter();
     if let Some(block) = blocks.next() {
         for (word, bytes) in lanes.iter_mut().zip(block.as_chunks::<8>().0) {
@@ -476,8 +475,8 @@ pub(super) fn arm_blocks<S: Neon, const RATE: usize>(
     // Each additional block enters the rotated state directly.
     loop {
         for &[first, second] in ROUND_CONSTANTS.as_chunks::<2>().0 {
-            arm_round(simd, &mut lanes, first);
-            arm_round(simd, &mut lanes, second);
+            arm_round(simd, lanes, first);
+            arm_round(simd, lanes, second);
         }
 
         let Some(block) = blocks.next().or_else(|| last.take()) else {
@@ -503,7 +502,6 @@ pub(super) fn arm_blocks<S: Neon, const RATE: usize>(
     for (word, shift) in lanes.iter_mut().zip(SHIFT) {
         *word = word.rotate_left(shift);
     }
-    *state = lanes;
 }
 
 /// EOR and BIC rotate their second operand to the right. Each rotation
