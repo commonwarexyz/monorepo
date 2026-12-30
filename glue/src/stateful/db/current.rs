@@ -29,6 +29,7 @@ use commonware_storage::{
             Db,
             batch::{MerkleizedBatch, Slot, Staged, UnmerkleizedBatch},
         },
+        floor::{Policy, Proportional},
         operation::Key,
         sync,
         value::ValueEncoding,
@@ -181,7 +182,8 @@ where
     S: Strategy,
     Operation<F, unordered::Update<K, V>>: Codec,
 {
-    /// Applies `slots` to staged reads and `unstaged` writes to unread keys, then merkleizes.
+    /// Applies `slots` to staged reads and `unstaged` writes to unread keys, then merkleizes
+    /// with the [`Proportional`] floor policy.
     ///
     /// `slots` holds one [`Slot`] per staged read, in the order of the keys passed to `stage`
     /// followed by each [`expand`](Self::expand) range. A key staged in several slots takes its
@@ -196,10 +198,24 @@ where
         slots: Vec<Slot<V::Value>>,
         unstaged: Vec<(K, Option<V::Value>)>,
     ) -> Result<Merkleized<Db<F, E, C, I, H, unordered::Update<K, V>, N, S>>, BatchError<F>> {
+        self.merkleize_with(slots, unstaged, &mut Proportional)
+            .await
+    }
+
+    /// Like [`Self::merkleize`], with a caller-supplied [`Policy`] for the inactivity floor.
+    /// The policy can change the committed root. The same errors and panics apply.
+    pub async fn merkleize_with(
+        self,
+        slots: Vec<Slot<V::Value>>,
+        unstaged: Vec<(K, Option<V::Value>)>,
+        policy: &mut impl Policy<F, K, V::Value>,
+    ) -> Result<Merkleized<Db<F, E, C, I, H, unordered::Update<K, V>, N, S>>, BatchError<F>> {
         let Self { staged, db } = self;
         let inner = {
             let guard = db.read().await?;
-            staged.merkleize(slots, unstaged, &guard).await?
+            staged
+                .merkleize_with(slots, unstaged, &guard, policy)
+                .await?
         };
         Ok(Merkleized { inner, db })
     }
@@ -220,7 +236,8 @@ where
     S: Strategy,
     Operation<F, ordered::Update<K, V>>: Codec,
 {
-    /// Applies `slots` to staged reads and `unstaged` writes to unread keys, then merkleizes.
+    /// Applies `slots` to staged reads and `unstaged` writes to unread keys, then merkleizes
+    /// with the [`Proportional`] floor policy.
     ///
     /// `slots` holds one [`Slot`] per staged read, in the order of the keys passed to `stage`
     /// followed by each [`expand`](Self::expand) range. A key staged in several slots takes its
@@ -235,10 +252,24 @@ where
         slots: Vec<Slot<V::Value>>,
         unstaged: Vec<(K, Option<V::Value>)>,
     ) -> Result<Merkleized<Db<F, E, C, I, H, ordered::Update<K, V>, N, S>>, BatchError<F>> {
+        self.merkleize_with(slots, unstaged, &mut Proportional)
+            .await
+    }
+
+    /// Like [`Self::merkleize`], with a caller-supplied [`Policy`] for the inactivity floor.
+    /// The policy can change the committed root. The same errors and panics apply.
+    pub async fn merkleize_with(
+        self,
+        slots: Vec<Slot<V::Value>>,
+        unstaged: Vec<(K, Option<V::Value>)>,
+        policy: &mut impl Policy<F, K, V::Value>,
+    ) -> Result<Merkleized<Db<F, E, C, I, H, ordered::Update<K, V>, N, S>>, BatchError<F>> {
         let Self { staged, db } = self;
         let inner = {
             let guard = db.read().await?;
-            staged.merkleize(slots, unstaged, &guard).await?
+            staged
+                .merkleize_with(slots, unstaged, &guard, policy)
+                .await?
         };
         Ok(Merkleized { inner, db })
     }
@@ -410,6 +441,7 @@ mod tests {
                 ordered::{fixed as ordered_fixed, variable as ordered_variable},
                 unordered::{fixed, variable},
             },
+            floor::Hold,
         },
         translator::TwoCap,
     };
@@ -574,11 +606,60 @@ mod tests {
         });
     }
 
-    /// The glue staged wrapper (`CurrentUnmerkleized::stage` -> `CurrentStaged::expand` ->
-    /// `CurrentStaged::merkleize`) must return the same values and root as an explicit `get_many` +
-    /// `write` + `merkleize`, including a staged delete, an unstaged write, and metadata flow (both
-    /// set on the staged handle via `with_metadata` and carried from before staging). This guards
-    /// metadata flow and db-handle pairing through the wrapper.
+    /// The default policy moves the first live update. Holding the floor keeps that update
+    /// in place and commits a different root for the same value.
+    #[test]
+    fn staged_floor_policy_survives_apply() {
+        deterministic::Runner::default().start(|context| async move {
+            // Compute the default root directly in storage.
+            let config = fixed_config("staged-floor");
+            let db = <FixedDb as ManagedDb<_>>::init(context.child("db"), config, None)
+                .await
+                .unwrap();
+            let floor = db.inactivity_floor();
+            let key = Sha256::hash(&[b"key"]);
+            let value = Sha256::hash(&[b"value"]);
+            let expected = db
+                .new_batch()
+                .write(key, Some(value))
+                .merkleize(&db)
+                .await
+                .unwrap();
+
+            // Stage the same write with each policy. Only the default walk copies it.
+            let (writer, reader) = split(db);
+            let stage = async || {
+                let batch = ManagedDb::new_batch(reader.clone()).await.unwrap();
+                batch.stage(&[key]).await.unwrap().0
+            };
+            let slots = vec![Slot::Put(value)];
+            let default = stage()
+                .await
+                .merkleize(slots.clone(), vec![])
+                .await
+                .unwrap();
+            let held = stage()
+                .await
+                .merkleize_with(slots, vec![], &mut Hold)
+                .await
+                .unwrap();
+            assert_eq!(default.root(), expected.root());
+            assert!(default.bounds().inactivity_floor > floor);
+            assert_eq!(held.bounds().inactivity_floor, floor);
+            assert_ne!(held.root(), default.root());
+
+            // The applied database inherits the selected floor and root.
+            let root = held.root();
+            let _writer = apply_durably(writer, held).await;
+            let guard = reader.read().await.unwrap();
+            assert_eq!(guard.inactivity_floor(), floor);
+            assert_eq!(guard.root(), root);
+            assert_eq!(guard.get(&key).await.unwrap(), Some(value));
+        });
+    }
+
+    /// Ordered staging preserves reads, writes and metadata across expansion. The default
+    /// root matches explicit writes, while `Hold` retains the parent floor.
     #[test]
     fn ordered_fixed_staged_merkleize_matches_explicit_writes() {
         deterministic::Runner::default().start(|context| async move {
@@ -600,6 +681,7 @@ mod tests {
             let merkleized = crate::stateful::db::Unmerkleized::merkleize(seed)
                 .await
                 .unwrap();
+            let floor = merkleized.bounds().inactivity_floor;
             let _writer = apply_durably(writer, merkleized).await;
 
             // Read set: key(1) updated, key(2) deleted, key(999) missing -> created.
@@ -659,6 +741,19 @@ mod tests {
                 .root();
             assert_eq!(explicit_values, carried_values);
             assert_eq!(explicit_root, carried_root);
+
+            // Keep the parent floor across the same delete, updates and insertion.
+            let batch = ManagedDb::new_batch(reader)
+                .await
+                .unwrap()
+                .with_metadata(metadata);
+            let (staged, _) = batch.stage(&keys).await.unwrap();
+            let held = staged
+                .merkleize_with(slots, unstaged, &mut Hold)
+                .await
+                .unwrap();
+            assert_eq!(held.bounds().inactivity_floor, floor);
+            assert_ne!(held.root(), explicit_root);
         });
     }
 
