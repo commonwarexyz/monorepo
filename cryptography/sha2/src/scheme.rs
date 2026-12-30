@@ -208,11 +208,14 @@ mod tests {
     fn sha256_matches_reference() {
         test::same_digest::<Sha256, commonware_cryptography::Sha256>();
         test::secret_hasher::<Sha256>();
+        test::hash_strided::<Sha256>();
+
+        // A 36-byte leaf distinguishes the pair and batch hints on both AVX-512 and Arm.
+        assert_eq!(Sha256::strided_pair_layout(36), None);
         assert_eq!(
             Sha256::strided_pair_layout(72),
             dispatch(Layout::Sha256Pairs(72))
         );
-        test::hash_strided::<Sha256>();
     }
 
     #[test]
