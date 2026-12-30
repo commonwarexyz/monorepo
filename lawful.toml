@@ -7,7 +7,7 @@
 # It writes the extraction to target/lawful, never to the repository. What it derives (the
 # release, the Charon options that make the extraction go through) it keeps there too.
 
-version = "0.39.0"
+version = "0.40.0"
 
 # The build of Charon and Aeneas: the release of the vicsn fork of Aeneas at adc5eead (branch
 # prod-reductions), with Charon 524cf7e3. cargo lawful pins the Lean std models.
@@ -69,7 +69,6 @@ charon = [
   # calls that pass this closure are inlined. Assumption, audited: the iterators of the standard
   # library that override Iterator::fold, count and take_while do what the provided methods do, as
   # their documentation says.
-  "--inline-mut-closures",
   # Proof::reconstruct_root_inner calls its closure push_peak itself.
   "--keep-called-closures",
   "--inline=core::iter::traits::iterator::Iterator::fold",
@@ -77,7 +76,6 @@ charon = [
   "--inline=core::iter::traits::iterator::Iterator::take_while",
   "--include=core::iter::adapters::take_while::_::new",
   "--include=core::iter::adapters::take_while::_::next",
-  "--include=core::iter::adapters::take_while::TakeWhile",
   # The index's cursor reaches its chain and its entry through options of mutable borrows: the calls
   # to these functions with such options are inlined, and the others use Aeneas's models.
   "--include=core::option::_::as_mut",
@@ -88,7 +86,6 @@ charon = [
   "--include=commonware_utils::range::contains_cyclic",
   "--include=core::ops::range::_::start_bound",
   "--include=core::ops::range::_::end_bound",
-  "--include=core::iter::adapters::map::Map",
   "--include=core::iter::adapters::map::{impl _}::len",
   # Production Write impls for u8, bool, Option<T>, and UInt<u64> used by keyless::Operation::write.
   "--include=commonware_codec::types::primitives::{impl commonware_codec::codec::Write for u8}::write",
@@ -183,7 +180,6 @@ charon = [
   "--inline=commonware_storage::merkle::location::_::sub",
   "--inline=commonware_storage::merkle::location::_::add_assign",
   "--inline=commonware_storage::merkle::location::_::default",
-  "--inline=commonware_storage::merkle::location::_::eq",
   # Position compares with <, whose provided method calls partial_cmp. Assumption, audited: the
   # implementations of PartialOrd that override lt or ge, those of the integers, do the same.
   "--inline=core::cmp::PartialOrd::lt",
@@ -228,12 +224,9 @@ charon = [
   "--inline-mut=core::iter::adapters::zip::zip",
   "--inline-mut=core::iter::adapters::zip::{impl core::iter::traits::iterator::Iterator for _}::next",
   "--inline-mut=core::iter::adapters::zip::{impl core::iter::adapters::zip::ZipImpl<_,_> for _}::next",
-  "--inline-mut=core::iter::adapters::zip::{impl core::iter::adapters::zip::ZipImpl<_,_> for _}::new",
   "--inline-mut=core::iter::adapters::zip::_::new",
-  "--include=core::iter::adapters::zip::Zip",
   "--inline-mut=core::iter::adapters::enumerate::{impl core::iter::traits::iterator::Iterator for _}::next",
   "--inline-mut=core::iter::adapters::enumerate::_::new",
-  "--include=core::iter::adapters::enumerate::Enumerate",
   "--inline-mut=core::iter::traits::iterator::Iterator::enumerate",
   "--inline-mut=core::iter::traits::iterator::Iterator::zip",
   "--inline-mut=core::iter::traits::collect::{impl core::iter::traits::collect::IntoIterator for _}::into_iter",
@@ -295,9 +288,7 @@ charon = [
   # The bodies of these functions of the standard library are extracted like any other.
   "--include=core::iter::adapters::peekable",
   "--include=core::iter::traits::iterator::Iterator::peekable",
-  "--include=core::iter::sources::once",
   "--include=core::iter::traits::iterator::Iterator::flatten",
-  "--include=core::ops::range::_::is_empty",
   "--include=core::ops::range::_::clone",
   "--include=core::ops::function::impls",
   "--include=alloc::vec::_::as_ref",
@@ -336,7 +327,6 @@ aeneas = [
 [package.commonware-parallel]
 charon = [
   "--duplicate-defaulted-methods",
-  "--inline-mut-closures",
   "--inline=commonware_parallel::{impl commonware_parallel::Strategy for commonware_parallel::Sequential}::fold_init",
   "--inline=core::iter::traits::iterator::Iterator::fold",
   "--opaque=commonware_parallel::Strategy::block_on",
