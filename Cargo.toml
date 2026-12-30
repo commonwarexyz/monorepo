@@ -31,6 +31,8 @@ members = [
     "cryptography/slh-dsa",
     "cryptography/wots-c",
     "deployer",
+    "evm",
+    "evm/rules",
     "formatting",
     "glue",
     "macros",
@@ -51,7 +53,6 @@ members = [
     "examples/chat",
     "examples/estimator",
     "examples/evm",
-    "examples/evm/rules",
     "examples/log",
     "examples/multilog",
     "examples/upgrade",
@@ -181,7 +182,8 @@ commonware-cryptography-sha2 = { version = "2026.12.0", path = "cryptography/sha
 commonware-cryptography-slh-dsa = { version = "2026.12.0", path = "cryptography/slh-dsa", default-features = false }
 commonware-cryptography-wots-c = { version = "2026.12.0", path = "cryptography/wots-c", default-features = false }
 commonware-deployer = { version = "2026.12.0", path = "deployer", default-features = false }
-commonware-evm-rules = { version = "2026.12.0", path = "examples/evm/rules" }
+commonware-evm = { version = "2026.12.0", path = "evm" }
+commonware-evm-rules = { version = "2026.12.0", path = "evm/rules" }
 commonware-formatting = { version = "2026.12.0", path = "formatting", default-features = false }
 commonware-glue = { version = "2026.12.0", path = "glue" }
 commonware-invariants = { version = "2026.12.0", path = "invariants" }
@@ -442,3 +444,7 @@ opt-level = 3
 
 [profile.test.package.x25519-dalek]
 opt-level = 3
+
+# Build the Exoware example against the same codec as the validator.
+[patch."https://github.com/commonwarexyz/monorepo"]
+commonware-codec = { path = "codec" }

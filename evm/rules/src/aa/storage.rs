@@ -574,15 +574,8 @@ pub fn load_key_blob(evm: &mut Evm<'_, CwEvmTypes>, key_id: B256) -> DbResult<Op
     load_committed_key_blob(evm, key_id)
 }
 
-/// Versioned `0x201` storage slot marking whether content-addressed key blob `key_id` has
-/// already been deposited to `CodeQmdb`.
-///
-/// Storing key-blob existence in height-versioned `0x201` storage (rather than querying unversioned
-/// global `CODE(hash)` alone) guarantees identical first-registration deposit gas across:
-/// - sequential proposers,
-/// - parallel EIP-7928 BAL followers (tracked natively in the BAL), and
-/// - historical `exoware-evm` replay (`debug_traceTransaction`, `debug_traceBlockByNumber`,
-///   `trace_block`) where `STORAGE` is versioned at `N - 1` while `CODE` is global.
+/// Record the first deposit in versioned account storage. During replay the
+/// code database may already contain blobs deposited at a later height.
 pub fn slot_key_blob_registered(key_id: B256) -> U256 {
     let mut buf = [0u8; 21 + 32];
     buf[..21].copy_from_slice(b"CW_AA_KEY_BLOB_REG_V1");
@@ -590,12 +583,9 @@ pub fn slot_key_blob_registered(key_id: B256) -> U256 {
     U256::from_be_bytes(keccak256(buf).0)
 }
 
-/// Stages a content-addressed `0xefaa01` key blob in journaled `0x201` storage + transient storage
-/// + `CwEvmExt` so it commits to `CodeQmdb` ONLY if the enclosing frame does NOT revert.
-///
-/// `is_new` is determined from height-versioned `0x201` storage (`slot_key_blob_registered`)
-/// rather than unversioned `CodeQmdb`, ensuring revert-safe rollback, EIP-7928 BAL tracking across
-/// parallel followers, and exact historical replay in `exoware-evm`.
+/// Stage a key blob for commit if its frame succeeds. The journaled marker
+/// determines whether this transaction pays the first deposit, including
+/// when a parallel worker reads an earlier write from the block access list.
 pub fn stage_key_blob(evm: &mut Evm<'_, CwEvmTypes>, blob: Bytes) -> DbResult<(B256, bool)> {
     let key_id = key_blob_id(&blob);
     let reg_slot = slot_key_blob_registered(key_id);

@@ -238,7 +238,7 @@ impl StateSnapshot for GenesisSnapshot<'_> {
     }
 }
 
-/// Genesis account allocation entry (mirrors `exoware-evm` `GenesisAccount`).
+/// An account in the initial state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GenesisAccount {
     /// Initial account nonce.
@@ -311,12 +311,8 @@ where
     Ok(())
 }
 
-/// Builds the complete genesis allocation including:
-/// - Canonical EIP-2935 history storage contract (`nonce = 1` + runtime bytecode)
-/// - Base system accounts (`0x200`, `0x201`) and policy system accounts initialized with `nonce = 1`
-///   so neither EIP-161 nor `exoware-evm` `ACCOUNT_CLEAR` ever wipes precompile storage
-/// - Staking policy genesis storage entries
-/// - Caller-supplied user genesis accounts.
+/// Combine user allocations with the EIP-2935 contract and policy state.
+/// A nonzero nonce keeps each system account's storage alive under EIP-161.
 pub fn build_genesis_alloc(
     user_alloc: &BTreeMap<Address, GenesisAccount>,
     policy_system_accounts: &[Address],

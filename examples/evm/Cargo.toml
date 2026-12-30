@@ -1,26 +1,22 @@
 [package]
-name = "commonware-evm"
+name = "commonware-evm-example"
 edition.workspace = true
+rust-version = "1.100"
 publish = false
 version.workspace = true
 license.workspace = true
-description = "Composable, post-quantum parallel EVM L1 validator library built on Commonware glue, QMDB, Simplex, Marshal, and evm2."
+description = "Run a local Commonware EVM validator or deploy a test fleet."
 readme = "README.md"
 homepage.workspace = true
 repository = "https://github.com/commonwarexyz/monorepo/tree/main/examples/evm"
-documentation = "https://docs.rs/commonware-evm"
-rust-version = "1.100"
+default-run = "commonware-evm-node"
 
 [lints]
 workspace = true
 
-[lib]
-bench = false
-
 [[bin]]
 name = "commonware-evm-node"
-path = "src/bin/node.rs"
-required-features = ["cli"]
+path = "src/bin/node/main.rs"
 bench = false
 
 [[bin]]
@@ -32,65 +28,55 @@ bench = false
 
 [features]
 default = []
-submission = ["dep:axum", "dep:serde"]
-cli = [ "dep:clap", "dep:tracing-subscriber" ]
+exoware = [
+	"dep:alloy-consensus",
+	"dep:exoware-evm",
+	"dep:exoware-sdk",
+	"dep:futures",
+	"dep:serde_json",
+]
 fleet = [
-	"dep:clap",
+	"dep:alloy-eips",
 	"dep:commonware-allocator",
+	"dep:commonware-codec",
+	"dep:commonware-consensus",
+	"dep:commonware-cryptography-blake3",
+	"dep:commonware-cryptography-wots-c",
 	"dep:commonware-deployer",
-	"dep:rand",
+	"dep:futures",
 	"dep:serde",
 	"dep:serde_yaml",
+	"dep:tracing",
 ]
 
 [dependencies]
-ahash.workspace = true
-alloy-consensus.workspace = true
-alloy-eip7928.workspace = true
-alloy-eips.workspace = true
+alloy-consensus = { workspace = true, optional = true }
+alloy-eips = { workspace = true, optional = true }
 alloy-primitives.workspace = true
-alloy-rlp.workspace = true
-axum = { workspace = true, optional = true }
-bytes.workspace = true
-clap = { workspace = true, features = ["derive"], optional = true }
-commonware-actor.workspace = true
+anyhow = { workspace = true, features = ["std"] }
+clap = { workspace = true, features = ["derive"] }
 commonware-allocator = { workspace = true, features = ["mimalloc"], optional = true }
-commonware-broadcast.workspace = true
-commonware-codec = { workspace = true, features = ["std"] }
-commonware-coding-reed-solomon = { workspace = true, features = ["std"] }
-commonware-consensus.workspace = true
+commonware-codec = { workspace = true, features = ["std"], optional = true }
+commonware-consensus = { workspace = true, optional = true }
 commonware-cryptography = { workspace = true, features = ["std"] }
-commonware-cryptography-blake3 = { workspace = true, features = ["std"] }
+commonware-cryptography-blake3 = { workspace = true, features = ["std"], optional = true }
 commonware-cryptography-fn-dsa = { workspace = true, features = ["std"] }
-commonware-cryptography-ml-dsa = { workspace = true, features = ["std"] }
-commonware-cryptography-ml-kem = { workspace = true, features = ["std"] }
-commonware-cryptography-slh-dsa = { workspace = true, features = ["std"] }
-commonware-cryptography-wots-c = { workspace = true, features = ["std"] }
+commonware-cryptography-wots-c = { workspace = true, features = ["std"], optional = true }
 commonware-deployer = { workspace = true, optional = true }
-commonware-evm-rules.workspace = true
+commonware-evm.workspace = true
 commonware-glue.workspace = true
 commonware-macros.workspace = true
 commonware-p2p.workspace = true
 commonware-parallel = { workspace = true, features = ["std"] }
 commonware-runtime.workspace = true
-commonware-storage = { workspace = true, features = ["std"] }
-commonware-stream.workspace = true
-commonware-stream-wots-c.workspace = true
 commonware-utils = { workspace = true, features = ["std"] }
-evm2.workspace = true
-futures.workspace = true
-prometheus-client.workspace = true
-rand = { workspace = true, features = ["thread_rng"], optional = true }
-rand_core.workspace = true
+exoware-evm = { git = "https://github.com/exowarexyz/monorepo", rev = "a77ecc396193312ab20ac6dd9915cad4cef24d17", optional = true }
+exoware-sdk = { git = "https://github.com/exowarexyz/monorepo", rev = "a77ecc396193312ab20ac6dd9915cad4cef24d17", optional = true }
+futures = { workspace = true, optional = true }
+rand = { workspace = true, features = ["thread_rng"] }
 serde = { workspace = true, features = ["derive"], optional = true }
+serde_json = { workspace = true, optional = true }
 serde_yaml = { workspace = true, optional = true }
-thiserror.workspace = true
-tracing.workspace = true
-tracing-subscriber = { workspace = true, optional = true }
-
-[dev-dependencies]
-alloy-sol-types.workspace = true
-commonware-glue = { workspace = true, features = ["test-utils"] }
-k256 = { workspace = true, features = ["ecdsa", "std"] }
-rand.workspace = true
-tower-service = "0.3.3"
+tempfile.workspace = true
+tracing = { workspace = true, optional = true }
+tracing-subscriber.workspace = true

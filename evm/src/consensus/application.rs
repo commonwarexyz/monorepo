@@ -1511,8 +1511,7 @@ where
                 self.outbox.push_block(finalized);
             }
             None => {
-                // Never fabricate empty receipts/diffs if a restart dropped in-memory cache;
-                // emit a gap so downstream Exoware indexers re-sync cleanly.
+                // A restart can drop the cached receipts and diff. Consumers must backfill.
                 warn!(
                     height,
                     "missing cached execution outcome on finalization; emitting outbox gap"

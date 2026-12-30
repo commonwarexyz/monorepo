@@ -14,7 +14,7 @@ use commonware_cryptography::Signer as _;
 use commonware_deployer::aws::Hosts;
 use commonware_evm::{
     ChannelSink, EvmConfig, EvmNode, GenesisAccount, OrchestratorConfig, OutboxEvent,
-    ValidatorNetwork, WotsCPreset, channels,
+    ValidatorNetwork, WotsCPreset,
     consensus::wots::{self, Identity, IdentityKey},
     lookup_peers, max_p2p_message_size,
     rules::{AdminValidatorPolicy, PEER_HISTORY, ValidatorPeer, aa::wots::LANES},
@@ -199,18 +199,12 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
     track(Epoch::zero(), &peers).expect("install peers for the readiness barrier");
     let staking = AdminValidatorPolicy::new(alloy_primitives::Address::ZERO, peers);
     let quota = Quota::per_second(NZU32!(100_000)).allow_burst(NZU32!(128));
-    let channels = ValidatorNetwork {
-        votes: network.register(channels::VOTES, quota),
-        certificates: network.register(channels::CERTIFICATES, quota),
-        resolver: network.register(channels::RESOLVER, quota),
-        backfill: network.register(channels::BACKFILL, quota),
-        broadcast: network.register(channels::BROADCAST, quota),
-        qmdb_sync: network.register(channels::QMDB_SYNC, quota),
-        probe: network.register(channels::PROBE, quota),
-        blocker: oracle.clone(),
-        peer_provider: oracle.clone(),
-        on_peers: Some(track),
-    };
+    let channels = ValidatorNetwork::register(
+        |id| network.register(id, quota),
+        oracle.clone(),
+        oracle,
+        Some(track),
+    );
     let (mut tx, mut rx) = network.register(READY, quota);
     let _network = network.start();
 

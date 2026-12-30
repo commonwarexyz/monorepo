@@ -1,7 +1,4 @@
-//! Consensus-committed Osaka `alloy_consensus::Header` projection and Merkle root helpers.
-//!
-//! All fields follow strict Ethereum Osaka RLP ordering so `header.hash_slow()` survives RLP
-//! round-trip validation in `exoware-evm` (`PreparedBlock::ethereum` and `HeaderRecord::read_cfg`).
+//! Osaka headers and the commitments to execution and authenticated state.
 
 use alloy_consensus::{EMPTY_OMMER_ROOT_HASH, Header};
 use alloy_primitives::{Address, B64, B256, Bloom, Bytes, U256, b256, keccak256};
@@ -33,11 +30,8 @@ pub enum ExtraDataError {
     UnsupportedVersion(u8),
 }
 
-/// Consensus epoch and view embedded deterministically inside `header.extra_data`.
-///
-/// Embedding `epoch` and `view` in `header.extra_data` guarantees that `exoware-evm`'s
-/// `ExecutionRules::block_env(&header)` reconstructs the exact epoch for `IValidatorManager`
-/// during historical replay and tracing without any side channel.
+/// The epoch and view in `header.extra_data`. A replay host needs the
+/// original epoch to resolve the validator registry at a historical block.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExtraData {
     /// Consensus epoch number.
@@ -171,8 +165,7 @@ pub struct OsakaHeaderInput {
     pub block_access_list_hash: Option<B256>,
 }
 
-/// Builds a canonical Osaka `alloy_consensus::Header` whose optional fields appear in valid
-/// fork order so it survives strict RLP round-trip checks in `exoware-evm`.
+/// Build a header with optional fields in Ethereum fork order.
 pub fn build_osaka_header(input: OsakaHeaderInput) -> Header {
     Header {
         parent_hash: input.parent_hash,

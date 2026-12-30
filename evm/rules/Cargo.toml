@@ -1,13 +1,13 @@
 [package]
 name = "commonware-evm-rules"
 edition.workspace = true
-publish = false
+publish = true
 version.workspace = true
 license.workspace = true
-description = "Pure, deterministic EVM execution rules, Native AA, and header projection shared by commonware-evm and exoware-evm."
-readme = "../README.md"
+description = "Validate and execute Commonware EVM transactions without a consensus engine."
+readme = "README.md"
 homepage.workspace = true
-repository = "https://github.com/commonwarexyz/monorepo/tree/main/examples/evm/rules"
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/evm/rules"
 documentation = "https://docs.rs/commonware-evm-rules"
 rust-version = "1.100"
 
@@ -32,6 +32,7 @@ commonware-cryptography-fn-dsa = { workspace = true, features = ["std"] }
 commonware-cryptography-ml-dsa = { workspace = true, features = ["std"] }
 commonware-cryptography-slh-dsa = { workspace = true, features = ["std"] }
 commonware-cryptography-wots-c = { workspace = true, features = ["std"] }
+commonware-macros.workspace = true
 commonware-parallel = { workspace = true, features = ["std"] }
 commonware-utils = { workspace = true, features = ["std"] }
 evm2.workspace = true

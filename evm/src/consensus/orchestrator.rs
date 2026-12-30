@@ -59,7 +59,7 @@ use commonware_glue::stateful::{
 };
 use commonware_macros::select;
 use commonware_p2p::{
-    Blocker, Provider, Receiver, Sender,
+    Blocker, Channel, Provider, Receiver, Sender,
     utils::mux::{Builder as _, Muxer, prefixed},
 };
 use commonware_parallel::Strategy;
@@ -122,6 +122,30 @@ pub struct ValidatorNetwork<NetS, NetR, P2pProvider: Provider, P2pBlocker, Peer 
     /// Called before probing, on epoch entry and after finalized address edits.
     /// Use [`crate::lookup_peers`] or leave unset for externally managed peers.
     pub on_peers: Option<PeerUpdates<P2pProvider::Name, Peer>>,
+}
+
+impl<S, R, P: Provider, B, Peer> ValidatorNetwork<S, R, P, B, Peer> {
+    /// Register each validator protocol on its assigned channel. The host
+    /// chooses the transport, the per-channel quotas and how to track peers.
+    pub fn register(
+        mut register: impl FnMut(Channel) -> (S, R),
+        peer_provider: P,
+        blocker: B,
+        on_peers: Option<PeerUpdates<P::Name, Peer>>,
+    ) -> Self {
+        Self {
+            votes: register(channels::VOTES),
+            certificates: register(channels::CERTIFICATES),
+            resolver: register(channels::RESOLVER),
+            backfill: register(channels::BACKFILL),
+            broadcast: register(channels::BROADCAST),
+            qmdb_sync: register(channels::QMDB_SYNC),
+            probe: register(channels::PROBE),
+            peer_provider,
+            blocker,
+            on_peers,
+        }
+    }
 }
 
 // Only leader selection may repeat. Votes and certificates always use the real epoch.

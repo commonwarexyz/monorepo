@@ -1,4 +1,4 @@
-//! 3-QMDB key/value types and deduplicated `StateDiff` representation aligned with `exoware-evm`.
+//! QMDB keys, values and the state changes committed by a block.
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256};
 use bytes::BufMut;
@@ -162,7 +162,7 @@ impl Read for CodeBytes {
     }
 }
 
-/// Final account state change produced by a block (1:1 with `exoware-evm` `AccountDiff`).
+/// Final account state or deletion at the end of a block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountDiff {
     /// Account address.
@@ -177,7 +177,7 @@ pub struct AccountDiff {
     pub code_hash: B256,
 }
 
-/// Final storage slot change produced by a block (1:1 with `exoware-evm` `StorageDiff`).
+/// Final value of a storage slot written by the block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StorageDiff {
     /// Contract or precompile address.
@@ -188,7 +188,7 @@ pub struct StorageDiff {
     pub value: U256,
 }
 
-/// Newly deployed contract bytecode or PQ key blob (1:1 with `exoware-evm` `CodeDiff`).
+/// Newly deployed contract bytecode or public key blob.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeDiff {
     /// Must equal `keccak256(&code)`.
@@ -197,12 +197,8 @@ pub struct CodeDiff {
     pub code: Bytes,
 }
 
-/// Canonical, strictly deduplicated state diff for a block (1:1 with `exoware-evm` `StateDiff`).
-///
-/// Guarantees:
-/// - At most one [`AccountDiff`] per address.
-/// - At most one [`StorageDiff`] per `(address, slot)`.
-/// - Every [`CodeDiff`] satisfies `keccak256(&code) == hash`.
+/// Changes produced by one block. Execution emits one entry per changed
+/// account and storage slot, and keys each bytecode by its Keccak-256 hash.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StateDiff {
     /// Modified or deleted accounts.

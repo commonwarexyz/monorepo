@@ -1,5 +1,4 @@
-//! Core types for `commonware-evm`: consensus blocks, 3-QMDB state records, state diffs, and
-//! finalized block payloads handed off to downstream sinks such as `exoware-evm`.
+//! Consensus blocks, authenticated state and finalized execution outcomes.
 
 pub mod block;
 pub mod state;

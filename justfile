@@ -204,9 +204,9 @@ cooldown:
 # Run custom Dylint lints
 #
 # Enables `commonware-utils/analysis`, which a benchmark requires, so that `benchmark_allocator` checks it.
-# Excludes `commonware-evm` and `commonware-evm-rules` because `evm2 1.0.0` requires Rust 1.100+, newer than Dylint's pinned nightly.
+# The EVM crates require Rust 1.100, newer than Dylint's pinned nightly.
 dylint: install-dylint-toolchain
-    cargo {{ dylint_toolchain }} dylint --all --workspace -- --all-targets --exclude commonware-evm --exclude commonware-evm-rules --features commonware-utils/analysis
+    cargo {{ dylint_toolchain }} dylint --all --workspace -- --all-targets --exclude commonware-evm --exclude commonware-evm-rules --exclude commonware-evm-example --features commonware-utils/analysis
 
 # Scan generic bounds with rustc's trait elaboration. Pass --fix to apply suggestions.
 implied-bounds *args: install-dylint-toolchain

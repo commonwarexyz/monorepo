@@ -1,11 +1,14 @@
-//! Bounded, ordered, non-blocking outbox decoupling `glue::stateful::Application::finalized()`
-//! from external block consumers such as `exoware-evm`.
+//! Deliver finalized blocks to an external consumer without waiting for network I/O.
 //!
-//! `Application::finalized()` NEVER awaits external network I/O; it performs a non-blocking
-//! bounded `try_send` and returns immediately. If the bounded queue overflows or a height gap
-//! exceeds the reorder window (e.g., after state sync or restart), an explicit
-//! [`OutboxEvent::StateSyncedGap`] is emitted so downstream consumers resync cleanly without
-//! ever stalling consensus or silently fabricating empty state.
+//! ```text
+//! finalization --> bounded queue --> ordered delivery --> sink
+//!                       |                   |
+//!                    overflow        retries exhausted
+//!                       +-------> gap <-----+
+//! ```
+//!
+//! The queue is volatile. Consumers must check continuity against a durable
+//! cursor, including on the first delivery after a restart.
 
 use crate::types::FinalizedBlock;
 use commonware_runtime::{Clock, Handle, Spawner};
@@ -33,11 +36,9 @@ pub const MAX_DELIVERY_RETRIES: usize = 16;
 /// Outbox notifications emitted for finalized blocks or state-sync / recovery gaps.
 #[derive(Clone, Debug)]
 pub enum OutboxEvent {
-    /// A finalized block ready to be persisted by downstream indexers (e.g. `exoware-evm`).
+    /// A finalized block and its execution outcome.
     Block(Arc<FinalizedBlock>),
-    /// One or more finalized heights (`from_height..=synced_height`) were skipped (e.g., via
-    /// QMDB state sync, restart without cached receipts, or outbox overflow). Consumers running
-    /// on `exoware-evm` (`#361`) can bootstrap from a snapshot or backfill via Marshal.
+    /// The consumer must recover missing history before publishing later blocks.
     StateSyncedGap {
         /// First height in the gap (or last height prior to sync).
         from_height: u64,
@@ -46,8 +47,7 @@ pub enum OutboxEvent {
     },
 }
 
-/// Asynchronous consumer of finalized blocks (implemented by `exoware-evm` bridges, archive
-/// writers, or custom analytics pipelines).
+/// A destination for finalized blocks and gap notifications.
 pub trait FinalizedBlockSink: Clone + Send + Sync + 'static {
     /// Error returned on transient or permanent publish failure.
     type Error: std::error::Error + Send + Sync + 'static;
