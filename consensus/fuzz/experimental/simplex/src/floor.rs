@@ -627,7 +627,7 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
         let restarting = async move |gst: Option<SystemTime>| {
             let joiner = managed.last_mut().expect("an honest engine runs");
             let restarted = if restart {
-                let stop = restart_joiner::<P, _>(
+                let restarted = restart_joiner::<P, _>(
                     restart_context,
                     &mut restart_oracle,
                     joiner,
@@ -646,7 +646,7 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
                     },
                 )
                 .await;
-                Some((restart_context.current(), stop))
+                Some(restarted)
             } else {
                 None
             };
@@ -757,13 +757,29 @@ struct FloorEnd<P: simplex::Simplex> {
     stops: Vec<Vec<usize>>,
 }
 
+/// A late joiner's restart, as [`restart_joiner`] ends it.
+struct Restart {
+    /// When the restart ended.
+    at: SystemTime,
+    /// The audit-log length of each honest recorder at the crash, a stop point
+    /// of [`invariants::check_with_floor`].
+    stop: Vec<usize>,
+    /// The highest finalization in the joiner's journal read at the crash, at or
+    /// above every finalization it reported before the crash. Replay reports no
+    /// more than the journal holds, so only the restarted incarnation reports a
+    /// finalization above it.
+    journaled: View,
+}
+
 /// The [`ThreePhaseDriver`] of a floor run, which always checks progress: its
 /// fault phase ([`start_fault_phase`], [`end_fault_phase`]) runs alongside the
 /// late joiner's restart (`restarting`), which must end by the heal
 /// ([`RESTART_AFTER_HEAL`]). Its honest reporters must then finalize the
 /// target, the heal's ([`Healing::read`]) within [`post_gst_window`] of the
-/// heal, or `required` within [`connected_window`] of `joined_at`. `finish`
-/// runs the end-of-run checks.
+/// heal, or `required` within [`connected_window`] of `joined_at`. After a
+/// restart the target is at least the view after [`Restart::journaled`], so the
+/// restarted joiner runs before `finish`, and a connected run counts its window
+/// from the restart. `finish` runs the end-of-run checks.
 struct FloorDriver<'a, P: simplex::Simplex, S, F> {
     joined_at: SystemTime,
     schedule: Option<FaultSchedule>,
@@ -779,7 +795,7 @@ struct FloorDriver<'a, P: simplex::Simplex, S, F> {
     reporters: Vec<(PublicKeyOf<P>, Recorder<P>)>,
     required: u64,
     /// The late joiner's restart: it takes the fault phase's GST and gives
-    /// back when the restart ended with its stop point, and the honest engines.
+    /// back the restart and the honest engines.
     restarting: Option<S>,
     finish: F,
     /// What the heal leaves to do.
@@ -790,19 +806,14 @@ struct FloorDriver<'a, P: simplex::Simplex, S, F> {
     finalizers: Vec<Handle<()>>,
     /// The honest engines, once the restart gave them back.
     managed: Vec<ManagedValidator<P, Recorder<P>>>,
-    /// When the restart ended, and its stop point.
-    restarted: Option<(SystemTime, Vec<usize>)>,
+    /// The restart, once it ended.
+    restarted: Option<Restart>,
 }
 
 impl<P, S, F, T> ThreePhaseDriver for FloorDriver<'_, P, S, F>
 where
     P: simplex::Simplex,
-    S: AsyncFnOnce(
-        Option<SystemTime>,
-    ) -> (
-        Option<(SystemTime, Vec<usize>)>,
-        Vec<ManagedValidator<P, Recorder<P>>>,
-    ),
+    S: AsyncFnOnce(Option<SystemTime>) -> (Option<Restart>, Vec<ManagedValidator<P, Recorder<P>>>),
     F: AsyncFnOnce(FloorEnd<P>) -> T,
 {
     type Key = PublicKeyOf<P>;
@@ -862,11 +873,11 @@ where
         // Boxed, so the layout of the run's future stays within the compiler's
         // query depth.
         let ((restarted, managed), healing) = futures::join!(Box::pin(restarting(gst)), healing);
-        if let (Some((restarted_at, _)), Some(healing)) = (&restarted, &healing) {
+        if let (Some(restarted), Some(healing)) = (&restarted, &healing) {
             assert!(
-                *restarted_at <= healing.at,
+                restarted.at <= healing.at,
                 "{RESTART_AFTER_HEAL}: {:?} after it, and the heal came {:?} before the scheduled GST",
-                restarted_at.duration_since(healing.at).unwrap_or_default(),
+                restarted.at.duration_since(healing.at).unwrap_or_default(),
                 gst.and_then(|gst| gst.duration_since(healing.at).ok())
                     .unwrap_or_default(),
             );
@@ -879,7 +890,10 @@ where
                 FaultPhaseOutcome::Heal
             }
             None => FaultPhaseOutcome::Connected {
-                since: self.joined_at,
+                since: self
+                    .restarted
+                    .as_ref()
+                    .map_or(self.joined_at, |restarted| restarted.at),
             },
         }
     }
@@ -904,6 +918,9 @@ where
             );
         }
         let target = self.heal.as_ref().map_or(self.required, |heal| heal.target);
+        let target = self.restarted.as_ref().map_or(target, |restarted| {
+            target.max(restarted.journaled.get().saturating_add(1))
+        });
         #[cfg(test)]
         let target = crate::tests::unreachable_or(target);
         let (finalizers, watches) = spawn_finalizers(
@@ -953,7 +970,7 @@ where
         // event can reverse, so the joiner's first incarnation is judged too.
         let stops = self
             .restarted
-            .map(|(_, stop)| stop.into_iter().map(|len| vec![len]).collect())
+            .map(|restarted| restarted.stop.into_iter().map(|len| vec![len]).collect())
             .unwrap_or_default();
         (self.finish)(FloorEnd {
             reporters: self.reporters,
@@ -988,8 +1005,8 @@ pub fn restart_deadline(now: SystemTime, gst: Option<SystemTime>) -> SystemTime 
 /// its journal must hold the floor ([`invariants::check_floor_journal_persisted`])
 /// and everything it reported ([`invariants::check_reported_votes_durable`]),
 /// and must not lose ground ([`ManagedValidator::advance_journal_frontier`]).
-/// Returns the audit-log length of each recorder of `audited` at the crash, a
-/// stop point of [`invariants::check_with_floor`].
+/// Returns the [`Restart`]: the audit-log length of each recorder of `audited`
+/// at the crash and the highest finalization of the journal read then.
 ///
 /// The wait (until a view above the floor, at most [`RESTART_WAIT`], and about
 /// half a second or more when a fault phase runs) also lets the voter finish its
@@ -1007,7 +1024,7 @@ async fn restart_joiner<P, F>(
     floor_view: View,
     gst: Option<SystemTime>,
     rebuild: F,
-) -> Vec<usize>
+) -> Restart
 where
     P: simplex::Simplex,
     F: FnOnce(
@@ -1056,6 +1073,9 @@ where
         &journaled,
     );
     joiner.advance_journal_frontier(&journaled);
+    let journaled = journaled
+        .max_finalized
+        .expect("the floor check passed, so the journal holds a finalization");
 
     let validator = joiner.validator().clone();
     let channels = utils::register(context, oracle, std::slice::from_ref(&validator))
@@ -1066,7 +1086,13 @@ where
     let rebuilt = rebuild(oracle, joiner.reporter(), scheme, channels);
     joiner.adopt(rebuilt);
     joiner.reporter().set_generation(joiner.generation());
-    stop
+    #[cfg(test)]
+    tests::abort_planted_restart(joiner).await;
+    Restart {
+        at: context.current(),
+        stop,
+        journaled,
+    }
 }
 
 #[cfg(test)]
@@ -1138,6 +1164,22 @@ mod tests {
                 .remove(partition, None)
                 .await
                 .expect("the planted wipe removes the journal");
+        }
+    }
+
+    thread_local! {
+        /// Makes the next late-joiner restart on this thread abort the restarted
+        /// engine before it runs, as an incarnation that never starts.
+        static DEAD_RESTART: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Aborts the restarted joiner's engine before it runs, once, when a test
+    /// planted that ([`DEAD_RESTART`]).
+    pub(super) async fn abort_planted_restart<P: simplex::Simplex, R: Clone>(
+        joiner: &mut ManagedValidator<P, R>,
+    ) {
+        if DEAD_RESTART.take() {
+            lifecycle::abort_tasks(joiner).await;
         }
     }
 
@@ -1601,6 +1643,21 @@ mod tests {
         });
         assert!(
             message.starts_with(invariants::FLOOR_JOURNAL_PERSISTED),
+            "{message}"
+        );
+    }
+
+    /// A restarted joiner that never runs fails a connected floor run, whose
+    /// joiner reached the target before its crash: the run must also finalize
+    /// above the joiner's journal.
+    #[test_group("slow")]
+    #[test]
+    fn a_restarted_joiner_that_never_runs_fails_a_connected_floor_run() {
+        let message = failure(&DEAD_RESTART, || {
+            fuzz_floor_audit::<P>(input(RESTART, N4F0C4, 2, 1, Partition::Connected))
+        });
+        assert!(
+            message.starts_with("simplex: no progress within"),
             "{message}"
         );
     }
