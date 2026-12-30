@@ -23,6 +23,8 @@ pub mod n7;
 pub mod proposal_switch;
 #[cfg(any(feature = "mocks", test))]
 pub mod reach_audit;
+#[cfg(any(feature = "mocks", test))]
+pub mod release;
 pub mod rollback;
 #[cfg(any(feature = "mocks", test))]
 pub mod seed_gen;

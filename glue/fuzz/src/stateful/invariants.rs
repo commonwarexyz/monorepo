@@ -22,6 +22,9 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+mod carry;
+
 /// Whether an engine's application ever accepted or rejected a block.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Verdicts {

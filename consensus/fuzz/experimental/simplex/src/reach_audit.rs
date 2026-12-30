@@ -16,7 +16,9 @@
 //! rollback runners record no mode label, so their decoders record none; the
 //! decoders of the Twins mutator and floor targets record the engine and
 //! network plans their runners record before their runs
-//! ([`record_engine_and_network_plans`]).
+//! ([`record_engine_and_network_plans`]). The release restart records the
+//! partition it takes until GST, and its decoder records it through the same
+//! recorder ([`release::record_modes`]).
 //!
 //! The standard and BLS12-381 VRF audit targets also record the audit labels
 //! of a run ([`Exact`]) in both modes, in execute mode after the entry
@@ -37,7 +39,7 @@ use crate::{
         VrfAuditInput, VrfChaosInput, clogged, enveloped, slowed,
     },
     invariants::{EARLY_HANDOFF_VOTE, OPTIMISTIC_VOTE, PROGRESS_GAPS_JUDGED},
-    rollback,
+    release, rollback,
 };
 use commonware_consensus::{
     simplex::elector::{Config as ElectorConfig, Elector, Mode as ElectorMode},
@@ -295,6 +297,12 @@ const BYZZFUZZ_EXECUTE: &[&str] = &[HANDOFF_STAGE, HANDOFF_VOTE, OPTIMISTIC_VOTE
 /// The runtime labels of the rollback target, whose runner records no oracle
 /// label.
 const ROLLBACK_EXECUTE: &[&str] = &[OPTIMISTIC_VOTE];
+
+/// A release restart records the partition it takes until GST.
+const RELEASE_DECODE: &[&str] = &[mode::PARTITION_CONNECTED, mode::PARTITION_STATIC];
+
+/// A release restart runs the safety checks, then the liveness check.
+const RELEASE_EXECUTE: &[&str] = &[oracle::SAFETY_MEASURED, oracle::LIVENESS_CHECKED];
 
 /// No label: the ByzzFuzz and rollback runners record no mode label before
 /// their runs.
@@ -959,7 +967,7 @@ fn decode_gray(data: &[u8]) {
 }
 
 /// Every target the Simplex `reach_audit` tool knows.
-pub const TARGETS: [Target; 14] = [
+pub const TARGETS: [Target; 15] = [
     Target {
         profile: RequiredProfile {
             target: "exp_simplex_cert_mock_attributable_n7_audit",
@@ -1159,6 +1167,24 @@ pub const TARGETS: [Target; 14] = [
         execute: |data| {
             if let Some(input) = decode_input(data) {
                 rollback::fuzz::<SimplexCertificateMock>(input);
+            }
+        },
+    },
+    Target {
+        profile: RequiredProfile {
+            target: "exp_simplex_ed25519_release_restart",
+            prefix_len: None,
+            decode_required: RELEASE_DECODE,
+            execute_required: RELEASE_EXECUTE,
+        },
+        decode: |data| {
+            if let Some(input) = decode_input(data) {
+                release::record_modes(&input);
+            }
+        },
+        execute: |data| {
+            if let Some(input) = decode_input(data) {
+                release::fuzz(input);
             }
         },
     },
@@ -1469,7 +1495,8 @@ mod tests {
                 .encode(),
                 "exp_simplex_cert_mock_floor_audit"
                 | "exp_simplex_cert_mock_gray_failure"
-                | "exp_simplex_cert_mock_rollback" => raw(i),
+                | "exp_simplex_cert_mock_rollback"
+                | "exp_simplex_ed25519_release_restart" => raw(i),
                 other => panic!("no batch for {other}"),
             })
             .collect()
@@ -2115,13 +2142,23 @@ mod tests {
         }
     }
 
-    /// Every execute profile is reachable: the target's seed batch without the
-    /// seeds a search picks, executed in order until its runs reach every
-    /// label the profile requires, passes the execute gate.
+    /// The targets whose execute profile no test gates on a seed batch: the
+    /// reach audit tool and fuzzing show their live reach.
+    const UNGATED_EXECUTE: [&str; 1] = ["exp_simplex_ed25519_release_restart"];
+
+    /// Every other execute profile is reachable: the target's seed batch
+    /// without the seeds a search picks, executed in order until its runs
+    /// reach every label the profile requires, passes the execute gate.
     #[commonware_macros::test_group("slow")]
     #[test]
     fn every_execute_profile_passes_on_its_seed_batch() {
-        for target in &TARGETS {
+        for name in UNGATED_EXECUTE {
+            target(name);
+        }
+        for target in TARGETS
+            .iter()
+            .filter(|target| !UNGATED_EXECUTE.contains(&target.profile.target))
+        {
             let name = target.profile.target;
             let required = target.profile.required(audit::Mode::Execute);
             let mut report = CampaignReport::new(name);

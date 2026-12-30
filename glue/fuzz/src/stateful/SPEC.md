@@ -701,12 +701,20 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   its decoding, the controller and the storage wrapper that fail the victim's storage, the panic
   hook that tells the victim's stops from stray panics, the bit flip in a closed blob, and the
   driver that arms the plan and judges every engine's end.
-- `invariants.rs` — the checks in §8.
+- `invariants.rs` — the checks in §8; `invariants/carry.rs` gives an engine's records as text
+  fields and reads them back, so a release fixture carries them to a restart in another process.
 - `reach.rs` — the reach counts of §5.6: the labels of what each audited stateful run decides before
   its runtime starts and of the oracles its end-of-run checks reach, in a recorder of its own (a run
   of the committee target records only its oracles there), so no target depends on
   `commonware-consensus-fuzz-core` for them (R16). Each stateful entry starts from
   cleared counts (`runner::report_input`).
+- `release.rs` — the restart cluster on a release's storage: the capture, which stops every
+  engine, snapshots their partitions and carries their records, and the restart, which restores
+  them into a fresh runtime and requires new heights. Each runs I20, I17 and the end-of-run checks
+  of `runner::check_invariants` (I1-I3, I9, I10, I13, I14), the restart's over the records of both
+  runs; `release/ledger.rs` records the signatures and certificates of the mock scheme the
+  snapshot's journals hold, and issues every one again, at its recorded id, before a restart's
+  engines start.
 - `tags.rs` — the tags of the byte streams a run draws from its tape: each draw (a restart
   schedule, a fault schedule, a plan, the short-input fallback of each extension) reads the tape
   with every byte XORed with a tag of its own, while the deterministic runtime's seed reads it
