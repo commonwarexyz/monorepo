@@ -14,6 +14,9 @@
 //!
 //! The hooks use the same stack as the operation, but only a few words of it. Another thread looks
 //! for the marks while the second hook waits.
+//!
+//! A case can run several scrubs, but only one at a time. The hooks of a nested scrub would mark
+//! and measure the stack inside the outer one.
 
 use crate::{
     cases::{self, Case, Scrub},
@@ -81,6 +84,7 @@ fn measure(setup: &Setup) -> Measured {
         depth: 0,
         size: usize::MAX,
     };
+    let mut failure = None;
     thread::scope(|scope| {
         let calls = thread::Builder::new()
             .stack_size(WINDOW + (2 << 20))
@@ -100,14 +104,25 @@ fn measure(setup: &Setup) -> Measured {
                 thread::yield_now();
                 continue;
             }
-            let window = read(from - WINDOW, WINDOW).unwrap();
-            let lowest = window.iter().position(|&byte| byte != UNTOUCHED);
-            let depth = lowest.map_or(0, |at| WINDOW - at);
-            measured.depth = measured.depth.max(depth);
+            let window = read(from - WINDOW, WINDOW);
             measured.size = measured.size.min(search.size.load(Ordering::Relaxed));
             search.from.store(0, Ordering::Release);
+
+            // A panic here would leave the other thread waiting in its next hook. Keep the error
+            // until that thread is done.
+            match window {
+                Ok(window) => {
+                    let lowest = window.iter().position(|&byte| byte != UNTOUCHED);
+                    let depth = lowest.map_or(0, |at| WINDOW - at);
+                    measured.depth = measured.depth.max(depth);
+                }
+                Err(error) => failure = Some(error),
+            }
         }
     });
+    if let Some(error) = failure {
+        panic!("cannot read the stack: {error}");
+    }
     measured
 }
 

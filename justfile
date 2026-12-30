@@ -271,7 +271,7 @@ udeps:
 
 # Test on Linux that secret operations leave nothing in memory and that their scrubs are large enough
 test-wiping *args='':
-    RUSTFLAGS="--cfg commonware_stability_WIP --cfg commonware_scrub_probe" just test -p commonware-cryptography-wiping {{ args }}
+    RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg commonware_stability_WIP --cfg commonware_scrub_probe" just test -p commonware-cryptography-wiping {{ args }}
 
 # Run the tests in the `miri` test group under Miri (optionally filtered: just miri -p commonware-runtime iobuf::)
 miri *args='':

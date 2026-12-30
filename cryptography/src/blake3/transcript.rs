@@ -5,7 +5,7 @@ use crate::{
     transcript,
 };
 use blake3::BLOCK_LEN;
-use core::{convert::Infallible, mem::needs_drop};
+use core::convert::Infallible;
 use rand_core::{CryptoRng, TryCryptoRng, TryRng, utils::next_word_via_fill};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -87,11 +87,9 @@ struct Rng<R: XofReader> {
 
 impl<R: XofReader> Drop for Rng<R> {
     fn drop(&mut self) {
-        // Only the reader can clear memory outside its storage. Without a destructor it owns none,
-        // and the wipe of the storage is enough.
-        if needs_drop::<R>() {
-            self.inner.expose_mut(Zeroize::zeroize);
-        }
+        // [Secret] clears the storage of the reader. Only the reader can clear memory that it keeps
+        // elsewhere.
+        self.inner.expose_mut(Zeroize::zeroize);
         self.buf.zeroize();
         self.start.zeroize();
     }
@@ -133,3 +131,35 @@ impl<R: XofReader> TryRng for Rng<R> {
 }
 
 impl<R: XofReader> TryCryptoRng for Rng<R> {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::needs_drop;
+    use rand_core::Rng as _;
+
+    /// Keeps its key outside its storage and has no destructor.
+    struct Borrowed<'a>(&'a mut [u8; 32]);
+
+    impl Zeroize for Borrowed<'_> {
+        fn zeroize(&mut self) {
+            self.0.zeroize();
+        }
+    }
+
+    impl XofReader for Borrowed<'_> {
+        fn fill(&mut self, dest: &mut [u8]) {
+            dest.fill(self.0[0]);
+        }
+    }
+
+    #[test]
+    fn drop_clears_a_reader_without_destructor() {
+        assert!(!needs_drop::<Borrowed<'_>>());
+        let mut key = [7u8; 32];
+        let mut rng = Borrowed(&mut key).into_rng();
+        assert_eq!(rng.next_u32(), 0x0707_0707);
+        drop(rng);
+        assert_eq!(key, [0; 32]);
+    }
+}

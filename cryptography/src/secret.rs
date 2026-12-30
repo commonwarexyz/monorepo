@@ -109,7 +109,19 @@ pub mod probe {
         static HOOK: Cell<Option<fn(Phase, Stack)>> = const { Cell::new(None) };
     }
 
+    /// Aborts the process when dropped.
+    struct AbortOnDrop;
+
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            std::process::abort();
+        }
+    }
+
     /// Sets or removes the hook of this thread.
+    ///
+    /// A hook must not unwind. The process aborts if it does, because the unwinding could skip the
+    /// clear and leak the result of the operation.
     pub fn set(hook: Option<fn(Phase, Stack)>) {
         HOOK.set(hook);
     }
@@ -117,7 +129,9 @@ pub mod probe {
     #[inline(always)]
     pub(super) fn run(phase: Phase, stack: Stack) {
         if let Some(hook) = HOOK.get() {
+            let unwinding = AbortOnDrop;
             hook(phase, stack);
+            core::mem::forget(unwinding);
         }
     }
 }
@@ -151,7 +165,14 @@ impl Drop for ScrubOnDrop {
 /// Proof that the caller runs inside [scrubbed], on the thread that does.
 ///
 /// Every function that works on a secret and leaves the clearing of the stack to its caller takes
-/// this token. [scrubbed] is the only source of one, so such a function cannot run without a scrub:
+/// this token, with two exceptions. [Hasher::update](crate::Hasher::update) takes none, because
+/// public hashing shares it. Neither do calls that a caller repeats for each piece of data, such as
+/// [Transcript::commit](crate::transcript::Transcript::commit). The docs of
+/// [SecretHasher](crate::SecretHasher) and [Transcript](crate::transcript::Transcript) name the
+/// scrub that the caller adds.
+///
+/// [scrubbed] is the only source of a token, so a function that takes one cannot run without a
+/// scrub:
 ///
 /// ```compile_fail,E0061
 /// # use commonware_cryptography::{Blake3, Hasher, SecretHasher};
@@ -224,7 +245,7 @@ impl Scrub<'_> {
 
     /// Asserts in debug builds that the scrub clears at least `bytes` of stack below the caller.
     ///
-    /// The scrub can clear up to 64 bytes more than this counts, but never less.
+    /// The scrub clears up to 64 bytes more than this counts on x86-64 and AArch64.
     ///
     /// Call this before code of unknown depth, such as a callback, to check that it has the room
     /// that it may use.
