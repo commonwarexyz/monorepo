@@ -23,6 +23,7 @@ use std::{
 
 pub mod floor;
 pub mod index;
+pub mod qmdb_current_recovery;
 pub mod staged;
 
 /// Input bytes that seed the [stream].

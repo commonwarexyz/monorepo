@@ -147,11 +147,36 @@ fn term(i: usize) -> TermExt {
 }
 
 /// Whether seed `i` keeps the settings under which a Standard run on a
-/// round-robin scheme judges its progress gaps (`gaps_checked`): default
+/// round-robin scheme checks its progress gaps (`gaps_checked`): default
 /// knobs, homogeneous nodes, every honest application certifying, and no
 /// congestion, channel cut or fault profile. Every sixth seed.
 const fn quiet(i: usize) -> bool {
     i.is_multiple_of(6)
+}
+
+/// The containers selector of a [`gapped`] seed: twelve containers, the most
+/// of [`CONTAINERS`].
+const GAPPED_CONTAINERS: u8 = 11;
+
+/// The configuration selector of a [`gapped`] seed: four correct nodes, not
+/// the quiet pair.
+const GAPPED_CONFIGURATION: u8 = 15;
+
+/// The static partition seeds of the [`gapped`] seeds, in turn: every
+/// four-node partition with no block of three, from nodes 0 and 1 apart from
+/// nodes 2 and 3 to every node alone, so no block is a quorum.
+const GAPPED_PARTITION_SEEDS: &[u16] = &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+
+/// Whether seed `i` of the Standard or compound target is a [`quiet`] seed
+/// that finalizes nothing from the end of its lead-in to GST
+/// ([`gapped_standard`]; a compound one takes a cut alone, [`compound_slot`]).
+/// Its lead-in finalizes at most [`crate::MAX_LEAD_IN_BLOCKS`] views, so its
+/// heal finds every node well below its required containers, which are then
+/// its progress target, and every watched node advances more than once after
+/// the heal: the progress-gap check judges an interval. Every twelfth index
+/// from index 6 (6, 18, 30, ...).
+const fn gapped(i: usize) -> bool {
+    quiet(i) && (i / 6) % 2 == 1
 }
 
 /// The partition, degraded links and certification of a run; the
@@ -273,6 +298,24 @@ fn standard(i: usize) -> catalog::Standard {
     )
 }
 
+/// [`standard`], except that a [`gapped`] seed splits four correct nodes into
+/// blocks of at most two until GST ([`GAPPED_PARTITION_SEEDS`]), with no
+/// degraded links, [`GAPPED_CONTAINERS`], terms of one view and no withheld
+/// block.
+fn gapped_standard(i: usize) -> catalog::Standard {
+    let mut seed = standard(i);
+    if gapped(i) {
+        seed.0.containers = GAPPED_CONTAINERS;
+        seed.1 = TermExt::default();
+        seed.2.partition = 1;
+        seed.2.degraded = 0;
+        seed.2.configuration = GAPPED_CONFIGURATION;
+        seed.2.static_part_seed = pick(GAPPED_PARTITION_SEEDS, i / 12);
+        seed.4 = WithholdExt::default();
+    }
+    seed
+}
+
 fn campaign(i: usize) -> catalog::Campaign {
     (base(i, CONTAINERS), term(i))
 }
@@ -299,13 +342,14 @@ fn slot(i: usize) -> [u8; PLAN_SLOT_BYTES] {
     std::array::from_fn(|b| byte(i * 37 + b * 11))
 }
 
-/// A compound plan slot: [`slot`], but a cut alone for every 24th seed. The
-/// compound decoder arms the axes `1 + slot[0] % 7`, at least one, so that
-/// [`quiet`] seed takes the cut, the one axis that leaves its progress gaps
-/// judged. The other quiet seeds keep the all-zero slot (clogs alone), which
-/// keeps the degraded links of a connected input that a cut drops.
+/// A compound plan slot: [`slot`], but a cut alone for every 24th seed and
+/// every [`gapped`] seed. The compound decoder arms the axes `1 + slot[0] % 7`,
+/// at least one, so those [`quiet`] seeds take the cut, the one axis with no
+/// drain: their progress gaps are judged from the heal. The other quiet seeds
+/// keep the all-zero slot (clogs alone), which keeps the degraded links of a
+/// connected input that a cut drops.
 fn compound_slot(i: usize) -> [u8; PLAN_SLOT_BYTES] {
-    if i.is_multiple_of(24) {
+    if i.is_multiple_of(24) || gapped(i) {
         let mut slot = [0; PLAN_SLOT_BYTES];
         slot[0] = Axes::THIRD - 1;
         return slot;
@@ -1704,7 +1748,7 @@ pub const TARGETS: [SeedTarget; 46] = [
             slotted::<_, CompoundExt>(
                 "exp_simplex_cert_mock_compound",
                 count,
-                standard,
+                gapped_standard,
                 compound_slot,
             )
         },
@@ -2127,7 +2171,7 @@ pub const TARGETS: [SeedTarget; 46] = [
         "Standard",
         STANDARD_PREFIX,
         STANDARD_AXES,
-        |count| framed("exp_simplex_cert_mock", count, standard),
+        |count| framed("exp_simplex_cert_mock", count, gapped_standard),
         inspect_standard,
         |data| run(data, fuzz_cert_mock::<Standard, CodeCoverage>),
     ),
@@ -2482,10 +2526,12 @@ pub fn covering_seeds() -> Vec<CoveringSeed> {
 mod tests {
     use super::*;
     use commonware_consensus_fuzz_core::{
+        bounds::quorum,
         reach::{CampaignReport, JointProfile, audit},
         seed_gen::{
             BATCH_COUNTS, DEFAULT_COUNT, MAX_COUNT, Verify, check_batch, fuzz_target_names,
         },
+        utils::Partition,
     };
     use std::{collections::BTreeMap, path::PathBuf};
 
@@ -2609,6 +2655,49 @@ mod tests {
                 "{name}: {}",
                 report.format_text(profiled.profile.decode_required)
             );
+        }
+    }
+
+    /// Every gapped seed of the Standard and compound batches decodes to a
+    /// run that must make progress, on four correct nodes split into blocks
+    /// none of which is a quorum, with twelve required containers, more than
+    /// one above the longest lead-in; a compound one arms the cut alone.
+    #[test]
+    fn the_gapped_standard_seeds_split_every_quorum() {
+        let standard = (target("exp_simplex_cert_mock").generate)(DEFAULT_COUNT);
+        let compound = (target("exp_simplex_cert_mock_compound").generate)(DEFAULT_COUNT);
+        let gapped: Vec<_> = (0..DEFAULT_COUNT).filter(|&i| gapped(i)).collect();
+        assert!(!gapped.is_empty());
+        let mut inputs = Vec::new();
+        for &i in &gapped {
+            let framed: FramedInput<catalog::Standard> = super::decoded(&standard[i]).unwrap();
+            inputs.push((i, framed.into_fuzz_input()));
+            let framed: CompoundInput = super::decoded(&compound[i]).unwrap();
+            let (input, ext) = framed.into_fuzz_input();
+            let plans = ext.plans_for(input.configuration.n as usize);
+            assert_eq!(plans.axes.bits(), Axes::THIRD, "seed {i}");
+            inputs.push((i, input));
+        }
+        for (i, input) in inputs {
+            assert!(crate::should_bound_standard_liveness(&input), "seed {i}");
+            assert_eq!(input.configuration.faults, 0, "seed {i}");
+            assert_eq!(input.required_containers, 12, "seed {i}");
+            assert!(
+                crate::MAX_LEAD_IN_BLOCKS + 1 < input.required_containers,
+                "seed {i}"
+            );
+            let quorum = quorum(input.configuration.n);
+            let Partition::Static(partition) = &input.partition else {
+                panic!("seed {i}: {:?}", input.partition);
+            };
+            for block in 0..partition.block_count() {
+                let size = partition
+                    .blocks()
+                    .iter()
+                    .filter(|&&id| usize::from(id) == block)
+                    .count();
+                assert!(size < quorum as usize, "seed {i}: {partition:?}");
+            }
         }
     }
 

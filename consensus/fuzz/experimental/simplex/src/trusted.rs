@@ -281,7 +281,9 @@ mod tests {
     use super::*;
     use crate::{
         CodeCoverage, HappensBeforeCoverage, MockTwinsBackend, Standard, TwinsCampaign,
-        TwinsMutator, invariants::get_signature_count, run_standard_once,
+        TwinsMutator,
+        invariants::{self, get_signature_count},
+        run_standard_once,
     };
     use commonware_codec::{DecodeExt as _, Encode as _};
     use commonware_consensus::{
@@ -927,6 +929,65 @@ mod tests {
             assert_eq!(reverted.links, vec![(s, t)]);
             assert_eq!(reverted.latencies, vec![t]);
             assert_eq!(reverted.restarted, vec![s]);
+        }
+    }
+
+    /// A prefix that crashes the first honest replica after it ran for a
+    /// second, so the engine the release restarts follows an incarnation that
+    /// recorded events.
+    struct CrashAfterVotes;
+
+    impl<P: simplex::Simplex> Prefix<P> for CrashAfterVotes {
+        fn plan(&mut self, pins: &mut Pins<'_>) -> Budget {
+            assert!(pins.configuration(N4F1C3));
+            Budget {
+                prefix: Duration::from_secs(3),
+                release: Duration::from_secs(1),
+            }
+        }
+
+        fn run(self: Box<Self>, cx: PrefixContext<P>) -> PrefixFuture {
+            Box::pin(async move {
+                let r = cx.honest()[0];
+                cx.sleep(Duration::from_secs(1)).await;
+                assert!(cx.crash(r).await);
+                cx.sleep(Duration::from_secs(1)).await;
+            })
+        }
+    }
+
+    /// The replica the prefix crashed is up again after the release, so the
+    /// state bounds measure it over its current incarnation: a tracked-rounds
+    /// reading above the retention planted on it fails C6-I3, on the Standard
+    /// and on the Twins runner.
+    #[test]
+    fn a_restarted_replica_tracking_beyond_its_retention_fails_c6_i3() {
+        for (seed, twins) in [(35, false), (36, true)] {
+            let _plant = invariants::plant(invariants::Plant::TrackedBeyondRetention, 0);
+            let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+                if twins {
+                    fuzz_with_prefix::<SimplexCertificateMock, TwinsCampaign, CodeCoverage, _, _>(
+                        input(seed, 3, N4F1C3),
+                        CrashAfterVotes,
+                        Watch::default(),
+                    );
+                } else {
+                    fuzz_with_prefix::<SimplexCertificateMock, Standard, CodeCoverage, _, _>(
+                        input(seed, 3, N4F1C3),
+                        CrashAfterVotes,
+                        Watch::default(),
+                    );
+                }
+            }));
+            let Err(payload) = result else {
+                panic!("twins={twins}: the planted run passed");
+            };
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|text| text.to_string()))
+                .unwrap_or_default();
+            assert!(message.starts_with("C6-I3: "), "twins={twins}: {message}");
         }
     }
 

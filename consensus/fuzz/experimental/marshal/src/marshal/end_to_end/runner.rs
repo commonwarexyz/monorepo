@@ -1726,6 +1726,8 @@ where
         // On hosts its host starts first, so that it holds every channel the
         // node registers.
         let mut crashed = None;
+        // The header check of every honest node, which spans its incarnations.
+        let mut header_mismatches = Vec::new();
         let mut victim_host =
             world
                 .as_ref()
@@ -1838,6 +1840,7 @@ where
                 Some(schedule) => {
                     let (node, parent) = node_task(host_or(&context, victim_host.as_ref())).await;
                     let header_mismatch = header_mismatch();
+                    header_mismatches.push(header_mismatch.clone());
                     let (signer, reported) = schedule.record(idx).unwrap_or_else(|| {
                         (
                             signer_of::<P>(&scheme),
@@ -1869,6 +1872,8 @@ where
                     application
                 }
                 _ => {
+                    let header_mismatch = header_mismatch();
+                    header_mismatches.push(header_mismatch.clone());
                     start_honest(
                         &mut oracle,
                         &context,
@@ -1876,7 +1881,7 @@ where
                         channels,
                         tap.as_ref(),
                         None,
-                        header_mismatch(),
+                        header_mismatch,
                         ack_delay,
                         schedule.as_ref().and_then(|schedule| schedule.record(idx)),
                     )
@@ -2138,6 +2143,9 @@ where
                 None,
             );
             invariants::check_finalized_delivery(&honest_apps, &finalized, &log, &stack_label);
+            if trace_profile.all_honest {
+                invariants::check_block_contexts_registered(&header_mismatches);
+            }
             if marshal == MarshalChoice::Inline {
                 invariants::check_inline_rejected_rounds(
                     &finalized,
@@ -3663,6 +3671,8 @@ where
         // On hosts its host starts first, so that it holds every channel the
         // node registers.
         let mut crashed = None;
+        // The header check of every honest node, which spans its incarnations.
+        let mut header_mismatches = Vec::new();
         let mut victim_host =
             world
                 .as_ref()
@@ -3772,6 +3782,7 @@ where
                         let (node, parent) =
                             node_task(host_or(&context, victim_host.as_ref())).await;
                         let header_mismatch = header_mismatch();
+                        header_mismatches.push(header_mismatch.clone());
                         let (signer, reported) = schedule.record(idx).unwrap_or_else(|| {
                             (
                                 signer_of::<P>(&scheme),
@@ -3803,6 +3814,8 @@ where
                         (application, shards)
                     }
                     _ => {
+                        let header_mismatch = header_mismatch();
+                        header_mismatches.push(header_mismatch.clone());
                         let built = start_honest(
                             &mut oracle,
                             &context,
@@ -3810,7 +3823,7 @@ where
                             channels,
                             tap.as_ref(),
                             None,
-                            header_mismatch(),
+                            header_mismatch,
                             ack_delay,
                             schedule.as_ref().and_then(|schedule| schedule.record(idx)),
                         )
@@ -4070,6 +4083,9 @@ where
                 Some(&stack_label),
             );
             invariants::check_finalized_delivery(&honest_apps, &finalized, &log, &stack_label);
+            if trace_profile.all_honest {
+                invariants::check_block_contexts_registered(&header_mismatches);
+            }
             let mut blocked = Vec::new();
             let pairs = invariants::check_network_blocks(&oracle, &participants, |index| {
                 honest_apps.iter().any(|(idx, _)| *idx == index)

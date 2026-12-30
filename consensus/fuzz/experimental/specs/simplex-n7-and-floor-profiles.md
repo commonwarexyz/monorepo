@@ -117,7 +117,7 @@ A finalization at any other view, and any other proposal at the anchor's view, i
 - `FLOOR-NO-CONFLICTING-FLOOR`: no honest reporter retains a finalization at the floor view other than the floor; on a cluster bootstrap none retains a notarization or nullification at or below the floor view, nor a finalization below it. No honest participant signs at or below the floor in a cold start, and a valid certificate needs more signers than there are Byzantine participants.
 - `FLOOR-JOURNAL-PERSISTED` (`check_floor_journal_persisted`, before a lower-floor restart): the journal's highest finalization is at or above the floor.
 
-`check_state_bounds` skips a restarted joiner (its gauges belong to its last incarnation and its log to both), as Chaos does.
+`check_state_bounds` measures a restarted joiner over its last incarnation: its gauges belong to that incarnation, and the check reads the events that incarnation recorded (`AuditLog::current_incarnation_events`).
 
 ---
 

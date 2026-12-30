@@ -656,18 +656,15 @@ fn progress_gap_bound(faults: u32, stall: Duration) -> Duration {
 /// [`check_gaps`], when the run is one [`progress_gap_bound`] holds for: `P`'s
 /// leaders cycle through the participants ([`simplex::Simplex::CYCLIC_LEADERS`]), so a
 /// Byzantine participant leads one term per cycle, and the timing is the one it
-/// assumes: `default_timing` (no continuation, the default engines), every
-/// honest application certifying, and no backlog past the heal
-/// ([`backlog_free`]).
+/// assumes: `default_timing` (no continuation, the default engines) and every
+/// honest application certifying. A backlog past the heal moves the window the
+/// check judges ([`gap_window`]).
 fn gaps_checked<P: simplex::Simplex>(
     default_timing: bool,
     certify: CertifyChoice,
 ) -> Option<Advances> {
-    (P::CYCLIC_LEADERS
-        && default_timing
-        && matches!(certify, CertifyChoice::Always)
-        && backlog_free())
-    .then(Advances::default)
+    (P::CYCLIC_LEADERS && default_timing && matches!(certify, CertifyChoice::Always))
+        .then(Advances::default)
 }
 
 /// Whether the run has no clog, slow link or gray failure, each of which leaves
@@ -677,14 +674,24 @@ fn backlog_free() -> bool {
     !clog::clogged_run() && !slow::slowed_run() && gray_failure::armed().is_none()
 }
 
-/// Judges the advances of `gaps` ([`gaps_checked`]) inside the window of
-/// `phase` against [`progress_gap_bound`] for `faults` Byzantine participants
-/// and the run's stall timeout ([`simplex::stall_timeout`]).
-fn check_gaps(gaps: Option<Advances>, phase: &Phase<'_>, faults: u32) {
+/// Where the window of the progress-gap check opens ([`check_gaps`]): at
+/// `since`, the opening of the progress window, for a run with no backlog past
+/// its heal ([`backlog_free`]), and otherwise at `drained`, once
+/// [`Healing::settle`] has let every message sent before the heal cross its
+/// link, every clog drain and the nodes act on what they read. A run with a
+/// backlog and no such instant is not judged (`None`).
+fn gap_window(since: SystemTime, drained: Option<SystemTime>) -> Option<SystemTime> {
+    if backlog_free() { Some(since) } else { drained }
+}
+
+/// Judges the advances of `gaps` ([`gaps_checked`]) from `since` on against
+/// [`progress_gap_bound`] for `faults` Byzantine participants and the run's
+/// stall timeout ([`simplex::stall_timeout`]).
+fn check_gaps(gaps: Option<Advances>, since: SystemTime, faults: u32) {
     if let Some(gaps) = gaps {
         invariants::check_progress_gaps(
             &gaps.lock(),
-            phase.since,
+            since,
             progress_gap_bound(faults, simplex::stall_timeout()),
         );
     }
@@ -2268,9 +2275,8 @@ fn audit_capture<P: simplex::Simplex>(
 struct StandardEnd<P: simplex::Simplex, R> {
     /// The honest reporters.
     reporters: Vec<(PublicKeyOf<P>, R)>,
-    /// The storage victims that were stopped, whose engines did not run for
-    /// the whole run.
-    stopped: Vec<usize>,
+    /// The storage victims down at the end of the run.
+    down: Vec<usize>,
     /// The trusted continuation, if the run is one.
     runner: Option<continuation::Runner<P>>,
     /// The run's input.
@@ -2290,8 +2296,9 @@ struct StandardEnd<P: simplex::Simplex, R> {
 /// [`connected_window`] of `started`, each stretched by the slowest engine
 /// ([`FuzzInput::window_scale`]). A run with a gray-failure plan (`gray`) runs
 /// its phases instead ([`gray::phases`]). A passed gate is followed by the
-/// progress-gap check ([`check_gaps`]) and, when `honest_terms` is set and the
-/// run has no backlog past its heal ([`backlog_free`]), the honest-term tail.
+/// progress-gap check ([`check_gaps`]), from the window [`gap_window`] opens,
+/// and, when `honest_terms` is set and the run has no backlog past its heal
+/// ([`backlog_free`]), the honest-term tail.
 /// A run that checks safety only waits its [`safety_tail`].
 ///
 /// The storage faults of a run that executes its plan (`storage`) run in its
@@ -2337,6 +2344,9 @@ struct StandardDriver<'a, P: simplex::Simplex, R, H, F> {
     finalizers: Vec<Handle<()>>,
     /// The advances the progress-gap check judges.
     gaps: Option<Advances>,
+    /// When the heal's settle ended ([`Healing::settle`]), the window a run
+    /// with a backlog past its heal judges its gaps from ([`gap_window`]).
+    drained: Option<SystemTime>,
     /// The view the honest-term check judges terms after.
     honest_terms_after: Option<u64>,
 }
@@ -2404,6 +2414,7 @@ where
         if let Some(healing) = &self.healing {
             let honest: Vec<_> = self.reporters.iter().map(|(key, _)| key.clone()).collect();
             healing.settle(context, &honest, self.mode).await;
+            self.drained = Some(context.current());
         }
     }
 
@@ -2553,7 +2564,9 @@ where
             return;
         }
         let faults = self.input.configuration.faults + self.down.len() as u32;
-        check_gaps(self.gaps.take(), phase, faults);
+        if let Some(since) = gap_window(phase.since, self.drained) {
+            check_gaps(self.gaps.take(), since, faults);
+        }
         if backlog_free()
             && let Some(honest_terms) = self.honest_terms.take()
         {
@@ -2567,9 +2580,9 @@ where
         _outcome: PipelineOutcome,
     ) -> T {
         let mut storage = self.storage.take();
-        let stopped = storage.as_mut().map_or_else(Vec::new, |storage| {
+        let down = storage.as_mut().map_or_else(Vec::new, |storage| {
             storage.finish();
-            storage.stopped()
+            storage.down()
         });
         #[cfg(test)]
         if storage.is_some()
@@ -2588,7 +2601,7 @@ where
         // checks run again after their last await.
         let checked = (self.finish)(StandardEnd {
             reporters: self.reporters,
-            stopped,
+            down,
             runner: self.runner,
             input: self.input,
             honest_terms_after: self.honest_terms_after,
@@ -2782,23 +2795,25 @@ where
     }
 }
 
-/// An honest engine that ran for the whole run: its metric label and its recorder.
-type WholeRunEngine<P, EC> = (
+/// An honest engine whose state bounds are measured: its metric label and its
+/// recorder.
+type MeasuredEngine<P, EC> = (
     state_bounds::Node,
     RecordingReporter<deterministic::Context, <P as simplex::Simplex>::Scheme, EC, Sha256Digest>,
 );
 
-/// The engines of `reporters` that ran for the whole run. `reporters` holds the
-/// honest participants in index order from `first`; a trusted continuation may
-/// have crashed some of them, and storage faults stopped the participants in
-/// `stopped`.
-fn whole_run_engines<P, EC, R>(
+/// The engines of `reporters` that run at the end of the run. `reporters` holds
+/// the honest participants in index order from `first`; a trusted continuation
+/// may have crashed some of them, and storage faults left the participants in
+/// `down` down. An engine restarted since its start is measured over its
+/// current incarnation ([`check_state_bounds`]).
+fn measured_engines<P, EC, R>(
     runner: Option<&continuation::Runner<P>>,
     first: usize,
     reporters: &[(PublicKeyOf<P>, R)],
-    stopped: &[usize],
+    down: &[usize],
     recorder: impl Fn(&R) -> &RecordingReporter<deterministic::Context, P::Scheme, EC, Sha256Digest>,
-) -> Vec<WholeRunEngine<P, EC>>
+) -> Vec<MeasuredEngine<P, EC>>
 where
     P: simplex::Simplex,
     EC: ElectorConfig<P::Scheme>,
@@ -2807,8 +2822,8 @@ where
         .iter()
         .enumerate()
         .filter(|(offset, _)| {
-            !runner.is_some_and(|runner| runner.was_crashed(first + offset))
-                && !stopped.contains(&(first + offset))
+            !runner.is_some_and(|runner| runner.crashed(first + offset))
+                && !down.contains(&(first + offset))
         })
         .map(|(_, (validator, reporter))| {
             (
@@ -2878,7 +2893,9 @@ pub(crate) async fn check_honest_blocks_with_corrupted<K: Array>(
 
 /// Checks the bounds on the state peer traffic can make an honest engine hold (see
 /// [`state_bounds`]), for every engine in `engines`, each configured with the
-/// lookahead and view retention `settings` gives its participant.
+/// lookahead and view retention `settings` gives its participant. An engine's
+/// gauges belong to its current incarnation, so its log is read from that
+/// incarnation's start ([`simplex_audit::AuditLog::current_incarnation_events`]).
 ///
 /// Reading the metrics is an auditor event, so a driver calls this last, after it
 /// has taken the auditor state its tests pin.
@@ -2887,7 +2904,7 @@ fn check_state_bounds<P, EC>(
     configuration: Configuration,
     term_length: TermLength,
     settings: impl Fn(Participant) -> (ViewDelta, ViewDelta),
-    engines: &[WholeRunEngine<P, EC>],
+    engines: &[MeasuredEngine<P, EC>],
 ) where
     P: simplex::Simplex,
     EC: ElectorConfig<P::Scheme>,
@@ -2905,13 +2922,24 @@ fn check_state_bounds<P, EC>(
         });
     }
     let metrics = context.encode();
+    #[cfg(test)]
+    let metrics = if invariants::planted(invariants::Plant::TrackedBeyondRetention) {
+        tests::tracked_beyond_retention::<P, EC>(metrics, engines)
+    } else {
+        metrics
+    };
     for (node, recorder) in engines {
         let me = recorder.me().expect("an honest engine signs");
         let (optimistic_views, view_retention) = settings(me);
+        let audit = recorder.audit();
+        let events = audit.current_incarnation_events();
+        if events.len() < audit.len() {
+            reach::record(state_bounds::RESTARTED_MEASURED);
+        }
         state_bounds::check_with_retention(
             &metrics,
             node,
-            &recorder.audit().events(),
+            &events,
             me,
             term_length,
             optimistic_views,
@@ -3496,7 +3524,7 @@ fn run_standard_once_armed<P: simplex::Simplex>(
         });
         let finish = async |StandardEnd {
                                 reporters,
-                                stopped,
+                                down,
                                 runner,
                                 input,
                                 honest_terms_after,
@@ -3640,11 +3668,11 @@ fn run_standard_once_armed<P: simplex::Simplex>(
                 config,
                 term_length,
                 node_state_settings(&input, term_length),
-                &whole_run_engines(
+                &measured_engines(
                     runner.as_ref(),
                     config.faults as usize,
                     &reporters,
-                    &stopped,
+                    &down,
                     ActivityRecorder::recording,
                 ),
             );
@@ -3678,6 +3706,7 @@ fn run_standard_once_armed<P: simplex::Simplex>(
             target: 0,
             finalizers: Vec::new(),
             gaps: None,
+            drained: None,
             honest_terms_after: None,
         };
         progress::run_three_phase(&context, &oracle, &participants, driver).await
@@ -4105,7 +4134,7 @@ fn run_audited_standard_once_armed<P: simplex::Simplex>(
         });
         let finish = async |StandardEnd {
                                 reporters,
-                                stopped,
+                                down,
                                 runner,
                                 input,
                                 honest_terms_after,
@@ -4123,11 +4152,11 @@ fn run_audited_standard_once_armed<P: simplex::Simplex>(
                 runner.check_with("end", base);
             }
 
-            let whole_run = whole_run_engines(
+            let measured = measured_engines(
                 runner.as_ref(),
                 config.faults as usize,
                 &reporters,
-                &stopped,
+                &down,
                 |r| r,
             );
             if !config.is_valid() {
@@ -4146,7 +4175,7 @@ fn run_audited_standard_once_armed<P: simplex::Simplex>(
                     config,
                     term_length,
                     node_state_settings(&input, term_length),
-                    &whole_run,
+                    &measured,
                 );
                 return run;
             }
@@ -4299,7 +4328,7 @@ fn run_audited_standard_once_armed<P: simplex::Simplex>(
                 config,
                 term_length,
                 node_state_settings(&input, term_length),
-                &whole_run,
+                &measured,
             );
             run
         };
@@ -4333,6 +4362,7 @@ fn run_audited_standard_once_armed<P: simplex::Simplex>(
             target: 0,
             finalizers: Vec::new(),
             gaps: None,
+            drained: None,
             honest_terms_after: None,
         };
         progress::run_three_phase(&context, &oracle, &participants, driver).await
@@ -4458,9 +4488,10 @@ struct MockTwinsBackend<P: simplex::Simplex> {
     record_audit: bool,
     hb_log: Option<happens_before::capture::EventLog>,
     warn_dispatch: Option<Dispatch>,
-    /// The honest engines of a Twins run that ran for the whole run, kept by
-    /// `check_invariants` for [`Self::check_state_bounds`].
-    whole_run: Vec<WholeRunEngine<P, TwinsElector<P>>>,
+    /// The honest engines of a Twins run that run at the end of the run, kept
+    /// by `check_invariants` for [`Self::check_state_bounds`]. An engine a
+    /// trusted continuation restarted is measured over its current incarnation.
+    measured: Vec<MeasuredEngine<P, TwinsElector<P>>>,
     /// Settings of the secondary half and the Twins case; `None` keeps the
     /// primary's settings and draws the case from the scenario RNG.
     plan: Option<twin_config::ConfigPlan>,
@@ -4510,7 +4541,7 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
             record_audit,
             hb_log,
             warn_dispatch,
-            whole_run: Vec::new(),
+            measured: Vec::new(),
             plan,
             terms: false,
             copy: None,
@@ -4529,7 +4560,7 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
             self.input.configuration,
             P::effective_term_length(self.input.term_length),
             |_| (self.input.optimistic_views, state_bounds::VIEW_RETENTION),
-            &self.whole_run,
+            &self.measured,
         );
     }
 
@@ -5355,7 +5386,7 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
         topology: &TwinsTopology<P, Self::Case>,
     ) {
         let config = self.input.configuration;
-        self.whole_run = state.reporters[state.honest_start..]
+        self.measured = state.reporters[state.honest_start..]
             .iter()
             .map(TwinsReporter::activities)
             .filter_map(|recorder| {
@@ -5364,7 +5395,7 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
                     .taps
                     .get(index)
                     .and_then(Option::as_ref)
-                    .is_some_and(|tap| tap.was_crashed());
+                    .is_some_and(|tap| tap.crashed());
                 (!crashed).then(|| (state_bounds::Node::index(index), recorder))
             })
             .collect();
@@ -6682,6 +6713,40 @@ mod tests {
         let honest: Vec<K> = reporters.iter().map(|(key, _)| key.clone()).collect();
         healing.settle(context, &honest, mode).await;
         healing.read(context, required_containers, reporters).await
+    }
+
+    /// `metrics` with the tracked-rounds gauge of the first engine of
+    /// `engines` that restarted since its start, one whose audit log holds
+    /// events of an earlier incarnation, read as
+    /// [`invariants::TRACKED_BEYOND_RETENTION`] rounds
+    /// ([`invariants::Plant::TrackedBeyondRetention`]).
+    pub(super) fn tracked_beyond_retention<P, EC>(
+        metrics: String,
+        engines: &[MeasuredEngine<P, EC>],
+    ) -> String
+    where
+        P: simplex::Simplex,
+        EC: ElectorConfig<P::Scheme>,
+    {
+        let Some((node, _)) = engines.iter().find(|(_, recorder)| {
+            let audit = recorder.audit();
+            audit.current_incarnation_events().len() < audit.len()
+        }) else {
+            return metrics;
+        };
+        let label = node.to_string();
+        metrics
+            .lines()
+            .map(|line| match line.rsplit_once(' ') {
+                Some((series, _))
+                    if series.contains(state_bounds::TRACKED_VIEWS) && series.contains(&label) =>
+                {
+                    format!("{series} {}", invariants::TRACKED_BEYOND_RETENTION)
+                }
+                _ => line.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Plants the outage of [`POST_HEAL_OUTAGE`], when it is set, in a run healed
@@ -9374,18 +9439,65 @@ mod tests {
     }
 
     /// The control of the backlog gate: a run under a profile's gray failure
-    /// checks neither progress gaps nor honest terms ([`backlog_free`]), and
-    /// the same run without it checks progress gaps.
+    /// skips the honest-term check ([`backlog_free`]) and judges its progress
+    /// gaps from the end of the heal's settle, or not at all without one
+    /// ([`gap_window`]); the same run without it judges them from the opening
+    /// of its progress window.
     #[test]
-    fn a_gray_failure_turns_off_the_backlog_checks() {
+    fn a_gray_failure_judges_progress_gaps_after_the_drain() {
         let mut input = profiled_input(fault_profile::Profile::GrayAndClog, 7);
         let (admitted, _) = admit_profile(&mut input, false, ProfileRunner::Standard);
         let gray = admitted.gray.expect("a gray failure");
         let checked = || gaps_checked::<SimplexCertificateMock>(true, CertifyChoice::Always);
+        let since = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let drained = since + Duration::from_secs(3);
         assert!(backlog_free() && checked().is_some());
+        assert_eq!(gap_window(since, Some(drained)), Some(since));
+        assert_eq!(gap_window(since, None), Some(since));
         gray_failure::run(gray, || {
-            assert!(!backlog_free() && checked().is_none());
+            assert!(!backlog_free() && checked().is_some());
+            assert_eq!(gap_window(since, Some(drained)), Some(drained));
+            assert_eq!(gap_window(since, None), None);
         });
+    }
+
+    /// A clogged run and a slowed run judge their progress gaps from the end
+    /// of the heal's settle ([`gap_window`]), as a gray failure does.
+    #[test]
+    fn clogged_and_slowed_runs_judge_progress_gaps_after_the_drain() {
+        use commonware_cryptography::{Signer as _, ed25519};
+        let since = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let drained = since + Duration::from_secs(3);
+        let clog = clog::ClogPlan::new(vec![clog::Clog {
+            node: 1,
+            dir: clog::Dir::Both,
+            start: Duration::ZERO,
+            length: Duration::from_secs(1),
+        }]);
+        clog::Clogged {
+            inner: (),
+            plan: clog,
+        }
+        .run(|()| {
+            let participants: Vec<_> = (0..4u64)
+                .map(|seed| ed25519::PrivateKey::from_seed(seed).public_key())
+                .collect();
+            clog::prepare(&participants);
+            assert!(!backlog_free());
+            assert_eq!(gap_window(since, Some(drained)), Some(drained));
+            assert_eq!(gap_window(since, None), None);
+        });
+        slow::Slowed {
+            inner: (),
+            plan: every_class(),
+        }
+        .run(|()| {
+            slow::prepare(&slow::SIMPLEX_CLASSES);
+            assert!(!backlog_free());
+            assert_eq!(gap_window(since, Some(drained)), Some(drained));
+            assert_eq!(gap_window(since, None), None);
+        });
+        assert!(backlog_free());
     }
 
     /// The persistent profile outlasts GST, so its run checks safety only: it
@@ -9540,6 +9652,59 @@ mod tests {
             .cloned()
             .unwrap_or_default();
         assert!(message.starts_with(invariants::PROGRESS_GAP), "{message}");
+    }
+
+    /// A planted control of the progress-gap check after the drain: a clogged
+    /// run and a slowed run of four honest validators cut until GST lose every
+    /// link for longer than the bound once one node finalizes after the heal's
+    /// settle, then finalize their target within the window. Each fails the
+    /// progress-gap check.
+    #[test]
+    fn an_outage_after_the_drain_fails_the_progress_gap_check() {
+        let input = FuzzInput {
+            configuration: N4F0C4,
+            partition: Partition::Static(SetPartition::n4(5)),
+            ..test_input(SEED, MAX_REQUIRED_CONTAINERS, TermLength::ONE)
+        };
+        let clog = clog::ClogPlan::new(vec![clog::Clog {
+            node: 2,
+            dir: clog::Dir::Both,
+            start: Duration::ZERO,
+            length: clog::CLOG_WINDOW,
+        }]);
+        let outage = |run: Box<dyn FnOnce()>| {
+            POST_HEAL_OUTAGE.set(Some(Duration::from_secs(120)));
+            let result = panic::catch_unwind(panic::AssertUnwindSafe(run));
+            POST_HEAL_OUTAGE.set(None);
+            let payload = result.expect_err("a run silent for longer than the bound must panic");
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default()
+        };
+        let clogged = {
+            let input = input.clone();
+            outage(Box::new(move || {
+                clog::Clogged {
+                    inner: input,
+                    plan: clog,
+                }
+                .run(standard)
+            }))
+        };
+        let slowed = outage(Box::new(move || {
+            slow::Slowed {
+                inner: input,
+                plan: every_class(),
+            }
+            .run(standard)
+        }));
+        for (label, message) in [("clog", clogged), ("slow", slowed)] {
+            assert!(
+                message.starts_with(invariants::PROGRESS_GAP),
+                "{label}: {message}"
+            );
+        }
     }
 
     /// A live control of the honest-term tail: after the sync point of an

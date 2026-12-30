@@ -655,7 +655,6 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
         let finish = async |FloorEnd {
                                 reporters,
                                 mut managed,
-                                restarted,
                                 stops,
                             }: FloorEnd<P>| {
             // Oracles.
@@ -703,13 +702,11 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
                 floor: floor_view.get(),
             };
             check_honest_blocks(&oracle, &participants, &byzantine).await;
-            // A restarted engine's gauges belong to its last incarnation and its
-            // log to both, so it is not measured.
-            let whole_run: Vec<_> = reporters
+            // A restarted joiner is measured over its last incarnation, whose
+            // gauges are the ones read.
+            let measured: Vec<_> = reporters
                 .iter()
-                .enumerate()
-                .filter(|(index, _)| !(restarted && *index == reporters.len() - 1))
-                .map(|(_, (validator, reporter))| {
+                .map(|(validator, reporter)| {
                     (state_bounds::Node::public_key(validator), reporter.clone())
                 })
                 .collect();
@@ -718,7 +715,7 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
                 config,
                 term_length,
                 |_| (optimistic_views, state_bounds::VIEW_RETENTION),
-                &whole_run,
+                &measured,
             );
             run
         };
@@ -755,8 +752,6 @@ struct FloorEnd<P: simplex::Simplex> {
     reporters: Vec<(PublicKeyOf<P>, Recorder<P>)>,
     /// The honest engines.
     managed: Vec<ManagedValidator<P, Recorder<P>>>,
-    /// Whether the late joiner restarted.
-    restarted: bool,
     /// The audit-log length of each honest recorder at the joiner's crash, a
     /// stop point of [`invariants::check_with_floor`].
     stops: Vec<Vec<usize>>,
@@ -954,7 +949,6 @@ where
     }
 
     async fn check_safety(self, _context: &deterministic::Context, _outcome: PipelineOutcome) -> T {
-        let restarted = self.restarted.is_some();
         // The crash is a stop point of the audit checks whose verdict a later
         // event can reverse, so the joiner's first incarnation is judged too.
         let stops = self
@@ -964,7 +958,6 @@ where
         (self.finish)(FloorEnd {
             reporters: self.reporters,
             managed: self.managed,
-            restarted,
             stops,
         })
         .await

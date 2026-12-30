@@ -191,6 +191,20 @@ impl<S: certificate::Attester, D: Digest> AuditLog<S, D> {
         self.state.lock().events.clone()
     }
 
+    /// The events recorded under the generation selected last
+    /// ([`Self::set_generation`]), in report-call order: what the engine
+    /// running now reported, since its start. The earlier incarnations of a
+    /// restarted engine recorded under lower generations.
+    pub fn current_incarnation_events(&self) -> Vec<RecordedEvent<S, D>> {
+        let state = self.state.lock();
+        state
+            .events
+            .iter()
+            .filter(|recorded| recorded.generation == state.generation)
+            .cloned()
+            .collect()
+    }
+
     /// Number of events recorded so far, without copying them.
     pub fn len(&self) -> usize {
         self.state.lock().events.len()
@@ -766,6 +780,7 @@ mod tests {
     use super::*;
     use crate::simplex_certificate_mock as cert_mock;
     use commonware_consensus::{
+        Viewable as _,
         simplex::{
             elector::RoundRobin,
             mocks::reporter::Config as ReporterConfig,
@@ -891,6 +906,47 @@ mod tests {
 
         // Existing invariant inputs remain available through the wrapper.
         assert_eq!(summaries(std::slice::from_ref(&reporter)).len(), 1);
+    }
+
+    /// The current incarnation's events are those recorded since the last
+    /// generation was selected; before any restart they are every event.
+    #[test]
+    fn current_incarnation_events_start_at_the_last_generation() {
+        let (mut reporter, _, schemes) = recording_reporter();
+        let notarize = |view: u64| {
+            Activity::Notarize(
+                Notarize::sign(
+                    &schemes[1],
+                    Proposal::new(round(view), View::new(view - 1), digest(0xB)),
+                )
+                .unwrap(),
+            )
+        };
+        let views = |events: Vec<RecordedEvent<MockScheme, Sha256Digest>>| {
+            events
+                .iter()
+                .map(|recorded| match &recorded.event {
+                    Event::Activity { activity, .. } => activity.view().get(),
+                    event => panic!("unexpected event: {event:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let audit = reporter.audit();
+        assert!(audit.current_incarnation_events().is_empty());
+        reporter.report(notarize(2));
+        reporter.report(notarize(3));
+        assert_eq!(views(audit.current_incarnation_events()), [2, 3]);
+
+        reporter.set_generation(1);
+        assert!(audit.current_incarnation_events().is_empty());
+        reporter.report(notarize(3));
+        reporter.report(notarize(4));
+        assert_eq!(views(audit.current_incarnation_events()), [3, 4]);
+        assert_eq!(views(audit.events()), [2, 3, 3, 4]);
+
+        reporter.set_generation(2);
+        reporter.report(notarize(5));
+        assert_eq!(views(audit.current_incarnation_events()), [5]);
     }
 
     #[derive(Clone)]

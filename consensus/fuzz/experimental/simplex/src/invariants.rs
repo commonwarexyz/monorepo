@@ -1706,7 +1706,16 @@ pub(crate) enum Plant {
     /// their last engine, the vote of [`Plant::VoteWithoutEntry`] with another
     /// participant as its signer: a peer vote beyond any admission bound.
     PeerVoteBeyondAdmission,
+    /// The state-bound checks of the drivers first read the tracked-rounds
+    /// gauge of the first engine they measure that restarted since its start
+    /// as [`TRACKED_BEYOND_RETENTION`] rounds, above any retained bound.
+    TrackedBeyondRetention,
 }
+
+/// The rounds [`Plant::TrackedBeyondRetention`] reads a restarted engine as
+/// tracking.
+#[cfg(test)]
+pub(crate) const TRACKED_BEYOND_RETENTION: u64 = 1 << 40;
 
 #[cfg(test)]
 thread_local! {
@@ -1907,7 +1916,8 @@ pub const NULLIFY_AFTER_NOTARIZE: &str = "nullify_after_notarize";
 /// The start of the failure message of [`check_progress_gaps`].
 pub const PROGRESS_GAP: &str = "PROGRESS-GAP violated";
 
-/// Label each node [`check_progress_gaps`] judges counts under ([`reach`]).
+/// Label each node counts under ([`reach`]) when [`check_progress_gaps`] judges
+/// at least one gap between two of its advances.
 pub const PROGRESS_GAPS_JUDGED: &str = "progress_gaps_judged";
 
 /// Checks that no watched node went longer than `bound` between two advances of
@@ -1928,8 +1938,10 @@ pub fn check_progress_gaps(
 ) {
     let mut longest = Duration::ZERO;
     for (node, times) in advances {
-        reach::record(PROGRESS_GAPS_JUDGED);
         let judged: Vec<_> = times.iter().filter(|time| **time >= since).collect();
+        if judged.len() >= 2 {
+            reach::record(PROGRESS_GAPS_JUDGED);
+        }
         for pair in judged.windows(2) {
             let gap = pair[1].duration_since(*pair[0]).unwrap_or_default();
             longest = longest.max(gap);
@@ -5344,11 +5356,14 @@ mod tests {
     use commonware_consensus_fuzz_core::{EPOCH, NAMESPACE, simplex::SimplexWotsC};
     use commonware_runtime::Supervisor as _;
 
+    /// Only a node with two advances inside the window has a gap judged, and
+    /// only such a node counts under [`PROGRESS_GAPS_JUDGED`].
     #[test]
     fn progress_gaps_up_to_the_bound_pass() {
         let since = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
         let at = |secs| since + Duration::from_secs(secs);
         let bound = Duration::from_secs(10);
+        reach::reset();
         // The stretch before the first advance and advances before the window
         // are not judged.
         check_progress_gaps(
@@ -5359,7 +5374,17 @@ mod tests {
             since,
             bound,
         );
-        check_progress_gaps(&[(1, Vec::new()), (2, vec![at(3)])], since, bound);
+        assert_eq!(reach::count(PROGRESS_GAPS_JUDGED), 1);
+        check_progress_gaps(
+            &[
+                (1, Vec::new()),
+                (2, vec![at(3)]),
+                (3, vec![since - Duration::from_secs(1), at(3)]),
+            ],
+            since,
+            bound,
+        );
+        assert_eq!(reach::count(PROGRESS_GAPS_JUDGED), 1);
     }
 
     #[test]

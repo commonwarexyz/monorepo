@@ -15,8 +15,11 @@
 //! - `C6-I3`: the voter tracks at most [`retained_bound_with`] rounds.
 //!
 //! Bytes of memory, verification work and votes below the retention floor are not
-//! checked. A run with a restarted engine is not measured: its gauges belong to
-//! the last incarnation and its log to all of them.
+//! checked. The gauges of a restarted engine belong to its current incarnation,
+//! so its checks read the events that incarnation recorded
+//! ([`crate::simplex_audit::AuditLog::current_incarnation_events`]): its journal
+//! replay reports the engine's own votes and the certificates it kept again, and
+//! the peer votes of earlier incarnations are not in its state.
 //!
 //! [`check`] counts every evaluation under the labels below in [`crate::reach`], so a
 //! test can prove that a driver measured its engines.
@@ -53,6 +56,10 @@ pub const UNIQUENESS_CHECKED: &str = "state_bounds_uniqueness_checked";
 
 /// [`reach`] label: `C6-I3` was evaluated for one engine.
 pub const RETENTION_CHECKED: &str = "state_bounds_retention_checked";
+
+/// [`reach`] label: one engine whose earlier incarnations recorded events was
+/// measured over its current incarnation.
+pub const RESTARTED_MEASURED: &str = "state_bounds_restarted_measured";
 
 /// Name suffix of the voter's counter of timed-out views, by leader and reason.
 pub const TIMEOUTS: &str = "engine_voter_state_timeouts_total";
@@ -492,10 +499,11 @@ pub struct Measurement<D> {
     pub peer_votes: Vec<PeerVote<D>>,
 }
 
-/// Measures one engine that ran for the whole run and checks `C6-I1`, `C6-I2` and,
-/// with `fault_model`, `C6-I3`.
+/// Measures one engine and checks `C6-I1`, `C6-I2` and, with `fault_model`,
+/// `C6-I3`.
 ///
-/// `events` is the engine's audit history, `me` its participant, `lookahead` its
+/// `events` is the audit history of the engine's incarnation whose gauges
+/// `metrics` holds, `me` its participant, `lookahead` its
 /// own optimistic lookahead. `C6-I3` needs `fault_model`, the configuration being
 /// inside the fault tolerance: with more Byzantine signers a certificate for a far
 /// view can be forged, and the voter tracks its round.

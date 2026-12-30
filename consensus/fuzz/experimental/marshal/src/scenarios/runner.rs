@@ -386,6 +386,8 @@ where
         // Every honest application accepts every block.
         let accepting = FaultyConfig::new(&mut FuzzRng::new(Vec::new()), 0, TermLength::ONE);
         let probe_input: Arc<str> = format!("{input:?}").into();
+        // The header check of every honest node.
+        let mut header_mismatches = Vec::new();
         for (idx, validator) in participants.iter().enumerate() {
             let channels = engine_channels[idx].take().expect("engine channels");
             if byzantine && idx == Node::A.idx() {
@@ -427,6 +429,15 @@ where
             let (vote, certificate, resolver) = channels;
             let validator_ctx = context.child("validator").with_attribute("index", idx);
             let partition = format!("scenario-{idx}");
+            let header_mismatch = HeaderMismatchInvariant::<P, FaultyConfig>::new(
+                ApplicationChoice::AlwaysAccept,
+                accepting,
+                <App<P> as TwinsBlockBuilder<P>>::rejects,
+                block_contexts.clone(),
+                marshal,
+                stack_label.clone(),
+            );
+            header_mismatches.push(header_mismatch.clone());
             let observed = ObservedMarshal {
                 validator: idx,
                 probe_input: probe_input.clone(),
@@ -435,14 +446,7 @@ where
                 )),
                 inner: node.builder.clone(),
                 certification_agreement: certification_agreement.clone(),
-                header_mismatch: HeaderMismatchInvariant::<P, FaultyConfig>::new(
-                    ApplicationChoice::AlwaysAccept,
-                    accepting,
-                    <App<P> as TwinsBlockBuilder<P>>::rejects,
-                    block_contexts.clone(),
-                    marshal,
-                    stack_label.clone(),
-                ),
+                header_mismatch,
                 verified: None,
                 refused_blocks: None,
             };
@@ -680,6 +684,9 @@ where
             Some(&stack_label),
         );
         invariants::check_finalized_delivery(&honest_apps, &finalized, &log, &stack_label);
+        if !byzantine {
+            invariants::check_block_contexts_registered(&header_mismatches);
+        }
 
         // The checks are not vacuous: report how many nodes were checked and
         // how many blocks were delivered at the measurement point, and require
@@ -939,6 +946,31 @@ mod tests {
         assert!(message.contains(" current_view={node0="), "{message}");
         assert!(!message.contains("=?"), "{message}");
         assert!(message.contains(" stack={"), "{message}");
+    }
+
+    /// Planted-fault control of the honest-profile block-context check on the
+    /// scenario runner: a refused certification whose block has no registered
+    /// context fails an honest run.
+    #[test]
+    fn an_unregistered_refused_block_fails_the_honest_run() {
+        let input = input(
+            ScenarioKind::StandardCertifyFirstBlockFetchesGenesisParent,
+            N4F0C4,
+        );
+        let _planted = crate::marshal::end_to_end::invariants::seams::plant_unregistered_refusal();
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fuzz_marshal_scenario_prefix_deferred::<SimplexCertificateMock>(input)
+        }))
+        .expect_err("the planted refusal fails the run");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            message
+                .starts_with(crate::marshal::end_to_end::invariants::UNREGISTERED_BLOCK_CONTEXTS),
+            "{message}"
+        );
     }
 
     scenario_smoke!(
