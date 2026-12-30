@@ -25,9 +25,10 @@
 //! returns. Six targets carry a joint profile ([`JOINTS`]): a run of the
 //! standard or the BLS12-381 VRF audit target witnesses the cells of the
 //! Simplex mode space ([`SIMPLEX_MODES`]) it took, the standard one with its
-//! committee ([`COMMITTEE_MODES`]); a run of the seven-node audit, compound or
-//! chaos targets the cells of its own profile ([`N7_MODES`],
-//! [`COMPOUND_MODES`], [`CHAOS_MODES`]); each with its end-of-run oracles.
+//! committee and the storage plans of its fault schedule
+//! ([`COMMITTEE_MODES`]); a run of the seven-node audit, compound or chaos
+//! targets the cells of its own profile ([`N7_MODES`], [`COMPOUND_MODES`],
+//! [`CHAOS_MODES`]); each with its end-of-run oracles.
 
 use crate::{
     Byzzfuzz, Chaos, CodeCoverage, FloorFuzzInput, FuzzInput, N7AuditInput, STORAGE_IO_RESTART,
@@ -180,22 +181,12 @@ const COMPOUND_DECODE: &[&str] = &[
     fault::SLOW_ACTIVE,
 ];
 
-/// The runtime labels of the standard and compound targets.
+/// The runtime labels of the standard, clog, slow-link and compound targets.
 const STANDARD_EXECUTE: &[&str] = &[
     oracle::SAFETY_MEASURED,
     oracle::LIVENESS_CHECKED,
     oracle::LIVENESS_SAFETY_ONLY,
     PROGRESS_GAPS_JUDGED,
-];
-
-/// The runtime labels of the clog and slow-link targets: those of
-/// [`STANDARD_EXECUTE`] but the progress-gap check, which a clogged or slowed
-/// run reaches only when it checks progress, judging the advances from the end
-/// of its heal's settle, and which this audit does not require of them.
-const FAULT_WRAPPED_EXECUTE: &[&str] = &[
-    oracle::SAFETY_MEASURED,
-    oracle::LIVENESS_CHECKED,
-    oracle::LIVENESS_SAFETY_ONLY,
 ];
 
 /// The decode-time labels of the chaos target.
@@ -514,20 +505,88 @@ pub const STORAGE_OFF: AxisValue = AxisValue {
     none: &[fault::STORAGE_IO_ACTIVE],
     ..when("storage_off", &[])
 };
-/// I/O errors from the plan's trigger step on.
+/// I/O errors from the plan's trigger step on, on one victim.
 pub const STORAGE_IO_ERROR: AxisValue = AxisValue {
-    none: &[fault::STORAGE_IO_BITFLIP, STORAGE_IO_RESTART],
+    none: &[
+        fault::STORAGE_IO_BITFLIP,
+        STORAGE_IO_RESTART,
+        fault::STORAGE_IO_TWO_VICTIMS,
+    ],
     ..when("storage_io_error", &[fault::STORAGE_IO_ACTIVE])
 };
-/// I/O errors during the victim's restarts.
-pub const STORAGE_IO_ON_RESTART: AxisValue = when("storage_io_restart", &[STORAGE_IO_RESTART]);
+/// I/O errors during the restarts of one victim.
+pub const STORAGE_IO_ON_RESTART: AxisValue = AxisValue {
+    none: &[fault::STORAGE_IO_BITFLIP, fault::STORAGE_IO_TWO_VICTIMS],
+    ..when("storage_io_restart", &[STORAGE_IO_RESTART])
+};
 /// A bit flip in a closed blob at a crash.
 pub const STORAGE_IO_BITFLIP: AxisValue = when("storage_io_bitflip", &[fault::STORAGE_IO_BITFLIP]);
+
+/// The labels a storage value of the fault schedule excludes. The first
+/// three tell those values apart: [`CONNECTED_IO_RESTART`] leaves out the
+/// first and [`CONNECTED_TWO_VICTIMS`] the first two, and every value
+/// excludes a bit flip, a fault beyond the `runtime::Blob` durability
+/// contract. Then come every label of [`CONNECTED_EXCLUDES`] but the storage
+/// plan's own, so a storage run with a channel cut or another fault family
+/// takes no fault-schedule value.
+const STORAGE_SCHEDULE_EXCLUDES: &[&str] = &[
+    STORAGE_IO_RESTART,
+    fault::STORAGE_IO_TWO_VICTIMS,
+    fault::STORAGE_IO_BITFLIP,
+    fault::CHANNEL_CUT_TEMP,
+    fault::CHANNEL_CUT_PERSIST,
+    mode::DEGRADED_ACTIVE,
+    mode::WITHHOLD_ACTIVE,
+    mode::REJECT_CERT_ARMED,
+    fault::HETERO_ACTIVE,
+    fault::CLOG_ACTIVE,
+    fault::SLOW_ACTIVE,
+    fault::CRASH_ACTIVE,
+    fault::TORN_CRASH_ACTIVE,
+    fault::CONGESTION_TEMP,
+    fault::CONGESTION_PERSIST,
+    fault::UNCLOG_BURST,
+    fault::VERIFY_DELAY_ACTIVE,
+    fault::GRAY_FAILURE_ACTIVE,
+    fault::ROLLBACK_ACTIVE,
+    fault::STORAGE_LATENCY_ACTIVE,
+];
+
+/// I/O errors on one victim, on a connected network with no other fault
+/// family. The victim restarts, so the run checks progress.
+pub const CONNECTED_IO_ERROR: AxisValue = AxisValue {
+    none: STORAGE_SCHEDULE_EXCLUDES,
+    ..when(
+        "connected_io_error",
+        &[mode::PARTITION_CONNECTED, fault::STORAGE_IO_ACTIVE],
+    )
+};
+/// I/O errors during the restarts of one victim, on a connected network with
+/// no other fault family. A victim whose journal reads back restarts, and
+/// the run checks progress; one whose readback fails stays down.
+pub const CONNECTED_IO_RESTART: AxisValue = AxisValue {
+    none: STORAGE_SCHEDULE_EXCLUDES.split_at(1).1,
+    ..when(
+        "connected_io_restart",
+        &[mode::PARTITION_CONNECTED, STORAGE_IO_RESTART],
+    )
+};
+/// Two victims of seven nodes with two faults, neither of which flips a bit,
+/// on a connected network with no other fault family: the run checks
+/// progress while neither stays down.
+pub const CONNECTED_TWO_VICTIMS: AxisValue = AxisValue {
+    none: STORAGE_SCHEDULE_EXCLUDES.split_at(2).1,
+    ..when(
+        "connected_two_victims",
+        &[mode::PARTITION_CONNECTED, fault::STORAGE_IO_TWO_VICTIMS],
+    )
+};
 
 const NO_LOOKAHEAD: &str = "a single-view term has no lookahead";
 const SINGLE_VIEW: &str = "a dynamic elector runs single-view terms";
 const NO_DYNAMIC_LOOKAHEAD: &str = "a dynamic elector runs single-view terms, with no lookahead";
 const NO_PIPELINE: &str = "a dynamic elector never pipelines a handoff";
+const NO_SECOND_VICTIM: &str = "a second victim needs seven nodes with two faults";
 
 const fn exclusion(first: &AxisValue, second: &AxisValue, reason: &'static str) -> Exclusion {
     Exclusion {
@@ -556,6 +615,13 @@ const SIMPLEX_EXCLUSIONS: &[Exclusion] = &[
     exclusion(&LOOKAHEAD_ABOVE, &ELECTOR_DYNAMIC, NO_DYNAMIC_LOOKAHEAD),
     exclusion(&HANDOFF_STAGE_MODE, &ELECTOR_DYNAMIC, NO_PIPELINE),
     exclusion(&HANDOFF_VOTE_MODE, &ELECTOR_DYNAMIC, NO_PIPELINE),
+];
+
+/// The storage value of the seven-node fault schedule that needs seven
+/// nodes with two faults.
+const N7_EXCLUSIONS: &[Exclusion] = &[
+    exclusion(&N5, &CONNECTED_TWO_VICTIMS, NO_SECOND_VICTIM),
+    exclusion(&N6, &CONNECTED_TWO_VICTIMS, NO_SECOND_VICTIM),
 ];
 
 /// The handoffs at both edges of a three-view term: a vote handoff with the
@@ -628,6 +694,31 @@ const FAULT_SCHEDULE: JointAxis = JointAxis {
 const KNOBS: JointAxis = JointAxis {
     name: "knobs",
     values: &[KNOBS_DEFAULT, KNOBS_LIVENESS_SAFE, KNOBS_AGGRESSIVE],
+};
+/// The fault schedules of the standard target: those of [`FAULT_SCHEDULE`]
+/// and the storage plans of one victim on a connected network.
+const STANDARD_FAULT_SCHEDULE: JointAxis = JointAxis {
+    name: "fault_schedule",
+    values: &[
+        CONNECTED,
+        PARTITION_THEN_HEAL,
+        PERSISTENT_CUT,
+        CONNECTED_IO_ERROR,
+        CONNECTED_IO_RESTART,
+    ],
+};
+/// The fault schedules of the seven-node audit target: those of
+/// [`STANDARD_FAULT_SCHEDULE`] and two victims.
+const N7_FAULT_SCHEDULE: JointAxis = JointAxis {
+    name: "fault_schedule",
+    values: &[
+        CONNECTED,
+        PARTITION_THEN_HEAL,
+        PERSISTENT_CUT,
+        CONNECTED_IO_ERROR,
+        CONNECTED_IO_RESTART,
+        CONNECTED_TWO_VICTIMS,
+    ],
 };
 
 /// The valid Simplex mode space: term lengths 1, 2 and 4, the lookahead
@@ -717,8 +808,10 @@ const COMMITTEE: JointAxis = JointAxis {
     values: &[N4, N5, N6],
 };
 
-/// The cells of [`CYCLIC_MODES`] and the committees the standard target
-/// draws: four, five and six nodes.
+/// The cells of [`CYCLIC_MODES`], the committees the standard target draws
+/// (four, five and six nodes) and the storage plans of its fault schedule
+/// ([`CONNECTED_IO_ERROR`], [`CONNECTED_IO_RESTART`]). A run with a bit
+/// flip takes no fault-schedule value.
 pub static COMMITTEE_MODES: JointProfile = JointProfile {
     name: "simplex_modes_committee",
     axes: &[
@@ -729,7 +822,7 @@ pub static COMMITTEE_MODES: JointProfile = JointProfile {
             name: "elector",
             values: &[ELECTOR_CYCLIC],
         },
-        FAULT_SCHEDULE,
+        STANDARD_FAULT_SCHEDULE,
         KNOBS,
         COMMITTEE,
     ],
@@ -741,8 +834,10 @@ pub static COMMITTEE_MODES: JointProfile = JointProfile {
 };
 
 /// The modes of the seven-node audit target: the committees it draws (five,
-/// six and seven nodes), the handoffs, the fault schedules and the knob
-/// classes. Its decoder records no audit label, so it has no term axis.
+/// six and seven nodes), the handoffs, the fault schedules with their storage
+/// plans (those of [`COMMITTEE_MODES`] and [`CONNECTED_TWO_VICTIMS`]) and the
+/// knob classes. Its decoder records no audit label, so it has no term axis.
+/// Two victims take seven nodes.
 pub static N7_MODES: JointProfile = JointProfile {
     name: "simplex_modes_n7",
     axes: &[
@@ -751,10 +846,10 @@ pub static N7_MODES: JointProfile = JointProfile {
             values: &[N5, N6, N7],
         },
         HANDOFF,
-        FAULT_SCHEDULE,
+        N7_FAULT_SCHEDULE,
         KNOBS,
     ],
-    excluded: &[],
+    excluded: N7_EXCLUSIONS,
     extra: &[],
     oracle: WITNESS,
     safety_only_oracle: SAFETY_ONLY_WITNESS,
@@ -763,8 +858,9 @@ pub static N7_MODES: JointProfile = JointProfile {
 
 /// The modes of the compound target: the committees it draws, the axes a run
 /// stacks (clogs, slow links and a cut, each with any of the others), the
-/// handoffs and the knob classes, and an extra cell for each pair of stacked
-/// axes on one run.
+/// storage plans, which stack on them, the handoffs and the knob classes, and
+/// an extra cell for each pair of stacked axes on one run. A run with a bit
+/// flip takes no storage value.
 pub static COMPOUND_MODES: JointProfile = JointProfile {
     name: "simplex_modes_compound",
     axes: &[
@@ -772,6 +868,10 @@ pub static COMPOUND_MODES: JointProfile = JointProfile {
         JointAxis {
             name: "compound",
             values: &[CLOG, SLOW, CUT],
+        },
+        JointAxis {
+            name: "storage_io",
+            values: &[STORAGE_OFF, STORAGE_IO_ERROR, STORAGE_IO_ON_RESTART],
         },
         HANDOFF,
         KNOBS,
@@ -999,7 +1099,7 @@ pub const TARGETS: [Target; 15] = [
             target: "exp_simplex_cert_mock_clog",
             prefix_len: Some(ClogInput::PREFIX_LEN),
             decode_required: CLOG_DECODE,
-            execute_required: FAULT_WRAPPED_EXECUTE,
+            execute_required: STANDARD_EXECUTE,
             min_liveness_checked_pct: Some(5),
         },
         decode: decode_clog,
@@ -1014,7 +1114,7 @@ pub const TARGETS: [Target; 15] = [
             target: "exp_simplex_cert_mock_slow",
             prefix_len: Some(SlowInput::PREFIX_LEN),
             decode_required: SLOW_DECODE,
-            execute_required: FAULT_WRAPPED_EXECUTE,
+            execute_required: STANDARD_EXECUTE,
             min_liveness_checked_pct: Some(5),
         },
         decode: decode_slow,
@@ -1224,7 +1324,12 @@ mod tests {
         seed_gen::DEFAULT_COUNT,
         storage_io::StorageIoExt,
     };
-    use std::{collections::BTreeSet, fs, marker::PhantomData, path::PathBuf};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        fs,
+        marker::PhantomData,
+        path::PathBuf,
+    };
 
     /// Inputs in a structured batch.
     const BATCH: usize = 64;
@@ -1873,10 +1978,32 @@ mod tests {
             .collect()
     }
 
+    /// The storage values of the fault schedule of `profile`: those beside
+    /// the values of [`FAULT_SCHEDULE`].
+    fn storage_schedules(profile: &JointProfile) -> Vec<&'static str> {
+        profile
+            .axes
+            .iter()
+            .find(|axis| axis.name == FAULT_SCHEDULE.name)
+            .expect("a fault schedule")
+            .values
+            .iter()
+            .map(|value| value.name)
+            .filter(|name| {
+                !FAULT_SCHEDULE
+                    .values
+                    .iter()
+                    .any(|known| known.name == *name)
+            })
+            .collect()
+    }
+
     /// The profiles are well formed, the standard and VRF audit profiles
     /// together have the valid cells of the Simplex mode space, the standard
-    /// target's joint profile has the cells of the cyclic one and those of
-    /// its committees, and each joint names a profiled target.
+    /// target's joint profile has the cells of the cyclic one, those of its
+    /// committees and those of the storage plans of its fault schedule, the
+    /// seven-node one adds two victims, and each joint names a profiled
+    /// target.
     #[test]
     fn the_target_profiles_split_the_simplex_modes() {
         for profile in [&SIMPLEX_MODES, &CYCLIC_MODES, &DYNAMIC_MODES]
@@ -1890,13 +2017,19 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(valid_cells(&SIMPLEX_MODES), union);
+        let storage = storage_schedules(&COMMITTEE_MODES);
+        assert_eq!(storage, ["connected_io_error", "connected_io_restart"]);
+        assert_eq!(
+            storage_schedules(&N7_MODES),
+            [storage.as_slice(), &["connected_two_victims"]].concat()
+        );
         let committees = [N4.name, N5.name, N6.name];
-        let (with_committee, without): (BTreeSet<_>, BTreeSet<_>) = valid_cells(&COMMITTEE_MODES)
+        let added = |name: &&str| committees.contains(name) || storage.contains(name);
+        let (with_added, without): (BTreeSet<_>, BTreeSet<_>) = valid_cells(&COMMITTEE_MODES)
             .into_iter()
-            .partition(|cell| cell.iter().any(|name| committees.contains(name)));
+            .partition(|cell| cell.iter().any(added));
         assert_eq!(without, valid_cells(&CYCLIC_MODES));
-        assert!(with_committee.iter().all(|cell| cell.len() == 2
-            && cell.iter().filter(|name| committees.contains(name)).count() == 1));
+        assert!(with_added.iter().all(|cell| cell.len() == 2));
         for joint in &JOINTS {
             assert!(
                 TARGETS
@@ -1986,10 +2119,12 @@ mod tests {
         assert_eq!(safety_only, ["persistent_cut", "knobs_aggressive"]);
     }
 
-    /// Each storage value holds on the plans of its mode alone, a cut on a
-    /// static or adaptive partition, each stacked pair on every stack of both
-    /// its axes, and no value of the new profiles is safety-only beside those
-    /// of the Simplex mode space.
+    /// Each storage value of the chaos and compound profiles holds on the
+    /// plans of its mode alone, and those of I/O errors on no run of two
+    /// victims or with a bit flip; a cut holds on a static or adaptive
+    /// partition, and each stacked pair on every stack of both its axes. No
+    /// value of the new profiles is safety-only beside those of the Simplex
+    /// mode space.
     #[test]
     fn the_storage_and_compound_values_hold_on_their_runs() {
         let holds =
@@ -2009,6 +2144,22 @@ mod tests {
                     "{} on {labels:?}",
                     value.name
                 );
+            }
+        }
+        let (two, restart, flip) = (
+            fault::STORAGE_IO_TWO_VICTIMS,
+            STORAGE_IO_RESTART,
+            fault::STORAGE_IO_BITFLIP,
+        );
+        let mixed: [&[&str]; 4] = [
+            &[active, two],
+            &[active, two, restart],
+            &[active, restart, flip],
+            &[active, two, restart, flip],
+        ];
+        for labels in mixed {
+            for value in [&STORAGE_OFF, &STORAGE_IO_ERROR, &STORAGE_IO_ON_RESTART] {
+                assert!(!holds(value, labels), "{} on {labels:?}", value.name);
             }
         }
         for partition in [mode::PARTITION_STATIC, mode::PARTITION_ADAPTIVE] {
@@ -2065,6 +2216,181 @@ mod tests {
         );
     }
 
+    /// A storage run without a bit flip on each committee a storage plan runs
+    /// on (four, five or six nodes with one fault, seven with one or two)
+    /// takes exactly one storage value of each profile that draws the
+    /// committee, and that value checks progress, as the runner does: a
+    /// victim of I/O errors restarts, and so does one of a restart whose
+    /// journal reads back (`standard_storage::keeps_progress`). A run with a
+    /// bit flip takes none. On the standard and seven-node profiles a run
+    /// takes no fault-schedule value with a partition, a channel cut or
+    /// another fault family, which are those of [`CONNECTED_EXCLUDES`]; on
+    /// the compound profile it keeps its storage value beside its clogs,
+    /// slow links and cut.
+    #[test]
+    fn each_storage_run_takes_the_value_of_its_verdict() {
+        use commonware_consensus_fuzz_core::storage_io::StorageIoMode;
+        let others: BTreeSet<&str> = CONNECTED_EXCLUDES
+            .iter()
+            .copied()
+            .filter(|label| *label != fault::STORAGE_IO_ACTIVE)
+            .collect();
+        assert_eq!(
+            STORAGE_SCHEDULE_EXCLUDES
+                .split_at(3)
+                .1
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            others
+        );
+        let axis = |profile: &'static JointProfile, name: &str| -> &'static [AxisValue] {
+            profile
+                .axes
+                .iter()
+                .find(|axis| axis.name == name)
+                .expect("an axis")
+                .values
+        };
+        let held = |values: &'static [AxisValue], labels: &[&str]| -> Vec<&'static AxisValue> {
+            values
+                .iter()
+                .filter(|value| value.holds(|label| labels.contains(&label)))
+                .collect()
+        };
+        let profiles = [
+            (&COMMITTEE_MODES, FAULT_SCHEDULE.name),
+            (&N7_MODES, FAULT_SCHEDULE.name),
+            (&COMPOUND_MODES, "storage_io"),
+        ];
+        let committees: [(&[&str], u32, u32); 5] = [
+            (&[mode::N4, mode::F1], 4, 1),
+            (&[mode::N5, mode::F1], 5, 1),
+            (&[mode::N6, mode::F1], 6, 1),
+            (&[mode::N7, mode::F1], 7, 1),
+            (&[mode::N7, mode::F2], 7, 2),
+        ];
+        let modes = [
+            StorageIoMode::IoError,
+            StorageIoMode::IoErrorOnRestart,
+            StorageIoMode::Bitflip,
+        ];
+        let mut taken = BTreeSet::new();
+        for (committee, n, faults) in committees {
+            let mut runs: Vec<Vec<StorageIoMode>> = modes.iter().map(|mode| vec![*mode]).collect();
+            if n == 7 && faults == 2 {
+                for first in modes {
+                    runs.extend(modes.iter().map(|second| vec![first, *second]));
+                }
+            }
+            for victims in runs {
+                let mut labels = vec![mode::PARTITION_CONNECTED, fault::STORAGE_IO_ACTIVE];
+                labels.extend_from_slice(committee);
+                if victims.len() == 2 {
+                    labels.push(fault::STORAGE_IO_TWO_VICTIMS);
+                }
+                if victims.contains(&StorageIoMode::IoErrorOnRestart) {
+                    labels.push(STORAGE_IO_RESTART);
+                }
+                let flips = victims.contains(&StorageIoMode::Bitflip);
+                if flips {
+                    labels.push(fault::STORAGE_IO_BITFLIP);
+                }
+                let safety_only = !crate::standard_storage::keeps_progress(n, faults, &[]);
+                for (profile, name) in profiles {
+                    if held(axis(profile, "committee"), &labels).is_empty() {
+                        continue;
+                    }
+                    let values = axis(profile, name);
+                    let run = held(values, &labels);
+                    if flips {
+                        assert!(run.is_empty(), "{}: {labels:?}", profile.name);
+                        continue;
+                    }
+                    assert_eq!(run.len(), 1, "{}: {labels:?}", profile.name);
+                    assert_eq!(
+                        run[0].safety_only, safety_only,
+                        "{} {}: {labels:?}",
+                        profile.name, run[0].name
+                    );
+                    taken.insert((profile.name, run[0].name));
+                    let confounded = [
+                        fault::CHANNEL_CUT_TEMP,
+                        fault::CHANNEL_CUT_PERSIST,
+                        mode::DEGRADED_ACTIVE,
+                        mode::WITHHOLD_ACTIVE,
+                        fault::HETERO_ACTIVE,
+                        fault::CONGESTION_PERSIST,
+                        fault::CLOG_ACTIVE,
+                        fault::SLOW_ACTIVE,
+                        fault::GRAY_FAILURE_ACTIVE,
+                        fault::ROLLBACK_ACTIVE,
+                    ]
+                    .map(|other| [labels.as_slice(), &[other]].concat());
+                    let mut partitioned = labels.clone();
+                    partitioned[0] = mode::PARTITION_STATIC;
+                    for labels in confounded.iter().chain([&partitioned]) {
+                        let kept = held(values, labels);
+                        if name == FAULT_SCHEDULE.name {
+                            assert!(kept.is_empty(), "{}: {labels:?}", profile.name);
+                        } else if [
+                            fault::CLOG_ACTIVE,
+                            fault::SLOW_ACTIVE,
+                            mode::PARTITION_STATIC,
+                        ]
+                        .iter()
+                        .any(|label| labels.contains(label))
+                        {
+                            assert_eq!(kept, run, "{}: {labels:?}", profile.name);
+                        }
+                    }
+                }
+            }
+        }
+        for (profile, name) in profiles {
+            let storage = if name == FAULT_SCHEDULE.name {
+                storage_schedules(profile)
+            } else {
+                axis(profile, name)
+                    .iter()
+                    .map(|value| value.name)
+                    .filter(|value| *value != STORAGE_OFF.name)
+                    .collect()
+            };
+            for value in storage {
+                assert!(
+                    taken.contains(&(profile.name, value)),
+                    "{} {value}",
+                    profile.name
+                );
+            }
+        }
+    }
+
+    /// The clog and slow-link targets require the progress-gap check in
+    /// execute mode: a report of every other label they require fails the
+    /// execute gate on it alone.
+    #[test]
+    fn the_clog_and_slow_targets_require_the_progress_gap_check() {
+        for name in ["exp_simplex_cert_mock_clog", "exp_simplex_cert_mock_slow"] {
+            let profile = &target(name).profile;
+            let required = profile.required(audit::Mode::Execute);
+            assert!(required.contains(&PROGRESS_GAPS_JUDGED), "{name}");
+            let reached: BTreeMap<&'static str, u64> = required
+                .iter()
+                .filter(|label| **label != PROGRESS_GAPS_JUDGED)
+                .map(|label| (*label, 1))
+                .collect();
+            let mut report = CampaignReport::new(name);
+            report.record_run(0, None, &reached, &BTreeMap::new());
+            assert_eq!(
+                report.check_gate(&required),
+                Err(vec![PROGRESS_GAPS_JUDGED]),
+                "{name}"
+            );
+        }
+    }
+
     fn run_joint(args: &[&str]) -> (i32, String, String) {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -2078,9 +2404,9 @@ mod tests {
 
     /// A decode audit of the standard covering seeds with `--joint` prints
     /// the committee matrix and fails the gate on cells it only decoded; it
-    /// reaches every cell but those of the five- and six-node committees,
-    /// which no covering seed takes. A target without a joint profile
-    /// refuses the flag.
+    /// reaches every cell but those of the five- and six-node committees and
+    /// of the storage plans of the fault schedule, which no covering seed
+    /// takes. A target without a joint profile refuses the flag.
     #[test]
     fn the_joint_gate_fails_on_a_decoded_only_corpus() {
         let name = "exp_simplex_cert_mock";
@@ -2103,12 +2429,20 @@ mod tests {
         assert!(out.contains("joint: simplex_modes_committee\n"), "{out}");
         assert!(out.contains("pair term x lookahead:\n"), "{out}");
         assert!(out.contains(" DECODED-ONLY"), "{out}");
-        let mut pair = "";
+        let storage = storage_schedules(&COMMITTEE_MODES);
+        let untaken = |name: &str| [N5.name, N6.name].contains(&name) || storage.contains(&name);
         for line in out.lines() {
-            if line.starts_with("pair ") {
-                pair = line;
-            } else if line.starts_with("  ") && !pair.contains("committee") {
-                assert!(!line.contains("EMPTY"), "{pair} {line}");
+            let Some((value, row)) = line
+                .strip_prefix("  ")
+                .and_then(|line| line.split_once(": "))
+            else {
+                continue;
+            };
+            for cell in row.split(" | ") {
+                let other = cell.split(' ').next().unwrap_or_default();
+                if !untaken(value) && !untaken(other) {
+                    assert!(!cell.ends_with(" EMPTY"), "{line}");
+                }
             }
         }
         assert!(out.contains("pair term x committee:\n"), "{out}");
@@ -2123,8 +2457,7 @@ mod tests {
         for cell in missing.split(", ") {
             assert!(
                 cell.ends_with("(decoded only)")
-                    || (cell.ends_with("(not reached)")
-                        && (cell.contains("n5") || cell.contains("n6"))),
+                    || (cell.ends_with("(not reached)") && cell.split(' ').any(&untaken)),
                 "{cell}"
             );
         }
