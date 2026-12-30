@@ -1,7 +1,8 @@
 //! Opt-in state expiry for ordered, variable-value Current on MMB.
 //!
 //! A validator indexes the current records in its retained operation log.
-//! It keeps the activity bitmap and immutable chunk roots for the entire history.
+//! It keeps the activity bitmap and immutable proof roots from activation's
+//! Current sync boundary onward. Earlier inactive history needs only tree pins.
 //! The optional builder archive can disappear without preventing blocks that
 //! touch only live state.
 //!
@@ -38,6 +39,7 @@ mod db;
 mod durable;
 mod execute;
 mod format;
+mod roots;
 mod witness;
 
 use super::variable;
@@ -61,8 +63,8 @@ pub const MAX_VALUE: usize = 256;
 /// A block, witness, or stored state failed validation.
 #[derive(Debug, Error)]
 pub enum Error {
-    /// The policy must have a positive renewal age shorter than the lifetime.
-    #[error("invalid renewal age or lifetime")]
+    /// Invalid age thresholds or a short-witness policy incompatible with the chunk width.
+    #[error("invalid expiry policy")]
     Policy,
     /// A transaction must not be included without the named key or its covering span.
     #[error("missing record or covering span for {0}")]

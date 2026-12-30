@@ -1,6 +1,6 @@
 //! The operation frontier, activity bits, and Current's grafted MMB.
 
-use super::{Error, MAX_VALUE, Operation};
+use super::{Error, MAX_VALUE, Operation, Policy, roots::Roots};
 use crate::{
     merkle::{Family as _, Readable},
     mmb::{Family, Location, MerkleizedBatch, Position, mem::Mmb},
@@ -21,26 +21,33 @@ use std::{collections::VecDeque, sync::Arc};
 type TreeBatch = Arc<MerkleizedBatch<Digest, Sequential>>;
 
 // A view in chunk coordinates that exposes only raw operations digests.
-// Grafting storage reconstructs their parents at the original ops positions.
-struct RawChunks<'a>(&'a [Digest]);
+// Before the activation cut all bits are clear, so the pinned grafts there
+// are also raw operations digests. Later leaves come from the snapshot.
+struct RawChunks<'a> {
+    prefix: &'a Mmb<Digest>,
+    roots: &'a Roots,
+}
 
 impl Readable for RawChunks<'_> {
     type Family = Family;
     type Digest = Digest;
 
     fn size(&self) -> Position {
-        Family::location_to_position(Location::new(self.0.len() as u64))
+        Family::location_to_position(Location::new(self.roots.end()))
     }
 
     fn get_node(&self, pos: Position) -> Option<Digest> {
-        let index = usize::try_from(*Family::position_to_location(pos)?).ok()?;
-        self.0.get(index).copied()
+        if pos < self.prefix.size() {
+            return self.prefix.get_node(pos);
+        }
+        self.roots.get(*Family::position_to_location(pos)?).copied()
     }
 }
 
 pub(super) struct Summary<const N: usize> {
     pub bits: Prunable<N>,
-    pub roots: Vec<Digest>,
+    pub roots: Roots,
+    pub grafted_pins: Vec<Digest>,
     pub frontier: Mmb<Digest>,
     // MMB can split the last chunk into multiple peaks at a pruning
     // boundary. Keep the pins from the original hashes until that boundary
@@ -133,13 +140,13 @@ impl<const N: usize> Summary<N> {
         let height = grafting::height::<N>();
         let mut inputs = Vec::new();
         for (&idx, &chunk) in &overlay.chunks {
-            if let Some(&root) = self.roots.get(idx) {
+            if let Some(&root) = self.roots.get(idx as u64) {
                 inputs.push((idx, root, chunk));
             }
         }
         // MMB can finish a subtree a few blocks after its last bit was written.
         let mut roots = Vec::new();
-        for idx in self.roots.len() as u64..grafting::graftable_chunks::<Family>(end, height) {
+        for idx in self.roots.end()..grafting::graftable_chunks::<Family>(end, height) {
             let pos = Family::subtree_root_position(Location::new(idx * Self::WIDTH), height);
             let root = ops.get_node(pos).ok_or(Error::Snapshot)?;
             inputs.push((idx as usize, root, bits.get_chunk(idx as usize)));
@@ -183,7 +190,9 @@ impl<const N: usize> Summary<N> {
         frontier: &mut Mmb<Digest>,
         pins: &mut VecDeque<Vec<Digest>>,
         ops: &TreeBatch,
+        roots: &mut Roots,
     ) -> Result<(), Error> {
+        roots.capture(*frontier.leaves(), ops)?;
         let first = *frontier.leaves() / Self::WIDTH + 1;
         for i in first..=*ops.leaves() / Self::WIDTH {
             pins.push_back(ops.pinned_nodes_at(frontier, Location::new(i * Self::WIDTH))?);
@@ -196,12 +205,17 @@ impl<const N: usize> Summary<N> {
 
     pub fn apply(&mut self, changes: Changes<N>) {
         // The parent header was checked before mutation.
-        Self::append_ops(&mut self.frontier, &mut self.pins, &changes.ops)
-            .expect("matching operation frontier");
+        Self::append_ops(
+            &mut self.frontier,
+            &mut self.pins,
+            &changes.ops,
+            &mut self.roots,
+        )
+        .expect("matching operation frontier");
         self.grafted
             .apply_batch(&changes.grafted)
             .expect("matching grafted parent");
-        self.roots.extend(changes.roots);
+        self.roots.chunks.extend(changes.roots);
         self.bits.extend_to(changes.overlay.len);
         for (&idx, chunk) in &changes.overlay.chunks {
             self.bits.set_chunk_by_index(idx, chunk);
@@ -212,10 +226,12 @@ impl<const N: usize> Summary<N> {
     /// suffix and rebuild the grafts before checking the canonical root.
     pub fn rebuild(
         bits: Prunable<N>,
-        mut roots: Vec<Digest>,
+        roots: Vec<Digest>,
         pinned_nodes: Vec<Digest>,
+        grafted_pins: Vec<Digest>,
         log: &VecDeque<Operation>,
         floor: Location,
+        policy: Policy,
     ) -> Result<(Self, Digest), Error> {
         let size = bits.len();
         let start = size.checked_sub(log.len() as u64).ok_or(Error::Snapshot)?;
@@ -224,22 +240,30 @@ impl<const N: usize> Summary<N> {
             || size > *Family::MAX_LEAVES
             || *floor >= size
             || !start.is_multiple_of(Self::WIDTH)
-            || start / Self::WIDTH != roots.len() as u64
-            || roots.len() as u64 > grafting::graftable_chunks::<Family>(size, height)
+            || start / Self::WIDTH > grafting::graftable_chunks::<Family>(size, height)
         {
             return Err(Error::Snapshot);
         }
         let hasher = qmdb::hasher::<Sha256>();
+        let base = bits.pruned_chunks() as u64;
+        let mut roots = Roots::restore(policy, base..start / Self::WIDTH, roots)?;
         let mut frontier = Mmb::from_components(Vec::new(), Location::new(start), pinned_nodes)?;
+        let mut grafted =
+            Mmb::from_components(Vec::new(), Location::new(base), grafted_pins.clone())?;
         // An empty bitmap grafts to the supplied root verbatim. Checking the
         // grafts alone would let a peer substitute a grafted leaf for the raw
         // root and clear the whole chunk. Reconstruct every settled peak from
         // raw digests. Smaller peaks form the pending chunk during replay.
-        let chunks = RawChunks(&roots);
-        let raw = grafting::Storage::<_, Sha256, _, _>::new(&chunks, height, &frontier);
-        for ((pos, h), pin) in frontier.peak_iterator().zip(frontier.peaks()) {
-            if h >= height && raw.get_node(pos) != Some(pin) {
-                return Err(Error::Snapshot);
+        if grafting::graftable_chunks::<Family>(start, height) > base {
+            let chunks = RawChunks {
+                prefix: &grafted,
+                roots: &roots,
+            };
+            let raw = grafting::Storage::<_, Sha256, _, _>::new(&chunks, height, &frontier);
+            for ((pos, h), pin) in frontier.peak_iterator().zip(frontier.peaks()) {
+                if h >= height && raw.get_node(pos) != Some(pin) {
+                    return Err(Error::Snapshot);
+                }
             }
         }
         let mut pins = VecDeque::from([frontier.peaks().collect()]);
@@ -262,26 +286,25 @@ impl<const N: usize> Summary<N> {
                 .merkleize(&frontier, &hasher);
             let before = grafting::graftable_chunks::<Family>(*frontier.leaves(), height);
             let after = grafting::graftable_chunks::<Family>(*ops.leaves(), height);
-            for idx in before..after {
+            for idx in before.max(base)..after {
                 let pos = Family::subtree_root_position(Location::new(idx * Self::WIDTH), height);
                 let root = ops.get_node(pos).ok_or(Error::Snapshot)?;
                 // A root omitted from the log can still be pending at the
                 // cut. Its delayed merge must agree with the supplied root.
-                if let Some(expected) = roots.get(idx as usize) {
+                if let Some(expected) = roots.get(idx) {
                     if root != *expected {
                         return Err(Error::Snapshot);
                     }
                 } else {
-                    roots.push(root);
+                    roots.chunks.push(root);
                 }
             }
-            Self::append_ops(&mut frontier, &mut pins, &ops)?;
+            Self::append_ops(&mut frontier, &mut pins, &ops, &mut roots)?;
         }
         let ops_root = frontier.root(&hasher, Family::inactive_peaks(frontier.leaves(), floor))?;
-        let mut grafted = Mmb::new();
         // Bound temporary chunk staging independently of the length of history.
-        for (page, group) in roots.chunks(1024).enumerate() {
-            let inputs = (page * 1024..)
+        for (page, group) in roots.chunks.chunks(1024).enumerate() {
+            let inputs = (bits.pruned_chunks() + page * 1024..)
                 .zip(group)
                 .map(|(i, &root)| (i, root, *bits.get_chunk(i)))
                 .collect();
@@ -294,6 +317,7 @@ impl<const N: usize> Summary<N> {
                 bits,
                 roots,
                 frontier,
+                grafted_pins,
                 pins,
                 grafted,
             },

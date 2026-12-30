@@ -5,14 +5,14 @@
 use super::{
     Batch, Db, Error, Header, MAX_VALUE, Operation, Snapshot,
     auth::Summary,
-    format::{self, Checkpoint, Manifest},
+    format::{self, Checkpoint, Image, Manifest},
 };
 use crate::{
     Context,
     journal::{
         authenticated::{Backing as _, BackingRecovery as _},
         contiguous::{
-            Contiguous as _, Many,
+            Contiguous, Many,
             variable::{Config, Journal},
         },
     },
@@ -21,8 +21,10 @@ use crate::{
 use bytes::Bytes;
 use commonware_codec::{FixedSize, RangeCfg};
 use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest};
-use commonware_runtime::{Blob as _, Handle, ReadOptions, WriteOptions, buffer::paged::CacheRef};
-use commonware_utils::{NZU16, NZU64, NZUsize, bitmap::Prunable, sequence::U64};
+use commonware_runtime::{
+    AbortOnDrop, Blob as _, ReadOptions, Spawner, WriteOptions, buffer::paged::CacheRef,
+};
+use commonware_utils::{NZU16, NZU64, NZUsize, sequence::U64};
 use futures::{TryStreamExt as _, pin_mut};
 use std::{collections::VecDeque, num::NonZeroU64};
 
@@ -40,7 +42,7 @@ pub struct Store<E: Context, const N: usize = 512> {
     diffs: Journal<E, Bytes>,
     publisher: Publisher<E>,
     manifest: Manifest,
-    pending: Option<(Checkpoint, Handle<()>)>,
+    pending: Option<AbortOnDrop<Result<Checkpoint, Error>>>,
 }
 
 fn config<C>(partition: String, items_per_section: NonZeroU64, codec_config: C) -> Config<C> {
@@ -55,9 +57,14 @@ fn config<C>(partition: String, items_per_section: NonZeroU64, codec_config: C) 
     }
 }
 
-fn ops_config<const N: usize>(name: &str) -> Config<((), RangeCfg<usize>)> {
-    let width = NonZeroU64::new(Summary::<N>::WIDTH).expect("nonzero bitmap width");
-    config(format!("{name}-log"), width, ((), (0..=MAX_VALUE).into()))
+fn ops_config(name: &str) -> Config<((), RangeCfg<usize>)> {
+    // The journal honors exact logical cuts within a physical section.
+    // Share the same layout across bitmap widths and proof policies.
+    config(
+        format!("{name}-log"),
+        NZU64!(1 << 20),
+        ((), (0..=MAX_VALUE).into()),
+    )
 }
 
 fn diff_config(name: &str) -> Config<RangeCfg<usize>> {
@@ -76,28 +83,25 @@ async fn publisher<E: Context>(context: &E, name: &str) -> Result<Publisher<E>, 
     .await?)
 }
 
-async fn start_checkpoint<E: Context>(
+async fn write_checkpoint<E: Context>(
     context: &E,
     name: &str,
     slot: u8,
     header: Header,
     bytes: Vec<u8>,
-) -> Result<(Checkpoint, Handle<()>), Error> {
+) -> Result<Checkpoint, Error> {
     let digest = Sha256::hash(&[&bytes]);
     let (blob, len) = context.open(&format!("{name}-bitmap"), &[slot]).await?;
     if len > bytes.len() as u64 {
         blob.resize(bytes.len() as u64).await?;
     }
     blob.write_at(0, bytes, WriteOptions::default()).await?;
-    let synced = blob.start_sync().await;
-    Ok((
-        Checkpoint {
-            header,
-            slot,
-            digest,
-        },
-        synced,
-    ))
+    blob.sync().await?;
+    Ok(Checkpoint {
+        header,
+        slot,
+        digest,
+    })
 }
 
 // Shared by bounded recovery and checkpoint construction. No operation log
@@ -107,15 +111,19 @@ async fn load_image<E: Context, const N: usize>(
     name: &str,
     checkpoint: Checkpoint,
     start: u64,
-    diffs: &Journal<E, Bytes>,
+    diffs: &impl Contiguous<Item = Bytes>,
     tip: Header,
-) -> Result<(Prunable<N>, Vec<Digest>), Error> {
+) -> Result<Image<N>, Error> {
     let (blob, len) = context
         .open(&format!("{name}-bitmap"), &[checkpoint.slot])
         .await?;
     let size = checkpoint.header.size;
     let chunks = size.div_ceil(Summary::<N>::WIDTH);
-    let max_len = chunks.saturating_mul((N + Digest::SIZE + 10) as u64);
+    let roots = checkpoint.header.policy.root_count(chunks);
+    let max_len = chunks
+        .saturating_mul((N + 10) as u64)
+        .saturating_add(roots.saturating_mul(Digest::SIZE as u64))
+        .saturating_add(10 + (crate::merkle::MAX_PINNED_NODES * Digest::SIZE) as u64);
     if len == 0 || len > max_len {
         return Err(Error::Storage("invalid checkpoint length"));
     }
@@ -130,8 +138,12 @@ async fn load_image<E: Context, const N: usize>(
     if Sha256::hash(&[bytes.as_ref()]) != checkpoint.digest {
         return Err(Error::Storage("checkpoint checksum mismatch"));
     }
-    let (mut bits, roots) =
-        format::unpack(bytes.as_ref(), size, format::root_end::<N>(size), start)?;
+    let mut image = format::unpack(
+        bytes.as_ref(),
+        checkpoint.header,
+        format::root_end::<N>(size),
+        start,
+    )?;
     drop(bytes);
     let mut parent = checkpoint.header;
     {
@@ -145,14 +157,14 @@ async fn load_image<E: Context, const N: usize>(
         pin_mut!(batches);
         while let Some(batch) = batches.try_next().await? {
             for bytes in batch.items {
-                parent = format::roll_forward(&mut bits, bytes, parent, tip)?;
+                parent = format::roll_forward(&mut image.bits, bytes, parent, tip)?;
             }
         }
     }
     if parent != tip {
         return Err(Error::Snapshot);
     }
-    Ok((bits, roots))
+    Ok(image)
 }
 
 impl<E: Context, const N: usize> Store<E, N> {
@@ -164,12 +176,9 @@ impl<E: Context, const N: usize> Store<E, N> {
             return Err(Error::Storage("store already exists"));
         }
         let start = db.log_start();
-        let log = Journal::<E, Operation>::init_at_size(
-            context.child("log"),
-            ops_config::<N>(&name),
-            start,
-        )
-        .await?;
+        let log =
+            Journal::<E, Operation>::init_at_size(context.child("log"), ops_config(&name), start)
+                .await?;
         let diffs = Journal::<E, Bytes>::init_at_size(
             context.child("clears"),
             diff_config(&name),
@@ -179,9 +188,8 @@ impl<E: Context, const N: usize> Store<E, N> {
         let (a, b) = db.log.as_slices();
         let (log, _) = log.append_many(Many::Nested(&[a, b])).await?;
         let log = log.sync().await?;
-        let (checkpoint, synced) =
-            start_checkpoint(&context, &name, 0, db.header, db.checkpoint_bytes()).await?;
-        synced.await?;
+        let checkpoint =
+            write_checkpoint(&context, &name, 0, db.header, db.checkpoint_bytes()).await?;
         let manifest = Manifest {
             tip: db.header,
             checkpoint,
@@ -245,15 +253,18 @@ impl<E: Context, const N: usize> Store<E, N> {
         let diffs = recovery.finish(tip.height).await?;
         let log = Journal::<E, Operation>::init_at_most(
             context.child("log"),
-            ops_config::<N>(&name),
+            ops_config(&name),
             tip.size,
         )
         .await?;
         if log.bounds().start > start || log.size() != tip.size {
             return Err(Error::Storage("missing durable operations"));
         }
-        let (bits, roots) =
-            load_image::<_, N>(&context, &name, checkpoint, start, &diffs, tip).await?;
+        let Image {
+            bits,
+            roots,
+            grafted_pins,
+        } = load_image::<_, N>(&context, &name, checkpoint, start, &diffs, tip).await?;
         let mut tail = VecDeque::new();
         {
             let batches = log
@@ -270,6 +281,7 @@ impl<E: Context, const N: usize> Store<E, N> {
                 bits,
                 roots,
                 pinned_nodes: manifest.pinned_nodes.clone(),
+                grafted_pins,
                 log: tail,
             },
         )?;
@@ -327,9 +339,13 @@ impl<E: Context, const N: usize> Store<E, N> {
     }
 
     /// Stage the exact image at the oldest commit the coordinator may reopen.
-    /// The supplied header must belong to this chain. Further commits can be
-    /// published while the inactive slot syncs without changing that image.
-    pub async fn stage_checkpoint(mut self, oldest: Header) -> Result<Self, Error> {
+    /// Freeze the diff range and newly settled roots. The merge, encoding,
+    /// write and sync run in the background while the writer keeps committing.
+    /// [Self::publish_checkpoint] joins that task before advancing recovery.
+    pub async fn stage_checkpoint(mut self, oldest: Header) -> Result<Self, Error>
+    where
+        E: Spawner,
+    {
         if self.pending.is_some() {
             return Err(Error::Storage("checkpoint already in progress"));
         }
@@ -340,26 +356,60 @@ impl<E: Context, const N: usize> Store<E, N> {
         if oldest.height > self.manifest.tip.height || oldest.size > self.manifest.tip.size {
             return Err(Error::Stale);
         }
-        let (bits, _) =
-            load_image::<_, N>(&self.context, &self.name, previous, 0, &self.diffs, oldest).await?;
-        // Completed subtree roots never change. Only the prefix already
-        // graftable at the selected commit belongs to this checkpoint.
-        let count = (format::root_end::<N>(oldest.size) / Summary::<N>::WIDTH) as usize;
-        let mut bytes = Vec::new();
-        format::encode_summary(&self.db.summary.roots[..count], &bits, &mut bytes);
-        self.pending = Some(
-            start_checkpoint(&self.context, &self.name, 1 - previous.slot, oldest, bytes).await?,
-        );
+        // Check the caller's branch before staging. The merge also checks every
+        // intermediate height and requires the exact same final header.
+        let expected = if oldest.height == self.manifest.tip.height {
+            self.manifest.tip
+        } else if oldest.height == previous.header.height {
+            previous.header
+        } else {
+            let mut diff = self.diffs.read(oldest.height - 1).await?;
+            format::read_tip(&mut diff, previous.header)?
+        };
+        if oldest != expected {
+            return Err(Error::Snapshot);
+        }
+        let previous_end = format::root_end::<N>(previous.header.size);
+        let first = previous_end / Summary::<N>::WIDTH;
+        let end = format::root_end::<N>(oldest.size) / Summary::<N>::WIDTH;
+        let added: Vec<_> = self.db.summary.roots.range(first..end).copied().collect();
+        let (diffs, reader) = self.diffs.snapshot().await?;
+        self.diffs = diffs;
+        let name = self.name.clone();
+        let task = self
+            .context
+            .child("checkpoint")
+            .shared(true)
+            .spawn(move |context| async move {
+                let Image {
+                    bits,
+                    roots,
+                    grafted_pins,
+                } = load_image::<_, N>(&context, &name, previous, previous_end, &reader, oldest)
+                    .await?;
+                drop(reader);
+                let mut bytes = Vec::new();
+                format::encode_summary(
+                    &grafted_pins,
+                    roots.iter().chain(&added),
+                    &bits,
+                    &mut bytes,
+                );
+                drop((bits, roots, added));
+                write_checkpoint(&context, &name, 1 - previous.slot, oldest, bytes).await
+            });
+        self.pending = Some(task.abort_on_drop());
         Ok(self)
     }
 
     /// Publish the staged image, then release complete diff sections covered by it.
     pub async fn publish_checkpoint(mut self) -> Result<Self, Error> {
-        let (checkpoint, synced) = self
+        let checkpoint = self
             .pending
             .take()
-            .ok_or(Error::Storage("no staged checkpoint"))?;
-        synced.await?;
+            .ok_or(Error::Storage("no staged checkpoint"))?
+            .join()
+            .await??;
         self.manifest.checkpoint = checkpoint;
         self.publisher = self
             .publisher

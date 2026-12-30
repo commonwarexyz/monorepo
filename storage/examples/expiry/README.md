@@ -17,9 +17,12 @@ cargo test --release -p commonware-storage --test expiry default_lifetime_withou
 cargo run --release -p commonware-storage --example expiry -- 4096 128 synthetic:25000 > blocks.csv
 ```
 
-The executable takes the operations per chunk (256 or 4096), lifetime in blocks,
+The executable takes a mode (`256`, `4096` or `4096/256`), lifetime in blocks,
 a trace file or `synthetic:<initial keys>`, and an optional **new** storage
-directory. Renewal is half the lifetime, rounded down. With a directory it
+directory. The first two modes use one witness root per bitmap chunk. The
+third keeps the 4096-operation bitmap and its Current root, with sixteen
+256-operation witness roots per chunk. Renewal is half the lifetime, rounded
+down. With a directory the executable
 times a separate durable clear journal and installs and reopens two images
 on that volume. The first is the final pruned validator. The compact control
 writes every current key once into a fresh database using the same chunk width,
@@ -54,7 +57,7 @@ target/release/examples/expiry 256 128 trace.bin run-narrow > narrow.csv 2> narr
 EXPIRY_TRACE=trace.bin cargo test --release -p commonware-storage --test expiry recorded_trace_agrees_with_full_current -- --ignored --nocapture
 ```
 
-The last command checks both widths against ordinary partitioned ordered Current
+The last command checks all three modes against ordinary partitioned ordered Current
 with the floor held. It derives renewals from explicit last-write heights and
 compares read results, appended operations and canonical roots after each block.
 
@@ -74,12 +77,40 @@ explicit transaction rollback is exercised in the tests. A short lifetime
 exercises the mechanism on a small sample. It cannot predict the witness rate
 at the default one-million-block lifetime.
 
+## Measure the durable validator
+
+Record the expected Current root and encoded witnesses for each block, then
+replay the same input in a separate process with no builder archive. Use fresh
+output paths. Repeat with the other modes to compare identical workloads.
+
+```sh
+target/release/examples/expiry 4096/256 128 trace.bin --record proofs.bin > blocks.csv
+target/release/examples/expiry 4096/256 128 trace.bin --durable proofs.bin validator > durable.csv
+```
+
+The second process validates and commits every block, including warm-up, and
+checks each root against the recording. Every 32nd block it stages a checkpoint
+of the parent, commits the block, publishes the checkpoint and prunes. This
+exercises concurrent writes and bounds recovery to at least the parent. At
+the end it reopens the tip, reopens one block earlier and recommits the last
+block. Both reopens and the final commit must reproduce their expected headers.
+
+After one lifetime the CSV reports per-block microseconds spent in validation
+and merkleization, staging, durable commit, publication and pruning, and the
+total. Standard error includes percentiles and both reopen times.
+`commit_during_checkpoint` includes commits between staging and publication.
+The task can finish before the commit returns. `stage_publish_prune` counts
+time on the writer, including any wait for the checkpoint. Wall throughput
+also includes input and proof decoding. Measure peak RSS on the second process
+to include trace decoding and recovery while excluding archive construction.
+
 ## Read the output
 
 Standard output has one CSV row per block, including the initial block. Standard
-error summarizes the blocks starting when the initial block first expires and
+error summarizes the blocks after one lifetime of warm-up and
 gives the final state and root. Any two replays at **the same width** must agree
-on the root. Width changes the grafted tree and the root.
+on the root, including `4096` and `4096/256`. Changing the bitmap width changes
+the grafted tree and the root.
 
 - `live` includes ordered predecessor repairs. `indexed` also counts cold
   updates still current in the retained log. `direct_only` tracks the same
@@ -108,8 +139,8 @@ on the root. Width changes the grafted tree and the root.
   of a separate vector of full key and location pairs. The prototype skips
   this vector. Process RSS, map overhead and native Current's compressed index
   builder are outside this metric.
-- The old summary includes the pinned MMB nodes at the log start, one root per
-  omitted chunk and the shorter of dense or sparse bitmap encoding for each
+- The old summary includes the pinned MMB nodes at the log start, the proof roots of
+  omitted chunks and the shorter of dense or sparse bitmap encoding for each
   chunk. Dense chunks cost one bit per operation. The packed sync summary adds
   the tail bits. Sync time includes rebuilding both trees and checking the root
   against the authenticated header.
@@ -117,10 +148,17 @@ on the root. Width changes the grafted tree and the root.
 ## Validator contract
 
 Use `Db::prepare` with the transaction traces and block-wide witnesses, then
-`Db::apply` exactly once per block. A builder can call `Db::build` with an
-optional full-history `Archive` and follow each accepted batch with
-`Archive::apply`. Validators do not have access to this archive. A missing
-parent record invalidates the block even if the transaction later reverts.
+`Db::apply` exactly once per block. A builder can call `Db::build` with a
+full-history `Archive` and follow each accepted batch with `Archive::apply`.
+Alternatively, a submitter with archive access can call
+`Db::submission_witnesses` with an inclusion delay in blocks. This includes
+proofs for records and predecessors approaching expiry when a permanent path
+already exists. A builder without an archive can call `Db::select_witnesses`
+on the pooled attachments. It drops stale, unused, duplicate and still-live
+proofs. A newly grafted record or a changed access can still require fresh
+evidence. Validators always check the canonical list with `Db::prepare`.
+
+A missing parent record invalidates the block even if the transaction later reverts.
 A revert undoes writes and renewals. Each transaction pays for each distinct
 cold parent record it uses, even if another transaction used it first. Receipts
 express charges in encoded bytes. Fee transfers and transaction signatures are
@@ -150,22 +188,40 @@ on a replica that has retained more history.
 
 Consensus must authenticate the **entire header**. It includes the Current
 root, policy, activation bounds, height since activation, exclusive tip and
-live boundary for the next block. For execution at height H the live cutoff
-is the larger of the inactivity floor and the exclusive end of block `H - lifetime`. The analogous cutoff for renewal uses the renewal age. A fresh
-chain starts with Current's genesis commit. `Db::activate` accepts an existing
-snapshot with full activity bits and the roots for any omitted prefix. It
-distributes the previous floor-to-tip interval evenly over one lifetime in
-location order. It preserves the root and performs no mass rewrite. Import
-from an older on-disk database that has already discarded this summary requires
-a source for the missing prefix.
+live boundary for the next block. For execution at height H, `end[h]` is
+the first position after block h's commit and `grafted_end` is the first
+position beyond the chunks with permanent MMB roots.
+
+```text
+live_boundary = max(floor, min(end[H - lifetime], grafted_end))
+renewal_boundary = max(floor, end[H - renewal])
+```
+
+Pending and partial chunks remain live even with very short lifetimes. Reads
+still renew on schedule. A fresh chain starts with Current's genesis commit.
+For an existing ordered Current database, `Snapshot::from_current` reads
+the log and bitmap from Current's safe sync boundary, which can lie slightly
+below its inactivity floor. Operations and grafted tree pins cover the older,
+fully inactive prefix. No earlier log or per-chunk summary is needed.
+
+`Db::activate` verifies the snapshot against the existing root and spreads
+the floor-to-tip interval evenly over one lifetime in location order. No key
+is rewritten. Some records can go cold immediately. Use
+`Db::activate_with_archive` to seed the builder before the validator prunes
+the first cold chunks.
 
 A witness carries an eight-byte location, the encoded ordered update and
 leaf-to-root sibling digests. A proof for a grafted chunk can be saved while
-live and reused until the activity bit clears. MMB delays some merges. If a
-record expires in a pending or partial chunk, supply its record with an empty
-path while the validator still has its exact bytes. Generate the lasting path
-once its chunk root exists. A block must list witnesses in strictly increasing
-record-key order, and each must be current, cold and used. Builders should
+live and reused until the activity bit clears. `Archive::witness` returns
+`None` for a record whose chunk is still pending. With 4096-operation chunks,
+`Policy::short_witnesses_from` can name the first chunk whose paths stop at
+256 operations. Earlier chunks keep their original paths. Sync folds the
+sixteen smaller roots back into the normal chunk root and verifies the same
+Current commitment. A 32-byte value takes 490 bytes with twelve siblings or
+362 bytes with eight, including the variable-value length prefix.
+
+A block must list witnesses in strictly increasing record-key order. Each
+must be current, cold and used. Builders should
 refresh or remove stale witnesses before inclusion. The authenticated
 `Policy::max_witness_bytes` caps the sum of encoded witness sizes, excluding
 block framing. The prototype defaults to 4 MiB. Sharing a witness across
@@ -186,31 +242,40 @@ Pass the **oldest commit the application may reopen** to
 `Store::stage_checkpoint(oldest)`. For a coordinated set of databases, use
 the recovery point shared by the set, even if this database is further ahead.
 The caller owns this decision. The store verifies the supplied header against
-its published history, merges the previous checkpoint with diffs through that
-commit and copies only subtree roots already complete there. It writes the
-exact image to the inactive slot. Later commits can proceed while it syncs.
+its published history and snapshots the diff journal and newly completed
+proof roots up to that commit. A background task merges them with the last
+published image and writes the inactive slot. Later commits can proceed
+throughout the merge, encoding, write and sync.
 
 `publish_checkpoint` waits for the image, switches the manifest and retires
 covered diff sections. `prune` releases only whole chunks that were cold and
 grafted at the **published checkpoint**. A staged image never authorizes a
-prune. A bounded `Store::open` selects the last published commit within the
+prune. Physical journal sections hold 1,048,576 operations at either bitmap
+width. Logical pruning and index removal still advance by whole bitmap
+chunks. Disk space for the oldest section is reclaimed when its final chunk
+is pruned. A bounded `Store::open` selects the last published commit within the
 operation limit and discards later commits. A limit before the checkpoint
 returns `Error::Pruned`. Unpublished journal tails and checkpoint slots have
 no effect on the selected state.
 
-A sync response includes MMB pins at the log start, the omitted chunks' roots,
-the full bitmap and the retained operations. The validator folds the raw
+A sync response includes operations-tree pins at the log start, grafted-tree
+pins at the activation cut, proof roots between those cuts, the bitmap from
+the activation cut and the retained operations. The validator folds the raw
 chunk roots back into the pinned operations peaks. This check matters because
 a zero bitmap makes a grafted leaf equal to the supplied root. The grafted
-tree alone cannot tell whether that chunk was empty. Replay checks any
-delayed merge against the corresponding omitted root. The validator rebuilds
-both trees and compares the canonical root, including pending and partial
-chunks, with the trusted header.
+tree alone cannot tell whether that chunk was empty. For a peak spanning
+the activation cut, the inactive prefix's grafted pins supply the raw digests.
+Replay checks any delayed merge against the corresponding omitted root.
+The validator rebuilds both trees and compares the canonical root, including
+pending and partial chunks, with the trusted header.
 
 This prototype caches the retained log, its boundary pins, a B-tree of full
-retained keys and the entire bitmap in memory. It supports competing batches
-on one parent. The durable store uses a dedicated partition prefix. Its
-versioned manifest and diff format require a fresh store or a new snapshot
-when upgrading from the unversioned prototype. Network transport, coordinated
-checkpoint scheduling and pipelined chains of unapplied batches are outside
-the experiment.
+retained keys and the bitmap since the activation cut in memory. The
+background worker still materializes one complete checkpoint during a merge.
+The validator supports competing batches on one parent. Network transport,
+coordinated checkpoint scheduling and pipelined chains of unapplied batches
+are outside the experiment.
+
+The durable store uses a dedicated partition prefix. Its version 2 manifest
+records the proof policy and identifies the larger journal sections. Earlier
+prototype stores require a fresh install or a new snapshot.

@@ -1,6 +1,7 @@
 //! Replay identical statedump or deterministic synthetic blocks at either chunk width.
 //! See README.md in this directory for the data model and measurement boundaries.
 
+mod durable;
 mod input;
 
 use bytes::Bytes;
@@ -20,7 +21,7 @@ use rand::Rng;
 use std::{
     collections::{BTreeMap, HashMap},
     env, fs,
-    io::{self, BufReader},
+    io::{self, BufReader, BufWriter},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -28,7 +29,7 @@ use std::{
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc::new(mimalloc::Config::DEFAULT);
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Default)]
 struct Totals {
@@ -193,15 +194,9 @@ fn synthetic(keys: u64, height: u64, rng: &mut TestRng) -> Vec<Transaction> {
         .collect()
 }
 
-fn replay<const N: usize>(source: &str, lifetime: u64, directory: Option<PathBuf>) -> Result<()> {
-    let mut db = Db::<N>::new(Policy {
-        renewal: lifetime / 2,
-        lifetime,
-        ..Policy::default()
-    })?;
-    let mut archive = Archive::new(&db)?;
-    let mut control = Control::default();
-    let mut totals = Totals::default();
+fn blocks(
+    source: &str,
+) -> Result<impl Iterator<Item = io::Result<Vec<Transaction>>> + Send + 'static> {
     let mut rng = TestRng::new(523);
     let mut trace = None;
     let count = if let Some(keys) = source.strip_prefix("synthetic:") {
@@ -214,18 +209,40 @@ fn replay<const N: usize>(source: &str, lifetime: u64, directory: Option<PathBuf
         trace = Some(Trace::new(BufReader::new(fs::File::open(source)?))?);
         0
     };
+    Ok((0..).map_while(move |height| {
+        trace.as_mut().map_or_else(
+            || (height <= 1000).then(|| Ok(synthetic(count, height, &mut rng))),
+            |trace| trace.block().transpose(),
+        )
+    }))
+}
+
+fn replay<const N: usize>(source: &str, policy: Policy, args: &[String]) -> Result<()> {
+    let blocks = blocks(source)?;
+    let (directory, record) = match args {
+        [flag, file, dir] if flag == "--durable" => {
+            return durable::replay::<N>(blocks, policy, file, dir);
+        }
+        [dir, flag, file] if flag == "--record" => (Some(PathBuf::from(dir)), Some(file)),
+        [flag, file] if flag == "--record" => (None, Some(file)),
+        [dir] if !dir.starts_with("--") => (Some(PathBuf::from(dir)), None),
+        [] => (None, None),
+        _ => return Err(USAGE.into()),
+    };
+    let mut db = Db::<N>::new(policy)?;
+    let lifetime = policy.lifetime;
+    let mut archive = Archive::new(&db)?;
+    let mut control = Control::default();
+    let mut totals = Totals::default();
+    let mut output = record
+        .map(fs::File::create_new)
+        .transpose()?
+        .map(BufWriter::new);
     println!(
         "height,transactions,creates,deletes,cold_predecessors,live_keys,witnesses,witness_bytes,clear_bytes,merkleize_us"
     );
-    for height in 0.. {
-        let txs = if let Some(trace) = &mut trace {
-            let Some(txs) = trace.block()? else { break };
-            txs
-        } else if height <= 1000 {
-            synthetic(count, height, &mut rng)
-        } else {
-            break;
-        };
+    for (height, txs) in (0..).zip(blocks) {
+        let txs = txs?;
         if height == lifetime {
             totals = Totals::default();
         }
@@ -239,6 +256,9 @@ fn replay<const N: usize>(source: &str, lifetime: u64, directory: Option<PathBuf
         let batch = executed.merkleize()?;
         let merkleize = before.elapsed();
         totals.merkleize += merkleize;
+        if let Some(output) = &mut output {
+            durable::record(output, batch.header().root, &witnesses)?;
+        }
         let diff = batch.diff();
         let bytes: usize = witnesses.iter().map(Witness::size).sum();
         totals.blocks += 1;
@@ -272,12 +292,15 @@ fn replay<const N: usize>(source: &str, lifetime: u64, directory: Option<PathBuf
     if db.header().height <= lifetime {
         return Err("trace must exceed one lifetime".into());
     }
+    if let Some(output) = output {
+        output.into_inner()?.sync_all()?;
+    }
     report(&db, &control, &totals)?;
     if let Some(path) = directory {
         fs::create_dir(&path)?;
         time_diffs(path.join("diffs"), totals.diffs)?;
         install(path.join("expiry"), db)?;
-        let mut compact = Db::<N>::new(Policy::default())?;
+        let mut compact = Db::<N>::new(policy)?;
         let actions = archive
             .records()
             .map(|r| Action::Put(r.key, r.value.clone()))
@@ -310,7 +333,7 @@ fn report<const N: usize>(db: &Db<N>, control: &Control, t: &Totals) -> Result<(
     assert_eq!(restored.live_keys(), db.live_keys());
     assert_eq!(restored.active_keys(), db.active_keys());
     let width = N * 8;
-    let old = state.roots.len();
+    let old = (db.log_start() / width as u64) as usize;
     let mut empty = 0;
     let mut current = 0;
     for i in 0..old {
@@ -481,16 +504,24 @@ fn time_diffs(path: PathBuf, diffs: Vec<Bytes>) -> Result<()> {
     Ok(())
 }
 
+const USAGE: &str = "usage: expiry <256|4096|4096/256> <lifetime> <trace.bin|synthetic:keys> \
+    [[new-storage-directory] [--record new-proof-file] | --durable proof-file new-storage-directory]";
+
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
-    if !(3..=4).contains(&args.len()) {
-        return Err(io::Error::other("usage: expiry <256|4096> <lifetime> <trace.bin|synthetic:keys> [new-storage-directory]").into());
-    }
-    let lifetime = args[1].parse()?;
-    let directory = args.get(3).map(PathBuf::from);
-    match args[0].as_str() {
-        "256" => replay::<32>(&args[2], lifetime, directory),
-        "4096" => replay::<512>(&args[2], lifetime, directory),
-        _ => Err("chunk width must be 256 or 4096".into()),
+    let [mode, lifetime, source, options @ ..] = args.as_slice() else {
+        return Err(USAGE.into());
+    };
+    let lifetime = lifetime.parse()?;
+    let policy = Policy {
+        renewal: lifetime / 2,
+        lifetime,
+        short_witnesses_from: (mode == "4096/256").then_some(0),
+        ..Policy::default()
+    };
+    match mode.as_str() {
+        "256" => replay::<32>(source, policy, options),
+        "4096" | "4096/256" => replay::<512>(source, policy, options),
+        _ => Err(USAGE.into()),
     }
 }

@@ -19,7 +19,7 @@ pub struct Witness {
     pub location: u64,
     /// The original ordered update.
     pub record: Record,
-    /// Sibling hashes from leaf to root. Empty only in the retained, ungrafted tail.
+    /// Sibling hashes from the operation to its immutable subtree root.
     pub siblings: Vec<Digest>,
 }
 
@@ -44,9 +44,8 @@ impl Witness {
     }
 }
 
-fn path<const N: usize>(loc: u64) -> path::Iterator<Family> {
-    let height = grafting::height::<N>();
-    let start = Location::new(loc / Summary::<N>::WIDTH * Summary::<N>::WIDTH);
+fn path(loc: u64, height: u32) -> path::Iterator<Family> {
+    let start = Location::new(loc >> height << height);
     let root = Family::subtree_root_position(start, height);
     path::Iterator::new(root, height, start, Location::new(loc))
 }
@@ -65,11 +64,10 @@ impl<const N: usize> Db<N> {
         else {
             return Err(Error::Witness);
         };
-        let depth = if location / Summary::<N>::WIDTH < self.summary.roots.len() as u64 {
-            grafting::height::<N>() as usize
-        } else {
-            0
-        };
+        if self.summary.roots.witness_root::<N>(location).is_none() {
+            return Err(Error::Witness);
+        }
+        let depth = self.header.policy.proof_height::<N>(location) as usize;
         if buf.remaining() != depth * Digest::SIZE {
             return Err(Error::Witness);
         }
@@ -87,19 +85,18 @@ impl<const N: usize> Db<N> {
     /// is needed in this block. This also checks an owner's cached live proof.
     pub fn verify(&self, witness: &Witness) -> bool {
         let loc = witness.location;
-        if loc >= self.header.size - 1
+        if loc < self.summary.bits.pruned_bits()
+            || loc >= self.header.size - 1
             || witness.record.value.len() > MAX_VALUE
             || !self.summary.bits.get_bit(loc)
         {
             return false;
         }
-        let idx = (loc / Summary::<N>::WIDTH) as usize;
-        let Some(root) = self.summary.roots.get(idx) else {
-            // With short test lifetimes (or during activation) a cold update can
-            // still be in a pending or partial chunk. Its log must be retained.
-            return witness.siblings.is_empty() && self.record(loc) == Some(&witness.record);
+        let Some(root) = self.summary.roots.witness_root::<N>(loc) else {
+            return false;
         };
-        if witness.siblings.len() != grafting::height::<N>() as usize {
+        let height = self.header.policy.proof_height::<N>(loc);
+        if witness.siblings.len() != height as usize {
             return false;
         }
         let hasher = qmdb::hasher::<Sha256>();
@@ -108,7 +105,7 @@ impl<const N: usize> Db<N> {
             Family::location_to_position(Location::new(loc)),
             &op.encode(),
         );
-        let nodes: Vec<_> = path::<N>(loc).collect();
+        let nodes: Vec<_> = path(loc, height).collect();
         for ((parent, _, height), sibling) in nodes.into_iter().rev().zip(&witness.siblings) {
             digest = if loc & (1 << (height - 1)) == 0 {
                 hasher.node_digest(parent, &digest, sibling)
@@ -129,12 +126,16 @@ pub struct Archive<const N: usize = 512> {
 }
 
 impl<const N: usize> Archive<N> {
-    /// Seed the archive before the first prune.
+    /// Seed before pruning any active records. An inactive prefix needs only pins.
     pub fn new(db: &Db<N>) -> Result<Self, Error> {
-        if db.log_start() != 0 {
+        if db.log_start() > db.floor() {
             return Err(Error::Snapshot);
         }
-        let mut tree = Mmb::new();
+        let mut tree = Mmb::from_components(
+            Vec::new(),
+            Location::new(db.log_start()),
+            db.summary.pinned_nodes().to_vec(),
+        )?;
         let hasher = qmdb::hasher::<Sha256>();
         let (a, b) = db.log.as_slices();
         let batch = tree
@@ -194,22 +195,22 @@ impl<const N: usize> Archive<N> {
             .map(|(&k, _)| k)
     }
 
-    /// Produce a proof for a current record. Only paths for graftable chunks
-    /// are cacheable. An empty path applies while the tail is retained ungrafted.
+    /// Produce a permanent proof for a current record in a grafted chunk.
+    /// A record in the ungrafted tail stays live until its proof exists.
     pub fn witness(&self, key: &Digest) -> Option<Witness> {
         let (loc, record) = self.records.get(key)?;
         let idx = loc / Summary::<N>::WIDTH;
-        let mut siblings = Vec::new();
-        if idx < grafting::graftable_chunks::<Family>(self.header.size, grafting::height::<N>()) {
-            for (_, pos, _) in path::<N>(*loc) {
-                siblings.push(
-                    self.tree
-                        .get_node(pos)
-                        .expect("archive keeps the full tree"),
-                );
-            }
-            siblings.reverse();
+        if idx >= grafting::graftable_chunks::<Family>(self.header.size, grafting::height::<N>()) {
+            return None;
         }
+        let mut siblings: Vec<_> = path(*loc, self.header.policy.proof_height::<N>(*loc))
+            .map(|(_, pos, _)| {
+                self.tree
+                    .get_node(pos)
+                    .expect("archive keeps the full tree")
+            })
+            .collect();
+        siblings.reverse();
         Some(Witness {
             location: *loc,
             record: record.clone(),

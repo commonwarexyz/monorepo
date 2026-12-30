@@ -21,7 +21,7 @@ use commonware_storage::{
             ordered::{
                 expiry::{
                     Action::{self, Delete, Put, Read},
-                    Archive, Db, Error, MAX_VALUE, Operation, Policy, Store, Transaction,
+                    Archive, Db, Error, MAX_VALUE, Operation, Policy, Snapshot, Store, Transaction,
                 },
                 variable,
             },
@@ -38,6 +38,7 @@ const SHORT: Policy = Policy {
     renewal: 2,
     lifetime: 4,
     max_witness_bytes: 4 * 1024 * 1024,
+    short_witnesses_from: None,
 };
 
 const fn k(n: u8) -> Digest {
@@ -194,6 +195,72 @@ fn a_witnessed_delete_cannot_shadow_the_next_live_span() {
 }
 
 #[test]
+fn a_record_cannot_expire_before_its_proof_is_permanent() {
+    let mut db = Db::<1>::new(SHORT).unwrap();
+    let mut archive = Archive::new(&db).unwrap();
+    step(&mut db, &mut archive, vec![put(1)]);
+    // With eight leaves per chunk the first MMB subtree is born at size 11.
+    // The record reaches its nominal lifetime at size 6, while still in the tail.
+    while db.header().size < 11 {
+        assert!(db.live(&k(1)).is_some());
+        assert!(archive.witness(&k(1)).is_none());
+        assert!(db.prepare(&[tx(vec![Read(k(1))])], &[]).is_ok());
+        let mut bad = db.header();
+        bad.live_boundary = 3;
+        assert!(Db::sync(bad, db.snapshot()).is_err());
+        step(&mut db, &mut archive, vec![]);
+    }
+    let proof = archive.witness(&k(1)).unwrap();
+    assert_eq!(proof.siblings.len(), 3);
+    assert!(db.live(&k(1)).is_none());
+    for _ in 0..16 {
+        assert!(db.verify(&proof));
+        step(&mut db, &mut archive, vec![]);
+    }
+    assert!(db.prepare(&[tx(vec![Read(k(1))])], &[proof]).is_ok());
+}
+
+#[test]
+fn submissions_survive_expiry_and_skip_stale_or_unused_proofs() {
+    let mut db = Db::<1>::new(SHORT).unwrap();
+    let mut archive = Archive::new(&db).unwrap();
+    step(
+        &mut db,
+        &mut archive,
+        (1..=12).map(|i| put(i * 10)).collect(),
+    );
+    let request = tx(vec![put(25), Read(k(40))]);
+    let txs = std::slice::from_ref(&request);
+    assert!(
+        db.submission_witnesses(&request, &archive, 2)
+            .unwrap()
+            .is_empty()
+    );
+    let mut attached = db.submission_witnesses(&request, &archive, 3).unwrap();
+    assert_eq!(attached.len(), 2);
+    assert!(db.select_witnesses(txs, &attached).unwrap().is_empty());
+    assert!(db.prepare(txs, &attached).is_err());
+    attached.push(archive.witness(&k(50)).unwrap());
+    attached.reverse();
+    attached.push(attached[1].clone());
+    for _ in 0..3 {
+        step(&mut db, &mut archive, vec![]);
+    }
+    assert!(db.select_witnesses(txs, &[]).is_err());
+    let selected = db.select_witnesses(txs, &attached).unwrap();
+    assert_eq!(selected.len(), 2);
+    assert_eq!(selected, db.build(txs, &archive).unwrap());
+    db.prepare(txs, &selected).unwrap();
+    // The insertion replaces the owner of the old span. The new owner is live.
+    step(&mut db, &mut archive, vec![put(23)]);
+    let selected = db.select_witnesses(txs, &attached).unwrap();
+    assert_eq!(selected, db.build(txs, &archive).unwrap());
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].record.key, k(40));
+    db.prepare(txs, &selected).unwrap();
+}
+
+#[test]
 fn cached_witness_is_location_bound_and_invalidated_by_repair() {
     let (mut db, mut archive) = cold();
     let saved = archive.witness(&k(20)).unwrap();
@@ -241,13 +308,34 @@ fn cached_witness_is_location_bound_and_invalidated_by_repair() {
     step(&mut db, &mut archive, vec![put(25)]);
     assert!(!db.verify(&saved));
     assert!(db.prepare(&[tx(vec![put(24)])], &[]).is_ok());
-    for _ in 0..3 {
+    // Wait for the repaired record's own chunk to settle.
+    for _ in 0..11 {
         step(&mut db, &mut archive, vec![]);
     }
     assert!(matches!(db.prepare(&reads, &[saved]), Err(Error::Witness)));
     assert!(
         db.prepare(&reads, &[archive.witness(&k(20)).unwrap()])
             .is_ok()
+    );
+}
+
+#[test]
+fn canonical_order_follows_keys_even_when_locations_run_backwards() {
+    let (mut db, mut archive) = cold();
+    for _ in 0..8 {
+        step(&mut db, &mut archive, vec![]);
+    }
+    let txs = [tx(vec![Read(k(20)), Read(k(10))])];
+    let mut proofs = db.build(&txs, &archive).unwrap();
+    assert_eq!(proofs.len(), 2);
+    assert!(proofs[0].record.key < proofs[1].record.key);
+    assert!(proofs[0].location > proofs[1].location);
+    db.prepare(&txs, &proofs).unwrap();
+    proofs.reverse();
+    assert!(matches!(db.prepare(&txs, &proofs), Err(Error::Witness)));
+    assert_eq!(
+        db.select_witnesses(&txs, &proofs).unwrap(),
+        db.build(&txs, &archive).unwrap()
     );
 }
 
@@ -273,6 +361,10 @@ fn canonical_witnesses_share_one_block_budget() {
         });
         if limit < bytes {
             assert!(matches!(
+                db.select_witnesses(&txs, &proofs),
+                Err(Error::WitnessBudget)
+            ));
+            assert!(matches!(
                 db.build(&txs, &archive),
                 Err(Error::WitnessBudget)
             ));
@@ -281,6 +373,7 @@ fn canonical_witnesses_share_one_block_budget() {
                 Err(Error::WitnessBudget)
             ));
         } else {
+            assert_eq!(db.select_witnesses(&txs, &proofs).unwrap(), proofs);
             assert_eq!(db.build(&txs, &archive).unwrap(), proofs);
             let batch = db.prepare(&txs, &proofs).unwrap();
             assert_eq!(batch.receipts()[0].charged_bytes, bytes as usize);
@@ -438,7 +531,7 @@ fn repeated_absence_proofs_are_charged_after_cancellation() {
 #[test]
 fn empty_live_index_is_not_an_empty_ring() {
     let (mut db, mut archive) = cold();
-    for _ in 0..5 {
+    for _ in 0..8 {
         step(&mut db, &mut archive, vec![]);
     }
     assert_eq!((db.live_keys(), db.active_keys(), db.floor()), (0, 8, 0));
@@ -594,9 +687,103 @@ fn random_blocks(n: u64) -> impl Iterator<Item = Vec<Transaction>> {
 }
 
 #[test]
+fn shorter_paths_preserve_the_root_across_the_cutover_and_recovery() {
+    deterministic::Runner::default().start(|context| async move {
+        let policy = Policy {
+            short_witnesses_from: Some(1),
+            ..SHORT
+        };
+        assert!(matches!(Db::<32>::new(policy), Err(Error::Policy)));
+        let key = |n: u16| {
+            let mut bytes = [0; 32];
+            bytes[..2].copy_from_slice(&n.to_be_bytes());
+            Digest(bytes)
+        };
+        let mut full = Db::<512>::new(SHORT).unwrap();
+        let mut archive = Archive::new(&full).unwrap();
+        let db = Db::<512>::new(policy).unwrap();
+        let mut short = Archive::new(&db).unwrap();
+        let mut store = Store::create(context.child("create"), "mixed".into(), db)
+            .await
+            .unwrap();
+        let seed = (1..=11000)
+            .map(|n| Put(key(n), Bytes::from(vec![0; 32])))
+            .collect();
+        for actions in [seed, vec![], vec![], vec![]] {
+            let txs = [tx(actions)];
+            let reference = full.prepare(&txs, &[]).unwrap();
+            let batch = store.db().prepare(&txs, &[]).unwrap();
+            assert_eq!(batch.header().root, reference.header().root);
+            archive.apply(&reference).unwrap();
+            full.apply(reference).unwrap();
+            short.apply(&batch).unwrap();
+            store = store.commit(batch).await.unwrap();
+        }
+        let tip = store.db().header();
+        let store = store
+            .stage_checkpoint(tip)
+            .await
+            .unwrap()
+            .publish_checkpoint()
+            .await
+            .unwrap()
+            .prune()
+            .await
+            .unwrap();
+        assert_eq!(store.log_start(), 8192);
+        let state = store.db().snapshot();
+        assert_eq!(state.roots.len(), 17);
+        let mut bad = state.clone();
+        bad.roots[7] = k(0);
+        assert!(Db::sync(tip, bad).is_err());
+        let synced = Db::<512>::sync_packed(tip, &state.summary_bytes(), state.log).unwrap();
+        drop(store);
+        let store = Store::<_, 512>::open(context.child("open"), "mixed".into(), None)
+            .await
+            .unwrap();
+        let reads = [tx(vec![Read(key(4095)), Read(key(4096)), Read(key(8191))])];
+        let wide = full.build(&reads, &archive).unwrap();
+        let proofs = store.db().build(&reads, &short).unwrap();
+        assert_eq!(proofs[0], wide[0]);
+        assert_eq!(proofs[0].size(), 490);
+        for i in [1, 2] {
+            assert_eq!(proofs[i].size(), 362);
+            assert_eq!(proofs[i].siblings, wide[i].siblings[..8]);
+            assert!(!synced.verify(&wide[i]));
+            assert!(synced.decode_witness(wide[i].to_bytes()).is_err());
+            assert_eq!(
+                synced.decode_witness(proofs[i].to_bytes()).unwrap(),
+                proofs[i]
+            );
+        }
+        let reference = full.prepare(&reads, &wide).unwrap();
+        let batch = store.db().prepare(&reads, &proofs).unwrap();
+        assert_eq!(
+            batch.header(),
+            synced.prepare(&reads, &proofs).unwrap().header()
+        );
+        assert_eq!(reference.header().root, batch.header().root);
+        let expected = batch.header();
+        drop(store.commit(batch).await.unwrap());
+        let reopened = Store::<_, 512>::open(context.child("reopen"), "mixed".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(reopened.db().header(), expected);
+        assert!(!reopened.db().verify(&proofs[1]));
+    });
+}
+
+#[test]
 fn full_current_agrees_after_every_block() {
     oracle::<32>(SHORT, random_blocks(400));
     oracle::<512>(SHORT, random_blocks(1100));
+    oracle::<512>(
+        Policy {
+            short_witnesses_from: Some(0),
+            ..SHORT
+        },
+        random_blocks(1100),
+    );
 }
 
 #[test]
@@ -614,6 +801,144 @@ fn recorded_trace_agrees_with_full_current() {
     };
     oracle::<32>(policy, blocks());
     oracle::<512>(policy, blocks());
+    oracle::<512>(
+        Policy {
+            short_witnesses_from: Some(0),
+            ..policy
+        },
+        blocks(),
+    );
+}
+
+type Full<const N: usize> = variable::partitioned::p256::Db<
+    mmb::Family,
+    deterministic::Context,
+    Digest,
+    Bytes,
+    Sha256,
+    FourCap,
+    N,
+    Sequential,
+>;
+async fn current_db<const N: usize>(context: deterministic::Context) -> Full<N> {
+    let cfg = current::Config {
+        merkle: authenticated::Config {
+            partition: "frontier".into(),
+            replay_buffer: NZUsize!(4096),
+            strategy: Sequential,
+            resident_height: Default::default(),
+        },
+        log: JournalConfig {
+            partition: "operations".into(),
+            items_per_section: NZU64!(4096),
+            compression: None,
+            codec_config: ((), (0..=MAX_VALUE).into()),
+            page_cache: CacheRef::new(NZU16!(4096), NZUsize!(32768)),
+            write_buffer: NZUsize!(4096),
+            replay_buffer: NZUsize!(4096),
+        },
+        grafted_metadata_partition: "grafts".into(),
+        translator: FourCap,
+        init_buffer: NZUsize!(4096),
+        init_concurrency: NZUsize!(1),
+    };
+    Full::<N>::init(context, cfg, None).await.unwrap()
+}
+
+#[test]
+fn activation_imports_only_the_suffix_of_a_pruned_current_database() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut full = current_db::<512>(context.child("full")).await;
+        let key = |n: u16| {
+            let mut bytes = [0; 32];
+            bytes[..2].copy_from_slice(&n.to_be_bytes());
+            Digest(bytes)
+        };
+        // Emptying Current advances the floor past the first chunk. Populate
+        // enough subsequent chunks that activation itself prunes another one.
+        for (n, value) in [
+            (2200, Some(Bytes::new())),
+            (2200, None),
+            (16000, Some(Bytes::new())),
+        ] {
+            let mut batch = full.new_batch();
+            for i in 1..=n {
+                batch = batch.write(key(i), value.clone());
+            }
+            let batch = batch.merkleize_with(&full, &mut Hold).await.unwrap();
+            full = full.apply_batch(batch).await.unwrap();
+        }
+        let cut = full.sync_boundary();
+        assert_eq!(*cut, 4096);
+        full = full.prune(cut).await.unwrap();
+        assert_eq!(full.bounds().start, cut);
+        let root = full.root();
+        let state = Snapshot::from_current(&full).await.unwrap();
+        assert_eq!(state.bits.pruned_bits(), *cut);
+        assert!(state.roots.is_empty());
+        assert_eq!(state.log.len() as u64, *full.bounds().end - *cut);
+        // At the third chunk boundary the first operations peak spans both
+        // the inactive activation prefix and a supplied, still-active chunk.
+        let mut wide = Db::activate(SHORT, root, state.clone()).unwrap();
+        wide.apply(wide.prepare(&[], &[]).unwrap()).unwrap();
+        assert_eq!(wide.log_start(), 3 * 4096);
+        let synced = Db::sync(wide.header(), wide.snapshot()).unwrap();
+        assert_eq!(synced.active_keys(), wide.active_keys());
+        check_chunk_binding(&wide, 0);
+        let policy = Policy {
+            short_witnesses_from: Some(0),
+            ..SHORT
+        };
+        let mut bad = state.clone();
+        bad.grafted_pins[0] = k(0);
+        assert!(Db::activate(policy, root, bad).is_err());
+        let (db, archive) = Db::activate_with_archive(policy, root, state).unwrap();
+        assert_eq!(db.header().root, root);
+        assert_eq!(db.log_start(), 8192);
+        let snapshot = db.snapshot();
+        assert_eq!(snapshot.roots.len(), 16);
+        let synced =
+            Db::<512>::sync_packed(db.header(), &snapshot.summary_bytes(), snapshot.log).unwrap();
+        let reads = [tx(vec![Read(key(1))])];
+        let proofs = db.build(&reads, &archive).unwrap();
+        assert_eq!(proofs.len(), 1);
+        assert!(proofs[0].location < db.log_start());
+        let mut invalid = proofs[0].clone();
+        invalid.location = 0;
+        assert!(!synced.verify(&invalid));
+        let batch = synced.prepare(&reads, &proofs).unwrap();
+        let expected = batch.header();
+        let reference = full
+            .new_batch()
+            .write(key(1), Some(Bytes::new()))
+            .merkleize_with(&full, &mut Hold)
+            .await
+            .unwrap();
+        assert_eq!(expected.root, reference.root());
+        let store = Store::create(context.child("install"), "import".into(), db)
+            .await
+            .unwrap();
+        let store = store
+            .commit(batch)
+            .await
+            .unwrap()
+            .stage_checkpoint(expected)
+            .await
+            .unwrap()
+            .publish_checkpoint()
+            .await
+            .unwrap()
+            .prune()
+            .await
+            .unwrap();
+        drop(store);
+        let restored = Store::<_, 512>::open(context.child("reopen"), "import".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(restored.db().header(), expected);
+        assert_eq!(restored.db().active_keys(), 16000);
+        assert!(restored.db().live(&key(1)).is_some());
+    });
 }
 
 // Derive renewals independently from explicit last-write heights. Ordinary
@@ -623,44 +948,11 @@ fn oracle<const N: usize>(
     blocks: impl Iterator<Item = Vec<Transaction>> + Send + 'static,
 ) {
     deterministic::Runner::default().start(move |context| async move {
-        type Full<const N: usize> = variable::partitioned::p256::Db<
-            mmb::Family,
-            deterministic::Context,
-            Digest,
-            Bytes,
-            Sha256,
-            FourCap,
-            N,
-            Sequential,
-        >;
-        let cfg = current::Config {
-            merkle: authenticated::Config {
-                partition: "frontier".into(),
-                replay_buffer: NZUsize!(4096),
-                strategy: Sequential,
-                resident_height: Default::default(),
-            },
-            log: JournalConfig {
-                partition: "operations".into(),
-                items_per_section: NZU64!(4096),
-                compression: None,
-                codec_config: ((), (0..=MAX_VALUE).into()),
-                page_cache: CacheRef::new(NZU16!(4096), NZUsize!(32768)),
-                write_buffer: NZUsize!(4096),
-                replay_buffer: NZUsize!(4096),
-            },
-            grafted_metadata_partition: "grafts".into(),
-            translator: FourCap,
-            init_buffer: NZUsize!(4096),
-            init_concurrency: NZUsize!(1),
-        };
-        let mut full = Full::<N>::init(context.child("full"), cfg, None)
-            .await
-            .unwrap();
+        let mut full = current_db::<N>(context.child("full")).await;
         let mut db = Db::<N>::new(policy).unwrap();
         let mut archive = Archive::new(&db).unwrap();
         assert_eq!(db.header().root, full.root());
-        let mut model = BTreeMap::<Digest, (Bytes, u64)>::new();
+        let mut model = BTreeMap::<Digest, (Bytes, u64, u64)>::new();
         for (h, txs) in (1u64..).zip(blocks) {
             let mut changes = BTreeMap::new();
             let mut reads = Vec::new();
@@ -683,7 +975,7 @@ fn oracle<const N: usize>(
                             }
                             // The full parent ring gives the owner of [key, next_key)
                             // directly, including the wraparound span.
-                            let Some((&owner, (v, last))) = model
+                            let Some((&owner, (v, last, _))) = model
                                 .range(..=*key)
                                 .next_back()
                                 .or_else(|| model.last_key_value())
@@ -719,10 +1011,10 @@ fn oracle<const N: usize>(
                 "height {h}"
             );
             assert_eq!(batch.header().root, reference.root(), "height {h}");
-            for op in reference.operations().1.iter() {
+            for (loc, op) in (db.header().size..).zip(reference.operations().1.iter()) {
                 match op {
                     Operation::Update(record) => {
-                        model.insert(record.key, (record.value.clone(), h));
+                        model.insert(record.key, (record.value.clone(), h, loc));
                     }
                     Operation::Delete(key) => {
                         model.remove(key);
@@ -740,10 +1032,14 @@ fn oracle<const N: usize>(
             if h % 13 == 0 || h % 200 == 0 {
                 db = Db::sync(db.header(), db.snapshot()).unwrap();
             }
-            for (key, (value, last)) in &model {
+            let settled = current::grafting::graftable_chunks::<mmb::Family>(
+                db.header().size,
+                current::grafting::height::<N>(),
+            ) * (8 * N) as u64;
+            for (key, (value, last, loc)) in &model {
                 assert_eq!(
                     db.live(key).map(|(_, r)| &r.value),
-                    (h + 1 - last < policy.lifetime).then_some(value)
+                    (h + 1 - last < policy.lifetime || *loc >= settled).then_some(value)
                 );
             }
         }
@@ -791,7 +1087,7 @@ fn unpublished_checkpoint_preserves_live_clear_and_cold_revival() {
         .start_and_recover(|context| async move {
             let mut db = Db::<1>::new(SHORT).unwrap();
             let mut archive = Archive::new(&db).unwrap();
-            step(&mut db, &mut archive, (1..=20).map(put).collect());
+            step(&mut db, &mut archive, (1..=21).map(put).collect());
             let saved = archive.witness(&k(1)).unwrap();
             let mut store = Store::create(context, "test".into(), db).await.unwrap();
             // The old location is live at the clear and cold by the crash.
@@ -818,7 +1114,7 @@ fn unpublished_checkpoint_preserves_live_clear_and_cold_revival() {
                 .unwrap();
             assert_eq!(store.db().header(), expected);
             assert!(!store.db().verify(&saved));
-            assert_eq!(store.db().active_keys(), 20);
+            assert_eq!(store.db().active_keys(), 21);
             assert_eq!(store.db().live_keys(), 1);
             let store = store
                 .stage_checkpoint(expected)
@@ -845,7 +1141,7 @@ fn unpublished_checkpoint_preserves_live_clear_and_cold_revival() {
             .unwrap();
         assert_eq!(store.db().header(), after_revival);
         assert!(store.db().live(&k(4)).is_some());
-        assert_eq!(store.db().active_keys(), 20);
+        assert_eq!(store.db().active_keys(), 21);
     });
 }
 
@@ -1072,19 +1368,26 @@ fn checkpoints_cross_diff_sections_and_reject_a_fork() {
 
 #[test]
 fn activation_uses_synthetic_slices_and_preserves_the_existing_root() {
-    let mut db = Db::<32>::new(Policy::default()).unwrap();
+    let mut db = Db::<1>::new(Policy::default()).unwrap();
     let mut archive = Archive::new(&db).unwrap();
     step(&mut db, &mut archive, (1..=40).map(put).collect());
     for _ in 0..5 {
         step(&mut db, &mut archive, vec![]);
     }
     let original = db.header();
-    let mut db = Db::activate(SHORT, original.root, db.snapshot()).unwrap();
+    let activated = Db::activate(SHORT, original.root, db.snapshot()).unwrap();
+    let (mut db, archive) = Db::activate_with_archive(SHORT, original.root, db.snapshot()).unwrap();
+    assert_eq!(activated.header(), db.header());
+    assert_eq!(db.log_start(), 8);
+    let cold = [tx(vec![Read(k(1))])];
+    let proof = db.build(&cold, &archive).unwrap();
+    assert_eq!(proof.len(), 1);
+    activated.prepare(&cold, &proof).unwrap();
     assert_eq!(db.header().root, original.root);
     for i in 1..=4 {
         assert_eq!(
             db.header().live_boundary,
-            i * original.size / SHORT.lifetime
+            (i * original.size / SHORT.lifetime).min(40)
         );
         db = Db::sync(db.header(), db.snapshot()).unwrap();
         db.apply(db.prepare(&[], &[]).unwrap()).unwrap();
@@ -1150,13 +1453,20 @@ fn recovery_rejects_damage_to_the_published_checkpoint() {
         let store = Store::create(context.child("create"), "damage".into(), db)
             .await
             .unwrap();
-        drop(store);
         let (blob, _) = context.open("damage-bitmap", &[0]).await.unwrap();
         blob.write_at(0, vec![0xff], WriteOptions::default())
             .await
             .unwrap();
         blob.sync().await.unwrap();
         drop(blob);
+        // Staging only freezes the inputs. The failing read happens on the
+        // checkpoint worker and must reach the caller before publication.
+        let tip = store.db().header();
+        let store = store.stage_checkpoint(tip).await.unwrap();
+        assert!(matches!(
+            store.publish_checkpoint().await,
+            Err(Error::Storage("checkpoint checksum mismatch"))
+        ));
         assert!(matches!(
             Store::<_, 32>::open(context.child("open"), "damage".into(), None).await,
             Err(Error::Storage("checkpoint checksum mismatch"))

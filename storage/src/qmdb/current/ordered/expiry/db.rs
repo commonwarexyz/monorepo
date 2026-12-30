@@ -4,9 +4,19 @@ use super::{
     execute,
     witness::Archive,
 };
-use crate::mmb::Location;
-use commonware_cryptography::sha256::Digest;
-use commonware_utils::bitmap::Prunable;
+use crate::{
+    Context,
+    index::Ordered,
+    journal::contiguous::{Contiguous as _, Mutable},
+    merkle::Family as _,
+    mmb::{Family, Location},
+    qmdb::current,
+};
+use commonware_cryptography::{Sha256, sha256::Digest};
+use commonware_parallel::Strategy;
+use commonware_runtime::ReadOptions;
+use commonware_utils::{NZUsize, bitmap::Prunable};
+use futures::{TryStreamExt as _, pin_mut};
 use std::collections::{BTreeMap, VecDeque};
 
 /// Age thresholds and the block-wide witness budget. Append one batch per block.
@@ -14,10 +24,13 @@ use std::collections::{BTreeMap, VecDeque};
 pub struct Policy {
     /// Renew a record when a read reaches this age.
     pub renewal: u64,
-    /// Require a witness when a record reaches this age.
+    /// Require a witness at this age once the record's chunk is grafted.
     pub lifetime: u64,
     /// Maximum sum of distinct encoded witness sizes, excluding block framing.
     pub max_witness_bytes: u32,
+    /// First 4096-operation chunk using 256-operation witness roots. Earlier
+    /// chunks keep their original paths. None uses full chunks throughout.
+    pub short_witnesses_from: Option<u64>,
 }
 
 impl Default for Policy {
@@ -26,15 +39,19 @@ impl Default for Policy {
             renewal: 500_000,
             lifetime: 1_000_000,
             max_witness_bytes: 4 * 1024 * 1024,
+            short_witnesses_from: None,
         }
     }
 }
 
 impl Policy {
-    pub(super) fn validate(self) -> Result<(), Error> {
+    pub(super) fn validate<const N: usize>(self) -> Result<(), Error> {
         if self.renewal == 0
             || self.renewal >= self.lifetime
             || usize::try_from(self.lifetime).is_err()
+            || self
+                .short_witnesses_from
+                .is_some_and(|first| N != 512 || first > u64::MAX / 4096)
         {
             return Err(Error::Policy);
         }
@@ -74,14 +91,60 @@ impl Header {
 /// separately. The suffix starts at a chunk boundary and can contain cold records.
 #[derive(Clone)]
 pub struct Snapshot<const N: usize = 512> {
-    /// Activity for every operation, including the latest commit.
+    /// Activity from the original Current sync boundary through the tip commit.
     pub bits: Prunable<N>,
-    /// One immutable ops-tree digest per omitted chunk, in order.
+    /// Immutable proof roots in location order. Each omitted chunk contributes
+    /// one digest or, from the policy's short-witness boundary, sixteen.
     pub roots: Vec<Digest>,
     /// MMB peaks pinned at the start of the retained operations, in tree order.
     pub pinned_nodes: Vec<Digest>,
+    /// Grafted tree peaks covering the inactive prefix omitted at activation.
+    pub grafted_pins: Vec<Digest>,
     /// The contiguous remaining operations, ending with the tip commit.
     pub log: VecDeque<Operation>,
+}
+
+impl<const N: usize> Snapshot<N> {
+    /// Capture a Current database before enabling expiry. Only the suffix
+    /// from its safe sync boundary and the pins at that cut are needed.
+    pub async fn from_current<E, C, I, S>(
+        db: &current::Db<Family, E, C, I, Sha256, Record, N, S>,
+    ) -> Result<Self, Error>
+    where
+        E: Context,
+        C: Mutable<Item = Operation>,
+        I: Ordered<Value = Location>,
+        S: Strategy,
+    {
+        let start = db.sync_boundary();
+        let mut bits = db.any.bitmap.clone();
+        bits.prune_to_bit(*start);
+        let pinned_nodes = db.ops_pinned_nodes_at(start).await?;
+        let grafted_pins = Family::nodes_to_pin(Location::new(bits.pruned_chunks() as u64))
+            .map(|pos| {
+                db.grafted_tree
+                    .get_node(pos)
+                    .ok_or(Error::Storage("missing Current graft pin"))
+            })
+            .collect::<Result<_, _>>()?;
+        let mut log = VecDeque::new();
+        let stream = db
+            .any
+            .log
+            .replay(*start..bits.len(), NZUsize!(65536), ReadOptions::default())
+            .await?;
+        pin_mut!(stream);
+        while let Some(batch) = stream.try_next().await? {
+            log.extend(batch.items);
+        }
+        Ok(Self {
+            bits,
+            roots: Vec::new(),
+            pinned_nodes,
+            grafted_pins,
+            log,
+        })
+    }
 }
 
 /// A block whose transactions have been resolved on a borrowed parent.
@@ -160,6 +223,7 @@ impl<const N: usize> Db<N> {
                 bits,
                 roots: Vec::new(),
                 pinned_nodes: Vec::new(),
+                grafted_pins: Vec::new(),
                 log: VecDeque::from([Operation::Commit(None, Location::new(0))]),
             },
             None,
@@ -169,7 +233,22 @@ impl<const N: usize> Db<N> {
     /// Turn on expiry without moving records or changing the trusted Current root.
     /// Spread the previous log uniformly across one lifetime in location order.
     pub fn activate(policy: Policy, root: Digest, state: Snapshot<N>) -> Result<Self, Error> {
-        Self::bootstrap(policy, state, Some(root))
+        let mut db = Self::bootstrap(policy, state, Some(root))?;
+        db.prune_to(db.header.prune_bound::<N>());
+        Ok(db)
+    }
+
+    /// Activate from Current, seeding the builder before the validator
+    /// discards any chunks made cold by the synthetic block boundaries.
+    pub fn activate_with_archive(
+        policy: Policy,
+        root: Digest,
+        state: Snapshot<N>,
+    ) -> Result<(Self, Archive<N>), Error> {
+        let mut db = Self::bootstrap(policy, state, Some(root))?;
+        let archive = Archive::new(&db)?;
+        db.prune_to(db.header.prune_bound::<N>());
+        Ok((db, archive))
     }
 
     fn bootstrap(
@@ -177,7 +256,7 @@ impl<const N: usize> Db<N> {
         state: Snapshot<N>,
         trusted: Option<Digest>,
     ) -> Result<Self, Error> {
-        policy.validate()?;
+        policy.validate::<N>()?;
         let size = state.bits.len();
         let floor = tip_floor(&state.log)?;
         let header = Header {
@@ -191,10 +270,9 @@ impl<const N: usize> Db<N> {
         };
         let mut db = Self::restore(header, state, trusted)?;
         db.advance_to(Header {
-            live_boundary: db.cutoff(policy.lifetime, None, floor),
+            live_boundary: db.live_boundary(None, floor),
             ..db.header
         });
-        db.prune_to(db.header.prune_bound::<N>());
         Ok(db)
     }
 
@@ -208,7 +286,7 @@ impl<const N: usize> Db<N> {
     // A durable store may be retaining more log for a bounded reopen.
     pub(super) fn recover(header: Header, state: Snapshot<N>) -> Result<Self, Error> {
         let db = Self::restore(header, state, Some(header.root))?;
-        if db.cutoff(header.policy.lifetime, None, db.floor()) != header.live_boundary {
+        if db.live_boundary(None, db.floor()) != header.live_boundary {
             return Err(Error::Snapshot);
         }
         Ok(db)
@@ -219,11 +297,12 @@ impl<const N: usize> Db<N> {
         state: Snapshot<N>,
         trusted: Option<Digest>,
     ) -> Result<Self, Error> {
-        header.policy.validate()?;
+        header.policy.validate::<N>()?;
         let Snapshot {
             bits,
             roots,
             pinned_nodes,
+            grafted_pins,
             log,
         } = state;
         let floor = tip_floor(&log)?;
@@ -231,8 +310,9 @@ impl<const N: usize> Db<N> {
             .size
             .checked_sub(log.len() as u64)
             .ok_or(Error::Snapshot)?;
-        if bits.len() != header.size
-            || bits.pruned_chunks() != 0
+        if !Location::new(header.size).is_valid()
+            || bits.len() != header.size
+            || bits.pruned_bits() > start
             || floor >= header.size
             || start > header.live_boundary
             || header.live_boundary < floor
@@ -245,13 +325,29 @@ impl<const N: usize> Db<N> {
         {
             return Err(Error::Snapshot);
         }
-        let (summary, root) =
-            Summary::rebuild(bits, roots, pinned_nodes, &log, Location::new(floor))?;
+        // Only Current's already inactive prefix can be represented by pins alone.
+        if bits.pruned_bits()
+            > *current::db::sync_boundary::<Family, N>(
+                header.activation_floor / Summary::<N>::WIDTH,
+                header.activation_size,
+            )
+        {
+            return Err(Error::Snapshot);
+        }
+        let (summary, root) = Summary::rebuild(
+            bits,
+            roots,
+            pinned_nodes,
+            grafted_pins,
+            &log,
+            Location::new(floor),
+            header.policy,
+        )?;
         if trusted.is_some_and(|expected| expected != root) {
             return Err(Error::Snapshot);
         }
         header.root = root;
-        let active = (0..summary.bits.chunks_len())
+        let active = (summary.bits.pruned_chunks()..summary.bits.chunks_len())
             .map(|i| {
                 summary
                     .bits
@@ -306,11 +402,17 @@ impl<const N: usize> Db<N> {
 
     /// Capture a consistent sync response at the current header.
     pub fn snapshot(&self) -> Snapshot<N> {
-        let pruned = (self.log_start() / Summary::<N>::WIDTH) as usize;
+        let pruned = self.log_start() / Summary::<N>::WIDTH;
         Snapshot {
             bits: self.summary.bits.clone(),
-            roots: self.summary.roots[..pruned].to_vec(),
+            roots: self
+                .summary
+                .roots
+                .range(self.summary.roots.start..pruned)
+                .copied()
+                .collect(),
             pinned_nodes: self.summary.pinned_nodes().to_vec(),
+            grafted_pins: self.summary.grafted_pins.clone(),
             log: self.log.clone(),
         }
     }
@@ -369,6 +471,15 @@ impl<const N: usize> Db<N> {
         self.cutoff(self.header.policy.renewal, None, self.floor())
     }
 
+    // A cold key must already have a permanent proof. MMB can still be
+    // building the subtree of a complete chunk, even at activation.
+    fn live_boundary(&self, appended: Option<u64>, floor: u64) -> u64 {
+        let settled = super::format::root_end::<N>(appended.unwrap_or(self.header.size));
+        self.cutoff(self.header.policy.lifetime, appended, floor)
+            .min(settled)
+            .max(floor)
+    }
+
     // end[H - age] for the upcoming height H, optionally including one speculative commit.
     fn cutoff(&self, age: u64, appended: Option<u64>, floor: u64) -> u64 {
         let h = self.header;
@@ -407,17 +518,44 @@ impl<const N: usize> Db<N> {
     ) -> Result<Executed<'_, N>, Error> {
         Ok(Executed {
             db: self,
-            execution: execute::run(self, txs, witnesses, None)?,
+            execution: execute::run(self, txs, witnesses)?,
         })
     }
 
     /// Simulate a block and return its distinct witnesses in record-key order.
     /// Fails with [Error::WitnessBudget] if they exceed the block limit.
     pub fn build(&self, txs: &[Transaction], archive: &Archive<N>) -> Result<Vec<Witness>, Error> {
-        if archive.header != self.header {
-            return Err(Error::Stale);
-        }
-        Ok(execute::run(self, txs, &[], Some(archive))?.witnesses)
+        execute::discover(self, txs, archive, self.header.live_boundary)
+    }
+
+    /// Collect submission attachments for this transaction and up to `delay`
+    /// extra blocks before inclusion. Include direct records and predecessors
+    /// that can expire in that interval and already have permanent paths.
+    /// A changed access or a newly grafted chunk can require a fresh attachment.
+    pub fn submission_witnesses(
+        &self,
+        tx: &Transaction,
+        archive: &Archive<N>,
+        delay: u64,
+    ) -> Result<Vec<Witness>, Error> {
+        let age = self.header.policy.lifetime.saturating_sub(delay);
+        let until = if age == 0 {
+            self.header.size
+        } else {
+            self.cutoff(age, None, self.floor())
+        };
+        execute::discover(self, std::slice::from_ref(tx), archive, until)
+    }
+
+    /// Build a canonical block witness list from untrusted submission attachments
+    /// without an archive. Only distinct proofs actually needed at inclusion
+    /// count against the block limit. Validators must use [Self::prepare].
+    pub fn select_witnesses(
+        &self,
+        txs: &[Transaction],
+        candidates: &[Witness],
+    ) -> Result<Vec<Witness>, Error> {
+        execute::select(self, txs, candidates)
     }
 
     fn finish(&self, execution: execute::Execution) -> Result<Batch<N>, Error> {
@@ -426,7 +564,6 @@ impl<const N: usize> Db<N> {
             mut clears,
             active,
             receipts,
-            ..
         } = execution;
         let tip = self
             .header
@@ -444,7 +581,7 @@ impl<const N: usize> Db<N> {
             root: changes.root,
             size: tip + 1,
             height: self.header.height + 1,
-            live_boundary: self.cutoff(self.header.policy.lifetime, Some(tip + 1), floor),
+            live_boundary: self.live_boundary(Some(tip + 1), floor),
             ..self.header
         };
         Ok(Batch {

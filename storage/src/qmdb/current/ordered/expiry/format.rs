@@ -36,7 +36,7 @@ fn write_tip(header: Header, dst: &mut Vec<u8>) {
     header.height.write(dst);
 }
 
-fn read_tip(buf: &mut impl Buf, header: Header) -> Result<Header, Error> {
+pub(super) fn read_tip(buf: &mut impl Buf, header: Header) -> Result<Header, Error> {
     let tip = Header {
         root: Digest::read(buf)?,
         size: u64::read(buf)?,
@@ -59,12 +59,13 @@ fn read_tip(buf: &mut impl Buf, header: Header) -> Result<Header, Error> {
 impl Manifest {
     pub fn encode<const N: usize>(&self) -> Bytes {
         let mut out = Vec::new();
-        // Version 1 diffs include all inactive locations, including new deletes.
-        1u8.write(&mut out);
+        // Version 2 fixes the physical journal layout and records the proof policy.
+        2u8.write(&mut out);
         (N as u64).write(&mut out);
         self.tip.policy.renewal.write(&mut out);
         self.tip.policy.lifetime.write(&mut out);
         self.tip.policy.max_witness_bytes.write(&mut out);
+        self.tip.policy.short_witnesses_from.write(&mut out);
         self.tip.activation_floor.write(&mut out);
         self.tip.activation_size.write(&mut out);
         self.start.write(&mut out);
@@ -79,7 +80,7 @@ impl Manifest {
     }
 
     pub fn decode<const N: usize>(mut buf: Bytes) -> Result<Self, Error> {
-        if u8::read(&mut buf)? != 1 {
+        if u8::read(&mut buf)? != 2 {
             return Err(Error::Storage("unsupported expiry format"));
         }
         if u64::read(&mut buf)? != N as u64 {
@@ -89,8 +90,9 @@ impl Manifest {
             renewal: u64::read(&mut buf)?,
             lifetime: u64::read(&mut buf)?,
             max_witness_bytes: u32::read(&mut buf)?,
+            short_witnesses_from: Option::<u64>::read(&mut buf)?,
         };
-        policy.validate()?;
+        policy.validate::<N>()?;
         let base = Header {
             policy,
             activation_floor: u64::read(&mut buf)?,
@@ -197,7 +199,7 @@ pub(super) fn roll_forward<const N: usize>(
     // Old locations end at the previous commit, which must be cleared.
     while next < parent.size {
         let loc = next_bit(&mut buf, &mut next, parent.size)?;
-        if !bits.get_bit(loc) {
+        if loc < bits.pruned_bits() || !bits.get_bit(loc) {
             return Err(Error::Snapshot);
         }
         bits.set_bit(loc, false);
@@ -243,28 +245,39 @@ pub(super) fn pack<const N: usize>(chunk: &[u8; N], out: &mut Vec<u8>) {
     out.extend_from_slice(data);
 }
 
-pub(super) fn encode_summary<const N: usize>(
-    roots: &[Digest],
+pub(super) struct Image<const N: usize> {
+    pub bits: Prunable<N>,
+    pub roots: Vec<Digest>,
+    pub grafted_pins: Vec<Digest>,
+}
+
+pub(super) fn encode_summary<'a, const N: usize>(
+    grafted_pins: &[Digest],
+    roots: impl IntoIterator<Item = &'a Digest>,
     bits: &Prunable<N>,
     out: &mut Vec<u8>,
 ) {
+    UInt(bits.pruned_chunks() as u64).write(out);
+    for pin in grafted_pins {
+        pin.write(out);
+    }
     for root in roots {
         root.write(out);
     }
-    for i in 0..bits.chunks_len() {
+    for i in bits.pruned_chunks()..bits.chunks_len() {
         pack(bits.get_chunk(i), out);
     }
 }
 
 impl<const N: usize> Snapshot<N> {
-    /// Encode the pins, immutable roots of omitted chunks and full activity
+    /// Encode both sets of pins, proof roots of omitted chunks and the activity
     /// bitmap. Each chunk uses the shorter of dense and gap coding.
     pub fn summary_bytes(&self) -> Bytes {
         let mut out = Vec::new();
         for pin in &self.pinned_nodes {
             pin.write(&mut out);
         }
-        encode_summary(&self.roots, &self.bits, &mut out);
+        encode_summary(&self.grafted_pins, &self.roots, &self.bits, &mut out);
         out.into()
     }
 }
@@ -272,7 +285,13 @@ impl<const N: usize> Snapshot<N> {
 impl<const N: usize> Db<N> {
     pub(super) fn checkpoint_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        encode_summary(&self.summary.roots, &self.summary.bits, &mut out);
+        let roots = &self.summary.roots;
+        encode_summary(
+            &self.summary.grafted_pins,
+            roots.range(roots.start..roots.end()),
+            &self.summary.bits,
+            &mut out,
+        );
         out
     }
 
@@ -283,6 +302,7 @@ impl<const N: usize> Db<N> {
         data: &[u8],
         log: VecDeque<Operation>,
     ) -> Result<Self, Error> {
+        header.policy.validate::<N>()?;
         let start = header
             .size
             .checked_sub(log.len() as u64)
@@ -296,13 +316,18 @@ impl<const N: usize> Db<N> {
         }
         let mut buf = Copying(data);
         let pinned_nodes = read_pins(&mut buf, start)?;
-        let (bits, roots) = unpack(buf.0, header.size, start, start)?;
+        let Image {
+            bits,
+            roots,
+            grafted_pins,
+        } = unpack(buf.0, header, start, start)?;
         Self::sync(
             header,
             Snapshot {
                 bits,
                 roots,
                 pinned_nodes,
+                grafted_pins,
                 log,
             },
         )
@@ -311,26 +336,36 @@ impl<const N: usize> Db<N> {
 
 pub(super) fn unpack<const N: usize>(
     data: &[u8],
-    size: u64,
+    header: Header,
     root_limit: u64,
     start: u64,
-) -> Result<(Prunable<N>, Vec<Digest>), Error> {
+) -> Result<Image<N>, Error> {
     let mut buf = Copying(data);
     let width = Summary::<N>::WIDTH;
-    let roots = root_limit / width;
+    let size = header.size;
+    let base = UInt::<u64>::read(&mut buf)?.0;
+    if base > start / width || base > header.activation_floor / width || start > root_limit {
+        return Err(Error::Snapshot);
+    }
+    let grafted_pins = read_pins(&mut buf, base)?;
+    let omitted = header.policy.root_count(base);
+    let roots = header.policy.root_count(root_limit / width) - omitted;
+    let keep = header.policy.root_count(start / width) - omitted;
     let chunks = size.div_ceil(width);
-    if roots > (data.len() / Digest::SIZE) as u64 || chunks > data.len() as u64 {
+    if roots > (data.len() / Digest::SIZE) as u64 || chunks - base > data.len() as u64 {
         return Err(Error::Snapshot);
     }
     let mut prefix = Vec::new();
     for i in 0..roots {
         let root = Digest::read(&mut buf)?;
-        if i < start / width {
+        if i < keep {
             prefix.push(root);
         }
     }
-    let mut bits = Prunable::new();
-    for i in 0..chunks {
+    let mut bits =
+        Prunable::new_with_pruned_chunks(usize::try_from(base).map_err(|_| Error::Size)?)
+            .map_err(|_| Error::Snapshot)?;
+    for i in base..chunks {
         let len = usize::try_from(UInt::<u64>::read(&mut buf)?.0).map_err(|_| Error::Size)?;
         if len > N || len > buf.remaining() {
             return Err(Error::Snapshot);
@@ -359,7 +394,11 @@ pub(super) fn unpack<const N: usize>(
     if buf.has_remaining() {
         return Err(Error::Snapshot);
     }
-    Ok((bits, prefix))
+    Ok(Image {
+        bits,
+        roots: prefix,
+        grafted_pins,
+    })
 }
 
 #[cfg(test)]

@@ -55,7 +55,6 @@ pub(super) struct Execution {
     pub clears: Vec<u64>,
     pub active: u64,
     pub receipts: Vec<Receipt>,
-    pub witnesses: Vec<Witness>,
 }
 
 type Writes = BTreeMap<Digest, Option<Bytes>>;
@@ -71,7 +70,18 @@ struct Resolver<'a, const N: usize> {
     remaining: usize,
 }
 
-impl<const N: usize> Resolver<'_, N> {
+impl<'a, const N: usize> Resolver<'a, N> {
+    const fn new(db: &'a Db<N>, archive: Option<&'a Archive<N>>) -> Self {
+        Self {
+            db,
+            archive,
+            witnesses: BTreeMap::new(),
+            used: BTreeMap::new(),
+            charged: BTreeSet::new(),
+            remaining: db.header.policy.max_witness_bytes as usize,
+        }
+    }
+
     fn remember(&mut self, found: Located) -> Located {
         self.used
             .entry(found.1.key)
@@ -200,20 +210,70 @@ impl<const N: usize> Resolver<'_, N> {
     }
 }
 
+// Collect optional proofs while the submitter still has archive access.
+// Extra proofs are outside the block and do not consume its byte budget.
+pub(super) fn discover<const N: usize>(
+    db: &Db<N>,
+    txs: &[Transaction],
+    archive: &Archive<N>,
+    until: u64,
+) -> Result<Vec<Witness>, Error> {
+    if archive.header != db.header {
+        return Err(Error::Stale);
+    }
+    let mut resolver = Resolver::new(db, Some(archive));
+    let mut writes = Writes::new();
+    for tx in txs {
+        resolver.transaction(tx, &mut writes)?;
+    }
+    if until > db.header.live_boundary {
+        for (key, (loc, _)) in resolver.used {
+            if (db.header.live_boundary..until).contains(&loc)
+                && let Some(proof) = archive.witness(&key)
+            {
+                resolver.witnesses.insert(key, proof);
+            }
+        }
+    }
+    Ok(resolver.witnesses.into_values().collect())
+}
+
+// Candidates may be stale, duplicated across submissions, or still live.
+// Verify them before they can participate in predecessor selection.
+pub(super) fn select<const N: usize>(
+    db: &Db<N>,
+    txs: &[Transaction],
+    candidates: &[Witness],
+) -> Result<Vec<Witness>, Error> {
+    let mut resolver = Resolver::new(db, None);
+    for w in candidates {
+        if w.location < db.header.live_boundary && db.verify(w) {
+            resolver.witnesses.insert(w.record.key, w.clone());
+        }
+    }
+    let mut writes = Writes::new();
+    for tx in txs {
+        resolver.transaction(tx, &mut writes)?;
+    }
+    let mut selected = Vec::new();
+    for (key, proof) in resolver.witnesses {
+        if resolver.used.contains_key(&key) {
+            resolver.remaining = resolver
+                .remaining
+                .checked_sub(proof.size())
+                .ok_or(Error::WitnessBudget)?;
+            selected.push(proof);
+        }
+    }
+    Ok(selected)
+}
+
 pub(super) fn run<const N: usize>(
     db: &Db<N>,
     txs: &[Transaction],
     witnesses: &[Witness],
-    archive: Option<&Archive<N>>,
 ) -> Result<Execution, Error> {
-    let mut resolver = Resolver {
-        db,
-        archive,
-        witnesses: BTreeMap::new(),
-        used: BTreeMap::new(),
-        charged: BTreeSet::new(),
-        remaining: db.header.policy.max_witness_bytes as usize,
-    };
+    let mut resolver = Resolver::new(db, None);
     // Each access can need at most its own record and one predecessor.
     if witnesses.len()
         > txs
@@ -262,12 +322,8 @@ pub(super) fn run<const N: usize>(
         clears: Vec::new(),
         active: db.active,
         receipts,
-        witnesses: resolver.witnesses.into_values().collect(),
     };
-    // The builder needs only the discovered proofs. The validator does all link maintenance.
-    if archive.is_none() {
-        finalize(writes, resolver.used, &mut out);
-    }
+    finalize(writes, resolver.used, &mut out);
     Ok(out)
 }
 
