@@ -7,22 +7,27 @@
 //!   **ML-KEM-768** `SakeCups` Named P2P) — one-line drop-in swap.
 //! - [`Ed25519Preset`]: Classical Ed25519 preset for fast deterministic unit testing.
 
-use crate::types::CONSENSUS_NAMESPACE;
-use commonware_consensus::simplex::scheme::{
-    Scheme as SimplexScheme, ed25519 as simplex_ed25519, fn_dsa, ml_dsa,
+use crate::types::{CONSENSUS_NAMESPACE, EvmError, block::CodingCommitment};
+use commonware_consensus::{
+    simplex::scheme::{Scheme as SimplexScheme, ed25519 as simplex_ed25519, fn_dsa, ml_dsa},
+    types::Epoch,
 };
 use commonware_cryptography::{
-    ChaCha20Poly1305, PublicKey, Sha3_256, Signer as _, blake3,
+    ChaCha20Poly1305, Sha3_256, Signer as _, blake3,
     certificate::{Roster, StatefulSigner},
     ed25519,
 };
 use commonware_cryptography_fn_dsa::{self as cw_fndsa, FnDsa512};
 use commonware_cryptography_ml_dsa::{self as cw_mldsa, MlDsa65};
 use commonware_cryptography_ml_kem::MlKem768;
+use commonware_cryptography_wots_c::consensus::EpochCommitment;
 use commonware_parallel::Strategy;
 use commonware_stream::{SakeCups, cups, sake};
-use commonware_utils::ordered::{BiMap, Set};
-use std::time::Duration;
+use commonware_utils::{
+    Array,
+    ordered::{BiMap, Set},
+};
+use std::{sync::Arc, time::Duration};
 
 /// `SakeCups` post-quantum transport paired with its `Named` ML-KEM-768 cups entry.
 pub type PqTransportPair<P, S> = (
@@ -32,19 +37,28 @@ pub type PqTransportPair<P, S> = (
 
 /// Builds a Simplex consensus signing/verifying scheme for a given epoch committee.
 pub trait SchemeBuilder: Clone + Send + Sync + 'static {
-    /// Validator identity public key type.
-    type PublicKey: PublicKey;
+    /// Stable routing name. Each epoch can bind it to a new voting key.
+    type Name: Array;
     /// Simplex signing/verifying scheme type.
-    type Scheme: SimplexScheme<blake3::Digest, Name = Self::PublicKey>
-        + StatefulSigner<Name = Self::PublicKey>
-        + Roster<Name = Self::PublicKey>;
+    type Scheme: SimplexScheme<blake3::Digest, Name = Self::Name>
+        + SimplexScheme<CodingCommitment<Self::Name>>
+        + StatefulSigner<Name = Self::Name>
+        + Roster<Name = Self::Name>;
 
-    /// Returns this node's validator public key.
-    fn public_key(&self) -> Self::PublicKey;
+    /// Returns this node's routing name.
+    fn name(&self) -> Self::Name;
 
-    /// Builds a signing scheme if this node is in `participants`, or a verifier-only scheme
-    /// otherwise.
-    fn build(&self, participants: Set<Self::PublicKey>) -> Self::Scheme;
+    /// Returns a signer or observer for this exact epoch and committee.
+    /// Clones of a stateful signer must share their one-time key counter.
+    fn build(&self, epoch: Epoch, participants: Set<Self::Name>) -> Result<Self::Scheme, EvmError>;
+
+    /// Commitments introduced by genesis and successive epoch boundaries.
+    fn voting_commitments(
+        &self,
+        _blocks_per_epoch: u64,
+    ) -> Result<Arc<[EpochCommitment<blake3::Digest>]>, EvmError> {
+        Ok(Arc::default())
+    }
 }
 
 /// Default Post-Quantum consensus preset using **FN-DSA-512** (Falcon-512, ALPHA / pre-FIPS 206)
@@ -92,14 +106,14 @@ impl FnDsa512Preset {
 }
 
 impl SchemeBuilder for FnDsa512Preset {
-    type PublicKey = cw_fndsa::PublicKey<FnDsa512>;
+    type Name = cw_fndsa::PublicKey<FnDsa512>;
     type Scheme = fn_dsa::Scheme<cw_fndsa::PublicKey<FnDsa512>, FnDsa512>;
 
-    fn public_key(&self) -> Self::PublicKey {
+    fn name(&self) -> Self::Name {
         self.signer.public_key()
     }
 
-    fn build(&self, participants: Set<Self::PublicKey>) -> Self::Scheme {
+    fn build(&self, _: Epoch, participants: Set<Self::Name>) -> Result<Self::Scheme, EvmError> {
         let map = BiMap::try_from(
             participants
                 .into_iter()
@@ -107,8 +121,10 @@ impl SchemeBuilder for FnDsa512Preset {
                 .collect::<Vec<_>>(),
         )
         .expect("unique set yields valid BiMap");
-        Self::Scheme::signer(&self.namespace, map.clone(), self.signer.clone())
-            .unwrap_or_else(|| Self::Scheme::verifier(&self.namespace, map))
+        Ok(
+            Self::Scheme::signer(&self.namespace, map.clone(), self.signer.clone())
+                .unwrap_or_else(|| Self::Scheme::verifier(&self.namespace, map)),
+        )
     }
 }
 
@@ -157,14 +173,14 @@ impl MlDsa65Preset {
 }
 
 impl SchemeBuilder for MlDsa65Preset {
-    type PublicKey = cw_mldsa::PublicKey<MlDsa65>;
+    type Name = cw_mldsa::PublicKey<MlDsa65>;
     type Scheme = ml_dsa::Scheme<cw_mldsa::PublicKey<MlDsa65>, MlDsa65>;
 
-    fn public_key(&self) -> Self::PublicKey {
+    fn name(&self) -> Self::Name {
         self.signer.public_key()
     }
 
-    fn build(&self, participants: Set<Self::PublicKey>) -> Self::Scheme {
+    fn build(&self, _: Epoch, participants: Set<Self::Name>) -> Result<Self::Scheme, EvmError> {
         let map = BiMap::try_from(
             participants
                 .into_iter()
@@ -172,8 +188,10 @@ impl SchemeBuilder for MlDsa65Preset {
                 .collect::<Vec<_>>(),
         )
         .expect("unique set yields valid BiMap");
-        Self::Scheme::signer(&self.namespace, map.clone(), self.signer.clone())
-            .unwrap_or_else(|| Self::Scheme::verifier(&self.namespace, map))
+        Ok(
+            Self::Scheme::signer(&self.namespace, map.clone(), self.signer.clone())
+                .unwrap_or_else(|| Self::Scheme::verifier(&self.namespace, map)),
+        )
     }
 }
 
@@ -201,14 +219,14 @@ impl Ed25519Preset {
 }
 
 impl SchemeBuilder for Ed25519Preset {
-    type PublicKey = ed25519::PublicKey;
+    type Name = ed25519::PublicKey;
     type Scheme = simplex_ed25519::Scheme<ed25519::PublicKey>;
 
-    fn public_key(&self) -> Self::PublicKey {
+    fn name(&self) -> Self::Name {
         self.signer.public_key()
     }
 
-    fn build(&self, participants: Set<Self::PublicKey>) -> Self::Scheme {
+    fn build(&self, _: Epoch, participants: Set<Self::Name>) -> Result<Self::Scheme, EvmError> {
         let map = BiMap::try_from(
             participants
                 .into_iter()
@@ -216,7 +234,9 @@ impl SchemeBuilder for Ed25519Preset {
                 .collect::<Vec<_>>(),
         )
         .expect("unique set yields valid BiMap");
-        Self::Scheme::signer(&self.namespace, map.clone(), self.signer.clone())
-            .unwrap_or_else(|| Self::Scheme::verifier(&self.namespace, map))
+        Ok(
+            Self::Scheme::signer(&self.namespace, map.clone(), self.signer.clone())
+                .unwrap_or_else(|| Self::Scheme::verifier(&self.namespace, map)),
+        )
     }
 }

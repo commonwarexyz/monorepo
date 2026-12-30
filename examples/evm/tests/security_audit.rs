@@ -27,7 +27,7 @@ use alloy_primitives::{
 };
 use alloy_sol_types::SolCall as _;
 use commonware_codec::{Copying, DecodeExt as _, Encode as _};
-use commonware_cryptography::{Signer as _, ed25519};
+use commonware_cryptography::{Secret, Signer as _, ed25519};
 use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey as FnDsaPrivateKey};
 use commonware_cryptography_ml_dsa::{MlDsa65, PrivateKey as MlDsaPrivateKey};
 use commonware_evm::{
@@ -35,17 +35,18 @@ use commonware_evm::{
     OrchestratorConfig, OutboxEvent, SchemeBuilder, ValidatorNetwork, channels,
     max_p2p_message_size,
     parallel::{
-        bal::BalBlockExecution, decode_bal, execute_follower_parallel_bal_with_policy,
+        bal::BalBlockExecution, decode_bal, execute_follower_parallel_bal,
         execute_proposer_with_bal_limited,
     },
     rules::{
         AA_CRYPTO_NAMESPACE, ACCOUNT_MANAGER_ADDRESS, AaAuthMode, AaSignerWitness, BootstrapKey,
         BootstrapSpec, CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID,
-        EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE, EoaPolicy, FeePolicy, IAccountManager,
-        KeyType, MAX_HYBRID_WINDOW_SECS, StaticCommitteePolicy, TxAaNative, TxAuthRole,
+        EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE, FeePolicy, IAccountManager, KeyType,
+        StaticCommitteePolicy, TxAaNative, TxAuthRole,
         aa::{
             eip1271_digest, encode_key_blob, key_blob_id, pop_digest, slot_account_meta,
             verify_signature,
+            wots::{self, wallet::Wallet},
         },
         compute_merkle_root,
         tx::TX_AA_NATIVE_TYPE,
@@ -60,12 +61,13 @@ use commonware_p2p::{
 };
 use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
 use commonware_runtime::{
-    Clock as _, Quota, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    Clock as _, Quota, Runner as _, Strategizer as _, Supervisor as _, buffer::paged::CacheRef,
+    deterministic,
 };
 use commonware_utils::{NZU16, NZU32, NZUsize, ordered::Set, probability::Probability};
 use evm2::ethereum::TxEnvelope as Evm2TxEnvelope;
 use k256::ecdsa::SigningKey;
-use std::{collections::BTreeMap, marker::PhantomData, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 const BENEFICIARY: Address = address!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
 const RECEIVER: Address = address!("2222222222222222222222222222222222222222");
@@ -186,9 +188,6 @@ fn staking() -> StaticCommitteePolicy<ed25519::PublicKey> {
     StaticCommitteePolicy::new(Set::try_from(vec![dummy_pk]).unwrap())
 }
 
-const TEST_HYBRID_POLICY: EoaPolicy =
-    EoaPolicy::hybrid_until(1_700_000_000 + MAX_HYBRID_WINDOW_SECS);
-
 fn propose(
     db: &PreloadedDb,
     height: u64,
@@ -199,7 +198,6 @@ fn propose(
         DEFAULT_CHAIN_ID,
         &staking(),
         FeePolicy::Eip1559CoinbaseEndOfBlock,
-        TEST_HYBRID_POLICY,
         db,
         height,
         B256::repeat_byte(height as u8),
@@ -222,11 +220,10 @@ fn follow(
     bal: &BlockAccessList,
 ) -> Result<BalBlockExecution, ExecutionError> {
     let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
-    execute_follower_parallel_bal_with_policy(
+    execute_follower_parallel_bal(
         DEFAULT_CHAIN_ID,
         &staking(),
         FeePolicy::Eip1559CoinbaseEndOfBlock,
-        TEST_HYBRID_POLICY,
         &rayon,
         Arc::new(db.clone()),
         height,
@@ -645,10 +642,7 @@ fn c2_byzantine_bal_omission_must_not_bypass_frozen_ecrecover() {
 #[test]
 fn h2_mempool_rejects_unauthenticated_0x7a_nonce_squatting() {
     let (victim_k, victim) = secp_key(0x33);
-    let mempool = Mempool::new(MempoolConfig {
-        eoa_policy: TEST_HYBRID_POLICY,
-        ..MempoolConfig::default()
-    });
+    let mempool = Mempool::new(MempoolConfig::default());
 
     let forged = TxAaNative {
         chain_id: DEFAULT_CHAIN_ID,
@@ -863,7 +857,7 @@ fn run_cluster(
             .map(|s| Ed25519Preset::new(ed25519::PrivateKey::from_seed(s)))
             .collect();
         let participants_vec: Vec<ed25519::PublicKey> =
-            presets.iter().map(SchemeBuilder::public_key).collect();
+            presets.iter().map(SchemeBuilder::name).collect();
         let participants = Set::try_from(participants_vec.clone()).unwrap();
         let n = u32::try_from(participants_vec.len()).unwrap();
 
@@ -897,13 +891,13 @@ fn run_cluster(
 
         const LABELS: [&str; 4] = ["sec_0", "sec_1", "sec_2", "sec_3"];
         let quota = Quota::per_second(NZU32!(10_000));
-        let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
+        let strategy = context.strategy(NZUsize!(4));
         let mut rxs = Vec::new();
         let mut nodes = Vec::new();
         let mut _handles = Vec::new();
 
         for (idx, preset) in presets.into_iter().enumerate() {
-            let pk = preset.public_key();
+            let pk = preset.name();
             let ctrl = oracle.control(pk.clone());
             let mut evm_cfg = EvmConfig::new(participants.clone());
             evm_cfg.partition_prefix = format!("{prefix}-{idx}");
@@ -924,7 +918,7 @@ fn run_cluster(
                 probe: ctrl.register(channels::PROBE, quota).await.unwrap(),
                 peer_provider: oracle.manager(),
                 blocker: oracle.control(pk),
-                _marker: PhantomData,
+                on_epoch: None,
             };
 
             let (node, handle) = EvmNode::builder(
@@ -933,7 +927,6 @@ fn run_cluster(
                 StaticCommitteePolicy::new(participants.clone()),
                 strategy.clone(),
             )
-            .with_eoa_policy(TEST_HYBRID_POLICY)
             .with_sink(sink)
             .start(
                 context.child(LABELS[idx]),
@@ -1056,7 +1049,7 @@ fn astra_admin_validator_50_fndsa_rotation_65_disjoint_and_u256_max_get_validato
     let mut alloc = base_alloc();
     fund(&mut alloc, admin);
     let mut val_storage = BTreeMap::new();
-    for (addr, slot, val) in policy.genesis_storage(&initial) {
+    for (addr, slot, val) in policy.genesis_storage(&initial, 4) {
         assert_eq!(addr, VALIDATOR_PRECOMPILE_ADDRESS);
         val_storage.insert(slot, val);
     }
@@ -1095,7 +1088,6 @@ fn astra_admin_validator_50_fndsa_rotation_65_disjoint_and_u256_max_get_validato
         DEFAULT_CHAIN_ID,
         &policy,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
-        TEST_HYBRID_POLICY,
         &db,
         1,
         B256::repeat_byte(0x01),
@@ -1152,7 +1144,6 @@ fn astra_mempool_enforces_max_tx_bytes_and_replacement_byte_cap() {
         max_fee_per_gas: 10_000_000_000,
         max_priority_fee_per_gas: 1_000_000_000,
         tx_type: 2,
-        is_post_quantum: true,
     };
     assert!(matches!(
         pool.insert_validated(huge),
@@ -1170,7 +1161,6 @@ fn astra_mempool_enforces_max_tx_bytes_and_replacement_byte_cap() {
         max_fee_per_gas: 10_000_000_000,
         max_priority_fee_per_gas: 1_000_000_000,
         tx_type: 2,
-        is_post_quantum: true,
     };
     pool.insert_validated(base_tx).expect("initial insert fits");
 
@@ -1184,7 +1174,6 @@ fn astra_mempool_enforces_max_tx_bytes_and_replacement_byte_cap() {
         max_fee_per_gas: 20_000_000_000,
         max_priority_fee_per_gas: 2_000_000_000,
         tx_type: 2,
-        is_post_quantum: true,
     };
     assert!(matches!(
         pool.insert_validated(bloated_replacement),
@@ -1194,34 +1183,9 @@ fn astra_mempool_enforces_max_tx_bytes_and_replacement_byte_cap() {
 }
 
 #[test]
-fn eoa_policy_pq_only_default_and_bounded_hybrid_sunset() {
-    use commonware_evm::mempool::{Mempool, MempoolConfig, MempoolError};
-
-    // 0. Default EvmConfig and MempoolConfig enforce strict EoaPolicy::PqOnly out of the box!
-    let dummy_pk = ed25519::PrivateKey::from_seed(1).public_key();
-    let default_cfg = EvmConfig::new(Set::try_from(vec![dummy_pk]).unwrap());
-    assert_eq!(default_cfg.eoa_policy, EoaPolicy::PqOnly);
-    assert_eq!(MempoolConfig::default().eoa_policy, EoaPolicy::PqOnly);
-
-    // 0b. HybridUntil enforces a strict positive sunset window <= MAX_HYBRID_WINDOW_SECS (365d).
-    let genesis_ts = 1_700_000_000u64;
-    assert!(
-        EoaPolicy::hybrid_until(genesis_ts)
-            .validate(genesis_ts)
-            .is_err()
-    );
-    assert!(
-        EoaPolicy::hybrid_until(genesis_ts + MAX_HYBRID_WINDOW_SECS + 1)
-            .validate(genesis_ts)
-            .is_err()
-    );
-    assert!(
-        EoaPolicy::hybrid_until(genesis_ts + MAX_HYBRID_WINDOW_SECS)
-            .validate(genesis_ts)
-            .is_ok()
-    );
-
-    // 1. Default mempool (PqOnly without any config!) immediately rejects classical 0x02 txs.
+fn ethereum_and_pq_accounts_share_a_block() {
+    // An ordinary EOA still works alongside a new PQ wallet years after genesis.
+    let timestamp = 1_900_000_000;
     let (classical_k, classical_addr) = secp_key(0x88);
     let classical_tx = eip1559(
         &classical_k,
@@ -1230,40 +1194,9 @@ fn eoa_policy_pq_only_default_and_bounded_hybrid_sunset() {
         21_000,
         Bytes::new(),
     );
-    let pq_pool = Mempool::new(MempoolConfig::default());
-    assert!(
-        matches!(
-            pq_pool.submit_raw_tx(classical_tx.clone()),
-            Err(MempoolError::InvalidSignature(_))
-        ),
-        "default PqOnly mempool must reject classical 0x02 transactions"
-    );
+    let pool = Mempool::new(MempoolConfig::default());
+    pool.submit_raw_tx(classical_tx.clone()).unwrap();
 
-    // 2. HybridUntil allows classical 0x02 before sunset and automatically rejects at/after sunset!
-    let sunset = genesis_ts + 10;
-    let hybrid_policy = EoaPolicy::hybrid_until(sunset);
-    let hybrid_pool = Mempool::new(MempoolConfig {
-        eoa_policy: hybrid_policy,
-        ..MempoolConfig::default()
-    });
-    hybrid_pool.set_timestamp(genesis_ts + 5);
-    assert!(hybrid_pool.submit_raw_tx(classical_tx.clone()).is_ok());
-
-    let post_sunset_pool = Mempool::new(MempoolConfig {
-        eoa_policy: hybrid_policy,
-        ..MempoolConfig::default()
-    });
-    post_sunset_pool.set_timestamp(sunset);
-    assert!(
-        matches!(
-            post_sunset_pool.submit_raw_tx(classical_tx.clone()),
-            Err(MempoolError::InvalidSignature(_))
-        ),
-        "HybridUntil mempool must reject classical 0x02 once timestamp >= sunset"
-    );
-
-    // 3. Consensus execution under PqOnly AND post-sunset HybridUntil rejects classical 0x02,
-    //    while pre-sunset HybridUntil accepts classical 0x02.
     let mut alloc = base_alloc();
     fund(&mut alloc, classical_addr);
     let pq_signer = FnDsaPrivateKey::<FnDsa512>::from_seed(777);
@@ -1281,77 +1214,7 @@ fn eoa_policy_pq_only_default_and_bounded_hybrid_sunset() {
     fund(&mut alloc, pq_addr);
     let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
 
-    let pre_sunset_ok = execute_proposer_with_bal_limited(
-        DEFAULT_CHAIN_ID,
-        &staking(),
-        FeePolicy::Eip1559CoinbaseEndOfBlock,
-        hybrid_policy,
-        &db,
-        1,
-        B256::repeat_byte(0x01),
-        genesis_ts + 5,
-        DEFAULT_BLOCK_GAS_LIMIT,
-        DEFAULT_BASE_FEE,
-        BENEFICIARY,
-        0,
-        &[(classical_tx.clone(), classical_addr)],
-        usize::MAX,
-        false,
-        decode_cw_tx,
-    )
-    .expect("HybridUntil must allow classical 0x02 before sunset");
-    assert!(pre_sunset_ok.receipts[0].status);
-
-    let post_sunset_err = execute_proposer_with_bal_limited(
-        DEFAULT_CHAIN_ID,
-        &staking(),
-        FeePolicy::Eip1559CoinbaseEndOfBlock,
-        hybrid_policy,
-        &db,
-        1,
-        B256::repeat_byte(0x01),
-        sunset,
-        DEFAULT_BLOCK_GAS_LIMIT,
-        DEFAULT_BASE_FEE,
-        BENEFICIARY,
-        0,
-        &[(classical_tx.clone(), classical_addr)],
-        usize::MAX,
-        false,
-        decode_cw_tx,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(post_sunset_err, ExecutionError::Invalid(_)),
-        "HybridUntil must automatically reject classical 0x02 at sunset, got: {post_sunset_err:?}"
-    );
-
-    let err = execute_proposer_with_bal_limited(
-        DEFAULT_CHAIN_ID,
-        &staking(),
-        FeePolicy::Eip1559CoinbaseEndOfBlock,
-        EoaPolicy::PqOnly,
-        &db,
-        1,
-        B256::repeat_byte(0x01),
-        genesis_ts + 1,
-        DEFAULT_BLOCK_GAS_LIMIT,
-        DEFAULT_BASE_FEE,
-        BENEFICIARY,
-        0,
-        &[(classical_tx, classical_addr)],
-        usize::MAX,
-        false,
-        decode_cw_tx,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(err, ExecutionError::Invalid(_)),
-        "PqOnly proposer must reject classical 0x02 tx, got: {err:?}"
-    );
-
-    // 4. A pure Block-0 `BootstrapPq` FN-DSA-512 transaction is admitted by default `PqOnly`
-    //    mempool and executes identically on proposer and parallel BAL follower (even post-sunset)!
+    // Activate a PQ account at the same height.
     let mut aa_tx = TxAaNative {
         chain_id: DEFAULT_CHAIN_ID,
         sender: pq_addr,
@@ -1379,65 +1242,68 @@ fn eoa_policy_pq_only_default_and_bounded_hybrid_sunset() {
             .encode(),
     );
     let raw_pq_tx = aa_tx.encode_2718();
-    let _ = encode_key_blob(KeyType::FnDsa512Draft, &pq_pk).unwrap();
+    pool.submit_raw_tx(raw_pq_tx.clone()).unwrap();
+    assert_eq!(
+        pool.select_for_block(2, DEFAULT_BLOCK_GAS_LIMIT, 1_000_000, DEFAULT_BASE_FEE)
+            .len(),
+        2
+    );
+    let txs = [(classical_tx, classical_addr), (raw_pq_tx, pq_addr)];
 
-    pq_pool
-        .submit_raw_tx(raw_pq_tx.clone())
-        .expect("default PqOnly mempool must admit BootstrapPq FN-DSA-512 tx");
+    // The execution order and resulting state must agree on every validator.
 
     let proposer_out = execute_proposer_with_bal_limited(
         DEFAULT_CHAIN_ID,
         &staking(),
         FeePolicy::Eip1559CoinbaseEndOfBlock,
-        EoaPolicy::PqOnly,
         &db,
         1,
         B256::repeat_byte(0x01),
-        sunset,
+        timestamp,
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
         0,
-        &[(raw_pq_tx.clone(), pq_addr)],
+        &txs,
         usize::MAX,
         false,
         decode_cw_tx,
     )
-    .expect("PqOnly proposer executes BootstrapPq cleanly");
-    assert!(proposer_out.receipts[0].status);
+    .expect("mixed block");
+    assert_eq!(proposer_out.receipts.len(), 2);
+    assert!(proposer_out.receipts.iter().all(|receipt| receipt.status));
 
     let bal = decode_bal(&proposer_out.bal_bytes).expect("valid BAL");
     let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).expect("rayon");
-    let follower_out = execute_follower_parallel_bal_with_policy(
+    let follower_out = execute_follower_parallel_bal(
         DEFAULT_CHAIN_ID,
         &staking(),
         FeePolicy::Eip1559CoinbaseEndOfBlock,
-        EoaPolicy::PqOnly,
         &rayon,
         Arc::new(db),
         1,
         B256::repeat_byte(0x01),
-        sunset,
+        timestamp,
         DEFAULT_BLOCK_GAS_LIMIT,
         DEFAULT_BASE_FEE,
         BENEFICIARY,
         0,
-        &[(raw_pq_tx, pq_addr)],
+        &txs,
         &bal,
         proposer_out.bal_bytes,
         proposer_out.bal_hash,
         decode_cw_tx,
     )
-    .expect("PqOnly parallel follower matches proposer bit-for-bit");
+    .expect("parallel replay");
     assert_eq!(follower_out.diff, proposer_out.diff);
 }
 
 #[test]
-fn bugbot_mempool_per_sender_limit_and_hybrid_sunset_eviction() {
+fn mempool_per_sender_limit() {
     use commonware_evm::mempool::{Mempool, MempoolConfig, MempoolError, PoolTx};
     use std::sync::Barrier;
 
-    // 1. Concurrent same-sender inserts must never overshoot `max_txs_per_sender` or leak quota.
+    // Concurrent submissions share the same sender quota.
     let pool = Arc::new(Mempool::new(MempoolConfig {
         max_txs: 64,
         max_txs_per_sender: 4,
@@ -1469,7 +1335,6 @@ fn bugbot_mempool_per_sender_limit_and_hybrid_sunset_eviction() {
                     max_fee_per_gas: 10_000_000_000,
                     max_priority_fee_per_gas: 1_000_000_000,
                     tx_type: 0x7a,
-                    is_post_quantum: true,
                 };
                 match pool.insert_validated(tx) {
                     Ok(_) => accepted += 1,
@@ -1483,101 +1348,10 @@ fn bugbot_mempool_per_sender_limit_and_hybrid_sunset_eviction() {
     let total_accepted: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
     assert_eq!(total_accepted, 4);
     assert_eq!(pool.status(), (4, 400));
-
-    // 2. HybridUntil sunset filters candidate selection AND actively evicts classical txs.
-    let genesis_ts = 1_700_000_000u64;
-    let sunset = genesis_ts + 60;
-    let hybrid_pool = Mempool::new(MempoolConfig {
-        eoa_policy: EoaPolicy::hybrid_until(sunset),
-        ..MempoolConfig::default()
-    });
-    hybrid_pool.set_timestamp(genesis_ts + 10);
-
-    let (classical_k, _) = secp_key(0x91);
-    let classical_raw = eip1559(
-        &classical_k,
-        0,
-        address!("0000000000000000000000000000000000009999"),
-        21_000,
-        Bytes::new(),
-    );
-    let classical_hash = hybrid_pool
-        .submit_raw_tx(classical_raw)
-        .expect("pre-sunset classical tx admitted");
-
-    let pq_signer = FnDsaPrivateKey::<FnDsa512>::from_seed(888);
-    let pq_pk = Bytes::copy_from_slice(&pq_signer.public_key().encode());
-    let spec = BootstrapSpec {
-        salt: B256::repeat_byte(0x88),
-        threshold: 1,
-        keys: vec![BootstrapKey {
-            key_type: KeyType::FnDsa512Draft as u8,
-            weight: 1,
-            pubkey: pq_pk,
-        }],
-    };
-    let pq_addr = spec.compute_address();
-    let mut aa_tx = TxAaNative {
-        chain_id: DEFAULT_CHAIN_ID,
-        sender: pq_addr,
-        auth_mode: AaAuthMode::BootstrapPq as u8,
-        nonce_key: 0,
-        nonce: 0,
-        max_priority_fee_per_gas: 1_000_000_000,
-        max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000,
-        gas_limit: 500_000,
-        to: TxKind::Call(address!("0000000000000000000000000000000000009999")),
-        value: U256::ZERO,
-        data: Bytes::new(),
-        access_list: AccessList::default(),
-        access_mode: 0,
-        bootstrap_spec: spec.to_rlp_bytes(),
-        signers: vec![AaSignerWitness {
-            key_slot: 1,
-            signature: Bytes::new(),
-        }],
-    };
-    let digest = aa_tx.signing_digest();
-    aa_tx.signers[0].signature = Bytes::copy_from_slice(
-        &pq_signer
-            .sign(commonware_evm_rules::AA_CRYPTO_NAMESPACE, digest.as_slice())
-            .encode(),
-    );
-    let pq_hash = hybrid_pool
-        .submit_raw_tx(aa_tx.encode_2718())
-        .expect("PQ tx admitted");
-    assert_eq!(hybrid_pool.status().0, 2);
-
-    // Before sunset, both txs are selectable.
-    let pre_sel = hybrid_pool.select_for_block(
-        16,
-        DEFAULT_BLOCK_GAS_LIMIT,
-        1024 * 1024,
-        DEFAULT_BASE_FEE,
-        sunset - 1,
-    );
-    assert_eq!(pre_sel.len(), 2);
-
-    // A candidate block crossing sunset skips the classical tx even BEFORE `set_timestamp(sunset)`.
-    let boundary_sel = hybrid_pool.select_for_block(
-        16,
-        DEFAULT_BLOCK_GAS_LIMIT,
-        1024 * 1024,
-        DEFAULT_BASE_FEE,
-        sunset,
-    );
-    assert_eq!(boundary_sel.len(), 1);
-    assert_eq!(boundary_sel[0].hash, pq_hash);
-
-    // Once `set_timestamp(sunset)` runs on finalization, the stale classical tx is evicted.
-    hybrid_pool.set_timestamp(sunset);
-    assert_eq!(hybrid_pool.status().0, 1);
-    assert!(hybrid_pool.get_tx(classical_hash).is_none());
-    assert!(hybrid_pool.get_tx(pq_hash).is_some());
 }
 
 #[test]
-fn bugbot_pq_only_bootstrap_admin_rotates_validators_without_classical_tx() {
+fn bootstrap_admin_rotates_validators_without_classical_tx() {
     use commonware_evm_rules::{
         AdminValidatorPolicy, IValidatorManager, StakingPolicy as _, VALIDATOR_PRECOMPILE_ADDRESS,
     };
@@ -1604,7 +1378,7 @@ fn bugbot_pq_only_bootstrap_admin_rotates_validators_without_classical_tx() {
     let mut alloc = base_alloc();
     fund(&mut alloc, admin_addr);
     let mut val_storage = BTreeMap::new();
-    for (addr, slot, val) in policy.genesis_storage(std::slice::from_ref(&initial_val)) {
+    for (addr, slot, val) in policy.genesis_storage(std::slice::from_ref(&initial_val), 1) {
         assert_eq!(addr, VALIDATOR_PRECOMPILE_ADDRESS);
         val_storage.insert(slot, val);
     }
@@ -1653,12 +1427,11 @@ fn bugbot_pq_only_bootstrap_admin_rotates_validators_without_classical_tx() {
     );
     let raw_tx = aa_tx.encode_2718();
 
-    // Executes under default strict `EoaPolicy::PqOnly` on both proposer and parallel BAL follower!
+    // Execute the admin call on the proposer and replay it with the recorded accesses.
     let proposer_out = execute_proposer_with_bal_limited(
         DEFAULT_CHAIN_ID,
         &policy,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
-        EoaPolicy::PqOnly,
         &db,
         1,
         B256::repeat_byte(0x01),
@@ -1672,19 +1445,18 @@ fn bugbot_pq_only_bootstrap_admin_rotates_validators_without_classical_tx() {
         false,
         decode_cw_tx,
     )
-    .expect("BootstrapPq admin rotates validators under strict PqOnly");
+    .expect("bootstrap admin rotates validators");
     assert!(
         proposer_out.receipts[0].status,
-        "addValidator via 0x7a BootstrapPq must succeed under default PqOnly"
+        "the admin can add a validator on its first transaction"
     );
 
     let bal = decode_bal(&proposer_out.bal_bytes).expect("valid BAL");
     let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).expect("rayon");
-    let follower_out = execute_follower_parallel_bal_with_policy(
+    let follower_out = execute_follower_parallel_bal(
         DEFAULT_CHAIN_ID,
         &policy,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
-        EoaPolicy::PqOnly,
         &rayon,
         Arc::new(db),
         1,
@@ -1702,4 +1474,280 @@ fn bugbot_pq_only_bootstrap_admin_rotates_validators_without_classical_tx() {
     )
     .expect("parallel BAL follower matches proposer bit-for-bit");
     assert_eq!(follower_out.diff, proposer_out.diff);
+}
+
+fn payment_call(target: Address) -> TxAaNative {
+    TxAaNative {
+        chain_id: DEFAULT_CHAIN_ID,
+        sender: Address::ZERO,
+        auth_mode: AaAuthMode::WotsC as u8,
+        nonce_key: 0,
+        nonce: 0,
+        max_priority_fee_per_gas: 1,
+        max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1,
+        gas_limit: 500_000,
+        to: TxKind::Call(target),
+        value: U256::from(17),
+        data: Bytes::new(),
+        access_list: AccessList::default(),
+        access_mode: 0,
+        bootstrap_spec: Bytes::new(),
+        signers: Vec::new(),
+    }
+}
+
+fn apply_checked(db: &mut PreloadedDb, height: u64, txs: &[(Bytes, Address)], expected: &[bool]) {
+    let p = propose(db, height, txs, false).unwrap();
+    let bal = decode_bal(&p.bal_bytes).unwrap();
+    let f = follow(db, height, txs, &bal).unwrap();
+    assert_eq!(
+        p.receipts.iter().map(|r| r.status).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(p.receipts, f.receipts);
+    assert_eq!(p.diff, f.diff);
+    assert_eq!(p.committed_nonces, f.committed_nonces);
+    db.apply_diff(&p.diff);
+}
+
+fn wots_cursor(db: &PreloadedDb, wallet: &Wallet, lane: u8) -> u64 {
+    let slot = wots::slot_lane(wallet.address(), wallet.key_id(), lane);
+    wots::lane_nonce(db.storage[&(ACCOUNT_MANAGER_ADDRESS, slot)]).unwrap()
+}
+
+#[test]
+fn wots_openings_are_independent_and_reverts_retire_the_signing_key() {
+    let wallet = Wallet::native(&Secret::new([37; 32]), DEFAULT_CHAIN_ID);
+    let owner = wallet.address();
+    let mut alloc = base_alloc();
+    fund(&mut alloc, owner);
+    deploy(&mut alloc, CHASE_CONTRACT, vec![0x5f, 0x5f, 0xfd]);
+    let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    let pool = Mempool::new(MempoolConfig::default());
+
+    // Admit all lanes against one snapshot. The first included call reverts.
+    let mut payments = Vec::new();
+    for lane in (0..wots::LANES as u8).rev() {
+        let target = if lane == 7 { CHASE_CONTRACT } else { RECEIVER };
+        let tx = wallet
+            .payment(payment_call(target), 1, lane, 0, |_| true)
+            .unwrap();
+        let raw = tx.encode_2718();
+        pool.submit_raw_tx_with_db(raw.clone(), &db, 0).unwrap();
+        assert_eq!(pool.pending_nonce(owner, tx.pool_lane()), Some(1));
+        payments.push((raw, owner));
+    }
+    assert_eq!(pool.status().0, 8);
+    apply_checked(
+        &mut db,
+        1,
+        &payments[..7],
+        &[false, true, true, true, true, true, true],
+    );
+    assert_eq!(db.accounts[&owner].as_ref().unwrap().nonce, 1);
+    assert_eq!(wots_cursor(&db, &wallet, 0), 0);
+    assert_eq!(wots_cursor(&db, &wallet, 7), 1);
+    assert!(propose(&db, 2, &payments[..1], false).is_err());
+
+    // A second payment can overtake a held opening on a different lane.
+    let later = wallet
+        .payment(payment_call(RECEIVER), 1, 7, 1, |_| true)
+        .unwrap();
+    let mut forged = later.clone();
+    let mut proof = forged.signers[0].signature.to_vec();
+    proof[9] ^= 1;
+    forged.signers[0].signature = proof.into();
+    assert!(
+        pool.submit_raw_tx_with_db(forged.encode_2718(), &db, 0)
+            .is_err()
+    );
+    assert!(propose(&db, 2, &[(forged.encode_2718(), owner)], false).is_err());
+    pool.submit_raw_tx_with_db(later.encode_2718(), &db, 0)
+        .unwrap();
+    apply_checked(
+        &mut db,
+        2,
+        &[(later.encode_2718(), owner), payments[7].clone()],
+        &[true, true],
+    );
+    assert_eq!(wots_cursor(&db, &wallet, 7), 2);
+    assert_eq!(wots_cursor(&db, &wallet, 0), 1);
+    assert_eq!(
+        db.accounts[&RECEIVER].as_ref().unwrap().balance,
+        U256::from(8 * 17)
+    );
+    assert!(propose(&db, 3, &payments[7..], false).is_err());
+}
+
+#[test]
+fn wots_maintenance_retires_missing_payments_before_and_after_activation() {
+    for active in [false, true] {
+        let seed = Secret::new([if active { 81 } else { 82 }; 32]);
+        let wallet = Wallet::native(&seed, DEFAULT_CHAIN_ID);
+        let owner = wallet.address();
+        let (relay_key, relay) = secp_key(53);
+        let mut alloc = base_alloc();
+        fund(&mut alloc, owner);
+        fund(&mut alloc, relay);
+        let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+
+        // Every initial signature may have escaped before the device was lost.
+        let payments: Vec<_> = (0..8)
+            .map(|lane| {
+                let tx = wallet
+                    .payment(payment_call(RECEIVER), 1, lane, 0, |_| true)
+                    .unwrap();
+                (tx.encode_2718(), owner)
+            })
+            .collect();
+        if active {
+            apply_checked(&mut db, 1, &payments[..2], &[true, true]);
+        }
+        let original_balance = db.accounts[&owner].as_ref().unwrap().balance;
+
+        // A restore signs exactly the same replacement regardless of which payments landed.
+        let restored = Wallet::native(&seed, DEFAULT_CHAIN_ID);
+        let reset = restored.reset(1, 0).unwrap();
+        assert_eq!(reset, wallet.reset(1, 0).unwrap());
+        let relay_call = |nonce, data| {
+            (
+                eip1559(&relay_key, nonce, ACCOUNT_MANAGER_ADDRESS, 700_000, data),
+                relay,
+            )
+        };
+        let mut altered = IAccountManager::resetWotsCall::abi_decode(&reset).unwrap();
+        let mut next = altered.nextKeys.to_vec();
+        next[55] ^= 1;
+        altered.nextKeys = next.into();
+        apply_checked(
+            &mut db,
+            2,
+            &[
+                relay_call(0, altered.abi_encode().into()),
+                relay_call(1, reset.clone()),
+                relay_call(2, reset),
+            ],
+            &[false, true, false],
+        );
+        assert_eq!(
+            db.accounts[&owner].as_ref().unwrap().balance,
+            original_balance
+        );
+        assert_eq!(db.accounts[&owner].as_ref().unwrap().nonce, 1);
+        for (lane, payment) in payments.iter().enumerate() {
+            assert_eq!(wots_cursor(&db, &wallet, lane as u8), 1 << 32);
+            assert!(propose(&db, 3, std::slice::from_ref(payment), false).is_err());
+        }
+
+        // The replacement key pays and the replacement maintenance key can reset again.
+        let resumed = restored
+            .payment(payment_call(RECEIVER), 1, 0, 1 << 32, |_| true)
+            .unwrap();
+        apply_checked(
+            &mut db,
+            3,
+            &[
+                (resumed.encode_2718(), owner),
+                relay_call(3, restored.reset(1, 1).unwrap()),
+            ],
+            &[true, true],
+        );
+        assert_eq!(wots_cursor(&db, &restored, 0), 2 << 32);
+    }
+}
+
+#[test]
+fn wots_enrollment_consumes_a_position_and_cannot_be_replayed() {
+    let (key, owner) = secp_key(60);
+    let wallet = Wallet::registered(&Secret::new([99; 32]), DEFAULT_CHAIN_ID, owner, 0);
+    let mut alloc = base_alloc();
+    fund(&mut alloc, owner);
+    let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    let proof = wallet.proof(TxAuthRole::FullAccess, 1, |_| true).unwrap();
+    let (_, add) =
+        add_full_access_key_calldata(owner, KeyType::WotsC, &wallet.public_key(), 0, |_| {
+            proof.clone()
+        });
+    let call = |nonce, data| {
+        (
+            eip1559(&key, nonce, ACCOUNT_MANAGER_ADDRESS, 600_000, data),
+            owner,
+        )
+    };
+
+    // A proof is itself a use of position zero. The next payment starts at step one.
+    apply_checked(&mut db, 1, &[call(0, add.clone())], &[true]);
+    assert_eq!(wots_cursor(&db, &wallet, 0), 1);
+    let tx = wallet
+        .payment(payment_call(RECEIVER), 1, 0, 1, |_| true)
+        .unwrap();
+    let pending = wallet
+        .payment(payment_call(RECEIVER), 1, 1, 0, |_| true)
+        .unwrap();
+    let revoke = IAccountManager::revokeKeyCall { slot: 1 }
+        .abi_encode()
+        .into();
+    apply_checked(
+        &mut db,
+        2,
+        &[(tx.encode_2718(), owner), call(1, revoke), call(2, add)],
+        &[true, true, false],
+    );
+    assert!(propose(&db, 3, &[(pending.encode_2718(), owner)], false).is_err());
+    apply_checked(
+        &mut db,
+        3,
+        &[call(3, wallet.reset(1, 0).unwrap())],
+        &[false],
+    );
+}
+
+#[test]
+fn wots_reservations_bind_the_message_and_retries_reproduce_the_bytes() {
+    let wallet = Wallet::native(&Secret::new([111; 32]), DEFAULT_CHAIN_ID);
+    let mut reserved = None;
+    let mut reserve = |record| *reserved.get_or_insert(record) == record;
+    let first = wallet
+        .payment(payment_call(RECEIVER), 1, 3, 0, &mut reserve)
+        .unwrap();
+    assert_eq!(
+        first,
+        wallet
+            .payment(payment_call(RECEIVER), 1, 3, 0, &mut reserve)
+            .unwrap()
+    );
+    assert!(
+        wallet
+            .payment(payment_call(CHASE_CONTRACT), 1, 3, 0, &mut reserve)
+            .is_err()
+    );
+    assert!(
+        wallet
+            .payment(payment_call(RECEIVER), 1, 8, 0, |_| unreachable!())
+            .is_err()
+    );
+    assert!(
+        wallet
+            .payment(
+                payment_call(RECEIVER),
+                1,
+                0,
+                u64::from(u32::MAX),
+                |_| unreachable!()
+            )
+            .is_err()
+    );
+    assert!(wallet.reset(1, u32::MAX).is_none());
+    let signature = &first.signers[0].signature;
+    assert_eq!(signature.len(), wots::WITNESS_LEN);
+    assert!(wots::Witness::parse(&signature[..signature.len() - 1]).is_err());
+    assert!(
+        verify_signature(
+            KeyType::WotsC,
+            &wallet.public_key(),
+            first.signing_digest(),
+            signature
+        )
+        .is_err()
+    );
 }

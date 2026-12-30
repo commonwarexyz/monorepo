@@ -262,8 +262,27 @@ export function validateAaTransactionStateless(tx: TxAaNative): void {
     if (tx.bootstrapSpec === "0x") {
       throw new Error("BootstrapPq requires non-empty bootstrapSpec");
     }
+  } else if (tx.authMode === AaAuthMode.WotsC) {
+    const signer = tx.signers[0]!;
+    const proof = hexToBytes(signer.signature);
+    if (
+      tx.signers.length !== 1 ||
+      signer.keySlot === 0 ||
+      tx.to === null ||
+      tx.nonceKey < 1 ||
+      tx.nonceKey > 8 ||
+      proof.length !== 265 ||
+      proof[0] !== tx.nonceKey - 1 ||
+      bytesToBigInt(proof.slice(1, 9)) !== tx.nonce ||
+      (tx.nonce & 0xffffffffn) === 0xffffffffn
+    ) {
+      throw new Error("Invalid WOTS+C payment");
+    }
+    if (tx.bootstrapSpec !== "0x" && (tx.nonce !== 0n || signer.keySlot !== 1)) {
+      throw new Error("Invalid WOTS+C opening");
+    }
   } else if (tx.bootstrapSpec !== "0x") {
-    throw new Error("bootstrapSpec must be empty unless authMode == BootstrapPq");
+    throw new Error("Unexpected bootstrapSpec");
   }
   if (tx.authMode === AaAuthMode.Registered && tx.nonceKey !== 0) {
     if (tx.signers.length !== 1 || tx.signers[0]!.keySlot !== tx.nonceKey) {
@@ -354,7 +373,8 @@ export function parseAaTransaction(raw: Hex): TxAaNative {
   if (
     authModeNum !== AaAuthMode.Registered &&
     authModeNum !== AaAuthMode.ImplicitSecp256k1 &&
-    authModeNum !== AaAuthMode.BootstrapPq
+    authModeNum !== AaAuthMode.BootstrapPq &&
+    authModeNum !== AaAuthMode.WotsC
   ) {
     throw new Error(`Unsupported authMode: ${authModeNum}`);
   }

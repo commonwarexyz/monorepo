@@ -8,6 +8,7 @@ use alloy_consensus::Header;
 use alloy_primitives::{Address, B256, Bytes};
 pub use block::{EvmBlock, MAX_BAL_BYTES, MAX_BLOCK_BODY_BYTES, MAX_BLOCK_TXS, MAX_TX_BYTES};
 use commonware_cryptography::blake3;
+use commonware_cryptography_wots_c::consensus::EpochCommitment;
 use commonware_evm_rules::CanonicalReceipt;
 use commonware_storage::{merkle::mmr, qmdb::sync};
 pub use state::{
@@ -50,8 +51,7 @@ pub struct QmdbRoots {
 
 /// Complete finalized block event delivered asynchronously to [`crate::outbox::FinalizedBlockSink`].
 ///
-/// Maps 1:1 onto `exoware-evm` Format v0 `BlockRecord` + `StateDiff` without introducing any
-/// Exoware dependency inside `commonware-evm`.
+/// A downstream writer must support every transaction and receipt type in the block.
 #[derive(Clone, Debug)]
 pub struct FinalizedBlock {
     /// Consensus-committed canonical Osaka Ethereum header.
@@ -68,6 +68,12 @@ pub struct FinalizedBlock {
     pub diff: StateDiff,
     /// Authenticated 3-QMDB roots and sync targets after applying this block.
     pub qmdb_roots: QmdbRoots,
+    /// Voting commitment for the next epoch, when the schedule advances.
+    pub voting_commitment: Option<EpochCommitment<blake3::Digest>>,
+    /// Canonical bytes of the proposing validator's stable name.
+    pub leader: Bytes,
+    /// Size of the committed block access list in bytes.
+    pub access_list_bytes: usize,
     /// Consensus epoch of this block.
     pub epoch: u64,
     /// Consensus view of this block.

@@ -1,11 +1,12 @@
 //! Composable library-first validator builder (`EvmNode::builder(...)`) wiring Simplex,
 //! `marshal::coding`, `glue::stateful`, 3-QMDB, `StakingPolicy`, `FeePolicy`, and the non-blocking
-//! durable outbox.
+//! local outbox.
 
 use crate::{
     consensus::{
         DynamicProvider, EvmApplication, FinalizedHeightTracker, OrchestratorConfig, SchemeBuilder,
-        ValidatorNetwork, start_validator,
+        ValidatorNetwork,
+        orchestrator::{start_coded, start_validator},
     },
     mempool::{Mempool, MempoolConfig, MempoolHandle},
     metrics::EvmMetrics,
@@ -15,19 +16,14 @@ use crate::{
         db_configs,
     },
     types::{
-        DEFAULT_BLOCKS_PER_EPOCH, DEFAULT_MAX_BLOCK_TXS, DEFAULT_TERM_LENGTH, EvmBlock, EvmError,
+        DEFAULT_BLOCKS_PER_EPOCH, DEFAULT_MAX_BLOCK_TXS, DEFAULT_TERM_LENGTH, EvmError,
+        block::{BlockFormat, Coded, Whole},
     },
 };
 use alloy_primitives::{Address, B256};
-use commonware_coding::ReedSolomon;
-use commonware_consensus::{
-    simplex::types::Context,
-    types::{Epoch, coding::Commitment},
-};
-use commonware_cryptography::blake3;
+use commonware_consensus::types::Epoch;
 use commonware_evm_rules::{
-    DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID, EoaPolicy, FeePolicy,
-    MAX_HYBRID_WINDOW_SECS, StakingPolicy,
+    DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID, FeePolicy, StakingPolicy,
 };
 use commonware_p2p::{Blocker, Provider, Receiver, Sender};
 use commonware_parallel::Strategy;
@@ -37,16 +33,9 @@ use commonware_utils::{ordered::Set, sync::Mutex};
 use rand_core::CryptoRng;
 use std::{collections::BTreeMap, sync::Arc};
 
-/// Coding commitment type used by `marshal::coding` (`ReedSolomon<Blake3>`).
-pub type EvmCodingCommitment<P> =
-    Commitment<EvmBlock<P, blake3::Digest>, ReedSolomon<blake3::Blake3>, blake3::Blake3>;
-
-/// Simplex consensus context type for [`EvmBlock`].
-pub type EvmContext<P> = Context<blake3::Digest, P>;
-
 /// Configuration for a `commonware-evm` validator node.
 #[derive(Clone, Debug)]
-pub struct EvmConfig<P: commonware_cryptography::PublicKey> {
+pub struct EvmConfig<P: commonware_utils::Array> {
     /// EVM chain ID.
     pub chain_id: u64,
     /// Block gas limit.
@@ -69,16 +58,13 @@ pub struct EvmConfig<P: commonware_cryptography::PublicKey> {
     pub initial_validators: Set<P>,
     /// Genesis account allocations (prefunded wallets, deployed contracts).
     pub genesis_alloc: BTreeMap<Address, GenesisAccount>,
-    /// Chain-wide EOA transaction-origination policy ([`EoaPolicy::PqOnly`] **default**, or
-    /// [`EoaPolicy::HybridUntil`] for a bounded temporary classical onboarding window).
-    pub eoa_policy: EoaPolicy,
     /// Mempool configuration.
     pub mempool: MempoolConfig,
     /// Partition prefix for QMDB & outbox storage.
     pub partition_prefix: String,
 }
 
-impl<P: commonware_cryptography::PublicKey> EvmConfig<P> {
+impl<P: commonware_utils::Array> EvmConfig<P> {
     /// Creates a default configuration for `initial_validators`.
     pub fn new(initial_validators: Set<P>) -> Self {
         Self {
@@ -93,7 +79,6 @@ impl<P: commonware_cryptography::PublicKey> EvmConfig<P> {
             max_timestamp_drift_secs: 2,
             initial_validators,
             genesis_alloc: BTreeMap::new(),
-            eoa_policy: EoaPolicy::PqOnly,
             mempool: MempoolConfig::default(),
             partition_prefix: "commonware-evm".to_string(),
         }
@@ -104,17 +89,17 @@ impl<P: commonware_cryptography::PublicKey> EvmConfig<P> {
 pub struct EvmNodeBuilder<SB, Staking, Sink, S>
 where
     SB: SchemeBuilder,
-    Staking: StakingPolicy<SB::PublicKey>,
+    Staking: StakingPolicy<SB::Name>,
     Sink: FinalizedBlockSink,
     S: Strategy,
 {
-    config: EvmConfig<SB::PublicKey>,
+    config: EvmConfig<SB::Name>,
     scheme_builder: SB,
     staking: Staking,
     fee_policy: FeePolicy,
     sink: Sink,
     strategy: S,
-    trusted_committees: Vec<(Epoch, Set<SB::PublicKey>)>,
+    trusted_committees: Vec<(Epoch, Set<SB::Name>)>,
 }
 
 /// Entrypoint for building a composable `commonware-evm` validator node.
@@ -124,14 +109,14 @@ impl EvmNode {
     /// Starts configuring a new validator node with `config`, `scheme_builder`, `staking`, and
     /// `strategy`.
     pub const fn builder<SB, Staking, S>(
-        config: EvmConfig<SB::PublicKey>,
+        config: EvmConfig<SB::Name>,
         scheme_builder: SB,
         staking: Staking,
         strategy: S,
     ) -> EvmNodeBuilder<SB, Staking, NoopSink, S>
     where
         SB: SchemeBuilder,
-        Staking: StakingPolicy<SB::PublicKey>,
+        Staking: StakingPolicy<SB::Name>,
         S: Strategy,
     {
         EvmNodeBuilder {
@@ -149,18 +134,10 @@ impl EvmNode {
 impl<SB, Staking, Sink, S> EvmNodeBuilder<SB, Staking, Sink, S>
 where
     SB: SchemeBuilder,
-    Staking: StakingPolicy<SB::PublicKey>,
+    Staking: StakingPolicy<SB::Name>,
     Sink: FinalizedBlockSink,
     S: Strategy,
 {
-    /// Sets the chain-wide EOA transaction-origination policy ([`EoaPolicy::PqOnly`] is the
-    /// default — opt into [`EoaPolicy::HybridUntil`] only when temporary classical EOA/Foundry
-    /// onboarding is required before a hard sunset timestamp).
-    pub const fn with_eoa_policy(mut self, eoa_policy: EoaPolicy) -> Self {
-        self.config.eoa_policy = eoa_policy;
-        self
-    }
-
     /// Sets the fee settlement policy (default: [`FeePolicy::Eip1559CoinbaseEndOfBlock`]).
     pub const fn with_fee_policy(mut self, fee_policy: FeePolicy) -> Self {
         self.fee_policy = fee_policy;
@@ -169,12 +146,12 @@ where
 
     /// Registers a trusted committee for `epoch` in the [`DynamicProvider`] before startup so
     /// fresh state-syncing nodes joining after epoch 0 can verify later-epoch `Probe` replies.
-    pub fn with_trusted_committee(mut self, epoch: Epoch, committee: Set<SB::PublicKey>) -> Self {
+    pub fn with_trusted_committee(mut self, epoch: Epoch, committee: Set<SB::Name>) -> Self {
         self.trusted_committees.push((epoch, committee));
         self
     }
 
-    /// Attaches a [`FinalizedBlockSink`] (e.g. an `exoware-evm` Format v0 publisher) drained
+    /// Attaches a [`FinalizedBlockSink`] drained
     /// asynchronously by the local outbox without stalling consensus.
     pub fn with_sink<NewSink: FinalizedBlockSink>(
         self,
@@ -205,23 +182,36 @@ where
             commonware_codec::Read<Cfg: commonware_cryptography::certificate::ScopeCfg<Epoch>>,
         SB::Scheme: commonware_cryptography::certificate::UnboundedCodec,
     {
-        if self.config.initial_validators.is_empty() {
+        self.components::<E, Whole>(context, page_cache)
+    }
+
+    /// Builds the application for an externally driven Marshal variant.
+    /// All epochs must agree on the delivery format.
+    pub fn components<E, F: BlockFormat<SB::Name>>(
+        self,
+        context: &E,
+        page_cache: CacheRef,
+    ) -> Result<BuiltEvmNode<E, SB, Staking, S, F>, EvmError>
+    where
+        E: StorageContext + Spawner + Supervisor + Clock + Metrics,
+        <SB::Scheme as commonware_cryptography::certificate::Verifier>::Certificate:
+            commonware_codec::Read<Cfg: commonware_cryptography::certificate::ScopeCfg<Epoch>>,
+        SB::Scheme: commonware_cryptography::certificate::UnboundedCodec,
+    {
+        if !F::supports(self.config.initial_validators.len())
+            || self
+                .trusted_committees
+                .iter()
+                .any(|(_, members)| !F::supports(members.len()))
+        {
             return Err(EvmError::Config(
-                "initial_validators must not be empty".to_string(),
+                "unsupported committee size for block delivery".into(),
             ));
         }
-        self.config
-            .eoa_policy
-            .validate(self.config.genesis_timestamp)
-            .map_err(EvmError::Config)?;
-        if let EoaPolicy::HybridUntil { sunset_timestamp } = self.config.eoa_policy {
-            tracing::warn!(
-                sunset_timestamp,
-                genesis_timestamp = self.config.genesis_timestamp,
-                max_window_secs = MAX_HYBRID_WINDOW_SECS,
-                "WARNING: temporary classical secp256k1 EOA onboarding is enabled via EoaPolicy::HybridUntil; classical transaction origination will automatically stop at sunset_timestamp"
-            );
+        if self.config.blocks_per_epoch == 0 {
+            return Err(EvmError::Config("empty epoch".into()));
         }
+
         // Under Osaka (EIP-161 + EIP-6780 + EIP-7610), codeless zero-nonce accounts cannot hold
         // pre-existing storage; reject invalid genesis allocations up front so `StorageQmdb`
         // can never retain orphaned slots after a same-tx create + selfdestruct.
@@ -232,33 +222,36 @@ where
                 )));
             }
         }
-        let validators_slice: Vec<SB::PublicKey> =
+        let validators_slice: Vec<SB::Name> =
             self.config.initial_validators.iter().cloned().collect();
         let policy_sys = self.staking.system_accounts();
-        let policy_storage = self.staking.genesis_storage(&validators_slice);
+        let policy_storage = self
+            .staking
+            .genesis_storage(&validators_slice, F::MIN_VALIDATORS);
         let full_genesis_alloc =
             build_genesis_alloc(&self.config.genesis_alloc, &policy_sys, &policy_storage);
 
         let mut mempool_cfg = self.config.mempool.clone();
         mempool_cfg.chain_id = self.config.chain_id;
-        mempool_cfg.eoa_policy = self.config.eoa_policy;
         let mempool = Arc::new(Mempool::new(mempool_cfg));
         mempool.set_base_fee(self.config.min_base_fee);
-        mempool.set_timestamp(self.config.genesis_timestamp);
         let mempool_handle = MempoolHandle::new(Arc::clone(&mempool));
 
         let metrics = EvmMetrics::register(&context.child("evm"));
         let finalized_height = FinalizedHeightTracker::new(0);
         let (outbox_sender, outbox_handle) = spawn_outbox(context.child("outbox"), self.sink);
 
+        let voting_commitments = self
+            .scheme_builder
+            .voting_commitments(self.config.blocks_per_epoch)?;
         let initial_scheme = self
             .scheme_builder
-            .build(self.config.initial_validators.clone());
+            .build(Epoch::zero(), self.config.initial_validators.clone())?;
         let unbounded_cfg =
             <SB::Scheme as commonware_cryptography::certificate::UnboundedCodec>::certificate_codec_config_unbounded();
         let provider = DynamicProvider::new(Epoch::zero(), initial_scheme, unbounded_cfg);
         for (epoch, committee) in self.trusted_committees {
-            let scheme = self.scheme_builder.build(committee);
+            let scheme = self.scheme_builder.build(epoch, committee)?;
             provider.register(epoch, scheme);
         }
 
@@ -270,6 +263,7 @@ where
 
         let application = EvmApplication::new(
             self.config,
+            voting_commitments,
             full_genesis_alloc,
             self.staking,
             self.fee_policy,
@@ -299,7 +293,7 @@ where
         self,
         context: E,
         page_cache: CacheRef,
-        network: ValidatorNetwork<SB::PublicKey, NetS, NetR, P2pProvider, P2pBlocker>,
+        network: ValidatorNetwork<NetS, NetR, P2pProvider, P2pBlocker>,
         orchestrator: OrchestratorConfig,
     ) -> Result<(NodeHandle<E, S>, Handle<()>), EvmError>
     where
@@ -307,45 +301,62 @@ where
         <SB::Scheme as commonware_cryptography::certificate::Verifier>::Certificate:
             commonware_codec::Read<Cfg: commonware_cryptography::certificate::ScopeCfg<Epoch>>,
         SB::Scheme: commonware_cryptography::certificate::UnboundedCodec,
-        NetS: Sender<Name = SB::PublicKey>,
-        NetR: Receiver<Name = SB::PublicKey>,
-        P2pProvider: Provider<Name = SB::PublicKey> + Clone,
-        P2pBlocker: Blocker<Name = SB::PublicKey> + Clone,
+        NetS: Sender<Name = SB::Name>,
+        NetR: Receiver<Name = SB::Name>,
+        P2pProvider: Provider<Name = SB::Name> + Clone,
+        P2pBlocker: Blocker<Name = SB::Name> + Clone,
     {
         let config = self.config.clone();
         let scheme_builder = self.scheme_builder.clone();
         let strategy = self.strategy.clone();
-        let built = self.build_components(&context, page_cache.clone())?;
-        Ok(Box::pin(start_validator(
-            context,
-            &config,
-            &scheme_builder,
-            built,
-            page_cache,
-            network,
-            orchestrator,
-            strategy,
-        ))
-        .await)
+        // The delivery format is fixed for the chain. Small committees have
+        // no fault budget for erasure coding.
+        if config.initial_validators.len() >= <Coded as BlockFormat<SB::Name>>::MIN_VALIDATORS {
+            let built = self.components::<E, Coded>(&context, page_cache.clone())?;
+            Ok(Box::pin(start_coded(
+                context,
+                &config,
+                &scheme_builder,
+                built,
+                page_cache,
+                network,
+                orchestrator,
+                strategy,
+            ))
+            .await)
+        } else {
+            let built = self.build_components(&context, page_cache.clone())?;
+            Ok(Box::pin(start_validator(
+                context,
+                &config,
+                &scheme_builder,
+                built,
+                page_cache,
+                network,
+                orchestrator,
+                strategy,
+            ))
+            .await)
+        }
     }
 }
 
 /// Wired components returned by [`EvmNodeBuilder::build_components`].
-pub struct BuiltEvmNode<E, SB, Staking, S>
+pub struct BuiltEvmNode<E, SB, Staking, S, F = Whole>
 where
     E: StorageContext + Spawner + Supervisor + Clock + Metrics,
     SB: SchemeBuilder,
     SB::Scheme: commonware_cryptography::certificate::UnboundedCodec,
-    Staking: StakingPolicy<SB::PublicKey>,
+    Staking: StakingPolicy<SB::Name>,
     S: Strategy,
 {
     /// `glue::stateful::Application<E>` implementation.
-    pub application: EvmApplication<E, SB, Staking, S>,
+    pub application: EvmApplication<E, SB::Scheme, Staking, S, F>,
     /// 3-QMDB database configs for `glue::stateful::Config`.
     pub db_config: <EvmDatabases<E, S> as commonware_glue::stateful::db::DatabaseSet<E>>::Config,
     /// Dynamic epoch certificate provider.
     pub provider: DynamicProvider<SB::Scheme>,
-    /// Mempool handle for JSON-RPC / `exoware-evm` `RpcExtensions`.
+    /// Mempool handle for transaction submission.
     pub mempool: MempoolHandle,
     /// Outbox sender handle.
     pub outbox_sender: OutboxSender,
@@ -357,7 +368,7 @@ where
     pub metrics: EvmMetrics,
 }
 
-/// External handle to a running validator node (wires cleanly to `exoware-evm` `RpcExtensions`).
+/// External handle to a running validator.
 #[derive(Clone)]
 pub struct NodeHandle<E, S>
 where

@@ -3,25 +3,25 @@
 //! and the bounded non-blocking outbox.
 
 use crate::{
-    consensus::{FinalizedHeightTracker, SchemeBuilder},
+    consensus::FinalizedHeightTracker,
     mempool::Mempool,
     metrics::EvmMetrics,
-    node::{EvmConfig, EvmContext},
+    node::EvmConfig,
     outbox::OutboxSender,
     parallel::{
-        BalBlockExecution, decode_bal, execute_follower_parallel_bal_with_policy,
+        BalBlockExecution, decode_bal, execute_follower_parallel_bal,
         execute_proposer_with_bal_limited, extract_bal_preload_keys, probe_eip2935_for_preload,
         probe_post_block_for_preload, probe_single_tx_for_preload,
     },
     state::{
         EvmDatabases, EvmMerkleized, EvmReaders, EvmUnmerkleized, GenesisAccount, PreloadedDb,
-        QmdbStateSnapshot, StateMisses, commit_diff_to_qmdb, compute_genesis_alloc_commitment,
-        load_misses_into_db, merge_genesis_and_diff, preload_from_batches,
-        preload_recent_block_hashes_from_ring,
+        QmdbStateSnapshot, StagedState, StateMisses, compute_genesis_alloc_commitment,
+        merge_genesis_and_diff, preload_recent_block_hashes_from_ring,
     },
     types::{
         EvmBlock, FinalizedBlock, MAX_BAL_BYTES, MAX_BLOCK_BODY_BYTES, MAX_BLOCK_TXS, QmdbRoots,
         StateDiff,
+        block::{BlockFormat, Whole},
     },
 };
 use ahash::AHashMap;
@@ -36,14 +36,18 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{
     Digestible as _, blake3,
-    certificate::{ScopeCfg, Verifier},
+    certificate::{Roster, ScopeCfg, Verifier},
 };
+use commonware_cryptography_wots_c::consensus::EpochCommitment;
 use commonware_evm_rules::{
     ACCOUNT_MANAGER_ADDRESS, CanonicalReceipt, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, ExtraData,
     FeePolicy, StakingPolicy, TxAaNative, VALIDATOR_PRECOMPILE_ADDRESS,
-    aa::storage::{
-        slot_account_meta, slot_key_escrow, slot_key_id, slot_key_meta, slot_key_selectors,
-        slot_key_target, slot_nonce_2d,
+    aa::{
+        storage::{
+            slot_account_meta, slot_key_escrow, slot_key_id, slot_key_meta, slot_key_selectors,
+            slot_key_target, slot_nonce_2d,
+        },
+        wots,
     },
     compute_receipts_root, compute_state_root, compute_transactions_root, eip1559_next_base_fee,
     header::{OsakaHeaderInput, build_osaka_header},
@@ -85,15 +89,14 @@ const MAX_CACHED_OUTCOMES: usize = 64;
 
 /// Notification sent from `EvmApplication::finalized()` to the orchestrator's multi-epoch driver
 /// when the final block of an epoch finalizes.
-pub struct EpochTransition<P: commonware_cryptography::PublicKey> {
+pub struct EpochTransition<P: commonware_utils::Array> {
     /// Epoch that just closed at its boundary block.
     pub closed_epoch: Epoch,
-    /// Digest of the boundary block (used as `Floor::Genesis` for `closed_epoch.next()`).
-    pub boundary_digest: blake3::Digest,
+    /// Height of the archived block whose commitment starts the next epoch.
+    pub height: commonware_consensus::types::Height,
     /// Committee resolved from `StakingPolicy::resolve_committee(closed_epoch + 1, &snapshot)`.
     pub next_committee: Set<P>,
-    /// Acknowledgement signaled once the orchestrator registers `closed_epoch.next()` in
-    /// `DynamicProvider` and starts the next Simplex engine.
+    /// Sent once the next certificate scheme has been registered.
     pub ack: oneshot::Sender<()>,
 }
 
@@ -103,19 +106,21 @@ pub struct CachedOutcome {
     height: u64,
     receipts: Vec<CanonicalReceipt>,
     diff: StateDiff,
-    committed_nonces: Vec<((Address, u16), u64)>,
+    committed_nonces: Vec<((Address, u32), u64)>,
 }
 
-/// Core `glue::stateful::Application<E>` implementation for `commonware-evm`.
-pub struct EvmApplication<E, SB, Staking, S>
+/// Execution depends only on the certificate verifier and its stable names.
+/// A host can use an indexed verifier across changes of signing scheme.
+pub struct EvmApplication<E, V, Staking, S, F = Whole>
 where
     E: StorageContext + Spawner + Supervisor + Clock + Metrics,
-    SB: SchemeBuilder,
-    Staking: StakingPolicy<SB::PublicKey>,
+    V: Roster,
+    Staking: StakingPolicy<V::Name>,
     S: Strategy,
 {
-    config: Arc<EvmConfig<SB::PublicKey>>,
+    config: Arc<EvmConfig<V::Name>>,
     epocher: FixedEpocher,
+    voting_commitments: Arc<[EpochCommitment<blake3::Digest>]>,
     genesis_alloc: Arc<BTreeMap<Address, GenesisAccount>>,
     staking: Staking,
     fee_policy: FeePolicy,
@@ -127,21 +132,22 @@ where
     cached_outcomes: Arc<Mutex<AHashMap<blake3::Digest, CachedOutcome>>>,
     recent_eth_hashes: Arc<Mutex<BTreeMap<u64, B256>>>,
     last_outbox_height: Arc<Mutex<Option<u64>>>,
-    epoch_boundary_tx: Option<mpsc::Sender<EpochTransition<SB::PublicKey>>>,
-    _marker: std::marker::PhantomData<(E, SB)>,
+    epoch_boundary_tx: Option<mpsc::Sender<EpochTransition<V::Name>>>,
+    _marker: std::marker::PhantomData<(E, V, F)>,
 }
 
-impl<E, SB, Staking, S> Clone for EvmApplication<E, SB, Staking, S>
+impl<E, V, Staking, S, F> Clone for EvmApplication<E, V, Staking, S, F>
 where
     E: StorageContext + Spawner + Supervisor + Clock + Metrics,
-    SB: SchemeBuilder,
-    Staking: StakingPolicy<SB::PublicKey>,
+    V: Roster,
+    Staking: StakingPolicy<V::Name>,
     S: Strategy,
 {
     fn clone(&self) -> Self {
         Self {
             config: Arc::clone(&self.config),
             epocher: self.epocher.clone(),
+            voting_commitments: self.voting_commitments.clone(),
             genesis_alloc: Arc::clone(&self.genesis_alloc),
             staking: self.staking.clone(),
             fee_policy: self.fee_policy,
@@ -159,17 +165,18 @@ where
     }
 }
 
-impl<E, SB, Staking, S> EvmApplication<E, SB, Staking, S>
+impl<E, V, Staking, S, F> EvmApplication<E, V, Staking, S, F>
 where
     E: StorageContext + Spawner + Supervisor + Clock + Metrics,
-    SB: SchemeBuilder,
-    Staking: StakingPolicy<SB::PublicKey>,
+    V: Roster,
+    Staking: StakingPolicy<V::Name>,
     S: Strategy,
 {
     /// Creates a new [`EvmApplication`] instance.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        config: EvmConfig<SB::PublicKey>,
+        config: EvmConfig<V::Name>,
+        voting_commitments: Arc<[EpochCommitment<blake3::Digest>]>,
         genesis_alloc: BTreeMap<Address, GenesisAccount>,
         staking: Staking,
         fee_policy: FeePolicy,
@@ -184,6 +191,7 @@ where
         Self {
             config: Arc::new(config),
             epocher,
+            voting_commitments,
             genesis_alloc: Arc::new(genesis_alloc),
             staking,
             fee_policy,
@@ -201,13 +209,24 @@ where
     }
 
     /// Installs the orchestrator channel notified when an epoch boundary block finalizes.
-    pub fn set_epoch_boundary_sender(&mut self, tx: mpsc::Sender<EpochTransition<SB::PublicKey>>) {
+    pub fn set_epoch_boundary_sender(&mut self, tx: mpsc::Sender<EpochTransition<V::Name>>) {
         self.epoch_boundary_tx = Some(tx);
     }
 
     /// Returns a reference to the configured staking policy.
     pub const fn staking(&self) -> &Staking {
         &self.staking
+    }
+
+    fn voting_commitment(&self, height: u64) -> Option<EpochCommitment<blake3::Digest>> {
+        let height = commonware_consensus::types::Height::new(height.checked_add(1)?);
+        let next = self.epocher.containing(height)?;
+        if next.first() != height {
+            return None;
+        }
+        self.voting_commitments
+            .get(usize::try_from(next.epoch().get()).ok()?)
+            .copied()
     }
 
     fn insert_cached_outcome(&self, digest: blake3::Digest, outcome: CachedOutcome) {
@@ -288,6 +307,7 @@ where
         &self,
         txs: &[(Bytes, Address)],
         beneficiary: Address,
+        lanes: &mut BTreeSet<(Address, u16, u8)>,
     ) -> (Vec<Address>, Vec<(Address, U256)>) {
         let mut addrs: BTreeSet<Address> = BTreeSet::new();
         let mut slots: BTreeSet<(Address, U256)> = BTreeSet::new();
@@ -317,7 +337,7 @@ where
                             slots.insert((item.address, U256::from_be_bytes(slot.0)));
                         }
                     }
-                    if aa_tx.nonce_key != 0 {
+                    if aa_tx.nonce_key != 0 && !aa_tx.is_wots_payment() {
                         slots.insert((
                             ACCOUNT_MANAGER_ADDRESS,
                             slot_nonce_2d(*sender, aa_tx.nonce_key),
@@ -333,18 +353,18 @@ where
                                 ACCOUNT_MANAGER_ADDRESS,
                                 slot_key_id(*sender, w.key_slot),
                             ));
-                            slots.insert((
-                                ACCOUNT_MANAGER_ADDRESS,
-                                slot_key_target(*sender, w.key_slot),
-                            ));
-                            slots.insert((
-                                ACCOUNT_MANAGER_ADDRESS,
-                                slot_key_selectors(*sender, w.key_slot),
-                            ));
-                            slots.insert((
-                                ACCOUNT_MANAGER_ADDRESS,
-                                slot_key_escrow(*sender, w.key_slot),
-                            ));
+                            if aa_tx.is_wots_payment() {
+                                if let Ok(proof) = wots::Witness::parse(&w.signature) {
+                                    lanes.insert((*sender, w.key_slot, proof.lane));
+                                }
+                            } else if aa_tx.nonce_key != 0 {
+                                for slot in [slot_key_target, slot_key_selectors, slot_key_escrow] {
+                                    slots.insert((
+                                        ACCOUNT_MANAGER_ADDRESS,
+                                        slot(*sender, w.key_slot),
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -444,6 +464,40 @@ where
             .map_err(|_| ExecutionError::Closed)?
     }
 
+    /// Bind the EVM snapshot and staged writes to one parent batch.
+    async fn stage_parent(
+        &self,
+        batches: EvmUnmerkleized<E, S>,
+        height: u64,
+        parent_eth_hash: B256,
+        keys: impl FnOnce() -> (Vec<Address>, Vec<(Address, U256)>),
+    ) -> Result<(StagedState<E, S>, PreloadedDb), ExecutionError> {
+        let mut block_hashes = self.recent_hashes_map();
+        if let Some(parent) = height.checked_sub(1) {
+            block_hashes.insert(parent, parent_eth_hash);
+        }
+        preload_recent_block_hashes_from_ring(&batches, height, &mut block_hashes).await?;
+
+        // The allocation is committed with block one. There is no parent QMDB
+        // state to look up for that block.
+        let (mut db, (accounts, storage)) = if height == 1 && !self.genesis_alloc.is_empty() {
+            (
+                PreloadedDb::from_genesis_alloc(&self.genesis_alloc, block_hashes),
+                Default::default(),
+            )
+        } else {
+            (
+                PreloadedDb {
+                    block_hashes,
+                    ..PreloadedDb::default()
+                },
+                keys(),
+            )
+        };
+        let staged = StagedState::stage(batches, accounts, storage, &mut db).await?;
+        Ok((staged, db))
+    }
+
     /// Executes `txs` on the proposer using a **per-transaction** batched preload fixpoint loop
     /// so deep dependent `SLOAD` chains never re-run the whole block and can never halt block
     /// production, then runs the final EIP-7928 BAL build off the consensus task.
@@ -451,7 +505,7 @@ where
     async fn execute_proposer_with_preload(
         &self,
         env: &E,
-        batches: &EvmUnmerkleized<E, S>,
+        batches: EvmUnmerkleized<E, S>,
         height: u64,
         parent_eth_hash: B256,
         timestamp: u64,
@@ -460,23 +514,42 @@ where
         beneficiary: Address,
         epoch: u64,
         txs: &[(Bytes, Address)],
-    ) -> Result<BalBlockExecution, ExecutionError> {
-        let mut block_hashes = self.recent_hashes_map();
-        if height > 0 {
-            block_hashes.insert(height - 1, parent_eth_hash);
-        }
-        if height > 1 {
-            preload_recent_block_hashes_from_ring(batches, height, &mut block_hashes).await?;
-        }
-        let mut parent_db = if height == 1 && !self.genesis_alloc.is_empty() {
-            PreloadedDb::from_genesis_alloc(&self.genesis_alloc, block_hashes)
-        } else {
-            let (addrs, slots) = self.collect_preload_keys(txs, beneficiary);
-            preload_from_batches(batches, &addrs, &slots, &[], block_hashes).await?
-        };
+    ) -> Result<(BalBlockExecution, StagedState<E, S>), ExecutionError> {
+        let mut lanes = BTreeSet::new();
+        let (mut staged, mut parent_db) = self
+            .stage_parent(batches, height, parent_eth_hash, || {
+                self.collect_preload_keys(txs, beneficiary, &mut lanes)
+            })
+            .await?;
 
-        // 1. Preload EIP-2935 system call & advance working_db.
+        // Advance the speculative view while retaining the parent for final execution.
         let mut working_db = parent_db.clone_isolated();
+        // Once key IDs are known, fetch all live payment heads in one expansion.
+        if !lanes.is_empty() {
+            let mut missing = StateMisses::default();
+            for (owner, slot, lane) in lanes {
+                let id = parent_db.storage[&(ACCOUNT_MANAGER_ADDRESS, slot_key_id(owner, slot))];
+                if id.is_zero() {
+                    continue;
+                }
+                let id = B256::from(id.to_be_bytes::<32>());
+                for key in [
+                    wots::slot_header(owner, id),
+                    wots::slot_lane(owner, id, lane),
+                ] {
+                    if !parent_db
+                        .storage
+                        .contains_key(&(ACCOUNT_MANAGER_ADDRESS, key))
+                    {
+                        missing.storage.insert((ACCOUNT_MANAGER_ADDRESS, key));
+                    }
+                }
+            }
+            staged = staged
+                .expand(&mut parent_db, &mut working_db, missing)
+                .await?;
+        }
+
         if height > 0 {
             for _ in 0..8 {
                 let _ = working_db.take_misses();
@@ -499,8 +572,9 @@ where
                     }
                     break;
                 }
-                load_misses_into_db(batches, &mut parent_db, &misses).await?;
-                load_misses_into_db(batches, &mut working_db, &misses).await?;
+                staged = staged
+                    .expand(&mut parent_db, &mut working_db, misses)
+                    .await?;
             }
         }
 
@@ -517,7 +591,6 @@ where
                 match probe_single_tx_for_preload(
                     self.config.chain_id,
                     &self.staking,
-                    self.config.eoa_policy,
                     &working_db,
                     height,
                     timestamp,
@@ -536,8 +609,9 @@ where
                             converged = true;
                             break;
                         }
-                        load_misses_into_db(batches, &mut parent_db, &misses).await?;
-                        load_misses_into_db(batches, &mut working_db, &misses).await?;
+                        staged = staged
+                            .expand(&mut parent_db, &mut working_db, misses)
+                            .await?;
                     }
                     Err(_) => {
                         // Decode error: let final pass drop & evict cleanly.
@@ -580,15 +654,15 @@ where
             if misses.is_empty() {
                 break;
             }
-            load_misses_into_db(batches, &mut parent_db, &misses).await?;
-            load_misses_into_db(batches, &mut working_db, &misses).await?;
+            staged = staged
+                .expand(&mut parent_db, &mut working_db, misses)
+                .await?;
         }
 
         // 3. Final single-pass proposer BAL execution offloaded onto `env.shared(true)`.
         let chain_id = self.config.chain_id;
         let staking = self.staking.clone();
         let fee_policy = self.fee_policy;
-        let eoa_policy = self.config.eoa_policy;
         let max_block_txs = self.config.max_block_txs.min(MAX_BLOCK_TXS);
         let mut output = env
             .child("propose_exec")
@@ -598,7 +672,6 @@ where
                     chain_id,
                     &staking,
                     fee_policy,
-                    eoa_policy,
                     &parent_db,
                     height,
                     parent_eth_hash,
@@ -616,20 +689,16 @@ where
             .await
             .map_err(|_| ExecutionError::Closed)??;
         output.rejected_hashes.extend(preload_evicted);
-        Ok(output)
+        Ok((output, staged))
     }
 
-    /// Executes `txs` on a follower in parallel across `self.strategy` (offloaded onto
-    /// `env.shared(true)`) using the proposer's EIP-7928 BAL.
-    ///
-    /// Preloads 100% of BAL-referenced accounts, storage slots, and referenced `0x201` key blobs
-    /// in a single batched QMDB round before execution — ZERO retry loops! Any read outside the
-    /// BAL immediately fails verification.
+    /// Replay against the declared block access list. An undeclared read
+    /// invalidates the block instead of expanding the snapshot.
     #[allow(clippy::too_many_arguments)]
     async fn execute_follower_with_bal(
         &self,
         env: &E,
-        batches: &EvmUnmerkleized<E, S>,
+        batches: EvmUnmerkleized<E, S>,
         height: u64,
         parent_eth_hash: B256,
         timestamp: u64,
@@ -640,34 +709,24 @@ where
         txs: Vec<(Bytes, Address)>,
         bal_bytes: Bytes,
         bal_hash: B256,
-    ) -> Result<BalBlockExecution, ExecutionError> {
+    ) -> Result<(BalBlockExecution, StagedState<E, S>), ExecutionError> {
         let block_bal = decode_bal(&bal_bytes)?;
-        let mut block_hashes = self.recent_hashes_map();
-        if height > 0 {
-            block_hashes.insert(height - 1, parent_eth_hash);
-        }
-        if height > 1 {
-            preload_recent_block_hashes_from_ring(batches, height, &mut block_hashes).await?;
-        }
+        let (staged, mut db) = self
+            .stage_parent(batches, height, parent_eth_hash, || {
+                let (mut addrs, mut slots) = extract_bal_preload_keys(&block_bal);
+                addrs.push(EIP2935_HISTORY_ADDRESS);
+                addrs.sort_unstable();
+                addrs.dedup();
+                slots.sort_unstable();
+                slots.dedup();
 
-        let preloaded = if height == 1 && !self.genesis_alloc.is_empty() {
-            PreloadedDb::from_genesis_alloc(&self.genesis_alloc, block_hashes)
-        } else {
-            // Load ONLY accounts & storage slots explicitly declared in the proposer's BAL (plus
-            // EIP-2935 / coinbase if needed for index 0 / N+1).
-            let (mut addrs, mut slots) = extract_bal_preload_keys(&block_bal);
-            addrs.push(EIP2935_HISTORY_ADDRESS);
-            addrs.sort_unstable();
-            addrs.dedup();
-            slots.sort_unstable();
-            slots.dedup();
+                (addrs, slots)
+            })
+            .await?;
 
-            let mut db = preload_from_batches(batches, &addrs, &slots, &[], block_hashes).await?;
-
-            // Content-addressed `0xefaa01` key blobs live in `CodeQmdb` (not account code_hashes)
-            // and their `B256` keys live in `0x201` storage slots loaded from the BAL (or inside
-            // `0x7a` `BootstrapSpec`s / `0x201` calldata). Preload all candidate `0x201` key blob
-            // hashes in ONE single `CodeQmdb::get_many` call!
+        // Key blobs live in the immutable code database. Manager storage and
+        // transaction inputs supply the candidate hashes for the whole block.
+        if !db.complete {
             let mut key_blob_hashes: BTreeSet<B256> = BTreeSet::new();
             for (&(addr, _), &val) in &db.storage {
                 if addr == ACCOUNT_MANAGER_ADDRESS && !val.is_zero() {
@@ -686,31 +745,23 @@ where
                     }
                 }
             }
-            if !key_blob_hashes.is_empty() {
-                let code_misses = StateMisses {
-                    codes: key_blob_hashes,
-                    ..StateMisses::default()
-                };
-                load_misses_into_db(batches, &mut db, &code_misses).await?;
-            }
-            db
-        };
+            staged.load_code(key_blob_hashes, &mut db, None).await?;
+        }
 
         let chain_id = self.config.chain_id;
         let staking = self.staking.clone();
         let fee_policy = self.fee_policy;
-        let eoa_policy = self.config.eoa_policy;
         let strategy = self.strategy.clone();
-        env.child("follow_exec")
+        let output = env
+            .child("follow_exec")
             .shared(true)
             .spawn(move |_| async move {
-                execute_follower_parallel_bal_with_policy(
+                execute_follower_parallel_bal(
                     chain_id,
                     &staking,
                     fee_policy,
-                    eoa_policy,
                     &strategy,
-                    Arc::new(preloaded),
+                    Arc::new(db),
                     height,
                     parent_eth_hash,
                     timestamp,
@@ -726,21 +777,23 @@ where
                 )
             })
             .await
-            .map_err(|_| ExecutionError::Closed)?
+            .map_err(|_| ExecutionError::Closed)??;
+        Ok((output, staged))
     }
 }
 
-impl<E, SB, Staking, S> Application<E> for EvmApplication<E, SB, Staking, S>
+impl<E, V, Staking, S, F> Application<E> for EvmApplication<E, V, Staking, S, F>
 where
     E: StorageContext + Spawner + Supervisor + Clock + Metrics,
-    SB: SchemeBuilder,
-    <SB::Scheme as Verifier>::Certificate: Read<Cfg: ScopeCfg<Epoch>>,
-    Staking: StakingPolicy<SB::PublicKey>,
+    V: Roster,
+    F: BlockFormat<V::Name>,
+    <V as Verifier>::Certificate: Read<Cfg: ScopeCfg<Epoch>>,
+    Staking: StakingPolicy<V::Name>,
     S: Strategy,
 {
-    type Verifier = SB::Scheme;
-    type Context = EvmContext<SB::PublicKey>;
-    type Block = EvmBlock<SB::PublicKey, blake3::Digest>;
+    type Verifier = V;
+    type Context = Context<F::Commitment, V::Name>;
+    type Block = EvmBlock<V::Name, F>;
     type Databases = EvmDatabases<E, S>;
     type Captured = Option<CachedOutcome>;
     type Provider = ();
@@ -757,11 +810,8 @@ where
     async fn genesis(&mut self) -> Self::Block {
         let (acc_target, stor_target, code_target) =
             <EvmDatabases<E, S> as DatabaseSet<E>>::initial_sync_targets();
-        let genesis_alloc_root = compute_genesis_alloc_commitment(
-            self.config.chain_id,
-            self.config.eoa_policy,
-            &self.genesis_alloc,
-        );
+        let genesis_alloc_root =
+            compute_genesis_alloc_commitment(self.config.chain_id, &self.genesis_alloc);
         let state_root = compute_state_root(
             genesis_alloc_root,
             B256::from_slice(stor_target.root.as_ref()),
@@ -799,9 +849,13 @@ where
             context: Context {
                 round: Round::new(Epoch::zero(), View::zero()),
                 leader: genesis_leader,
-                parent: (View::zero(), zero_digest),
+                parent: (
+                    View::zero(),
+                    F::genesis_parent(self.config.initial_validators.len()),
+                ),
             },
             parent: zero_digest,
+            voting_commitment: self.voting_commitments.first().copied(),
             header,
             transactions: Vec::new(),
             senders: Vec::new(),
@@ -865,17 +919,16 @@ where
             self.config.block_gas_limit,
             MAX_BLOCK_BODY_BYTES,
             base_fee,
-            timestamp,
         );
         let candidate_pairs: Vec<(Bytes, Address)> = candidates
             .iter()
             .map(|tx| (tx.raw.clone(), tx.sender))
             .collect();
 
-        let output = self
+        let (output, staged) = self
             .execute_proposer_with_preload(
                 &env,
-                &batches,
+                batches,
                 height,
                 parent_eth_hash,
                 timestamp,
@@ -893,7 +946,7 @@ where
         } else {
             output.diff
         };
-        let (acc_m, stor_m, code_m) = commit_diff_to_qmdb(&diff, batches).await?;
+        let (acc_m, stor_m, code_m) = staged.commit(&diff).await?;
         let included_raws = output.included_raws;
         let included_senders = output.included_senders;
         let receipts = output.receipts;
@@ -940,6 +993,7 @@ where
         let block = EvmBlock {
             context: consensus_ctx,
             parent: parent_digest,
+            voting_commitment: self.voting_commitment(height),
             header,
             transactions: included_raws,
             senders: included_senders,
@@ -989,6 +1043,11 @@ where
         if block.number() != expected_height {
             return Err(ExecutionError::Invalid(
                 "non-contiguous block height".into(),
+            ));
+        }
+        if block.voting_commitment != self.voting_commitment(expected_height) {
+            return Err(ExecutionError::Invalid(
+                "unexpected voting commitment".into(),
             ));
         }
         if block.header.parent_hash != parent.eth_hash() {
@@ -1066,10 +1125,10 @@ where
             .zip(block.senders.iter().copied())
             .collect();
 
-        let output = self
+        let (output, staged) = self
             .execute_follower_with_bal(
                 &env,
-                &batches,
+                batches,
                 block.number(),
                 block.header.parent_hash,
                 block.header.timestamp,
@@ -1092,7 +1151,7 @@ where
             output.diff
         };
 
-        let (acc_m, stor_m, code_m) = commit_diff_to_qmdb(&diff, batches).await?;
+        let (acc_m, stor_m, code_m) = staged.commit(&diff).await?;
         // Critical for qmdb::current: Stateful checks only sync_targets (ops roots), so we MUST
         // explicitly verify canonical accounts_root and storage_root here.
         if acc_m.root() != block.accounts_root || stor_m.root() != block.storage_root {
@@ -1175,7 +1234,6 @@ where
 
         let next_base_fee = eip1559_next_base_fee(&block.header, self.config.min_base_fee);
         self.mempool.set_base_fee(next_base_fee);
-        self.mempool.set_timestamp(block.header.timestamp);
 
         // Emit explicit state-sync gap if height jumped over skipped heights.
         {
@@ -1217,6 +1275,9 @@ where
                         storage_target: block.storage_target.clone(),
                         code_target: block.code_target.clone(),
                     },
+                    voting_commitment: block.voting_commitment,
+                    leader: Bytes::copy_from_slice(block.context.leader.as_ref()),
+                    access_list_bytes: block.bal_bytes.len(),
                     epoch: extra.epoch,
                     view: extra.view,
                 });
@@ -1261,7 +1322,7 @@ where
             let (ack_tx, ack_rx) = oneshot::channel();
             let transition = EpochTransition {
                 closed_epoch: info.epoch(),
-                boundary_digest: block.digest(),
+                height: block.height(),
                 next_committee,
                 ack: ack_tx,
             };

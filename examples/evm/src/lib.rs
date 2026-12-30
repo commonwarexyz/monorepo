@@ -4,7 +4,7 @@
 //! # Architecture
 //!
 //! - [`rules`] (`commonware-evm-rules`): Pure, zero-runtime, zero-consensus EVM execution rules
-//!   shared by both validators and downstream `exoware-evm` RPC/tracing replicas.
+//!   used by validators and available to historical replay adapters.
 //! - [`node`] (`EvmNode::builder(...)`): Composable ~15-line library entrypoint parameterizable
 //!   over consensus cryptography ([`consensus::FnDsa512Preset`], [`consensus::MlDsa65Preset`],
 //!   [`consensus::Ed25519Preset`]), [`rules::StakingPolicy`], [`rules::FeePolicy`], and
@@ -26,7 +26,7 @@ pub mod types;
 pub use commonware_evm_rules as rules;
 pub use consensus::{
     Ed25519Preset, FnDsa512Preset, MlDsa65Preset, OrchestratorConfig, PqTransportPair,
-    SchemeBuilder, ValidatorNetwork, channels, max_p2p_message_size,
+    SchemeBuilder, ValidatorNetwork, WotsCPreset, channels, max_p2p_message_size,
 };
 pub use mempool::{Mempool, MempoolConfig, MempoolError, MempoolHandle, PoolTx};
 pub use node::{BuiltEvmNode, EvmConfig, EvmNode, EvmNodeBuilder, NodeHandle, StateReader};

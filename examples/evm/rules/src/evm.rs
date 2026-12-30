@@ -2,8 +2,7 @@
 //! system call helper.
 
 use crate::{
-    ACTIVE_SPEC, CwEvmExt, CwEvmTypes, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, EoaPolicy,
-    KEY_BLOB_TSTORE_ADDR,
+    ACTIVE_SPEC, CwEvmExt, CwEvmTypes, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, KEY_BLOB_TSTORE_ADDR,
     aa::{
         AaError, aa_precompiles,
         eip7702::{execute_eip7702_with_freeze_veto, prepare_eip7702_with_freeze_veto},
@@ -45,10 +44,6 @@ impl TxHandlerHooks<CwEvmTypes> for CwHooks {
         // no stale staged entries can ever survive a failed handler.
         if matches!(envelope, CwTxEnvelope::Ethereum(_)) {
             host.ext_mut().staged_key_blobs.clear();
-            let block_ts = host.block().timestamp.to::<u64>();
-            if !host.ext().eoa_policy.allows_classical_at(block_ts) {
-                return Err(AaError::ClassicalFrozen.into_handler_err());
-            }
             let meta = read_account_meta(host, caller)?;
             if meta.frozen || meta.threshold > 1 {
                 return Err(AaError::ClassicalFrozen.into_handler_err());
@@ -178,30 +173,12 @@ pub fn cw_precompiles(
     precompiles
 }
 
-/// Constructs a configured Osaka [`Evm`] instance with `chain_id`, `block_env`, `db`, and `extra`
-/// precompiles using the default [`EoaPolicy::PqOnly`].
+/// Constructs the Osaka EVM with the account manager and chain precompiles.
 pub fn build_evm<'a>(
     chain_id: u64,
     block_env: BlockEnv<CwEvmTypes>,
     db: impl DynDatabase + 'a,
     extra_precompiles: impl IntoIterator<Item = Precompile<CwEvmTypes>>,
-) -> Evm<'a, CwEvmTypes> {
-    build_evm_with_policy(
-        chain_id,
-        block_env,
-        db,
-        extra_precompiles,
-        EoaPolicy::PqOnly,
-    )
-}
-
-/// Constructs a configured Osaka [`Evm`] instance with an explicit [`EoaPolicy`].
-pub fn build_evm_with_policy<'a>(
-    chain_id: u64,
-    block_env: BlockEnv<CwEvmTypes>,
-    db: impl DynDatabase + 'a,
-    extra_precompiles: impl IntoIterator<Item = Precompile<CwEvmTypes>>,
-    eoa_policy: EoaPolicy,
 ) -> Evm<'a, CwEvmTypes> {
     let mut version = Version::new(ACTIVE_SPEC);
     version.chain_id = chain_id;
@@ -213,10 +190,7 @@ pub fn build_evm_with_policy<'a>(
         cw_tx_registry(),
         db,
         cw_precompiles(ACTIVE_SPEC, extra_precompiles),
-        CwEvmExt {
-            eoa_policy,
-            ..CwEvmExt::default()
-        },
+        CwEvmExt::default(),
     )
 }
 
@@ -300,7 +274,7 @@ mod tests {
             Some(Bytecode::default()),
         );
         db.insert_account_info(&crate::VALIDATOR_PRECOMPILE_ADDRESS, val_info);
-        for (addr, slot, val) in policy.genesis_storage(&[v1]) {
+        for (addr, slot, val) in policy.genesis_storage(&[v1], 1) {
             db.insert_account_storage(&addr, &slot, &val);
         }
         let block = BlockEnv::<CwEvmTypes> {

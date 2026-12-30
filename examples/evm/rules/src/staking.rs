@@ -5,8 +5,7 @@ use crate::{CwEvmTypes, VALIDATOR_PRECOMPILE_ADDRESS};
 use alloy_primitives::{Address, Bytes, U256, keccak256};
 use alloy_sol_types::{SolCall, sol};
 use commonware_codec::{Copying, DecodeExt as _};
-use commonware_cryptography::PublicKey;
-use commonware_utils::ordered::Set;
+use commonware_utils::{Array, ordered::Set};
 use evm2::{
     Evm,
     evm::precompile::PrecompileOutput,
@@ -27,6 +26,7 @@ const SLOT_COUNT: U256 = U256::from_limbs([1, 0, 0, 0]);
 const SLOT_MODIFIED_EPOCH_TAG: U256 = U256::from_limbs([2, 0, 0, 0]);
 const SLOT_PREV_COUNT: U256 = U256::from_limbs([3, 0, 0, 0]);
 const SLOT_REGISTRY_COUNT: U256 = U256::from_limbs([4, 0, 0, 0]);
+const SLOT_MIN_COUNT: U256 = U256::from_limbs([5, 0, 0, 0]);
 
 /// Disjoint 1-word-per-member key-ID arrays (256 entries each: `0x1000..0x1100` and
 /// `0x2000..0x2100`) pointing into the immutable key-material registry at [`KEY_REGISTRY_BASE`].
@@ -79,7 +79,7 @@ pub trait StateSnapshot: Send + Sync {
 
 /// Pluggable staking / governance policy controlling on-chain committee resolution and optional
 /// system precompiles.
-pub trait StakingPolicy<P: PublicKey>: Clone + Send + Sync + 'static {
+pub trait StakingPolicy<P: Array>: Clone + Send + Sync + 'static {
     /// Optional custom precompiles installed alongside Osaka base and Native AA precompiles.
     fn precompiles(&self) -> Vec<Precompile<CwEvmTypes>>;
 
@@ -87,8 +87,12 @@ pub trait StakingPolicy<P: PublicKey>: Clone + Send + Sync + 'static {
     /// and `exoware-evm` `ACCOUNT_CLEAR` wiping precompile storage).
     fn system_accounts(&self) -> Vec<Address>;
 
-    /// Genesis storage entries written at block 0 for `initial_validators`.
-    fn genesis_storage(&self, initial_validators: &[P]) -> Vec<(Address, U256, U256)>;
+    /// Seeds the registry and its minimum committee size for block delivery.
+    fn genesis_storage(
+        &self,
+        initial_validators: &[P],
+        minimum: usize,
+    ) -> Vec<(Address, U256, U256)>;
 
     /// Resolves the active validator set for `epoch` strictly from current state.
     ///
@@ -108,18 +112,18 @@ pub trait StakingPolicy<P: PublicKey>: Clone + Send + Sync + 'static {
 
 /// Fixed validator set policy for static PoA chains and deterministic tests.
 #[derive(Clone, Debug)]
-pub struct StaticCommitteePolicy<P: PublicKey> {
+pub struct StaticCommitteePolicy<P: Array> {
     participants: Set<P>,
 }
 
-impl<P: PublicKey> StaticCommitteePolicy<P> {
+impl<P: Array> StaticCommitteePolicy<P> {
     /// Creates a policy with a fixed validator committee.
     pub const fn new(participants: Set<P>) -> Self {
         Self { participants }
     }
 }
 
-impl<P: PublicKey> StakingPolicy<P> for StaticCommitteePolicy<P> {
+impl<P: Array> StakingPolicy<P> for StaticCommitteePolicy<P> {
     fn precompiles(&self) -> Vec<Precompile<CwEvmTypes>> {
         Vec::new()
     }
@@ -128,7 +132,7 @@ impl<P: PublicKey> StakingPolicy<P> for StaticCommitteePolicy<P> {
         Vec::new()
     }
 
-    fn genesis_storage(&self, _initial_validators: &[P]) -> Vec<(Address, U256, U256)> {
+    fn genesis_storage(&self, _initial_validators: &[P], _: usize) -> Vec<(Address, U256, U256)> {
         Vec::new()
     }
 
@@ -147,19 +151,14 @@ impl<P: PublicKey> StakingPolicy<P> for StaticCommitteePolicy<P> {
 /// Tracks an epoch-snapshot copy of the committee whenever modified so `resolve_committee(epoch)`
 /// deterministically reads the set frozen at the boundary of `epoch - 1` even after state sync.
 #[derive(Clone, Debug)]
-pub struct AdminValidatorPolicy<P: PublicKey> {
+pub struct AdminValidatorPolicy<P: Array> {
     admin: Address,
     _marker: PhantomData<P>,
 }
 
-impl<P: PublicKey> AdminValidatorPolicy<P> {
-    /// Creates a new admin-gated validator policy with initial `admin`.
-    ///
-    /// Under the default [`EoaPolicy::PqOnly`](crate::EoaPolicy::PqOnly) policy, `admin` should be
-    /// a counterfactual post-quantum address derived from
-    /// [`BootstrapSpec::compute_address`](crate::BootstrapSpec::compute_address) (see
-    /// [`Self::from_bootstrap_spec`]) or a contract controlled by PQ accounts so validator
-    /// rotations execute natively via `0x7a` without enabling classical secp256k1 origination.
+impl<P: Array> AdminValidatorPolicy<P> {
+    /// The admin address can be an account or a contract that calls the registry.
+    /// Only the immediate caller of a mutable, zero-value CALL has authority.
     pub const fn new(admin: Address) -> Self {
         Self {
             admin,
@@ -167,12 +166,8 @@ impl<P: PublicKey> AdminValidatorPolicy<P> {
         }
     }
 
-    /// Creates a new admin-gated validator policy whose genesis admin is the counterfactual
-    /// post-quantum address derived from `spec` (`spec.compute_address()`).
-    ///
-    /// Works out of the box under the default [`EoaPolicy::PqOnly`](crate::EoaPolicy::PqOnly)
-    /// policy: the admin submits its first `0x7a` (`BootstrapPq`) transaction directly to `0x0200`
-    /// to atomically activate its PQ keys and rotate the validator set in one shot.
+    /// Derives the admin address from the initial keys. The first transaction
+    /// can activate the account and update the validator set together.
     pub fn from_bootstrap_spec(spec: &crate::BootstrapSpec) -> Self {
         Self::new(spec.compute_address())
     }
@@ -372,7 +367,7 @@ fn require_admin_and_mutable(
     Ok(())
 }
 
-fn validator_manager_precompile<P: PublicKey>(
+fn validator_manager_precompile<P: Array>(
     evm: &mut Evm<'_, CwEvmTypes>,
     message: &Message<CwEvmTypes>,
     gas: &mut GasTracker,
@@ -510,9 +505,9 @@ fn validator_manager_precompile<P: PublicKey>(
                     b"validator manager: validator not found",
                 )));
             };
-            if ids.len() <= 1 {
+            if U256::from(ids.len()) <= read_slot(evm, gas, SLOT_MIN_COUNT)? {
                 return Err(PrecompileError::Revert(Bytes::from_static(
-                    b"validator manager: cannot remove last validator",
+                    b"validator manager: committee would be too small",
                 )));
             }
             snapshot_before_epoch_mutation(evm, gas)?;
@@ -525,7 +520,9 @@ fn validator_manager_precompile<P: PublicKey>(
             require_admin_and_mutable(evm, message, gas)?;
             let call = IValidatorManager::setValidatorsCall::abi_decode(&input)
                 .map_err(|_| PrecompileError::Revert(Bytes::from_static(b"invalid abi")))?;
-            if call.pubkeys.is_empty() || call.pubkeys.len() > MAX_VALIDATORS {
+            if U256::from(call.pubkeys.len()) < read_slot(evm, gas, SLOT_MIN_COUNT)?
+                || call.pubkeys.len() > MAX_VALIDATORS
+            {
                 return Err(PrecompileError::Revert(Bytes::from_static(
                     b"validator manager: invalid validator count",
                 )));
@@ -561,7 +558,7 @@ fn validator_manager_precompile<P: PublicKey>(
     }
 }
 
-impl<P: PublicKey> StakingPolicy<P> for AdminValidatorPolicy<P> {
+impl<P: Array> StakingPolicy<P> for AdminValidatorPolicy<P> {
     fn precompiles(&self) -> Vec<Precompile<CwEvmTypes>> {
         vec![Precompile::new(
             VALIDATOR_PRECOMPILE_ADDRESS,
@@ -574,8 +571,17 @@ impl<P: PublicKey> StakingPolicy<P> for AdminValidatorPolicy<P> {
         vec![VALIDATOR_PRECOMPILE_ADDRESS]
     }
 
-    fn genesis_storage(&self, initial_validators: &[P]) -> Vec<(Address, U256, U256)> {
+    fn genesis_storage(
+        &self,
+        initial_validators: &[P],
+        minimum: usize,
+    ) -> Vec<(Address, U256, U256)> {
         let mut entries = Vec::new();
+        entries.push((
+            VALIDATOR_PRECOMPILE_ADDRESS,
+            SLOT_MIN_COUNT,
+            U256::from(minimum.max(1)),
+        ));
         entries.push((
             VALIDATOR_PRECOMPILE_ADDRESS,
             SLOT_ADMIN,

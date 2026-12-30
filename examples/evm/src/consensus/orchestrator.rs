@@ -6,34 +6,48 @@
 //! `commonware_runtime::deterministic` (reproducible multi-validator simulations).
 
 use crate::{
-    consensus::{SchemeBuilder, application::EpochTransition},
+    consensus::{EvmApplication, SchemeBuilder, application::EpochTransition},
     node::{BuiltEvmNode, EvmConfig, NodeHandle, StateReader},
     state::{EvmDatabases, QmdbStateSnapshot},
-    types::{AccountKey, AccountRecord, EvmBlock, StorageSlotValue},
+    types::{
+        AccountKey, AccountRecord, EvmBlock, StorageSlotValue,
+        block::{BlockFormat, Coded, CodingCommitment, Whole},
+    },
 };
 use commonware_broadcast::buffered;
 use commonware_codec::FixedSize as _;
+use commonware_coding_reed_solomon::ReedSolomon;
 use commonware_consensus::{
+    CertifiableAutomaton, Relay, Reporter,
     simplex::{
-        self,
+        self, Plan,
         config::{Floor, ForwardPolicy, SkipPolicy},
-        elector::RoundRobin,
+        elector::{self, Elector, RoundRobin, RoundRobinElector},
         marshal::{
             self,
-            core::Actor as MarshalActor,
+            ancestry::BlockProvider,
+            coding::{
+                Coding, Marshaled, MarshaledConfig, shards,
+                types::{CodedBlock, coding_config_for_participants},
+            },
+            core::{Actor as MarshalActor, Buffer, CheckPayload, Mailbox as MarshalMailbox},
             resolver::p2p as marshal_resolver,
             standard::{Deferred, Standard},
         },
+        scheme::Scheme as SimplexScheme,
+        types::{Activity, Context as ConsensusContext},
     },
-    types::{Epoch, Epocher as _, FixedEpocher, Height, TermLength, ViewDelta},
+    types::{Epoch, Epocher as _, FixedEpocher, Height, Participant, Round, TermLength, ViewDelta},
 };
 use commonware_cryptography::{
-    Digested, Digestible as _, blake3,
-    certificate::{ScopeCfg, UnboundedCodec, Verifier},
+    Digested, blake3,
+    certificate::{Provider as _, Roster, ScopeCfg, UnboundedCodec, Verifier},
 };
+use commonware_cryptography_blake3::Blake3;
 use commonware_evm_rules::StakingPolicy;
 use commonware_glue::stateful::{
-    Application as _, Config as StatefulConfig, PruneConfig, Stateful as StatefulActor, SyncPlan,
+    Application as _, Config as StatefulConfig, Mailbox as StatefulMailbox, PruneConfig,
+    Stateful as StatefulActor, SyncPlan,
     db::{Publisher, SnapshotsOf, SyncEngineConfig, p2p as qmdb_resolver},
     probe::{self, Config as ProbeConfig, Probe},
 };
@@ -67,7 +81,7 @@ pub mod channels {
     pub const RESOLVER: u64 = 2;
     /// Marshal backfill messages.
     pub const BACKFILL: u64 = 3;
-    /// Buffered block broadcast messages.
+    /// Reed-Solomon shards or whole blocks, as selected at genesis.
     pub const BROADCAST: u64 = 4;
     /// Muxed 3-QMDB state-sync resolver messages (`Accounts`=0, `Storage`=1, `Code`=2).
     pub const QMDB_SYNC: u64 = 5;
@@ -78,9 +92,12 @@ pub mod channels {
 /// Default batch size for QMDB state-sync operation serving & fetching.
 pub const DEFAULT_SYNC_BATCH_SIZE: NonZeroU64 = NZU64!(256);
 
+/// The host maps stable names to the addresses and credentials for this epoch.
+pub type EpochPeers<N> = Box<dyn FnMut(Epoch, &commonware_utils::ordered::Set<N>) + Send>;
+
 /// P2P network channels, peer provider, and blocker supplied by the caller's P2P layer
 /// (`commonware_p2p::authenticated` in production or `commonware_p2p::simulated` in tests).
-pub struct ValidatorNetwork<P, NetS, NetR, P2pProvider, P2pBlocker> {
+pub struct ValidatorNetwork<NetS, NetR, P2pProvider: Provider, P2pBlocker> {
     /// Simplex votes channel (`channels::VOTES`).
     pub votes: (NetS, NetR),
     /// Simplex certificates channel (`channels::CERTIFICATES`).
@@ -89,7 +106,7 @@ pub struct ValidatorNetwork<P, NetS, NetR, P2pProvider, P2pBlocker> {
     pub resolver: (NetS, NetR),
     /// Marshal backfill channel (`channels::BACKFILL`).
     pub backfill: (NetS, NetR),
-    /// Buffered block broadcast channel (`channels::BROADCAST`).
+    /// Block dissemination channel for shards or whole blocks.
     pub broadcast: (NetS, NetR),
     /// Muxed 3-QMDB state-sync channel (`channels::QMDB_SYNC`).
     pub qmdb_sync: (NetS, NetR),
@@ -99,8 +116,44 @@ pub struct ValidatorNetwork<P, NetS, NetR, P2pProvider, P2pBlocker> {
     pub peer_provider: P2pProvider,
     /// Peer blocker for misbehaving peers.
     pub blocker: P2pBlocker,
-    /// Phantom marker tying the validator public key type.
-    pub _marker: std::marker::PhantomData<P>,
+    /// Installs the host's peer sets before the first vote of each epoch.
+    /// Bootstrap connections needed for state sync must already be available.
+    pub on_epoch: Option<EpochPeers<P2pProvider::Name>>,
+}
+
+// Only leader selection may repeat. Votes and certificates always use the real epoch.
+#[derive(Clone)]
+struct Schedule<T> {
+    rounds: T,
+    rotate_epoch: bool,
+}
+
+impl<S: Roster> elector::Config<S> for Schedule<RoundRobin<Blake3>> {
+    type Elector = Schedule<RoundRobinElector<S>>;
+
+    fn build(self, participants: &commonware_utils::ordered::Set<S::Name>) -> Self::Elector {
+        Schedule {
+            rounds: self.rounds.build(participants),
+            rotate_epoch: self.rotate_epoch,
+        }
+    }
+}
+
+impl<S: Roster> Elector<S> for Schedule<RoundRobinElector<S>> {
+    type Mode = elector::Scheduled;
+
+    fn terms(&self) -> elector::Terms {
+        self.rounds.terms()
+    }
+
+    fn elect(&self, round: Round, _: ()) -> Participant {
+        let round = if self.rotate_epoch {
+            round
+        } else {
+            Round::new(Epoch::zero(), round.view())
+        };
+        self.rounds.elect(round, ())
+    }
 }
 
 /// Operational tuning knobs for [`start_validator`].
@@ -116,6 +169,11 @@ pub struct OrchestratorConfig {
     pub fetch_timeout: Duration,
     /// Delay between backfill retries.
     pub fetch_retry_delay: Duration,
+    /// Maximum number of views the leader may propose ahead within a stable term.
+    pub optimistic_views: u64,
+    /// Include the epoch number in the leader rotation. A fixed-committee
+    /// deployment can repeat the same term schedule across epoch boundaries.
+    pub rotate_epoch_leader: bool,
     /// View retention window in Simplex & Marshal.
     pub view_retention: u64,
     /// Mailbox capacity for internal actors.
@@ -136,18 +194,23 @@ impl Default for OrchestratorConfig {
             timeout_retry: Duration::from_millis(500),
             fetch_timeout: Duration::from_secs(2),
             fetch_retry_delay: Duration::from_millis(100),
+            optimistic_views: 2,
+            rotate_epoch_leader: true,
             view_retention: 32,
             mailbox_size: NZUsize!(256),
             io_buffer_size: NZUsize!(64 * 1024),
             enable_state_sync: false,
             prune_config: Some(PruneConfig {
                 maintenance_interval: NZUsize!(16),
-                retained_marshal_blocks: 128,
+                retained_marshal_blocks: crate::consensus::wots::EPOCH_LENGTH as usize + 32,
                 retained_qmdb_blocks: 64,
             }),
         }
     }
 }
+
+type CodedVariant<P> = Coding<EvmBlock<P, Coded>, ReedSolomon<Blake3>, Blake3, P>;
+type WholeVariant<P> = Standard<EvmBlock<P, Whole>>;
 
 /// Computes the required P2P `max_message_size` in bytes for a `commonware-evm` cluster of
 /// `participants` validators using consensus preset `SB`.
@@ -165,33 +228,37 @@ where
         DEFAULT_SYNC_BATCH_SIZE,
         max_op,
     );
-    max_message_size([
+    let whole = max_message_size([
         prefixed(simplex::max_payload_size::<SB::Scheme, blake3::Digest>(
             participants,
         )),
-        marshal::max_payload_size::<Standard<EvmBlock<SB::PublicKey, blake3::Digest>>, SB::Scheme>(
-            participants,
-            &(),
-        ),
-        probe::max_payload_size::<Standard<EvmBlock<SB::PublicKey, blake3::Digest>>, SB::Scheme>(
-            participants,
-        ),
+        marshal::max_payload_size::<WholeVariant<SB::Name>, SB::Scheme>(participants, &()),
+        probe::max_payload_size::<WholeVariant<SB::Name>, SB::Scheme>(participants),
         prefixed(qmdb),
+    ]);
+    if participants < 4 {
+        return whole;
+    }
+    max_message_size([
+        whole as usize,
+        prefixed(simplex::max_payload_size::<
+            SB::Scheme,
+            CodingCommitment<SB::Name>,
+        >(participants)),
+        marshal::max_payload_size::<CodedVariant<SB::Name>, SB::Scheme>(participants, &()),
+        probe::max_payload_size::<CodedVariant<SB::Name>, SB::Scheme>(participants),
     ])
 }
 
-/// Starts the complete multi-epoch validator stack (3-QMDB `Stateful`, `Marshal`,
-/// `BufferedBroadcast`, `Muxer` + 3× `qmdb_resolver::Actor`, `Probe`, and the epoch-transitioning
-/// `Simplex` driver) and returns the external [`NodeHandle`] alongside the top-level consensus
-/// driver task [`Handle`].
+/// Starts a validator with whole-block broadcast.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_validator<E, SB, Staking, S, NetS, NetR, P2pProvider, P2pBlocker>(
     context: E,
-    config: &EvmConfig<SB::PublicKey>,
+    config: &EvmConfig<SB::Name>,
     scheme_builder: &SB,
-    built: BuiltEvmNode<E, SB, Staking, S>,
+    mut built: BuiltEvmNode<E, SB, Staking, S>,
     page_cache: CacheRef,
-    network: ValidatorNetwork<SB::PublicKey, NetS, NetR, P2pProvider, P2pBlocker>,
+    network: ValidatorNetwork<NetS, NetR, P2pProvider, P2pBlocker>,
     orchestrator: OrchestratorConfig,
     strategy: S,
 ) -> (NodeHandle<E, S>, Handle<()>)
@@ -200,15 +267,175 @@ where
     SB: SchemeBuilder,
     SB::Scheme: UnboundedCodec,
     <SB::Scheme as Verifier>::Certificate: commonware_codec::Read<Cfg: ScopeCfg<Epoch>>,
-    Staking: StakingPolicy<SB::PublicKey>,
+    Staking: StakingPolicy<SB::Name>,
     S: Strategy,
-    NetS: Sender<Name = SB::PublicKey>,
-    NetR: Receiver<Name = SB::PublicKey>,
-    P2pProvider: Provider<Name = SB::PublicKey> + Clone,
-    P2pBlocker: Blocker<Name = SB::PublicKey> + Clone,
+    NetS: Sender<Name = SB::Name>,
+    NetR: Receiver<Name = SB::Name>,
+    P2pProvider: Provider<Name = SB::Name> + Clone,
+    P2pBlocker: Blocker<Name = SB::Name> + Clone,
 {
-    let public_key = scheme_builder.public_key();
-    let initial_scheme = scheme_builder.build(config.initial_validators.clone());
+    let genesis = Digested::compute(built.application.genesis().await, &strategy).await;
+    let (engine, buffer) = buffered::Engine::new(
+        context.child("broadcast"),
+        buffered::Config {
+            name: scheme_builder.name(),
+            mailbox_size: orchestrator.mailbox_size,
+            deque_size: 32,
+            priority: false,
+            codec_config: (),
+            peer_provider: network.peer_provider.clone(),
+            blocker: network.blocker.clone(),
+            strategy: strategy.clone(),
+        },
+    );
+
+    let adapter = context.child("deferred");
+    run::<WholeVariant<SB::Name>, _, _, _, _, _, _, _, _, _, _, _>(
+        context,
+        config,
+        scheme_builder,
+        built,
+        page_cache,
+        network,
+        orchestrator,
+        strategy,
+        genesis,
+        move |channel, application, marshal, epocher| {
+            engine.start(channel);
+            (
+                buffer,
+                Deferred::new(adapter, application, marshal, epocher),
+            )
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_coded<E, SB, Staking, S, NetS, NetR, P2pProvider, P2pBlocker>(
+    context: E,
+    config: &EvmConfig<SB::Name>,
+    scheme_builder: &SB,
+    mut built: BuiltEvmNode<E, SB, Staking, S, Coded>,
+    page_cache: CacheRef,
+    network: ValidatorNetwork<NetS, NetR, P2pProvider, P2pBlocker>,
+    orchestrator: OrchestratorConfig,
+    strategy: S,
+) -> (NodeHandle<E, S>, Handle<()>)
+where
+    E: StorageContext + Spawner + Supervisor + Clock + Metrics + CryptoRng,
+    SB: SchemeBuilder,
+    SB::Scheme: UnboundedCodec,
+    <SB::Scheme as Verifier>::Certificate: commonware_codec::Read<Cfg: ScopeCfg<Epoch>>,
+    Staking: StakingPolicy<SB::Name>,
+    S: Strategy,
+    NetS: Sender<Name = SB::Name>,
+    NetR: Receiver<Name = SB::Name>,
+    P2pProvider: Provider<Name = SB::Name> + Clone,
+    P2pBlocker: Blocker<Name = SB::Name> + Clone,
+{
+    // Genesis and each epoch floor use exactly the commitment that Simplex signs.
+    let block = Digested::compute(built.application.genesis().await, &strategy).await;
+    let count = u16::try_from(config.initial_validators.len()).expect("validated committee");
+    let genesis =
+        Arc::new(CodedBlock::encode(block, coding_config_for_participants(count), &strategy).await);
+
+    // The host supplies the same channels and peer provider for both delivery formats.
+    let verifier_provider = built.provider.clone();
+    let (engine, shards) = shards::Engine::new(
+        context.child("shards"),
+        shards::Config {
+            verifier_provider: verifier_provider.clone(),
+            peer_provider: network.peer_provider.clone(),
+            blocker: network.blocker.clone(),
+            mailbox_size: orchestrator.mailbox_size,
+            block_codec_config: (),
+            strategy: strategy.clone(),
+            peer_buffer_size: NZUsize!(32),
+            records: NZUsize!(32),
+        },
+    );
+
+    let adapter = context.child("coded");
+    run::<CodedVariant<SB::Name>, _, _, _, _, _, _, _, _, _, _, _>(
+        context,
+        config,
+        scheme_builder,
+        built,
+        page_cache,
+        network,
+        orchestrator,
+        strategy.clone(),
+        genesis,
+        move |channel, application, marshal, epocher| {
+            engine.start(channel);
+            let wrapped = Marshaled::new(
+                adapter,
+                MarshaledConfig {
+                    application,
+                    marshal,
+                    shards: shards.clone(),
+                    verifier_provider,
+                    strategy,
+                    epocher,
+                },
+            );
+            (shards, wrapped)
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run<V, F, E, SB, Staking, S, NetS, NetR, P2pProvider, P2pBlocker, B, A>(
+    context: E,
+    config: &EvmConfig<SB::Name>,
+    scheme_builder: &SB,
+    built: BuiltEvmNode<E, SB, Staking, S, F>,
+    page_cache: CacheRef,
+    network: ValidatorNetwork<NetS, NetR, P2pProvider, P2pBlocker>,
+    orchestrator: OrchestratorConfig,
+    strategy: S,
+    genesis: V::Block,
+    wrap: impl FnOnce(
+        (NetS, NetR),
+        StatefulMailbox<E, EvmApplication<E, SB::Scheme, Staking, S, F>>,
+        MarshalMailbox<SB::Scheme, V>,
+        FixedEpocher,
+    ) -> (B, A),
+) -> (NodeHandle<E, S>, Handle<()>)
+where
+    E: StorageContext + Spawner + Supervisor + Clock + Metrics + CryptoRng,
+    SB: SchemeBuilder,
+    F: BlockFormat<SB::Name>,
+    V: CheckPayload<
+            SB::Scheme,
+            ApplicationBlock = EvmBlock<SB::Name, F>,
+            Commitment = F::Commitment,
+        >,
+    MarshalMailbox<SB::Scheme, V>: BlockProvider<Block = EvmBlock<SB::Name, F>>,
+    B: Buffer<V, Name = SB::Name>,
+    A: CertifiableAutomaton<
+            Context = ConsensusContext<V::Commitment, SB::Name>,
+            Digest = V::Commitment,
+        > + Relay<Digest = V::Commitment, Name = SB::Name, Plan = Plan<SB::Name>>
+        + Reporter<Activity = Activity<SB::Scheme, V::Commitment>>,
+    SB::Scheme: UnboundedCodec + SimplexScheme<V::Commitment>,
+    <SB::Scheme as Verifier>::Certificate: commonware_codec::Read<Cfg: ScopeCfg<Epoch>>,
+    Staking: StakingPolicy<SB::Name>,
+    S: Strategy,
+    NetS: Sender<Name = SB::Name>,
+    NetR: Receiver<Name = SB::Name>,
+    P2pProvider: Provider<Name = SB::Name> + Clone,
+    P2pBlocker: Blocker<Name = SB::Name> + Clone,
+{
+    let public_key = scheme_builder.name();
+    let initial_scheme = built
+        .provider
+        .verifier(Epoch::zero())
+        .expect("genesis committee")
+        .as_ref()
+        .clone();
     let prefix = config.partition_prefix.clone();
     let io_buf = orchestrator.io_buffer_size;
     let mailbox_size = orchestrator.mailbox_size;
@@ -225,13 +452,11 @@ where
     } = built;
 
     // Wire epoch boundary notification channel from `Application::finalized()` to our epoch driver.
-    let (boundary_tx, mut boundary_rx) = mpsc::channel::<EpochTransition<SB::PublicKey>>(8);
+    let (boundary_tx, mut boundary_rx) = mpsc::channel::<EpochTransition<SB::Name>>(8);
     application.set_epoch_boundary_sender(boundary_tx);
 
-    // Construct canonical genesis block once for Marshal & Simplex floor.
-    let genesis_block = application.genesis().await;
-    let genesis_hash = genesis_block.eth_hash();
-    let genesis_digest = genesis_block.digest();
+    let genesis_commitment = V::commitment(&genesis);
+    let genesis_hash = V::into_shared(genesis.clone()).inner().eth_hash();
 
     // Mux the single QMDB sync P2P channel into 3 subchannels (Accounts=0, Storage=1, Code=2).
     let (mux, mut mux_handle) = Muxer::new(
@@ -260,21 +485,6 @@ where
         resolver_cfg,
         network.backfill,
     );
-
-    // Buffered broadcast engine.
-    let broadcast_cfg = buffered::Config {
-        name: public_key.clone(),
-        mailbox_size,
-        deque_size: 32,
-        priority: false,
-        codec_config: (),
-        peer_provider: network.peer_provider.clone(),
-        blocker: network.blocker.clone(),
-        strategy: strategy.clone(),
-    };
-    let (broadcast_engine, buffer) =
-        buffered::Engine::new(context.child("broadcast"), broadcast_cfg);
-    broadcast_engine.start(network.broadcast);
 
     // Prunable Marshal archives.
     let finalizations_by_height = prunable::Archive::init(
@@ -346,11 +556,10 @@ where
     let epocher = FixedEpocher::new(epoch_len);
 
     // Marshal actor.
-    let digested_genesis = Digested::precomputed(genesis_block, genesis_digest);
     let marshal_cfg = marshal::Config {
         provider: provider.clone(),
         epocher: epocher.clone(),
-        start: plan.marshal_start(digested_genesis),
+        start: plan.marshal_start(genesis),
         partition_prefix: format!("{prefix}-marshal"),
         mailbox_size,
         view_retention: ViewDelta::new(orchestrator.view_retention),
@@ -364,14 +573,13 @@ where
         max_pending_acks: NZUsize!(4),
         strategy: strategy.clone(),
     };
-    let (marshal_actor, marshal_mailbox, floor) =
-        MarshalActor::<_, Standard<EvmBlock<SB::PublicKey, blake3::Digest>>, _, _, _, _, _>::init(
-            context.child("marshal"),
-            finalizations_by_height,
-            finalized_blocks,
-            marshal_cfg,
-        )
-        .await;
+    let (marshal_actor, marshal_mailbox, floor) = MarshalActor::<_, V, _, _, _, _, _>::init(
+        context.child("marshal"),
+        finalizations_by_height,
+        finalized_blocks,
+        marshal_cfg,
+    )
+    .await;
 
     // 3-QMDB snapshot publisher + 3 state-sync resolver actors.
     let (snapshot_publisher, snapshot_subscriber) =
@@ -455,8 +663,8 @@ where
         },
     );
 
-    let deferred = Deferred::new(
-        context.child("deferred"),
+    let (buffer, application) = wrap(
+        network.broadcast,
         stateful_mailbox.clone(),
         marshal_mailbox.clone(),
         epocher.clone(),
@@ -472,11 +680,10 @@ where
     let term = u32::try_from(config.term_length.max(1)).unwrap_or(1);
     let scheme_builder = scheme_builder.clone();
     let blocker = network.blocker;
+    let mut on_epoch = network.on_epoch;
 
-    // Multi-epoch Simplex driver: restores the durable startup epoch, committee, and boundary
-    // floor from Marshal + 3-QMDB before opening Simplex (so coordinated restarts after any
-    // epoch boundary resume cleanly), muxes votes/certificates/resolver by epoch ID, handles
-    // live epoch-boundary transitions, and forwards higher-epoch hints to Marshal.
+    // A restart needs the previous boundary in Marshal and the active
+    // committee in the matching QMDB snapshot.
     let consensus_handle = context
         .child("epoch_driver")
         .spawn(move |driver_ctx| async move {
@@ -520,18 +727,19 @@ where
                             return;
                         }
                     };
-                    let scheme = scheme_builder.build(committee);
+                    let scheme = scheme_builder.build(startup_epoch, committee)
+                        .expect("missing voting keys for the recovered committee");
                     provider.register(startup_epoch, scheme.clone());
                     (
                         startup_epoch,
                         scheme,
-                        Floor::Genesis(boundary_block.digest()),
+                        Floor::Genesis(V::commitment(&boundary_block)),
                     )
                 } else {
                     (
                         Epoch::zero(),
                         initial_scheme,
-                        Floor::Genesis(genesis_digest),
+                        Floor::Genesis(genesis_commitment),
                     )
                 }
             };
@@ -563,19 +771,24 @@ where
 
             let make_elector = || {
                 if term > 1 {
-                    RoundRobin::<blake3::Blake3>::default().with_term(
+                    RoundRobin::<Blake3>::default().with_term(
                         TermLength::new(std::num::NonZeroU32::new(term).unwrap_or(NZU32!(1))),
                         NZDuration!(Duration::from_secs(5)),
-                        ViewDelta::new(2),
+                        ViewDelta::new(orchestrator.optimistic_views),
                     )
                 } else {
-                    RoundRobin::<blake3::Blake3>::default()
+                    RoundRobin::<Blake3>::default()
                 }
             };
 
             let mut active_engine: Option<Handle<()>> = None;
 
             loop {
+                // Register the host's credentials before Simplex starts sending.
+                if let Some(track) = &mut on_epoch {
+                    track(current_epoch, current_scheme.participants());
+                }
+
                 let epoch_id = current_epoch.get();
                 let votes_sub = votes_handle
                     .register(epoch_id)
@@ -592,11 +805,11 @@ where
 
                 let simplex_cfg = simplex::Config {
                     scheme: current_scheme,
-                    elector: make_elector(),
+                    elector: Schedule { rounds: make_elector(), rotate_epoch: orchestrator.rotate_epoch_leader },
                     blocker: blocker.clone(),
-                    automaton: deferred.clone(),
-                    relay: deferred.clone(),
-                    reporter: deferred.clone(),
+                    automaton: application.clone(),
+                    relay: application.clone(),
+                    reporter: application.clone(),
                     strategy: strategy.clone(),
                     partition: format!("{prefix}-simplex-e{epoch_id}"),
                     mailbox_size,
@@ -662,14 +875,29 @@ where
                     }
                 };
 
+                // An application digest alone omits the coding root and shard counts.
+                let Some(boundary) = marshal_mailbox.get_block(transition.height).await else {
+                    tracing::error!(height = %transition.height, "missing finalized epoch boundary");
+                    return;
+                };
                 let next_epoch = current_epoch.next();
-                let next_scheme = scheme_builder.build(transition.next_committee);
+                if !F::supports(transition.next_committee.len()) {
+                    tracing::error!(%next_epoch, "unsupported committee size for block delivery");
+                    return;
+                }
+                let next_scheme = match scheme_builder.build(next_epoch, transition.next_committee) {
+                    Ok(scheme) => scheme,
+                    Err(error) => {
+                        tracing::error!(%next_epoch, %error, "no voting scheme for next committee");
+                        return;
+                    }
+                };
                 provider.register(next_epoch, next_scheme.clone());
                 let _ = transition.ack.send(());
 
                 current_epoch = next_epoch;
                 current_scheme = next_scheme;
-                current_floor = Floor::Genesis(transition.boundary_digest);
+                current_floor = Floor::Genesis(V::commitment(&boundary));
             }
         });
 

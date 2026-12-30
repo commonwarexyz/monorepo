@@ -24,13 +24,10 @@ use commonware_cryptography::{Signer as _, ed25519};
 use commonware_evm::{
     ChannelSink, Ed25519Preset, EvmConfig, EvmNode, GenesisAccount, OrchestratorConfig,
     OutboxEvent, SchemeBuilder, ValidatorNetwork, channels, max_p2p_message_size,
-    parallel::{
-        decode_bal, execute_follower_parallel_bal_with_policy, execute_proposer_with_bal_limited,
-    },
+    parallel::{decode_bal, execute_follower_parallel_bal, execute_proposer_with_bal},
     rules::{
         CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID,
-        EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE, EoaPolicy, FeePolicy,
-        MAX_HYBRID_WINDOW_SECS, StaticCommitteePolicy,
+        EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE, FeePolicy, StaticCommitteePolicy,
     },
     state::PreloadedDb,
 };
@@ -41,105 +38,13 @@ use commonware_p2p::{
 };
 use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
 use commonware_runtime::{
-    Clock as _, Quota, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    Clock as _, Quota, Runner as _, Strategizer as _, Supervisor as _, buffer::paged::CacheRef,
+    deterministic,
 };
 use commonware_utils::{NZU16, NZU32, NZUsize, ordered::Set, probability::Probability};
 use evm2::ethereum::TxEnvelope as Evm2TxEnvelope;
 use k256::ecdsa::SigningKey;
-use std::{collections::BTreeMap, marker::PhantomData, sync::Arc, time::Duration};
-
-const TEST_HYBRID_POLICY: EoaPolicy =
-    EoaPolicy::hybrid_until(1_700_000_000 + MAX_HYBRID_WINDOW_SECS);
-
-#[allow(clippy::too_many_arguments)]
-fn execute_proposer_with_bal<P, Staking, F>(
-    chain_id: u64,
-    staking: &Staking,
-    fee_policy: FeePolicy,
-    preloaded: &PreloadedDb,
-    height: u64,
-    parent_eth_hash: B256,
-    timestamp: u64,
-    gas_limit: u64,
-    base_fee: u64,
-    beneficiary: Address,
-    epoch: u64,
-    txs: &[(Bytes, Address)],
-    drop_invalid: bool,
-    decode_tx: F,
-) -> Result<commonware_evm::parallel::BalBlockExecution, ExecutionError>
-where
-    P: commonware_cryptography::PublicKey,
-    Staking: commonware_evm::rules::StakingPolicy<P>,
-    F: Fn(&Bytes, Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError>,
-{
-    execute_proposer_with_bal_limited(
-        chain_id,
-        staking,
-        fee_policy,
-        TEST_HYBRID_POLICY,
-        preloaded,
-        height,
-        parent_eth_hash,
-        timestamp,
-        gas_limit,
-        base_fee,
-        beneficiary,
-        epoch,
-        txs,
-        usize::MAX,
-        drop_invalid,
-        decode_tx,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn execute_follower_parallel_bal<P, Staking, S, F>(
-    chain_id: u64,
-    staking: &Staking,
-    fee_policy: FeePolicy,
-    strategy: &S,
-    preloaded: Arc<PreloadedDb>,
-    height: u64,
-    parent_eth_hash: B256,
-    timestamp: u64,
-    gas_limit: u64,
-    base_fee: u64,
-    beneficiary: Address,
-    epoch: u64,
-    txs: &[(Bytes, Address)],
-    block_bal: &alloy_eip7928::BlockAccessList,
-    bal_bytes: Bytes,
-    bal_hash: B256,
-    decode_tx: F,
-) -> Result<commonware_evm::parallel::BalBlockExecution, ExecutionError>
-where
-    P: commonware_cryptography::PublicKey,
-    Staking: commonware_evm::rules::StakingPolicy<P>,
-    S: commonware_parallel::Strategy,
-    F: Fn(&Bytes, Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError> + Sync,
-{
-    execute_follower_parallel_bal_with_policy(
-        chain_id,
-        staking,
-        fee_policy,
-        TEST_HYBRID_POLICY,
-        strategy,
-        preloaded,
-        height,
-        parent_eth_hash,
-        timestamp,
-        gas_limit,
-        base_fee,
-        beneficiary,
-        epoch,
-        txs,
-        block_bal,
-        bal_bytes,
-        bal_hash,
-        decode_tx,
-    )
-}
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 const BENEFICIARY: Address = address!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
 const COUNTER_CONTRACT: Address = address!("6666666666666666666666666666666666666666");
@@ -392,7 +297,7 @@ fn four_validator_rayon_parallel_consensus_agrees_on_bal_hash_and_roots() {
             .map(|s| Ed25519Preset::new(ed25519::PrivateKey::from_seed(s)))
             .collect();
         let participants_vec: Vec<ed25519::PublicKey> =
-            presets.iter().map(SchemeBuilder::public_key).collect();
+            presets.iter().map(SchemeBuilder::name).collect();
         let participants = Set::try_from(participants_vec.clone()).unwrap();
         let n = u32::try_from(participants_vec.len()).unwrap();
 
@@ -426,12 +331,12 @@ fn four_validator_rayon_parallel_consensus_agrees_on_bal_hash_and_roots() {
 
         const LABELS: [&str; 4] = ["par_0", "par_1", "par_2", "par_3"];
         let quota = Quota::per_second(NZU32!(10_000));
-        let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).expect("rayon pool");
+        let strategy = context.strategy(NZUsize!(4));
         let mut rxs = Vec::new();
         let mut _handles = Vec::new();
 
         for (idx, preset) in presets.into_iter().enumerate() {
-            let pk = preset.public_key();
+            let pk = preset.name();
             let ctrl = oracle.control(pk.clone());
             let mut evm_cfg = EvmConfig::new(participants.clone());
             evm_cfg.partition_prefix = format!("par-{idx}");
@@ -449,7 +354,7 @@ fn four_validator_rayon_parallel_consensus_agrees_on_bal_hash_and_roots() {
                 probe: ctrl.register(channels::PROBE, quota).await.unwrap(),
                 peer_provider: oracle.manager(),
                 blocker: oracle.control(pk),
-                _marker: PhantomData,
+                on_epoch: None,
             };
 
             let (node, handle) = EvmNode::builder(
@@ -458,7 +363,6 @@ fn four_validator_rayon_parallel_consensus_agrees_on_bal_hash_and_roots() {
                 StaticCommitteePolicy::new(participants.clone()),
                 strategy.clone(),
             )
-            .with_eoa_policy(TEST_HYBRID_POLICY)
             .with_sink(sink)
             .start(
                 context.child(LABELS[idx]),

@@ -35,8 +35,8 @@ fn main() {
     runner.start(|context| async move {
         let signer = PrivateKey::<FnDsa512>::from_seed(args.seed);
         let pk = signer.public_key();
-        // Derive a counterfactual PQ admin address so validator rotation works under the default
-        // strict `EoaPolicy::PqOnly` policy via `0x7a` (`BootstrapPq`) from block 0.
+
+        // The admin can activate its keys in its first validator update.
         let admin_spec = BootstrapSpec {
             salt: B256::ZERO,
             threshold: 1,

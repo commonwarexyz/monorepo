@@ -1,3 +1,4 @@
+import { slh_dsa_shake_128s } from "@noble/post-quantum/slh-dsa.js";
 import { ed25519 } from "@noble/curves/ed25519";
 import { ml_dsa44, ml_dsa65, ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
 import {
@@ -28,7 +29,7 @@ const AA_CRYPTO_NAMESPACE_BYTES = stringToBytes(AA_CRYPTO_NAMESPACE);
 /** Async cryptographic signer interface usable with `pqAccount()`, multisig, and `migrateToPq()`. */
 export interface PqSigner {
   /** Key algorithm tag matching `commonware_evm_rules::KeyType`. */
-  readonly keyType: KeyTypeValue;
+  readonly keyType: Exclude<KeyTypeValue, typeof KeyType.WotsC>;
   /** Canonical public key bytes. */
   readonly publicKey: Hex;
   /** Conservative maximum signature length in bytes (used for pre-signing gas estimation). */
@@ -37,13 +38,12 @@ export interface PqSigner {
   sign(digest: Hex): Promise<Hex>;
 }
 
-/** Options for creating a built-in ML-DSA or Ed25519 signer. */
+/** Options for a built-in stateless signer. */
 export interface CreateSignerOptions {
-  /** Optional 32-byte seed (hex or `Uint8Array`). If omitted, generates cryptographically random bytes. */
+  /** Use 48 bytes for SLH-DSA or 32 bytes for ML-DSA and Ed25519. Omit for random keys. */
   seed?: Hex | Uint8Array;
   /**
-   * When `true`, uses deterministic FIPS 204 ML-DSA signing (`{ extraEntropy: false }`), matching
-   * `commonware-cryptography-ml-dsa` byte-for-byte. Defaults to `false` (FIPS 204 hedged signing).
+   * When `true`, uses deterministic ML-DSA or SLH-DSA signing (`{ extraEntropy: false }`), matching the Rust signers. Defaults to hedged signing.
    */
   deterministic?: boolean;
 }
@@ -132,25 +132,25 @@ export function computeEip1271Digest(params: {
   );
 }
 
-function resolveSeed32(seed?: Hex | Uint8Array): Uint8Array {
+function resolveSeed(seed: Hex | Uint8Array | undefined, length: number): Uint8Array {
   if (seed === undefined) {
-    const buf = new Uint8Array(32);
+    const buf = new Uint8Array(length);
     crypto.getRandomValues(buf);
     return buf;
   }
   const bytes = typeof seed === "string" ? hexToBytes(seed) : new Uint8Array(seed);
-  if (bytes.length !== 32) {
-    throw new Error(`Expected 32-byte seed, got ${bytes.length} bytes`);
+  if (bytes.length !== length) {
+    throw new Error(`Expected ${length}-byte seed, got ${bytes.length} bytes`);
   }
   return bytes;
 }
 
-function createMlDsaSigner(
-  impl: typeof ml_dsa65,
-  keyType: KeyTypeValue,
+function createStatelessSigner(
+  impl: typeof ml_dsa65 | typeof slh_dsa_shake_128s,
+  keyType: PqSigner["keyType"],
   options: CreateSignerOptions = {}
 ): PqSigner {
-  const seed = resolveSeed32(options.seed);
+  const seed = resolveSeed(options.seed, keyType === KeyType.SlhDsaShake128s ? 48 : 32);
   const { publicKey, secretKey } = impl.keygen(seed);
   const pkHex = bytesToHex(publicKey);
   const deterministic = options.deterministic ?? false;
@@ -176,24 +176,29 @@ function createMlDsaSigner(
 
 /** Creates a NIST FIPS 204 **ML-DSA-44** post-quantum signer (pure JS, zero WASM). */
 export function createMlDsa44Signer(options?: CreateSignerOptions): PqSigner {
-  return createMlDsaSigner(ml_dsa44, KeyType.MlDsa44, options);
+  return createStatelessSigner(ml_dsa44, KeyType.MlDsa44, options);
 }
 
 /** Creates a NIST FIPS 204 **ML-DSA-65** post-quantum signer (default, pure JS, zero WASM). */
 export function createMlDsa65Signer(options?: CreateSignerOptions): PqSigner {
-  return createMlDsaSigner(ml_dsa65, KeyType.MlDsa65, options);
+  return createStatelessSigner(ml_dsa65, KeyType.MlDsa65, options);
 }
 
 /** Creates a NIST FIPS 204 **ML-DSA-87** post-quantum signer (pure JS, zero WASM). */
 export function createMlDsa87Signer(options?: CreateSignerOptions): PqSigner {
-  return createMlDsaSigner(ml_dsa87, KeyType.MlDsa87, options);
+  return createStatelessSigner(ml_dsa87, KeyType.MlDsa87, options);
+}
+
+/** Creates an SLH-DSA-SHAKE-128s signer from an optional 48-byte seed. */
+export function createSlhDsaShake128sSigner(options?: CreateSignerOptions): PqSigner {
+  return createStatelessSigner(slh_dsa_shake_128s, KeyType.SlhDsaShake128s, options);
 }
 
 /** Creates a classical **Ed25519** signer framed under Commonware's `AA_CRYPTO_NAMESPACE`. */
 export function createEd25519Signer(
   options: Omit<CreateSignerOptions, "deterministic"> = {}
 ): PqSigner {
-  const seed = resolveSeed32(options.seed);
+  const seed = resolveSeed(options.seed, 32);
   const publicKey = ed25519.getPublicKey(seed);
   const pkHex = bytesToHex(publicKey);
 
@@ -213,7 +218,7 @@ export function createEd25519Signer(
   };
 }
 
-/** Verifies an ML-DSA-44/65/87 or Ed25519 signature framed under `AA_CRYPTO_NAMESPACE`. */
+/** Verifies an ML-DSA, SLH-DSA or Ed25519 signature framed under `AA_CRYPTO_NAMESPACE`. */
 export function verifyCommonwareSignature(
   keyType: KeyTypeValue,
   publicKey: Hex,
@@ -232,6 +237,8 @@ export function verifyCommonwareSignature(
       return ml_dsa65.verify(sigBytes, msg, pkBytes);
     case KeyType.MlDsa87:
       return ml_dsa87.verify(sigBytes, msg, pkBytes);
+    case KeyType.SlhDsaShake128s:
+      return slh_dsa_shake_128s.verify(sigBytes, msg, pkBytes);
     case KeyType.Ed25519:
       return ed25519.verify(sigBytes, msg, pkBytes);
     default:

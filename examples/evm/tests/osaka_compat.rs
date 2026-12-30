@@ -22,20 +22,21 @@ use alloy_eips::{
 };
 use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address, keccak256};
 use alloy_sol_types::SolCall as _;
-use commonware_codec::{Copying, Encode as _, ReadExt as _};
+use commonware_codec::{Copying, Encode as _, MaxEncodeSize as _, ReadExt as _};
 use commonware_consensus::{
     simplex::types::Context,
     types::{Epoch, Round, View},
 };
 use commonware_cryptography::{Digestible as _, Signer as _, blake3, ed25519};
+use commonware_cryptography_wots_c::consensus::EpochCommitment;
 use commonware_evm::{
     ChannelSink, Ed25519Preset, EvmBlock, EvmConfig, EvmNode, FinalizedBlock, GenesisAccount,
     Mempool, MempoolConfig, MempoolError, OrchestratorConfig, OutboxEvent, SchemeBuilder,
     ValidatorNetwork, channels, max_p2p_message_size,
     rules::{
         ACCOUNT_MANAGER_ADDRESS, AdminValidatorPolicy, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID,
-        EIP2935_HISTORY_ADDRESS, EoaPolicy, FeePolicy, MAX_HYBRID_WINDOW_SECS,
-        StaticCommitteePolicy, VALIDATOR_PRECOMPILE_ADDRESS, staking::IValidatorManager,
+        EIP2935_HISTORY_ADDRESS, FeePolicy, StaticCommitteePolicy, VALIDATOR_PRECOMPILE_ADDRESS,
+        staking::IValidatorManager,
     },
 };
 use commonware_p2p::{
@@ -51,7 +52,7 @@ use commonware_utils::{
     NZU16, NZU32, NZUsize, non_empty_range, ordered::Set, probability::Probability,
 };
 use k256::ecdsa::SigningKey;
-use std::{collections::BTreeMap, marker::PhantomData, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 const BENEFICIARY: Address = address!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
 const RECIPIENT: Address = address!("2222222222222222222222222222222222222222");
@@ -143,7 +144,7 @@ fn run_osaka_scenario(
             .map(|s| Ed25519Preset::new(ed25519::PrivateKey::from_seed(s)))
             .collect();
         let participants_vec: Vec<ed25519::PublicKey> =
-            presets.iter().map(SchemeBuilder::public_key).collect();
+            presets.iter().map(SchemeBuilder::name).collect();
         let participants = Set::try_from(participants_vec.clone()).expect("unique");
         let n = u32::try_from(participants_vec.len()).expect("small");
 
@@ -183,7 +184,7 @@ fn run_osaka_scenario(
         let mut _handles = Vec::new();
 
         for (idx, preset) in presets.into_iter().enumerate() {
-            let pk = preset.public_key();
+            let pk = preset.name();
             let ctrl = oracle.control(pk.clone());
             let votes = ctrl.register(channels::VOTES, quota).await.unwrap();
             let certificates = ctrl.register(channels::CERTIFICATES, quota).await.unwrap();
@@ -197,7 +198,6 @@ fn run_osaka_scenario(
             evm_cfg.partition_prefix = format!("osaka-{idx}");
             evm_cfg.beneficiary = BENEFICIARY;
             evm_cfg.genesis_alloc = alloc.clone();
-            let sunset = evm_cfg.genesis_timestamp + MAX_HYBRID_WINDOW_SECS;
 
             let (sink, rx) = ChannelSink::new();
             let page_cache = CacheRef::new(NZU16!(4096), NZUsize!(128));
@@ -211,7 +211,7 @@ fn run_osaka_scenario(
                 probe,
                 peer_provider: oracle.manager(),
                 blocker: oracle.control(pk),
-                _marker: PhantomData,
+                on_epoch: None,
             };
 
             let (node, handle) = EvmNode::builder(
@@ -221,7 +221,6 @@ fn run_osaka_scenario(
                 Sequential,
             )
             .with_fee_policy(fee_policy)
-            .with_eoa_policy(EoaPolicy::hybrid_until(sunset))
             .with_sink(sink)
             .start(
                 context.child(LABELS[idx]),
@@ -566,7 +565,7 @@ fn admin_validator_policy_rotation_via_standard_eip1559_tx() {
             .map(|s| Ed25519Preset::new(ed25519::PrivateKey::from_seed(s)))
             .collect();
         let participants_vec: Vec<ed25519::PublicKey> =
-            presets.iter().map(SchemeBuilder::public_key).collect();
+            presets.iter().map(SchemeBuilder::name).collect();
         let participants = Set::try_from(participants_vec.clone()).expect("unique");
         let n = u32::try_from(participants_vec.len()).expect("small");
 
@@ -619,11 +618,10 @@ fn admin_validator_policy_rotation_via_standard_eip1559_tx() {
         let mut _handles = Vec::new();
 
         for (idx, preset) in presets.into_iter().enumerate() {
-            let pk = preset.public_key();
+            let pk = preset.name();
             let ctrl = oracle.control(pk.clone());
             let mut evm_cfg = EvmConfig::new(participants.clone());
             evm_cfg.partition_prefix = format!("adm-{idx}");
-            let sunset = evm_cfg.genesis_timestamp + MAX_HYBRID_WINDOW_SECS;
             evm_cfg.genesis_alloc = BTreeMap::from([(
                 admin_addr,
                 GenesisAccount {
@@ -644,7 +642,7 @@ fn admin_validator_policy_rotation_via_standard_eip1559_tx() {
                 probe: ctrl.register(channels::PROBE, quota).await.unwrap(),
                 peer_provider: oracle.manager(),
                 blocker: oracle.control(pk),
-                _marker: PhantomData,
+                on_epoch: None,
             };
             let (node, handle) = EvmNode::builder(
                 evm_cfg,
@@ -652,7 +650,6 @@ fn admin_validator_policy_rotation_via_standard_eip1559_tx() {
                 AdminValidatorPolicy::new(admin_addr),
                 Sequential,
             )
-            .with_eoa_policy(EoaPolicy::hybrid_until(sunset))
             .with_sink(sink)
             .start(
                 context.child(LABELS[idx]),
@@ -721,7 +718,6 @@ fn mempool_rejects_eip2_high_s_malleable_signature() {
     env.encode_2718(&mut raw);
 
     let mempool = Mempool::new(MempoolConfig {
-        eoa_policy: EoaPolicy::hybrid_until(1_700_000_000 + MAX_HYBRID_WINDOW_SECS),
         ..MempoolConfig::default()
     });
     let err = mempool.submit_raw_tx(Bytes::from(raw)).unwrap_err();
@@ -743,6 +739,7 @@ fn evm_block_codec_roundtrip_and_digest_sensitivity() {
             parent: (View::new(6), root),
         },
         parent: root,
+        voting_commitment: None,
         header: alloy_consensus::Header {
             number: 7,
             gas_limit: 30_000_000,
@@ -760,13 +757,28 @@ fn evm_block_codec_roundtrip_and_digest_sensitivity() {
     };
 
     let encoded = block.encode();
-    let decoded =
-        EvmBlock::<ed25519::PublicKey, blake3::Digest>::read(&mut Copying(encoded.as_ref()))
-            .expect("decode EvmBlock");
+    let decoded = EvmBlock::<ed25519::PublicKey, commonware_evm::types::block::Whole>::read(
+        &mut Copying(encoded.as_ref()),
+    )
+    .expect("decode EvmBlock");
     assert_eq!(decoded, block);
     assert_eq!(decoded.digest(), block.digest());
 
-    // Tampering with sender MUST change block digest!
+    // The handoff is signed by Simplex alongside the Ethereum header.
+    let orig_digest = block.digest();
+    let header = block.eth_hash();
+    block.voting_commitment = Some(EpochCommitment {
+        participants: NZU32!(4),
+        root,
+    });
+    assert_ne!(block.digest(), orig_digest);
+    assert_eq!(block.eth_hash(), header);
+    assert!(
+        block.accounts_target.encode().len()
+            <= sync::Target::<mmr::Family, blake3::Digest>::MAX_ENCODE_SIZE
+    );
+
+    // The sender list is independently bound to this commitment.
     let orig_digest = block.digest();
     block.senders[0] = BENEFICIARY;
     assert_ne!(block.digest(), orig_digest);

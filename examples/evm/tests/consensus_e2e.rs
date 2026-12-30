@@ -5,12 +5,14 @@
 //! non-blocking outbox with real post-quantum (`FnDsa512Preset` and `MlDsa65Preset`) consensus.
 
 use alloy_primitives::{Address, B256, U256, address};
-use commonware_cryptography::Signer as _;
+use commonware_consensus::types::Epoch;
+use commonware_cryptography::{Secret, Signer as _, ed25519};
 use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey as FnDsaPrivateKey};
 use commonware_cryptography_ml_dsa::{MlDsa65, PrivateKey as MlDsaPrivateKey};
 use commonware_evm::{
     ChannelSink, EvmConfig, EvmNode, FnDsa512Preset, GenesisAccount, MlDsa65Preset,
-    OrchestratorConfig, OutboxEvent, SchemeBuilder, ValidatorNetwork, channels,
+    OrchestratorConfig, OutboxEvent, SchemeBuilder, ValidatorNetwork, WotsCPreset, channels,
+    consensus::wots,
     max_p2p_message_size,
     rules::{FeePolicy, StaticCommitteePolicy},
 };
@@ -23,13 +25,25 @@ use commonware_runtime::{
     Clock as _, Quota, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
 use commonware_utils::{NZU16, NZU32, NZUsize, ordered::Set, probability::Probability};
-use std::{collections::BTreeMap, marker::PhantomData, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 const ALICE: Address = address!("1111111111111111111111111111111111111111");
 
 /// Runs a 4-validator deterministic cluster using `presets` until every validator finalizes at
 /// least `target_height` blocks, returning the finalized block hashes per validator.
-fn run_cluster_e2e<SB>(presets: Vec<SB>, target_height: u64, seed: u64) -> Vec<Vec<(u64, B256)>>
+fn run_cluster_e2e<SB>(
+    presets: Vec<SB>,
+    target_height: u64,
+    epoch_length: u64,
+    seed: u64,
+) -> Vec<Vec<(u64, B256)>>
 where
     SB: SchemeBuilder,
     SB::Scheme: commonware_cryptography::certificate::UnboundedCodec,
@@ -44,8 +58,8 @@ where
     let executor = deterministic::Runner::new(cfg);
 
     executor.start(|context| async move {
-        let participants_vec: Vec<SB::PublicKey> =
-            presets.iter().map(SchemeBuilder::public_key).collect();
+        let schedule = presets[0].voting_commitments(epoch_length).unwrap();
+        let participants_vec: Vec<SB::Name> = presets.iter().map(SchemeBuilder::name).collect();
         let participants = Set::try_from(participants_vec.clone()).expect("unique participants");
         let n = u32::try_from(participants_vec.len()).expect("small n");
 
@@ -95,7 +109,7 @@ where
         ];
 
         for (idx, preset) in presets.into_iter().enumerate() {
-            let pk = preset.public_key();
+            let pk = preset.name();
             let ctrl = oracle.control(pk.clone());
             let votes = ctrl.register(channels::VOTES, quota).await.unwrap();
             let certificates = ctrl.register(channels::CERTIFICATES, quota).await.unwrap();
@@ -106,6 +120,7 @@ where
             let probe = ctrl.register(channels::PROBE, quota).await.unwrap();
 
             let mut evm_cfg = EvmConfig::new(participants.clone());
+            evm_cfg.blocks_per_epoch = epoch_length;
             evm_cfg.partition_prefix = format!("val-{idx}");
             evm_cfg.genesis_alloc = BTreeMap::from([(
                 ALICE,
@@ -119,6 +134,9 @@ where
 
             let (sink, rx) = ChannelSink::new();
             let page_cache = CacheRef::new(NZU16!(4096), NZUsize!(128));
+            let tracked = Arc::new(AtomicU64::new(0));
+            let observer = tracked.clone();
+            let names = participants.clone();
             let val_net = ValidatorNetwork {
                 votes,
                 certificates,
@@ -129,7 +147,10 @@ where
                 probe,
                 peer_provider: oracle.manager(),
                 blocker: oracle.control(pk),
-                _marker: PhantomData,
+                on_epoch: Some(Box::new(move |epoch, members| {
+                    assert_eq!(&names, members);
+                    assert_eq!(observer.fetch_add(1, Ordering::SeqCst), epoch.get());
+                })),
             };
 
             let (node_handle, consensus_handle) = EvmNode::builder(
@@ -149,7 +170,7 @@ where
             .await
             .expect("validator start");
 
-            outbox_rxs.push((node_handle, rx));
+            outbox_rxs.push((node_handle, rx, tracked));
             _handles.push(consensus_handle);
         }
 
@@ -158,9 +179,17 @@ where
         let mut results = vec![Vec::new(); outbox_rxs.len()];
         for _tick in 0..400 {
             context.sleep(Duration::from_millis(100)).await;
-            for (idx, (_handle, rx)) in outbox_rxs.iter_mut().enumerate() {
+            for (idx, (_handle, rx, tracked)) in outbox_rxs.iter_mut().enumerate() {
                 while let Ok(ev) = rx.try_recv() {
                     if let OutboxEvent::Block(b) = ev {
+                        assert!(tracked.load(Ordering::SeqCst) > b.epoch);
+                        let next = (b.number() + 1) / epoch_length;
+                        let expected = if (b.number() + 1).is_multiple_of(epoch_length) {
+                            schedule.get(next as usize).copied()
+                        } else {
+                            None
+                        };
+                        assert_eq!(b.voting_commitment, expected);
                         results[idx].push((b.number(), b.hash));
                     }
                 }
@@ -182,7 +211,7 @@ fn four_validator_fndsa512_pq_consensus_reaches_finality() {
     let presets: Vec<FnDsa512Preset> = (1u64..=4)
         .map(|s| FnDsa512Preset::new(FnDsaPrivateKey::<FnDsa512>::from_seed(s)))
         .collect();
-    let per_validator = run_cluster_e2e(presets, 3, 42);
+    let per_validator = run_cluster_e2e(presets, 3, 256, 42);
 
     assert_eq!(per_validator.len(), 4);
     for (idx, blocks) in per_validator.iter().enumerate() {
@@ -212,7 +241,7 @@ fn four_validator_mldsa65_fips204_pq_consensus_reaches_finality() {
     let presets: Vec<MlDsa65Preset> = (11u64..=14)
         .map(|s| MlDsa65Preset::new(MlDsaPrivateKey::<MlDsa65>::from_seed(s)))
         .collect();
-    let per_validator = run_cluster_e2e(presets, 3, 99);
+    let per_validator = run_cluster_e2e(presets, 3, 256, 99);
 
     assert_eq!(per_validator.len(), 4);
     let expected = &per_validator[0][..3];
@@ -223,5 +252,45 @@ fn four_validator_mldsa65_fips204_pq_consensus_reaches_finality() {
             expected,
             "ML-DSA-65 validator {idx} diverged from validator 0"
         );
+    }
+}
+
+#[test]
+fn coded_wots_votes_renew_behind_stable_names() {
+    // The names carry no vote keys. The second epoch uses a fresh tree per name.
+    let names: Vec<_> = (0..4)
+        .map(|i| ed25519::PrivateKey::from_seed(i).public_key())
+        .collect();
+    let seeds: Vec<_> = (1..=4).map(|i| Secret::new([i; 32])).collect();
+    let schedule: Vec<_> = (0..2)
+        .map(|epoch| {
+            let records: Vec<_> = names
+                .iter()
+                .zip(&seeds)
+                .map(|(name, seed)| {
+                    (
+                        name.clone(),
+                        wots::roots(seed, name, Epoch::new(epoch), &Sequential),
+                    )
+                })
+                .collect();
+            wots::Committee::try_from(records).unwrap()
+        })
+        .collect();
+    let reused = vec![schedule[0].clone(), schedule[0].clone()];
+    assert!(WotsCPreset::new(names[0].clone(), Some(&seeds[0]), reused).is_err());
+    assert!(WotsCPreset::new(names[0].clone(), Some(&seeds[1]), schedule.clone()).is_err());
+
+    // Height three closes epoch zero. A stale tree cannot certify the next two blocks.
+    let presets = names
+        .into_iter()
+        .zip(&seeds)
+        .map(|(name, seed)| WotsCPreset::new(name, Some(seed), schedule.clone()).unwrap())
+        .collect();
+    let chains = run_cluster_e2e(presets, 5, 4, 501);
+    assert_eq!(chains.len(), 4);
+    for chain in &chains {
+        assert_eq!(&chain[..5], &chains[0][..5]);
+        assert_eq!(chain[4].0, 5);
     }
 }

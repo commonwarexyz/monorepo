@@ -1,26 +1,16 @@
 //! Cryptographic primitives, domain separators, content-addressed `0xefaa01` key blobs, and
 //! canonical multi-algorithm signature verification for Native AA & Post-Quantum EOAs.
 //!
-//! Supported algorithms:
-//! - Classical: `Secp256k1` (`0x01`), `Ed25519` (`0x02`), `Secp256r1` (`0x03`),
-//!   `WebAuthnP256` (`0x04`).
-//! - Post-Quantum: `FnDsa512Draft` (`0x10`, Falcon-512), `FnDsa1024Draft` (`0x11`, Falcon-1024),
-//!   `MlDsa44` (`0x20`, FIPS 204), `MlDsa65` (`0x21`, FIPS 204), `MlDsa87` (`0x22`, FIPS 204).
-//!
-//! All signing contexts use strictly disjoint domain separators and exact-consumption canonical
-//! encodings (no trailing bytes, strict secp256k1 `v in {0, 1}` + EIP-2 low-s, strict P-256 low-s,
-//! RFC 4648 base64url WebAuthn challenge + UP flag check):
-//! - [`DOMAIN_AA_TX`]: `0x7a` transaction authorization.
-//! - [`DOMAIN_AA_POP`]: Proof-of-possession during key registration / rotation.
-//! - [`DOMAIN_AA_SIG`]: Off-chain / EIP-1271 `isValidSignature`.
-//! - [`AA_CRYPTO_NAMESPACE`]: Commonware cryptography namespace passed to Ed25519 / FN-DSA / ML-DSA.
+//! Stateless signatures use separate digests for transactions, registration and
+//! contract verification. WOTS+C also consumes a live key in [`super::wots`].
 
 use crate::tx::SECP256K1_HALF_N;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
-use commonware_codec::{Copying, DecodeExt as _};
+use commonware_codec::{Copying, DecodeExt as _, FixedSize as _};
 use commonware_cryptography::{Verifier as _, ed25519};
 use commonware_cryptography_fn_dsa::{self as cw_fndsa, FnDsa512, FnDsa1024};
 use commonware_cryptography_ml_dsa::{self as cw_mldsa, MlDsa44, MlDsa65, MlDsa87};
+use commonware_cryptography_slh_dsa::{self as slh, SlhDsaShake128s};
 use p256::ecdsa::{
     Signature as P256Signature, VerifyingKey as P256VerifyingKey,
     signature::hazmat::PrehashVerifier as _,
@@ -57,8 +47,8 @@ pub const KEY_BLOB_LOAD_GAS: u64 = 2_600;
 /// Maximum permitted public key length (4 KiB; ML-DSA-87 is 2,592 bytes).
 pub const MAX_PUBKEY_LEN: usize = 4_096;
 
-/// Maximum permitted signature / witness length per signer (ML-DSA-87 is 4,627 bytes).
-pub const MAX_SIGNATURE_LEN: usize = 4_627;
+/// Largest supported witness.
+pub const MAX_SIGNATURE_LEN: usize = slh::Signature::<SlhDsaShake128s>::SIZE;
 
 /// Maximum permitted WebAuthn `authenticatorData` byte length.
 pub const MAX_WEBAUTHN_AUTH_DATA_LEN: usize = 512;
@@ -89,6 +79,10 @@ pub enum KeyType {
     MlDsa65 = 0x21,
     /// Post-Quantum **ML-DSA-87** (NIST FIPS 204; 2592-byte pubkey, 4627-byte sig).
     MlDsa87 = 0x22,
+    /// Stateful WOTS+C with BLAKE3, W512 and one maintenance key.
+    WotsC = 0x30,
+    /// FIPS 205 SLH-DSA-SHAKE-128s.
+    SlhDsaShake128s = 0x40,
 }
 
 impl KeyType {
@@ -104,11 +98,13 @@ impl KeyType {
             0x20 => Some(Self::MlDsa44),
             0x21 => Some(Self::MlDsa65),
             0x22 => Some(Self::MlDsa87),
+            0x30 => Some(Self::WotsC),
+            0x40 => Some(Self::SlhDsaShake128s),
             _ => None,
         }
     }
 
-    /// Returns `true` iff this algorithm provides NIST-level post-quantum security.
+    /// Whether a frozen account accepts this key for transaction authorization.
     pub const fn is_post_quantum(self) -> bool {
         matches!(
             self,
@@ -117,6 +113,8 @@ impl KeyType {
                 | Self::MlDsa44
                 | Self::MlDsa65
                 | Self::MlDsa87
+                | Self::WotsC
+                | Self::SlhDsaShake128s
         )
     }
 
@@ -132,6 +130,8 @@ impl KeyType {
             Self::MlDsa44 => 14_000,
             Self::MlDsa65 => 18_000,
             Self::MlDsa87 => 24_000,
+            Self::WotsC => 25_000,
+            Self::SlhDsaShake128s => 128_000,
         }
     }
 
@@ -148,16 +148,10 @@ impl KeyType {
             Self::MlDsa44 => 2_420,
             Self::MlDsa65 => 3_309,
             Self::MlDsa87 => 4_627,
+            Self::WotsC => super::wots::WITNESS_LEN,
+            Self::SlhDsaShake128s => slh::Signature::<SlhDsaShake128s>::SIZE,
         }
     }
-}
-
-/// Optional updated key state returned by stateful signature verifiers (reserved for future
-/// hash-based schemes such as `WotsC = 0x30`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UpdatedKeyState {
-    /// Replacement `key_id` to write into the slot after successful verification.
-    pub next_key_id: B256,
 }
 
 /// Errors returned by AA cryptographic operations.
@@ -254,6 +248,10 @@ pub fn validate_pubkey_format(key_type: KeyType, pubkey: &[u8]) -> Result<(), Cr
                 .map_err(|_| CryptoError::InvalidPublicKey("invalid ML-DSA-65 pubkey"))?;
             Ok(())
         }
+        KeyType::WotsC => super::wots::Opening::parse(pubkey).map(|_| ()),
+        KeyType::SlhDsaShake128s => slh::PublicKey::<SlhDsaShake128s>::decode(Copying(pubkey))
+            .map(|_| ())
+            .map_err(|_| CryptoError::InvalidPublicKey("invalid SLH-DSA-SHAKE-128s public key")),
         KeyType::MlDsa87 => {
             cw_mldsa::PublicKey::<MlDsa87>::decode(Copying(pubkey))
                 .map_err(|_| CryptoError::InvalidPublicKey("invalid ML-DSA-87 pubkey"))?;
@@ -315,18 +313,14 @@ pub fn encode_base64url_nopad(bytes: &[u8]) -> String {
     out
 }
 
-/// Verifies `signature` by `pubkey` (of type `key_type`) over `digest` using exact-consumption
-/// canonical encodings.
-///
-/// Commonware algorithms (`Ed25519`, `FnDsa*`, `MlDsa*`) verify under [`AA_CRYPTO_NAMESPACE`].
-/// Returns `Ok(None)` for stateless algorithms, or `Ok(Some(UpdatedKeyState))` for future
-/// stateful PQ schemes.
+/// Verifies a stateless signature. A read-only contract call cannot consume
+/// a one-time key, so it cannot use a WOTS+C payment as a reusable authorization.
 pub fn verify_signature(
     key_type: KeyType,
     pubkey: &[u8],
     digest: B256,
     signature: &[u8],
-) -> Result<Option<UpdatedKeyState>, CryptoError> {
+) -> Result<(), CryptoError> {
     if signature.len() > key_type.max_signature_len() {
         return Err(CryptoError::InvalidSignature(
             "signature exceeds canonical maximum length",
@@ -367,7 +361,7 @@ pub fn verify_signature(
                 .map_err(|_| CryptoError::VerificationFailed)?;
             let recovered = Address::from_word(word.into());
             if recovered == Address::from_slice(pubkey) {
-                Ok(None)
+                Ok(())
             } else {
                 Err(CryptoError::VerificationFailed)
             }
@@ -378,7 +372,7 @@ pub fn verify_signature(
             let sig = ed25519::Signature::decode(Copying(signature))
                 .map_err(|_| CryptoError::InvalidSignature("invalid ed25519 signature"))?;
             if pk.verify(AA_CRYPTO_NAMESPACE, digest.as_slice(), &sig) {
-                Ok(None)
+                Ok(())
             } else {
                 Err(CryptoError::VerificationFailed)
             }
@@ -391,7 +385,7 @@ pub fn verify_signature(
             let sig = cw_fndsa::Signature::<FnDsa512>::decode(Copying(signature))
                 .map_err(|_| CryptoError::InvalidSignature("invalid FN-DSA-512 signature"))?;
             if pk.verify(AA_CRYPTO_NAMESPACE, digest.as_slice(), &sig) {
-                Ok(None)
+                Ok(())
             } else {
                 Err(CryptoError::VerificationFailed)
             }
@@ -402,7 +396,7 @@ pub fn verify_signature(
             let sig = cw_fndsa::Signature::<FnDsa1024>::decode(Copying(signature))
                 .map_err(|_| CryptoError::InvalidSignature("invalid FN-DSA-1024 signature"))?;
             if pk.verify(AA_CRYPTO_NAMESPACE, digest.as_slice(), &sig) {
-                Ok(None)
+                Ok(())
             } else {
                 Err(CryptoError::VerificationFailed)
             }
@@ -413,7 +407,7 @@ pub fn verify_signature(
             let sig = cw_mldsa::Signature::<MlDsa44>::decode(Copying(signature))
                 .map_err(|_| CryptoError::InvalidSignature("invalid ML-DSA-44 signature"))?;
             if pk.verify(AA_CRYPTO_NAMESPACE, digest.as_slice(), &sig) {
-                Ok(None)
+                Ok(())
             } else {
                 Err(CryptoError::VerificationFailed)
             }
@@ -424,10 +418,25 @@ pub fn verify_signature(
             let sig = cw_mldsa::Signature::<MlDsa65>::decode(Copying(signature))
                 .map_err(|_| CryptoError::InvalidSignature("invalid ML-DSA-65 signature"))?;
             if pk.verify(AA_CRYPTO_NAMESPACE, digest.as_slice(), &sig) {
-                Ok(None)
+                Ok(())
             } else {
                 Err(CryptoError::VerificationFailed)
             }
+        }
+        KeyType::WotsC => Err(CryptoError::InvalidSignature(
+            "WOTS+C requires a state transition",
+        )),
+        KeyType::SlhDsaShake128s => {
+            let pk = slh::PublicKey::<SlhDsaShake128s>::decode(Copying(pubkey)).map_err(|_| {
+                CryptoError::InvalidPublicKey("invalid SLH-DSA-SHAKE-128s public key")
+            })?;
+            let sig =
+                slh::Signature::<SlhDsaShake128s>::decode(Copying(signature)).map_err(|_| {
+                    CryptoError::InvalidSignature("invalid SLH-DSA-SHAKE-128s signature")
+                })?;
+            pk.verify(AA_CRYPTO_NAMESPACE, digest.as_slice(), &sig)
+                .then_some(())
+                .ok_or(CryptoError::VerificationFailed)
         }
         KeyType::MlDsa87 => {
             let pk = cw_mldsa::PublicKey::<MlDsa87>::decode(Copying(pubkey))
@@ -435,7 +444,7 @@ pub fn verify_signature(
             let sig = cw_mldsa::Signature::<MlDsa87>::decode(Copying(signature))
                 .map_err(|_| CryptoError::InvalidSignature("invalid ML-DSA-87 signature"))?;
             if pk.verify(AA_CRYPTO_NAMESPACE, digest.as_slice(), &sig) {
-                Ok(None)
+                Ok(())
             } else {
                 Err(CryptoError::VerificationFailed)
             }
@@ -453,11 +462,7 @@ pub fn verify_signature(
 /// 2. `clientDataJSON` is valid UTF-8 JSON object containing exact `"type":"webauthn.get"` and
 ///    `"challenge":"<base64url_nopad(digest)>"` string fields.
 /// 3. Canonical low-s P-256 signature over `sha256(authenticatorData || sha256(clientDataJSON))`.
-fn verify_webauthn_p256(
-    pubkey: &[u8],
-    digest: B256,
-    signature: &[u8],
-) -> Result<Option<UpdatedKeyState>, CryptoError> {
+fn verify_webauthn_p256(pubkey: &[u8], digest: B256, signature: &[u8]) -> Result<(), CryptoError> {
     if signature.len() < 2 + 37 + 2 + 2 + 64 {
         return Err(CryptoError::InvalidSignature("truncated WebAuthn payload"));
     }
@@ -597,11 +602,7 @@ fn parse_json_str(s: &str, start: usize) -> Option<(&str, usize)> {
     None
 }
 
-fn verify_p256(
-    pubkey: &[u8],
-    prehash: &[u8],
-    signature: &[u8],
-) -> Result<Option<UpdatedKeyState>, CryptoError> {
+fn verify_p256(pubkey: &[u8], prehash: &[u8], signature: &[u8]) -> Result<(), CryptoError> {
     if pubkey.len() != 33 {
         return Err(CryptoError::InvalidPublicKey(
             "P-256 pubkey must be canonical 33-byte compressed SEC1",
@@ -622,7 +623,7 @@ fn verify_p256(
     }
     vk.verify_prehash(prehash, &sig)
         .map_err(|_| CryptoError::VerificationFailed)?;
-    Ok(None)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -631,6 +632,34 @@ mod tests {
     use commonware_codec::Encode as _;
     use commonware_cryptography::Signer as _;
     use p256::ecdsa::{SigningKey as P256SigningKey, signature::hazmat::PrehashSigner as _};
+
+    #[test]
+    fn slh_dsa_shake_128s_matches_viem() {
+        let seed: [u8; 48] = std::array::from_fn(|i| i as u8);
+        let key = slh::PrivateKey::<SlhDsaShake128s>::decode(Copying(seed.as_slice())).unwrap();
+        let digest = B256::repeat_byte(42);
+        let public = key.public_key().encode();
+        let signature = key.sign(AA_CRYPTO_NAMESPACE, digest.as_slice()).encode();
+
+        assert_eq!(
+            B256::from_slice(&public),
+            alloy_primitives::b256!(
+                "202122232425262728292a2b2c2d2e2f89fd81fdbb5b94129b14761bdc6bf682"
+            )
+        );
+        assert_eq!(
+            keccak256(&signature),
+            alloy_primitives::b256!(
+                "ac640bddfbb35ecd9a9f296a633f4c03a98b25855d1ee3a447c94907973b530f"
+            )
+        );
+        let kind = KeyType::SlhDsaShake128s;
+        verify_signature(kind, &public, digest, &signature).unwrap();
+        assert!(verify_signature(kind, &public, B256::ZERO, &signature).is_err());
+        assert!(
+            verify_signature(kind, &public, digest, &signature[..signature.len() - 1]).is_err()
+        );
+    }
 
     #[test]
     fn fndsa512_and_mldsa65_and_ed25519_verify_roundtrip() {

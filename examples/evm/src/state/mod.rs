@@ -1,21 +1,24 @@
 //! 3-QMDB authenticated state (`AccountsQmdb`, `StorageQmdb`, `CodeQmdb`), `evm2` database views,
 //! and deduplicated `StateDiff` accumulation.
 
+mod staged;
+
 use crate::types::{
     AccountKey, AccountRecord, CodeBytes, CodeHashKey, MAX_CODE_SIZE, StateDiff, StorageSlotValue,
-    state::{account_key, code_hash_key, storage_db_key, storage_slot_value, storage_value_u256},
+    state::{storage_db_key, storage_value_u256},
 };
 use ahash::{AHashMap, AHashSet};
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256};
 use commonware_codec::RangeCfg;
 use commonware_cryptography::blake3;
+use commonware_cryptography_blake3::Blake3;
 use commonware_evm_rules::{
-    BASE_SYSTEM_ACCOUNTS, EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE, EoaPolicy,
-    PolicyError, StateSnapshot,
+    BASE_SYSTEM_ACCOUNTS, EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE, PolicyError,
+    StateSnapshot,
 };
 use commonware_glue::stateful::{
     ExecutionError,
-    db::{DatabaseSet, Reader, Single, Unmerkleized as GlueUnmerkleized, qmdb::BatchError},
+    db::{DatabaseSet, Reader, Single, qmdb::BatchError},
 };
 use commonware_parallel::Strategy;
 use commonware_runtime::{Spawner, buffer::paged::CacheRef};
@@ -26,11 +29,7 @@ use commonware_storage::{
         contiguous::{fixed::Config as FixedLogConfig, variable::Config as VariableLogConfig},
     },
     merkle::mmr,
-    qmdb::{
-        Error as QmdbError,
-        current::{batch::Slot, unordered::fixed::partitioned::p256},
-        immutable::variable,
-    },
+    qmdb::{Error as QmdbError, current::unordered::fixed::partitioned::p256, immutable::variable},
     translator::TwoCap,
 };
 use commonware_utils::{NZU64, NZUsize};
@@ -39,6 +38,7 @@ use evm2::{
     bytecode::Bytecode,
     evm::{AccountInfo, DatabaseRef},
 };
+pub(crate) use staged::StagedState;
 use std::{
     collections::{BTreeMap, BTreeSet},
     convert::Infallible,
@@ -49,19 +49,18 @@ use std::{
 
 /// Partitioned `current::unordered::fixed` QMDB storing 72-byte [`AccountRecord`]s.
 pub type AccountsQmdb<E, S> =
-    p256::Db<mmr::Family, E, AccountKey, AccountRecord, blake3::Blake3, TwoCap, 32, S>;
+    p256::Db<mmr::Family, E, AccountKey, AccountRecord, Blake3, TwoCap, 32, S>;
 
 /// Partitioned `current::unordered::fixed` QMDB storing 32-byte [`StorageSlotValue`]s keyed by
 /// `Blake3(address || slot_be)`.
 pub type StorageQmdb<E, S> =
-    p256::Db<mmr::Family, E, blake3::Digest, StorageSlotValue, blake3::Blake3, TwoCap, 32, S>;
+    p256::Db<mmr::Family, E, blake3::Digest, StorageSlotValue, Blake3, TwoCap, 32, S>;
 
 /// Append-only `immutable::variable` QMDB storing contract bytecodes and `0xefaa01` PQ key blobs.
 ///
 /// The inactivity floor is never advanced (`Location::new(0)`), so all deployed bytecodes and
 /// registered public keys remain permanently readable and verifiable.
-pub type CodeQmdb<E, S> =
-    variable::Db<mmr::Family, E, CodeHashKey, CodeBytes, blake3::Blake3, TwoCap, S>;
+pub type CodeQmdb<E, S> = variable::Db<mmr::Family, E, CodeHashKey, CodeBytes, Blake3, TwoCap, S>;
 
 /// 3-QMDB [`DatabaseSet`] managed by `glue::stateful::Stateful`.
 pub type EvmDatabases<E, S> = (
@@ -238,18 +237,14 @@ pub struct GenesisAccount {
     pub storage: BTreeMap<U256, U256>,
 }
 
-/// Computes a canonical 32-byte commitment over `(chain_id, eoa_policy, genesis_alloc)` so
-/// genesis block hashes commit uniquely to the initialized allocation and EOA policy while
-/// remaining independent of any single validator's local proposal fee recipient.
+/// Commits to the chain ID and initial allocation, independent of the local fee recipient.
 pub fn compute_genesis_alloc_commitment(
     chain_id: u64,
-    eoa_policy: EoaPolicy,
     alloc: &BTreeMap<Address, GenesisAccount>,
 ) -> B256 {
     let mut buf = Vec::new();
-    buf.extend_from_slice(b"_COMMONWARE_EVM_GENESIS_ALLOC_V1");
+    buf.extend_from_slice(b"_COMMONWARE_EVM_GENESIS_ALLOC_V2");
     buf.extend_from_slice(&chain_id.to_be_bytes());
-    buf.extend_from_slice(&eoa_policy.encode_commitment_bytes());
     for (&addr, g) in alloc {
         buf.extend_from_slice(addr.as_slice());
         buf.extend_from_slice(&g.nonce.to_be_bytes());
@@ -350,8 +345,7 @@ pub fn build_genesis_alloc(
 /// In-memory pre-warmed state snapshot implementing `evm2::evm::DatabaseRef`.
 ///
 /// When `complete` is `false`, any lookup missing from the cache is recorded in `misses` so the
-/// async execution loop can batch-fetch all missed keys via QMDB `get_many` without ever blocking
-/// a runtime thread.
+/// executor can expand the staged read set before retrying the transaction.
 #[derive(Clone, Debug, Default)]
 pub struct PreloadedDb {
     /// Loaded accounts (`None` = confirmed absent).
@@ -698,182 +692,6 @@ pub fn state_diff_from_accumulator(
     }
 
     StateDiff::from_maps(accounts, storage, code, cleared_storage)
-}
-
-/// Commits a deduplicated [`StateDiff`] into the 3-QMDB batch tuple and merkleizes all three DBs.
-///
-/// Uses `CurrentStaged::merkleize(slots, unstaged)` so pre-staged and dynamically discovered
-/// mutations commit cleanly in a single pass per database, propagating `StaleRead`/`StaleBatch`
-/// as [`ExecutionError::Stale`].
-pub async fn commit_diff_to_qmdb<E, S>(
-    diff: &StateDiff,
-    batches: EvmUnmerkleized<E, S>,
-) -> Result<EvmMerkleized<E, S>, ExecutionError>
-where
-    E: StorageContext + Spawner,
-    S: Strategy,
-{
-    let (acc_batch, stor_batch, mut code_batch) = batches;
-
-    // 1. Accounts: stage modified keys and emit Put/Delete slots.
-    let acc_keys: Vec<AccountKey> = diff
-        .accounts
-        .iter()
-        .map(|a| account_key(a.address))
-        .collect();
-    let (acc_staged, _) = acc_batch.stage(&acc_keys).await.map_err(map_batch_err)?;
-    let acc_slots: Vec<Slot<AccountRecord>> = diff
-        .accounts
-        .iter()
-        .map(|a| {
-            if a.exists {
-                let rec = AccountRecord {
-                    nonce: a.nonce,
-                    balance: a.balance,
-                    code_hash: a.code_hash,
-                };
-                if rec.is_empty() {
-                    Slot::Delete
-                } else {
-                    Slot::Put(rec)
-                }
-            } else {
-                Slot::Delete
-            }
-        })
-        .collect();
-
-    // 2. Storage: stage modified keys and emit Put/Delete slots.
-    //    Under Osaka (EIP-6780 + EIP-161), `SELFDESTRUCT` can only destroy contracts created in
-    //    the same transaction and empty accounts never hold committed slots, so `diff.cleared_storage`
-    //    cannot refer to pre-existing committed `StorageQmdb` entries (while remaining populated
-    //    in `StateDiff` for in-memory `PreloadedDb::apply_diff` snapshots and downstream indexers).
-    let stor_keys: Vec<blake3::Digest> = diff
-        .storage
-        .iter()
-        .map(|s| storage_db_key(s.address, s.slot))
-        .collect();
-    let (stor_staged, _) = stor_batch.stage(&stor_keys).await.map_err(map_batch_err)?;
-    let stor_slots: Vec<Slot<StorageSlotValue>> = diff
-        .storage
-        .iter()
-        .map(|s| {
-            if s.value.is_zero() {
-                Slot::Delete
-            } else {
-                Slot::Put(storage_slot_value(s.value))
-            }
-        })
-        .collect();
-
-    // 3. CodeQmdb: deduplicate against existing entries before appending (floor stays at 0).
-    if !diff.code.is_empty() {
-        let code_keys: Vec<CodeHashKey> = diff.code.iter().map(|c| code_hash_key(c.hash)).collect();
-        let existing = code_batch
-            .get_many(&code_keys)
-            .await
-            .map_err(map_batch_err)?;
-        for (entry, maybe_existing) in diff.code.iter().zip(existing) {
-            if maybe_existing.is_none() {
-                let code_bytes = CodeBytes::new(entry.code.clone())
-                    .map_err(|e| ExecutionError::Invalid(e.to_string()))?;
-                code_batch = code_batch.set(code_hash_key(entry.hash), code_bytes);
-            }
-        }
-    }
-
-    let acc_m = acc_staged
-        .merkleize(acc_slots, Vec::new())
-        .await
-        .map_err(map_batch_err)?;
-    let stor_m = stor_staged
-        .merkleize(stor_slots, Vec::new())
-        .await
-        .map_err(map_batch_err)?;
-    let code_m = GlueUnmerkleized::merkleize(code_batch)
-        .await
-        .map_err(map_batch_err)?;
-
-    Ok((acc_m, stor_m, code_m))
-}
-
-/// Loads `misses` from `batches` directly into `db` in a single batched round per QMDB.
-pub async fn load_misses_into_db<E, S>(
-    batches: &EvmUnmerkleized<E, S>,
-    db: &mut PreloadedDb,
-    misses: &StateMisses,
-) -> Result<(), ExecutionError>
-where
-    E: StorageContext + Spawner,
-    S: Strategy,
-{
-    let (acc_batch, stor_batch, code_batch) = batches;
-    let mut code_hashes: BTreeSet<B256> = misses.codes.clone();
-
-    if !misses.accounts.is_empty() {
-        let addrs: Vec<Address> = misses.accounts.iter().copied().collect();
-        let acc_keys: Vec<AccountKey> = addrs.iter().map(|&a| account_key(a)).collect();
-        let acc_vals = acc_batch.get_many(&acc_keys).await.map_err(map_batch_err)?;
-        for (addr, maybe_rec) in addrs.into_iter().zip(acc_vals) {
-            if let Some(rec) = &maybe_rec
-                && rec.code_hash != KECCAK256_EMPTY
-                && rec.code_hash != B256::ZERO
-                && !db.codes.contains_key(&rec.code_hash)
-            {
-                code_hashes.insert(rec.code_hash);
-            }
-            db.insert_account(addr, maybe_rec);
-        }
-    }
-
-    if !misses.storage.is_empty() {
-        let skeys_pairs: Vec<(Address, U256)> = misses.storage.iter().copied().collect();
-        let skeys: Vec<blake3::Digest> = skeys_pairs
-            .iter()
-            .map(|&(a, s)| storage_db_key(a, s))
-            .collect();
-        let svals = stor_batch.get_many(&skeys).await.map_err(map_batch_err)?;
-        for ((addr, slot), maybe_val) in skeys_pairs.into_iter().zip(svals) {
-            let val = maybe_val.as_ref().map_or(U256::ZERO, storage_value_u256);
-            db.insert_storage(addr, slot, val);
-        }
-    }
-
-    if !code_hashes.is_empty() {
-        let ckeys: Vec<CodeHashKey> = code_hashes.iter().map(|&h| code_hash_key(h)).collect();
-        let cvals = code_batch.get_many(&ckeys).await.map_err(map_batch_err)?;
-        for (hash, maybe_code) in code_hashes.into_iter().zip(cvals) {
-            db.insert_code(hash, maybe_code.map_or_else(Bytes::new, |c| c.0));
-        }
-    }
-
-    Ok(())
-}
-
-/// Loads a set of accounts, storage slots, and their bytecodes from `batches` into a
-/// [`PreloadedDb`].
-pub async fn preload_from_batches<E, S>(
-    batches: &EvmUnmerkleized<E, S>,
-    addresses: &[Address],
-    storage_keys: &[(Address, U256)],
-    extra_code_hashes: &[B256],
-    block_hashes: AHashMap<u64, B256>,
-) -> Result<PreloadedDb, ExecutionError>
-where
-    E: StorageContext + Spawner,
-    S: Strategy,
-{
-    let mut db = PreloadedDb {
-        block_hashes,
-        ..PreloadedDb::default()
-    };
-    let misses = StateMisses {
-        accounts: addresses.iter().copied().collect(),
-        storage: storage_keys.iter().copied().collect(),
-        codes: extra_code_hashes.iter().copied().collect(),
-    };
-    load_misses_into_db(batches, &mut db, &misses).await?;
-    Ok(db)
 }
 
 /// Codec config helper for `CodeQmdb` variable-length operations.

@@ -15,6 +15,7 @@ use crate::{
             selector_allowed, stage_key_blob, write_account_meta, write_active_key_id,
             write_key_escrow, write_key_id, write_key_meta, write_nonce_2d,
         },
+        wots,
     },
     evm::CwHooks,
     tx::TX_AA_NATIVE_TYPE,
@@ -23,7 +24,7 @@ use alloy_eips::{eip2718::Typed2718, eip2930::AccessList};
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, TxKind, U256, keccak256};
 use alloy_rlp::{Decodable as _, Encodable as _, RlpDecodable, RlpEncodable};
 use evm2::{
-    AnyError,
+    AnyError, Evm,
     env::TxEnvExt,
     ethereum::{
         access_list_counts, effective_gas_price, execute_initial_frame, initial_gas_and_reservoir,
@@ -81,6 +82,8 @@ pub enum AaAuthMode {
     ImplicitSecp256k1 = 0x01,
     /// Counterfactual PQ-from-Block-0 atomic account activation + first execution.
     BootstrapPq = 0x02,
+    /// A WOTS+C full-access call on one independent payment lane.
+    WotsC = 0x03,
 }
 
 impl AaAuthMode {
@@ -90,6 +93,7 @@ impl AaAuthMode {
             0x00 => Some(Self::Registered),
             0x01 => Some(Self::ImplicitSecp256k1),
             0x02 => Some(Self::BootstrapPq),
+            0x03 => Some(Self::WotsC),
             _ => None,
         }
     }
@@ -130,6 +134,20 @@ pub struct BootstrapSpec {
     pub keys: Vec<BootstrapKey>,
 }
 
+struct VerifiedKey {
+    kind: KeyType,
+    blob: Bytes,
+    weight: u16,
+    first: Option<wots::Advance>,
+}
+
+struct VerifiedBootstrap {
+    keys: Vec<VerifiedKey>,
+    total: u16,
+    signed: u16,
+    gas: u64,
+}
+
 impl BootstrapSpec {
     /// RLP-encodes this bootstrap spec.
     pub fn to_rlp_bytes(&self) -> Bytes {
@@ -159,16 +177,11 @@ impl BootstrapSpec {
         Address::from_slice(&hash[12..32])
     }
 
-    /// Statelessly validates keys, uniqueness, checked weights, and cryptographic PQ threshold
-    /// signatures for a `BootstrapPq` transaction (usable by both mempool admission and EVM).
-    ///
-    /// Returns `(validated_keys, total_weight, total_pq_weight, signed_pq_weight, verify_gas)`.
-    #[allow(clippy::type_complexity)]
-    pub fn validate_and_verify_witnesses(
+    fn verify(
         &self,
         digest: B256,
         signers: &[AaSignerWitness],
-    ) -> Result<(Vec<(KeyType, Bytes, B256, u16)>, u16, u16, u16, u64), String> {
+    ) -> Result<VerifiedBootstrap, String> {
         if self.keys.is_empty() || self.keys.len() > MAX_BOOTSTRAP_KEYS {
             return Err("invalid BootstrapSpec key count".into());
         }
@@ -176,13 +189,15 @@ impl BootstrapSpec {
             return Err("BootstrapSpec threshold must be >= 1".into());
         }
         let mut total_weight: u16 = 0;
-        let mut total_pq_weight: u16 = 0;
         let mut seen_key_ids = BTreeSet::new();
         let mut validated_keys = Vec::with_capacity(self.keys.len());
 
         for k in &self.keys {
             let kt = KeyType::from_u8(k.key_type)
                 .ok_or_else(|| format!("unsupported bootstrap key_type {}", k.key_type))?;
+            if !kt.is_post_quantum() {
+                return Err("BootstrapPq requires post-quantum keys".into());
+            }
             if k.weight == 0 {
                 return Err("bootstrap key weight must be >= 1".into());
             }
@@ -194,20 +209,15 @@ impl BootstrapSpec {
             total_weight = total_weight
                 .checked_add(k.weight)
                 .ok_or_else(|| "bootstrap total weight overflow".to_string())?;
-            if kt.is_post_quantum() {
-                total_pq_weight = total_pq_weight
-                    .checked_add(k.weight)
-                    .ok_or_else(|| "bootstrap PQ weight overflow".to_string())?;
-            }
-            validated_keys.push((kt, blob, key_id, k.weight));
-        }
-
-        if total_pq_weight < self.threshold {
-            return Err("BootstrapPq requires PQ key weight >= threshold".into());
+            validated_keys.push(VerifiedKey {
+                kind: kt,
+                blob,
+                weight: k.weight,
+                first: None,
+            });
         }
 
         let mut signed_pq_weight: u16 = 0;
-        let mut all_pq = true;
         let mut seen_slots = BTreeSet::new();
         let mut verify_gas: u64 = 0;
 
@@ -219,30 +229,25 @@ impl BootstrapSpec {
                 return Err("invalid bootstrap witness slot".into());
             }
             let idx = usize::from(witness.key_slot) - 1;
-            let (kt, _, _, weight) = validated_keys[idx];
-            let pk_bytes = &self.keys[idx].pubkey;
-            verify_gas = verify_gas.saturating_add(kt.verify_gas());
-            verify_signature(kt, pk_bytes, digest, &witness.signature)
-                .map_err(|e| e.to_string())?;
-            if kt.is_post_quantum() {
-                signed_pq_weight = signed_pq_weight
-                    .checked_add(weight)
-                    .ok_or_else(|| "bootstrap signed weight overflow".to_string())?;
-            } else {
-                all_pq = false;
-            }
+            let key = &mut validated_keys[idx];
+            verify_gas = verify_gas.saturating_add(key.kind.verify_gas());
+            key.first =
+                wots::verify_initial(key.kind, &self.keys[idx].pubkey, digest, &witness.signature)
+                    .map_err(|e| e.to_string())?;
+            signed_pq_weight = signed_pq_weight
+                .checked_add(key.weight)
+                .ok_or_else(|| "bootstrap signed weight overflow".to_string())?;
         }
-        if !all_pq || signed_pq_weight < self.threshold {
+        if signed_pq_weight < self.threshold {
             return Err("BootstrapPq witnesses must be PQ and meet threshold".into());
         }
 
-        Ok((
-            validated_keys,
-            total_weight,
-            total_pq_weight,
-            signed_pq_weight,
-            verify_gas,
-        ))
+        Ok(VerifiedBootstrap {
+            keys: validated_keys,
+            total: total_weight,
+            signed: signed_pq_weight,
+            gas: verify_gas,
+        })
     }
 }
 
@@ -253,10 +258,10 @@ pub struct TxAaNative {
     pub chain_id: u64,
     /// Account address executing this transaction.
     pub sender: Address,
-    /// Authorization mode (`0x00` = Registered, `0x01` = ImplicitSecp256k1, `0x02` = BootstrapPq).
+    /// Authorization mode encoded as an [`AaAuthMode`] byte.
     pub auth_mode: u8,
-    /// 2D nonce key (`0` for `FullAccess` in `AccountsQmdb`; `1..=65535` matching `key_slot` for
-    /// parallel `FunctionCall` session keys in `0x201` storage).
+    /// Zero for the account nonce, a slot for a session or a one-based
+    /// payment lane for [`AaAuthMode::WotsC`].
     pub nonce_key: u16,
     /// Transaction nonce for `(sender, nonce_key)`.
     pub nonce: u64,
@@ -289,6 +294,32 @@ impl Typed2718 for TxAaNative {
 }
 
 impl TxAaNative {
+    /// Pool queues for WOTS+C are disjoint from account and session nonces.
+    /// The upper half identifies the slot and the lower half its payment lane.
+    pub fn pool_lane(&self) -> u32 {
+        let slot = if self.is_wots_payment() {
+            self.signers.first().map_or(0, |w| u32::from(w.key_slot))
+        } else {
+            0
+        };
+        (slot << 16) | u32::from(self.nonce_key)
+    }
+
+    /// Whether the transaction uses an independent WOTS+C nonce.
+    pub const fn is_wots_payment(&self) -> bool {
+        self.auth_mode == AaAuthMode::WotsC as u8
+    }
+
+    /// Verifies an opening on an unactivated account after structural validation.
+    pub fn authenticate_opening(&self) -> Result<(), String> {
+        let spec = BootstrapSpec::from_rlp_bytes(&self.bootstrap_spec)?;
+        if spec.compute_address() != self.sender {
+            return Err("bootstrap address mismatch".into());
+        }
+        spec.verify(self.signing_digest(), &self.signers)
+            .map(|_| ())
+    }
+
     /// Encodes as an EIP-2718 typed transaction (`0x7a || rlp(self)`).
     pub fn encode_2718(&self) -> Bytes {
         let mut out = Vec::new();
@@ -452,6 +483,34 @@ impl TxAaNative {
                     }
                 }
             }
+            AaAuthMode::WotsC => {
+                let [witness] = self.signers.as_slice() else {
+                    return Err("WOTS+C requires one witness".into());
+                };
+                let payment =
+                    wots::Witness::parse(&witness.signature).map_err(|e| e.to_string())?;
+                if witness.key_slot == 0
+                    || self.nonce_key != u16::from(payment.lane) + 1
+                    || self.nonce != payment.nonce
+                    || !matches!(self.to, TxKind::Call(_))
+                {
+                    return Err("invalid WOTS+C payment lane, nonce or destination".into());
+                }
+                if !self.bootstrap_spec.is_empty() {
+                    let spec = BootstrapSpec::from_rlp_bytes(&self.bootstrap_spec)?;
+                    if self.nonce != 0
+                        || witness.key_slot != 1
+                        || spec.salt != B256::ZERO
+                        || spec.threshold != 1
+                        || spec.keys.len() != 1
+                        || spec.keys[0].weight != 1
+                        || spec.keys[0].key_type != KeyType::WotsC as u8
+                        || spec.compute_address() != self.sender
+                    {
+                        return Err("invalid WOTS+C opening".into());
+                    }
+                }
+            }
             AaAuthMode::BootstrapPq => {
                 if self.bootstrap_spec.is_empty() {
                     return Err("BootstrapPq requires non-empty bootstrap_spec".into());
@@ -477,31 +536,111 @@ impl TxAaNative {
     /// Cryptographically authenticates stateless `0x7a` modes (`ImplicitSecp256k1` and
     /// `BootstrapPq`) for mempool ingress without needing chain state.
     ///
-    /// Returns `Ok(true)` if authenticated statelessly, `Ok(false)` if `Registered` mode
-    /// (requires on-chain `0x201` + `CodeQmdb` state verification), or `Err` if invalid.
+    /// Returns false when admission needs the committed account state.
     pub fn authenticate_stateless(&self) -> Result<bool, String> {
         let mode = AaAuthMode::from_u8(self.auth_mode)
             .ok_or_else(|| format!("unsupported auth_mode 0x{:02x}", self.auth_mode))?;
-        let digest = self.signing_digest();
         match mode {
             AaAuthMode::ImplicitSecp256k1 => {
                 verify_signature(
                     KeyType::Secp256k1,
                     self.sender.as_slice(),
-                    digest,
+                    self.signing_digest(),
                     &self.signers[0].signature,
                 )
                 .map_err(|e| format!("invalid ImplicitSecp256k1 signature: {e}"))?;
                 Ok(true)
             }
             AaAuthMode::BootstrapPq => {
-                let spec = BootstrapSpec::from_rlp_bytes(&self.bootstrap_spec)?;
-                spec.validate_and_verify_witnesses(digest, &self.signers)?;
+                self.authenticate_opening()?;
                 Ok(true)
             }
-            AaAuthMode::Registered => Ok(false),
+            AaAuthMode::Registered | AaAuthMode::WotsC => Ok(false),
         }
     }
+}
+
+fn invalid(reason: impl ToString) -> HandlerError {
+    AaError::Invalid(reason.to_string()).into_handler_err()
+}
+
+/// A stateful witness is consumed once, before the reversible call frame.
+fn verify_registered(
+    evm: &mut Evm<'_, CwEvmTypes>,
+    tx: &TxAaNative,
+    witness: &AaSignerWitness,
+    kind: KeyType,
+    digest: B256,
+    advances: &mut Vec<(B256, wots::Advance)>,
+) -> HandlerResult<u64> {
+    let id = read_key_id(evm, tx.sender, witness.key_slot)?;
+    if kind == KeyType::WotsC {
+        let proof = wots::Witness::parse(&witness.signature).map_err(invalid)?;
+        let update = proof
+            .verify_live(evm, tx.sender, id, digest)?
+            .map_err(invalid)?;
+        advances.push((id, update));
+        return Ok(kind.verify_gas() + wots::ADVANCE_GAS);
+    }
+    if tx.is_wots_payment() {
+        return Err(invalid("payment lane requires a WOTS+C key"));
+    }
+
+    let blob =
+        load_key_blob(evm, id)?.ok_or_else(|| AaError::KeyBlobNotFound(id).into_handler_err())?;
+    let (stored, public) = decode_key_blob(&blob).map_err(invalid)?;
+    if stored != kind {
+        return Err(invalid("key blob type mismatch"));
+    }
+    verify_signature(kind, public, digest, &witness.signature).map_err(invalid)?;
+    Ok(KEY_BLOB_LOAD_GAS + kind.verify_gas())
+}
+
+/// Both the first transaction and a first-use reset activate a frozen account.
+pub(super) fn activate(
+    evm: &mut Evm<'_, CwEvmTypes>,
+    caller: Address,
+    threshold: u16,
+    total: u16,
+    staged_keys: &[(KeyType, B256, u16)],
+) -> evm2::evm::DbResult<()> {
+    let next_slot = u16::try_from(staged_keys.len() + 1).expect("bounded bootstrap key count");
+    write_account_meta(
+        evm,
+        caller,
+        AccountMeta {
+            aa_enabled: true,
+            frozen: true,
+            threshold,
+            active_full_count: staged_keys.len() as u16,
+            active_full_weight: total,
+            total_pq_weight: total,
+            next_slot,
+            // Bootstrap keys are non-expiring (`valid_after = 0, valid_until = 0`).
+            permanent_pq_weight: total,
+        },
+    )?;
+    for (idx, (kt, key_id, weight)) in staged_keys.iter().copied().enumerate() {
+        let slot = (idx + 1) as u16;
+        write_key_meta(
+            evm,
+            caller,
+            slot,
+            KeySlotMeta {
+                active: true,
+                role: TxAuthRole::FullAccess,
+                key_type: kt,
+                weight,
+                valid_after: 0,
+                valid_until: 0,
+                selector_count: 0,
+            },
+        )?;
+        write_key_id(evm, caller, slot, key_id)?;
+        write_active_key_id(evm, caller, key_id, true)?;
+    }
+
+    Ok(())
 }
 
 /// Prepared state passed between `prepare_aa_native` and `execute_aa_native`.
@@ -570,61 +709,50 @@ pub fn prepare_aa_native(
     intrinsic = intrinsic.saturating_add(witness_gas);
     floor_gas = floor_gas.saturating_add(witness_floor);
 
-    // Check nonce and balance BEFORE running expensive PQ signature verifications!
-    let max_gas_cost = U256::from(tx.gas_limit).saturating_mul(max_fee_per_gas);
-    let required_balance = max_gas_cost.saturating_add(tx.value);
-
-    let sender_nonce = if tx.nonce_key == 0 {
-        let account = req.host.state_mut().account(&caller)?;
-        let current_nonce = account.nonce();
-        if current_nonce != tx.nonce {
-            return Err(HandlerError::InvalidNonce {
-                expected: current_nonce,
-                got: tx.nonce,
-            });
-        }
-        if account.balance() < required_balance {
-            return Err(
-                AaError::Invalid("insufficient balance for gas + value".into()).into_handler_err(),
-            );
-        }
-        current_nonce
-    } else {
-        let current_2d = read_nonce_2d(req.host, caller, tx.nonce_key)?;
-        if current_2d != tx.nonce {
-            return Err(HandlerError::InvalidNonce {
-                expected: current_2d,
-                got: tx.nonce,
-            });
-        }
-        let account = req.host.state_mut().account(&caller)?;
-        if account.balance() < required_balance {
-            return Err(
-                AaError::Invalid("insufficient balance for FunctionCall gas".into())
-                    .into_handler_err(),
-            );
-        }
-        current_2d
+    // A first payment may arrive after another lane has already opened the account.
+    let meta = read_account_meta(req.host, caller)?;
+    let mode =
+        match AaAuthMode::from_u8(tx.auth_mode).ok_or_else(|| invalid("invalid auth_mode"))? {
+            AaAuthMode::WotsC if !meta.aa_enabled => AaAuthMode::BootstrapPq,
+            mode => mode,
+        };
+    let (sender_nonce, balance) = {
+        let sender = req.host.state_mut().account(&caller)?;
+        (sender.nonce(), sender.balance())
     };
+    let max_gas_cost = U256::from(tx.gas_limit).saturating_mul(max_fee_per_gas);
+    let required = max_gas_cost
+        .checked_add(tx.value)
+        .ok_or_else(|| invalid("transaction cost overflow"))?;
+    if balance < required {
+        return Err(invalid("insufficient balance for gas + value"));
+    }
 
+    // WOTS+C verifies the exact live nonce together with the one-time key.
+    if !tx.is_wots_payment() {
+        let expected = if tx.nonce_key == 0 {
+            sender_nonce
+        } else {
+            read_nonce_2d(req.host, caller, tx.nonce_key)?
+        };
+        if expected != tx.nonce {
+            return Err(HandlerError::InvalidNonce {
+                expected,
+                got: tx.nonce,
+            });
+        }
+    }
     let digest = tx.signing_digest();
     let timestamp = req.host.block().timestamp.to::<u64>();
-    let mode = AaAuthMode::from_u8(tx.auth_mode)
-        .ok_or_else(|| AaError::Invalid("invalid auth_mode".into()).into_handler_err())?;
+    let mut advances = Vec::new();
 
     // Authenticate according to mode and accumulate per-signer verification + key-blob gas.
     let mut aa_extra_gas = 0u64;
     let mut escrow_slot: Option<(u16, U256)> = None;
     let auth_ctx: TxAuthContext;
 
-    let pq_only = !req.host.ext().eoa_policy.allows_classical_at(timestamp);
-
     match mode {
         AaAuthMode::ImplicitSecp256k1 => {
-            if pq_only {
-                return Err(AaError::ClassicalFrozen.into_handler_err());
-            }
-            let meta = read_account_meta(req.host, caller)?;
             if meta.frozen || meta.threshold > 1 {
                 return Err(AaError::ClassicalFrozen.into_handler_err());
             }
@@ -643,14 +771,13 @@ pub fn prepare_aa_native(
                 pq_verified_weight: 0,
             };
         }
-        AaAuthMode::Registered => {
-            let meta = read_account_meta(req.host, caller)?;
+        AaAuthMode::Registered | AaAuthMode::WotsC => {
             if !meta.aa_enabled {
                 return Err(AaError::Invalid("AA not enabled on account".into()).into_handler_err());
             }
 
-            if tx.nonce_key == 0 {
-                // FullAccess single-key or M-of-N multisig.
+            if tx.nonce_key == 0 || tx.is_wots_payment() {
+                // Check full-access permissions before consuming any payment keys.
                 let mut total_weight: u16 = 0;
                 let mut pq_weight: u16 = 0;
                 let mut all_pq = true;
@@ -673,28 +800,21 @@ pub fn prepare_aa_native(
                         )
                         .into_handler_err());
                     }
-                    if (meta.frozen || pq_only) && !kmeta.key_type.is_post_quantum() {
+                    if meta.frozen && !kmeta.key_type.is_post_quantum() {
                         return Err(AaError::ClassicalFrozen.into_handler_err());
                     }
-                    let key_id = read_key_id(req.host, caller, witness.key_slot)?;
-                    let blob = load_key_blob(req.host, key_id)?
-                        .ok_or_else(|| AaError::KeyBlobNotFound(key_id).into_handler_err())?;
-                    let (blob_kt, pk_bytes) = decode_key_blob(&blob)
-                        .map_err(|e| AaError::Invalid(e.to_string()).into_handler_err())?;
-                    if blob_kt != kmeta.key_type {
-                        return Err(
-                            AaError::Invalid("key blob type mismatch".into()).into_handler_err()
-                        );
-                    }
-                    aa_extra_gas = aa_extra_gas
-                        .saturating_add(KEY_BLOB_LOAD_GAS)
-                        .saturating_add(blob_kt.verify_gas());
-                    verify_signature(blob_kt, pk_bytes, digest, &witness.signature)
-                        .map_err(|e| AaError::Invalid(e.to_string()).into_handler_err())?;
+                    aa_extra_gas += verify_registered(
+                        req.host,
+                        tx,
+                        witness,
+                        kmeta.key_type,
+                        digest,
+                        &mut advances,
+                    )?;
                     total_weight = total_weight.checked_add(kmeta.weight).ok_or_else(|| {
                         AaError::Invalid("multisig weight overflow".into()).into_handler_err()
                     })?;
-                    if blob_kt.is_post_quantum() {
+                    if kmeta.key_type.is_post_quantum() {
                         pq_weight = pq_weight.checked_add(kmeta.weight).ok_or_else(|| {
                             AaError::Invalid("PQ weight overflow".into()).into_handler_err()
                         })?;
@@ -737,7 +857,7 @@ pub fn prepare_aa_native(
                     return Err(AaError::Invalid("slot is not a FunctionCall key".into())
                         .into_handler_err());
                 }
-                if (meta.frozen || pq_only) && !kmeta.key_type.is_post_quantum() {
+                if meta.frozen && !kmeta.key_type.is_post_quantum() {
                     return Err(AaError::ClassicalFrozen.into_handler_err());
                 }
                 let TxKind::Call(target) = tx.to else {
@@ -772,27 +892,19 @@ pub fn prepare_aa_native(
                     );
                 }
 
-                let key_id = read_key_id(req.host, caller, slot)?;
-                let blob = load_key_blob(req.host, key_id)?
-                    .ok_or_else(|| AaError::KeyBlobNotFound(key_id).into_handler_err())?;
-                let (blob_kt, pk_bytes) = decode_key_blob(&blob)
-                    .map_err(|e| AaError::Invalid(e.to_string()).into_handler_err())?;
-                if blob_kt != kmeta.key_type {
-                    return Err(
-                        AaError::Invalid("key blob type mismatch".into()).into_handler_err()
-                    );
-                }
-                aa_extra_gas = aa_extra_gas
-                    .saturating_add(KEY_BLOB_LOAD_GAS)
-                    .saturating_add(blob_kt.verify_gas());
-                verify_signature(blob_kt, pk_bytes, digest, &witness.signature)
-                    .map_err(|e| AaError::Invalid(e.to_string()).into_handler_err())?;
-
+                aa_extra_gas += verify_registered(
+                    req.host,
+                    tx,
+                    witness,
+                    kmeta.key_type,
+                    digest,
+                    &mut advances,
+                )?;
                 escrow_slot = Some((slot, allowance));
                 auth_ctx = TxAuthContext {
                     role: TxAuthRole::FunctionCall,
                     key_slot: slot,
-                    is_pq: blob_kt.is_post_quantum(),
+                    is_pq: kmeta.key_type.is_post_quantum(),
                     pq_verified_weight: 0,
                 };
             }
@@ -801,8 +913,7 @@ pub fn prepare_aa_native(
             // Counterfactual PQ-from-Block-0 activation!
             let spec = BootstrapSpec::from_rlp_bytes(&tx.bootstrap_spec)
                 .map_err(|e| AaError::Invalid(e).into_handler_err())?;
-            let existing_meta = read_account_meta(req.host, caller)?;
-            if existing_meta.aa_enabled {
+            if meta.aa_enabled {
                 return Err(
                     AaError::Invalid("PQ account already activated".into()).into_handler_err()
                 );
@@ -824,86 +935,34 @@ pub fn prepare_aa_native(
                 }
             }
 
-            // Verify ALL keys, uniqueness, weights, and PQ threshold signatures BEFORE staging any
-            // blobs or mutating any storage!
-            let (validated_keys, total_weight, total_pq_weight, signed_pq_weight, verify_gas) =
-                spec.validate_and_verify_witnesses(digest, &tx.signers)
-                    .map_err(|e| AaError::Invalid(e).into_handler_err())?;
-            if pq_only
-                && validated_keys
-                    .iter()
-                    .any(|(kt, _, _, _)| !kt.is_post_quantum())
-            {
-                return Err(AaError::ClassicalFrozen.into_handler_err());
-            }
-            aa_extra_gas = aa_extra_gas.saturating_add(verify_gas);
-
-            // Stage key blobs and charge deposit gas + SSTORE activation gas.
-            let mut staged_keys: Vec<(KeyType, B256, u16)> =
-                Vec::with_capacity(validated_keys.len());
-            for (kt, blob, _, weight) in validated_keys {
-                let blob_len = blob.len() as u64;
-                let (key_id, is_new) = stage_key_blob(req.host, blob)?;
+            // Install the verified opening and charge for every persistent word.
+            let verified = spec.verify(digest, &tx.signers).map_err(invalid)?;
+            aa_extra_gas += verified.gas + 20_000;
+            let mut staged_keys = Vec::with_capacity(verified.keys.len());
+            for (i, key) in verified.keys.into_iter().enumerate() {
+                let blob_len = key.blob.len() as u64;
+                let (key_id, is_new) = stage_key_blob(req.host, key.blob)?;
                 if is_new {
-                    aa_extra_gas = aa_extra_gas
-                        .saturating_add(blob_len.saturating_mul(KEY_BLOB_DEPOSIT_GAS_PER_BYTE));
+                    aa_extra_gas += blob_len * KEY_BLOB_DEPOSIT_GAS_PER_BYTE;
                 }
-                // 3 SSTORE slots per bootstrap key (kmeta, kid, kact).
-                aa_extra_gas = aa_extra_gas.saturating_add(60_000);
-                staged_keys.push((kt, key_id, weight));
+                if key.kind == KeyType::WotsC {
+                    let opening = wots::Opening::parse(&spec.keys[i].pubkey).map_err(invalid)?;
+                    if !wots::enroll(req.host, caller, key_id, opening, key.first)? {
+                        return Err(invalid("retired WOTS+C key"));
+                    }
+                    aa_extra_gas += wots::INSTALL_GAS;
+                }
+                aa_extra_gas += 60_000;
+                staged_keys.push((key.kind, key_id, key.weight));
             }
-            // AccountMeta SSTORE.
-            aa_extra_gas = aa_extra_gas.saturating_add(20_000);
 
-            // Check gas limits BEFORE committing activation storage writes!
-            let candidate_intrinsic = intrinsic.saturating_add(aa_extra_gas);
-            validate_intrinsic_gas(tx.gas_limit, candidate_intrinsic, 0)?;
-            validate_floor_gas(tx.gas_limit, floor_gas)?;
-            validate_execution_gas_limit_cap(
-                req.host.version(),
-                tx.gas_limit,
-                candidate_intrinsic,
-                floor_gas,
-            )?;
-
-            // Persist AccountMeta (already PQ-frozen from Block 0!) and all KeySlotMetas.
-            let next_slot = u16::try_from(staged_keys.len() + 1).map_err(|_| {
-                AaError::Invalid("too many bootstrap keys".into()).into_handler_err()
-            })?;
-            write_account_meta(
+            activate(
                 req.host,
                 caller,
-                AccountMeta {
-                    aa_enabled: true,
-                    frozen: true,
-                    threshold: spec.threshold,
-                    active_full_count: staged_keys.len() as u16,
-                    active_full_weight: total_weight,
-                    total_pq_weight,
-                    next_slot,
-                    // Bootstrap keys are non-expiring (`valid_after = 0, valid_until = 0`).
-                    permanent_pq_weight: total_pq_weight,
-                },
+                spec.threshold,
+                verified.total,
+                &staged_keys,
             )?;
-            for (idx, (kt, key_id, weight)) in staged_keys.into_iter().enumerate() {
-                let slot = (idx + 1) as u16;
-                write_key_meta(
-                    req.host,
-                    caller,
-                    slot,
-                    KeySlotMeta {
-                        active: true,
-                        role: TxAuthRole::FullAccess,
-                        key_type: kt,
-                        weight,
-                        valid_after: 0,
-                        valid_until: 0,
-                        selector_count: 0,
-                    },
-                )?;
-                write_key_id(req.host, caller, slot, key_id)?;
-                write_active_key_id(req.host, caller, key_id, true)?;
-            }
 
             auth_ctx = TxAuthContext {
                 role: TxAuthRole::FullAccess,
@@ -913,7 +972,7 @@ pub fn prepare_aa_native(
                     0
                 },
                 is_pq: true,
-                pq_verified_weight: signed_pq_weight,
+                pq_verified_weight: verified.signed,
             };
         }
     }
@@ -924,20 +983,19 @@ pub fn prepare_aa_native(
     validate_floor_gas(tx.gas_limit, floor_gas)?;
     validate_execution_gas_limit_cap(req.host.version(), tx.gas_limit, intrinsic, floor_gas)?;
 
-    // Bump 1D (`nonce_key == 0`) or 2D (`nonce_key >= 1`) nonce after all checks pass.
-    if tx.nonce_key == 0 {
-        let mut account = req.host.state_mut().account(&caller)?;
-        // Bumping nonce from 0 -> 1 on BootstrapPq permanently prevents CREATE/CREATE2 collisions!
-        account.set_nonce(sender_nonce.saturating_add(1));
-    } else {
-        write_nonce_2d(
-            req.host,
-            caller,
-            tx.nonce_key,
-            sender_nonce.saturating_add(1),
-        )?;
+    // Once accepted, a revert must still retire every signing position.
+    for (id, advance) in advances {
+        advance.commit(req.host, caller, id)?;
     }
-
+    if tx.nonce_key == 0 || mode == AaAuthMode::BootstrapPq {
+        req.host
+            .state_mut()
+            .account(&caller)?
+            .set_nonce(sender_nonce + 1);
+    } else if !tx.is_wots_payment() {
+        write_nonce_2d(req.host, caller, tx.nonce_key, tx.nonce + 1)?;
+    }
+    req.host.state_mut().prewarm(&caller);
     warm_base_accounts(req.host, tx.to);
     warm_access_list(req.host, &tx.access_list);
 

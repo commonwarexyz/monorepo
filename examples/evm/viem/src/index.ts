@@ -43,6 +43,7 @@ export {
   createMlDsa44Signer,
   createMlDsa65Signer,
   createMlDsa87Signer,
+  createSlhDsaShake128sSigner,
   encodeKeyBlob,
   encodeUleb128,
   unionUnique,

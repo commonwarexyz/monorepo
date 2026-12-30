@@ -80,6 +80,8 @@ export const KeyType = {
   MlDsa44: 0x20,
   MlDsa65: 0x21,
   MlDsa87: 0x22,
+  WotsC: 0x30,
+  SlhDsaShake128s: 0x40,
 } as const;
 
 export type KeyTypeValue = (typeof KeyType)[keyof typeof KeyType];
@@ -89,6 +91,7 @@ export const AaAuthMode = {
   Registered: 0x00,
   ImplicitSecp256k1: 0x01,
   BootstrapPq: 0x02,
+  WotsC: 0x03,
 } as const;
 
 export type AaAuthModeValue = (typeof AaAuthMode)[keyof typeof AaAuthMode];
@@ -108,7 +111,9 @@ export function isPostQuantumKeyType(keyType: number): boolean {
     keyType === KeyType.FnDsa1024Draft ||
     keyType === KeyType.MlDsa44 ||
     keyType === KeyType.MlDsa65 ||
-    keyType === KeyType.MlDsa87
+    keyType === KeyType.MlDsa87 ||
+    keyType === KeyType.WotsC ||
+    keyType === KeyType.SlhDsaShake128s
   );
 }
 
@@ -133,6 +138,10 @@ export function verifyGasForKeyType(keyType: number): bigint {
       return 18_000n;
     case KeyType.MlDsa87:
       return 24_000n;
+    case KeyType.WotsC:
+      return 25_000n;
+    case KeyType.SlhDsaShake128s:
+      return 128_000n;
     default:
       throw new Error(`Unsupported keyType: 0x${keyType.toString(16)}`);
   }
@@ -158,6 +167,10 @@ export function maxSignatureLengthForKeyType(keyType: number): number {
       return 3_309;
     case KeyType.MlDsa87:
       return 4_627;
+    case KeyType.WotsC:
+      return 265;
+    case KeyType.SlhDsaShake128s:
+      return 7_856;
     default:
       throw new Error(`Unsupported keyType: 0x${keyType.toString(16)}`);
   }
@@ -165,6 +178,19 @@ export function maxSignatureLengthForKeyType(keyType: number): number {
 
 /** Typed ABI for the native `IAccountManager (0x0201)` precompile. */
 export const accountManagerAbi = [
+  {
+    type: "function",
+    name: "resetWots",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "account", type: "address" },
+      { name: "slot", type: "uint16" },
+      { name: "initialKey", type: "bytes" },
+      { name: "nextKeys", type: "bytes" },
+      { name: "signature", type: "bytes" },
+    ],
+    outputs: [],
+  },
   {
     type: "function",
     name: "addFullAccessKey",

@@ -27,6 +27,9 @@ alloy-trie.workspace = true
 bytes.workspace = true
 commonware-codec = { workspace = true, features = ["std"] }
 commonware-cryptography = { workspace = true, features = ["std"] }
+commonware-cryptography-blake3 = { workspace = true, features = ["std"] }
+commonware-cryptography-slh-dsa = { workspace = true, features = ["std"] }
+commonware-cryptography-wots-c = { workspace = true, features = ["std"] }
 commonware-cryptography-fn-dsa = { workspace = true, features = ["std"] }
 commonware-cryptography-ml-dsa = { workspace = true, features = ["std"] }
 commonware-utils = { workspace = true, features = ["std"] }

@@ -1,12 +1,18 @@
 # `@commonware/evm-viem`
 
-Drop-in **viem v2** SDK and **Wagmi / RainbowKit** EIP-1193 connector for Commonware post-quantum parallel EVM L1s (`0x7a` Native AA, ML-DSA-44/65/87, pluggable FN-DSA-512, 2D session keys, and 1-call classical EOA migration).
+The client signs native `0x7a` transactions and exposes a Wagmi connector.
+It requires an RPC service with the Commonware account manager, state-backed
+submission and native receipts.
 
-Existing viem calls (`sendTransaction`, `writeContract`, `deployContract`, `signMessage`, `signTypedData`) and Wagmi hooks (`useAccount`, `useWriteContract`, `useSendTransaction`, `useSignMessage`) work with **zero callsite changes**.
+Use `createSlhDsaShake128sSigner({ seed })` with a 48-byte seed for
+SLH-DSA-SHAKE-128s, or omit the seed to generate one. The default ML-DSA-65
+signer uses a 32-byte seed. WOTS+C payments use the
+[Rust wallet](../rules/src/aa/wots/wallet.rs) and a durable reservation
+journal. The TypeScript codec can read and serialize signed WOTS+C payments.
 
 ## Quickstart
 
-### 1. Brand-new PQ-from-Block-0 account (works under default `EoaPolicy::PqOnly`)
+### 1. Brand-new PQ-from-Block-0 account
 
 ```ts
 import { createWalletClient, http, parseEther } from "viem";

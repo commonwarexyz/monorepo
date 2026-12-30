@@ -21,7 +21,8 @@ use crate::{
             read_key_target, stage_key_blob, write_account_meta, write_active_key_id,
             write_key_escrow, write_key_id, write_key_meta, write_key_selectors, write_key_target,
         },
-        tx::{MAX_AA_SIGNERS, is_forbidden_session_target},
+        tx::{MAX_AA_SIGNERS, activate, is_forbidden_session_target},
+        wots,
     },
 };
 use alloy_primitives::{Address, B256, Bytes, FixedBytes, KECCAK256_EMPTY, U256, address};
@@ -88,6 +89,15 @@ sol! {
             uint8 newKeyType,
             bytes calldata newPubkey,
             bytes calldata popSig
+        ) external;
+
+        /// Relays a deterministic replacement signed by the current maintenance key.
+        function resetWots(
+            address account,
+            uint16 slot,
+            bytes calldata initialKey,
+            bytes calldata nextKeys,
+            bytes calldata signature
         ) external;
 
         function setThreshold(uint16 newThreshold) external;
@@ -198,6 +208,28 @@ fn enforce_mutating_guard(
     Ok(())
 }
 
+fn register_proof(
+    evm: &mut Evm<'_, CwEvmTypes>,
+    gas: &mut GasTracker,
+    kind: KeyType,
+    id: B256,
+    public: &[u8],
+    digest: B256,
+    signature: &[u8],
+) -> Result<(), PrecompileError> {
+    let first = wots::verify_initial(kind, public, digest, signature)
+        .map_err(|_| revert(b"invalid proof of possession"))?;
+    if let Some(first) = first {
+        gas.spend(wots::INSTALL_GAS + COLD_SLOAD_GAS)?;
+        let opening =
+            wots::Opening::parse(public).map_err(|_| revert(b"invalid WOTS+C opening"))?;
+        if !wots::enroll(evm, evm.tx_env().origin, id, opening, Some(first))? {
+            return Err(revert(b"WOTS+C key previously enrolled"));
+        }
+    }
+    Ok(())
+}
+
 fn execute_account_manager(
     evm: &mut Evm<'_, CwEvmTypes>,
     message: &Message<CwEvmTypes>,
@@ -248,9 +280,7 @@ fn execute_account_manager(
                 TxAuthRole::FullAccess as u8,
                 c.weight,
             );
-            if verify_signature(kt, &c.pubkey, pop, &c.popSig).is_err() {
-                return Err(revert(b"invalid PoP signature"));
-            }
+            register_proof(evm, gas, kt, key_id, &c.pubkey, pop, &c.popSig)?;
 
             let mut meta = read_account_meta(evm, caller)?;
             let slot = meta
@@ -335,9 +365,7 @@ fn execute_account_manager(
             }
 
             let pop = pop_digest(chain_id, caller, key_id, TxAuthRole::FunctionCall as u8, 0);
-            if verify_signature(kt, &c.pubkey, pop, &c.popSig).is_err() {
-                return Err(revert(b"invalid PoP signature"));
-            }
+            register_proof(evm, gas, kt, key_id, &c.pubkey, pop, &c.popSig)?;
 
             let mut meta = read_account_meta(evm, caller)?;
             let slot = meta
@@ -461,9 +489,7 @@ fn execute_account_manager(
             }
 
             let pop = pop_digest(chain_id, caller, new_key_id, kmeta.role as u8, kmeta.weight);
-            if verify_signature(new_kt, &c.newPubkey, pop, &c.popSig).is_err() {
-                return Err(revert(b"invalid rotation PoP"));
-            }
+            register_proof(evm, gas, new_kt, new_key_id, &c.newPubkey, pop, &c.popSig)?;
 
             if kmeta.role == TxAuthRole::FullAccess {
                 let mut new_pq_weight = meta.total_pq_weight;
@@ -506,6 +532,62 @@ fn execute_account_manager(
             if new_key_id != old_key_id {
                 write_active_key_id(evm, caller, old_key_id, false)?;
                 write_active_key_id(evm, caller, new_key_id, true)?;
+            }
+            Ok(PrecompileOutput::new(Bytes::new()))
+        }
+
+        IAccountManager::IAccountManagerCalls::resetWots(c) => {
+            enforce_mutating_guard(evm, message)?;
+            gas.spend(5 * COLD_SLOAD_GAS + KeyType::WotsC.verify_gas() + wots::INSTALL_GAS)?;
+            let initial = wots::Opening::parse(&c.initialKey)
+                .map_err(|_| revert(b"invalid original opening"))?;
+            let next =
+                wots::Opening::parse(&c.nextKeys).map_err(|_| revert(b"invalid replacement"))?;
+            let blob = encode_key_blob(KeyType::WotsC, &c.initialKey)
+                .map_err(|_| revert(b"invalid WOTS+C key"))?;
+            let id = super::key_blob_id(&blob);
+
+            // Before first use, the original opening must own the funded address.
+            // After activation, only the live slot can authorize a reset.
+            let enabled = read_account_meta(evm, c.account)?.aa_enabled;
+            if enabled {
+                let meta = read_key_meta(evm, c.account, c.slot)?
+                    .ok_or_else(|| revert(b"unknown WOTS+C slot"))?;
+                if !meta.active
+                    || meta.key_type != KeyType::WotsC
+                    || read_key_id(evm, c.account, c.slot)? != id
+                {
+                    return Err(revert(b"inactive WOTS+C credential"));
+                }
+            } else {
+                let account = evm.state_mut().account(&c.account)?;
+                if c.slot != 1
+                    || account.nonce() != 0
+                    || !matches!(account.code_hash(), KECCAK256_EMPTY | B256::ZERO)
+                    || initial.spec().compute_address() != c.account
+                {
+                    return Err(revert(b"opening does not own this account"));
+                }
+            }
+
+            if !wots::reset(
+                evm,
+                c.account,
+                id,
+                (!enabled).then_some(initial),
+                next,
+                &c.signature,
+            )? {
+                return Err(revert(b"invalid WOTS+C reset"));
+            }
+
+            // Only a counterfactual account needs a new slot and a collision guard.
+            if !enabled {
+                let deposit = blob.len() as u64 * KEY_BLOB_DEPOSIT_GAS_PER_BYTE;
+                let (_, is_new) = stage_key_blob(evm, blob)?;
+                gas.spend(5 * SSTORE_SET_GAS + if is_new { deposit } else { 0 })?;
+                activate(evm, c.account, 1, 1, &[(KeyType::WotsC, id, 1)])?;
+                evm.state_mut().account(&c.account)?.set_nonce(1);
             }
             Ok(PrecompileOutput::new(Bytes::new()))
         }
@@ -918,6 +1000,9 @@ fn extract_account_manager_call_key_blob_hash(input: &[u8]) -> Option<B256> {
             (c.keyType, c.pubkey.as_ref())
         }
         IAccountManager::IAccountManagerCalls::rotateKey(c) => (c.newKeyType, c.newPubkey.as_ref()),
+        IAccountManager::IAccountManagerCalls::resetWots(c) => {
+            (KeyType::WotsC as u8, c.initialKey.as_ref())
+        }
         _ => return None,
     };
     let kt = KeyType::from_u8(key_type)?;

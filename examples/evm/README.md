@@ -1,10 +1,10 @@
 # `commonware-evm`
 
-A composable, **post-quantum parallel EVM L1 validator library** built on Commonware (`glue`, `qmdb`, `simplex`, `marshal`, `p2p`, `stream`, `cryptography`) and `evm2`, with **Native Account Abstraction & Post-Quantum EOA migration** and zero-friction integration with [`exoware-evm`](https://github.com/exowarexyz/monorepo/pull/348).
+Run an Osaka EVM with Commonware Simplex, authenticated state and native
+account authorization. The host owns peer discovery, network credentials,
+validator keys, the RPC server and the finalized block consumer.
 
----
-
-## Launch a Post-Quantum Parallel EVM L1 in ~15 Lines of Rust
+## Start a validator
 
 ```rust,ignore
 use commonware_cryptography::Signer as _;
@@ -21,80 +21,166 @@ let signer = PrivateKey::<FnDsa512>::from_seed(1);
 let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(8)))?;
 let (node, consensus_handle) = EvmNode::builder(
     EvmConfig::new(initial_validators),
-    FnDsa512Preset::new(signer),                            // One-line swap -> MlDsa65Preset::new(...) for FIPS 204
-    AdminValidatorPolicy::from_bootstrap_spec(&admin_spec), // Counterfactual PQ admin (or any custom StakingPolicy<P>)
+    FnDsa512Preset::new(signer),
+    AdminValidatorPolicy::from_bootstrap_spec(&admin_spec),
     strategy,
 )
 .with_fee_policy(FeePolicy::Eip1559CoinbaseEndOfBlock)
-// Default EOA policy is strict `EoaPolicy::PqOnly` (zero classical secp256k1 origination from Block 0).
-// To allow temporary classical EOA / Foundry onboarding with a mandatory sunset (max 365 days + startup warning):
-// .with_eoa_policy(EoaPolicy::hybrid_until(sunset_timestamp))
-.with_sink(exoware_sink)                  // Non-blocking outbox -> exoware-evm Format v0
+.with_sink(sink)
 .start(context, CacheRef::new(NZU16!(4096), NZUsize!(1024)), network, OrchestratorConfig::default())
 .await?;
 ```
 
----
+The host supplies all seven network channels in `ValidatorNetwork`. The
+builder selects Reed-Solomon shards for at least four validators and whole
+blocks for smaller committees. That choice determines the commitment signed
+by Simplex and stays fixed across epochs. Hosts that drive Marshal directly
+can select `Whole` or `Coded` with `components`.
 
-## Architecture
+The proposer executes in order and records an EIP-7928 block access list.
+Followers run transactions in parallel over earlier indexed changes, then
+check the reconstructed list, header and state commitments. Both paths keep
+the QMDB slots they resolved for reads and apply writes to the same batch.
+A journal position is meaningful only to that local parent batch. The wire
+format still identifies contract addresses and EVM storage keys.
 
-| Crate | Purpose |
-| :--- | :--- |
-| **`commonware-evm-rules`** (`examples/evm/rules`) | Pure, zero-runtime, zero-consensus EVM rules shared verbatim by validators and downstream `exoware-evm` RPC/tracing replicas: Osaka `Header`, `CwHooks` end-of-block tips, `StakingPolicy<P>`, `TxAaNative (0x7a)`, `IAccountManager (0x201)`, frozen-aware `ECRECOVER (0x01)`, `FNDSA512_VERIFY (0x0202)`, `MLDSA65_VERIFY (0x0203)`, and custom EIP-7702 freeze veto. |
-| **`commonware-evm`** (`examples/evm`) | Runtime-agnostic validator library (`EvmNode::builder`) wiring `glue::stateful`, 3-QMDB (`AccountsQmdb`, `StorageQmdb`, `CodeQmdb`), multi-epoch `Simplex` + `Marshal` + 3× muxed QMDB state-sync resolvers, EIP-7928 proposer-built Block Access Lists with `Rayon` parallel follower verification, 64-shard authenticated mempool, and bounded non-blocking `FinalizedBlockSink` outbox. |
+## Validator names and keys
 
-### Post-Quantum Consensus & P2P Presets
+`StaticCommitteePolicy` keeps the configured names. With
+`AdminValidatorPolicy`, the admin address can change the list at `0x0200`.
+The immediate caller can be a native multisig or a governance contract.
+Changes in the last finalized block of epoch *e* count for epoch *e + 1*.
+Quorum counts members equally. The registry holds neither stake nor endpoints.
 
-- **`FnDsa512Preset` (default)**: FN-DSA-512 (Falcon-512, pre-FIPS 206 `ALPHA`) Simplex consensus + **ML-KEM-768 (`BETA`)** `SakeCups` Named (`cups::Version::V1`) PQ P2P. Compact quorum certificates (~22.6 KB at `n = 50`).
-- **`MlDsa65Preset`**: Finalized **NIST FIPS 204 (`BETA`)** ML-DSA-65 Simplex consensus + **ML-KEM-768** `SakeCups` Named P2P — one-line swap.
-- **`Ed25519Preset`**: Classical Ed25519 preset for rapid deterministic simulation.
+A peer name stays stable when the host rotates its handshake key. Register
+the credentials with SAKE and use `ValidatorNetwork::on_epoch` to track the
+matching addresses and suites before Simplex starts each epoch. Provide any
+peers needed for startup sync before calling `start`. The built-in driver
+keeps one signing scheme type. For a change of algorithm, see
+[`examples/upgrade`](../upgrade) for the indexed verifier and per-epoch
+consensus engines. Keep the execution application and QMDBs open.
 
----
+The FN-DSA-512 and ML-DSA-65 presets offer ML-KEM-768 with encrypted CUPS
+streams. The hash-based example uses SLH-DSA-BLAKE3-128f for the SAKE
+handshake and independent WOTS+C signing chains for the two SIPS directions.
+SIPS authenticates records in cleartext.
 
-## Post-Quantum EOA Policy & Migration Guide (`PqOnly` Default → Opt-In Bounded `HybridUntil`)
+### WOTS+C votes
 
-By default (`EoaPolicy::PqOnly`), **no classical secp256k1 transactions are accepted from Block 0** — every account is pure post-quantum (`BootstrapPq` + `0x7a` FN-DSA-512 / ML-DSA-65) while `ECRECOVER (0x01)` continues verifying foreign bridge/attestation signatures.
+Provision the same ordered public schedule on every validator. Each name has
+four roots per epoch, covering 1,024 one-time signatures. Only the signer
+needs its vote seed. Keep that seed and the Simplex vote journal together.
+After losing the journal, retire those voting trees.
 
-Chains that want Day-1 **classical Ethereum wallet / Foundry / hardware signer** onboarding must explicitly opt into a **time-bounded migration window** via `.with_eoa_policy(EoaPolicy::hybrid_until(sunset_timestamp))` (validated at startup to be strictly within `(genesis_timestamp, genesis_timestamp + 365 days]`, emitting a startup warning, and automatically switching to strict `PqOnly` on-chain once `block.timestamp >= sunset_timestamp`). Users migrate to full post-quantum security without changing addresses:
+```text
+height       0             1 .. 254       255                 256
+committee    epoch 0       epoch 0        epoch 0             epoch 1
+commitment   roots 0       -              roots 1             -
+```
 
-### Phase 1 — Day-1 Classical Onboarding (Standard Ethereum Osaka)
-- Send standard EIP-1559 (`0x02`), Legacy (`0x00`), EIP-2930 (`0x01`), and EIP-7702 (`0x04`) transactions with standard `KECCAK256`, `BLOCKHASH` / EIP-2935, and EIP-1559 fees.
+The consensus block commits a 32-byte committee root and a 4-byte count at
+genesis and at each handoff. Followers recompute both from the schedule.
+The Ethereum header alone does not carry this commitment. A full node needs
+the public keys and roots in advance. The schedule has fixed membership and
+a finite horizon. Provision enough epochs for the entire run and keep the
+previous boundary block available to a restarting node.
 
-### Phase 2 — Hybrid Post-Quantum Multisig & Session Keys
-- From your existing Ethereum wallet, send a single top-level `0x02` transaction to `IAccountManager (0x0000...0201)`:
-  - `addFullAccessKey(keyType = 0x10 /* FN-DSA-512 */ | 0x21 /* ML-DSA-65 */, pubkey, weight, validAfter, validUntil, popSig)`
-  - Optionally add scoped `FunctionCall` session keys via `addFunctionCallKey(...)` (pinned to 1 target contract, 1..=8 explicit 4-byte selectors, `value == 0`, storage-only gas allowance where `0x201.balance == 0` always, and independent 2D parallel nonces `nonce_key == key_slot`).
-  - Public keys are stored content-addressed in `CodeQmdb` under the `0xefaa01` prefix (EIP-3541 non-executable magic) with revert-safe transient-storage staging; newly registered or rotated keys become active on the next block (`N + 1`).
-  - Raising `threshold > 1` immediately disables single-key classical secp256k1 bypasses (`0x00..=0x04`, EIP-7702, and `ECRECOVER`) so M-of-N multisig thresholds are strictly enforced even before full PQ freeze.
+## Account keys
 
-### Phase 3 — Permanent Post-Quantum Freeze (`freezeClassical()`)
-- Submit a `0x7a` (`TxAaNative`) transaction **signed by non-expiring PQ key(s) meeting `threshold`** calling `IAccountManager(0x201).freezeClassical()`:
-  1. Permanently disables classical secp256k1 `0x00..=0x04` transactions for your address.
-  2. Atomically clears any active EIP-7702 delegation designator (`0xef0100...`) and vetoes all future EIP-7702 authorizations targeting your address.
-  3. Activates frozen-aware `ECRECOVER (0x01)` so ERC-2612 `permit()`, Permit2, and Seaport reject quantum-forged secp256k1 signatures for your address without modifying deployed Solidity contracts.
-  4. Continues authenticating `0x7a` PQ transactions, key rotations (`rotateKey`), and EIP-1271 `isValidSignature` over strictly disjoint domain separators (`_COMMONWARE_EVM_AA_{TX,POP,SIG}_V1`).
+Each owner chooses when to add, rotate and revoke keys. A standard Ethereum
+account can keep using its original signer. To migrate at the same address,
+call `0x0201.addFullAccessKey` with a public key and its proof of possession.
+Wait for finalization before using a newly stored key.
 
-### Alternative — Counterfactual Post-Quantum from Block 0 (`BootstrapPq`)
-- New users derive a deterministic address from `BootstrapSpec` (`keccak256("_COMMONWARE_EVM_PQ_ADDR_V1" || rlp(spec))[12..32]`), receive ETH/tokens before activation, and send one `0x7a` (`auth_mode = 0x02`) transaction to atomically deploy their PQ keys, set `frozen = true` and `nonce = 1` (preventing `CREATE`/`CREATE2` collisions), and execute their first call in one shot.
+A threshold above one disables the implicit Ethereum signer. To permanently
+disable classical signatures for the account, have a PQ quorum call
+`freezeClassical()`. The account must also have enough permanent PQ weight
+to meet its threshold. Freezing clears any EIP-7702 delegation and disables
+new authorizations and `ECRECOVER` for that address.
 
----
+For a new wallet, fund `keccak256("_COMMONWARE_EVM_PQ_ADDR_V1" || rlp(spec))[12:]`.
+Its first `0x7a` transaction installs the specified PQ keys and disables
+classical access before making the call. The sender pays gas. A reverted
+call consumes its signing position and gas. Failed authentication consumes
+neither.
 
-## Downstream Integration with `exoware-evm`
+The signature gas prices in this example are provisional.
+The PQ options are FN-DSA-512 and -1024 (draft), ML-DSA-44, -65 and -87,
+SLH-DSA-SHAKE-128s and WOTS+C. The [viem client](viem/README.md) provides
+stateless signers and the transaction codec. Use the Rust
+[`Wallet`](rules/src/aa/wots/wallet.rs) for stateful signing.
 
-`commonware-evm` has **zero hard dependency on Exoware**. Attach a [`FinalizedBlockSink`] via `.with_sink(...)` to stream [`FinalizedBlock`]s (canonical Osaka `Header`, raw `0x00..=0x04` + `0x7a` txs, pre-recovered senders, receipts, deduplicated `StateDiff`, and 3-QMDB roots) asynchronously from the local outbox directly into `exoware-evm`'s Format v0 writer without ever blocking consensus.
+### WOTS+C payments
 
----
+Each W512 credential contains eight independent lanes and one maintenance
+key. For mode `0x03` inside `0x7a`, a full-access slot must meet the threshold
+by itself. It can call a contract or send value. Contract creation uses the
+ordinary account nonce. Session keys and multisig use the registered mode.
 
-## TypeScript / viem SDK (`examples/evm/viem`)
+```text
+slot 1, lane 0    nonce 0 -> 1 -> 2
+slot 1, lane 1    nonce 0 --------> 1
+maintenance       generation 0 -> generation 1, eight fresh lanes
+```
 
-`@commonware/evm-viem` ([`examples/evm/viem`](./viem/README.md)) provides a drop-in **viem v2** client (`commonware` chain, `pqAccount`, `createCommonwareClient`, `migrateToPq`) and a **Wagmi / RainbowKit** EIP-1193 connector (`@commonware/evm-viem/wagmi`) so existing `sendTransaction`, `writeContract`, `deployContract`, `signMessage`, and `useWriteContract` calls work natively with `0x7a` post-quantum transactions and zero callsite changes.
+Each lane's first payment carries the original public opening. Any one can
+activate the wallet. A payment signs its own successor and advances just
+that lane in `0x0201`. A registration proof consumes one position too.
+The high 32 nonce bits select the generation, the low 32 select the step.
 
----
+A signer must durably reserve each position for one exact message before
+signing. Retry the same bytes. To recover after losing the record, derive
+the same wallet from the seed and have a funded relayer send
+`Wallet::reset(slot, generation)` to `0x0201`. This retires all outstanding
+payments and replaces the maintenance key even if the first payment never
+landed. Wait for finality before using the new generation. A reset cannot
+restore revoked authority or change a slot's permissions. Read-only contract
+signature checks cannot consume one-time keys.
 
-## Verification
+## RPC and indexing
+
+Use `submit_raw_tx_with_db` with a committed snapshot for registered and
+WOTS+C payments. A finalized block sink receives raw transactions, receipts,
+a state diff and consensus metadata. The queue is in memory. Keep a durable
+height and backfill missing blocks before advancing the published head.
+A downstream adapter must support custom transaction and receipt type
+`0x7a`, seed genesis and replay the chain's execution rules. The Ethereum-only
+writer cannot ingest these blocks directly.
+
+## Stable-leader experiment
+
+Build for the CPUs in the deployment. Use a new, private output directory.
+The generator writes disposable signing keys, a manifest and the public
+schedule. The deployer runs each validator with `--hosts` and `--config`.
 
 ```bash
-cargo test -p commonware-evm-rules -p commonware-evm --all-targets --all-features
-cargo clippy -p commonware-evm-rules -p commonware-evm --all-targets --all-features -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc -p commonware-evm-rules -p commonware-evm --no-deps --all-features
+umask 077
+cargo build --release -p commonware-evm --features fleet --bin commonware-evm-fleet
+target/release/commonware-evm-fleet generate --tag "$TAG" --output "$RUN"
+deployer aws create --config "$RUN/config.yaml"
+# Collect the applied and complete events from every validator.
+deployer aws destroy --tag "$TAG"
 ```
+
+Use a fresh configuration for each run. The signing process refuses to
+restart in the same directory. It prepares one signature per transaction, then
+waits for authenticated records from all peers. The same physical leader
+opens each epoch's first term. Real epochs, votes and voting keys advance.
+
+The default workload transfers 1 gwei to a distinct recipient per lane.
+Pass `--workload clob` to `generate` to place orders across 4,096 markets.
+The [order book](src/bin/fleet/workload.rs) runs the same bytecode as the
+[reference contract](https://github.com/commonwarexyz/monorepo/blob/a88a3e168f/examples/evm/src/evm/clob.rs).
+It stores one bid and one ask per market. Each lane alternates sides and
+declares four storage keys. Every replica checks the emitted orders against
+the sequence counters in the applied diff. Count one transaction per order,
+including orders that rest. The `fills` field counts orders with a nonzero fill.
+
+Only the leader submits transactions, using the state after each finalized
+block to authenticate the next request on a lane. Earlier steps pay a higher
+tip so a busy lane cannot crowd out the other openings. Count only successful
+transactions at matching heights on all replicas. Separate opening payments
+from steady traffic and include the elapsed time for empty blocks and epoch
+changes. This measures validator throughput with local submission and
+presigned transactions. RPC, wallet signing and external indexing are outside
+the timed path.

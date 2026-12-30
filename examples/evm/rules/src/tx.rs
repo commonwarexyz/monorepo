@@ -76,90 +76,9 @@ pub struct TxAuthContext {
     pub pq_verified_weight: u16,
 }
 
-/// Maximum allowed duration (365 days in seconds) for temporary classical secp256k1 EOA
-/// onboarding under [`EoaPolicy::HybridUntil`].
-pub const MAX_HYBRID_WINDOW_SECS: u64 = 365 * 86_400;
-
-/// Chain-wide EOA transaction-origination policy.
-///
-/// - [`Self::PqOnly`] (**default**): enforces strict post-quantum-only transaction origination
-///   from Block 0 (`BootstrapPq` and registered PQ `0x7a` transactions only). Rejects all
-///   classical secp256k1 `0x00..=0x04` and non-PQ `0x7a` transactions at both mempool ingress and
-///   consensus execution. `ECRECOVER (0x01)` continues verifying foreign secp256k1 signatures
-///   (e.g., cross-chain bridges and attestations) while honoring per-account freezes.
-/// - [`Self::HybridUntil`]: opt-in temporary classical EOA / Foundry onboarding window that
-///   **automatically** transitions to strict `PqOnly` once `block.timestamp >= sunset_timestamp`.
-///   Node startup enforces `genesis_timestamp < sunset_timestamp <= genesis_timestamp +
-///   MAX_HYBRID_WINDOW_SECS` and logs a warning so classical ECDSA can never remain open
-///   indefinitely.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum EoaPolicy {
-    /// Strict post-quantum-only transaction origination from Block 0 (**default**).
-    #[default]
-    PqOnly,
-    /// Temporary classical EOA / Foundry onboarding window ending automatically at
-    /// `sunset_timestamp` (Unix seconds, bounded by [`MAX_HYBRID_WINDOW_SECS`]).
-    HybridUntil {
-        /// Consensus block timestamp (Unix seconds) at which classical origination stops.
-        sunset_timestamp: u64,
-    },
-}
-
-impl EoaPolicy {
-    /// Creates a bounded temporary hybrid onboarding policy that automatically switches to strict
-    /// post-quantum-only at `sunset_timestamp` (Unix seconds).
-    pub const fn hybrid_until(sunset_timestamp: u64) -> Self {
-        Self::HybridUntil { sunset_timestamp }
-    }
-
-    /// Returns `true` if classical secp256k1 EOA transaction origination is permitted at
-    /// `block_timestamp` (Unix seconds).
-    pub const fn allows_classical_at(self, block_timestamp: u64) -> bool {
-        match self {
-            Self::PqOnly => false,
-            Self::HybridUntil { sunset_timestamp } => block_timestamp < sunset_timestamp,
-        }
-    }
-
-    /// Validates that any configured [`Self::HybridUntil`] window is strictly positive and does
-    /// not exceed [`MAX_HYBRID_WINDOW_SECS`] past `genesis_timestamp`.
-    pub fn validate(self, genesis_timestamp: u64) -> Result<(), String> {
-        match self {
-            Self::PqOnly => Ok(()),
-            Self::HybridUntil { sunset_timestamp } => {
-                if sunset_timestamp <= genesis_timestamp {
-                    return Err(format!(
-                        "EoaPolicy::HybridUntil sunset_timestamp ({sunset_timestamp}) must be greater than genesis_timestamp ({genesis_timestamp})"
-                    ));
-                }
-                let max_sunset = genesis_timestamp.saturating_add(MAX_HYBRID_WINDOW_SECS);
-                if sunset_timestamp > max_sunset {
-                    return Err(format!(
-                        "EoaPolicy::HybridUntil sunset_timestamp ({sunset_timestamp}) exceeds maximum allowed window of {MAX_HYBRID_WINDOW_SECS}s past genesis ({max_sunset})"
-                    ));
-                }
-                Ok(())
-            }
-        }
-    }
-
-    /// Canonical 9-byte encoding committed into the genesis allocation root.
-    pub fn encode_commitment_bytes(self) -> [u8; 9] {
-        let mut out = [0u8; 9];
-        if let Self::HybridUntil { sunset_timestamp } = self {
-            out[0] = 1;
-            out[1..9].copy_from_slice(&sunset_timestamp.to_be_bytes());
-        }
-        out
-    }
-}
-
-/// Per-EVM extension state (chain EOA policy + transient per-tx key-blob scratchpad).
+/// Key blobs staged during this transaction.
 #[derive(Clone, Debug, Default)]
 pub struct CwEvmExt {
-    /// Chain-wide EOA transaction origination policy ([`EoaPolicy::PqOnly`] or
-    /// [`EoaPolicy::HybridUntil`]).
-    pub eoa_policy: EoaPolicy,
     /// Content-addressed key blobs staged during the current transaction; liveness is gated by
     /// journaled transient storage under [`KEY_BLOB_TSTORE_ADDR`] so frame reverts discard them.
     pub staged_key_blobs: B256Map<Bytes>,

@@ -2,7 +2,7 @@
 //!
 //! Covers every security invariant and migration phase across 4-validator consensus + `Rayon`
 //! parallel EIP-7928 BAL verification:
-//! 1. 3-phase migration (Pre-Q classical EOA/Foundry -> Hybrid FN-DSA-512 + ML-DSA-65 -> PQ-Frozen)
+//! 1. Owner migration from a classical EOA to frozen FN-DSA-512 and ML-DSA-65 keys,
 //!    including EIP-7702 atomic delegation clearing, EIP-7702 freeze veto, classical tx rejection,
 //!    and frozen-aware `ECRECOVER (0x01)`.
 //! 2. Counterfactual PQ-from-Block-0 (`BootstrapPq` 2-of-2 FN-DSA-512 + ML-DSA-65) + nonce=1.
@@ -32,17 +32,15 @@ use commonware_cryptography_ml_dsa::{MlDsa65, PrivateKey as MlDsaPrivateKey};
 use commonware_evm::{
     ChannelSink, Ed25519Preset, EvmConfig, EvmNode, GenesisAccount, OrchestratorConfig,
     OutboxEvent, SchemeBuilder, ValidatorNetwork, channels, max_p2p_message_size,
-    parallel::{
-        decode_bal, execute_follower_parallel_bal_with_policy, execute_proposer_with_bal_limited,
-    },
+    parallel::{decode_bal, execute_follower_parallel_bal, execute_proposer_with_bal},
     rules::{
         AA_CRYPTO_NAMESPACE, ACCOUNT_MANAGER_ADDRESS, AaAuthMode, AaSignerWitness, BootstrapKey,
         BootstrapSpec, CwEvmTypes, CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT,
-        DEFAULT_CHAIN_ID, EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE, EoaPolicy,
-        FNDSA512_VERIFY_ADDRESS, FeePolicy, IAccountManager, KeyType, MAX_HYBRID_WINDOW_SECS,
-        MLDSA65_VERIFY_ADDRESS, StaticCommitteePolicy, TxAaNative, TxAuthRole,
+        DEFAULT_CHAIN_ID, EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE,
+        FNDSA512_VERIFY_ADDRESS, FeePolicy, IAccountManager, KeyType, MLDSA65_VERIFY_ADDRESS,
+        StaticCommitteePolicy, TxAaNative, TxAuthRole,
         aa::{EIP1271_MAGIC, eip1271_digest, encode_key_blob, key_blob_id, pop_digest},
-        build_evm_with_policy,
+        build_evm,
         tx::TX_AA_NATIVE_TYPE,
     },
     state::PreloadedDb,
@@ -54,105 +52,13 @@ use commonware_p2p::{
 };
 use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
 use commonware_runtime::{
-    Clock as _, Quota, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    Clock as _, Quota, Runner as _, Strategizer as _, Supervisor as _, buffer::paged::CacheRef,
+    deterministic,
 };
 use commonware_utils::{NZU16, NZU32, NZUsize, ordered::Set, probability::Probability};
 use evm2::{env::BlockEnv, ethereum::TxEnvelope as Evm2TxEnvelope, evm::InMemoryDB};
 use k256::ecdsa::SigningKey;
-use std::{collections::BTreeMap, marker::PhantomData, sync::Arc, time::Duration};
-
-const TEST_HYBRID_POLICY: EoaPolicy =
-    EoaPolicy::hybrid_until(1_700_000_000 + MAX_HYBRID_WINDOW_SECS);
-
-#[allow(clippy::too_many_arguments)]
-fn execute_proposer_with_bal<P, Staking, F>(
-    chain_id: u64,
-    staking: &Staking,
-    fee_policy: FeePolicy,
-    preloaded: &PreloadedDb,
-    height: u64,
-    parent_eth_hash: B256,
-    timestamp: u64,
-    gas_limit: u64,
-    base_fee: u64,
-    beneficiary: Address,
-    epoch: u64,
-    txs: &[(Bytes, Address)],
-    drop_invalid: bool,
-    decode_tx: F,
-) -> Result<commonware_evm::parallel::BalBlockExecution, ExecutionError>
-where
-    P: commonware_cryptography::PublicKey,
-    Staking: commonware_evm::rules::StakingPolicy<P>,
-    F: Fn(&Bytes, Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError>,
-{
-    execute_proposer_with_bal_limited(
-        chain_id,
-        staking,
-        fee_policy,
-        TEST_HYBRID_POLICY,
-        preloaded,
-        height,
-        parent_eth_hash,
-        timestamp,
-        gas_limit,
-        base_fee,
-        beneficiary,
-        epoch,
-        txs,
-        usize::MAX,
-        drop_invalid,
-        decode_tx,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn execute_follower_parallel_bal<P, Staking, S, F>(
-    chain_id: u64,
-    staking: &Staking,
-    fee_policy: FeePolicy,
-    strategy: &S,
-    preloaded: Arc<PreloadedDb>,
-    height: u64,
-    parent_eth_hash: B256,
-    timestamp: u64,
-    gas_limit: u64,
-    base_fee: u64,
-    beneficiary: Address,
-    epoch: u64,
-    txs: &[(Bytes, Address)],
-    block_bal: &alloy_eip7928::BlockAccessList,
-    bal_bytes: Bytes,
-    bal_hash: B256,
-    decode_tx: F,
-) -> Result<commonware_evm::parallel::BalBlockExecution, ExecutionError>
-where
-    P: commonware_cryptography::PublicKey,
-    Staking: commonware_evm::rules::StakingPolicy<P>,
-    S: commonware_parallel::Strategy,
-    F: Fn(&Bytes, Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError> + Sync,
-{
-    execute_follower_parallel_bal_with_policy(
-        chain_id,
-        staking,
-        fee_policy,
-        TEST_HYBRID_POLICY,
-        strategy,
-        preloaded,
-        height,
-        parent_eth_hash,
-        timestamp,
-        gas_limit,
-        base_fee,
-        beneficiary,
-        epoch,
-        txs,
-        block_bal,
-        bal_bytes,
-        bal_hash,
-        decode_tx,
-    )
-}
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 const BENEFICIARY: Address = address!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
 const RECEIVER: Address = address!("2222222222222222222222222222222222222222");
@@ -1371,7 +1277,7 @@ fn native_pq_verify_precompiles_tx_auth_and_eip1271() {
         basefee: U256::from(DEFAULT_BASE_FEE),
         ..BlockEnv::<CwEvmTypes>::default()
     };
-    let mut evm = build_evm_with_policy(DEFAULT_CHAIN_ID, block_env, db, [], TEST_HYBRID_POLICY);
+    let mut evm = build_evm(DEFAULT_CHAIN_ID, block_env, db, []);
 
     // 1. Activate counterfactual PQ account AND invoke FNDSA512_VERIFY (0x0202) via PRECOMPILE_PROBE!
     let mut tx1 = TxAaNative {
@@ -1560,7 +1466,7 @@ fn four_validator_consensus_finalizes_pq_from_block_0_0x7a_transactions() {
             .map(|s| Ed25519Preset::new(ed25519::PrivateKey::from_seed(s)))
             .collect();
         let participants_vec: Vec<ed25519::PublicKey> =
-            presets.iter().map(SchemeBuilder::public_key).collect();
+            presets.iter().map(SchemeBuilder::name).collect();
         let participants = Set::try_from(participants_vec.clone()).unwrap();
         let n = u32::try_from(participants_vec.len()).unwrap();
 
@@ -1594,12 +1500,12 @@ fn four_validator_consensus_finalizes_pq_from_block_0_0x7a_transactions() {
 
         const LABELS: [&str; 4] = ["pq_0", "pq_1", "pq_2", "pq_3"];
         let quota = Quota::per_second(NZU32!(10_000));
-        let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
+        let strategy = context.strategy(NZUsize!(4));
         let mut rxs = Vec::new();
         let mut _handles = Vec::new();
 
         for (idx, preset) in presets.into_iter().enumerate() {
-            let pk = preset.public_key();
+            let pk = preset.name();
             let ctrl = oracle.control(pk.clone());
             let mut evm_cfg = EvmConfig::new(participants.clone());
             evm_cfg.partition_prefix = format!("pqaa-{idx}");
@@ -1625,7 +1531,7 @@ fn four_validator_consensus_finalizes_pq_from_block_0_0x7a_transactions() {
                 probe: ctrl.register(channels::PROBE, quota).await.unwrap(),
                 peer_provider: oracle.manager(),
                 blocker: oracle.control(pk),
-                _marker: PhantomData,
+                on_epoch: None,
             };
 
             let (node, handle) = EvmNode::builder(

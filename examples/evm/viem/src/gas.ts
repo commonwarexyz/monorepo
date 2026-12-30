@@ -6,6 +6,7 @@ import {
   EIP7825_MAX_TX_GAS_LIMIT,
   KEY_BLOB_DEPOSIT_GAS_PER_BYTE,
   KEY_BLOB_LOAD_GAS,
+  KeyType,
   maxSignatureLengthForKeyType,
   verifyGasForKeyType,
   type AaAuthModeValue,
@@ -29,13 +30,13 @@ export interface EstimateAaGasParams {
   isCreate: boolean;
   /** Optional EIP-2930 access list. */
   accessList?: AccessList;
-  /** Authorization mode (`Registered`, `ImplicitSecp256k1`, or `BootstrapPq`). */
+  /** Authorization mode. */
   authMode: AaAuthModeValue;
   /** Signer descriptors that will sign the transaction. */
   signers: readonly GasSignerDescriptor[];
-  /** RLP-encoded `BootstrapSpec` bytes (non-empty iff `authMode === BootstrapPq`). */
+  /** RLP-encoded `BootstrapSpec` bytes for an opening. */
   bootstrapSpecRlp?: Hex;
-  /** Decoded `BootstrapSpec` (required iff `authMode === BootstrapPq`). */
+  /** Decoded `BootstrapSpec` for an opening. */
   bootstrapSpec?: BootstrapSpec;
   /** Safety margin over the EVM execution portion in basis points (default: `1500` = +15%). */
   executionSafetyMarginBps?: bigint;
@@ -173,16 +174,22 @@ export function computeAaGasLimit(params: EstimateAaGasParams): bigint {
   let aaExtraGas = 0n;
   for (const s of signers) {
     aaExtraGas += verifyGasForKeyType(s.keyType);
-    if (authMode === AaAuthMode.Registered) {
-      aaExtraGas += KEY_BLOB_LOAD_GAS;
+    if (authMode === AaAuthMode.Registered || authMode === AaAuthMode.WotsC) {
+      aaExtraGas += s.keyType === KeyType.WotsC ? 9_200n : KEY_BLOB_LOAD_GAS;
     }
   }
 
-  if (authMode === AaAuthMode.BootstrapPq) {
+  if (
+    authMode === AaAuthMode.BootstrapPq ||
+    (authMode === AaAuthMode.WotsC && bootstrapSpecRlp !== "0x")
+  ) {
     if (!bootstrapSpec) {
       throw new Error("BootstrapPq gas estimation requires bootstrapSpec");
     }
     for (const k of bootstrapSpec.keys) {
+      if (k.keyType === KeyType.WotsC) {
+        aaExtraGas += 180_000n;
+      }
       // Key blob = 3B prefix (0xefaa01) + 1B keyType + pubkey bytes.
       const blobLen = BigInt(4 + hexToBytes(k.pubkey).length);
       aaExtraGas += blobLen * KEY_BLOB_DEPOSIT_GAS_PER_BYTE + BOOTSTRAP_STORAGE_GAS_PER_KEY;

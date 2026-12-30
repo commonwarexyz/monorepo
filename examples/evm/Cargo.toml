@@ -23,9 +23,17 @@ path = "src/bin/node.rs"
 required-features = ["cli"]
 bench = false
 
+[[bin]]
+name = "commonware-evm-fleet"
+path = "src/bin/fleet/main.rs"
+required-features = ["fleet"]
+test = false
+bench = false
+
 [features]
 default = []
 cli = ["dep:clap", "dep:tracing-subscriber"]
+fleet = ["dep:clap", "dep:commonware-allocator", "dep:commonware-deployer", "dep:rand", "dep:serde", "dep:serde_yaml"]
 
 [dependencies]
 ahash.workspace = true
@@ -36,14 +44,19 @@ alloy-primitives.workspace = true
 alloy-rlp.workspace = true
 bytes.workspace = true
 clap = { workspace = true, features = ["derive"], optional = true }
+commonware-allocator = { workspace = true, features = ["mimalloc"], optional = true }
 commonware-broadcast.workspace = true
 commonware-codec = { workspace = true, features = ["std"] }
-commonware-coding.workspace = true
+commonware-coding-reed-solomon = { workspace = true, features = ["std"] }
 commonware-consensus.workspace = true
 commonware-cryptography = { workspace = true, features = ["std"] }
+commonware-cryptography-blake3 = { workspace = true, features = ["std"] }
 commonware-cryptography-fn-dsa = { workspace = true, features = ["std"] }
 commonware-cryptography-ml-dsa = { workspace = true, features = ["std"] }
 commonware-cryptography-ml-kem = { workspace = true, features = ["std"] }
+commonware-cryptography-slh-dsa = { workspace = true, features = ["std"] }
+commonware-cryptography-wots-c = { workspace = true, features = ["std"] }
+commonware-deployer = { workspace = true, optional = true }
 commonware-evm-rules.workspace = true
 commonware-glue.workspace = true
 commonware-macros.workspace = true
@@ -52,11 +65,15 @@ commonware-parallel = { workspace = true, features = ["std"] }
 commonware-runtime.workspace = true
 commonware-storage = { workspace = true, features = ["std"] }
 commonware-stream.workspace = true
+commonware-stream-wots-c.workspace = true
 commonware-utils = { workspace = true, features = ["std"] }
 evm2.workspace = true
 futures.workspace = true
 prometheus-client.workspace = true
+rand = { workspace = true, features = ["thread_rng"], optional = true }
 rand_core.workspace = true
+serde = { workspace = true, features = ["derive"], optional = true }
+serde_yaml = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, optional = true }

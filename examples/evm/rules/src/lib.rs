@@ -1,11 +1,7 @@
-//! Pure, deterministic EVM execution rules shared by `commonware-evm` validators and
-//! `exoware-evm` historical RPC/tracing replicas.
+//! EVM transaction validation, account management and execution rules.
 //!
-//! This crate intentionally has **zero** dependency on `commonware-runtime`, `tokio`,
-//! `commonware-storage`, or `commonware-consensus`. Every rule, precompile, and hook is a pure
-//! function of its inputs and `evm2` host/database reads so it executes bit-for-bit identically
-//! during live parallel consensus, sequential replay, and `exoware-evm`'s multi-round speculative
-//! `eth_call` prefetch.
+//! Historical replay needs the parent state and the same block environment,
+//! precompiles and transaction handlers as the validator.
 
 pub mod aa;
 pub mod evm;
@@ -64,10 +60,7 @@ pub use aa::{
     IAccountManager, KeyType, TxAaNative, aa_precompiles, eip1271_digest, encode_key_blob,
     extract_tx_key_blob_hashes, pop_digest,
 };
-pub use evm::{
-    CwHooks, build_evm, build_evm_with_policy, cw_precompiles, cw_tx_registry,
-    run_eip2935_system_call,
-};
+pub use evm::{CwHooks, build_evm, cw_precompiles, cw_tx_registry, run_eip2935_system_call};
 pub use fee::{FeePolicy, eip1559_effective_gas_price, eip1559_next_base_fee};
 pub use header::{
     EMPTY_REQUESTS_HASH, EMPTY_WITHDRAWALS_ROOT, ExtraData, ExtraDataError, build_osaka_header,
@@ -79,6 +72,6 @@ pub use staking::{
     StaticCommitteePolicy,
 };
 pub use tx::{
-    CwEvmExt, CwEvmTypes, CwTxEnvelope, CwTxResultExt, EoaPolicy, KEY_BLOB_TSTORE_ADDR,
-    MAX_HYBRID_WINDOW_SECS, TxAuthContext, TxAuthRole,
+    CwEvmExt, CwEvmTypes, CwTxEnvelope, CwTxResultExt, KEY_BLOB_TSTORE_ADDR, TxAuthContext,
+    TxAuthRole,
 };

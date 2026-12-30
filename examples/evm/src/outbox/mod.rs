@@ -54,8 +54,8 @@ pub trait FinalizedBlockSink: Clone + Send + Sync + 'static {
 
     /// Publishes an [`OutboxEvent`] in strict ascending height order.
     ///
-    /// Retried automatically with bounded exponential backoff on error; because `exoware-evm`
-    /// keys are deterministic, at-least-once delivery is strictly idempotent.
+    /// A failed publication can be retried and eventually dropped. Consumers
+    /// must tolerate duplicates and check continuity against a durable cursor.
     fn publish(&self, event: OutboxEvent) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 

@@ -6,6 +6,7 @@ use commonware_codec::{
     EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read, ReadExt as _, Write,
 };
 use commonware_cryptography::{Hasher, blake3};
+use commonware_cryptography_blake3::Blake3;
 use commonware_utils::sequence::FixedBytes;
 use evm2::evm::AccountInfo;
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,12 +43,12 @@ pub const fn code_hash_key(hash: B256) -> CodeHashKey {
     FixedBytes::new(hash.0)
 }
 
-/// Computes the collision-free `StorageQmdb` key for `(address, slot)` using `Blake3`.
+/// Computes the `StorageQmdb` key for `(address, slot)` using `Blake3`.
 pub fn storage_db_key(address: Address, slot: U256) -> blake3::Digest {
     let mut input = [0u8; 52];
     input[..20].copy_from_slice(address.as_slice());
     input[20..52].copy_from_slice(&slot.to_be_bytes::<32>());
-    blake3::Blake3::hash(&[&input[..]])
+    Blake3::hash(&[&input[..]])
 }
 
 /// Fixed 72-byte EVM account record stored in `AccountsQmdb`:
