@@ -1867,13 +1867,14 @@ mod tests {
             assert_eq!(rate_limited.get(&named_peers).map(|c| c.get()), Some(1));
             assert_eq!(rate_limited.get(&peers).map_or(0, |c| c.get()), 0);
 
-            // After both cells refill, neither message has to wait.
+            // After both cells refill, two `NamedPeers` pass without waiting. That confirms
+            // `Peers` spent a shared cell in the first burst.
             context.sleep(Duration::from_secs(45)).await;
-            send(&mut remote, types::Payload::Peers(Vec::new())).await;
+            send(&mut remote, named_frame()).await;
             send(&mut remote, named_frame()).await;
             context.sleep(Duration::from_secs(1)).await;
-            assert_eq!(received.get(&named_peers).map(|c| c.get()), Some(3));
-            assert_eq!(received.get(&peers).map(|c| c.get()), Some(2));
+            assert_eq!(received.get(&named_peers).map(|c| c.get()), Some(4));
+            assert_eq!(received.get(&peers).map(|c| c.get()), Some(1));
             assert_eq!(rate_limited.get(&named_peers).map(|c| c.get()), Some(1));
             assert_eq!(rate_limited.get(&peers).map_or(0, |c| c.get()), 0);
         });
