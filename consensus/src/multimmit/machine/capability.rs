@@ -139,11 +139,9 @@ impl<D: Digest> ValidatorAnchor<D> {
             }
         }
     }
-}
 
-#[cfg(any(test, feature = "mocks"))]
-impl<D: Digest> ValidatorAnchor<D> {
     /// A fixture with only the supplied tip has no links below it.
+    #[cfg(any(test, feature = "mocks"))]
     pub(crate) fn from_tip(block: BlockRef<D>, genesis: BlockRef<D>) -> Self {
         let history = if block == genesis {
             History::anchored([block.digest()])

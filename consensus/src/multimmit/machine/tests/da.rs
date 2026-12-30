@@ -21,11 +21,7 @@ use crate::{
                 SignRequest, SigningCompletion, Snapshot, SnapshotCodecConfig,
             },
             eligibility::ChainEligibility,
-            input::{
-                CryptoCompletion, DaVotesOffer, Input, ObservationStatus, Rejection, StepError,
-                StepStatus,
-            },
-            job::Generation,
+            input::{CryptoCompletion, Input, ObservationStatus, Rejection, StepError, StepStatus},
             producer::BuildCompletion,
             reducer::machine::Machine,
             scheduler::DA_VOTE_RUN,
@@ -2131,15 +2127,9 @@ fn a_delayed_offer_must_extend_the_current_certified_parent() {
         let other = da_run_headers(&machine, 1, 2, "rival");
         let parent = if rival { &other[0] } else { &path[0] };
         let routed = route_blocks(&mut machine, 1, &path);
-        let (candidates, ready_through) = plane_eligible_run(&machine, 1, &routed);
-        assert_eq!(candidates.len(), 2);
-        let child = Arc::clone(&candidates[1]);
-        let offer = DaVotesOffer {
-            generation: machine.generation(),
-            chain,
-            candidates,
-            ready_through,
-        };
+        let offer = plane_eligible_run(&machine, 1, &routed);
+        assert_eq!(offer.candidates.len(), 2);
+        let child = Arc::clone(&offer.candidates[1]);
 
         // Certify the offered parent or a rival before the delayed offer arrives.
         let verification = observe(
@@ -2188,14 +2178,10 @@ fn da_vote_offer_from_another_generation_is_stale() {
     let (mut machine, _) = Harness::validator(0).participants(6).start();
     let headers = da_run_headers(&machine, 1, 1, "stale offer");
     let routed = route_blocks(&mut machine, 1, &headers);
-    let (candidates, ready_through) = plane_eligible_run(&machine, 1, &routed);
+    let mut offer = plane_eligible_run(&machine, 1, &routed);
+    offer.generation = offer.generation.next().unwrap();
 
-    let stale = machine.offer_da_votes(DaVotesOffer {
-        generation: Generation::new(machine.generation().get() + 1),
-        chain: ChainId::new(1),
-        candidates,
-        ready_through,
-    });
+    let stale = machine.offer_da_votes(offer);
     assert_eq!(stale, StepStatus::StaleCompletion);
     machine.settle(poll_seed(), Until::CursorAdvance);
     assert!(

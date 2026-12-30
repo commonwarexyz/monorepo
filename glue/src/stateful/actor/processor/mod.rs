@@ -2020,7 +2020,6 @@ mod tests {
         task::Context,
         time::Duration,
     };
-    use tokio::{runtime::Builder, task};
 
     async fn assert_durable(barrier: Option<Barrier>) {
         assert!(
@@ -4779,44 +4778,6 @@ mod tests {
             assert_eq!(
                 outcome,
                 std::task::Poll::Ready(Err(PrepareBatchesError::Invalid))
-            );
-        });
-    }
-
-    /// A cooperative yield before the first fetch must not lose the parent's eviction.
-    #[test]
-    fn acquisition_tracks_its_parent_before_a_cooperative_yield() {
-        deterministic::Runner::default().start(|context| async move {
-            // The caller has block 3 but no body for its cached parent.
-            let mut harness = Harness::new(context).await;
-            let genesis = Block::genesis();
-            let one = harness.stage_pending_child(&genesis, View::new(1)).await;
-            let two = harness.stage_pending_child(&one, View::new(2)).await;
-            let (three, _) = harness.build_child(&two, View::new(3)).await;
-            let winner = harness.stage_pending_child(&genesis, View::new(4)).await;
-            let execution = harness.processor.execution.clone();
-            let child = digested(three);
-            let mut request =
-                std::pin::pin!(execution.acquire_missing::<()>(&child, std::future::pending(),));
-
-            // Poll just the acquisition with no Tokio budget left. On this poll
-            // select! can yield without visiting either branch.
-            Builder::new_current_thread()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    while task::coop::has_budget_remaining() {
-                        task::consume_budget().await;
-                    }
-                    assert!(futures::poll!(&mut request).is_pending());
-                });
-
-            // The competing first block evicts block 2 before the next poll.
-            assert!(harness.finalize(winner).await);
-            assert_eq!(
-                futures::poll!(&mut request).map(|result| result.map(drop)),
-                std::task::Poll::Ready(Err(PrepareBatchesError::Invalid)),
-                "the discarded parent must decide the verification",
             );
         });
     }

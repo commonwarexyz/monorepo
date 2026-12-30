@@ -5,7 +5,6 @@ use super::super::{
     capability::{AppJob, Capability, CryptoJob, ResolverCommand},
     durability::{BatchId, Cursor, DomainEvent, DurableEffect, PersistJob, ReplayError, Snapshot},
     input::{DaVotesOffer, Input, PollResult, Step, StepError, StepStatus},
-    job::Generation,
     reducer::machine::{Inspection, Machine},
     verification::{Verdict, VerificationCompletion, VerifyJob},
 };
@@ -436,11 +435,6 @@ impl<H: Hasher, S: Scheme> Driver<H, S> {
     /// Returns the durably appended events after the checkpoint, in cursor order.
     pub(in crate::multimmit::machine) fn journal(&self) -> &[DomainEvent<S, H::Digest>] {
         &self.journal
-    }
-
-    /// Returns the machine's process generation.
-    pub const fn generation(&self) -> Generation {
-        self.machine.generation()
     }
 
     /// Returns whether the next poll begins this node's vote pass for the current view.
