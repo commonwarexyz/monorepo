@@ -94,10 +94,47 @@ extern crate alloc;
     commonware_stability_RESERVED
 )))] // ALPHA
 pub mod consensus;
+#[cfg(not(any(
+    commonware_stability_BETA,
+    commonware_stability_GAMMA,
+    commonware_stability_DELTA,
+    commonware_stability_EPSILON,
+    commonware_stability_RESERVED
+)))] // ALPHA
+#[doc(hidden)]
+pub mod merkle;
 commonware_macros::stability_mod!(ALPHA, mod scheme);
 commonware_macros::stability_mod!(ALPHA, mod simd);
 
 commonware_macros::stability_scope!(ALPHA {
+    #[doc(hidden)]
+    pub mod chains {
+        use crate::scheme::{HashFamily, private::HashSuite as _};
+        pub use crate::simd::{ChainJob, MAX_N};
+
+        /// Hashes concatenated parts into `n <= MAX_N` bytes.
+        #[inline]
+        pub fn hash_n<H: HashFamily>(parts: &[&[u8]], n: usize) -> [u8; MAX_N] {
+            H::Suite::hash_n(parts, n)
+        }
+
+        /// Expands framed key material into concatenated starting chain nodes.
+        #[inline]
+        pub fn expand_chain_starts<H: HashFamily>(parts: &[&[u8]], out: &mut [u8]) {
+            H::Suite::expand_chain_starts(parts, out);
+        }
+
+        /// Advances independent chains in place using `H`'s SIMD backend.
+        #[inline]
+        pub fn run_chains<H: HashFamily>(
+            jobs: &mut [ChainJob],
+            n: usize,
+            table: Option<(&mut [u32], usize)>,
+        ) {
+            H::Suite::run_chains(jobs, n, table);
+        }
+    }
+
     /// A forest of `ROOTS` complete binary Merkle trees, each `HEIGHT` edges tall.
     ///
     /// Each path carries one hash per level. The root count must be a power of two

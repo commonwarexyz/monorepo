@@ -1,3 +1,19 @@
+["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<AlignedCertificateProof<ed25519::PublicKey,\nWotsCBlake3W512,Epoch2p4Roots2>>"]
+n_cases = 64
+hash = "afd7f9fbe34e72ac387b651b87ee20bdb59cf887f66afc39064c45e0237b9fe4"
+
+["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<AlignedEpochCommitment<Sha256Digest>>"]
+n_cases = 64
+hash = "9300d7c87ec3e20b06939dbd9c1b8885a4ee4d79a2373625953989fcffb53960"
+
+["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<AlignedLightCertificate<ed25519::PublicKey,\nWotsCBlake3W512,Epoch2p4Roots2>>"]
+n_cases = 64
+hash = "5995341744efe27932002ea0fc5a79aa7f66644acbb31f7ad911afcbf4ba16cc"
+
+["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<AlignedSignerProof<ed25519::PublicKey>>"]
+n_cases = 64
+hash = "47206c0af51f5715e1e1aae60ed953de65f958d684666644e75c097f88a01673"
+
 ["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<Certificate<WotsCBlake3W1024,Epoch2p4Roots2>>"]
 n_cases = 64
 hash = "c1169ff6a0d148427db943d16cd2973e71347e0f3ec1d2a075ca8f145f4e723b"
