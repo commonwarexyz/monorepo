@@ -167,8 +167,8 @@ const GAPPED_CONFIGURATION: u8 = 15;
 /// nodes 2 and 3 to every node alone, so no block is a quorum.
 const GAPPED_PARTITION_SEEDS: &[u16] = &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
 
-/// Whether seed `i` of the Standard or compound target is a [`quiet`] seed
-/// that finalizes nothing from the end of its lead-in to GST
+/// Whether seed `i` of the Standard, clog, slow-link or compound target is a
+/// [`quiet`] seed that finalizes nothing from the end of its lead-in to GST
 /// ([`gapped_standard`]; a compound one takes a cut alone, [`compound_slot`]).
 /// Its lead-in finalizes at most [`crate::MAX_LEAD_IN_BLOCKS`] views, so its
 /// heal finds every node well below its required containers, which are then
@@ -1820,7 +1820,7 @@ pub const TARGETS: [SeedTarget; 47] = [
         "StandardClog",
         ClogInput::PREFIX_LEN,
         CLOG_AXES,
-        |count| slotted::<_, ClogExt>("exp_simplex_cert_mock_clog", count, standard, slot),
+        |count| slotted::<_, ClogExt>("exp_simplex_cert_mock_clog", count, gapped_standard, slot),
         inspect_clog,
         |data| {
             run(data, |input: ClogInput| {
@@ -2031,7 +2031,7 @@ pub const TARGETS: [SeedTarget; 47] = [
         "StandardSlow",
         SlowInput::PREFIX_LEN,
         SLOW_AXES,
-        |count| slotted::<_, SlowExt>("exp_simplex_cert_mock_slow", count, standard, slot),
+        |count| slotted::<_, SlowExt>("exp_simplex_cert_mock_slow", count, gapped_standard, slot),
         inspect_slow,
         |data| {
             run(data, |input: SlowInput| {
@@ -2571,8 +2571,9 @@ fn covering_committee(row: &[&AxisValue], committees: &[(&AxisValue, u8)]) -> Op
 }
 
 /// The extensions of a cyclic row on the standard target: the row's term,
-/// partition, knobs, channel cut and committee on the mild defaults of every
-/// other field, on four nodes with one fault for a row without a committee.
+/// partition, knobs, channel cut, storage plan and committee on the mild
+/// defaults of every other field, on four nodes with one fault for a row
+/// without a committee.
 fn covering_standard(row: &[&AxisValue]) -> catalog::Standard {
     let mut extensions = <catalog::Standard as ConfigTuple>::mild_default();
     extensions.0.containers = COVERING_CONTAINERS;
@@ -2584,6 +2585,9 @@ fn covering_standard(row: &[&AxisValue]) -> catalog::Standard {
     extensions.5 = covering_knobs(row);
     if takes(row, &reach_audit::PERSISTENT_CUT) {
         extensions.8 = COVERING_PERSISTENT_CUT;
+    }
+    if let Some(storage) = covering_storage(row) {
+        extensions.10 = storage;
     }
     extensions
 }
@@ -2621,8 +2625,8 @@ fn covering_vrf(row: &[&AxisValue]) -> catalog::VrfAudit {
 }
 
 /// The extensions of a row of the seven-node audit target: the row's
-/// handoff, partition, committee, knobs and channel cut on the mild defaults
-/// of every other field, which reject no certification.
+/// handoff, partition, committee, knobs, channel cut and storage plan on the
+/// mild defaults of every other field, which reject no certification.
 fn covering_n7(row: &[&AxisValue]) -> catalog::N7Audit {
     let mut extensions = <catalog::N7Audit as ConfigTuple>::mild_default();
     extensions.0.containers = COVERING_CONTAINERS;
@@ -2635,17 +2639,39 @@ fn covering_n7(row: &[&AxisValue]) -> catalog::N7Audit {
     if takes(row, &reach_audit::PERSISTENT_CUT) {
         extensions.9 = COVERING_PERSISTENT_CUT;
     }
+    if let Some(storage) = covering_storage(row) {
+        extensions.11 = storage;
+    }
     extensions
 }
 
-/// The storage bytes of each storage value but the plan that is off
-/// ([`StorageIoExt`]): I/O errors on reads, writes and syncs at a 20% rate,
-/// I/O errors on restarts at that rate, and a bit flip, each from step 1 on.
-const COVERING_STORAGE_IO: [(&AxisValue, [u8; 2]); 3] = [
-    (&reach_audit::STORAGE_IO_ERROR, [4 | (6 << 3), 2 | (1 << 3)]),
-    (&reach_audit::STORAGE_IO_ON_RESTART, [7, 2 | (1 << 3)]),
+/// The storage bytes of I/O errors on reads, writes and syncs at a 20% rate
+/// from step 1 on ([`StorageIoExt`]).
+const COVERING_IO_ERROR: [u8; 2] = [4 | (6 << 3), 2 | (1 << 3)];
+
+/// The storage bytes of I/O errors on restarts at a 20% rate from step 1 on.
+const COVERING_IO_RESTART: [u8; 2] = [7, 2 | (1 << 3)];
+
+/// The storage bytes of each storage value but the plan that is off: the
+/// I/O errors and the I/O errors on restarts above and, on the chaos
+/// targets, a bit flip, each from step 1 on. Two victims take the I/O
+/// errors on the first and a second plan drawn from the tape.
+const COVERING_STORAGE_IO: [(&AxisValue, [u8; 2]); 6] = [
+    (&reach_audit::STORAGE_IO_ERROR, COVERING_IO_ERROR),
+    (&reach_audit::STORAGE_IO_ON_RESTART, COVERING_IO_RESTART),
     (&reach_audit::STORAGE_IO_BITFLIP, [6, (1 << 3) | (1 << 6)]),
+    (&reach_audit::CONNECTED_IO_ERROR, COVERING_IO_ERROR),
+    (&reach_audit::CONNECTED_IO_RESTART, COVERING_IO_RESTART),
+    (&reach_audit::CONNECTED_TWO_VICTIMS, COVERING_IO_ERROR),
 ];
+
+/// The storage plan of the storage value `row` takes, if any.
+fn covering_storage(row: &[&AxisValue]) -> Option<StorageIoExt> {
+    COVERING_STORAGE_IO
+        .iter()
+        .find(|(value, _)| takes(row, value))
+        .map(|(_, raw)| StorageIoExt { raw: *raw })
+}
 
 /// The extensions of a row of the chaos targets: the row's handoff, knobs
 /// and storage plan on the mild defaults of every other field.
@@ -2654,11 +2680,8 @@ fn covering_chaos(row: &[&AxisValue]) -> catalog::Chaos {
     extensions.0.containers = COVERING_CONTAINERS;
     extensions.1 = covering_term(row);
     extensions.2 = covering_knobs(row);
-    if let Some((_, raw)) = COVERING_STORAGE_IO
-        .iter()
-        .find(|(value, _)| takes(row, value))
-    {
-        extensions.6 = StorageIoExt { raw: *raw };
+    if let Some(storage) = covering_storage(row) {
+        extensions.6 = storage;
     }
     extensions
 }
@@ -2779,8 +2802,9 @@ pub fn joint_covering_seeds() -> Vec<CoveringSeed> {
 
 /// The rows of `profile` for [`joint_covering_seeds`]: its 2-wise covering
 /// rows and, on the compound profile, one row per stacked pair (its extra
-/// cells) on four nodes, the `Wait` handoff and the default knobs. The extra
-/// cells of the standard target's profile lie in rows of [`covering_seeds`].
+/// cells) on four nodes, with no storage plan, the `Wait` handoff and the
+/// default knobs. The extra cells of the standard target's profile lie in
+/// rows of [`covering_seeds`].
 fn joint_rows(profile: &'static reach::JointProfile) -> Vec<Vec<&'static AxisValue>> {
     let mut rows = profile.covering_rows();
     if std::ptr::eq(profile, &reach_audit::COMPOUND_MODES) {
@@ -2788,6 +2812,7 @@ fn joint_rows(profile: &'static reach::JointProfile) -> Vec<Vec<&'static AxisVal
             let mut row: Vec<&'static AxisValue> = cell.values.iter().collect();
             row.extend([
                 &reach_audit::N4,
+                &reach_audit::STORAGE_OFF,
                 &reach_audit::HANDOFF_WAIT,
                 &reach_audit::KNOBS_DEFAULT,
             ]);
@@ -2799,8 +2824,9 @@ fn joint_rows(profile: &'static reach::JointProfile) -> Vec<Vec<&'static AxisVal
 
 /// The rows of the connected seeds of the standard batch, in the axis order
 /// of the standard target's profile ([`reach_audit::COMMITTEE_MODES`]): each
-/// valid cell of that profile with a connected network lies in a row of its
-/// class, the last row's aggressive knob the only safety-only value.
+/// valid cell of that profile with the connected fault schedule
+/// ([`reach_audit::CONNECTED`]) lies in a row of its class, the last row's
+/// aggressive knob the only safety-only value.
 const CONNECTED_ROWS: [[&AxisValue; 7]; 5] = {
     use reach_audit::{
         CONNECTED, ELECTOR_CYCLIC, HANDOFF_STAGE_MODE, HANDOFF_VOTE_MODE, HANDOFF_WAIT,
@@ -3134,13 +3160,16 @@ mod tests {
         }
     }
 
-    /// Every gapped seed of the Standard and compound batches decodes to a
-    /// run that must make progress, on four correct nodes split into blocks
-    /// none of which is a quorum, with twelve required containers, more than
-    /// one above the longest lead-in; a compound one arms the cut alone.
+    /// Every gapped seed of the Standard, clog, slow-link and compound
+    /// batches decodes to a run that must make progress, on four correct
+    /// nodes split into blocks none of which is a quorum, with twelve
+    /// required containers, more than one above the longest lead-in; a
+    /// compound one arms the cut alone.
     #[test]
     fn the_gapped_standard_seeds_split_every_quorum() {
         let standard = (target("exp_simplex_cert_mock").generate)(DEFAULT_COUNT);
+        let clog = (target("exp_simplex_cert_mock_clog").generate)(DEFAULT_COUNT);
+        let slow = (target("exp_simplex_cert_mock_slow").generate)(DEFAULT_COUNT);
         let compound = (target("exp_simplex_cert_mock_compound").generate)(DEFAULT_COUNT);
         let gapped: Vec<_> = (0..DEFAULT_COUNT).filter(|&i| gapped(i)).collect();
         assert!(!gapped.is_empty());
@@ -3148,6 +3177,10 @@ mod tests {
         for &i in &gapped {
             let framed: FramedInput<catalog::Standard> = super::decoded(&standard[i]).unwrap();
             inputs.push((i, framed.into_fuzz_input()));
+            let framed: ClogInput = super::decoded(&clog[i]).unwrap();
+            inputs.push((i, framed.into_fuzz_input().0));
+            let framed: SlowInput = super::decoded(&slow[i]).unwrap();
+            inputs.push((i, framed.into_fuzz_input().0));
             let framed: CompoundInput = super::decoded(&compound[i]).unwrap();
             let (input, ext) = framed.into_fuzz_input();
             let plans = ext.plans_for(input.configuration.n as usize);
@@ -3308,6 +3341,97 @@ mod tests {
         }
     }
 
+    /// Each joint covering seed decodes, through its target's decoder, to a
+    /// run that takes every value of its row; the seeds are the same on every
+    /// call.
+    #[test]
+    fn every_joint_covering_seed_decodes_to_its_row() {
+        let seeds = joint_covering_seeds();
+        assert_eq!(seeds, joint_covering_seeds());
+        for seed in &seeds {
+            assert!(seed.data.len() >= MIN_SEED_BYTES, "{:?}", seed.values);
+            let labels = decoded(seed);
+            for value in &seed.values {
+                assert!(
+                    value.holds(|label| labels.contains_key(label)),
+                    "{} {} of {:?}: {labels:?}",
+                    seed.target,
+                    value.name,
+                    seed.values
+                );
+            }
+        }
+    }
+
+    /// Each joint covering seed of the standard, seven-node and compound
+    /// targets with a storage plan decodes to a run that records it, and on
+    /// an all-honest or an invalid committee to one that records no storage
+    /// fault (`standard_storage::admit`), so it takes only the plan that is
+    /// off: no fault-schedule or storage value of the profiles needs a
+    /// committee without a fault.
+    #[test]
+    fn a_storage_plan_without_a_fault_records_no_storage_fault() {
+        let faultless: [(&str, &[u8]); 3] = [
+            ("exp_simplex_cert_mock", &[14, 15]),
+            ("exp_simplex_cert_mock_attributable_n7_audit", &[13, 14, 15]),
+            ("exp_simplex_cert_mock_compound", &[14, 15]),
+        ];
+        let storage = [
+            fault::STORAGE_IO_ACTIVE,
+            fault::STORAGE_IO_BITFLIP,
+            fault::STORAGE_IO_TWO_VICTIMS,
+            crate::STORAGE_IO_RESTART,
+        ];
+        let seeds = joint_covering_seeds();
+        for (target, selectors) in faultless {
+            let planned: Vec<_> = seeds
+                .iter()
+                .filter(|seed| seed.target == target && covering_storage(&seed.values).is_some())
+                .collect();
+            assert!(!planned.is_empty(), "{target}");
+            for seed in planned {
+                assert!(
+                    decoded(seed).contains_key(fault::STORAGE_IO_ACTIVE),
+                    "{target} {:?}",
+                    seed.values
+                );
+                for &selector in selectors {
+                    let data = match target {
+                        "exp_simplex_cert_mock" => {
+                            let mut framed: FramedInput<catalog::Standard> =
+                                super::decoded(&seed.data).unwrap();
+                            framed.extensions.2.configuration = selector;
+                            framed.encode()
+                        }
+                        "exp_simplex_cert_mock_attributable_n7_audit" => {
+                            let mut framed: FramedInput<catalog::N7Audit> =
+                                super::decoded(&seed.data).unwrap();
+                            framed.extensions.2.configuration = selector;
+                            framed.encode()
+                        }
+                        _ => {
+                            let mut framed: CompoundInput = super::decoded(&seed.data).unwrap();
+                            framed.extensions.2.configuration = selector;
+                            framed.encode()
+                        }
+                    };
+                    let labels = decoded(&CoveringSeed {
+                        target,
+                        values: Vec::new(),
+                        data,
+                    });
+                    for label in storage {
+                        assert!(
+                            !labels.contains_key(label),
+                            "{target} {selector} {:?}: {labels:?}",
+                            seed.values
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// The reach and Byzantine counts of one run of a covering seed.
     type CoveringRun<'a> = (
         &'a CoveringSeed,
@@ -3350,7 +3474,9 @@ mod tests {
     /// A connected covering row that also arms another fault family decodes
     /// to a run that takes no fault-schedule value: persistent congestion on
     /// the standard target, and a withheld block on it and on the BLS12-381
-    /// VRF audit target.
+    /// VRF audit target. So does a joint row of the standard or seven-node
+    /// target with a storage plan and persistent congestion or a withheld
+    /// block.
     #[test]
     fn a_connected_row_with_another_fault_takes_no_fault_schedule() {
         let rows = covering_rows();
@@ -3408,6 +3534,63 @@ mod tests {
                 reach_audit::PERSISTENT_CUT,
             ] {
                 assert!(!value.holds(reached), "{target} {}: {labels:?}", value.name);
+            }
+        }
+        let n7 = "exp_simplex_cert_mock_attributable_n7_audit";
+        let seeds = joint_covering_seeds();
+        for (target, profile) in [
+            (standard, &reach_audit::COMMITTEE_MODES),
+            (n7, &reach_audit::N7_MODES),
+        ] {
+            let schedule = profile
+                .axes
+                .iter()
+                .find(|axis| axis.name == "fault_schedule")
+                .expect("a fault schedule")
+                .values;
+            let stored = seeds
+                .iter()
+                .find(|seed| {
+                    seed.target == target && takes(&seed.values, &reach_audit::CONNECTED_IO_ERROR)
+                })
+                .expect("a storage row");
+            let congestion = CongestionExt { raw: [7, 0] };
+            let confounded = |congested: bool| {
+                if target == n7 {
+                    let mut framed: FramedInput<catalog::N7Audit> =
+                        super::decoded(&stored.data).unwrap();
+                    if congested {
+                        framed.extensions.7 = congestion;
+                    } else {
+                        framed.extensions.4 = withhold;
+                    }
+                    framed.encode()
+                } else {
+                    let mut framed: FramedInput<catalog::Standard> =
+                        super::decoded(&stored.data).unwrap();
+                    if congested {
+                        framed.extensions.6 = congestion;
+                    } else {
+                        framed.extensions.4 = withhold;
+                    }
+                    framed.encode()
+                }
+            };
+            for (other, data) in [
+                (fault::CONGESTION_PERSIST, confounded(true)),
+                (mode::WITHHOLD_ACTIVE, confounded(false)),
+            ] {
+                let labels = decoded(&CoveringSeed {
+                    target,
+                    values: Vec::new(),
+                    data,
+                });
+                let reached = |label: &str| labels.contains_key(label);
+                assert!(reached(fault::STORAGE_IO_ACTIVE), "{target}: {labels:?}");
+                assert!(reached(other), "{target}: {labels:?}");
+                for value in schedule {
+                    assert!(!value.holds(reached), "{target} {}: {labels:?}", value.name);
+                }
             }
         }
     }
