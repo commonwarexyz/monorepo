@@ -268,7 +268,7 @@ where
     ///
     /// Hold a read guard for one storage call. A mutation waits for existing guards, and later
     /// reads queue behind the mutation. Idle readers keep no database open. New reads return
-    /// [`Closed`](crate::stateful::db::Closed) once the actor stops.
+    /// [`Closed`] once the actor stops.
     ///
     /// # Errors
     ///
