@@ -515,6 +515,7 @@ impl Private {
     }
 
     /// Works like [Self::expose_unwrap], for code that does not run inside a scrub yet.
+    #[cfg(feature = "std")]
     pub(crate) fn expose_unwrap_unscrubbed(self) -> Scalar {
         self.scalar.expose_unwrap_unscrubbed()
     }

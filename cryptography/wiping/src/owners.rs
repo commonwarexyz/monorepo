@@ -16,7 +16,7 @@ use commonware_cryptography_blake3 as blake3;
 use commonware_cryptography_keccak as keccak;
 use rand_core::{CryptoRng, Rng as _};
 use std::hint::black_box;
-use zeroize::{Zeroize as _, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize as _, ZeroizeOnDrop, Zeroizing, optimization_barrier};
 
 /// A case that moves or drops the owner of a secret.
 struct Case {
@@ -48,6 +48,7 @@ fn assert_clean(cases: Vec<Case>) {
 }
 
 /// A value next to the public state of its user.
+#[expect(dead_code)]
 struct Holder<T> {
     before: [u64; 3],
     value: T,
@@ -66,7 +67,7 @@ fn moves<T: 'static, M: FnMut() -> T + 'static>(
     setup: impl Fn(&Secret) -> M + Sync + 'static,
 ) -> Case {
     #[inline(never)]
-    fn pass<T>(value: T) -> T {
+    const fn pass<T>(value: T) -> T {
         black_box(&value);
         value
     }
@@ -78,13 +79,16 @@ fn moves<T: 'static, M: FnMut() -> T + 'static>(
             Box::new(move || {
                 let returned = make();
                 let passed = black_box(pass::<T> as fn(T) -> T)(returned);
-                let mut holder = Holder {
+                let holder = Holder {
                     before: [1; 3],
                     value: passed,
                     after: 1,
                 };
-                black_box(&mut holder);
-                black_box((&holder.before, &holder.value, holder.after));
+
+                // This keeps the holder in memory and needs no stack. The compiler could place any
+                // new local, such as an argument of [black_box], where a moved value was. It would
+                // then overwrite the copy that the case looks for.
+                optimization_barrier(&holder);
             })
         }),
     }
