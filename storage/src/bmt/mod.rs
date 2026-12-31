@@ -900,7 +900,6 @@ mod tests {
     use commonware_cryptography::sha256::{Digest, Sha256};
     use rstest::rstest;
 
-    #[commonware_macros::stability(ALPHA)]
     #[test]
     fn root_from_digests_matches_tree() {
         for count in 0..=33u32 {
