@@ -45,6 +45,8 @@
 
 use crate::reach::{LivenessFloor, audit, json_string, labels::oracle};
 use commonware_cryptography::{Hasher, Sha256};
+#[cfg(any(unix, test))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -57,6 +59,7 @@ use std::{
 };
 #[cfg(unix)]
 use std::{
+    panic,
     process::{Command, Stdio},
     thread,
     time::Instant,
@@ -134,7 +137,8 @@ pub const REVISION_PREFIX: &str = "sha256:";
 /// The names the gate tries for a new file or directory before it gives up.
 const NEW_NAME_ATTEMPTS: u32 = 100;
 
-/// How often the gate checks whether a running tool exited.
+/// How often the gate checks whether a running tool exited, and the longest
+/// one read of a tool's stream waits for bytes.
 #[cfg(unix)]
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -2223,51 +2227,64 @@ impl Tail {
     }
 }
 
-/// The most chunks the gate reads from one stream before it checks the tool
-/// again, so a stream that never runs dry does not hold it.
+/// Reads `stream` into `add` until the stream ends or `stop` is set. A read
+/// that times out or is interrupted is tried again once `stop` is checked, so
+/// a stream whose reads time out after [`POLL_INTERVAL`] is left within that
+/// time of `stop`, and one that never runs dry after its next read.
 #[cfg(any(unix, test))]
-const CHUNKS_PER_POLL: usize = 16;
-
-/// Reads what `stream` holds now into `add`, at most [`CHUNKS_PER_POLL`]
-/// chunks of `chunk`'s size: whether the stream is still open (it has not
-/// ended) and whether any byte was read. A stream that would block is open.
-#[cfg(any(unix, test))]
-fn pump(
+fn read_stream(
     stream: &mut impl Read,
-    chunk: &mut [u8],
+    stop: &AtomicBool,
     mut add: impl FnMut(&[u8]),
-) -> io::Result<(bool, bool)> {
-    let mut read_any = false;
-    for _ in 0..CHUNKS_PER_POLL {
-        match stream.read(chunk) {
-            Ok(0) => return Ok((false, read_any)),
-            Ok(read) => {
-                add(&chunk[..read]);
-                read_any = true;
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok((true, read_any)),
+) -> io::Result<()> {
+    let mut chunk = vec![0u8; READ_CHUNK];
+    while !stop.load(Ordering::Relaxed) {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => add(&chunk[..read]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) => {}
             Err(error) => return Err(error),
         }
     }
-    Ok((true, read_any))
+    Ok(())
+}
+
+/// Sets its flag when it is dropped, so a scope that ends early or unwinds
+/// tells its readers to leave their streams before it joins them.
+#[cfg(unix)]
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+#[cfg(unix)]
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Starts the reach-audit tool `tool` with `args`, with no stdin, and waits
-/// for it. Its stdout and stderr are sockets the gate reads without blocking,
-/// from this thread only. Its stdout is kept up to [`MAX_JSON_BYTES`] and the
+/// for it. Its stdout and stderr are sockets, each read by a thread of its
+/// own whose reads wait at most [`POLL_INTERVAL`] for bytes, so the gate reads
+/// a stream as fast as the tool writes it; this thread checks the tool every
+/// [`POLL_INTERVAL`]. Its stdout is kept up to [`MAX_JSON_BYTES`] and the
 /// tool is stopped when it prints more; the end of its stderr is kept up to
 /// [`MAX_ECHO_BYTES`]. Once the tool exits, its streams have `drain` to end;
 /// when one is still open then, as when a process the tool started holds it,
-/// the output has `streams_open`. The gate's ends close when this returns, so
-/// such a process holds nothing of the gate's and fails its next write.
+/// the output has `streams_open`. Both readers end, and the gate's ends
+/// close, before this returns, so such a process holds nothing of the gate's
+/// and fails its next write.
 #[cfg(unix)]
 fn spawn_tool_with(tool: &Path, args: &[String], drain: Duration) -> io::Result<AuditOutput> {
     use std::os::{fd::OwnedFd, unix::net::UnixStream};
     let (mut stdout, tool_stdout) = UnixStream::pair()?;
     let (mut stderr, tool_stderr) = UnixStream::pair()?;
-    stdout.set_nonblocking(true)?;
-    stderr.set_nonblocking(true)?;
+    stdout.set_read_timeout(Some(POLL_INTERVAL))?;
+    stderr.set_read_timeout(Some(POLL_INTERVAL))?;
     // The command is dropped at the end of the statement, so only the tool
     // holds its ends of the sockets.
     let mut child = Command::new(tool)
@@ -2277,62 +2294,84 @@ fn spawn_tool_with(tool: &Path, args: &[String], drain: Duration) -> io::Result<
         .stderr(Stdio::from(OwnedFd::from(tool_stderr)))
         .spawn()?;
     let limit = usize::try_from(MAX_JSON_BYTES).unwrap_or(usize::MAX);
-    let (mut head, mut tail) = (Head::new(limit), Tail::new(MAX_ECHO_BYTES));
-    let mut chunk = vec![0u8; READ_CHUNK];
-    let (mut out_open, mut err_open) = (true, true);
-    let mut status = None;
-    let mut deadline = None;
-    let captured = loop {
-        let mut read_any = false;
-        if out_open {
-            match pump(&mut stdout, &mut chunk, |data| head.add(data)) {
-                Ok((open, read)) => (out_open, read_any) = (open, read),
-                Err(error) => break Err(error),
-            }
-        }
-        if err_open {
-            match pump(&mut stderr, &mut chunk, |data| tail.add(data)) {
-                Ok((open, read)) => (err_open, read_any) = (open, read_any || read),
-                Err(error) => break Err(error),
-            }
-        }
-        if status.is_none() {
-            if head.over {
-                // The tool can exit before it is stopped; waiting reaps it either way.
-                let _ = child.kill();
-                match child.wait() {
-                    Ok(exit) => status = Some(exit),
-                    Err(error) => break Err(error),
+    // Stdout passed the limit; a read failed; the readers are to leave their
+    // streams.
+    let (over, failed, stop) = (
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+    );
+    let captured = thread::scope(|scope| {
+        let leave = SetOnDrop(&stop);
+        let out = thread::Builder::new().spawn_scoped(scope, || {
+            let mut head = Head::new(limit);
+            let read = read_stream(&mut stdout, &stop, |data| {
+                head.add(data);
+                if head.over {
+                    over.store(true, Ordering::Relaxed);
                 }
-            } else {
-                match child.try_wait() {
+            });
+            if read.is_err() {
+                failed.store(true, Ordering::Relaxed);
+            }
+            (head, read)
+        })?;
+        let err = thread::Builder::new().spawn_scoped(scope, || {
+            let mut tail = Tail::new(MAX_ECHO_BYTES);
+            let read = read_stream(&mut stderr, &stop, |data| tail.add(data));
+            if read.is_err() {
+                failed.store(true, Ordering::Relaxed);
+            }
+            (tail, read)
+        })?;
+        let mut status = None;
+        let mut deadline = None;
+        let waited = loop {
+            let failure = failed.load(Ordering::Relaxed);
+            if status.is_none() {
+                let exit = if failure || over.load(Ordering::Relaxed) {
+                    // The tool can exit before it is stopped; waiting reaps it either way.
+                    let _ = child.kill();
+                    child.wait().map(Some)
+                } else {
+                    child.try_wait()
+                };
+                match exit {
                     Ok(exit) => status = exit,
                     Err(error) => break Err(error),
                 }
             }
-        }
-        if let Some(exit) = status {
-            if !out_open && !err_open {
-                break Ok((exit, false));
+            if let Some(exit) = status {
+                // A failed read is returned below, once its reader is joined.
+                if failure || (out.is_finished() && err.is_finished()) {
+                    break Ok((exit, false));
+                }
+                if Instant::now() >= *deadline.get_or_insert_with(|| Instant::now() + drain) {
+                    break Ok((exit, true));
+                }
             }
-            if Instant::now() >= *deadline.get_or_insert_with(|| Instant::now() + drain) {
-                break Ok((exit, true));
-            }
-        }
-        if !read_any {
             thread::sleep(POLL_INTERVAL);
-        }
-    };
-    let (exit, streams_open) = match captured {
+        };
+        drop(leave);
+        let out = out
+            .join()
+            .unwrap_or_else(|payload| panic::resume_unwind(payload));
+        let err = err
+            .join()
+            .unwrap_or_else(|payload| panic::resume_unwind(payload));
+        waited.map(|(exit, streams_open)| (exit, streams_open, out, err))
+    });
+    let (exit, streams_open, (head, out_read), (tail, err_read)) = match captured {
         Ok(captured) => captured,
+        // A reader that did not start, or a failed wait, can leave the tool running.
         Err(error) => {
-            if status.is_none() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+            let _ = child.kill();
+            let _ = child.wait();
             return Err(error);
         }
     };
+    out_read?;
+    err_read?;
     Ok(AuditOutput {
         status: exit.code(),
         stdout_overflow: head.over,
@@ -2342,8 +2381,8 @@ fn spawn_tool_with(tool: &Path, args: &[String], drain: Duration) -> io::Result<
     })
 }
 
-/// The gate starts tools only on Unix, where it reads their streams without
-/// blocking.
+/// The gate starts tools only on Unix, where their streams are sockets whose
+/// reads time out.
 #[cfg(not(unix))]
 fn spawn_tool_with(_tool: &Path, _args: &[String], _drain: Duration) -> io::Result<AuditOutput> {
     Err(io::Error::new(
@@ -4407,25 +4446,113 @@ mod tests {
         short.add(&data[..10]);
         assert_eq!(short.finish(), &data[..10]);
 
-        let mut chunk = vec![0u8; 64];
+        // A stream is read to its end, and not at all once `stop` is set.
+        let stop = AtomicBool::new(false);
         let mut kept = Vec::new();
-        let mut reader = &data[..100];
-        assert_eq!(
-            pump(&mut reader, &mut chunk, |part| kept.extend_from_slice(part)).unwrap(),
-            (false, true)
-        );
-        assert_eq!(kept, &data[..100]);
-        let mut long = &data[..];
-        let (open, read) = pump(&mut long, &mut chunk, |_| {}).unwrap();
-        assert_eq!((open, read), (true, true));
-        assert_eq!(long.len(), data.len() - CHUNKS_PER_POLL * chunk.len());
+        read_stream(&mut &data[..], &stop, |part| kept.extend_from_slice(part)).unwrap();
+        assert_eq!(kept, data);
+        stop.store(true, Ordering::Relaxed);
+        let mut kept = Vec::new();
+        read_stream(&mut &data[..], &stop, |part| kept.extend_from_slice(part)).unwrap();
+        assert!(kept.is_empty());
+
+        // A read that timed out or was interrupted is tried again; another
+        // failure is returned.
+        let stop = AtomicBool::new(false);
+        let answers = [
+            Err(io::ErrorKind::Interrupted),
+            Err(io::ErrorKind::WouldBlock),
+            Err(io::ErrorKind::TimedOut),
+            Ok(&b"abc"[..]),
+            Err(io::ErrorKind::ConnectionReset),
+            Ok(&b"def"[..]),
+        ];
+        let mut next = answers.into_iter();
+        let mut stream = Reads(|buf: &mut [u8]| match next.next().unwrap() {
+            Ok(data) => {
+                buf[..data.len()].copy_from_slice(data);
+                Ok(data.len())
+            }
+            Err(kind) => Err(kind.into()),
+        });
+        let mut kept = Vec::new();
+        let error = read_stream(&mut stream, &stop, |part| kept.extend_from_slice(part));
+        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(kept, b"abc");
+
+        // A stream that never runs dry is left after the read during which
+        // `stop` is set.
+        let mut reads = 0;
+        let mut endless = Reads(|buf: &mut [u8]| {
+            reads += 1;
+            stop.store(reads == 3, Ordering::Relaxed);
+            buf.fill(7);
+            Ok(buf.len())
+        });
+        let mut total = 0;
+        read_stream(&mut endless, &stop, |part| total += part.len()).unwrap();
+        assert_eq!(total, 3 * READ_CHUNK);
+
+        // A silent socket whose reads time out is left once `stop` is set,
+        // and read to its end once its writer is gone.
         #[cfg(unix)]
         {
-            let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-            ours.set_nonblocking(true).unwrap();
-            assert_eq!(pump(&mut ours, &mut chunk, |_| {}).unwrap(), (true, false));
+            use std::os::unix::net::UnixStream;
+            let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+            ours.set_read_timeout(Some(POLL_INTERVAL)).unwrap();
+            let stop = AtomicBool::new(false);
+            let mut kept = Vec::new();
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    thread::sleep(5 * POLL_INTERVAL);
+                    stop.store(true, Ordering::Relaxed);
+                });
+                read_stream(&mut ours, &stop, |part| kept.extend_from_slice(part)).unwrap();
+            });
+            assert!(kept.is_empty());
+            theirs.write_all(b"late").unwrap();
             drop(theirs);
-            assert_eq!(pump(&mut ours, &mut chunk, |_| {}).unwrap(), (false, false));
+            stop.store(false, Ordering::Relaxed);
+            read_stream(&mut ours, &stop, |part| kept.extend_from_slice(part)).unwrap();
+            assert_eq!(kept, b"late");
+        }
+    }
+
+    /// A scope that returns early, as when a reader does not start, or that
+    /// unwinds sets the readers' flag before it joins them, so a reader of a
+    /// silent open socket does not hold it.
+    #[cfg(unix)]
+    #[test]
+    fn a_scope_that_ends_early_leaves_its_readers() {
+        let (mut ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        ours.set_read_timeout(Some(POLL_INTERVAL)).unwrap();
+        let stop = AtomicBool::new(false);
+        let ended: io::Result<()> = thread::scope(|scope| {
+            let _leave = SetOnDrop(&stop);
+            scope.spawn(|| read_stream(&mut ours, &stop, |_| {}));
+            Err(io::ErrorKind::OutOfMemory.into())
+        });
+        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::OutOfMemory);
+        assert!(stop.load(Ordering::Relaxed));
+
+        let stop = AtomicBool::new(false);
+        let unwound = panic::catch_unwind(AssertUnwindSafe(|| {
+            thread::scope(|scope| {
+                let _leave = SetOnDrop(&stop);
+                scope.spawn(|| read_stream(&mut ours, &stop, |_| {}));
+                panic!("planted panic");
+            })
+        }));
+        assert!(unwound.is_err());
+        assert!(stop.load(Ordering::Relaxed));
+    }
+
+    /// A stream whose reads `self.0` answers.
+    struct Reads<F>(F);
+
+    impl<F: FnMut(&mut [u8]) -> io::Result<usize>> Read for Reads<F> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            (self.0)(buf)
         }
     }
 
@@ -4456,20 +4583,21 @@ mod tests {
     }
 
     /// A process the tool starts that keeps its streams open does not hold the
-    /// gate past the drain time, and a target with such a tool fails.
+    /// gate past the drain time, and a target with such a tool fails. The
+    /// gate is given a drain far below [`DRAIN_TIMEOUT`], and the first tool's
+    /// process holds its streams for [`DRAIN_TIMEOUT`] and the second's for
+    /// good, so a gate that waits for the streams to end, or for
+    /// [`DRAIN_TIMEOUT`], returns after [`DRAIN_TIMEOUT`] or never.
     #[cfg(unix)]
     #[test]
     fn a_tool_whose_streams_stay_open_is_left() {
         let sh = Path::new("/bin/sh");
         let args = |script: &str| vec!["-c".to_string(), script.to_string()];
         let drain = Duration::from_millis(200);
+        let held = format!("sleep {} & echo out; exit 0", DRAIN_TIMEOUT.as_secs());
         let start = Instant::now();
-        let output = spawn_tool_with(sh, &args("sleep 5 & echo out; exit 0"), drain).unwrap();
-        assert!(
-            start.elapsed() < Duration::from_secs(4),
-            "{:?}",
-            start.elapsed()
-        );
+        let output = spawn_tool_with(sh, &args(&held), drain).unwrap();
+        assert!(start.elapsed() < DRAIN_TIMEOUT, "{:?}", start.elapsed());
         assert_eq!(
             output,
             AuditOutput {
@@ -4494,11 +4622,7 @@ mod tests {
         );
         let start = Instant::now();
         let output = spawn_tool_with(sh, &args("yes & wait"), drain).unwrap();
-        assert!(
-            start.elapsed() < Duration::from_secs(4),
-            "{:?}",
-            start.elapsed()
-        );
+        assert!(start.elapsed() < DRAIN_TIMEOUT, "{:?}", start.elapsed());
         assert!(output.stdout_overflow && output.streams_open, "{output:?}");
     }
 
