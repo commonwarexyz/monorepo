@@ -19,5 +19,5 @@ use commonware_utils::{Array, N3f1};
 impl_certificate_secp256r1!(Subject<'a, D>, Namespace, N3f1);
 
 impl<D: Digest, N: Array> CertificateVerifier<D> for Scheme<N> {
-    const TRANSFERABLE: bool = true;
+    const TRANSFER: super::Transfer = super::Transfer::All;
 }

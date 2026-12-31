@@ -34,6 +34,9 @@ pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S> {
     /// The maximum number of peer address records allowed in a single message.
     peer_gossip_max_count: usize,
 
+    /// The largest message, in bytes, that a connection carries.
+    max_frame_size: usize,
+
     /// The mailbox for the actor.
     ///
     /// We use this to support sending a [`Message::Release`] message to the actor
@@ -97,6 +100,7 @@ where
         let actor = Self {
             context: ContextCell::new(context),
             peer_gossip_max_count: cfg.peer_gossip_max_count,
+            max_frame_size: cfg.max_frame_size,
             receiver,
             directory,
             mailboxes: Mailboxes::new(),
@@ -250,12 +254,16 @@ where
                     return;
                 };
 
-                // Truncate to a random selection of peers if we have too many infos
-                let max = self.peer_gossip_max_count;
-                if infos.len() > max {
+                // Send a random selection of peers if one message cannot carry all infos. The
+                // frame always fits at least one.
+                let max = self.peer_gossip_max_count.min(infos.len());
+                if max < infos.len()
+                    || types::count_fitting(&infos, self.max_frame_size) < infos.len()
+                {
                     // `partial_shuffle` places the `max` sampled elements at the end of the slice.
                     let _ = infos.partial_shuffle(self.context.as_mut(), max);
                     infos.drain(..infos.len() - max);
+                    infos.truncate(types::count_fitting(&infos, self.max_frame_size));
                 }
 
                 // A peer set has one record format. Only NamedPeers carries the set index
@@ -447,6 +455,7 @@ mod tests {
             tracked_peer_sets: NZUsize!(2),
             peer_connection_cooldown: Duration::from_millis(200),
             peer_gossip_max_count: 5,
+            max_frame_size: 64 * 1024,
             dial_fail_limit: 1,
             block_duration: Duration::from_secs(100),
         }
@@ -1547,12 +1556,20 @@ mod tests {
         });
     }
 
-    #[test]
-    fn test_bit_vec_reply_samples_every_candidate() {
+    /// A reply that can hold one record of three samples every record over time, whether the
+    /// count or the frame leaves the others out. Each record takes 110 bytes.
+    #[rstest]
+    #[case::count(1, 64 * 1024)]
+    #[case::frame(5, 200)]
+    fn test_bit_vec_reply_samples_every_candidate(
+        #[case] peer_gossip_max_count: usize,
+        #[case] max_frame_size: usize,
+    ) {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let mut cfg = default_test_config(&context, PrivateKey::from_seed(0), Vec::new());
-            cfg.peer_gossip_max_count = 1;
+            cfg.peer_gossip_max_count = peer_gossip_max_count;
+            cfg.max_frame_size = max_frame_size;
             let TestHarness {
                 mailbox,
                 mut oracle,

@@ -2,31 +2,30 @@
 
 Upgrade a running network to new cryptography.
 
-Validators are named by an Ed25519 public key that never changes. The network moves from
-classical cryptography to ML-DSA at epoch `A` and from ML-DSA to FN-DSA at epoch `B`. At epoch `C`
-every node changes its FN-DSA key, and at epoch `D` the handshake moves from ML-KEM-768 to
-ML-KEM-1024. The chain keeps finalizing through all five eras:
+Each node keeps its Ed25519 public key as its name through five upgrades. At epoch
+`A`, the network moves to ML-DSA and coding marshal. It switches to FN-DSA at `B`,
+rotates the FN-DSA keys at `C` and moves to ML-KEM-1024 at `D`. At `E`, SLH-DSA
+authenticates peers and WOTS+C signs stream records and consensus votes.
 
 ```text
-                  Classical     MlDsa         FnDsa         Rekeyed       MlKem1024
-  epochs          0 .. A-1      A .. B-1      B .. C-1      C .. D-1      D ..
-  handshake       SAKE V0       SAKE V2 (0)   SAKE V2 (1)   SAKE V2 (1)   SAKE V2 (2)
-  key exchange    X25519        ML-KEM-768    ML-KEM-768    ML-KEM-768    ML-KEM-1024
-  transcript      BLAKE3        SHA3-256      SHA3-256      SHA3-256      SHA3-256
-  handshake key   Ed25519       ML-DSA-65     FN-DSA-512    FN-DSA-512'   FN-DSA-512'
-  records         CUPS V0       CUPS V1       CUPS V1       CUPS V1       CUPS V1
-  certificates    BLS12-381     ML-DSA-65     FN-DSA-512    FN-DSA-512'   FN-DSA-512'
-  marshal         standard      coding        coding        coding        coding
-  block hash      SHA-256       BLAKE3        BLAKE3        BLAKE3        BLAKE3
-  leader order    SHA-256       BLAKE3        BLAKE3        BLAKE3        BLAKE3
+                  Classical     MlDsa         FnDsa         Rekeyed       MlKem1024     WotsC
+  epochs          0 .. A-1      A .. B-1      B .. C-1      C .. D-1      D .. E-1      E ..
+  handshake       SAKE V0       SAKE V2 (0)   SAKE V2 (1)   SAKE V2 (1)   SAKE V2 (2)   SAKE V2 (3)
+  key exchange    X25519        ML-KEM-768    ML-KEM-768    ML-KEM-768    ML-KEM-1024   WOTS+C keys
+  transcript      BLAKE3        SHA3-256      SHA3-256      SHA3-256      SHA3-256      BLAKE3
+  handshake key   Ed25519       ML-DSA-65     FN-DSA-512    FN-DSA-512'   FN-DSA-512'   SLH-DSA
+  records         CUPS V0       CUPS V1       CUPS V1       CUPS V1       CUPS V1       SIPS
+  certificates    BLS12-381     ML-DSA-65     FN-DSA-512    FN-DSA-512'   FN-DSA-512'   WOTS+C
+  marshal         standard      coding        coding        coding        coding        coding
+  block hash      SHA-256       BLAKE3        BLAKE3        BLAKE3        BLAKE3        BLAKE3
+  leader order    SHA-256       BLAKE3        BLAKE3        BLAKE3        BLAKE3        BLAKE3
 ```
 
-`FN-DSA-512'` is a second FN-DSA-512 key of each node. The number after `SAKE V2` is the scheme
-byte. Each byte identifies a key type, key exchange, transcript hasher and record protocol.
-The classical suite keeps BLAKE3 while the V2 suites use SHA3-256 for the two public key
-hashes and the signed handshake transcript. CUPS derives both traffic keys from that same
-transcript, using SHAKE256 for the V2 suites. A node can serve both kinds of connection
-while it tracks peer sets on either side of epoch `A`.
+`FN-DSA-512'` is a second FN-DSA-512 key of each node. The number in parentheses is the
+scheme byte. It selects the key type, key exchange, transcript hasher and record protocol.
+SAKE uses the selected hasher for the transcript and both V2 public key hashes.
+Entries 0 through 2 derive the CUPS traffic keys with SHAKE256. While a node tracks
+peer sets on either side of an upgrade, it accepts credentials from both eras.
 
 ```text
   at   changes                                                     stays
@@ -35,11 +34,31 @@ while it tracks peer sets on either side of epoch `A`.
   B    entry (key type, scheme byte), key, certificate scheme      key exchange, records, marshal
   C    key of every node, for handshakes and certificates          entry and its scheme byte
   D    entry (key exchange, scheme byte)                           keys, records, certificates
+  E    entry, keys, records and certificate scheme                 names, marshal, block hash
 ```
 
 At `C` every node gets a new key under the entry it already runs, so the byte stays. At `D` the
-same keys move to a new entry, so the byte changes. A node holds every key from the start and is
-configured for every entry it will use (`Keys` and `Entries` in `src/keys.rs`).
+same keys move to a new entry, so the byte changes. A node starts with its long-term keys
+and the entries for all six eras (`Keys` and `Entries` in `src/keys.rs`).
+
+## WOTS+C streams and votes
+
+SAKE V2 entry 3 authenticates the same node names with SLH-DSA. Each peer signs
+its fresh WOTS+C chain key. The listener also signs the dialer's offer, and the
+dialer spends its first chain key to confirm both offers. Lookup replaces links
+independently as the network moves to SIPS, which signs each record with that
+chain and leaves it in cleartext.
+
+Each validator gets a tree of 128 one-time keys per epoch. Simplex assigns two
+keys to each of the first 64 views. Later views use SLH-DSA so timeouts cannot
+exhaust the signing keys. The voter restores spent slots from its journal on restart.
+A validator that loses its journal must not sign again until the next epoch. Its tree would
+look unused, and it could sign two messages with one key.
+
+The demo derives each tree from the last standard block's digest, the validator's name
+and the epoch. All nodes already read that block to start coding marshal, including on
+restart. These inputs are public. Replaying the same history reproduces the same keys.
+Never use them outside the example.
 
 ## Certificates
 
@@ -71,19 +90,19 @@ The leader order changes hash at the same boundary. Each epoch orders its commit
 of the epoch number together with each validator's index, which every node derives alike. The
 hash is SHA-256 before `A` and BLAKE3 from `A` on.
 
-The epoch of a certificate selects the committee that verifies it, and its bytes never do:
+The epoch selects the committee that verifies a certificate.
 
 ```text
-  epochs       0 .. A-1    A .. B-1    B .. C-1     C ..
-  committee    Classical   MlDsa       FnDsa        Rekeyed
-  scheme       BLS12-381   ML-DSA-65   FN-DSA-512   FN-DSA-512
-  keys         BLS12-381   ML-DSA-65   FN-DSA-512   FN-DSA-512'
+  epochs       0 .. A-1    A .. B-1    B .. C-1     C .. E-1      E ..
+  committee    Classical   MlDsa       FnDsa        Rekeyed       WotsC
+  scheme       BLS12-381   ML-DSA-65   FN-DSA-512   FN-DSA-512    WOTS+C
+  keys         BLS12-381   ML-DSA-65   FN-DSA-512   FN-DSA-512'   per-epoch trees
 ```
 
-The `FnDsa` and `Rekeyed` committees run one scheme over two sets of keys, and their certificates
-encode alike. A certificate of an epoch before `C` verifies only under the first keys, and one of
-`C` or later only under the second. A node writes the era of each epoch to disk when it enters
-it, so its stored certificates keep their committee across restarts.
+The `FnDsa` and `Rekeyed` committees use the same certificate encoding. FN-DSA
+certificates before `C` verify only under the first keys. Those from `C` through
+`E - 1` verify only under the second keys. A node records each era on disk when it
+enters the epoch, so stored certificates keep their committee across restarts.
 
 A node that joins late syncs every block from genesis and verifies the epochs before `A` under
 the classical scheme, so that sync is only as strong as the classical scheme. A node that must
@@ -96,22 +115,23 @@ again a block whose acknowledgement was not yet durable.
 ## Tracked Peer Sets
 
 A peer set registers every node under one registry entry, with one key each. In each epoch
-before `D`, a node registers the set of the next era first and the set of its own era on top, in
-separate messages. From `D` on it registers one set per epoch. The first epochs of the eras
+before the last upgrade, a node registers the next era first and its own era on top, in
+separate messages. In the last era it registers one set per epoch. The first epochs of the eras
 strictly increase, so each upgrade moves to the era the earlier sets already name.
 
 A node dials a peer under the suite of its newest set first. While it has no link to the peer,
 it accepts the peer under the suite of every set it tracks. While it has a link, it accepts only
 a pair that ranks ahead of the pair of the link, and that connection replaces the link. It tracks
 16 peer sets (`TRACKED_PEER_SETS` in `src/config.rs`) and can accept the suite of an era until it
-evicts the last set that names it. With `A = 2`, `B = 6`, `C = 10`, and `D = 14`:
+evicts the last set that names it. The default schedule gives these windows.
 
 ```text
   last set of   id   evicted on entering epoch
   Classical     3    9
   MlDsa         11   13
-  FnDsa         19   21
-  Rekeyed       27   29
+  FnDsa         19   17
+  Rekeyed       27   25
+  MlKem1024     35   33
 ```
 
 ```text
@@ -122,9 +142,11 @@ evicts the last set that names it. With `A = 2`, `B = 6`, `C = 10`, and `D = 14`
   9          FnDsa       FnDsa                    MlDsa  FnDsa  Rekeyed
   10 .. 12   Rekeyed     Rekeyed                  MlDsa  FnDsa  Rekeyed  MlKem1024
   13         Rekeyed     Rekeyed                         FnDsa  Rekeyed  MlKem1024
-  14 .. 20   MlKem1024   MlKem1024                       FnDsa  Rekeyed  MlKem1024
-  21 .. 28   MlKem1024   MlKem1024                              Rekeyed  MlKem1024
-  29 ..      MlKem1024   MlKem1024                                       MlKem1024
+  14 .. 16   MlKem1024   MlKem1024                       FnDsa  Rekeyed  MlKem1024  WotsC
+  17         MlKem1024   MlKem1024                              Rekeyed  MlKem1024  WotsC
+  18 .. 24   WotsC       WotsC                                  Rekeyed  MlKem1024  WotsC
+  25 .. 32   WotsC       WotsC                                           MlKem1024  WotsC
+  33 ..      WotsC       WotsC                                                      WotsC
 ```
 
 The timeline holds for every node once it has entered the epoch, whether it ran from genesis or
@@ -151,11 +173,12 @@ shared set expires. Once connected, the node catches up one epoch at a time and 
 moves to the newest pair both ends track.
 
 ```text
-  the node is in   the others reach it until they enter epoch   A = 2, B = 6, C = 10, D = 14
+  the node is in   the others reach it until they enter epoch   default
   Classical        the eviction of the last MlDsa set           13
-  MlDsa            the eviction of the last FnDsa set           21
-  FnDsa            the eviction of the last Rekeyed set         29
-  Rekeyed          always
+  MlDsa            the eviction of the last FnDsa set           17
+  FnDsa            the eviction of the last Rekeyed set         25
+  Rekeyed          the eviction of the last MlKem1024 set       33
+  MlKem1024        always
 ```
 
 Every dial starts the `lookup` connection cooldown for that peer on the dialing side.
@@ -184,7 +207,7 @@ still verify under the keys of their epoch.
 
 _To run this example, you must first install [Rust](https://www.rust-lang.org/tools/install)._
 
-Start four validators, each in its own terminal. Every node derives its keys from its
+Start four validators, each in its own terminal. Every node derives its long-term keys from its
 `--index` and listens on port `3000 + index`, so there is nothing to set up. Never derive
 keys this way outside a demo.
 
@@ -195,12 +218,18 @@ cargo run --release --bin commonware-upgrade -- validator --index 2
 cargo run --release --bin commonware-upgrade -- validator --index 3
 ```
 
-An epoch is 40 blocks, and `A`, `B`, `C`, and `D` are 2, 6, 10, and 14. Change them with
-`--epoch-length`, `--ml-dsa-epoch`, `--fn-dsa-epoch`, `--rekeyed-epoch`, and
-`--ml-kem-1024-epoch`, with the same values on every node.
+An epoch is 40 blocks. The five upgrades start at epochs 2, 6, 10, 14 and 18. Use
+`--epoch-length`, `--ml-dsa-epoch`, `--fn-dsa-epoch`, `--rekeyed-epoch`,
+`--ml-kem-1024-epoch` and `--wots-c-epoch` to change the schedule. Use the same
+values on every node.
 
-Start the observer before the validators enter epoch 13. It follows the chain without voting and
-syncs every block from genesis:
+Each node runs its heavy work on a pool of two threads, such as checking signatures and rebuilding
+blocks from shards. Use `--compute-threads` to change it. The pool learns how long each kind of work
+takes, and the signature schemes differ in cost. Each consensus engine therefore learns on its own,
+and so does each handshake configuration.
+
+With the default schedule, start the observer before the validators enter epoch 13.
+It follows the chain without voting and syncs every block from genesis.
 
 ```bash
 cargo run --release --bin commonware-upgrade -- validator --index 4

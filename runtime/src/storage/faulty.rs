@@ -14,7 +14,6 @@ use commonware_utils::{
 use futures::{FutureExt as _, future::BoxFuture};
 use rand::RngExt as _;
 use std::{
-    any::Any,
     collections::BTreeMap,
     future::poll_fn,
     io::Error as IoError,
@@ -137,13 +136,11 @@ pub struct Config {
     /// Failure rate for `open_versioned` operations.
     pub open_rate: Option<Probability>,
 
-    /// Failure rate for non-empty reads. An empty read, or a read whose logical end exceeds the
-    /// largest file offset (`i64::MAX`), is never faulted and draws nothing from the fault RNG.
-    /// Non-empty reads past that offset still return [Error::OffsetOverflow] from the inner blob,
-    /// while empty reads succeed unless adding the header overflows `u64`. On backends whose header
-    /// size is opaque to the injector, a non-empty read ending within a header's length below
-    /// `i64::MAX` can still draw a fault. A faulted read returns the injected error even if its
-    /// range ends past the end of the blob.
+    /// Failure rate for non-empty reads. An empty read, or one that ends past the largest file
+    /// offset, is never faulted and draws nothing from the fault RNG. A non-empty read past that
+    /// offset returns [Error::OffsetOverflow]. An empty read does so only if its start overflows
+    /// `u64` once the header is added. A faulted read returns the injected error even if its range
+    /// ends past the end of the blob.
     pub read_rate: Option<Probability>,
 
     /// Failure and byte-retention configuration for `write_at` operations.
@@ -165,13 +162,13 @@ pub struct Config {
     /// Probability that a pending `write_at` or `resize` is passed over each time it could
     /// take effect, one half by default.
     ///
-    /// A nonzero rate models the [crate::Blob] contract as the io_uring and Tokio backends
-    /// exercise it on in-memory storage. Non-memory backends apply mutations in call order, and
-    /// reads, syncs, opens, removes, and scans never pend. A deferred mutation is accepted on its
-    /// first poll with the fault policy active at that call and takes effect at a later point
-    /// chosen from the shared RNG: a poll of its own future, or a later storage call that drives
-    /// pending mutations. Concurrent pending mutations therefore take effect in any order, and
-    /// dropping a mutation's future does not cancel it. A concurrent read sees each pending
+    /// A nonzero rate models the [crate::Blob] contract as the io_uring and Tokio backends exercise
+    /// it on in-memory storage. A wrapped blob that can suspend applies mutations in call order.
+    /// Reads, syncs, opens, removes, and scans are never deferred. A deferred mutation is accepted
+    /// on its first poll with the fault policy active at that call and takes effect at a later
+    /// point chosen from the shared RNG: a poll of its own future, or a later storage call that
+    /// drives pending mutations. Concurrent pending mutations therefore take effect in any order,
+    /// and dropping a mutation's future does not cancel it. A concurrent read sees each pending
     /// mutation monotonically, either before or after it takes effect. A mutation's future
     /// completes only once it has taken effect. Opening a blob first applies every mutation still
     /// pending on its previous open, and a simulated crash discards mutations that have not taken
@@ -312,6 +309,26 @@ impl Config {
         Self::check_reorder_rate(rate);
         Some(rate)
     }
+}
+
+/// A blob the injector can wrap.
+///
+/// The wrapped blob owns its limits and its scheduling, so the injector asks it for both.
+pub(crate) trait Faultable: crate::Blob {
+    /// Whether every operation completes on its first poll.
+    ///
+    /// Only then can mutations be deferred and reordered (see [Config::reorder_rate]) and a started
+    /// sync settle before its handle is returned.
+    const COMPLETES_IN_ONE_POLL: bool;
+
+    /// Fail as a read of the `len` bytes at `offset` would if the blob cannot hold that range.
+    fn check_read(&self, offset: u64, len: usize) -> Result<(), Error>;
+
+    /// Fail as a write of `len` bytes at `offset` would if the blob cannot hold that range.
+    fn check_write(&self, offset: u64, len: u64) -> Result<(), Error>;
+
+    /// Fail as a resize to `len` bytes would if the blob cannot hold that many.
+    fn check_resize(&self, len: u64) -> Result<(), Error>;
 }
 
 /// Shared fault injection context.
@@ -480,7 +497,7 @@ fn settle(
         }
     }
 
-    // Only memory blobs can defer. A reopen must settle this entire generation.
+    // A deferred mutation completes in one poll. A reopen must settle this entire generation.
     for mutation in due {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             mutation
@@ -691,10 +708,8 @@ impl Injector {
 
 /// A storage wrapper that injects deterministic faults based on configuration.
 ///
-/// Uses a shared RNG for determinism. Names are validated before sampling faults, and a
-/// directly wrapped memory blob validates its exact layout and target bounds before any fault
-/// or partial mutation. With other backends, an injected fault can take precedence over a range
-/// ending within a header's length below the largest file offset.
+/// Uses a shared RNG for determinism. Names are validated before sampling faults, and the wrapped
+/// blob validates its own bounds before any fault or partial mutation.
 #[derive(Clone)]
 pub struct Storage<S: crate::Storage> {
     inner: S,
@@ -946,17 +961,7 @@ fn injected_io_error() -> IoError {
     IoError::other("injected storage fault")
 }
 
-/// Return whether a read of the `len` bytes at `offset` can draw a fault.
-///
-/// An empty read reads nothing. The inner blob rejects a range that ends past the largest file
-/// offset or exceeds the platform allocation limit, so it is not faulted either. Non-memory
-/// inner blobs do not expose their header size here, so a range ending within a header's length
-/// below that offset still draws a fault.
-fn read_can_fault(offset: u64, len: usize) -> bool {
-    len > 0 && super::read_offset(0, offset, len).is_some()
-}
-
-impl<S: crate::Storage> crate::Storage for Storage<S> {
+impl<S: crate::Storage<Blob: Faultable>> crate::Storage for Storage<S> {
     type Blob = Blob<S::Blob>;
 
     async fn open_versioned(
@@ -1055,10 +1060,13 @@ impl<B: crate::Blob> Blob<B> {
 
     /// Return whether mutations on this blob should defer through `self.accepted`.
     ///
-    /// Deferral requires synchronous single-poll backing completion, so only memory-backed blobs
-    /// defer. Non-memory async backends apply mutations in call order.
-    fn should_defer(&self) -> bool {
-        self.memory_blob().is_some() && self.ctx.policy(Config::deferral).is_some()
+    /// A driver polls a deferred mutation once, so a blob that can suspend applies mutations in
+    /// call order.
+    fn should_defer(&self) -> bool
+    where
+        B: Faultable,
+    {
+        B::COMPLETES_IN_ONE_POLL && self.ctx.policy(Config::deferral).is_some()
     }
 
     /// Accept `mutation` to take effect later when mutations are reordered
@@ -1102,34 +1110,16 @@ impl<B: crate::Blob> Blob<B> {
         .await
     }
 
-    fn memory_blob(&self) -> Option<&memory::Blob> {
-        (self.inner.as_ref() as &dyn Any).downcast_ref()
-    }
-
-    /// Validate a nonempty write's range as the wrapped storage would, without sampling faults.
-    fn write_range(&self, offset: u64, len: u64) -> Result<(), Error> {
-        if let Some(blob) = self.memory_blob() {
-            blob.write_range(offset, len)?;
-        } else {
-            offset
-                .checked_add(len)
-                .filter(|end| *end <= i64::MAX as u64)
-                .ok_or(Error::OffsetOverflow)?;
-        }
-        Ok(())
-    }
-
-    /// Validate a read range without sampling faults. Returns `false` for empty or non-faultable
-    /// ranges that must neither drive pending mutations nor draw from the RNG.
-    fn preflight_read(&self, offset: u64, len: usize) -> Result<bool, Error> {
+    /// Validate a nonempty read range without sampling faults. Returns `false` for an empty read,
+    /// which must neither drive pending mutations nor draw from the RNG.
+    fn preflight_read(&self, offset: u64, len: usize) -> Result<bool, Error>
+    where
+        B: Faultable,
+    {
         if len == 0 {
             return Ok(false);
         }
-        if let Some(blob) = self.memory_blob() {
-            blob.read_offset(offset, len)?;
-        } else if !read_can_fault(offset, len) {
-            return Ok(false);
-        }
+        self.inner.check_read(offset, len)?;
         Ok(true)
     }
 
@@ -1404,7 +1394,7 @@ impl<B: crate::Blob> Blob<B> {
     }
 }
 
-impl<B: crate::Blob> crate::Blob for Blob<B> {
+impl<B: Faultable> crate::Blob for Blob<B> {
     async fn read_at(
         &self,
         offset: u64,
@@ -1449,7 +1439,7 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         if total_bytes == 0 {
             return self.inner.write_at(offset, bufs, options).await;
         }
-        self.write_range(offset, total_bytes)?;
+        self.inner.check_write(offset, total_bytes)?;
         // The queue or the caller must keep the original owners alive outside the
         // guarded future, even if a fault draw panics while the future is polled.
         let (write_policy, sync_rate) = self.ctx.write_policy();
@@ -1473,11 +1463,7 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
 
     async fn resize(&self, len: u64) -> Result<(), Error> {
         // An invalid length is settled at the call, so only real mutations are accepted.
-        if let Some(blob) = self.memory_blob() {
-            blob.resize_len(len)?;
-        } else if len > i64::MAX as u64 {
-            return self.inner.resize(len).await;
-        }
+        self.inner.check_resize(len)?;
         let policy = self.ctx.resize_policy();
         if !self.should_defer() {
             return self
@@ -1505,9 +1491,9 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
     }
 
     async fn start_sync(&self) -> Handle<()> {
-        // Memory sync completes in one poll. Retire its evidence in the same
+        // Retire the evidence of a sync that completes in one poll in the same
         // transaction so a crash cannot race observation of the handle.
-        if self.memory_blob().is_some() {
+        if B::COMPLETES_IN_ONE_POLL {
             return Handle::ready(self.sync().await);
         }
 
@@ -1551,8 +1537,8 @@ mod tests {
     use super::*;
     use crate::{
         Blob as _, IoBufMut, Runner, Spawner, Storage as _, deterministic,
-        mocks::RecordingContext,
-        storage::{memory::Storage as MemStorage, tests::run_storage_tests},
+        mocks::{DelayedSyncBlob, RecordingBlob, RecordingContext},
+        storage::{Header, memory::Storage as MemStorage, tests::run_storage_tests},
     };
     use commonware_utils::ScriptedRng;
     use futures::{executor::block_on, task::noop_waker};
@@ -1680,6 +1666,57 @@ mod tests {
                 gate.completed.notify_one();
             }));
             Handle::from_receiver(receiver)
+        }
+    }
+
+    /// The gate suspends writes and syncs until released.
+    impl<B: Faultable, C: Spawner> Faultable for OperationGate<B, C> {
+        const COMPLETES_IN_ONE_POLL: bool = false;
+
+        fn check_read(&self, offset: u64, len: usize) -> Result<(), Error> {
+            self.inner.check_read(offset, len)
+        }
+
+        fn check_write(&self, offset: u64, len: u64) -> Result<(), Error> {
+            self.inner.check_write(offset, len)
+        }
+
+        fn check_resize(&self, len: u64) -> Result<(), Error> {
+            self.inner.check_resize(len)
+        }
+    }
+
+    /// A started sync stays pending until the test releases it.
+    impl Faultable for DelayedSyncBlob<Blob<memory::Blob>> {
+        const COMPLETES_IN_ONE_POLL: bool = false;
+
+        fn check_read(&self, offset: u64, len: usize) -> Result<(), Error> {
+            self.inner.inner.check_read(offset, len)
+        }
+
+        fn check_write(&self, offset: u64, len: u64) -> Result<(), Error> {
+            self.inner.inner.check_write(offset, len)
+        }
+
+        fn check_resize(&self, len: u64) -> Result<(), Error> {
+            self.inner.inner.check_resize(len)
+        }
+    }
+
+    /// Stands in for a backend that can suspend, so its operations are recorded in call order.
+    impl<B: Faultable> Faultable for RecordingBlob<B> {
+        const COMPLETES_IN_ONE_POLL: bool = false;
+
+        fn check_read(&self, offset: u64, len: usize) -> Result<(), Error> {
+            self.inner.check_read(offset, len)
+        }
+
+        fn check_write(&self, offset: u64, len: u64) -> Result<(), Error> {
+            self.inner.check_write(offset, len)
+        }
+
+        fn check_resize(&self, len: u64) -> Result<(), Error> {
+            self.inner.check_resize(len)
         }
     }
 
@@ -2287,7 +2324,7 @@ mod tests {
         let h = Harness::new(Config::default());
         let (inner, _) = h.storage.open("partition", b"test").await.unwrap();
         let generation = inner.generation.clone();
-        let (delayed, gate) = crate::mocks::DelayedSyncBlob::new(inner);
+        let (delayed, gate) = DelayedSyncBlob::new(inner);
         gate.unblock();
         let pending = Arc::new(Mutex::new(Vec::new()));
         let blob = Blob::new(
@@ -3107,8 +3144,19 @@ mod tests {
         ));
     }
 
+    /// The largest valid offset leaves room for the blob's own header, whose size depends on the
+    /// layout the blob was created with. A range past it fails with [Error::OffsetOverflow] and
+    /// never draws a fault, even when every fault rate is one.
+    #[allow(deprecated)]
+    #[rstest]
+    // The header is the bare prelude.
+    #[case::v0(crate::BlobLayout::V0)]
+    // The header fills one page.
+    #[case::v1(crate::BlobLayout::V1)]
     #[tokio::test]
-    async fn test_memory_preflight_rejects_header_window_before_faulting() {
+    async fn test_memory_preflight_rejects_header_window_before_faulting(
+        #[case] layout: crate::BlobLayout,
+    ) {
         let h = Harness::new(
             Config::default()
                 .read(probability!(1.0))
@@ -3122,10 +3170,15 @@ mod tests {
                     partial_rate: probability!(1.0),
                 }),
         );
-        let (blob, _) = h.storage.open("partition", b"test").await.unwrap();
+
+        // Install an empty blob of the chosen layout before opening it.
+        let version = crate::DEFAULT_BLOB_VERSION;
+        let (region, _) = Header::create(&(layout..=layout), &(version..=version));
+        h.inner.set_raw_blob("partition", b"test", region);
+        let (blob, len) = h.storage.open("partition", b"test").await.unwrap();
+        assert_eq!(len, 0);
         let options = ReadOptions::default();
-        let header = crate::DEFAULT_BLOB_LAYOUT.data_offset();
-        let last = i64::MAX as u64 - header;
+        let last = i64::MAX as u64 - layout.data_offset();
 
         // Ranges inside the header window below i64::MAX fail with OffsetOverflow instead of
         // drawing faults or partially mutating the blob.
@@ -3156,6 +3209,66 @@ mod tests {
         ));
         assert_eq!(blob.size.load(Ordering::Relaxed), 0);
         assert!(h.storage.pending.lock().is_empty());
+    }
+
+    /// A wrapped blob that is not the memory blob itself still answers for its own header. A range
+    /// inside the header window below `i64::MAX` is rejected before a fault is drawn, and the last
+    /// range below the window draws one.
+    #[tokio::test]
+    async fn test_wrapped_preflight_rejects_header_window_before_faulting() {
+        // Script one draw, for the only valid range. Any other draw exhausts the script and panics.
+        let rate = probability!(0.5);
+        let config = Config::default()
+            .read(rate)
+            .write(WriteConfig {
+                failure_rate: rate,
+                retention_rate: rate,
+                mode: PartialWriteMode::Prefix,
+            })
+            .resize(ResizeConfig {
+                failure_rate: rate,
+                partial_rate: rate,
+            });
+        let (inner, recordings) = RecordingContext::new(MemStorage::new());
+        let rng: BoxDynRng = ScriptedRng::new([0]).into();
+        let storage = Storage::new(
+            inner,
+            Arc::new(Mutex::new(rng)),
+            Arc::new(RwLock::new(config)),
+        );
+        let (blob, _) = storage.open("partition", b"test").await.unwrap();
+        let options = ReadOptions::default();
+        let last = i64::MAX as u64 - crate::DEFAULT_BLOB_LAYOUT.data_offset();
+
+        // Every operation that ends inside the window fails without a draw.
+        assert!(matches!(
+            blob.read_at(last, 1, options).await,
+            Err(Error::OffsetOverflow)
+        ));
+        assert!(matches!(
+            blob.read_at_buf(last, 1, IoBufMut::with_capacity(1), options)
+                .await,
+            Err(Error::OffsetOverflow)
+        ));
+        assert!(matches!(
+            blob.write_at(last, b"x", WriteOptions::default()).await,
+            Err(Error::OffsetOverflow)
+        ));
+        assert!(matches!(
+            blob.resize(last + 1).await,
+            Err(Error::OffsetOverflow)
+        ));
+
+        // The last valid range spends the scripted draw on an injected fault.
+        assert!(matches!(
+            blob.read_at(last - 1, 1, options).await,
+            Err(Error::Io(_))
+        ));
+
+        // Nothing reached the wrapped blob.
+        let recorded = recordings.snapshot();
+        assert!(recorded.reads.is_empty() && recorded.writes.is_empty());
+        assert_eq!(blob.size.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

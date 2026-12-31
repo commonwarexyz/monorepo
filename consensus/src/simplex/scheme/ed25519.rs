@@ -21,7 +21,7 @@ impl_certificate_ed25519!(Subject<'a, D>, Namespace, N3f1);
 
 impl<D: Digest, N: Array> CertificateVerifier<D> for Scheme<N> {
     #[commonware_macros::stability(ALPHA)]
-    const TRANSFERABLE: bool = true;
+    const TRANSFER: super::Transfer = super::Transfer::All;
 }
 
 /// Returns participant zero as a non-signing member of the fixture's committee.

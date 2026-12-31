@@ -198,7 +198,7 @@ impl<N: Array> Roster for Verifier<N> {
 }
 
 impl<D: Digest, N: Array> CertificateVerifier<D> for Verifier<N> {
-    const TRANSFERABLE: bool = false;
+    const TRANSFER: crate::simplex::scheme::Transfer = crate::simplex::scheme::Transfer::Nothing;
 }
 
 /// Generates a test fixture with Ed25519 identities, a voter for each, and an observer.

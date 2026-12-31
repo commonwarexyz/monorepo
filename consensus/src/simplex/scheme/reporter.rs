@@ -1,15 +1,9 @@
-//! Wrapper for scheme-dependent activity filtering and verification.
+//! Filter consensus activity by signer attribution.
 //!
-//! # Overview
-//!
-//! The [`AttributableReporter`] provides a composable wrapper around consensus reporters
-//! that automatically filters and verifies activities based on scheme attributability.
-//! This ensures that:
-//!
-//! 1. **Peer activities are cryptographically verified** before being reported
-//! 2. **Non-attributable schemes** suppress per-validator activities from peers to prevent
-//!    signature forgery attacks
-//! 3. **Certificates** are always reported as they contain valid quorum proofs
+//! [`AttributableReporter`] suppresses individual votes and fault proofs when a
+//! scheme cannot attribute them to a signer. Certificates pass this filter.
+//! With verification enabled, the reporter also checks any remaining activity
+//! that Simplex has not already verified.
 //!
 //! # Security Rationale
 //!
@@ -20,7 +14,7 @@
 
 use crate::{
     Reporter,
-    simplex::{scheme::Scheme, types::Activity},
+    simplex::{scheme::CertificateVerifier, types::Activity},
 };
 use commonware_actor::Feedback;
 use commonware_cryptography::{Digest, certificate};
@@ -29,21 +23,17 @@ use commonware_utils::sync::Mutex;
 use rand_core::CryptoRng;
 use std::sync::Arc;
 
-/// Reporter wrapper that filters and verifies activities based on scheme attributability.
-///
-/// This wrapper provides scheme-aware activity filtering with automatic verification of peer
-/// activities. It prevents signature forgery attacks on non-attributable schemes while ensuring
-/// all activities are cryptographically valid before reporting.
+/// Forwards certificates and attributable activity to an inner reporter.
 pub struct AttributableReporter<
     E: CryptoRng + Send + 'static,
-    S: certificate::Scheme,
+    S: certificate::Attester,
     D: Digest,
     T: Strategy,
     R: Reporter<Activity = Activity<S, D>>,
 > {
     /// RNG for certificate verification
     rng: Arc<Mutex<E>>,
-    /// Signing scheme for verification
+    /// Verifies votes and certificates.
     scheme: S,
     /// Inner reporter that receives filtered activities
     reporter: R,
@@ -55,7 +45,7 @@ pub struct AttributableReporter<
 
 impl<
     E: CryptoRng + Send + 'static,
-    S: certificate::Scheme,
+    S: certificate::Attester,
     D: Digest,
     T: Strategy,
     R: Reporter<Activity = Activity<S, D>>,
@@ -74,7 +64,7 @@ impl<
 
 impl<
     E: CryptoRng + Send + 'static,
-    S: certificate::Scheme,
+    S: certificate::Attester,
     D: Digest,
     T: Strategy,
     R: Reporter<Activity = Activity<S, D>>,
@@ -94,7 +84,7 @@ impl<
 
 impl<
     E: CryptoRng + Send + 'static,
-    S: Scheme<D>,
+    S: certificate::Attester + CertificateVerifier<D>,
     D: Digest,
     T: Strategy,
     R: Reporter<Activity = Activity<S, D>>,
@@ -150,7 +140,7 @@ mod tests {
     use commonware_cryptography::{
         Hasher, Sha256,
         bls12381::primitives::variant::MinPk,
-        certificate::{self, Scheme as _, mocks::Fixture},
+        certificate::{self, Attester as _, Signer as _, mocks::Fixture},
         ed25519::PublicKey as Ed25519PublicKey,
         sha256::Digest as Sha256Digest,
     };
@@ -161,11 +151,11 @@ mod tests {
     const NAMESPACE: &[u8] = b"test-reporter";
 
     #[derive(Clone)]
-    struct MockReporter<S: certificate::Scheme, D: Digest> {
+    struct MockReporter<S: certificate::Attester, D: Digest> {
         activities: Arc<Mutex<Vec<Activity<S, D>>>>,
     }
 
-    impl<S: certificate::Scheme, D: Digest> MockReporter<S, D> {
+    impl<S: certificate::Attester, D: Digest> MockReporter<S, D> {
         fn new() -> Self {
             Self {
                 activities: Arc::new(Mutex::new(Vec::new())),
@@ -181,7 +171,7 @@ mod tests {
         }
     }
 
-    impl<S: certificate::Scheme, D: Digest> Reporter for MockReporter<S, D> {
+    impl<S: certificate::Attester, D: Digest> Reporter for MockReporter<S, D> {
         type Activity = Activity<S, D>;
 
         fn report(&mut self, activity: Self::Activity) -> Feedback {

@@ -3,7 +3,10 @@ use crate::{
     types::{Height, Round},
 };
 use bytes::{BufMut, Bytes};
-use commonware_actor::mailbox::{self, Overflow, Policy, Sender};
+use commonware_actor::{
+    Feedback,
+    mailbox::{self, Overflow, Policy, Sender},
+};
 use commonware_codec::{
     Buf, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, Read, ReadExt, Write,
 };
@@ -16,7 +19,6 @@ use std::{
     fmt::{Debug, Display},
     hash::{Hash, Hasher},
     num::NonZeroUsize,
-    sync::mpsc::TryRecvError,
 };
 use tracing::info_span;
 
@@ -111,39 +113,47 @@ impl<D: Digest> Policy for Message<D> {
 /// resolver, and acts as a bridge to the main actor loop.
 #[derive(Clone)]
 pub struct Handler<D: Digest> {
-    sender: Sender<Message<D>>,
+    deliveries: Sender<Message<D>>,
+    requests: Sender<Message<D>>,
 }
 
 impl<D: Digest> Handler<D> {
-    /// Creates a new handler.
-    pub(crate) const fn new(sender: Sender<Message<D>>) -> Self {
-        Self { sender }
+    /// Sends a message on the channel for its kind.
+    pub(crate) fn enqueue(&self, message: Message<D>) -> Feedback {
+        match message {
+            Message::Deliver { .. } => self.deliveries.enqueue(message),
+            Message::Produce { .. } => self.requests.enqueue(message),
+        }
     }
 }
 
 /// Creates a resolver receiver and handler pair.
+///
+/// Deliveries and peer requests each get a channel that holds `capacity` ready messages.
 pub fn init<D: Digest>(metrics: impl Metrics, capacity: NonZeroUsize) -> (Receiver<D>, Handler<D>) {
-    let (sender, receiver) = mailbox::new(metrics, capacity);
-    (Receiver::new(receiver), Handler::new(sender))
+    let (deliveries, deliveries_rx) = mailbox::new(metrics.child("deliveries"), capacity);
+    let (requests, requests_rx) = mailbox::new(metrics.child("requests"), capacity);
+    (
+        Receiver {
+            deliveries: deliveries_rx,
+            requests: requests_rx,
+        },
+        Handler {
+            deliveries,
+            requests,
+        },
+    )
 }
 
 /// Receiver for resolver handler messages.
+///
+/// The kinds arrive on separate channels because different parties control their volume. A
+/// delivery answers a fetch this node has outstanding, while any peer can send requests.
 pub struct Receiver<D: Digest> {
-    inner: mailbox::Receiver<Message<D>>,
-}
-
-impl<D: Digest> Receiver<D> {
-    pub(crate) const fn new(inner: mailbox::Receiver<Message<D>>) -> Self {
-        Self { inner }
-    }
-
-    pub(crate) async fn recv(&mut self) -> Option<Message<D>> {
-        self.inner.recv().await
-    }
-
-    pub(crate) fn try_recv(&mut self) -> Result<Message<D>, TryRecvError> {
-        self.inner.try_recv()
-    }
+    /// Carries only [Message::Deliver].
+    pub(crate) deliveries: mailbox::Receiver<Message<D>>,
+    /// Carries only [Message::Produce].
+    pub(crate) requests: mailbox::Receiver<Message<D>>,
 }
 
 impl<D: Digest> Consumer for Handler<D> {
@@ -158,7 +168,7 @@ impl<D: Digest> Consumer for Handler<D> {
         value: Self::Value,
     ) -> oneshot::Receiver<Outcome> {
         let (response, receiver) = oneshot::channel();
-        let _ = self.sender.enqueue(Message::Deliver {
+        let _ = self.enqueue(Message::Deliver {
             delivery,
             value,
             response,
@@ -172,7 +182,7 @@ impl<D: Digest> Producer for Handler<D> {
 
     fn produce(&mut self, key: Self::Key) -> oneshot::Receiver<Bytes> {
         let (response, receiver) = oneshot::channel();
-        let _ = self.sender.enqueue(Message::Produce { key, response });
+        let _ = self.enqueue(Message::Produce { key, response });
         receiver
     }
 }

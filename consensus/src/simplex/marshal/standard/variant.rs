@@ -13,7 +13,7 @@ use crate::{
                 Mailbox, Variant,
             },
         },
-        scheme::{CertificateVerifier, is_transferable},
+        scheme::{CertificateVerifier, transfer_notarizations},
     },
     types::{Epoch, Round},
 };
@@ -179,7 +179,7 @@ where
         round: Round,
         digest: B::Digest,
     ) -> oneshot::Receiver<Digested<B>> {
-        if is_transferable::<B::Digest, S>() {
+        if transfer_notarizations::<B::Digest, S>() {
             self.subscribe_by_digest(digest, DigestFallback::FetchByRound { round })
         } else {
             self.subscribe_by_commitment(digest, CommitmentFallback::FetchByRound { round })

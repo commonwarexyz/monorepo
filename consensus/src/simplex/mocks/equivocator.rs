@@ -18,7 +18,7 @@ use commonware_utils::ordered::Quorum;
 use rand::{Rng, RngExt as _, seq::IteratorRandom};
 use std::{collections::HashSet, sync::Arc};
 
-pub struct Config<S: certificate::Scheme, L: elector::Config<S>, H: Hasher> {
+pub struct Config<S: certificate::Attester, L: elector::Config<S>, H: Hasher> {
     pub scheme: S,
     pub elector: L,
     pub epoch: Epoch,

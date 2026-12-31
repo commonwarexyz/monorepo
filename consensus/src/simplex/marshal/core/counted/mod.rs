@@ -1,4 +1,4 @@
-//! Counted pages for non-transferable schemes. The rules are in [the channel's
+//! Counted pages for gaps below a known tip. The rules are in [the channel's
 //! docs](crate::simplex::marshal::counted).
 
 mod pages;

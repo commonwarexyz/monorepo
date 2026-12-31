@@ -9,7 +9,7 @@ use commonware_runtime::{
     Blob, Error as RError, Handle, Metrics, Storage,
     buffer::{
         Write,
-        paged::{CHECKSUM_SIZE, CacheRef, Recovery as PagedRecovery, Writer},
+        paged::{CacheRef, Recovery as PagedRecovery, Writer},
     },
     telemetry::metrics::{Counter, Gauge, GaugeExt, MetricsExt as _},
 };
@@ -70,16 +70,7 @@ pub(super) async fn truncate_paged_tail<E: Storage>(
         }
         if stored == section {
             let (blob, size) = context.open(partition, &stored.to_be_bytes()).await?;
-
-            // An unrepresentable physical ceiling excludes no representable blob bytes.
-            let page_size = u64::from(page_size.get());
-            let ceiling = end
-                .div_ceil(page_size)
-                .saturating_mul(page_size + CHECKSUM_SIZE);
-            if ceiling < size {
-                blob.resize(ceiling).await?;
-                blob.sync().await?;
-            }
+            Writer::truncate_pages(&blob, size, page_size, end).await?;
         }
         break;
     }
@@ -798,7 +789,7 @@ pub(super) mod tests {
     use commonware_runtime::{
         BlobVersion, Clock as _, Name, ReadOptions, Runner as _, Spawner as _, Supervisor,
         WriteOptions,
-        buffer::paged::Writer,
+        buffer::paged::{CHECKSUM_SIZE, Writer},
         deterministic,
         mocks::{MutationFaultContext, MutationFaults},
         telemetry::metrics::{Metric, Registered},
@@ -1402,8 +1393,8 @@ pub(super) mod tests {
                 removals: removals.clone(),
             };
 
-            // End 0 gives a physical ceiling of zero bytes for any page size and target section 2
-            // is empty, so no resize runs. The call changes storage only by removing sections.
+            // Target section 2 is empty, so no page is dropped. The call changes storage only by
+            // removing sections.
             truncate_paged_tail(&reversed, "test", NZU16!(64), 2, 0)
                 .await
                 .unwrap();

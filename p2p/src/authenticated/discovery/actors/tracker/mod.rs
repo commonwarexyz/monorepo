@@ -40,6 +40,8 @@ pub struct Config<N: Array, S> {
     pub tracked_peer_sets: NonZeroUsize,
     pub peer_connection_cooldown: Duration,
     pub peer_gossip_max_count: usize,
+    /// Largest message, in bytes, that a connection carries.
+    pub max_frame_size: usize,
     pub dial_fail_limit: usize,
     pub block_duration: Duration,
 }

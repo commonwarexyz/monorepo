@@ -20,10 +20,6 @@ use futures::future::try_join;
 use std::{cmp::Ordering, collections::BTreeSet, num::NonZeroUsize, ops::Deref, sync::Arc};
 use tracing::debug;
 
-/// The percentage of table entries that must reach `table_resize_frequency`
-/// before a resize is triggered.
-const RESIZE_THRESHOLD: u64 = 50;
-
 /// Location of an item in the [Freezer].
 ///
 /// This can be used to directly access the data for a given
@@ -405,7 +401,6 @@ struct Inner<E: Context, K: Array, V: CodecShared> {
     // Table configuration
     table_partition: String,
     table_size: u32,
-    table_resize_threshold: u64,
     table_resize_frequency: u8,
     table_resize_chunk_size: u32,
 
@@ -742,7 +737,6 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
             context,
             table_partition: config.table_partition,
             table_size: checkpoint.table_size,
-            table_resize_threshold: checkpoint.table_size as u64 * RESIZE_THRESHOLD / 100,
             table_resize_frequency: config.table_resize_frequency.get(),
             table_resize_chunk_size: config.table_resize_chunk_size.get(),
             table,
@@ -779,9 +773,9 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         hash & (self.table_size - 1)
     }
 
-    /// Determine if the table should be resized.
+    /// At least half the entries must have reached the resize frequency.
     const fn should_resize(&self) -> bool {
-        self.resizable as u64 >= self.table_resize_threshold
+        self.resizable >= self.table_size.div_ceil(2)
     }
 
     /// Determine which blob section to write to based on current blob size.
@@ -828,14 +822,12 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
             .await?;
         self.current_value_size = value_offset + u64::from(value_size);
 
-        // Update the number of items added to the entry.
-        //
-        // We use `saturating_add` to handle overflow (when the table is at max size) gracefully.
-        let mut added = head.map(|(_, _, added)| added).unwrap_or(0);
-        added = added.saturating_add(1);
-
-        // If we've reached the threshold for resizing, increment the resizable entries
-        if added == self.table_resize_frequency {
+        // Count each entry once, even when the counter saturates at the resize frequency.
+        let previous = head.map_or(0, |(_, _, added)| added);
+        let added = previous.saturating_add(1);
+        let crossed =
+            previous < self.table_resize_frequency && added >= self.table_resize_frequency;
+        if crossed {
             self.resizable += 1;
         }
 
@@ -850,8 +842,8 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         {
             self.unnecessary_writes.inc();
 
-            // If the previous entry crossed the threshold, so did this one
-            if added == self.table_resize_frequency {
+            // The copy crosses the threshold on the same write.
+            if crossed {
                 self.resizable += 1;
             }
 
@@ -943,16 +935,15 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
 
     /// Resize the table by doubling its size and split each entry into two.
     async fn start_resize(&mut self) -> Result<(), Error> {
-        self.resizes.inc();
-
-        // Double the table size (if not already at the max size)
+        // A table at the size limit cannot start another resize.
         let old_size = self.table_size;
         let Some(new_size) = old_size.checked_mul(2) else {
             return Ok(());
         };
-        self.table.resize(Self::table_offset(new_size)).await?;
 
-        // Start the resize
+        // Allocate the new half before tracking the resize.
+        self.table.resize(Self::table_offset(new_size)).await?;
+        self.resizes.inc();
         self.resize_progress = Some(0);
         debug!(old = old_size, new = new_size, "table resize started");
 
@@ -1020,7 +1011,7 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         let old_write = self
             .table
             .write_at(read_offset, writes.clone(), WriteOptions::default());
-        let new_offset = (old_size as usize * Entry::FULL_SIZE) as u64 + read_offset;
+        let new_offset = Self::table_offset(old_size) + read_offset;
         let new_write = self
             .table
             .write_at(new_offset, writes, WriteOptions::default());
@@ -1030,7 +1021,6 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         if chunk_end >= old_size {
             // Resize complete
             self.table_size = old_size * 2;
-            self.table_resize_threshold = self.table_size as u64 * RESIZE_THRESHOLD / 100;
             self.resize_progress = None;
             debug!(
                 old = old_size,
@@ -1295,6 +1285,107 @@ mod tests {
     #[allow(dead_code)]
     fn assert_freezer_destroy_is_send(freezer: TestFreezer) {
         is_send(freezer.destroy());
+    }
+
+    fn resize_config(table_initial_size: u32) -> Config<()> {
+        Config {
+            key_partition: "keys".into(),
+            key_write_buffer: NZUsize!(1024),
+            key_page_cache: CacheRef::new(NZU16!(1024), NZUsize!(10)),
+            value_partition: "values".into(),
+            value_compression: None,
+            value_write_buffer: NZUsize!(1024),
+            value_target_size: 1024 * 1024,
+            table_partition: "table".into(),
+            table_initial_size,
+            table_resize_frequency: NZU8!(u8::MAX),
+            table_resize_chunk_size: NZU32!(2),
+            table_replay_buffer: NZUsize!(1024),
+            codec_config: (),
+        }
+    }
+
+    #[test]
+    fn single_bucket_waits_for_the_resize_frequency() {
+        deterministic::Runner::default().start(|context| async move {
+            // One bucket is enough to grow the table only after it reaches the threshold.
+            let mut freezer = TestFreezer::init(context, resize_config(1), None)
+                .await
+                .unwrap();
+            for value in 0..254 {
+                (freezer, _) = freezer.put(U64::new(0), &value).await.unwrap();
+            }
+            assert_eq!(freezer.resizable(), 0);
+            (freezer, _) = freezer.sync().await.unwrap();
+            assert_eq!(freezer.table_size(), 1);
+
+            // The next put makes the sole bucket eligible.
+            let (freezer, _) = freezer.put(U64::new(0), &254).await.unwrap();
+            assert_eq!(freezer.resizable(), 1);
+            let (freezer, _) = freezer.sync().await.unwrap();
+            assert_eq!(freezer.table_size(), 2);
+        });
+    }
+
+    #[test]
+    fn sync_at_maximum_table_size_does_not_count_a_resize() {
+        deterministic::Runner::default().start(|context| async move {
+            // Only the size and eligible count enter the decision. A table at the limit
+            // needs no bucket I/O, so keep the backing blob small.
+            let mut freezer = TestFreezer::init(context, resize_config(1), None)
+                .await
+                .unwrap();
+            freezer.0.table_size = 1 << 31;
+            freezer.0.resizable = 1 << 30;
+
+            // Half the buckets qualify, but the table cannot grow again.
+            let (freezer, _) = freezer.sync().await.unwrap();
+            assert_eq!(freezer.resizing(), None);
+            assert_eq!(freezer.0.resizes.get(), 0);
+        });
+    }
+
+    #[test]
+    fn saturated_buckets_count_once_during_resize_and_recovery() {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = resize_config(4);
+            let mut freezer =
+                Freezer::<_, FixedBytes<64>, u8>::init(context.child("first"), cfg.clone(), None)
+                    .await
+                    .unwrap();
+
+            // Bucket 2 triggers a resize. The next writes to bucket 0 also update its copy.
+            //
+            //   bucket   eligible before sync   eligible after sync
+            //      0            1                      1
+            //      2            2                      1   reset buckets 0 and 1
+            //      0            3                      2   reset buckets 2 and 3
+            for (bucket, eligible, remaining) in [(0, 1, 1), (2, 2, 1), (0, 3, 2)] {
+                let key = test_key_at_index(4, bucket);
+                for value in 0..=u8::MAX {
+                    (freezer, _) = freezer.put(key.clone(), &value).await.unwrap();
+                }
+                assert_eq!(freezer.resizable(), eligible);
+                (freezer, _) = freezer.sync().await.unwrap();
+                assert_eq!(freezer.resizable(), remaining);
+            }
+
+            // An idle sync must leave the two eligible entries in the eight-entry table.
+            let (freezer, checkpoint) = freezer.sync().await.unwrap();
+            assert_eq!(freezer.table_size(), 8);
+            assert_eq!(freezer.resizing(), None);
+            drop(freezer);
+
+            // Recovery counts the same two entries from the table.
+            let freezer = Freezer::<_, FixedBytes<64>, u8>::init(
+                context.child("reopen"),
+                cfg,
+                Some(checkpoint),
+            )
+            .await
+            .unwrap();
+            assert_eq!(freezer.resizable(), 2);
+        });
     }
 
     /// Recovery durably zeroes a table slot that a torn write left invalid, so the bucket's next

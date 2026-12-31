@@ -56,7 +56,6 @@ use crate::{
     types::{Attributable, Height, Participant, Round, View},
 };
 use commonware_cryptography::{Digest, Hasher};
-use commonware_utils::{Faults as _, N5f1};
 use core::{
     convert::Infallible,
     mem::{replace, take},
@@ -511,8 +510,7 @@ pub(super) struct FinalityPoolCapacity<D: Digest> {
 
 impl<D: Digest> FinalityPoolCapacity<D> {
     /// Splits `max_pools` into the primary, best-effort, and pinned tiers.
-    pub(super) fn new(participants: usize, max_pools: usize, pinned_reserve: usize) -> Self {
-        let primary_limit = (N5f1::max_faults(participants) + 1) as usize;
+    pub(super) fn new(primary_limit: usize, max_pools: usize, pinned_reserve: usize) -> Self {
         let best_effort_limit = max_pools
             .checked_sub(primary_limit)
             .and_then(|remaining| remaining.checked_sub(pinned_reserve))
@@ -1275,11 +1273,11 @@ pub(crate) enum FinalityError {
 impl<S: Scheme, D: Digest> FinalityState<S, D> {
     /// Creates the finality state for the profile's epoch.
     pub(crate) fn new(profile: &Profile<D>) -> Self {
-        let participants = profile.codec().participants();
+        let config = profile.codec();
         Self {
-            config: profile.codec(),
+            config,
             capacity: FinalityPoolCapacity::new(
-                participants,
+                config.safe_rank(),
                 profile.resources().max_finality_pools(),
                 profile.pinned_finality_pools(),
             ),

@@ -20,6 +20,8 @@
 //! - [Read]: Implement this to define how your type is read from a byte buffer.
 //!   It has an associated `Cfg` type, primarily used to enforce constraints (e.g., size limits)
 //!   when reading untrusted data. Use `()` if no config is needed.
+//! - [ReadSize]: Determines the size of the next encoded value without consuming it.
+//!   This lets [Lazy](types::lazy::Lazy) retain just that value for later decoding.
 //! - [EncodeSize]: Implement this to calculate the exact encoded byte size of a value.
 //!   Required for efficient buffer pre-allocation.
 //! - [FixedSize]: Marker trait for types whose encoded size is constant. Automatically

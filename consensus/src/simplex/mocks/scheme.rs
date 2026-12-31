@@ -18,5 +18,5 @@ impl<
 > CertificateVerifier<D> for Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
 {
     #[commonware_macros::stability(ALPHA)]
-    const TRANSFERABLE: bool = true;
+    const TRANSFER: crate::simplex::scheme::Transfer = crate::simplex::scheme::Transfer::All;
 }

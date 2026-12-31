@@ -1,8 +1,8 @@
-//! Repairing gaps with counted pages for non-transferable schemes.
+//! Repairing gaps with counted pages.
 //!
-//! With a non-transferable scheme, no peer can prove that a block is final. Without a counted
-//! channel, Marshal repairs a gap below its tip by the parent walk alone, from the top of the gap
-//! down. Each missing ancestor unavailable locally costs the walk a request round trip, and the
+//! With `Transfer::Nothing` or `Transfer::Finalizations`, Marshal can repair a gap below
+//! its tip without a certificate for every height. Without a counted channel, Marshal
+//! follows parent commitments from the top of the gap down. Each missing ancestor unavailable locally costs the walk a request round trip, and the
 //! application receives no block of the gap until the walk ends.
 //!
 //! [`Actor::start_counted`](super::core::Actor::start_counted) adds a counted channel, which

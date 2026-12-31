@@ -19,8 +19,8 @@ use crate::{
 };
 use bytes::BufMut;
 use commonware_codec::{
-    Buf, BufsMut, Codec, EncodeSize, Error as CodecError, FixedSize as _, RangeCfg, Read, ReadExt,
-    Write,
+    Buf, BufsMut, Codec, EncodeSize, Error as CodecError, FixedSize as _, MaxEncodeSize as _,
+    RangeCfg, Read, ReadExt, Write,
 };
 use commonware_cryptography::{Digest, Digestible, Hasher};
 use core::{fmt, marker::PhantomData};
@@ -725,7 +725,7 @@ impl<S: Scheme, D: Digest> DaVote<S, D> {
         checked_sum(&[
             TransactionBlockHeader::<D>::max_encode_size(codec)?,
             max_index_width(codec.participants())?,
-            DaSignature::<S>::SIZE,
+            DaSignature::<S>::MAX_ENCODE_SIZE,
         ])
     }
 }

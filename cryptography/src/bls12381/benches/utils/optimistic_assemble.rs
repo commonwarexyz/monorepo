@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use commonware_cryptography::{
     Digest,
-    certificate::{Attestation, Scheme, Subject, Verification},
+    certificate::{Attestation, Attester, Subject, Verification},
 };
 use commonware_parallel::Sequential;
 use commonware_utils::{Participant, TestRng, non_empty};
@@ -57,7 +57,7 @@ impl Case {
     }
 }
 
-fn fixture<S: Scheme>(
+fn fixture<S: Attester>(
     attestations: &[Attestation<S>],
     quorum: usize,
     case: Case,
@@ -118,7 +118,7 @@ fn assemble_with_fallback<S, R, D>(
     quorum: usize,
 ) -> (Verification<S>, Option<S::Certificate>)
 where
-    S: Scheme,
+    S: Attester,
     R: CryptoRng,
     D: Digest,
 {
@@ -144,7 +144,7 @@ where
     (result, certificate)
 }
 
-fn assert_verification<S: Scheme>(
+fn assert_verification<S: Attester>(
     verification: &Verification<S>,
     expected_verified: &[Attestation<S>],
     expected_invalid: &[Participant],
@@ -173,7 +173,7 @@ pub fn bench_case<S, D>(
     quorum: usize,
     case: Case,
 ) where
-    S: Scheme,
+    S: Attester,
     D: Digest,
 {
     let (pending, expected_invalid) = fixture(attestations, quorum, case);

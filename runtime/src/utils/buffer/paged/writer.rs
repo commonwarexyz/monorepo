@@ -671,6 +671,41 @@ impl<B: Blob> Writer<B> {
         Ok(out)
     }
 
+    /// Durably drop the whole pages of a raw paged blob that lie past the logical offset `end`.
+    ///
+    /// Use before [Recovery::open], so that opening never reads the dropped pages. The page
+    /// holding the last byte below `end` is kept whole, because its checksum covers all of its
+    /// bytes. Use [Recovery::truncate] to cut inside it.
+    ///
+    /// ```text
+    ///                    end
+    ///                     v
+    /// | page 0 | page 1 | page 2 | page 3 | torn
+    /// |<-------- kept ---------->|<- dropped ->|
+    /// ```
+    ///
+    /// An `end` on a page boundary keeps only the pages before it. A blob with nothing to drop is
+    /// neither resized nor synced.
+    pub async fn truncate_pages(
+        blob: &B,
+        physical_size: u64,
+        logical_page_size: NonZeroU16,
+        end: u64,
+    ) -> Result<(), Error> {
+        let logical_page_size: u64 = logical_page_size.widen();
+        let physical_page_size = logical_page_size + CHECKSUM_SIZE;
+
+        // An unrepresentable physical end lies past every byte a blob can hold.
+        let kept = end
+            .div_ceil(logical_page_size)
+            .saturating_mul(physical_page_size);
+        if kept < physical_size {
+            blob.resize(kept).await?;
+            blob.sync().await?;
+        }
+        Ok(())
+    }
+
     /// Read the terminal logical range of a raw paged blob and return its logical size.
     ///
     /// The blob must contain only complete physical pages. The last page is validated first to
@@ -1474,6 +1509,7 @@ mod tests {
     use commonware_macros::test_traced;
     use commonware_utils::{NZU16, NZUsize, channel::oneshot, probability, sync::Mutex};
     use futures::FutureExt as _;
+    use rstest::rstest;
     use std::{
         cell::Cell,
         num::NonZeroU16,
@@ -1497,6 +1533,7 @@ mod tests {
     }
 
     const PAGE_SIZE: NonZeroU16 = NZU16!(103); // janky size to ensure we test page alignment
+    const PAGE: u64 = PAGE_SIZE.get() as u64;
     const BUFFER_SIZE: usize = PAGE_SIZE.get() as usize * 2;
 
     /// `try_append` buffers bytes within the flush threshold at the writer's size and leaves the
@@ -2113,6 +2150,62 @@ mod tests {
                         .all(|options| *options == ReadOptions::DONT_CACHE)
                 );
             }
+        });
+    }
+
+    /// Truncating pages keeps exactly the physical pages that hold a byte below the logical end, makes the
+    /// cut durable, and does no I/O when every page is kept.
+    #[rstest]
+    // No byte is kept, so no page is.
+    #[case::zero(0, 0)]
+    // The first byte needs its whole page.
+    #[case::first_byte(1, 1)]
+    // A page is kept whole up to and including its end.
+    #[case::inside_page(PAGE - 1, 1)]
+    #[case::page_end(PAGE, 1)]
+    // One byte past a boundary needs the next page.
+    #[case::past_page_end(PAGE + 1, 2)]
+    #[case::before_partial_page(PAGE * 2, 2)]
+    // The partial last page is kept whole, as are the bytes of a torn page after it.
+    #[case::inside_partial_page(PAGE * 2 + 1, 3)]
+    #[case::past_torn_page(PAGE * 4, 4)]
+    #[case::unrepresentable(u64::MAX, 4)]
+    fn test_truncate_pages_keeps_whole_pages(#[case] end: u64, #[case] kept_pages: usize) {
+        const LOGICAL: usize = PAGE as usize * 2 + 10;
+        const PHYSICAL_PAGE: usize = (PAGE + CHECKSUM_SIZE) as usize;
+        deterministic::Runner::default().start(|_| async move {
+            // Store two full pages, a partial page and a torn fourth page.
+            let blob = Arc::new(SyncTrackingBlob::new());
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(BUFFER_SIZE));
+            let writer = Writer::new(blob.clone(), 0, BUFFER_SIZE, cache.clone())
+                .await
+                .unwrap();
+            let (writer, _) = writer.append(&[7; LOGICAL]).await.unwrap();
+            drop(writer.sync().await.unwrap());
+            blob.write_at(blob.size(), b"torn", WriteOptions::SYNC)
+                .await
+                .unwrap();
+            let (before, _, syncs, _) = blob.snapshot();
+            assert_eq!(before.len(), PHYSICAL_PAGE * 3 + 4);
+
+            // Exactly the pages below the end stay, and the cut is durable.
+            Writer::truncate_pages(&blob, blob.size(), PAGE_SIZE, end)
+                .await
+                .unwrap();
+            let kept = before.len().min(kept_pages * PHYSICAL_PAGE);
+            let (after, _, cut_syncs, _) = blob.snapshot();
+            assert_eq!(after, before[..kept]);
+            assert_eq!(blob.size(), kept as u64);
+            assert_eq!(cut_syncs - syncs, usize::from(kept < before.len()));
+
+            // Every kept page still validates.
+            let recovery = Recovery::open(blob, kept as u64, BUFFER_SIZE, cache)
+                .await
+                .unwrap();
+            assert_eq!(
+                recovery.size(),
+                (kept_pages as u64 * PAGE).min(LOGICAL as u64)
+            );
         });
     }
 

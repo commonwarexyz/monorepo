@@ -1,9 +1,15 @@
 use super::{Blake3, CoreBlake3};
-use crate::{Hasher as _, transcript};
+use crate::{Hasher as _, SecretHasher, transcript};
 use blake3::BLOCK_LEN;
 use core::convert::Infallible;
 use rand_core::{CryptoRng, TryCryptoRng, TryRng, utils::next_word_via_fill};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+impl SecretHasher for Blake3 {
+    fn snapshot(&self) -> Self::Digest {
+        self.hasher.finalize().into()
+    }
+}
 
 impl transcript::Hasher for Blake3 {
     fn derive(tag: u8, parent: &[u8; 32]) -> Self {
@@ -13,10 +19,6 @@ impl transcript::Hasher for Blake3 {
         };
         state.update(&[tag]);
         state
-    }
-
-    fn snapshot(&self) -> [u8; 32] {
-        self.hasher.finalize().into()
     }
 
     fn noise(

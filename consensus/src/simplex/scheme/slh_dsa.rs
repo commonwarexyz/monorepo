@@ -18,5 +18,5 @@ use commonware_utils::{Array, N3f1};
 impl_certificate_slh_dsa!(Subject<'a, D>, Namespace, N3f1);
 
 impl<D: Digest, N: Array, V: Variant> CertificateVerifier<D> for Scheme<N, V> {
-    const TRANSFERABLE: bool = true;
+    const TRANSFER: super::Transfer = super::Transfer::All;
 }

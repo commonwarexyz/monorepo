@@ -5,7 +5,7 @@
 
 use crate::stateful::db::{
     Reader,
-    qmdb::{BatchError, Merkleized, Qmdb, Unmerkleized, floor_candidates},
+    qmdb::{BatchError, Merkleized, Qmdb, Unmerkleized},
 };
 use commonware_codec::Codec;
 use commonware_cryptography::Hasher;
@@ -316,12 +316,7 @@ where
         &self,
         batch: &Arc<Self::MerkleizedBatch>,
     ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
-        let bounds = batch.bounds();
-        Db::prefetch_floor(
-            self,
-            bounds.inactivity_floor,
-            floor_candidates(bounds, Db::bounds(self).end),
-        )
+        self.prefetch_child_floor(batch)
     }
 }
 
@@ -371,12 +366,7 @@ where
         &self,
         batch: &Arc<Self::MerkleizedBatch>,
     ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
-        let bounds = batch.bounds();
-        Db::prefetch_floor(
-            self,
-            bounds.inactivity_floor,
-            floor_candidates(bounds, Db::bounds(self).end),
-        )
+        self.prefetch_child_floor(batch)
     }
 }
 

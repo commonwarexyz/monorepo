@@ -6,7 +6,10 @@
 use super::{PAGE_MAX, PAGES_OPEN, tally::Tally, wire::Range};
 use crate::{simplex::types::with_encoded_digest, types::Height};
 use commonware_cryptography::{Digest, Hasher as _, Sha256, sha256};
-use commonware_utils::{Array, Faults as _, N3f1, ordered::Set};
+use commonware_utils::{
+    Array, N3f1,
+    ordered::{Quorum as _, Set},
+};
 use std::time::{Duration, SystemTime};
 
 /// Tracks replies from the committee until a page decides.
@@ -112,7 +115,7 @@ impl<P: Array, C: Digest> Pages<P, C> {
         if roster.is_empty() {
             return None;
         }
-        let threshold = N3f1::max_faults(roster.len()) as usize + 1;
+        let threshold = roster.max_faults::<N3f1>() as usize + 1;
         let read = Read {
             roster: roster.clone(),
             me,

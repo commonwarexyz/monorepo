@@ -23,13 +23,11 @@ use super::{
     Closed, InitError, ManagedDb, Merkleized as MerkleizedTrait, Reader, StateSyncDb,
     SyncEngineConfig, Unmerkleized as UnmerkleizedTrait, validate_initialization,
 };
-use commonware_cryptography::Digest;
 use commonware_runtime::{Error as RuntimeError, Handle};
 use commonware_storage::{
-    merkle::{Family, Location},
+    merkle::Family,
     qmdb::{
         Error,
-        chain::Bounds,
         sync::{self, MerkleizedBatch as _},
     },
 };
@@ -99,25 +97,6 @@ pub trait Qmdb: sync::Database<Config: Send> + Sync {
     ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
         async { Ok(()) }
     }
-}
-
-/// Returns how many operations that a database holding `size` operations counts as active the
-/// floor raise of a child of the batch with `bounds` may pass, starting from the batch's floor.
-///
-/// A floor raise appends an operation at the tip for every operation it decides, and every other
-/// operation it passes that the database counts as active was superseded by a write of the raising
-/// batch or of an ancestor the database has not applied. The count is therefore the operations
-/// appended between the database and `bounds`'s tip, plus those of a child that appends no more
-/// operations than the batch.
-pub(super) fn floor_candidates<F: Family, D: Digest>(
-    bounds: &Bounds<F, D>,
-    size: Location<F>,
-) -> usize {
-    let tip = *bounds.tip.size;
-    let pending = tip.saturating_sub(*size);
-    let appended = tip - *bounds.base.size;
-    let candidates = pending.saturating_add(appended);
-    usize::try_from(candidates).unwrap_or(usize::MAX)
 }
 
 /// A [`Qmdb`] batch before merkleization, reading through to its database's applied state.

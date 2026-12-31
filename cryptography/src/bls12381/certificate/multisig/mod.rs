@@ -21,7 +21,8 @@ use crate::{
         variant::Variant,
     },
     certificate::{
-        AssemblyError, Attestation, Namespace, Scheme, Signers, Subject, Verification, Verifier,
+        AssemblyError, Attestation, Attester, Namespace, Signer, Signers, Subject, Verification,
+        Verifier,
     },
 };
 #[cfg(not(feature = "std"))]
@@ -124,7 +125,7 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
     /// Signs a subject and returns the attestation.
     pub fn sign<S>(&self, subject: impl Subject<Namespace = N>) -> Option<Attestation<S>>
     where
-        S: Scheme<Signature = V::Signature>,
+        S: Signer<Signature = V::Signature>,
     {
         let (index, private_key) = self.signer.as_ref()?;
 
@@ -147,7 +148,7 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
         attestation: &Attestation<S>,
     ) -> bool
     where
-        S: Scheme<Signature = V::Signature>,
+        S: Attester<Signature = V::Signature>,
     {
         let Some(public_key) = self.participants.value(attestation.signer.into()) else {
             return false;
@@ -174,7 +175,7 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
         strategy: &impl Strategy,
     ) -> Verification<S>
     where
-        S: Scheme<Signature = V::Signature>,
+        S: Attester<Signature = V::Signature>,
         R: CryptoRng,
         I: IntoIterator<Item = Attestation<S>>,
     {
@@ -230,7 +231,7 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
     /// Assembles a certificate from a non-empty collection of attestations.
     pub fn assemble<S, I>(&self, attestations: NonEmpty<I>) -> Result<Certificate<V>, AssemblyError>
     where
-        S: Scheme<Signature = V::Signature>,
+        S: Attester<Signature = V::Signature>,
         I: Iterator<Item = Attestation<S>>,
     {
         // Collect the signers and signatures.
@@ -385,9 +386,8 @@ where
 
 /// Generates a BLS12-381 multisig signing scheme wrapper for a specific protocol.
 ///
-/// This macro creates a complete wrapper struct with constructors, `Scheme` trait
-/// implementation, and a `fixture` function for testing when this crate's `mocks` feature is
-/// enabled.
+/// The generated `Scheme` implements [`crate::certificate::Signer`]. The `mocks` feature
+/// also generates a `fixture` function for tests.
 ///
 /// # Parameters
 ///
@@ -614,15 +614,8 @@ macro_rules! impl_certificate_bls12381_multisig {
         impl<
             N: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
-        > $crate::certificate::Scheme for Scheme<N, V> {
+        > $crate::certificate::Attester for Scheme<N, V> {
             type Signature = V::Signature;
-
-            fn sign<D: $crate::Digest>(
-                &self,
-                subject: Self::Subject<'_, D>,
-            ) -> Option<$crate::certificate::Attestation<Self>> {
-                self.generic.sign(subject)
-            }
 
             fn verify_attestation<R, D>(
                 &self,
@@ -694,6 +687,18 @@ macro_rules! impl_certificate_bls12381_multisig {
                 $crate::bls12381::certificate::multisig::Generic::<N, V, $namespace>::is_batchable()
             }
         }
+
+        impl<
+            N: commonware_utils::Array,
+            V: $crate::bls12381::primitives::variant::Variant,
+        > $crate::certificate::Signer for Scheme<N, V> {
+            fn sign<D: $crate::Digest>(
+                &self,
+                subject: Self::Subject<'_, D>,
+            ) -> Option<$crate::certificate::Attestation<Self>> {
+                self.generic.sign(subject)
+            }
+        }
     };
 }
 
@@ -707,7 +712,7 @@ mod tests {
             ops::compute_public,
             variant::{MinPk, MinSig, Variant},
         },
-        certificate::{Attestation, Membership, Roster as _, Scheme as _, Scoped, UnboundedCodec},
+        certificate::{Attestation, Membership, Roster as _, Scoped, UnboundedCodec},
         ed25519::{self, PrivateKey as Ed25519PrivateKey},
         sha256::Digest as Sha256Digest,
     };
@@ -716,7 +721,7 @@ mod tests {
     use commonware_math::algebra::{CryptoGroup, Random};
     use commonware_parallel::Sequential;
     use commonware_utils::{
-        Faults, N3f1, Participant, TryCollect, ordered::BiMap, sequence::FixedBytes, test_rng,
+        N3f1, Participant, TryCollect, ordered::BiMap, sequence::FixedBytes, test_rng,
     };
     use scheme::Scheme;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -891,7 +896,7 @@ mod tests {
         // A member verifies a certificate assembled by a quorum of signers.
         let attestations: Vec<_> = schemes
             .iter()
-            .take(Widen::widen(N3f1::quorum(schemes.len())))
+            .take(Widen::widen(member.participants().quorum::<N3f1>()))
             .map(|s| s.sign::<Sha256Digest>(subject.clone()).unwrap())
             .collect();
         let certificate = schemes[0]
@@ -914,7 +919,7 @@ mod tests {
     fn test_verify_attestations_filters_invalid<V: Variant>() {
         let mut rng = test_rng();
         let (schemes, _) = setup_signers::<V>(&mut rng, 5);
-        let quorum = N3f1::quorum(schemes.len() as u32) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
 
         let attestations: Vec<_> = schemes
             .iter()
@@ -976,7 +981,7 @@ mod tests {
     fn test_assemble_certificate<V: Variant>() {
         let mut rng = test_rng();
         let (schemes, _) = setup_signers::<V>(&mut rng, 4);
-        let quorum = N3f1::quorum(schemes.len() as u32) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
 
         let attestations: Vec<_> = schemes
             .iter()
@@ -1048,7 +1053,7 @@ mod tests {
     fn test_verify_certificate<V: Variant>() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_signers::<V>(&mut rng, 4);
-        let quorum = N3f1::quorum(schemes.len() as u32) as usize;
+        let quorum = verifier.participants().quorum::<N3f1>() as usize;
 
         let attestations: Vec<_> = schemes
             .iter()
@@ -1084,7 +1089,7 @@ mod tests {
     fn test_verify_certificate_detects_corruption<V: Variant>() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_signers::<V>(&mut rng, 4);
-        let quorum = N3f1::quorum(schemes.len() as u32) as usize;
+        let quorum = verifier.participants().quorum::<N3f1>() as usize;
 
         let attestations: Vec<_> = schemes
             .iter()
@@ -1133,7 +1138,7 @@ mod tests {
     fn test_certificate_codec_roundtrip<V: Variant>() {
         let mut rng = test_rng();
         let (schemes, _) = setup_signers::<V>(&mut rng, 4);
-        let quorum = N3f1::quorum(schemes.len() as u32) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
 
         let attestations: Vec<_> = schemes
             .iter()
@@ -1180,7 +1185,7 @@ mod tests {
     fn test_certificate_rejects_sub_quorum<V: Variant>() {
         let mut rng = test_rng();
         let (schemes, _) = setup_signers::<V>(&mut rng, 4);
-        let expected = N3f1::quorum(schemes.len());
+        let expected = schemes[0].participants().quorum::<N3f1>();
         let found = expected - 1;
         let found_count = usize::try_from(found).expect("quorum exceeds usize::MAX");
 
@@ -1210,8 +1215,7 @@ mod tests {
     fn test_certificate_rejects_invalid_signer<V: Variant>() {
         let mut rng = test_rng();
         let (schemes, _) = setup_signers::<V>(&mut rng, 4);
-        let quorum =
-            usize::try_from(N3f1::quorum(schemes.len())).expect("quorum exceeds usize::MAX");
+        let quorum = Widen::widen(schemes[0].participants().quorum::<N3f1>());
 
         let mut attestations: Vec<_> = schemes
             .iter()
@@ -1242,8 +1246,7 @@ mod tests {
     fn test_certificate_rejects_malformed_signature<V: Variant>() {
         let mut rng = test_rng();
         let (schemes, _) = setup_signers::<V>(&mut rng, 4);
-        let quorum =
-            usize::try_from(N3f1::quorum(schemes.len())).expect("quorum exceeds usize::MAX");
+        let quorum = Widen::widen(schemes[0].participants().quorum::<N3f1>());
 
         let mut attestations: Vec<_> = schemes
             .iter()
@@ -1370,7 +1373,7 @@ mod tests {
     fn test_verify_several_certificates<V: Variant>() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_signers::<V>(&mut rng, 4);
-        let quorum = N3f1::quorum(schemes.len() as u32) as usize;
+        let quorum = verifier.participants().quorum::<N3f1>() as usize;
 
         let messages: Vec<Bytes> = [b"msg1".as_slice(), b"msg2".as_slice(), b"msg3".as_slice()]
             .into_iter()
@@ -1424,7 +1427,7 @@ mod tests {
     fn test_verify_several_certificates_detects_failure<V: Variant>() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_signers::<V>(&mut rng, 4);
-        let quorum = N3f1::quorum(schemes.len() as u32) as usize;
+        let quorum = verifier.participants().quorum::<N3f1>() as usize;
 
         let messages: Vec<Bytes> = [b"msg1".as_slice(), b"msg2".as_slice()]
             .into_iter()

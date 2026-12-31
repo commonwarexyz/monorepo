@@ -408,16 +408,11 @@ impl Driver {
             match durability.clone().try_lock_owned() {
                 Ok(permit) => self.state.acquired(id, permit, deferred),
                 Err(_) => {
-                    // The native driver owns this wait, so no cooperative budget
-                    // of a task polling the driver may delay it. Admission may
-                    // follow the last service turn before parking, so poll now
-                    // to register the foreign release's wake target.
-                    self.state.acquiring.push(Box::pin(async move {
-                        (
-                            id,
-                            tokio::task::unconstrained(durability.lock_owned()).await,
-                        )
-                    }));
+                    // Admission can be the last step before parking. Register
+                    // the wake for the permit release on this turn.
+                    self.state
+                        .acquiring
+                        .push(Box::pin(async move { (id, durability.lock_owned().await) }));
                     self.state.poll_acquisitions(deferred);
                 }
             }
@@ -2457,9 +2452,11 @@ pub mod tests {
                     .write(true)
                     .open(directory.join(".hold"))
                     .unwrap();
+                let file = Shared::detached(file, hold);
+                let closed = file.close_barrier();
                 let id = harness.admit(
                     Request::ReadAt(ReadAtRequest::new(
-                        Shared::detached(file, hold),
+                        file,
                         0,
                         IoBufMut::zeroed(5),
                         Cache::Enabled,
@@ -2503,6 +2500,9 @@ pub mod tests {
                     panic!("real read did not complete successfully");
                 };
                 assert_eq!(buf.as_ref(), b"hello");
+
+                // Drain only file closes. The cancellation CQE is still outstanding.
+                closed();
                 probe.try_lock().unwrap();
                 probe.unlock().unwrap();
 
@@ -2788,7 +2788,9 @@ pub mod tests {
             probe.try_lock(),
             Err(fs::TryLockError::WouldBlock)
         ));
+        let closed = file.close_barrier();
         drop(file);
+        closed();
         probe.try_lock().unwrap();
 
         drop(probe);
@@ -4032,18 +4034,12 @@ pub mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    #[tokio::test]
-    async fn test_durability_admitted_after_service_registers_its_wait() {
+    #[test]
+    fn test_durability_admitted_after_service_registers_its_wait() {
         let (directory, file) = make_file("admission_poll");
         let permit = file.gate().clone().try_lock_owned().unwrap();
         let mut harness = Harness::new(2);
         harness.service();
-
-        // The native driver must progress even once the enclosing task has spent its
-        // cooperative budget.
-        while tokio::task::coop::has_budget_remaining() {
-            tokio::task::consume_budget().await;
-        }
 
         // A deferred callback can admit work after service, immediately before parking.
         harness.admit(Request::Sync(SyncRequest::new(file.clone())), 0);

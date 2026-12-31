@@ -5,6 +5,7 @@ use crate::{
     Epochable,
     multimmit::{
         epoch::{Adopted, Checkpoint, Error as EpochError, Opening},
+        faults::MultimmitFaults as _,
         scheme::RoleDigest,
         types::{
             CertificateId, ChainId, ChainLimits, CodecConfig, CodecConfigError, EpochGenesis,
@@ -15,8 +16,12 @@ use crate::{
 };
 use bytes::Bytes;
 use commonware_cryptography::{Digest, Hasher as _, Sha256};
-use commonware_utils::{Faults as _, N5f1};
-use std::{collections::HashSet, sync::Arc};
+use commonware_utils::N5f1;
+use std::{
+    collections::HashSet,
+    num::{NonZeroU32, NonZeroUsize},
+    sync::Arc,
+};
 
 /// A deterministic view-to-leader schedule for one epoch.
 ///
@@ -95,15 +100,15 @@ impl LeaderSchedule {
     }
 
     fn validate(&self, participants: usize) -> Result<(), Error> {
-        let participants_u32 = participant_count(participants)?;
+        let count = participant_count(participants)?;
         if self.0.len() != participants {
             return Err(Error::LeaderSchedule);
         }
 
-        let required = (N5f1::max_faults(participants_u32) + 1) as usize;
+        let required = N5f1::safe_rank(count) as usize;
         let mut distinct = HashSet::with_capacity(required);
         for &participant in self.0.iter() {
-            if participant.get() >= participants_u32 {
+            if participant.get() >= count.get() {
                 return Err(Error::LeaderSchedule);
             }
             if distinct.len() < required {
@@ -125,12 +130,9 @@ impl LeaderSchedule {
 
 /// Returns `participants` as a protocol identifier count, rejecting the counts
 /// [`CodecConfig::new`] rejects with the same errors.
-fn participant_count(participants: usize) -> Result<u32, Error> {
-    if participants == 0 {
-        return Err(CodecConfigError::ZeroParticipants.into());
-    }
-    u32::try_from(participants)
-        .map_err(|_| CodecConfigError::TooManyParticipants(participants).into())
+fn participant_count(participants: usize) -> Result<NonZeroU32, Error> {
+    let n = NonZeroUsize::new(participants).ok_or(CodecConfigError::ZeroParticipants)?;
+    NonZeroU32::try_from(n).map_err(|_| CodecConfigError::TooManyParticipants(participants).into())
 }
 
 /// The consensus-critical parameters of one epoch, apart from its genesis.

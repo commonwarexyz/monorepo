@@ -55,7 +55,7 @@ use crate::{
     types::{Attributable as _, Epoch, Height, Round, View},
 };
 use bytes::Bytes;
-use commonware_codec::{Decode, Encode, EncodeSize as _, FixedSize, Read, types::lazy::Lazy};
+use commonware_codec::{Decode, Encode, EncodeSize as _, MaxEncodeSize, Read, types::lazy::Lazy};
 use commonware_cryptography::{
     Hasher, Sha256, Signer as _,
     certificate::{self, Bundler, Subject as _, Verifier},

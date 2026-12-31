@@ -40,8 +40,8 @@
 //!
 //! The actor provides a backfill mechanism for missing blocks. If the actor notices a gap in its
 //! knowledge of finalized blocks, it will request the missing blocks from its peers. This lets
-//! the actor catch up to the rest of the network if it falls behind. With a non-transferable
-//! scheme, [Counted Pages](#counted-pages) repair a gap from its lowest height.
+//! the actor catch up to the rest of the network if it falls behind. When notarizations stay
+//! local, [Counted Pages](#counted-pages) can repair a gap from its lowest height.
 //!
 //! ## Message Sizes
 //!
@@ -166,7 +166,7 @@
 //! The actor uses a combination of internal and external ([`store::Certificates`],
 //! [`store::Blocks`]) storage to store blocks and finalizations. Internal storage (prunable
 //! on-disk caches) is used for data that is only needed for a short period of time, such as
-//! unverified blocks or, with a transferable scheme, notarizations. External storage (archive
+//! unverified blocks or, when they transfer, notarizations. External storage (archive
 //! backends) is used to persist finalized blocks and certificates.
 //!
 //! Marshal stores finalized blocks from a configurable starting height (or, floor) onward.
@@ -258,25 +258,28 @@
 //! before it delivers the block in an [`Update::Block`]. When consensus reports a finalization,
 //! marshal first syncs it into its cache.
 //!
+//! Messages that wait together share these syncs. Marshal caches all their finalizations with one
+//! sync per epoch, handles the messages in order, and then syncs both stores once.
+//!
 //! If either archive sync is interrupted, the actor stops without delivering the block
 //! or waiting for the other sync. A write failure returned to the actor is fatal.
 //!
 //! ```text
-//!                                 marshal waits    both syncs in flight
-//!                                 |<-------->|     |<------>|
+//!                                 marshal waits    later      both syncs in flight
+//!                                 |<-------->|     messages   |<------>|
 //!  consensus              report--.
 //!  cache                          w==========#-----.
-//!  store::Blocks                                   w========#
-//!  store::Certificates                             w================#
-//!  application                                                        > Update::Block(H)
+//!  store::Blocks                                   w..........========#
+//!  store::Certificates                             w..........================#
+//!  application                                                                  > Update::Block(H)
 //!
-//!  a stop in              <------- 1 --------|----- 2 ------|-- 3 --|--- 4 --->
+//!  a stop in              <------- 1 --------|---------- 2 -----------|-- 3 --|--- 4 --->
 //!  is sure to leave
-//!    in the cache                                   f           f        f
-//!    in Blocks                                                  B        B
-//!    in Certificates                                                     f
+//!    in the cache                                        f                f       f
+//!    in Blocks                                                            B       B
+//!    in Certificates                                                              f
 //!
-//!  w buffered write    = sync in flight    # durable    --. then    > delivery
+//!  w buffered write    . no sync yet    = sync in flight    # durable    --. then    > delivery
 //!  f finalization of H    B block H
 //! ```
 //!
@@ -300,7 +303,7 @@
 //!   its block is written, so at startup marshal restores the cached finalization of the highest
 //!   such block that has one. A finalization delivered by the resolver is not cached, and marshal
 //!   does not request one. Its block waits until its height is hinted again with
-//!   [`core::Mailbox::hint_finalized`] (with a transferable scheme) or a finalization at or above
+//!   [`core::Mailbox::hint_finalized`] (when finalizations transfer) or a finalization at or above
 //!   its height is stored.
 //!
 //! After a restart that follows an interrupted sync:
@@ -321,14 +324,13 @@
 //!
 //! ## Certificate Transferability
 //!
-//! Each simplex [`CertificateVerifier`](crate::simplex::scheme::CertificateVerifier) declares
-//! through [`TRANSFERABLE`](crate::simplex::scheme::CertificateVerifier::TRANSFERABLE) whether a
-//! peer can verify its certificates without counting the votes itself. A verifier that sets
-//! `true` is transferable, and one that sets `false` is non-transferable. The text below uses
-//! the word scheme for any such verifier. Marshal trusts the certificates of local reports from
-//! consensus with both kinds of scheme. It requests, verifies and serves certificates from or to
-//! peers only with a transferable scheme. The schemes of [`crate::simplex::scheme`] are
-//! transferable.
+//! A [`CertificateVerifier`](crate::simplex::scheme::CertificateVerifier) declares which
+//! certificates a peer can verify. Marshal trusts local consensus reports in every mode.
+//! The table compares `Transfer::All` with `Transfer::Nothing`.
+//!
+//! With `Transfer::Finalizations`, Marshal verifies floors, serves finalizations and honors
+//! `hint_finalized`. It keeps sibling gates and uses commitment fetches for notarized blocks.
+//! It walks parents below a known tip without requesting a separate certificate for each height.
 //!
 //! | Area | Transferable | Non-transferable |
 //! |---|---|---|
@@ -350,7 +352,7 @@
 //!
 //! ### Counted Pages
 //!
-//! With a non-transferable scheme, [`core::Actor::start_counted`] adds a counted channel that
+//! When notarizations stay local, [`core::Actor::start_counted`] adds a counted channel that
 //! repairs gaps below the tip. When `f + 1` committee members send the same final commitments,
 //! Marshal can fetch those bodies. It delivers each contiguous prefix in order while the
 //! parent walk continues. A fetch for a height that another path stores in the
@@ -374,7 +376,7 @@
 //! ## Limitations and Future Work
 //!
 //! - Only works with [crate::simplex] rather than general consensus.
-//! - With a transferable scheme, assumes at most one notarization per view.
+//! - With transferable notarizations, assumes at most one notarization per view.
 //! - Uses [`broadcast::buffered`](`commonware_broadcast::buffered`) for broadcasting and receiving
 //!   uncertified blocks from the network.
 

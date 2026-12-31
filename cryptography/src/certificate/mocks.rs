@@ -1,7 +1,7 @@
 //! Mocks for certificate schemes and shared tests for ordered signature lists.
 
 use super::{
-    AssemblyError, Attestation, Membership, Scheme, Signers, Subject, Term, Verification,
+    AssemblyError, Attestation, Attester, Membership, Signer, Signers, Subject, Term, Verification,
     individual::Bundle,
 };
 #[commonware_macros::stability(ALPHA)]
@@ -242,7 +242,7 @@ where
     /// synthetic signature so the mock behaves like deterministic schemes.
     pub fn sign<S>(&self, subject: impl Subject<Namespace = N>) -> Option<Attestation<S>>
     where
-        S: Scheme<Signature = U64>,
+        S: Signer<Signature = U64>,
     {
         let signer = self.me?.signer()?;
         let signed_subject = SignedSubject::new(&subject, &self.namespace);
@@ -274,7 +274,7 @@ where
         attestation: &Attestation<S>,
     ) -> bool
     where
-        S: Scheme<Signature = U64>,
+        S: Attester<Signature = U64>,
     {
         if self.participants.key(attestation.signer).is_none() {
             return Self::invalid("attestation signer missing from participant set");
@@ -313,7 +313,7 @@ where
         attestations: I,
     ) -> Verification<S>
     where
-        S: Scheme<Signature = U64>,
+        S: Attester<Signature = U64>,
         R: CryptoRng,
         I: IntoIterator<Item = Attestation<S>>,
     {
@@ -334,7 +334,7 @@ where
     /// Assembles a non-empty stream of attestations into a mock certificate.
     pub fn assemble<S, I>(&self, attestations: NonEmpty<I>) -> Result<U64, AssemblyError>
     where
-        S: Scheme<Signature = U64>,
+        S: Attester<Signature = U64>,
         I: Iterator<Item = Attestation<S>>,
     {
         let mut signers = Vec::new();
@@ -459,7 +459,7 @@ where
     /// Like real schemes, signatures are not checked against the ledger.
     pub fn bundle<'a, S, I>(&self, attestations: NonEmpty<I>) -> Result<Bundle<U64>, AssemblyError>
     where
-        S: Scheme<Signature = U64>,
+        S: Attester<Signature = U64>,
         I: Iterator<Item = &'a Attestation<S>>,
     {
         Bundle::assemble(&self.participants, attestations).map_err(Self::assembly_error)
@@ -468,7 +468,7 @@ where
     /// Checks each signature against the ledger unless the caller already verified it.
     pub fn verify_bundle<'a, S, D>(&self, terms: &[Term<'a, S, D>], bundle: &Bundle<U64>) -> bool
     where
-        S: Scheme<Signature = U64>,
+        S: Attester<Signature = U64>,
         S::Subject<'a, D>: Subject<Namespace = N>,
         D: Digest,
     {
@@ -765,16 +765,9 @@ macro_rules! impl_certificate_mock {
             const ATTRIBUTABLE: bool,
             const BATCHABLE: bool,
             const ALLOW_INVALID: bool,
-        > $crate::certificate::Scheme for Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
+        > $crate::certificate::Attester for Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
         {
             type Signature = commonware_utils::sequence::U64;
-
-            fn sign<D: $crate::Digest>(
-                &self,
-                subject: Self::Subject<'_, D>,
-            ) -> Option<$crate::certificate::Attestation<Self>> {
-                self.generic.sign(subject)
-            }
 
             fn verify_attestation<R, D>(
                 &self,
@@ -862,6 +855,21 @@ macro_rules! impl_certificate_mock {
             const ATTRIBUTABLE: bool,
             const BATCHABLE: bool,
             const ALLOW_INVALID: bool,
+        > $crate::certificate::Signer for Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
+        {
+            fn sign<D: $crate::Digest>(
+                &self,
+                subject: Self::Subject<'_, D>,
+            ) -> Option<$crate::certificate::Attestation<Self>> {
+                self.generic.sign(subject)
+            }
+        }
+
+        impl<
+            N: commonware_utils::Array,
+            const ATTRIBUTABLE: bool,
+            const BATCHABLE: bool,
+            const ALLOW_INVALID: bool,
         > $crate::certificate::Bundler for Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
         {
             $crate::impl_certificate_individual!(@bundler);
@@ -871,7 +879,7 @@ macro_rules! impl_certificate_mock {
 
 /// Returns `terms` with `known[i].1` attached to term `known[i].0`.
 #[commonware_macros::stability(ALPHA)]
-fn with_known<'a, S: Scheme>(
+fn with_known<'a, S: Attester>(
     terms: &[Term<'a, S, Sha256Digest>],
     known: &[(usize, &'a Attestation<S>)],
 ) -> Vec<Term<'a, S, Sha256Digest>> {
@@ -884,7 +892,7 @@ fn with_known<'a, S: Scheme>(
 
 /// Returns an attestation signature that fails to decode.
 #[commonware_macros::stability(ALPHA)]
-pub fn malformed<S: Scheme>() -> Lazy<S::Signature> {
+pub fn malformed<S: Attester<Signature: FixedSize>>() -> Lazy<S::Signature> {
     let mut bytes = if S::Signature::SIZE == 0 {
         Bytes::from_static(&[0])
     } else {
@@ -910,8 +918,10 @@ pub struct Suite<'s, S, T> {
 #[commonware_macros::stability(ALPHA)]
 impl<S, T> Suite<'_, S, T>
 where
-    S: Bundler<Bundle = Bundle<<S as Scheme>::Signature>>
+    S: Signer
+        + Bundler<Bundle = Bundle<<S as Attester>::Signature>>
         + for<'a> Verifier<Subject<'a, Sha256Digest> = T>,
+    S::Signature: FixedSize,
     T: Subject,
 {
     /// Runs the signature list tests.
@@ -1268,7 +1278,8 @@ mod tests {
     use super::{Certificates, Shared, Signatures};
     use crate::{
         certificate::{
-            AssemblyError, Attestation, Lazy, Membership, Roster as _, Scheme as _, Verifier as _,
+            AssemblyError, Attestation, Attester as _, Lazy, Membership, Roster as _, Signer as _,
+            Verifier as _,
         },
         ed25519::PublicKey as Ed25519PublicKey,
         sha256::Digest as Sha256Digest,
@@ -1888,8 +1899,8 @@ mod tests {
     mod bundler {
         use crate::{
             certificate::{
-                Attestation, Bundler, Claim, Roster as _, Scheme as _, Term, individual::Bundle,
-                mocks::Suite,
+                Attestation, Attester as _, Bundler, Claim, Roster as _, Signer as _, Term,
+                individual::Bundle, mocks::Suite,
             },
             ed25519::PublicKey,
             sha256::Digest as Sha256Digest,

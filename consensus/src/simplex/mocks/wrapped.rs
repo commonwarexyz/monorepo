@@ -10,7 +10,7 @@ use commonware_codec::{Encode, Read, types::lazy::Lazy};
 use commonware_cryptography::{
     Digest, Hasher as _,
     certificate::{
-        self, AssemblyError, Attestation, Membership, Roster, Scheme as CertificateScheme,
+        self, AssemblyError, Attestation, Attester, Membership, Roster, StatefulSigner,
         Verification, Verifier,
     },
     sha256::Sha256,
@@ -47,7 +47,7 @@ impl<S> Scheme<S> {
 
     fn to_inner_attestation(attestation: &Attestation<Self>) -> Attestation<S>
     where
-        S: CertificateScheme,
+        S: Attester,
     {
         Attestation {
             signer: attestation.signer,
@@ -57,7 +57,7 @@ impl<S> Scheme<S> {
 
     fn from_inner_attestation(attestation: Attestation<S>) -> Attestation<Self>
     where
-        S: CertificateScheme,
+        S: Attester,
     {
         Attestation {
             signer: attestation.signer,
@@ -65,14 +65,39 @@ impl<S> Scheme<S> {
         }
     }
 
+    fn apply_behavior<D: Digest>(
+        &self,
+        subject: <S as Verifier>::Subject<'_, D>,
+        attestation: Attestation<S>,
+    ) -> Attestation<Self>
+    where
+        S: Attester,
+    {
+        let signature = match self.behavior {
+            Behavior::Honest | Behavior::RecoveryFailure => attestation.signature,
+            Behavior::CorruptSignature => {
+                let signature = attestation
+                    .signature
+                    .get()
+                    .expect("a fresh signature must decode");
+                Self::corrupt_signature(&self.inner, subject, attestation.signer, signature)
+            }
+        };
+
+        Attestation {
+            signer: attestation.signer,
+            signature,
+        }
+    }
+
     fn corrupt_signature<D>(
         inner: &S,
         subject: <S as Verifier>::Subject<'_, D>,
         signer: Participant,
-        signature: &<S as CertificateScheme>::Signature,
-    ) -> Lazy<<S as CertificateScheme>::Signature>
+        signature: &<S as Attester>::Signature,
+    ) -> Lazy<<S as Attester>::Signature>
     where
-        S: CertificateScheme,
+        S: Attester,
         D: Digest,
     {
         let encoded = signature.encode().to_vec();
@@ -118,7 +143,7 @@ impl<S> Scheme<S> {
 
 impl<S, L> elector::Config<Scheme<S>> for Config<L>
 where
-    S: CertificateScheme,
+    S: Roster,
     L: elector::Config<S>,
 {
     type Elector = Elector<L::Elector, S>;
@@ -136,7 +161,7 @@ where
 
 impl<S, E> elector::Elector<Scheme<S>> for Elector<E, S>
 where
-    S: CertificateScheme,
+    S: Roster,
     E: elector::Elector<S>,
 {
     type Mode = E::Mode;
@@ -210,30 +235,27 @@ where
     }
 }
 
-impl<S> CertificateScheme for Scheme<S>
+impl<S: StatefulSigner> StatefulSigner for Scheme<S> {
+    fn sign_after<D: Digest>(
+        &self,
+        subject: Self::Subject<'_, D>,
+        finalized: u64,
+    ) -> Option<Attestation<Self>> {
+        self.inner
+            .sign_after(subject.clone(), finalized)
+            .map(|a| self.apply_behavior(subject, a))
+    }
+
+    fn apply_signature(&self, signature: &Lazy<Self::Signature>) -> Option<u64> {
+        self.inner.apply_signature(signature)
+    }
+}
+
+impl<S> Attester for Scheme<S>
 where
-    S: CertificateScheme,
+    S: Attester,
 {
     type Signature = S::Signature;
-
-    fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
-        let attestation = self.inner.sign(subject.clone())?;
-        let signature = match self.behavior {
-            Behavior::Honest | Behavior::RecoveryFailure => attestation.signature,
-            Behavior::CorruptSignature => {
-                let signature = attestation
-                    .signature
-                    .get()
-                    .expect("fresh signature should decode");
-                Self::corrupt_signature(&self.inner, subject, attestation.signer, signature)
-            }
-        };
-
-        Some(Attestation {
-            signer: attestation.signer,
-            signature,
-        })
-    }
 
     fn verify_attestation<R, D>(
         &self,
@@ -327,14 +349,6 @@ where
         result
     }
 
-    fn is_stateful(&self) -> bool {
-        self.inner.is_stateful()
-    }
-
-    fn recover_signature(&self, signature: &Self::Signature) -> Option<u64> {
-        self.inner.recover_signature(signature)
-    }
-
     fn is_attributable() -> bool {
         S::is_attributable()
     }
@@ -345,7 +359,7 @@ where
 }
 
 impl<D: Digest, S: CertificateVerifier<D>> CertificateVerifier<D> for Scheme<S> {
-    const TRANSFERABLE: bool = S::TRANSFERABLE;
+    const TRANSFER: crate::simplex::scheme::Transfer = S::TRANSFER;
 }
 
 #[cfg(test)]

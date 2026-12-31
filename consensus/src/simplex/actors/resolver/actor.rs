@@ -7,16 +7,19 @@ use super::{
 use crate::{
     Epochable, Viewable,
     simplex::{
-        actors::{resolver::state::State, voter},
-        scheme::Scheme,
+        actors::{offload::verify_certificate, resolver::state::State, voter},
+        scheme::CertificateVerifier,
         types::{Artifact, Certificate},
     },
     types::{Epoch, View},
 };
 use bytes::Bytes;
 use commonware_actor::mailbox;
-use commonware_codec::{Decode, Encode};
-use commonware_cryptography::Digest;
+use commonware_codec::{Decode, Encode, Read};
+use commonware_cryptography::{
+    Digest,
+    certificate::{Attester, ScopeCfg},
+};
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Receiver, Sender, utils::StaticProvider};
 use commonware_parallel::Strategy;
@@ -31,19 +34,19 @@ use commonware_utils::{
     vec::NonEmptyVec,
 };
 use rand_core::CryptoRng;
-use std::{num::NonZeroUsize, time::Duration};
-use tracing::{Instrument as _, debug, info_span};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use tracing::{Instrument as _, Span, debug, info_span};
 
 /// Requests are made concurrently to multiple peers.
 pub struct Actor<
     E: Clock + CryptoRng + Metrics + Spawner + Storage,
-    S: Scheme<D>,
+    S: Attester<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
     B: Blocker<Name = S::Name>,
     D: Digest,
     T: Strategy,
 > {
     context: ContextCell<E>,
-    scheme: S,
+    scheme: Arc<S>,
     blocker: Option<B>,
     strategy: T,
 
@@ -64,7 +67,7 @@ pub struct Actor<
 
 impl<
     E: Clock + CryptoRng + Metrics + Spawner + Storage,
-    S: Scheme<D>,
+    S: Attester<Certificate: Read<Cfg: ScopeCfg<Epoch>>> + CertificateVerifier<D>,
     B: Blocker<Name = S::Name>,
     D: Digest,
     T: Strategy,
@@ -75,7 +78,7 @@ impl<
         (
             Self {
                 context: ContextCell::new(context),
-                scheme: cfg.scheme,
+                scheme: Arc::new(cfg.scheme),
                 blocker: Some(cfg.blocker),
                 strategy: cfg.strategy,
 
@@ -192,7 +195,7 @@ impl<
                 if message.response_closed() {
                     continue;
                 }
-                self.handle_resolver(message, &mut voter, &mut resolver);
+                self.handle_resolver(message, &mut voter, &mut resolver).await;
             },
         }
     }
@@ -349,7 +352,7 @@ impl<
     /// including one that answers the other kind: rejecting it would fault a peer
     /// that answered the only question the wire key asked. Whether it
     /// settles the ask is a separate check (see [State::settled]).
-    fn validate(&mut self, view: View, data: Bytes) -> Option<Certificate<S, D>> {
+    async fn validate(&mut self, view: View, data: Bytes) -> Option<Certificate<S, D>> {
         let incoming =
             Certificate::<S, D>::decode_cfg(data, &self.scheme.certificate_codec_config()).ok()?;
 
@@ -378,17 +381,25 @@ impl<
             return None;
         }
 
-        if !incoming.verify(self.context.as_mut(), &self.scheme, &self.strategy) {
+        let verified = verify_certificate(
+            self.context.as_mut(),
+            Span::current(),
+            &self.scheme,
+            incoming,
+            &self.strategy,
+        )
+        .await;
+        let Some(incoming) = verified else {
             debug!(%view, "certificate failed verification");
             return None;
-        }
+        };
 
         debug!(%view, received = %incoming.view(), "received certificate for request");
         Some(incoming)
     }
 
     /// Handles a message from the [p2p::Engine].
-    fn handle_resolver<R: Resolver<Key = U64, Subscriber = Ask>>(
+    async fn handle_resolver<R: Resolver<Key = U64, Subscriber = Ask>>(
         &mut self,
         message: HandlerMessage,
         voter: &mut voter::Mailbox<S, D>,
@@ -408,7 +419,6 @@ impl<
                     epoch = self.epoch.traced(),
                     view = view.traced()
                 );
-                let _guard = span.entered();
 
                 // Ignoring is key-wide, so only skip validation after every
                 // certificate kind that can share this view is settled.
@@ -419,11 +429,14 @@ impl<
 
                 // Validate incoming message
                 let validate = info_span!(
+                    parent: &span,
                     "simplex.resolver.validate",
                     epoch = self.epoch.traced(),
                     view = view.traced()
                 );
-                let Some(parsed) = validate.in_scope(|| self.validate(view, data)) else {
+                let parsed = self.validate(view, data).instrument(validate).await;
+                let _guard = span.entered();
+                let Some(parsed) = parsed else {
                     response.send_lossy(Outcome::Invalid);
                     return;
                 };
@@ -2220,17 +2233,19 @@ mod tests {
             let mut requester = build_actor(context.child("requester"), verifier, TERM_LENGTH);
             let mut requester_resolver = RecordingResolver::default();
             let (response, receiver) = oneshot::channel();
-            requester.handle_resolver(
-                HandlerMessage::Deliver {
-                    span: tracing::Span::none(),
-                    view: requested,
-                    data,
-                    asks: non_empty_vec![Ask::ancestry(Kind::Notarization)],
-                    response,
-                },
-                &mut voter,
-                &mut requester_resolver,
-            );
+            requester
+                .handle_resolver(
+                    HandlerMessage::Deliver {
+                        span: tracing::Span::none(),
+                        view: requested,
+                        data,
+                        asks: non_empty_vec![Ask::ancestry(Kind::Notarization)],
+                        response,
+                    },
+                    &mut voter,
+                    &mut requester_resolver,
+                )
+                .await;
             assert_eq!(
                 receiver.await.unwrap(),
                 Outcome::Resolved(Resolution::Complete)
@@ -2254,17 +2269,19 @@ mod tests {
             let encoded = Certificate::Notarization(notarization).encode();
 
             let (response, receiver) = oneshot::channel();
-            actor.handle_resolver(
-                HandlerMessage::Deliver {
-                    span: tracing::Span::none(),
-                    view,
-                    data: encoded,
-                    asks: non_empty_vec![Ask::ancestry(Kind::Notarization)],
-                    response,
-                },
-                &mut voter,
-                &mut resolver,
-            );
+            actor
+                .handle_resolver(
+                    HandlerMessage::Deliver {
+                        span: tracing::Span::none(),
+                        view,
+                        data: encoded,
+                        asks: non_empty_vec![Ask::ancestry(Kind::Notarization)],
+                        response,
+                    },
+                    &mut voter,
+                    &mut resolver,
+                )
+                .await;
             assert_eq!(
                 receiver.await.unwrap(),
                 Outcome::Resolved(Resolution::Complete)
@@ -2310,7 +2327,9 @@ mod tests {
                 Certificate::Notarization(notarization).encode(),
             );
             let message = handler_rx.recv().await.unwrap();
-            actor.handle_resolver(message, &mut voter, &mut resolver);
+            actor
+                .handle_resolver(message, &mut voter, &mut resolver)
+                .await;
         });
 
         // Processing runs under a delivery span whose parent is the fetch span.
@@ -2461,20 +2480,22 @@ mod tests {
             // application verdict on evidence already in hand, so the fetch has
             // nothing left to retrieve and must not stay open waiting for it.
             let (response, receiver) = oneshot::channel();
-            actor.handle_resolver(
-                HandlerMessage::Deliver {
-                    span: tracing::Span::none(),
-                    view,
-                    data: Certificate::<TestScheme, Sha256Digest>::Notarization(
-                        build_notarization(&schemes, &verifier, EPOCH, view),
-                    )
-                    .encode(),
-                    asks: non_empty_vec![Ask::ancestry(Kind::Notarization)],
-                    response,
-                },
-                &mut voter,
-                &mut resolver,
-            );
+            actor
+                .handle_resolver(
+                    HandlerMessage::Deliver {
+                        span: tracing::Span::none(),
+                        view,
+                        data: Certificate::<TestScheme, Sha256Digest>::Notarization(
+                            build_notarization(&schemes, &verifier, EPOCH, view),
+                        )
+                        .encode(),
+                        asks: non_empty_vec![Ask::ancestry(Kind::Notarization)],
+                        response,
+                    },
+                    &mut voter,
+                    &mut resolver,
+                )
+                .await;
             assert_eq!(
                 receiver.await.unwrap(),
                 Outcome::Resolved(Resolution::Complete)
@@ -2543,18 +2564,20 @@ mod tests {
             // The failed verdict already settled this snapshot's ask. Its
             // notarization cannot become pending or notify the voter again.
             let (response, receiver) = oneshot::channel();
-            actor.handle_resolver(
-                HandlerMessage::Deliver {
-                    span: tracing::Span::none(),
-                    view,
-                    data: Certificate::<TestScheme, Sha256Digest>::Notarization(notarization)
-                        .encode(),
-                    asks: non_empty_vec![Ask::ancestry(Kind::Notarization)],
-                    response,
-                },
-                &mut voter,
-                &mut resolver,
-            );
+            actor
+                .handle_resolver(
+                    HandlerMessage::Deliver {
+                        span: tracing::Span::none(),
+                        view,
+                        data: Certificate::<TestScheme, Sha256Digest>::Notarization(notarization)
+                            .encode(),
+                        asks: non_empty_vec![Ask::ancestry(Kind::Notarization)],
+                        response,
+                    },
+                    &mut voter,
+                    &mut resolver,
+                )
+                .await;
             assert!(receiver.await.is_err());
             assert!(actor.state.uncertifiable(view));
             assert!(actor.state.produce(view).is_none());
@@ -2592,18 +2615,20 @@ mod tests {
             // if the triggering proposal wanted a certified parent.
             let nullification = build_nullification(&schemes, &verifier, EPOCH, View::new(3));
             let (response, receiver) = oneshot::channel();
-            actor.handle_resolver(
-                HandlerMessage::Deliver {
-                    span: tracing::Span::none(),
-                    view: View::new(4),
-                    data: Certificate::<TestScheme, Sha256Digest>::Nullification(nullification)
-                        .encode(),
-                    asks: non_empty_vec![Ask::ancestry(Kind::Notarization)],
-                    response,
-                },
-                &mut voter,
-                &mut resolver,
-            );
+            actor
+                .handle_resolver(
+                    HandlerMessage::Deliver {
+                        span: tracing::Span::none(),
+                        view: View::new(4),
+                        data: Certificate::<TestScheme, Sha256Digest>::Nullification(nullification)
+                            .encode(),
+                        asks: non_empty_vec![Ask::ancestry(Kind::Notarization)],
+                        response,
+                    },
+                    &mut voter,
+                    &mut resolver,
+                )
+                .await;
 
             assert_eq!(receiver.await.unwrap(), Outcome::Unresolved);
         });
@@ -2625,18 +2650,20 @@ mod tests {
             let notarization = build_notarization(&schemes, &verifier, EPOCH, View::new(6));
             certify(&mut actor, &mut resolver, notarization.view());
             let (response, receiver) = oneshot::channel();
-            actor.handle_resolver(
-                HandlerMessage::Deliver {
-                    span: tracing::Span::none(),
-                    view: requested,
-                    data: Certificate::<TestScheme, Sha256Digest>::Notarization(notarization)
-                        .encode(),
-                    asks: non_empty_vec![Ask::ancestry(Kind::Notarization)],
-                    response,
-                },
-                &mut voter,
-                &mut resolver,
-            );
+            actor
+                .handle_resolver(
+                    HandlerMessage::Deliver {
+                        span: tracing::Span::none(),
+                        view: requested,
+                        data: Certificate::<TestScheme, Sha256Digest>::Notarization(notarization)
+                            .encode(),
+                        asks: non_empty_vec![Ask::ancestry(Kind::Notarization)],
+                        response,
+                    },
+                    &mut voter,
+                    &mut resolver,
+                )
+                .await;
             assert_eq!(receiver.await.unwrap(), Outcome::Unresolved);
         });
     }
@@ -2658,18 +2685,20 @@ mod tests {
             // fetch stays open.
             let notarization = build_notarization(&schemes, &verifier, EPOCH, View::new(6));
             let (response, receiver) = oneshot::channel();
-            actor.handle_resolver(
-                HandlerMessage::Deliver {
-                    span: tracing::Span::none(),
-                    view: View::new(4),
-                    data: Certificate::<TestScheme, Sha256Digest>::Notarization(notarization)
-                        .encode(),
-                    asks: non_empty_vec![Ask::backfill()],
-                    response,
-                },
-                &mut voter,
-                &mut resolver,
-            );
+            actor
+                .handle_resolver(
+                    HandlerMessage::Deliver {
+                        span: tracing::Span::none(),
+                        view: View::new(4),
+                        data: Certificate::<TestScheme, Sha256Digest>::Notarization(notarization)
+                            .encode(),
+                        asks: non_empty_vec![Ask::backfill()],
+                        response,
+                    },
+                    &mut voter,
+                    &mut resolver,
+                )
+                .await;
             assert_eq!(receiver.await.unwrap(), Outcome::Unresolved);
         });
     }
@@ -2721,17 +2750,19 @@ mod tests {
                 // same snapshot settles nothing new and must not earn more credit.
                 for outcome in [Outcome::Resolved(Resolution::Partial), Outcome::Unresolved] {
                     let (response, receiver) = oneshot::channel();
-                    actor.handle_resolver(
-                        HandlerMessage::Deliver {
-                            span: tracing::Span::none(),
-                            view,
-                            data: certificate.encode(),
-                            asks: asks.clone(),
-                            response,
-                        },
-                        &mut voter,
-                        &mut resolver,
-                    );
+                    actor
+                        .handle_resolver(
+                            HandlerMessage::Deliver {
+                                span: tracing::Span::none(),
+                                view,
+                                data: certificate.encode(),
+                                asks: asks.clone(),
+                                response,
+                            },
+                            &mut voter,
+                            &mut resolver,
+                        )
+                        .await;
                     assert_eq!(receiver.await.unwrap(), outcome);
                 }
 
@@ -2773,17 +2804,19 @@ mod tests {
             let certificate =
                 Certificate::Notarization(build_notarization(&schemes, &verifier, EPOCH, higher));
             let (response, receiver) = oneshot::channel();
-            actor.handle_resolver(
-                HandlerMessage::Deliver {
-                    span: tracing::Span::none(),
-                    view: requested,
-                    data: certificate.encode(),
-                    asks: non_empty_vec![Ask::ancestry(Kind::Notarization)],
-                    response,
-                },
-                &mut voter,
-                &mut resolver,
-            );
+            actor
+                .handle_resolver(
+                    HandlerMessage::Deliver {
+                        span: tracing::Span::none(),
+                        view: requested,
+                        data: certificate.encode(),
+                        asks: non_empty_vec![Ask::ancestry(Kind::Notarization)],
+                        response,
+                    },
+                    &mut voter,
+                    &mut resolver,
+                )
+                .await;
 
             // A stale snapshot produces no scoring verdict and leaves the
             // outstanding nullification subscriber attached to the key.
@@ -2835,17 +2868,20 @@ mod tests {
             // Certification already settled this snapshot's parent ask, so
             // another aggregate for the same proposal cannot earn credit.
             let (response, receiver) = oneshot::channel();
-            actor.handle_resolver(
-                HandlerMessage::Deliver {
-                    span: tracing::Span::none(),
-                    view,
-                    data: Certificate::<TestScheme, Sha256Digest>::Notarization(alternate).encode(),
-                    asks: non_empty_vec![Ask::ancestry(Kind::Notarization)],
-                    response,
-                },
-                &mut voter,
-                &mut resolver,
-            );
+            actor
+                .handle_resolver(
+                    HandlerMessage::Deliver {
+                        span: tracing::Span::none(),
+                        view,
+                        data: Certificate::<TestScheme, Sha256Digest>::Notarization(alternate)
+                            .encode(),
+                        asks: non_empty_vec![Ask::ancestry(Kind::Notarization)],
+                        response,
+                    },
+                    &mut voter,
+                    &mut resolver,
+                )
+                .await;
             assert!(receiver.await.is_err());
             assert!(!actor.state.settled(view, Kind::Nullification));
         });
@@ -2865,24 +2901,26 @@ mod tests {
 
             let requested = View::new(4);
             let (response, receiver) = oneshot::channel();
-            actor.handle_resolver(
-                HandlerMessage::Deliver {
-                    span: tracing::Span::none(),
-                    view: requested,
-                    data: Certificate::<TestScheme, Sha256Digest>::Finalization(
-                        build_finalization(&schemes, &verifier, EPOCH, View::new(6)),
-                    )
-                    .encode(),
-                    asks: non_empty_vec![
-                        Ask::backfill(),
-                        Ask::ancestry(Kind::Nullification),
-                        Ask::ancestry(Kind::Notarization),
-                    ],
-                    response,
-                },
-                &mut voter,
-                &mut resolver,
-            );
+            actor
+                .handle_resolver(
+                    HandlerMessage::Deliver {
+                        span: tracing::Span::none(),
+                        view: requested,
+                        data: Certificate::<TestScheme, Sha256Digest>::Finalization(
+                            build_finalization(&schemes, &verifier, EPOCH, View::new(6)),
+                        )
+                        .encode(),
+                        asks: non_empty_vec![
+                            Ask::backfill(),
+                            Ask::ancestry(Kind::Nullification),
+                            Ask::ancestry(Kind::Notarization),
+                        ],
+                        response,
+                    },
+                    &mut voter,
+                    &mut resolver,
+                )
+                .await;
             assert_eq!(
                 receiver.await.unwrap(),
                 Outcome::Resolved(Resolution::Complete)
@@ -2916,21 +2954,23 @@ mod tests {
             // Garbage queued before local settlement is ignored without
             // decoding, verification, or peer penalty.
             let (response, receiver) = oneshot::channel();
-            actor.handle_resolver(
-                HandlerMessage::Deliver {
-                    span: tracing::Span::none(),
-                    view: requested,
-                    data: Bytes::from_static(b"unverifiable"),
-                    asks: non_empty_vec![
-                        Ask::backfill(),
-                        Ask::ancestry(Kind::Nullification),
-                        Ask::ancestry(Kind::Notarization),
-                    ],
-                    response,
-                },
-                &mut voter,
-                &mut resolver,
-            );
+            actor
+                .handle_resolver(
+                    HandlerMessage::Deliver {
+                        span: tracing::Span::none(),
+                        view: requested,
+                        data: Bytes::from_static(b"unverifiable"),
+                        asks: non_empty_vec![
+                            Ask::backfill(),
+                            Ask::ancestry(Kind::Nullification),
+                            Ask::ancestry(Kind::Notarization),
+                        ],
+                        response,
+                    },
+                    &mut voter,
+                    &mut resolver,
+                )
+                .await;
 
             assert_eq!(receiver.await.unwrap(), Outcome::Ignored);
             assert!(!actor.state.settled(View::new(7), Kind::Nullification));
@@ -2959,17 +2999,19 @@ mod tests {
             assert!(!actor.state.settled(requested, Kind::Notarization));
 
             let (response, receiver) = oneshot::channel();
-            actor.handle_resolver(
-                HandlerMessage::Deliver {
-                    span: tracing::Span::none(),
-                    view: requested,
-                    data: Bytes::from_static(b"unverifiable"),
-                    asks: non_empty_vec![Ask::ancestry(Kind::Nullification)],
-                    response,
-                },
-                &mut voter,
-                &mut resolver,
-            );
+            actor
+                .handle_resolver(
+                    HandlerMessage::Deliver {
+                        span: tracing::Span::none(),
+                        view: requested,
+                        data: Bytes::from_static(b"unverifiable"),
+                        asks: non_empty_vec![Ask::ancestry(Kind::Nullification)],
+                        response,
+                    },
+                    &mut voter,
+                    &mut resolver,
+                )
+                .await;
 
             assert_eq!(receiver.await.unwrap(), Outcome::Invalid);
         });
@@ -2991,17 +3033,19 @@ mod tests {
             assert!(actor.state.settled(requested, Kind::Notarization));
 
             let (response, receiver) = oneshot::channel();
-            actor.handle_resolver(
-                HandlerMessage::Deliver {
-                    span: tracing::Span::none(),
-                    view: requested,
-                    data: Bytes::from_static(b"unverifiable"),
-                    asks: non_empty_vec![Ask::ancestry(Kind::Notarization)],
-                    response,
-                },
-                &mut voter,
-                &mut resolver,
-            );
+            actor
+                .handle_resolver(
+                    HandlerMessage::Deliver {
+                        span: tracing::Span::none(),
+                        view: requested,
+                        data: Bytes::from_static(b"unverifiable"),
+                        asks: non_empty_vec![Ask::ancestry(Kind::Notarization)],
+                        response,
+                    },
+                    &mut voter,
+                    &mut resolver,
+                )
+                .await;
 
             assert_eq!(receiver.await.unwrap(), Outcome::Invalid);
         });
@@ -3018,11 +3062,13 @@ mod tests {
             assert!(View::new(6).same_term(View::new(10), TERM_LENGTH));
             let mut actor = build_actor(context, verifier, TERM_LENGTH);
 
-            let validated = actor.validate(
-                View::new(10),
-                Certificate::<TestScheme, Sha256Digest>::Nullification(nullification.clone())
-                    .encode(),
-            );
+            let validated = actor
+                .validate(
+                    View::new(10),
+                    Certificate::<TestScheme, Sha256Digest>::Nullification(nullification.clone())
+                        .encode(),
+                )
+                .await;
 
             assert!(matches!(
                 validated,
@@ -3041,10 +3087,12 @@ mod tests {
             let mut actor = build_actor(context, verifier.clone(), TERM_LENGTH);
             let nullification = build_nullification(&schemes, &verifier, EPOCH, View::new(10));
 
-            let validated = actor.validate(
-                View::new(11),
-                Certificate::<TestScheme, Sha256Digest>::Nullification(nullification).encode(),
-            );
+            let validated = actor
+                .validate(
+                    View::new(11),
+                    Certificate::<TestScheme, Sha256Digest>::Nullification(nullification).encode(),
+                )
+                .await;
 
             assert!(validated.is_none());
         });
@@ -3060,10 +3108,12 @@ mod tests {
             let mut actor = build_actor(context, verifier.clone(), TERM_LENGTH);
             let nullification = build_nullification(&schemes, &verifier, EPOCH, View::new(9));
 
-            let validated = actor.validate(
-                View::new(8),
-                Certificate::<TestScheme, Sha256Digest>::Nullification(nullification).encode(),
-            );
+            let validated = actor
+                .validate(
+                    View::new(8),
+                    Certificate::<TestScheme, Sha256Digest>::Nullification(nullification).encode(),
+                )
+                .await;
 
             assert!(validated.is_none());
         });
@@ -3096,6 +3146,7 @@ mod tests {
             assert!(
                 actor
                     .validate(failed, Certificate::Notarization(notarization).encode())
+                    .await
                     .is_some(),
                 "failed certification does not make signed protocol evidence invalid",
             );
@@ -3113,10 +3164,12 @@ mod tests {
             let finalization =
                 build_finalization(&schemes, &verifier, Epoch::new(10), View::new(7));
 
-            let validated = actor.validate(
-                View::new(7),
-                Certificate::Finalization(finalization).encode(),
-            );
+            let validated = actor
+                .validate(
+                    View::new(7),
+                    Certificate::Finalization(finalization).encode(),
+                )
+                .await;
 
             assert!(validated.is_none());
         });

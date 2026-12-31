@@ -230,7 +230,7 @@
 //!   channel and no request/response resolver.
 //! - Certificates reported via [`crate::simplex::types::CertificateActivity`] are local signer
 //!   bitmaps. Their verifier, [`Verifier`], is non-transferable
-//!   ([`crate::simplex::scheme::CertificateVerifier::TRANSFERABLE`] is `false`). The certificates
+//!   ([`crate::simplex::scheme::CertificateVerifier::TRANSFER`] is `Transfer::Nothing`). The certificates
 //!   cannot convince third parties, and channel authentication is safety-critical. A Marshal
 //!   application wrapper takes them through its `report_certificate`, which releases the
 //!   wrapper's gates (the mailbox's `report_certificate` does not). Wire it as

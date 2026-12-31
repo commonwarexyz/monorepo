@@ -1581,7 +1581,7 @@ fn test_walk_runs_after_a_local_store() {
 
 /// `start_counted` refuses a transferable scheme.
 #[test]
-#[should_panic(expected = "counted pages need a non-transferable scheme")]
+#[should_panic(expected = "counted pages require local notarizations")]
 fn test_start_counted_rejects_a_transferable_scheme() {
     deterministic::Runner::default().start(|mut context| async move {
         let committee = committee(&mut context, 4).await;

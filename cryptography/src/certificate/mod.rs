@@ -1,26 +1,22 @@
 //! Cryptographic primitives for generating and verifying certificates.
 //!
-//! [`Verifier`], [`Roster`], [`Scheme`] and [`Bundler`] cover certificate verification,
-//! committee membership, signing and bundling attestations across subjects.
-//!
-//! Each trait extends the one before it, and a consumer asks for the first one that has what it
-//! uses:
+//! Choose a signing trait by how the protocol recovers after a restart.
 //!
 //! ```text
-//!   trait      adds                                   asked for by a consumer that
-//!   Verifier   verifies certificates                  stores, serves or checks certificates
-//!      ^
-//!   Roster     names the participants and the         addresses the participants
-//!      ^       holder's own place among them
-//!   Scheme     signs, verifies attestations and       votes
-//!              assembles certificates
-//!      ^
-//!   Bundler    combines attestations across subjects  verifies votes on different messages
+//! Verifier      checks certificates
+//!    |
+//! Roster        identifies participants
+//!    |
+//! Attester      checks attestations and assembles certificates
+//!    |
+//!    +-- Signer          signs without journal replay
+//!    +-- StatefulSigner  signs with journal replay
+//!    +-- Bundler         combines attestations across subjects
 //! ```
 //!
-//! A type implements only the traits it can honour. A verifier of the certificates of several
-//! schemes (see [`indexed`]) has no signature of its own, so it is not a [`Scheme`], and a
-//! consumer that votes does not compile with it.
+//! Require [`Signer`] if the protocol cannot replay local signatures. A protocol with
+//! replay can use any [`StatefulSigner`], including every [`Signer`]. Either can also
+//! implement [`Bundler`].
 //!
 //! # Pluggable Cryptography
 //!
@@ -62,8 +58,7 @@
 //!   Authenticated peer connections allow this evidence to be used locally, but not by an external
 //!   observer.
 //!
-//! The [`Scheme::is_attributable()`] associated function signals whether evidence can be safely
-//! exposed to third parties.
+//! [`Attester::is_attributable()`] tells callers whether a third party can verify the evidence.
 //!
 //! # Bundling Attestations
 //!
@@ -97,8 +92,8 @@ pub use crate::secp256r1::certificate as secp256r1;
 use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, RangeCfg,
-    Read, ReadExt, Write, types::lazy::Lazy, varint::UInt,
+    Buf, Codec, CodecShared, EncodeSize, Error as CodecError, MaxEncodeSize, RangeCfg, Read,
+    ReadExt, ReadSize, Write, types::lazy::Lazy, varint::UInt,
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{
@@ -143,58 +138,58 @@ impl Membership {
 
 /// A participant's attestation for a certificate.
 #[derive(Clone, Debug)]
-pub struct Attestation<S: Scheme> {
+pub struct Attestation<S: Attester> {
     /// Index of the signer inside the participant set.
     pub signer: Participant,
     /// Scheme-specific signature or share produced for a given subject.
     pub signature: Lazy<S::Signature>,
 }
 
-impl<S: Scheme> PartialEq for Attestation<S> {
+impl<S: Attester> PartialEq for Attestation<S> {
     fn eq(&self, other: &Self) -> bool {
         self.signer == other.signer && self.signature == other.signature
     }
 }
 
-impl<S: Scheme> Eq for Attestation<S> {}
+impl<S: Attester> Eq for Attestation<S> {}
 
-impl<S: Scheme> Hash for Attestation<S> {
+impl<S: Attester> Hash for Attestation<S> {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.signer.hash(state);
         self.signature.hash(state);
     }
 }
 
-impl<S: Scheme> Write for Attestation<S> {
+impl<S: Attester> Write for Attestation<S> {
     fn write(&self, writer: &mut impl BufMut) {
         self.signer.write(writer);
         self.signature.write(writer);
     }
 }
 
-impl<S: Scheme> EncodeSize for Attestation<S> {
+impl<S: Attester> EncodeSize for Attestation<S> {
     fn encode_size(&self) -> usize {
         self.signer.encode_size() + self.signature.encode_size()
     }
 }
 
-impl<S: Scheme> MaxEncodeSize for Attestation<S> {
-    const MAX_ENCODE_SIZE: usize = Participant::MAX_ENCODE_SIZE + S::Signature::SIZE;
+impl<S: Attester> MaxEncodeSize for Attestation<S> {
+    const MAX_ENCODE_SIZE: usize = Participant::MAX_ENCODE_SIZE + S::Signature::MAX_ENCODE_SIZE;
 }
 
-impl<S: Scheme> Read for Attestation<S> {
+impl<S: Attester> Read for Attestation<S> {
     type Cfg = ();
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let signer = Participant::read(reader)?;
-        let signature = ReadExt::read(reader)?;
+        let signature = Lazy::read(reader)?;
 
         Ok(Self { signer, signature })
     }
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S: Scheme> arbitrary::Arbitrary<'_> for Attestation<S>
+impl<S: Attester> arbitrary::Arbitrary<'_> for Attestation<S>
 where
     S::Signature: for<'a> arbitrary::Arbitrary<'a>,
 {
@@ -209,14 +204,14 @@ where
 }
 
 /// Result of batch-verifying attestations.
-pub struct Verification<S: Scheme> {
+pub struct Verification<S: Attester> {
     /// Contains the attestations accepted by the scheme.
     pub verified: Vec<Attestation<S>>,
     /// Identifies the participant indices rejected during batch verification.
     pub invalid: Vec<Participant>,
 }
 
-impl<S: Scheme> Verification<S> {
+impl<S: Attester> Verification<S> {
     /// Creates a new `Verification` result.
     pub const fn new(verified: Vec<Attestation<S>>, invalid: Vec<Participant>) -> Self {
         Self { verified, invalid }
@@ -397,18 +392,13 @@ pub trait Roster: Verifier {
     fn participants(&self) -> &Set<Self::Name>;
 }
 
-/// Cryptographic surface for multi-party certificate schemes.
+/// Verifies individual attestations and assembles them into certificates.
 ///
-/// A `Scheme` extends [`Roster`] with the signing surface: it produces attestations, validates
-/// them (individually or in batches), and assembles certificates. Implementations may override the
-/// provided defaults to take advantage of scheme-specific batching strategies.
-pub trait Scheme: Roster {
+/// Use [`Signer`] or [`StatefulSigner`] to sign and [`Bundler`] to combine
+/// attestations for different subjects.
+pub trait Attester: Roster {
     /// Signature emitted by individual participants.
-    type Signature: Clone + Debug + Eq + Hash + Send + Sync + CodecFixed<Cfg = ()>;
-
-    /// Signs a subject. Returns `None` for a verifier, a member without signing material or a
-    /// stateful signer that has exhausted its slots.
-    fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>>;
+    type Signature: Clone + Debug + Eq + Hash + CodecShared<Cfg = ()> + MaxEncodeSize + ReadSize;
 
     /// Verifies a single attestation against the participant material managed by the scheme.
     fn verify_attestation<R, D>(
@@ -496,21 +486,6 @@ pub trait Scheme: Roster {
     where
         I: Iterator<Item = Attestation<Self>>;
 
-    /// Returns whether this instance has signing state that must survive restarts and pruning.
-    ///
-    /// Clones must share the same state so they cannot spend a slot twice. Wrappers must forward
-    /// both `is_stateful` and `recover_signature` to the underlying scheme.
-    fn is_stateful(&self) -> bool {
-        false
-    }
-
-    /// Returns the slot of a local signature and advances the signer past it. Repeated or
-    /// out-of-order signatures must never move the signer backwards. Stateless instances return
-    /// `None`.
-    fn recover_signature(&self, _signature: &Self::Signature) -> Option<u64> {
-        None
-    }
-
     /// Returns whether per-participant fault evidence can be safely exposed.
     ///
     /// Schemes where individual signatures can be safely reported as fault evidence should
@@ -527,11 +502,77 @@ pub trait Scheme: Roster {
     fn is_batchable() -> bool;
 }
 
+/// Signs without requiring the caller to replay local signatures after a restart.
+///
+/// Protocols that do not restore signing state must use this bound, even when
+/// they also require [`Bundler`].
+pub trait Signer: Attester {
+    /// Signs a subject. Returns `None` if there is no signing key available.
+    fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>>;
+}
+
+/// Signs for a protocol that restores signing state from its own journal.
+///
+/// Apply each local signature when appending it to the journal. Make the vote durable
+/// before releasing it. On restart, apply all retained signatures before signing again.
+/// The blanket implementation for [`Signer`] skips decoding during replay.
+///
+/// A signer that also bundles votes can still require recovery.
+///
+/// ```compile_fail,E0277
+/// use commonware_cryptography::certificate::{Bundler, Signer, StatefulSigner};
+///
+/// fn without_replay<S: Signer>(_: &S) {}
+///
+/// fn with_replay<S: StatefulSigner + Bundler>(signer: &S) {
+///     without_replay(signer);
+/// }
+/// ```
+pub trait StatefulSigner: Attester {
+    /// Signs using the caller's last finalized position. Pass zero if it is unknown.
+    ///
+    /// Wrappers must forward the position so the signer can reserve keys for earlier votes.
+    /// Verification is independent of the caller's position.
+    fn sign_after<D: Digest>(
+        &self,
+        subject: Self::Subject<'_, D>,
+        finalized: u64,
+    ) -> Option<Attestation<Self>>;
+
+    /// Applies a local signature to the signing state shared by all clones.
+    /// Repeated or out-of-order replay must never undo earlier updates.
+    ///
+    /// Returns an optional recovery sequence number. Retain the signature
+    /// with the highest sequence number until a higher one is durable.
+    /// Returning `None` leaves any existing retention requirement unchanged.
+    ///
+    /// Wrappers must forward this call to the signer.
+    ///
+    /// # Panics
+    ///
+    /// A signer that needs the signature must stop if it cannot decode it.
+    fn apply_signature(&self, signature: &Lazy<Self::Signature>) -> Option<u64>;
+}
+
+impl<S: Signer> StatefulSigner for S {
+    fn sign_after<D: Digest>(
+        &self,
+        subject: Self::Subject<'_, D>,
+        _finalized: u64,
+    ) -> Option<Attestation<Self>> {
+        self.sign::<D>(subject)
+    }
+
+    fn apply_signature(&self, _signature: &Lazy<Self::Signature>) -> Option<u64> {
+        None
+    }
+}
+
 /// Verifies pending attestations before assembling them with verified attestations.
 ///
-/// Inputs must satisfy [`Scheme::optimistic_assemble`]'s requirements.
-/// Rejected attestations return `Err` even if the remaining attestations could certify,
-/// preserving fault evidence for the caller. Assembly failure also returns the pending results.
+/// Inputs must meet the requirements of [`Attester::optimistic_assemble`]. If any pending
+/// attestation fails, `Err` preserves fault evidence even when the rest form a quorum.
+/// Assembly failure also returns the pending verification results.
 pub fn verify_then_assemble<'a, S, R, D, I, J>(
     scheme: &S,
     rng: &mut R,
@@ -541,7 +582,7 @@ pub fn verify_then_assemble<'a, S, R, D, I, J>(
     strategy: &impl Strategy,
 ) -> Result<S::Certificate, Verification<S>>
 where
-    S: Scheme,
+    S: Attester,
     R: CryptoRng,
     D: Digest,
     I: IntoIterator<Item = Attestation<S>>,
@@ -574,8 +615,8 @@ where
 
 /// Authenticates a candidate certificate first, verifying pending attestations only on failure.
 ///
-/// Implements [`Scheme::optimistic_assemble`]'s input and result contract. A quorum consisting
-/// entirely of verified attestations is assembled without another certificate check.
+/// Follows the contract of [`Attester::optimistic_assemble`]. If all inputs are already
+/// verified, assembly skips the certificate check.
 pub fn optimistic_assemble<'a, S, R, D, I, J>(
     scheme: &S,
     rng: &mut R,
@@ -585,7 +626,7 @@ pub fn optimistic_assemble<'a, S, R, D, I, J>(
     strategy: &impl Strategy,
 ) -> Result<S::Certificate, Verification<S>>
 where
-    S: Scheme,
+    S: Attester,
     R: CryptoRng,
     D: Digest,
     I: IntoIterator<Item = Attestation<S>>,
@@ -643,7 +684,7 @@ where
 /// configuration (derived namespace and participant-to-key mapping), `signer`, and `subject`.
 /// A different signer or an undecodable known signature invalidates the claim.
 #[derive(Clone, Debug)]
-pub struct Term<'a, S: Scheme, D: Digest> {
+pub struct Term<'a, S: Attester, D: Digest> {
     /// Index of the signer inside the participant set.
     pub signer: Participant,
     /// Subject the signer attested to.
@@ -672,7 +713,10 @@ pub enum Claim<'i, 'a, S: Bundler, D: Digest> {
     },
 }
 
-/// A [`Scheme`] that bundles attestations from distinct signers across subjects.
+/// An [`Attester`] that bundles attestations from distinct signers across subjects.
+///
+/// Bundling requires no signing key. A caller that also signs must separately
+/// require [`Signer`] or [`StatefulSigner`].
 ///
 /// A certificate authenticates a quorum over one subject. A bundle can cover several
 /// subjects, with one term per distinct signer. Callers supply the terms in assembly order
@@ -706,7 +750,7 @@ pub enum Claim<'i, 'a, S: Bundler, D: Digest> {
 /// use bytes::Bytes;
 /// use commonware_cryptography::{
 ///     Signer as _,
-///     certificate::{Bundler as _, Scheme as _, Subject, Term},
+///     certificate::{Attester as _, Bundler as _, Signer as _, Subject, Term},
 ///     ed25519, impl_certificate_ed25519,
 ///     sha256::Digest,
 /// };
@@ -765,7 +809,7 @@ pub enum Claim<'i, 'a, S: Bundler, D: Digest> {
 ///     .collect();
 /// assert!(verifier.verify_bundle(&mut rng, &terms, &bundle, &Sequential));
 /// ```
-pub trait Bundler: Scheme {
+pub trait Bundler: Attester {
     /// The value verified against an ordered list of terms.
     type Bundle: Clone + Debug + Eq + Hash + Send + Sync + Codec;
 
@@ -830,7 +874,7 @@ pub trait Bundler: Scheme {
 }
 
 /// Returns whether `terms` is non-empty and names distinct members of `participants`.
-pub(crate) fn distinct_terms<P, S: Scheme, D: Digest>(
+pub(crate) fn distinct_terms<P, S: Attester, D: Digest>(
     participants: &Set<P>,
     terms: &[Term<'_, S, D>],
 ) -> bool {
@@ -951,8 +995,9 @@ impl<S: UnboundedCodec> UnboundedCodec for Scoped<S> {
 pub trait Provider: Clone + Send + Sync + 'static {
     /// The scope type used to look up verifiers.
     type Scope: Clone + Send + Sync + 'static;
-    /// The type to provide. A consumer bounds it by what it uses: [`Verifier`] alone,
-    /// [`Roster`], or [`Scheme`] if it signs.
+
+    /// The verifier for this scope. Consumers can require extra capabilities
+    /// such as [`Roster`], [`Attester`] or [`StatefulSigner`].
     type Verifier: Verifier;
 
     /// Return a [`Scoped`] for `scope` capable of verifying certificates produced under it.
@@ -964,7 +1009,7 @@ pub trait Provider: Clone + Send + Sync + 'static {
     fn scoped(&self, scope: Self::Scope) -> Option<Scoped<Self::Verifier>>;
 
     /// Return the value that belongs to `scope` itself, if available. Its roster is that of the
-    /// scope, and it signs for the scope if it is a [`Scheme`].
+    /// scope. A signer uses the keys for that scope.
     ///
     /// The default returns it only when [`Provider::scoped`] yields a full scope, so a
     /// verify-only scope produces `None`. Override this when the value is available even for
@@ -1301,16 +1346,16 @@ mod tests {
         },
     };
     use crate::{
-        Signer,
+        Signer as KeySigner,
         certificate::individual::Generic,
         ed25519::{PrivateKey, Signature},
         sha256::Digest as Sha256Digest,
     };
-    use commonware_codec::{Decode, Encode, RangeCfg, varint::MAX_U32_VARINT_SIZE};
+    use commonware_codec::{Decode, Encode, FixedSize, RangeCfg, varint::MAX_U32_VARINT_SIZE};
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
     use commonware_utils::{
-        N3f1, TestRng, TryCollect, Widen, non_empty,
+        N3f1, N5f1, TestRng, TryCollect, Widen, non_empty,
         ordered::{BiMap, Quorum as _, Set},
         test_rng,
     };
@@ -1492,7 +1537,7 @@ mod tests {
         let participants = BiMap::from(
             private_keys
                 .iter()
-                .map(Signer::public_key)
+                .map(KeySigner::public_key)
                 .try_collect::<Set<_>>()
                 .unwrap(),
         );
@@ -1502,6 +1547,43 @@ mod tests {
             .collect();
         let verifier = Ed25519Scheme::verifier(NAMESPACE, participants);
         (signers, verifier)
+    }
+
+    #[test]
+    fn stateless_signing_ignores_finalization() {
+        // A journaled caller gets the same attestation at any finalized position.
+        let (schemes, verifier) = setup_ed25519(1);
+        let signer = &schemes[0];
+        let vote = signer.sign::<Sha256Digest>(SUBJECT).unwrap();
+        for finalized in [0, u64::MAX] {
+            let signed = signer.sign_after::<Sha256Digest>(SUBJECT, finalized);
+            assert_eq!(signed.as_ref(), Some(&vote));
+            assert!(
+                verifier
+                    .sign_after::<Sha256Digest>(SUBJECT, finalized)
+                    .is_none()
+            );
+        }
+
+        // Replaying the signature never pins a journal record.
+        assert_eq!(signer.apply_signature(&vote.signature), None);
+    }
+
+    #[test]
+    fn individual_certificate_verifies_against_borrowed_keys() {
+        // Three of four signatures suffice under N3f1. N5f1 requires all four.
+        let (schemes, verifier) = setup_ed25519(4);
+        let keys = BiMap::from(verifier.participants().clone());
+        let namespace = NAMESPACE.to_vec();
+        let certificate = make_certificate(&schemes[..3], SUBJECT.message);
+        assert!(certificate.verify::<N3f1, _>(&keys, &namespace, SUBJECT));
+        assert!(!certificate.verify::<N5f1, _>(&keys, &namespace, SUBJECT));
+        assert!(!certificate.verify::<N3f1, _>(&keys, &namespace, OTHER_SUBJECT));
+
+        // An empty bitmap and roster agree on length but cannot certify a subject.
+        let empty = individual::Certificate::<Signature>::new(Signers::new(0, []).unwrap(), vec![]);
+        let keys = BiMap::<u32, crate::ed25519::PublicKey>::default();
+        assert!(!empty.verify::<N3f1, _>(&keys, &namespace, SUBJECT));
     }
 
     /// Signers report a signing membership, members report a non-signing one at their
@@ -1925,7 +2007,7 @@ mod tests {
     fn threshold_success<V: Variant>() {
         let mut rng = test_rng();
         let schemes = threshold_signers::<V>(&mut rng, 5);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
         let attestations: Vec<_> = schemes
             .iter()
             .take(quorum)
@@ -1998,7 +2080,7 @@ mod tests {
     fn multisig_optimistic_assemble_uses_one_certificate_check<V: Variant>() {
         let mut rng = test_rng();
         let schemes = multisig_signers::<V>(&mut rng, 5);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
         let attestations: Vec<_> = schemes
             .iter()
             .take(quorum)
@@ -2127,7 +2209,7 @@ mod tests {
     fn test_optimistic_assemble_individual_quorum() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_ed25519(5);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = verifier.participants().quorum::<N3f1>() as usize;
         let attestations: Vec<_> = schemes
             .iter()
             .take(quorum)
@@ -2199,7 +2281,7 @@ mod tests {
     }
 
     #[cfg(feature = "bls12381")]
-    impl<S: Scheme> Recording<S> {
+    impl<S: Attester> Recording<S> {
         fn inner(attestation: Attestation<Self>) -> Attestation<S> {
             Attestation {
                 signer: attestation.signer,
@@ -2216,7 +2298,7 @@ mod tests {
     }
 
     #[cfg(feature = "bls12381")]
-    impl<S: Scheme> Verifier for Recording<S> {
+    impl<S: Attester> Verifier for Recording<S> {
         type Subject<'a, D: Digest> = S::Subject<'a, D>;
         type Faults = S::Faults;
         type Certificate = S::Certificate;
@@ -2247,7 +2329,7 @@ mod tests {
     }
 
     #[cfg(feature = "bls12381")]
-    impl<S: Scheme> Roster for Recording<S> {
+    impl<S: Attester> Roster for Recording<S> {
         type Name = S::Name;
 
         fn me(&self) -> Option<Membership> {
@@ -2260,12 +2342,8 @@ mod tests {
     }
 
     #[cfg(feature = "bls12381")]
-    impl<S: Scheme> Scheme for Recording<S> {
+    impl<S: Attester> Attester for Recording<S> {
         type Signature = S::Signature;
-
-        fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
-            self.inner.sign(subject).map(Self::outer)
-        }
 
         fn verify_attestation<R, D>(
             &self,
@@ -2350,14 +2428,6 @@ mod tests {
             )
         }
 
-        fn is_stateful(&self) -> bool {
-            self.inner.is_stateful()
-        }
-
-        fn recover_signature(&self, signature: &Self::Signature) -> Option<u64> {
-            self.inner.recover_signature(signature)
-        }
-
         fn is_attributable() -> bool {
             S::is_attributable()
         }
@@ -2389,7 +2459,7 @@ mod tests {
                 inner: schemes[0].clone(),
                 calls: Arc::clone(&calls),
             };
-            let quorum = N3f1::quorum(n) as usize;
+            let quorum = verifier.participants().quorum::<N3f1>() as usize;
             let pending: Vec<_> = schemes
                 .iter()
                 .take(quorum)
@@ -2417,7 +2487,7 @@ mod tests {
     fn test_malformed_assembly_falls_back_to_pending_halves() {
         let mut rng = test_rng();
         let schemes = threshold_signers::<MinPk>(&mut rng, 5);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
         for count in [quorum, schemes.len()] {
             let calls = Arc::new(RecordingCalls::default());
             let verifier = Recording {
@@ -2516,7 +2586,7 @@ mod tests {
     fn test_optimistic_assemble_with_verified_votes() {
         let mut rng = test_rng();
         let schemes = threshold_signers::<MinPk>(&mut rng, 5);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
         let attestations: Vec<_> = schemes[..quorum]
             .iter()
             .map(|scheme| scheme.sign::<Sha256Digest>(SUBJECT).unwrap())
@@ -2572,7 +2642,7 @@ mod tests {
     fn test_optimistic_assemble_retries_with_replacements() {
         let mut rng = test_rng();
         let schemes = threshold_signers::<MinPk>(&mut rng, 10);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
 
         for failures in [1, 2] {
             let calls = Arc::new(RecordingCalls::default());
@@ -2728,7 +2798,7 @@ mod tests {
     fn test_optimistic_assemble_unknown_pending_signer() {
         let mut rng = test_rng();
         let schemes = threshold_signers::<MinPk>(&mut rng, 5);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
         let mut pending: Vec<_> = schemes
             .iter()
             .take(quorum)

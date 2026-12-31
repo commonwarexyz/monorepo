@@ -285,12 +285,10 @@ where
             } => {
                 let config = self.codec_config.clone();
                 let transform = self.transform.clone();
-                let handle = self.strategy.spawn(bytes.len(), move |strategy| {
-                    let result = V::decode_cfg(bytes, &config)
-                        .map(|value| transform(value, &strategy));
-                    (peer, result)
+                let decode = self.strategy.try_spawn(bytes.len(), move |strategy| {
+                    V::decode_cfg(bytes, &config).map(|value| transform(value, &strategy))
                 });
-                decode_pool.push(handle);
+                decode_pool.push(async move { (peer, decode.await) });
             },
         }
     }

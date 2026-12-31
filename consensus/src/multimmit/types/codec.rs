@@ -2,7 +2,10 @@
 
 use crate::multimmit::{faults::MultimmitFaults as _, types::ChainId};
 use commonware_utils::{Faults as _, N5f1};
-use std::sync::Arc;
+use std::{
+    num::{NonZeroU32, NonZeroUsize},
+    sync::Arc,
+};
 
 /// One producer chain's path limits, fixed for the epoch.
 ///
@@ -193,7 +196,7 @@ impl ChainLimits {
 /// of them correct. That overlap is why neither can coexist with a conflicting L-QC.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CodecConfig {
-    participants: u32,
+    participants: NonZeroU32,
     chains: u32,
     limits: PathLimits,
     pub(crate) successor: bool,
@@ -207,15 +210,14 @@ impl CodecConfig {
         chains: usize,
         limits: PathLimits,
     ) -> Result<Self, CodecConfigError> {
-        if participants == 0 {
-            return Err(CodecConfigError::ZeroParticipants);
-        }
+        let participants =
+            NonZeroUsize::new(participants).ok_or(CodecConfigError::ZeroParticipants)?;
         if chains == 0 {
             return Err(CodecConfigError::ZeroChains);
         }
 
-        let participants = u32::try_from(participants)
-            .map_err(|_| CodecConfigError::TooManyParticipants(participants))?;
+        let participants = NonZeroU32::try_from(participants)
+            .map_err(|_| CodecConfigError::TooManyParticipants(participants.get()))?;
         let chains = u32::try_from(chains).map_err(|_| CodecConfigError::TooManyChains(chains))?;
 
         Ok(Self {
@@ -285,7 +287,7 @@ impl CodecConfig {
 
     /// Returns the number of participants.
     pub const fn participants(self) -> usize {
-        self.participants as usize
+        self.participants.get() as usize
     }
 
     /// Returns the number of producer chains.
@@ -557,15 +559,16 @@ mod tests {
 
             assert_eq!(codec.participants(), participants as usize);
             assert_eq!(codec.chains(), chains as usize);
-            assert_eq!(codec.da_quorum(), N5f1::da_quorum(participants) as usize);
+            let size = commonware_utils::NZU32!(participants);
+            assert_eq!(codec.da_quorum(), N5f1::da_quorum(size) as usize);
             assert_eq!(
                 codec.nullification_quorum(),
-                N5f1::nullification_quorum(participants) as usize
+                N5f1::nullification_quorum(size) as usize
             );
-            assert_eq!(codec.view_quorum(), N5f1::quorum(participants) as usize);
+            assert_eq!(codec.view_quorum(), N5f1::quorum(size) as usize);
             assert_eq!(
                 codec.designation_quorum(),
-                N5f1::nullification_quorum(participants) as usize
+                N5f1::nullification_quorum(size) as usize
             );
         }
     }

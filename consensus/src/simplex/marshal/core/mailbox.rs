@@ -16,7 +16,7 @@ use commonware_actor::{
 };
 use commonware_cryptography::{
     Digestible,
-    certificate::{Roster, Scheme, Verifier},
+    certificate::{Attester, Roster, Verifier},
 };
 use commonware_p2p::Recipients;
 use commonware_runtime::{
@@ -30,6 +30,14 @@ use std::{
     sync::Arc,
 };
 use tracing::{Span, info_span};
+
+/// The processed position, the stored block that backs it, and the finalized block stored just
+/// above a processed block if the request asked for it.
+type AnchorReply<V> = Option<(
+    Processed,
+    <V as Variant>::Block,
+    Option<<V as Variant>::Block>,
+)>;
 
 /// Messages sent to the marshal [Actor](super::Actor).
 ///
@@ -81,8 +89,10 @@ pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
     GetAnchor {
         /// The span carried with this request.
         span: Span,
-        /// A channel to send the processed position and its backing block.
-        response: oneshot::Sender<Option<(Processed, V::Block)>>,
+        /// Also read the finalized block stored just above a processed block.
+        successor: bool,
+        /// A channel to send the processed position, its backing block, and any successor read.
+        response: oneshot::Sender<AnchorReply<V>>,
     },
     /// A hint that a finalized block may be available at a given height.
     ///
@@ -208,7 +218,7 @@ pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
         /// The block.
         block: V::Block,
         /// A channel sent once the syncs have started. The handle covers the block
-        /// sync and, with a transferable scheme, the notarization sync.
+        /// sync and, when notarizations transfer, the notarization sync.
         ack: oneshot::Sender<Handle<()>>,
     },
     /// Attempts to set the sync starting point from a finalized commitment.
@@ -279,7 +289,7 @@ pub enum DigestFallback {
     /// Use this only when the caller has a trusted round for the digest. Digest-keyed
     /// subscriptions intentionally cannot request exact commitment fetches.
     ///
-    /// With a non-transferable scheme, this variant issues no network fetch and waits for local
+    /// Without transferable notarizations, this variant issues no network fetch and waits for local
     /// availability only.
     FetchByRound { round: Round },
 }
@@ -305,9 +315,9 @@ pub enum CommitmentFallback {
     /// Use this when the caller knows a round and commitment from consensus but not the
     /// proposal height, such as proposal construction, verification of a known child, or
     /// certification of a notarized candidate. The round might not be notarized yet, as with
-    /// an uncertified parent. With a transferable scheme, peers serve the request only once they
-    /// hold its notarization, so until then only local availability completes it. With a
-    /// non-transferable scheme, marshal requests `Key::Block(commitment)` bounded by `round`,
+    /// an uncertified parent. With transferable notarizations, peers serve the request only once they
+    /// hold its notarization, so until then only local availability completes it. Otherwise,
+    /// marshal requests `Key::Block(commitment)` bounded by `round`,
     /// which any peer holding the block serves whether or not it holds a notarization. An
     /// unresolved request remains eligible until the processed round floor covers its round. Do
     /// not infer height from the finalized tip or another block. Proposals may build on a parent
@@ -377,7 +387,12 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
             Self::GetFinalization { .. } => "get_finalization",
             Self::GetFloor { wait: false, .. } => "get_processed",
             Self::GetFloor { wait: true, .. } => "wait_for_floor",
-            Self::GetAnchor { .. } => "get_anchor",
+            Self::GetAnchor {
+                successor: false, ..
+            } => "get_anchor",
+            Self::GetAnchor {
+                successor: true, ..
+            } => "get_anchor_and_successor",
             Self::HintFinalized { .. } => "hint_finalized",
             Self::SubscribeByDigest { .. } => "subscribe_by_digest",
             Self::SubscribeByCommitment { .. } => "subscribe_by_commitment",
@@ -420,9 +435,9 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
             | Self::GetInfo {
                 identifier: Identifier::Digest(_) | Identifier::Latest,
                 ..
-            }
-            | Self::GetFloor { .. }
-            | Self::GetAnchor { .. } => false,
+            } => false,
+            // Callers take a missing floor or anchor reply to mean that marshal stopped
+            Self::GetFloor { .. } | Self::GetAnchor { .. } => false,
             Self::HintNotarized { .. } => false,
             Self::SubscribeByDigest { .. }
             | Self::SubscribeByCommitment { .. }
@@ -792,8 +807,16 @@ impl<S: Verifier, V: Variant, N: Array> Policy for Message<S, V, N> {
 ///   subscription whose caller left are dropped. [proposed](Self::proposed),
 ///   [verified](Self::verified) and [certified](Self::certified) run even if their caller
 ///   left.
+/// - A request for the processed position, floor or anchor is kept while its caller waits. Its
+///   reply is missing only if marshal stops.
 ///
 /// The remaining requests keep the order they were sent in.
+///
+/// Finalizations that wait together are stored together before the first of them is handled. A
+/// [lookup](Self::get_finalization) sent between two of them can therefore return the later one.
+/// A reply means that marshal handled the request and those before it. It does not mean that the
+/// sync of an earlier report has started. [`Update::Block`](crate::simplex::marshal::Update::Block)
+/// signals durable delivery.
 #[derive(Clone)]
 pub struct Mailbox<S: Verifier, V: Variant, N: Array = <S as Roster>::Name> {
     sender: Sender<Message<S, V, N>>,
@@ -932,6 +955,9 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// Retrieve the latest processed position, if any.
     ///
     /// Use [Self::get_anchor] to also read the stored block that backs it.
+    ///
+    /// A finalization reported just before this call is usually not processed yet. Poll until the
+    /// position reaches its height.
     pub async fn get_processed(&self) -> Option<Processed> {
         self.get_floor(info_span!("marshal.mailbox.get_processed"), false)
             .await?
@@ -967,9 +993,39 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// height when the processed block is [Processed::Absent]. Both come from one request, so
     /// they always describe the same position.
     pub async fn get_anchor(&self) -> Option<(Processed, V::Block)> {
+        self.request_anchor(info_span!("marshal.mailbox.get_anchor"), false)
+            .await
+            .map(|(processed, anchor, _)| (processed, anchor))
+    }
+
+    /// Like [Self::get_anchor], with the finalized block stored just above the processed block.
+    ///
+    /// The successor is absent if marshal has not stored that height or if the position is
+    /// [Processed::Absent], where the anchor is already the block above it. It is read by height
+    /// from finalized storage, never from a buffer or cache, and its write may not be durable yet.
+    ///
+    /// ```text
+    ///   processed     stored blocks     anchor     successor
+    ///   Block(5)      5  6  7           5          6
+    ///   Block(5)      5  .  7           5          none
+    ///   Absent(5)     .  6  7           6          none
+    /// ```
+    ///
+    /// All three come from one request, so they describe the same position. Returns `None` only if
+    /// nothing is processed or marshal stops (see [Order](Mailbox#order)).
+    pub async fn get_anchor_and_successor(
+        &self,
+    ) -> Option<(Processed, V::Block, Option<V::Block>)> {
+        self.request_anchor(info_span!("marshal.mailbox.get_anchor_and_successor"), true)
+            .await
+    }
+
+    /// If `successor` is set, marshal also reads the block above a processed block.
+    async fn request_anchor(&self, span: Span, successor: bool) -> AnchorReply<V> {
         let (response, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::GetAnchor {
-            span: info_span!("marshal.mailbox.get_anchor"),
+            span,
+            successor,
             response,
         });
         receiver.await.ok().flatten()
@@ -997,7 +1053,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// epocher cannot map the height to an epoch, or the provider cannot verify
     /// certificates for that epoch, any response to the hinted fetch is ignored.
     ///
-    /// With a non-transferable scheme, this method does nothing, because no peer can prove the
+    /// Without transferable finalizations, this method does nothing, because no peer can prove the
     /// finality of a height. The consensus engine of an epoch is then the only source of its
     /// finality. Keep a finished epoch's engine and Marshal wrapper running (without pruning the
     /// boundary block) while peers may still need to cross the boundary. For nodes further behind
@@ -1025,8 +1081,8 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// local ingress. It closes without delivery only when marshal can no longer obtain the block.
     ///
     /// The `fallback` parameter controls whether marshal also asks peers for the missing block.
-    /// Digest-keyed subscriptions only support waiting locally or fetching by round. With a
-    /// non-transferable scheme, [`DigestFallback::FetchByRound`] issues no network fetch and
+    /// Digest-keyed subscriptions only support waiting locally or fetching by round. Without
+    /// transferable notarizations, [`DigestFallback::FetchByRound`] issues no network fetch and
     /// waits locally only.
     ///
     /// Delivery makes no durability promise. A delivered block may not have been persisted by
@@ -1086,9 +1142,9 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// Hint that peers may have the block notarized at `round`.
     ///
     /// This issues a round-bound resolver request without registering a new
-    /// block subscriber. With a transferable scheme, it requests the notarized
+    /// block subscriber. With transferable notarizations, it requests the notarized
     /// proposal for `round` and uses `commitment` only to skip the fetch when
-    /// the block is already local. With a non-transferable scheme, it requests
+    /// the block is already local. Otherwise, it requests
     /// `Key::Block(commitment)` bounded by `round` so no peer certificate is
     /// required.
     ///
@@ -1113,7 +1169,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// verify, certify, or repair from. It is not a candidate fetch path.
     ///
     /// With [`DigestFallback::FetchByRound`], that round is the stream's bound (see
-    /// [`BlockProvider::subscribe_parent`]), though with a non-transferable scheme the starting
+    /// [`BlockProvider::subscribe_parent`]), though without transferable notarizations the starting
     /// digest lookup issues no network fetch and waits locally only. With
     /// [`DigestFallback::Wait`] the stream passes no bound, so start only from a block whose
     /// ancestry has been checked, such as a certified or finalized block.
@@ -1264,9 +1320,9 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     ///
     /// If the floor is above the processed height, marshal records the preceding height as
     /// processed, prunes blocks and certificates below it, and delivers blocks starting at the
-    /// floor. Stale or superseded floors may be ignored. With a transferable scheme, any other
+    /// floor. Stale or superseded floors may be ignored. With transferable finalizations, any other
     /// floor must verify, and an invalid certificate or an epoch the provider cannot scope panics
-    /// the actor. With a non-transferable scheme, marshal trusts the floor and logs a warning.
+    /// the actor. Otherwise, marshal trusts the floor and logs a warning.
     /// It skips certificate verification and the provider lookup. Callers must pass only a
     /// floor from a trusted source such as operator configuration, because an untrusted floor can
     /// redirect sync onto an arbitrary chain. Use the block's true round. A round that is too
@@ -1374,7 +1430,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     }
 }
 
-impl<S: Scheme, V: Variant, N: Array> Reporter for Mailbox<S, V, N> {
+impl<S: Attester, V: Variant, N: Array> Reporter for Mailbox<S, V, N> {
     type Activity = Activity<S, V::Commitment>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
@@ -2161,6 +2217,68 @@ mod tests {
                 identifier: Identifier::Height(height),
                 ..
             } if *height == Height::new(7)
+        ));
+    }
+
+    /// Neither a queued prune nor a queued floor drops a request for the floor or the anchor,
+    /// whichever is queued first.
+    #[rstest::rstest]
+    fn policy_keeps_floor_and_anchor_requests(#[values(false, true)] requests_first: bool) {
+        // Hold every receiver, since a request whose caller left is dropped.
+        let (processed, _processed_rx) = oneshot::channel();
+        let (floor, _floor_rx) = oneshot::channel();
+        let (anchor, _anchor_rx) = oneshot::channel();
+        let (both, _both_rx) = oneshot::channel();
+        let mut messages = [
+            set_floor(5),
+            prune(9),
+            TestMessage::GetFloor {
+                span: Span::none(),
+                wait: false,
+                response: processed,
+            },
+            TestMessage::GetFloor {
+                span: Span::none(),
+                wait: true,
+                response: floor,
+            },
+            TestMessage::GetAnchor {
+                span: Span::none(),
+                successor: false,
+                response: anchor,
+            },
+            TestMessage::GetAnchor {
+                span: Span::none(),
+                successor: true,
+                response: both,
+            },
+        ];
+        if requests_first {
+            messages.rotate_left(2);
+        }
+
+        // The floor and the prune drain first, then every request in the order it was sent.
+        let mut overflow = pending();
+        for message in messages {
+            <TestMessage as Policy>::handle(&mut overflow, message);
+        }
+        let mut drained = drain(&mut overflow);
+        assert!(matches!(
+            drained.make_contiguous(),
+            [
+                TestMessage::SetFloor { .. },
+                TestMessage::Prune { .. },
+                TestMessage::GetFloor { wait: false, .. },
+                TestMessage::GetFloor { wait: true, .. },
+                TestMessage::GetAnchor {
+                    successor: false,
+                    ..
+                },
+                TestMessage::GetAnchor {
+                    successor: true,
+                    ..
+                },
+            ]
         ));
     }
 

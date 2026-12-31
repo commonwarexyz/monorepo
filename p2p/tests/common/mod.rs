@@ -4,6 +4,7 @@
 use commonware_cryptography::{Blake3, ChaCha20Poly1305, Sha3_256, Signer, ed25519};
 use commonware_cryptography_ml_dsa::{self as ml_dsa, MlDsa65};
 use commonware_cryptography_ml_kem::MlKem768;
+use commonware_parallel::Sequential;
 use commonware_runtime::{Clock, IoBufs, Sink, Stream, deterministic};
 use commonware_stream::{
     Admission, SakeCups, SakeCupsSuite, Sender as StreamSender, Upgrader,
@@ -270,7 +271,12 @@ pub fn rollout<N>(
         identity = identity.with::<Blake3>(signer, sake::X25519);
     }
     identity = identity.with::<Sha3_256>(key, MlKem768);
-    Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE))
+    Cups::new(Sake::new(
+        identity,
+        SYNCHRONY_BOUND,
+        MAX_HANDSHAKE_AGE,
+        Sequential,
+    ))
 }
 
 /// Stock upgrader over Ed25519.
@@ -282,6 +288,7 @@ pub fn stock(signer: ed25519::PrivateKey) -> Stock {
         Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519),
         SYNCHRONY_BOUND,
         MAX_HANDSHAKE_AGE,
+        Sequential,
     ))
 }
 
