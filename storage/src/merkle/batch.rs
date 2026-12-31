@@ -930,8 +930,9 @@ impl<F: Family, D: Digest> Replacements<F, D> {
         self.0.is_empty()
     }
 
-    fn get(&self, pos: &Position<F>) -> Option<&D> {
-        let level = self.0.get(F::pos_to_height(*pos) as usize)?;
+    /// The digest that replaces the node at `pos`, which is at `height`.
+    fn get(&self, height: u32, pos: &Position<F>) -> Option<&D> {
+        let level = self.0.get(height as usize)?;
         let i = level.binary_search_by_key(pos, |&(p, _)| p).ok()?;
         Some(&level[i].1)
     }
@@ -1195,11 +1196,11 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
             levels.pop();
         }
         let overwrites = Replacements(levels);
-        let tip_peaks = shared_peaks(F::peaks(size).map(|(p, _)| {
+        let tip_peaks = shared_peaks(F::peaks(size).map(|(p, h)| {
             if p >= parent_size {
                 appended[(*p - *parent_size) as usize]
             } else {
-                overwrites.get(&p).copied().unwrap_or_else(|| read(p))
+                overwrites.get(h, &p).copied().unwrap_or_else(|| read(p))
             }
         }));
         Arc::new(Self {
@@ -1254,13 +1255,19 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
             return None;
         }
 
-        // A record's overwrites only hold positions below its parent's size.
+        // A record's overwrites only hold positions below its parent's size. They are grouped by
+        // height, which is found at most once and only for a record that has overwrites.
+        let mut height = None;
         for data in core::iter::once(&self.data).chain(self.ancestors.iter().rev()) {
             if pos >= data.parent_size {
                 let i = (*pos - *data.parent_size) as usize;
                 return data.appended.get(i).copied();
             }
-            if let Some(d) = data.overwrites.get(&pos) {
+            if data.overwrites.is_empty() {
+                continue;
+            }
+            let height = *height.get_or_insert_with(|| F::pos_to_height(pos));
+            if let Some(d) = data.overwrites.get(height, &pos) {
                 return Some(*d);
             }
         }
@@ -2309,7 +2316,7 @@ mod tests {
     }
 
     /// Updates to committed and new leaves, then an append, after `add_many` match an append-only
-    /// rebuild.
+    /// rebuild. So does an update to a new leaf alone.
     #[cfg(feature = "std")]
     fn add_many_then_mutate<F: Family>() {
         let hasher: H = Standard::new(ForwardFold);
@@ -2326,6 +2333,16 @@ mod tests {
         }
         let batch = batch.add(&hasher, b"extra");
         assert_matches_rebuild(batch, &base, &hasher, &[3, 47, 629]);
+
+        // Updating only a new leaf overwrites no node of the parent, but still replaces the
+        // nodes `add_many` hashed above it.
+        let batch = MerkleizedBatch::from_mem_with_strategy(&base, split_strategy(4))
+            .new_batch()
+            .add_many(&hasher, &items)
+            .update_leaf(&hasher, Location::new(47), b"updated")
+            .unwrap();
+        assert!(batch.overwrites.is_empty());
+        assert_matches_rebuild(batch, &base, &hasher, &[47]);
     }
 
     /// `add_many` on one range hashes every new node whose leaves all lie in the range.
