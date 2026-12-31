@@ -51,7 +51,7 @@ use commonware_consensus::{
     types::{Epoch, FixedEpocher, Height, ViewDelta},
 };
 use commonware_cryptography::{
-    Digestible, Hasher, Sha256,
+    Digested, Digestible, Hasher, Sha256,
     certificate::{ConstantProvider, mocks::Fixture},
     ed25519, sha256,
 };
@@ -502,7 +502,10 @@ impl<L: Layout> Application<Ctx> for ServingApp<L> {
             root_b,
             range_b,
         };
-        Ok(Some(Proposed { block, merkleized }))
+        Ok(Some(Proposed {
+            block: digested(block),
+            merkleized,
+        }))
     }
 
     async fn process(
@@ -529,7 +532,7 @@ impl<L: Layout> Application<Ctx> for ServingApp<L> {
     async fn capture(
         &mut self,
         _context: (Ctx, Self::Context),
-        _block: &Self::Block,
+        _block: &Digested<Self::Block>,
         _batches: &<Self::Databases as DatabaseSet<Ctx>>::Merkleized,
         _readers: <Self::Databases as DatabaseSet<Ctx>>::Readers,
     ) {
@@ -538,7 +541,7 @@ impl<L: Layout> Application<Ctx> for ServingApp<L> {
     async fn finalized(
         &mut self,
         _context: (Ctx, Self::Context),
-        _block: &Self::Block,
+        _block: &Digested<Self::Block>,
         _captured: Self::Captured,
         _readers: <Self::Databases as DatabaseSet<Ctx>>::Readers,
     ) {
@@ -833,7 +836,6 @@ macro_rules! serving_engine {
                             retained_marshal_blocks: 10,
                             retained_qmdb_blocks: 0,
                         }),
-                        strategy: Sequential,
                     },
                 );
 

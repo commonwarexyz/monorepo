@@ -32,7 +32,7 @@ use commonware_consensus::{
     types::{Epoch, Epocher as _, FixedEpocher, Round, View},
 };
 use commonware_cryptography::{
-    Digestible as _, blake3,
+    Digested, Digestible as _, blake3,
     certificate::{Roster, ScopeCfg, Verifier},
 };
 use commonware_cryptography_wots_c::consensus::EpochCommitment;
@@ -179,7 +179,17 @@ impl<B: Clone> FinalizedHeightTracker<B> {
     }
 }
 
-type ReceiptWork = MaybeDone<BoxFuture<'static, (Vec<CanonicalReceipt>, Bloom, B256)>>;
+// Only cancellation and shutdown can end a worker quietly.
+fn worker_error(error: commonware_runtime::Error) -> ExecutionError {
+    if error.is_closed_or_aborted() {
+        ExecutionError::Closed
+    } else {
+        ExecutionError::Fatal(Box::new(error))
+    }
+}
+
+type Receipts = (Vec<CanonicalReceipt>, Bloom, B256);
+type ReceiptWork = MaybeDone<BoxFuture<'static, Result<Receipts, ExecutionError>>>;
 
 /// Build the receipt trie while QMDB commits the final state.
 fn receipt_trie<S: Strategy>(
@@ -196,7 +206,7 @@ fn receipt_trie<S: Strategy>(
     })
 }
 
-async fn receipts_done(mut trie: ReceiptWork) -> (Vec<CanonicalReceipt>, Bloom, B256) {
+async fn receipts_done(mut trie: ReceiptWork) -> Result<Receipts, ExecutionError> {
     Pin::new(&mut trie).await;
     Pin::new(&mut trie)
         .take_output()
@@ -216,7 +226,7 @@ struct Preview {
     block: BlockEnv<CwEvmTypes>,
     inputs: Vec<InputTx>,
     rejected: Vec<B256>,
-    prepared: Option<Prepared>,
+    prepared: Result<Prepared, Preload>,
 }
 
 #[derive(Default)]
@@ -268,8 +278,10 @@ where
     outbox: OutboxSender,
     finalized_height: FinalizedHeightTracker<EvmMerkleized<E, S>>,
     metrics: EvmMetrics,
+    // Transaction execution can use a separate pool from consensus,
+    // signature verification and commitments.
     strategy: S,
-    signatures: S,
+    shared: S,
     recent_eth_hashes: Arc<Mutex<BTreeMap<u64, B256>>>,
     last_outbox_height: Arc<Mutex<Option<u64>>>,
     validator_updates: Option<mpsc::Sender<ValidatorUpdate<V::Name, Staking::Peer>>>,
@@ -301,7 +313,7 @@ where
             finalized_height: self.finalized_height.clone(),
             metrics: self.metrics.clone(),
             strategy: self.strategy.clone(),
-            signatures: self.signatures.clone(),
+            shared: self.shared.clone(),
             recent_eth_hashes: Arc::clone(&self.recent_eth_hashes),
             last_outbox_height: Arc::clone(&self.last_outbox_height),
             validator_updates: self.validator_updates.clone(),
@@ -332,7 +344,7 @@ where
         finalized_height: FinalizedHeightTracker<EvmMerkleized<E, S>>,
         metrics: EvmMetrics,
         strategy: S,
-        signatures: S,
+        shared: S,
     ) -> Self {
         let epoch_len = NonZeroU64::new(config.blocks_per_epoch).unwrap_or(NZU64!(u64::MAX));
         let epocher = FixedEpocher::new(epoch_len);
@@ -351,7 +363,7 @@ where
             finalized_height,
             metrics,
             strategy,
-            signatures,
+            shared,
             recent_eth_hashes: Arc::new(Mutex::new(BTreeMap::new())),
             last_outbox_height: Arc::new(Mutex::new(None)),
             validator_updates: None,
@@ -623,7 +635,7 @@ where
 
         // A read of the parent's hash still requires the sealed header.
         let staking = self.staking.clone();
-        let signatures = self.signatures.clone();
+        let signatures = self.shared.clone();
         self.strategy
             .spawn(inputs.len(), move |strategy| {
                 let image = ready.image.as_ref().expect("decoded parent");
@@ -688,9 +700,9 @@ where
         batches: EvmUnmerkleized<E, S>,
         parent: B256,
         block: BlockEnv<CwEvmTypes>,
-        txs: Vec<InputTx>,
+        mut txs: Vec<InputTx>,
         mut image: Option<Image>,
-        attempt: Option<Option<Prepared>>,
+        attempt: Option<Result<Prepared, Preload>>,
         received: Option<blake3::Digest>,
     ) -> BoxFuture<'static, Result<Execution<E, S>, ExecutionError>> {
         let proposing = received.is_none();
@@ -699,13 +711,13 @@ where
         let height = block.number.to::<u64>();
         let mut block_hashes = self.recent_hashes_map();
         block_hashes.insert(height - 1, parent);
-        let keys = self.system_reads(height, block.beneficiary);
+        let mut keys = self.system_reads(height, block.beneficiary);
         let genesis = Arc::clone(&self.genesis);
         let chain = self.config.chain_id;
         let fees = self.fee_policy;
         let staking = self.staking.clone();
         let strategy = self.strategy.clone();
-        let signatures = self.signatures.clone();
+        let signatures = self.shared.clone();
         let worker = env
             .child("execution")
             .shared(true)
@@ -725,60 +737,65 @@ where
                             &txs,
                         )
                     });
-                    if let Some(trial) = trial {
-                        let db = Arc::new(std::mem::take(&mut view.db));
-                        let finished = trial.finish(
-                            chain,
-                            &staking,
-                            fees,
-                            &strategy,
-                            Arc::clone(&db),
-                            block,
-                            parent,
-                            &txs,
-                        );
-                        view.db = Arc::into_inner(db).expect("execution workers have joined");
-                        match finished {
-                            Ok(pair) => result = Some(pair),
-                            Err(ExecutionError::Invalid(_)) => {
-                                let _ = view.db.take_misses();
+                    match trial {
+                        Err(observed) => keys.extend(vec![observed]),
+                        Ok(trial) => {
+                            let db = Arc::new(std::mem::take(&mut view.db));
+                            let finished = trial.finish(
+                                proposing,
+                                chain,
+                                &staking,
+                                fees,
+                                &strategy,
+                                Arc::clone(&db),
+                                block,
+                                parent,
+                                &mut txs,
+                            );
+                            view.db = Arc::into_inner(db).expect("execution workers have joined");
+                            match finished {
+                                Ok(pair) => result = Some(pair),
+                                Err(ExecutionError::Invalid(_)) => {
+                                    let _ = view.db.take_misses();
+                                }
+                                Err(error) => return Err(error),
                             }
-                            Err(error) => return Err(error),
                         }
                     }
                 }
 
                 // A fork without decoded state starts from its own batches.
-                let (mut output, staged, root) = if let Some((output, root)) = result {
-                    (output, Commit::Changed(batches), root)
-                } else {
-                    preload_recent_block_hashes_from_ring(&batches, height, &mut block_hashes)
-                        .await?;
-                    let db = if height == 1 && !genesis.alloc.is_empty() {
-                        PreloadedDb::from_genesis_alloc(&genesis.alloc, block_hashes)
+                let (mut output, staged, root, checks) =
+                    if let Some((output, root, checks)) = result {
+                        (output, Commit::Changed(batches), root, checks)
                     } else {
-                        PreloadedDb {
-                            block_hashes,
-                            ..Default::default()
-                        }
+                        preload_recent_block_hashes_from_ring(&batches, height, &mut block_hashes)
+                            .await?;
+                        let db = if height == 1 && !genesis.alloc.is_empty() {
+                            PreloadedDb::from_genesis_alloc(&genesis.alloc, block_hashes)
+                        } else {
+                            PreloadedDb {
+                                block_hashes,
+                                ..Default::default()
+                            }
+                        };
+                        let (output, staged, root) = execute_staged(
+                            chain,
+                            &staking,
+                            fees,
+                            &strategy,
+                            &signatures,
+                            batches,
+                            db,
+                            keys,
+                            block,
+                            parent,
+                            txs,
+                            proposing,
+                        )
+                        .await?;
+                        (output, Commit::Loaded(staged), root, Default::default())
                     };
-                    let (output, staged, root) = execute_staged(
-                        chain,
-                        &staking,
-                        fees,
-                        &strategy,
-                        &signatures,
-                        batches,
-                        db,
-                        keys,
-                        block,
-                        parent,
-                        txs,
-                        proposing,
-                    )
-                    .await?;
-                    (output, Commit::Loaded(staged), root)
-                };
 
                 // Both the original and any resumed seal include the allocation.
                 if height == 1 && !genesis.alloc.is_empty() {
@@ -790,6 +807,7 @@ where
                 // a validated parent publishes it for the next request.
                 let loaded = staged.reads();
                 let diff = output.diff.clone();
+                let commitments = signatures.clone();
                 let successor = strategy
                     .spawn(diff.accounts.len() + diff.storage.len(), move |pool| {
                         let image = image
@@ -810,26 +828,33 @@ where
                         Ready { image, preview }
                     })
                     .boxed();
+
+                // Keep the verdict with this execution across a canceled
+                // seal. Both callers wait here before publishing the batch.
+                //
+                //   signatures  [------------------]+
+                //   receipts           [-----------]+--> verified receipts --+
+                //   QMDB                [--------------------] --------------+--> check roots
                 let receipts = std::mem::take(&mut output.receipts);
+                let trie = receipt_trie(receipts, &commitments);
+                let verified = async move {
+                    checks
+                        .finish()
+                        .await
+                        .map_err(|_| ExecutionError::Invalid("invalid WOTS+C signature".into()))?;
+                    Ok(trie.await)
+                };
                 Ok(Execution {
                     output,
                     root,
-                    trie: maybe_done(receipt_trie(receipts, &strategy).boxed()),
+                    trie: maybe_done(verified.boxed()),
                     successor,
                     staged: Some(staged),
                 })
             })
             .abort_on_drop();
 
-        // Only cancellation and shutdown can end a worker quietly.
-        async move {
-            match worker.join().await {
-                Ok(result) => result,
-                Err(error) if error.is_closed_or_aborted() => Err(ExecutionError::Closed),
-                Err(error) => Err(ExecutionError::Fatal(Box::new(error))),
-            }
-        }
-        .boxed()
+        async move { worker.join().await.map_err(worker_error)? }.boxed()
     }
 }
 
@@ -846,7 +871,7 @@ where
     type Context = Context<F::Commitment, V::Name>;
     type Block = EvmBlock<V::Name, F>;
     type Databases = EvmDatabases<E, S>;
-    type Captured = (blake3::Digest, Option<Arc<CachedOutcome>>);
+    type Captured = Option<Arc<CachedOutcome>>;
     type Provider = ();
     type Input = ();
 
@@ -1019,7 +1044,7 @@ where
         let timestamp = env_block.timestamp.to::<u64>();
 
         // Select the child while finishing the parent's receipts and diff.
-        // A cold parent supplies the same facts after ordered execution.
+        // A cold parent supplies the same facts after execution.
         //
         //   parent   user calls --> system actions + receipts --> seal
         //                |                 |
@@ -1042,7 +1067,7 @@ where
             )
         };
         let early = if next.is_some()
-            && let Some(Some(parent)) = &attempt
+            && let Some(Ok(parent)) = &attempt
         {
             let gas = parent.usage(|key, nonce| {
                 ancestors.consumed.insert(key, nonce);
@@ -1116,10 +1141,19 @@ where
             );
             self.start_child(worker, selection, block_env).await
         };
-        // Start selection before QMDB resolves the write positions. A hot
-        // batch can finish most of that work before its first yield.
-        let (worker, commit) = futures::join!(child, staged.commit(diff, &self.strategy));
-        let ((acc_m, stor_m, code_m), diff) = commit?;
+
+        // Let the child start even when QMDB resolves all writes without yielding.
+        //
+        //   parent  commit state ----> seal header
+        //   child   select ----> execute against the parent's writes
+        let pool = self.shared.clone();
+        let seal = env
+            .child("seal")
+            .shared(true)
+            .spawn(move |_| async move { staged.commit(diff, &pool).await })
+            .abort_on_drop();
+        let (worker, commit) = futures::join!(child, seal.join());
+        let ((acc_m, stor_m, code_m), diff) = commit.map_err(worker_error)??;
         let accounts_root = acc_m.root();
         let storage_root = stor_m.root();
         let accounts_target = acc_m.target();
@@ -1131,7 +1165,7 @@ where
             B256::from_slice(storage_root.as_ref()),
             B256::from_slice(code_target.root.as_ref()),
         );
-        let (receipts, logs_bloom, receipts_root) = receipts_done(trie).await;
+        let (receipts, logs_bloom, receipts_root) = receipts_done(trie).await?;
 
         let header = build_osaka_header(OsakaHeaderInput {
             parent_hash: parent_eth_hash,
@@ -1160,12 +1194,13 @@ where
             storage_target,
             code_target,
         };
+        let block = Digested::compute(block, &self.shared).await;
         let digest = block.digest();
         let merkleized = (acc_m, stor_m, code_m);
         self.insert_cached_outcome(
             digest,
-            &block.header,
-            block.context.round,
+            &block.inner().header,
+            block.inner().context.round,
             &merkleized,
             CachedOutcome {
                 parent: parent_digest,
@@ -1323,7 +1358,7 @@ where
                 .expect("first caller owns the staged positions"),
         };
         let ((acc_m, stor_m, code_m), diff) = staged
-            .commit(done.output.diff.clone(), &self.strategy)
+            .commit(done.output.diff.clone(), &self.shared)
             .await?;
         Pin::new(&mut done.trie).await;
         let Execution {
@@ -1335,7 +1370,7 @@ where
         } = pending.take()?;
         let (receipts, logs_bloom, receipts_root) = Pin::new(&mut trie)
             .take_output()
-            .expect("receipt worker finished");
+            .expect("receipt worker finished")?;
         let gas_used = output.gas_used;
         let committed_nonces = output.committed_nonces;
         if acc_m.root() != block.accounts_root || stor_m.root() != block.storage_root {
@@ -1401,7 +1436,7 @@ where
     async fn capture(
         &mut self,
         _context: (E, Self::Context),
-        block: &Self::Block,
+        block: &Digested<Self::Block>,
         _batches: &EvmMerkleized<E, S>,
         _readers: EvmReaders<E, S>,
     ) -> Self::Captured {
@@ -1415,23 +1450,22 @@ where
         self.applying = Some(view);
 
         // Active builders still need the parent's nonces while its batches apply.
-        let digest = block.digest();
-        let outcome = self
-            .finalized_height
+        self.finalized_height
             .executed
             .lock()
-            .get(&digest)
-            .map(|b| Arc::clone(&b.outcome));
-        (digest, outcome)
+            .get(&block.digest())
+            .map(|b| Arc::clone(&b.outcome))
     }
 
     async fn finalized(
         &mut self,
         (context, _): (E, Self::Context),
-        block: &Self::Block,
-        (digest, captured): Self::Captured,
+        block: &Digested<Self::Block>,
+        captured: Self::Captured,
         readers: EvmReaders<E, S>,
     ) {
+        let digest = block.digest();
+        let block = block.inner();
         let finalized_at = context.current();
         let height = block.number();
         let eth_hash = block.eth_hash();
@@ -1591,7 +1625,7 @@ mod tests {
     use super::*;
     use crate::{BuiltEvmNode, Ed25519Preset, EvmNode, SchemeBuilder};
     use commonware_consensus::simplex::marshal::ancestry;
-    use commonware_cryptography::{Digested, Secret, Signer as _, ed25519};
+    use commonware_cryptography::{Secret, Signer as _, ed25519};
     use commonware_evm_rules::{
         StaticCommitteePolicy, TxAaNative,
         aa::{AaAuthMode, wots::wallet::Wallet},
@@ -1652,7 +1686,7 @@ mod tests {
             .unwrap()
             .unwrap();
             let expected = proposal.merkleized;
-            let block = Digested::compute(proposal.block, &Sequential).await;
+            let block = proposal.block;
             let chain = || ancestry::from_iter([block.clone(), genesis.clone()]);
 
             // Drop the candidate before the deterministic worker gets to run.
@@ -1779,21 +1813,159 @@ mod tests {
                 .unwrap()
                 .unwrap();
                 assert_eq!(
-                    proposal.block.transactions.as_slice(),
+                    proposal.block.inner().transactions.as_slice(),
                     std::slice::from_ref(raw)
                 );
                 assert_eq!(app.mempool.status().0, 3);
                 batches = Databases::fork_batches(&proposal.merkleized);
-                parent = Digested::compute(proposal.block, &Sequential).await;
+                parent = proposal.block;
                 if let Some(next) = raws.get(index + 1) {
                     let ready = app.take_parent(parent.digest()).await;
                     let preview = ready.preview.as_ref().expect("prepared next block");
                     assert_eq!(preview.inputs.len(), 1);
                     assert_eq!(&preview.inputs[0].raw, next);
-                    assert!(preview.prepared.is_some());
+                    assert!(preview.prepared.is_ok());
                     app.set_parent(parent.digest(), futures::future::ready(ready).boxed());
                 }
             }
+        });
+    }
+
+    #[test]
+    fn a_wrong_payment_signature_vetoes_an_otherwise_matching_block() {
+        deterministic::Runner::default().start(|context| async move {
+            // Keep the opening in the parent so the next block checks a
+            // full batch of registered payments and one partial batch.
+            let mut config = EvmConfig::default();
+            let wallet = Wallet::native(&Secret::new([17; 32]), config.chain_id);
+            config
+                .genesis_alloc
+                .entry(wallet.address())
+                .or_default()
+                .balance = U256::MAX;
+
+            // The follower receives signed bytes without the leader's pool evidence.
+            let mut follower = validator(&context.child("follower"), config.clone())
+                .await
+                .application;
+            let built = validator(&context.child("leader"), config).await;
+            let db = Databases::init(context.child("db"), built.db_config, None).await;
+            let mut app = built.application;
+            let state = PreloadedDb::from_genesis_alloc(&app.genesis.alloc, Default::default());
+            let genesis = Digested::compute(app.genesis().await, &Sequential).await;
+            let turn = |view, parent| Context {
+                round: Round::new(Epoch::zero(), View::new(view)),
+                leader: genesis.inner().context.leader.clone(),
+                parent: (View::new(view - 1), parent),
+            };
+
+            // Submit the opening and the subsequent payments separately.
+            //
+            //   parent    K0 --> K1
+            //   child     K1 --> K2 --> ... --> K130
+            let submit = |range: std::ops::Range<u64>| {
+                let txs = range
+                    .map(|n| payment(&wallet, &app.config, n))
+                    .collect::<Vec<_>>();
+                for result in app
+                    .mempool
+                    .submit_batch_with_db(&txs, &state, 0, &Sequential)
+                {
+                    result.unwrap();
+                }
+            };
+            submit(0..1);
+            let first = Box::pin(app.clone().propose(
+                (context.child("first"), turn(1, genesis.digest())),
+                ancestry::from_iter([genesis.clone()]),
+                Databases::new_batches(&db.readers()).await.unwrap(),
+                Input {
+                    upstream: (),
+                    provider: (),
+                },
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+            let parent = first.block;
+            submit(1..130);
+            let second = Box::pin(app.clone().propose(
+                (context.child("second"), turn(2, parent.digest())),
+                ancestry::from_iter([parent.clone()]),
+                Databases::fork_batches(&first.merkleized),
+                Input {
+                    upstream: (),
+                    provider: (),
+                },
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+            let child = second.block;
+            assert_eq!(child.inner().transactions.len(), 129);
+
+            // Change one nonzero signature byte without changing intrinsic
+            // gas, nonce, successor or call. Commit to the modified bytes.
+            let mut wrong = child.inner().clone();
+            let mut raw = wrong.transactions[3].to_vec();
+            let byte = raw.iter_mut().rfind(|b| **b > 1).unwrap();
+            *byte ^= 1;
+            wrong.transactions[3] = raw.into();
+            wrong.header.transactions_root = compute_transactions_root(&wrong.transactions);
+            let wrong = Digested::compute(wrong, &Sequential).await;
+            let digest = wrong.digest();
+
+            // Give the follower the child early. If verification were
+            // skipped, every state root and receipt would still match.
+            follower.incoming.offer(&wrong);
+            let batches = Box::pin(follower.process(
+                (context.child("open"), parent.inner().context.clone()),
+                ancestry::from_iter([parent.clone(), genesis]),
+                Databases::new_batches(&db.readers()).await.unwrap(),
+                Finality::Candidate,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+            let ready = follower.take_parent(parent.digest()).await;
+            let preview = ready.preview.as_ref().expect("queued payment block");
+            assert_eq!(preview.received, Some(digest));
+            assert!(preview.prepared.is_ok());
+            follower.set_parent(parent.digest(), futures::future::ready(ready).boxed());
+
+            // Only the signature can veto this execution.
+            let result = Box::pin(follower.process(
+                (context.child("forged"), wrong.inner().context.clone()),
+                ancestry::from_iter([wrong, parent.clone()]),
+                Databases::fork_batches(&batches),
+                Finality::Candidate,
+            ))
+            .await;
+            assert!(matches!(
+                result,
+                Err(ExecutionError::Invalid(ref s)) if s == "invalid WOTS+C signature"
+            ));
+            assert!(
+                !follower
+                    .finalized_height
+                    .executed
+                    .lock()
+                    .contains_key(&digest)
+            );
+            assert!(follower.take_parent(digest).await.image.is_none());
+
+            // The same parent remains usable with the authentic signature.
+            let actual = Box::pin(follower.process(
+                (context.child("accepted"), child.inner().context.clone()),
+                ancestry::from_iter([child, parent]),
+                Databases::fork_batches(&batches),
+                Finality::Finalized,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(actual.0.root(), second.merkleized.0.root());
+            assert_eq!(actual.1.root(), second.merkleized.1.root());
         });
     }
 
@@ -1829,7 +2001,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-            let parent = Digested::compute(first.block, &Sequential).await;
+            let parent = first.block;
             let state = PreloadedDb::from_genesis_alloc(&app.genesis.alloc, Default::default());
             app.mempool
                 .submit_raw_tx_with_db(
@@ -1850,7 +2022,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-            let child = Digested::compute(second.block, &Sequential).await;
+            let child = second.block;
             assert_eq!(child.inner().transactions.len(), 1);
 
             // Offer the child before replaying its parent. The follower
@@ -1868,7 +2040,7 @@ mod tests {
             let ready = app.take_parent(parent.digest()).await;
             let preview = ready.preview.as_ref().expect("queued child");
             assert_eq!(preview.received, Some(child.digest()));
-            assert!(preview.prepared.is_some());
+            assert!(preview.prepared.is_ok());
             app.set_parent(parent.digest(), futures::future::ready(ready).boxed());
 
             // Keep the header and sender but change the signed bytes. Using

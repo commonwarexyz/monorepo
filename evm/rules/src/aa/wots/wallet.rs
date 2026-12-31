@@ -18,32 +18,29 @@
 //!      |<-- signed tx ----|                        |
 //! ```
 //!
-//! Return true on a retry only for the same message. If the journal is
-//! missing or stale, restore the seed, relay [`Wallet::reset`] and wait
-//! for finality before signing a payment in the new generation.
+//! Retry only the same message. If the journal is missing or stale,
+//! stop signing. Other owners that meet the threshold can rotate the
+//! slot. The seed alone cannot tell which messages have left the device.
 
 use super::{
-    CryptoError, Head, KeyType, MAINTENANCE, Opening, PAYMENT_NS, Profile, RESET_NS, WITNESS_LEN,
-    encode_key_blob, invalid, key_blob_id, payment_message, position, reset_message,
+    CryptoError, Head, KeyType, Opening, PAYMENT_NS, Profile, WITNESS_LEN, encode_key_blob,
+    invalid, key_blob_id, next_position, payment_message,
 };
-use crate::{AaAuthMode, AaSignerWitness, IAccountManager, TxAaNative, TxAuthRole, aa::pop_digest};
+use crate::{AaAuthMode, AaSignerWitness, TxAaNative, TxAuthRole, aa::pop_digest};
 use alloy_primitives::{Address, B256, Bytes, TxKind, keccak256};
-use alloy_sol_types::SolCall as _;
 use commonware_cryptography::{Hasher as _, Secret};
 use commonware_cryptography_blake3::Blake3;
 use commonware_cryptography_wots_c::PreparedKey;
 
 type Key = PreparedKey<Profile>;
 
-/// The first three fields identify a one-time key. A journal must bind
+/// The key ID and position identify a one-time key. A journal must bind
 /// them to a single message across restarts and all copies of a wallet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reservation {
     /// ID of the original public opening.
     pub key_id: B256,
-    /// Increments on maintenance.
-    pub generation: u32,
-    /// Signing step within this generation.
+    /// Position in the spending chain.
     pub position: u64,
     /// Commits to the transaction or proof of possession and its successor.
     pub message: B256,
@@ -66,30 +63,6 @@ fn public(seed: &[u8; 32], label: Head, counter: u64) -> Head {
         .expect("W512 key width")
 }
 
-fn derive(root: &Secret<[u8; 32]>, generation: u32) -> (Secret<[u8; 32]>, Head) {
-    let seed = root.expose(|k| {
-        Blake3::hash(&[
-            b"_COMMONWARE_EVM_WOTS_C_GENERATION",
-            k,
-            &generation.to_be_bytes(),
-        ])
-    });
-    let label = Blake3::hash(&[b"_COMMONWARE_EVM_WOTS_C_LABEL", seed.as_ref()]);
-    (
-        Secret::new(seed.0),
-        *label.first_chunk().expect("digest contains label"),
-    )
-}
-
-fn opening(root: &Secret<[u8; 32]>, generation: u32) -> Opening {
-    let (seed, label) = derive(root, generation);
-    seed.expose(|k| Opening {
-        label,
-        maintenance: public(k, label, MAINTENANCE),
-        spending: public(k, label, 0),
-    })
-}
-
 impl Wallet {
     /// Derives a prefundable one-key native account.
     pub fn native(seed: &Secret<[u8; 32]>, chain: u64) -> Self {
@@ -106,7 +79,7 @@ impl Wallet {
         let root = seed.expose(|k| {
             Secret::new(
                 Blake3::hash(&[
-                    b"_COMMONWARE_EVM_WOTS_C_WALLET_V2",
+                    b"_COMMONWARE_EVM_WOTS_C_WALLET_V3",
                     k,
                     &chain.to_be_bytes(),
                     &[u8::from(target.is_some())],
@@ -116,7 +89,14 @@ impl Wallet {
                 .0,
             )
         });
-        let initial = opening(&root, 0);
+        let initial = root.expose(|k| {
+            let hash = Blake3::hash(&[b"_COMMONWARE_EVM_WOTS_C_LABEL", k]);
+            let label = *hash.first_chunk().expect("digest contains label");
+            Opening {
+                label,
+                spending: public(k, label, 0),
+            }
+        });
         let account =
             target.map_or_else(|| initial.spec().compute_address(), |(address, _)| address);
         let id =
@@ -136,7 +116,7 @@ impl Wallet {
         self.account
     }
 
-    /// Key ID used for on-chain reads, independent of the current generation.
+    /// The opening ID stays fixed as the spending key advances.
     pub const fn key_id(&self) -> B256 {
         self.id
     }
@@ -159,8 +139,7 @@ impl Wallet {
             return Err(invalid("invalid WOTS+C payment slot or destination"));
         }
 
-        // Only the first native call includes the opening. Registration and
-        // recovery can consume a key or activate the account independently.
+        // Only the first native call includes the opening.
         tx.chain_id = self.chain;
         tx.sender = self.account;
         tx.nonce_key = 0;
@@ -221,47 +200,26 @@ impl Wallet {
         cursor: u64,
         reserve: impl FnOnce(Reservation) -> bool,
     ) -> Result<Bytes, CryptoError> {
-        let position = position(cursor)?;
-        let generation = (cursor >> 32) as u32;
-        let (seed, label) = derive(&self.root, generation);
+        let next = next_position(cursor)?;
+        let label = self.initial.label;
 
         // Commit the exact successor before asking the journal for exclusive use.
         let mut out = Vec::with_capacity(WITNESS_LEN);
         out.extend_from_slice(&cursor.to_be_bytes());
-        out.extend_from_slice(&seed.expose(|k| public(k, label, position + 1)));
+        out.extend_from_slice(&self.root.expose(|k| public(k, label, next)));
         let msg = payment_message(digest, &out);
         if !reserve(Reservation {
             key_id: self.id,
-            generation,
-            position,
+            position: cursor,
             message: keccak256(msg),
         }) {
             return Err(invalid("WOTS+C position unavailable"));
         }
 
-        let signature = seed.expose(|k| Key::sign_stateless(k, label, position, PAYMENT_NS, &msg));
+        let signature = self
+            .root
+            .expose(|k| Key::sign_stateless(k, label, cursor, PAYMENT_NS, &msg));
         out.extend_from_slice(signature.as_ref());
         Ok(out.into())
-    }
-
-    /// Calldata for a gas-paying relayer to send to `0x0201`. The maintenance
-    /// key signs one deterministic replacement, independent of pending calls,
-    /// the relayer, its nonce, the slot lookup and its gas settings.
-    pub fn reset(&self, slot: u16, generation: u32) -> Option<Bytes> {
-        let next = opening(&self.root, generation.checked_add(1)?);
-        let (seed, label) = derive(&self.root, generation);
-        let msg = reset_message(self.chain, self.account, self.id, generation, next);
-        let signature = seed.expose(|k| Key::sign_stateless(k, label, MAINTENANCE, RESET_NS, &msg));
-        Some(
-            IAccountManager::resetWotsCall {
-                account: self.account,
-                slot,
-                initialKey: self.public_key(),
-                nextKeys: next.bytes(),
-                signature: Bytes::copy_from_slice(signature.as_ref()),
-            }
-            .abi_encode()
-            .into(),
-        )
     }
 }

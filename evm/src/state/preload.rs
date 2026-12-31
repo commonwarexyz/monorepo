@@ -26,7 +26,7 @@ use commonware_runtime::Spawner;
 use commonware_storage::Context;
 
 fn payment_slots(owner: Address, id: B256) -> [U256; 2] {
-    [wots::slot_header(owner, id), wots::slot_head(owner, id)]
+    [wots::slot_label(owner, id), wots::slot_head(owner, id)]
 }
 
 enum Signer {
@@ -302,7 +302,7 @@ mod tests {
             keys.registered(owner, 2, hint);
             let mut expected = vec![slot_key_meta(owner, 2), id_slot];
             if let Some(id) = hint {
-                expected.extend([wots::slot_header(owner, id), wots::slot_head(owner, id)]);
+                expected.extend([wots::slot_label(owner, id), wots::slot_head(owner, id)]);
             }
             assert_eq!(
                 keys.storage,
@@ -322,7 +322,7 @@ mod tests {
             } else {
                 assert_eq!(
                     extra.slots,
-                    [wots::slot_header(owner, live), wots::slot_head(owner, live)]
+                    [wots::slot_label(owner, live), wots::slot_head(owner, live)]
                 );
             }
         }

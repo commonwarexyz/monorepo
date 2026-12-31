@@ -33,7 +33,6 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{Digested, Digestible, certificate::Verifier as CertificateVerifier};
 use commonware_macros::{boxed, select};
-use commonware_parallel::Strategy;
 use commonware_runtime::{
     Clock, Error as RuntimeError, Spawner,
     telemetry::metrics::{GaugeExt, histogram::Timer},
@@ -490,6 +489,9 @@ where
     A: Application<E>,
 {
     app: A,
+    /// The last applied block supplies the parent for finalized replay.
+    /// On startup only its digest is known, so the provider loads the body.
+    applied: Option<Digested<A::Block>>,
     /// The database set, absent once a mutation was interrupted.
     databases: Option<A::Databases>,
     execution: Execution<E, A>,
@@ -514,6 +516,7 @@ where
     ) -> Self {
         Self {
             app,
+            applied: None,
             execution: Execution {
                 readers: databases.readers(),
                 state: Arc::new(Mutex::new(ExecutionState {
@@ -743,7 +746,7 @@ where
             let ancestry = self.execution.ancestry(
                 context,
                 provider.clone(),
-                [block.clone()],
+                std::iter::once(block.clone()).chain(self.applied.clone()),
                 block_context.round(),
             );
             match self
@@ -772,7 +775,7 @@ where
             .app
             .capture(
                 (context.child("capture"), block.context()),
-                block.inner(),
+                block,
                 &batch,
                 self.execution.readers.clone(),
             )
@@ -793,12 +796,13 @@ where
         self.app
             .finalized(
                 (context.child("finalized"), block.context()),
-                block.inner(),
+                block,
                 captured,
                 self.execution.readers.clone(),
             )
             .await;
 
+        self.applied = Some(block.clone());
         let prune = self
             .pruning
             .as_mut()
@@ -1035,13 +1039,12 @@ where
     ///
     /// The block must name the requested parent and round, and commit to its batches.
     /// A verification of the same digest relies on those fields when reusing this state.
-    async fn cache_built(
+    fn cache_built(
         &self,
-        strategy: &impl Strategy,
         round: Round,
         parent: BlockDigest<A, E>,
         built: Handoff<Proposed<A, E>>,
-        proposal: &mut Proposal<Digested<A::Block>>,
+        proposal: &Proposal<Digested<A::Block>>,
     ) -> Result<Handoff<Digested<A::Block>>, PrepareBatchesError> {
         let (decision, Proposed { block, merkleized }) = match built {
             Handoff::Vote(proposed) => (Handoff::Vote(()), proposed),
@@ -1057,21 +1060,15 @@ where
             "proposed block must carry the round it was requested for",
         );
         assert!(
-            A::Databases::matches_sync_targets(&merkleized, &A::sync_targets(&block)),
+            A::Databases::matches_sync_targets(&merkleized, &A::sync_targets(block.inner())),
             "proposed state must match block commitments",
         );
 
-        // A digest can run to completion in one poll. Check again before inserting
-        // in case the caller left on another worker while the hash was running.
-        let block = select! {
-            _ = poll_fn(|cx| proposal.poll_cancelled(cx)) => return Ok(Handoff::Wait),
-            block = Digested::compute(block, strategy) => block,
-        };
+        // A caller may leave as the builder returns its completed block.
         if proposal.is_cancelled() {
             return Ok(Handoff::Wait);
         }
 
-        // No await separates the cache's parent check and insertion.
         self.prefetch_floors(&merkleized);
         self.cache_pending(block.digest(), block.height(), round, parent, merkleized)
             .inspect_err(|_| {
@@ -1917,7 +1914,10 @@ mod tests {
                 state_root: merkleized.root(),
                 range: merkleized.target().range,
             };
-            Ok(Some(Proposed { block, merkleized }))
+            Ok(Some(Proposed {
+                block: digested(block),
+                merkleized,
+            }))
         }
 
         async fn process(
@@ -1961,7 +1961,7 @@ mod tests {
         async fn capture(
             &mut self,
             _context: (deterministic::Context, Self::Context),
-            block: &Self::Block,
+            block: &Digested<Self::Block>,
             batches: &TestMerkleized,
             readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
         ) -> Self::Captured {
@@ -1999,7 +1999,7 @@ mod tests {
         async fn finalized(
             &mut self,
             _context: (deterministic::Context, Self::Context),
-            block: &Self::Block,
+            block: &Digested<Self::Block>,
             captured: Self::Captured,
             readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
         ) {
@@ -2293,7 +2293,6 @@ mod tests {
                 .verifier()
                 .build(
                     context.child("actor"),
-                    Sequential,
                     consensus_context(parent.digest(), view),
                     BoxedAncestry::new(marshal_ancestry::from_iter([digested(parent.clone())])),
                     Input {
@@ -3357,7 +3356,13 @@ mod tests {
                 );
                 assert_eq!(observations.lock().len(), 1);
 
-                // Finalizing the uncached block processes it as finalized with the same ancestry.
+                // Reconstruct from the applied parent even if the provider no longer has it.
+                harness
+                    .provider
+                    .blocks
+                    .lock()
+                    .remove(&block2.digest())
+                    .unwrap();
                 harness.processor.clear_pending();
                 assert!(harness.finalize(block3).await);
                 assert_eq!(

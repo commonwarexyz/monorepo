@@ -15,7 +15,7 @@ use crate::{
             stage_key_blob, write_account_meta, write_active_slot, write_key_escrow,
             write_key_meta, write_key_selectors, write_key_target,
         },
-        tx::{MAX_AA_SIGNERS, WitnessSource, activate, is_forbidden_session_target},
+        tx::{MAX_AA_SIGNERS, WitnessSource, is_forbidden_session_target},
         wots,
     },
 };
@@ -83,15 +83,6 @@ sol! {
             uint8 newKeyType,
             bytes calldata newPubkey,
             bytes calldata popSig
-        ) external;
-
-        /// Relays a deterministic replacement signed by the current maintenance key.
-        function resetWots(
-            address account,
-            uint16 slot,
-            bytes calldata initialKey,
-            bytes calldata nextKeys,
-            bytes calldata signature
         ) external;
 
         function setThreshold(uint16 newThreshold) external;
@@ -550,62 +541,6 @@ fn account_manager(
             kmeta.key_type = new_kt;
             install_key(evm, caller, c.slot, kmeta, new_key_id)?;
             clear_unauthorized_delegation(evm, caller)?;
-            Ok(PrecompileOutput::new(Bytes::new()))
-        }
-
-        IAccountManager::IAccountManagerCalls::resetWots(c) => {
-            enforce_mutating_guard(evm, message)?;
-            gas.spend(5 * COLD_SLOAD_GAS + KeyType::WotsC.verify_gas() + wots::INSTALL_GAS)?;
-            let initial = wots::Opening::parse(&c.initialKey)
-                .map_err(|_| revert(b"invalid original opening"))?;
-            let next =
-                wots::Opening::parse(&c.nextKeys).map_err(|_| revert(b"invalid replacement"))?;
-            let blob = encode_key_blob(KeyType::WotsC, &c.initialKey)
-                .map_err(|_| revert(b"invalid WOTS+C key"))?;
-            let id = super::key_blob_id(&blob);
-
-            // Before first use, the original opening must own the funded address.
-            // After activation, only the live slot can authorize a reset.
-            let enabled = read_account_meta(evm, c.account)?.aa_enabled;
-            if enabled {
-                let meta = read_key_meta(evm, c.account, c.slot)?
-                    .ok_or_else(|| revert(b"unknown WOTS+C slot"))?;
-                if !meta.active
-                    || meta.key_type != KeyType::WotsC
-                    || read_key_id(evm, c.account, c.slot)? != id
-                {
-                    return Err(revert(b"inactive WOTS+C credential"));
-                }
-            } else {
-                let account = evm.state_mut().account(&c.account)?;
-                if c.slot != 1
-                    || account.nonce() != 0
-                    || !matches!(account.code_hash(), KECCAK256_EMPTY | B256::ZERO)
-                    || initial.spec().compute_address() != c.account
-                {
-                    return Err(revert(b"opening does not own this account"));
-                }
-            }
-
-            if !wots::reset(
-                evm,
-                c.account,
-                id,
-                (!enabled).then_some(initial),
-                next,
-                &c.signature,
-            )? {
-                return Err(revert(b"invalid WOTS+C reset"));
-            }
-
-            // Only a counterfactual account needs a new slot and a collision guard.
-            if !enabled {
-                let deposit = blob.len() as u64 * KEY_BLOB_DEPOSIT_GAS_PER_BYTE;
-                let (_, is_new) = stage_key_blob(evm, blob)?;
-                gas.spend(5 * SSTORE_SET_GAS + if is_new { deposit } else { 0 })?;
-                activate(evm, c.account, 1, 1, &[(KeyType::WotsC, id, 1)])?;
-                evm.state_mut().account(&c.account)?.set_nonce(1);
-            }
             Ok(PrecompileOutput::new(Bytes::new()))
         }
 

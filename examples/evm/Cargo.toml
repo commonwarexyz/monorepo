@@ -54,7 +54,7 @@ alloy-eips = { workspace = true, optional = true }
 alloy-primitives.workspace = true
 anyhow = { workspace = true, features = ["std"] }
 clap = { workspace = true, features = ["derive"] }
-commonware-allocator = { workspace = true, features = ["mimalloc"], optional = true }
+commonware-allocator = { workspace = true, features = ["mailloc"], optional = true }
 commonware-codec = { workspace = true, features = ["std"], optional = true }
 commonware-consensus = { workspace = true, optional = true }
 commonware-cryptography = { workspace = true, features = ["std"] }

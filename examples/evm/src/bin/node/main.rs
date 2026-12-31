@@ -118,7 +118,7 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
     let mut signed = Vec::new();
     for nonce in 0..2 {
         let tx = wallet.payment(payment(args.chain_id, nonce), 1, nonce, |r| {
-            reserved.insert((r.generation, r.position))
+            reserved.insert(r.position)
         })?;
         signed.push(tx.encode_2718());
     }

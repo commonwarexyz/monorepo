@@ -213,7 +213,7 @@ fn proposal_during_apply_skips_captured_parent_nonce() {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(proposal.block.transactions, txs[..1]);
+        assert_eq!(proposal.block.inner().transactions, txs[..1]);
 
         // A build already in flight can choose transactions after capture
         // and before the finalized hook prunes the pool.
@@ -221,18 +221,18 @@ fn proposal_during_apply_skips_captured_parent_nonce() {
         let parent = proposal.block;
         let captured = app
             .capture(
-                (context.child("capture"), parent.context.clone()),
+                (context.child("capture"), parent.inner().context.clone()),
                 &parent,
                 &proposal.merkleized,
                 db.readers(),
             )
             .await;
-        assert_eq!(captured.0, parent.digest());
-        assert!(captured.1.is_some());
+        assert_eq!(parent.inner().digest(), parent.digest());
+        assert!(captured.is_some());
         assert_eq!(built.mempool.pool_status().0, 2);
         let child = Box::pin(builder.propose(
             (context.child("child"), round(2, parent.digest())),
-            ancestry::from_iter([Digested::compute(parent.clone(), &Sequential).await]),
+            ancestry::from_iter([parent.clone()]),
             Databases::fork_batches(&proposal.merkleized),
             Input {
                 upstream: (),
@@ -243,7 +243,7 @@ fn proposal_during_apply_skips_captured_parent_nonce() {
         .unwrap()
         .unwrap();
         assert_eq!(
-            child.block.transactions,
+            child.block.inner().transactions,
             txs[1..],
             "nonce one must fit during apply"
         );
@@ -251,7 +251,7 @@ fn proposal_during_apply_skips_captured_parent_nonce() {
         // Applying the parent removes only the first transfer from the shared pool.
         let db = Box::pin(db.apply(proposal.merkleized)).await;
         app.finalized(
-            (context.child("applied"), parent.context.clone()),
+            (context.child("applied"), parent.inner().context.clone()),
             &parent,
             captured,
             db.readers(),

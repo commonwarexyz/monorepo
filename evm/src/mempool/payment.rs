@@ -94,8 +94,8 @@ impl PaymentPlan {
 }
 
 impl Branch {
-    // A reset may leave the account nonce unchanged. Only retire the old
-    // bid if the slot and spending key already matched in applied state.
+    // An owner can rotate a session key without advancing its session nonce.
+    // Retire a bid only when the new key is already in applied state.
     fn confirmed(&self, key: QueueKey, change: &Change) -> bool {
         let Self::Pending { covered, path } = self else {
             return true;
@@ -112,8 +112,7 @@ impl Branch {
 }
 
 impl Mempool {
-    /// A relayed reset can retire a whole prefix without using the owner's
-    /// nonce. A speculative reset must leave the competing branch intact.
+    /// Release bids signed by a retired key once its replacement is final.
     pub(super) fn retire_payments(
         &self,
         shard: &mut ShardState,
@@ -229,7 +228,7 @@ impl Mempool {
                 let id = B256::from(read(slot_key_id(owner, slot))?.to_be_bytes::<32>());
                 Some(SigningState {
                     id,
-                    header: read(wots::slot_header(owner, id))?,
+                    label: read(wots::slot_label(owner, id))?,
                     word: read(wots::slot_head(owner, id))?,
                 })
             } else {
@@ -255,7 +254,7 @@ impl Mempool {
                 None => (live.or(opening).ok_or(MempoolError::InvalidNonce)?, None),
             };
             if wots::cursor(head.word) != Some(proof.cursor())
-                || live.is_some_and(|root| root.id != head.id || root.header != head.header)
+                || live.is_some_and(|root| root.id != head.id || root.label != head.label)
             {
                 return Err(invalid());
             }

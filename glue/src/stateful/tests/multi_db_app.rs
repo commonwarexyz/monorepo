@@ -38,7 +38,7 @@ use commonware_consensus::{
     types::{Epoch, FixedEpocher, Height, Round, View, ViewDelta},
 };
 use commonware_cryptography::{
-    Digest as _, Digestible, Hasher, Sha256, Signer as _,
+    Digest as _, Digested, Digestible, Hasher, Sha256, Signer as _,
     certificate::{ConstantProvider, mocks::Fixture},
     ed25519, sha256,
 };
@@ -370,7 +370,7 @@ impl<E: Spawner + StorageContext> Application<E> for App {
             range_b: non_empty_range!(bounds_b.inactivity_floor, bounds_b.tip.size),
         };
         Ok(Some(Proposed {
-            block,
+            block: digested(block),
             merkleized: (merkleized_a, merkleized_b),
         }))
     }
@@ -401,7 +401,7 @@ impl<E: Spawner + StorageContext> Application<E> for App {
     async fn capture(
         &mut self,
         _context: (E, Self::Context),
-        _block: &Self::Block,
+        _block: &Digested<Self::Block>,
         _batches: &<Self::Databases as DatabaseSet<E>>::Merkleized,
         _readers: <Self::Databases as DatabaseSet<E>>::Readers,
     ) {
@@ -410,10 +410,11 @@ impl<E: Spawner + StorageContext> Application<E> for App {
     async fn finalized(
         &mut self,
         _context: (E, Self::Context),
-        block: &Self::Block,
+        block: &Digested<Self::Block>,
         _captured: Self::Captured,
         _readers: <Self::Databases as DatabaseSet<E>>::Readers,
     ) {
+        let block = block.inner();
         self.handoff.finalized(block.height);
     }
 
@@ -755,7 +756,6 @@ impl EngineDefinition for MultiDbEngine {
                     retained_marshal_blocks: self.retained_marshal_blocks,
                     retained_qmdb_blocks: 0,
                 }),
-                strategy: Sequential,
             },
         );
 

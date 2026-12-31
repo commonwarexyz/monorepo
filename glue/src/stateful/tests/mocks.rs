@@ -546,7 +546,7 @@ impl<E: Send + Sync> Application<E> for TestApp {
             hook()?;
         }
         Ok(self.proposal.clone().map(|block| Proposed {
-            block,
+            block: digested(block),
             merkleized: TestMerkleized,
         }))
     }
@@ -571,7 +571,7 @@ impl<E: Send + Sync> Application<E> for TestApp {
     async fn capture(
         &mut self,
         _context: (E, Self::Context),
-        _block: &Self::Block,
+        _block: &Digested<Self::Block>,
         _batches: &<Self::Databases as DatabaseSet<E>>::Merkleized,
         _readers: <Self::Databases as DatabaseSet<E>>::Readers,
     ) {
@@ -583,7 +583,7 @@ impl<E: Send + Sync> Application<E> for TestApp {
     async fn finalized(
         &mut self,
         _context: (E, Self::Context),
-        _block: &Self::Block,
+        _block: &Digested<Self::Block>,
         _captured: Self::Captured,
         _readers: <Self::Databases as DatabaseSet<E>>::Readers,
     ) {
@@ -594,7 +594,7 @@ impl<E: Send + Sync> Application<E> for TestApp {
 }
 
 /// Runs a future supplied by the test inside the next digest job.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct GatedStrategy {
     gate: Arc<Mutex<Option<futures::future::BoxFuture<'static, ()>>>>,
 }

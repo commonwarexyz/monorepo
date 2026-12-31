@@ -97,6 +97,11 @@ where
     let init_buffer = NZUsize!(1 << 20);
     let init_concurrency = NZUsize!(2);
 
+    // Rolling a journal opens the next file and syncs its predecessor.
+    // At 64 bytes or more per fixed operation a full file holds at least
+    // 1 GiB. Code uses the same operation count with variable lengths.
+    let items_per_blob = NZU64!(1 << 24);
+
     let accounts_cfg = p256::Config {
         merkle: MerkleConfig {
             partition: format!("{partition_prefix}-accounts-merkle"),
@@ -106,7 +111,7 @@ where
         },
         log: FixedLogConfig {
             partition: format!("{partition_prefix}-accounts-log"),
-            items_per_blob: NZU64!(100_000),
+            items_per_blob,
             page_cache: page_cache.clone(),
             write_buffer: io_buffer,
             replay_buffer: io_buffer,
@@ -126,7 +131,7 @@ where
         },
         log: FixedLogConfig {
             partition: format!("{partition_prefix}-storage-log"),
-            items_per_blob: NZU64!(100_000),
+            items_per_blob,
             page_cache: page_cache.clone(),
             write_buffer: io_buffer,
             replay_buffer: io_buffer,
@@ -146,7 +151,7 @@ where
         },
         log: VariableLogConfig {
             partition: format!("{partition_prefix}-code-log"),
-            items_per_section: NZU64!(16_384),
+            items_per_section: items_per_blob,
             compression: None,
             codec_config: ((), ()),
             page_cache,

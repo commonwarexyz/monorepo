@@ -10,14 +10,17 @@
 //! The second batch reads the same parent plus all earlier writes.
 //! Both batches share one table for checking access order.
 
-use super::{BlockExecution, InputTx, execute_ordered, finish_groups, independent::Execution};
+use super::{
+    BlockExecution, InputTx, Settled, execute_ordered, finish_groups, independent::Execution,
+    settle,
+};
 use crate::{
     parallel::trie,
     state::{EvmUnmerkleized, PreloadedDb, StagedState, preload::Preload},
 };
 use alloy_consensus::Transaction as _;
 use alloy_primitives::B256;
-use commonware_evm_rules::{CwEvmTypes, FeePolicy, StakingPolicy};
+use commonware_evm_rules::{CwEvmTypes, FeePolicy, StakingPolicy, aa::wots::Verification};
 use commonware_glue::stateful::ExecutionError;
 use commonware_parallel::Strategy;
 use commonware_runtime::Spawner;
@@ -52,11 +55,12 @@ fn reads(mut keys: Preload, txs: &[InputTx], strategy: &impl Strategy) -> Preloa
 /// The user part of a block can run before its parent's Ethereum hash
 /// exists. A read of BLOCKHASH or the history contract rejects this pass.
 pub(crate) struct Prepared {
-    execution: Execution,
+    settled: Settled,
     root: B256,
 }
 
 impl Prepared {
+    /// An incomplete pass can supply keys for staging, never values or receipts.
     pub(crate) fn run<P: Array>(
         chain_id: u64,
         staking: &impl StakingPolicy<P>,
@@ -65,9 +69,9 @@ impl Prepared {
         parent: &PreloadedDb,
         block: BlockEnv<CwEvmTypes>,
         txs: &[InputTx],
-    ) -> Option<Self> {
+    ) -> Result<Self, Preload> {
         // An oversized gas reservation needs ordered execution.
-        reserved(block, txs)?;
+        reserved(block, txs).ok_or_else(Preload::default)?;
         let (execution, root) = strategy.join(
             || {
                 Execution::new(txs.len()).run(
@@ -83,12 +87,19 @@ impl Prepared {
             },
             || trie::root(txs, |input| input.raw.as_ref(), strategy),
         );
-        let misses = parent.take_misses();
-        if !misses.is_empty() {
-            return None;
+
+        // Staging starts from a fresh snapshot of the same parent. A
+        // different value can send execution down a different path.
+        //
+        //   decoded    read x    miss y
+        //   staged     load x, y -----> recheck all reads and writes
+        if !parent.take_misses().is_empty() {
+            return Err(execution.map_or_else(Preload::default, Execution::into_reads));
         }
-        Some(Self {
-            execution: execution?,
+        let execution = execution.ok_or_else(Preload::default)?;
+        Ok(Self {
+            settled: settle(execution, block.gas_limit.to(), strategy)
+                .map_err(|_| Preload::default())?,
             root,
         })
     }
@@ -99,19 +110,16 @@ impl Prepared {
         &self,
         mut consume: impl FnMut((alloy_primitives::Address, u16), u64),
     ) -> u64 {
-        let mut gas = 0;
-        for out in self.execution.outcomes() {
-            if let Some(nonce) = out.sender_nonce {
-                consume((out.sender, out.nonce_key), nonce);
-            }
-            gas += out.tx_gas;
+        for &(key, nonce) in &self.settled.committed_nonces {
+            consume(key, nonce);
         }
-        gas
+        self.settled.cumulative_gas
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish<P: Array>(
-        self,
+        mut self,
+        proposing: bool,
         chain_id: u64,
         staking: &impl StakingPolicy<P>,
         fee_policy: FeePolicy,
@@ -119,8 +127,15 @@ impl Prepared {
         parent: Arc<PreloadedDb>,
         block: BlockEnv<CwEvmTypes>,
         parent_eth_hash: B256,
-        txs: &[InputTx],
-    ) -> Result<(BlockExecution, B256), ExecutionError> {
+        txs: &mut Vec<InputTx>,
+    ) -> Result<(BlockExecution, B256, Verification), ExecutionError> {
+        // Only a complete, conflict-free pass can supply deferred checks.
+        // The cold and ordered paths authenticate their own execution.
+        let checks = if proposing {
+            Verification::default()
+        } else {
+            std::mem::take(&mut self.settled.checks)
+        };
         let output = finish_groups(
             chain_id,
             staking,
@@ -130,9 +145,9 @@ impl Prepared {
             block,
             parent_eth_hash,
             txs,
-            self.execution,
+            self.settled,
         )?;
-        Ok((output, self.root))
+        Ok((output, self.root, checks))
     }
 }
 
@@ -274,19 +289,22 @@ where
 
     // A complete pass preserves both the order and membership of the input.
     let candidate_root = root.await;
-    let txs = Arc::into_inner(txs).expect("transaction workers have joined");
+    let mut txs = Arc::into_inner(txs).expect("transaction workers have joined");
     if let Some(execution) = execution {
-        match finish_groups(
-            chain_id,
-            staking,
-            fee_policy,
-            strategy,
-            Arc::clone(staged.snapshot()),
-            block,
-            parent_eth_hash,
-            &txs,
-            execution,
-        ) {
+        let result = settle(execution, block.gas_limit.to(), strategy).and_then(|settled| {
+            finish_groups(
+                chain_id,
+                staking,
+                fee_policy,
+                strategy,
+                Arc::clone(staged.snapshot()),
+                block,
+                parent_eth_hash,
+                &mut txs,
+                settled,
+            )
+        });
+        match result {
             Ok(output) => return Ok((output, staged, candidate_root)),
             Err(ExecutionError::Invalid(_)) => {}
             Err(error) => return Err(error),

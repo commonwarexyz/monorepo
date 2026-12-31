@@ -242,7 +242,7 @@ struct ParallelTxOutcome {
 }
 
 fn execute_detached(
-    batch: &wots::Batch<'_>,
+    batch: &mut wots::Batch<'_>,
     evm: &mut evm2::Evm<'_, CwEvmTypes>,
     i: usize,
     input: &InputTx,
@@ -334,7 +334,7 @@ where
         base_fee,
         beneficiary,
         ext,
-        &transactions,
+        transactions,
     ) {
         Err(ExecutionError::Invalid(_)) => execute_sequential(
             chain_id,
@@ -371,7 +371,7 @@ pub(crate) fn execute_groups<P, Staking, S>(
     base_fee: u64,
     beneficiary: Address,
     ext: CwBlockEnv,
-    txs: &[InputTx],
+    mut txs: Vec<InputTx>,
 ) -> Result<BlockExecution, ExecutionError>
 where
     P: commonware_utils::Array,
@@ -397,7 +397,7 @@ where
             strategy,
             &preloaded,
             &staking.precompiles(),
-            txs,
+            &txs,
             0..txs.len(),
         )
         .ok_or_else(|| ExecutionError::Invalid("conflicting or invalid candidate".into()))?;
@@ -409,11 +409,80 @@ where
         preloaded,
         block_env,
         parent_eth_hash,
-        txs,
-        execution,
+        &mut txs,
+        settle(execution, gas_limit, strategy)?,
     )?;
     result.diff.sort_keys(strategy);
     Ok(result)
+}
+
+// Gas, logs and nonces are final for this transaction order. They can
+// guide the next selection while the parent header is still being built.
+struct Settled {
+    checks: wots::Verification,
+    changes: independent::Changes,
+    receipts: Vec<CanonicalReceipt>,
+    committed_nonces: Vec<((Address, u16), u64)>,
+    cumulative_gas: u64,
+    total_priority_fee: U256,
+    extra_key_blobs: Vec<(B256, Bytes)>,
+}
+
+fn settle(
+    execution: independent::Execution,
+    gas_limit: u64,
+    strategy: &impl Strategy,
+) -> Result<Settled, ExecutionError> {
+    // Assign cumulative gas before distributing the log bloom work.
+    let (mut per_tx_results, changes, checks) = execution.finish();
+    let mut extra_key_blobs = BTreeMap::new();
+    let mut committed_nonces = Vec::with_capacity(per_tx_results.len());
+    let mut cumulative_gas = 0u64;
+    let mut total_priority_fee = U256::ZERO;
+    for out in &mut per_tx_results {
+        if out.tx_gas_limit > gas_limit - cumulative_gas {
+            return Err(ExecutionError::Invalid("block gas limit exceeded".into()));
+        }
+        cumulative_gas += out.tx_gas;
+        out.tx_gas = cumulative_gas;
+        total_priority_fee = total_priority_fee.saturating_add(out.priority_fee);
+        for (h, blob) in out.new_key_blobs.drain(..) {
+            extra_key_blobs.entry(h).or_insert(blob);
+        }
+        if let Some(nonce) = out.sender_nonce {
+            committed_nonces.push(((out.sender, out.nonce_key), nonce));
+        }
+    }
+
+    // Retain the last nonce for each sender and nonce key.
+    //
+    //   in order     A1  B2  A3
+    //   reversed     A3  B2  A1
+    //   stable sort  A3  A1  B2
+    //   distinct     A3      B2
+    let (receipts, committed_nonces) = strategy.join(
+        || {
+            strategy.map_collect_vec(per_tx_results, |out| {
+                CanonicalReceipt::new(out.tx_type, out.status, out.tx_gas, out.logs)
+            })
+        },
+        || {
+            committed_nonces.reverse();
+            strategy.sort_by(&mut committed_nonces, |a, b| a.0.cmp(&b.0));
+            committed_nonces.dedup_by_key(|entry| entry.0);
+            committed_nonces
+        },
+    );
+
+    Ok(Settled {
+        checks,
+        changes,
+        receipts,
+        committed_nonces,
+        cumulative_gas,
+        total_priority_fee,
+        extra_key_blobs: extra_key_blobs.into_iter().collect(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -425,18 +494,31 @@ fn finish_groups<P, Staking>(
     preloaded: Arc<PreloadedDb>,
     block_env: BlockEnv<CwEvmTypes>,
     parent_eth_hash: B256,
-    txs: &[InputTx],
-    execution: independent::Execution,
+    txs: &mut Vec<InputTx>,
+    settled: Settled,
 ) -> Result<BlockExecution, ExecutionError>
 where
     P: commonware_utils::Array,
     Staking: StakingPolicy<P>,
 {
     let height = block_env.number.to::<u64>();
-    let gas_limit = block_env.gas_limit.to::<u64>();
     let beneficiary = block_env.beneficiary;
     let ext = block_env.ext;
-    let (mut per_tx_results, changes) = execution.finish();
+    let Settled {
+        checks,
+        receipts,
+        changes,
+        total_priority_fee,
+        committed_nonces,
+        cumulative_gas,
+        extra_key_blobs,
+    } = settled;
+
+    // A proposer must be able to drop a bad candidate. A follower with
+    // a complete view can pass its checks on to the seal instead.
+    strategy
+        .block_on(checks.finish())
+        .map_err(|_| ExecutionError::Invalid("invalid WOTS+C signature".into()))?;
     let mut accumulator = BlockStateAccumulator::new();
 
     // Apply history first. Any call that observed the ring or BLOCKHASH
@@ -457,26 +539,6 @@ where
             .map_err(|e| ExecutionError::Invalid(format!("eip2935 failed: {e}")))?
             .detach();
         let _ = detached.pending_state.visit(&mut accumulator);
-    }
-
-    // Assign cumulative gas before distributing the log bloom work.
-    let mut extra_key_blobs = BTreeMap::new();
-    let mut committed_nonces = Vec::with_capacity(per_tx_results.len());
-    let mut cumulative_gas = 0u64;
-    let mut total_priority_fee = U256::ZERO;
-    for out in &mut per_tx_results {
-        if out.tx_gas_limit > gas_limit - cumulative_gas {
-            return Err(ExecutionError::Invalid("block gas limit exceeded".into()));
-        }
-        cumulative_gas += out.tx_gas;
-        out.tx_gas = cumulative_gas;
-        total_priority_fee = total_priority_fee.saturating_add(out.priority_fee);
-        for (h, blob) in out.new_key_blobs.drain(..) {
-            extra_key_blobs.entry(h).or_insert(blob);
-        }
-        if let Some(nonce) = out.sender_nonce {
-            committed_nonces.push(((out.sender, out.nonce_key), nonce));
-        }
     }
 
     // Only the optional system call needs a full post-transaction snapshot.
@@ -545,27 +607,14 @@ where
         ));
     }
 
-    // The last nonce in block order owns each sequence. Stable sorting
-    // keeps it first among equal keys after reversing the input.
-    let ((receipts, committed_nonces), diff) = strategy.join(
+    // Take the inputs only after the last fallible check. Ordered replay
+    // needs every envelope if a system call or state read fails.
+    let inputs = std::mem::take(txs);
+    let included_senders = inputs.iter().map(|tx| tx.tx.signer()).collect();
+    let (included_raws, diff) = strategy.join(
+        || strategy.map_collect_vec(inputs, |tx| tx.raw),
         || {
-            strategy.join(
-                || {
-                    strategy.map_collect_vec(per_tx_results, |out| {
-                        CanonicalReceipt::new(out.tx_type, out.status, out.tx_gas, out.logs)
-                    })
-                },
-                || {
-                    committed_nonces.reverse();
-                    strategy.sort_by(&mut committed_nonces, |a, b| a.0.cmp(&b.0));
-                    committed_nonces.dedup_by_key(|entry| entry.0);
-                    committed_nonces
-                },
-            )
-        },
-        || {
-            let extra_vec: Vec<_> = extra_key_blobs.into_iter().collect();
-            let system = state_diff_from_accumulator(&accumulator, &extra_vec);
+            let system = state_diff_from_accumulator(&accumulator, &extra_key_blobs);
             match indexed {
                 Some(changes) => changes.finish(&preloaded, system, strategy),
                 None => system,
@@ -573,8 +622,8 @@ where
         },
     );
     Ok(BlockExecution {
-        included_raws: txs.iter().map(|input| input.raw.clone()).collect(),
-        included_senders: txs.iter().map(|input| input.tx.signer()).collect(),
+        included_raws,
+        included_senders,
         receipts,
         diff,
         gas_used: cumulative_gas,

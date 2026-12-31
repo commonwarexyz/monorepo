@@ -8,7 +8,7 @@ mod workload;
 
 use alloy_primitives::{B256, U256, hex};
 use clap::{Parser, Subcommand};
-use commonware_allocator::mimalloc::{Config, MiMalloc};
+use commonware_allocator::mailloc::{Config, Mailloc};
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::Signer as _;
@@ -53,7 +53,7 @@ use std::{
 use tracing::info;
 
 #[global_allocator]
-static ALLOCATOR: MiMalloc = MiMalloc::new(Config::DEFAULT);
+static ALLOCATOR: Mailloc = Mailloc::with_config(Config::new().pin(16 << 30));
 
 const READY: u64 = 7;
 const OPTIMISTIC_VIEWS: usize = 3;
@@ -323,7 +323,14 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
     let mut total = 0;
     let mut height = 0;
     let mut previous: Option<B256> = None;
+    let mut remaining = 0;
     while total < expected {
+        // Refill against a snapshot of the backlog. New arrivals join the
+        // next batch, so a busy producer cannot defer submission forever.
+        if remaining == 0 {
+            remaining = blocks.len().max(1);
+        }
+        remaining -= 1;
         let Some(OutboxEvent::Block(block)) = blocks.recv().await else {
             panic!("non-contiguous delivery");
         };
@@ -348,7 +355,8 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
                     traders.extend(block.senders.iter().copied());
                 }
                 if let Some(load) = &mut load {
-                    load.advance(&pool, &admission, &block);
+                    let refill_now = remaining == 0 || total + block.transactions.len() == expected;
+                    load.advance(&pool, &admission, &block, refill_now);
                 }
                 fills
             },
@@ -381,6 +389,11 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
                 )
             },
         );
+        let finalized_us = block
+            .finalized_at
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
         let count = block.transactions.len();
         if recorded.is_some() {
             assert_eq!(openings, if opening { count } else { 0 });
@@ -388,7 +401,7 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         total += count;
         assert!(total <= expected);
         info!(index, height, epoch = block.epoch, view = block.view, elapsed_us, time_us,
-            count, total, openings, fills, bytes,
+            count, total, openings, fills, bytes, finalized_us,
             encoded = block.encoded_bytes, gas = block.header.gas_used,
             hash = %block.hash, state = %block.header.state_root, next = block.voting_commitment.is_some(), "applied");
     }

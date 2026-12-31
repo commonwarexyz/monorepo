@@ -135,19 +135,60 @@ cold parent     stage A ----+-> execute A ---+--> execute B --> seal
 The second half sees the preceding writes. A different branch loads its
 own reads from its QMDB batches.
 
+If a parallel pass completes with missing values, the validator discards
+its results. It adds all observed addresses and slots to the next load,
+including undeclared reads that hit the cache.
+
+```text
+decoded view   read X (hit)   read Y (miss)   discard results
+QMDB           load X and Y from the same parent
+parallel       recheck the calls, signatures and access order
+```
+
+The real value of Y may lead the contract to read Z. A staged pass that
+still misses falls back to ordered execution. Each new dependent read
+can then suspend the call and delay the rest of the block.
+
 ### Checking signatures and roots
 
 The EVM checks permissions, balances, nonces and spending keys on every
 execution. A proposer can reuse a local WOTS+C verification only when the
 live public key, label, counter, message and signature all match. A relay
-approval supplies no such evidence. Workers check outstanding signatures
-alongside execution. Any failed check discards the speculative results.
-In order, a proposer can omit invalid candidates. A follower rejects the
-whole block if any included transaction is invalid.
+approval supplies no such evidence.
+
+Each follower checks WOTS+C signatures as it executes the block. With
+the parent state in memory, it can also start computing the same block's
+roots before the last batch of signatures finishes.
+
+```text
+signed bytes  +--> transaction root ------------------+
+              |                                       |
+              +--> execute calls ---+--> QMDB roots --+
+                      |             +--> receipt root +
+                      +--> verify WOTS+C batches -----+--> check header
+```
+
+The follower keeps these results private until every signature and
+commitment passes. One invalid transaction rejects the whole block.
+A proposer can omit invalid candidates and rebuild from the parent.
 
 The two Ethereum tries commit to the included signed bytes and typed
 receipts in block order. The state root commits to the account, storage
 and code QMDBs. Intermediate writes and QMDB positions stay local.
+
+### Journal and archive files
+
+Each QMDB journal rolls over after 16,777,216 operations. A full account
+or storage file holds at least 1 GiB. Code entries vary in size. The
+finalized block and certificate archives group 512 heights per section.
+At 2 MiB per block the block values occupy 1 GiB per full section.
+The round cache and vote journal group 512 views per section.
+
+Larger sections reduce file creation and rollover syncs. They also keep
+more data on disk until a whole section can be pruned. The durability
+rules for individual votes and finalized blocks still apply. Use a fresh
+partition prefix when changing these sizes. They determine which files
+hold existing records.
 
 ## Gas and block size
 
@@ -379,32 +420,27 @@ The [illustrated wallet guide](https://github.com/commonwarexyz/monorepo/blob/ma
 shows how two payments can land in the same block even if the first
 call reverts.
 
-Each WOTS+C credential has one spending key and one recovery key.
 A native wallet uses `0x7a` bootstrap mode for its first call and registered
-mode thereafter. Every full-access call uses the account nonce. Each
-signature binds the next spending key.
+mode thereafter. A WOTS+C credential has one spending chain. Its 32-byte
+opening holds the label and first public key. Every signature binds the
+next public key. A registration proof also consumes a position.
 
 ```text
-account nonce        0        1        2                   2        3
-spending key         K0 ----> K1 ----> K2 (retired)        K0' ---> K1'
-recovery key         M0 --------------------- reset -----> M1
+account nonce     0          1          2          3
+signed by         slot 1     slot 2     slot 1
+slot 1            K0 ------> K1 ------> K1 ------> K2
 ```
 
-The signing cursor packs a generation and step into two 32-bit halves.
-It counts uses of this credential, including a registration proof.
-An active account keeps its nonce through a relayed reset. The new keys
-start at step zero.
+Reserve each `(key ID, position)` for one exact message in a durable
+journal before signing. Retry the same bytes. If the journal is lost,
+stop using that key. A seed cannot tell you which payments were signed
+but never reached the chain. Read-only contract signature checks cannot
+consume one-time keys.
 
-A signer must durably reserve each position for one exact message before
-signing. Retry the same bytes. To recover after losing the record, derive
-the same wallet from the seed and have a funded relayer send
-`Wallet::reset(slot, generation)` to `0x0201`. The wallet derives the same
-reset regardless of which payments have executed. A successful reset
-retires every key in the old generation. It works even if the wallet
-has never sent a payment. Earlier transfers stand. Wait for finality
-before using the new generation. A reset cannot restore revoked authority
-or change a slot's permissions. Read-only contract signature checks
-cannot consume one-time keys.
+For recovery, register another full-access owner while you still control
+the account. The remaining owners must meet the threshold to replace a
+lost key with `rotateKey`. An owner that can do this alone can also
+spend alone. Without a surviving quorum there is no way to replace a key.
 
 ## RPC and indexing
 
@@ -498,8 +534,9 @@ A queued WOTS+C payment can supply the next signing key. A single-key
 native opening can establish the initial slot for its successors. The
 pool checks the contiguous prefix before admitting each dependent
 transaction. Other key edits and contract effects require execution.
-A confirmed reset lets the first verified replacement payment release
-the retired reservations.
+Rotating a session key leaves its nonce unchanged. Once the rotation
+is final, a verified payment at that nonce can release the old key's
+reservations.
 
 A finalized block sink receives raw transactions, receipts,
 a state diff and consensus metadata. The queue is in memory. Keep a durable

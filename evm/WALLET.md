@@ -1,4 +1,4 @@
-# One address, one spending key, one recovery key
+# One address, a new WOTS+C key for every signature
 
 Alice signs two calls from a new WOTS+C wallet. The first contract
 reverts. Can Bob still receive the second payment in the same block?
@@ -8,14 +8,14 @@ contract runs. A revert undoes the contract's writes. The account nonce,
 the new key and the gas charge survive.
 
 ```text
-                              account A                  Bob
-                        nonce   next key   recovery    receives
-                        -----   --------   --------    --------
-fund A                    0      K0*          M0*        0 wei
-call a contract           1      K1           M0         0 wei   reverted
-send Bob 17 wei           2      K2           M0        17 wei   success
+                             account A             Bob
+                         nonce   next key       receives
+                         -----   --------       --------
+fund A                     0        K0*            0 wei
+call a contract            1        K1             0 wei   reverted
+send Bob 17 wei            2        K2            17 wei   success
 
-* Alice knows these keys. The chain learns them with the first call.
+* Alice knows K0. The chain learns it from the first call.
 ```
 
 A WOTS+C spending key signs one message. Alice can sign both calls
@@ -24,23 +24,24 @@ before the first one lands. The validator must process them in order.
 ## How Bob can fund Alice before she registers
 
 Alice calls `Wallet::native(seed, chain_id)` with a secret 32-byte seed.
-The wallet derives separate keys for each **generation**, starting at
-zero. A generation lasts until Alice recovers the wallet. The **opening**
-contains its label and two public keys.
+The wallet derives a signing seed for this chain. Its **opening** is
+the 32 bytes Alice uses to identify the spending chain. The label
+distinguishes this chain of signatures from others.
 
 ```text
                        seed + chain ID
                               |
-                         wallet root
+                         signing seed
                               |
-                     generation 0 secret
-                              |
-               +--------------+--------------+
-               v              v              v
-          +----------+----------------+--------------+
-  opening |  label   |  recovery M0   |  spending K0 |
-          +----------+----------------+--------------+
-              16 B          16 B            16 B
+                  +-----------+-----------+
+                  v                       v
+             label L --------------> K0 at position 0
+                  |                       |
+                  v                       v
+           +------------------+----------------------+
+   opening |      label L     |  first public key K0 |
+           +------------------+----------------------+
+                   16 B                  16 B
 ```
 
 The initial opening determines two stable identifiers. Address `A` holds
@@ -95,27 +96,22 @@ The signature also binds the signing position and next public key.
 The witness for a W512 signature is 264 bytes.
 
 ```text
-    +------------+--------+-----------+--------------------+
-    | generation |  step  | next key  |   W512 signature   |
-    +------------+--------+-----------+--------------------+
-          4 B       4 B       16 B             240 B
-    |                     |
-    +-- signing cursor ---+     integers are big-endian
+    +----------------------+-----------+--------------------+
+    | position, big-endian | next key  |   W512 signature   |
+    +----------------------+-----------+--------------------+
+              8 B               16 B             240 B
 ```
 
 The **account nonce** orders all full-access transactions. The
-**signing cursor** counts uses of one credential. Its high 32 bits hold
-the generation and its low 32 bits hold the step. A payment advances
-the step. A new generation starts at step zero. Another owner's call
-advances the account nonce without using this credential.
+**signing cursor** counts uses of one credential. Another owner's call
+advances the account nonce without using Alice's spending key.
 
 ```text
-    transaction      signed by      account nonce     cursor (generation, step)
-    ---------------  ------------   -------------     -------------------------
-    pay Bob          WOTS+C              4 -> 5          (0, 2) -> (0, 3)
-    edit account     another owner       5 -> 6          (0, 3) -> (0, 3)
-    reset keys       recovery key        6 -> 6          (0, 3) -> (1, 0)
-    pay Bob          WOTS+C              6 -> 7          (1, 0) -> (1, 1)
+    transaction      signed by      account nonce     WOTS+C position
+    ---------------  ------------   -------------     ---------------
+    pay Bob          WOTS+C              4 -> 5            2 -> 3
+    edit account     another owner       5 -> 6            3 -> 3
+    pay Bob          WOTS+C              6 -> 7            3 -> 4
 ```
 
 For `Wallet::payment(tx, slot, cursor, reserve)`, set `tx.nonce` to the
@@ -152,7 +148,7 @@ state. The next proposer checks the actual parent again.
 
 A signature may leave the device without ever reaching a validator.
 Before signing, the wallet asks the caller to reserve one message for
-`(key ID, generation, position)`. The application supplies this durable
+`(key ID, position)`. The application supplies this durable
 journal. Use a single writer across all copies of the wallet.
 
 ```text
@@ -161,7 +157,7 @@ journal. Use a single writer across all copies of the wallet.
        +----------------------+------+
        | no                          | yes
        v                             v
- stop and reset              look up (I, 0, 1)
+ stop signing                 look up (I, 1)
                  +-------------------+----------------+
                  v                   v                v
                unused           same message  different message
@@ -177,42 +173,41 @@ durable or when it already binds the same message. Changing the fee,
 recipient or successor changes the message. Never sign a replacement
 with a used key, even if a node rejected or dropped the original.
 
-## Recovering after losing the journal
+## Replacing a lost key
 
-Alice still has the seed. She restores the wallet and reads the current
-generation from finalized state. She calls `Wallet::reset(1, 0)` for slot 1
-in generation 0. A funded relayer sends the resulting `resetWots` call
-directly to `0x0201` and pays for it.
+A seed lets Alice derive the keys again. Neither the seed nor the chain
+can tell her whether she already signed a payment that never landed.
+If she loses the journal, she stops signing with that credential.
+
+She can plan for this by registering an independent owner in advance.
+For example, Alice can send her opening transaction to `0x0201` and call
+`addFullAccessKey` with a second WOTS+C key and its proof of possession.
+She checks the receipt and the registered slot. If the call reverted,
+her wallet is active with only its first owner.
 
 ```text
-    Alice's wallet              relayer               0x0201
-          |                        |                     |
-          |-- signed reset ------->|                     |
-          |                        |-- resetWots ------->| verify with M0
-          |                        |                     |
-    generation 0     K0 --> K1 --> K2     M0             |
-    --------------------------------------|--------------+ reset
-    generation 1                          +--> new label, M1, K0'
-                                                               |
-                                                              K1'
+           address A, threshold 1             full-access keys
+                                            slot 1     slot 2
+                                              |          |
+    nonce 0   K0 opens A and adds owner B    K0 -> K1   B0 -> B1
+                                              |          |
+              Alice loses the K journal       X          |
+                                                         |
+    nonce 1   B1 calls rotateKey(1, C, proof) ------------+
+              C0 proves possession           C1         B2
+                                              |
+    nonce 2   C1 pays Bob                    C2         B2
 ```
 
-The recovery key signs a deterministic replacement. The signed message
-binds the chain, address, original key ID, generation and entire next
-opening. It is independent of the relayer and how many payments landed.
-Alice can reproduce that same reset without guessing the last used step.
+A remaining owner or group must meet the threshold without the lost key.
+A second owner of weight 1 at threshold 1 can also spend funds at any
+time. Keep its seed and journal separate. A session key cannot edit the
+account. With a single lost owner or a two-of-two policy, Alice cannot
+replace the key on her own.
 
-Wait for a successful finalized reset and read the account nonce before
-signing again. Old signatures can still land before the reset takes effect.
-Afterward, they cannot spend from the new generation. Earlier transfers
-stand. Alice keeps her address, key ID, permissions and remaining balance.
-She can start a new journal. Anyone with her seed can derive the replacement
-keys too, so keep it secret.
-
-An unused native wallet can also recover. Use generation zero. The manager
-checks the original opening against the unused address, installs slot 1
-with the replacement keys and sets the account nonce to 1. A reset cannot
-restore a revoked key.
+Alice waits for the rotation to finalize and checks the new key ID before
+using the new slot. The address, slot permissions and funds stay with the
+account. A rotation cannot undo a payment that already landed.
 
 ## Adding WOTS+C to an existing account
 
@@ -238,9 +233,8 @@ authorizes the edit and the incoming signer proves possession.
 ```
 
 `Wallet::proof` consumes step zero. After successful enrollment, the first
-payment uses step one. To recover, derive the registered wallet with the
-same address and index and reset the slot holding the credential. A revoked
-opening cannot be enrolled again for that account.
+payment uses step one. Revoking or rotating a key retires its opening
+permanently on that account.
 
 ## When two signers are required
 

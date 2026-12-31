@@ -629,7 +629,7 @@ fn verify_registered(
     Ok(KEY_BLOB_LOAD_GAS + kind.verify_gas())
 }
 
-/// The first transaction or reset installs only the keys committed by the address.
+/// The first transaction installs only the keys committed by the address.
 pub(super) fn activate(
     evm: &mut Evm<'_, CwEvmTypes>,
     caller: Address,

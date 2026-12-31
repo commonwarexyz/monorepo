@@ -66,7 +66,7 @@ pub enum TxAuthRole {
 pub struct TxAuthContext {
     /// Authorization role of the signing key(s).
     pub role: TxAuthRole,
-    /// Signing slot. Recovery and multisig transactions also report zero.
+    /// Signing slot. Ethereum, implicit and multisig transactions report zero.
     pub key_slot: u16,
     /// Whether the transaction was authorized strictly by post-quantum key(s).
     pub is_pq: bool,

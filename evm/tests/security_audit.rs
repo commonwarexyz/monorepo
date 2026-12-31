@@ -1966,20 +1966,22 @@ mod submission {
     }
 
     type Node = NodeHandle<deterministic::Context, Sequential>;
-    type Block = EvmBlock<ed25519::PublicKey, Whole>;
 
     async fn validator(
         context: &deterministic::Context,
         alloc: BTreeMap<Address, GenesisAccount>,
-    ) -> (App, Block, Databases, Node) {
+    ) -> (App, Digested<Block>, Databases, Node) {
         let built = proposer(context, alloc, DEFAULT_BLOCK_GAS_LIMIT).await;
         let mut app = built.application;
-        let genesis = app.genesis().await;
+        let genesis = Digested::compute(app.genesis().await, &Sequential).await;
         let db = Databases::init(context.child("db"), built.db_config, None).await;
         let node = Node::new(
             built.mempool,
             built.finalized_height,
-            StateReader::new(Arc::new(Mutex::new(Some(db.readers()))), genesis.eth_hash()),
+            StateReader::new(
+                Arc::new(Mutex::new(Some(db.readers()))),
+                genesis.inner().eth_hash(),
+            ),
         );
         (app, genesis, db, node)
     }
@@ -1989,11 +1991,11 @@ mod submission {
         app: &mut App,
         db: Databases,
         proposal: Proposed<App, deterministic::Context>,
-    ) -> (Databases, Block) {
+    ) -> (Databases, Digested<Block>) {
         let block = proposal.block;
         let captured = app
             .capture(
-                (context.child("capture"), block.context.clone()),
+                (context.child("capture"), block.inner().context.clone()),
                 &block,
                 &proposal.merkleized,
                 db.readers(),
@@ -2001,7 +2003,7 @@ mod submission {
             .await;
         let db = Box::pin(db.apply(proposal.merkleized)).await;
         app.finalized(
-            (context.child("applied"), block.context.clone()),
+            (context.child("applied"), block.inner().context.clone()),
             &block,
             captured,
             db.readers(),
@@ -2045,7 +2047,7 @@ mod submission {
                 Databases::new_batches(&db.readers()).await.unwrap(),
             )
             .await;
-            assert_eq!(proposal.block.transactions, [first.clone()]);
+            assert_eq!(proposal.block.inner().transactions, [first.clone()]);
             assert_eq!(node.finalized_height(), 0);
             assert_eq!(
                 relay.call(request(next.clone())).await.unwrap().status(),
@@ -2065,7 +2067,7 @@ mod submission {
                 Databases::fork_batches(&proposal.merkleized),
             )
             .await;
-            assert_eq!(child.block.transactions, [next.clone()]);
+            assert_eq!(child.block.inner().transactions, [next.clone()]);
             let sibling = build_next(
                 &context,
                 &app,
@@ -2073,14 +2075,17 @@ mod submission {
                 Databases::new_batches(&db.readers()).await.unwrap(),
             )
             .await;
-            assert_eq!(sibling.block.transactions, [first.clone(), next.clone()]);
+            assert_eq!(
+                sibling.block.inner().transactions,
+                [first.clone(), next.clone()]
+            );
 
             // A request inside apply waits for one coherent view. The child
             // remains forkable after its parent becomes the applied block.
             let block = proposal.block;
             let captured = app
                 .capture(
-                    (context.child("capture"), block.context.clone()),
+                    (context.child("capture"), block.inner().context.clone()),
                     &block,
                     &proposal.merkleized,
                     db.readers(),
@@ -2091,7 +2096,7 @@ mod submission {
             let db = Box::pin(db.apply(proposal.merkleized)).await;
             assert!(futures::poll!(&mut during).is_pending());
             app.finalized(
-                (context.child("applied"), block.context.clone()),
+                (context.child("applied"), block.inner().context.clone()),
                 &block,
                 captured,
                 db.readers(),
@@ -2117,7 +2122,7 @@ mod submission {
                 Databases::fork_batches(&child.merkleized),
             )
             .await;
-            assert_eq!(grandchild.block.transactions, [third]);
+            assert_eq!(grandchild.block.inner().transactions, [third]);
         });
     }
 
@@ -2210,7 +2215,7 @@ mod submission {
             let a = build_next(&context, &app, &genesis, Databases::new_batches(&db.readers()).await.unwrap()).await;
             node.submit_raw_tx(signed(1)).await.unwrap();
             let child = build_next(&context, &app, &a.block, Databases::fork_batches(&a.merkleized)).await;
-            assert_eq!(child.block.transactions, [signed(1)]);
+            assert_eq!(child.block.inner().transactions, [signed(1)]);
             assert_eq!(node.finalized_height(), 0);
 
             // A follower switches to the more recent round even though A is taller.
@@ -2219,12 +2224,12 @@ mod submission {
             remote.mempool.submit_raw_tx_with_db(transfer.clone(), &snapshot, 0).unwrap();
             let mut b = build_at_view(&context, &remote.application, &genesis,
                 Databases::new_batches(&db.readers()).await.unwrap(), View::new(3)).await;
-            assert_eq!(b.block.transactions, [transfer]);
+            assert_eq!(b.block.inner().transactions, [transfer]);
             b.merkleized = Box::pin(app.process(
-                (context.child("receive"), b.block.context.clone()),
+                (context.child("receive"), b.block.inner().context.clone()),
                 ancestry::from_iter([
-                    Digested::compute(b.block.clone(), &Sequential).await,
-                    Digested::compute(genesis, &Sequential).await,
+                    b.block.clone(),
+                    genesis,
                 ]),
                 Databases::new_batches(&db.readers()).await.unwrap(),
                 Finality::Candidate,
@@ -2237,7 +2242,7 @@ mod submission {
             let (db, b) = apply(&context, &mut app, db, b).await;
             unregistered(node.submit_raw_tx(signed(2)).await);
             let b2 = build_next(&context, &app, &b, Databases::new_batches(&db.readers()).await.unwrap()).await;
-            assert!(b2.block.transactions.is_empty());
+            assert!(b2.block.inner().transactions.is_empty());
             assert!(node.mempool().pending_tx(keccak256(signed(1))).is_some());
             let _ = apply(&context, &mut app, db, b2).await;
             assert_eq!(node.mempool().pool_status().0, 0);
@@ -2273,7 +2278,7 @@ mod submission {
                 Databases::new_batches(&db.readers()).await.unwrap(),
             )
             .await;
-            assert_eq!(next.block.transactions, raws);
+            assert_eq!(next.block.inner().transactions, raws);
             let _ = apply(&context, &mut app, db, next).await;
             assert_eq!(node.mempool().pool_status().0, 0);
         });
@@ -2316,24 +2321,38 @@ mod submission {
     }
 
     #[test]
-    fn a_confirmed_wots_reset_releases_reservations_with_a_pending_tip() {
+    fn a_confirmed_wots_session_rotation_releases_the_old_bid() {
         deterministic::Runner::default().start(|context| async move {
-            // Open the wallet and keep a copy of its applied state.
-            let wallet = Wallet::native(&Secret::new([75; 32]), DEFAULT_CHAIN_ID);
-            let (key, relayer) = secp_key(99);
+            // The owner manages slot 1. The session has its own nonce.
+            let (key, owner) = secp_key(99);
+            let wallet = |i| Wallet::registered(&Secret::new([75; 32]), DEFAULT_CHAIN_ID, owner, i);
+            let old_key = wallet(0);
+            let new_key = wallet(1);
             let mut alloc = BTreeMap::new();
-            fund(&mut alloc, wallet.address());
-            fund(&mut alloc, relayer);
+            fund(&mut alloc, owner);
             let (mut app, genesis, db, node) = validator(&context, alloc).await;
-            let first = native_payment(&wallet, RECEIVER, 0).encode_2718();
+            let add = IAccountManager::addFunctionCallKeyCall {
+                keyType: KeyType::WotsC as u8,
+                pubkey: old_key.public_key(),
+                target: RECEIVER,
+                selectors: vec![[1, 2, 3, 4].into()],
+                allowance: U256::from(RICH),
+                validAfter: U48::ZERO,
+                validUntil: U48::ZERO,
+                popSig: old_key
+                    .proof(TxAuthRole::FunctionCall, 0, |_| true)
+                    .unwrap(),
+            };
+            let first = eip1559(
+                &key,
+                0,
+                ACCOUNT_MANAGER_ADDRESS,
+                1_500_000,
+                add.abi_encode().into(),
+            );
             let mut snapshot =
                 PreloadedDb::from_genesis_alloc(app.genesis_alloc(), Default::default());
-            apply_checked(
-                &mut snapshot,
-                1,
-                &[(first.clone(), wallet.address())],
-                &[true],
-            );
+            apply_checked(&mut snapshot, 1, &[(first.clone(), owner)], &[true]);
             node.submit_raw_tx(first).await.unwrap();
             let opening = build_next(
                 &context,
@@ -2344,16 +2363,23 @@ mod submission {
             .await;
             let (db, block) = apply(&context, &mut app, db, opening).await;
 
-            // An outstanding payment can still arrive against the applied
-            // state while the network is building on an unconfirmed reset.
-            let reset = eip1559(
+            // Rotating the slot leaves both session transactions at nonce zero.
+            let rotate = IAccountManager::rotateKeyCall {
+                slot: 1,
+                newKeyType: KeyType::WotsC as u8,
+                newPubkey: new_key.public_key(),
+                popSig: new_key
+                    .proof(TxAuthRole::FunctionCall, 0, |_| true)
+                    .unwrap(),
+            };
+            let edit = eip1559(
                 &key,
-                0,
+                1,
                 ACCOUNT_MANAGER_ADDRESS,
-                700_000,
-                wallet.reset(1, 0).unwrap(),
+                1_500_000,
+                rotate.abi_encode().into(),
             );
-            node.submit_raw_tx(reset.clone()).await.unwrap();
+            node.submit_raw_tx(edit.clone()).await.unwrap();
             let parent = build_next(
                 &context,
                 &app,
@@ -2361,7 +2387,7 @@ mod submission {
                 Databases::new_batches(&db.readers()).await.unwrap(),
             )
             .await;
-            assert_eq!(parent.block.transactions, [reset]);
+            assert_eq!(parent.block.inner().transactions, [edit]);
             let child = build_next(
                 &context,
                 &app,
@@ -2369,35 +2395,40 @@ mod submission {
                 Databases::fork_batches(&parent.merkleized),
             )
             .await;
-            assert!(child.block.transactions.is_empty());
-            let old = native_payment(&wallet, RECEIVER, 1).encode_2718();
+            assert!(child.block.inner().transactions.is_empty());
+
+            // Admit a session call against the applied state while rotation is pending.
+            let payment = |key: &Wallet| {
+                let mut tx = TxAaNative {
+                    sender: owner,
+                    nonce_key: 1,
+                    value: U256::ZERO,
+                    data: Bytes::from_static(&[1, 2, 3, 4]),
+                    signers: vec![AaSignerWitness {
+                        key_slot: 1,
+                        signature: Bytes::new(),
+                    }],
+                    ..payment_call(RECEIVER)
+                };
+                tx.signers[0].signature = key.cosign(&tx, 1, |_| true).unwrap();
+                tx.encode_2718()
+            };
+            let old = payment(&old_key);
             let hash = node
                 .mempool()
                 .submit_raw_tx_with_db(old, &snapshot, 0)
                 .unwrap();
             assert!(node.mempool().pending_tx(hash).is_some());
 
-            // A speculative reset cannot displace the old payment.
-            let fresh = wallet
-                .payment(
-                    TxAaNative {
-                        nonce: 1,
-                        ..payment_call(RECEIVER)
-                    },
-                    1,
-                    1 << 32,
-                    |_| true,
-                )
-                .unwrap()
-                .encode_2718();
+            // A change on a speculative branch cannot retire an applied key.
+            let fresh = payment(&new_key);
             assert_eq!(
                 node.submit_raw_tx(fresh.clone()).await,
                 Err(MempoolError::ReplacementUnderpriced)
             );
             assert!(node.mempool().pending_tx(hash).is_some());
 
-            // A pending child must not keep the retired bid alive once the
-            // reset finalizes. The identical fresh bytes can use nonce one.
+            // After finalization the same signed bytes can use session nonce zero.
             let (_db, _) = apply(&context, &mut app, db, parent).await;
             assert_eq!(
                 node.submit_raw_tx(fresh.clone()).await,
@@ -2411,7 +2442,7 @@ mod submission {
                 Databases::fork_batches(&child.merkleized),
             )
             .await;
-            assert_eq!(next.block.transactions, [fresh]);
+            assert_eq!(next.block.inner().transactions, [fresh]);
         });
     }
 
@@ -2453,7 +2484,7 @@ mod submission {
                 Databases::new_batches(&db.readers()).await.unwrap(),
             )
             .await;
-            assert_eq!(child.block.transactions, [registered, ordinary]);
+            assert_eq!(child.block.inner().transactions, [registered, ordinary]);
         });
     }
 
@@ -2474,7 +2505,7 @@ mod submission {
             let verdict = |raw: &Bytes, sender| VerifiedByRelay {
                 hash: keccak256(raw),
                 sender,
-                genesis: genesis.eth_hash(),
+                genesis: genesis.inner().eth_hash(),
                 chain_id: DEFAULT_CHAIN_ID,
             };
 
@@ -2553,10 +2584,12 @@ mod submission {
                 Databases::new_batches(&db.readers()).await.unwrap(),
             )
             .await;
-            assert_eq!(proposed.block.transactions, [good]);
+            assert_eq!(proposed.block.inner().transactions, [good]);
             assert_eq!(
-                proposed.block.header.transactions_root,
-                commonware_evm_rules::compute_transactions_root(&proposed.block.transactions)
+                proposed.block.inner().header.transactions_root,
+                commonware_evm_rules::compute_transactions_root(
+                    &proposed.block.inner().transactions
+                )
             );
             let (_db, _) = apply(&context, &mut app, db, proposed).await;
             assert_eq!(node.mempool().pool_status().0, 0);
@@ -2579,7 +2612,7 @@ mod submission {
                     hash: keccak256(&tx),
                     sender: owner,
                     chain_id: DEFAULT_CHAIN_ID,
-                    genesis: genesis.eth_hash(),
+                    genesis: genesis.inner().eth_hash(),
                 };
                 (tx, verdict)
             };
@@ -2593,7 +2626,7 @@ mod submission {
                 Databases::new_batches(&db.readers()).await.unwrap(),
             )
             .await;
-            assert_eq!(proposed.block.transactions, [spent.clone()]);
+            assert_eq!(proposed.block.inner().transactions, [spent.clone()]);
             let (_db, _) = apply(&context, &mut app, db, proposed).await;
 
             // One verdict is stale. The successor now names the live spending key.
@@ -3159,10 +3192,12 @@ async fn proposer(
     .unwrap()
 }
 
+type Block = EvmBlock<ed25519::PublicKey, Whole>;
+
 async fn build_next(
     context: &deterministic::Context,
     app: &App,
-    parent: &EvmBlock<ed25519::PublicKey, Whole>,
+    parent: &Digested<Block>,
     batches: EvmUnmerkleized<deterministic::Context, Sequential>,
 ) -> Proposed<App, deterministic::Context> {
     build_at_view(
@@ -3170,7 +3205,7 @@ async fn build_next(
         app,
         parent,
         batches,
-        parent.context.round.view().next(),
+        parent.inner().context.round.view().next(),
     )
     .await
 }
@@ -3178,18 +3213,18 @@ async fn build_next(
 async fn build_at_view(
     context: &deterministic::Context,
     app: &App,
-    parent: &EvmBlock<ed25519::PublicKey, Whole>,
+    parent: &Digested<Block>,
     batches: EvmUnmerkleized<deterministic::Context, Sequential>,
     view: View,
 ) -> Proposed<App, deterministic::Context> {
     let round = Context {
         round: Round::new(Epoch::zero(), view),
-        leader: parent.context.leader.clone(),
-        parent: (parent.context.round.view(), parent.digest()),
+        leader: parent.inner().context.leader.clone(),
+        parent: (parent.inner().context.round.view(), parent.digest()),
     };
     Box::pin(app.clone().propose(
         (context.child("build"), round),
-        ancestry::from_iter([Digested::compute(parent.clone(), &Sequential).await]),
+        ancestry::from_iter([parent.clone()]),
         batches,
         Input {
             upstream: (),
@@ -3217,7 +3252,7 @@ fn child_execution_uses_the_named_parent_even_after_a_replacement() {
         let built = proposer(&context, alloc, gas).await;
         let db = Databases::init(context.child("db"), built.db_config, None).await;
         let mut app = built.application;
-        let genesis = app.genesis().await;
+        let genesis = Digested::compute(app.genesis().await, &Sequential).await;
         let base = PreloadedDb::from_genesis_alloc(app.genesis_alloc(), Default::default());
         let submit = |raw| built.mempool.submit_raw_tx_with_db(raw, &base, 0).unwrap();
         let fee = u128::from(DEFAULT_BASE_FEE);
@@ -3235,7 +3270,7 @@ fn child_execution_uses_the_named_parent_even_after_a_replacement() {
             Databases::new_batches(&db.readers()).await.unwrap(),
         )
         .await;
-        assert_eq!(left.block.transactions, [a]);
+        assert_eq!(left.block.inner().transactions, [a]);
         let warm = build_next(
             &context,
             &app,
@@ -3243,7 +3278,7 @@ fn child_execution_uses_the_named_parent_even_after_a_replacement() {
             Databases::fork_batches(&left.merkleized),
         )
         .await;
-        assert_eq!(warm.block.transactions, [payment.clone()]);
+        assert_eq!(warm.block.inner().transactions, [payment.clone()]);
         submit(b.clone());
         let right = build_at_view(
             &context,
@@ -3253,7 +3288,7 @@ fn child_execution_uses_the_named_parent_even_after_a_replacement() {
             View::new(3),
         )
         .await;
-        assert_eq!(right.block.transactions, [b]);
+        assert_eq!(right.block.inner().transactions, [b]);
 
         // The last cached parent is B. Build on A first with identical
         // signed bytes and compare the result to the warm execution.
@@ -3266,16 +3301,22 @@ fn child_execution_uses_the_named_parent_even_after_a_replacement() {
                 View::new(4),
             )
             .await;
-            assert_eq!(child.block.transactions, [payment.clone()]);
+            assert_eq!(child.block.inner().transactions, [payment.clone()]);
             let (accounts, _, _) = Databases::fork_batches(&child.merkleized);
             let account = accounts.get(&account_key(RECEIVER)).await.unwrap().unwrap();
             assert_eq!(account.balance, U256::from(RICH) + U256::from(credit));
             if credit == 17 {
-                assert_eq!(child.block.accounts_root, warm.block.accounts_root);
-                assert_eq!(child.block.storage_root, warm.block.storage_root);
                 assert_eq!(
-                    child.block.header.receipts_root,
-                    warm.block.header.receipts_root
+                    child.block.inner().accounts_root,
+                    warm.block.inner().accounts_root
+                );
+                assert_eq!(
+                    child.block.inner().storage_root,
+                    warm.block.inner().storage_root
+                );
+                assert_eq!(
+                    child.block.inner().header.receipts_root,
+                    warm.block.inner().header.receipts_root
                 );
             }
         }
@@ -3306,7 +3347,7 @@ fn a_late_bid_waits_for_the_next_selection() {
         let built = proposer(&context, alloc, payment_call(RECEIVER).gas_limit).await;
         let db = Databases::init(context.child("db"), built.db_config, None).await;
         let mut app = built.application;
-        let mut parent = app.genesis().await;
+        let mut parent = Digested::compute(app.genesis().await, &Sequential).await;
         let mut batches = Databases::new_batches(&db.readers()).await.unwrap();
         let snapshot = PreloadedDb::from_genesis_alloc(app.genesis_alloc(), Default::default());
         let submit = |raw| {
@@ -3326,10 +3367,10 @@ fn a_late_bid_waits_for_the_next_selection() {
             }
             let proposed = build_next(&context, &app, &parent, batches).await;
             parent = proposed.block;
-            assert_eq!(parent.transactions, [expected]);
+            assert_eq!(parent.inner().transactions, [expected]);
             assert_eq!(
-                parent.header.transactions_root,
-                commonware_evm_rules::compute_transactions_root(&parent.transactions)
+                parent.inner().header.transactions_root,
+                commonware_evm_rules::compute_transactions_root(&parent.inner().transactions)
             );
             batches = Databases::fork_batches(&proposed.merkleized);
         }
@@ -3357,7 +3398,7 @@ fn dynamic_reads_resume_without_restarting_or_deferring_calls() {
         let built = proposer(&context, alloc, 5_000_000).await;
         let db = Databases::init(context.child("db"), built.db_config, None).await;
         let mut app = built.application;
-        let genesis = app.genesis().await;
+        let genesis = Digested::compute(app.genesis().await, &Sequential).await;
         let parent = build_next(
             &context,
             &app,
@@ -3379,7 +3420,7 @@ fn dynamic_reads_resume_without_restarting_or_deferring_calls() {
             &app,
             &parent.block,
             Databases::fork_batches(&parent.merkleized),
-        ).await.block;
+        ).await.block.inner().clone();
         assert_eq!(block.transactions.len(), txs.len());
         assert!(block.header.gas_used > 3 * 200 * 2_100);
 
@@ -3395,7 +3436,7 @@ fn dynamic_reads_resume_without_restarting_or_deferring_calls() {
                 (context.child("replay"), candidate.context.clone()),
                 ancestry::from_iter([
                     Digested::compute(candidate, &Sequential).await,
-                    Digested::compute(parent.block.clone(), &Sequential).await,
+                    parent.block.clone(),
                 ]),
                 Databases::fork_batches(&parent.merkleized),
                 Finality::Candidate,
@@ -3461,7 +3502,7 @@ fn mempool_payment_that_lost_its_funding_cannot_block_other_wallets() {
         }
 
         // The expensive replacement must actually spend enough to strand nonce one.
-        let genesis = app.genesis().await;
+        let genesis = Digested::compute(app.genesis().await, &Sequential).await;
         let mut parent = build_next(
             &context,
             &remote.application,
@@ -3469,13 +3510,13 @@ fn mempool_payment_that_lost_its_funding_cannot_block_other_wallets() {
             Databases::new_batches(&db.readers()).await.unwrap(),
         )
         .await;
-        assert_eq!(parent.block.transactions, [first]);
+        assert_eq!(parent.block.inner().transactions, [first]);
         parent.merkleized = Box::pin(app.process(
-            (context.child("receive"), parent.block.context.clone()),
-            ancestry::from_iter([
-                Digested::compute(parent.block.clone(), &Sequential).await,
-                Digested::compute(genesis, &Sequential).await,
-            ]),
+            (
+                context.child("receive"),
+                parent.block.inner().context.clone(),
+            ),
+            ancestry::from_iter([parent.block.clone(), genesis]),
             Databases::new_batches(&db.readers()).await.unwrap(),
             Finality::Candidate,
         ))
@@ -3489,9 +3530,9 @@ fn mempool_payment_that_lost_its_funding_cannot_block_other_wallets() {
             Databases::fork_batches(&parent.merkleized),
         )
         .await;
-        assert!(child.block.transactions.is_empty());
+        assert!(child.block.inner().transactions.is_empty());
         assert_eq!(
-            child.block.header.transactions_root,
+            child.block.inner().header.transactions_root,
             commonware_evm_rules::compute_transactions_root::<Bytes>(&[])
         );
         let next = build_next(
@@ -3501,7 +3542,7 @@ fn mempool_payment_that_lost_its_funding_cannot_block_other_wallets() {
             Databases::fork_batches(&child.merkleized),
         )
         .await;
-        assert_eq!(next.block.transactions, [ready.clone()]);
+        assert_eq!(next.block.inner().transactions, [ready.clone()]);
         assert_eq!(pool.pool_status().0, 3);
 
         // A speculative rejection must leave the candidate available on sibling branches.
@@ -3511,7 +3552,7 @@ fn mempool_payment_that_lost_its_funding_cannot_block_other_wallets() {
             let block = proposal.block;
             let captured = app
                 .capture(
-                    (context.child("capture"), block.context.clone()),
+                    (context.child("capture"), block.inner().context.clone()),
                     &block,
                     &proposal.merkleized,
                     db.readers(),
@@ -3519,7 +3560,7 @@ fn mempool_payment_that_lost_its_funding_cannot_block_other_wallets() {
                 .await;
             db = Box::pin(db.apply(proposal.merkleized)).await;
             app.finalized(
-                (context.child("applied"), block.context.clone()),
+                (context.child("applied"), block.inner().context.clone()),
                 &block,
                 captured,
                 db.readers(),
@@ -3581,7 +3622,7 @@ fn wots_pending_prefix_opens_once_and_survives_a_revert() {
             tx.encode_2718()
         })
         .collect::<Vec<_>>();
-    assert_eq!(wallet.public_key().len(), 48);
+    assert_eq!(wallet.public_key().len(), 32);
     assert_eq!(wots::WITNESS_LEN, 264);
     assert!(
         pool.submit_raw_tx_with_db(payments[1].clone(), &db, 0)
@@ -3854,126 +3895,66 @@ fn wots_batch_checks_each_successive_head_even_when_the_call_reverts() {
 }
 
 #[test]
-fn wots_maintenance_retires_missing_payments_before_and_after_activation() {
-    for active in [false, true] {
-        let seed = Secret::new([if active { 81 } else { 82 }; 32]);
-        let wallet = Wallet::native(&seed, DEFAULT_CHAIN_ID);
-        let owner = wallet.address();
-        let (relay_key, relay) = secp_key(53);
-        let mut alloc = base_alloc();
-        fund(&mut alloc, owner);
-        fund(&mut alloc, relay);
-        if !active {
-            let payment = payment_call(RECEIVER);
-            alloc.get_mut(&owner).unwrap().balance =
-                U256::from(payment.gas_limit) * U256::from(payment.max_fee_per_gas) + payment.value;
-        }
-        let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+fn wots_second_owner_can_replace_a_lost_spending_key() {
+    let first = Wallet::native(&Secret::new([31; 32]), DEFAULT_CHAIN_ID);
+    let owner = first.address();
+    let backup = Wallet::registered(&Secret::new([32; 32]), DEFAULT_CHAIN_ID, owner, 0);
+    let fresh = Wallet::registered(&Secret::new([33; 32]), DEFAULT_CHAIN_ID, owner, 0);
+    let mut alloc = base_alloc();
+    fund(&mut alloc, owner);
+    let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    let manage = |nonce, data| TxAaNative {
+        nonce,
+        value: U256::ZERO,
+        gas_limit: 2_000_000,
+        data,
+        ..payment_call(ACCOUNT_MANAGER_ADDRESS)
+    };
 
-        // An unconfirmed signature may have left the device before recovery.
-        let raw = |nonce| native_payment(&wallet, RECEIVER, nonce).encode_2718();
-        let nonce = if active {
-            apply_checked(
-                &mut db,
-                1,
-                &[(raw(0), owner), (raw(1), owner)],
-                &[true, true],
-            );
-            2
-        } else {
-            0
-        };
-        let original_balance = db.accounts[&owner].as_ref().unwrap().balance;
-        let pool = Mempool::new(MempoolConfig {
-            max_txs_per_sender: if active { 2 } else { 1 },
-            ..MempoolConfig::default()
+    // The first transaction opens slot 1 and adds an independent owner in slot 2.
+    let (_, add) =
+        add_full_access_key_calldata(owner, KeyType::WotsC, &backup.public_key(), 0, |_| {
+            backup.proof(TxAuthRole::FullAccess, 1, |_| true).unwrap()
         });
-        let pending = raw(nonce);
-        let old = pool.submit_raw_tx_with_db(pending.clone(), &db, 0).unwrap();
-        if active {
-            pool.submit_raw_tx_with_db(raw(nonce + 1), &db, 0).unwrap();
-        }
+    let opening = first.payment(manage(0, add), 1, 0, |_| true).unwrap();
+    apply_checked(&mut db, 1, &[(opening.encode_2718(), owner)], &[true]);
+    assert_eq!(wots_cursor(&db, &first), 1);
+    assert_eq!(wots_cursor(&db, &backup), 1);
 
-        // A restore signs exactly the same replacement regardless of which payments landed.
-        let restored = Wallet::native(&seed, DEFAULT_CHAIN_ID);
-        let reset = restored.reset(1, 0).unwrap();
-        assert_eq!(reset, wallet.reset(1, 0).unwrap());
-        let relay_call = |nonce, data| {
-            (
-                eip1559(&relay_key, nonce, ACCOUNT_MANAGER_ADDRESS, 700_000, data),
-                relay,
-            )
-        };
-        let mut altered = IAccountManager::resetWotsCall::abi_decode(&reset).unwrap();
-        let mut next = altered.nextKeys.to_vec();
-        next[47] ^= 1;
-        altered.nextKeys = next.into();
-        apply_checked(
-            &mut db,
-            2,
-            &[
-                relay_call(0, altered.abi_encode().into()),
-                relay_call(1, reset.clone()),
-                relay_call(2, reset),
-            ],
-            &[false, true, false],
-        );
-        assert_eq!(
-            db.accounts[&owner].as_ref().unwrap().balance,
-            original_balance
-        );
-        let resumed_nonce = nonce.max(1);
-        assert_eq!(db.accounts[&owner].as_ref().unwrap().nonce, resumed_nonce);
-        assert_eq!(wots_cursor(&db, &wallet), 1 << 32);
-        assert!(propose(&db, 3, &[(pending, owner)], false).is_err());
+    // A previously signed call names the nonce immediately after the edit.
+    let pay = || TxAaNative {
+        nonce: 2,
+        ..payment_call(RECEIVER)
+    };
+    let old = first.payment(pay(), 1, 1, |_| true).unwrap().encode_2718();
+    drop(first);
 
-        // A reset keeps the active account nonce. The fresh key starts at step zero.
-        let resumed = restored
-            .payment(
-                TxAaNative {
-                    nonce: resumed_nonce,
-                    ..payment_call(RECEIVER)
-                },
-                1,
-                1 << 32,
-                |_| true,
-            )
-            .unwrap();
-        let mut forged = resumed.clone();
-        let mut bytes = forged.signers[0].signature.to_vec();
-        bytes[9] ^= 1;
-        forged.signers[0].signature = bytes.into();
-        assert!(
-            pool.submit_raw_tx_with_db(forged.encode_2718(), &db, 0)
-                .is_err()
-        );
-        assert!(pool.get_tx(old).is_some());
+    // Only slot 2 authorizes the edit. The incoming key proves possession.
+    let rotate = IAccountManager::rotateKeyCall {
+        slot: 1,
+        newKeyType: KeyType::WotsC as u8,
+        newPubkey: fresh.public_key(),
+        popSig: fresh.proof(TxAuthRole::FullAccess, 1, |_| true).unwrap(),
+    };
+    let edit = backup
+        .payment(manage(1, rotate.abi_encode().into()), 2, 1, |_| true)
+        .unwrap();
+    let pool = Mempool::new(MempoolConfig::default());
+    pool.submit_raw_tx_with_db(edit.encode_2718(), &db, 0)
+        .unwrap();
+    apply_checked(&mut db, 2, &[(edit.encode_2718(), owner)], &[true]);
+    assert_eq!(wots_cursor(&db, &backup), 2);
+    assert_eq!(wots_cursor(&db, &fresh), 1);
 
-        // Only a validated successor can release the retired reservation.
-        let hash = pool
-            .submit_raw_tx_with_db(resumed.encode_2718(), &db, 0)
-            .unwrap();
-        assert!(pool.get_tx(old).is_none());
-        let selected = pool.select_for_block(BlockLimits::default(), DEFAULT_BASE_FEE);
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].hash, hash);
-        assert_eq!(pool.status().0, 1);
-        apply_checked(&mut db, 3, &[(resumed.encode_2718(), owner)], &[true]);
-        assert_eq!(
-            db.accounts[&owner].as_ref().unwrap().nonce,
-            resumed_nonce + 1
-        );
-        assert_eq!(wots_cursor(&db, &restored), (1 << 32) + 1);
-
-        // A further maintenance reset remains available after the resumed payment lands.
-        apply_checked(
-            &mut db,
-            4,
-            &[relay_call(3, restored.reset(1, 1).unwrap())],
-            &[true],
-        );
-        assert_eq!(wots_cursor(&db, &restored), 2 << 32);
-    }
+    // Both messages use slot 1, nonce 2 and signing position 1. Only the new key works.
+    assert!(pool.submit_raw_tx_with_db(old.clone(), &db, 0).is_err());
+    assert!(follow(&db, 3, &[(old, owner)]).is_err());
+    let tx = fresh.payment(pay(), 1, 1, |_| true).unwrap().encode_2718();
+    pool.submit_raw_tx_with_db(tx.clone(), &db, 0).unwrap();
+    apply_checked(&mut db, 3, &[(tx, owner)], &[true]);
+    assert_eq!(db.accounts[&owner].as_ref().unwrap().nonce, 3);
+    assert_eq!(wots_cursor(&db, &fresh), 2);
+    assert_eq!(wots_cursor(&db, &backup), 2);
 }
 
 #[test]
@@ -4140,12 +4121,7 @@ fn direct_rotation_to_wots_can_restore_the_ethereum_signer() {
     let revoke = IAccountManager::revokeKeyCall { slot: 0 }
         .abi_encode()
         .into();
-    apply_checked(
-        &mut db,
-        4,
-        &[edit(4, revoke), edit(5, wallet.reset(0, 0).unwrap())],
-        &[true, false],
-    );
+    apply_checked(&mut db, 4, &[edit(4, revoke)], &[true]);
 }
 
 #[test]
@@ -4202,12 +4178,19 @@ fn wots_enrollment_consumes_a_position_and_cannot_be_replayed() {
         &[true, true, false],
     );
     assert!(propose(&db, 3, &[(pending.encode_2718(), owner)], false).is_err());
-    apply_checked(
-        &mut db,
-        3,
-        &[call(4, wallet.reset(1, 0).unwrap())],
-        &[false],
-    );
+}
+
+#[test]
+fn wots_witness_advances_the_full_position_without_wrapping() {
+    let mut bytes = [0; wots::WITNESS_LEN];
+    for position in [u64::from(u32::MAX), u64::MAX - 1] {
+        bytes[..8].copy_from_slice(&position.to_be_bytes());
+        let witness = wots::Witness::parse(&bytes).unwrap();
+        assert_eq!(witness.cursor(), position);
+        assert_eq!(wots::cursor(witness.successor()), Some(position + 1));
+    }
+    bytes[..8].copy_from_slice(&u64::MAX.to_be_bytes());
+    assert!(wots::Witness::parse(&bytes).is_err());
 }
 
 #[test]
@@ -4242,12 +4225,11 @@ fn wots_reservations_bind_the_message_and_retries_reproduce_the_bytes() {
                     ..payment_call(RECEIVER)
                 },
                 1,
-                u64::from(u32::MAX),
+                u64::MAX,
                 |_| unreachable!()
             )
             .is_err()
     );
-    assert!(wallet.reset(1, u32::MAX).is_none());
     let signature = &first.signers[0].signature;
     assert_eq!(signature.len(), wots::WITNESS_LEN);
     assert!(wots::Witness::parse(&signature[..signature.len() - 1]).is_err());

@@ -1179,7 +1179,7 @@ impl Application<deterministic::Context> for GatedMultiApp {
             range_b: non_empty_range!(bounds_b.inactivity_floor, bounds_b.tip.size),
         };
         Ok(Some(Proposed {
-            block,
+            block: digested(block),
             merkleized: (merkleized_a, merkleized_b),
         }))
     }
@@ -1216,7 +1216,7 @@ impl Application<deterministic::Context> for GatedMultiApp {
     async fn capture(
         &mut self,
         context: (deterministic::Context, Self::Context),
-        block: &Self::Block,
+        block: &Digested<Self::Block>,
         batches: &<Self::Databases as DatabaseSet<deterministic::Context>>::Merkleized,
         readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
     ) -> Self::Captured {
@@ -1233,7 +1233,7 @@ impl Application<deterministic::Context> for GatedMultiApp {
     async fn finalized(
         &mut self,
         context: (deterministic::Context, Self::Context),
-        block: &Self::Block,
+        block: &Digested<Self::Block>,
         captured: Self::Captured,
         readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
     ) {
@@ -1471,7 +1471,6 @@ fn out_of_order_certifications_complete_on_qmdb() {
                 },
                 prune_config: None,
                 snapshot_publisher,
-                strategy: Sequential,
             },
         );
         let stateful_actor = stateful.start();
@@ -1598,7 +1597,6 @@ fn finalizations_and_certifications_complete_during_proposal_parent_lookup_on_qm
                 },
                 snapshot_publisher,
                 prune_config: None,
-                strategy: Sequential,
             },
         );
         let stateful_actor = stateful.start();
@@ -1804,7 +1802,6 @@ fn stable_leader_finalizations_outpace_slow_qmdb_sync() {
                 },
                 prune_config: None,
                 snapshot_publisher,
-                strategy: Sequential,
             },
         );
         let stateful_actor = stateful.start();
@@ -1978,7 +1975,6 @@ fn overlapping_finalizations_complete_on_multi_qmdb() {
                 },
                 prune_config: None,
                 snapshot_publisher,
-                strategy: Sequential,
             },
         );
         let stateful_actor = stateful.start();
@@ -2266,7 +2262,10 @@ impl Application<deterministic::Context> for GatedSingleApp {
             state_root: merkleized.root(),
             range: merkleized.target().range,
         };
-        Ok(Some(Proposed { block, merkleized }))
+        Ok(Some(Proposed {
+            block: digested(block),
+            merkleized,
+        }))
     }
 
     async fn process(
@@ -2295,7 +2294,7 @@ impl Application<deterministic::Context> for GatedSingleApp {
     async fn capture(
         &mut self,
         context: (deterministic::Context, Self::Context),
-        block: &Self::Block,
+        block: &Digested<Self::Block>,
         batches: &<Self::Databases as DatabaseSet<deterministic::Context>>::Merkleized,
         readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
     ) -> Self::Captured {
@@ -2312,7 +2311,7 @@ impl Application<deterministic::Context> for GatedSingleApp {
     async fn finalized(
         &mut self,
         context: (deterministic::Context, Self::Context),
-        block: &Self::Block,
+        block: &Digested<Self::Block>,
         captured: Self::Captured,
         readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
     ) {
@@ -2460,7 +2459,6 @@ macro_rules! start_qmdb_node {
                 },
                 prune_config: $prune_config,
                 snapshot_publisher,
-                strategy: Sequential,
             },
         );
         let marshal_actor = marshal_actor.start_unbuffered(
@@ -3318,7 +3316,6 @@ fn pruning_waits_for_held_reader_on_real_qmdbs() {
                     retained_qmdb_blocks: 0,
                 }),
                 snapshot_publisher,
-                strategy: Sequential,
             },
         );
         let stateful_actor = stateful.start();

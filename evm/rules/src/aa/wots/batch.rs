@@ -15,6 +15,7 @@ use commonware_cryptography_wots_c::{BatchItem, verify_batch};
 use commonware_parallel::Strategy;
 use commonware_utils::sync::Mutex;
 use evm2::{Evm, evm::TxResultWithState, registry::HandlerResult};
+use std::pin::Pin;
 
 /// All inputs to a single payment verification, captured from one execution.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -91,15 +92,15 @@ impl Payment {
     }
 }
 
-/// A block-local executor borrowed from [`verify_while`].
+/// One execution worker's batch, borrowed from [`Verification::collect`].
 pub struct Batch<'a> {
-    enqueue: &'a (dyn Fn(Vec<Payment>) + Sync),
+    enqueue: &'a mut dyn FnMut(Vec<Payment>),
 }
 
 impl Batch<'_> {
-    /// Detaches speculative effects. Keep them private until [`verify_while`] succeeds.
+    /// Detaches speculative effects. Keep them private until [`Verification::finish`] succeeds.
     pub fn transact(
-        &self,
+        &mut self,
         evm: &mut Evm<'_, CwEvmTypes>,
         tx: &Recovered<CwTxEnvelope>,
         verified: &[Verified],
@@ -117,42 +118,78 @@ impl Batch<'_> {
     }
 }
 
-/// Runs block execution and checks its live WOTS+C witnesses on the same worker pool.
-/// A failed signature discards the entire result, including any successful EVM calls.
-pub fn verify_while<T>(
-    strategy: &impl Strategy,
-    execute: impl FnOnce(&Batch<'_>) -> T,
-) -> Result<T, CryptoError> {
-    const WIDTH: usize = 128;
+type Worker = Pin<Box<dyn Future<Output = Result<(), CryptoError>> + Send>>;
 
-    // Release the queue before dispatch. The strategy may run a job inline.
-    let pending = Mutex::new(Vec::with_capacity(WIDTH));
-    let jobs = Mutex::new(Vec::new());
-    let enqueue = |payments: Vec<Payment>| {
-        let group = {
-            let mut pending = pending.lock();
-            pending.extend(payments);
-            if pending.len() < WIDTH {
-                return;
-            }
-            std::mem::replace(&mut *pending, Vec::with_capacity(WIDTH))
-        };
-        let job = strategy.spawn(group.len(), move |_| {
-            Payment::verify_batch(&group).into_iter().all(|ok| ok)
-        });
-        jobs.lock().push(job);
-    };
-    let result = execute(&Batch { enqueue: &enqueue });
+/// Signature jobs submitted by one speculative block execution.
+///
+/// ```text
+/// EVM       collect A --- collect B --- finish --> stage writes --+
+///               |             |                                   |
+/// signatures    +--> check A  +--> check B ------> finish --------+--> check roots
+/// ```
+#[derive(Default)]
+#[must_use = "a speculative block requires successful verification"]
+pub struct Verification {
+    workers: Mutex<Vec<Worker>>,
+}
 
-    // The last partial group can run locally while workers finish their batches.
-    let tail = pending.into_inner();
-    let mut valid = tail.is_empty() || Payment::verify_batch(&tail).into_iter().all(|ok| ok);
-    for job in jobs.into_inner() {
-        valid &= strategy.block_on(job);
+fn check(payments: &[Payment]) -> Result<(), CryptoError> {
+    if payments.is_empty() {
+        return Ok(());
     }
-    valid
-        .then_some(result)
+    Payment::verify_batch(payments)
+        .into_iter()
+        .all(|ok| ok)
+        .then_some(())
         .ok_or(CryptoError::VerificationFailed)
+}
+
+impl Verification {
+    /// Start checking live witnesses while the EVM runs. Keep all effects
+    /// private until [`Self::finish`] succeeds.
+    pub fn collect<T>(
+        &self,
+        strategy: &impl Strategy,
+        execute: impl FnOnce(&mut Batch<'_>) -> T,
+    ) -> T {
+        const WIDTH: usize = 128;
+
+        // Each worker owns its queue. Only completed groups leave the worker.
+        let mut pending = Vec::with_capacity(WIDTH);
+        let mut jobs = Vec::new();
+        let mut enqueue = |payments: Vec<Payment>| {
+            pending.extend(payments);
+            if pending.len() >= WIDTH {
+                let group = std::mem::replace(&mut pending, Vec::with_capacity(WIDTH));
+                jobs.push(strategy.try_spawn(group.len(), move |_| check(&group)));
+            }
+        };
+        let result = execute(&mut Batch {
+            enqueue: &mut enqueue,
+        });
+
+        // The tail can still run locally. Keep one future per worker for
+        // the groups that were handed to the verification pool.
+        if !pending.is_empty() || !jobs.is_empty() {
+            let tail = check(&pending);
+            self.workers.lock().push(Box::pin(async move {
+                tail?;
+                for job in jobs {
+                    job.await?;
+                }
+                Ok(())
+            }));
+        }
+        result
+    }
+
+    /// Reject the entire execution if any witness failed.
+    pub async fn finish(self) -> Result<(), CryptoError> {
+        for worker in self.workers.into_inner() {
+            worker.await?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

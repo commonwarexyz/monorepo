@@ -164,6 +164,7 @@ pub struct Offer {
 pub struct Window {
     source: VecDeque<(Address, Bytes)>,
     active: HashMap<Address, Sender>,
+    ready: Vec<Address>,
     openings: usize,
     outstanding: usize,
     capacity: usize,
@@ -174,6 +175,7 @@ impl Window {
         Self {
             source,
             active: HashMap::new(),
+            ready: Vec::new(),
             openings,
             outstanding: 0,
             capacity,
@@ -184,12 +186,9 @@ impl Window {
         self.source.is_empty() && self.active.is_empty()
     }
 
-    pub fn release<'a>(
-        &mut self,
-        applied: impl Iterator<Item = (&'a Address, &'a Bytes)>,
-    ) -> Vec<Offer> {
-        // Compare exact signed bytes, including the one-time signature.
-        let mut ready = Vec::new();
+    /// Retire a block's exact signed bytes. A later refill can use all
+    /// receipts that arrived while the last offers were being checked.
+    pub fn acknowledge<'a>(&mut self, applied: impl Iterator<Item = (&'a Address, &'a Bytes)>) {
         for (sender, raw) in applied {
             let lane = self.active.get_mut(sender).expect("submitted wallet");
             assert_eq!(lane.queued.pop_front().as_ref(), Some(raw));
@@ -199,9 +198,17 @@ impl Window {
             if lane.queued.is_empty() {
                 self.active.remove(sender);
             } else {
-                ready.push(*sender);
+                self.ready.push(*sender);
             }
         }
+    }
+
+    pub fn release<'a>(
+        &mut self,
+        applied: impl Iterator<Item = (&'a Address, &'a Bytes)>,
+    ) -> Vec<Offer> {
+        self.acknowledge(applied);
+        let mut ready = std::mem::take(&mut self.ready);
 
         // Fill from the original sequence, keeping the two phases separate.
         let remaining = if self.openings > 0 {
@@ -420,6 +427,46 @@ mod tests {
             [fresh(vec![raw(5)])]
         );
         assert!(window.release([(&a, &raw(5))].into_iter()).is_empty());
+        assert!(window.drained());
+    }
+
+    #[test]
+    fn queued_receipts_release_one_extension_against_the_latest_prefix() {
+        let a = Address::repeat_byte(1);
+        let b = Address::repeat_byte(2);
+        let raw = |i| Bytes::from(vec![i]);
+        let source = VecDeque::from([
+            (a, raw(0)),
+            (a, raw(1)),
+            (b, raw(2)),
+            (a, raw(3)),
+            (b, raw(4)),
+        ]);
+        let mut window = Window::new(source, 0, 3);
+        let opened = window.release(std::iter::empty());
+        assert_eq!(opened[0].raws, [raw(0), raw(1)]);
+        assert_eq!(opened[1].raws, [raw(2)]);
+
+        // A still has a pending payment. B has none after the next block.
+        window.acknowledge([(&a, &raw(0))].into_iter());
+        let next = window.release([(&b, &raw(2))].into_iter());
+        assert_eq!(
+            next,
+            [
+                Offer {
+                    prior: Some((a, raw(1))),
+                    raws: vec![raw(3)]
+                },
+                Offer {
+                    prior: None,
+                    raws: vec![raw(4)]
+                },
+            ]
+        );
+
+        // Receipt processing is independent of the number of refills.
+        window.acknowledge([(&a, &raw(1)), (&b, &raw(4))].into_iter());
+        assert!(window.release([(&a, &raw(3))].into_iter()).is_empty());
         assert!(window.drained());
     }
 

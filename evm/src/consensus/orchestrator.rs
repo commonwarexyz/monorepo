@@ -237,6 +237,10 @@ impl Default for OrchestratorConfig {
 
 pub(super) const PENDING_ACKS: usize = 4;
 
+// At 2 MiB per block a full block archive section holds 1 GiB.
+// Use the same span for proofs and votes to limit file churn.
+const ITEMS_PER_SECTION: NonZeroU64 = NZU64!(512);
+
 type CodedVariant<P> = Coding<EvmBlock<P, Coded>, ReedSolomon<Blake3>, Blake3, P>;
 type WholeVariant<P> = Standard<EvmBlock<P, Whole>>;
 
@@ -588,7 +592,7 @@ where
             value_partition: format!("{prefix}-finalizations-value"),
             compression: None,
             codec_config: SB::Scheme::certificate_codec_config_unbounded(),
-            items_per_section: NZU64!(64),
+            items_per_section: ITEMS_PER_SECTION,
             key_write_buffer: io_buf,
             value_write_buffer: io_buf,
             replay_buffer: io_buf,
@@ -607,7 +611,7 @@ where
             value_partition: format!("{prefix}-blocks-value"),
             compression: None,
             codec_config: limits,
-            items_per_section: NZU64!(64),
+            items_per_section: ITEMS_PER_SECTION,
             key_write_buffer: io_buf,
             value_write_buffer: io_buf,
             replay_buffer: io_buf,
@@ -675,7 +679,7 @@ where
         partition_prefix: format!("{prefix}-marshal"),
         mailbox_size,
         view_retention: ViewDelta::new(orchestrator.view_retention),
-        prunable_items_per_section: NZU64!(64),
+        prunable_items_per_section: ITEMS_PER_SECTION,
         page_cache: page_cache.clone(),
         replay_buffer: io_buf,
         key_write_buffer: io_buf,
@@ -772,7 +776,6 @@ where
                 max_outstanding_requests: NZUsize!(8),
             },
             prune_config: orchestrator.prune_config,
-            strategy: strategy.clone(),
         },
     );
 
@@ -1002,7 +1005,7 @@ where
                     mailbox_size,
                     epoch: current_epoch,
                     floor: current_floor,
-                    views_per_section: NZU64!(64),
+                    views_per_section: ITEMS_PER_SECTION,
                     replay_buffer: io_buf,
                     write_buffer: io_buf,
                     page_cache: page_cache.clone(),

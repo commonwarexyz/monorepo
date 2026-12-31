@@ -153,7 +153,10 @@ use commonware_consensus::{
     CertifiableBlock, Epochable, Handoff, Viewable, simplex::marshal::ancestry::Ancestry,
     types::Epoch,
 };
-use commonware_cryptography::certificate::{ScopeCfg, Verifier};
+use commonware_cryptography::{
+    Digested,
+    certificate::{ScopeCfg, Verifier},
+};
 use commonware_storage::{Error as _, merkle::Family, qmdb};
 use commonware_utils::BoxedError;
 use db::DatabaseSet;
@@ -236,8 +239,8 @@ impl<F: Family> From<qmdb::Error<F>> for ExecutionError {
 
 /// The output of a successful [`Application::prepare`] or [`Application::propose`] call.
 pub struct Proposed<A: Application<E>, E> {
-    /// The block built by the application.
-    pub block: A::Block,
+    /// The exact block and digest shared by the builder, consensus and finalization.
+    pub block: Digested<A::Block>,
 
     /// The merkleized database batches produced during execution.
     pub merkleized: <A::Databases as DatabaseSet<E>>::Merkleized,
@@ -349,6 +352,9 @@ pub trait Application<E>: Clone + Send + 'static {
     /// [`ExecutionError::Stale`] or [`ExecutionError::Invalid`] also declines (see
     /// [`ExecutionError`] for the other errors).
     ///
+    /// Compute the digest from the finished block with [`Digested::compute`]. If the
+    /// application already computed it, pair that same block with its local digest.
+    ///
     /// The returned block must name the first block of `ancestry` as its parent and carry the
     /// round of `context`, and the merkleized state must match
     /// [`sync_targets`](Self::sync_targets) for the block. Applications using [`qmdb::current`]
@@ -458,7 +464,7 @@ pub trait Application<E>: Clone + Send + 'static {
     fn capture(
         &mut self,
         context: (E, Self::Context),
-        block: &Self::Block,
+        block: &Digested<Self::Block>,
         batches: &<Self::Databases as DatabaseSet<E>>::Merkleized,
         readers: <Self::Databases as DatabaseSet<E>>::Readers,
     ) -> impl Future<Output = Self::Captured> + Send;
@@ -485,7 +491,7 @@ pub trait Application<E>: Clone + Send + 'static {
     fn finalized(
         &mut self,
         context: (E, Self::Context),
-        block: &Self::Block,
+        block: &Digested<Self::Block>,
         captured: Self::Captured,
         readers: <Self::Databases as DatabaseSet<E>>::Readers,
     ) -> impl Future<Output = ()> + Send;

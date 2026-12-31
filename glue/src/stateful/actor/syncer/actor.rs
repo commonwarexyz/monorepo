@@ -212,10 +212,9 @@ mod tests {
         types::{Epoch, Height, Round, View},
     };
     use commonware_cryptography::{
-        Digest, Digestible as _, ed25519,
+        Digest, Digested, Digestible as _, ed25519,
         sha256::{Digest as Sha256Digest, Sha256},
     };
-    use commonware_parallel::Sequential;
     use commonware_runtime::{
         Clock as _, Handle, Metrics as _, Runner as _, Spawner as _, Supervisor as _,
         deterministic,
@@ -372,7 +371,7 @@ mod tests {
         async fn capture(
             &mut self,
             _context: (deterministic::Context, Self::Context),
-            _block: &Self::Block,
+            _block: &Digested<Self::Block>,
             _batches: &TestMerkleized,
             _readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
         ) {
@@ -382,7 +381,7 @@ mod tests {
         async fn finalized(
             &mut self,
             _context: (deterministic::Context, Self::Context),
-            _block: &Self::Block,
+            _block: &Digested<Self::Block>,
             _captured: Self::Captured,
             _readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
         ) {
@@ -925,7 +924,6 @@ mod tests {
                     max_outstanding_requests: NZUsize!(1),
                 },
                 prune_config: None,
-                strategy: Sequential,
             },
         );
         (stateful.start(), mailbox, snapshot_subscriber)

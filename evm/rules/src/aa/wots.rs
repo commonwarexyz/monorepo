@@ -1,23 +1,20 @@
-//! A WOTS+C credential has one spending key and one recovery key.
-//! Each payment signs the next spending key. A reset replaces both
-//! keys without depending on how many payments landed.
+//! A WOTS+C spending key signs the transaction and its successor.
+//! Each registered credential advances independently.
 //!
 //! ```text
-//!   (owner, original key ID)
+//!   (owner, opening ID)
 //!         |
-//!         +-- header  [ label (16 B) | recovery public key (16 B) ]
-//!         +-- head    [ version | reserved | generation | step | spending key ]
-//!                         1 B       7 B         4 B        4 B      16 B
+//!         +-- label   [            reserved | label ]
+//!         +-- head    [ version | reserved | position | spending key ]
+//!                         1 B       7 B        8 B          16 B
 //!
-//!   generation 0    K0 --> K1 --> K2 --> ...
-//!                   M0 -----------------------+ reset
-//!   generation 1                              K0' --> K1' --> ...
-//!                                             M1
+//!   account nonce    7          8          9          10
+//!   signer           slot 1     slot 2     slot 1
+//!   slot 1           K3 ------> K4 ------> K4 ------> K5
 //! ```
 //!
-//! The account nonce orders transactions. The signing step counts uses
-//! of this credential, including its proof of possession. A relayer pays
-//! for recovery, which cannot move funds.
+//! An enrollment proof uses position zero. A separate full-access
+//! quorum can rotate this slot through the account manager.
 
 mod batch;
 pub mod wallet;
@@ -30,23 +27,21 @@ use super::{
 };
 use crate::{ACCOUNT_MANAGER_ADDRESS, CwEvmTypes};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
-pub use batch::{Batch, Payment, Verified, verify_while};
+pub use batch::{Batch, Payment, Verification, Verified};
 use commonware_codec::{Copying, DecodeExt as _, FixedSize};
 use commonware_cryptography_wots_c::{PublicKey, Signature, WotsCBlake3W512};
 use evm2::{Evm, evm::DbResult};
 
-const MAINTENANCE: u64 = u64::MAX;
 const PAYMENT_NS: &[u8] = b"_COMMONWARE_EVM_WOTS_C_PAYMENT_V2";
-const RESET_NS: &[u8] = b"_COMMONWARE_EVM_WOTS_C_RESET_V2";
 type Profile = WotsCBlake3W512;
 type Key = PublicKey<Profile>;
 type Sig = Signature<Profile>;
 type Head = [u8; Key::SIZE];
-const OPENING_LEN: usize = 3 * Key::SIZE;
+const OPENING_LEN: usize = 2 * Key::SIZE;
 const PREFIX: usize = 8 + Key::SIZE;
-/// Generation, step, successor key and a salted W512 signature.
+/// Position, successor key and a salted W512 signature.
 pub const WITNESS_LEN: usize = PREFIX + Sig::SIZE;
-/// One word for the header and one for the spending key and cursor.
+/// One word for the label and one for the spending key and cursor.
 pub(crate) const INSTALL_GAS: u64 = 2 * 20_000;
 pub(crate) const ADVANCE_GAS: u64 = 2 * 2_100 + 5_000;
 
@@ -54,11 +49,10 @@ const fn invalid(reason: &'static str) -> CryptoError {
     CryptoError::InvalidSignature(reason)
 }
 
-/// Public material for one generation.
+/// The fixed label and initial public key identify one spending chain.
 #[derive(Clone, Copy)]
 pub(crate) struct Opening {
     label: Head,
-    maintenance: Head,
     spending: Head,
 }
 
@@ -70,15 +64,13 @@ impl Opening {
         let (words, _) = raw.as_chunks::<16>();
         Ok(Self {
             label: words[0],
-            maintenance: words[1],
-            spending: words[2],
+            spending: words[1],
         })
     }
 
     fn bytes(self) -> Bytes {
         let mut out = Vec::with_capacity(OPENING_LEN);
         out.extend_from_slice(&self.label);
-        out.extend_from_slice(&self.maintenance);
         out.extend_from_slice(&self.spending);
         out.into()
     }
@@ -95,33 +87,14 @@ impl Opening {
         }
     }
 
-    fn header(self) -> U256 {
-        let mut bytes = [0; 32];
-        bytes[..16].copy_from_slice(&self.label);
-        bytes[16..].copy_from_slice(&self.maintenance);
-        U256::from_be_bytes(bytes)
-    }
-
-    fn install(
-        self,
-        evm: &mut Evm<'_, CwEvmTypes>,
-        owner: Address,
-        id: B256,
-        generation: u32,
-        first: Option<Advance>,
-    ) -> DbResult<()> {
-        put(evm, slot_header(owner, id), self.header())?;
-        let word = first.map_or_else(
-            || head_word(u64::from(generation) << 32, self.spending),
-            |advance| advance.word,
-        );
-        put(evm, slot_head(owner, id), word)
+    fn label_word(self) -> U256 {
+        U256::from(u128::from_be_bytes(self.label))
     }
 }
 
-/// Slot containing the current label and maintenance public key.
-pub fn slot_header(owner: Address, id: B256) -> U256 {
-    storage_key(owner, id, u8::MAX)
+/// Slot containing the immutable label of a spending chain.
+pub fn slot_label(owner: Address, id: B256) -> U256 {
+    storage_key(owner, id, 1)
 }
 
 /// Slot containing the current signing cursor and spending public key.
@@ -154,18 +127,16 @@ fn head_word(cursor: u64, key: Head) -> U256 {
     U256::from_be_bytes(out)
 }
 
-/// Reads the generation and signing step packed into a spending key word.
+/// Reads the signing position from an installed spending key.
 pub fn cursor(word: U256) -> Option<u64> {
     let data = word.to_be_bytes::<32>();
     (data[0] == 1).then(|| u64::from_be_bytes(data[8..16].try_into().expect("cursor width")))
 }
 
-fn position(cursor: u64) -> Result<u64, CryptoError> {
-    let step = cursor as u32;
-    if step == u32::MAX {
-        return Err(invalid("exhausted WOTS+C spending key"));
-    }
-    Ok(u64::from(step))
+fn next_position(position: u64) -> Result<u64, CryptoError> {
+    position
+        .checked_add(1)
+        .ok_or_else(|| invalid("exhausted WOTS+C spending key"))
 }
 
 fn payment_message(digest: B256, prefix: &[u8]) -> [u8; 32 + PREFIX] {
@@ -192,8 +163,8 @@ impl Advance {
 pub struct SigningState {
     /// Stable ID of the original opening.
     pub id: B256,
-    /// Label and maintenance key of the current generation.
-    pub header: U256,
+    /// Immutable label of this spending chain.
+    pub label: U256,
     /// The position and public key that authorize the next payment.
     pub word: U256,
 }
@@ -205,7 +176,7 @@ impl SigningState {
         let opening = Opening::parse(public)?;
         Ok(Self {
             id: key_blob_id(&encode_key_blob(KeyType::WotsC, public)?),
-            header: opening.header(),
+            label: opening.label_word(),
             word: head_word(0, opening.spending),
         })
     }
@@ -221,7 +192,7 @@ impl SigningState {
     ) -> DbResult<()> {
         if opens_account {
             super::tx::activate(evm, owner, 1, 1, &[(KeyType::WotsC, self.id, 1)])?;
-            put(evm, slot_header(owner, self.id), self.header)?;
+            put(evm, slot_label(owner, self.id), self.label)?;
         }
         put(evm, slot_head(owner, self.id), self.word)
     }
@@ -240,11 +211,11 @@ impl<'a> Witness<'a> {
             .try_into()
             .map_err(|_| invalid("invalid WOTS+C witness length"))?;
         let cursor = u64::from_be_bytes(raw[..8].try_into().expect("cursor width"));
-        position(cursor)?;
+        next_position(cursor)?;
         Ok(Self { cursor, raw })
     }
 
-    /// Generation in the high 32 bits and step in the low 32 bits.
+    /// Position of the one-time key that signed this witness.
     pub const fn cursor(&self) -> u64 {
         self.cursor
     }
@@ -259,7 +230,7 @@ impl<'a> Witness<'a> {
     pub fn payment(
         &self,
         digest: B256,
-        header: U256,
+        label: U256,
         current: U256,
     ) -> Result<Payment, CryptoError> {
         if cursor(current) != Some(self.cursor) {
@@ -268,10 +239,10 @@ impl<'a> Witness<'a> {
         Ok(Payment {
             key: Key::decode(Copying(&current.to_be_bytes::<32>()[16..]))
                 .map_err(|_| CryptoError::InvalidPublicKey("invalid WOTS+C key"))?,
-            label: header.to_be_bytes::<32>()[..16]
+            label: label.to_be_bytes::<32>()[16..]
                 .try_into()
                 .expect("label width"),
-            counter: position(self.cursor)?,
+            counter: self.cursor,
             message: payment_message(digest, &self.raw[..PREFIX]),
             signature: Sig::decode(Copying(&self.raw[PREFIX..]))
                 .map_err(|_| invalid("invalid WOTS+C signature"))?,
@@ -286,13 +257,8 @@ impl<'a> Witness<'a> {
     }
 
     /// Checks the signed successor against the current signing state.
-    pub fn verify(
-        &self,
-        digest: B256,
-        header: U256,
-        current: U256,
-    ) -> Result<Advance, CryptoError> {
-        self.payment(digest, header, current)?.verify()?;
+    pub fn verify(&self, digest: B256, label: U256, current: U256) -> Result<Advance, CryptoError> {
+        self.payment(digest, label, current)?.verify()?;
         Ok(self.advance())
     }
 }
@@ -310,43 +276,27 @@ pub(super) fn verify_live(
         Ok(proof) => proof,
         Err(error) => return Ok(Err(error)),
     };
-    let header = get(evm, slot_header(owner, id))?;
+    let label = get(evm, slot_label(owner, id))?;
     let slot = slot_head(owner, id);
     let current = get(evm, slot)?;
 
     // A relayer can attest to the signature. The validator still checks the cursor.
     if source == WitnessSource::Relayer {
         return Ok(proof
-            .payment(digest, header, current)
+            .payment(digest, label, current)
             .map(|_| (slot, proof.advance())));
     }
 
     // The batch owns its verdicts until the complete group has been checked.
     if let Some(checks) = evm.ext_mut().payments.as_mut() {
-        return Ok(proof.payment(digest, header, current).map(|check| {
+        return Ok(proof.payment(digest, label, current).map(|check| {
             checks.push(check);
             (slot, proof.advance())
         }));
     }
     Ok(proof
-        .verify(digest, header, current)
+        .verify(digest, label, current)
         .map(|advance| (slot, advance)))
-}
-
-fn verify(
-    pk: &[u8],
-    label: Head,
-    pos: u64,
-    ns: &[u8],
-    msg: &[u8],
-    raw: &[u8],
-) -> Result<(), CryptoError> {
-    let key = Key::decode(Copying(pk))
-        .map_err(|_| CryptoError::InvalidPublicKey("invalid WOTS+C key"))?;
-    let signature = Sig::decode(Copying(raw)).map_err(|_| invalid("invalid WOTS+C signature"))?;
-    key.verify(label, pos, ns, msg, &signature)
-        .then_some(())
-        .ok_or(CryptoError::VerificationFailed)
 }
 
 #[cfg(test)]
@@ -368,7 +318,7 @@ pub(super) fn verify_initial(
     }
     let keys = Opening::parse(public)?;
     let w = Witness::parse(signature)?;
-    let payment = w.payment(digest, keys.header(), head_word(0, keys.spending))?;
+    let payment = w.payment(digest, keys.label_word(), head_word(0, keys.spending))?;
     if source == WitnessSource::Local {
         #[cfg(test)]
         OPENING_CHECKS.set(OPENING_CHECKS.get() + 1);
@@ -388,47 +338,8 @@ pub(super) fn enroll(
     if !get(evm, slot_head(owner, id))?.is_zero() {
         return Ok(false);
     }
-    keys.install(evm, owner, id, 0, first)?;
-    Ok(true)
-}
-
-fn reset_message(chain: u64, owner: Address, id: B256, generation: u32, next: Opening) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(64 + OPENING_LEN);
-    msg.extend_from_slice(&chain.to_be_bytes());
-    msg.extend_from_slice(owner.as_slice());
-    msg.extend_from_slice(id.as_slice());
-    msg.extend_from_slice(&generation.to_be_bytes());
-    msg.extend_from_slice(&next.bytes());
-    msg
-}
-
-pub(super) fn reset(
-    evm: &mut Evm<'_, CwEvmTypes>,
-    owner: Address,
-    id: B256,
-    initial: Option<Opening>,
-    next: Opening,
-    signature: &[u8],
-) -> DbResult<bool> {
-    let (generation, header) = if let Some(opening) = initial {
-        (0, opening.header())
-    } else {
-        let Some(cursor) = cursor(get(evm, slot_head(owner, id))?) else {
-            return Ok(false);
-        };
-        ((cursor >> 32) as u32, get(evm, slot_header(owner, id))?)
-    };
-    let Some(successor) = generation.checked_add(1) else {
-        return Ok(false);
-    };
-    let header = header.to_be_bytes::<32>();
-    let label = header[..16].try_into().expect("label width");
-    let msg = reset_message(evm.version().chain_id, owner, id, generation, next);
-    if next.label == label
-        || verify(&header[16..], label, MAINTENANCE, RESET_NS, &msg, signature).is_err()
-    {
-        return Ok(false);
-    }
-    next.install(evm, owner, id, successor, None)?;
+    let word = first.map_or_else(|| head_word(0, keys.spending), |advance| advance.word);
+    put(evm, slot_label(owner, id), keys.label_word())?;
+    put(evm, slot_head(owner, id), word)?;
     Ok(true)
 }

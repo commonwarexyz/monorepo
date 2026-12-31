@@ -85,6 +85,7 @@ impl Load {
         pool: &MempoolHandle,
         strategy: &impl Strategy,
         block: &FinalizedBlock,
+        refill: bool,
     ) {
         // Publish only after both the queue and the applied view advance.
         assert_eq!(block.senders.len(), block.transactions.len());
@@ -93,6 +94,9 @@ impl Load {
         let time = block.header.timestamp;
         let update = || state.apply_diff_with_strategy(&block.diff, strategy);
         match &mut self.traffic {
+            Traffic::Recorded(window) if !refill => {
+                strategy.join(update, || window.acknowledge(applied));
+            }
             Traffic::Uniform(queues) => {
                 let ((), next) = strategy.join(update, || {
                     let mut next = Vec::with_capacity(block.transactions.len());
@@ -144,7 +148,6 @@ pub(super) fn sign(wallet: &Wallet, call: Call, nonce: u64, tip: u128) -> Bytes 
     };
     wallet
         .payment(tx, 1, nonce, |r| {
-            assert_eq!(r.generation, 0);
             assert_eq!(r.position, nonce);
             true
         })

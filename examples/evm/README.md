@@ -136,6 +136,10 @@ cache hits include reads served from the in-memory tail. The separate
 decoded parent. It defaults to 256 MiB. Zero disables this cache. Its
 budget excludes allocation overhead and concurrent execution snapshots.
 
+The fleet binary uses mailloc. Once it has used 16 GiB, it keeps that
+much memory available for reuse. The process can grow beyond this
+threshold. Applications embedding the EVM choose their own allocator.
+
 ### Uniform traffic
 
 The default workload uses 100,000 wallets. Each transfers 1 gwei

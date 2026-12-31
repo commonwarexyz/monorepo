@@ -13,7 +13,7 @@
 
 use super::{InputTx, ParallelTxOutcome, execute_detached, wots};
 use crate::{
-    state::PreloadedDb,
+    state::{PreloadedDb, preload::Preload},
     types::{AccountDiff, AccountRecord, StateDiff, StorageDiff},
 };
 use ahash::{AHashMap, RandomState};
@@ -206,6 +206,12 @@ impl<K: Copy + Eq + Hash, V: Copy> Table<K, V> {
         system
     }
 
+    fn keys(self) -> impl Iterator<Item = K> {
+        self.shards
+            .into_iter()
+            .flat_map(|shard| shard.into_inner().into_keys())
+    }
+
     fn writes(self) -> impl Iterator<Item = (K, V)> {
         self.shards.into_iter().flat_map(|shard| {
             shard
@@ -373,8 +379,9 @@ impl Changes {
     }
 }
 
-/// A speculative result is private until every signature and access passes.
+/// The access checks finish here. Signature work can outlive the EVM workers.
 pub(super) struct Execution {
+    checks: wots::Verification,
     changes: Changes,
     ordered: Vec<Option<ParallelTxOutcome>>,
 }
@@ -382,6 +389,7 @@ pub(super) struct Execution {
 impl Execution {
     pub(super) fn new(len: usize) -> Self {
         Self {
+            checks: wots::Verification::default(),
             changes: Changes {
                 accounts: Table::new(len),
                 storage: Table::new(len),
@@ -404,7 +412,7 @@ impl Execution {
     ) -> Option<Self> {
         let schedule = Mutex::new(Schedule::new(&txs[range.clone()]));
         let changes = &self.changes;
-        let execute = |batch: &wots::Batch<'_>| {
+        let execute = |batch: &mut wots::Batch<'_>| {
             let invalid = Cell::new(false);
             let mut evm = build_evm(
                 chain_id,
@@ -475,7 +483,7 @@ impl Execution {
         let runs = strategy.run_batches(range.len(), NonZeroUsize::MIN, 1, |batches| {
             batches.map_collect_vec(
                 |ranges| ranges,
-                |_| wots::verify_while(signatures, execute).ok().flatten(),
+                |_| self.checks.collect(signatures, execute),
             )
         });
         for run in runs {
@@ -486,19 +494,22 @@ impl Execution {
         Some(self)
     }
 
-    pub(super) fn outcomes(&self) -> impl Iterator<Item = &ParallelTxOutcome> {
-        self.ordered
-            .iter()
-            .map(|out| out.as_ref().expect("complete execution"))
+    // A miss invalidates every result. Keep only the key set, including
+    // undeclared reads that succeeded in the decoded parent.
+    pub(super) fn into_reads(self) -> Preload {
+        let mut keys = Preload::default();
+        keys.accounts.extend(self.changes.accounts.keys());
+        keys.storage.extend(self.changes.storage.keys());
+        keys
     }
 
-    pub(super) fn finish(self) -> (Vec<ParallelTxOutcome>, Changes) {
+    pub(super) fn finish(self) -> (Vec<ParallelTxOutcome>, Changes, wots::Verification) {
         let outcomes = self
             .ordered
             .into_iter()
             .map(|out| out.expect("every transaction has an execution result"))
             .collect();
-        (outcomes, self.changes)
+        (outcomes, self.changes, self.checks)
     }
 }
 
@@ -507,7 +518,7 @@ mod tests {
     use super::*;
     use crate::{
         GenesisAccount,
-        parallel::{block::execute_groups, execute_sequential},
+        parallel::{Prepared, block::execute_groups, execute_sequential},
     };
     use alloy_consensus::{TxEip1559, transaction::Recovered};
     use alloy_eips::eip2930::{AccessList, AccessListItem};
@@ -586,7 +597,8 @@ mod tests {
 
     #[test]
     fn independent_calls_match_ordered_execution_and_conflicts_retry() {
-        // Nonempty calldata stores one. Empty calldata succeeds only when slot zero is unset.
+        // Nonempty calldata stores one. Empty calldata reads slots one and
+        // zero, then succeeds only when slot zero is unset.
         let a = Address::repeat_byte(10);
         let b = Address::repeat_byte(11);
         let contract = Address::repeat_byte(12);
@@ -605,8 +617,8 @@ mod tests {
             (
                 contract,
                 Bytes::from_static(&[
-                    0x36, 0x15, 0x60, 0x0a, 0x57, 0x60, 0x01, 0x5f, 0x55, 0x00, 0x5b, 0x5f, 0x54,
-                    0x15, 0x60, 0x14, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00,
+                    0x36, 0x15, 0x60, 0x0a, 0x57, 0x60, 0x01, 0x5f, 0x55, 0x00, 0x5b, 0x60, 0x01,
+                    0x54, 0x50, 0x5f, 0x54, 0x15, 0x60, 0x18, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00,
                 ]),
             ),
         ] {
@@ -689,18 +701,41 @@ mod tests {
                 DEFAULT_BASE_FEE,
                 Address::ZERO,
                 Default::default(),
-                &inputs(txs),
+                inputs(txs),
             )
         };
         let proposal = |txs: &[(Bytes, Address)]| parallel(&db, txs);
 
-        // The contract reads slot zero without an access list. The proposer
-        // needs the discovered slot when it expands the staged batch.
+        // The contract hits slot one and misses slot zero. Staging
+        // starts with a fresh snapshot and needs both keys.
+        let env = BlockEnv::<CwEvmTypes> {
+            number: U256::ONE,
+            timestamp: U256::ONE,
+            gas_limit: U256::from(DEFAULT_BLOCK_GAS_LIMIT),
+            basefee: U256::from(DEFAULT_BASE_FEE),
+            ..Default::default()
+        };
         let mut cold = db.clone_isolated();
         cold.complete = false;
-        cold.storage.swap_remove(&(contract, U256::ZERO));
+        cold.insert_storage(contract, U256::ONE, U256::ZERO);
         let mut cold = Arc::new(cold);
         let read = [(Bytes::from_static(&[0, 12]), a)];
+        let Err(keys) = Prepared::run(
+            DEFAULT_CHAIN_ID,
+            &staking,
+            &Sequential,
+            &Sequential,
+            &cold,
+            env,
+            &inputs(&read),
+        ) else {
+            panic!("missing storage accepted as zero");
+        };
+        assert!(keys.storage.contains(&(contract, U256::ZERO)));
+        assert!(keys.storage.contains(&(contract, U256::ONE)));
+        assert!(keys.accounts.contains(&contract));
+
+        // Missing reads remain distinct from a contract revert.
         assert!(parallel(&cold, &read).is_err());
         let misses = cold.take_misses();
         assert!(misses.storage.contains(&(contract, U256::ZERO)));
@@ -736,13 +771,6 @@ mod tests {
         let across_batches = |txs: &[(Bytes, Address)], first_a: bool| {
             let inputs = inputs(txs);
             let batches = if first_a { [0, 1, 2] } else { [1, 0, 2] };
-            let env = BlockEnv::<CwEvmTypes> {
-                number: U256::ONE,
-                timestamp: U256::ONE,
-                gas_limit: U256::from(DEFAULT_BLOCK_GAS_LIMIT),
-                basefee: U256::from(DEFAULT_BASE_FEE),
-                ..Default::default()
-            };
             batches
                 .into_iter()
                 .try_fold(Execution::new(txs.len()), |partial, i| {
@@ -759,7 +787,8 @@ mod tests {
                 })
         };
         for first_a in [true, false] {
-            let (results, _) = across_batches(&txs, first_a).unwrap().finish();
+            let (results, _, checks) = across_batches(&txs, first_a).unwrap().finish();
+            futures::executor::block_on(checks.finish()).unwrap();
             assert_eq!(
                 results.iter().map(|out| out.status).collect::<Vec<_>>(),
                 [true, true, false]
@@ -776,7 +805,8 @@ mod tests {
             txs[1].0 = raw;
             let serial = ordered(&txs);
             assert_eq!(serial.receipts[1].status, writes);
-            let (outcomes, _) = across_batches(&txs, true).unwrap().finish();
+            let (outcomes, _, checks) = across_batches(&txs, true).unwrap().finish();
+            futures::executor::block_on(checks.finish()).unwrap();
             assert_eq!(outcomes[1].status, writes);
             assert!(across_batches(&txs, false).is_none());
             let concurrent = proposal(&txs).unwrap();
