@@ -225,8 +225,8 @@ fn parse(log: &[u8]) -> (Vec<Freed>, Vec<&[u8]>) {
 ///     3       later                      |x----|          born after the holder was freed
 /// ```
 ///
-/// A block holds its end too. If one live block ends where another one starts, the address is the
-/// start of the second.
+/// A block holds its end too, but a live block that holds the address before its end comes first.
+/// So where one live block ends and another one starts, the address is the start of the second.
 ///
 /// If no such block was live, the word outlived its target, or the run does not free the target. An
 /// address at which any block starts then has distance zero, because such a word mostly points to
@@ -237,10 +237,8 @@ fn distance(blocks: &[Freed], holder: usize, address: usize) -> Option<usize> {
     let holds = |block: &&Freed| (block.start..=block.start + block.size).contains(&address);
     let (before, after) = blocks.split_at(holder);
     let live = || after.iter().filter(|block| block.born <= holder);
-    if live().any(|block| block.start == address) {
-        return Some(0);
-    }
-    if let Some(live) = live().find(holds) {
+    let inside = |block: &&Freed| (block.start..block.start + block.size).contains(&address);
+    if let Some(live) = live().find(inside).or_else(|| live().find(holds)) {
         return Some(address - live.start);
     }
     if blocks.iter().any(|block| block.start == address) {
@@ -460,6 +458,16 @@ fn distance_where_two_live_blocks_touch() {
     assert_eq!(distance(&blocks, 0, 1127), Some(127));
     assert_eq!(distance(&blocks, 0, 1128), Some(0));
     assert_eq!(distance(&blocks, 0, 1256), Some(128));
+}
+
+/// A block without a birth starts inside the target, in memory that it got after the target was
+/// freed. The word still points into the target, which is freed first.
+#[test]
+fn distance_into_a_target_whose_memory_another_thread_uses_later() {
+    let blocks = blocks([(2000, 8, 0), (1000, 512, 0), (1128, 64, 0)]);
+    assert_eq!(distance(&blocks, 0, 1000), Some(0));
+    assert_eq!(distance(&blocks, 0, 1128), Some(128));
+    assert_eq!(distance(&blocks, 0, 1512), Some(512));
 }
 
 /// The memory of the first block is used again before the second one is freed, and after it.

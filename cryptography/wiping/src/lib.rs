@@ -43,11 +43,11 @@
 //!   a pointer into the one that was live when the word was freed. A block that another thread
 //!   allocated, or that is older than the run, counts as live from the start of the run. Where one
 //!   live block ends and another starts, the address counts as the start. If no block was live, the
-//!   word outlived its target or the run does not free it. An address at which any block of the run starts then
-//!   counts as the start of a block, and any other one as a pointer into the last block freed
-//!   before the word that holds it, or else into the first freed after it. That can be a block that
-//!   had the memory at another time, so two such words with different distances can compare as
-//!   equal, and one that points inside a block can change with the state of the heap.
+//!   word outlived its target or the run does not free it. An address at which any block of the
+//!   run starts then counts as the start of a block, and any other one as a pointer into the last
+//!   block freed before the word that holds it, or else into the first freed after it. That can be
+//!   a block that had the memory at another time, so two such words with different distances can
+//!   compare as equal, and one that points inside a block can change with the state of the heap.
 //! - A word of data with the value of such an address is treated as one. A word of data can also
 //!   equal what an address is compared as, which is the fill bytes combined with its distance.
 //! - Any other address counts as data. If it changes between runs, the case is inconclusive.
