@@ -141,10 +141,10 @@ impl<K> Poly<K> {
     where
         K: Space<R>,
     {
-        // Contains 1, r, r^2, ...
-        let weights = powers(R::one(), r)
-            .take(self.len_usize())
-            .collect::<Vec<_>>();
+        // Contains 1, r, r^2, ... `collect` does not know the length of the powers, and would free
+        // smaller blocks that hold them.
+        let mut weights = Vec::with_capacity(self.len_usize());
+        weights.extend(powers(R::one(), r).take(self.len_usize()));
         K::msm(&self.coeffs, &weights, strategy)
     }
 

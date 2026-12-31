@@ -194,6 +194,12 @@ fn polynomials() {
         black_box(poly.eval(&Scalar::from(7)));
         black_box(poly.eval_msm(&Scalar::from(7), &Sequential));
     });
+    clean("eval at a secret point", |mut seed| {
+        let poly = poly(&mut seed);
+        let at = Scalar::random(&mut seed);
+        black_box(poly.eval(&at));
+        black_box(poly.eval_msm(&at, &Sequential));
+    });
     clean("lin_comb_eval", |mut seed| {
         let poly = poly(&mut seed);
         let terms = [7, 9].map(|at| (Scalar::random(&mut seed), Cow::Owned(Scalar::from(at))));

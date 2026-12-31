@@ -14,9 +14,7 @@
 //! at its own boundary.
 
 use super::variant::Variant;
-use crate::Secret;
-#[cfg(any(test, feature = "arbitrary"))]
-use crate::secret::WipeOnDrop;
+use crate::{Secret, secret::WipeOnDrop};
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
 use blst::{
@@ -646,7 +644,15 @@ impl Scalar {
     ///
     /// The limbs represent an integer `l[0] + l[1]*2^64 + l[2]*2^128 + l[3]*2^192`, which is then
     /// converted into [`blst_fr`]'s internal Montgomery form.
-    pub fn from_limbs(limbs: [u64; 4]) -> Self {
+    ///
+    /// The limbs can be secret, so this wipes its copy of them.
+    pub fn from_limbs(mut limbs: [u64; 4]) -> Self {
+        let limbs = WipeOnDrop::new(&mut limbs);
+        Self::from_borrowed_limbs(&limbs)
+    }
+
+    /// Creates a new scalar from limbs that the caller keeps.
+    fn from_borrowed_limbs(limbs: &[u64; 4]) -> Self {
         let mut ret = Self::zero();
 
         // SAFETY: blst_fr_from_uint64 reads exactly 4 u64 values from the buffer.
@@ -658,7 +664,7 @@ impl Scalar {
 
     /// Creates a new scalar from the provided integer.
     pub fn from_u64(i: u64) -> Self {
-        Self::from_limbs([i, 0, 0, 0])
+        Self::from_borrowed_limbs(&[i, 0, 0, 0])
     }
 
     /// Encodes the scalar into a byte array.
