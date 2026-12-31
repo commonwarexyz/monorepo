@@ -38,10 +38,13 @@
 //! - An aligned word that points into a block that the same run frees, or into its stack, is
 //!   compared as its distance from the start of that block or from the low end of the stack. Which
 //!   block a word points to is not compared, so a secret that only decides this goes unseen.
-//! - Freed memory is used again. A word counts as a pointer into the block that was live when the
-//!   word was freed. A word that outlived its target counts as a pointer into the last block that
-//!   was freed in that memory, which need not be its target. An address at which any block of the
-//!   run starts counts as the start of a block.
+//! - Freed memory is used again, and the recorder does not know when a block was allocated. A word
+//!   counts as a pointer into the first block that holds its address and is freed with the word or
+//!   after it, or else into the last one freed before. This is its target if the target was live
+//!   when the word was freed. For a word that outlived its target, or whose target the run does not
+//!   free, it can be a block that had that memory at another time, so two such words with different
+//!   distances can compare as equal. An address at which any block of the run starts counts as the
+//!   start of a block.
 //! - A word of data with the value of such an address is treated as one. A word of data can also
 //!   equal what an address is compared as, which is the fill bytes combined with its distance.
 //! - Any other address counts as data. If it changes between runs, the case is inconclusive.

@@ -162,12 +162,17 @@ fn within(ranges: &BTreeMap<usize, usize>, address: usize) -> bool {
 ///     2       later                          |--x---|
 /// ```
 ///
-/// The word points into the block that was live when its holder was freed. That is the first block
-/// that holds the address and is freed with the holder or after it. A word that outlived its target
-/// has no such block, and points into the last block that holds the address and was freed before.
+/// The rule takes the first block that holds the address and is freed with the holder or after it.
+/// If the target was live when the holder was freed, this is the target, because every other such
+/// block got that memory later. Without such a block, the rule takes the last block that holds the
+/// address and was freed before the holder.
+///
+/// The log does not say when a block was allocated. For a word that outlived its target, the rule
+/// can therefore take a block that got that memory later. For a word whose target the run does not
+/// free, it takes a block that had that memory earlier.
 ///
 /// An address at which any block starts has distance zero. A word that outlived its target mostly
-/// points to its start, and a later block in that memory must not change what the word reads as.
+/// points to its start, and another block in that memory must not change what the word reads as.
 fn distance(blocks: &[(usize, usize)], holder: usize, address: usize) -> Option<usize> {
     if blocks.iter().any(|&(start, _)| start == address) {
         return Some(0);
@@ -344,7 +349,13 @@ fn distance_of_a_word_that_outlived_its_target() {
     assert_eq!(distance(&blocks, 2, 1160), Some(32));
     assert_eq!(distance(&blocks, 2, 1032), Some(32));
 
+    // A block that gets the memory after the holder is freed is taken for the target.
+    let blocks = [(1000, 512), (2000, 8), (1128, 64), (1064, 128)];
+    assert_eq!(distance(&blocks, 1, 1032), Some(32));
+    assert_eq!(distance(&blocks, 1, 1160), Some(32));
+
     // The start of any block has distance zero, whatever else holds it.
+    let blocks = [(1000, 512), (1128, 64), (2000, 8)];
     assert_eq!(distance(&blocks, 2, 1128), Some(0));
     assert_eq!(
         distance(&[(2000, 8), (1000, 512), (1128, 64)], 0, 1128),
