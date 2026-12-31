@@ -180,7 +180,7 @@ fn ml_dsa_covers_callbacks() {
 fn workers_leave_no_secret() {
     for tree in schemes::wots_c::workers() {
         let residue = differing(PASSES, Some(&tree.public), tree.build);
-        assert_eq!(residue.len(), 0, "{}", tree.subject);
+        assert_eq!(residue.len(), 0, "{}", tree.name);
     }
 }
 

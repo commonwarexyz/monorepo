@@ -408,22 +408,35 @@ pub fn owners() -> Cases {
     cases
 }
 
+/// Builds a tree and returns the stack of the other thread.
+type Spreading = Box<dyn Fn(&Secret) -> Vec<u8>>;
+
 /// What a tree leaves on the stack of another thread that builds its subtrees.
 pub struct Spread {
-    pub subject: &'static str,
-    /// Builds a tree and returns the stack of the other thread.
-    pub build: fn(&Secret) -> Vec<u8>,
+    pub name: String,
+    pub build: Spreading,
     pub public: Arc<Public>,
 }
 
 /// Returns trees that build every subtree after the first on the worker of a pool.
 ///
-/// The pool has one worker, so a subtree uses the same part of the stack in every run.
+/// The pool has one worker, so a subtree uses the same part of the stack in every run. A later
+/// subtree can clear what an earlier one left, so each subtree is the last one of some tree:
+///
+/// ```text
+///     active roots   on the caller   on the worker, in order
+///     2              0               1
+///     3              0               1 2
+///     4              0               1 2 3
+/// ```
 pub fn workers() -> Vec<Spread> {
     /// Stack of the worker that a scan reads, which covers the pool and a key derivation.
     const WINDOW: usize = 128 << 10;
 
-    fn build<V: wots_c::Variant>(secret: &Secret) -> Vec<u8> {
+    type Tree<V> = EpochTree<V, TreeLayout<4, 1>>;
+    type Build<V> = fn(&[u8; 32], &Explorer) -> Tree<V>;
+
+    fn run<V: wots_c::Variant>(secret: &Secret, build: Build<V>) -> Vec<u8> {
         // The worker marks its stack before it takes a job.
         let (started, top) = mpsc::channel();
         let pool = ThreadPoolBuilder::new(NZUsize!(1))
@@ -437,11 +450,7 @@ pub fn workers() -> Vec<Spread> {
 
         // The explorer sends every subtree to the pool, which an adaptive strategy may not.
         let strategy = Rayon::with_pool(Arc::new(pool)).with_parallelism(NZUsize!(4));
-        drop(EpochTree::<V, TreeLayout<4, 1>>::build_parallel(
-            seed(secret),
-            LABEL,
-            &Explorer::parallel(&strategy),
-        ));
+        drop(build(seed(secret), &Explorer::parallel(&strategy)));
 
         // The worker outlives the scan, and its idle frames lie above those of a derivation.
         let left = read(top.recv().unwrap() - WINDOW, WINDOW).unwrap();
@@ -455,24 +464,36 @@ pub fn workers() -> Vec<Spread> {
         left
     }
 
-    fn spread<V: wots_c::Variant>(subject: &'static str) -> Spread {
-        Spread {
-            subject,
-            build: build::<V>,
-            public: Public::new(|secret| {
-                let mut public = public_keys::<V>(secret, 8);
-                let roots = tree_of::<V, TreeLayout<4, 1>>(secret).roots();
-                public.extend(roots.roots().iter().map(|root| root.to_vec()));
-                public
+    fn spread<V: wots_c::Variant>(subject: &'static str) -> [Spread; 4] {
+        let public = Public::new(|secret| {
+            let mut public = public_keys::<V>(secret, 8);
+            let roots = tree_of::<V, TreeLayout<4, 1>>(secret).roots();
+            public.extend(roots.roots().iter().map(|root| root.to_vec()));
+            public
+        });
+        let builds: [(_, Build<V>); 4] = [
+            ("all roots", |seed, on| {
+                Tree::build_parallel(seed, LABEL, on)
             }),
-        }
+            ("2 roots", |seed, on| Tree::build_prefix(seed, LABEL, 2, on)),
+            ("3 roots", |seed, on| Tree::build_prefix(seed, LABEL, 3, on)),
+            ("4 roots", |seed, on| Tree::build_prefix(seed, LABEL, 4, on)),
+        ];
+        builds.map(|(roots, build)| Spread {
+            name: format!("{subject}, {roots}"),
+            build: Box::new(move |secret| run(secret, build)),
+            public: public.clone(),
+        })
     }
 
-    vec![
+    [
         spread::<WotsC<wots_c::Blake3, wots_c::W16>>("blake3 W16"),
         spread::<WotsC<wots_c::Sha256, wots_c::W16>>("sha256 W16"),
         spread::<WotsC<wots_c::Sha3, wots_c::W16>>("sha3 W16"),
     ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// Adds the cases that each function returns for a hash family and a profile.

@@ -38,6 +38,9 @@
 //! another thread clears the stack of that thread. A thread needs as much free stack as an
 //! operation clears, which is at most 46 KiB.
 //!
+//! The cleared sizes are measured on Linux for x86_64 and AArch64, and they are not verified on
+//! other targets.
+//!
 //! The caller lends its seed and wipes it itself. A [PreparedKey], a [ChainSigner] and an
 //! [EpochTree](consensus::EpochTree) hold their secrets on the heap, so moving one copies none, and
 //! dropping one wipes them. Hashing a message is a public operation and clears nothing.

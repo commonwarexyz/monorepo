@@ -77,10 +77,12 @@
 //!   ml-dsa crate          at most 664 KiB         182 KiB
 //! ```
 //!
-//! The sizes of the `ml-dsa` crate were measured with builds for x86_64 and AArch64, which do not
-//! ship it. They are not verified on the targets that do. On WebAssembly, an operation can clear
-//! only the stack in linear memory. The engine keeps other local variables where no program can
-//! clear them.
+//! The sizes are measured on Linux for x86_64 and AArch64, and they are not verified on other
+//! targets. The sizes of aws-lc are measured with aws-lc built by GCC and by Clang, and a build
+//! with another C compiler or for another operating system can use more stack. The sizes of the
+//! `ml-dsa` crate are measured with builds for x86_64 and AArch64, which do not ship it. They are
+//! not verified on the targets that do. On WebAssembly, an operation can clear only the stack in
+//! linear memory. The engine keeps other local variables where no program can clear them.
 //!
 //! The caller chooses the random number generator and the buffers, so only the caller can bound the
 //! stack that they use. The cleared part includes the first

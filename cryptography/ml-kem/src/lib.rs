@@ -80,6 +80,10 @@
 //! This holds on every implementation, for builds with `opt-level` 1 and above. A thread needs as
 //! much free stack as an operation clears, which is at most 47 KiB.
 //!
+//! The cleared sizes are measured on Linux for x86_64 and AArch64, and they are not verified on
+//! other targets. The sizes of aws-lc are measured with aws-lc built by GCC and by Clang, and a
+//! build with another C compiler or for another operating system can use more stack.
+//!
 //! The caller chooses the random number generator, so only the caller can bound the stack that it
 //! uses. The cleared part includes the first
 //! [GENERATOR_STACK](commonware_cryptography::secret::GENERATOR_STACK) bytes below each call to it.

@@ -3641,6 +3641,15 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::none(0)]
+    #[case::too_many(3)]
+    #[should_panic(expected = "active_roots must be in 1..=E::NUM_ROOTS")]
+    fn build_prefix_rejects_a_count_out_of_range(#[case] active_roots: usize) {
+        type Tree = EpochTree<WotsCBlake3W16, TreeLayout<2, 1>>;
+        Tree::build_prefix(&[7; SEED_LEN], [3; LABEL_LEN], active_roots, &Sequential);
+    }
+
     #[test]
     #[should_panic(expected = "the journaled signature must decode")]
     fn signer_rejects_undecodable_recovery_record() {
