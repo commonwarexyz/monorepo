@@ -2,6 +2,7 @@
 //! `glue::stateful::Application` implementation.
 
 pub mod application;
+mod epoch;
 mod incoming;
 pub mod orchestrator;
 mod peers;

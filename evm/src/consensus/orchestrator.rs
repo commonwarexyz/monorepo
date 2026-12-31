@@ -9,6 +9,7 @@ use crate::{
     consensus::{
         EvmApplication, PeerUpdates, SchemeBuilder,
         application::ValidatorUpdate,
+        epoch::EpochChannel,
         incoming,
         provider::Applied,
         routing::{Live, Observer, Routes},
@@ -65,7 +66,7 @@ use commonware_glue::stateful::{
 use commonware_macros::select;
 use commonware_p2p::{
     Blocker, Channel, Provider, Receiver, Sender,
-    utils::mux::{Builder as _, Muxer, prefixed},
+    utils::mux::{Muxer, prefixed},
 };
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Handle, Metrics, Spawner, Supervisor, buffer::paged::CacheRef};
@@ -953,24 +954,8 @@ where
                 }
             };
 
-            let (votes_mux, mut votes_handle, mut vote_backup) = Muxer::builder(
-                driver_ctx.child("votes_mux"),
-                network.votes.0,
-                network.votes.1,
-            )
-            .with_backup()
-            .build();
-            votes_mux.start();
-
-            let (certs_mux, mut certs_handle, mut cert_backup) = Muxer::builder(
-                driver_ctx.child("certs_mux"),
-                network.certificates.0,
-                network.certificates.1,
-            )
-            .with_backup()
-            .build();
-            certs_mux.start();
-
+            let mut votes = EpochChannel::start(driver_ctx.child("votes_mux"), network.votes);
+            let mut certs = EpochChannel::start(driver_ctx.child("certs_mux"), network.certificates);
             let (res_mux, mut res_handle) = Muxer::new(
                 driver_ctx.child("resolver_mux"),
                 network.resolver.0,
@@ -994,14 +979,13 @@ where
 
             loop {
                 let epoch_id = current_epoch.get();
-                let votes_sub = votes_handle
-                    .register(epoch_id)
-                    .await
-                    .expect("register epoch votes");
-                let certs_sub = certs_handle
-                    .register(epoch_id)
-                    .await
-                    .expect("register epoch certs");
+                let hint = |sender| {
+                    if let Some(last) = epocher.last(current_epoch) {
+                        marshal_mailbox.hint_finalized(last, NonEmptyVec::new(sender));
+                    }
+                };
+                let votes_sub = votes.enter(current_epoch, hint).await.expect("register epoch votes");
+                let certs_sub = certs.enter(current_epoch, hint).await.expect("register epoch certs");
                 let res_sub = res_handle
                     .register(epoch_id)
                     .await
@@ -1065,7 +1049,6 @@ where
                     old.abort();
                 }
 
-                let last_height = epocher.last(current_epoch);
                 let transition = loop {
                     let engine_ref = active_engine.as_mut().expect("active engine");
                     select! {
@@ -1088,21 +1071,11 @@ where
                             }
                             let _ = update.ack.send(());
                         },
-                        vote = vote_backup.recv() => {
-                            if let Some((other_epoch, (sender, _))) = vote
-                                && other_epoch > epoch_id
-                                && let Some(last) = last_height
-                            {
-                                marshal_mailbox.hint_finalized(last, NonEmptyVec::new(sender));
-                            }
+                        vote = votes.listen(current_epoch, hint) => {
+                            if vote.is_none() { return; }
                         },
-                        cert = cert_backup.recv() => {
-                            if let Some((other_epoch, (sender, _))) = cert
-                                && other_epoch > epoch_id
-                                && let Some(last) = last_height
-                            {
-                                marshal_mailbox.hint_finalized(last, NonEmptyVec::new(sender));
-                            }
+                        cert = certs.listen(current_epoch, hint) => {
+                            if cert.is_none() { return; }
                         },
                     }
                 };

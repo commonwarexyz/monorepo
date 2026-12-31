@@ -18,7 +18,10 @@ use commonware_evm::{
     OrchestratorConfig, OutboxEvent, SchemeBuilder, ValidatorNetwork, WotsCPreset, channels,
     consensus::wots,
     lookup_peers, max_p2p_message_size,
-    rules::{FeePolicy, StaticCommitteePolicy, ValidatorPeer},
+    rules::{
+        CwEvmTypes, FeePolicy, PolicyError, StakingPolicy, StateSnapshot, StaticCommitteePolicy,
+        ValidatorPeer,
+    },
     types::P2P_NAMESPACE,
 };
 use commonware_p2p::{
@@ -31,10 +34,11 @@ use commonware_runtime::{
     Clock as _, Quota, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
 use commonware_utils::{
-    NZU16, NZU32, NZUsize,
+    Array, NZU16, NZU32, NZUsize,
     ordered::{Map, Set},
     probability::Probability,
 };
+use evm2::precompiles::Precompile;
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -46,6 +50,39 @@ use std::{
 };
 
 const ALICE: Address = address!("1111111111111111111111111111111111111111");
+
+#[derive(Clone)]
+struct DelayedCommittee<P: Array> {
+    policy: StaticCommitteePolicy<P>,
+    delayed: Option<Arc<deterministic::Context>>,
+}
+
+impl<P: Array> StakingPolicy<P> for DelayedCommittee<P> {
+    type Peer = ();
+
+    fn precompiles(&self) -> Vec<Precompile<CwEvmTypes>> {
+        self.policy.precompiles()
+    }
+
+    fn system_accounts(&self) -> Vec<Address> {
+        self.policy.system_accounts()
+    }
+
+    async fn validators<R: StateSnapshot>(
+        &self,
+        epoch: u64,
+        state: &R,
+    ) -> Result<Map<P, ()>, PolicyError> {
+        // Let the leader's first vote cross the link before followers finish
+        // reading the next roster, well inside the leader timeout.
+        if epoch == 1
+            && let Some(clock) = &self.delayed
+        {
+            clock.sleep(Duration::from_millis(250)).await;
+        }
+        self.policy.validators(epoch, state).await
+    }
+}
 
 /// Runs a 4-validator deterministic cluster using `presets` until every validator finalizes at
 /// least `target_height` blocks, returning the finalized block hashes per validator.
@@ -151,6 +188,8 @@ where
             let tracked = Arc::new(AtomicU64::new(0));
             let observer = tracked.clone();
             let names = participants.clone();
+            let delayed = (!schedule.is_empty() && &pk != names.get(1).unwrap())
+                .then(|| Arc::new(context.child("committee")));
             let val_net = ValidatorNetwork {
                 votes,
                 certificates,
@@ -171,7 +210,10 @@ where
             let (node_handle, consensus_handle) = EvmNode::builder(
                 evm_cfg,
                 preset,
-                StaticCommitteePolicy::new(participants.clone()),
+                DelayedCommittee {
+                    policy: StaticCommitteePolicy::new(participants.clone()),
+                    delayed,
+                },
                 Sequential,
             )
             .with_fee_policy(FeePolicy::Eip1559CoinbaseEndOfBlock)
@@ -209,6 +251,9 @@ where
                     if let OutboxEvent::Block(b) = ev {
                         assert!(tracked.load(Ordering::SeqCst) > b.epoch);
                         if !schedule.is_empty() {
+                            if b.number() == epoch_length {
+                                assert_eq!(b.view, 1, "lost the first proposal of the new epoch");
+                            }
                             assert_eq!(&b.leader[..], participants.get(1).unwrap().as_ref());
                         }
                         let next = (b.number() + 1) / epoch_length;
