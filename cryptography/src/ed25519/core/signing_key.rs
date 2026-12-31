@@ -26,7 +26,6 @@ pub struct SigningKey {
 struct ExpandScratch {
     hasher: Sha512,
     digest: [u8; 64],
-    scalar: [u8; 32],
     /// `A` in projective coordinates, which depend on the private scalar beyond the point itself.
     point: EdwardsPoint,
 }
@@ -36,7 +35,6 @@ impl ExpandScratch {
         Self {
             hasher: blank_hasher(),
             digest: [0; 64],
-            scalar: [0; 32],
             point: EdwardsPoint::default(),
         }
     }
@@ -51,10 +49,12 @@ impl Zeroize for ExpandScratch {
 
 /// Working values of a signature.
 struct SignScratch {
-    /// Absorbs the prefix, so its state gives the nonce.
+    /// Absorbs the prefix and the message, so its state gives the nonce, and then the challenge.
     hasher: Sha512,
     digest: [u8; 64],
     nonce: Scalar,
+    /// A hash of the message, which can be secret.
+    challenge: Scalar,
     /// `R` in projective coordinates, which depend on the nonce beyond the point itself.
     point: EdwardsPoint,
     /// The product of the challenge and the private scalar.
@@ -67,6 +67,7 @@ impl SignScratch {
             hasher: blank_hasher(),
             digest: [0; 64],
             nonce: Scalar::ZERO,
+            challenge: Scalar::ZERO,
             point: EdwardsPoint::default(),
             product: Scalar::ZERO,
         }
@@ -131,17 +132,16 @@ impl SigningKey {
         // Expand the seed to a 64-byte array with SHA512.
         scratch.hasher.update(self.seed.as_slice());
         Digest::finalize_into_reset(&mut scratch.hasher, (&mut scratch.digest).into());
-        let (low, high) = scratch.digest.split_at(32);
+
+        // Cache the high half and leave the low half as a wide integer.
+        self.prefix.copy_from_slice(&scratch.digest[32..]);
+        scratch.digest[32..].fill(0);
 
         // Scalar-scalar arithmetic in `sign` requires the reduced representation.
-        scratch.scalar.copy_from_slice(low);
-        scratch.scalar[0] &= 248;
-        scratch.scalar[31] &= 127;
-        scratch.scalar[31] |= 64;
-        self.s = Scalar::from_bytes_mod_order(scratch.scalar);
-
-        // Cache the high half.
-        self.prefix.copy_from_slice(high);
+        scratch.digest[0] &= 248;
+        scratch.digest[31] &= 127;
+        scratch.digest[31] |= 64;
+        self.s = Scalar::from_bytes_mod_order_wide(&scratch.digest);
 
         // Compute the public key as A = [s]B.
         scratch.point = &self.s * constants::ED25519_BASEPOINT_TABLE;
@@ -169,6 +169,10 @@ impl SigningKey {
 
     /// Signs with working values in `scratch`, and wipes them on return and unwind.
     #[allow(non_snake_case)]
+    #[allow(
+        clippy::op_ref,
+        reason = "a reference makes no copy of a secret scalar"
+    )]
     fn sign_with(&self, scratch: &mut SignScratch, parts: &[&[u8]]) -> Signature {
         let mut scratch = WipeOnDrop::new(scratch);
         let scratch = &mut *scratch;
@@ -182,16 +186,16 @@ impl SigningKey {
         scratch.point = &scratch.nonce * constants::ED25519_BASEPOINT_TABLE;
         let R_bytes = scratch.point.compress().to_bytes();
 
-        let mut challenge = Sha512::new();
-        challenge.update(R_bytes);
-        challenge.update(self.vk.A_bytes.0);
+        scratch.hasher.update(R_bytes);
+        scratch.hasher.update(self.vk.A_bytes.0);
         for part in parts {
-            challenge.update(part);
+            scratch.hasher.update(part);
         }
-        let k = Scalar::from_hash(challenge);
+        Digest::finalize_into_reset(&mut scratch.hasher, (&mut scratch.digest).into());
+        scratch.challenge = Scalar::from_bytes_mod_order_wide(&scratch.digest);
 
-        scratch.product = k * self.s;
-        let s_bytes = (scratch.nonce + scratch.product).to_bytes();
+        scratch.product = &scratch.challenge * &self.s;
+        let s_bytes = (&scratch.nonce + &scratch.product).to_bytes();
 
         Signature { R_bytes, s_bytes }
     }
@@ -203,12 +207,22 @@ mod tests {
     use commonware_macros::test_group;
     use commonware_utils::test_rng;
 
-    /// Returns every byte of a hasher whose block is initialized.
-    fn bytes(hasher: &Sha512) -> [u8; size_of::<Sha512>()] {
+    /// Returns every byte of a hasher.
+    ///
+    /// # Safety
+    ///
+    /// The block of the hasher must be initialized, as in a hasher that [blank_hasher] returned.
+    unsafe fn hasher_bytes(hasher: &Sha512) -> [u8; size_of::<Sha512>()] {
         const { assert!(size_of::<Sha512>() == 64 + 16 + 128, "no padding") }
-        // SAFETY: The state, the length and the block fill the hasher, and the caller passes one
-        // with an initialized block.
+        // SAFETY: The state, the length and the block fill the hasher. The caller guarantees that
+        // the block is initialized.
         unsafe { core::mem::transmute_copy(hasher) }
+    }
+
+    /// Returns the coordinates of a point, which can differ between equal points.
+    fn point_bytes(point: &EdwardsPoint) -> [u8; 160] {
+        // SAFETY: The four coordinates of 40 bytes each fill the point, and all are initialized.
+        unsafe { core::mem::transmute(*point) }
     }
 
     /// The first block of input stays in a hasher until something overwrites it.
@@ -217,13 +231,22 @@ mod tests {
     fn blank_hasher_replaces_every_byte() {
         let mut hasher = blank_hasher();
         hasher.update([7; 100]);
-        assert_ne!(bytes(&hasher), bytes(&blank_hasher()));
+        // SAFETY: Both hashers started as a blank one.
+        unsafe { assert_ne!(hasher_bytes(&hasher), hasher_bytes(&blank_hasher())) };
         hasher = blank_hasher();
-        assert_eq!(bytes(&hasher), bytes(&blank_hasher()));
+        // SAFETY: Both hashers are blank.
+        unsafe { assert_eq!(hasher_bytes(&hasher), hasher_bytes(&blank_hasher())) };
 
         // It hashes like any new hasher.
         hasher.update(b"message");
         assert_eq!(hasher.finalize(), Sha512::digest(b"message"));
+    }
+
+    #[test_group("miri")]
+    #[test]
+    fn points_show_their_coordinates() {
+        let blank = point_bytes(&EdwardsPoint::default());
+        assert_ne!(point_bytes(&constants::ED25519_BASEPOINT_POINT), blank);
     }
 
     #[test]
@@ -232,7 +255,6 @@ mod tests {
         let mut scratch = ExpandScratch {
             hasher: blank_hasher(),
             digest: [1; 64],
-            scalar: [1; 32],
             point: constants::ED25519_BASEPOINT_POINT,
         };
         SigningKey::new(test_rng()).expose_mut(|key| {
@@ -240,10 +262,12 @@ mod tests {
             key.expand(&mut scratch);
             expected.expose(|expected| assert_eq!(key.prefix, expected.prefix));
         });
-        assert_eq!(bytes(&scratch.hasher), bytes(&blank_hasher()));
+
+        let blank = ExpandScratch::new();
+        // SAFETY: Both hashers started as a blank one.
+        unsafe { assert_eq!(hasher_bytes(&scratch.hasher), hasher_bytes(&blank.hasher)) };
         assert_eq!(scratch.digest, [0; 64]);
-        assert_eq!(scratch.scalar, [0; 32]);
-        assert_eq!(scratch.point, EdwardsPoint::default());
+        assert_eq!(point_bytes(&scratch.point), point_bytes(&blank.point));
     }
 
     #[test]
@@ -252,18 +276,23 @@ mod tests {
             hasher: blank_hasher(),
             digest: [1; 64],
             nonce: Scalar::ONE,
+            challenge: Scalar::ONE,
             point: constants::ED25519_BASEPOINT_POINT,
             product: Scalar::ONE,
         };
         SigningKey::new(test_rng()).expose(|key| {
             let signature = key.sign_with(&mut scratch, &[b"mess", b"age"]);
             assert_eq!(signature.to_bytes(), key.sign(&[b"message"]).to_bytes());
-            assert!(key.vk.verify(&signature, b"message").is_ok());
+            assert!(key.vk.verify(&signature, &[b"message"]).is_ok());
         });
-        assert_eq!(bytes(&scratch.hasher), bytes(&blank_hasher()));
+
+        let blank = SignScratch::new();
+        // SAFETY: Both hashers started as a blank one.
+        unsafe { assert_eq!(hasher_bytes(&scratch.hasher), hasher_bytes(&blank.hasher)) };
         assert_eq!(scratch.digest, [0; 64]);
-        assert_eq!(scratch.nonce, Scalar::ZERO);
-        assert_eq!(scratch.point, EdwardsPoint::default());
-        assert_eq!(scratch.product, Scalar::ZERO);
+        for scalar in [scratch.nonce, scratch.challenge, scratch.product] {
+            assert_eq!(scalar, Scalar::ZERO);
+        }
+        assert_eq!(point_bytes(&scratch.point), point_bytes(&blank.point));
     }
 }

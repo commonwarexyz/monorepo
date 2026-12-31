@@ -10,10 +10,7 @@ use super::{
 use crate::secret::WipeOnDrop;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-use blst::{
-    blst_final_exp, blst_hash_to_g1, blst_hash_to_g2, blst_miller_loop, blst_p1, blst_p1_affine,
-    blst_p2, blst_p2_affine,
-};
+use blst::{blst_final_exp, blst_miller_loop, blst_p1_affine, blst_p2_affine};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, EncodeSize, Error as CodecError, FixedSize, Read, ReadExt as _, Write,
@@ -132,21 +129,7 @@ impl Variant for MinPk {
     const MESSAGE: DST = G2_MESSAGE;
 
     fn hash_with_prefix(dst: DST, prefix: &[u8], message: &[u8]) -> Self::Signature {
-        let mut out = blst_p2::default();
-        // SAFETY: Every pointer is valid for the length next to it. blst reads the inputs and writes
-        // `out`. It hashes the augmentation, which is the prefix, before the message.
-        unsafe {
-            blst_hash_to_g2(
-                &mut out,
-                message.as_ptr(),
-                message.len(),
-                dst.as_ptr(),
-                dst.len(),
-                prefix.as_ptr(),
-                prefix.len(),
-            );
-        }
-        G2::from_blst_p2(out)
+        G2::hash_with_prefix(dst, prefix, message)
     }
 
     /// Verifies that `e(hm,pk)` is equal to `e(sig,G1::one())` using a single product check with
@@ -253,21 +236,7 @@ impl Variant for MinSig {
     const MESSAGE: DST = G1_MESSAGE;
 
     fn hash_with_prefix(dst: DST, prefix: &[u8], message: &[u8]) -> Self::Signature {
-        let mut out = blst_p1::default();
-        // SAFETY: Every pointer is valid for the length next to it. blst reads the inputs and writes
-        // `out`. It hashes the augmentation, which is the prefix, before the message.
-        unsafe {
-            blst_hash_to_g1(
-                &mut out,
-                message.as_ptr(),
-                message.len(),
-                dst.as_ptr(),
-                dst.len(),
-                prefix.as_ptr(),
-                prefix.len(),
-            );
-        }
-        G1::from_blst_p1(out)
+        G1::hash_with_prefix(dst, prefix, message)
     }
 
     /// Verifies that `e(pk,hm)` is equal to `e(G2::one(),sig)` using a single product check with

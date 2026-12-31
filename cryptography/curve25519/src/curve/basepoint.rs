@@ -46,29 +46,37 @@ impl ConditionallySelectable for Niels {
 }
 
 impl G {
-    /// Multiplies the Ed25519 basepoint by a secret little-endian scalar.
+    /// Writes the product of the Ed25519 basepoint and a secret little-endian scalar to `out`.
     ///
     /// Bit 255 of `scalar` must be clear. Every scalar performs the same table reads and point
     /// operations, selecting table entries with masks rather than secret-dependent branches or
     /// indexing.
     #[inline(never)]
-    pub fn mul_base_secret(scalar: &[u8; 32]) -> Self {
-        with_backend(MulBase(scalar))
+    pub fn mul_base_secret(scalar: &[u8; 32], out: &mut Self) {
+        with_backend(MulBase { scalar, out });
     }
 }
 
 /// A secret scalar for [`G::mul_base_secret`], multiplied with the selected backend's
 /// single-point operations.
-struct MulBase<'a>(&'a [u8; 32]);
+struct MulBase<'a> {
+    scalar: &'a [u8; 32],
+    out: &'a mut G,
+}
 
 impl WithBackend for MulBase<'_> {
-    type Output = G;
+    type Output = ();
 
     // Inlined so the algorithm compiles inside the backend's target-feature entry, where its
     // point operations can inline.
     #[inline(always)]
-    fn call<B: Backend>(self, backend: B) -> G {
-        mul_base(self.0, &mut [0; 64], &mut Scratch::new(backend))
+    fn call<B: Backend>(self, backend: B) {
+        mul_base(
+            self.scalar,
+            &mut [0; 64],
+            &mut Scratch::new(backend),
+            self.out,
+        );
     }
 }
 
@@ -79,6 +87,8 @@ struct Scratch<B: Backend> {
     sum: B::Extended,
     /// The sum while it is doubled.
     doubled: B::Projective,
+    /// The last table entry that a digit selected.
+    entry: Niels,
 }
 
 impl<B: Backend> Scratch<B> {
@@ -89,6 +99,7 @@ impl<B: Backend> Scratch<B> {
             backend,
             sum,
             doubled: backend.project(sum),
+            entry: Niels::IDENTITY,
         }
     }
 
@@ -96,11 +107,12 @@ impl<B: Backend> Scratch<B> {
     fn clear(&mut self) {
         self.sum = self.backend.load(&G::IDENTITY);
         self.doubled = self.backend.project(self.sum);
+        self.entry = Niels::IDENTITY;
         optimization_barrier(self);
     }
 }
 
-/// Returns `scalar * B` as `sum e[i] * 16^i * B` for the radix-16 digits `e` of [`recode`].
+/// Writes `scalar * B` to `out` as `sum e[i] * 16^i * B` for the radix-16 digits `e` of [`recode`].
 ///
 /// `digits` and `scratch` hold the working values, and the sum starts as the identity. The digits
 /// are wiped on return and on unwind. The points are cleared before the return, but not on unwind.
@@ -113,13 +125,23 @@ impl<B: Backend> Scratch<B> {
 /// `sum (16 * e[2j+1] + e[2j]) * 256^j * B`. Every digit costs one constant-time
 /// [`Backend::add_selected`].
 #[inline(always)]
-fn mul_base<B: Backend>(scalar: &[u8; 32], digits: &mut [i8; 64], scratch: &mut Scratch<B>) -> G {
+fn mul_base<B: Backend>(
+    scalar: &[u8; 32],
+    digits: &mut [i8; 64],
+    scratch: &mut Scratch<B>,
+    out: &mut G,
+) {
     let backend = scratch.backend;
     let mut digits = WipeOnDrop::new(digits);
     recode(scalar, &mut digits);
     let pairs = digits.as_chunks::<2>().0;
     for (row, pair) in TABLE.iter().zip(pairs) {
-        scratch.sum = backend.to_extended(backend.add_selected(scratch.sum, row, pair[1]));
+        scratch.sum = backend.to_extended(backend.add_selected(
+            scratch.sum,
+            row,
+            pair[1],
+            &mut scratch.entry,
+        ));
     }
 
     // Four doublings multiply by 16. Only the last feeds an addition, which reads `T`, so the
@@ -131,11 +153,15 @@ fn mul_base<B: Backend>(scalar: &[u8; 32], digits: &mut [i8; 64], scratch: &mut 
     scratch.sum = backend.to_extended(backend.double(scratch.doubled));
 
     for (row, pair) in TABLE.iter().zip(pairs) {
-        scratch.sum = backend.to_extended(backend.add_selected(scratch.sum, row, pair[0]));
+        scratch.sum = backend.to_extended(backend.add_selected(
+            scratch.sum,
+            row,
+            pair[0],
+            &mut scratch.entry,
+        ));
     }
-    let product = backend.store(scratch.sum);
+    *out = backend.store(scratch.sum);
     scratch.clear();
-    product
 }
 
 /// Recodes a scalar below `2^255` into `digits` as `sum e[i] * 16^i`, with `e[i]` in `[-8, 7]`
@@ -159,21 +185,20 @@ fn recode(scalar: &[u8; 32], digits: &mut [i8; 64]) {
     digits[63] = digits[63].wrapping_add(carry);
 }
 
-/// Returns `digit * P` from `row[k] = (k + 1) * P`, for `digit` in `[-8, 8]`.
+/// Writes `digit * P` to `entry` from `row[k] = (k + 1) * P`, for `digit` in `[-8, 8]`.
 ///
 /// Every entry is read and combined with a mask, so neither the access pattern nor the control
 /// flow depends on `digit`.
 #[inline]
-pub(super) fn select(row: &[Niels; 8], digit: i8) -> Niels {
+pub(super) fn select(row: &[Niels; 8], digit: i8, entry: &mut Niels) {
     // The sign bit, and `|digit|` computed with the two's complement identity.
     let negative = (digit as u8) >> 7;
     let magnitude = ((digit as u8) ^ 0u8.wrapping_sub(negative)).wrapping_add(negative);
-    let mut point = Niels::IDENTITY;
-    for (k, entry) in (1u8..).zip(row) {
-        point.conditional_assign(entry, magnitude.ct_eq(&k));
+    *entry = Niels::IDENTITY;
+    for (k, point) in (1u8..).zip(row) {
+        entry.conditional_assign(point, magnitude.ct_eq(&k));
     }
-    point = Niels::conditional_select(&point, &point.negate(), Choice::from(negative));
-    point
+    *entry = Niels::conditional_select(entry, &entry.negate(), Choice::from(negative));
 }
 
 /// Builds [`TABLE`] at compile time from [`GAffine::BASEPOINT`].
@@ -338,27 +363,40 @@ mod tests {
         }
     }
 
+    /// Compares limbs, because a point that equals the identity can still hold secret coordinates.
     #[test]
     fn multiplication_clears_its_working_values() {
-        let backend = test_backend();
-        let point = backend.load(&GAffine::BASEPOINT.to_extended());
-        let mut digits = [1; 64];
-        let mut scratch = Scratch {
-            backend,
-            sum: backend.load(&G::IDENTITY),
-            doubled: backend.project(point),
-        };
-        let product = mul_base(&[0x77; 32], &mut digits, &mut scratch);
-        assert!(!product.is_identity());
+        struct Check;
+        impl WithBackend for Check {
+            type Output = ();
 
-        let Scratch {
-            backend: _,
-            sum,
-            doubled,
-        } = scratch;
-        assert_eq!(digits, [0; 64]);
-        assert!(backend.store(sum).is_identity());
-        assert!(backend.store_projective(doubled).is_identity());
+            fn call<B: Backend>(self, backend: B) {
+                let mut digits = [1; 64];
+                let mut scratch = Scratch::new(backend);
+                let limbs = |scratch: &Scratch<B>| {
+                    let sum = backend.store(scratch.sum).limbs();
+                    let doubled = backend.store_projective(scratch.doubled).limbs();
+                    let Niels {
+                        sum: a,
+                        diff: b,
+                        t2d: c,
+                    } = scratch.entry;
+                    (sum, doubled, [a.0, b.0, c.0])
+                };
+                let blank = limbs(&scratch);
+
+                let point = backend.load(&GAffine::BASEPOINT.to_extended());
+                scratch.doubled = backend.project(point);
+                scratch.entry = TABLE[0][0];
+                let mut product = G::IDENTITY;
+                mul_base(&[0x77; 32], &mut digits, &mut scratch, &mut product);
+                assert!(!product.is_identity());
+                assert_eq!(digits, [0; 64]);
+                assert_eq!(limbs(&scratch), blank);
+            }
+        }
+        Check.call(test_backend());
+        with_backend(Check);
     }
 
     #[test]
@@ -380,8 +418,10 @@ mod tests {
 
         let base = GAffine::BASEPOINT.to_extended();
         for scalar in scalars {
+            let mut product = G::IDENTITY;
+            G::mul_base_secret(&scalar, &mut product);
             assert_eq!(
-                G::mul_base_secret(&scalar).compress(),
+                product.compress(),
                 base.scalar_mul(bits(&scalar)).compress()
             );
         }
@@ -392,8 +432,10 @@ mod tests {
             .test(|u| {
                 let mut scalar: [u8; 32] = u.arbitrary()?;
                 scalar[31] &= 0x7f;
+                let mut product = G::IDENTITY;
+                G::mul_base_secret(&scalar, &mut product);
                 assert_eq!(
-                    G::mul_base_secret(&scalar).compress(),
+                    product.compress(),
                     base.scalar_mul(bits(&scalar)).compress()
                 );
                 Ok(())

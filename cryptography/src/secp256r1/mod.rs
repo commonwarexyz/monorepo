@@ -6,9 +6,10 @@
 //!
 //! # Zeroization
 //!
-//! A private key and the buffers that this module fills with one are wiped. Not wiped are the memory
-//! that `p256` and its dependencies use inside of their functions, which includes the generator of
-//! the RFC 6979 nonce, copies that the compiler makes on the stack, and registers.
+//! A private key and the buffers that this module fills with one are wiped. Not wiped are the place
+//! on the stack where `p256` returns a new key, the memory that `p256` and its dependencies use
+//! inside of their functions, which includes the generator of the RFC 6979 nonce, copies that the
+//! compiler makes on the stack, and registers.
 //!
 //! # Example
 //! ```rust

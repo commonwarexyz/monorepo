@@ -1091,9 +1091,23 @@ impl G1 {
         }
     }
 
-    /// Creates a G1 point from a raw `blst_p1`.
-    pub(crate) const fn from_blst_p1(p: blst_p1) -> Self {
-        Self(p)
+    /// Hashes the concatenation of `prefix` and `message` to the group without joining them.
+    pub(crate) fn hash_with_prefix(dst: &[u8], prefix: &[u8], message: &[u8]) -> Self {
+        let mut out = blst_p1::default();
+        // SAFETY: Every pointer is valid for the length next to it, and blst handles empty data. It
+        // hashes the augmentation, which is the prefix, before the message.
+        unsafe {
+            blst_hash_to_g1(
+                &mut out,
+                message.as_ptr(),
+                message.len(),
+                dst.as_ptr(),
+                dst.len(),
+                prefix.as_ptr(),
+                prefix.len(),
+            );
+        }
+        Self(out)
     }
 
     /// Converts the G1 point to its affine representation.
@@ -1523,20 +1537,7 @@ impl CryptoGroup for G1 {
 
 impl HashToGroup for G1 {
     fn hash_to_group(domain_separator: &[u8], message: &[u8]) -> Self {
-        let mut out = blst_p1::default();
-        // SAFETY: All pointers valid; blst_hash_to_g1 handles empty data. Aug is null/0 (unused).
-        unsafe {
-            blst_hash_to_g1(
-                &mut out,
-                message.as_ptr(),
-                message.len(),
-                domain_separator.as_ptr(),
-                domain_separator.len(),
-                ptr::null(),
-                0,
-            );
-        }
-        Self(out)
+        Self::hash_with_prefix(domain_separator, &[], message)
     }
 }
 
@@ -1560,9 +1561,23 @@ impl G2 {
         }
     }
 
-    /// Creates a G2 point from a raw `blst_p2`.
-    pub(crate) const fn from_blst_p2(p: blst_p2) -> Self {
-        Self(p)
+    /// Hashes the concatenation of `prefix` and `message` to the group without joining them.
+    pub(crate) fn hash_with_prefix(dst: &[u8], prefix: &[u8], message: &[u8]) -> Self {
+        let mut out = blst_p2::default();
+        // SAFETY: Every pointer is valid for the length next to it, and blst handles empty data. It
+        // hashes the augmentation, which is the prefix, before the message.
+        unsafe {
+            blst_hash_to_g2(
+                &mut out,
+                message.as_ptr(),
+                message.len(),
+                dst.as_ptr(),
+                dst.len(),
+                prefix.as_ptr(),
+                prefix.len(),
+            );
+        }
+        Self(out)
     }
 
     /// Converts the G2 point to its affine representation.
@@ -1977,20 +1992,7 @@ impl CryptoGroup for G2 {
 
 impl HashToGroup for G2 {
     fn hash_to_group(domain_separator: &[u8], message: &[u8]) -> Self {
-        let mut out = blst_p2::default();
-        // SAFETY: All pointers valid; blst_hash_to_g2 handles empty data. Aug is null/0 (unused).
-        unsafe {
-            blst_hash_to_g2(
-                &mut out,
-                message.as_ptr(),
-                message.len(),
-                domain_separator.as_ptr(),
-                domain_separator.len(),
-                ptr::null(),
-                0,
-            );
-        }
-        Self(out)
+        Self::hash_with_prefix(domain_separator, &[], message)
     }
 }
 

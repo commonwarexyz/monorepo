@@ -1,4 +1,6 @@
 use crate::{Secret, secret::WipeOnDrop};
+#[cfg(not(feature = "std"))]
+use alloc::string::ToString as _;
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
 use commonware_formatting::Hex;
@@ -37,14 +39,13 @@ impl Eq for PrivateKeyInner {}
 
 impl PrivateKeyInner {
     pub fn new(key: SigningKey) -> Self {
-        let mut encoded = key.to_bytes();
+        // p256 returns a key by value, so it moves to its block before anything else happens.
+        let key = Secret::new(key);
+        let mut encoded = key.expose(|key| key.to_bytes());
         let encoded = WipeOnDrop::new(encoded.as_mut_slice());
         let mut raw = Secret::new([0; PRIVATE_KEY_LENGTH]);
         raw.expose_mut(|raw| raw.copy_from_slice(&encoded));
-        Self {
-            raw,
-            key: Secret::new(key),
-        }
+        Self { raw, key }
     }
 
     /// Returns the `VerifyingKey` corresponding to this private key.
@@ -72,16 +73,12 @@ impl Read for PrivateKeyInner {
         let mut raw = Secret::new([0; PRIVATE_KEY_LENGTH]);
         raw.expose_mut(|raw| buf.try_copy_to_slice(raw))
             .map_err(|_| CodecError::EndOfBuffer)?;
-        let key = raw.expose(|raw| SigningKey::from_slice(raw));
-        #[cfg(feature = "std")]
-        let key = key.map_err(|e| CodecError::Wrapped(CURVE_NAME, e.into()))?;
-        #[cfg(not(feature = "std"))]
-        let key =
-            key.map_err(|e| CodecError::Wrapped(CURVE_NAME, alloc::format!("{:?}", e).into()))?;
-        Ok(Self {
-            raw,
-            key: Secret::new(key),
-        })
+        let key = raw
+            .expose(|raw| SigningKey::from_slice(raw))
+            .map(Secret::new);
+        // The error of p256 has uninitialized bytes, which can hold part of the key. Box its text.
+        let key = key.map_err(|e| CodecError::Wrapped(CURVE_NAME, e.to_string().into()))?;
+        Ok(Self { raw, key })
     }
 }
 

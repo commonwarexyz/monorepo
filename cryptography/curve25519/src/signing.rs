@@ -38,7 +38,9 @@ use ::core::{
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use bytes::BufMut;
-use commonware_codec::{Buf, Encode as _, FixedSize, Read, Write, util::at_least_items};
+use commonware_codec::{
+    Buf, EncodeSize as _, FixedSize, Read, Write, util::at_least_items, varint::MAX_U32_VARINT_SIZE,
+};
 #[cfg(feature = "arbitrary")]
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::{
@@ -47,9 +49,12 @@ use commonware_cryptography::{
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_parallel::Strategy;
-use commonware_utils::{Array, Span, union_unique};
+use commonware_utils::{Array, Span};
 use rand_core::CryptoRng;
-use sha2::Digest;
+use sha2::{
+    Digest, Sha512,
+    digest::block_api::{Buffer, CoreProxy},
+};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing, optimization_barrier};
 #[cfg(any(test, feature = "arbitrary"))]
 pub(crate) use zip215::ZIP215_POINTS;
@@ -81,33 +86,60 @@ struct Expanded {
 
 /// Working values of a key expansion or a signature.
 struct Scratch {
+    hasher: Sha512,
     digest: [u8; 64],
     /// The scalar that multiplies the basepoint.
     bytes: [u8; 32],
     /// The product in projective coordinates, which depend on the scalar beyond the point itself.
     point: G,
     nonce: Scalar,
+    /// A hash of the message, which can be secret.
+    challenge: Scalar,
     /// The product of the challenge and the secret scalar.
     product: Scalar,
     arithmetic: SecretArithmetic,
 }
 
 impl Scratch {
-    const ZERO: Self = Self {
-        digest: [0; 64],
-        bytes: [0; 32],
-        point: G::IDENTITY,
-        nonce: Scalar::ZERO,
-        product: Scalar::ZERO,
-        arithmetic: SecretArithmetic::ZERO,
-    };
+    fn new() -> Self {
+        Self {
+            hasher: blank_hasher(),
+            digest: [0; 64],
+            bytes: [0; 32],
+            point: G::IDENTITY,
+            nonce: Scalar::ZERO,
+            challenge: Scalar::ZERO,
+            product: Scalar::ZERO,
+            arithmetic: SecretArithmetic::ZERO,
+        }
+    }
 }
 
 impl Zeroize for Scratch {
     fn zeroize(&mut self) {
-        *self = Self::ZERO;
+        *self = Self::new();
         optimization_barrier(self);
     }
+}
+
+/// Returns an empty hasher that sets every byte when it replaces another one.
+///
+/// The block of `Sha512::new` is uninitialized, so an assignment of it can leave the input of the
+/// old hasher in place. The hasher has no destructor that clears it.
+fn blank_hasher() -> Sha512 {
+    let mut block = Buffer::<<Sha512 as CoreProxy>::Core>::default();
+    block.set(Default::default(), 0);
+    Sha512::compose(Default::default(), block)
+}
+
+/// Calls `f` with the parts of [`commonware_utils::union_unique`].
+///
+/// A message can be secret, so a hasher takes the parts one by one instead of a copy that joins them.
+#[inline]
+fn with_parts<R>(namespace: &[u8], message: &[u8], f: impl FnOnce(&[&[u8]]) -> R) -> R {
+    let mut length = [0; MAX_U32_VARINT_SIZE];
+    namespace.len().write(&mut &mut length[..]);
+    f(&[&length[..namespace.len().encode_size()], namespace, message])
 }
 
 impl SigningKey {
@@ -117,7 +149,7 @@ impl SigningKey {
             prefix: [0; 32],
             scalar: Scalar::ZERO,
         });
-        let point = secret.expose_mut(|secret| secret.expand(seed, &mut { Scratch::ZERO }));
+        let point = secret.expose_mut(|secret| secret.expand(seed, &mut Scratch::new()));
         Self {
             secret,
             verifying_key: VerifyingKey {
@@ -130,7 +162,7 @@ impl SigningKey {
     /// Signs the concatenation of `parts`.
     fn sign_parts(&self, parts: &[&[u8]]) -> Signature {
         self.secret
-            .expose(|secret| secret.sign(&self.verifying_key, parts, &mut { Scratch::ZERO }))
+            .expose(|secret| secret.sign(&self.verifying_key, parts, &mut Scratch::new()))
     }
 
     /// The verifying key associated with this signing key.
@@ -153,8 +185,7 @@ impl SigningKey {
     ///
     /// [RFC 8032]: https://www.rfc-editor.org/rfc/rfc8032
     pub fn sign(&self, namespace: &[u8], msg: &[u8]) -> Signature {
-        // These are the parts of [`union_unique`]. Hashing them one by one copies no message.
-        self.sign_parts(&[&namespace.len().encode(), namespace, msg])
+        with_parts(namespace, msg, |parts| self.sign_parts(parts))
     }
 
     /// Signs an unframed message for raw Ed25519 test-vector checks.
@@ -175,9 +206,8 @@ impl Expanded {
         // The first half becomes our secret scalar material, while the second half
         // is the private prefix we use to derive deterministic nonces.
         self.seed.copy_from_slice(seed);
-        let mut hasher = sha2::Sha512::new();
-        hasher.update(seed);
-        Digest::finalize_into_reset(&mut hasher, (&mut scratch.digest).into());
+        scratch.hasher.update(seed);
+        Digest::finalize_into_reset(&mut scratch.hasher, (&mut scratch.digest).into());
         let (low, high) = scratch.digest.split_at_mut(32);
         self.prefix.copy_from_slice(high);
 
@@ -199,7 +229,7 @@ impl Expanded {
         high.fill(0);
         self.scalar = scratch.arithmetic.reduce_bytes(&scratch.digest);
 
-        scratch.point = G::mul_base_secret(&scratch.bytes);
+        G::mul_base_secret(&scratch.bytes, &mut scratch.point);
         scratch.point.to_affine()
     }
 
@@ -214,26 +244,26 @@ impl Expanded {
         let mut scratch = WipeOnDrop::new(scratch);
         let scratch = &mut *scratch;
 
-        // The `zeroize` feature of `sha2` makes a hasher wipe itself on drop.
-        let mut hasher = sha2::Sha512::new();
-        hasher.update(self.prefix.as_slice());
+        scratch.hasher.update(self.prefix.as_slice());
         for part in parts {
-            hasher.update(part);
+            scratch.hasher.update(part);
         }
-        Digest::finalize_into_reset(&mut hasher, (&mut scratch.digest).into());
+        Digest::finalize_into_reset(&mut scratch.hasher, (&mut scratch.digest).into());
         scratch.nonce = scratch.arithmetic.reduce_bytes(&scratch.digest);
-        scratch.bytes = scratch.nonce.to_bytes();
-        scratch.point = G::mul_base_secret(&scratch.bytes);
+        scratch.nonce.write_bytes(&mut scratch.bytes);
+        G::mul_base_secret(&scratch.bytes, &mut scratch.point);
         let r_bytes = scratch.point.compress();
 
-        let mut challenge = sha2::Sha512::new();
-        challenge.update(r_bytes);
-        challenge.update(verifying_key.bytes.as_bytes());
+        scratch.hasher.update(r_bytes);
+        scratch.hasher.update(verifying_key.bytes.as_bytes());
         for part in parts {
-            challenge.update(part);
+            scratch.hasher.update(part);
         }
-        let challenge = Scalar::from_bytes_mod_order_wide(&challenge.finalize().into());
-        scratch.product = scratch.arithmetic.mul_mod_l(&challenge, &self.scalar);
+        Digest::finalize_into_reset(&mut scratch.hasher, (&mut scratch.digest).into());
+        scratch.challenge = scratch.arithmetic.reduce_bytes(&scratch.digest);
+        scratch.product = scratch
+            .arithmetic
+            .mul_mod_l(&scratch.challenge, &self.scalar);
         let s = scratch
             .arithmetic
             .add_mod_l(&scratch.nonce, &scratch.product);
@@ -432,12 +462,12 @@ impl VerifyingKey {
         "encoding is not a curve point",
     );
 
-    fn verify_message(&self, msg: &[u8], sig: &Signature) -> bool {
+    fn verify_parts(&self, parts: &[&[u8]], sig: &Signature) -> bool {
         core::verify(
             &self.bytes,
             &self.point,
             &core::Signature::from_bytes(sig.bytes),
-            msg,
+            parts,
         )
     }
 
@@ -449,14 +479,13 @@ impl VerifyingKey {
     /// Panics if `namespace` is longer than `u32::MAX` bytes.
     #[must_use]
     pub fn verify(&self, namespace: &[u8], msg: &[u8], sig: &Signature) -> bool {
-        let msg = union_unique(namespace, msg);
-        self.verify_message(&msg, sig)
+        with_parts(namespace, msg, |parts| self.verify_parts(parts, sig))
     }
 
     /// Verifies an unframed message for raw Ed25519 test-vector checks.
     #[cfg(test)]
     pub(crate) fn verify_raw(&self, msg: &[u8], sig: &Signature) -> bool {
-        self.verify_message(msg, sig)
+        self.verify_parts(&[msg], sig)
     }
 
     /// Returns the canonical encoding of this key's point, so tests and fuzz targets can compare
@@ -665,9 +694,13 @@ impl arbitrary::Arbitrary<'_> for Signature {
 
 #[cfg(test)]
 mod tests {
-    use super::{Scalar, Scratch, SecretArithmetic, SigningKey, VerifyingKey};
+    use super::{
+        Digest as _, G, GAffine, Scalar, Scratch, SecretArithmetic, Sha512, SigningKey,
+        VerifyingKey, blank_hasher,
+    };
     use commonware_codec::{Copying, DecodeExt, Encode};
     use commonware_cryptography::{BatchEntry, BatchVerifier as _, PrivateKey, Verifier};
+    use commonware_macros::test_group;
     use commonware_parallel::Sequential;
     use commonware_utils::test_rng;
     use core::cmp::Ordering;
@@ -870,34 +903,69 @@ mod tests {
         fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
 
         assert_zeroize_on_drop::<SigningKey>();
-        assert_zeroize_on_drop::<sha2::Sha512>();
         assert!(core::mem::needs_drop::<SigningKey>());
+    }
+
+    /// Returns every byte of a hasher.
+    ///
+    /// # Safety
+    ///
+    /// The block of the hasher must be initialized, as in a hasher that [`blank_hasher`] returned.
+    unsafe fn hasher_bytes(hasher: &Sha512) -> [u8; size_of::<Sha512>()] {
+        const { assert!(size_of::<Sha512>() == 64 + 16 + 128, "no padding") }
+        // SAFETY: The state, the length and the block fill the hasher. The caller guarantees that
+        // the block is initialized.
+        unsafe { ::core::mem::transmute_copy(hasher) }
+    }
+
+    /// The first block of input stays in a hasher until something overwrites it.
+    #[test_group("miri")]
+    #[test]
+    fn blank_hasher_replaces_every_byte() {
+        let mut hasher = blank_hasher();
+        hasher.update([7; 100]);
+        // SAFETY: Both hashers started as a blank one.
+        unsafe { assert_ne!(hasher_bytes(&hasher), hasher_bytes(&blank_hasher())) };
+        hasher = blank_hasher();
+        // SAFETY: Both hashers are blank.
+        unsafe { assert_eq!(hasher_bytes(&hasher), hasher_bytes(&blank_hasher())) };
+
+        // It hashes like any new hasher.
+        hasher.update(b"message");
+        assert_eq!(hasher.finalize(), Sha512::digest(b"message"));
     }
 
     #[test]
     fn signing_and_expansion_wipe_their_working_values() {
-        fn assert_wiped(scratch: &Scratch) {
+        fn assert_blank(scratch: &Scratch) {
             let Scratch {
+                hasher,
                 digest,
                 bytes,
                 point,
                 nonce,
+                challenge,
                 product,
                 arithmetic,
             } = scratch;
+            // SAFETY: Both hashers started as a blank one.
+            unsafe { assert_eq!(hasher_bytes(hasher), hasher_bytes(&blank_hasher())) };
             assert_eq!(digest, &[0; 64]);
             assert_eq!(bytes, &[0; 32]);
-            assert!(point.is_identity());
-            assert_eq!(nonce.to_bytes(), [0; 32]);
-            assert_eq!(product.to_bytes(), [0; 32]);
+            assert_eq!(point.limbs(), G::IDENTITY.limbs());
+            for scalar in [nonce, challenge, product] {
+                assert_eq!(scalar.to_bytes(), [0; 32]);
+            }
             assert!(arithmetic.is_zero());
         }
 
         let used = || Scratch {
+            hasher: blank_hasher(),
             digest: [1; 64],
             bytes: [1; 32],
-            point: crate::curve::GAffine::BASEPOINT.to_extended(),
+            point: GAffine::BASEPOINT.to_extended(),
             nonce: Scalar::from_u128(1),
+            challenge: Scalar::from_u128(1),
             product: Scalar::from_u128(1),
             arithmetic: SecretArithmetic::ZERO,
         };
@@ -906,12 +974,12 @@ mod tests {
             let mut scratch = used();
             let signature = secret.sign(&key.verifying_key, &[b"message"], &mut scratch);
             assert!(key.verifying_key.verify_raw(b"message", &signature));
-            assert_wiped(&scratch);
+            assert_blank(&scratch);
 
             let mut scratch = used();
             let point = secret.expand(&[9; 32], &mut scratch);
             assert_eq!(point.compress(), *key.verifying_key.bytes.as_bytes());
-            assert_wiped(&scratch);
+            assert_blank(&scratch);
         });
     }
 

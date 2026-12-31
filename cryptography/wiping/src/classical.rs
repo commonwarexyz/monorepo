@@ -2,16 +2,20 @@
 
 use crate::{
     recorder::{FILL, freed},
-    residue::{Public, Seed, nothing, residue},
+    residue::{Public, Residue, Seed, nothing, residue},
 };
 use commonware_codec::{Copying, DecodeExt as _, Encode as _, ReadExt as _};
 use commonware_cryptography::{
     ChaCha20Poly1305, Cipher, Kem, PrivateKey, Secret, Signer, X25519,
-    bls12381::primitives::{
-        ops,
-        variant::{MinPk, MinSig, Variant},
+    bls12381::{
+        self,
+        primitives::{
+            ops,
+            variant::{MinPk, MinSig, Variant},
+        },
     },
     ed25519, secp256r1,
+    transcript::{Transcript, Version},
 };
 use commonware_cryptography_aes::{
     Aes128, Aes192, Aes256, TweakedCtr, ctr_le32_tweaked_batch_256,
@@ -58,6 +62,57 @@ fn signing<S: Signer>() {
     assert_clean(signature::<S>, |seed| {
         black_box(sign::<S>(seed));
     });
+}
+
+/// Signs a secret transcript with a fixed key, and accepts and rejects a signature of one.
+///
+/// Verification is public and wipes nothing. The arguments list the size and the number of secret
+/// bytes of each block that it leaves.
+fn transcripts<S: Signer>(accepted: &[(usize, usize)], rejected: &[(usize, usize)]) {
+    fn left(blocks: &[(usize, usize)]) -> Vec<Residue> {
+        let blocks = blocks.iter();
+        blocks
+            .map(|&(size, bytes)| Residue { size, bytes })
+            .collect()
+    }
+    fn transcript(mut seed: Seed) -> Transcript {
+        let mut transcript = Transcript::new(b"wiping", Version::V1);
+        transcript.commit(&draw::<64>(&mut seed)[..]);
+        transcript
+    }
+    fn key<S: Signer>() -> S {
+        S::random(TestRng::new(0))
+    }
+    fn signature<S: Signer>(seed: Seed) -> Vec<Vec<u8>> {
+        vec![transcript(seed).sign(&key::<S>()).to_vec()]
+    }
+
+    assert_clean(signature::<S>, |seed| {
+        black_box(transcript(seed).sign(&key::<S>()));
+    });
+    let found = residue(signature::<S>, |seed| {
+        let (key, transcript) = (key::<S>(), transcript(seed));
+        let signature = transcript.sign(&key);
+        assert!(transcript.verify(&key.public_key(), &signature));
+    });
+    assert_eq!(found, Ok(left(accepted)));
+    let found = residue(nothing, |seed| {
+        let key = key::<S>();
+        let signature = key.sign(b"", b"another message");
+        assert!(!transcript(seed).verify(&key.public_key(), &signature));
+    });
+    assert_eq!(found, Ok(left(rejected)));
+}
+
+#[test]
+fn transcript_signatures() {
+    transcripts::<ed25519::PrivateKey>(&[], &[]);
+    transcripts::<signing::SigningKey>(&[], &[]);
+    transcripts::<secp256r1::standard::PrivateKey>(&[], &[]);
+    transcripts::<secp256r1::recoverable::PrivateKey>(&[], &[]);
+
+    // The hash of the message to the curve, and the state of the pairing.
+    transcripts::<bls12381::PrivateKey>(&[(192, 192), (3192, 960)], &[(192, 192), (3192, 768)]);
 }
 
 /// Exports a key, imports it, and imports `invalid` bytes that start like the key.

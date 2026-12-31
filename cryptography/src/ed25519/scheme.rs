@@ -1,19 +1,18 @@
 use crate::{
     BatchEntry, BatchVerifier, Secret,
     ed25519::core::{self as ed_core, VerificationKey},
+    parts::with_parts,
 };
 #[cfg(not(feature = "std"))]
-use alloc::borrow::{Cow, ToOwned};
+use alloc::borrow::ToOwned;
 #[cfg(all(not(feature = "std"), feature = "arbitrary"))]
 use alloc::vec::Vec;
 use bytes::BufMut;
-use commonware_codec::{
-    Buf, Encode as _, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write,
-};
+use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_parallel::Strategy;
-use commonware_utils::{Array, Span, union_unique};
+use commonware_utils::{Array, Span};
 use core::{
     fmt::{Debug, Display},
     hash::Hash,
@@ -21,7 +20,7 @@ use core::{
 };
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
-use std::borrow::{Cow, ToOwned};
+use std::borrow::ToOwned;
 
 const CURVE_NAME: &str = "ed25519";
 const PRIVATE_KEY_LENGTH: usize = 32;
@@ -54,12 +53,8 @@ impl crate::Signer for PrivateKey {
 impl PrivateKey {
     #[inline(always)]
     fn sign_inner(&self, namespace: Option<&[u8]>, msg: &[u8]) -> Signature {
-        // Signing hashes the parts of [union_unique] one by one, so no copy of the message is made.
-        self.key.expose(|key| {
-            Signature::from(namespace.map_or_else(
-                || key.sign(&[msg]),
-                |namespace| key.sign(&[&namespace.len().encode(), namespace, msg]),
-            ))
+        with_parts(namespace, msg, |parts| {
+            self.key.expose(|key| Signature::from(key.sign(parts)))
         })
     }
 }
@@ -178,12 +173,11 @@ impl BatchVerifier for PublicKey {
 impl PublicKey {
     #[inline(always)]
     fn verify_inner(&self, namespace: Option<&[u8]>, msg: &[u8], sig: &Signature) -> bool {
-        let payload = namespace
-            .map(|namespace| Cow::Owned(union_unique(namespace, msg)))
-            .unwrap_or_else(|| Cow::Borrowed(msg));
-        self.key
-            .verify(&ed_core::Signature::from(sig.raw), &payload)
-            .is_ok()
+        with_parts(namespace, msg, |parts| {
+            self.key
+                .verify(&ed_core::Signature::from(sig.raw), parts)
+                .is_ok()
+        })
     }
 }
 
@@ -358,7 +352,7 @@ mod tests {
     use commonware_formatting::hex;
     use commonware_math::algebra::Random;
     use commonware_parallel::{Sequential, mocks::explore};
-    use commonware_utils::test_rng;
+    use commonware_utils::{test_rng, union_unique};
 
     fn test_sign_and_verify(
         private_key: PrivateKey,

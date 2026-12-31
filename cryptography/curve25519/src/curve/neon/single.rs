@@ -92,8 +92,9 @@ impl crate::curve::Backend for Backend {
     }
 
     #[inline(always)]
-    fn add_selected(self, point: G, row: &[Niels; 8], digit: i8) -> GCompleted {
-        add_niels(point, basepoint::select(row, digit))
+    fn add_selected(self, point: G, row: &[Niels; 8], digit: i8, entry: &mut Niels) -> GCompleted {
+        basepoint::select(row, digit, entry);
+        add_niels(point, *entry)
     }
 }
 

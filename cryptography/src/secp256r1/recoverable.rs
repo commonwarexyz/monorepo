@@ -1,20 +1,12 @@
-cfg_if::cfg_if! {
-    if #[cfg(feature = "std")] {
-        use std::borrow::Cow;
-    } else {
-        use alloc::borrow::Cow;
-    }
-}
 use super::common::{
     CURVE_NAME, PRIVATE_KEY_LENGTH, PUBLIC_KEY_LENGTH, PrivateKeyInner, PublicKeyInner,
     impl_private_key_wrapper, impl_public_key_wrapper,
 };
+use crate::parts::with_parts;
 use bytes::BufMut;
-use commonware_codec::{
-    Buf, Encode as _, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write,
-};
+use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
 use commonware_formatting::Hex;
-use commonware_utils::{Array, Span, union_unique};
+use commonware_utils::{Array, Span};
 use core::{
     fmt::{Debug, Display},
     hash::{Hash, Hasher},
@@ -25,6 +17,7 @@ use p256::{
     ecdsa::{VerifyingKey, signature::MultipartSigner},
     elliptic_curve::scalar::IsHigh,
 };
+use sha2::{Digest as _, Sha256};
 
 const BASE_SIGNATURE_LENGTH: usize = 64; // R || S
 const SIGNATURE_LENGTH: usize = 1 + BASE_SIGNATURE_LENGTH; // RecoveryId || R || S
@@ -51,15 +44,10 @@ impl crate::Signer for PrivateKey {
 impl PrivateKey {
     #[inline(always)]
     fn sign_inner(&self, namespace: Option<&[u8]>, msg: &[u8]) -> Signature {
-        // Signing hashes the parts of [union_unique] one by one, so no copy of the message is made.
-        let prefix = namespace.map(|namespace| namespace.len().encode());
-        let parts = [
-            prefix.as_deref().unwrap_or_default(),
-            namespace.unwrap_or_default(),
-            msg,
-        ];
         let (mut signature, mut recovery_id): (p256::ecdsa::Signature, RecoveryId) =
-            self.0.key.expose(|key| key.multipart_sign(&parts));
+            with_parts(namespace, msg, |parts| {
+                self.0.key.expose(|key| key.multipart_sign(parts))
+            });
 
         // The signing algorithm generates k, then calculates r <- x(k * G). Normalizing s by negating it is equivalent
         // to negating k. This has no effect on x(k * G) but y(-k * G) = -y(k * G), hence the need to flip the bit if
@@ -127,11 +115,14 @@ impl Signature {
 
     #[inline(always)]
     fn recover_signer_inner(&self, namespace: Option<&[u8]>, msg: &[u8]) -> Option<PublicKey> {
-        let payload = namespace.map_or(Cow::Borrowed(msg), |namespace| {
-            Cow::Owned(union_unique(namespace, msg))
+        let digest = with_parts(namespace, msg, |parts| {
+            let mut hasher = Sha256::new();
+            for part in parts {
+                hasher.update(part);
+            }
+            hasher.finalize()
         });
-
-        VerifyingKey::recover_from_msg(payload.as_ref(), &self.signature, self.recovery_id)
+        VerifyingKey::recover_from_prehash(&digest, &self.signature, self.recovery_id)
             .ok()
             .map(|k| PublicKey(PublicKeyInner::from(k)))
     }

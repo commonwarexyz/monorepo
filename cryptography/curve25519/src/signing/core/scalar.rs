@@ -264,10 +264,15 @@ impl Scalar {
     /// Returns the canonical little-endian encoding of this scalar.
     pub fn to_bytes(self) -> [u8; 32] {
         let mut bytes = [0u8; 32];
-        for (chunk, limb) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(self.0) {
+        self.write_bytes(&mut bytes);
+        bytes
+    }
+
+    /// Writes what [`Self::to_bytes`] returns to `out`, without a copy of the scalar.
+    pub fn write_bytes(&self, out: &mut [u8; 32]) {
+        for (chunk, limb) in out.as_chunks_mut::<8>().0.iter_mut().zip(&self.0) {
             *chunk = limb.to_le_bytes();
         }
-        bytes
     }
 
     /// Constructs a scalar from a little-endian 128-bit value. Always canonical, since every

@@ -3,7 +3,7 @@
 //! # Changes vs. Upstream
 //!
 //! - Uses [`curve25519_dalek`] rather than [`curve25519_dalek_ng`] to support AVX2/AVX512 on x86 platforms.
-//! - Reduces the clamped Ed25519 scalar with [`Scalar::from_bytes_mod_order`] before public-key
+//! - Reduces the clamped Ed25519 scalar with [`Scalar::from_bytes_mod_order_wide`] before public-key
 //!   derivation and scalar-scalar arithmetic (equivalent to [`ed25519_zebra`]).
 //! - Keeps the signing key in a [`Secret`](crate::Secret). It has no `Debug` output and no
 //!   conversions.
@@ -20,7 +20,7 @@
 //! [`ed25519_consensus`]: https://crates.io/crates/ed25519-consensus
 //! [`ed25519_zebra`]: https://crates.io/crates/ed25519-zebra
 //! [`curve25519_dalek_ng`]: https://crates.io/crates/curve25519-dalek-ng
-//! [`Scalar::from_bytes_mod_order`]: curve25519_dalek::scalar::Scalar::from_bytes_mod_order
+//! [`Scalar::from_bytes_mod_order_wide`]: curve25519_dalek::scalar::Scalar::from_bytes_mod_order_wide
 
 #![allow(
     clippy::multiple_inherent_impl,

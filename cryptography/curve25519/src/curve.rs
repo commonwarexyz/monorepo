@@ -119,23 +119,33 @@ impl F {
         Self(l)
     }
 
-    /// Carry-propagates the limbs for canonical serialization.
-    ///
-    /// The returned limbs are below `2^51`, except limb 1, which may equal `2^51`.
-    const fn carry(&self) -> Self {
-        let mut l = Self::reduce(self.0).0;
-        l[1] += l[0] >> LIMB_BITS;
-        l[0] &= MASK_51;
-        Self(l)
+    /// Serializes the canonical representative as 255 little-endian bits.
+    pub fn to_bytes(mut self) -> [u8; 32] {
+        let mut out = [0; 32];
+        self.write_bytes(&mut out);
+        out
     }
 
-    /// Serializes the canonical representative as 255 little-endian bits.
-    pub fn to_bytes(self) -> [u8; 32] {
-        let mut l = self.carry().0;
+    /// Writes what [`Self::to_bytes`] returns to `out`.
+    ///
+    /// The limbs become canonical in place, so a secret value is only in `self` and `out`.
+    #[inline(always)]
+    pub fn write_bytes(&mut self, out: &mut [u8; 32]) {
+        let l = &mut self.0;
+
+        // Every limb is below `2^51` after the carries, except limb 1, which may equal `2^51`.
+        for i in 0..LIMBS - 1 {
+            l[i + 1] += l[i] >> LIMB_BITS;
+            l[i] &= MASK_51;
+        }
+        l[0] += (l[LIMBS - 1] >> LIMB_BITS) * 19;
+        l[LIMBS - 1] &= MASK_51;
+        l[1] += l[0] >> LIMB_BITS;
+        l[0] &= MASK_51;
 
         // Adding 19 overflows bit 255 exactly when l >= p.
         let mut q = 19;
-        for &limb in &l {
+        for &limb in l.iter() {
             q = (limb + q) >> LIMB_BITS;
         }
 
@@ -146,22 +156,11 @@ impl F {
         }
         l[LIMBS - 1] &= MASK_51;
 
-        let mut words = [0u64; 4];
-        for (i, limb) in l.into_iter().enumerate() {
-            let bit = i * LIMB_BITS;
-            let word = bit / 64;
-            let shift = bit % 64;
-            words[word] |= limb << shift;
-            if shift > 64 - LIMB_BITS {
-                words[word + 1] |= limb >> (64 - shift);
-            }
+        // Word `i` starts at bit `13 * i` of limb `i`, and the next limb fills the rest.
+        for (i, chunk) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let skip = (64 - LIMB_BITS) * i;
+            *chunk = (l[i] >> skip | l[i + 1] << (LIMB_BITS - skip)).to_le_bytes();
         }
-
-        let mut out = [0u8; 32];
-        for (chunk, word) in out.as_chunks_mut::<8>().0.iter_mut().zip(words) {
-            *chunk = word.to_le_bytes();
-        }
-        out
     }
 
     /// Returns whether two canonical representatives are equal.
@@ -465,7 +464,7 @@ impl G {
     };
 
     /// Compresses this point to its canonical Ed25519 encoding.
-    pub fn compress(self) -> [u8; 32] {
+    pub fn compress(&self) -> [u8; 32] {
         let z_inverse = self.z.invert();
         let x = self.x.mul(z_inverse);
         let mut bytes = self.y.mul(z_inverse).to_bytes();
@@ -474,7 +473,11 @@ impl G {
     }
 
     /// Converts this point to affine representation.
-    pub const fn to_affine(self) -> GAffine {
+    #[allow(
+        clippy::wrong_self_convention,
+        reason = "a borrow makes no copy of a secret point"
+    )]
+    pub const fn to_affine(&self) -> GAffine {
         let z_inverse = self.z.invert();
         let x = self.x.mul(z_inverse);
         let y = self.y.mul(z_inverse);
@@ -570,6 +573,12 @@ impl G {
         self.x.is_zero() && self.y.eq(&self.z)
     }
 
+    /// Returns the limbs of every coordinate, which can differ between equal points.
+    #[cfg(test)]
+    pub const fn limbs(&self) -> [[u64; LIMBS]; 4] {
+        [self.x.0, self.y.0, self.t.0, self.z.0]
+    }
+
     /// Drops the `T` coordinate, which doubling does not read.
     #[inline(always)]
     const fn to_projective(self) -> GProjective {
@@ -603,6 +612,12 @@ pub struct GProjective {
 }
 
 impl GProjective {
+    /// Returns the limbs of every coordinate, which can differ between equal points.
+    #[cfg(test)]
+    pub const fn limbs(&self) -> [[u64; LIMBS]; 3] {
+        [self.x.0, self.y.0, self.z.0]
+    }
+
     /// Returns whether this point represents the identity.
     pub fn is_identity(&self) -> bool {
         self.x.is_zero() && self.y.eq(&self.z)
@@ -971,7 +986,16 @@ pub trait Backend: MBackend + 'static {
     ///
     /// Constant time: every entry of `row` is read, and the selection and negation use masks,
     /// so no branch, memory index, or early exit depends on `digit` or on the points.
-    fn add_selected(self, point: Self::Extended, row: &[Niels; 8], digit: i8) -> Self::Completed;
+    ///
+    /// The entry of the table depends on the secret digit. A backend that keeps it in memory keeps
+    /// it in `entry`, which the caller wipes.
+    fn add_selected(
+        self,
+        point: Self::Extended,
+        row: &[Niels; 8],
+        digit: i8,
+        entry: &mut Niels,
+    ) -> Self::Completed;
 }
 
 /// A computation which can run over an arbitrary [`Backend`].

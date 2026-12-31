@@ -111,7 +111,8 @@ fn x25519_with(ladder: &mut Ladder, scalar: &[u8; 32], u: &[u8; 32], out: &mut [
     F::conditional_swap(&mut ladder.z2, &mut ladder.z3, swap);
     // When the result is the identity, z2 is zero, and so is its "inverse" z2^(p - 2), making
     // the output all zeros.
-    *out = ladder.x2.mul(ladder.z2.invert()).to_bytes();
+    ladder.a = ladder.x2.mul(ladder.z2.invert());
+    ladder.a.write_bytes(out);
     ladder.zeroize();
 }
 

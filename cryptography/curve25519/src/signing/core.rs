@@ -573,12 +573,17 @@ fn straus<B: Backend, const N: usize>(
 /// Verifies one signature per the [module's validation criteria](super).
 ///
 /// `a_point` must be the point `a_bytes` encodes.
-pub fn verify(a_bytes: &VerifyingKeyBytes, a_point: &GAffine, sig: &Signature, msg: &[u8]) -> bool {
+pub fn verify(
+    a_bytes: &VerifyingKeyBytes,
+    a_point: &GAffine,
+    sig: &Signature,
+    parts: &[&[u8]],
+) -> bool {
     with_backend(Verify {
         a_bytes,
         a_point,
         sig,
-        msg,
+        parts,
     })
 }
 
@@ -587,7 +592,8 @@ struct Verify<'a> {
     a_bytes: &'a VerifyingKeyBytes,
     a_point: &'a GAffine,
     sig: &'a Signature,
-    msg: &'a [u8],
+    /// The message in parts.
+    parts: &'a [&'a [u8]],
 }
 
 impl WithBackend for Verify<'_> {
@@ -604,9 +610,12 @@ impl WithBackend for Verify<'_> {
             return false;
         };
         let a = self.a_point.to_extended();
-        let h = Scalar::from_bytes_mod_order_wide(
-            &Sha512::hash(&[&self.sig.r, self.a_bytes.as_bytes(), self.msg]).0,
-        );
+        let mut hasher = Sha512::default();
+        hasher.update(&self.sig.r).update(self.a_bytes.as_bytes());
+        for part in self.parts {
+            hasher.update(part);
+        }
+        let h = Scalar::from_bytes_mod_order_wide(&hasher.finalize().1.0);
 
         // With `v = u*h (mod L)`, `[8](u*s*B - u*R - v*A) = u*[8](s*B - R - h*A)` because `[8]`
         // maps every point into the prime-order subgroup. Since `0 < |u| < L`, one side is the
