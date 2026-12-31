@@ -1,6 +1,7 @@
 # commonware-p2p-fuzz
 
-Fuzz targets for the `commonware-p2p` crate, built with `cargo-fuzz`.
+Fuzz targets for the `commonware-p2p` crate, and for the resolver and buffered broadcast engines
+over its `lookup` network, built with `cargo-fuzz`.
 
 | Target | What it runs |
 |---|---|
@@ -12,6 +13,7 @@ Fuzz targets for the `commonware-p2p` crate, built with `cargo-fuzz`.
 | `discovery_hosts` | `discovery` with one simulated machine per peer and a fault plan. |
 | `mux` | The subchannel multiplexer (`utils::mux`) of two peers over an in-memory wire. |
 | `transport_boundary` | `lookup` with one simulated machine per peer, small buffers, a Byzantine peer, blocks and a fault plan. |
+| `authenticated_resolver_broadcast` | The `resolver::p2p` engine and the `broadcast::buffered` engine on two channels of one `lookup` network per peer, with a Byzantine peer and a fault plan. |
 
 ## Simulated target
 
@@ -164,6 +166,84 @@ Six checks judge each run:
   accepted before. The time the harness spends carrying out a block during the check extends the
   bound. While a block is in force, the check runs until that bound ends.
 - `RUNNING`: the channel of a peer whose network runs never closes.
+
+## Resolver and broadcast target
+
+The harness is `src/authenticated_apps.rs`, run by the `authenticated_resolver_broadcast` target.
+Four or five peers run `lookup`, each on its own host of the deterministic runtime. Every honest
+peer runs the resolver engine on channel 0 and the buffered broadcast engine on channel 1 of its
+one network, and both engines use the network's oracle as their peer provider and blocker. The
+middle peer (`peers / 2`) is Byzantine: its network runs the honest code, but the harness drives
+both of its channels. It ignores requests, answers them with corrupt values or `Error`, sends
+frames that do not decode on either channel, floods fresh or repeated requests, broadcasts valid
+messages (fresh ones or copies of honest ones), and writes random bytes to an honest listener on a
+raw connection.
+Each value has a ground truth of 16 to 256 bytes, which the honest producers serve for the keys
+they hold.
+
+Each run picks the number of peers, the actors' mailbox size (32, 4 or 1), the send window and
+read buffer of every socket (64 KiB, 4 KiB or 256 B), optionally one honest peer whose channel
+quota is 4 messages per second instead of 16, the resolver and broadcast priorities, the cache
+size per sender (2, 4 or 8), the block duration (one hour or 2 seconds), the fetch timeout
+(500 ms, 1.5 s or 3 s), the fetch retry delay (0, 50 or 200 ms) and the producer delay (up to
+20 ms). The operations fetch keys (also targeted at chosen peers), cancel, retain and clear
+fetches, publish keys, broadcast fresh or duplicate messages, subscribe to and get messages, fire
+bursts of fetches and broadcasts, track fresh peer sets that leave peers out, make the Byzantine
+peer act, and sleep. The last bytes of the input give the fault plan of the host targets; a
+restart that moves a machine to a new port makes every running peer track a fresh peer set with
+the new address. The empty input runs one fetch among four peers with no fault.
+
+After the last operation, one heal lifts every fault, restarts every machine that is down and the
+Byzantine machine, clears every honest resolver and tracks the full peer sets again. The harness
+then waits until every queue has drained, by a bound from the configuration and the messages each
+pair's senders accepted, and runs the recovery checks. A run that is still executing after twice
+the longest time its steps can take, computed from the input, panics with `runtime timeout`.
+
+Checks that hold under every configuration:
+
+- `RESOLVER_INTEGRITY`: every subscriber the consumer receives was attached by a fetch to that key
+  on that incarnation of the peer, no subscriber appears twice in one delivery or is delivered
+  again after it completed, every received value is the key's ground truth or a corrupt value the
+  Byzantine peer sent that peer for that key, and every accepted value is the key's ground truth.
+- `BROADCAST_INTEGRITY`: every message a subscription or a `get` returns has the requested digest
+  and equals the message sent with it.
+- `BLOCK_NO_HONEST`: an honest peer's network never reports an honest peer as blocked.
+- `BLOCK_CAUSE`: an honest peer blocks the Byzantine peer only once the Byzantine peer's sender
+  accepted for it a frame that does not decode or a value that is not the ground truth, and the
+  Byzantine peer's network blocks nobody.
+- `ACTOR_LIVENESS`: on every running machine the network and both engines keep running.
+- `CROSS_CHANNEL_BLOCK_ISOLATION`, with the one-hour block: one second after an honest peer's
+  network reports the Byzantine peer blocked, neither a fresh message nor a request that the
+  Byzantine peer sends it afterwards reaches its engines, whichever channel caused the block, and
+  its resolver sends the Byzantine peer no request, even for a fetch targeted at it alone.
+
+Checks after the heal, with every fault lifted and the quotas, payloads and timeouts inside the
+quota-sizing contract that the module documentation states with its bounds:
+
+- `RESOLVER_RECOVERY`: every honest peer resolves a probe key from the next honest peer and, with
+  the one-hour block, every honest peer that blocks the Byzantine peer resolves it from any peer.
+- `BROADCAST_RECOVERY`: every honest peer receives a probe from every other honest peer.
+- `ERROR_RETRY`: one at a time, every honest peer that does not block the Byzantine peer fetches
+  a key from it alone; once the Byzantine peer reads the live request, the fetch also targets the
+  next honest peer, which holds the key, and the Byzantine peer answers `Error`, as it answers
+  every later request of the fetch. The check is anchored at the moment the Byzantine peer's
+  sender accepts that `Error`. The fetch sends its first request within a bound, to the
+  Byzantine peer, and the `Error` to it is sent before it could time out; the fetch sends no
+  other request before the `Error`, since a new target does not make the resolver send a request
+  for an active fetch; its first request after the `Error` leaves before the first request could
+  time out; it ends with the key only after a request to the honest peer sent after the `Error`,
+  and the key arrives before that request could time out; and the `Error` does not make the
+  honest peer block the Byzantine peer. Sends, the `Error` and deliveries are stamped with one
+  sequence, so events of the same millisecond keep their order. The resolver samples peers with
+  replacement, so a fetch that keeps picking the Byzantine peer and never asks the honest peer is
+  cancelled after a bounded wait, and its resolution is not judged.
+- `UNBLOCK_RECOVERY`, with the 2-second block: after the block report below, every honest peer,
+  still blocking the Byzantine peer, resolves a key that only the Byzantine peer, now answering
+  honestly, holds, once the block expires and the pair reconnects.
+- `BLOCK_BOUND`: every honest peer that does not block the Byzantine peer gets one blockable
+  frame from it over the healed connection (a channel-1 frame that does not decode, or a corrupt
+  answer to a fetch targeted at it) and reports the block within the bound the quotas give.
+  Blockable frames before the heal are not judged, since faults and full queues may drop them.
 
 ## Mux target
 
