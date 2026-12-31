@@ -2879,12 +2879,15 @@ name = "commonware-p2p-fuzz"
 version = "2026.12.0"
 dependencies = [
  "arbitrary",
+ "bytes",
  "commonware-actor",
+ "commonware-broadcast",
  "commonware-codec",
  "commonware-cryptography",
  "commonware-macros",
  "commonware-p2p",
  "commonware-parallel",
+ "commonware-resolver",
  "commonware-runtime",
  "commonware-stream",
  "commonware-utils",

@@ -33,6 +33,7 @@ use std::{
     time::Duration,
 };
 
+pub mod authenticated_apps;
 pub mod hosts;
 pub mod mux;
 pub mod simulated;

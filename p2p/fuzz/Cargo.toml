@@ -14,12 +14,15 @@ unused_dependencies = "allow"
 
 [dependencies]
 arbitrary = { workspace = true, features = ["derive"] }
+bytes.workspace = true
 commonware-actor.workspace = true
+commonware-broadcast.workspace = true
 commonware-codec.workspace = true
 commonware-cryptography.workspace = true
 commonware-macros.workspace = true
 commonware-p2p = { workspace = true, features = ["arbitrary"] }
 commonware-parallel.workspace = true
+commonware-resolver.workspace = true
 commonware-runtime.workspace = true
 commonware-stream.workspace = true
 commonware-utils = { workspace = true, features = ["arbitrary"] }
@@ -82,6 +85,13 @@ bench = false
 [[bin]]
 name = "transport_boundary"
 path = "fuzz_targets/transport_boundary.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "authenticated_resolver_broadcast"
+path = "fuzz_targets/authenticated_resolver_broadcast.rs"
 test = false
 doc = false
 bench = false
