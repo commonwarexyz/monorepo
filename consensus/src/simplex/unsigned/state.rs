@@ -24,7 +24,7 @@ use crate::{
     types::{Epoch, Participant, Round, TermLength, View},
 };
 use commonware_cryptography::{Digest, PublicKey, certificate::Roster as _};
-use commonware_utils::{Faults, N3f1, bitmap::BitMap, ordered::Quorum};
+use commonware_utils::{N3f1, bitmap::BitMap, ordered::Quorum};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
@@ -646,8 +646,8 @@ where
         );
 
         let n = verifier.participants().len();
-        let quorum = N3f1::quorum(n) as usize;
-        let weak_quorum = N3f1::max_faults(n) as usize + 1;
+        let quorum = verifier.participants().quorum::<N3f1>() as usize;
+        let weak_quorum = verifier.participants().max_faults::<N3f1>() as usize + 1;
         let me = verifier.me().and_then(|m| m.signer());
         let configured_floor_view = floor.view();
         let cv = View::new(

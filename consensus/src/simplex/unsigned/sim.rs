@@ -40,6 +40,10 @@ use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::collections::{BTreeMap, BTreeSet};
 
+fn max_faults(n: usize) -> usize {
+    N3f1::max_faults(commonware_utils::NZU32!(n.try_into().unwrap())) as usize
+}
+
 type SimOutput = Output<PublicKey, Sha256Digest>;
 
 /// Share of the turns with two or more records in one journal section that a crash during the
@@ -365,7 +369,7 @@ impl Sim {
         elector: RoundRobin<Sha256>,
         floor_view: u64,
     ) -> Self {
-        let f = N3f1::max_faults(n) as usize;
+        let f = max_faults(n);
         assert!(
             num_byzantine <= f,
             "byzantine count exceeds N3f1 fault bound"
@@ -1810,7 +1814,7 @@ fn sim_b_returning_node_at_tip_without_finality() {
 #[test]
 fn sim_c_withheld_finalize() {
     for n in [4usize, 7] {
-        let f = N3f1::max_faults(n) as usize;
+        let f = max_faults(n);
         for seed in 0..250u64 {
             let mut sim = Sim::new(
                 30_000 + (n as u64) * 1000 + seed,
@@ -1956,7 +1960,7 @@ fn sim_c_withheld_finalize() {
 #[test]
 fn sim_d_cluster_restart_mid_view() {
     for n in [4usize, 5, 7] {
-        let f = N3f1::max_faults(n) as usize;
+        let f = max_faults(n);
         for seed in 0..170u64 {
             let mut sim = Sim::new(
                 40_000 + (n as u64) * 1000 + seed,
@@ -2208,7 +2212,7 @@ fn sim_e_split_exits() {
 #[test]
 fn sim_f_byzantine_leader_equivocates_and_echoes_all() {
     for n in [4usize, 7] {
-        let f = N3f1::max_faults(n) as usize;
+        let f = max_faults(n);
         for seed in 0..250u64 {
             let mut sim = Sim::new(
                 60_000 + (n as u64) * 1000 + seed,
@@ -2281,7 +2285,7 @@ fn sim_f_byzantine_leader_equivocates_and_echoes_all() {
 #[test]
 fn sim_g_byzantine_proposal_nonexistent_ancestry() {
     for n in [4usize, 7] {
-        let f = N3f1::max_faults(n) as usize;
+        let f = max_faults(n);
         for seed in 0..250u64 {
             let mut sim = Sim::new(
                 70_000 + (n as u64) * 1000 + seed,
@@ -2348,7 +2352,7 @@ fn sim_g_byzantine_proposal_nonexistent_ancestry() {
 #[test]
 fn sim_h_restart_echo_attack() {
     for &(n, restarts) in &[(7usize, 3usize), (13usize, 2usize)] {
-        let f = N3f1::max_faults(n) as usize;
+        let f = max_faults(n);
         for seed in 0..250u64 {
             let mut sim = Sim::new(
                 100_000 + (n as u64) * 1000 + seed,
@@ -3406,7 +3410,7 @@ fn sim_lossy_adversarial_many_seeds_and_sizes() {
     let (mut crashes, mut two_section_crashes, mut removing_prunes, mut two_section_restarts) =
         (0, 0, 0, 0);
     for n in [4usize, 5, 6, 7, 10] {
-        let f = N3f1::max_faults(n) as usize;
+        let f = max_faults(n);
         let floored = (0..seeds_per_n.div_ceil(4)).map(|seed| (1_000_000 + seed, START_FLOOR_VIEW));
         for (seed, floor_view) in (0..seeds_per_n).map(|seed| (seed, 0)).chain(floored) {
             let full_seed = 80_000 + (n as u64) * 10_000 + seed;
