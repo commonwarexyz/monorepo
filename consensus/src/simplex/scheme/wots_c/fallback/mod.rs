@@ -93,13 +93,13 @@ use stateless::{Part, Scheme as Fallback};
 impl<D: Digest, P: PublicKey, V: Variant, E: EpochConfig, K: Signer> CertificateVerifier<D>
     for Scheme<P, V, E, K>
 {
-    const TRANSFERABLE: bool = true;
+    const TRANSFER: crate::simplex::scheme::Transfer = crate::simplex::scheme::Transfer::All;
 }
 
 impl<D: Digest, P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> CertificateVerifier<D>
     for LightVerifier<P, V, E, F>
 {
-    const TRANSFERABLE: bool = true;
+    const TRANSFER: crate::simplex::scheme::Transfer = crate::simplex::scheme::Transfer::All;
 }
 
 mod stateless {

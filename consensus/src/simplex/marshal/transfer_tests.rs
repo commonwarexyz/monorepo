@@ -540,7 +540,7 @@ fn test_transfer_fetches_and_serves_by_transferability<S: TestScheme>(
             app.clone(),
         )
         .await;
-        let transferable = S::TRANSFERABLE;
+        let transferable = S::TRANSFER.notarizations();
         let round = |v: u64| Round::new(Epoch::zero(), View::new(v));
 
         // A fallback by round and a notarized hint, a finalized hint to one peer, and a
@@ -1180,7 +1180,7 @@ fn test_transfer_sibling_certification_gates<W: Wrapper>(#[case] _wrapper: Phant
         handle.abort();
         let _ = handle.await;
         let cert_a = wrapper.certify(round, block_a.digest()).await.await;
-        if <W::Scheme as CertificateVerifier<D>>::TRANSFERABLE {
+        if <W::Scheme as CertificateVerifier<D>>::TRANSFER.notarizations() {
             assert_ne!(cert_a, Ok(true), "the gate of block A must be dropped");
         } else {
             assert_eq!(cert_a, Ok(true), "block A must certify from its gate");
@@ -1961,7 +1961,7 @@ fn test_transfer_notarizations_archive_only_if_transferable<S: TestScheme>(
             assert!(cache_partitions(&context, &cache_prefix, 0, "notarized").await > 0);
             assert_eq!(
                 cache_partitions(&context, &cache_prefix, 0, "notarizations").await > 0,
-                S::TRANSFERABLE,
+                S::TRANSFER.notarizations(),
                 "{run}"
             );
             handle.abort();
@@ -1986,7 +1986,7 @@ fn test_transfer_cache_notarizations_archive_through_an_epoch<S: TestScheme>(
     let runner = deterministic::Runner::timed(Duration::from_secs(30));
     runner.start(|mut context| async move {
         let fx = S::fixture(&mut context, NUM_VALIDATORS);
-        let kept = S::TRANSFERABLE;
+        let kept = S::TRANSFER.notarizations();
         let prefix = "transfer-cache-epoch";
         let make_cfg = || cache::Config {
             partition_prefix: prefix.to_string(),

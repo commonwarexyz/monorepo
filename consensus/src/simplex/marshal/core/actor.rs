@@ -21,7 +21,7 @@ use crate::{
             resolver::handler::{self, Annotation, Key, Request},
             store::{Blocks, Certificates},
         },
-        scheme::{CertificateVerifier, is_transferable},
+        scheme::{CertificateVerifier, transfer_finalizations, transfer_notarizations},
         types::{Finalization, Notarization, verify_certificates},
     },
     types::{Epoch, Epocher, Height, Round, ViewDelta},
@@ -1038,7 +1038,7 @@ where
 
                 // Hold the certify barrier until the round's notarization
                 // certificate (when one was accepted before this message) is
-                // durable alongside the block. With a non-transferable scheme the
+                // durable alongside the block. When notarizations stay local, the
                 // cache keeps no notarization, so the barrier waits for the block
                 // alone.
                 let notarization_sync;
@@ -1241,7 +1241,7 @@ where
             } => {
                 // With a non-transferable scheme, no peer can prove the finality of a
                 // height.
-                if !is_transferable::<V::Commitment, P::Verifier>() {
+                if !transfer_finalizations::<V::Commitment, P::Verifier>() {
                     debug!(%height, "ignoring finalized hint for non-transferable scheme");
                     return Ok(self);
                 }
@@ -1318,7 +1318,7 @@ where
                     .await
                     .is_none()
                 {
-                    let request = if is_transferable::<V::Commitment, P::Verifier>() {
+                    let request = if transfer_notarizations::<V::Commitment, P::Verifier>() {
                         Request::notarized(round)
                     } else {
                         Request::notarized_block(commitment, round)
@@ -1457,16 +1457,13 @@ where
         response: oneshot::Sender<Bytes>,
         buffer: &Buf,
     ) {
-        // Peers cannot verify the certificates of a non-transferable scheme, so answer a
-        // request for a certificate as unavailable without faulting the requester.
-        if !is_transferable::<V::Commitment, P::Verifier>() && !matches!(key, Key::Block(_)) {
-            debug!(%key, "refusing to serve certificate for non-transferable scheme");
-            return;
-        }
         // A notarization names the block by commitment. If the cache can already
         // identify both records, the reader can fetch their values together.
         let (commitment, proof) = match key {
             Key::Finalized { height } => {
+                if !transfer_finalizations::<V::Commitment, P::Verifier>() {
+                    return;
+                }
                 let _ = self.reader.enqueue(reader::Message::Serve {
                     span: Span::current(),
                     height,
@@ -1476,6 +1473,9 @@ where
             }
             Key::Block(commitment) => (commitment, None),
             Key::Notarized { round } => {
+                if !transfer_notarizations::<V::Commitment, P::Verifier>() {
+                    return;
+                }
                 if let Some(read) = self.cache.prepare_notarized_read(round, buffer).await {
                     self.forward_read(response, async move {
                         Ok(reader::prepared(read.await)?.map(|pair| pair.encode()))
@@ -1618,11 +1618,11 @@ where
         // parent. A round the caller supplies bounds it regardless.
         match fallback {
             CommitmentFallback::FetchByRound { round } => {
-                // With a transferable scheme, fetch the notarized proposal by round so
+                // With transferable notarizations, fetch the notarized proposal by round so
                 // the peer's certificate ties the block to the round. Otherwise, fetch
                 // by commitment with the same round bound so no peer certificate is
                 // requested or verified.
-                let request = if is_transferable::<V::Commitment, P::Verifier>() {
+                let request = if transfer_notarizations::<V::Commitment, P::Verifier>() {
                     Some(Request::notarized(round))
                 } else {
                     match key {
@@ -1720,7 +1720,7 @@ where
 
         // The finalization of a non-transferable scheme cannot be verified. Callers
         // supply the floor from trusted configuration on that path.
-        if is_transferable::<V::Commitment, P::Verifier>() {
+        if transfer_finalizations::<V::Commitment, P::Verifier>() {
             let Some(scoped) = self.provider.scoped(finalization.epoch()) else {
                 panic!("floor finalization epoch unavailable");
             };
@@ -2072,7 +2072,7 @@ where
                     self.certified.insert(parent, V::parent_commitment(&block));
                 }
 
-                // With a transferable scheme, a round-bound fetch is a
+                // With transferable notarizations, a round-bound fetch is a
                 // `Key::Notarized` delivery and is handled below. Otherwise it
                 // arrives here with the `Notarization` annotation, and the
                 // notarized store at the end of this arm keeps it. In this
@@ -2979,8 +2979,8 @@ where
     }
 
     /// Walk back through locally available blocks from the end of each gap, lowest gap first.
-    /// Request the first missing block by commitment and stop the walk for this pass. With a
-    /// transferable scheme, Marshal also requests finalizations for up to `max_repair` of the
+    /// Request the first missing block by commitment and stop the walk for this pass. With
+    /// `Transfer::All`, Marshal also requests finalizations for up to `max_repair` of the
     /// lowest missing heights across gaps.
     ///
     /// This also handles the "trailing" case where finalizations exist beyond
@@ -3098,11 +3098,9 @@ where
             }
         }
 
-        // With a transferable scheme, also request finalizations for up to
-        // `max_repair` lowest missing heights to shrink gaps in parallel.
-        // Otherwise, peer finalizations cannot be verified, so gap repair relies
-        // solely on the hash-chain walk above.
-        if is_transferable::<V::Commitment, P::Verifier>() {
+        // Only the fully transferable mode requests historical certificates in parallel.
+        // With signed Finalize votes, one certificate can cover the whole gap.
+        if transfer_notarizations::<V::Commitment, P::Verifier>() {
             let missing_items = self
                 .finalized_blocks
                 .missing_items(start, self.max_repair.get());
@@ -3140,7 +3138,7 @@ where
     ///
     /// A finalization delivered by the resolver is not cached. Marshal does not request one for
     /// such a block, so the block waits until its height is hinted again with
-    /// [`Mailbox::hint_finalized`] (with a transferable scheme) or a finalization at or above
+    /// [`Mailbox::hint_finalized`] (when finalizations transfer) or a finalization at or above
     /// its height is stored.
     async fn restore_finalization(
         mut self: Box<Self>,

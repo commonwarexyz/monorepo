@@ -2,7 +2,7 @@ use super::durability::{Interrupted, written};
 use crate::{
     simplex::{
         marshal::core::{Buffer, Variant},
-        scheme::{CertificateVerifier, is_transferable},
+        scheme::{CertificateVerifier, transfer_notarizations},
         types::{Finalization, Notarization},
     },
     types::{Epoch, Height, Round, View},
@@ -37,7 +37,7 @@ const NOTARIZATIONS: &str = "notarizations";
 const FINALIZATIONS: &str = "finalizations";
 
 /// Every archive [`Manager::init_epoch`] can open for an epoch. It opens the notarizations archive
-/// only for a transferable scheme (see [`Manager::KEEPS_NOTARIZATIONS`]).
+/// only when notarizations transfer (see [`Manager::KEEPS_NOTARIZATIONS`]).
 pub(crate) const ARCHIVES: [&str; 5] =
     [VERIFIED, NOTARIZED, CERTIFIED, NOTARIZATIONS, FINALIZATIONS];
 
@@ -79,7 +79,7 @@ where
     ///
     /// Also includes uncertified ancestors fetched during optimistic verification.
     certified_blocks: BlockArchive<R, V>,
-    /// Notarizations stored by view, if the scheme is transferable
+    /// Notarizations stored by view, if notarizations transfer
     notarizations: Option<
         prunable::Archive<
             TwoCap,
@@ -235,10 +235,10 @@ where
     /// Whether the epoch caches keep a notarizations archive, decided once from the scheme.
     ///
     /// Only a peer's request for a notarization by round reads the archive, and marshal answers
-    /// that request only for a transferable scheme. Otherwise the manager opens no partition for
+    /// that request only when notarizations transfer. Otherwise the manager opens no partition for
     /// the archive, [`Self::put_notarization`] and [`Self::start_sync_notarizations`] return a
     /// ready handle, and [`Self::get_notarization`] returns `None`.
-    const KEEPS_NOTARIZATIONS: bool = is_transferable::<V::Commitment, S>();
+    const KEEPS_NOTARIZATIONS: bool = transfer_notarizations::<V::Commitment, S>();
 
     /// Initialize the cache manager and its metadata store.
     #[boxed]

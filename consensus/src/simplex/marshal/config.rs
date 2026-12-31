@@ -33,8 +33,8 @@ pub enum Start<S: Verifier, C: Digest, B> {
     Anchor(B),
     /// Start from a finalized commitment.
     ///
-    /// If the round is still uncovered, marshal verifies the finalization for a transferable
-    /// scheme. With a non-transferable scheme, marshal trusts the floor, logs a warning and
+    /// If the round is still uncovered, Marshal verifies the floor when finalizations transfer.
+    /// Otherwise, Marshal trusts the floor, logs a warning and
     /// skips the provider lookup. Supply the floor from a trusted source. A false floor can
     /// redirect sync to another chain. Use the block's true round. A round that is too high
     /// permanently denies round-bound fetches at or below it.

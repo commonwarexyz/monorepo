@@ -71,7 +71,8 @@ use tracing::debug;
 ///         commonware_consensus::simplex::scheme::CertificateVerifier<D> for Verifier
 ///     {
 ///         #[commonware_macros::stability(ALPHA)]
-///         const TRANSFERABLE: bool = true;
+///         const TRANSFER: commonware_consensus::simplex::scheme::Transfer =
+///             commonware_consensus::simplex::scheme::Transfer::All;
 ///     }
 /// }
 /// type S = index::Verifier;

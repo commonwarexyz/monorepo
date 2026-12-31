@@ -87,10 +87,10 @@ impl_certificate_bls12381_threshold!(Subject<'a, D>, Namespace, N3f1);
 
 impl<D: Digest, N: Array, V: Variant> SimplexVerifier<D> for Scheme<N, V> {
     #[commonware_macros::stability(ALPHA)]
-    const TRANSFERABLE: bool = true;
+    const TRANSFER: super::super::Transfer = super::super::Transfer::All;
 }
 
 impl<D: Digest, V: Variant> SimplexVerifier<D> for CertificateVerifier<V> {
     #[commonware_macros::stability(ALPHA)]
-    const TRANSFERABLE: bool = true;
+    const TRANSFER: super::super::Transfer = super::super::Transfer::All;
 }

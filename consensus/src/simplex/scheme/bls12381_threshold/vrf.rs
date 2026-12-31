@@ -1189,12 +1189,12 @@ impl<N: Array, V: Variant> certificate::Attester for Scheme<N, V> {
 
 impl<D: Digest, N: Array, V: Variant> SimplexVerifier<D> for Scheme<N, V> {
     #[stability(ALPHA)]
-    const TRANSFERABLE: bool = true;
+    const TRANSFER: super::super::Transfer = super::super::Transfer::All;
 }
 
 impl<D: Digest, V: Variant> SimplexVerifier<D> for CertificateVerifier<V> {
     #[stability(ALPHA)]
-    const TRANSFERABLE: bool = true;
+    const TRANSFER: super::super::Transfer = super::super::Transfer::All;
 }
 
 impl<N: Array, V: Variant> certificate::Signer for Scheme<N, V> {

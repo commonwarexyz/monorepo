@@ -359,7 +359,7 @@ where
 }
 
 impl<D: Digest, S: CertificateVerifier<D>> CertificateVerifier<D> for Scheme<S> {
-    const TRANSFERABLE: bool = S::TRANSFERABLE;
+    const TRANSFER: crate::simplex::scheme::Transfer = S::TRANSFER;
 }
 
 #[cfg(test)]

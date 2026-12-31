@@ -28,9 +28,9 @@
 //!
 //! A certificate can form for a block this validator was never asked to verify. Certification
 //! then fetches the block and verifies it under its embedded context, so the application can be
-//! asked to verify more than one block of a round. With a transferable scheme, certifying a block
+//! asked to verify more than one block of a round. With transferable notarizations, certifying a block
 //! stops the verification of any conflicting block of its round because at most one block of a
-//! round is notarized. With a non-transferable scheme, sibling gates of the round stay until
+//! round is notarized. Otherwise, sibling gates of the round stay until
 //! claimed or pruned because consensus can certify more than one payload in a round.
 //!
 //! A validator whose verification stays pending has already voted to notarize the block but
@@ -114,7 +114,7 @@ use crate::{
                 },
             },
         },
-        scheme::{CertificateVerifier, is_transferable},
+        scheme::{CertificateVerifier, transfer_notarizations},
         types::{Activity, CertificateActivity, Context},
     },
     types::{Epocher, Round},
@@ -752,8 +752,8 @@ where
                 // Before casting a notarize vote, ensure the block's embedded context matches
                 // the consensus context.
                 //
-                // Any notarized candidate has at least one honest validator (f+1 with a
-                // transferable scheme) that will verify against this context, so a Byzantine
+                // Any notarized candidate has at least one honest validator (f+1 with
+                // transferable notarizations) that will verify against this context, so a Byzantine
                 // proposer cannot embed a malicious context. Honest validators that did not vote
                 // will later use the block-embedded context to help finalize if Byzantine
                 // validators withhold their finalize votes.
@@ -795,7 +795,7 @@ where
                 //
                 // Once the optimistic verdict is delivered, the certification
                 // gate owns the deferred work. Nullification keeps that gate
-                // alive. Finalization drops it, and with a transferable scheme so
+                // alive. Finalization drops it, and with transferable notarizations so
                 // does certification of a conflicting block of the round.
                 let deferred_rx = marshaled
                     .deferred_verify(context, block, parent_request, Stage::Verified);
@@ -865,7 +865,7 @@ where
         let task = self.gates.claim_with(
             round,
             digest,
-            is_transferable::<B::Digest, S>(),
+            transfer_notarizations::<B::Digest, S>(),
             |block, ack| self.marshal.verified_deferred(round, block, ack),
         );
         if let Some(task) = task {

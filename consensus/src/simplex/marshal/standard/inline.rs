@@ -71,7 +71,7 @@ use crate::{
                 },
             },
         },
-        scheme::{CertificateVerifier, is_transferable},
+        scheme::{CertificateVerifier, transfer_notarizations},
         types::{Activity, CertificateActivity, Context},
     },
     types::{Epocher, Round},
@@ -599,7 +599,7 @@ where
         let task = self.gates.claim_with(
             round,
             digest,
-            is_transferable::<B::Digest, S>(),
+            transfer_notarizations::<B::Digest, S>(),
             |block, ack| self.marshal.verified_deferred(round, block, ack),
         );
 

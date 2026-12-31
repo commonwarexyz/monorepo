@@ -29,13 +29,13 @@ impl_certificate_wots_c!(Subject<'a, D>, Namespace, N3f1);
 impl<D: Digest, N: PublicKey, V: Variant, E: EpochConfig> CertificateVerifier<D>
     for Scheme<N, V, E>
 {
-    const TRANSFERABLE: bool = true;
+    const TRANSFER: super::super::Transfer = super::super::Transfer::All;
 }
 
 impl<D: Digest, N: PublicKey, V: Variant, E: EpochConfig> CertificateVerifier<D>
     for LightVerifier<N, V, E>
 {
-    const TRANSFERABLE: bool = true;
+    const TRANSFER: super::super::Transfer = super::super::Transfer::All;
 }
 
 #[cfg(feature = "mocks")]

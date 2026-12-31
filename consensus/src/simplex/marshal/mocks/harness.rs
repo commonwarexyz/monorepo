@@ -8767,7 +8767,7 @@ pub mod both {
 pub type Both = both::Verifier;
 
 impl<C: commonware_cryptography::Digest> crate::simplex::scheme::CertificateVerifier<C> for Both {
-    const TRANSFERABLE: bool = true;
+    const TRANSFER: crate::simplex::scheme::Transfer = crate::simplex::scheme::Transfer::All;
 }
 
 /// Longest a scheme change case waits for marshal to deliver the blocks below an announced tip.

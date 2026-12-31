@@ -218,7 +218,7 @@ pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
         /// The block.
         block: V::Block,
         /// A channel sent once the syncs have started. The handle covers the block
-        /// sync and, with a transferable scheme, the notarization sync.
+        /// sync and, when notarizations transfer, the notarization sync.
         ack: oneshot::Sender<Handle<()>>,
     },
     /// Attempts to set the sync starting point from a finalized commitment.
@@ -289,7 +289,7 @@ pub enum DigestFallback {
     /// Use this only when the caller has a trusted round for the digest. Digest-keyed
     /// subscriptions intentionally cannot request exact commitment fetches.
     ///
-    /// With a non-transferable scheme, this variant issues no network fetch and waits for local
+    /// Without transferable notarizations, this variant issues no network fetch and waits for local
     /// availability only.
     FetchByRound { round: Round },
 }
@@ -315,9 +315,9 @@ pub enum CommitmentFallback {
     /// Use this when the caller knows a round and commitment from consensus but not the
     /// proposal height, such as proposal construction, verification of a known child, or
     /// certification of a notarized candidate. The round might not be notarized yet, as with
-    /// an uncertified parent. With a transferable scheme, peers serve the request only once they
-    /// hold its notarization, so until then only local availability completes it. With a
-    /// non-transferable scheme, marshal requests `Key::Block(commitment)` bounded by `round`,
+    /// an uncertified parent. With transferable notarizations, peers serve the request only once they
+    /// hold its notarization, so until then only local availability completes it. Otherwise,
+    /// marshal requests `Key::Block(commitment)` bounded by `round`,
     /// which any peer holding the block serves whether or not it holds a notarization. An
     /// unresolved request remains eligible until the processed round floor covers its round. Do
     /// not infer height from the finalized tip or another block. Proposals may build on a parent
@@ -1053,7 +1053,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// epocher cannot map the height to an epoch, or the provider cannot verify
     /// certificates for that epoch, any response to the hinted fetch is ignored.
     ///
-    /// With a non-transferable scheme, this method does nothing, because no peer can prove the
+    /// Without transferable finalizations, this method does nothing, because no peer can prove the
     /// finality of a height. The consensus engine of an epoch is then the only source of its
     /// finality. Keep a finished epoch's engine and Marshal wrapper running (without pruning the
     /// boundary block) while peers may still need to cross the boundary. For nodes further behind
@@ -1081,8 +1081,8 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// local ingress. It closes without delivery only when marshal can no longer obtain the block.
     ///
     /// The `fallback` parameter controls whether marshal also asks peers for the missing block.
-    /// Digest-keyed subscriptions only support waiting locally or fetching by round. With a
-    /// non-transferable scheme, [`DigestFallback::FetchByRound`] issues no network fetch and
+    /// Digest-keyed subscriptions only support waiting locally or fetching by round. Without
+    /// transferable notarizations, [`DigestFallback::FetchByRound`] issues no network fetch and
     /// waits locally only.
     ///
     /// Delivery makes no durability promise. A delivered block may not have been persisted by
@@ -1142,9 +1142,9 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// Hint that peers may have the block notarized at `round`.
     ///
     /// This issues a round-bound resolver request without registering a new
-    /// block subscriber. With a transferable scheme, it requests the notarized
+    /// block subscriber. With transferable notarizations, it requests the notarized
     /// proposal for `round` and uses `commitment` only to skip the fetch when
-    /// the block is already local. With a non-transferable scheme, it requests
+    /// the block is already local. Otherwise, it requests
     /// `Key::Block(commitment)` bounded by `round` so no peer certificate is
     /// required.
     ///
@@ -1169,7 +1169,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// verify, certify, or repair from. It is not a candidate fetch path.
     ///
     /// With [`DigestFallback::FetchByRound`], that round is the stream's bound (see
-    /// [`BlockProvider::subscribe_parent`]), though with a non-transferable scheme the starting
+    /// [`BlockProvider::subscribe_parent`]), though without transferable notarizations the starting
     /// digest lookup issues no network fetch and waits locally only. With
     /// [`DigestFallback::Wait`] the stream passes no bound, so start only from a block whose
     /// ancestry has been checked, such as a certified or finalized block.
@@ -1320,9 +1320,9 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     ///
     /// If the floor is above the processed height, marshal records the preceding height as
     /// processed, prunes blocks and certificates below it, and delivers blocks starting at the
-    /// floor. Stale or superseded floors may be ignored. With a transferable scheme, any other
+    /// floor. Stale or superseded floors may be ignored. With transferable finalizations, any other
     /// floor must verify, and an invalid certificate or an epoch the provider cannot scope panics
-    /// the actor. With a non-transferable scheme, marshal trusts the floor and logs a warning.
+    /// the actor. Otherwise, marshal trusts the floor and logs a warning.
     /// It skips certificate verification and the provider lookup. Callers must pass only a
     /// floor from a trusted source such as operator configuration, because an untrusted floor can
     /// redirect sync onto an arbitrary chain. Use the block's true round. A round that is too

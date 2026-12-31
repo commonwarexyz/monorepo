@@ -100,7 +100,8 @@ pub type FnDsa = FnDsaScheme<PublicKey>;
 ///         commonware_consensus::simplex::scheme::CertificateVerifier<D> for Verifier
 ///     {
 ///         #[commonware_macros::stability(ALPHA)]
-///         const TRANSFERABLE: bool = true;
+///         const TRANSFER: commonware_consensus::simplex::scheme::Transfer =
+///             commonware_consensus::simplex::scheme::Transfer::All;
 ///     }
 /// }
 ///
@@ -118,7 +119,8 @@ pub type FnDsa = FnDsaScheme<PublicKey>;
 ///         commonware_consensus::simplex::scheme::CertificateVerifier<D> for Verifier
 ///     {
 ///         #[commonware_macros::stability(ALPHA)]
-///         const TRANSFERABLE: bool = true;
+///         const TRANSFER: commonware_consensus::simplex::scheme::Transfer =
+///             commonware_consensus::simplex::scheme::Transfer::All;
 ///     }
 /// }
 ///
@@ -153,7 +155,8 @@ pub mod committees {
         commonware_consensus::simplex::scheme::CertificateVerifier<D> for Verifier
     {
         #[commonware_macros::stability(ALPHA)]
-        const TRANSFERABLE: bool = true;
+        const TRANSFER: commonware_consensus::simplex::scheme::Transfer =
+            commonware_consensus::simplex::scheme::Transfer::All;
     }
 }
 
