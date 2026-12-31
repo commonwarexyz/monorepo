@@ -1,7 +1,7 @@
 //! Single-state SHA-3 and SHAKE operations.
 
 use super::permutation::{WORDS, permute, permute_many};
-use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch};
+use commonware_simd::{Neon, Operation, Simd, X86V4C, dispatch};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// SHAKE128 rate in bytes.
@@ -56,16 +56,7 @@ impl<S: Simd> Operation<S> for Permute<'_> {
     where
         S: X86V4C,
     {
-        self.vectors(simd);
-    }
-
-    // Leave the vector pipelines free when there is only one state on Armv9.
-    #[inline(always)]
-    fn arm_v9(self, _: S)
-    where
-        S: ArmV9,
-    {
-        permute(self.0);
+        super::permutation::permute_narrow(simd, self.0, None);
     }
 
     #[inline(always)]
@@ -73,7 +64,8 @@ impl<S: Simd> Operation<S> for Permute<'_> {
     where
         S: Neon,
     {
-        self.vectors(simd);
+        // Reuse the 136-byte absorb kernel for padding and squeezing at every rate.
+        super::permutation::arm_blocks::<S, SHAKE256>(simd, self.0, &[], None);
     }
 }
 
@@ -166,38 +158,6 @@ impl<const RATE: usize> Shake<RATE> {
         simd.execute(Absorb { shake: self, input });
     }
 
-    #[inline(always)]
-    fn absorb_with<S: Simd, const VECTORS: bool>(&mut self, simd: S, mut input: &[u8]) {
-        // Complete any block left by the preceding input.
-        if self.absorbed != 0 {
-            let Some(state) = self.absorb_block(&mut input) else {
-                return;
-            };
-            if VECTORS {
-                Permute(state).vectors(simd);
-            } else {
-                permute(state);
-            }
-        }
-
-        // Every full block starts at word zero and has a fixed number of words.
-        let (blocks, rest) = input.as_chunks::<RATE>();
-        for block in blocks {
-            for (word, bytes) in self.state.iter_mut().zip(block.as_chunks::<8>().0) {
-                *word ^= u64::from_le_bytes(*bytes);
-            }
-            if VECTORS {
-                Permute(&mut self.state).vectors(simd);
-            } else {
-                permute(&mut self.state);
-            }
-        }
-
-        // A partial block stays open for more input or padding.
-        add_bytes(&mut self.state, 0, rest);
-        self.absorbed = rest.len();
-    }
-
     /// Absorbs through the next block boundary for batching with other states.
     ///
     /// Advances `input` past the absorbed bytes. If a block fills, the caller must
@@ -231,11 +191,11 @@ impl<const RATE: usize> Shake<RATE> {
         add_few_bytes(&mut self.state, RATE - 1, &[0x80]);
     }
 
+    /// Pads the state in place and writes the digest from the first output block.
     /// SHA-3 reserves twice the digest length as capacity (FIPS 202, Section 6.1).
-    /// The digest fits in the first output block.
     #[inline(always)]
     pub(super) fn digest<const N: usize>(
-        mut self,
+        &mut self,
         suffix: u8,
         out: &mut [u8; N],
         permute: impl FnOnce(&mut [u64; WORDS]),
@@ -258,8 +218,8 @@ pub struct Squeeze<const RATE: usize> {
     /// Keccak state whose rate portion contains the current output block.
     state: [u64; WORDS],
 
-    /// Number of bytes returned since the last permutation. When it is `RATE`, [Squeeze::squeeze]
-    /// permutes the state before it returns the next byte.
+    /// Number of bytes returned since the last permutation. At `RATE`, the next read
+    /// that requests bytes starts with a permutation.
     squeezed: usize,
 }
 
@@ -281,27 +241,47 @@ impl<S: Simd, const RATE: usize> Operation<S> for Absorb<'_, RATE> {
 
     #[inline(always)]
     fn portable(self, simd: S) {
-        if S::U64_LANES == 1 {
-            self.shake.absorb_with::<S, true>(simd, self.input);
-        } else {
-            self.shake.absorb_with::<S, false>(simd, self.input);
+        let Self { shake, mut input } = self;
+
+        // Complete any block left by the preceding input.
+        if shake.absorbed != 0 {
+            let Some(state) = shake.absorb_block(&mut input) else {
+                return;
+            };
+            simd.execute(Permute(state));
         }
+
+        // Keep the state in the backend's preferred layout across complete blocks.
+        let (blocks, rest) = input.as_chunks::<RATE>();
+        if !blocks.is_empty() {
+            simd.execute(AbsorbBlocks {
+                state: &mut shake.state,
+                blocks,
+            });
+        }
+
+        // A partial block stays open for more input or padding.
+        add_bytes(&mut shake.state, 0, rest);
+        shake.absorbed = rest.len();
     }
+}
+
+struct AbsorbBlocks<'a, const RATE: usize> {
+    state: &'a mut [u64; WORDS],
+    blocks: &'a [[u8; RATE]],
+}
+
+impl<S: Simd, const RATE: usize> Operation<S> for AbsorbBlocks<'_, RATE> {
+    type Output = ();
 
     #[inline(always)]
-    fn x86_v4c(self, simd: S)
-    where
-        S: X86V4C,
-    {
-        self.shake.absorb_with::<S, true>(simd, self.input);
-    }
-
-    #[inline(always)]
-    fn arm_v9(self, simd: S)
-    where
-        S: ArmV9,
-    {
-        self.shake.absorb_with::<S, false>(simd, self.input);
+    fn portable(self, simd: S) {
+        for block in self.blocks {
+            for (word, bytes) in self.state.iter_mut().zip(block.as_chunks::<8>().0) {
+                *word ^= u64::from_le_bytes(*bytes);
+            }
+            simd.execute(Permute(self.state));
+        }
     }
 
     #[inline(always)]
@@ -309,7 +289,7 @@ impl<S: Simd, const RATE: usize> Operation<S> for Absorb<'_, RATE> {
     where
         S: Neon,
     {
-        self.shake.absorb_with::<S, true>(simd, self.input);
+        super::permutation::arm_blocks(simd, self.state, self.blocks, None);
     }
 }
 
@@ -323,35 +303,7 @@ impl<S: Simd, const RATE: usize> Operation<S> for Read<'_, RATE> {
 
     #[inline(always)]
     fn portable(self, simd: S) {
-        if S::U64_LANES == 1 {
-            self.squeeze.read_with::<S, true>(simd, self.output);
-        } else {
-            self.squeeze.read_with::<S, false>(simd, self.output);
-        }
-    }
-
-    #[inline(always)]
-    fn x86_v4c(self, simd: S)
-    where
-        S: X86V4C,
-    {
-        self.squeeze.read_with::<S, true>(simd, self.output);
-    }
-
-    #[inline(always)]
-    fn arm_v9(self, simd: S)
-    where
-        S: ArmV9,
-    {
-        self.squeeze.read_with::<S, false>(simd, self.output);
-    }
-
-    #[inline(always)]
-    fn neon(self, simd: S)
-    where
-        S: Neon,
-    {
-        self.squeeze.read_with::<S, true>(simd, self.output);
+        self.squeeze.read_with(simd, self.output);
     }
 }
 
@@ -379,14 +331,10 @@ impl<const RATE: usize> Squeeze<RATE> {
     }
 
     #[inline(always)]
-    fn read_with<S: Simd, const VECTORS: bool>(&mut self, simd: S, mut output: &mut [u8]) {
+    fn read_with<S: Simd>(&mut self, simd: S, mut output: &mut [u8]) {
         while !output.is_empty() {
             if self.squeezed == RATE {
-                if VECTORS {
-                    Permute(&mut self.state).vectors(simd);
-                } else {
-                    permute(&mut self.state);
-                }
+                simd.execute(Permute(&mut self.state));
                 self.squeezed = 0;
             }
             let (block, rest) = output.split_at_mut(output.len().min(RATE - self.squeezed));
@@ -438,6 +386,36 @@ impl<S: Simd> Operation<S> for Sha3<'_, 32> {
     fn portable(self, simd: S) {
         self.hash::<S, 136>(simd);
     }
+
+    #[inline(always)]
+    fn neon(self, simd: S)
+    where
+        S: Neon,
+    {
+        // Only a complete slice can supply every block in one pass.
+        let [input] = self.parts else {
+            return self.portable(simd);
+        };
+        let (blocks, tail) = input.as_chunks::<SHAKE256>();
+        if blocks.is_empty() {
+            return self.portable(simd);
+        }
+
+        // The suffix can share the last byte with the final padding bit.
+        let mut last = [0; SHAKE256];
+        last[..tail.len()].copy_from_slice(tail);
+        last[tail.len()] = SHA3_SUFFIX;
+        last[SHAKE256 - 1] |= 0x80;
+
+        // Keep the lanes rotated until the padded block has been absorbed.
+        let mut state = Shake::<SHAKE256>::new();
+        super::permutation::arm_blocks(simd, &mut state.state, blocks, Some(&last));
+
+        // Clear the padded block in one pass and keep the stores observable.
+        last.fill(0);
+        zeroize::optimization_barrier(&last);
+        copy_bytes(&state.state, 0, self.output);
+    }
 }
 
 impl<S: Simd> Operation<S> for Sha3<'_, 64> {
@@ -451,6 +429,9 @@ impl<S: Simd> Operation<S> for Sha3<'_, 64> {
 
 /// Computes SHA3-256 over the concatenation of `parts`.
 pub fn sha3_256(parts: &[&[u8]]) -> [u8; 32] {
+    if let [input] = parts {
+        return crate::hash(input);
+    }
     let mut output = [0; 32];
     dispatch(Sha3 {
         parts,
@@ -462,7 +443,7 @@ pub fn sha3_256(parts: &[&[u8]]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_simd::check_consistent;
+    use commonware_simd::{check_consistent, emulated::EmulatedNeon};
     use core::array;
     use sha3::digest::{Digest as _, ExtendableOutput as _, Update as _, XofReader as _};
 
@@ -480,12 +461,31 @@ mod tests {
             let parts: &[&[u8]] = &[left, &[], right];
             let expected: [u8; 32] = sha3::Sha3_256::digest(bytes).into();
             assert_eq!(sha3_256(parts), expected);
+
+            // Compare a contiguous message and its multipart form on the same backend.
+            for message in [&[bytes][..], parts] {
+                let mut digest = [0; 32];
+                EmulatedNeon.execute(Sha3 {
+                    parts: message,
+                    output: &mut digest,
+                });
+                assert_eq!(digest, expected);
+            }
+
+            // SHA3-512 absorbs the same parts at a different rate.
+            let expected = sha3::Sha3_512::digest(bytes);
             let mut digest = [0; 64];
             dispatch(Sha3 {
                 parts,
                 output: &mut digest,
             });
-            assert_eq!(digest[..], sha3::Sha3_512::digest(bytes)[..]);
+            assert_eq!(digest[..], expected[..]);
+            let mut digest = [0; 64];
+            EmulatedNeon.execute(Sha3 {
+                parts,
+                output: &mut digest,
+            });
+            assert_eq!(digest[..], expected[..]);
 
             // Cross an output block boundary after a partial word.
             let mut reference = sha3::Shake128::default();

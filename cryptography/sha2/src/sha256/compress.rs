@@ -94,7 +94,7 @@ pub fn compress_scalar(state: [u32; 8], block: [u32; 16]) -> [u32; 8] {
 /// Compresses one block per lane. Each vector holds one word across all messages.
 #[inline(always)]
 pub fn compress_many<S: Simd>(simd: S, state: &[S::U32; 8], block: [S::U32; 16]) -> [S::U32; 8] {
-    rounds::<S, 1, 0>(
+    rounds::<S, 1, 0, false, false>(
         simd,
         &[*state],
         [*state],
@@ -126,11 +126,58 @@ pub fn compress_many_x86_v4c_groups<S: X86V4C, const GROUPS: usize>(
     mid: &[[S::U32; 8]; GROUPS],
     w: [[S::U32; 16]; GROUPS],
 ) -> [[S::U32; 8]; GROUPS] {
+    x86_rounds::<S, GROUPS, 0, false, false>(simd, mid, *mid, w)
+}
+
+/// Use the compact schedule for groups of independent messages.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(super) fn batch_block<S: X86V4C>(
+    simd: S,
+    state: &[S::U32; 8],
+    block: [S::U32; 16],
+) -> [S::U32; 8] {
+    // Debug builds share a frame across blocks to limit stack use. Re-enter
+    // the target-feature scope when the rounds can run out of line.
+    if cfg!(debug_assertions) {
+        simd.execute(
+            #[inline(always)]
+            move |simd| batch_rounds(simd, state, block),
+        )
+    } else {
+        batch_rounds(simd, state, block)
+    }
+}
+
+#[inline(always)]
+fn batch_rounds<S: X86V4C>(simd: S, state: &[S::U32; 8], block: [S::U32; 16]) -> [S::U32; 8] {
+    x86_rounds::<S, 1, 0, true, false>(simd, &[*state], [*state], [block])[0]
+}
+
+/// Apply the precomputed padding block for 64-byte inputs.
+#[inline(always)]
+pub(super) fn batch_padding<S: X86V4C>(simd: S, state: &[S::U32; 8]) -> [S::U32; 8] {
+    let zero = [simd.u32_splat(0); 16];
+    x86_rounds::<S, 1, 0, true, true>(simd, &[*state], [*state], [zero])[0]
+}
+
+#[inline(always)]
+fn x86_rounds<
+    S: X86V4C,
+    const GROUPS: usize,
+    const SKIP: usize,
+    const COMPACT: bool,
+    const FIXED: bool,
+>(
+    simd: S,
+    mid: &[[S::U32; 8]; GROUPS],
+    state: [[S::U32; 8]; GROUPS],
+    w: [[S::U32; 16]; GROUPS],
+) -> [[S::U32; 8]; GROUPS] {
     // VPTERNLOGD indexes the parity, choose and majority tables by 4a + 2b + c.
-    rounds::<S, GROUPS, 0>(
+    rounds::<S, GROUPS, SKIP, COMPACT, FIXED>(
         simd,
         mid,
-        *mid,
+        state,
         w,
         #[inline(always)]
         |a, b, c| simd.u32_ternary::<0x96>(a, b, c),
@@ -190,19 +237,7 @@ impl<S: X86V4C, const PREFIX: usize> PreparedBlock<S, PREFIX> {
         }
         let mids = [self.mid; GROUPS];
         let states = [self.state; GROUPS];
-        let simd = self.simd;
-        rounds::<S, GROUPS, PREFIX>(
-            simd,
-            &mids,
-            states,
-            blocks,
-            #[inline(always)]
-            |a, b, c| simd.u32_ternary::<0x96>(a, b, c),
-            #[inline(always)]
-            |a, b, c| simd.u32_ternary::<0xca>(a, b, c),
-            #[inline(always)]
-            |a, b, c| simd.u32_ternary::<0xe8>(a, b, c),
-        )
+        x86_rounds::<S, GROUPS, PREFIX, false, false>(self.simd, &mids, states, blocks)
     }
 }
 
@@ -236,7 +271,13 @@ fn advance_rounds_scalar(state: [u32; 8], words: &[u32]) -> [u32; 8] {
 }
 
 #[inline(always)]
-fn rounds<S: Simd, const GROUPS: usize, const SKIP: usize>(
+fn rounds<
+    S: Simd,
+    const GROUPS: usize,
+    const SKIP: usize,
+    const COMPACT: bool,
+    const FIXED: bool,
+>(
     simd: S,
     mid: &[[S::U32; 8]; GROUPS],
     mut state: [[S::U32; 8]; GROUPS],
@@ -251,8 +292,9 @@ fn rounds<S: Simd, const GROUPS: usize, const SKIP: usize>(
     macro_rules! round {
         ($q:expr, $r:expr) => {{
             if 16 * $q + $r >= SKIP {
-                let k = simd.u32_splat(SHA256_K[16 * $q + $r]);
-                if $q > 0 {
+                let k = if FIXED { 0 } else { SHA256_K[16 * $q + $r] };
+                let k = simd.u32_splat(k);
+                if !FIXED && $q > 0 {
                     for g in 0..GROUPS {
                         let w15 = w[g][($r + 1) & 15];
                         let w2 = w[g][($r + 14) & 15];
@@ -324,10 +366,30 @@ fn rounds<S: Simd, const GROUPS: usize, const SKIP: usize>(
             round!($q, 15);
         }};
     }
-    window!(0);
-    window!(1);
-    window!(2);
-    window!(3);
+
+    // FINAL_64 includes the round constants. Load a window before the rounds so
+    // the CPU can add each word to h independently of the rotations of e.
+    if FIXED {
+        for (q, words) in FINAL_64.as_chunks::<16>().0.iter().enumerate() {
+            for row in &mut w {
+                for (dst, &word) in row.iter_mut().zip(words) {
+                    *dst = simd.u32_splat(word);
+                }
+            }
+            window!(q);
+        }
+    } else {
+        window!(0);
+        if COMPACT {
+            for q in 1..4 {
+                window!(q);
+            }
+        } else {
+            window!(1);
+            window!(2);
+            window!(3);
+        }
+    }
 
     // Add the incoming chaining words to the working state.
     for g in 0..GROUPS {
@@ -375,11 +437,11 @@ pub fn compress_neon<S: Neon, const L: usize>(
     state: &[[S::U32x4; 2]; L],
     w: [[S::U32x4; 4]; L],
 ) -> [[S::U32x4; 2]; L] {
-    arm_rounds::<_, L, false>(simd, state, w)
+    arm_rounds::<_, L, false, false>(simd, state, w)
 }
 
 #[inline(always)]
-pub(super) fn arm_rounds<S: Neon, const L: usize, const FIXED: bool>(
+pub(super) fn arm_rounds<S: Neon, const L: usize, const FIXED: bool, const REPEATED: bool>(
     simd: S,
     state: &[[S::U32x4; 2]; L],
     mut w: [[S::U32x4; 4]; L],
@@ -392,17 +454,19 @@ pub(super) fn arm_rounds<S: Neon, const L: usize, const FIXED: bool>(
         efgh[s] = state[s][1];
     }
 
-    // SHA256H overwrites ABCD and SHA256H2 still needs the original. For short
-    // groups, hide the zero from LLVM so it copies the input for SHA256H2
-    // instead of putting a move between dependent SHA256H instructions.
+    // SHA256H overwrites ABCD and SHA256H2 still needs the original. For
+    // one or two streams, hide the zero so LLVM copies ABCD without a move
+    // between dependent SHA256H instructions. In the one-shot block loop,
+    // broadcast one word to avoid spilling a vector on every iteration.
     //
     //     ABCD ---------> SHA256H  -> next ABCD
     //        +-> copy --> SHA256H2 -> next EFGH
-    let zero = simd.u32x4_load(&[0; 4]);
-    let zero = if L <= 2 {
-        core::hint::black_box(zero)
+    let zero = if L <= 2 && REPEATED {
+        simd.u32x4_load(&[core::hint::black_box(0); 4])
+    } else if L <= 2 {
+        core::hint::black_box(zero_init)
     } else {
-        zero
+        zero_init
     };
     let schedule = if FIXED { &FINAL_64 } else { &SHA256_K };
 

@@ -74,7 +74,7 @@ mod message;
 mod stream;
 
 pub use batch::hash_many;
-pub(crate) use batch::x86_v4c_min_width;
+pub(crate) use batch::{hash_group, x86_v4c_min_width};
 pub use compress::{
     IV, PreparedBlock, compress_many, compress_many_x86_v4c, compress_many_x86_v4c_groups,
     compress_neon, compress_scalar, compress_sha_ni,
