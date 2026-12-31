@@ -36,9 +36,14 @@
 //!   `0xaa`, the position is not reported, even if the case wrote them. The allocator fills new
 //!   blocks with `0xaa`.
 //! - An aligned word that points into a block that the same run frees, or into its stack, is
-//!   compared as its distance from the start of that block or from the end of the stack. Which
-//!   block it points to is not compared, so a secret that only decides this goes unseen. A word of
-//!   data with the value of such an address is treated the same.
+//!   compared as its distance from the start of that block or from the low end of the stack. Which
+//!   block a word points to is not compared, so a secret that only decides this goes unseen.
+//! - Freed memory is used again. A word counts as a pointer into the block that was live when the
+//!   word was freed. A word that outlived its target counts as a pointer into the last block that
+//!   was freed in that memory, which need not be its target. An address at which any block of the
+//!   run starts counts as the start of a block.
+//! - A word of data with the value of such an address is treated as one. A word of data can also
+//!   equal what an address is compared as, which is the fill bytes combined with its distance.
 //! - Any other address counts as data. If it changes between runs, the case is inconclusive.
 //!
 //! For a field with few values, assert the exact contents of its block, as `src/secret.rs` does.

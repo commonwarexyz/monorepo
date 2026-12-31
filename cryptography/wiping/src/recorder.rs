@@ -112,28 +112,73 @@ pub fn read(address: usize, len: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Returns the furthest end of all blocks that start at or before the start of each block.
+/// Returns the ranges that the blocks cover, as the end of each range by its start.
 ///
-/// Blocks can overlap, because freed memory is used again. An address is in one of them, or at its
-/// end, if it is not past the end that belongs to the last start at or before it.
+/// Blocks can overlap, because freed memory is used again. Blocks that overlap or touch form one
+/// range, and a range includes its end.
 ///
 /// ```text
 ///     block 1     |-----------------|
 ///     block 2          |---|
-///     start       0    1            the end of both is that of block 1
+///     block 3                           |---|
+///     range       |-----------------|   |---|
 /// ```
-fn furthest_ends(blocks: impl Iterator<Item = (usize, usize)>) -> BTreeMap<usize, usize> {
+fn ranges(blocks: impl Iterator<Item = (usize, usize)>) -> BTreeMap<usize, usize> {
     let mut ends = BTreeMap::new();
     for (start, size) in blocks {
         let end = ends.entry(start).or_insert(start);
         *end = (*end).max(start + size);
     }
-    let mut furthest = 0;
-    for end in ends.values_mut() {
-        furthest = furthest.max(*end);
-        *end = furthest;
+    let mut ranges = BTreeMap::<usize, usize>::new();
+    for (start, end) in ends {
+        match ranges.last_entry() {
+            Some(mut last) if start <= *last.get() => {
+                let furthest = (*last.get()).max(end);
+                last.insert(furthest);
+            }
+            _ => {
+                ranges.insert(start, end);
+            }
+        }
     }
-    ends
+    ranges
+}
+
+/// Returns whether one of the `ranges` holds `address`.
+fn within(ranges: &BTreeMap<usize, usize>, address: usize) -> bool {
+    let range = ranges.range(..=address).next_back();
+    range.is_some_and(|(_, end)| address <= *end)
+}
+
+/// Returns the distance of `address` from the start of the block that it points into, for a word in
+/// block `holder`. `blocks` holds the start and the size of every block in the order of the frees.
+///
+/// Freed memory is used again, so more than one block can hold an address:
+///
+/// ```text
+///     freed
+///     0       holder      |x|
+///     1       target               |------------x-----|
+///     2       later                          |--x---|
+/// ```
+///
+/// The word points into the block that was live when its holder was freed. That is the first block
+/// that holds the address and is freed with the holder or after it. A word that outlived its target
+/// has no such block, and points into the last block that holds the address and was freed before.
+///
+/// An address at which any block starts has distance zero. A word that outlived its target mostly
+/// points to its start, and a later block in that memory must not change what the word reads as.
+fn distance(blocks: &[(usize, usize)], holder: usize, address: usize) -> Option<usize> {
+    if blocks.iter().any(|&(start, _)| start == address) {
+        return Some(0);
+    }
+    let holds = |&&(start, size): &&(usize, usize)| (start..=start + size).contains(&address);
+    let (before, after) = blocks.split_at(holder);
+    after
+        .iter()
+        .find(holds)
+        .or_else(|| before.iter().rfind(holds))
+        .map(|&(start, _)| address - start)
 }
 
 /// Returns the contents of the blocks that `run` frees on its own thread, in order.
@@ -141,8 +186,8 @@ fn furthest_ends(blocks: impl Iterator<Item = (usize, usize)>) -> BTreeMap<usize
 /// The result does not include blocks that other threads free.
 ///
 /// Addresses change between runs that do the same. A word that points into one of the blocks or the
-/// stack of the run, or to its end, therefore reads as its distance from the last start of a block
-/// at or before it, or from the low end of the stack. The distance is combined with the fill bytes
+/// stack of the run, or to its end, therefore reads as its distance from the start of that block
+/// (see [distance]), or from the low end of the stack. The distance is combined with the fill bytes
 /// by exclusive or, so the start of a block reads as if the word was never written:
 ///
 /// ```text
@@ -200,22 +245,24 @@ pub fn freed(run: impl FnOnce() + Send) -> Vec<Vec<u8>> {
         rest = next;
     }
 
-    let ends = furthest_ends(
-        entries
-            .iter()
-            .map(|(start, block)| (*start, block.len()))
-            .chain([(top - STACK, STACK)]),
-    );
+    // The stack outlives every block.
+    let blocks: Vec<_> = entries
+        .iter()
+        .map(|(start, block)| (*start, block.len()))
+        .chain([(top - STACK, STACK)])
+        .collect();
+    let ranges = ranges(blocks.iter().copied());
     entries
         .into_iter()
-        .map(|(_, block)| {
+        .enumerate()
+        .map(|(holder, (_, block))| {
             let mut block = block.to_vec();
             for word in block.as_chunks_mut::<WORD>().0 {
                 let address = usize::from_ne_bytes(*word);
-                if let Some((start, end)) = ends.range(..=address).next_back()
-                    && address <= *end
+                if within(&ranges, address)
+                    && let Some(distance) = distance(&blocks, holder, address)
                 {
-                    *word = (usize::from_ne_bytes([FILL; WORD]) ^ (address - start)).to_ne_bytes();
+                    *word = (usize::from_ne_bytes([FILL; WORD]) ^ distance).to_ne_bytes();
                 }
             }
             block
@@ -259,9 +306,50 @@ fn addresses_are_replaced() {
 }
 
 #[test]
-fn block_in_the_place_of_a_larger_one_keeps_its_end() {
-    let ends = furthest_ends([(100, 50), (100, 10), (110, 10), (200, 10)].into_iter());
-    assert_eq!(ends, BTreeMap::from([(100, 150), (110, 150), (200, 210)]));
+fn blocks_that_overlap_or_touch_form_one_range() {
+    let blocks = [(100, 50), (100, 10), (110, 10), (150, 5), (200, 10)];
+    assert_eq!(
+        ranges(blocks.into_iter()),
+        BTreeMap::from([(100, 155), (200, 210)])
+    );
+}
+
+#[test]
+fn ranges_hold_their_blocks_and_ends() {
+    let ranges = ranges([(1000, 512), (1128, 64), (2000, 8)].into_iter());
+    assert!(!within(&ranges, 999));
+    assert!(within(&ranges, 1000) && within(&ranges, 1512));
+    assert!(!within(&ranges, 1513) && !within(&ranges, 1999));
+    assert!(within(&ranges, 2008));
+}
+
+/// A later block in the memory of the target does not move the start that a word into the target is
+/// measured from.
+#[test]
+fn distance_is_from_the_block_that_was_live() {
+    let blocks = [(2000, 8), (1000, 512), (1128, 64)];
+    assert_eq!(distance(&blocks, 0, 1032), Some(32));
+    assert_eq!(distance(&blocks, 0, 1160), Some(160));
+    assert_eq!(distance(&blocks, 0, 1512), Some(512));
+    assert_eq!(distance(&blocks, 0, 1513), None);
+
+    // The holder points into itself.
+    assert_eq!(distance(&blocks, 0, 2004), Some(4));
+}
+
+#[test]
+fn distance_of_a_word_that_outlived_its_target() {
+    // The last block that was freed before the holder counts.
+    let blocks = [(1000, 512), (1128, 64), (2000, 8)];
+    assert_eq!(distance(&blocks, 2, 1160), Some(32));
+    assert_eq!(distance(&blocks, 2, 1032), Some(32));
+
+    // The start of any block has distance zero, whatever else holds it.
+    assert_eq!(distance(&blocks, 2, 1128), Some(0));
+    assert_eq!(
+        distance(&[(2000, 8), (1000, 512), (1128, 64)], 0, 1128),
+        Some(0)
+    );
 }
 
 #[test]
