@@ -573,21 +573,22 @@ where
     if !total_priority_fee.is_zero()
         && let Some(recipient) = fee_policy.tip_recipient(beneficiary)
     {
-        let original = match indexed
+        let original = indexed
             .as_ref()
             .and_then(|changes| changes.account(recipient))
-        {
-            Some(account) => Some(account),
-            None => match accumulator
-                .accounts()
-                .find(|(address, _)| *address == recipient)
-            {
-                Some((_, delta)) => delta.current.clone().filter(|info| !info.is_empty()),
-                None => preloaded
-                    .get_account(&recipient)
-                    .expect("infallible snapshot"),
-            },
-        };
+            .or_else(|| {
+                accumulator
+                    .accounts()
+                    .find(|(address, _)| *address == recipient)
+                    .map_or_else(
+                        || {
+                            preloaded
+                                .get_account(&recipient)
+                                .expect("infallible snapshot")
+                        },
+                        |(_, delta)| delta.current.clone().filter(|info| !info.is_empty()),
+                    )
+            });
         let mut current = original.clone().unwrap_or_default();
         current.balance = current.balance.saturating_add(total_priority_fee);
         let change = AccountChangeRef {

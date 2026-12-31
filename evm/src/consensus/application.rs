@@ -262,7 +262,7 @@ struct Building<B> {
 }
 
 enum Work<B> {
-    State(Ready),
+    State(Box<Ready>),
     Building(Box<Building<B>>),
 }
 
@@ -547,7 +547,10 @@ where
     }
 
     fn set_parent(&self, parent: keccak256::Digest, worker: BoxFuture<'static, Ready>) {
-        self.set_work(parent, async move { Ok(Work::State(worker.await)) }.boxed());
+        self.set_work(
+            parent,
+            async move { Ok(Work::State(Box::new(worker.await))) }.boxed(),
+        );
     }
 
     fn set_work(&self, parent: keccak256::Digest, worker: Pending<EvmMerkleized<E, S>>) {
@@ -570,11 +573,11 @@ where
             .filter(|n| n.parent == parent)
             .cloned()
         else {
-            return Ok(Work::State(Ready::default()));
+            return Ok(Work::State(Box::default()));
         };
         let mut slot = next.worker.lock().await;
         let Some(worker) = slot.as_mut() else {
-            return Ok(Work::State(Ready::default()));
+            return Ok(Work::State(Box::default()));
         };
         let ready = worker.await;
         *slot = None;
@@ -583,7 +586,7 @@ where
 
     async fn take_parent(&self, parent: keccak256::Digest) -> Result<Ready, ExecutionError> {
         match self.take_work(parent).await? {
-            Work::State(ready) => Ok(ready),
+            Work::State(ready) => Ok(*ready),
             Work::Building(_) => Ok(Ready::default()),
         }
     }
@@ -646,11 +649,11 @@ where
             .spawn(move |ctx| async move {
                 let mut ready = worker.await;
                 let Some(p) = ready.preview.take() else {
-                    return Ok(Work::State(ready));
+                    return Ok(Work::State(Box::new(ready)));
                 };
                 if p.received.is_some() || p.prepared.is_err() {
                     ready.preview = Some(p);
-                    return Ok(Work::State(ready));
+                    return Ok(Work::State(Box::new(ready)));
                 }
 
                 // Fork only the parent's batches. No result enters the
@@ -1226,7 +1229,7 @@ where
             Work::Building(job) if matches(&job.block) => *job,
             work => {
                 let Ready { image, preview } = match work {
-                    Work::State(ready) => ready,
+                    Work::State(ready) => *ready,
                     Work::Building(_) => Ready::default(),
                 };
                 let (block, inputs, rejected, attempt) = match preview

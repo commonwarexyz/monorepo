@@ -21,6 +21,7 @@ use commonware_evm_rules::{
     },
 };
 use commonware_glue::stateful::ExecutionError;
+use commonware_macros::boxed;
 use commonware_parallel::Strategy;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
@@ -199,6 +200,7 @@ impl Preload {
             .into_snapshot())
     }
 
+    #[boxed]
     pub(crate) async fn stage<E: Context + Spawner, S: Strategy>(
         mut self,
         batches: EvmUnmerkleized<E, S>,

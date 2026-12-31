@@ -132,7 +132,7 @@ impl<N: Array, Peer> Bootstrap<N, Peer> {
         })
     }
 
-    fn previous_epochs(epoch: Epoch) -> std::ops::Range<u64> {
+    const fn previous_epochs(epoch: Epoch) -> std::ops::Range<u64> {
         epoch.get().saturating_sub(PEER_HISTORY as u64 - 1)..epoch.get()
     }
 

@@ -485,7 +485,7 @@ impl Mempool {
         // Limit hashing as well as decoding. An oversized input gets its own
         // error and never occupies a digest in the batch.
         let limit = self.config.max_bytes.min(MAX_TX_BYTES);
-        let inputs = (0..count).map(|i| entry(i)).collect::<Vec<_>>();
+        let inputs = (0..count).map(entry).collect::<Vec<_>>();
         let bounded = inputs
             .iter()
             .filter_map(|(raw, _)| (raw.len() <= limit).then_some(*raw))

@@ -30,7 +30,7 @@ pub(super) struct Change {
 }
 
 impl Change {
-    fn successor(self) -> SigningState {
+    const fn successor(self) -> SigningState {
         SigningState {
             word: self.next,
             ..self.head
