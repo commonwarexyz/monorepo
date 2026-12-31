@@ -346,8 +346,8 @@ The timing of a Standard run with a network fault:
 10. **Fresh baselines wait for what was sent before the heal, within
     bounds, and only in a run that requires its target.**
     - `progress::heal` stops the clogger, which releases every hold. The held
-      messages then leave paced, one per receiver poll (the clog contract in
-      `COMPONENTS.md`, B15).
+      messages then leave paced, at most four per receiver at one instant, on
+      the runtime's clock (the clog contract in `COMPONENTS.md`, B15).
     - In a run that requires its target, `Healing::read` then reads the
       baselines only after three waits (`progress::await_pre_heal_messages`,
       from `Healing::settle`), so a finalization that a message sent
@@ -372,9 +372,9 @@ The timing of a Standard run with a network fault:
          other origins can take every receiver-wide turn first, so it needs
          at most its largest origin backlog times the interval plus the rest
          of its backlog times a quarter of the interval. A receiver behind a
-         released hold returns one queued message per runtime cycle (the
-         deterministic runtime's default, 1 ms), so it needs at most its whole
-         backlog times the cycle. A run with unclog bursts releases unpaced,
+         released hold returns at least one queued message per runtime cycle
+         (the deterministic runtime's default, 1 ms), so it needs at most its
+         whole backlog times the cycle. A run with unclog bursts releases unpaced,
          and its limit is 10 s, as it is with nothing queued. A node that has
          not read by the limit fails the run as `simplex: blind after GST`
          (`BLIND_AFTER_GST`): its baselines would miss what it holds.

@@ -11,25 +11,31 @@
 //! crossed its link, so it arrives at the release with no new link delay.
 //! Without an armed clog a wrapped receiver only forwards.
 //!
-//! A release is paced: the receiver yields before each message it returns from
-//! its queue, so the consumer's tasks run between them, as between network
-//! deliveries. While its queue drains, it moves every message the network has
-//! ready into the queue first, each held or not by the hold at that time, so
-//! what arrives during a drain leaves through the same paced path, in arrival
-//! order. The simulated network's receiver has no bound: it reports a capacity
-//! but queues every message, so a receiver that stopped reading during a drain
-//! and then returned the pile in one poll would overflow any bounded mailbox
-//! behind it. A receiver with an empty queue returns each message as it
-//! arrives, with no yield.
+//! A release is paced by the runtime's clock: the receiver returns at most four
+//! queued messages at one instant (fewer at a small capacity), within its
+//! receiver-wide allowance, and sleeps on the clock until the next has room, so
+//! the consumer's tasks run between instants, as between network deliveries. At
+//! the runtime's default cycle of 1 ms the queue leaves at 4,000 messages per
+//! second, faster than the quota lets two origins send. While its queue drains,
+//! it moves every message the network has ready into the queue first, and each
+//! message that arrives while it waits for room, each held or not by the hold
+//! at that time, so what arrives during a drain leaves through the same paced
+//! path, in arrival order. The simulated network's
+//! receiver has no bound: it reports a capacity but queues every message, so a
+//! receiver that stopped reading during a drain and then returned the pile in
+//! one poll would overflow any bounded mailbox behind it. A receiver with an
+//! empty queue returns each message as it arrives, with no wait.
 //!
 //! A run that draws unclog bursts ([`with_burst_release`]) releases unpaced on
 //! purpose. Only the Simplex runners take them: their engines read every
 //! network channel in the task that handles each message, so a burst reaches
 //! their actors' own mailboxes and no wrapper drops it.
 //!
-//! Every wrapped receiver, held or plain, also paces each origin as one
-//! quota-bound connection does, by the runtime's clock: a burst of its share
-//! of the receiver's capacity, then the quota's rate (see [`Receiver`]). The
+//! A plain receiver, and a held one with an empty queue, also pace each origin
+//! as one quota-bound connection does, by the runtime's clock: a burst of its
+//! share of the receiver's capacity, then the quota's rate (see [`Receiver`]).
+//! A held receiver queues a message without room instead, and its queue leaves
+//! at the receiver-wide pace of a release, not at the quota's rate. The
 //! simulated network applies a quota only on send and delivers each link in
 //! order, so a link whose latency drops, as at the end of a slow spell
 //! ([`crate::slow`]), makes every message queued behind its delayed head ready
@@ -74,7 +80,7 @@ use commonware_p2p::{
     Message,
     simulated::{self, Error, SplitRouter, SplitTarget},
 };
-use commonware_runtime::{Clock, Handle, IoBuf, Spawner, Supervisor, deterministic, reschedule};
+use commonware_runtime::{Clock, Handle, IoBuf, Spawner, Supervisor, deterministic};
 use commonware_utils::{
     Array, FuzzRng,
     channel::{fallible::OneshotExt as _, mpsc, oneshot},
@@ -1000,6 +1006,11 @@ thread_local! {
     static UNPACED: Cell<bool> = const { Cell::new(false) };
     /// The capacity held receivers report under [`capacity`], if any.
     static CAPACITY: Cell<Option<NonZeroUsize>> = const { Cell::new(None) };
+    /// The planted fault of [`stalled`]: set while a release frees nothing.
+    static STALLED: Cell<bool> = const { Cell::new(false) };
+    /// Set by a [`release_all`] under [`stalled`]: held receivers then return
+    /// nothing more.
+    static STALL_RELEASED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Restores a thread-local test setting when dropped.
@@ -1046,9 +1057,31 @@ pub fn with_burst_release<R>(burst: bool, f: impl FnOnce() -> R) -> R {
 /// network's, so a mailbox sized from it holds `capacity` messages. Only the
 /// planted-fault controls of drop checks use it, with and without
 /// [`unpaced`]. The setting is cleared when `f` returns or unwinds.
+///
+/// # Panics
+///
+/// Panics if `capacity` is one: a release returns at least one message at
+/// one instant, and two instants can reach a mailbox of one between two runs
+/// of its consumer.
 #[doc(hidden)]
 pub fn capacity<R>(capacity: NonZeroUsize, f: impl FnOnce() -> R) -> R {
+    assert!(
+        capacity.get() >= 2,
+        "a held receiver's capacity is at least two"
+    );
     let _restore = Restore(&CAPACITY, CAPACITY.replace(Some(capacity)));
+    f()
+}
+
+/// Runs `f` with a planted fault in every held receiver on this thread: once
+/// a [`release_all`] has released the holds, a held receiver returns nothing
+/// more, as a drain that never empties its queue, so no node reads a message
+/// after the release. Planted-fault controls of the progress checks use it.
+/// The fault is cleared when `f` returns or unwinds.
+#[doc(hidden)]
+pub fn stalled<R>(f: impl FnOnce() -> R) -> R {
+    let _released = Restore(&STALL_RELEASED, STALL_RELEASED.replace(false));
+    let _restore = Restore(&STALLED, STALLED.replace(true));
     f()
 }
 
@@ -1285,6 +1318,9 @@ pub fn gate_waits() -> bool {
 ///
 /// With no clogger it returns at once, with no await point.
 pub async fn release_all() {
+    if STALLED.get() {
+        STALL_RELEASED.set(true);
+    }
     let pairs = PAIRS.with_borrow(Clone::clone);
     let Some(Active {
         clogger,
@@ -1347,27 +1383,32 @@ const DRAIN_POLL: Duration = Duration::from_millis(1);
 /// consumer reads it, so a node that reads nothing keeps its messages and the
 /// wait ends at the limit; a dropped receiver's messages no longer count.
 ///
-/// The limit is `base` plus the longest one of those receivers needs to
-/// return what it holds when the call starts, what it read from the network
-/// then included, while its consumer keeps reading. A plain receiver paces
-/// each origin at one message per quota interval (1/1,024 s) and all origins
+/// The limit is `base` plus the longest one of those receivers needs to return
+/// what it holds when the call starts, what it read from the network then
+/// included, while its consumer keeps reading. A plain receiver paces each
+/// origin at one message per quota interval (1/1,024 s) and all origins
 /// together at four per interval, and returns the earliest-read message whose
 /// origin has room. With at most four origins holding messages, the
 /// receiver-wide pace leaves each of them its own, so it needs its largest
 /// origin backlog times the interval. With more, earlier-read messages of the
 /// other origins can take every receiver-wide turn first, so it needs at most
 /// its largest origin backlog times the interval plus the rest of its backlog
-/// times a quarter of the interval. A receiver behind the released hold
-/// yields before each message it returns from its queue, and the
-/// deterministic runtime polls a task that yields in its next round of polls,
-/// one cycle later, so it needs at most its whole backlog times the cycle:
-/// the runtime's default ([`deterministic::Config::cycle`]), which every
-/// runtime that wraps its receivers here keeps. The runtime polls a task once
-/// for each wake, so a task that reads several such receivers together reads
-/// none of them slower. Waits on the runtime's clock add at most a few
-/// milliseconds, well within `base`. Under [`unpaced`] the receivers return
-/// what they hold at once, and the limit is `base`. Nothing that happens
-/// after the call changes the limit, and with nothing to return it is `base`.
+/// times a quarter of the interval. A receiver behind the released hold returns
+/// its queue at the receiver-wide pace, at least one message each time the
+/// runtime's clock advances a cycle, so it needs at most its whole backlog
+/// times the cycle: the runtime's default ([`deterministic::Config::cycle`]),
+/// which every runtime that wraps its receivers here keeps. It waits for room
+/// on the runtime's clock and never wakes its own task, so a task that reads
+/// several such receivers together reads none of them slower. Its first wait
+/// may be longer, while the receiver-wide allowance refills from what the
+/// receiver returned before its queue formed: less than `capacity` times a
+/// quarter of the quota interval (1 s to 1.75 s at the capacities of 4,096 to
+/// 7,168 that committees of four to seven peers get at a quota burst of
+/// 1,024). The plain receivers' waits on the runtime's clock
+/// add at most a few milliseconds. Both fit in the 10 s `base` the progress
+/// checks pass. Under [`unpaced`] the receivers return what they hold at once,
+/// and the limit is `base`. Nothing that happens after the call changes the
+/// limit, and with nothing to return it is `base`.
 ///
 /// With nothing delivered and not returned at those nodes it returns true at
 /// once, with no await point.
@@ -1774,12 +1815,17 @@ fn wrap_any<P: Array, R: commonware_p2p::Receiver<Name = P>>(
 /// the order they arrived, and all of them in arrival order once nothing is
 /// held. A queued message leaves only as the return value of `recv`, and
 /// dropping a `recv` future loses nothing. While the queue drains, `recv`
-/// yields before each message and first queues every message the network has
-/// ready, held or not at that time, so no more than one message leaves per
-/// poll until the queue is empty. A plain receiver only forwards.
+/// first queues every message the network has ready, held or not at that
+/// time, and returns queued messages at the receiver-wide pace below, at most
+/// four of them at one instant (half the capacity under a capacity below
+/// eight, and one under a capacity below four). Until the next has room it
+/// sleeps on the runtime's clock and queues each message as it arrives, held
+/// or not at that time, so the queue leaves over successive rounds of polls
+/// until it is empty. A plain receiver only forwards.
 ///
-/// Both pace each origin as one quota-bound connection of the authenticated
-/// network delivers: a burst of the origin's share of the receiver's capacity,
+/// A plain receiver, and a held one with an empty queue, pace each origin as
+/// one quota-bound connection of the authenticated network delivers: a burst
+/// of the origin's share of the receiver's capacity,
 /// then one message per quota interval (`INTERVAL`, 1/1,024 s), refilled as the
 /// runtime's clock advances, never by a gap alone. The share is the capacity
 /// `capacity` reports over the committee size every harness has
@@ -1791,10 +1837,12 @@ fn wrap_any<P: Array, R: commonware_p2p::Receiver<Name = P>>(
 /// yield, so an origin with room passes ahead of one without, and sleeps on
 /// the runtime's clock until the first has room or a message arrives while
 /// only messages without room wait. A held receiver queues a message without
-/// room instead, not held, so it leaves through the drain above: one message
-/// per poll, in arrival order, with every message read from the network as it
-/// arrives, judged by the hold at that time and counted for [`drain`]. What
-/// the drain returns spends the allowance too. This removes the pile the
+/// room instead, not held, so it leaves through the drain above, in arrival
+/// order, with every message read from the network as it arrives, judged by
+/// the hold at that time and counted for [`drain`]. What the drain returns
+/// spends its origin's allowance and the receiver's, but the drain waits only
+/// for the receiver's: one origin's queued messages leave at the drain's
+/// pace, not at the quota's rate. This removes the pile the
 /// simulator makes when an ordered link's latency drops, and several piles in
 /// short succession alike; it does not model a bound per identity across
 /// several connections.
@@ -1871,6 +1919,26 @@ fn room_at(spent: SystemTime, interval: Duration, burst: usize) -> SystemTime {
         .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
+/// The most messages a receiver behind a released hold returns from its queue
+/// at one instant, under a `capacity` of at least eight.
+const DRAIN_BURST: usize = 4;
+
+/// The most messages a receiver behind a released hold returns from its queue
+/// at one instant: [`DRAIN_BURST`], and at most half of `capacity` at a
+/// capacity of at least two. Each cycle of the runtime polls the receiver's
+/// task and its consumer once each, in random order, so the releases of two
+/// instants can reach a mailbox of `capacity` between two runs of its
+/// consumer; half the capacity each never overflows it. A capacity of one
+/// gets one message per instant; it occurs only in unit tests whose receiver
+/// has no decoded mailbox behind it: a committee of four to seven peers gets
+/// 4,096 to 7,168, and [`capacity`] takes at least two. The receiver-wide
+/// allowance refills more than four messages per cycle of the runtime's
+/// default clock (1 ms), so a standing backlog leaves four messages per
+/// instant, 4,000 messages per second.
+fn drain_burst(capacity: NonZeroUsize) -> usize {
+    (capacity.get() / 2).clamp(1, DRAIN_BURST)
+}
+
 /// The allowances of a [`Receiver`]: one per origin, and one for the receiver
 /// as a whole.
 struct Pace<P: Array> {
@@ -1923,6 +1991,13 @@ impl<P: Array> Pace<P> {
                 })
             })
             .min()
+    }
+
+    /// The first instant at which the receiver's allowance has room for one
+    /// more message of a drain at `capacity`: the same allowance, with
+    /// [`drain_burst`] as its burst. A drain waits for no origin's allowance.
+    fn drain_room(&self, capacity: NonZeroUsize) -> SystemTime {
+        room_at(self.total, INTERVAL / SENDERS as u32, drain_burst(capacity))
     }
 
     /// Spends one message of `origin`'s allowance and of the receiver's.
@@ -2162,10 +2237,16 @@ impl<P: Array> Queue<P> {
     /// hold at this time. Nothing is awaited, so a dropped future loses
     /// nothing.
     fn catch_up<R: commonware_p2p::Receiver<Name = P>>(&mut self, network: &Tap<P, R>) {
-        while let Some(Ok((at, (origin, payload)))) = network.try_take() {
-            let held = Hold::holds(&self.hold.state.lock(), &origin, &self.me);
-            self.enqueue(at, origin, payload, held);
+        while let Some(Ok(message)) = network.try_take() {
+            self.read(message);
         }
+    }
+
+    /// Queues `message`, read with number `at`, held or not by the hold at
+    /// this time.
+    fn read(&mut self, (at, (origin, payload)): (u64, Message<P>)) {
+        let held = Hold::holds(&self.hold.state.lock(), &origin, &self.me);
+        self.enqueue(at, origin, payload, held);
     }
 
     fn enqueue(&mut self, at: u64, origin: P, payload: IoBuf, held: bool) {
@@ -2281,19 +2362,41 @@ where
             } => (network, queue, pace),
         };
         loop {
+            if STALL_RELEASED.get() {
+                return future::pending().await;
+            }
             if queue.ready().is_some() {
-                // A release frees the whole backlog at once. Yield before each
-                // queued message so the consumer's downstream tasks run between
-                // them, as they do between network deliveries; a bounded
-                // mailbox behind this receiver would otherwise overflow.
-                // Nothing is taken before the await, so a dropped future loses
-                // nothing. What the network delivered meanwhile joins the queue
-                // first: it leaves paced and in arrival order too, and the
-                // network's receiver, which has no bound, never piles up
-                // behind a drain.
+                // A release frees the whole backlog at once. The queue leaves
+                // at the receiver-wide pace, at most `drain_burst` messages at
+                // one instant, so the consumer's downstream tasks run between
+                // instants, as they do between network deliveries; a bounded
+                // mailbox behind this receiver would otherwise overflow. What
+                // the network delivered joins the queue first, and while the
+                // receiver waits for room it queues each message as it
+                // arrives, judged by the hold then: it leaves paced and in
+                // arrival order too, and the network's receiver, which has no
+                // bound, never piles up behind a drain. The wait sleeps on the
+                // runtime's clock and never wakes this task, so a task polled
+                // once per wake for several wakes reads no faster. A message
+                // is queued in the poll that reads it, so a dropped future
+                // loses nothing.
                 if paced() {
-                    reschedule().await;
                     queue.catch_up(network);
+                    let room = pace.drain_room(capacity);
+                    if pace.now() < room {
+                        let mut room = (pace.now.sleep_until)(room);
+                        let arrival = select! {
+                            message = network.take() => Some(message),
+                            _ = &mut room => None,
+                        };
+                        match arrival {
+                            Some(Ok(message)) => queue.read(message),
+                            // A closed network leaves the queue to the clock.
+                            Some(Err(_)) => room.await,
+                            None => {}
+                        }
+                        continue;
+                    }
                 }
                 if let Some((origin, payload)) = queue.pop() {
                     if paced() {
@@ -2319,7 +2422,14 @@ where
                     message
                 }
             };
-            if let Some(message) = queue.push(message?, pace, capacity) {
+            let message = message?;
+            // Under `stalled` a release frees nothing, also when a message
+            // arrives in the poll that sees the release: it stays queued.
+            if STALL_RELEASED.get() {
+                queue.read(message);
+                continue;
+            }
+            if let Some(message) = queue.push(message, pace, capacity) {
                 return Ok(message);
             }
         }
@@ -2365,7 +2475,7 @@ pub(crate) mod tests {
         utils::{codec::WrappedBackgroundReceiver, mocks::NoopBlocker},
     };
     use commonware_parallel::Sequential;
-    use commonware_runtime::{Quota, Runner as _};
+    use commonware_runtime::{Quota, Runner as _, reschedule};
     use commonware_utils::{NZU32, NZUsize, ordered::Set, probability};
     use rand::Rng as _;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -2961,8 +3071,9 @@ pub(crate) mod tests {
     const FLOODED_BACKLOG: u32 = 16_000;
 
     /// Messages a receiver behind a released hold has queued when a drain
-    /// starts: more than [`DRAIN_BASE`] lets it return at one per cycle.
-    const HELD_BACKLOG: u32 = 12_000;
+    /// starts: more than it returns in [`DRAIN_BASE`] at four messages per
+    /// cycle, 4,000 per second.
+    const HELD_BACKLOG: u32 = 48_000;
 
     /// [`release_time`]: a plain receiver with at most `SENDERS` origins needs
     /// its largest origin backlog at one message per `INTERVAL`, and with more
@@ -2985,6 +3096,45 @@ pub(crate) mod tests {
             INTERVAL * 100 + INTERVAL / SENDERS as u32 * 700
         );
         assert_eq!(release_time(&[16_096, 16_305], true, cycle), cycle * 32_401);
+    }
+
+    /// [`drain_burst`] is four messages, and at most half the capacity at a
+    /// capacity of at least two; a capacity of one gets one.
+    #[test]
+    fn a_drain_burst_is_four_within_half_the_capacity() {
+        assert_eq!(drain_burst(NZUsize!(1_024)), 4);
+        assert_eq!(drain_burst(NonZeroUsize::MAX), 4);
+        assert_eq!(drain_burst(NZUsize!(8)), 4);
+        assert_eq!(drain_burst(NZUsize!(6)), 3);
+        assert_eq!(drain_burst(NZUsize!(4)), 2);
+        assert_eq!(drain_burst(NZUsize!(2)), 1);
+        assert_eq!(drain_burst(NZUsize!(1)), 1);
+    }
+
+    /// A standing backlog drained at instants one cycle of the runtime's
+    /// default clock apart leaves [`drain_burst`] messages at every instant:
+    /// the receiver-wide allowance refills more than that per cycle, so the
+    /// burst alone sets the pace, four messages per cycle at a capacity of
+    /// 1,024 (4,000 per second at 1 ms) and one at a capacity of two.
+    #[test]
+    fn a_drain_returns_its_burst_at_every_instant() {
+        let cycle = deterministic::Config::default().cycle().get();
+        assert_eq!(cycle, Duration::from_millis(1));
+        let origin = keys(1).remove(0);
+        for capacity in [NZUsize!(1_024), NZUsize!(2)] {
+            let (clock, now) = manual_clock();
+            let mut pace = Pace::new(now);
+            for millis in 0..10_000u64 {
+                clock.store(millis, Ordering::Relaxed);
+                let at = pace.now();
+                let mut instant = 0;
+                while at >= pace.drain_room(capacity) {
+                    pace.spend(&origin, at);
+                    instant += 1;
+                }
+                assert_eq!(instant, drain_burst(capacity), "at {millis} ms");
+            }
+        }
     }
 
     /// Spawns the consumer of `receiver`: it reads until `stop` passes, if
@@ -3159,11 +3309,11 @@ pub(crate) mod tests {
         );
     }
 
-    /// A receiver behind a released hold returns its queue one message per
-    /// cycle, so [`HELD_BACKLOG`] messages drain after more than [`DRAIN_BASE`]
-    /// and within the base plus one cycle per message. Planted: its consumer
-    /// stops reading after 3 s, and the drain fails at that limit, within one
-    /// look at the queues.
+    /// A receiver behind a released hold returns its queue at most
+    /// [`drain_burst`] messages per cycle and at least one, so [`HELD_BACKLOG`]
+    /// messages drain after more than [`DRAIN_BASE`] and within the base plus
+    /// one cycle per message. Planted: its consumer stops reading after 3 s,
+    /// and the drain fails at that limit, within one look at the queues.
     #[test]
     fn a_held_backlog_drains_within_its_limit() {
         let cycle = deterministic::Config::default().cycle().get();
@@ -3180,12 +3330,84 @@ pub(crate) mod tests {
         );
     }
 
+    /// How long node 0's receives are held in
+    /// [`a_held_backlog_drains_while_two_origins_send_at_the_quota`].
+    const FLOOD_HOLD: Duration = Duration::from_secs(5);
+
+    /// A receiver behind a released hold keeps up with traffic within the
+    /// quota. Node 0's receives are held for [`FLOOD_HOLD`] while two origins
+    /// send at the quota's rate, 2,048 messages per second together, more
+    /// than one message per cycle; the hold is lifted and released while both
+    /// go on sending. A [`drain`], which waits until the receiver behind the
+    /// released hold has an empty queue, ends within its limit while they
+    /// still send, and the consumer gets every message in the order the
+    /// network delivered it, with none lost or repeated.
+    #[test]
+    fn a_held_backlog_drains_while_two_origins_send_at_the_quota() {
+        let (drained, delivered) = deterministic::Runner::default().start(|context| async move {
+            let keys = keys(3);
+            let (node, origins) = (keys[0].clone(), keys[1..].to_vec());
+            let hold = Arc::new(Hold::<Key>::new());
+            hold.set(&node, false, true);
+            let shared: Arc<dyn Any + Send + Sync> = hold.clone();
+            PAIRS.set(Some((shared.clone(), lift_any::<Key>)));
+            let (feed, rx) = mpsc::unbounded_channel();
+            let mut receiver = wrap_any(&context, &node, Feed(rx, NZUsize!(1_024)));
+            PAIRS.set(None);
+            context.child("feeder").spawn(move |context| async move {
+                let start = context.current();
+                let (mut sent, mut seq) = (0u128, 0u64);
+                loop {
+                    let elapsed = context.current().duration_since(start).unwrap();
+                    while sent < elapsed.as_nanos() * 1_024 / 1_000_000_000 {
+                        for origin in &origins {
+                            let payload = IoBuf::from(seq.to_be_bytes().to_vec());
+                            if feed.send((origin.clone(), payload)).is_err() {
+                                return;
+                            }
+                            seq += 1;
+                        }
+                        sent += 1;
+                    }
+                    context.sleep(Duration::from_millis(1)).await;
+                }
+            });
+            let delivered = Arc::new(Mutex::new(Vec::new()));
+            let sink = delivered.clone();
+            context.child("consumer").spawn(move |_| async move {
+                loop {
+                    let (_, payload) = receiver.recv().await.unwrap();
+                    let seq = u64::from_be_bytes(payload.as_ref().try_into().unwrap());
+                    sink.lock().push(seq);
+                }
+            });
+            context.sleep(FLOOD_HOLD).await;
+            assert!(delivered.lock().is_empty());
+            hold.lift();
+            RELEASED.set(Some(shared));
+            let drained =
+                super::drain_within(&context, std::slice::from_ref(&node), DRAIN_BASE).await;
+            RELEASED.set(None);
+            let delivered = delivered.lock().clone();
+            (drained, delivered)
+        });
+        assert_eq!(drained, Ok(()));
+        let held = FLOOD_HOLD.as_millis() as usize * 2_048 / 1_000;
+        assert!(delivered.len() > held, "{} of {held}", delivered.len());
+        assert!(
+            delivered
+                .iter()
+                .enumerate()
+                .all(|(index, seq)| *seq == index as u64),
+            "a message left out of order, or was lost or repeated"
+        );
+    }
+
     /// Two receivers of node 0 behind one released hold, each with
     /// [`HELD_BACKLOG`] messages, read by one task that polls both together,
-    /// as an engine's select loop does. Each yields before each message and
-    /// wakes the task, and the deterministic runtime polls a task once for
-    /// each wake, so the two together drain in less time than one of them
-    /// needs at one message per cycle: the limit [`drain`] takes from the
+    /// as an engine's select loop does. Each paces its own queue on the
+    /// runtime's clock, so the two together drain in less time than one of
+    /// them needs at one message per cycle: the limit [`drain`] takes from the
     /// larger backlog holds for them.
     #[test]
     fn held_receivers_read_together_drain_within_their_limit() {
@@ -3664,13 +3886,15 @@ pub(crate) mod tests {
     }
 
     /// A release frees the whole backlog of a receiver that was read during
-    /// the hold. Other tasks run between the released messages, so a consumer
-    /// that forwards them to a bounded mailbox, as the p2p codec wrapper does,
-    /// keeps pace: a task that counts its steps from the release advances
-    /// with the reads. The runtime orders ready tasks at random, so a step
-    /// falls on either side of a read; in one poll it would not advance at all.
+    /// the hold. The backlog leaves at most [`drain_burst`] messages at one
+    /// instant, over successive instants, and other tasks run between them,
+    /// so a consumer that forwards them to a bounded mailbox, as the p2p codec
+    /// wrapper does, keeps pace: a task that counts its steps from the release
+    /// advances over the instants. The runtime orders ready tasks at random, so
+    /// a step falls on either side of a read; in one poll the backlog would
+    /// leave at one instant and the count would not advance at all.
     #[test]
-    fn release_yields_between_released_messages() {
+    fn a_release_leaves_a_few_messages_per_instant() {
         const BACKLOG: usize = 64;
         let plan = ClogPlan::new(vec![clog(1, Dir::Receive, 0, 1)]);
         armed(plan, |mut world| async move {
@@ -3691,18 +3915,29 @@ pub(crate) mod tests {
                         reschedule().await;
                     }
                 });
+            let burst = drain_burst(world.receivers[1].capacity());
             // The reader waits through the hold, so the backlog is queued by
             // the wrapper when the clog lifts.
-            let mut seen = Vec::new();
+            let mut instants: BTreeMap<Duration, Vec<usize>> = BTreeMap::new();
             for index in 0..BACKLOG {
                 let message = world.recv_until(1, SECOND * 2).await;
                 assert_eq!(message, Some((0, (index as u32).to_be_bytes().to_vec())));
                 assert!(world.now() >= SECOND);
-                seen.push(steps.load(Ordering::Relaxed));
+                instants
+                    .entry(world.now())
+                    .or_default()
+                    .push(steps.load(Ordering::Relaxed));
             }
             assert!(
-                seen[BACKLOG - 1] - seen[0] >= BACKLOG / 2,
-                "released messages left in one poll: {seen:?}"
+                instants.values().all(|steps| steps.len() <= burst),
+                "more than {burst} released messages left at one instant: {instants:?}"
+            );
+            assert!(instants.len() >= BACKLOG.div_ceil(burst), "{instants:?}");
+            let first = instants.values().next().unwrap()[0];
+            let last = instants.values().next_back().unwrap()[0];
+            assert!(
+                last - first >= instants.len() / 2,
+                "the counter did not advance over the release: {instants:?}"
             );
             assert_eq!(held_messages(), BACKLOG);
         });
@@ -3996,8 +4231,8 @@ pub(crate) mod tests {
 
     /// A receiver whose capacity is smaller than its senders delivers at most
     /// its capacity at once, plain or held: here 2 of three origins with one
-    /// message each, and the third after the clock advances (plain) or through
-    /// the drain (held). Under [`unpaced`] all three leave at once.
+    /// message each, and the third after the clock advances, at once (plain) or
+    /// through the drain (held). Under [`unpaced`] all three leave at once.
     #[test]
     fn a_receiver_delivers_at_most_its_capacity_at_once() {
         let keys = keys(4);
@@ -4030,7 +4265,7 @@ pub(crate) mod tests {
         });
 
         let hold = Arc::new(Hold::new());
-        let (_, now) = manual_clock();
+        let (clock, now) = manual_clock();
         let (feed, rx) = mpsc::unbounded_channel();
         let mut held = Receiver::held(
             now,
@@ -4046,7 +4281,8 @@ pub(crate) mod tests {
         assert_eq!(hold.queued_at(std::slice::from_ref(&me)), 1);
         assert_eq!(held_messages(), before, "queued, not held");
         let mut next = Box::pin(held.recv());
-        assert!((&mut next).now_or_never().is_none(), "no yield");
+        assert!((&mut next).now_or_never().is_none(), "the drain waits");
+        clock.fetch_add(1, Ordering::Relaxed);
         assert_eq!((&mut next).now_or_never().map(read), Some((2, 0)));
     }
 
@@ -4115,9 +4351,10 @@ pub(crate) mod tests {
     }
 
     /// A held receiver applies the pacing on its way through (a capacity of
-    /// 1, so a burst of one message, on a clock that stands still): a message
+    /// 1, so a burst of one message, on a clock the test advances): a message
     /// whose origin has no room is queued, not held, and leaves through the
-    /// drain, one message per poll, in arrival order. Every message is read
+    /// drain, one message per cycle at this capacity, in arrival order, and
+    /// not before the clock gives the drain room. Every message is read
     /// from the network when the receiver is polled, judged by the hold at
     /// that time and counted for [`drain`]: a pile from one origin joins the
     /// queue at once, both while the queue drains and while that origin is
@@ -4146,10 +4383,9 @@ pub(crate) mod tests {
             (from, payload.as_ref()[0])
         };
         let at_once = |receiver: &mut Receiver<Key, Feed>| receiver.recv().now_or_never().map(read);
-        let after_a_yield = |receiver: &mut Receiver<Key, Feed>| {
-            let mut next = Box::pin(receiver.recv());
-            assert!((&mut next).now_or_never().is_none(), "no yield");
-            (&mut next).now_or_never().map(read)
+        let after_a_cycle = |receiver: &mut Receiver<Key, Feed>| {
+            clock.fetch_add(1, Ordering::Relaxed);
+            receiver.recv().now_or_never().map(read)
         };
         let queued = || hold.queued_at(std::slice::from_ref(&me));
 
@@ -4161,11 +4397,16 @@ pub(crate) mod tests {
         let before = held_messages();
         assert_eq!(at_once(&mut receiver), Some((0, 0)), "origin 0 has room");
         assert_eq!(at_once(&mut receiver), None, "origin 0 has no room");
-        assert_eq!(queued(), 1);
-        assert_eq!(after_a_yield(&mut receiver), Some((0, 1)));
-        assert_eq!(queued(), 2, "the rest joined the queue at the yield");
-        assert_eq!(after_a_yield(&mut receiver), Some((0, 2)));
-        assert_eq!(after_a_yield(&mut receiver), Some((2, 0)));
+        assert_eq!(queued(), 3, "what is ready joins the queue while it waits");
+        assert_eq!(
+            at_once(&mut receiver),
+            None,
+            "the drain waits for the clock"
+        );
+        assert_eq!(after_a_cycle(&mut receiver), Some((0, 1)));
+        assert_eq!(queued(), 2, "the rest stay queued");
+        assert_eq!(after_a_cycle(&mut receiver), Some((0, 2)));
+        assert_eq!(after_a_cycle(&mut receiver), Some((2, 0)));
         assert_eq!(at_once(&mut receiver), None, "nothing ready");
         assert_eq!(held_messages(), before, "a paced message is not held");
 
@@ -4178,14 +4419,14 @@ pub(crate) mod tests {
         hold.set(&keys[2], false, false);
         send(0, 3);
         assert_eq!(
-            after_a_yield(&mut receiver),
+            after_a_cycle(&mut receiver),
             Some((2, 1)),
             "the released backlog"
         );
         for seq in 4..8 {
             send(0, seq);
         }
-        assert_eq!(after_a_yield(&mut receiver), Some((0, 3)));
+        assert_eq!(after_a_cycle(&mut receiver), Some((0, 3)));
         assert_eq!(queued(), 4, "the whole pile joined the queue at once");
         assert_eq!(held_messages(), before + 1, "read while not held");
         hold.set(&keys[0], true, false);
@@ -4194,7 +4435,7 @@ pub(crate) mod tests {
         assert_eq!(held_messages(), before + 2, "read while held");
         hold.set(&keys[0], false, false);
         for seq in 4..9 {
-            assert_eq!(after_a_yield(&mut receiver), Some((0, seq)));
+            assert_eq!(after_a_cycle(&mut receiver), Some((0, seq)));
         }
         assert_eq!(queued(), 0);
 
@@ -4208,7 +4449,7 @@ pub(crate) mod tests {
         assert_eq!(held_messages(), before + 5);
         hold.set(&keys[0], false, false);
         for seq in 9..12 {
-            assert_eq!(after_a_yield(&mut receiver), Some((0, seq)));
+            assert_eq!(after_a_cycle(&mut receiver), Some((0, seq)));
         }
         assert_eq!(at_once(&mut receiver), None);
 
@@ -4223,12 +4464,12 @@ pub(crate) mod tests {
         assert_eq!(at_once(&mut receiver), None);
         hold.set(&keys[0], false, false);
         for seq in 12..15 {
-            assert_eq!(after_a_yield(&mut receiver), Some((0, seq)));
+            assert_eq!(after_a_cycle(&mut receiver), Some((0, seq)));
         }
         send(0, 15);
         assert_eq!(at_once(&mut receiver), None, "the drain spent the room");
         assert_eq!(queued(), 1);
-        assert_eq!(after_a_yield(&mut receiver), Some((0, 15)));
+        assert_eq!(after_a_cycle(&mut receiver), Some((0, 15)));
         clock.fetch_add(20, Ordering::Relaxed);
         send(0, 16);
         assert_eq!(at_once(&mut receiver), Some((0, 16)), "room again");
@@ -4241,6 +4482,108 @@ pub(crate) mod tests {
                 assert_eq!(at_once(&mut receiver), Some((0, seq)));
             }
         });
+    }
+
+    /// A held receiver that waits for room to drain its queue reads each
+    /// message as it arrives (a capacity of 1, so a drain of one message per
+    /// cycle, on a clock the test advances), judged by the hold at that time:
+    /// a message that arrives while its origin is held counts as held even
+    /// when the hold ends before the drain has room, and a message read before
+    /// its origin is held does not. The hold decides what leaves when the
+    /// drain has room, and the queue leaves in arrival order.
+    #[test]
+    fn a_hold_during_a_wait_for_room_holds_what_arrives() {
+        let keys = keys(3);
+        let me = keys[1].clone();
+        let hold = Arc::new(Hold::new());
+        let (clock, now) = manual_clock();
+        let (feed, rx) = mpsc::unbounded_channel();
+        let mut receiver = Receiver::held(
+            now,
+            Tap::new(Feed(rx, NZUsize!(1))),
+            me.clone(),
+            hold.clone(),
+        );
+        let send = |from: usize, seq: u8| {
+            feed.send((keys[from].clone(), IoBuf::from(vec![seq])))
+                .unwrap();
+        };
+        let read = |message: Result<Message<Key>, Error>| {
+            let (origin, payload) = message.unwrap();
+            let from = keys.iter().position(|key| *key == origin).unwrap();
+            (from, payload.as_ref()[0])
+        };
+        let at_once = |receiver: &mut Receiver<Key, Feed>| receiver.recv().now_or_never().map(read);
+        let cycle = || {
+            clock.fetch_add(1, Ordering::Relaxed);
+        };
+
+        // A hold that opens and ends while the drain waits holds what arrives.
+        send(0, 0);
+        send(0, 1);
+        let before = held_messages();
+        assert_eq!(at_once(&mut receiver), Some((0, 0)), "origin 0 has room");
+        let mut next = Box::pin(receiver.recv());
+        assert!((&mut next).now_or_never().is_none(), "the drain waits");
+        hold.set(&keys[2], true, false);
+        send(2, 0);
+        assert!((&mut next).now_or_never().is_none(), "the drain waits");
+        assert_eq!(held_messages(), before + 1, "read while origin 2 is held");
+        hold.set(&keys[2], false, false);
+        cycle();
+        assert_eq!((&mut next).now_or_never().map(read), Some((0, 1)));
+        drop(next);
+
+        // A message read before its origin is held is not held, and the hold
+        // keeps it queued until it ends.
+        send(2, 1);
+        assert_eq!(at_once(&mut receiver), None, "the drain waits");
+        hold.set(&keys[2], true, false);
+        cycle();
+        assert_eq!(at_once(&mut receiver), None, "origin 2 is held");
+        assert_eq!(held_messages(), before + 1, "read before origin 2 was held");
+        hold.set(&keys[2], false, false);
+        assert_eq!(at_once(&mut receiver), Some((2, 0)));
+        cycle();
+        assert_eq!(at_once(&mut receiver), Some((2, 1)));
+        assert_eq!(at_once(&mut receiver), None, "nothing queued");
+    }
+
+    /// Under [`stalled`] a held receiver returns nothing once the release
+    /// ran, also a message that arrives in the poll that sees the release: it
+    /// stays queued.
+    #[test]
+    fn a_stalled_release_returns_nothing_that_arrives_with_it() {
+        let keys = keys(2);
+        let me = keys[1].clone();
+        let hold = Arc::new(Hold::new());
+        let (_clock, now) = manual_clock();
+        let (feed, rx) = mpsc::unbounded_channel();
+        let mut receiver = Receiver::held(
+            now,
+            Tap::new(Feed(rx, NZUsize!(4))),
+            me.clone(),
+            hold.clone(),
+        );
+        stalled(|| {
+            let mut next = Box::pin(receiver.recv());
+            assert!((&mut next).now_or_never().is_none(), "nothing arrived");
+            STALL_RELEASED.set(true);
+            feed.send((keys[0].clone(), IoBuf::from(vec![0]))).unwrap();
+            assert!(
+                (&mut next).now_or_never().is_none(),
+                "the release frees nothing"
+            );
+            assert_eq!(hold.queued_at(std::slice::from_ref(&me)), 1);
+        });
+    }
+
+    /// A held receiver's capacity is at least two, so [`capacity`] rejects
+    /// one.
+    #[test]
+    #[should_panic(expected = "a held receiver's capacity is at least two")]
+    fn a_capacity_of_one_is_rejected() {
+        capacity(NZUsize!(1), || ());
     }
 
     /// A receiver over an unbounded channel, as the simulated network's is,

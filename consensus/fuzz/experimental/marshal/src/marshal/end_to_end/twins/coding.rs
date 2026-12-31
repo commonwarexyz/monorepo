@@ -1023,9 +1023,10 @@ where
             // `coding_disrupter::check_no_dropped_shards`: each honest engine
             // consumes its mailboxes without waiting on the network, every
             // sender goes through the network's quota, the clog layer releases
-            // one message per poll and each receiver paces each origin to the
-            // quota. A run that waited for honest progress under checked
-            // liveness finalized blocks whose shards the honest engines
+            // at most four messages at one instant and each receiver paces each
+            // origin to the quota, or behind a hold queues the rest for that
+            // release. A run that waited for honest progress under
+            // checked liveness finalized blocks whose shards the honest engines
             // decoded, so both checks need a sample; a continuation or a
             // safety-only run may end before any.
             let (sample, no_dropped_shards): (Sample, fn(&str)) = if backend.progress_checked {

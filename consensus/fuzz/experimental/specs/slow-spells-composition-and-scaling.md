@@ -135,7 +135,7 @@ In `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/runner.rs`:
   - When `Schedule::cut` runs for a crash (`rollback.rs`), it calls `apply_partition(oracle, participants, Some(&plan.cut), &LINK)`. Cut edges are removed (spells become no-ops on those edges while keeping `active_extra`); surviving edges re-install via `slow::link` and preserve any active spell's `active_extra`.
   - When the crashed node restarts behind the cut, its network registrations re-attach to the simulated oracle without altering links.
   - At GST, `progress::heal` calls `slow::gst_to_heal()` (or `slow::gst()` for `SafetyOnly`), which stops the spells task and clears `active_extra`, then heals all edges via `apply_partition(..., None, &LINK)`.
-  - Ingress pacing (RD-1 / RD-2): `clog::Receiver`'s per-sender pacer (`core/src/clog.rs`) already bounds every origin's delivery burst after a slow spell to `capacity / 4` (one quota burst) followed by one message per poll, so spell releases cannot overflow shard or buffered-broadcast mailboxes.
+  - Ingress pacing (RD-1 / RD-2): `clog::Receiver`'s per-sender pacer (`core/src/clog.rs`) already bounds every origin's delivery burst after a slow spell to `capacity / 4` (one quota burst); a plain receiver then delivers that origin at the quota's rate, and a held receiver queues the rest and drains it at the receiver-wide pace, at most four messages (at most half of `capacity`) at one instant, so spell releases cannot overflow shard or buffered-broadcast mailboxes.
 
 ### 4.3 Scaling Slow Spells in Glue (`glue/fuzz/src/stateful/net_faults.rs`)
 
@@ -256,6 +256,6 @@ Run targeted crate checks locally (whole-workspace `just lint` stays with CI):
 
 | Risk | Likelihood | Mitigation |
 |---|---|---|
-| Activating slow spells during Marshal crash+slow compound runs triggers RD-1/RD-2 mailbox overflow | Low | Per-sender pacing in `clog::Receiver` already caps spell release bursts to `capacity / 4` then 1/poll; verified by 60 s empty-corpus runs of both standard and coding compound targets. |
+| Activating slow spells during Marshal crash+slow compound runs triggers RD-1/RD-2 mailbox overflow | Low | Per-sender pacing in `clog::Receiver` caps each origin's spell release burst to `capacity / 4`; a plain receiver then delivers the quota's rate, and a held receiver drains the rest at the receiver-wide pace, at most four messages per instant. |
 | Activating slow spells in Glue 10 s window causes unexpected I15 drops or timeout in `restarts_db_clog` | Low | Glue wraps all channels in `clog::Receiver` (paced) and runs `restarts_db_clog` in `HealMode::SafetyOnly(DegradedNetwork)` with bounded `SAFETY_TAIL_WINDOW = 15 s` whenever any plan is non-empty; verified by 60 s empty-corpus run. |
 | Existing Marshal compound unit tests assert an exact `slowed` count on a crash+slow seed | Low-Medium | Inspect `compound.rs` tests; if a test pins a pre-change `slowed` count solely because spells were skipped under crash, note it explicitly and keep only allowed repeatability/pure assertions. |

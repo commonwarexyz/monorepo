@@ -1054,7 +1054,7 @@ pub fn fuzz_marshal_standard_block_dissemination_ring<P: Simplex>(input: RingDis
 /// through the simulated network's quota; a late eviction hands at most
 /// `1 + DEQUE_SIZE` blocks to the victim's own block channel, one at a time.
 /// All are far below the mailbox's capacity. The clog layer releases what it
-/// holds paced, one message per poll.
+/// holds paced, at most four messages at one instant.
 pub fn fuzz_marshal_standard_block_dissemination_ring_clog<P: Simplex>(
     input: Clogged<RingDisrupterInput>,
 ) {
@@ -1734,7 +1734,7 @@ pub fn fuzz_marshal_standard_twins_ring(input: RingTwinsInput) {
 /// simulated network's quota: about one per view, or one per half of the
 /// Twins split in a view the Byzantine identity leads, as both instances
 /// propose. That is far below the mailbox's capacity. The clog layer releases
-/// what it holds paced, one message per poll.
+/// what it holds paced, at most four messages at one instant.
 pub fn fuzz_marshal_standard_twins_ring_clog(input: Clogged<RingTwinsInput>) {
     reject_override("fuzz_marshal_standard_twins_ring_clog");
     ingress::checked(|| input.run(fuzz_marshal_standard_twins_ring));

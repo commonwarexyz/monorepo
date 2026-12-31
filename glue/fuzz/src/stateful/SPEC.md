@@ -1786,12 +1786,14 @@ correct identities.
   only where the run keeps two things: every consumer behind such a mailbox is responsive (it
   handles each message without waiting on the network, and nothing stalls it), and every arrival
   is quota-bound (every sender goes through the simulated network's quota, and every fault layer
-  between the network and the receiver releases what it holds paced, at most one message per
-  poll). The target keeps both: the only such mailbox is each node's buffered broadcast engine's,
-  every node is correct and sends about one block per view (even with early handoff and bounded
-  optimistic lookahead), and under a forwarding policy (§11) at most one forwarded copy per peer
-  per view, far below the mailbox's capacity, a clog releases what it holds paced, and
-  a slow link or spell changes only the simulated network's links.
+  between the network and the receiver releases what it holds paced, at most half the mailbox's
+  capacity at one instant). The target keeps both: the only such mailbox is each node's buffered
+  broadcast engine's, every node is correct and sends about one block per view (even with early
+  handoff and bounded optimistic lookahead), and under a forwarding policy (§11) at most one
+  forwarded copy per peer per view, far below the mailbox's capacity, a clog releases what it
+  holds paced and every receiver's capacity is at least two (4,096 or more from the network, 2
+  under the drop-check controls), and a slow link or spell changes only the simulated network's
+  links.
 
   Decision, 2026-12-13: added I15 for the clogged database-adapter target, with the precondition
   above, after a clogged run dropped decoded messages that a clog released in one poll.

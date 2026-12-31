@@ -150,21 +150,21 @@ impl fmt::Display for Report {
 /// such mailbox is the buffered broadcast engine's, which handles each block
 /// without waiting on the network. Blocks come only from leaders, about one per
 /// view through the simulated network's quota, far below the mailbox's
-/// capacity. The disrupter sends no blocks; the clog layer releases what
-/// it holds paced, one message per poll; slow links and the cut change only the
-/// simulated network's links, and each receiver paces what an origin's link
-/// makes ready at once past one quota burst; bandwidth and backlog limits
-/// change only the simulated network's transport, which drops what a full
-/// backlog cannot queue and, when the limits lift, delivers what they held
-/// to the same receivers; a channel cut only drops messages; the crashed
-/// node is checked before its abort. The end of a run needs a decoded
-/// message only when the current incarnation of a judged node got a block
-/// at its broadcast engine ([`ingress::end_sample`]): a run can end before
-/// one does, as when the leader holds its own blocks, the crash victim
-/// restarts, a lossy link or a cut drops the broadcasts and backfill brings
-/// the blocks. A run whose congestion bursts
-/// ([`clog::with_burst_release`]) hands the mailbox a clog's whole backlog
-/// in one poll, so it checks no RD-2 (`congestion::bursts`).
+/// capacity. The disrupter sends no blocks; the clog layer releases what it
+/// holds paced, at most four messages at one instant; slow links and the cut
+/// change only the simulated network's links, and each receiver paces what an
+/// origin's link makes ready at once past one quota burst; bandwidth and
+/// backlog limits change only the simulated network's transport, which drops
+/// what a full backlog cannot queue and, when the limits lift, delivers what
+/// they held to the same receivers; a channel cut only drops messages; the
+/// crashed node is checked before its abort. The end of a run needs a decoded
+/// message only when the current incarnation of a judged node got a block at
+/// its broadcast engine ([`ingress::end_sample`]): a run can end before one
+/// does, as when the leader holds its own blocks, the crash victim restarts, a
+/// lossy link or a cut drops the broadcasts and backfill brings the blocks. A
+/// run whose congestion bursts ([`clog::with_burst_release`]) hands the mailbox
+/// a clog's whole backlog in one poll, so it checks no RD-2
+/// (`congestion::bursts`).
 pub fn fuzz_marshal_standard_compound<P: Simplex>(
     mut envelope: FaultEnvelope<MarshalDisrupterInput>,
 ) -> Report {
@@ -2218,6 +2218,36 @@ pub(crate) mod tests {
                 assert_eq!(report, burst_run(), "coding={coding}");
             }
         }
+    }
+
+    /// Planted fault: the clogs' release frees nothing (`clog::stalled`), so no
+    /// node reads a message after GST. The checked input runs with the channel
+    /// cut and the settings forced off, under temporary zero bandwidth on every
+    /// node, which delivers nothing before GST, and under the clog of node 1's
+    /// receive, so every receiver is held. The same run without the fault ends
+    /// without a panic; with it the progress check reports the stall.
+    #[test]
+    fn a_release_that_frees_nothing_fails_liveness() {
+        let plan = congestion_plan(CongestionMode::Temporary, CongestionScope::All, 0);
+        let checked_run = || {
+            let _forced = congestion::seams::force(plan);
+            let _cut = channel_cut::seams::force(ChannelCutPlan::OFF);
+            let _settings = hetero::seams::force(Settings::OFF);
+            let envelope = receive_clogged(FaultEnvelope::new(
+                checked(bytes(1, 64), 3),
+                Plans::of(&[], 0),
+            ));
+            seams::reset();
+            fuzz_marshal_standard_compound::<SimplexCertificateMock>(envelope);
+        };
+        checked_run();
+        let payload = panic::catch_unwind(panic::AssertUnwindSafe(|| clog::stalled(checked_run)))
+            .expect_err("the stalled release fails the progress check");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(message.starts_with(NO_POST_GST_PROGRESS), "{message}");
     }
 
     /// Control of the liveness switch: with node 1's post-GST target out of

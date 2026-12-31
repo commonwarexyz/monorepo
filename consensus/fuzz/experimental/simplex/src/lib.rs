@@ -735,8 +735,8 @@ fn gaps_checked<P: simplex::Simplex>(
 }
 
 /// Whether the run has no clog, slow link or gray failure, each of which leaves
-/// a backlog past its heal: held messages drained one per poll, and a pair's
-/// link queue behind its last slow or gray arrival.
+/// a backlog past its heal: held messages drained at most four per instant, and
+/// a pair's link queue behind its last slow or gray arrival.
 fn backlog_free() -> bool {
     !clog::clogged_run() && !slow::slowed_run() && gray_failure::armed().is_none()
 }
