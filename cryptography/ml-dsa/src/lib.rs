@@ -73,7 +73,7 @@
 //!   implementation   key generation, decoding   signing
 //!   --------------   ------------------------   -------
 //!   this crate            at most  61 KiB          92 KiB
-//!   aws-lc                at most 138 KiB         156 KiB
+//!   aws-lc                at most 140 KiB         156 KiB
 //!   ml-dsa crate          at most 664 KiB         182 KiB
 //! ```
 //!

@@ -164,8 +164,6 @@ pub struct Stack {
     pub residue: Vec<usize>,
     /// How far below the call the deepest touched byte lies, in the run that touched the least.
     pub least: usize,
-    /// How far below the call the deepest touched byte lies, in the run that touched the most.
-    pub most: usize,
     /// Address of the call, which is the same for every secret.
     pub top: usize,
 }
@@ -189,7 +187,7 @@ pub struct Stack {
 /// Panics if `window` is larger than [WINDOW] or the call touches the end of it.
 pub fn stack(passes: usize, setup: &Setup, window: usize, public: Option<&Public>) -> Stack {
     assert!(window <= WINDOW);
-    let (mut least, mut most, mut top) = (window, 0, 0);
+    let (mut least, mut top) = (window, 0);
     let residue = thread::scope(|scope| {
         let (start, secrets) = mpsc::channel::<Secret>();
         let (called, tops) = mpsc::channel();
@@ -213,14 +211,12 @@ pub fn stack(passes: usize, setup: &Setup, window: usize, public: Option<&Public
             let depth = deepest.map_or(0, |at| window - at);
             assert!(depth < window, "the call reaches the end of the window");
             least = least.min(depth);
-            most = most.max(depth);
             bytes
         })
     });
     Stack {
         residue: residue.into_iter().map(|at| window - at).collect(),
         least,
-        most,
         top,
     }
 }

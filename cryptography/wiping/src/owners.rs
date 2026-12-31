@@ -36,7 +36,7 @@ impl Case {
     }
 
     /// Checks only the stack.
-    pub fn without_heap(mut self, reason: &'static str) -> Self {
+    pub const fn without_heap(mut self, reason: &'static str) -> Self {
         self.skips_heap = Some(reason);
         self
     }

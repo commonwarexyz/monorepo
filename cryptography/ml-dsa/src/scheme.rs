@@ -210,7 +210,7 @@ pub mod bare {
     }
 
     /// Returns the stack that generation or decoding, signing, encoding, and comparison clear.
-    pub fn stacks<V: Variant>() -> [Stack; 4] {
+    pub const fn stacks<V: Variant>() -> [Stack; 4] {
         [V::Backend::EXPAND, V::Backend::SIGN, ENCODE, COMPARE]
     }
 }

@@ -321,7 +321,7 @@ macro_rules! impl_backend {
 
 impl_backend!(
     MlDsa44,
-    [60, 72],
+    [62, 72],
     Algorithm {
         signing_key_length: 2560,
         public_key_length: PublicKey::<MlDsa44>::SIZE,
@@ -333,7 +333,7 @@ impl_backend!(
 );
 impl_backend!(
     MlDsa65,
-    [90, 104],
+    [92, 104],
     Algorithm {
         signing_key_length: 4032,
         public_key_length: PublicKey::<MlDsa65>::SIZE,
@@ -345,7 +345,7 @@ impl_backend!(
 );
 impl_backend!(
     MlDsa87,
-    [138, 156],
+    [140, 156],
     Algorithm {
         signing_key_length: 4896,
         public_key_length: PublicKey::<MlDsa87>::SIZE,

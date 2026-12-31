@@ -15,21 +15,44 @@
 //! The hooks use the same stack as the operation, but only a few words of it. Another thread looks
 //! for the marks while the second hook waits.
 //!
-//! A case can run several scrubs, but only one at a time. The hooks of a nested scrub would mark
-//! and measure the stack inside the outer one.
+//! A case can run several scrubs, one after another. Each counts on its own, and those of one size
+//! share the deepest use:
+//!
+//! ```text
+//!     refill   clears DERIVE   its depth against DERIVE
+//!     sign     clears SIGN     its depth against SIGN
+//! ```
+//!
+//! The hooks of a nested scrub would mark and measure the stack inside the outer one, so no case
+//! may have one. The hooks belong to one thread. A strategy that uses others runs the same closure
+//! for each item, so the cases run it on this thread, and a scan checks what the others leave.
 
 use crate::{
     cases::{self, Case, Scrub},
-    scan::{SECRETS, Setup, UNTOUCHED, WINDOW, mark, read, secret},
+    scan::{SECRETS, Secret, Setup, UNTOUCHED, WINDOW, mark, read, secret},
+    schemes,
     stack::leave,
 };
-use commonware_cryptography::secret::{
-    Stack,
-    probe::{self, Phase},
-    scrubbed,
+use bytes::{BufMut, BytesMut};
+use commonware_codec::Write as _;
+use commonware_cryptography::{
+    Blake3, Sha3_256,
+    secret::{
+        BUFFER_STACK, GENERATOR_STACK, Stack,
+        probe::{self, Phase},
+        scrubbed,
+    },
+    transcript::{self, Transcript, Version},
 };
+use commonware_cryptography_blake3 as blake3;
+use commonware_cryptography_keccak as keccak;
+use commonware_utils::test_rng;
+use rand::rngs::SysRng;
+use rand_chacha::ChaCha20Rng;
+use rand_core::{CryptoRng, SeedableRng as _, UnwrapErr};
 use std::{
     cell::Cell,
+    collections::BTreeMap,
     sync::atomic::{AtomicUsize, Ordering},
     thread,
 };
@@ -67,23 +90,11 @@ fn hook(phase: Phase, stack: Stack) {
     }
 }
 
-/// What the scrubs of a call covered.
-#[derive(Debug, Default)]
-struct Measured {
-    /// Stack that the deepest operation used.
-    depth: usize,
-    /// Size of the smallest scrub.
-    size: usize,
-}
-
-/// Runs a call with every secret.
-fn measure(setup: &Setup) -> Measured {
+/// Runs a call with every secret. Returns the deepest use of stack for each size of scrub.
+fn measure(setup: &Setup) -> BTreeMap<usize, usize> {
     // The hook reaches this through a thread local, which cannot borrow.
     let search: &'static Search = Box::leak(Box::default());
-    let mut measured = Measured {
-        depth: 0,
-        size: usize::MAX,
-    };
+    let mut depths = BTreeMap::new();
     let mut failure = None;
     thread::scope(|scope| {
         let calls = thread::Builder::new()
@@ -105,7 +116,7 @@ fn measure(setup: &Setup) -> Measured {
                 continue;
             }
             let window = read(from - WINDOW, WINDOW);
-            measured.size = measured.size.min(search.size.load(Ordering::Relaxed));
+            let size = search.size.load(Ordering::Relaxed);
             search.from.store(0, Ordering::Release);
 
             // A panic here would leave the other thread waiting in its next hook. Keep the error
@@ -114,7 +125,8 @@ fn measure(setup: &Setup) -> Measured {
                 Ok(window) => {
                     let lowest = window.iter().position(|&byte| byte != UNTOUCHED);
                     let depth = lowest.map_or(0, |at| WINDOW - at);
-                    measured.depth = measured.depth.max(depth);
+                    let deepest = depths.entry(size).or_insert(0);
+                    *deepest = depth.max(*deepest);
                 }
                 Err(error) => failure = Some(error),
             }
@@ -123,11 +135,18 @@ fn measure(setup: &Setup) -> Measured {
     if let Some(error) = failure {
         panic!("cannot read the stack: {error}");
     }
-    measured
+    depths
 }
 
-#[test]
-fn scrubs_cover_their_operations() {
+/// Measures the only scrub of a call.
+fn depth(setup: &Setup) -> usize {
+    let depths = measure(setup);
+    assert_eq!(depths.len(), 1, "{depths:?}");
+    depths.into_values().next().unwrap()
+}
+
+/// Checks that each scrub of a call clears 1.35 times what its operation uses.
+fn check(cases: Vec<Case>) {
     let mut failures = Vec::new();
     for Case {
         subject,
@@ -135,19 +154,124 @@ fn scrubs_cover_their_operations() {
         scrub: Scrub { method, size },
         scrubbed,
         ..
-    } in cases::hashers()
+    } in cases
     {
-        let measured = measure(&scrubbed);
-        assert_eq!(measured.size, size, "{subject} {call}");
-        let depth = measured.depth;
-        let report = format!("{subject} {call}: `{method}` clears {size} bytes for {depth}.");
-        println!("{report}");
-        let least = (depth * 135).div_ceil(100);
-        if size < least {
-            failures.push(format!("{report} Return at least {least}."));
+        let depths = measure(&scrubbed);
+        if !depths.contains_key(&size) {
+            failures.push(format!("{subject} {call}: no scrub clears {size} bytes."));
+        }
+        for (cleared, depth) in depths {
+            let name = if cleared == size { &*method } else { "another" };
+            let report = format!("{subject} {call}: `{name}` clears {cleared} bytes for {depth}.");
+            println!("{report}");
+            let least = (depth * 135).div_ceil(100);
+            if cleared < least {
+                failures.push(format!("{report} Return at least {least}."));
+            }
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn scrubs_cover_hashers() {
+    check(cases::hashers());
+}
+
+#[test]
+fn scrubs_cover_ml_kem() {
+    check(schemes::ml_kem::cases());
+}
+
+#[test]
+fn scrubs_cover_ml_dsa() {
+    check(schemes::ml_dsa::cases());
+}
+
+#[test]
+fn scrubs_cover_wots_c() {
+    check(schemes::wots_c::cases());
+    check(schemes::wots_c::long_chains());
+}
+
+#[test]
+fn scrubs_cover_wots_c_profiles() {
+    check(schemes::wots_c::profiles());
+}
+
+/// A scrub that has room for every callback that [callbacks_fit] measures.
+const CALLBACKS: Stack = Stack::bytes::<{ 64 << 10 }>();
+
+/// Returns how much stack a generator uses to draw a seed.
+fn generator<R: CryptoRng + 'static>(make: impl Fn(&Secret) -> R + Copy + Sync + 'static) -> usize {
+    let draw = |len: usize| {
+        let setup: Setup = Box::new(move |secret| {
+            let mut rng = Box::new(make(secret));
+            Box::new(move || scrubbed(CALLBACKS, |_| rng.fill_bytes(&mut [0; 64][..len])))
+        });
+        depth(&setup)
+    };
+    draw(32).max(draw(64))
+}
+
+/// Returns how much stack a buffer uses to receive a seed.
+fn buffer<B: BufMut + 'static>(make: impl Fn() -> B + Sync + 'static) -> usize {
+    let setup: Setup = Box::new(move |secret| {
+        let mut buffer = Box::new(make());
+        let seed: [u8; 32] = *secret.first_chunk().unwrap();
+        Box::new(move || scrubbed(CALLBACKS, |_| seed.write(&mut *buffer)))
+    });
+    depth(&setup)
+}
+
+/// The docs of [GENERATOR_STACK] and [BUFFER_STACK] name these callbacks.
+#[test]
+fn callbacks_fit() {
+    fn noise<H: transcript::Hasher>() -> usize {
+        generator(|secret| {
+            let mut transcript = Transcript::<H>::new(b"wiping", Version::V1);
+            transcript.commit(&secret[..]);
+            transcript.noise(b"label")
+        })
+    }
+
+    for (name, depth, allowance) in [
+        ("noise, blake3", noise::<blake3::Blake3>(), GENERATOR_STACK),
+        (
+            "noise, sha3_256",
+            noise::<keccak::Sha3_256>(),
+            GENERATOR_STACK,
+        ),
+        ("noise, external blake3", noise::<Blake3>(), GENERATOR_STACK),
+        (
+            "noise, external sha3_256",
+            noise::<Sha3_256>(),
+            GENERATOR_STACK,
+        ),
+        ("TestRng", generator(|_| test_rng()), GENERATOR_STACK),
+        ("SysRng", generator(|_| UnwrapErr(SysRng)), GENERATOR_STACK),
+        (
+            "ChaCha20Rng",
+            generator(|secret| ChaCha20Rng::from_seed(*secret.first_chunk().unwrap())),
+            GENERATOR_STACK,
+        ),
+        ("Vec", buffer(Vec::<u8>::new), BUFFER_STACK),
+        ("full Vec", buffer(|| vec![1u8; 100_000]), BUFFER_STACK),
+        ("BytesMut", buffer(BytesMut::new), BUFFER_STACK),
+        (
+            "full BytesMut",
+            buffer(|| BytesMut::from(&[1u8; 100_000][..])),
+            BUFFER_STACK,
+        ),
+        (
+            "slice",
+            buffer(|| &mut Box::leak(Box::new([0u8; 32]))[..]),
+            BUFFER_STACK,
+        ),
+    ] {
+        println!("{name}: uses {depth} of {allowance} bytes");
+        assert!(depth <= allowance, "{name}: {depth}");
+    }
 }
 
 #[test]
@@ -155,13 +279,13 @@ fn measurement_adds_little() {
     const STACK: Stack = Stack::bytes::<{ 16 << 10 }>();
 
     let nothing: Setup = Box::new(|_| Box::new(|| scrubbed(STACK, |_| ())));
-    let depth = measure(&nothing).depth;
-    assert!(depth <= 256, "{depth}");
+    let unused = depth(&nothing);
+    assert!(unused <= 256, "{unused}");
 
     let known: Setup = Box::new(|secret| {
         let secret = *secret;
         Box::new(move || scrubbed(STACK, |_| leave::<{ 8 << 10 }>(&secret)))
     });
-    let depth = measure(&known).depth;
-    assert!((8 << 10..9 << 10).contains(&depth), "{depth}");
+    let used = depth(&known);
+    assert!((8 << 10..9 << 10).contains(&used), "{used}");
 }

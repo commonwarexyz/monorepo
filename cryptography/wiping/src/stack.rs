@@ -95,7 +95,7 @@ fn wots_c_profiles_leave_no_secret() {
     check(schemes::wots_c::profiles());
 }
 
-/// Checks that each call clears its stack and that its scrub has room to spare.
+/// Checks that each call clears its stack.
 fn check(cases: Vec<Case>) {
     let mut failures = Vec::new();
     let mut leaves = BTreeMap::new();
@@ -113,11 +113,7 @@ fn check(cases: Vec<Case>) {
         let window = size + (32 << 10);
         let bare = stack(1, &bare, window, Some(&public));
         let clean = stack(PASSES, &scrubbed, window, Some(&public));
-        let report = format!(
-            "{subject} {call}: `{method}` clears {size} bytes and touches the stack down to {}. \
-             Without the scrub, the call reaches an estimated {}.",
-            clean.least, bare.most
-        );
+        let report = format!("{subject} {call}: `{method}` clears {size} bytes.");
         println!("{report}");
         if let (Some(low), Some(high)) = (clean.residue.iter().max(), clean.residue.iter().min()) {
             failures.push(format!(

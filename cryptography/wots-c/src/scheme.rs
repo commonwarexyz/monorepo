@@ -1868,7 +1868,7 @@ pub mod bare {
     }
 
     /// Returns the stack that deriving keys and signing with a prepared key clear.
-    pub fn stacks<V: Variant>() -> [Stack; 2] {
+    pub const fn stacks<V: Variant>() -> [Stack; 2] {
         [V::Suite::DERIVE, V::Suite::SIGN]
     }
 }

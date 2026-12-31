@@ -197,7 +197,7 @@ pub fn public<V: Variant>(dk: &DecapsulationKey<V>) -> Vec<Vec<u8>> {
 /// Returns the stack that key generation, encapsulation, and decapsulation clear.
 #[cfg(feature = "fuzz")]
 #[commonware_macros::stability(ALPHA)]
-pub fn stacks<V: Variant>() -> [commonware_cryptography::secret::Stack; 3] {
+pub const fn stacks<V: Variant>() -> [commonware_cryptography::secret::Stack; 3] {
     [
         V::Backend::GENERATE,
         V::Backend::ENCAPSULATE,

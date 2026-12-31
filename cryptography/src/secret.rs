@@ -146,14 +146,14 @@ pub mod probe {
 
 /// Stack that an entry point clears below a call to a random number generator of its caller.
 ///
-/// This covers every generator of this workspace and the system generator. A generator that uses
-/// more clears the rest itself.
+/// This covers the noise streams of the transcripts in this workspace, `TestRng`, `ChaCha20Rng` and
+/// the system generator. A generator that uses more clears the rest itself.
 pub const GENERATOR_STACK: usize = 12 << 10;
 
 /// Stack that an entry point clears below a call to a buffer of its caller.
 ///
-/// This covers `Vec<u8>`, `BytesMut`, slices and the buffers of commonware-runtime. A buffer that
-/// uses more, such as one that encrypts, clears the rest itself.
+/// This covers `Vec<u8>`, `BytesMut` and slices. A buffer that uses more, such as one that
+/// encrypts, clears the rest itself.
 pub const BUFFER_STACK: usize = 2 << 10;
 
 /// Clears the stack below the frame that owns it, even if the operation unwinds.

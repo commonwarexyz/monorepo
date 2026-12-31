@@ -51,7 +51,7 @@ pub fn zeros<T: FixedSize + commonware_codec::Read<Cfg = ()>>() -> T {
 }
 
 /// Returns the 32 bytes of a seed.
-pub fn seed(secret: &Secret) -> &[u8; 32] {
+pub const fn seed(secret: &Secret) -> &[u8; 32] {
     secret.first_chunk().unwrap()
 }
 
