@@ -95,6 +95,14 @@ pub type FnDsa = FnDsaScheme<PublicKey>;
 ///         Epoch;
 ///         Threshold => bls12381_threshold::standard::CertificateVerifier<MinSig>,
 ///     );
+///
+///     impl<D: commonware_cryptography::Digest>
+///         commonware_consensus::simplex::scheme::CertificateVerifier<D> for Verifier
+///     {
+///         #[commonware_macros::stability(ALPHA)]
+///         const TRANSFER: commonware_consensus::simplex::scheme::Transfer =
+///             commonware_consensus::simplex::scheme::Transfer::All;
+///     }
 /// }
 ///
 /// mod after {
@@ -106,6 +114,14 @@ pub type FnDsa = FnDsaScheme<PublicKey>;
 ///         FnDsa => FnDsa,
 ///         Rekeyed => FnDsa,
 ///     );
+///
+///     impl<D: commonware_cryptography::Digest>
+///         commonware_consensus::simplex::scheme::CertificateVerifier<D> for Verifier
+///     {
+///         #[commonware_macros::stability(ALPHA)]
+///         const TRANSFER: commonware_consensus::simplex::scheme::Transfer =
+///             commonware_consensus::simplex::scheme::Transfer::All;
+///     }
 /// }
 ///
 /// type StandardMarshal = Mailbox<before::Verifier, Standard<Block>, PublicKey>;
@@ -134,6 +150,14 @@ pub mod committees {
         Rekeyed => FnDsa,
         WotsC => wots::Scheme,
     );
+
+    impl<D: commonware_cryptography::Digest>
+        commonware_consensus::simplex::scheme::CertificateVerifier<D> for Verifier
+    {
+        #[commonware_macros::stability(ALPHA)]
+        const TRANSFER: commonware_consensus::simplex::scheme::Transfer =
+            commonware_consensus::simplex::scheme::Transfer::All;
+    }
 }
 
 /// Who signs the certificates of an epoch: a certificate scheme over one set of validator keys.

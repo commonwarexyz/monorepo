@@ -16,11 +16,27 @@
 
 pub mod fallback;
 
-use crate::simplex::{scheme::Namespace, types::Subject};
-use commonware_cryptography_wots_c::impl_certificate_wots_c;
+use crate::simplex::{
+    scheme::{CertificateVerifier, Namespace},
+    types::Subject,
+};
+use commonware_cryptography::{Digest, PublicKey};
+use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig, impl_certificate_wots_c};
 use commonware_utils::N3f1;
 
 impl_certificate_wots_c!(Subject<'a, D>, Namespace, N3f1);
+
+impl<D: Digest, N: PublicKey, V: Variant, E: EpochConfig> CertificateVerifier<D>
+    for Scheme<N, V, E>
+{
+    const TRANSFER: super::Transfer = super::Transfer::All;
+}
+
+impl<D: Digest, N: PublicKey, V: Variant, E: EpochConfig> CertificateVerifier<D>
+    for LightVerifier<N, V, E>
+{
+    const TRANSFER: super::Transfer = super::Transfer::All;
+}
 
 #[cfg(feature = "mocks")]
 pub use mocks::fixture;

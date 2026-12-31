@@ -53,7 +53,7 @@ use crate::simplex::scheme::seed_namespace;
 use crate::{
     Epochable, Viewable,
     simplex::{
-        scheme::Namespace,
+        scheme::{CertificateVerifier as SimplexVerifier, Namespace},
         types::{Finalization, Notarization, Subject},
     },
     types::{Epoch, Participant, Round, View},
@@ -1185,6 +1185,16 @@ impl<N: Array, V: Variant> certificate::Attester for Scheme<N, V> {
     fn is_batchable() -> bool {
         true
     }
+}
+
+impl<D: Digest, N: Array, V: Variant> SimplexVerifier<D> for Scheme<N, V> {
+    #[stability(ALPHA)]
+    const TRANSFER: super::super::Transfer = super::super::Transfer::All;
+}
+
+impl<D: Digest, V: Variant> SimplexVerifier<D> for CertificateVerifier<V> {
+    #[stability(ALPHA)]
+    const TRANSFER: super::super::Transfer = super::super::Transfer::All;
 }
 
 impl<N: Array, V: Variant> certificate::Signer for Scheme<N, V> {

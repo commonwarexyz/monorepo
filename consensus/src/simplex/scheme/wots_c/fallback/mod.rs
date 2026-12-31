@@ -72,7 +72,10 @@ mod tests;
 #[cfg(feature = "mocks")]
 pub use super::mocks::fallback as fixture;
 use crate::{
-    simplex::{scheme::Namespace, types::Subject},
+    simplex::{
+        scheme::{CertificateVerifier, Namespace},
+        types::Subject,
+    },
     types::Epoch,
 };
 use commonware_codec::Encode;
@@ -86,6 +89,18 @@ pub use light::{FallbackProof, LightVerifier, Prover};
 pub use proof::{Certificate, Proof};
 pub use scheme::Scheme;
 use stateless::{Part, Scheme as Fallback};
+
+impl<D: Digest, P: PublicKey, V: Variant, E: EpochConfig, K: Signer> CertificateVerifier<D>
+    for Scheme<P, V, E, K>
+{
+    const TRANSFER: crate::simplex::scheme::Transfer = crate::simplex::scheme::Transfer::All;
+}
+
+impl<D: Digest, P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> CertificateVerifier<D>
+    for LightVerifier<P, V, E, F>
+{
+    const TRANSFER: crate::simplex::scheme::Transfer = crate::simplex::scheme::Transfer::All;
+}
 
 mod stateless {
     use super::{Namespace, Signer, Subject};

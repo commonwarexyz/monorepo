@@ -35,12 +35,13 @@ pub type FetchRecord<C> = Fetch<handler::Key<C>, handler::Annotation>;
 /// A targeted fetch recorded by [`RecordingResolver`], with the peers it names.
 pub type TargetedFetch<C> = (FetchRecord<C>, NonEmptyVec<PublicKey>);
 
-/// A resolver for marshal that records every request and answers none. It holds the handler that
-/// feeds marshal, so a test delivers a peer's response or request by enqueueing it.
+/// A resolver that records requests and answers none. Tests use the handler to deliver
+/// peer responses and requests. Retain predicates remove requests from the active set.
 #[derive(Clone)]
 pub struct RecordingResolver<C: Digest> {
     fetches: Arc<Mutex<Vec<FetchRecord<C>>>>,
     targeted: Arc<Mutex<Vec<TargetedFetch<C>>>>,
+    active: Arc<Mutex<Vec<FetchRecord<C>>>>,
     sender: handler::Handler<C>,
 }
 
@@ -53,6 +54,7 @@ impl<C: Digest> RecordingResolver<C> {
             Self {
                 fetches: Arc::default(),
                 targeted: Arc::default(),
+                active: Arc::default(),
                 sender,
             },
         )
@@ -66,6 +68,12 @@ impl<C: Digest> RecordingResolver<C> {
     /// Returns the targeted fetches in request order.
     pub fn targeted(&self) -> Vec<TargetedFetch<C>> {
         self.targeted.lock().clone()
+    }
+
+    /// Returns the untargeted and targeted fetches that no retain predicate has removed, in
+    /// request order. A delivery removes none.
+    pub fn active(&self) -> Vec<FetchRecord<C>> {
+        self.active.lock().clone()
     }
 
     /// Returns whether marshal has issued no targeted fetch.
@@ -88,7 +96,9 @@ impl<C: Digest> ResolverTrait for RecordingResolver<C> {
     where
         F: Into<Fetch<Self::Key, Self::Subscriber>> + Send,
     {
-        self.fetches.lock().push(fetch.into());
+        let fetch = fetch.into();
+        self.active.lock().push(fetch.clone());
+        self.fetches.lock().push(fetch);
         Feedback::Ok
     }
 
@@ -96,16 +106,19 @@ impl<C: Digest> ResolverTrait for RecordingResolver<C> {
     where
         F: Into<Fetch<Self::Key, Self::Subscriber>> + Send,
     {
-        self.fetches
-            .lock()
-            .extend(fetches.into_iter().map(Into::into));
+        for fetch in fetches {
+            self.fetch(fetch);
+        }
         Feedback::Ok
     }
 
     fn retain(
         &mut self,
-        _predicate: impl Fn(&Self::Key, &Self::Subscriber) -> bool + Send + 'static,
+        predicate: impl Fn(&Self::Key, &Self::Subscriber) -> bool + Send + 'static,
     ) -> Feedback {
+        self.active
+            .lock()
+            .retain(|fetch| predicate(&fetch.key, &fetch.subscriber));
         Feedback::Ok
     }
 }
@@ -118,7 +131,9 @@ impl<C: Digest> TargetedResolver for RecordingResolver<C> {
         fetch: impl Into<Fetch<Self::Key, Self::Subscriber>> + Send,
         targets: NonEmptyVec<Self::Name>,
     ) -> Feedback {
-        self.targeted.lock().push((fetch.into(), targets));
+        let fetch = fetch.into();
+        self.active.lock().push(fetch.clone());
+        self.targeted.lock().push((fetch, targets));
         Feedback::Ok
     }
 
@@ -129,9 +144,8 @@ impl<C: Digest> TargetedResolver for RecordingResolver<C> {
     where
         F: Into<Fetch<Self::Key, Self::Subscriber>> + Send,
     {
-        let mut targeted = self.targeted.lock();
         for (fetch, targets) in fetches {
-            targeted.push((fetch.into(), targets));
+            self.fetch_targeted(fetch, targets);
         }
         Feedback::Ok
     }

@@ -29,6 +29,9 @@
 //!
 //! # Verifiers and Schemes
 //!
+//! Implement [`CertificateVerifier`] explicitly for an indexed verifier. All its schemes must
+//! use the same value of `TRANSFER`.
+//!
 //! An indexed verifier can check a typed proof without knowing how to decode it. Marshal
 //! also needs the certificate configuration to implement [`ScopeCfg<Epoch>`](ScopeCfg)
 //! so it can select a decoder from the epoch in the message.
@@ -69,8 +72,8 @@ use commonware_codec::{Encode, Read};
 use commonware_cryptography::{
     Digest,
     certificate::{
-        Namespace as CertificateNamespace, ScopeCfg, StatefulSigner, Subject as CertificateSubject,
-        Verifier,
+        Namespace as CertificateNamespace, ScopeCfg, Scoped, StatefulSigner,
+        Subject as CertificateSubject, Verifier,
     },
 };
 use commonware_utils::{N3f1, union};
@@ -141,16 +144,54 @@ impl<'a, D: Digest> CertificateSubject for Subject<'a, D> {
     }
 }
 
+/// The certificate kinds that a peer can verify without observing the votes.
+///
+/// Marshal uses a single policy across the epochs served by a verifier.
+/// Nullifications follow the policy for notarizations.
+#[commonware_macros::stability(ALPHA)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transfer {
+    /// Every certificate transfers. Only one payload can be notarized in a round.
+    All,
+    /// Only finalizations transfer. A round can have several notarized payloads.
+    Finalizations,
+    /// All certificates are local receipts.
+    Nothing,
+}
+
+#[commonware_macros::stability(ALPHA)]
+impl Transfer {
+    /// Returns whether a peer can verify a finalization.
+    pub const fn finalizations(self) -> bool {
+        matches!(self, Self::All | Self::Finalizations)
+    }
+
+    /// Returns whether a peer can verify a notarization or nullification.
+    pub const fn notarizations(self) -> bool {
+        matches!(self, Self::All)
+    }
+}
+
 /// Verifies typed Simplex certificates under the protocol's [Subject] and [N3f1] fault model.
 /// Reading a proof from bytes also requires [ScopeCfg] for its [Epoch].
+///
+/// Implement this trait explicitly. An indexed verifier must use one policy for all its eras.
+/// At BETA and above, Marshal assumes all certificates transfer. If an implementation builds at
+/// BETA, mark its constant with `#[commonware_macros::stability(ALPHA)]`. Keep implementations
+/// with any other policy in ALPHA modules or mark the whole implementation ALPHA.
 pub trait CertificateVerifier<D: Digest>:
     for<'a> Verifier<Subject<'a, D> = Subject<'a, D>, Faults = N3f1>
 {
+    /// The certificate kinds that peers can verify.
+    ///
+    /// Both individual and batch verification must reject local receipts.
+    #[commonware_macros::stability(ALPHA)]
+    const TRANSFER: Transfer;
 }
 
-impl<D: Digest, S> CertificateVerifier<D> for S where
-    S: for<'a> Verifier<Subject<'a, D> = Subject<'a, D>, Faults = N3f1>
-{
+impl<D: Digest, S: CertificateVerifier<D>> CertificateVerifier<D> for Scoped<S> {
+    #[commonware_macros::stability(ALPHA)]
+    const TRANSFER: Transfer = S::TRANSFER;
 }
 
 /// Simplex journals local votes before publication and restores signing state on replay.
@@ -163,6 +204,33 @@ pub trait Scheme<D: Digest>:
 impl<D: Digest, S> Scheme<D> for S where
     S: CertificateVerifier<D> + StatefulSigner<Certificate: Read<Cfg: ScopeCfg<Epoch>>>
 {
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+cfg_if::cfg_if! {
+    if #[cfg(any(
+        commonware_stability_BETA,
+        commonware_stability_GAMMA,
+        commonware_stability_DELTA,
+        commonware_stability_EPSILON,
+        commonware_stability_RESERVED
+    ))] {
+        pub(crate) const fn transfer_finalizations<D: Digest, S: CertificateVerifier<D>>() -> bool {
+            true
+        }
+
+        pub(crate) const fn transfer_notarizations<D: Digest, S: CertificateVerifier<D>>() -> bool {
+            true
+        }
+    } else {
+        pub(crate) const fn transfer_finalizations<D: Digest, S: CertificateVerifier<D>>() -> bool {
+            S::TRANSFER.finalizations()
+        }
+
+        pub(crate) const fn transfer_notarizations<D: Digest, S: CertificateVerifier<D>>() -> bool {
+            S::TRANSFER.notarizations()
+        }
+    }
 }
 
 // Constants for domain separation in signature verification
@@ -236,6 +304,10 @@ mod indexed_tests {
             Multisig => bls12381_multisig::Scheme<PublicKey, MinPk>,
             Threshold => bls12381_threshold_vrf::CertificateVerifier<MinPk>,
         );
+
+        impl<D: Digest> CertificateVerifier<D> for Verifier {
+            const TRANSFER: Transfer = Transfer::All;
+        }
     }
 
     mod numbered {
@@ -245,6 +317,10 @@ mod indexed_tests {
             u64;
             Ed25519 => ed25519::Scheme<PublicKey>,
         );
+
+        impl<D: Digest> CertificateVerifier<D> for Verifier {
+            const TRANSFER: Transfer = Transfer::All;
+        }
     }
 
     type ThreeProvider = three_era::Provider<
@@ -546,14 +622,27 @@ mod indexed_tests {
 mod tests {
     use super::*;
     use crate::{
-        simplex::types::{Finalization, Proposal, verify_certificates},
+        simplex::{
+            mocks::{scheme as mock_scheme, wrapped},
+            types::{Finalization, Proposal, verify_certificates},
+            unsigned,
+        },
         types::{Round, View},
     };
     use bytes::BufMut;
     use commonware_codec::{Buf, Decode as _, EncodeSize, Error, RangeCfg, Write};
-    use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Digest};
+    use commonware_cryptography::{
+        Hasher as _, Sha256,
+        bls12381::primitives::variant::{MinPk, MinSig},
+        sha256::Digest as Sha256Digest,
+    };
+    use commonware_cryptography_faest::FaestEm128f;
+    use commonware_cryptography_fn_dsa::FnDsa512;
+    use commonware_cryptography_ml_dsa::MlDsa65;
+    use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
+    use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16};
     use commonware_parallel::{Sequential, Strategy};
-    use commonware_utils::test_rng;
+    use commonware_utils::{Participant, non_empty, test_rng};
     use rand_core::CryptoRng;
 
     /// Certificate of a scheme defined outside this workspace. Its encoding does not depend on
@@ -612,6 +701,10 @@ mod tests {
         fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg {
             (RangeCfg::new(..=64), ())
         }
+    }
+
+    impl<D: Digest> CertificateVerifier<D> for OpaqueVerifier {
+        const TRANSFER: Transfer = Transfer::All;
     }
 
     /// Selects the certificate decoder for `epoch`.
@@ -676,5 +769,178 @@ mod tests {
             &Sequential,
         );
         assert_eq!(verified, [true, false]);
+    }
+
+    const NAMESPACE: &[u8] = b"simplex_scheme_transfer_conformance";
+
+    /// Asserts that `S::TRANSFER` matches `verify_certificate` on a quorum certificate of
+    /// every kind.
+    fn assert_transferable_matches_verify_certificate<S>(schemes: &[S], verifier: &S)
+    where
+        S: Scheme<Sha256Digest>,
+    {
+        assert_transferable_matches(verifier, |subject| {
+            let attestations: Vec<_> = schemes
+                .iter()
+                .map(|scheme| {
+                    scheme
+                        .sign_after::<Sha256Digest>(subject, 0)
+                        .expect("participant signs subject")
+                })
+                .collect();
+            verifier
+                .assemble(non_empty![@attestations], &Sequential)
+                .expect("quorum certificate assembles")
+        });
+    }
+
+    /// Asserts that `S::TRANSFER` matches `verify_certificate` on the certificate that
+    /// `certify` builds for a subject of every kind.
+    fn assert_transferable_matches<S>(
+        verifier: &S,
+        certify: impl Fn(Subject<'_, Sha256Digest>) -> S::Certificate,
+    ) where
+        S: CertificateVerifier<Sha256Digest>,
+    {
+        let mut rng = test_rng();
+        let proposal = Proposal::new(
+            Round::new(Epoch::new(1), View::new(2)),
+            View::new(1),
+            Sha256Digest::from([9u8; 32]),
+        );
+
+        for subject in [
+            Subject::Notarize {
+                proposal: &proposal,
+            },
+            Subject::Nullify {
+                round: proposal.round,
+            },
+            Subject::Finalize {
+                proposal: &proposal,
+            },
+        ] {
+            let certificate = certify(subject);
+            assert_eq!(
+                verifier.verify_certificate::<_, Sha256Digest>(
+                    &mut rng,
+                    subject,
+                    &certificate,
+                    &Sequential,
+                ),
+                match subject {
+                    Subject::Finalize { .. } => S::TRANSFER.finalizations(),
+                    Subject::Notarize { .. } | Subject::Nullify { .. } =>
+                        S::TRANSFER.notarizations(),
+                },
+                "verify_certificate must agree with CertificateVerifier::TRANSFER",
+            );
+        }
+    }
+
+    #[test]
+    fn test_transferable_matches_verify_certificate_ed25519() {
+        let mut rng = test_rng();
+        let fx = ed25519::fixture(&mut rng, NAMESPACE, 4);
+        assert_transferable_matches_verify_certificate(&fx.schemes, &fx.verifier);
+    }
+
+    #[test]
+    fn test_transferable_matches_verify_certificate_secp256r1() {
+        let mut rng = test_rng();
+        let fx = secp256r1::fixture(&mut rng, NAMESPACE, 4);
+        assert_transferable_matches_verify_certificate(&fx.schemes, &fx.verifier);
+    }
+
+    #[test]
+    fn test_transferable_matches_verify_certificate_ml_dsa() {
+        let mut rng = test_rng();
+        let fx = ml_dsa::fixture::<MlDsa65, _>(&mut rng, NAMESPACE, 4);
+        assert_transferable_matches_verify_certificate(&fx.schemes, &fx.verifier);
+    }
+
+    #[test]
+    fn test_transferable_matches_verify_certificate_fn_dsa() {
+        let mut rng = test_rng();
+        let fx = fn_dsa::fixture::<FnDsa512, _>(&mut rng, NAMESPACE, 4);
+        assert_transferable_matches_verify_certificate(&fx.schemes, &fx.verifier);
+    }
+
+    #[test]
+    fn test_transferable_matches_verify_certificate_wots_c() {
+        let fx =
+            wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>(&mut test_rng(), NAMESPACE, 4);
+        assert_transferable_matches_verify_certificate(&fx.schemes, &fx.verifier);
+    }
+
+    #[test]
+    fn test_transferable_matches_verify_certificate_slh_dsa() {
+        let fx = slh_dsa::fixture::<SlhDsaBlake3_128f, _>(&mut test_rng(), NAMESPACE, 4);
+        assert_transferable_matches_verify_certificate(&fx.schemes, &fx.verifier);
+    }
+
+    #[test]
+    fn test_transferable_matches_verify_certificate_faest() {
+        let fx = faest::fixture::<FaestEm128f, _>(&mut test_rng(), NAMESPACE, 4);
+        assert_transferable_matches_verify_certificate(&fx.schemes, &fx.verifier);
+    }
+
+    #[test]
+    fn test_transferable_matches_verify_certificate_bls12381_multisig() {
+        let mut rng = test_rng();
+        let fx_pk = bls12381_multisig::fixture::<MinPk, _>(&mut rng, NAMESPACE, 4);
+        assert_transferable_matches_verify_certificate(&fx_pk.schemes, &fx_pk.verifier);
+        let fx_sig = bls12381_multisig::fixture::<MinSig, _>(&mut rng, NAMESPACE, 4);
+        assert_transferable_matches_verify_certificate(&fx_sig.schemes, &fx_sig.verifier);
+    }
+
+    #[test]
+    fn test_transferable_matches_verify_certificate_bls12381_threshold_standard() {
+        let mut rng = test_rng();
+        let fx_pk = bls12381_threshold::standard::fixture::<MinPk, _>(&mut rng, NAMESPACE, 4);
+        assert_transferable_matches_verify_certificate(&fx_pk.schemes, &fx_pk.verifier);
+        let fx_sig = bls12381_threshold::standard::fixture::<MinSig, _>(&mut rng, NAMESPACE, 4);
+        assert_transferable_matches_verify_certificate(&fx_sig.schemes, &fx_sig.verifier);
+    }
+
+    #[test]
+    fn test_transferable_matches_verify_certificate_bls12381_threshold_vrf() {
+        let mut rng = test_rng();
+        let fx_pk = bls12381_threshold::vrf::fixture::<MinPk, _>(&mut rng, NAMESPACE, 4);
+        assert_transferable_matches_verify_certificate(&fx_pk.schemes, &fx_pk.verifier);
+        let fx_sig = bls12381_threshold::vrf::fixture::<MinSig, _>(&mut rng, NAMESPACE, 4);
+        assert_transferable_matches_verify_certificate(&fx_sig.schemes, &fx_sig.verifier);
+    }
+
+    #[test]
+    fn test_transferable_matches_verify_certificate_mock() {
+        let mut rng = test_rng();
+        let fx = mock_scheme::fixture(&mut rng, NAMESPACE, 4);
+        assert_transferable_matches_verify_certificate(&fx.schemes, &fx.verifier);
+    }
+
+    #[test]
+    fn test_transferable_matches_verify_certificate_unsigned() {
+        let fx = unsigned::verifier::fixture(&mut test_rng(), 4);
+        let certificate = fx
+            .verifier
+            .certificate([0, 1, 2].map(Participant::new))
+            .expect("quorum certificate assembles");
+        assert_transferable_matches(&fx.verifier, |_| certificate.clone());
+        let wrapped = wrapped::Scheme::new(fx.verifier, wrapped::Behavior::Honest);
+        assert_transferable_matches(&wrapped, |_| certificate.clone());
+    }
+
+    #[test]
+    fn test_transferable_matches_verify_certificate_wrapped() {
+        let mut rng = test_rng();
+        let fx_signed = ed25519::fixture(&mut rng, NAMESPACE, 4);
+        let wrapped_signed: Vec<_> = fx_signed
+            .schemes
+            .into_iter()
+            .map(|s| wrapped::Scheme::new(s, wrapped::Behavior::Honest))
+            .collect();
+        let verifier_signed = wrapped::Scheme::new(fx_signed.verifier, wrapped::Behavior::Honest);
+        assert_transferable_matches_verify_certificate(&wrapped_signed, &verifier_signed);
     }
 }
