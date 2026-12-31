@@ -1441,7 +1441,7 @@ fn replay_reads_an_earlier_validator_registration_in_the_same_block() {
         &policy,
         fee,
         &Sequential,
-        db.clone(),
+        db,
         1,
         parent,
         1_700_000_001,
@@ -2048,7 +2048,10 @@ mod submission {
                 Databases::new_batches(&db.readers()).await.unwrap(),
             )
             .await;
-            assert_eq!(proposal.block.inner().transactions, [first.clone()]);
+            assert_eq!(
+                proposal.block.inner().transactions,
+                std::slice::from_ref(&first)
+            );
             assert_eq!(node.finalized_height(), 0);
             assert_eq!(
                 relay.call(request(next.clone())).await.unwrap().status(),
@@ -2068,7 +2071,10 @@ mod submission {
                 Databases::fork_batches(&proposal.merkleized),
             )
             .await;
-            assert_eq!(child.block.inner().transactions, [next.clone()]);
+            assert_eq!(
+                child.block.inner().transactions,
+                std::slice::from_ref(&next)
+            );
             let sibling = build_next(
                 &context,
                 &app,
@@ -2627,7 +2633,10 @@ mod submission {
                 Databases::new_batches(&db.readers()).await.unwrap(),
             )
             .await;
-            assert_eq!(proposed.block.inner().transactions, [spent.clone()]);
+            assert_eq!(
+                proposed.block.inner().transactions,
+                std::slice::from_ref(&spent)
+            );
             let (_db, _) = apply(&context, &mut app, db, proposed).await;
 
             // One verdict is stale. The successor now names the live spending key.
@@ -3313,7 +3322,10 @@ fn child_execution_uses_the_named_parent_even_after_a_replacement() {
             Databases::fork_batches(&left.merkleized),
         )
         .await;
-        assert_eq!(warm.block.inner().transactions, [payment.clone()]);
+        assert_eq!(
+            warm.block.inner().transactions,
+            std::slice::from_ref(&payment)
+        );
         submit(b.clone());
         let right = build_at_view(
             &context,
@@ -3336,7 +3348,10 @@ fn child_execution_uses_the_named_parent_even_after_a_replacement() {
                 View::new(4),
             )
             .await;
-            assert_eq!(child.block.inner().transactions, [payment.clone()]);
+            assert_eq!(
+                child.block.inner().transactions,
+                std::slice::from_ref(&payment)
+            );
             let (accounts, _, _) = Databases::fork_batches(&child.merkleized);
             let account = accounts.get(&account_key(RECEIVER)).await.unwrap().unwrap();
             assert_eq!(account.balance, U256::from(RICH) + U256::from(credit));
@@ -3577,7 +3592,10 @@ fn mempool_payment_that_lost_its_funding_cannot_block_other_wallets() {
             Databases::fork_batches(&child.merkleized),
         )
         .await;
-        assert_eq!(next.block.inner().transactions, [ready.clone()]);
+        assert_eq!(
+            next.block.inner().transactions,
+            std::slice::from_ref(&ready)
+        );
         assert_eq!(pool.pool_status().0, 3);
 
         // A speculative rejection must leave the candidate available on sibling branches.
@@ -3603,7 +3621,7 @@ fn mempool_payment_that_lost_its_funding_cannot_block_other_wallets() {
             .await;
         }
         assert!(pool.pending_tx(stale_hash).is_none());
-        assert!(pool.pending_tx(keccak256(ready.clone())).is_some());
+        assert!(pool.pending_tx(keccak256(ready)).is_some());
         assert_eq!(pool.pool_status().0, 1);
     });
 }

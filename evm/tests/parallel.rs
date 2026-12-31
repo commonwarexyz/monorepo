@@ -221,7 +221,7 @@ fn parallel_and_sequential_execution_match_on_contended_contracts() {
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
         &rayon,
-        Arc::new(preloaded.clone()),
+        Arc::new(preloaded),
         1,
         B256::repeat_byte(0x01),
         1_700_000_001,
