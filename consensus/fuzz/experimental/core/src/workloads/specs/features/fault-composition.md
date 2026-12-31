@@ -66,7 +66,7 @@ Amend `consensus/fuzz/experimental/core/src/workloads/specs/REQUIREMENTS.md`:
 
    - **R28 -- Baseline equivalence and safety-only preservation.** On the empty input, every fault-composed workload target MUST draw an empty fault plan (`Axes::default()` or empty `ClogPlan`) and match its basic workload target's fault-free baseline (with `degraded_network` cleared when `axes.bits() == 0` in compound targets, matching `compound.rs`). R15 and every invariant of the underlying target MUST remain enforced, including RD-2 on the four standard targets; the coding Twins clog target makes the checks of its basic coding Twins target and reads no ingress-drop counter.
 
-3. **Amend R17:** "and no other workload target" becomes "and no other workload target apart from the fault-composed targets of R27". The acceptance test `r17_exact_five_workload_targets_and_inline_disrupter_basic_target` (`marshal/tests/workloads_acceptance.rs`) then requires the Cargo.toml bins and `fuzz_targets/` files with `_ring` in their names to be exactly the R17 and R27 targets, and a typed entry in each R27 target.
+3. **Amend R17:** "and no other workload target" becomes "and no other workload target apart from the fault-composed targets of R27". The acceptance test `r17_exact_five_workload_targets_and_inline_disrupter_basic_target` (`marshal/src/integration/workloads_acceptance.rs`) then requires the Cargo.toml bins and `fuzz_targets/` files with `_ring` in their names to be exactly the R17 and R27 targets, and a typed entry in each R27 target.
 
 ---
 

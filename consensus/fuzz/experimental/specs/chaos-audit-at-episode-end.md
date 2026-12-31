@@ -96,4 +96,4 @@ episode end on every input on which a full check at a step boundary failed.
   when a stop point falls before the event that would exempt or back it.
 - The planted controls of the durable restart and of the honest-block check,
   and the invalid-certificate controls of
-  `simplex/tests/invalid_certificates_acceptance.rs`, run unchanged.
+  `simplex/src/integration/invalid_certificates_acceptance.rs`, run unchanged.

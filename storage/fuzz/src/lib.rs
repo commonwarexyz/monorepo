@@ -23,6 +23,8 @@ use std::{
 
 pub mod floor;
 pub mod index;
+#[cfg(test)]
+mod integration;
 pub mod qmdb_current_recovery;
 pub mod staged;
 

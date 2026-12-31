@@ -14,6 +14,8 @@ pub mod ghost;
 pub mod gray;
 pub mod happens_before;
 pub mod inputs;
+#[cfg(test)]
+mod integration;
 pub mod invariants;
 #[cfg(test)]
 mod log_drift;

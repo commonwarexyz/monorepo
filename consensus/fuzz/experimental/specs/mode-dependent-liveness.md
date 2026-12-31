@@ -39,7 +39,7 @@ This design specifies:
 - Updating `Liveness::sampled` and its doc comments / unit tests in `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/invariants.rs`.
 - Verifying every caller of `Liveness::sampled` in Marshal (`runner.rs`, `compound.rs`, `twins/mod.rs`, `twins/coding.rs`) and ensuring window sizing, `FaultBudget` mode and the Twins target's room in the epoch (`twins/stack.rs`) stay sound across all newly checked combinations.
 - Keeping the Marshal module and target docs (`end_to_end/mod.rs`, `runner.rs`, `compound.rs`, `twins/mod.rs`, `twins/coding.rs`) and `consensus/fuzz/experimental/COMPONENTS.md` consistent with the new `Liveness::sampled` contract.
-- Keeping the Ring workload acceptance test `r14_workload_checks_safety_only_not_progress` (`consensus/fuzz/experimental/marshal/tests/workloads_acceptance.rs`) on a safety-only run: it makes its run safety-only with `ApplicationChoice::Faulty`.
+- Keeping the Ring workload acceptance test `r14_workload_checks_safety_only_not_progress` (`consensus/fuzz/experimental/marshal/src/integration/workloads_acceptance.rs`) on a safety-only run: it makes its run safety-only with `ApplicationChoice::Faulty`.
 
 ### In scope (Part 2)
 - The post-prefix contract of Simplex `TwinsRole::Mutator` and its zero-false-alarm probe (Section 4.5), separable from Part 1.
@@ -72,7 +72,7 @@ This design specifies:
 | `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/twins/coding.rs` | `observe_liveness`, target docs | Same as `twins/mod.rs`: `FaultyConfig` acts only inside the scripted prefix (Section 6.2). |
 | `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/twins/stack.rs` | `post_prefix_progress`, `PostPrefix`, `post_prefix`, `wait_for_liveness` | The epoch ceiling rule of `post_gst_measurement` for the Twins wait (Section 6.7). `runner.rs` `report_unmeasured` becomes visible to the module. Test `post_prefix_counts_the_epoch_ceiling_as_done` in `twins/mod.rs`. |
 | `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/mod.rs` | module docs | The liveness paragraph follows the new contract. |
-| `consensus/fuzz/experimental/marshal/tests/workloads_acceptance.rs` | `r14_workload_checks_safety_only_not_progress` | Its safety-only run uses `ApplicationChoice::Faulty`. |
+| `consensus/fuzz/experimental/marshal/src/integration/workloads_acceptance.rs` | `r14_workload_checks_safety_only_not_progress` | Its safety-only run uses `ApplicationChoice::Faulty`. |
 | `consensus/fuzz/experimental/COMPONENTS.md` | B24, B31, D2, D5, D9 and D11 notes | Document the shared table (B31) and the `Liveness::sampled` contract (every handoff, any `term_length`, any `optimistic_views` -> `Checked`). |
 
 ### Part 2: Probe-Gated Simplex `TwinsRole::Mutator` Post-Prefix Liveness (implemented)
@@ -293,7 +293,7 @@ All tests stay within the four allowed fuzz-crate test kinds (pure harness tests
    - `twins/mod.rs`, `vote_twins_stall_fails_liveness`: the `Vote` input on the standard Twins target, `#[should_panic(expected = "marshal Twins mutator made no post-prefix progress")]`. The Twins targets have no safety-only side for the faulty application, whose faults end with the scripted prefix (Section 6.2).
    - `compound.rs`, `a_stall_under_a_vote_handoff_names_its_failure`, and `multi_epoch.rs`, `a_node_cut_off_fails_under_vote_handoffs_and_passes_under_an_aggressive_plan`: a plan that gives an honest node `Vote` keeps the verdict on both stacks and across epochs; an aggressive plan is the safety-only side.
    - `twins/mod.rs`, `stage_twins_stall_fails_liveness`: the same `Stage` input on the standard Twins target, `#[should_panic(expected = "marshal Twins mutator made no post-prefix progress")]`.
-   - `tests/workloads_acceptance.rs`, `r14_workload_checks_safety_only_not_progress`: the impossible-target Ring run uses `ApplicationChoice::Faulty` to stay safety-only.
+   - `src/integration/workloads_acceptance.rs`, `r14_workload_checks_safety_only_not_progress`: the impossible-target Ring run uses `ApplicationChoice::Faulty` to stay safety-only.
 4. **Live repeatability and fast no-panic smokes:**
    - Existing Marshal disrupter, coding, compound, and Twins repeatability/smoke tests pass unchanged.
    - `runner.rs`, `stage_disrupter_runs_pass`, and `twins/mod.rs`, `stage_twins_run_passes`: a `Handoff::Stage(())`, `term_length = 3`, `optimistic_views = 2` input on the standard deferred and coding disrupters and the standard Twins target, asserting only that nothing panics.

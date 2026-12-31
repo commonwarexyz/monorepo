@@ -8,8 +8,8 @@ end-of-run records and the number and digest of its voter journal's records,
 and the signatures and certificates of the certificate mock its voter
 journals hold. There is one scenario per database adapter
 (`SCENARIOS`): `glue_db_restarts_any` and `glue_db_restarts_current`. The
-test `tests/restarting_release.rs` restarts the cluster of every fixture here
-on the current code. The format of a fixture is that of
+test `src/integration/restarting_release.rs` restarts the cluster of every
+fixture here on the current code. The format of a fixture is that of
 `consensus/fuzz/experimental/core/src/storage_fixture.rs`.
 
 | Release | Captured from | Command |

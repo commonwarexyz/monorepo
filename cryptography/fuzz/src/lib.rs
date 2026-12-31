@@ -6,4 +6,6 @@
 pub mod certificate;
 pub mod fixed_bytes;
 pub mod hasher;
+#[cfg(test)]
+mod integration;
 pub mod reed_solomon;

@@ -225,33 +225,20 @@ impl<P: Simplex> PressureBuffer<P> {
                 state.lookups += 1;
                 let lookup = state.lookups;
                 if lookup != HIT_LOOKUP || state.acted {
-                    Some((lookup, None))
+                    Some(None)
                 } else {
                     state.acted = true;
-                    Some((lookup, state.plan.clone()))
+                    Some(state.plan.clone())
                 }
             } else {
                 None
             }
         };
-        let Some((lookup, plan)) = counted else {
+        let Some(plan) = counted else {
             return self.inner.get(digest).await;
         };
         let Some(plan) = plan else {
-            let answer = self.inner.get(digest).await;
-            #[cfg(test)]
-            {
-                let found = answer.is_some();
-                super::runner::seams::push(super::runner::seams::Event::PressureLookup {
-                    lookup,
-                    found,
-                    acted: false,
-                    still: found,
-                });
-            }
-            #[cfg(not(test))]
-            let _ = lookup;
-            return answer;
+            return self.inner.get(digest).await;
         };
         self.pressure.deliver(&plan.leader, plan.block.clone());
         self.settle(digest).await;
@@ -261,16 +248,6 @@ impl<P: Simplex> PressureBuffer<P> {
         }
         if let Some((last, _)) = plan.others.last() {
             self.settle(*last).await;
-        }
-        #[cfg(test)]
-        {
-            let still = self.inner.get(digest).await.is_some();
-            super::runner::seams::push(super::runner::seams::Event::PressureLookup {
-                lookup,
-                found: answer.is_some(),
-                acted: true,
-                still,
-            });
         }
         answer
     }

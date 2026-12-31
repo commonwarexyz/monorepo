@@ -3033,11 +3033,16 @@ mod tests {
     }
 
     /// Counts the panic reports in the `.rs` files under `dir` and lists the
-    /// files where one is printed with a macro other than `eprintln!`.
+    /// files where one is printed with a macro other than `eprintln!`. It skips
+    /// `src/integration`, whose tests read panic reports from the stderr of a
+    /// child process and print none.
     fn scan_panic_reports(dir: &std::path::Path, found: &mut usize, on_stdout: &mut Vec<PathBuf>) {
         let needle = concat!("\"Panicked", " with raw_bytes");
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
+            if path.ends_with("src/integration") {
+                continue;
+            }
             if path.is_dir() {
                 scan_panic_reports(&path, found, on_stdout);
             } else if path.extension().is_some_and(|ext| ext == "rs") {

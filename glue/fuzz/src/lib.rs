@@ -5,6 +5,8 @@
 // query depth.
 #![recursion_limit = "256"]
 
+#[cfg(test)]
+mod integration;
 #[cfg(feature = "stateful-all")]
 pub mod reach_audit;
 #[cfg(feature = "stateful-all")]

@@ -1,5 +1,7 @@
 #![recursion_limit = "256"]
 
+#[cfg(all(test, feature = "mocks"))]
+mod integration;
 #[cfg(feature = "mocks")]
 pub mod marshal;
 #[cfg(feature = "mocks")]

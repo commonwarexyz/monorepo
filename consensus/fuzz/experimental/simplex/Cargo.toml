@@ -66,11 +66,6 @@ commonware-cryptography-wots-c = { workspace = true, features = ["std"] }
 commonware-invariants.workspace = true
 commonware-storage.workspace = true
 
-[[test]]
-name = "consensus_c7_acceptance"
-path = "tests/consensus_c7_acceptance.rs"
-required-features = ["blame"]
-
 [[example]]
 name = "simplex_minifuzz"
 required-features = ["mocks", "minifuzz"]
