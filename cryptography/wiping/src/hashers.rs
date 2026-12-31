@@ -4,6 +4,7 @@
 
 use crate::{
     owners::{assert_clean, case},
+    recorder::freed,
     residue::{Seed, bytes, nothing},
 };
 use commonware_codec::Encode as _;
@@ -11,7 +12,10 @@ use commonware_cryptography::{
     self as external, Hasher, SecretHasher,
     blake3::{XofReader, XofRng},
     bls12381::{
-        primitives::variant::MinSig,
+        primitives::{
+            ops,
+            variant::{MinPk, MinSig, Variant},
+        },
         tle::{self, Block},
     },
     transcript::{self, Transcript, Version},
@@ -111,13 +115,16 @@ fn record<T>(state: &T) {
     PLACE.set(Some((&raw const *state).addr()));
 }
 
+/// Size of the heap block of a [Probe] or a [HeapReader]. No other block of their cases has it.
+const OWNED: usize = 77;
+
 /// A BLAKE3 hasher that keeps its last input in a heap block, which its destructor clears.
 #[derive(Clone, Zeroize)]
 struct Probe(external::Blake3, Zeroizing<Vec<u8>>);
 
 impl Default for Probe {
     fn default() -> Self {
-        Self(external::Blake3::default(), Zeroizing::new(vec![0; 64]))
+        Self(external::Blake3::default(), Zeroizing::new(vec![0; OWNED]))
     }
 }
 
@@ -182,23 +189,36 @@ impl XofReader for HeapReader {
 
 /// Returns a stream that repeats the secret.
 fn stream(seed: Seed) -> XofRng<HeapReader> {
-    XofRng::new(HeapReader(Zeroizing::new(vec![0; 64])), |reader| {
+    XofRng::new(HeapReader(Zeroizing::new(vec![0; OWNED])), |reader| {
         record(reader);
-        reader.0.copy_from_slice(&bytes(seed)[..]);
+        reader.0[..64].copy_from_slice(&bytes(seed)[..]);
     })
 }
 
-/// Dropping a transcript or a stream must run the destructor of what it holds.
+/// Returns a transcript whose hasher holds the secret in its heap block.
+fn probe(seed: Seed) -> Transcript<Probe> {
+    let mut transcript = Transcript::new(b"wiping", Version::V1);
+    transcript.append(&bytes(seed)[..]);
+    transcript
+}
+
+/// Dropping a transcript or a stream must run the destructor of what it holds. A destructor that is
+/// skipped leaks the block, which leaves no residue, so the block must also be freed once.
 #[test]
 fn transcripts_and_streams_drop_their_state() {
     assert_clean([
-        case("Probe", nothing, |seed| {
-            let mut transcript = Transcript::<Probe>::new(b"wiping", Version::V1);
-            transcript.append(&bytes(seed)[..]);
-            transcript
-        }),
+        case("Probe", nothing, probe),
         case("HeapReader", nothing, stream),
     ]);
+
+    fn owned(run: impl FnOnce() + Send) -> Vec<Vec<u8>> {
+        let mut blocks = freed(run);
+        blocks.retain(|block| block.len() == OWNED);
+        blocks
+    }
+    let wiped = [vec![0; OWNED]];
+    assert_eq!(owned(|| drop(probe(TestRng::new(0)))), wiped);
+    assert_eq!(owned(|| drop(stream(TestRng::new(0)))), wiped);
 }
 
 /// A state that is keyed elsewhere and then moved leaves a copy on the stack, where [case] does not
@@ -224,45 +244,44 @@ fn transcripts_and_streams_are_keyed_in_place() {
 
 /// Encrypts a secret block under a fixed key. Returns the ciphertext with the signature that
 /// opens it.
-fn encrypted(
-    mut seed: Seed,
-) -> (
-    tle::Ciphertext<MinSig>,
-    external::bls12381::primitives::group::G1,
-) {
-    use external::bls12381::primitives::ops;
-
+fn encrypted<V: Variant>(mut seed: Seed) -> (tle::Ciphertext<V>, V::Signature) {
     const TARGET: &[u8] = b"target";
-    let (private, public) = ops::keypair::<_, MinSig>(&mut TestRng::new(0));
+    let (private, public) = ops::keypair::<_, V>(&mut TestRng::new(0));
     let mut message = Zeroizing::new([0; 32]);
     seed.fill_bytes(&mut message[..]);
-    let ciphertext = tle::encrypt::<_, MinSig>(
+    let ciphertext = tle::encrypt::<_, V>(
         &mut seed,
         public,
         (b"wiping", TARGET),
         &Block::new(*message),
     )
     .unwrap();
-    let signature = ops::sign_message::<MinSig>(&private, b"wiping", TARGET);
+    let signature = ops::sign_message::<V>(&private, b"wiping", TARGET);
     (ciphertext, signature)
+}
+
+/// Checks a message that decrypts and a ciphertext that is rejected.
+fn timelock<V: Variant>() {
+    fn public<V: Variant>(seed: Seed) -> Vec<Vec<u8>> {
+        vec![encrypted::<V>(seed).0.encode().to_vec()]
+    }
+
+    assert_clean([
+        case("encrypt and decrypt", public::<V>, |seed| {
+            let (ciphertext, signature) = encrypted::<V>(seed);
+            let mut message = tle::decrypt(&signature, &ciphertext).unwrap();
+            message.zeroize();
+        }),
+        case("failed decrypt", public::<V>, |seed| {
+            let (mut ciphertext, signature) = encrypted::<V>(seed);
+            ciphertext.w = Block::new([0; 32]);
+            assert!(tle::decrypt(&signature, &ciphertext).is_none());
+        }),
+    ]);
 }
 
 #[test]
 fn timelock_wipes_its_buffers() {
-    fn public(seed: Seed) -> Vec<Vec<u8>> {
-        vec![encrypted(seed).0.encode().to_vec()]
-    }
-
-    assert_clean([
-        case("encrypt and decrypt", public, |seed| {
-            let (ciphertext, signature) = encrypted(seed);
-            let mut message = tle::decrypt::<MinSig>(&signature, &ciphertext).unwrap();
-            message.zeroize();
-        }),
-        case("failed decrypt", public, |seed| {
-            let (mut ciphertext, signature) = encrypted(seed);
-            ciphertext.w = Block::new([0; 32]);
-            assert!(tle::decrypt::<MinSig>(&signature, &ciphertext).is_none());
-        }),
-    ]);
+    timelock::<MinPk>();
+    timelock::<MinSig>();
 }

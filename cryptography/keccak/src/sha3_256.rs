@@ -6,7 +6,7 @@ use crate::{
 };
 use commonware_cryptography::{Secret, StridedLayout, secret::WipeOnDrop, strided};
 use commonware_simd::{ArmV9, Operation, Simd, X86V4C, dispatch};
-use core::{convert::Infallible, fmt};
+use core::{convert::Infallible, fmt, mem::ManuallyDrop};
 use rand_core::{CryptoRng, TryCryptoRng, TryRng, utils::next_word_via_fill};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -91,13 +91,14 @@ pub(super) fn noise(parts: &[&[u8]]) -> impl CryptoRng + ZeroizeOnDrop + use<> {
     for part in parts {
         shake.update(part);
     }
-    let mut noise = Secret::new(Squeeze::empty());
+    let mut noise = Secret::new(ManuallyDrop::new(Squeeze::empty()));
     noise.expose_mut(|squeeze| shake.finish_in(squeeze));
     Noise(noise)
 }
 
+/// The [Secret] wipes the block, so the destructor of [Squeeze] would only clear it a second time.
 #[derive(ZeroizeOnDrop)]
-struct Noise(Secret<Squeeze<RATE>>);
+struct Noise(Secret<ManuallyDrop<Squeeze<RATE>>>);
 
 impl TryRng for Noise {
     type Error = Infallible;

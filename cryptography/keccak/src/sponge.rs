@@ -508,11 +508,20 @@ mod tests {
     use sha3::digest::{Digest as _, ExtendableOutput as _, Update as _, XofReader as _};
 
     /// Drops a value and returns the state that it leaves in its place.
-    fn dropped<T>(value: T, state: impl FnOnce(*const T) -> *const [u64; WORDS]) -> [u64; WORDS] {
+    ///
+    /// # Safety
+    ///
+    /// `state` must return the address of a field of the value that it gets a pointer to. The field
+    /// must stay initialized when the value is dropped.
+    unsafe fn dropped<T>(
+        value: T,
+        state: impl FnOnce(*const T) -> *const [u64; WORDS],
+    ) -> [u64; WORDS] {
         let mut slot = MaybeUninit::new(value);
         // SAFETY: The slot holds an initialized value. This is its only drop.
         unsafe { slot.assume_init_drop() };
-        // SAFETY: The slot still owns the storage, whose words stay initialized.
+        // SAFETY: The slot still owns the storage. The caller returns a field of it that is
+        // initialized.
         unsafe { state(slot.as_ptr()).read() }
     }
 
@@ -526,11 +535,12 @@ mod tests {
         squeeze.read(&mut [0; 7]);
         assert_ne!(squeeze.state, [0; WORDS]);
 
-        // SAFETY: Each pointer is valid, and only the address of the field is taken.
-        let shake = dropped(shake, |shake| unsafe { &raw const (*shake).0.state });
+        // SAFETY: The closure returns the address of the state. The destructor writes zeros to it and
+        // the array has no destructor of its own, so it stays initialized.
+        let shake = unsafe { dropped(shake, |shake| &raw const (*shake).0.state) };
         assert_eq!(shake, [0; WORDS]);
         // SAFETY: As above.
-        let squeeze = dropped(squeeze, |squeeze| unsafe { &raw const (*squeeze).state });
+        let squeeze = unsafe { dropped(squeeze, |squeeze| &raw const (*squeeze).state) };
         assert_eq!(squeeze, [0; WORDS]);
     }
 

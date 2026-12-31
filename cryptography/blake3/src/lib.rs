@@ -355,8 +355,7 @@ commonware_macros::stability_scope!(ALPHA {
     /// Computes a BLAKE3 authentication tag for `input` under `key`.
     #[inline]
     pub fn keyed_hash(key: &[u8; KEY_LEN], input: &[u8]) -> Hash {
-        let mut key_words = words_from_le_bytes_32(key);
-        let key_words = WipeOnDrop::new(&mut key_words);
+        let key_words = words_from_le_bytes_32(key);
         Hash(hash_one_shot(&key_words, input, KEYED_HASH))
     }
 
@@ -536,6 +535,8 @@ commonware_macros::stability_scope!(ALPHA {
         /// `self`.
         #[inline]
         pub(crate) fn start_keyed(&mut self, key: &[u8; KEY_LEN], first: u8) {
+            debug_assert_eq!(self.chunk_state.len(), 0);
+            debug_assert_eq!(self.cv_stack_len, 0);
             for (word, bytes) in self.key.iter_mut().zip(key.as_chunks().0) {
                 *word = u32::from_le_bytes(*bytes);
             }
@@ -742,24 +743,26 @@ commonware_macros::stability_scope!(ALPHA {
                 self.initial_chunk_counter, 0,
                 "set_input_offset must be used with finalize_non_root"
             );
+            let mut right = [0; 8];
+            let mut right = WipeOnDrop::new(&mut right);
+
             // At a subtree boundary the stack ends with both children of a parent.
             let mut stack = &self.cv_stack[..usize::from(self.cv_stack_len)];
             if self.chunk_state.len() == 0 && !stack.is_empty() {
-                let (rest, [left, right]) = stack
+                let (rest, [left, last]) = stack
                     .split_last_chunk()
                     .expect("a complete final subtree has a left sibling");
                 stack = rest;
-                *output = parent_output(left, right, &self.key, self.chunk_state.flags);
+                *right = words_from_le_bytes_32(last);
+                output.set_parent(left, &right, &self.key, self.chunk_state.flags);
             } else {
                 self.chunk_state.output_in(output);
             }
 
             // Merge the pending subtrees from right to left.
-            let mut right = [0; OUT_LEN];
-            let mut right = WipeOnDrop::new(&mut right);
             for left in stack.iter().rev() {
-                *right = output.chaining_value();
-                *output = parent_output(left, &right, &self.key, self.chunk_state.flags);
+                *right = output.chaining_words();
+                output.set_parent(left, &right, &self.key, self.chunk_state.flags);
             }
         }
 

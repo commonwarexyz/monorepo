@@ -7,9 +7,10 @@ use super::{
         Scalar, SmallScalar,
     },
 };
+use crate::secret::WipeOnDrop;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-use blst::{blst_final_exp, blst_fp12, blst_miller_loop};
+use blst::{blst_final_exp, blst_miller_loop, blst_p1_affine, blst_p2_affine};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, EncodeSize, Error as CodecError, FixedSize, Read, ReadExt as _, Write,
@@ -22,6 +23,7 @@ use core::{
     hash::Hash,
 };
 use rand_core::CryptoRng;
+use zeroize::{Zeroize, optimization_barrier};
 
 /// A specific instance of a signature scheme.
 pub trait Variant: Clone + Send + Sync + Hash + Eq + Debug + 'static {
@@ -69,6 +71,47 @@ pub trait Variant: Clone + Send + Sync + Hash + Eq + Debug + 'static {
 
     /// Compute the pairing `e(G1, G2) -> GT`.
     fn pairing(public: &Self::Public, signature: &Self::Signature) -> GT;
+
+    /// Writes the result of [Self::pairing] to `output` and wipes the working copies of the inputs.
+    ///
+    /// Use it if an input or the result is secret. The caller wipes `output`. The working memory of
+    /// `blst` is not wiped.
+    fn secret_pairing(public: &Self::Public, signature: &Self::Signature, output: &mut GT);
+}
+
+/// The affine inputs of a pairing.
+#[derive(Default)]
+struct PairingInputs {
+    p1: blst_p1_affine,
+    p2: blst_p2_affine,
+}
+
+impl Zeroize for PairingInputs {
+    fn zeroize(&mut self) {
+        *self = Self::default();
+        optimization_barrier(self);
+    }
+}
+
+impl PairingInputs {
+    /// Writes `e(p1, p2)` to `output`.
+    fn pair(&mut self, p1: &G1, p2: &G2, output: &mut GT) {
+        p1.write_blst_p1_affine(&mut self.p1);
+        p2.write_blst_p2_affine(&mut self.p2);
+
+        let output = &raw mut *output.as_blst_mut();
+        // SAFETY: The pointers are valid. blst_final_exp supports in-place (ret==f), and the raw
+        // pointer avoids aliased references.
+        unsafe {
+            blst_miller_loop(output, &self.p2, &self.p1);
+            blst_final_exp(output, output);
+        }
+    }
+
+    /// Works like [Self::pair] and wipes the inputs on return and unwind.
+    fn pair_secret(&mut self, p1: &G1, p2: &G2, output: &mut GT) {
+        WipeOnDrop::new(self).pair(p1, p2, output);
+    }
 }
 
 /// A [Variant] with a public key of type [G1] and a signature of type [G2].
@@ -158,18 +201,13 @@ impl Variant for MinPk {
 
     /// Compute the pairing `e(public, signature) -> GT`.
     fn pairing(public: &Self::Public, signature: &Self::Signature) -> GT {
-        let p1_affine = public.as_blst_p1_affine();
-        let p2_affine = signature.as_blst_p2_affine();
+        let mut output = GT::blank();
+        PairingInputs::default().pair(public, signature, &mut output);
+        output
+    }
 
-        let mut result = blst_fp12::default();
-        let ptr = &raw mut result;
-        // SAFETY: blst_final_exp supports in-place (ret==f). Raw pointer avoids aliased refs.
-        unsafe {
-            blst_miller_loop(ptr, &p2_affine, &p1_affine);
-            blst_final_exp(ptr, ptr);
-        }
-
-        GT::from_blst_fp12(result)
+    fn secret_pairing(public: &Self::Public, signature: &Self::Signature, output: &mut GT) {
+        PairingInputs::default().pair_secret(public, signature, output);
     }
 }
 
@@ -266,18 +304,13 @@ impl Variant for MinSig {
 
     /// Compute the pairing `e(signature, public) -> GT`.
     fn pairing(public: &Self::Public, signature: &Self::Signature) -> GT {
-        let p1_affine = signature.as_blst_p1_affine();
-        let p2_affine = public.as_blst_p2_affine();
+        let mut output = GT::blank();
+        PairingInputs::default().pair(signature, public, &mut output);
+        output
+    }
 
-        let mut result = blst_fp12::default();
-        let ptr = &raw mut result;
-        // SAFETY: blst_final_exp supports in-place (ret==f). Raw pointer avoids aliased refs.
-        unsafe {
-            blst_miller_loop(ptr, &p2_affine, &p1_affine);
-            blst_final_exp(ptr, ptr);
-        }
-
-        GT::from_blst_fp12(result)
+    fn secret_pairing(public: &Self::Public, signature: &Self::Signature, output: &mut GT) {
+        PairingInputs::default().pair_secret(signature, public, output);
     }
 }
 
@@ -338,6 +371,28 @@ mod tests {
     use commonware_math::algebra::{CryptoGroup, Random};
     use commonware_parallel::{Sequential, mocks::explore};
     use commonware_utils::test_rng;
+
+    #[test]
+    fn secret_pairing_wipes_its_inputs() {
+        fn matches<V: Variant>() {
+            let (_, public) = ops::keypair::<_, V>(&mut test_rng());
+            let signature = V::Signature::generator();
+            let mut output = GT::blank();
+            V::secret_pairing(&public, &signature, &mut output);
+            assert_eq!(output, V::pairing(&public, &signature));
+        }
+        matches::<MinPk>();
+        matches::<MinSig>();
+
+        let mut inputs = PairingInputs::default();
+        let mut output = GT::blank();
+        inputs.pair(&G1::generator(), &G2::generator(), &mut output);
+        assert_ne!(inputs.p1, blst_p1_affine::default());
+        assert_ne!(inputs.p2, blst_p2_affine::default());
+        inputs.pair_secret(&G1::generator(), &G2::generator(), &mut output);
+        assert_eq!(inputs.p1, blst_p1_affine::default());
+        assert_eq!(inputs.p2, blst_p2_affine::default());
+    }
 
     fn batch_verify_correct<V: Variant>() {
         let mut rng = test_rng();

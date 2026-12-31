@@ -51,7 +51,6 @@ impl<S: Simd> Operation<S> for Blocks<'_> {
 }
 
 /// The chaining state and the padded end of a message, in the buffers that produce its digest.
-#[derive(Clone, Copy)]
 struct Scratch {
     state: [u32; 8],
     /// The bytes after the message are zero.
@@ -69,7 +68,10 @@ impl Scratch {
 
 impl Zeroize for Scratch {
     fn zeroize(&mut self) {
-        *self = Self::new();
+        *self = Self {
+            state: [0; 8],
+            tail: [[0; 64]; 2],
+        };
         optimization_barrier(self);
     }
 }
@@ -126,20 +128,28 @@ impl Hasher {
 
     /// Returns the digest without consuming the current state.
     pub fn finalize(&self) -> [u8; 32] {
-        self.finalize_in(&mut Scratch::new())
+        let mut state = self.state;
+        self.finalize_in(&mut state, &mut [[0; 64]; 2])
     }
 
     /// Returns the digest like [Self::finalize] and clears the buffers that it was computed in.
     pub(crate) fn snapshot(&self) -> [u8; 32] {
-        let mut scratch = Scratch::new();
-        self.finalize_in(&mut WipeOnDrop::new(&mut scratch))
+        self.snapshot_in(&mut Scratch::new())
     }
 
-    fn finalize_in(&self, scratch: &mut Scratch) -> [u8; 32] {
-        scratch.state = self.state;
+    /// Computes a [Self::snapshot] in a new `scratch`, and wipes it on return and unwind.
+    fn snapshot_in(&self, scratch: &mut Scratch) -> [u8; 32] {
+        let mut scratch = WipeOnDrop::new(scratch);
+        let Scratch { state, tail } = &mut *scratch;
+        *state = self.state;
+        self.finalize_in(state, tail)
+    }
+
+    /// Computes the digest in a copy of the state and two zeroed blocks.
+    fn finalize_in(&self, state: &mut [u32; 8], tail: &mut [[u8; 64]; 2]) -> [u8; 32] {
         let used = self.bytes as usize % 64;
-        scratch.tail[0][..used].copy_from_slice(&self.block[..used]);
-        finish(scratch, used, self.bytes)
+        tail[0][..used].copy_from_slice(&self.block[..used]);
+        finish(state, tail, used, self.bytes)
     }
 }
 
@@ -147,26 +157,27 @@ impl Hasher {
 #[inline(never)]
 pub(super) fn hash_general(parts: &[&[u8]]) -> [u8; 32] {
     // Reserve one byte for the delimiter and eight for the bit length.
-    let mut scratch = Scratch::new();
+    let mut tail = [[0u8; 64]; 2];
     let mut used = 0;
     for (i, part) in parts.iter().enumerate() {
         if part.len() > 2 * 64 - 9 - used {
             let mut hasher = Hasher::new();
-            hasher.update(&scratch.tail.as_flattened()[..used]);
+            hasher.update(&tail.as_flattened()[..used]);
             for part in &parts[i..] {
                 hasher.update(part);
             }
             return hasher.finalize();
         }
-        scratch.tail.as_flattened_mut()[used..used + part.len()].copy_from_slice(part);
+        tail.as_flattened_mut()[used..used + part.len()].copy_from_slice(part);
         used += part.len();
     }
-    finish(&mut scratch, used, used as u64)
+    let mut state = IV;
+    finish(&mut state, &mut tail, used, used as u64)
 }
 
 /// Complete a zero-padded tail. The byte count includes all previously compressed blocks.
 #[inline(always)]
-fn finish(Scratch { state, tail }: &mut Scratch, used: usize, bytes: u64) -> [u8; 32] {
+fn finish(state: &mut [u32; 8], tail: &mut [[u8; 64]; 2], used: usize, bytes: u64) -> [u8; 32] {
     // The length occupies the last eight bytes of the final block.
     let last = usize::from(used >= 56);
     tail.as_flattened_mut()[used] = 0x80;
@@ -186,15 +197,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zeroize_clears_the_scratch() {
+    fn snapshot_wipes_its_scratch() {
         let mut hasher = Hasher::new();
         hasher.update(&[7; 100]);
         let mut scratch = Scratch::new();
-        assert_eq!(hasher.finalize_in(&mut scratch), hasher.snapshot());
-        assert_ne!(scratch.state, IV);
-        assert_ne!(scratch.tail, [[0; 64]; 2]);
-        scratch.zeroize();
-        assert_eq!(scratch.state, IV);
+        assert_eq!(hasher.snapshot_in(&mut scratch), hasher.finalize());
+        assert_eq!(scratch.state, [0; 8]);
         assert_eq!(scratch.tail, [[0; 64]; 2]);
     }
 

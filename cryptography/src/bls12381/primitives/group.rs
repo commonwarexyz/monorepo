@@ -466,26 +466,36 @@ pub struct GT(blst_fp12);
 pub const GT_ELEMENT_BYTE_LENGTH: usize = 576;
 
 impl GT {
-    /// Create GT from blst_fp12.
-    pub(crate) const fn from_blst_fp12(fp12: blst_fp12) -> Self {
-        Self(fp12)
+    /// Returns an element for a pairing to overwrite.
+    pub(crate) fn blank() -> Self {
+        Self(blst_fp12::default())
+    }
+
+    /// Returns the raw element for a pairing to write.
+    pub(crate) const fn as_blst_mut(&mut self) -> &mut blst_fp12 {
+        &mut self.0
     }
 
     /// Converts the GT element to its canonical big-endian byte representation.
     pub fn as_slice(&self) -> [u8; GT_ELEMENT_BYTE_LENGTH] {
         let mut slice = [0u8; GT_ELEMENT_BYTE_LENGTH];
+        self.write_slice(&mut slice);
+        slice
+    }
+
+    /// Writes the bytes of [Self::as_slice] to `slice`.
+    pub(crate) fn write_slice(&self, slice: &mut [u8; GT_ELEMENT_BYTE_LENGTH]) {
         // SAFETY: blst_bendian_from_fp12 writes exactly 576 bytes to a valid buffer.
         // Using the proper serialization function ensures portable, canonical encoding.
         unsafe {
             blst_bendian_from_fp12(slice.as_mut_ptr(), &self.0);
         }
-        slice
     }
 }
 
 impl Zeroize for GT {
     fn zeroize(&mut self) {
-        self.0 = blst_fp12::default();
+        *self = Self::blank();
         optimization_barrier(self);
     }
 }
@@ -1084,9 +1094,14 @@ impl G1 {
     /// Converts the G1 point to its affine representation.
     pub(crate) fn as_blst_p1_affine(&self) -> blst_p1_affine {
         let mut affine = blst_p1_affine::default();
-        // SAFETY: Both pointers are valid and properly aligned.
-        unsafe { blst_p1_to_affine(&mut affine, &self.0) };
+        self.write_blst_p1_affine(&mut affine);
         affine
+    }
+
+    /// Writes the affine representation to `affine`.
+    pub(crate) fn write_blst_p1_affine(&self, affine: &mut blst_p1_affine) {
+        // SAFETY: Both pointers are valid and properly aligned.
+        unsafe { blst_p1_to_affine(affine, &self.0) };
     }
 
     /// Batch converts projective G1 points to affine.
@@ -1543,9 +1558,14 @@ impl G2 {
     /// Converts the G2 point to its affine representation.
     pub(crate) fn as_blst_p2_affine(&self) -> blst_p2_affine {
         let mut affine = blst_p2_affine::default();
-        // SAFETY: Both pointers are valid and properly aligned.
-        unsafe { blst_p2_to_affine(&mut affine, &self.0) };
+        self.write_blst_p2_affine(&mut affine);
         affine
+    }
+
+    /// Writes the affine representation to `affine`.
+    pub(crate) fn write_blst_p2_affine(&self, affine: &mut blst_p2_affine) {
+        // SAFETY: Both pointers are valid and properly aligned.
+        unsafe { blst_p2_to_affine(affine, &self.0) };
     }
 
     /// Batch converts projective G2 points to affine.

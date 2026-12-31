@@ -40,6 +40,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub trait Hasher: crate::SecretHasher<Digest: FixedArray<32>> + Clone {
     /// Turn a default hasher into a state bound to the operation tag and parent summary.
     ///
+    /// `self` must equal `Self::default()`. The result for any other hasher is unspecified.
+    ///
     /// The parent can be key material. The owner of the hasher wipes it in the place where it is,
     /// so write the state there and move no copy of it. The default feeds `tag` and then `parent`
     /// to `update`.

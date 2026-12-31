@@ -44,15 +44,38 @@ impl Output {
     }
 
     #[inline]
-    pub(crate) fn chaining_value(&self) -> [u8; 32] {
-        let words = compress_cv_scalar(
+    pub(crate) const fn chaining_words(&self) -> [u32; 8] {
+        compress_cv_scalar(
             &self.input_cv,
             &self.block,
             self.counter,
             self.block_len as u32,
             self.flags,
-        );
-        le_bytes_from_words_32(&words)
+        )
+    }
+
+    #[inline]
+    pub(crate) fn chaining_value(&self) -> [u8; 32] {
+        le_bytes_from_words_32(&self.chaining_words())
+    }
+
+    /// Works like [parent_output] and leaves no copy of the block outside `self`.
+    pub(crate) fn set_parent(
+        &mut self,
+        left: &[u8; 32],
+        right: &[u32; 8],
+        key: &[u32; 8],
+        flags: u32,
+    ) {
+        self.input_cv = *key;
+        let (first, second) = self.block.split_at_mut(32);
+        first.copy_from_slice(left);
+        for (bytes, word) in second.as_chunks_mut().0.iter_mut().zip(right) {
+            *bytes = word.to_le_bytes();
+        }
+        self.block_len = 64;
+        self.counter = 0;
+        self.flags = flags | PARENT;
     }
 
     #[inline]
