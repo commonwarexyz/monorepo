@@ -235,11 +235,11 @@ produces, and on whether a block verifies.
     liveness-safe keeps its mode, and its window is stretched by its settings (R13).
 
   `stateful_cert_mock_multi_epoch` (§7.8) is all-correct as well and asserts I16 over its
-  watched nodes under `HealMode::Progress`, with `TargetPolicy::AdvanceGlobalMaxBelow` in place
-  of `TargetPolicy::AdvanceGlobalMax`: every watched node must apply at least the run's target
-  height in its last epoch, so the check covers each boundary on the way, and one height past the
-  highest any node applied before GST, capped at the last height of epoch 4, above which no node
-  holds a scheme. A node already at that height is not watched.
+  watched nodes under `HealMode::Progress`, with `TargetPolicy::AdvanceGlobalMax`: every watched
+  node must apply at least the run's target height in its last epoch, so the check covers each
+  boundary on the way, and one height past the highest any node applied before GST. Epoch 4, the
+  last with a scheme, spans more heights than any run applies (§7.8), so no node is left unwatched
+  for the height it reached.
 
   `stateful_cert_mock_torn_crash_db` (§7.9) is all-correct as well and crashes all four
   identities with the runtime, so every identity is prune-vulnerable. With `prune == None` it
@@ -1425,15 +1425,18 @@ Input: the 5-byte `DbSyncExt`, with the tape from byte 5.
    `epoch_length` in `2..=4` and `boundaries` in `1..=3`. Every one-byte input already varies the
    restarts, the pruning and the network faults. A run whose `network_faults` is off runs without
    the plans, so unpruned runs with restarts check I16 at a useful rate. The target height is the
-   `post_boundary_blocks`-th height of epoch `boundaries` (epoch `e` spans heights
+   `post_boundary_blocks`-th height of epoch `boundaries` (an epoch `e` below 4 spans heights
    `e * epoch_length` to `(e + 1) * epoch_length - 1`), so `2..=15`. The empty input runs two
    heights per epoch across one boundary to height 2, with no restart, pruning, clog or slow
    link.
 2. **Epochs.** Every node holds a scheme for each epoch `0..=4`, all over the four identities and
    one signing ledger, each under the namespace `_COMMONWARE_GLUE_FUZZ_MULTI_EPOCH_E<epoch>`, so a
    certificate verifies under the scheme of its epoch only. The round-robin elector shifts the
-   leader order by one participant per epoch. Marshal places heights in epochs by
-   `FixedEpocher::new(epoch_length)` and verifies certificates under the scheme of their epoch.
+   leader order by one participant per epoch. Marshal places heights in epochs by the harness's
+   tail-open epocher (`FuzzEpocher::TailOpen`): epochs `0..=3` hold the heights
+   `FixedEpocher::new(epoch_length)` gives them, and epoch 4 holds `u32::MAX` heights from its
+   first, more than any run applies, so a cluster in epoch 4 never reaches the end of an epoch
+   with no scheme above it. Marshal verifies certificates under the scheme of their epoch.
    Each node's engine runs an epoch orchestrator in place of one Simplex engine:
    - a `Muxer` splits the vote, certificate and Simplex resolver channels into one subchannel per
      epoch; a vote or certificate on the subchannel of a later epoch (up to 4) goes to the backup,
@@ -1463,23 +1466,26 @@ Input: the 5-byte `DbSyncExt`, with the tape from byte 5.
    no restart keeps a temporary plan for its fault window (R28) after its engines start, then
    reaches GST and heals it.
 4. **Measurement.** I1-I4, I9, I13, I14, I15 and I17 as in §7.7, and I19 at every boundary a
-   node crosses. At the heal, `TargetPolicy::AdvanceGlobalMaxBelow` sets the height
-   `h = max(min(global_max + 1, last(4)), target)`, where `global_max` is the highest height any
-   node applied, and watches every node below `last(4)`. Phase 2 then waits at most
-   `multi_epoch_post_gst_window(term_length, h, epoch(h))`: the §7.2 window for `h` plus, per
-   boundary up to `h`, a fetch and resolver round trip after a hint, the next engine's first view
-   (a term stall for multi-view terms, a leader timeout otherwise), its certification, a timeout
-   retry and 1 s of slack.
+   node crosses. At the heal, `TargetPolicy::AdvanceGlobalMax` sets the height
+   `h = max(global_max + 1, target)`, where `global_max` is the highest height any node applied,
+   and watches every node. Phase 2 then waits at most
+   `multi_epoch_post_gst_window(term_length, min(h, b), epoch(h))`, where
+   `b = 5 * epoch_length - 1`: the §7.2 window for `min(h, b)` plus, per boundary up to `h`, a
+   fetch and resolver round trip after a hint, the next engine's first view (a term stall for
+   multi-view terms, a leader timeout otherwise), its certification, a timeout retry and 1 s of
+   slack. Every height above `b` but `h` itself is one the cluster finalized, which a node
+   catches up on through marshal's backfill, so the window is never longer than that of `b` and
+   four boundaries, which the runtime deadline counts.
    - Under `HealMode::Progress` (R8), every watched node MUST apply `h` after GST within that
      window (I16). On a pruned run with one restarted identity, that identity is waited for
-     without being watched; with no restart, every node below `last(4)` is watched. A wait that did not stall, including one with no watched node, is followed by up to
-     5 s for the epoch entries of I18 before the end-of-run checks, so those checks also cover
-     that tail. I18 covers every node but one waited for without being watched and a storage
-     fault victim left out of I16 (R8), so a node already at `last(4)` stays covered.
+     without being watched; with no restart, every node is watched. A wait that did not stall,
+     including one with no watched node, is followed by up to 5 s for the epoch entries of I18
+     before the end-of-run checks, so those checks also cover that tail. I18 covers every node
+     but one waited for without being watched and a storage fault victim left out of I16 (R8).
    - Under `HealMode::SafetyOnly`, Phase 2 is a safety-only tail. It waits at most
      `SAFETY_TAIL_WINDOW` (15 s) after GST, in place of that window, until every watched node
-     applied `target` heights, counting heights applied before GST, and every restarted node
-     below `last(4)` one height above its baseline at GST, so it may end at once or on timeout,
+     applied `target` heights, counting heights applied before GST, and every restarted node one
+     height above its baseline at GST, so it may end at once or on timeout,
      and asserts no liveness. It reports its own skip reason (`PruneEnabled`, `DegradedNetwork` or
      `AggressiveKnobs`), also when no node is watched.
 5. **Report.** The run's report with the clogs' and slow links' counts, the target height, the
@@ -1805,8 +1811,8 @@ correct identities.
   except that the state-sync target
   watches its joiner only when the joiner's sync finished before GST or its run holds it to a
   fixed tip (§7.4), and over the nodes
-  that never crash when `prune == Some(_)` (the multi-epoch target with the capped target and
-  window of §7.8), in each case without a storage fault victim R8 leaves out (an unpruned
+  that never crash when `prune == Some(_)` (the multi-epoch target with the target and window
+  of §7.8), in each case without a storage fault victim R8 leaves out (an unpruned
   state-sync run whose victim so left out is a serving node beside a joiner still syncing at GST
   is in `HealMode::SafetyOnly`, §7.4), and in the rollback target
   on every run in `HealMode::Progress`, one with liveness-safe engine settings (all four nodes
@@ -1827,8 +1833,7 @@ correct identities.
   - **Fresh target.** Every watched node MUST advance to at least `max(global_max + 1, required)`
     where `global_max` is the highest post-heal baseline across watched nodes, and satisfy the
     target's `required_heights` count past `scripted_through` (or above its sync anchor for a late
-    joiner). The multi-epoch target caps `global_max + 1` at the last height of epoch 4 and does
-    not watch a node already there (§7.8).
+    joiner).
   - **Timer-derived window and runtime margin.** The post-GST window is separate from Phase 1 and
     is computed in `liveness.rs` from the `stack.rs` timer constants, which are the defaults of
     the engine settings, then stretched by the run's window scale (R13, §11). The values below

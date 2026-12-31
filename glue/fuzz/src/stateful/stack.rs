@@ -36,7 +36,7 @@ use super::{
     backend::{Backend, Databases, Runtime},
     invariants::{EngineObservations, ObservingReporter, Startup},
     knobs::{EngineKnobs, NodeSettings},
-    marshal::{ErasedApplication, ErasedReporter, Marshal},
+    marshal::{ErasedApplication, ErasedReporter, FuzzEpocher, Marshal},
     sizes, storage_io,
 };
 use commonware_codec::{FixedSize as _, Read};
@@ -539,7 +539,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
         || {
             (
                 MarshalProvider::Constant(provider.clone()),
-                FixedEpocher::new(EPOCH_LENGTH),
+                FuzzEpocher::Fixed(FixedEpocher::new(EPOCH_LENGTH)),
             )
         },
         |epochs| {
@@ -552,7 +552,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
     #[cfg(not(feature = "stateful-cert-mock-multi-epoch"))]
     let (marshal_provider, epocher) = (
         MarshalProvider::Constant(provider.clone()),
-        FixedEpocher::new(EPOCH_LENGTH),
+        FuzzEpocher::Fixed(FixedEpocher::new(EPOCH_LENGTH)),
     );
 
     // Marshal's backfill resolver.
