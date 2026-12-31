@@ -1,13 +1,12 @@
 //! Augment the development of primitives with procedural macros.
 //!
-//! [`stability`], [`stability_mod!`], and [`stability_scope!`] mark API stability.
+//! The stability macros are always available. Use [`stability`] for one item,
+//! [`stability_mod!`] for a module, and [`stability_scope!`] for a group of items.
 //!
-//! With the default `std` feature, `boxed` heap-allocates an async function's state machine,
-//! `select!` polls futures in order, and `select_loop!` handles shutdown in a select loop.
+//! The default `std` feature adds `boxed`, `select!`, and `select_loop!` for async code.
 //!
-//! Enable `test-utils` on your `commonware-macros` dev-dependency to run async tests with
-//! `test_async`, group tests for nextest with `test_group`, capture logs with `test_traced`,
-//! or collect traces with `test_collect_traces`.
+//! To use `test_async`, `test_group`, `test_traced`, or `test_collect_traces`, enable
+//! `test-utils` on your `commonware-macros` dev-dependency.
 
 #![doc(
     html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",
