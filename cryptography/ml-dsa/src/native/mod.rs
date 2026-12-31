@@ -87,7 +87,7 @@ pub use crate::scheme::native::{MlDsa44, MlDsa65, MlDsa87};
 use crate::scheme::{SEED_LENGTH, private::Backend};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-use commonware_cryptography::secret::Stack;
+use commonware_cryptography::secret::{Scrub, Stack};
 use commonware_simd::{Operation, Simd, dispatch};
 use core::marker::PhantomData;
 use dsa::SigningKey;
@@ -186,11 +186,16 @@ macro_rules! impl_backend {
             const EXPAND: Stack = Stack::bytes::<{ $expand << 10 }>();
             const SIGN: Stack = Stack::bytes::<{ $sign << 10 }>();
 
-            fn expand(seed: &[u8; SEED_LENGTH]) -> (Self::SigningKey, Vec<u8>) {
+            fn expand(_: Scrub<'_>, seed: &[u8; SEED_LENGTH]) -> (Self::SigningKey, Vec<u8>) {
                 dispatch(Generate::<$variant, $k, $l>(seed, PhantomData))
             }
 
-            fn sign(key: &Self::SigningKey, context: &[u8], message: &[u8]) -> Vec<u8> {
+            fn sign(
+                _: Scrub<'_>,
+                key: &Self::SigningKey,
+                context: &[u8],
+                message: &[u8],
+            ) -> Vec<u8> {
                 dispatch(Sign::<$variant, $k, $l> {
                     key,
                     context,

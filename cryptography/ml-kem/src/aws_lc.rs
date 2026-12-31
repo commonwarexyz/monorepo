@@ -14,7 +14,10 @@ use aws_lc_sys::{
     EVP_PKEY_kem_new_raw_public_key, EVP_PKEY_kem_new_raw_secret_key,
     EVP_PKEY_keygen_deterministic, EVP_PKEY_keygen_init, NID_MLKEM512, NID_MLKEM768, NID_MLKEM1024,
 };
-use commonware_cryptography::{Secret, secret::Stack};
+use commonware_cryptography::{
+    Secret,
+    secret::{Scrub, Stack},
+};
 use core::{
     ffi::c_int,
     ptr::{self, NonNull},
@@ -161,11 +164,16 @@ macro_rules! impl_backend {
             const ENCAPSULATE: Stack = Stack::bytes::<{ $encapsulate << 10 }>();
             const DECAPSULATE: Stack = Stack::bytes::<{ $decapsulate << 10 }>();
 
-            fn generate(seed: &[u8; KEY_SEED_LENGTH], ek: &mut [u8]) -> Self::DecapsulationKey {
+            fn generate(
+                _: Scrub<'_>,
+                seed: &[u8; KEY_SEED_LENGTH],
+                ek: &mut [u8],
+            ) -> Self::DecapsulationKey {
                 generate($nid, $dk_len, seed, ek)
             }
 
             fn encapsulate(
+                _: Scrub<'_>,
                 ek: &[u8],
                 seed: &[u8; ENCAPSULATION_SEED_LENGTH],
                 ct: &mut [u8],
@@ -174,6 +182,7 @@ macro_rules! impl_backend {
             }
 
             fn decapsulate(
+                _: Scrub<'_>,
                 dk: Self::DecapsulationKey,
                 ct: &[u8],
             ) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>> {

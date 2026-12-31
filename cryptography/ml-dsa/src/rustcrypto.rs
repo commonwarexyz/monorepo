@@ -15,7 +15,7 @@ use ::ml_dsa::{
 };
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-use commonware_cryptography::secret::Stack;
+use commonware_cryptography::secret::{Scrub, Stack};
 
 /// Backend that signs and verifies with the `ml-dsa` crate.
 pub struct RustCrypto;
@@ -67,11 +67,16 @@ macro_rules! impl_backend {
             const EXPAND: Stack = Stack::bytes::<{ $expand << 10 }>();
             const SIGN: Stack = Stack::bytes::<{ $sign << 10 }>();
 
-            fn expand(seed: &[u8; SEED_LENGTH]) -> (Self::SigningKey, Vec<u8>) {
+            fn expand(_: Scrub<'_>, seed: &[u8; SEED_LENGTH]) -> (Self::SigningKey, Vec<u8>) {
                 expand::<$params>(seed)
             }
 
-            fn sign(key: &Self::SigningKey, context: &[u8], message: &[u8]) -> Vec<u8> {
+            fn sign(
+                _: Scrub<'_>,
+                key: &Self::SigningKey,
+                context: &[u8],
+                message: &[u8],
+            ) -> Vec<u8> {
                 sign::<$params>(key, context, message)
             }
 

@@ -38,8 +38,37 @@ impl Plan {
 
 /// The secret operations without their scrub, which show how much stack a scrub has to cover.
 pub mod bare {
-    pub use crate::scheme::{
-        decapsulate_unscrubbed as decapsulate, encapsulate_unscrubbed as encapsulate,
-        generate_unscrubbed as generate, public, stacks,
+    pub use crate::scheme::{public, stacks};
+    use crate::{
+        Ciphertext, DecapsulationKey, EncapsulationKey, Variant,
+        scheme::{decapsulate_in, encapsulate_in, generate_in},
     };
+    use commonware_cryptography::{
+        Kem, Secret,
+        secret::{Stack, scrubbed},
+    };
+    use rand_core::CryptoRng;
+
+    /// Runs [Kem::generate].
+    pub fn generate<V: Variant>(
+        rng: &mut impl CryptoRng,
+    ) -> (DecapsulationKey<V>, EncapsulationKey<V>) {
+        scrubbed(Stack::none(), |scrub| generate_in::<V>(scrub, rng))
+    }
+
+    /// Runs [Kem::encapsulate].
+    pub fn encapsulate<V: Variant>(
+        rng: &mut impl CryptoRng,
+        ek: &EncapsulationKey<V>,
+    ) -> Option<(Ciphertext<V>, Secret<<V as Kem>::SharedSecret>)> {
+        scrubbed(Stack::none(), |scrub| encapsulate_in::<V>(scrub, rng, ek))
+    }
+
+    /// Runs [Kem::decapsulate].
+    pub fn decapsulate<V: Variant>(
+        dk: DecapsulationKey<V>,
+        ct: &Ciphertext<V>,
+    ) -> Option<Secret<<V as Kem>::SharedSecret>> {
+        scrubbed(Stack::none(), |scrub| decapsulate_in::<V>(scrub, dk, ct))
+    }
 }

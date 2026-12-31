@@ -62,7 +62,14 @@ arbitrary = [
 	"dep:arbitrary",
 	"std",
 ]
-fuzz = [ "arbitrary", "arbitrary/derive", "dep:arbitrary", "dep:sha3", "std" ]
+fuzz = [
+	"arbitrary",
+	"arbitrary/derive",
+	"commonware-cryptography/fuzz",
+	"dep:arbitrary",
+	"dep:sha3",
+	"std",
+]
 std = [
 	"commonware-codec/std",
 	"commonware-cryptography-keccak/std",

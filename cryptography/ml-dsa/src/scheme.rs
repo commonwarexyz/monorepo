@@ -7,7 +7,7 @@ use commonware_codec::{
 };
 use commonware_cryptography::{
     Secret,
-    secret::{BUFFER_STACK, Stack, scrubbed},
+    secret::{BUFFER_STACK, GENERATOR_STACK, Scrub, Stack, scrubbed},
 };
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
@@ -47,7 +47,7 @@ pub(super) mod private {
     use super::SEED_LENGTH;
     #[cfg(not(feature = "std"))]
     use alloc::vec::Vec;
-    use commonware_cryptography::secret::Stack;
+    use commonware_cryptography::secret::{Scrub, Stack};
     use zeroize::ZeroizeOnDrop;
 
     /// An implementation of FIPS 204 for the parameter set `V`.
@@ -63,11 +63,20 @@ pub(super) mod private {
 
         /// Expands `seed` with `ML-DSA.KeyGen_internal` and returns the private key and the
         /// encoded public key.
-        fn expand(seed: &[u8; SEED_LENGTH]) -> (Self::SigningKey, Vec<u8>);
+        ///
+        /// The scrub must clear [Self::EXPAND].
+        fn expand(scrub: Scrub<'_>, seed: &[u8; SEED_LENGTH]) -> (Self::SigningKey, Vec<u8>);
 
         /// Signs `message` under `context`, of at most 255 bytes, with the deterministic variant
         /// of pure `ML-DSA.Sign` and returns the encoded signature.
-        fn sign(key: &Self::SigningKey, context: &[u8], message: &[u8]) -> Vec<u8>;
+        ///
+        /// The scrub must clear [Self::SIGN].
+        fn sign(
+            scrub: Scrub<'_>,
+            key: &Self::SigningKey,
+            context: &[u8],
+            message: &[u8],
+        ) -> Vec<u8>;
 
         /// Verifies `signature` over `message` under `context`, of at most 255 bytes, with pure
         /// `ML-DSA.Verify`. `public_key` and `signature` are encodings of the sizes of `V`.
@@ -110,9 +119,9 @@ struct Keys<V: Variant> {
 }
 
 impl<V: Variant> PrivateKey<V> {
-    /// Expands `seed` with FIPS 204 `ML-DSA.KeyGen_internal`, for a caller that clears the stack.
-    pub(crate) fn expand_unscrubbed(seed: &[u8; SEED_LENGTH]) -> Self {
-        let (signing_key, public_key) = V::Backend::expand(seed);
+    /// Expands `seed` with FIPS 204 `ML-DSA.KeyGen_internal`.
+    fn expand(scrub: Scrub<'_>, seed: &[u8; SEED_LENGTH]) -> Self {
+        let (signing_key, public_key) = V::Backend::expand(scrub, seed);
         let public_key = PublicKey::decode(public_key)
             .expect("the backend must derive a public key of the size of its parameter set");
         Self {
@@ -124,31 +133,36 @@ impl<V: Variant> PrivateKey<V> {
         }
     }
 
-    /// Draws a seed and expands it, for a caller that clears the stack.
-    pub(crate) fn random_unscrubbed(rng: &mut impl CryptoRng) -> Self {
+    /// Draws a seed and expands it.
+    fn random_in(scrub: Scrub<'_>, rng: &mut impl CryptoRng) -> Self {
         let mut seed = Zeroizing::new([0u8; SEED_LENGTH]);
+        scrub.reserve(GENERATOR_STACK);
         rng.fill_bytes(&mut *seed);
-        Self::expand_unscrubbed(&seed)
+        Self::expand(scrub, &seed)
     }
 
-    /// Decodes a seed and expands it, for a caller that clears the stack.
-    pub(crate) fn read_unscrubbed(buf: &mut impl Buf) -> Result<Self, CodecError> {
+    /// Decodes a seed and expands it.
+    fn read_in(scrub: Scrub<'_>, buf: &mut impl Buf) -> Result<Self, CodecError> {
+        scrub.reserve(BUFFER_STACK);
         let seed = Zeroizing::new(<[u8; SEED_LENGTH]>::read(buf)?);
-        Ok(Self::expand_unscrubbed(&seed))
+        Ok(Self::expand(scrub, &seed))
     }
 
-    /// Encodes the seed, for a caller that clears the stack.
-    pub(crate) fn write_unscrubbed(&self, buf: &mut impl BufMut) {
-        self.keys.seed.expose_unscrubbed(|seed| seed.write(buf));
+    /// Encodes the seed.
+    fn write_in(&self, scrub: Scrub<'_>, buf: &mut impl BufMut) {
+        self.keys.seed.expose_unscrubbed(|seed| {
+            scrub.reserve(BUFFER_STACK);
+            seed.write(buf);
+        });
     }
 
-    /// Signs `msg` under `namespace`, for a caller that clears the stack.
-    pub(crate) fn sign_unscrubbed(&self, namespace: &[u8], msg: &[u8]) -> Signature<V> {
+    /// Signs `msg` under `namespace`.
+    fn sign_in(&self, scrub: Scrub<'_>, namespace: &[u8], msg: &[u8]) -> Signature<V> {
         // FIPS 204 caps the context string at 255 bytes and permits an empty default (`0x00 ||
         // 0x00` still separates pure ML-DSA from HashML-DSA). Because `namespace` is unbounded,
         // domain separation lives in `union_unique(namespace, msg)` under an empty context.
         let message = union_unique(namespace, msg);
-        let signature = V::Backend::sign(&self.keys.signing_key, &[], &message);
+        let signature = V::Backend::sign(scrub, &self.keys.signing_key, &[], &message);
         assert_eq!(signature.len(), Signature::<V>::SIZE);
         Signature {
             raw: signature.into(),
@@ -165,27 +179,27 @@ pub mod bare {
 
     /// Runs [Random::random].
     pub fn random<V: Variant>(rng: &mut impl CryptoRng) -> PrivateKey<V> {
-        PrivateKey::random_unscrubbed(rng)
+        scrubbed(Stack::none(), |scrub| PrivateKey::random_in(scrub, rng))
     }
 
     /// Runs [Read::read_cfg].
     pub fn read<V: Variant>(buf: &mut impl Buf) -> Result<PrivateKey<V>, CodecError> {
-        PrivateKey::read_unscrubbed(buf)
+        scrubbed(Stack::none(), |scrub| PrivateKey::read_in(scrub, buf))
     }
 
     /// Runs [Write::write].
     pub fn write<V: Variant>(key: &PrivateKey<V>, buf: &mut impl BufMut) {
-        key.write_unscrubbed(buf);
+        scrubbed(Stack::none(), |scrub| key.write_in(scrub, buf));
     }
 
     /// Runs [PartialEq::eq].
     pub fn eq<V: Variant>(a: &PrivateKey<V>, b: &PrivateKey<V>) -> bool {
-        a.keys.seed.eq_unscrubbed(&b.keys.seed)
+        scrubbed(Stack::none(), |_| a.keys.seed.eq_unscrubbed(&b.keys.seed))
     }
 
     /// Runs [commonware_cryptography::Signer::sign].
     pub fn sign<V: Variant>(key: &PrivateKey<V>, namespace: &[u8], msg: &[u8]) -> Signature<V> {
-        key.sign_unscrubbed(namespace, msg)
+        scrubbed(Stack::none(), |scrub| key.sign_in(scrub, namespace, msg))
     }
 
     /// Returns the bytes of the public values that `key` holds and does not wipe when it drops.
@@ -207,7 +221,9 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
 
     /// Signs `msg` under `namespace` and clears the stack that this used.
     fn sign(&self, namespace: &[u8], msg: &[u8]) -> Self::Signature {
-        scrubbed(V::Backend::SIGN, |_| self.sign_unscrubbed(namespace, msg))
+        scrubbed(V::Backend::SIGN, |scrub| {
+            self.sign_in(scrub, namespace, msg)
+        })
     }
 
     fn public_key(&self) -> Self::PublicKey {
@@ -220,7 +236,7 @@ impl<V: Variant> Random for PrivateKey<V> {
     /// [GENERATOR_STACK](commonware_cryptography::secret::GENERATOR_STACK) bytes that `rng` used.
     /// The key holds its secrets on the heap.
     fn random(rng: &mut impl CryptoRng) -> Self {
-        scrubbed(V::Backend::EXPAND, |_| Self::random_unscrubbed(rng))
+        scrubbed(V::Backend::EXPAND, |scrub| Self::random_in(scrub, rng))
     }
 }
 
@@ -228,7 +244,7 @@ impl<V: Variant> Write for PrivateKey<V> {
     /// Writes the seed and clears the stack that this used, with the first [BUFFER_STACK] bytes
     /// that `buf` used. The caller owns the bytes in `buf`.
     fn write(&self, buf: &mut impl BufMut) {
-        scrubbed(ENCODE, |_| self.write_unscrubbed(buf));
+        scrubbed(ENCODE, |scrub| self.write_in(scrub, buf));
     }
 }
 
@@ -238,7 +254,7 @@ impl<V: Variant> Read for PrivateKey<V> {
     /// Reads and expands a seed and clears the stack that this used, with the first [BUFFER_STACK]
     /// bytes that `buf` used. The caller owns the bytes in `buf`.
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        scrubbed(V::Backend::EXPAND, |_| Self::read_unscrubbed(buf))
+        scrubbed(V::Backend::EXPAND, |scrub| Self::read_in(scrub, buf))
     }
 }
 
@@ -270,9 +286,9 @@ impl<V: Variant> Display for PrivateKey<V> {
 #[cfg(feature = "arbitrary")]
 impl<V: Variant> arbitrary::Arbitrary<'_> for PrivateKey<V> {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        scrubbed(V::Backend::EXPAND, |_| {
+        scrubbed(V::Backend::EXPAND, |scrub| {
             let seed = Zeroizing::new(u.arbitrary::<[u8; SEED_LENGTH]>()?);
-            Ok(Self::expand_unscrubbed(&seed))
+            Ok(Self::expand(scrub, &seed))
         })
     }
 }
@@ -637,6 +653,24 @@ mod tests {
     const NAMESPACE: &[u8] = b"test-namespace";
     const MESSAGE: &[u8] = b"test-message";
 
+    /// Runs key generation of the implementation.
+    fn expand<V: Variant>(
+        seed: &[u8; SEED_LENGTH],
+    ) -> (<V::Backend as Backend<V>>::SigningKey, Vec<u8>) {
+        scrubbed(V::Backend::EXPAND, |scrub| V::Backend::expand(scrub, seed))
+    }
+
+    /// Runs signing of the implementation.
+    fn sign<V: Variant>(
+        key: &<V::Backend as Backend<V>>::SigningKey,
+        context: &[u8],
+        message: &[u8],
+    ) -> Vec<u8> {
+        scrubbed(V::Backend::SIGN, |scrub| {
+            V::Backend::sign(scrub, key, context, message)
+        })
+    }
+
     /// Test vectors and layout of a parameter set. Every variant of the parameter set must pass
     /// the vectors.
     struct Set {
@@ -854,7 +888,7 @@ mod tests {
         for line in V::SET.key_gen.lines() {
             let [seed, public_key, signing_key] = fields(line);
             let seed: [u8; SEED_LENGTH] = seed.try_into().unwrap();
-            let (key, derived) = V::Backend::expand(&seed);
+            let (key, derived) = expand::<V>(&seed);
             assert_eq!(derived, public_key);
             assert_eq!(V::Backend::encode(&key), signing_key);
         }
@@ -867,7 +901,7 @@ mod tests {
         for line in V::SET.sign.lines() {
             let [signing_key, public_key, context, message, expected] = fields(line);
             let key = V::Backend::decode(&signing_key);
-            let signature = V::Backend::sign(&key, &context, &message);
+            let signature = sign::<V>(&key, &context, &message);
             assert_eq!(signature, expected);
             assert!(V::Backend::verify(
                 &public_key,
@@ -912,7 +946,7 @@ mod tests {
             // Key generation
             let mut seed = [0u8; SEED_LENGTH];
             draws.read(&mut seed);
-            let (key, public_key) = V::Backend::expand(&seed);
+            let (key, public_key) = expand::<V>(&seed);
             transcript.extend_from_slice(&public_key);
             transcript.extend_from_slice(&V::Backend::encode(&key));
 
@@ -921,7 +955,7 @@ mod tests {
             draws.read(&mut message);
             let mut empty_signature = Vec::new();
             for context in [&[][..], b"context", &[7u8; 255]] {
-                let signature = V::Backend::sign(&key, context, &message);
+                let signature = sign::<V>(&key, context, &message);
                 assert!(V::Backend::verify(
                     &public_key,
                     context,
@@ -1076,7 +1110,7 @@ mod tests {
         signing_key.extend(pack(1 << 12, 13, V::SET.k * 256));
 
         // The variant makes the known signature and accepts it
-        let signature = V::Backend::sign(&V::Backend::decode(&signing_key), &[], MESSAGE);
+        let signature = sign::<V>(&V::Backend::decode(&signing_key), &[], MESSAGE);
         assert_eq!(digest(&signature), expected);
         assert!(V::Backend::verify(&public_key, &[], MESSAGE, &signature));
     }
@@ -1109,10 +1143,10 @@ mod tests {
     /// eight bytes of its number. [signs_at_t0_bound] covers the fourth rejection, of
     /// `c * t0`.
     fn signs_at_bounds<V: Vectors>(messages: [u64; 4], expected: &str) {
-        let (key, _) = V::Backend::expand(&[7u8; SEED_LENGTH]);
+        let (key, _) = expand::<V>(&[7u8; SEED_LENGTH]);
         let mut signatures = Vec::new();
         for message in messages.map(u64::to_le_bytes) {
-            signatures.extend(V::Backend::sign(&key, &[], &message));
+            signatures.extend(sign::<V>(&key, &[], &message));
         }
         assert_eq!(digest(&signatures), expected);
     }
@@ -1128,7 +1162,7 @@ mod tests {
     /// `25 * 3968`, which is past it. A search found a message for each.
     fn signs_at_t0_bound<V: Vectors>(t0: u32, message: u64, expected: &str) {
         let signing_key = key_with_t0::<V>(t0);
-        let signature = V::Backend::sign(
+        let signature = sign::<V>(
             &V::Backend::decode(&signing_key),
             &[],
             &message.to_le_bytes(),

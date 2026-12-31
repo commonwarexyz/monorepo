@@ -97,7 +97,10 @@ pub use crate::scheme::native::{MlKem512, MlKem768, MlKem1024};
 use crate::scheme::{
     ENCAPSULATION_SEED_LENGTH, KEY_SEED_LENGTH, SHARED_SECRET_LENGTH, private::Backend,
 };
-use commonware_cryptography::{Secret, secret::Stack};
+use commonware_cryptography::{
+    Secret,
+    secret::{Scrub, Stack},
+};
 use commonware_simd::{Operation, Simd, dispatch};
 use core::marker::PhantomData;
 use kem::DecapsulationKey;
@@ -195,7 +198,11 @@ macro_rules! impl_backend {
             const ENCAPSULATE: Stack = Stack::bytes::<{ $encapsulate << 10 }>();
             const DECAPSULATE: Stack = Stack::bytes::<{ $decapsulate << 10 }>();
 
-            fn generate(seed: &[u8; KEY_SEED_LENGTH], ek: &mut [u8]) -> Self::DecapsulationKey {
+            fn generate(
+                _: Scrub<'_>,
+                seed: &[u8; KEY_SEED_LENGTH],
+                ek: &mut [u8],
+            ) -> Self::DecapsulationKey {
                 dispatch(Generate::<$variant, $k> {
                     seed,
                     ek,
@@ -204,6 +211,7 @@ macro_rules! impl_backend {
             }
 
             fn encapsulate(
+                _: Scrub<'_>,
                 ek: &[u8],
                 seed: &[u8; ENCAPSULATION_SEED_LENGTH],
                 ct: &mut [u8],
@@ -218,6 +226,7 @@ macro_rules! impl_backend {
             }
 
             fn decapsulate(
+                _: Scrub<'_>,
                 dk: Self::DecapsulationKey,
                 ct: &[u8],
             ) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>> {

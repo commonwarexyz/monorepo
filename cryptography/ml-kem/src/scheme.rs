@@ -1,7 +1,10 @@
 #[cfg(not(feature = "std"))]
 use alloc::vec;
 use commonware_codec::{DecodeExt as _, FixedSize};
-use commonware_cryptography::{Kem, Secret, secret::scrubbed};
+use commonware_cryptography::{
+    Kem, Secret,
+    secret::{GENERATOR_STACK, Scrub, scrubbed},
+};
 use commonware_utils::{Array, sequence::FixedBytes};
 use core::hash::Hash;
 use private::Backend;
@@ -40,12 +43,16 @@ pub trait Variant:
 
 pub(super) mod private {
     use super::{ENCAPSULATION_SEED_LENGTH, KEY_SEED_LENGTH, SHARED_SECRET_LENGTH};
-    use commonware_cryptography::{Secret, secret::Stack};
+    use commonware_cryptography::{
+        Secret,
+        secret::{Scrub, Stack},
+    };
     use zeroize::ZeroizeOnDrop;
 
     /// An implementation of FIPS 203 for the parameter set `V`.
     ///
-    /// The methods take encapsulation keys and ciphertexts as encodings of the sizes of `V`.
+    /// The methods take encapsulation keys and ciphertexts as encodings of the sizes of `V`. The
+    /// scrub must clear the stack that the constant of the operation gives.
     pub trait Backend<V> {
         /// Decapsulation key as the implementation holds it.
         type DecapsulationKey: ZeroizeOnDrop + Send + Sync + 'static;
@@ -61,12 +68,17 @@ pub(super) mod private {
 
         /// Derives a key pair from the seed `d || z` with `ML-KEM.KeyGen_internal`. Writes the
         /// encapsulation key to `ek` and returns the decapsulation key.
-        fn generate(seed: &[u8; KEY_SEED_LENGTH], ek: &mut [u8]) -> Self::DecapsulationKey;
+        fn generate(
+            scrub: Scrub<'_>,
+            seed: &[u8; KEY_SEED_LENGTH],
+            ek: &mut [u8],
+        ) -> Self::DecapsulationKey;
 
         /// Encapsulates a shared secret to `ek` from the seed `m` with `ML-KEM.Encaps_internal`
         /// and writes the ciphertext to `ct`. Returns `None` if `ek` fails the modulus check of
         /// FIPS 203.
         fn encapsulate(
+            scrub: Scrub<'_>,
             ek: &[u8],
             seed: &[u8; ENCAPSULATION_SEED_LENGTH],
             ct: &mut [u8],
@@ -75,6 +87,7 @@ pub(super) mod private {
         /// Decapsulates `ct` with `ML-KEM.Decaps_internal`. Returns `None` if the implementation
         /// rejects the key or the ciphertext.
         fn decapsulate(
+            scrub: Scrub<'_>,
             dk: Self::DecapsulationKey,
             ct: &[u8],
         ) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>>;
@@ -116,39 +129,45 @@ pub type Ciphertext<V> = <V as Variant>::Ciphertext;
 /// [Kem::decapsulate] consumes the key, so a key decapsulates one ciphertext.
 pub struct DecapsulationKey<V: Variant>(<V::Backend as Backend<V>>::DecapsulationKey);
 
-/// Draws a seed and derives a key pair, for a caller that clears the stack.
-pub fn generate_unscrubbed<V: Variant>(
+/// Draws a seed and derives a key pair.
+pub fn generate_in<V: Variant>(
+    scrub: Scrub<'_>,
     rng: &mut impl CryptoRng,
 ) -> (DecapsulationKey<V>, EncapsulationKey<V>) {
     let mut seed = Zeroizing::new([0u8; KEY_SEED_LENGTH]);
+    scrub.reserve(GENERATOR_STACK);
     rng.fill_bytes(&mut *seed);
-    generate_from_seed::<V>(&seed)
+    generate_from_seed::<V>(scrub, &seed)
 }
 
-/// Draws a seed and encapsulates a shared secret to `ek`, for a caller that clears the stack.
-pub fn encapsulate_unscrubbed<V: Variant>(
+/// Draws a seed and encapsulates a shared secret to `ek`.
+pub fn encapsulate_in<V: Variant>(
+    scrub: Scrub<'_>,
     rng: &mut impl CryptoRng,
     ek: &EncapsulationKey<V>,
 ) -> Option<(Ciphertext<V>, Secret<[u8; SHARED_SECRET_LENGTH]>)> {
     let mut seed = Zeroizing::new([0u8; ENCAPSULATION_SEED_LENGTH]);
+    scrub.reserve(GENERATOR_STACK);
     rng.fill_bytes(&mut *seed);
-    encapsulate_from_seed::<V>(ek, &seed)
+    encapsulate_from_seed::<V>(scrub, ek, &seed)
 }
 
-/// Decapsulates `ct`, for a caller that clears the stack.
-pub fn decapsulate_unscrubbed<V: Variant>(
+/// Decapsulates `ct`.
+pub fn decapsulate_in<V: Variant>(
+    scrub: Scrub<'_>,
     dk: DecapsulationKey<V>,
     ct: &Ciphertext<V>,
 ) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>> {
-    V::Backend::decapsulate(dk.0, ct.as_ref())
+    V::Backend::decapsulate(scrub, dk.0, ct.as_ref())
 }
 
 /// Derives the key pair of the parameter set `V` from the FIPS 203 seed `d || z`.
 fn generate_from_seed<V: Variant>(
+    scrub: Scrub<'_>,
     seed: &[u8; KEY_SEED_LENGTH],
 ) -> (DecapsulationKey<V>, EncapsulationKey<V>) {
     let mut ek = vec![0u8; EncapsulationKey::<V>::SIZE];
-    let dk = V::Backend::generate(seed, &mut ek);
+    let dk = V::Backend::generate(scrub, seed, &mut ek);
     let ek = EncapsulationKey::<V>::decode(ek)
         .expect("an encapsulation key of the parameter set's size must decode");
     (DecapsulationKey(dk), ek)
@@ -157,11 +176,12 @@ fn generate_from_seed<V: Variant>(
 /// Encapsulates a shared secret to `ek` with the FIPS 203 seed `m`, or returns `None` if `ek`
 /// fails the modulus check.
 fn encapsulate_from_seed<V: Variant>(
+    scrub: Scrub<'_>,
     ek: &EncapsulationKey<V>,
     seed: &[u8; ENCAPSULATION_SEED_LENGTH],
 ) -> Option<(Ciphertext<V>, Secret<[u8; SHARED_SECRET_LENGTH]>)> {
     let mut ct = vec![0u8; Ciphertext::<V>::SIZE];
-    let shared = V::Backend::encapsulate(ek.as_ref(), seed, &mut ct)?;
+    let shared = V::Backend::encapsulate(scrub, ek.as_ref(), seed, &mut ct)?;
     let ct =
         Ciphertext::<V>::decode(ct).expect("a ciphertext of the parameter set's size must decode");
     Some((ct, shared))
@@ -201,7 +221,7 @@ macro_rules! impl_kem {
             ) -> (DecapsulationKey<$variant>, EncapsulationKey<$variant>) {
                 scrubbed(
                     <Implementation<$variant> as Backend<$variant>>::GENERATE,
-                    |_| generate_unscrubbed::<$variant>(rng),
+                    |scrub| generate_in::<$variant>(scrub, rng),
                 )
             }
 
@@ -214,7 +234,7 @@ macro_rules! impl_kem {
             ) -> Option<(Ciphertext<$variant>, Secret<Self::SharedSecret>)> {
                 scrubbed(
                     <Implementation<$variant> as Backend<$variant>>::ENCAPSULATE,
-                    |_| encapsulate_unscrubbed::<$variant>(rng, ek),
+                    |scrub| encapsulate_in::<$variant>(scrub, rng, ek),
                 )
             }
 
@@ -226,7 +246,7 @@ macro_rules! impl_kem {
             ) -> Option<Secret<Self::SharedSecret>> {
                 scrubbed(
                     <Implementation<$variant> as Backend<$variant>>::DECAPSULATE,
-                    |_| decapsulate_unscrubbed::<$variant>(dk, ct),
+                    |scrub| decapsulate_in::<$variant>(scrub, dk, ct),
                 )
             }
         }
@@ -412,6 +432,37 @@ mod tests {
         fields.try_into().unwrap()
     }
 
+    /// Runs key generation of the implementation.
+    fn derive<V: Variant>(
+        seed: &[u8; KEY_SEED_LENGTH],
+        ek: &mut [u8],
+    ) -> <V::Backend as Backend<V>>::DecapsulationKey {
+        scrubbed(V::Backend::GENERATE, |scrub| {
+            V::Backend::generate(scrub, seed, ek)
+        })
+    }
+
+    /// Runs encapsulation of the implementation.
+    fn send<V: Variant>(
+        ek: &[u8],
+        seed: &[u8; ENCAPSULATION_SEED_LENGTH],
+        ct: &mut [u8],
+    ) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>> {
+        scrubbed(V::Backend::ENCAPSULATE, |scrub| {
+            V::Backend::encapsulate(scrub, ek, seed, ct)
+        })
+    }
+
+    /// Runs decapsulation of the implementation.
+    fn receive<V: Variant>(
+        dk: <V::Backend as Backend<V>>::DecapsulationKey,
+        ct: &[u8],
+    ) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>> {
+        scrubbed(V::Backend::DECAPSULATE, |scrub| {
+            V::Backend::decapsulate(scrub, dk, ct)
+        })
+    }
+
     /// Returns the bytes of a secret.
     fn exposed(secret: Secret<[u8; SHARED_SECRET_LENGTH]>) -> [u8; SHARED_SECRET_LENGTH] {
         secret.expose_unscrubbed(|secret| *secret)
@@ -472,9 +523,9 @@ mod tests {
         let mut m = [0u8; ENCAPSULATION_SEED_LENGTH];
         rng.fill_bytes(&mut m);
         let mut ek = vec![0u8; EncapsulationKey::<V>::SIZE];
-        let dk = V::Backend::generate(&key_seed, &mut ek);
+        let dk = derive::<V>(&key_seed, &mut ek);
         let mut ct = vec![0u8; Ciphertext::<V>::SIZE];
-        let shared = V::Backend::encapsulate(&ek, &m, &mut ct).unwrap();
+        let shared = send::<V>(&ek, &m, &mut ct).unwrap();
         assert_eq!(first.0, V::Backend::encode(&dk));
         assert_eq!(first.1.as_ref(), ek);
         assert_eq!(first.2.as_ref(), ct);
@@ -496,7 +547,7 @@ mod tests {
             let [d, z, ek, dk] = fields(line);
             let seed: [u8; KEY_SEED_LENGTH] = [d, z].concat().try_into().unwrap();
             let mut derived_ek = vec![0u8; ek.len()];
-            let derived_dk = V::Backend::generate(&seed, &mut derived_ek);
+            let derived_dk = derive::<V>(&seed, &mut derived_ek);
             assert_eq!(derived_ek, ek);
             assert_eq!(V::Backend::encode(&derived_dk), dk);
         }
@@ -512,13 +563,13 @@ mod tests {
             // Encapsulation yields the expected ciphertext and secret.
             let m = m.try_into().unwrap();
             let mut ct = vec![0u8; c.len()];
-            let sent = V::Backend::encapsulate(&ek, &m, &mut ct);
+            let sent = send::<V>(&ek, &m, &mut ct);
             assert_eq!(ct, c);
             assert_eq!(exposed(sent.unwrap()).as_slice(), k);
 
             // Decapsulation recovers the secret.
             let dk = V::Backend::decode(&dk);
-            let received = V::Backend::decapsulate(dk, &ct);
+            let received = receive::<V>(dk, &ct);
             assert_eq!(exposed(received.unwrap()).as_slice(), k);
         }
     }
@@ -530,7 +581,7 @@ mod tests {
         for line in V::ANSWERS.decapsulate.lines() {
             let [dk, c, k] = fields(line);
             let dk = V::Backend::decode(&dk);
-            let shared = V::Backend::decapsulate(dk, &c);
+            let shared = receive::<V>(dk, &c);
             assert_eq!(exposed(shared.unwrap()).as_slice(), k);
         }
     }
@@ -557,13 +608,13 @@ mod tests {
 
             // Key generation.
             let mut ek = vec![0u8; EncapsulationKey::<V>::SIZE];
-            let dk = V::Backend::encode(&V::Backend::generate(&key_seed, &mut ek));
+            let dk = V::Backend::encode(&derive::<V>(&key_seed, &mut ek));
             transcript.extend_from_slice(&ek);
             transcript.extend_from_slice(&dk);
 
             // Encapsulation.
             let mut ct = vec![0u8; Ciphertext::<V>::SIZE];
-            let sent = exposed(V::Backend::encapsulate(&ek, &m, &mut ct).unwrap());
+            let sent = exposed(send::<V>(&ek, &m, &mut ct).unwrap());
             transcript.extend_from_slice(&ct);
             transcript.extend_from_slice(&sent);
 
@@ -576,7 +627,7 @@ mod tests {
             draws.read(&mut random);
             for (ct, valid) in [(&ct, true), (&flipped, false), (&random, false)] {
                 let key = V::Backend::decode(&dk);
-                let received = exposed(V::Backend::decapsulate(key, ct).unwrap());
+                let received = exposed(receive::<V>(key, ct).unwrap());
                 assert_eq!(received == sent, valid);
                 transcript.extend_from_slice(&received);
             }
@@ -590,7 +641,7 @@ mod tests {
                     ek[position / 8] &= !(1 << (position % 8));
                     ek[position / 8] |= ((value >> bit) as u8 & 1) << (position % 8);
                 }
-                let outcome = V::Backend::encapsulate(&ek, &m, &mut ct);
+                let outcome = send::<V>(&ek, &m, &mut ct);
                 assert_eq!(outcome.is_some(), accepted);
                 if let Some(shared) = outcome {
                     transcript.extend_from_slice(&ct);
@@ -706,14 +757,14 @@ mod tests {
     #[case::ml_kem_1024(MlKem1024)]
     fn rejects_corrupt_decapsulation_key<V: Variant>(#[case] _kem: V) {
         let mut ek = vec![0u8; EncapsulationKey::<V>::SIZE];
-        let dk = V::Backend::generate(&[1; KEY_SEED_LENGTH], &mut ek);
+        let dk = derive::<V>(&[1; KEY_SEED_LENGTH], &mut ek);
         let mut ct = vec![0u8; Ciphertext::<V>::SIZE];
-        V::Backend::encapsulate(&ek, &[2; ENCAPSULATION_SEED_LENGTH], &mut ct).unwrap();
+        send::<V>(&ek, &[2; ENCAPSULATION_SEED_LENGTH], &mut ct).unwrap();
         let mut bytes = V::Backend::encode(&dk);
-        assert!(V::Backend::decapsulate(dk, &ct).is_some());
+        assert!(receive::<V>(dk, &ct).is_some());
         let hash = bytes.len() - 64;
         bytes[hash] ^= 1;
         let dk = V::Backend::decode(&bytes);
-        assert!(V::Backend::decapsulate(dk, &ct).is_none());
+        assert!(receive::<V>(dk, &ct).is_none());
     }
 }

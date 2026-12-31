@@ -18,7 +18,7 @@ use aws_lc_rs::{
 // Ensure aws-lc-sys is linked directly for the prefixed signing and verification symbols below.
 use aws_lc_sys as _;
 use commonware_codec::FixedSize as _;
-use commonware_cryptography::secret::Stack;
+use commonware_cryptography::secret::{Scrub, Stack};
 use core::ffi::c_int;
 use zeroize::Zeroizing;
 
@@ -284,11 +284,16 @@ macro_rules! impl_backend {
             const EXPAND: Stack = Stack::bytes::<{ $expand << 10 }>();
             const SIGN: Stack = Stack::bytes::<{ $sign << 10 }>();
 
-            fn expand(seed: &[u8; SEED_LENGTH]) -> (Self::SigningKey, Vec<u8>) {
+            fn expand(_: Scrub<'_>, seed: &[u8; SEED_LENGTH]) -> (Self::SigningKey, Vec<u8>) {
                 expand(&$algorithm, seed)
             }
 
-            fn sign(key: &Self::SigningKey, context: &[u8], message: &[u8]) -> Vec<u8> {
+            fn sign(
+                _: Scrub<'_>,
+                key: &Self::SigningKey,
+                context: &[u8],
+                message: &[u8],
+            ) -> Vec<u8> {
                 sign(&$algorithm, key, context, message)
             }
 

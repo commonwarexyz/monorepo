@@ -79,6 +79,8 @@ impl Stack {
     }
 
     /// Clears nothing, which shows what a scrub has to cover.
+    ///
+    /// The checks of [Scrub::reserve] and [Scrub::covers] pass for the token of such a scrub.
     #[cfg(feature = "fuzz")]
     pub const fn none() -> Self {
         Self {
@@ -265,6 +267,12 @@ impl Scrub<'_> {
         }
     }
 
+    /// Returns whether the token comes from a scrub of [Stack::none].
+    #[cfg(debug_assertions)]
+    const fn is_empty(self) -> bool {
+        cfg!(feature = "fuzz") && self.size == 0
+    }
+
     /// Asserts in debug builds that the scrub clears at least `bytes` of stack below the caller.
     ///
     /// The check is approximate. The scrub and this call sit in different frames, so the count can
@@ -277,7 +285,7 @@ impl Scrub<'_> {
     pub fn reserve(self, _bytes: usize) {
         // Miri gives every local an address of its own, so it has no stack to measure.
         #[cfg(all(debug_assertions, not(miri)))]
-        {
+        if !self.is_empty() {
             let left = position().saturating_sub(self.floor);
             assert!(
                 _bytes <= left,
@@ -292,7 +300,7 @@ impl Scrub<'_> {
     pub fn covers(self, _stack: Stack) {
         #[cfg(debug_assertions)]
         assert!(
-            _stack.size <= self.size,
+            self.is_empty() || _stack.size <= self.size,
             "the scrub clears {} of {} bytes",
             self.size,
             _stack.size
