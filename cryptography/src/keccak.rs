@@ -3,6 +3,7 @@
 use crate::{
     Hasher, Secret, SecretHasher,
     keccak256::{Digest as KeccakDigest, Keccak256},
+    secret::WipeOnDrop,
     sha3_256::{Digest as Sha3Digest, Sha3_256},
     transcript,
 };
@@ -37,12 +38,13 @@ fn wipe<H: CoreProxy<Core: Default>>(hasher: &mut H) {
     zeroize::optimization_barrier(hasher);
 }
 
-// Borrow the working state so installing the guard does not move a second copy.
-struct WipeOnDrop<'a, H: CoreProxy<Core: Default>>(&'a mut H);
+/// The state that derives a noise stream.
+#[derive(Default)]
+struct Shake(Shake256);
 
-impl<H: CoreProxy<Core: Default>> Drop for WipeOnDrop<'_, H> {
-    fn drop(&mut self) {
-        wipe(self.0);
+impl Zeroize for Shake {
+    fn zeroize(&mut self) {
+        wipe(&mut self.0);
     }
 }
 
@@ -86,7 +88,8 @@ macro_rules! impl_variant {
 
         impl SecretHasher for $hasher {
             fn snapshot(&self) -> Self::Digest {
-                let state = WipeOnDrop(&mut self.0.clone());
+                let mut state = self.clone();
+                let mut state = WipeOnDrop::new(&mut state);
                 $digest(state.0.finalize_reset().into())
             }
         }
@@ -97,7 +100,8 @@ macro_rules! impl_variant {
                 parent: &[u8; 32],
                 [label, length]: [&[u8]; 2],
             ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<> {
-                let shake = WipeOnDrop(&mut Shake256::default());
+                let mut shake = Shake::default();
+                let mut shake = WipeOnDrop::new(&mut shake);
                 shake.0.update(&[tag]);
                 shake.0.update(parent);
                 shake.0.update(label);
