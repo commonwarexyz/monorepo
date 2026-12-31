@@ -260,7 +260,10 @@ const EXECUTE: &[&str] = &[
 
 /// [`EXECUTE`] and a measured post-GST phase, which the disrupter liveness
 /// phases record and the Twins post-prefix wait and the multi-epoch phases do
-/// not.
+/// not. The crash targets require these labels too: a crash victim's floor
+/// or anchor start ([`modes::CRASH_START_FLOOR`], [`modes::E2E_START_ANCHOR`])
+/// is recorded but not required, since the run's schedule, not its decoded
+/// input, decides whether the victim can join at the finalization it found.
 const DISRUPTER_EXECUTE: &[&str] = &[
     oracle::SAFETY_MEASURED,
     oracle::LIVENESS_CHECKED,
@@ -294,19 +297,6 @@ const VRF_EXECUTE: &[&str] = &[
     POST_GST_MEASURED,
     modes::SCHEME_BLS12381_VRF,
     audit::ELECTOR_DYNAMIC,
-];
-
-/// [`DISRUPTER_EXECUTE`] and the floor and anchor starts of a crash victim's
-/// marshal, which the crash runners record once that marshal was built.
-const CRASH_EXECUTE: &[&str] = &[
-    oracle::SAFETY_MEASURED,
-    oracle::LIVENESS_CHECKED,
-    PREPARE_WAIT,
-    PREPARE_STAGE,
-    PREPARE_VOTE,
-    POST_GST_MEASURED,
-    modes::CRASH_START_FLOOR,
-    modes::E2E_START_ANCHOR,
 ];
 
 /// [`DISRUPTER_EXECUTE`] and the label the inline compound entry records once
@@ -745,7 +735,7 @@ pub const TARGETS: [Target; 22] = [
             "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_crash",
             CRASH_PREFIX,
             &STANDARD_CRASH_DECODE,
-            CRASH_EXECUTE,
+            DISRUPTER_EXECUTE,
             20,
         ),
         decode: |data| decode_crash(data, Variant::Deferred),
@@ -762,7 +752,7 @@ pub const TARGETS: [Target; 22] = [
             "exp_marshal_e2e_standard_inline_cert_mock_disrupter_crash",
             CRASH_PREFIX,
             &STANDARD_CRASH_DECODE,
-            CRASH_EXECUTE,
+            DISRUPTER_EXECUTE,
             20,
         ),
         decode: |data| decode_crash(data, Variant::Inline),
@@ -779,7 +769,7 @@ pub const TARGETS: [Target; 22] = [
             "exp_marshal_e2e_coding_cert_mock_disrupter_crash",
             CRASH_PREFIX,
             &CODING_CRASH_DECODE,
-            CRASH_EXECUTE,
+            DISRUPTER_EXECUTE,
             15,
         ),
         decode: |data| decode_crash(data, Variant::Coding),

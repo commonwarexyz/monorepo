@@ -26,13 +26,15 @@
 //! victim's marshal starts from genesis, or from `Start::Floor` or
 //! `Start::Anchor` at a low height, as [`start_mode`] draws from the input's
 //! bytes; under [`Crashed::run`] it starts from genesis. A floor or anchor
-//! start first runs the victim from genesis on
-//! partitions of its own for at most [`BOOTSTRAP_CAP`], until the cluster has
-//! finalized that height, then starts it on its own partitions from the
-//! finalization or the block there. Every later incarnation of the victim
-//! starts from the same finalization or block. When the cluster has not
-//! finalized that height by then, the victim restarts from genesis on the
-//! partitions it ran on, as does every later incarnation.
+//! start first runs the victim from genesis on partitions of its own for at
+//! most [`BOOTSTRAP_CAP`], until the cluster has finalized that height, then
+//! starts it on its own partitions from the finalization or the block there,
+//! with its Simplex engine on that finalization, as a node that joins there.
+//! Every later incarnation of the victim starts from the same finalization or
+//! block. When the cluster has not finalized that height by then, or when the
+//! victim's voter journal lacks that finalization or holds a notarize, a
+//! finalize or a certification above its view, the victim restarts from
+//! genesis on the partitions it ran on, as does every later incarnation.
 
 use super::committee;
 use arbitrary::{Arbitrary, Unstructured};
@@ -98,8 +100,9 @@ pub(crate) const START_MODE_TAG: u8 = 0x6a;
 
 /// The longest a floor or anchor start runs its victim from genesis before it
 /// starts it from the finalization or the block at its height, or, past it,
-/// restarts it from genesis on the same partitions. The bootstrap
-/// is part of the connected lead-in, which ends [`MAX_START`] after the setup.
+/// restarts it from genesis on the same partitions, as it does when its voter
+/// journal does not let it join there. The bootstrap is part of the connected
+/// lead-in, which ends [`MAX_START`] after the setup.
 pub(crate) const BOOTSTRAP_CAP: Duration = Duration::from_millis(1500);
 
 const _: () = assert!(BOOTSTRAP_CAP.as_millis() < MAX_START.as_millis());
