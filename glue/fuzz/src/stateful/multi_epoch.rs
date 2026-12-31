@@ -33,15 +33,17 @@
 //! are healed there ([`net_faults::heal_at_gst`]), persistent ones keep the
 //! run safety-only, and under pruning the never-crashed nodes are watched when
 //! no clog or slow link is armed and at most one identity restarted, while a
-//! pruned run with any armed stays safety-only. Every watched node below the last height of
-//! epoch [`MAX_EPOCHS`] must then apply at least that target and one height
-//! past the highest any node applied before GST, capped at that last height,
-//! within the window of [`liveness::multi_epoch_post_gst_window`] for the
-//! height it must reach. Such a run whose post-GST wait completed also
+//! pruned run with any armed stays safety-only. Epoch [`MAX_EPOCHS`] is open
+//! past every height a run applies ([`FuzzEpocher::TailOpen`]), so the
+//! cluster never stops at its end. Every watched node must then apply at
+//! least that target and one height past the highest any node applied before
+//! GST, within the window of
+//! [`liveness::multi_epoch_post_gst_window`] for the height it must reach
+//! ([`post_gst_window`]). Such a run whose post-GST wait completed also
 //! requires every node but one waited for and not watched to have entered
 //! every epoch up to `boundaries` (I18). A safety-only run waits for every
-//! restarted node below that last height to apply one height past its
-//! baseline at GST, at most [`liveness::SAFETY_TAIL_WINDOW`].
+//! restarted node to apply one height past its baseline at GST, at most
+//! [`liveness::SAFETY_TAIL_WINDOW`].
 //!
 //! A run with restarts draws a storage fault plan from its tape, as the
 //! database-adapter restart target does ([`StorageFaults`]): its victim takes
@@ -60,9 +62,9 @@ use super::{
     framing::{ConfigExtension, FramedInner, FramedInput, framed_arbitrary},
     input::{PruneControls, PruneExt},
     invariants::{self, EngineObservations},
-    knobs::{ClusterSettings, EngineKnobs},
+    knobs::{ClusterSettings, EngineKnobs, WindowScale},
     liveness::{self, HealMode, HealNetwork, Phase, TargetPolicy, WaitResult},
-    marshal::{Marshal, Standard},
+    marshal::{FuzzEpocher, Marshal, Standard},
     net_faults::{self, NetFaults, NetFaultsReport},
     reach,
     run_digest::RecordedRunner as _,
@@ -118,7 +120,8 @@ use std::{
 };
 
 /// The highest epoch a node holds a scheme for. A target height lies in epoch
-/// 3 at most; epoch 4 is the headroom a cluster may enter past it.
+/// 3 at most; epoch 4 is the headroom a cluster enters past it, open to more
+/// heights than any run applies ([`FuzzEpocher::TailOpen`]).
 pub const MAX_EPOCHS: u64 = 4;
 /// The fewest heights per epoch.
 pub const MIN_EPOCH_LENGTH: u8 = 2;
@@ -249,9 +252,12 @@ impl StatefulMultiEpochFuzzInput {
         )
     }
 
-    /// The last height of epoch `MAX_EPOCHS`, above which no node holds a
-    /// scheme.
-    pub const fn ceiling_height(&self) -> u64 {
+    /// The most heights a post-GST window budgets for,
+    /// `(MAX_EPOCHS + 1) * epoch_length - 1`: as if epoch `MAX_EPOCHS` were as
+    /// long as the epochs before it. A watched node must apply at most one
+    /// height above it that the cluster has not finalized; it catches up on
+    /// the others through marshal's backfill.
+    pub const fn window_height(&self) -> u64 {
         let epoch_length = if self.epoch_length == 0 {
             1
         } else {
@@ -260,9 +266,14 @@ impl StatefulMultiEpochFuzzInput {
         (MAX_EPOCHS + 1) * epoch_length - 1
     }
 
-    /// The epocher of the run.
-    pub fn epocher(&self) -> FixedEpocher {
-        FixedEpocher::new(NZU64!(u64::from(self.epoch_length.max(1))))
+    /// The epocher of the run: epochs of `epoch_length` heights below
+    /// `MAX_EPOCHS`, and epoch `MAX_EPOCHS` open past every height a run
+    /// applies.
+    pub(super) fn epocher(&self) -> FuzzEpocher {
+        FuzzEpocher::TailOpen {
+            fixed: FixedEpocher::new(NZU64!(u64::from(self.epoch_length.max(1)))),
+            last: Epoch::new(MAX_EPOCHS),
+        }
     }
 
     /// Deterministic per-run pipeline configuration seeded from this input's
@@ -371,7 +382,7 @@ pub type StatefulMultiEpochClogFuzzInput = NetFaults<StatefulMultiEpochFuzzInput
 /// finalizations it checked under I19).
 #[derive(Clone)]
 pub(super) struct Epochs {
-    epocher: FixedEpocher,
+    epocher: FuzzEpocher,
     schemes: Arc<[Arc<Scheme>]>,
     participants: Set<PublicKey>,
     anchors: Arc<Mutex<BTreeMap<Epoch, Bytes>>>,
@@ -381,7 +392,7 @@ pub(super) struct Epochs {
 }
 
 impl Epochs {
-    fn new(epocher: FixedEpocher, schemes: Vec<Scheme>, participants: Set<PublicKey>) -> Self {
+    fn new(epocher: FuzzEpocher, schemes: Vec<Scheme>, participants: Set<PublicKey>) -> Self {
         Self {
             epocher,
             schemes: schemes.into_iter().map(Arc::new).collect(),
@@ -399,7 +410,7 @@ impl Epochs {
     }
 
     /// The epocher of the run.
-    pub(super) fn epocher(&self) -> FixedEpocher {
+    pub(super) fn epocher(&self) -> FuzzEpocher {
         self.epocher.clone()
     }
 
@@ -437,7 +448,7 @@ pub(super) type Delivery = (Epoch, Exact);
 /// delivered block at once except the last height of an epoch below
 /// [`MAX_EPOCHS`], whose acknowledgement it hands to the orchestrator.
 pub(super) struct Boundary<M> {
-    epocher: FixedEpocher,
+    epocher: FuzzEpocher,
     sender: mpsc::UnboundedSender<Delivery>,
     _marshal: PhantomData<fn() -> M>,
 }
@@ -552,9 +563,6 @@ pub(super) async fn orchestrate<M, EC, VS, CS, RS>(
         .containing(next)
         .expect("the epocher covers every height")
         .epoch();
-    if epoch.get() > MAX_EPOCHS {
-        epoch = Epoch::new(MAX_EPOCHS);
-    }
     let mut held: Option<Exact> = None;
     loop {
         let floor = floor::<M>(&marshal, &epochs, epoch, consensus.genesis).await;
@@ -1003,6 +1011,35 @@ fn record_planned_with_plan(input: StatefulMultiEpochClogFuzzInput, plan: Option
     });
 }
 
+/// The post-GST window of a run of `input` in `mode`, whose settings stretch
+/// its windows by `scale`, when its watched nodes must apply `height`: the
+/// window of [`liveness::multi_epoch_post_gst_window`] for `height`, capped at
+/// [`StatefulMultiEpochFuzzInput::window_height`], and for the boundaries up
+/// to `height`. It never exceeds the window for `window_height`, which the
+/// runtime deadline counts, so an I16 failure comes before the deadline.
+fn post_gst_window(
+    input: &StatefulMultiEpochFuzzInput,
+    mode: HealMode,
+    scale: WindowScale,
+    height: u64,
+) -> Duration {
+    let heights = height.min(input.window_height());
+    let boundaries = input
+        .epocher()
+        .containing(Height::new(height))
+        .map_or(MAX_EPOCHS, |info| info.epoch().get())
+        .min(MAX_EPOCHS);
+    liveness::phase_window(
+        mode,
+        scale,
+        liveness::multi_epoch_post_gst_window(
+            input.term_length,
+            u8::try_from(heights).expect("the window's heights fit in u8"),
+            u8::try_from(boundaries).expect("an epoch fits in u8"),
+        ),
+    )
+}
+
 /// Runs one case over the cluster of four correct nodes under the storage
 /// fault plan `plan`, whose victim takes over one restart event before the
 /// run's mode is decided, and returns its report and what it measured of the
@@ -1018,17 +1055,8 @@ fn execute(input: StatefulMultiEpochFuzzInput, plan: StorageIoPlan) -> (RunRepor
     let settings = ClusterSettings::draw(&input.raw_bytes);
     let mode = heal_mode(&input, &restarted, &settings);
     record_modes(&input, pipeline, &events, &restarted, faults.plan(), mode);
-    // The longest post-GST window any run of this input waits: under
-    // Progress, the one for the last height with a scheme.
-    let window = liveness::phase_window(
-        mode,
-        settings.window_scale(),
-        liveness::multi_epoch_post_gst_window(
-            input.term_length,
-            u8::try_from(input.ceiling_height()).expect("the ceiling height fits in u8"),
-            MAX_EPOCHS as u8,
-        ),
-    );
+    // The longest post-GST window any run of this input waits.
+    let window = post_gst_window(&input, mode, settings.window_scale(), input.window_height());
     let fault_window = net_faults::fault_window_without_restarts(events.len());
     let latest_gst = runner::latest_restart_phase(input.restarts)
         + fault_window
@@ -1132,9 +1160,9 @@ async fn run(
     }
     let watched = faults.watched(correct.iter().map(|node| node.engine));
 
-    // Phase 2: heal barrier, then every watched node below the ceiling must
-    // apply the target height and make fresh progress. A heal at GST that
-    // leaves a node blind fails I16, raised after the end-of-run safety checks.
+    // Phase 2: heal barrier, then every watched node must apply the target
+    // height and make fresh progress. A heal at GST that leaves a node blind
+    // fails I16, raised after the end-of-run safety checks.
     let blind = if net_faults::temporary_degraded() {
         let drained: Vec<_> = watched
             .iter()
@@ -1169,28 +1197,11 @@ async fn run(
             &watched,
             &observations,
             mode,
-            TargetPolicy::AdvanceGlobalMaxBelow {
-                required: target,
-                ceiling: input.ceiling_height(),
-            },
+            TargetPolicy::AdvanceGlobalMax { required: target },
         )
         .await;
-        // A node at the ceiling has no watch, so only restarted nodes below it
-        // are marked.
         heal.mark_restarted(&restarted, mode, input.prune.is_some());
-        let boundaries = input
-            .epocher()
-            .containing(Height::new(heal.target))
-            .map_or(MAX_EPOCHS, |info| info.epoch().get());
-        let window = liveness::phase_window(
-            mode,
-            settings.window_scale(),
-            liveness::multi_epoch_post_gst_window(
-                input.term_length,
-                u8::try_from(heal.target).expect("a post-GST target fits in u8"),
-                u8::try_from(boundaries).expect("an epoch fits in u8"),
-            ),
-        );
+        let window = post_gst_window(&input, mode, settings.window_scale(), heal.target);
         let phase = Phase {
             failure: liveness::NO_PROGRESS_AFTER_GST,
             name: "multi-epoch-post-gst",
@@ -1621,22 +1632,61 @@ mod tests {
         assert_eq!((kept.clogs, kept.slow), drawn);
     }
 
-    /// The post-GST target is one height past the highest applied before GST,
-    /// at least the input's target and at most the last height with a scheme,
-    /// and a node already at that height is not watched.
+    /// The post-GST window of every target, those past what a `u8` holds
+    /// included, budgets at most `window_height` heights and `MAX_EPOCHS`
+    /// boundaries, so it never exceeds the window of `window_height` and
+    /// every boundary, which the runtime deadline counts. Up to
+    /// `window_height`, it is the window of the target and of the epoch the
+    /// fixed epocher of the run's length places it in.
     #[test]
-    fn the_post_gst_target_is_fresh_below_the_ceiling() {
-        let input = input(2, 1, 1, 0, None, 0);
-        assert_eq!(input.ceiling_height(), 9);
-        let policy = TargetPolicy::AdvanceGlobalMaxBelow {
-            required: input.target_height(),
-            ceiling: input.ceiling_height(),
-        };
-        assert_eq!(policy.target(&[0, 0, 0, 0]), 2);
-        assert_eq!(policy.target(&[2, 3, 2, 2]), 4);
-        assert_eq!(policy.target(&[8, 9, 12, 3]), 9);
-        assert!(policy.watches(8));
-        assert!(!policy.watches(9));
+    fn the_post_gst_window_never_exceeds_the_deadline_window() {
+        let modes = [
+            HealMode::Progress,
+            HealMode::SafetyOnly(liveness::LivenessSkip::PruneEnabled),
+        ];
+        let scales = [
+            WindowScale::DEFAULT,
+            WindowScale::new(true, knobs::MAX_SCALE_PCT),
+        ];
+        let baselines = (0..=1_000).chain([u64::from(u8::MAX), u64::MAX - 1, u64::MAX]);
+        for epoch_length in MIN_EPOCH_LENGTH..=MAX_EPOCH_LENGTH {
+            let fixed = FixedEpocher::new(NZU64!(u64::from(epoch_length)));
+            for term in 1..=MAX_TERM_LENGTH {
+                let input = StatefulMultiEpochFuzzInput {
+                    term_length: TermLength::new(NZU32!(term)),
+                    ..input(epoch_length, 1, 1, 0, None, 0)
+                };
+                let budget = input.window_height();
+                assert_eq!(budget, (MAX_EPOCHS + 1) * u64::from(epoch_length) - 1);
+                let policy = TargetPolicy::AdvanceGlobalMax {
+                    required: input.target_height(),
+                };
+                for (mode, scale) in modes.into_iter().flat_map(|m| scales.map(|s| (m, s))) {
+                    let window = |heights: u64, boundaries: u64| {
+                        liveness::phase_window(
+                            mode,
+                            scale,
+                            liveness::multi_epoch_post_gst_window(
+                                input.term_length,
+                                u8::try_from(heights).unwrap(),
+                                u8::try_from(boundaries).unwrap(),
+                            ),
+                        )
+                    };
+                    let deadline = post_gst_window(&input, mode, scale, budget);
+                    assert_eq!(deadline, window(budget, MAX_EPOCHS));
+                    for baseline in baselines.clone() {
+                        let target = policy.target(&[baseline, 0, 0, 0]);
+                        let phase = post_gst_window(&input, mode, scale, target);
+                        assert!(phase <= deadline, "{epoch_length} {term} {target}");
+                        if target <= budget {
+                            let epoch = fixed.containing(Height::new(target)).unwrap().epoch();
+                            assert_eq!(phase, window(target, epoch.get()), "{target}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The window adds one transition allowance per boundary, longer for
@@ -1909,9 +1959,9 @@ mod tests {
 
     /// Planted-fault control of I16 and I18 over the never-crashed quorum: a
     /// pruned run with one instant restart, which reaches GST within a few
-    /// heights, below the ceiling, watches the nodes that never crash. Its
-    /// victim, isolated at GST, fails neither I16 nor I18 and is reported as
-    /// excluded; a never-crashed node isolated at GST fails I16.
+    /// heights, watches the nodes that never crash. Its victim, isolated at
+    /// GST, fails neither I16 nor I18 and is reported as excluded; a
+    /// never-crashed node isolated at GST fails I16.
     #[test]
     fn a_pruned_single_victim_run_checks_the_three_node_quorum() {
         let _knobs = knobs::force(ClusterSettings::DEFAULT);
@@ -1951,9 +2001,9 @@ mod tests {
     /// window, longer than the post-GST window. Healing at GST, the clog
     /// holds node 1 only for the run's fault window, every ordered pair gets
     /// the baseline link exactly once after GST, and I16 is checked with no
-    /// node excluded; node 1, held below the ceiling until GST and so watched
-    /// after it, fails I16 once it is isolated after the heal. Persisting
-    /// past GST, the run skips I16 as `DegradedNetwork`.
+    /// node excluded; node 1, watched after GST, fails I16 once it is
+    /// isolated after the heal. Persisting past GST, the run skips I16 as
+    /// `DegradedNetwork`.
     #[test]
     fn a_temporary_degraded_network_checks_i16() {
         let _knobs = knobs::force(ClusterSettings::DEFAULT);
@@ -2008,12 +2058,53 @@ mod tests {
         );
     }
 
+    /// Runs `run` with node 2 cut off at GST and checks that it fails I16 by
+    /// name.
+    fn assert_cut_off_at_gst_fails_i16(run: StatefulMultiEpochClogFuzzInput) {
+        let _knobs = knobs::force(ClusterSettings::DEFAULT);
+        let _planted = plant::report(Reported::StallAfterGst(2));
+        let message = runner::failure(|| run_stateful_multi_epoch(run));
+        assert!(
+            message.starts_with(liveness::NO_PROGRESS_AFTER_GST),
+            "{message}"
+        );
+    }
+
+    /// Planted-fault control of I16 on a connected run without restarts: a
+    /// node cut off at GST fails the run by name.
+    #[test]
+    fn a_node_cut_off_at_gst_without_restarts_fails_i16() {
+        assert_cut_off_at_gst_fails_i16(connected(input(2, 3, 2, 0, None, 11)));
+    }
+
+    /// Planted-fault control of I16 on a run without restarts whose class-1
+    /// slow links and clog of another node heal at GST, at the end of the
+    /// fault window: a node cut off at GST fails the run by name.
+    #[test]
+    fn a_node_cut_off_after_the_fault_window_fails_i16() {
+        let mut classes = [[1; NODES]; NODES];
+        for (node, row) in classes.iter_mut().enumerate() {
+            row[node] = 0;
+        }
+        assert_cut_off_at_gst_fails_i16(NetFaults {
+            inner: input(2, 3, 2, 0, None, 11),
+            clogs: ClogPlan::new(vec![Clog {
+                node: 3,
+                dir: Dir::Both,
+                start: Duration::ZERO,
+                length: clog::CLOG_WINDOW,
+            }]),
+            slow: SlowPlan::new(classes),
+            heal_at_gst: true,
+        });
+    }
+
     /// A run without restarts keeps a temporary plan before it heals at GST:
     /// a clog of node 1 that starts after the network does engages, at its
     /// start or later, and holds messages of node 1. A clog that has not
-    /// started at GST never starts, so GST comes after that start. Held below
-    /// the ceiling until the fault window ends, node 1 is watched after GST,
-    /// and I16 is checked.
+    /// started at GST never starts, so GST, at the end of the fault window,
+    /// comes after that start. Node 1 is watched after GST, and I16 is
+    /// checked.
     #[test]
     fn a_run_without_restarts_keeps_its_faults_before_gst() {
         let _knobs = knobs::force(ClusterSettings::DEFAULT);

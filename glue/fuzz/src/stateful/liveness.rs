@@ -448,10 +448,6 @@ pub(super) fn prune_vulnerable(events: &[RestartEvent]) -> BTreeSet<usize> {
 pub(super) enum TargetPolicy {
     /// Every watched node must reach at least `max(global_max + 1, required)`.
     AdvanceGlobalMax { required: u64 },
-    /// Every watched node below `ceiling` must reach at least
-    /// `max(min(global_max + 1, ceiling), required)`; a node already at
-    /// `ceiling` is not watched.
-    AdvanceGlobalMaxBelow { required: u64, ceiling: u64 },
 }
 
 impl TargetPolicy {
@@ -462,18 +458,6 @@ impl TargetPolicy {
                 let highest = baselines.iter().copied().max().unwrap_or(0);
                 highest.saturating_add(1).max(required)
             }
-            Self::AdvanceGlobalMaxBelow { required, ceiling } => {
-                let highest = baselines.iter().copied().max().unwrap_or(0);
-                highest.saturating_add(1).min(ceiling).max(required)
-            }
-        }
-    }
-
-    /// Whether a node at `baseline` after the heal is watched.
-    pub(super) const fn watches(self, baseline: u64) -> bool {
-        match self {
-            Self::AdvanceGlobalMaxBelow { ceiling, .. } => baseline < ceiling,
-            Self::AdvanceGlobalMax { .. } => true,
         }
     }
 }
@@ -631,7 +615,6 @@ pub(super) async fn end_fault_phase(
         .iter()
         .copied()
         .zip(baselines)
-        .filter(|&(_, baseline)| policy.watches(baseline))
         .map(|(node, baseline)| Watch {
             node,
             baseline,
@@ -1263,16 +1246,12 @@ mod tests {
     }
 
     /// A node marked fresh waits under the safety tail for one height above
-    /// its baseline, never above its target (a multi-epoch ceiling caps the
-    /// target), and an unmarked node waits for none; under progress every
-    /// node waits for its target.
+    /// its baseline, never above its target, and an unmarked node waits for
+    /// none; under progress every node waits for its target.
     #[test]
     fn fresh_in_safety_tail_asks_one_height_above_the_baseline() {
         let tail = HealMode::SafetyOnly(LivenessSkip::PruneEnabled);
-        let policy = TargetPolicy::AdvanceGlobalMaxBelow {
-            required: 2,
-            ceiling: 9,
-        };
+        let policy = TargetPolicy::AdvanceGlobalMax { required: 2 };
         let watch = |baseline, target, fresh| Watch {
             node: 0,
             baseline,
@@ -1284,9 +1263,7 @@ mod tests {
         assert_eq!(target, 8);
         assert_eq!(watch(3, target, true).min_height(tail), Some(4));
         assert_eq!(watch(7, target, true).min_height(tail), Some(8));
-        let capped = policy.target(&[9, 12, 5, 0]);
-        assert_eq!(capped, 9);
-        assert_eq!(watch(9, capped, true).min_height(tail), Some(9));
+        assert_eq!(watch(9, 9, true).min_height(tail), Some(9));
         assert_eq!(
             watch(u64::MAX, u64::MAX, true).min_height(tail),
             Some(u64::MAX)

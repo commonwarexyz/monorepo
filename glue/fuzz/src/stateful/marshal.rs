@@ -34,15 +34,84 @@ use commonware_consensus::{
         },
         types::Activity,
     },
-    types::{Epoch, FixedEpocher, View},
+    types::{Epoch, EpochInfo, Epocher, FixedEpocher, Height, View},
 };
 use commonware_cryptography::{Digest as DigestTrait, Digested, certificate::ConstantProvider};
 use commonware_p2p::{Sender as SenderTrait, simulated::Oracle};
 use commonware_runtime::{Handle, deterministic};
 use futures::future::BoxFuture;
+use std::cmp::Ordering;
 
 /// The epoch-scoped scheme provider every marshal wrapper is built with.
 pub(super) type Provider = ConstantProvider<Scheme, Epoch>;
+
+/// The heights of the last epoch of a [`FuzzEpocher::TailOpen`]: more than
+/// any run applies, and few enough that the epoch's last height, the height
+/// after it and its length stay far below `u64::MAX`.
+pub(super) const TAIL_EPOCH_LENGTH: u64 = u32::MAX as u64;
+
+/// The epocher every marshal and wrapper of an engine places heights in
+/// epochs by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum FuzzEpocher {
+    /// Every epoch spans the heights the [`FixedEpocher`] gives it.
+    Fixed(FixedEpocher),
+    /// Every epoch below `last` spans the heights `fixed` gives it, and
+    /// `last` spans [`TAIL_EPOCH_LENGTH`] heights from the first height
+    /// `fixed` gives it, so no run reaches its last height. No epoch above
+    /// `last` exists.
+    TailOpen { fixed: FixedEpocher, last: Epoch },
+}
+
+impl FuzzEpocher {
+    /// The first and last heights of epoch `last` of a tail-open epocher over
+    /// `fixed`.
+    fn tail(fixed: &FixedEpocher, last: Epoch) -> Option<(Height, Height)> {
+        let first = fixed.first(last)?;
+        let end = first.get().checked_add(TAIL_EPOCH_LENGTH - 1)?;
+        Some((first, Height::new(end)))
+    }
+}
+
+impl Epocher for FuzzEpocher {
+    fn containing(&self, height: Height) -> Option<EpochInfo> {
+        match self {
+            Self::Fixed(fixed) => fixed.containing(height),
+            Self::TailOpen { fixed, last } => {
+                let info = fixed.containing(height)?;
+                if info.epoch() < *last {
+                    return Some(info);
+                }
+                let (first, end) = Self::tail(fixed, *last)?;
+                (height <= end).then(|| EpochInfo::new(*last, height, first, end))
+            }
+        }
+    }
+
+    fn first(&self, epoch: Epoch) -> Option<Height> {
+        match self {
+            Self::Fixed(fixed) => fixed.first(epoch),
+            Self::TailOpen { fixed, last } => {
+                if epoch <= *last {
+                    fixed.first(epoch)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn last(&self, epoch: Epoch) -> Option<Height> {
+        match self {
+            Self::Fixed(fixed) => fixed.last(epoch),
+            Self::TailOpen { fixed, last } => match epoch.cmp(last) {
+                Ordering::Less => fixed.last(epoch),
+                Ordering::Equal => Self::tail(fixed, *last).map(|(_, end)| end),
+                Ordering::Greater => None,
+            },
+        }
+    }
+}
 
 /// One marshal variant.
 pub(super) trait Marshal: Clone + Send + Sync + 'static {
@@ -99,7 +168,7 @@ pub(super) trait Marshal: Clone + Send + Sync + 'static {
         marshal: MarshalMailbox<Scheme, Self::Variant>,
         buffer: Self::Buffer,
         provider: Provider,
-        epocher: FixedEpocher,
+        epocher: FuzzEpocher,
     ) -> Self::Automaton;
 
     /// Codec configuration for decoding dissemination messages off the wire.
@@ -321,7 +390,7 @@ mod standard {
         type Variant = StandardVariant<Block<Self>>;
         type Buffer = buffered::Mailbox<PublicKey, Block<Self>>;
         type Automaton =
-            Deferred<Runtime, Scheme, ErasedApplication<Self>, Block<Self>, FixedEpocher>;
+            Deferred<Runtime, Scheme, ErasedApplication<Self>, Block<Self>, FuzzEpocher>;
         type Wire = Block<Self>;
 
         fn genesis_parent() -> Self::Payload {
@@ -369,7 +438,7 @@ mod standard {
             marshal: MarshalMailbox<Scheme, Self::Variant>,
             _buffer: Self::Buffer,
             _provider: Provider,
-            epocher: FixedEpocher,
+            epocher: FuzzEpocher,
         ) -> Self::Automaton {
             Deferred::new(context, application, marshal, epocher)
         }
@@ -441,7 +510,7 @@ mod coding {
             Sha256,
             Provider,
             Sequential,
-            FixedEpocher,
+            FuzzEpocher,
         >;
         type Wire = Shard<Block<Self>, Erasure, Sha256>;
 
@@ -506,7 +575,7 @@ mod coding {
             marshal: MarshalMailbox<Scheme, Self::Variant>,
             buffer: Self::Buffer,
             provider: Provider,
-            epocher: FixedEpocher,
+            epocher: FuzzEpocher,
         ) -> Self::Automaton {
             Marshaled::new(
                 context,
@@ -530,6 +599,106 @@ mod coding {
         /// context rather than carrying it, so no view can be read off it.
         fn wire_view(_wire: &Self::Wire) -> Option<View> {
             None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stateful::EPOCH_LENGTH;
+    use commonware_utils::NZU64;
+
+    /// The epoch of a tail-open epocher with no successor, as the multi-epoch
+    /// target's last epoch with a scheme.
+    const LAST: Epoch = Epoch::new(4);
+
+    /// The tail-open epocher over epochs of `length` heights, and the fixed
+    /// one it agrees with below its last epoch.
+    fn epochers(length: u64) -> (FuzzEpocher, FixedEpocher) {
+        let fixed = FixedEpocher::new(NZU64!(length));
+        (
+            FuzzEpocher::TailOpen {
+                fixed: fixed.clone(),
+                last: LAST,
+            },
+            fixed,
+        )
+    }
+
+    /// Below its last epoch, a tail-open epocher places every height and
+    /// bounds every epoch exactly as the fixed epocher of its length does.
+    #[test]
+    fn a_tail_open_epocher_agrees_with_the_fixed_one_below_its_last_epoch() {
+        for length in 2..=4u64 {
+            let (tail, fixed) = epochers(length);
+            for epoch in (0..LAST.get()).map(Epoch::new) {
+                assert_eq!(tail.first(epoch), fixed.first(epoch), "{length} {epoch}");
+                assert_eq!(tail.last(epoch), fixed.last(epoch), "{length} {epoch}");
+            }
+            for height in (0..LAST.get() * length).map(Height::new) {
+                assert_eq!(
+                    tail.containing(height),
+                    fixed.containing(height),
+                    "{length} {height}"
+                );
+            }
+        }
+    }
+
+    /// The last epoch of a tail-open epocher starts where the fixed epocher
+    /// starts it and spans `TAIL_EPOCH_LENGTH` heights, whose length the
+    /// epoch information computes without overflow; no epoch past it exists,
+    /// and no height past its last height has one.
+    #[test]
+    fn the_last_epoch_is_open_and_nothing_lies_past_it() {
+        for length in 2..=4u64 {
+            let (tail, fixed) = epochers(length);
+            let first = fixed
+                .first(LAST)
+                .expect("the fixed epocher bounds the last epoch");
+            let end = Height::new(first.get() + TAIL_EPOCH_LENGTH - 1);
+            assert_eq!(tail.first(LAST), Some(first));
+            assert_eq!(tail.last(LAST), Some(end));
+            let heights = (first.get()..=1_000)
+                .chain([u64::from(u16::MAX), end.get() - 1, end.get()])
+                .map(Height::new);
+            for height in heights {
+                let info = tail.containing(height).expect("the last epoch is open");
+                assert_eq!(
+                    (info.epoch(), info.height(), info.first(), info.last()),
+                    (LAST, height, first, end),
+                    "{length} {height}"
+                );
+                assert_eq!(info.length().get(), TAIL_EPOCH_LENGTH);
+                assert_eq!(info.relative().get(), height.get() - first.get());
+            }
+            for height in [end.get() + 1, u64::MAX / 2, u64::MAX] {
+                assert_eq!(tail.containing(Height::new(height)), None, "{length}");
+            }
+            for epoch in [
+                LAST.next(),
+                Epoch::new(LAST.get() + 2),
+                Epoch::new(u64::MAX),
+            ] {
+                assert_eq!(tail.first(epoch), None, "{length} {epoch}");
+                assert_eq!(tail.last(epoch), None, "{length} {epoch}");
+            }
+        }
+    }
+
+    /// A fixed epocher places heights and bounds epochs as the
+    /// `FixedEpocher` it wraps, up to the largest heights.
+    #[test]
+    fn a_fixed_epocher_is_the_one_it_wraps() {
+        let fixed = FixedEpocher::new(EPOCH_LENGTH);
+        let wrapped = FuzzEpocher::Fixed(fixed.clone());
+        for height in [0, 1, 2, u64::MAX / 2, u64::MAX - 1, u64::MAX].map(Height::new) {
+            assert_eq!(wrapped.containing(height), fixed.containing(height));
+        }
+        for epoch in [0, 1, 2, u64::MAX].map(Epoch::new) {
+            assert_eq!(wrapped.first(epoch), fixed.first(epoch));
+            assert_eq!(wrapped.last(epoch), fixed.last(epoch));
         }
     }
 }
