@@ -27,7 +27,7 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [features]
-default = [ "std", "test-utils" ]
+default = [ "std" ]
 std = [ "tokio" ]
 test-utils = [ "commonware-macros-impl/test-utils" ]
 

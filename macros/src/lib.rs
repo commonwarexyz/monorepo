@@ -1,13 +1,13 @@
 //! Augment the development of primitives with procedural macros.
 //!
-//! This crate provides:
-//! - [`boxed`] - Heap-allocate an async function's state machine
-//! - [`select!`] - Biased async select over multiple futures (requires `std` feature)
-//! - [`select_loop!`] - Continuous select loop with shutdown handling (requires `std` feature)
-//! - [`stability`], [`stability_mod!`], [`stability_scope!`] - API stability annotations
-//! - [`test_async`] - Async test utility
-//! - [`test_traced`], [`test_collect_traces`] - Tracing test utilities (require `test-utils` feature)
-//! - [`test_group`] - Nextest filter group annotations (requires `test-utils` feature)
+//! [`stability`], [`stability_mod!`], and [`stability_scope!`] mark API stability.
+//!
+//! With the default `std` feature, `boxed` heap-allocates an async function's state machine,
+//! `select!` polls futures in order, and `select_loop!` handles shutdown in a select loop.
+//!
+//! Enable `test-utils` on your `commonware-macros` dev-dependency to run async tests with
+//! `test_async`, group tests for nextest with `test_group`, capture logs with `test_traced`,
+//! or collect traces with `test_collect_traces`.
 
 #![doc(
     html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",
@@ -366,6 +366,7 @@ pub use commonware_macros_impl::stability_scope;
 ///    assert_eq!(2 + 2, 4);
 /// }
 /// ```
+#[cfg(feature = "test-utils")]
 pub use commonware_macros_impl::test_async;
 /// Capture logs from a test run into an in-memory store.
 ///

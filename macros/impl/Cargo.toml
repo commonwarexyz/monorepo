@@ -25,5 +25,4 @@ syn = { workspace = true, features = ["full"] }
 toml = { workspace = true, optional = true }
 
 [features]
-default = [ "test-utils" ]
 test-utils = [ "dep:proc-macro-crate", "dep:toml" ]

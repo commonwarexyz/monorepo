@@ -267,6 +267,7 @@ pub fn boxed(_: TokenStream, item: TokenStream) -> TokenStream {
 /// It is empty when the function is already a test. A macro that generates one test per
 /// case, such as `rstest`, puts `#[test]` on each of them, and a second one would register
 /// the case twice.
+#[cfg(feature = "test-utils")]
 fn test_attribute(attrs: &[syn::Attribute]) -> proc_macro2::TokenStream {
     if attrs.iter().any(|attr| attr.path().is_ident("test")) {
         quote!()
@@ -275,6 +276,7 @@ fn test_attribute(attrs: &[syn::Attribute]) -> proc_macro2::TokenStream {
     }
 }
 
+#[cfg(feature = "test-utils")]
 #[proc_macro_attribute]
 pub fn test_async(_: TokenStream, item: TokenStream) -> TokenStream {
     // Parse the input tokens into a syntax tree
