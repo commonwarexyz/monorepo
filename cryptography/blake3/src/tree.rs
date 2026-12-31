@@ -6,7 +6,7 @@ use crate::{
         CHUNK_END, CHUNK_START, CompressBlockOp, HashSingleChunkOp, IV, PARENT, compress_cv_scalar,
         le_bytes_from_words_32, words_from_le_bytes_32,
     },
-    simd::{fill_xof_blocks, hash_slice_single_dispatch},
+    simd::{Hash2ChunksOp, fill_xof_blocks, hash_slice_single_dispatch},
 };
 use commonware_simd::dispatch;
 use zeroize::Zeroize;
@@ -272,6 +272,15 @@ pub(crate) fn compress_subtree_non_root(
     #[cfg(test)]
     crate::tests::record(crate::tests::Kernel::Subtree(base_counter, input.len()));
 
+    // A completed two-chunk subtree needs only its parent's chaining value.
+    if let Ok(input) = input.try_into() {
+        return dispatch(Hash2ChunksOp {
+            key,
+            input,
+            base_counter,
+            flags,
+        });
+    }
     hash_slice_single_dispatch(key, input, base_counter, flags, false)
 }
 

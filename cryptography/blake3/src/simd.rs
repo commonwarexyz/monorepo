@@ -5314,6 +5314,48 @@ pub(crate) fn hash_slice_single_dispatch(
     }
 }
 
+/// Computes the chaining value of two full chunks below the root.
+pub(crate) struct Hash2ChunksOp<'a> {
+    pub key: &'a [u32; 8],
+    pub input: &'a [u8; 2048],
+    pub base_counter: u64,
+    pub flags: u32,
+}
+
+impl<S: Simd> Operation<S> for Hash2ChunksOp<'_> {
+    type Output = [u8; 32];
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> [u8; 32] {
+        // The x86 kernel can put both chunks in a partially filled vector.
+        simd.execute(HashSliceOp {
+            key: self.key,
+            input: self.input,
+            base_counter: self.base_counter,
+            flags: self.flags,
+            is_root: false,
+        })
+    }
+
+    #[inline(always)]
+    fn neon(self, _: S) -> [u8; 32]
+    where
+        S: Neon,
+    {
+        // Arm hashes two chunks individually. Their parent needs just one block,
+        // so it needs no batch buffers or traversal stack.
+        let (a, b) = self.input.split_at(1024);
+        let left = hash_single_chunk_scalar(self.key, a, self.base_counter, self.flags, false);
+        let right = hash_single_chunk_scalar(self.key, b, self.base_counter + 1, self.flags, false);
+
+        // Chunk counters apply only to leaves. The parent counter is zero.
+        let children = [left, right];
+        let block = &children.as_flattened().as_chunks::<64>().0[0];
+        let flags = self.flags | PARENT;
+        le_bytes_from_words_32(&compress_cv_scalar(self.key, block, 0, 64, flags))
+    }
+}
+
 struct Hash4ChunksOp<'a> {
     key: &'a [u32; 8],
     chunks: &'a [[u8; 1024]; 4],
@@ -9895,7 +9937,7 @@ impl<S: Simd> Operation<S> for HashChainsOp<'_> {
 mod tests {
     use super::*;
     use commonware_invariants::minifuzz;
-    use commonware_simd::{check_dispatch, emulated::EmulatedX86V4C};
+    use commonware_simd::{check_consistent, check_dispatch, emulated::EmulatedX86V4C};
     use core::array;
 
     fn pattern(len: usize) -> Vec<u8> {
@@ -9926,6 +9968,23 @@ mod tests {
 
     #[test]
     fn all_profiles_agree_on_hash_slice() {
+        // Two full chunks can start a larger tree or follow an earlier subtree.
+        let data = pattern(2048);
+        for base_counter in [0, 1u64 << 32] {
+            let expected = check_dispatch(&RunHashSlice {
+                data: &data,
+                base_counter,
+                is_root: false,
+            });
+            let actual = check_consistent(|| Hash2ChunksOp {
+                key: &IV,
+                input: data.as_slice().try_into().unwrap(),
+                base_counter,
+                flags: 0,
+            });
+            assert_eq!(actual, expected);
+        }
+
         // Check the dedicated paths for complete subtrees of 4, 8 and 16 chunks.
         {
             let data4 = pattern(4096);
