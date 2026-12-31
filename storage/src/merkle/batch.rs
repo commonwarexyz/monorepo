@@ -94,7 +94,7 @@
 //! An MMB range can have a second that covers only earlier leaves, since an MMB delays creating a
 //! node of height `h` until `2^(h-1) - 1` leaves after its last leaf. If the batch also updates a
 //! leaf, `merkleize` hashes every node the batch changes from the leaves up, including the nodes
-//! `add_many` hashed.
+//! `add_many` hashed. To keep those hashes, update the leaf in a child batch.
 //!
 //! # Example (MMR)
 //!
