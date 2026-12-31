@@ -739,11 +739,6 @@ pub trait ClMul: Simd {
 ///
 /// Instruction contracts use the [notation defined by `Simd`](Simd#instruction-notation).
 pub trait X86V4C: ClMul {
-    /// Hints that another core may use the cache line containing each referenced byte.
-    /// The backend may skip the iterator. The hint provides no synchronization.
-    #[commonware_macros::stability(ALPHA)]
-    fn demote_lines<'a>(self, _lines: impl Iterator<Item = &'a u8>) {}
-
     /// `r[i] = sum_{j=0..3} input[4*i+j] * 2^(8*(3-j))` for `0 <= i < 16`.
     ///
     /// - **Alignment:** `align_of::<u8>()`.

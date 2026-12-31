@@ -678,26 +678,6 @@ mod tests {
     #[commonware_macros::stability(ALPHA)]
     #[commonware_macros::test_group("miri")]
     #[test]
-    fn demote_lines_preserves_bytes() {
-        fn check<S: X86V4C>(simd: S) {
-            // Include both ends, a repeated address and bytes that can share a line.
-            let data = array::from_fn::<_, 130, _>(|i| i as u8);
-            simd.demote_lines(core::iter::empty());
-            simd.demote_lines([0, 1, 63, 64, 64, 129].map(|i| &data[i]).into_iter());
-            assert_eq!(data, array::from_fn(|i| i as u8));
-        }
-
-        // The hint is optional on both the emulated and native profiles.
-        check(EmulatedX86V4C);
-        #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
-        if let Some(simd) = NativeX86V4C::new() {
-            check(simd);
-        }
-    }
-
-    #[commonware_macros::stability(ALPHA)]
-    #[commonware_macros::test_group("miri")]
-    #[test]
     fn narrow_boolean_and_rotate() {
         fn check<S: X86V4C>(simd: S) {
             // Each bit of the low byte exercises a different truth table entry.
