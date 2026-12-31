@@ -3,6 +3,7 @@ mod banderwagon;
 use crate::{
     Secret,
     bls12381::primitives::group::{G1, Scalar, ScalarReadCfg},
+    secret::WipeOnDrop,
     transcript::{Summary, Transcript, Version},
     zk::{
         bulletproofs::circuit::{self, prove, verify},
@@ -29,7 +30,7 @@ use core::{
 };
 use rand_core::CryptoRng;
 use std::num::NonZeroU32;
-use zeroize::Zeroizing;
+use zeroize::Zeroize;
 
 const SCHNORR_NS: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_BANDERSNATCH_SCHNORR";
 
@@ -159,10 +160,12 @@ pub struct PrivateKey {
 }
 
 impl Random for PrivateKey {
-    fn random(rng: impl CryptoRng) -> Self {
-        Self {
-            inner: Secret::new(F::random(rng)),
-        }
+    fn random(mut rng: impl CryptoRng) -> Self {
+        let mut key = Self {
+            inner: Secret::new(F::zero()),
+        };
+        key.inner.expose_mut(|x| x.randomize(&mut rng));
+        key
     }
 }
 
@@ -176,34 +179,52 @@ impl crate::Signer for PrivateKey {
     }
 
     fn sign(&self, namespace: &[u8], msg: &[u8]) -> Signature {
+        self.sign_with(&mut SignScratch::default(), namespace, msg)
+    }
+}
+
+/// The secret working values of a signature.
+///
+/// Each of them gives the private key together with the public signature.
+#[derive(Default, Zeroize)]
+struct SignScratch {
+    /// The encoded private key.
+    key: [u8; F::SIZE],
+    /// The nonce `k`, and the public response `k + e * x` at the end.
+    nonce: F,
+    /// Partial products of the challenge `e` and the private key `x`.
+    product: F,
+}
+
+impl PrivateKey {
+    /// Signs with working values in `scratch`, and wipes them on return and unwind.
+    fn sign_with(&self, scratch: &mut SignScratch, namespace: &[u8], msg: &[u8]) -> Signature {
+        let mut scratch = WipeOnDrop::new(scratch);
         let pk = self.public();
         let mut t: Transcript = Transcript::new(SCHNORR_NS, Version::V1);
         t.commit(namespace).commit(msg).commit(pk.raw.as_slice());
 
         // Derive deterministic nonce from secret key + public transcript state
-        let k = self.inner.expose(|x| {
-            let mut nonce_t = t.fork(b"nonce");
-            let x_bytes = Zeroizing::new(x.encode_fixed::<{ F::SIZE }>());
-            nonce_t.commit(x_bytes.as_slice());
-            F::random(nonce_t.noise(b"k"))
-        });
+        let mut nonce_t = t.fork(b"nonce");
+        self.write(&mut scratch.key.as_mut_slice());
+        nonce_t.commit(scratch.key.as_slice());
+        scratch.nonce.randomize(&mut nonce_t.noise(b"k"));
 
-        let k_big = G::generator() * &k;
+        let k_big = G::generator() * &scratch.nonce;
         let k_big_bytes: [u8; G::SIZE] = k_big.encode_fixed();
         t.commit(k_big_bytes.as_slice());
         let e = F::random(t.noise(b"challenge"));
 
         // s = k + e * x
-        let s = self.inner.expose(|x| e * x + &k);
+        let SignScratch { nonce, product, .. } = &mut *scratch;
+        self.inner.expose(|x| nonce.add_product(&e, x, product));
 
         let mut raw = [0u8; Signature::SIZE];
         raw[..G::SIZE].copy_from_slice(&k_big_bytes);
-        raw[G::SIZE..].copy_from_slice(&s.encode_fixed::<{ F::SIZE }>());
+        nonce.write(&mut &mut raw[G::SIZE..]);
         Signature { raw }
     }
-}
 
-impl PrivateKey {
     /// Get the [`PublicKey`] associated with this private key.
     pub fn public(&self) -> PublicKey {
         crate::Signer::public_key(self)
@@ -299,8 +320,7 @@ impl PrivateKey {
 
 impl Write for PrivateKey {
     fn write(&self, buf: &mut impl BufMut) {
-        self.inner
-            .expose(|x| buf.put_slice(&x.encode_fixed::<{ F::SIZE }>()));
+        self.inner.expose(|x| x.write(buf));
     }
 }
 
@@ -308,11 +328,9 @@ impl Read for PrivateKey {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let raw = Zeroizing::new(<[u8; Self::SIZE]>::read(buf)?);
-        let x: F = ReadExt::read(&mut Copying(raw.as_slice()))?;
-        Ok(Self {
-            inner: Secret::new(x),
-        })
+        let mut inner = Secret::new(F::zero());
+        inner.expose_mut(|x| x.decode_from(buf))?;
+        Ok(Self { inner })
     }
 }
 
@@ -743,6 +761,41 @@ impl VrfCommitments {
     }
 }
 
+/// Parts of the VRF, for tests outside of this crate.
+#[cfg(feature = "fuzz")]
+pub mod fuzz {
+    use super::*;
+    use crate::zk::circuit;
+
+    /// Returns the output for `msg`, evaluated by the sender.
+    pub fn send(sender: &PrivateKey, receiver: &PublicKey, msg: &Summary) -> Scalar {
+        let public = sender.public();
+        sender
+            .inner
+            .expose(|x| banderwagon::vrf_send(msg, &public.point, &receiver.point, x))
+    }
+
+    /// Returns the output for `msg`, evaluated by the receiver.
+    pub fn receive(receiver: &PrivateKey, sender: &PublicKey, msg: &Summary) -> Scalar {
+        receiver.vrf_recv(msg, sender)
+    }
+
+    /// Hashes the public inputs of an evaluation.
+    pub fn hash(sender: &PublicKey, receiver: &PublicKey, msg: &Summary) {
+        banderwagon::point_hash(&sender.point, &receiver.point, msg);
+    }
+
+    /// Records the bits of `key` in a witness and drops it.
+    pub fn witness(key: &PrivateKey) {
+        key.inner.expose(|x| {
+            circuit::build_with_values(|ctx| {
+                banderwagon::ExponentBits::witness(ctx, Some(x));
+                Vec::new()
+            })
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -955,6 +1008,36 @@ mod tests {
         let bad_pk = &senders[1].1;
         assert_eq!(result.get_value(good_pk), Some(&prepared[0].2.commitments));
         assert!(result.get_value(bad_pk).is_none());
+    }
+
+    #[test]
+    fn signing_wipes_its_working_values() {
+        use crate::{Signer as _, Verifier as _};
+        use commonware_math::algebra::Ring as _;
+
+        let key = PrivateKey::random(test_rng());
+        let mut scratch = SignScratch {
+            key: [1; F::SIZE],
+            nonce: F::one(),
+            product: F::one(),
+        };
+        let signature = key.sign_with(&mut scratch, b"namespace", b"message");
+        assert!(key.public().verify(b"namespace", b"message", &signature));
+        assert_eq!(signature, key.sign(b"namespace", b"message"));
+        assert_eq!(scratch.key, [0; F::SIZE]);
+        assert_eq!(scratch.nonce, F::zero());
+        assert_eq!(scratch.product, F::zero());
+    }
+
+    #[test]
+    fn private_key_codec() {
+        let key = PrivateKey::random(test_rng());
+        let encoded = key.encode();
+        let decoded = PrivateKey::read(&mut encoded.clone()).unwrap();
+        assert_eq!(decoded.public(), key.public());
+        assert_eq!(decoded.encode(), encoded);
+        assert!(PrivateKey::read(&mut Copying(&encoded[1..])).is_err());
+        assert!(PrivateKey::read(&mut Copying(&[0xff; PrivateKey::SIZE])).is_err());
     }
 
     #[test]

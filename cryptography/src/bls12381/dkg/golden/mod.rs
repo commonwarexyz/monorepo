@@ -146,6 +146,8 @@ use commonware_utils::{
     Faults, NZU32, Participant, TryCollect as _,
     ordered::{Map, Quorum as _, Set},
 };
+#[cfg(feature = "fuzz")]
+pub use evrf::fuzz;
 pub use evrf::{PrivateKey, PublicKey, Setup};
 use evrf::{Signature, VrfCommitments};
 use rand_core::CryptoRng;
