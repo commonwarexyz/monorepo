@@ -62,6 +62,8 @@
 //! plus [`PER_EPOCH_TRANSITION_WINDOW`] per boundary the slowest node has not
 //! crossed.
 
+#[cfg(test)]
+use super::runner::plant;
 use super::{
     MarshalDisrupterInput,
     app::{
@@ -82,11 +84,11 @@ use super::{
     modes,
     processed_tap::{ProcessedTap, TappedContext},
     runner::{
-        MARSHAL_LIVENESS_WINDOW, NO_POST_GST_PROGRESS, Observed, POLL, Recovery, check_ingress,
-        check_ingress_at_end, delivered, heal_mode, highest_delivered, node_task, restarts_of,
-        signer_of, wait_for_targets,
+        HonestTasks, LiveTasks, MARSHAL_LIVENESS_WINDOW, NO_POST_GST_PROGRESS, Observed, POLL,
+        Recovery, check_ingress, check_ingress_at_end, delivered, heal_mode, highest_delivered,
+        node_task, restarts_of, signer_of, wait_for_targets,
     },
-    storage_io::{self, Faults, Restarted, Tasks},
+    storage_io::{self, Faults, Restarted},
     trace_oracle::{self, TraceProfile},
     twins::{
         B, Ctx, ObservedMarshal, PublicKeyOf, SchemeOf,
@@ -1171,14 +1173,15 @@ impl<P: MultiEpochSimplex> Cluster<P> {
 
     /// Starts honest node `idx` with every task under `parent`; `ack_delay` makes
     /// its application slow to acknowledge. Returns the height its marshal
-    /// dispatches first with the processed height its actor records.
+    /// dispatches first with the processed height its actor records, and its
+    /// tasks.
     async fn start_honest(
         &self,
         oracle: &mut Oracle<PublicKeyOf<P>, deterministic::Context>,
         parent: &deterministic::Context,
         idx: usize,
         ack_delay: Duration,
-    ) -> ((Height, ProcessedTap), Tasks) {
+    ) -> ((Height, ProcessedTap), LiveTasks) {
         let validator = self.participants[idx].clone();
         let node = self.nodes[idx].clone();
         let context = parent
@@ -1250,7 +1253,7 @@ impl<P: MultiEpochSimplex> Cluster<P> {
             },
         );
         let (broadcast_sender, broadcast_receiver) = control.register(2, TEST_QUOTA).await.unwrap();
-        broadcast_engine.start((
+        let broadcast = broadcast_engine.start((
             broadcast_sender,
             ingress::counted(
                 &validator,
@@ -1406,9 +1409,14 @@ impl<P: MultiEpochSimplex> Cluster<P> {
         let orchestrator_task = context
             .child("orchestrator")
             .spawn(move |context| orchestrator.run(context));
+        #[cfg(test)]
+        let broadcast = plant::task(parent, idx, plant::Actor::Broadcast, broadcast);
         (
             (dispatch_from, processed),
-            Tasks::new([actor_task, orchestrator_task]),
+            LiveTasks::new(
+                [("actor", actor_task), ("orchestrator", orchestrator_task)],
+                [("broadcast", broadcast)],
+            ),
         )
     }
 }
@@ -1625,7 +1633,10 @@ impl<P: MultiEpochSimplex> Orchestrator<P> {
         }
         let mut held: Option<Exact> = None;
         loop {
-            let mut engine = self.start_engine(&context, epoch).await;
+            let engine = self.start_engine(&context, epoch).await;
+            #[cfg(test)]
+            let engine = plant::task(&context, self.idx, plant::Actor::Epoch, engine);
+            let mut engine = engine;
             if let Some(ack) = held.take() {
                 ack.acknowledge();
             }
@@ -1644,16 +1655,30 @@ impl<P: MultiEpochSimplex> Orchestrator<P> {
                 self.prune(&context, last).await;
             }
             let (closed, digest, ack) = loop {
-                // A storage victim's orchestrator ends with its epoch's
-                // engine, so the storage oracle judges that engine's end.
-                let engine_ended = async {
-                    if self.storage_victim {
-                        let _ = (&mut engine).await;
-                    } else {
-                        futures::future::pending::<()>().await;
+                #[cfg(test)]
+                if plant::at_boundary(self.idx) {
+                    while self.boundaries.is_empty() {
+                        select! {
+                            vote = self.vote_backup.recv() => self.hint(epoch, vote),
+                            certificate = self.certificate_backup.recv() => {
+                                self.hint(epoch, certificate);
+                            },
+                            _ = context.sleep(POLL) => {},
+                        }
                     }
+                    engine.abort();
+                    engine = context.child("planted_end").spawn(|_| async {});
+                    context.sleep(POLL).await;
+                }
+                // The orchestrator ends with its epoch's engine, so the storage
+                // oracle judges that end on a storage victim and the liveness
+                // check on every other honest node. The select is biased, so an
+                // engine that ended wins over a boundary that is also ready.
+                let engine_ended = async {
+                    let _ = (&mut engine).await;
                 };
                 select! {
+                    _ = engine_ended => return,
                     delivery = self.boundaries.recv() => match delivery {
                         Some(delivery) => break delivery,
                         // The storage oracle judges the stop of a victim's marshal.
@@ -1662,7 +1687,6 @@ impl<P: MultiEpochSimplex> Orchestrator<P> {
                     },
                     vote = self.vote_backup.recv() => self.hint(epoch, vote),
                     certificate = self.certificate_backup.recv() => self.hint(epoch, certificate),
-                    _ = engine_ended => return,
                 }
             };
             assert_eq!(
@@ -2106,6 +2130,9 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
 
         let mut honest: Vec<usize> = Vec::new();
         let mut victim_task = None;
+        // The tasks of every honest node the liveness check watches: neither
+        // a Byzantine slot nor a storage plan's victim.
+        let live = HonestTasks::default();
         for (idx, validator) in participants.iter().enumerate() {
             if committee::byzantine(committee).contains(&idx) {
                 let channels =
@@ -2156,15 +2183,17 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
                     let (_, tasks) = cluster
                         .start_honest(&mut oracle, &parent, idx, plan.ack_delay)
                         .await;
-                    if let Some(faults) = &faults {
-                        faults.started(&context, tasks);
+                    match &faults {
+                        Some(faults) => faults.started(&context, tasks.into_storage()),
+                        None => live.watch(idx, tasks),
                     }
                     victim_task = Some(task);
                 }
                 None => {
-                    cluster
+                    let (_, tasks) = cluster
                         .start_honest(&mut oracle, &context, idx, Duration::ZERO)
                         .await;
+                    live.watch(idx, tasks);
                 }
             }
             honest.push(idx);
@@ -2200,6 +2229,9 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             }
             let mailbox = node.mailbox.lock().take().expect("the victim is running");
             let before = Observed::read(&context, &mailbox, &node.application, idx, &stack).await;
+            // Every honest node runs until the harness drops its handle to the
+            // victim's mailbox.
+            live.check();
             drop(mailbox);
             congestion::apply_armed(&oracle, &participants).await;
             apply_partition(&oracle, &participants, Some(&plan.cut), &LINK).await;
@@ -2216,6 +2248,9 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             if let Some(faults) = &faults {
                 faults.before_crash(&context).await;
             }
+            // Every honest node runs up to the planned crash.
+            live.check();
+            live.forget(idx);
             task.abort();
             let _ = task.await;
             let record = node.engine.lock().take();
@@ -2277,10 +2312,19 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
             };
             let restarted = match faults.as_ref() {
                 Some(faults) if faults.down() => Restarted::Down,
-                Some(faults) => faults.restart(&context, start).await,
+                Some(faults) => {
+                    faults
+                        .restart(&context, async |parent| {
+                            let (up, tasks) = start(parent).await;
+                            (up, tasks.into_storage())
+                        })
+                        .await
+                }
                 None => {
                     let (_task, parent) = node_task(&context).await;
-                    Restarted::Up(start(&parent).await.0)
+                    let (up, tasks) = start(&parent).await;
+                    live.watch(idx, tasks);
+                    Restarted::Up(up)
                 }
             };
             if let Restarted::Up(_) = restarted {
@@ -2372,6 +2416,8 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
                 faults.end().await;
                 faults.check();
             }
+            // Every honest node runs up to the end of the run.
+            live.check();
             let state = context.auditor().state();
             let up: Vec<usize> = honest
                 .iter()
@@ -3569,6 +3615,76 @@ mod tests {
             }
             .run(run_multi_epoch::<Mock>);
         })
+    }
+
+    /// A planted control of the liveness check on the multi-epoch runner: on
+    /// an honest node other than the crash victim, the Simplex engine of its
+    /// first epoch ends 200 ms after it started, which ends its orchestrator,
+    /// or its broadcast engine ends then; either fails the run before the
+    /// crash. The same run passes unplanted ([`crashes_at_boundaries_run`]).
+    #[test]
+    fn actor_liveness_fails_an_ended_epoch_or_broadcast_engine_before_a_crash() {
+        let _off = super::super::storage_io::seams::force(
+            commonware_consensus_fuzz_core::storage_io::StorageIoPlan::OFF,
+        );
+        let input = || input(2, 2, 1, false, vec![9; 16]);
+        let victim = boundary_crash().plan(&input().base.partition).victim;
+        let committee = committee::armed();
+        let node = (committee::byzantine(committee).end..committee.n as usize)
+            .find(|node| *node != victim)
+            .expect("a committee holds two honest nodes");
+        for actor in [plant::Actor::Epoch, plant::Actor::Broadcast] {
+            let _planted = plant::end(plant::Ended {
+                node,
+                actor,
+                after: Duration::from_millis(200),
+            });
+            let message = failure(|| {
+                crash::Crashed {
+                    inner: input(),
+                    crash: Some(boundary_crash()),
+                }
+                .run(run_multi_epoch::<Mock>);
+            });
+            assert!(
+                message.starts_with(super::super::runner::ACTOR_LIVENESS),
+                "{actor:?}: {message}"
+            );
+        }
+    }
+
+    /// A planted control of the order of the orchestrator's select: on an
+    /// honest node other than the crash victim, the engine of the first epoch
+    /// ends once the orchestrator holds the epoch's boundary, so the end and
+    /// the boundary are both ready at its next select. The orchestrator ends,
+    /// and the run fails before the crash.
+    #[test]
+    fn actor_liveness_fails_an_epoch_engine_that_ends_beside_its_boundary() {
+        let _off = super::super::storage_io::seams::force(
+            commonware_consensus_fuzz_core::storage_io::StorageIoPlan::OFF,
+        );
+        let input = input(2, 2, 1, false, vec![9; 16]);
+        let victim = boundary_crash().plan(&input.base.partition).victim;
+        let committee = committee::armed();
+        let node = (committee::byzantine(committee).end..committee.n as usize)
+            .find(|node| *node != victim)
+            .expect("a committee holds two honest nodes");
+        let _planted = plant::end(plant::Ended {
+            node,
+            actor: plant::Actor::EpochAtBoundary,
+            after: Duration::ZERO,
+        });
+        let message = failure(|| {
+            crash::Crashed {
+                inner: input,
+                crash: Some(boundary_crash()),
+            }
+            .run(run_multi_epoch::<Mock>);
+        });
+        assert!(
+            message.starts_with(super::super::runner::ACTOR_LIVENESS),
+            "{message}"
+        );
     }
 
     /// Control of the crash check: a delivered block missing after the restart

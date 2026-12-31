@@ -160,6 +160,7 @@ use commonware_consensus_fuzz_core::{
     run_digest::RecordedRunner as _,
     simplex::Simplex,
     sizes, slow, start_disrupter_with_epoch, state_bounds,
+    storage_io::{controllers, take_stray_panic},
     strategy::StrategyChoice,
     try_journaled_votes, try_journaled_votes_with_digest,
     utils::{BaselineTopology, Partition, SetPartition, apply_partition, set_link},
@@ -188,10 +189,11 @@ use commonware_utils::{
 };
 use rand::RngExt as _;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     num::NonZeroUsize,
     sync::Arc,
+    task::{Context, Waker},
     time::{Duration, SystemTime},
 };
 
@@ -732,6 +734,203 @@ fn host_or<'a>(
     host: Option<&'a VictimHost>,
 ) -> &'a deterministic::Context {
     host.map_or(context, VictimHost::context)
+}
+
+/// The prefix of the failure of an honest node whose task ended while the
+/// harness had not stopped it.
+pub(crate) const ACTOR_LIVENESS: &str = "ACTOR-LIVENESS violated";
+
+/// Fails the run with [`ACTOR_LIVENESS`] when one of `tasks`, the named tasks
+/// of honest node `node`, ended, by a panic or a return. Polls each task once
+/// and never waits.
+pub(super) fn check_live_tasks(node: usize, tasks: &mut [(&'static str, Handle<()>)]) {
+    let mut cx = Context::from_waker(Waker::noop());
+    for (name, handle) in tasks {
+        assert!(
+            handle.poll_sync(&mut cx).is_pending(),
+            "{ACTOR_LIVENESS}: honest node {node} actor {name} exited early"
+        );
+    }
+}
+
+/// The named tasks of one incarnation of an honest node, each of which runs
+/// until the harness stops the node.
+pub(super) struct LiveTasks {
+    /// The tasks that own the node's storage, the Marshal actor first: those a
+    /// storage plan judges on its victim.
+    storage: Vec<(&'static str, Handle<()>)>,
+    /// The node's other tasks.
+    other: Vec<(&'static str, Handle<()>)>,
+}
+
+impl LiveTasks {
+    /// The tasks `storage`, which own the node's storage with the Marshal
+    /// actor first, and `other`.
+    pub(super) fn new(
+        storage: impl IntoIterator<Item = (&'static str, Handle<()>)>,
+        other: impl IntoIterator<Item = (&'static str, Handle<()>)>,
+    ) -> Self {
+        Self {
+            storage: storage.into_iter().collect(),
+            other: other.into_iter().collect(),
+        }
+    }
+
+    /// The storage-owning tasks, for a storage plan to judge; the other tasks
+    /// keep running unwatched.
+    pub(super) fn into_storage(self) -> Tasks {
+        Tasks::new(self.storage.into_iter().map(|(_, handle)| handle))
+    }
+
+    /// Fails the run when one of the tasks of honest node `node` ended.
+    fn check(&mut self, node: usize) {
+        check_live_tasks(node, &mut self.storage);
+        check_live_tasks(node, &mut self.other);
+    }
+}
+
+/// The tasks of every honest node of a run that the harness has not stopped,
+/// crashed or handed to a storage plan.
+#[derive(Default)]
+pub(super) struct HonestTasks(Mutex<BTreeMap<usize, LiveTasks>>);
+
+impl HonestTasks {
+    /// Watches `tasks`, the running incarnation of honest node `node`.
+    pub(super) fn watch(&self, node: usize, tasks: LiveTasks) {
+        self.0.lock().insert(node, tasks);
+    }
+
+    /// Stops watching honest node `node`, which the harness stops next.
+    pub(super) fn forget(&self, node: usize) {
+        self.0.lock().remove(&node);
+    }
+
+    /// Fails the run when a task of a watched node ended. While a storage
+    /// plan's controllers are in force, a panic their hook did not let unwind
+    /// fails the run first, as the stray panic it is.
+    pub(super) fn check(&self) {
+        if !controllers().is_empty()
+            && let Some(stray) = take_stray_panic()
+        {
+            panic!("{}: {stray}", storage_io::STRAY_PANIC);
+        }
+        for (node, tasks) in self.0.lock().iter_mut() {
+            tasks.check(*node);
+        }
+    }
+}
+
+/// Test seams of the liveness check: a task of an honest node ends while its
+/// node runs.
+#[cfg(test)]
+pub(super) mod plant {
+    use commonware_macros::select;
+    use commonware_runtime::{Clock as _, Handle, Spawner as _, Supervisor as _, deterministic};
+    use std::{cell::Cell, time::Duration};
+
+    /// A task of an honest node.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in super::super) enum Actor {
+        /// The buffered broadcast engine of the node's marshal.
+        Broadcast,
+        /// The shard engine of the node, on the single-epoch coding stack.
+        Shards,
+        /// The Simplex engine of the node's first epoch, on a multi-epoch
+        /// stack, which its orchestrator runs.
+        Epoch,
+        /// The same engine, ended once its orchestrator holds the epoch's
+        /// boundary, so that the end and the boundary are both ready when the
+        /// orchestrator next selects ([`at_boundary`]); the delay is unused.
+        EpochAtBoundary,
+    }
+
+    /// Ends `actor` of honest node `node` on this thread: its task is aborted
+    /// `after` it started. The first start of that task spends it, so every
+    /// other start runs whole.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in super::super) struct Ended {
+        pub(in super::super) node: usize,
+        pub(in super::super) actor: Actor,
+        pub(in super::super) after: Duration,
+    }
+
+    thread_local! {
+        static ENDED: Cell<Option<Ended>> = const { Cell::new(None) };
+    }
+
+    /// Plants `ended` on this thread until the returned guard drops, which
+    /// restores what was planted before, also when the test unwinds.
+    pub(in super::super) fn end(ended: Ended) -> Planted {
+        Planted {
+            previous: ENDED.replace(Some(ended)),
+        }
+    }
+
+    /// Guard of [`end`]: restores the previous plant on drop.
+    #[must_use = "the plant is removed when the guard drops"]
+    pub(in super::super) struct Planted {
+        previous: Option<Ended>,
+    }
+
+    impl Drop for Planted {
+        fn drop(&mut self) {
+            ENDED.set(self.previous);
+        }
+    }
+
+    /// Aborts its task when dropped, so a caller that aborts the task it was
+    /// handed also stops the planted task.
+    struct Aborting(Handle<()>);
+
+    impl Drop for Aborting {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    /// `task`, the task of `actor` of honest node `node`, spawned on
+    /// `context`: when the plant is for them, which spends it, the task of a
+    /// watcher on `context` that aborts `task` once the plant's delay passed
+    /// and ends with it; otherwise `task` itself.
+    pub(in super::super) fn task(
+        context: &deterministic::Context,
+        node: usize,
+        actor: Actor,
+        task: Handle<()>,
+    ) -> Handle<()> {
+        let Some(after) = spend(node, actor) else {
+            return task;
+        };
+        context
+            .child("planted_end")
+            .spawn(move |context| async move {
+                let mut task = Aborting(task);
+                select! {
+                    _ = &mut task.0 => {},
+                    _ = context.sleep(after) => {
+                        task.0.abort();
+                        let _ = (&mut task.0).await;
+                    },
+                }
+            })
+    }
+
+    /// The delay of the plant when it is for `actor` of honest node `node`,
+    /// which spends it.
+    fn spend(node: usize, actor: Actor) -> Option<Duration> {
+        let ended = ENDED
+            .get()
+            .filter(|ended| ended.node == node && ended.actor == actor)?;
+        ENDED.set(None);
+        Some(ended.after)
+    }
+
+    /// Whether the orchestrator of honest node `node` ends its first epoch's
+    /// engine once it holds the epoch's boundary ([`Actor::EpochAtBoundary`]),
+    /// which spends the plant.
+    pub(in super::super) fn at_boundary(node: usize) -> bool {
+        spend(node, Actor::EpochAtBoundary).is_some()
+    }
 }
 
 /// The current metrics of the run of `context`: on a run on hosts, those of the
@@ -1742,8 +1941,10 @@ where
         let certification_agreement =
             CertificationAgreementInvariant::new(stack_label.clone(), marshal, term_length);
 
-        // Spawned marshal actors run until the root future completes; their
-        // handles detach on drop (they do not abort), so we don't retain them.
+        // Spawned marshal actors run until the root future completes; a
+        // dropped handle detaches its task (it does not abort it). The run
+        // keeps the tasks of each honest node in `live` or in its storage
+        // faults.
         let mut honest_apps: HonestApps<P> = Vec::new();
         // The victim's buffer handle under `LateEvict`, filled once its validator
         // exists; the byzantine leader reads it when its attack wakes.
@@ -1767,8 +1968,9 @@ where
         // runner's `tap` under a continuation. A restart passes the node's sink as
         // `application` and its `header_mismatch`, so both span its incarnations; a
         // nonzero `ack_delay` makes its application slow to acknowledge.
-        // Returns the sink, and the height the node's marshal dispatches first
-        // with the processed height its actor records.
+        // Returns the sink, the height the node's marshal dispatches first
+        // with the processed height its actor records, its mailbox and its
+        // tasks.
         let finalized = invariants::HonestFinalizations::default();
         let log = FinalizedLog::default();
         let start_honest = async |oracle: &mut commonware_p2p::simulated::Oracle<
@@ -1916,14 +2118,23 @@ where
                 ),
                 resolver,
             );
+            let broadcast = node.broadcast;
+            #[cfg(test)]
+            let broadcast = plant::task(parent, idx, plant::Actor::Broadcast, broadcast);
             (
                 node.application,
                 (node.dispatch_from, node.processed),
                 node.mailbox,
-                Tasks::new([actor, engine]),
+                LiveTasks::new(
+                    [("actor", actor), ("simplex", engine)],
+                    [("broadcast", broadcast)],
+                ),
             )
         };
 
+        // The tasks of every honest node the liveness check watches: neither
+        // a Byzantine slot nor a storage plan's victim.
+        let live = HonestTasks::default();
         // The crashed node, once built: its task, its sink and its header check.
         // On hosts its host starts first, so that it holds every channel the
         // node registers.
@@ -2081,8 +2292,12 @@ where
                         &boot,
                     )
                     .await;
-                    if let Some(faults) = faults.as_ref().filter(|_| start_mode.is_none()) {
-                        faults.started(&context, tasks);
+                    match &faults {
+                        Some(faults) if start_mode.is_none() => {
+                            faults.started(&context, tasks.into_storage());
+                        }
+                        Some(_) => {}
+                        None => live.watch(idx, tasks),
                     }
                     crashed = Some((
                         node,
@@ -2096,7 +2311,7 @@ where
                 _ => {
                     let header_mismatch = header_mismatch();
                     header_mismatches.push(header_mismatch.clone());
-                    let (application, _, mailbox, _) = start_honest(
+                    let (application, _, mailbox, tasks) = start_honest(
                         &mut oracle,
                         &context,
                         idx,
@@ -2109,6 +2324,9 @@ where
                         &Boot::Genesis,
                     )
                     .await;
+                    // Every Byzantine slot started its disrupter above; a gray
+                    // or rollback run has none and starts every node here.
+                    live.watch(idx, tasks);
                     if start_mode.is_some() {
                         peers.push((idx, mailbox));
                     }
@@ -2161,6 +2379,8 @@ where
                 None => (node, application, mailbox, Boot::Genesis, StartAt::Genesis),
                 Some((mode, height)) => {
                     let found = bootstrapped(&context, &peers, height, &stack_label).await;
+                    live.check();
+                    live.forget(idx);
                     drop(peers);
                     // The bootstrap incarnation's counters go with its tasks.
                     check_ingress_of(
@@ -2206,8 +2426,9 @@ where
                         &boot,
                     )
                     .await;
-                    if let Some(faults) = &faults {
-                        faults.started(&context, tasks);
+                    match &faults {
+                        Some(faults) => faults.started(&context, tasks.into_storage()),
+                        None => live.watch(idx, tasks),
                     }
                     if let Some(label) = label {
                         reach::record(label);
@@ -2231,6 +2452,9 @@ where
             // answers no floor and no processed height, and is not judged on
             // them.
             let anchored = start.anchor().is_some() && mailbox.wait_for_floor().await.is_some();
+            // Every honest node runs until the harness drops its handle to the
+            // victim's mailbox.
+            live.check();
             // A mailbox of an aborted actor would keep the requests queued to it, and
             // their callers waiting, alive.
             drop(mailbox);
@@ -2254,6 +2478,9 @@ where
             if let Some(faults) = &faults {
                 faults.before_crash(&context).await;
             }
+            // Every honest node runs up to the planned crash.
+            live.check();
+            live.forget(idx);
             // Every task of the node was aborted at once, so the executor drops them
             // all in one pass. The read waits, a pass at a time, until the voter
             // journal is free; one more pass then frees the rest of the node's storage.
@@ -2384,10 +2611,19 @@ where
             };
             let restarted = match faults.as_ref() {
                 Some(faults) if faults.down() => Restarted::Down,
-                Some(faults) => faults.restart(&context, restart).await,
+                Some(faults) => {
+                    faults
+                        .restart(&context, async |parent| {
+                            let (up, tasks) = restart(parent).await;
+                            (up, tasks.into_storage())
+                        })
+                        .await
+                }
                 None => {
                     let (_node, parent) = node_task(host_or(&context, victim_host.as_ref())).await;
-                    Restarted::Up(restart(&parent).await.0)
+                    let (up, tasks) = restart(&parent).await;
+                    live.watch(idx, tasks);
+                    Restarted::Up(up)
                 }
             };
             if let Restarted::Up((_, mailbox)) = restarted {
@@ -2487,6 +2723,8 @@ where
                 faults.end().await;
                 faults.check();
             }
+            // Every honest node runs up to the end of the run.
+            live.check();
             let state = context.auditor().state();
             let up: HonestApps<P> = honest_apps
                 .iter()
@@ -4061,6 +4299,8 @@ where
                     node.mailbox.clone(),
                 );
                 let [actor, shard_engine] = node.tasks;
+                #[cfg(test)]
+                let shard_engine = plant::task(parent, idx, plant::Actor::Shards, shard_engine);
 
                 let config = settings.node(idx, input.term_length, base);
                 #[cfg(test)]
@@ -4132,10 +4372,20 @@ where
                     built.1,
                     built.2,
                     built.3,
-                    Tasks::new([actor, shard_engine, engine]),
+                    LiveTasks::new(
+                        [
+                            ("actor", actor),
+                            ("shards", shard_engine),
+                            ("simplex", engine),
+                        ],
+                        [],
+                    ),
                 )
             };
 
+        // The tasks of every honest node the liveness check watches: neither
+        // a Byzantine slot nor a storage plan's victim.
+        let live = HonestTasks::default();
         // The crashed node, once built: its task, its sink and its header check.
         // On hosts its host starts first, so that it holds every channel the
         // node registers.
@@ -4285,8 +4535,12 @@ where
                             &boot,
                         )
                         .await;
-                        if let Some(faults) = faults.as_ref().filter(|_| start_mode.is_none()) {
-                            faults.started(&context, tasks);
+                        match &faults {
+                            Some(faults) if start_mode.is_none() => {
+                                faults.started(&context, tasks.into_storage());
+                            }
+                            Some(_) => {}
+                            None => live.watch(idx, tasks),
                         }
                         crashed = Some((
                             node,
@@ -4300,7 +4554,7 @@ where
                     _ => {
                         let header_mismatch = header_mismatch();
                         header_mismatches.push(header_mismatch.clone());
-                        let (application, shards, _, mailbox, _) = start_honest(
+                        let (application, shards, _, mailbox, tasks) = start_honest(
                             &mut oracle,
                             &context,
                             idx,
@@ -4313,6 +4567,9 @@ where
                             &Boot::Genesis,
                         )
                         .await;
+                        // Every Byzantine slot started its disrupter above; a gray
+                        // or rollback run has none and starts every node here.
+                        live.watch(idx, tasks);
                         if start_mode.is_some() {
                             peers.push((idx, mailbox));
                         }
@@ -4377,6 +4634,8 @@ where
                 None => (node, application, mailbox, Boot::Genesis, StartAt::Genesis),
                 Some((mode, height)) => {
                     let found = bootstrapped(&context, &peers, height, &stack_label).await;
+                    live.check();
+                    live.forget(idx);
                     drop(peers);
                     let frozen = held.lock().freeze(idx);
                     let log = leader_log.lock().clone();
@@ -4426,8 +4685,9 @@ where
                         &boot,
                     )
                     .await;
-                    if let Some(faults) = &faults {
-                        faults.started(&context, tasks);
+                    match &faults {
+                        Some(faults) => faults.started(&context, tasks.into_storage()),
+                        None => live.watch(idx, tasks),
                     }
                     let first_vote = leader_log.lock().finalized.len();
                     held.lock().install(idx, shards, first_vote);
@@ -4453,6 +4713,9 @@ where
             // answers no floor and no processed height, and is not judged on
             // them.
             let anchored = start.anchor().is_some() && mailbox.wait_for_floor().await.is_some();
+            // Every honest node runs until the harness drops its handle to the
+            // victim's mailbox.
+            live.check();
             // A mailbox of an aborted actor would keep the requests queued to it, and
             // their callers waiting, alive.
             drop(mailbox);
@@ -4479,6 +4742,9 @@ where
             if let Some(faults) = &faults {
                 faults.before_crash(&context).await;
             }
+            // Every honest node runs up to the planned crash.
+            live.check();
+            live.forget(idx);
             // Every task of the node was aborted at once, so the executor drops them
             // all in one pass. The wait goes a pass at a time until the voter
             // journal is free; one more pass then frees the rest of the node's storage.
@@ -4596,10 +4862,19 @@ where
             };
             let restarted = match faults.as_ref() {
                 Some(faults) if faults.down() => Restarted::Down,
-                Some(faults) => faults.restart(&context, restart).await,
+                Some(faults) => {
+                    faults
+                        .restart(&context, async |parent| {
+                            let (up, tasks) = restart(parent).await;
+                            (up, tasks.into_storage())
+                        })
+                        .await
+                }
                 None => {
                     let (_node, parent) = node_task(host_or(&context, victim_host.as_ref())).await;
-                    Restarted::Up(restart(&parent).await.0)
+                    let (up, tasks) = restart(&parent).await;
+                    live.watch(idx, tasks);
+                    Restarted::Up(up)
                 }
             };
             if let Restarted::Up((shards, _, mailbox)) = restarted {
@@ -4727,6 +5002,8 @@ where
                 faults.end().await;
                 faults.check();
             }
+            // Every honest node runs up to the end of the run.
+            live.check();
 
             CodingRun {
                 state,
@@ -4805,7 +5082,7 @@ mod tests {
     use block_disrupter::MarshalBroadcastFault;
     use commonware_consensus::simplex::ForwardPolicy;
     use commonware_consensus_fuzz_core::{
-        SimplexBls12381ThresholdVrf, SimplexCertificateMock,
+        N4F0C4, SimplexBls12381ThresholdVrf, SimplexCertificateMock,
         hetero::{HeteroMode, HeteroPlan, Pattern, TIMERS},
         run_digest,
         simplex::SimplexEd25519,
@@ -5867,6 +6144,184 @@ mod tests {
             .cloned()
             .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
             .unwrap_or_default()
+    }
+
+    /// The liveness check passes a task that still runs and fails the run on
+    /// one that ended, naming its node and the task.
+    #[test]
+    fn actor_liveness_passes_a_running_task_and_fails_an_ended_one() {
+        deterministic::Runner::default().start(|context| async move {
+            let running = context
+                .child("running")
+                .spawn(|_| std::future::pending::<()>());
+            let ended = context.child("ended").spawn(|_| async {});
+            context.sleep(Duration::from_millis(1)).await;
+            let mut tasks = [("running", running), ("ended", ended)];
+            check_live_tasks(1, &mut tasks[..1]);
+            let message = failure(std::panic::AssertUnwindSafe(|| {
+                check_live_tasks(2, &mut tasks);
+            }));
+            assert_eq!(
+                message,
+                format!("{ACTOR_LIVENESS}: honest node 2 actor ended exited early")
+            );
+        });
+    }
+
+    /// The registry checks the nodes it watches and no other. While a storage
+    /// plan's controllers are in force, a panic their hook recorded as stray
+    /// fails the check first with its own prefix, even beside a watched task
+    /// that ended; without them the check fails with [`ACTOR_LIVENESS`].
+    #[test]
+    fn actor_liveness_reports_a_stray_storage_panic_first() {
+        deterministic::Runner::default().start(|context| async move {
+            let ended = |name| context.child(name).spawn(|_| async {});
+            let live = HonestTasks::default();
+            live.watch(
+                1,
+                LiveTasks::new(
+                    [(
+                        "actor",
+                        context
+                            .child("running")
+                            .spawn(|_| std::future::pending::<()>()),
+                    )],
+                    [],
+                ),
+            );
+            live.watch(2, LiveTasks::new([], [("broadcast", ended("ended"))]));
+            context.sleep(Duration::from_millis(1)).await;
+            live.forget(2);
+            live.check();
+            live.watch(2, LiveTasks::new([], [("broadcast", ended("again"))]));
+            context.sleep(Duration::from_millis(1)).await;
+            let controller = Arc::new(
+                commonware_consensus_fuzz_core::storage_io::StorageFaultController::new(
+                    "victim-0".to_string(),
+                    &[],
+                ),
+            );
+            let scope = commonware_consensus_fuzz_core::storage_io::scope(controller);
+            let planted = std::panic::catch_unwind(|| panic!("a planted panic outside the victim"));
+            assert!(planted.is_err());
+            let message = failure(std::panic::AssertUnwindSafe(|| live.check()));
+            assert!(message.starts_with(storage_io::STRAY_PANIC), "{message}");
+            drop(scope);
+            let message = failure(std::panic::AssertUnwindSafe(|| live.check()));
+            assert!(message.starts_with(ACTOR_LIVENESS), "{message}");
+        });
+    }
+
+    /// A planted control of the liveness check on the coding runner: the shard
+    /// engine of an honest node other than the crash victim ends 500 ms after
+    /// it started, so the check before the crash fails the run. The same run
+    /// passes unplanted ([`coding_crash_restarts_and_catches_up`]).
+    #[test]
+    fn actor_liveness_fails_an_ended_shard_engine_before_a_coding_crash() {
+        let crash = coding_crash();
+        let node = bystander(&smoke_input(vec![0], 3), crash);
+        let _planted = plant::end(plant::Ended {
+            node,
+            actor: plant::Actor::Shards,
+            after: Duration::from_millis(500),
+        });
+        let message = failure(|| {
+            coding_crash_run(smoke_input(vec![0], 3), crash);
+        });
+        assert!(message.starts_with(ACTOR_LIVENESS), "{message}");
+    }
+
+    /// The honest node other than the victim of `crash` on `input` with the
+    /// lowest index.
+    fn bystander(input: &MarshalDisrupterInput, crash: Crash) -> usize {
+        let victim = crash.plan(&input.partition).victim;
+        (committee::byzantine(committee::armed()).end..committee::armed().n as usize)
+            .find(|node| *node != victim)
+            .expect("a committee holds two honest nodes")
+    }
+
+    /// A planted control of the liveness check on the standard runner: the
+    /// broadcast engine of an honest node other than the crash victim ends
+    /// 500 ms after it started, so the check before the crash fails the run.
+    /// In a run without a crash on `N4F0C4`, whose other three nodes still
+    /// make a quorum and so let the run reach its end, the check at the end of
+    /// the run fails it. The same runs pass unplanted
+    /// ([`crashed_node_restarts_and_catches_up`] and
+    /// [`actor_liveness_checked_runs_replay_exactly`]).
+    #[test]
+    fn actor_liveness_fails_an_ended_broadcast_engine_before_a_crash_and_at_the_end() {
+        let _off = super::storage_io::seams::force(StorageIoPlan::OFF);
+        let crash = crash(
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        );
+        let node = bystander(&smoke_input(vec![0], 3), crash);
+        let planted = || {
+            plant::end(plant::Ended {
+                node,
+                actor: plant::Actor::Broadcast,
+                after: Duration::from_millis(500),
+            })
+        };
+        let before_crash = {
+            let _planted = planted();
+            failure(|| {
+                crash_run(false, smoke_input(vec![0], 3), crash);
+            })
+        };
+        assert!(before_crash.starts_with(ACTOR_LIVENESS), "{before_crash}");
+        let at_end = {
+            let _committee = committee::arm_configuration(N4F0C4);
+            let _planted = planted();
+            failure(|| {
+                run_standard_disrupter::<SimplexCertificateMock>(
+                    smoke_input(vec![0], 3),
+                    None,
+                    None,
+                    None,
+                );
+            })
+        };
+        assert!(at_end.starts_with(ACTOR_LIVENESS), "{at_end}");
+    }
+
+    /// A run without a crash and a crash run, whose liveness checks poll
+    /// every honest task, each replay exactly.
+    #[test]
+    fn actor_liveness_checked_runs_replay_exactly() {
+        let _off = super::storage_io::seams::force(StorageIoPlan::OFF);
+        let plain = || {
+            run_standard_disrupter::<SimplexCertificateMock>(
+                smoke_input(vec![0], 3),
+                None,
+                None,
+                None,
+            )
+            .0
+        };
+        assert_eq!(plain(), plain());
+        {
+            let _committee = committee::arm_configuration(N4F0C4);
+            assert_eq!(plain(), plain());
+        }
+        let crashed = || {
+            let _genesis = crash::seams::genesis_unless_planted();
+            seams::reset();
+            Crashed {
+                inner: smoke_input(vec![0], 3),
+                crash: Some(crash(
+                    Duration::from_secs(2),
+                    Duration::from_secs(1),
+                    Duration::from_secs(2),
+                )),
+            }
+            .run_with_starts(|input| {
+                run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None)
+            })
+            .0
+        };
+        assert_eq!(crashed(), crashed());
     }
 
     /// [`crash_run`] over the deferred wrapper with the victim on a host of its
