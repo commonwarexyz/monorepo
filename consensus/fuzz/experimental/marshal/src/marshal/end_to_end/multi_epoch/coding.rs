@@ -1364,7 +1364,7 @@ mod tests {
         *,
     };
     use commonware_consensus::simplex::marshal::mocks::harness::NUM_VALIDATORS;
-    use commonware_consensus_fuzz_core::{BYZANTINE_IDX, N4F0C4, reach::labels::oracle};
+    use commonware_consensus_fuzz_core::{BYZANTINE_IDX, N4F0C4, N4F1C3, reach::labels::oracle};
 
     type Mock = SimplexCertificateMock;
 
@@ -1461,6 +1461,7 @@ mod tests {
     /// panic.
     #[test]
     fn small_coding_inputs_run() {
+        let _committee = committee::force(N4F1C3);
         fuzz_marshal_coding_multi_epoch::<Mock>(decode(&[]));
         fuzz_marshal_coding_multi_epoch::<Mock>(decode(&[3, 2, 1, 1]));
         fuzz_marshal_coding_multi_epoch::<Mock>(envelope(input(2, 3, 2, true, vec![7; 16]), &[]));

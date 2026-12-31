@@ -12,6 +12,11 @@
 //! scheme, whose cost grows with the committee, and every other entry run
 //! `N4F1C3`, the committee `armed` gives when nothing is armed.
 //!
+//! Nothing is forced by default, in this crate's own tests too: a unit test
+//! that replays a fuzz input through an entry draws the committee the fuzz
+//! program draws on the same bytes. A test written for one committee forces
+//! it.
+//!
 //! The validators `0..faults` are Byzantine (`byzantine`) and `faults..n`
 //! honest (`honest`). On a committee of more than four validators the stream
 //! also draws the static partition of a statically cut run and the degraded
@@ -205,10 +210,8 @@ thread_local! {
     // runs every task of a run on the thread that started it.
     static ARMED: Cell<Option<Configuration>> = const { Cell::new(None) };
     /// The committee the drawing entries arm instead of their draw, if any:
-    /// none in a fuzz run, `N4F1C3` in this crate's own tests ([`seams`]).
-    static FORCED: Cell<Option<Configuration>> = const {
-        Cell::new(if cfg!(test) { Some(N4F1C3) } else { None })
-    };
+    /// none until a [`force`], in every build.
+    static FORCED: Cell<Option<Configuration>> = const { Cell::new(None) };
 }
 
 /// Restores the committee forced before its [`force`] when dropped.
@@ -283,17 +286,10 @@ pub(crate) fn armed() -> Configuration {
     ARMED.get().unwrap_or(N4F1C3)
 }
 
-/// Test seams: the committee the entries arm in the crate's own tests and
-/// the validators a standard run starts.
-///
-/// A test of this crate runs `N4F1C3` at every entry, as if it had forced it
-/// ([`super::force`]), so each test whose input has a runtime tape keeps the
-/// committee it was written for, unless it lets the entries draw from the
-/// tape ([`draw`]); a test of a runner arms its committee itself
-/// ([`super::arm_configuration`]).
+/// Test seams: the validators a standard run starts.
 #[cfg(test)]
 pub(crate) mod seams {
-    use super::{Cell, FORCED, Forced};
+    use super::Cell;
 
     thread_local! {
         /// The validators below this index start nothing.
@@ -322,13 +318,6 @@ pub(crate) mod seams {
             STOPPED.set(self.0);
         }
     }
-
-    /// Makes the entries on this thread arm the committee their runtime tape
-    /// draws ([`super::Draw::of`]) until the returned guard drops, also on
-    /// unwind.
-    pub(crate) fn draw() -> Forced {
-        Forced(FORCED.replace(None))
-    }
 }
 
 #[cfg(test)]
@@ -341,6 +330,7 @@ mod tests {
         invariants, runner,
         twins::stack::{InlineMarshal, MarshalChoice},
     };
+    use arbitrary::{Arbitrary as _, Unstructured};
     use commonware_consensus::{Handoff, simplex::ForwardPolicy, types::ViewDelta};
     use commonware_consensus_fuzz_core::{
         SimplexBls12381ThresholdVrf, simplex::SimplexEd25519, strategy::StrategyChoice,
@@ -670,7 +660,6 @@ mod tests {
 
     #[test]
     fn only_the_certificate_mock_draws_a_committee() {
-        let _draw = seams::draw();
         for committee in COMMITTEES {
             let tape = tape_of(committee);
             let mut mock = input(tape.clone(), Partition::Connected);
@@ -700,5 +689,57 @@ mod tests {
             assert_eq!(armed(), N5F1C4);
         }
         assert_eq!(armed(), N7F2C5);
+    }
+
+    /// A test that decodes fuzz bytes as the target does and runs the arm
+    /// step of the entry arms the committee the tape draws and gives the
+    /// input that committee's validators, as a fuzz run does; a forced
+    /// committee replaces the draw until its guard drops.
+    #[test]
+    fn a_replayed_input_arms_the_committee_its_tape_draws_unless_forced() {
+        let decode = |bytes: &[u8]| {
+            MarshalDisrupterInput::arbitrary_take_rest(Unstructured::new(bytes)).unwrap()
+        };
+        // The armed committee and the validators the arm step gives the input.
+        let replay = |bytes: &[u8]| {
+            let mut input = decode(bytes);
+            let _armed = arm::<SimplexCertificateMock>(&mut input);
+            (armed(), input.partition, input.degraded_victim)
+        };
+        // The same for `draw` applied by hand to the decoded input.
+        let widened = |bytes: &[u8], draw: Draw| {
+            let mut input = decode(bytes);
+            draw.widen(&mut input);
+            (draw.configuration, input.partition, input.degraded_victim)
+        };
+        // A connected and a statically cut disrupter prefix.
+        for prefix in [[0u8; 6], [4, 0, 0, 0, 0, 0]] {
+            for committee in COMMITTEES {
+                let tape = tape_of(committee);
+                let bytes: Vec<u8> = prefix.into_iter().chain(tape.iter().copied()).collect();
+                let decoded = decode(&bytes);
+                assert_eq!(decoded.raw_bytes, tape);
+                assert_eq!(
+                    matches!(decoded.partition, Partition::Static(_)),
+                    prefix[0] == 4
+                );
+                let drawn = Draw::of(&tape);
+                assert_eq!(drawn.configuration, committee);
+                assert_eq!(replay(&bytes), widened(&bytes, drawn), "{committee:?}");
+                for forced in COMMITTEES {
+                    let _forced = force(forced);
+                    let draw = Draw {
+                        configuration: forced,
+                        ..drawn
+                    };
+                    assert_eq!(
+                        replay(&bytes),
+                        widened(&bytes, draw),
+                        "{committee:?} {forced:?}"
+                    );
+                }
+                assert_eq!(replay(&bytes), widened(&bytes, drawn), "{committee:?}");
+            }
+        }
     }
 }
