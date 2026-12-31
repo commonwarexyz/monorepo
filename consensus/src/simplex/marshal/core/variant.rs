@@ -12,6 +12,7 @@
 //! mechanisms, though it is required that the digest can be extracted from the commitment
 //! for lookup purposes.
 
+use super::counted::Message;
 use crate::{
     Block,
     types::{Epoch, Round},
@@ -19,12 +20,12 @@ use crate::{
 use commonware_codec::{Codec, Error as CodecError, Input, Read};
 use commonware_cryptography::{
     Digest, Digested, Digestible,
-    certificate::{Provider, Scoped, Verifier},
+    certificate::{Membership, Provider, Scoped, Verifier},
 };
 use commonware_p2p::Recipients;
 use commonware_parallel::Strategy;
-use commonware_utils::{Array, channel::oneshot};
-use std::{future::Future, marker::PhantomData};
+use commonware_utils::{Array, channel::oneshot, ordered::Set};
+use std::{future::Future, marker::PhantomData, time::Duration};
 
 /// A block commitment and the evidence available when decoding it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -334,4 +335,46 @@ where
     }
 
     fn send(&self, _: Round, _: V::Block, _: Recipients<Self::Name>) {}
+}
+
+/// The counted channel as the actor uses it.
+pub(crate) trait Carrier<S, P: Array, C: Digest>: Send + 'static {
+    /// Returns the interval after which an open counted read asks again, or `None` if there is
+    /// no counted channel.
+    fn retry(&self) -> Option<Duration>;
+
+    /// Returns the participants of `verifier` and this node's membership among them, or `None`
+    /// if there is no counted channel.
+    fn roster<'a>(&self, verifier: &'a S) -> Option<(&'a Set<P>, Option<Membership>)>;
+
+    /// Returns the next message and its sender, or `None` once the channel is closed. A
+    /// message that does not decode is an error.
+    fn recv(&mut self) -> impl Future<Output = Option<(P, Result<Message<C>, CodecError>)>> + Send;
+
+    /// Sends `message` to `recipients`.
+    fn send(&mut self, recipients: Vec<P>, message: &Message<C>);
+
+    /// Blocks `peer` for `reason`.
+    fn block(&mut self, peer: P, reason: &'static str);
+}
+
+/// A carrier without a counted channel receives nothing and arms no retry.
+pub(super) struct NoCarrier;
+
+impl<S, P: Array, C: Digest> Carrier<S, P, C> for NoCarrier {
+    fn retry(&self) -> Option<Duration> {
+        None
+    }
+
+    fn roster<'a>(&self, _: &'a S) -> Option<(&'a Set<P>, Option<Membership>)> {
+        None
+    }
+
+    async fn recv(&mut self) -> Option<(P, Result<Message<C>, CodecError>)> {
+        std::future::pending().await
+    }
+
+    fn send(&mut self, _: Vec<P>, _: &Message<C>) {}
+
+    fn block(&mut self, _: P, _: &'static str) {}
 }

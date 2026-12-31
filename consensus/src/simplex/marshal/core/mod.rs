@@ -48,6 +48,7 @@ pub use actor::Actor;
 mod acks;
 pub(crate) mod cache;
 mod certified;
+pub(crate) mod counted;
 mod delivery;
 pub(crate) mod durability;
 mod floor;
@@ -63,4 +64,5 @@ mod reader;
 
 mod subscriptions;
 mod variant;
+pub(crate) use variant::Carrier;
 pub use variant::{Buffer, CheckPayload, ExpectedCommitment, Variant};

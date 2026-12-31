@@ -386,6 +386,10 @@ hash = "b6fb315bdc400d4ccf1f352eb30e99b8c65521399a9ea493fc82c6072f08ee22"
 n_cases = 32
 hash = "e22663c99ffd7db517162daad5c492d1bde360003a79f351f5fa0f7e3c1e886b"
 
+["commonware_consensus::simplex::marshal::core::counted::wire::tests::conformance::CodecConformance<Message<D>>"]
+n_cases = 65536
+hash = "93d690bb59fb32c2f4aaa349f7c58abbf39bc088d9bbccdfce3bbae3eb8e0ba6"
+
 ["commonware_consensus::simplex::marshal::resolver::handler::tests::conformance::CodecConformance<Key<D>>"]
 n_cases = 65536
 hash = "481cd68f2e6452c0dda512c75d74ddd2e19ac6c9fb19c642c1a152a0d830c1b2"
