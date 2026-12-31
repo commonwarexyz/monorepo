@@ -1,7 +1,7 @@
 use clap::{Arg, Command, value_parser};
 use commonware_bridge::{
     APPLICATION_NAMESPACE, CONSENSUS_SUFFIX, CertificateVerifier, INDEXER_NAMESPACE, MAILBOX_SIZE,
-    MAX_MESSAGE_SIZE, P2P_SUFFIX, application,
+    MAX_MESSAGE_SIZE, P2P_SUFFIX, application, share,
 };
 use commonware_codec::{Decode, DecodeExt, FixedSize as _};
 use commonware_consensus::{
@@ -14,7 +14,6 @@ use commonware_consensus::{
 use commonware_cryptography::{
     Blake3, ChaCha20Poly1305, Sha256, Signer as _,
     bls12381::primitives::{
-        group,
         sharing::{ModeVersion, Sharing},
         variant::{MinSig, Variant},
     },
@@ -152,8 +151,7 @@ fn main() {
     let share = matches
         .get_one::<String>("share")
         .expect("Please provide share");
-    let share = from_hex(share).expect("Share not well-formed");
-    let share = group::Share::decode(share).expect("Share not well-formed");
+    let share = share::import(share, &mut [0; _]).expect("Share not well-formed");
 
     // Configure indexer
     let indexer = matches

@@ -40,6 +40,9 @@ pub trait Keys: Send + Sync + 'static {
     /// Canonical encoding of the parameters both peers must agree on.
     const PARAMETERS: &'static [u8];
     /// Private state for signing successive messages.
+    ///
+    /// It must keep its secrets in heap blocks that it wipes on drop, such as a
+    /// [Secret](crate::Secret), so that a move copies none of them.
     type Signer: Send + 'static;
     /// State for verifying successive messages from the peer.
     type Verifier: Send + 'static;

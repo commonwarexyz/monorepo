@@ -62,6 +62,7 @@
 mod bls;
 mod classical;
 mod evrf;
+mod handshake;
 mod hashers;
 mod ml;
 mod owners;

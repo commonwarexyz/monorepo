@@ -163,6 +163,8 @@ pub type CertificateVerifier = bls12381_threshold::CertificateVerifier<MinSig>;
 #[doc(hidden)]
 pub mod application;
 #[doc(hidden)]
+pub mod share;
+#[doc(hidden)]
 pub mod types;
 #[doc(hidden)]
 pub const APPLICATION_NAMESPACE: &[u8] = b"_COMMONWARE_EXAMPLES_BRIDGE";

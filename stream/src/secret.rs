@@ -5,6 +5,8 @@ use rand_core::CryptoRng;
 ///
 /// A [handshake](crate::Handshake) converts its [Transcript] into a [Secret] after verifying
 /// the peer's confirmation. The summary and any derived randomness must stay secret.
+///
+/// A move copies a pointer. Dropping a [Secret] or a stream from [Self::noise] wipes its state.
 pub struct Secret(Box<dyn State>);
 
 impl<H: Hasher> From<Transcript<H>> for Secret {
@@ -15,6 +17,9 @@ impl<H: Hasher> From<Transcript<H>> for Secret {
 
 impl Secret {
     /// Returns the commitment to the shared transcript.
+    ///
+    /// The caller owns the copy and must wipe it, for example with
+    /// [WipeOnDrop](commonware_cryptography::secret::WipeOnDrop).
     pub fn summarize(&self) -> Summary {
         self.0.summarize()
     }

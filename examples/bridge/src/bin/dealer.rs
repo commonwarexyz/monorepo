@@ -1,4 +1,5 @@
 use clap::{Arg, Command, value_parser};
+use commonware_bridge::share;
 use commonware_codec::Encode;
 use commonware_cryptography::{
     Signer as _,
@@ -11,6 +12,7 @@ use commonware_cryptography::{
 use commonware_formatting::hex;
 use commonware_utils::{N3f1, NZU32};
 use rand::{SeedableRng, rngs::StdRng};
+use std::io::{self, Write as _};
 
 fn main() {
     // Setup parsing
@@ -54,16 +56,19 @@ fn main() {
     let (public, shares) =
         deal_anonymous::<MinSig, N3f1>(&mut rng, Mode::NonZeroCounter, NZU32!(n));
 
-    // Log secret
+    // Print the public values, and the shares for the validators
     println!("polynomial: {}", hex(&public.encode()));
     println!("public: {}", public.public());
+    let mut out = io::stdout().lock();
     for share in shares {
         let validator = validators[usize::from(share.index)].0;
-        println!(
-            "share (index={} validator={}): {}",
-            share.index,
-            validator,
-            hex(&share.encode())
-        );
+        write!(
+            out,
+            "share (index={} validator={}): ",
+            share.index, validator
+        )
+        .and_then(|()| share::export(&share, &mut [0; _], &mut out))
+        .and_then(|()| writeln!(out))
+        .expect("Could not print share");
     }
 }
