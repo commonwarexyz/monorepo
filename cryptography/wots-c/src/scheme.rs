@@ -1767,6 +1767,7 @@ impl<V: Variant> ChainSigner<V> {
     /// Signs a record digest with the last prepared key and derives the next ones.
     fn sign_and_prepare_in(&mut self, scrub: Scrub<'_>, digest: &V::Digest) -> ChainedSignature<V> {
         let sig = self.sign_deferred_in(scrub, digest);
+        debug_assert!(self.next.is_none(), "a prepared key must not be replaced");
         self.prepare_next_in(scrub);
         sig
     }

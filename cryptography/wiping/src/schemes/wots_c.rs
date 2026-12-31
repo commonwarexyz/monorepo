@@ -47,9 +47,11 @@ fn signature<V: wots_c::Variant>(secret: &Secret) -> Vec<Vec<u8>> {
     public
 }
 
-/// Returns the first four public keys, the first chained signature and the digest that it covers.
-fn chained_signature<V: wots_c::Variant>(secret: &Secret) -> Vec<Vec<u8>> {
-    let mut public = public_keys::<V, 4>(secret);
+/// Returns the first `N` public keys, the first chained signature and the digest that it covers.
+///
+/// The signature names the second key. A call that also derives the next keys holds up to four.
+fn chained_signature<V: wots_c::Variant, const N: u64>(secret: &Secret) -> Vec<Vec<u8>> {
+    let mut public = public_keys::<V, N>(secret);
     let next = prepared_after_first::<V>(secret).public_key();
     public.push(wots_c::fuzz::bare::chained_digest(&next, NAMESPACE, MESSAGE).to_vec());
     let chained = chain::<V>(secret).sign(NAMESPACE, MESSAGE).unwrap();
@@ -171,7 +173,6 @@ fn signing<V: wots_c::Variant>(subject: &'static str) -> Vec<Case> {
 
     let [derive, sign] = bare::stacks::<V>();
     let signature = Public::new(signature::<V>);
-    let chained = Public::new(chained_signature::<V>);
     let mut cases = vec![
         Operation {
             call: "sign",
@@ -210,7 +211,7 @@ fn signing<V: wots_c::Variant>(subject: &'static str) -> Vec<Case> {
             setup: chain::<V>,
             scrubbed: |signer| signer.sign_deferred(NAMESPACE, MESSAGE),
             bare: |signer| Ok(bare::sign_deferred(signer, NAMESPACE, MESSAGE)),
-            public: chained.clone(),
+            public: Public::new(chained_signature::<V, 2>),
         }
         .case(subject),
         // The signer has one more key, so this also derives the next ones.
@@ -220,7 +221,7 @@ fn signing<V: wots_c::Variant>(subject: &'static str) -> Vec<Case> {
             setup: chain::<V>,
             scrubbed: |signer| signer.sign(NAMESPACE, MESSAGE),
             bare: |signer| Ok(bare::sign_record(signer, NAMESPACE, MESSAGE)),
-            public: chained,
+            public: Public::new(chained_signature::<V, 4>),
         }
         .case(subject),
         // The last slot belongs to the subtree that the signer has not built yet.
@@ -356,7 +357,7 @@ fn owner<V: wots_c::Variant>(cases: &mut Cases, subject: &'static str) {
         cases,
         format!("{subject} ChainSigner"),
         signed_once::<V>,
-        Public::new(chained_signature::<V>),
+        Public::new(chained_signature::<V, 4>),
     );
     add(
         cases,

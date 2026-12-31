@@ -15,7 +15,7 @@
 
 use crate::scan::{PASSES, Public, Secret, Setup, Stack, WINDOW, below, stack};
 use bytes::{Buf, BufMut, buf::UninitSlice};
-use commonware_cryptography::secret::GENERATOR_STACK;
+use commonware_cryptography::secret::{BUFFER_STACK, GENERATOR_STACK};
 use rand_core::{Infallible, TryCryptoRng, TryRng};
 use std::{
     hint::black_box,
@@ -267,12 +267,27 @@ impl commonware_codec::Buf for Source<'_> {}
 /// Prepares a call for a secret and a [State] that its callbacks use.
 type Prepare = Arc<dyn Fn(&Secret, State) -> Box<dyn FnMut()> + Send + Sync>;
 
+/// What a call borrows from its caller.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Callback {
+    Generator,
+    Buffer,
+}
+
+impl Callback {
+    /// Returns the stack that a call promises to the callback.
+    const fn allowance(self) -> usize {
+        match self {
+            Self::Generator => GENERATOR_STACK,
+            Self::Buffer => BUFFER_STACK,
+        }
+    }
+}
+
 /// A call that uses a callback.
 pub struct Site {
-    subject: &'static str,
-    call: &'static str,
-    /// Stack that the call promises to its callback.
-    allowance: usize,
+    name: String,
+    callback: Callback,
     prepare: Prepare,
     public: Arc<Public>,
 }
@@ -282,16 +297,15 @@ impl Site {
     pub fn new<T: 'static, O: 'static>(
         subject: &'static str,
         call: &'static str,
-        allowance: usize,
+        callback: Callback,
         setup: fn(&Secret) -> T,
         operation: fn(&mut T, &State) -> O,
         public: Arc<Public>,
     ) -> Self {
-        let generates = allowance == GENERATOR_STACK;
         let prepare: Prepare = Arc::new(move |secret, state| {
             let mut on = Box::new(setup(secret));
             let state = Box::new(state);
-            let unwinds = generates && state.action == Action::Method;
+            let unwinds = callback == Callback::Generator && state.action == Action::Method;
             Box::new(move || {
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     // The frames that run after an unwind reuse this room first.
@@ -304,9 +318,8 @@ impl Site {
             })
         });
         Self {
-            subject,
-            call,
-            allowance,
+            name: format!("{subject} {call}"),
+            callback,
             prepare,
             public,
         }
@@ -329,44 +342,58 @@ impl Site {
     /// Checks that a callback has its allowance, that nothing it leaves above the end of the scrub
     /// remains, and that the end is where this measured it. Returns what is wrong.
     pub fn check(&self) -> Vec<String> {
-        let name = format!("{} {}", self.subject, self.call);
+        let name = &self.name;
         let probe = Arc::new(Probe::default());
 
         // The scrub reaches further down than anything else in a call that succeeds.
         let found = self.run(1, Action::Nothing, &probe);
         let end = found.least - (found.top - probe.base.load(Relaxed));
-        let start = probe.start.load(Relaxed);
-        println!(
-            "{name}: the scrub clears {} bytes below a callback, which may use {}",
-            end - start,
-            self.allowance
-        );
         let mut failures = Vec::new();
-        if start + self.allowance > end {
-            failures.push(format!(
-                "{name}: the scrub ends {} bytes above the allowance",
-                start + self.allowance - end
-            ));
-        }
 
+        probe.end.store(end, Relaxed);
         for action in [Action::Nothing, Action::Method] {
-            probe.end.store(end, Relaxed);
             let bytes = self.run(PASSES, action, &probe).residue.len();
             if bytes > 0 {
                 failures.push(format!("{name}: {action:?} leaves {bytes} secret bytes"));
             }
+        }
 
-            // Without this, a wrong measurement could make the check above pass.
-            probe.end.store(end + BEYOND, Relaxed);
-            if action != Action::Nothing
-                && self.run(PASSES, action, &probe).residue.len() < BEYOND / 2
-            {
-                failures.push(format!("{name}: {action:?} leaves nothing below the scrub"));
-            }
+        // Without this, a wrong measurement could make the check above pass. The copies that go
+        // further than the scrub must remain, and nothing else.
+        probe.end.store(end + BEYOND, Relaxed);
+        let found = self.run(PASSES, Action::Method, &probe);
+        let above = found.top - probe.base.load(Relaxed);
+        let beyond = above + end + 1..=above + end + BEYOND;
+        let (left, stray): (Vec<usize>, Vec<usize>) = found
+            .residue
+            .into_iter()
+            .partition(|at| beyond.contains(at));
+        if left.len() < size_of::<Secret>() || !stray.is_empty() {
+            failures.push(format!(
+                "{name}: beyond the scrub, {} secret bytes remain, and {} elsewhere",
+                left.len(),
+                stray.len()
+            ));
+        }
+
+        // Every run above moved the start to the lowest callback so far.
+        let start = probe.start.load(Relaxed);
+        let allowance = self.callback.allowance();
+        println!(
+            "{name}: the scrub clears {} bytes below a callback, which may use {allowance}",
+            end - start
+        );
+        if start + allowance > end {
+            failures.push(format!(
+                "{name}: the scrub ends {} bytes above the allowance",
+                start + allowance - end
+            ));
         }
         failures
     }
 }
 
 /// How far below the scrub a callback leaves secrets to show where the scrub ends.
-const BEYOND: usize = size_of::<Secret>();
+///
+/// A scrub that runs while the call unwinds can start a frame lower and clear a few words more.
+const BEYOND: usize = 4 * size_of::<Secret>();

@@ -1,7 +1,7 @@
 //! Cases for ML-DSA.
 
 use super::{
-    callbacks::{Copies, Generator, Replay, Sink, Site, Source},
+    callbacks::{Callback, Copies, Generator, Replay, Sink, Site, Source},
     support::{Call, MESSAGE, NAMESPACE, Operation, catches, nothing, seed},
 };
 use crate::{
@@ -11,10 +11,7 @@ use crate::{
 };
 use bytes::Bytes;
 use commonware_codec::{ReadExt as _, Write as _};
-use commonware_cryptography::{
-    Signer as _,
-    secret::{BUFFER_STACK, GENERATOR_STACK},
-};
+use commonware_cryptography::Signer as _;
 use commonware_cryptography_ml_dsa::{self as ml_dsa, PrivateKey};
 use commonware_math::algebra::Random as _;
 use zeroize::{Zeroizing, optimization_barrier};
@@ -204,7 +201,7 @@ fn sites<V: ml_dsa::Variant>(subject: &'static str) -> [Site; 3] {
         Site::new(
             subject,
             "random",
-            GENERATOR_STACK,
+            Callback::Generator,
             |_| (),
             |(), state| PrivateKey::<V>::random(&mut Generator(state)),
             key.clone(),
@@ -212,7 +209,7 @@ fn sites<V: ml_dsa::Variant>(subject: &'static str) -> [Site; 3] {
         Site::new(
             subject,
             "read",
-            BUFFER_STACK,
+            Callback::Buffer,
             |_| (),
             |(), state| PrivateKey::<V>::read(&mut Source { state, read: 0 }),
             key,
@@ -220,7 +217,7 @@ fn sites<V: ml_dsa::Variant>(subject: &'static str) -> [Site; 3] {
         Site::new(
             subject,
             "write",
-            BUFFER_STACK,
+            Callback::Buffer,
             |secret| (signing_key::<V>(secret), Zeroizing::new([0u8; 32])),
             |(key, bytes), state| {
                 key.write(&mut Sink {

@@ -1,7 +1,7 @@
 //! Cases for ML-KEM.
 
 use super::{
-    callbacks::{Generator, Replay, Site},
+    callbacks::{Callback, Generator, Replay, Site},
     support::{FIXED, Operation, nothing, seed, zeros},
 };
 use crate::{
@@ -9,7 +9,6 @@ use crate::{
     owners::{Cases, drops, moves},
     scan::{Public, Secret},
 };
-use commonware_cryptography::secret::GENERATOR_STACK;
 use commonware_cryptography_ml_kem::{self as ml_kem, Ciphertext, EncapsulationKey};
 use zeroize::Zeroizing;
 
@@ -146,7 +145,7 @@ fn sites<V: ml_kem::Variant>(subject: &'static str) -> [Site; 2] {
         Site::new(
             subject,
             "generate",
-            GENERATOR_STACK,
+            Callback::Generator,
             |_| (),
             |(), state| V::generate(&mut Generator(state)),
             Public::new(kem_key::<V>),
@@ -154,7 +153,7 @@ fn sites<V: ml_kem::Variant>(subject: &'static str) -> [Site; 2] {
         Site::new(
             subject,
             "encapsulate",
-            GENERATOR_STACK,
+            Callback::Generator,
             with_fixed_key::<V>,
             |(_, ek), state| V::encapsulate(&mut Generator(state), ek),
             Public::new(kem_ciphertext::<V>),
