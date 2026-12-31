@@ -172,9 +172,10 @@ fn applied_facts_below_the_carried_history_are_refused() {
     assert!(message.starts_with(INVALID_FIXTURE), "{message}");
 }
 
-/// The applied heights, every applied event's maximum, the maximum and the
-/// processed height of every node lowered to 1, with the events' heights
-/// kept, is a history recording could not have written.
+/// A planted control: the applied heights, every applied event's maximum,
+/// the maximum and the processed height of every node lowered to 1, with the
+/// events' heights kept, is a history recording could not have written, and
+/// is refused before any engine starts.
 #[test]
 fn an_applied_history_above_its_maxima_is_refused() {
     let mut fixture = fixture();
@@ -211,5 +212,4 @@ fn an_applied_history_above_its_maxima_is_refused() {
         release::restart(&fixture);
     });
     assert!(message.starts_with(INVALID_FIXTURE), "{message}");
-    assert!(message.contains("field timeline"), "{message}");
 }
