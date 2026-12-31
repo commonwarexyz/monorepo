@@ -18,7 +18,7 @@ use evm2::{
 };
 use std::collections::BTreeSet;
 
-fn revert(reason: &'static [u8]) -> PrecompileError {
+const fn revert(reason: &'static [u8]) -> PrecompileError {
     PrecompileError::Revert(Bytes::from_static(reason))
 }
 

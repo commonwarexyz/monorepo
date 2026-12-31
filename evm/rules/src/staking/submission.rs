@@ -87,10 +87,11 @@ pub(super) fn encode(endpoint: Option<&Submission>) -> Vec<U256> {
     bytes[..2].copy_from_slice(&endpoint.port().to_be_bytes());
     bytes[2] = endpoint.host.len() as u8;
     bytes[PREFIX..PREFIX + endpoint.host.len()].copy_from_slice(endpoint.host.as_bytes());
-    bytes
-        .chunks_exact(32)
+    let (words, _) = bytes.as_chunks::<32>();
+    words
+        .iter()
         .take((PREFIX + endpoint.host.len()).div_ceil(32))
-        .map(U256::from_be_slice)
+        .map(|&word| U256::from_be_bytes(word))
         .collect()
 }
 
@@ -113,8 +114,9 @@ pub(super) fn decode(data: &[U256]) -> Result<Option<Submission>, PolicyError> {
         return Err(invalid());
     }
     let mut bytes = [0u8; PREFIX + MAX_HOSTNAME_LEN];
-    for (chunk, word) in bytes.chunks_exact_mut(32).zip(data) {
-        chunk.copy_from_slice(&word.to_be_bytes::<32>());
+    let (words, _) = bytes.as_chunks_mut::<32>();
+    for (chunk, word) in words.iter_mut().zip(data) {
+        *chunk = word.to_be_bytes();
     }
     let end = PREFIX + bytes[2] as usize;
     let host = std::str::from_utf8(&bytes[PREFIX..end]).map_err(|_| invalid())?;

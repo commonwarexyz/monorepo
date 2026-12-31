@@ -221,7 +221,7 @@ impl Payment {
             .ok_or(CryptoError::VerificationFailed)
     }
 
-    pub(super) fn item(&self) -> BatchItem<'_, Profile> {
+    pub(super) const fn item(&self) -> BatchItem<'_, Profile> {
         BatchItem {
             public_key: &self.key,
             label: self.label,

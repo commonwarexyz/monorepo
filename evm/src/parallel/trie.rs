@@ -58,7 +58,8 @@ fn complete<'a, T, V: AsRef<[u8]>>(items: &'a [T], encode: &impl Fn(&'a T) -> V)
     let mut branches: [Vec<u8>; RADIX] = std::array::from_fn(|_| Vec::new());
 
     // Reuse the leaf buffers across the sixteen rows.
-    for (row, parent) in items.chunks_exact(RADIX).zip(&mut branches) {
+    let (rows, _) = items.as_chunks::<RADIX>();
+    for (row, parent) in rows.iter().zip(&mut branches) {
         for (item, leaf) in row.iter().zip(&mut leaves) {
             leaf.clear();
             let value = encode(item);
@@ -80,9 +81,8 @@ pub(crate) fn root<'a, T: Sync, V: AsRef<[u8]>>(
     strategy: &impl Strategy,
 ) -> B256 {
     // Each worker sees only the final byte of the key.
-    let branches = strategy.map_collect_vec(items.chunks_exact(WIDTH).skip(1), |chunk| {
-        complete(chunk, &encode)
-    });
+    let (runs, _) = items.as_chunks::<WIDTH>();
+    let branches = strategy.map_collect_vec(runs.iter().skip(1), |chunk| complete(chunk, &encode));
 
     // Only the first run needs to move zero behind 127 in RLP order.
     let key = |index: usize| Nibbles::unpack(alloy_rlp::encode_fixed_size(&index));

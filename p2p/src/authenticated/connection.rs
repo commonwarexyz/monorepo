@@ -217,17 +217,16 @@ impl<N: Array, T: Control> Outbox<N, T> {
     }
 }
 
+type InboundChannel<E, N> = (
+    Throttle<E>,
+    u32,
+    mailbox::UnreliableSender<channels::Inbound<N>>,
+);
+
 /// Inbound rate limiters, application senders and the invalid counter for one connection.
 pub(crate) struct Inbox<E: Clock, N: Array> {
     peer: N,
-    channels: BTreeMap<
-        Channel,
-        (
-            Throttle<E>,
-            u32,
-            mailbox::UnreliableSender<channels::Inbound<N>>,
-        ),
-    >,
+    channels: BTreeMap<Channel, InboundChannel<E, N>>,
     invalid: Counter,
 }
 

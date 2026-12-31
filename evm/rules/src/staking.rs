@@ -129,7 +129,7 @@ impl<K: Array> ValidatorPeer<K> {
 
     /// Encode the endpoint for a registry call.
     pub fn endpoint(&self) -> IValidatorManager::Endpoint {
-        fn ip(value: IpAddr) -> [u8; 16] {
+        const fn ip(value: IpAddr) -> [u8; 16] {
             match value {
                 IpAddr::V4(v4) => v4.to_ipv6_mapped(),
                 IpAddr::V6(v6) => v6,

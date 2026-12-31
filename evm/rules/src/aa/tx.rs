@@ -358,11 +358,12 @@ impl From<TxAaNative> for AaEnvelope {
         let mut hashes = vec![[0u8; 32]; inputs.len()];
         keccak256_many(&inputs, &mut hashes);
         let digest = tx.digest_with_fields(&hashes[0], &hashes[1], &hashes[2]);
-        let slots = hashes[4..]
-            .chunks_exact(2)
-            .map(|pair| KeySlots {
-                meta: U256::from_be_bytes(pair[0]),
-                id: U256::from_be_bytes(pair[1]),
+        let (pairs, _) = hashes[4..].as_chunks::<2>();
+        let slots = pairs
+            .iter()
+            .map(|&[meta, id]| KeySlots {
+                meta: U256::from_be_bytes(meta),
+                id: U256::from_be_bytes(id),
             })
             .collect();
         Self {
