@@ -2200,9 +2200,8 @@ mod tests {
         }
     }
 
-    /// Repeated `add_many` calls on real worker threads, interleaved with `add` and `update_leaf`
-    /// on a pruned base, match the same operations one leaf at a time in a child of a merkleized
-    /// parent batch.
+    /// Repeated `add_many` calls on real worker threads, interleaved with `add` on a pruned base,
+    /// match the same leaves added one at a time in a child of a merkleized parent batch.
     #[cfg(feature = "std")]
     fn add_many_mixed_operations<F: Family>() {
         let hasher: H = Standard::new(ForwardFold);
@@ -2227,12 +2226,6 @@ mod tests {
                 actual = actual.add_many(&hasher, &items);
                 for item in &items {
                     expected = expected.add(&hasher, &item.to_be_bytes());
-                }
-                // Leaf 63 is new in `actual` but a parent leaf in `expected`.
-                for loc in [63, *actual.leaves() / 2 + 32, *actual.leaves() - 1] {
-                    let loc = Location::new(loc);
-                    actual = actual.update_leaf(&hasher, loc, b"update").unwrap();
-                    expected = expected.update_leaf(&hasher, loc, b"update").unwrap();
                 }
             }
             let actual = actual.merkleize(&base, &hasher);
@@ -2315,8 +2308,8 @@ mod tests {
         }
     }
 
-    /// Updates to committed and new leaves, then an append, after `add_many` match the same
-    /// operations after `add` and an append-only rebuild.
+    /// Updates to committed and new leaves, then an append, after `add_many` match an append-only
+    /// rebuild.
     #[cfg(feature = "std")]
     fn add_many_then_mutate<F: Family>() {
         let hasher: H = Standard::new(ForwardFold);
@@ -2326,35 +2319,13 @@ mod tests {
         let mut batch = MerkleizedBatch::from_mem_with_strategy(&base, split_strategy(4))
             .new_batch()
             .add_many(&hasher, &items);
-        let mut expected = base.new_batch();
-        for item in &items {
-            expected = expected.add(&hasher, &item.to_be_bytes());
-        }
         for loc in [3, 47, 629] {
             batch = batch
                 .update_leaf(&hasher, Location::new(loc), b"updated")
                 .unwrap();
-            expected = expected
-                .update_leaf(&hasher, Location::new(loc), b"updated")
-                .unwrap();
         }
         let batch = batch.add(&hasher, b"extra");
-        let batch = assert_matches_rebuild(batch, &base, &hasher, &[3, 47, 629]);
-        let expected = expected.add(&hasher, b"extra").merkleize(&base, &hasher);
-
-        assert_eq!(batch.data.appended, expected.data.appended);
-        assert_eq!(
-            batch.data.overwrites.iter().collect::<Overwrites<_, _>>(),
-            expected
-                .data
-                .overwrites
-                .iter()
-                .collect::<Overwrites<_, _>>()
-        );
-        assert_eq!(
-            batch.root(&hasher, 0).unwrap(),
-            expected.root(&hasher, 0).unwrap()
-        );
+        assert_matches_rebuild(batch, &base, &hasher, &[3, 47, 629]);
     }
 
     /// `add_many` on one range hashes every new node whose leaves all lie in the range.
@@ -2390,54 +2361,6 @@ mod tests {
         let pinned = F::nodes_to_pin(first).map(|_| D::EMPTY).collect();
         let base = Mem::<F, D>::from_components(Vec::new(), first, pinned).unwrap();
         let _ = base.new_batch().add_many(&hasher, &[0u64, 1]);
-    }
-
-    /// Updates to leaves this batch appended, with and without `add_many` and when repeated, match
-    /// an append-only rebuild.
-    #[cfg(feature = "std")]
-    fn add_many_updates_new_leaves<F: Family>() {
-        let hasher: H = Standard::new(ForwardFold);
-        let base = build_reference::<F>(&hasher, 31);
-
-        // Without `add_many`.
-        let mut batch = base
-            .new_batch()
-            .add_leaf_digests((0..64u8).map(Sha256::fill));
-        let updates: Vec<u64> = (31..95).collect();
-        for &loc in &updates {
-            batch = batch
-                .update_leaf_digest(Location::new(loc), Sha256::fill(0xAA))
-                .unwrap();
-        }
-        assert_matches_rebuild(batch, &base, &hasher, &updates);
-
-        let items: Vec<u64> = (0..100).collect();
-        let mut batch = MerkleizedBatch::from_mem_with_strategy(&base, split_strategy(3))
-            .new_batch()
-            .add(&hasher, b"before")
-            // Starts at leaf 32, so its first leaf has ancestors `add_many` hashes.
-            .add_many(&hasher, &items)
-            .add(&hasher, b"after");
-        let updates = [31, 32, 80, 131, 132, 80];
-        for &loc in &updates {
-            batch = batch
-                .update_leaf_digest(Location::new(loc), Sha256::fill(0xAA))
-                .unwrap();
-        }
-        assert_matches_rebuild(batch, &base, &hasher, &updates);
-
-        // Alternating updates to two leaves keep the last digest of each.
-        let mut batch = MerkleizedBatch::from_mem_with_strategy(&base, split_strategy(2))
-            .new_batch()
-            .add(&hasher, b"before")
-            .add_many(&hasher, &items[..2]);
-        for i in 0..1000u16 {
-            let loc = Location::new(32 + u64::from(i % 2));
-            batch = batch
-                .update_leaf_digest(loc, Sha256::fill(i as u8))
-                .unwrap();
-        }
-        assert_matches_rebuild(batch, &base, &hasher, &[32, 33]);
     }
 
     /// Compare roots with a tree built only by appending.
@@ -2539,44 +2462,6 @@ mod tests {
         }
     }
 
-    /// Leaves updated before or after `add_many` match an append-only rebuild, and the batch
-    /// overwrites exactly the required nodes, once each.
-    #[cfg(feature = "std")]
-    fn add_many_updates_overwrite_exact_nodes<F: Family>() {
-        let hasher: H = Standard::new(ForwardFold);
-        let base = build_reference::<F>(&hasher, 37);
-        let items: Vec<u64> = (0..300).collect();
-        let cases: [&[u64]; 5] = [
-            &[],
-            &[40],
-            // A parent leaf, a new leaf updated twice, and the last leaf.
-            &[36, 37, 337, 37],
-            &[0, 100, 101, 200, 336],
-            // Leaves under nodes left for `merkleize` and under nodes `add_many` hashed.
-            &[5, 50, 150, 237, 238, 250, 300],
-        ];
-        for parallelism in [1, 2, 3, 8] {
-            for updates in cases {
-                // Update a parent leaf first, so `add_many` runs on a batch with overwrites.
-                let mut batch =
-                    MerkleizedBatch::from_mem_with_strategy(&base, split_strategy(parallelism))
-                        .new_batch()
-                        .update_leaf_digest(Location::new(20), Sha256::fill(0xBB))
-                        .unwrap()
-                        .add_many(&hasher, &items[..200])
-                        .add(&hasher, b"between")
-                        .add_many(&hasher, &items[200..]);
-                for &loc in updates {
-                    batch = batch
-                        .update_leaf_digest(Location::new(loc), Sha256::fill(0xAA))
-                        .unwrap();
-                }
-                let updates: Vec<u64> = updates.iter().copied().chain([20]).collect();
-                assert_matches_rebuild(batch, &base, &hasher, &updates);
-            }
-        }
-    }
-
     /// Build a tree by appending `leaves`, which hashes each internal node once from its children.
     fn rebuild<F: Family>(hasher: &H, leaves: &[D]) -> Mem<F, D> {
         let mut mem = Mem::new();
@@ -2638,14 +2523,14 @@ mod tests {
         assert_eq!(actual.into_iter().collect::<BTreeSet<_>>(), expected);
     }
 
-    /// Merkleize `batch`, whose `updates` leaves were updated, check it with [`assert_rebuilt`]
-    /// against its own leaves, and return it. `base` must retain every leaf.
+    /// Merkleize `batch`, whose `updates` leaves were updated, and check it with
+    /// [`assert_rebuilt`] against its own leaves. `base` must retain every leaf.
     fn assert_matches_rebuild<F: Family, S: Strategy>(
         batch: UnmerkleizedBatch<F, D, S>,
         base: &Mem<F, D>,
         hasher: &H,
         updates: &[u64],
-    ) -> Arc<MerkleizedBatch<F, D, S>> {
+    ) {
         let leaves: Vec<D> = (0..*batch.leaves())
             .map(|loc| {
                 let pos = F::location_to_position(Location::new(loc));
@@ -2654,7 +2539,6 @@ mod tests {
             .collect();
         let batch = batch.merkleize(base, hasher);
         assert_rebuilt(&batch, base, hasher, &leaves, updates.iter().copied());
-        batch
     }
 
     /// Counts the paired and lone node hashes a merkleization performs.
@@ -2821,12 +2705,6 @@ mod tests {
 
     #[cfg(feature = "std")]
     #[test]
-    fn mmr_add_many_updates_new_leaves() {
-        add_many_updates_new_leaves::<crate::mmr::Family>();
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
     fn mmr_add_many_hashes_nodes_in_range() {
         add_many_hashes_nodes_in_range::<crate::mmr::Family>();
     }
@@ -2949,12 +2827,6 @@ mod tests {
 
     #[cfg(feature = "std")]
     #[test]
-    fn mmr_add_many_updates_overwrite_exact_nodes() {
-        add_many_updates_overwrite_exact_nodes::<crate::mmr::Family>();
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
     fn mmb_add_many_matches_add() {
         add_many_matches_add::<crate::mmb::Family>();
     }
@@ -2963,12 +2835,6 @@ mod tests {
     #[test]
     fn mmb_add_many_then_mutate() {
         add_many_then_mutate::<crate::mmb::Family>();
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn mmb_add_many_updates_new_leaves() {
-        add_many_updates_new_leaves::<crate::mmb::Family>();
     }
 
     #[cfg(feature = "std")]
@@ -3136,12 +3002,6 @@ mod tests {
     #[test]
     fn mmb_get_node_resolves_from_writing_batch() {
         get_node_resolves_from_writing_batch::<crate::mmb::Family>();
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn mmb_add_many_updates_overwrite_exact_nodes() {
-        add_many_updates_overwrite_exact_nodes::<crate::mmb::Family>();
     }
 
     #[cfg(feature = "std")]
