@@ -926,7 +926,7 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
 pub(super) struct Replacements<F: Family, D: Digest>(Vec<Vec<(Position<F>, D)>>);
 
 impl<F: Family, D: Digest> Replacements<F, D> {
-    fn is_empty(&self) -> bool {
+    const fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
@@ -987,13 +987,15 @@ fn hash_sorted_range<F: Family, D: Digest>(
         let mut stack_req = [(Position::new(0), D::EMPTY, D::EMPTY); STACK_NODES];
         let mut stack_digests = [D::EMPTY; STACK_NODES];
         let (mut heap_req, mut heap_digests);
-        let (req, digests): (&mut [(Position<F>, D, D)], &mut [D]) = if scratch_len <= STACK_NODES
-        {
-            (&mut stack_req[..scratch_len], &mut stack_digests[..scratch_len])
+        let (req, digests) = if scratch_len <= STACK_NODES {
+            (
+                &mut stack_req[..scratch_len],
+                &mut stack_digests[..scratch_len],
+            )
         } else {
             heap_req = vec![(Position::new(0), D::EMPTY, D::EMPTY); scratch_len];
             heap_digests = vec![D::EMPTY; scratch_len];
-            (&mut heap_req, &mut heap_digests)
+            (heap_req.as_mut_slice(), heap_digests.as_mut_slice())
         };
         for (ids, slots) in parents.chunks(width).zip(out.chunks_mut(width)) {
             let (req, digests) = (&mut req[..ids.len()], &mut digests[..ids.len()]);
@@ -1040,7 +1042,7 @@ impl<F: Family, D: Digest> BatchData<F, D> {
         Position::new(*self.parent_size + self.appended.len() as u64)
     }
 
-    fn is_empty(&self) -> bool {
+    const fn is_empty(&self) -> bool {
         self.appended.is_empty() && self.overwrites.is_empty()
     }
 }
@@ -1473,7 +1475,10 @@ mod tests {
                 let mut parent = MerkleizedBatch::from_mem_with_strategy(&db, split_strategy(4));
                 let mut control = MerkleizedBatch::from_mem(&expected);
                 let mut leaves: Vec<D> = (0..n)
-                    .map(|i| db.get_node(F::location_to_position(Location::new(i))).unwrap())
+                    .map(|i| {
+                        db.get_node(F::location_to_position(Location::new(i)))
+                            .unwrap()
+                    })
                     .collect();
                 for (step, adds) in [1u64, 0, 1, 2, 0, 14, 34, 0].into_iter().enumerate() {
                     let old = *parent.leaves();
