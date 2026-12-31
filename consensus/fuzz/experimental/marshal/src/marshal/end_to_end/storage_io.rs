@@ -1,5 +1,5 @@
-//! Storage faults of the Marshal crash runs: storage I/O errors and a bit flip
-//! in a closed blob, on the storage of the crash victim.
+//! Storage faults of the Marshal crash runs: storage I/O errors and bit flips
+//! in closed blobs, on the storage of the crash victim.
 //!
 //! Every run with a crash plan draws one [`StorageIoPlan`] ([`plan_of`]) over
 //! the raw bytes of its disrupter input, each XOR [`MARSHAL_STORAGE_IO_TAG`];
@@ -40,8 +40,16 @@
 //!   restarts without faults, with no panic excused, and the crash checks
 //!   judge that incarnation's archives against what the crashed one
 //!   delivered and returned.
-//! - A bit flip plan flips one bit in a non-final page of one closed blob of a
-//!   partition the victim opened, after its crash ([`Faults::flip`]). A flip
+//! - A bit flip plan flips bits of the partitions the victim opened, after its
+//!   crash ([`Faults::flip`]), in what its bit select picks
+//!   ([`flip_selected`]): for `0` and `2`, one bit in a non-final page of one
+//!   closed blob of a partition that is neither a metadata store nor a key or
+//!   value partition of a prunable finalized-block archive; for `1` and `3`,
+//!   one bit in each of the two copies of one metadata store whose copies
+//!   both hold at least [`METADATA_MIN_LEN`] bytes, or, when no store has two
+//!   such copies, what `0` and `2` flip. The flip is beyond the durability
+//!   contract of [`commonware_runtime::Blob`]: it tests that the corruption
+//!   stops the victim and that the cluster goes on without it. A flip
 //!   in a voter journal keeps the victim down: a journal that recovers by
 //!   dropping synced votes would let it vote twice in a view, a second
 //!   faulty node in a cluster that tolerates one. Where a fallible reader of
@@ -83,7 +91,8 @@ use commonware_consensus_fuzz_core::{
     },
 };
 use commonware_runtime::{
-    Clock as _, Handle, Spawner as _, Supervisor as _, deterministic, reschedule,
+    Blob as _, BlobVersion, Clock as _, Error, Handle, ReadOptions, Spawner as _, Storage,
+    Supervisor as _, WriteOptions, deterministic, reschedule,
 };
 use commonware_utils::{FuzzRng, sync::Mutex};
 use futures::FutureExt as _;
@@ -143,9 +152,10 @@ pub(crate) const STRAY_PANIC: &str = "MARSHAL-STORAGE-IO violated: stray panic";
 /// flip corrupted, each as an exact fragment of how the stack renders it,
 /// displayed and debug-formatted: a journal's checksum mismatch, a journal's
 /// corruption, a page that fails its checksum, an archive record that fails
-/// its check, an ordinal record that fails its check, and a freezer whose
-/// stored data does not match its checkpoint. A victim task's panic in a
-/// corrupted incarnation is a stop when it holds one of them.
+/// its check, an ordinal record that fails its check, a freezer whose stored
+/// data does not match its checkpoint, and a metadata store whose two copies
+/// both fail validation. A victim task's panic in a corrupted incarnation is
+/// a stop when it holds one of them.
 pub(crate) const CORRUPTION_ERRORS: &[&str] = &[
     "checksum mismatch: expected=",
     "Journal(ChecksumMismatch(",
@@ -159,6 +169,8 @@ pub(crate) const CORRUPTION_ERRORS: &[&str] = &[
     "InvalidRecord(",
     "checkpoint does not match stored data",
     "CheckpointMismatch",
+    "corruption: both metadata copies failed validation",
+    "Corruption(\"both metadata copies failed validation\")",
 ];
 
 /// The whole panic messages of the epoch cache that fails to initialize one of
@@ -321,6 +333,296 @@ fn is_voter_journal(journals: &str, partition: &str) -> bool {
     })
 }
 
+/// Whether `partition` holds a metadata store
+/// ([`commonware_storage::metadata::Metadata`]), by its name: the partition of
+/// the application metadata, of the cache metadata and of the commit records
+/// or section markers of each archive, the victim's only partitions whose
+/// names end in `-metadata`. Each of its two copies holds the whole store
+/// under one checksum, and its open falls back to one copy when the other
+/// fails validation, so a flip of one blob never lands in it; a flip of both
+/// copies may ([`flip_both_metadata_copies`]).
+fn is_metadata_partition(partition: &str) -> bool {
+    partition.ends_with("-metadata")
+}
+
+/// Whether `partition` is the key or the value partition of the prunable
+/// finalized-block archive of a multi-epoch node, by its name. Its recovery
+/// keeps each section up to its commit marker and truncates the rest of the
+/// section at the first entry that fails its check, as it recovers a torn
+/// write, so it cannot tell a flip above the marker from one, and no flip
+/// lands in it. The freezer and ordinal partitions of the immutable
+/// finalized-block archive of the other stacks are none.
+fn is_prunable_finalized_blocks(partition: &str) -> bool {
+    partition.ends_with("-finalized-blocks-key") || partition.ends_with("-finalized-blocks-value")
+}
+
+/// What a flip lands in, picked by the plan's bit select ([`flip_selected`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BitflipTarget {
+    /// A non-final page of a closed blob of more than one page of a partition
+    /// that is neither a metadata store ([`is_metadata_partition`]) nor a key
+    /// or value partition of a prunable finalized-block archive
+    /// ([`is_prunable_finalized_blocks`]).
+    SlicedPage,
+    /// Both copies of one metadata store whose copies both hold at least
+    /// [`METADATA_MIN_LEN`] bytes ([`flip_both_metadata_copies`]), or the
+    /// target of [`Self::SlicedPage`] when no store has two such copies.
+    BothMetadataCopies,
+}
+
+impl BitflipTarget {
+    /// The target of bit select `bit`, which [`StorageIoExt::resolve`] decodes
+    /// into `0..=3`: an even one picks [`Self::SlicedPage`], an odd one
+    /// [`Self::BothMetadataCopies`].
+    const fn from_bit(bit: u8) -> Self {
+        if bit.is_multiple_of(2) {
+            Self::SlicedPage
+        } else {
+            Self::BothMetadataCopies
+        }
+    }
+}
+
+/// The fewest bytes of a copy of a metadata store that a flip of both copies
+/// lands in: a version of 8 bytes and a checksum of 4 bytes, what a sync of
+/// an empty store writes. A copy of that many bytes that passes validation
+/// fails it once one of its bits flips, since its checksum covers every byte
+/// before it and catches any one flipped bit. An empty copy opens as an empty
+/// store, so a store with one empty copy would open on it with no error after
+/// a flip of the other.
+const METADATA_MIN_LEN: u64 = 12;
+
+/// The names of the two copies of a metadata store
+/// ([`commonware_storage::metadata::Metadata`]).
+const METADATA_COPIES: [&[u8]; 2] = [b"left", b"right"];
+
+/// A metadata store a flip of both copies may draw
+/// ([`both_metadata_candidates`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MetadataCandidate {
+    /// The store's partition.
+    partition: String,
+    /// The lengths of its two copies, in the order of [`METADATA_COPIES`].
+    lens: [u64; 2],
+}
+
+/// Where a flip of both copies of a metadata store toggled a bit in each
+/// ([`flip_both_metadata_copies`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MetadataFlip {
+    /// The store's partition.
+    partition: String,
+    /// The offset of the flipped byte in each copy, in the order of
+    /// [`METADATA_COPIES`].
+    offsets: [u64; 2],
+    /// The bit toggled in each of those bytes.
+    mask: u8,
+}
+
+/// What a flip changed ([`flip_selected`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Landed {
+    /// One byte of one blob of the partition ([`flip_closed_blob_in`]).
+    Blob(String, storage_io::Flip),
+    /// One byte of each copy of a metadata store
+    /// ([`flip_both_metadata_copies`]).
+    BothCopies(MetadataFlip),
+}
+
+/// Flips what bit select `bit` picks ([`BitflipTarget::from_bit`]) among
+/// `partitions`, toggling bit `bit % 8` of each byte it flips: both copies of
+/// one metadata store ([`flip_both_metadata_copies`]), or one blob of the
+/// partitions that are neither a metadata store nor a key or value partition
+/// of a prunable finalized-block archive ([`flip_closed_blob_in`]) for
+/// [`BitflipTarget::SlicedPage`] and when no metadata store has two copies a
+/// flip of both may land in. Returns `None`, changing nothing, when neither
+/// flips.
+///
+/// Call it on the raw runtime context after every task that owned these blobs
+/// was aborted and its handle awaited.
+///
+/// # Panics
+///
+/// Panics as [`flip_closed_blob_in`] and [`flip_both_metadata_copies`] do.
+async fn flip_selected(
+    context: &deterministic::Context,
+    partitions: &[String],
+    controller: &StorageFaultController,
+    bit: u8,
+) -> Option<Landed> {
+    if BitflipTarget::from_bit(bit) == BitflipTarget::BothMetadataCopies
+        && let Some(flip) = flip_both_metadata_copies(context, partitions, controller, bit).await
+    {
+        return Some(Landed::BothCopies(flip));
+    }
+    let sliced: Vec<String> = partitions
+        .iter()
+        .filter(|partition| {
+            !is_metadata_partition(partition) && !is_prunable_finalized_blocks(partition)
+        })
+        .cloned()
+        .collect();
+    flip_closed_blob_in(context, &sliced, controller, bit)
+        .await
+        .map(|(partition, flip)| Landed::Blob(partition, flip))
+}
+
+/// Every metadata store of `partitions` ([`is_metadata_partition`]) whose two
+/// copies both hold at least [`METADATA_MIN_LEN`] bytes, in the order of
+/// `partitions`. A partition that is missing, lacks a copy or has a shorter
+/// copy is none.
+///
+/// Call it as [`flip_selected`] is called.
+///
+/// # Panics
+///
+/// Panics when a copy is still open after [`JOURNAL_RELEASE_PASSES`] executor
+/// turns, or when the runtime fails a scan or an open.
+async fn both_metadata_candidates(
+    context: &deterministic::Context,
+    partitions: &[String],
+) -> Vec<MetadataCandidate> {
+    let mut candidates = Vec::new();
+    for partition in partitions {
+        if !is_metadata_partition(partition) {
+            continue;
+        }
+        let names = match context.scan(partition).await {
+            Ok(names) => names,
+            Err(Error::PartitionMissing(_)) => continue,
+            Err(error) => panic!("storage_io: unable to scan {partition}: {error}"),
+        };
+        if !METADATA_COPIES
+            .iter()
+            .all(|copy| names.iter().any(|name| name.as_slice() == *copy))
+        {
+            continue;
+        }
+        let mut lens = [0; 2];
+        for (len, copy) in lens.iter_mut().zip(METADATA_COPIES) {
+            let (blob, copy_len) = open_released(context, partition, copy).await;
+            drop(blob);
+            *len = copy_len;
+        }
+        if lens.iter().all(|len| *len >= METADATA_MIN_LEN) {
+            candidates.push(MetadataCandidate {
+                partition: partition.clone(),
+                lens,
+            });
+        }
+    }
+    candidates
+}
+
+/// Toggles bit `bit % 8` of one byte of each of the two copies of one metadata
+/// store of `partitions` whose copies both hold at least [`METADATA_MIN_LEN`]
+/// bytes ([`both_metadata_candidates`]), and syncs each. The store and the
+/// byte of each copy are drawn from `controller`'s stream. A copy that passed
+/// validation fails it after the flip, so the open of a store whose two copies
+/// both passed validation fails. Returns `None`, changing nothing, when no
+/// such store exists.
+///
+/// Call it as [`flip_selected`] is called.
+///
+/// # Panics
+///
+/// Panics as [`both_metadata_candidates`] does, and when the runtime fails a
+/// read, a write or a sync.
+async fn flip_both_metadata_copies(
+    context: &deterministic::Context,
+    partitions: &[String],
+    controller: &StorageFaultController,
+    bit: u8,
+) -> Option<MetadataFlip> {
+    let mut candidates = both_metadata_candidates(context, partitions).await;
+    let count = u64::try_from(candidates.len()).expect("store count fits in u64");
+    if count == 0 {
+        return None;
+    }
+    let index = usize::try_from(controller.draw(count)).expect("index fits in usize");
+    let MetadataCandidate { partition, lens } = candidates.swap_remove(index);
+    let mask = 1u8 << (bit % 8);
+    let mut offsets = [0; 2];
+    for ((offset, len), copy) in offsets.iter_mut().zip(lens).zip(METADATA_COPIES) {
+        *offset = controller.draw(len);
+        toggle(context, &partition, copy, *offset, mask).await;
+    }
+    Some(MetadataFlip {
+        partition,
+        offsets,
+        mask,
+    })
+}
+
+/// Toggles the bits of `mask` in the byte at `offset` of blob `name` of
+/// `partition`, and syncs the blob.
+///
+/// # Panics
+///
+/// Panics as [`open_released`] does, and when the runtime fails the read, the
+/// write or the sync.
+async fn toggle(
+    context: &deterministic::Context,
+    partition: &str,
+    name: &[u8],
+    offset: u64,
+    mask: u8,
+) {
+    let (blob, _) = open_released(context, partition, name).await;
+    let read = blob
+        .read_at(offset, 1, ReadOptions::DONT_CACHE)
+        .await
+        .unwrap_or_else(|error| panic!("storage_io: unable to read {partition}: {error}"))
+        .coalesce();
+    let byte = read.as_ref()[0] ^ mask;
+    blob.write_at(offset, vec![byte], WriteOptions::default())
+        .await
+        .unwrap_or_else(|error| panic!("storage_io: unable to write {partition}: {error}"));
+    blob.sync()
+        .await
+        .unwrap_or_else(|error| panic!("storage_io: unable to sync {partition}: {error}"));
+}
+
+/// Opens blob `name` of `partition`, waiting one executor turn at a time, at
+/// most [`JOURNAL_RELEASE_PASSES`] times, while an aborted task still holds
+/// it.
+///
+/// # Panics
+///
+/// Panics when the blob is still open after that, or when the runtime fails
+/// the open.
+async fn open_released(
+    context: &deterministic::Context,
+    partition: &str,
+    name: &[u8],
+) -> (<deterministic::Context as Storage>::Blob, u64) {
+    let mut passes = 0;
+    loop {
+        match context
+            .open_versioned(
+                partition,
+                name,
+                BlobVersion::new(0)..=BlobVersion::new(u16::MAX),
+            )
+            .await
+        {
+            Ok((blob, len, _)) => return (blob, len),
+            Err(Error::BlobAlreadyOpen(..)) => {
+                assert!(
+                    passes < JOURNAL_RELEASE_PASSES,
+                    "storage_io: blob {name:02x?} of partition {partition} still open after \
+                     {passes} executor passes: it has an owner that no abort reached",
+                );
+                passes += 1;
+                reschedule().await;
+            }
+            Err(error) => {
+                panic!("storage_io: unable to open blob {name:02x?} of {partition}: {error}")
+            }
+        }
+    }
+}
+
 /// The storage-owning tasks of one incarnation of the victim, whose ends the
 /// run judges.
 #[derive(Default)]
@@ -382,7 +684,8 @@ impl Tasks {
 /// What a flip changed ([`Faults::flip`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Flipped {
-    /// No victim blob holds two pages; nothing changed.
+    /// Nothing the plan's bit select picks exists ([`flip_selected`]);
+    /// nothing changed.
     Nothing,
     /// A voter journal: the victim stays down.
     Journal,
@@ -616,11 +919,12 @@ impl Faults {
         }
     }
 
-    /// Flips a bit of a bit flip plan in one closed blob of a partition the
-    /// crashed victim opened, once its tasks were aborted; nothing for another
-    /// plan. A flip in a voter journal is judged by `read`, the fallible
-    /// replay of a voter journal partition in a numbered read, when it has
-    /// one for that partition ([`judge_journal_replay`]).
+    /// Flips what the bit select of a bit flip plan picks among the
+    /// partitions the crashed victim opened ([`flip_selected`]), once its
+    /// tasks were aborted; nothing for another plan. A flip in a voter journal
+    /// is judged by `read`, the fallible replay of a voter journal partition
+    /// in a numbered read, when it has one for that partition
+    /// ([`judge_journal_replay`]).
     pub(crate) async fn flip<R>(&mut self, context: &deterministic::Context, read: R) -> Flipped
     where
         R: AsyncFn(&str, u64) -> Option<Result<Vec<JournalRecord>, String>>,
@@ -642,6 +946,8 @@ impl Faults {
                 .collect()
         } else if seams::take(seams::Plant::FlipPlanted) {
             vec![seams::planted_flip_blob(context, &self.marshal).await]
+        } else if seams::take(seams::Plant::FlipPlantedMetadata) {
+            vec![seams::planted_metadata_store(context, &self.marshal).await]
         } else {
             partitions
         };
@@ -658,11 +964,23 @@ impl Faults {
                 before.insert(partition.clone(), records);
             }
         }
-        let Some((partition, flip)) =
-            flip_closed_blob_in(context, &partitions, &self.controller, self.plan.bit).await
-        else {
-            note(format!("flip node={} none", self.victim));
-            return Flipped::Nothing;
+        let landed = flip_selected(context, &partitions, &self.controller, self.plan.bit).await;
+        #[cfg(test)]
+        seams::record_flip(landed.clone());
+        let (partition, flip) = match landed {
+            None => {
+                note(format!("flip node={} none", self.victim));
+                return Flipped::Nothing;
+            }
+            Some(Landed::BothCopies(copies)) => {
+                note(format!(
+                    "flip node={} partition={} copies=left,right offsets={:?} mask={:#04x}",
+                    self.victim, copies.partition, copies.offsets, copies.mask,
+                ));
+                self.flipped = Flipped::Marshal;
+                return self.flipped;
+            }
+            Some(Landed::Blob(partition, flip)) => (partition, flip),
         };
         self.flipped = if self.is_journal(&partition) {
             Flipped::Journal
@@ -754,7 +1072,6 @@ impl Faults {
         for (partition, held) in truth {
             #[cfg(test)]
             if seams::take(seams::Plant::ReadbackLosesJournal) {
-                use commonware_runtime::Storage as _;
                 context
                     .remove(partition, None)
                     .await
@@ -1080,7 +1397,6 @@ impl Faults {
         inject: bool,
         carry: Option<seams::FailedRead>,
     ) {
-        use commonware_runtime::Storage as _;
         let controller = self.controller.clone();
         let marshal = self.marshal.clone();
         storage_io::wrap_context(parent.child("planted_stop"), &self.marshal).spawn(
@@ -1125,7 +1441,6 @@ impl Faults {
     /// receipt whose receiver closed would be; it takes the plan's one shot.
     #[cfg(test)]
     fn plant_dropped_sync(&self, context: &deterministic::Context) -> bool {
-        use commonware_runtime::{Blob as _, Storage as _};
         if !seams::take(seams::Plant::DroppedSync) {
             return false;
         }
@@ -1150,7 +1465,6 @@ impl Faults {
     /// would.
     #[cfg(test)]
     fn plant_carried(&self, parent: &deterministic::Context) {
-        use commonware_runtime::Storage as _;
         let controller = self.controller.clone();
         let marshal = self.marshal.clone();
         let wrapper = parent.child("planted_wrapper");
@@ -1265,7 +1579,7 @@ pub(crate) mod seams {
         Digest,
         certificate::{Attester as CertificateScheme, ScopeCfg},
     };
-    use commonware_runtime::{Metrics as _, ReadOptions, buffer::paged::CacheRef};
+    use commonware_runtime::{Metrics as _, buffer::paged::CacheRef};
     use commonware_storage::journal::segmented::variable::{Config as JournalConfig, Journal};
     use commonware_utils::{NZUsize, channel::oneshot};
     use std::cell::RefCell;
@@ -1334,6 +1648,10 @@ pub(crate) mod seams {
         /// [`planted_flip_blob`] writes into a Marshal partition of the victim
         /// that its stack never reads.
         FlipPlanted,
+        /// The flip draws from one metadata store, whose copies both hold an
+        /// entry, that [`planted_metadata_store`] writes into a Marshal
+        /// partition of the victim that its stack never reads.
+        FlipPlantedMetadata,
         /// The faulty restart's controller is never armed, so its incarnation
         /// meets no failure and runs until its abort.
         NoRestartFailure,
@@ -1371,7 +1689,6 @@ pub(crate) mod seams {
         context: &deterministic::Context,
         marshal: &str,
     ) -> String {
-        use commonware_runtime::{Blob as _, Storage as _, WriteOptions};
         let partition = format!("{marshal}-planted-flip");
         let (blob, _) = context
             .open(&partition, b"planted")
@@ -1382,6 +1699,37 @@ pub(crate) mod seams {
             .await
             .expect("a planted blob is written");
         blob.sync().await.expect("a planted blob syncs");
+        partition
+    }
+
+    /// The suffix of the partition [`planted_metadata_store`] writes, after
+    /// the victim's Marshal prefix.
+    const PLANTED_METADATA: &str = "-planted-metadata";
+
+    /// Writes, through the runtime's own storage, a metadata store synced
+    /// twice with an entry into the partition `{marshal}-planted-metadata`
+    /// ([`PLANTED_METADATA`]) and returns the partition, so a flip of
+    /// [`Plant::FlipPlantedMetadata`] finds a store whose copies both hold an
+    /// entry however little the run wrote.
+    pub(crate) async fn planted_metadata_store(
+        context: &deterministic::Context,
+        marshal: &str,
+    ) -> String {
+        use commonware_storage::metadata::{Config, Metadata};
+        let partition = format!("{marshal}{PLANTED_METADATA}");
+        let mut store = Metadata::<_, u64, u64>::init(
+            context.child("planted_metadata"),
+            Config {
+                partition: partition.clone(),
+                codec_config: (),
+            },
+        )
+        .await
+        .expect("a planted metadata store opens");
+        for value in 1..=2 {
+            store.put(0, value);
+            store = store.sync().await.expect("a planted metadata store syncs");
+        }
         partition
     }
 
@@ -1481,6 +1829,7 @@ pub(crate) mod seams {
         pub(super) static FORCED: Cell<Option<StorageIoPlan>> = const { Cell::new(None) };
         static PLANTS: RefCell<Vec<Plant>> = const { RefCell::new(Vec::new()) };
         static READBACKS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static FLIPS: RefCell<Vec<Option<Landed>>> = const { RefCell::new(Vec::new()) };
         static ACK_GATE: RefCell<Option<ClosedGate>> = const { RefCell::new(None) };
         static FAILED_READ: RefCell<Option<FailedRead>> = const { RefCell::new(None) };
         static RELEASED: RefCell<Released> = const {
@@ -1505,6 +1854,7 @@ pub(crate) mod seams {
             FORCED.set(None);
             PLANTS.with(|plants| plants.borrow_mut().clear());
             READBACKS.with(|readbacks| readbacks.borrow_mut().clear());
+            FLIPS.with(|flips| flips.borrow_mut().clear());
             ACK_GATE.with(|gate| *gate.borrow_mut() = None);
             FAILED_READ.with(|read| *read.borrow_mut() = None);
         }
@@ -1526,9 +1876,12 @@ pub(crate) mod seams {
         ]
     }
 
-    /// Makes every crash run draw `plan` for the life of the guard.
+    /// Makes every crash run draw `plan` for the life of the guard, with no
+    /// read-back or flip recorded before it.
     pub(crate) fn force(plan: StorageIoPlan) -> Seam {
         FORCED.set(Some(plan));
+        READBACKS.with(|readbacks| readbacks.borrow_mut().clear());
+        FLIPS.with(|flips| flips.borrow_mut().clear());
         Seam
     }
 
@@ -1547,6 +1900,16 @@ pub(crate) mod seams {
     /// Takes the read-back outcomes recorded on this thread so far.
     pub(crate) fn take_readbacks() -> Vec<String> {
         READBACKS.with(|readbacks| std::mem::take(&mut *readbacks.borrow_mut()))
+    }
+
+    /// Records what the flip of a bit flip plan changed, `None` for nothing.
+    pub(super) fn record_flip(landed: Option<Landed>) {
+        FLIPS.with(|flips| flips.borrow_mut().push(landed));
+    }
+
+    /// Takes what the flips recorded on this thread so far changed.
+    pub(super) fn take_flips() -> Vec<Option<Landed>> {
+        FLIPS.with(|flips| std::mem::take(&mut *flips.borrow_mut()))
     }
 
     /// Takes `plant` if it is planted.
@@ -1748,7 +2111,7 @@ pub(crate) mod seams {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_runtime::{Error, Runner as _, Storage as _};
+    use commonware_runtime::Runner as _;
     use std::collections::BTreeSet;
 
     /// The plan of `raw_bytes` with a crash.
@@ -1757,12 +2120,16 @@ mod tests {
     }
 
     /// Each corruption error holds the storage error it names as the victim's
-    /// stack renders it, and none holds an unrelated assertion, an index out
-    /// of bounds, a teardown or a planted stop without a storage error.
+    /// stack renders it, the error of a metadata store whose copies both fail
+    /// validation holds one as each store of the victim's stack renders it,
+    /// and none holds an unrelated assertion, an index out of bounds, a
+    /// teardown or a planted stop without a storage error.
     #[test]
     fn each_corruption_error_holds_the_storage_error_it_names() {
         use commonware_runtime::Error as RuntimeError;
-        use commonware_storage::{archive, freezer, journal, ordinal};
+        use commonware_storage::{archive, freezer, journal, metadata, ordinal};
+        let copies =
+            || metadata::Error::Corruption("both metadata copies failed validation".into());
         let checksum = || journal::Error::ChecksumMismatch(1, 2);
         let corruption = || journal::Error::Corruption("a torn section".into());
         let page = || {
@@ -1813,10 +2180,33 @@ mod tests {
                 "failed to initialize finalized blocks archive: {:?}",
                 archive::Error::Freezer(freezer::Error::CheckpointMismatch)
             ),
+            format!(
+                "failed to get finalization: {}",
+                archive::Error::from(journal::Error::Metadata(copies()))
+            ),
+            format!("failed to initialize application metadata: {:?}", copies()),
         ];
         assert_eq!(CORRUPTION_ERRORS.len(), rendered.len());
         for (error, message) in CORRUPTION_ERRORS.iter().zip(&rendered) {
             assert!(message.contains(error), "{error} in {message}");
+        }
+        for message in [
+            format!("failed to initialize metadata: {:?}", copies()),
+            format!(
+                "failed to initialize finalized blocks archive: {:?}",
+                archive::Error::Metadata(copies())
+            ),
+            format!(
+                "failed to initialize the finalized blocks archive: {:?}",
+                archive::Error::from(journal::Error::Metadata(copies()))
+            ),
+        ] {
+            assert!(
+                CORRUPTION_ERRORS
+                    .iter()
+                    .any(|error| message.contains(error)),
+                "{message}"
+            );
         }
         let planted = format!("a planted stop of the victim: {}", seams::corruption());
         assert!(
@@ -1992,14 +2382,17 @@ mod tests {
         }
     }
 
+    /// The heights each honest node of a run delivered, in node order.
+    type Delivered = Vec<Vec<commonware_consensus::types::Height>>;
+
+    /// What a crash run recorded: the delivery logs of its honest nodes, its
+    /// read-back outcomes and what each of its flips changed.
+    type Recorded = (Delivered, Vec<String>, Vec<Option<Landed>>);
+
     /// A crash run of the standard stack, or of the coding stack when
-    /// `coding`, under the forced restart plan with `plants` planted: the
-    /// delivery logs of its honest nodes and the read-back outcomes it
+    /// `coding`, under the forced `plan` with `plants` planted, and what it
     /// recorded.
-    fn restart_run(
-        coding: bool,
-        plants: &[seams::Plant],
-    ) -> (Vec<Vec<commonware_consensus::types::Height>>, Vec<String>) {
+    fn crash_run(coding: bool, plan: StorageIoPlan, plants: &[seams::Plant]) -> Recorded {
         use super::super::{
             crash::{Crash, Crashed},
             input::MarshalDisrupterExt,
@@ -2007,7 +2400,7 @@ mod tests {
         };
         use commonware_consensus::types::Height;
         use commonware_consensus_fuzz_core::SimplexCertificateMock;
-        let _forced = seams::force(seams::plans()[1]);
+        let _forced = seams::force(plan);
         runner::seams::reset();
         for plant in plants {
             seams::plant(*plant);
@@ -2043,7 +2436,33 @@ mod tests {
                     .collect()
             }
         });
-        (delivered, seams::take_readbacks())
+        (delivered, seams::take_readbacks(), seams::take_flips())
+    }
+
+    /// [`crash_run`] under the forced restart plan: the delivery logs of its
+    /// honest nodes and the read-back outcomes it recorded.
+    fn restart_run(coding: bool, plants: &[seams::Plant]) -> (Delivered, Vec<String>) {
+        let (delivered, readbacks, _) = crash_run(coding, seams::plans()[1], plants);
+        (delivered, readbacks)
+    }
+
+    /// The bit flip plan of bit select `bit`.
+    fn flip_plan(bit: u8) -> StorageIoPlan {
+        StorageIoPlan {
+            bit,
+            ..seams::plans()[2]
+        }
+    }
+
+    /// [`crash_run`] under the bit flip plan of bit select `bit`: the delivery
+    /// logs of its honest nodes and what its flip changed.
+    fn flip_run(
+        coding: bool,
+        bit: u8,
+        plants: &[seams::Plant],
+    ) -> (Delivered, Vec<Option<Landed>>) {
+        let (delivered, _, flips) = crash_run(coding, flip_plan(bit), plants);
+        (delivered, flips)
     }
 
     /// The message of the panic of `run`.
@@ -2179,5 +2598,380 @@ mod tests {
         ] {
             assert!(!is_voter_journal("engine-k1", partition), "{partition}");
         }
+    }
+
+    /// Writes `bytes` as blob `name` of `partition`, from its start, and syncs
+    /// it.
+    async fn write(context: &deterministic::Context, partition: &str, name: &[u8], bytes: &[u8]) {
+        let (blob, _) = context
+            .open(partition, name)
+            .await
+            .expect("a test blob opens");
+        blob.write_at(0, bytes.to_vec(), WriteOptions::default())
+            .await
+            .expect("a test blob is written");
+        blob.sync().await.expect("a test blob syncs");
+    }
+
+    /// Every byte of blob `name` of `partition`.
+    async fn read_all(context: &deterministic::Context, partition: &str, name: &[u8]) -> Vec<u8> {
+        let (blob, len) = context
+            .open(partition, name)
+            .await
+            .expect("a test blob opens");
+        if len == 0 {
+            return Vec::new();
+        }
+        let len = usize::try_from(len).expect("a test blob fits in memory");
+        blob.read_at(0, len, ReadOptions::DONT_CACHE)
+            .await
+            .expect("a test blob reads")
+            .coalesce()
+            .as_ref()
+            .to_vec()
+    }
+
+    /// A forced plan starts with no read-back or flip recorded on its thread,
+    /// whatever a run before it recorded.
+    #[test]
+    fn a_forced_plan_starts_with_no_recorded_readback_or_flip() {
+        seams::record_readback("an earlier read-back".to_string());
+        seams::record_flip(None);
+        let _forced = seams::force(seams::plans()[2]);
+        assert!(seams::take_readbacks().is_empty());
+        assert!(seams::take_flips().is_empty());
+    }
+
+    /// Bit selects `0` and `2` pick a flip of one blob, and `1` and `3` a flip
+    /// of both copies of a metadata store.
+    #[test]
+    fn each_bit_select_picks_its_flip_target() {
+        assert_eq!(
+            [0, 1, 2, 3].map(BitflipTarget::from_bit),
+            [
+                BitflipTarget::SlicedPage,
+                BitflipTarget::BothMetadataCopies,
+                BitflipTarget::SlicedPage,
+                BitflipTarget::BothMetadataCopies,
+            ]
+        );
+    }
+
+    /// Each partition of a victim's storage is classed by the store that holds
+    /// it: the application and cache metadata and the commit records and
+    /// section markers of every archive are metadata stores, the key and value
+    /// partitions of a multi-epoch node's prunable finalized-block archive
+    /// take no flip, and the freezer and ordinal partitions of the immutable
+    /// archives, the key and value partitions of the other prunable archives
+    /// and the voter journals take a flip of one blob.
+    #[test]
+    fn each_victim_partition_is_classed_by_its_store() {
+        let marshal = marshal_prefix(&"k1");
+        let class = |partition: &str| {
+            (
+                is_metadata_partition(partition),
+                is_prunable_finalized_blocks(partition),
+            )
+        };
+        for name in [
+            "application-metadata",
+            "cache-metadata",
+            "cache-cache-0-verified-metadata",
+            "cache-cache-3-finalizations-metadata",
+            "finalizations-by-height-metadata",
+            "finalized-blocks-metadata",
+        ] {
+            assert_eq!(class(&format!("{marshal}-{name}")), (true, false), "{name}");
+        }
+        for name in ["finalized-blocks-key", "finalized-blocks-value"] {
+            assert_eq!(class(&format!("{marshal}-{name}")), (false, true), "{name}");
+        }
+        for name in [
+            "finalized-blocks-freezer-table",
+            "finalized-blocks-freezer-key",
+            "finalized-blocks-freezer-value",
+            "finalized-blocks-ordinal",
+            "finalizations-by-height-freezer-table",
+            "finalizations-by-height-freezer-key",
+            "finalizations-by-height-freezer-value",
+            "finalizations-by-height-ordinal",
+            "finalizations-by-height-key",
+            "finalizations-by-height-value",
+            "cache-cache-0-verified-key",
+            "cache-cache-0-verified-value",
+        ] {
+            assert_eq!(
+                class(&format!("{marshal}-{name}")),
+                (false, false),
+                "{name}"
+            );
+        }
+        for journal in [
+            standard_journal(2),
+            coding_journal(&"k1"),
+            format!("{}-e0", multi_epoch_journals(2)),
+        ] {
+            assert_eq!(class(&journal), (false, false), "{journal}");
+        }
+    }
+
+    /// The stores a flip of both copies may draw are the metadata partitions
+    /// whose two copies both hold at least [`METADATA_MIN_LEN`] bytes, in the
+    /// order of the partitions: a missing partition, a store of two empty
+    /// copies, of one copy, of one empty copy or of a copy one byte short is
+    /// none, and neither is another partition whose blobs bear the copies'
+    /// names. With no such store, nothing flips.
+    #[test]
+    fn a_flip_of_both_copies_draws_a_store_whose_copies_are_both_populated() {
+        deterministic::Runner::default().start(|context| async move {
+            let min = METADATA_MIN_LEN as usize;
+            let stores = [
+                ("validator-k1-missing-metadata", None, None),
+                ("validator-k1-empty-metadata", Some(0), Some(0)),
+                ("validator-k1-left-metadata", Some(min), None),
+                ("validator-k1-single-metadata", Some(4 * min), Some(0)),
+                ("validator-k1-short-metadata", Some(min - 1), Some(4 * min)),
+                ("validator-k1-populated-metadata", Some(min), Some(4 * min)),
+                ("validator-k1-synced-metadata", Some(3 * min), Some(2 * min)),
+            ];
+            for (partition, left, right) in stores {
+                for (copy, len) in METADATA_COPIES.into_iter().zip([left, right]) {
+                    if let Some(len) = len {
+                        write(&context, partition, copy, &vec![0xa5; len]).await;
+                    }
+                }
+            }
+            let mut partitions: Vec<String> = stores
+                .iter()
+                .map(|(partition, _, _)| partition.to_string())
+                .collect();
+            let unpopulated = partitions.len() - 2;
+            for partition in [
+                "validator-k1-finalized-blocks-ordinal",
+                "validator-k1-finalized-blocks-key",
+            ] {
+                for copy in METADATA_COPIES {
+                    write(&context, partition, copy, &vec![0x5a; 4 * min]).await;
+                }
+                partitions.push(partition.to_string());
+            }
+            let min = METADATA_MIN_LEN;
+            assert_eq!(
+                both_metadata_candidates(&context, &partitions).await,
+                [
+                    MetadataCandidate {
+                        partition: "validator-k1-populated-metadata".to_string(),
+                        lens: [min, 4 * min],
+                    },
+                    MetadataCandidate {
+                        partition: "validator-k1-synced-metadata".to_string(),
+                        lens: [3 * min, 2 * min],
+                    },
+                ]
+            );
+            let mut ineligible = partitions[..unpopulated].to_vec();
+            ineligible.extend_from_slice(&partitions[stores.len()..]);
+            assert_eq!(
+                flip_both_metadata_copies(
+                    &context,
+                    &ineligible,
+                    &controller(Vec::new(), &[3; 16]),
+                    1
+                )
+                .await,
+                None
+            );
+        });
+    }
+
+    /// A flip of both copies of a metadata store synced twice with an entry
+    /// toggles one bit of each copy and nothing else, and the store's next
+    /// open fails with the error of a store whose copies both fail validation,
+    /// which holds one of the [`CORRUPTION_ERRORS`] displayed and
+    /// debug-formatted. A sync of an empty store writes a copy of
+    /// [`METADATA_MIN_LEN`] bytes.
+    #[test]
+    fn a_flip_of_both_copies_fails_the_open_of_the_store() {
+        use commonware_storage::metadata::{self, Config, Metadata};
+        let corrupted = |message: &str| {
+            CORRUPTION_ERRORS
+                .iter()
+                .any(|error| message.contains(error))
+        };
+        deterministic::Runner::default().start(|context| async move {
+            let config = |partition: &str| Config {
+                partition: partition.to_string(),
+                codec_config: (),
+            };
+            let empty = "validator-k1-empty-metadata";
+            Metadata::<_, u64, u64>::init(context.child("empty"), config(empty))
+                .await
+                .expect("an empty store opens")
+                .sync()
+                .await
+                .expect("an empty store syncs");
+            let mut lens = Vec::new();
+            for copy in METADATA_COPIES {
+                lens.push(read_all(&context, empty, copy).await.len() as u64);
+            }
+            lens.sort_unstable();
+            assert_eq!(lens, [0, METADATA_MIN_LEN]);
+
+            for bit in 0..8u8 {
+                let partition =
+                    seams::planted_metadata_store(&context, &marshal_prefix(&bit)).await;
+                let mut before = Vec::new();
+                for copy in METADATA_COPIES {
+                    before.push(read_all(&context, &partition, copy).await);
+                }
+                assert!(
+                    before
+                        .iter()
+                        .all(|copy| copy.len() as u64 > METADATA_MIN_LEN),
+                    "{before:?}"
+                );
+                let flip = flip_both_metadata_copies(
+                    &context,
+                    std::slice::from_ref(&partition),
+                    &controller(Vec::new(), &[bit; 16]),
+                    bit,
+                )
+                .await
+                .expect("both copies hold an entry");
+                assert_eq!(flip.partition, partition);
+                assert_eq!(flip.mask, 1 << bit);
+                for ((offset, copy), before) in
+                    flip.offsets.iter().zip(METADATA_COPIES).zip(&before)
+                {
+                    let after = read_all(&context, &partition, copy).await;
+                    let changed: Vec<usize> = (0..before.len())
+                        .filter(|i| before[*i] != after[*i])
+                        .collect();
+                    assert_eq!(changed, [*offset as usize], "{flip:?}");
+                    assert_eq!(before[changed[0]] ^ after[changed[0]], flip.mask);
+                }
+                match Metadata::<_, u64, u64>::init(context.child("reopened"), config(&partition))
+                    .await
+                {
+                    Err(metadata::Error::Corruption(message)) => {
+                        assert_eq!(message, "both metadata copies failed validation");
+                        let error = metadata::Error::Corruption(message);
+                        assert!(corrupted(&error.to_string()), "{error}");
+                        assert!(corrupted(&format!("{error:?}")), "{error:?}");
+                    }
+                    Err(error) => panic!("{partition}: {error:?}"),
+                    Ok(_) => panic!("{partition} opened after a flip of both copies"),
+                }
+            }
+        });
+    }
+
+    /// Bit selects `0` and `2` flip one blob of more than one page of a
+    /// partition that is neither a metadata store nor a key or value partition
+    /// of the prunable finalized-block archive, whatever those hold, and `1`
+    /// and `3` flip both copies of a metadata store whose copies are both
+    /// populated when there is one, and otherwise what `0` and `2` flip; each
+    /// flip toggles the bit of its bit select. With nothing a flip may land in,
+    /// nothing flips.
+    #[test]
+    fn a_flip_lands_in_what_its_bit_select_picks() {
+        deterministic::Runner::default().start(|context| async move {
+            let pages = vec![0x11; 3 * storage_io::PHYSICAL_PAGE_SIZE as usize];
+            let store = "validator-k1-cache-metadata".to_string();
+            let blocks = [
+                "validator-k1-finalized-blocks-key".to_string(),
+                "validator-k1-finalized-blocks-value".to_string(),
+            ];
+            let sliced = "validator-k1-finalized-blocks-ordinal".to_string();
+            for partition in blocks.iter().chain([&sliced]) {
+                write(&context, partition, b"section", &pages).await;
+            }
+            write(&context, &store, b"left", &pages).await;
+            write(&context, &store, b"right", &[]).await;
+            let partitions = [
+                store.clone(),
+                blocks[0].clone(),
+                blocks[1].clone(),
+                sliced.clone(),
+            ];
+            let controller = controller(Vec::new(), &[5; 16]);
+            for bit in 0..4 {
+                let landed = flip_selected(&context, &partitions, &controller, bit).await;
+                let Some(Landed::Blob(partition, flip)) = &landed else {
+                    panic!("{bit}: {landed:?}");
+                };
+                assert_eq!(partition, &sliced, "{bit}");
+                assert_eq!(flip.mask, 1 << bit);
+            }
+            write(&context, &store, b"right", &pages).await;
+            for bit in 0..4 {
+                let landed = flip_selected(&context, &partitions, &controller, bit).await;
+                match (BitflipTarget::from_bit(bit), &landed) {
+                    (BitflipTarget::BothMetadataCopies, Some(Landed::BothCopies(flip))) => {
+                        assert_eq!(flip.partition, store, "{bit}");
+                        assert_eq!(flip.mask, 1 << bit);
+                    }
+                    (BitflipTarget::SlicedPage, Some(Landed::Blob(partition, flip))) => {
+                        assert_eq!(partition, &sliced, "{bit}");
+                        assert_eq!(flip.mask, 1 << bit);
+                    }
+                    (target, landed) => panic!("{bit} {target:?}: {landed:?}"),
+                }
+            }
+            let unsliced = &partitions[..3];
+            for bit in 0..4 {
+                let landed = flip_selected(&context, unsliced, &controller, bit).await;
+                let both = BitflipTarget::from_bit(bit) == BitflipTarget::BothMetadataCopies;
+                assert_eq!(landed.is_some(), both, "{bit}: {landed:?}");
+                assert_eq!(flip_selected(&context, &[], &controller, bit).await, None);
+            }
+        });
+    }
+
+    /// A bit flip plan of bit select `0` or `1` repeats: two runs of one input
+    /// deliver the same heights and flip the same bits, on the standard and
+    /// the coding stack.
+    #[test]
+    fn bit_flip_plans_repeat() {
+        for coding in [false, true] {
+            for bit in [0, 1] {
+                let run = || flip_run(coding, bit, &[]);
+                assert_eq!(run(), run(), "coding={coding} bit={bit}");
+            }
+        }
+    }
+
+    /// Under a planted metadata store whose copies both hold an entry, a bit
+    /// flip plan of bit select `1` or `3` repeats: two runs of one input
+    /// deliver the same heights and flip the same bits, on the standard and
+    /// the coding stack.
+    #[test]
+    fn bit_flip_plans_on_a_planted_store_repeat() {
+        for coding in [false, true] {
+            for bit in [1, 3] {
+                let run = || flip_run(coding, bit, &[seams::Plant::FlipPlantedMetadata]);
+                assert_eq!(run(), run(), "coding={coding} bit={bit}");
+            }
+        }
+    }
+
+    /// The control of the stray-panic check on a flip of both copies: under a
+    /// bit flip plan of bit select `1` whose flip lands in a planted metadata
+    /// store, a task of the restarted victim that panics on an unrelated
+    /// assertion inside the window fails the run, since the flip excuses only
+    /// a panic that holds a corruption error or is a corruption stop.
+    #[test]
+    fn an_unrelated_victim_panic_after_a_flip_of_both_copies_fails_the_run() {
+        let message = failure(|| {
+            flip_run(
+                false,
+                1,
+                &[
+                    seams::Plant::FlipPlantedMetadata,
+                    seams::Plant::UnrelatedInWindow,
+                ],
+            );
+        });
+        assert!(message.starts_with(STRAY_PANIC), "{message}");
     }
 }
