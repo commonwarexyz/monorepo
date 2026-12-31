@@ -1,8 +1,12 @@
 //! Metrics registered by the ingress actor.
 
-use crate::multimmit::actors::{
-    BudgetMetrics, Depth,
-    metrics::{STAGE_LATENCY, Traffic, plane_counter},
+use super::config::IngressLimits;
+use crate::multimmit::{
+    actors::{
+        BudgetMetrics, Depth,
+        metrics::{STAGE_LATENCY, Traffic, plane_counter},
+    },
+    types::CodecConfig,
 };
 use commonware_runtime::{
     Metrics as MetricsTrait,
@@ -50,8 +54,8 @@ pub(super) struct Metrics {
 }
 
 impl Metrics {
-    pub(super) fn configure(&self, limits: super::config::IngressLimits, participants: usize) {
-        let (items, bytes) = limits.peer_share(participants);
+    pub(super) fn configure(&self, limits: IngressLimits, codec: CodecConfig) {
+        let (items, bytes) = limits.peer_share(codec);
         let _ = self.peer_items.try_set(items);
         let _ = self.peer_bytes.try_set(bytes);
         let _ = self.lane_items.try_set(limits.lane_items.get());

@@ -9,7 +9,7 @@ use crate::{
     types::Epoch,
 };
 use commonware_cryptography::Digest;
-use commonware_utils::{Array, Faults as _, N5f1, ordered::Set};
+use commonware_utils::{Array, ordered::Set};
 use std::{num::NonZeroUsize, sync::Arc};
 
 /// Smallest byte bound of one lane.
@@ -64,7 +64,7 @@ impl IngressLimits {
     pub(crate) fn from_profile<S: Scheme, D: Digest>(profile: &Profile<D>) -> Self {
         let resources = profile.resources();
         let codec = profile.codec();
-        let fault_domains = (N5f1::max_faults(codec.participants()) + 1) as usize;
+        let fault_domains = codec.safe_rank();
         let max_ingress_group_bytes = codec
             .encoded_bounds::<S, D>()
             .expect("profile must have validated its encoded protocol bounds")
@@ -87,13 +87,13 @@ impl IngressLimits {
         }
     }
 
-    /// Returns one peer's item and byte share of a lane in a committee of `participants`.
+    /// Returns one peer's item and byte share of a lane.
     ///
     /// Splitting a lane across `f + 1` fault domains leaves a whole share for a correct peer no
     /// matter how the faulty ones fill theirs. `lane_bytes` is sized so each share holds
     /// `PEER_SHARE_GROUPS` maximum-size groups.
-    pub(crate) fn peer_share(self, participants: usize) -> (usize, usize) {
-        let fault_domains = (N5f1::max_faults(participants) + 1) as usize;
+    pub(crate) fn peer_share(self, codec: CodecConfig) -> (usize, usize) {
+        let fault_domains = codec.safe_rank();
         (
             self.lane_items.get() / fault_domains,
             self.lane_bytes.get() / fault_domains,
@@ -243,13 +243,13 @@ mod tests {
                 participants,
                 PathLimits::new(pipeline_depth, extension_bound),
             );
-            let group = protocol
-                .codec_config()
+            let codec = protocol.codec_config();
+            let group = codec
                 .encoded_bounds::<FnDsa, Sha256Digest>()
                 .unwrap()
                 .max_ingress_group_bytes();
             let limits = IngressLimits::from_profile::<FnDsa, _>(&observer_profile(protocol));
-            let (peer_items, peer_bytes) = limits.peer_share(participants as usize);
+            let (peer_items, peer_bytes) = limits.peer_share(codec);
 
             assert!(
                 peer_bytes >= group.saturating_mul(PEER_SHARE_GROUPS),

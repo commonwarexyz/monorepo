@@ -6,12 +6,12 @@ use commonware_cryptography::{
         ops::{compute_public, sign_proof_of_possession, verify_proof_of_possession},
         variant::{MinPk, MinSig, Variant},
     },
-    certificate::{Attestation, Scheme as _},
+    certificate::{Attestation, Signer as _},
     ed25519, impl_certificate_bls12381_multisig,
     sha256::Digest as Sha256Digest,
 };
 use commonware_math::algebra::Random;
-use commonware_utils::{Faults, N3f1, TestRng, TryCollect, ordered::BiMap};
+use commonware_utils::{Faults, N3f1, NZU32, TestRng, TryCollect, ordered::BiMap};
 use criterion::{Criterion, criterion_group};
 
 const NAMESPACE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_BLS12381_MULTISIG_OPTIMISTIC_ASSEMBLE";
@@ -41,7 +41,7 @@ fn setup<V: Variant>(n: u32) -> (Multisig<V>, Vec<Attestation<Multisig<V>>>) {
         .zip(signing_publics)
         .try_collect()
         .unwrap();
-    let quorum = N3f1::quorum(n) as usize;
+    let quorum = N3f1::quorum(NZU32!(n)) as usize;
     let attestations = signing_keys
         .into_iter()
         .take(quorum + 1)
@@ -58,7 +58,7 @@ fn setup<V: Variant>(n: u32) -> (Multisig<V>, Vec<Attestation<Multisig<V>>>) {
 
 fn bench_variant<V: Variant>(c: &mut Criterion, variant: &str) {
     for (n, quorum) in [(100, 67), (298, 199)] {
-        assert_eq!(N3f1::quorum(n), quorum);
+        assert_eq!(N3f1::quorum(NZU32!(n)), quorum);
         let (scheme, attestations) = setup::<V>(n);
         for case in [Case::Valid, Case::Bad, Case::Spare, Case::Split] {
             bench_case::<_, Sha256Digest>(

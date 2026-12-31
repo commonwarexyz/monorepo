@@ -1,5 +1,5 @@
 use crate::simplex::marshal::resolver::handler;
-use commonware_actor::{Feedback, mailbox};
+use commonware_actor::Feedback;
 use commonware_cryptography::{Digest, ed25519::PublicKey};
 use commonware_resolver::{Fetch, Resolver as ResolverTrait, TargetedResolver};
 use commonware_runtime::Metrics;
@@ -35,23 +35,22 @@ pub type FetchRecord<C> = Fetch<handler::Key<C>, handler::Annotation>;
 /// A targeted fetch recorded by [`RecordingResolver`], with the peers it names.
 pub type TargetedFetch<C> = (FetchRecord<C>, NonEmptyVec<PublicKey>);
 
-/// A resolver for marshal that records every request and answers none. It keeps the requests that
-/// no retain predicate has removed. It holds the sender of marshal's handler channel, so a test
-/// delivers a response by enqueueing it.
+/// A resolver that records requests and answers none. Tests use the handler to deliver
+/// peer responses and requests. Retain predicates remove requests from the active set.
 #[derive(Clone)]
 pub struct RecordingResolver<C: Digest> {
     fetches: Arc<Mutex<Vec<FetchRecord<C>>>>,
     targeted: Arc<Mutex<Vec<TargetedFetch<C>>>>,
     active: Arc<Mutex<Vec<FetchRecord<C>>>>,
-    sender: mailbox::Sender<handler::Message<C>>,
+    sender: handler::Handler<C>,
 }
 
 impl<C: Digest> RecordingResolver<C> {
     /// Returns the receiver to start marshal with and the resolver that feeds it.
     pub fn holding(metrics: impl Metrics) -> (handler::Receiver<C>, Self) {
-        let (sender, receiver) = mailbox::new(metrics, NZUsize!(100));
+        let (receiver, sender) = handler::init(metrics, NZUsize!(100));
         (
-            handler::Receiver::new(receiver),
+            receiver,
             Self {
                 fetches: Arc::default(),
                 targeted: Arc::default(),
@@ -82,7 +81,8 @@ impl<C: Digest> RecordingResolver<C> {
         self.targeted.lock().is_empty()
     }
 
-    /// Hands marshal a resolver message, as the resolver engine does for a peer's response.
+    /// Hands marshal a resolver message, as the resolver engine does for a peer's response or
+    /// request.
     pub(crate) fn enqueue(&self, message: handler::Message<C>) -> Feedback {
         self.sender.enqueue(message)
     }

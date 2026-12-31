@@ -294,7 +294,7 @@ impl<B, S> crate::Application<deterministic::Context> for RecordingVerifyingApp<
 where
     B: CertifiableBlock,
     B::Context: Epochable + Send + Sync + 'static,
-    S: commonware_cryptography::certificate::Scheme,
+    S: commonware_cryptography::certificate::Attester,
 {
     type Block = B;
     type Context = B::Context;
@@ -367,7 +367,7 @@ impl<B, S> crate::Application<deterministic::Context> for WalkingVerifyingApp<B,
 where
     B: CertifiableBlock,
     B::Context: Epochable + Send + Sync + 'static,
-    S: commonware_cryptography::certificate::Scheme,
+    S: commonware_cryptography::certificate::Attester,
 {
     type Block = B;
     type Context = B::Context;

@@ -92,7 +92,7 @@ impl<S: Scheme> Generic<S> {
         verification: SignatureVerification,
         strategy: &impl Strategy,
     ) -> Result<DaCertificate<S, D>, Error> {
-        if !<S::Da as certificate::Scheme>::is_attributable() {
+        if !<S::Da as certificate::Attester>::is_attributable() {
             return Err(Error::Receipts);
         }
         if let Some(vote) = votes.first()
@@ -205,7 +205,7 @@ impl<S: Scheme> Generic<S> {
     ) -> Result<Vec<Participant>, Error> {
         let da = self.da();
         let header = votes.first().ok_or(Error::Quorum)?.header();
-        let verification = certificate::Scheme::verify_attestations::<_, RoleDigest, _>(
+        let verification = certificate::Attester::verify_attestations::<_, RoleDigest, _>(
             da,
             rng,
             &DaSubject::new(header),
@@ -471,7 +471,7 @@ fn assemble_role<'a, R, T, G>(
     strategy: &impl Strategy,
 ) -> Result<R::Certificate, Error>
 where
-    R: for<'s> certificate::Scheme<Subject<'s, RoleDigest> = &'s T>,
+    R: for<'s> certificate::Attester<Subject<'s, RoleDigest> = &'s T>,
     G: CryptoRng,
 {
     let attestations = attestations.cloned().collect::<Vec<_>>();

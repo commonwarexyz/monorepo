@@ -2,7 +2,7 @@
 
 use crate::Simd;
 #[cfg(not(miri))]
-use crate::{ArmV9, ClMul, Neon, X86V4C};
+use crate::{ArmV9, ClMul, Neon, Operation, X86V4C};
 #[cfg(not(miri))]
 use arbitrary::Unstructured;
 
@@ -789,6 +789,53 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
             longs(n, n.u64_leading_zeros(n.u64_load(&lz))),
             longs(e, e.u64_leading_zeros(e.u64_load(&lz)))
         );
+    }
+    {
+        // Live vectors derived before zero_upper must survive intact across VZEROUPPER.
+        struct CheckZeroUpper {
+            w0: [u32; 16],
+            w1: [u32; 16],
+            l0: [u64; 8],
+            l1: [u64; 8],
+            q0: [u32; 4],
+            q1: [u32; 4],
+        }
+        impl<S: Simd> Operation<S> for &CheckZeroUpper {
+            type Output = ([u32; 16], [u64; 8], [u32; 4]);
+
+            fn portable(self, _simd: S) -> Self::Output {
+                unreachable!("only executed on X86V4C profiles")
+            }
+
+            #[inline(always)]
+            fn x86_v4c(self, simd: S) -> Self::Output
+            where
+                S: X86V4C,
+            {
+                let vw = simd.u32_rotate_right::<7>(
+                    simd.u32_add(simd.u32_load(&self.w0), simd.u32_load(&self.w1)),
+                );
+                let vl = simd.u64_xor(simd.u64_load(&self.l0), simd.u64_load(&self.l1));
+                let vq = simd.u32x4_add(simd.u32x4_load(&self.q0), simd.u32x4_load(&self.q1));
+                simd.zero_upper();
+                let mut out_w = [0u32; 16];
+                let mut out_l = [0u64; 8];
+                let mut out_q = [0u32; 4];
+                simd.u32_store(simd.u32_xor(vw, simd.u32_load(&self.w1)), &mut out_w);
+                simd.u64_store(simd.u64_add(vl, simd.u64_load(&self.l0)), &mut out_l);
+                simd.u32x4_store(simd.u32x4_xor(vq, simd.u32x4_load(&self.q1)), &mut out_q);
+                (out_w, out_l, out_q)
+            }
+        }
+        let op = CheckZeroUpper {
+            w0: u.arbitrary()?,
+            w1: u.arbitrary()?,
+            l0: u.arbitrary()?,
+            l1: u.arbitrary()?,
+            q0: u.arbitrary()?,
+            q1: u.arbitrary()?,
+        };
+        assert_eq!(n.execute(&op), e.execute(&op));
     }
     Ok(())
 }

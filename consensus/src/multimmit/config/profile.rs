@@ -11,7 +11,6 @@ use crate::{
     types::{Participant, View, ViewDelta},
 };
 use commonware_cryptography::{Digest, Hasher};
-use commonware_utils::{Faults as _, N5f1};
 use core::{num::NonZeroUsize, time::Duration};
 use std::sync::Arc;
 
@@ -142,25 +141,24 @@ fn uncovered_block_slots<D: Digest>(protocol: &Protocol<D>, retained: u64) -> u6
         .fold(0, u64::saturating_add)
 }
 
-/// Returns the live work a committee of `participants` bounds: uncertified future traffic,
-/// in-flight verification, and publications ordering has not yet retired.
+/// Bounds the committee's uncertified future traffic, in-flight verification,
+/// and publications that ordering has yet to retire.
 ///
 /// The liveness partition holds the atomic timeout choice and one self-certifying proof.
-fn live_work(participants: usize) -> u64 {
-    let committee = participants.max(1) as u64;
-    let quorum = N5f1::quorum(participants).max(1) as u64;
+fn live_work(codec: CodecConfig) -> u64 {
+    let committee = codec.participants() as u64;
+    let quorum = codec.view_quorum() as u64;
     quorum
         .saturating_add(committee.saturating_mul(LIVE_SLOTS_PER_PARTICIPANT))
         .saturating_add((TIMEOUT_CHOICE_SLOTS + VIEW_PROOF_SLOTS) as u64)
 }
 
-/// Returns the most durable external actions, publications among them, an engine keeps awaiting
-/// acknowledgement for a committee of `participants`.
+/// Bounds the durable actions awaiting acknowledgement, including publications.
 ///
 /// A relay that serves those publications back to the engine keeps at least this many of its own
 /// blocks.
-pub(crate) fn max_outbox_effects(participants: usize) -> NonZeroUsize {
-    NonZeroUsize::new(usize::try_from(live_work(participants)).unwrap_or(usize::MAX))
+pub(crate) fn max_outbox_effects(codec: CodecConfig) -> NonZeroUsize {
+    NonZeroUsize::new(usize::try_from(live_work(codec)).unwrap_or(usize::MAX))
         .expect("live work must be non-zero")
 }
 
@@ -559,9 +557,9 @@ impl<D: Digest> Profile<D> {
         tuning: ResolvedTuning,
         resources: ResourceLimits,
     ) -> Result<(), Error> {
-        let participants = protocol.codec_config().participants();
+        let codec = protocol.codec_config();
         if let Role::Validator(participant) = role
-            && participant.get() as usize >= participants
+            && participant.get() as usize >= codec.participants()
         {
             return Err(Error::ValidatorOutOfRange(participant));
         }
@@ -597,7 +595,7 @@ impl<D: Digest> Profile<D> {
 
         // Every core lane's byte bound is a multiple of the artifact byte limit, and the largest
         // must fit.
-        let max_artifact_bytes = max_lane_artifacts(&resources, protocol.codec_config().chains())
+        let max_artifact_bytes = max_lane_artifacts(&resources, codec.chains())
             .map_or(0, |per_artifact| usize::MAX / per_artifact);
         if resources.max_artifact_bytes() > max_artifact_bytes {
             return Err(Error::ArtifactByteLimitTooLarge {
@@ -608,7 +606,7 @@ impl<D: Digest> Profile<D> {
 
         // The live view needs a quorum of messages plus its own artifacts, and every retained view
         // below it needs at least its exit proof.
-        let required = N5f1::quorum(participants) as usize + LIVE_VIEW_SLOTS;
+        let required = codec.view_quorum() + LIVE_VIEW_SLOTS;
         let actual = resources.max_cached_artifacts();
         if actual < required {
             return Err(Error::ArtifactCacheTooSmall { required, actual });
@@ -638,7 +636,7 @@ impl<D: Digest> Profile<D> {
         let pinned = Self::required_pinned_finality_pools(tuning.view_retention, resources)
             .ok_or(Error::Overflow)?;
         let required = pinned
-            .checked_add((N5f1::max_faults(participants) + 1) as usize)
+            .checked_add(codec.safe_rank())
             .ok_or(Error::Overflow)?;
         if resources.max_finality_pools() < required {
             return Err(Error::FinalityPoolCapacityTooSmall {
@@ -647,8 +645,7 @@ impl<D: Digest> Profile<D> {
             });
         }
 
-        protocol
-            .codec_config()
+        codec
             .chains()
             .checked_mul(tuning.carry_horizon.get())
             .ok_or(Error::Overflow)?;
@@ -704,9 +701,9 @@ impl<D: Digest> Profile<D> {
     /// manifest sustainable. The derived values exceed those minima because a retained view holds a
     /// whole view's working set.
     fn derive(protocol: &Protocol<D>, tuning: ResolvedTuning) -> ResourceLimits {
-        let participants = protocol.codec_config().participants();
+        let codec = protocol.codec_config();
         let retained = tuning.view_retention.get().saturating_add(1);
-        let committee = participants.max(1) as u64;
+        let committee = codec.participants() as u64;
 
         let nonzero_usize = |value: u64| {
             NonZeroUsize::new(usize::try_from(value.max(1)).unwrap_or(usize::MAX))
@@ -716,7 +713,7 @@ impl<D: Digest> Profile<D> {
         let per_view = committee
             .saturating_mul(VIEW_SLOTS_PER_PARTICIPANT)
             .saturating_add(VIEW_SLOTS_PER_VIEW);
-        let live = live_work(participants);
+        let live = live_work(codec);
         let future = committee.saturating_mul(FUTURE_ARTIFACTS_PER_PARTICIPANT);
 
         // How far above the durable view uncertified traffic is admitted. A node that retains
@@ -1057,7 +1054,7 @@ mod tests {
                         .saturating_sub(view_retention + 13)
                         * HEIGHT_WINDOW_PIPELINES
                         * VERIFIED_BLOCKS_PER_HEIGHT as u64;
-                    let cached = live_work(participants as usize)
+                    let cached = live_work(codec)
                         + (committee * VIEW_SLOTS_PER_PARTICIPANT + VIEW_SLOTS_PER_VIEW)
                             * (view_retention + 1)
                         + codec.chains() as u64 * uncovered;
@@ -1165,7 +1162,7 @@ mod tests {
                 let profile =
                     profile(participants, view_retention).expect("derived profile must be valid");
                 let resources = profile.resources();
-                let quorum = N5f1::quorum(participants as usize) as usize;
+                let quorum = profile.codec().view_quorum();
                 let retained = view_retention as usize + 1;
                 assert!(
                     resources.max_cached_artifacts() >= quorum + 3 + retained,
@@ -1419,12 +1416,10 @@ mod tests {
     #[test]
     fn the_outbox_bound_matches_the_derived_resources() {
         for participants in [1u32, 6, 11, 50] {
+            let profile = profile(participants, 64).unwrap();
             assert_eq!(
-                max_outbox_effects(participants as usize).get(),
-                profile(participants, 64)
-                    .unwrap()
-                    .resources()
-                    .max_outbox_effects(),
+                max_outbox_effects(profile.codec()).get(),
+                profile.resources().max_outbox_effects(),
                 "outbox bound must match the derived resources for participants={participants}"
             );
         }

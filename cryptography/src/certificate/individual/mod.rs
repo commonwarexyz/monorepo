@@ -6,8 +6,8 @@
 //! A [`Certificate`] contains a signer bitmap followed by a bundle for a single subject.
 //! Each set bit corresponds to one signature, in ascending signer index order.
 //!
-//! [`Generic`] supports any [`Signer`](crate::Signer). Each signature scheme provides a macro
-//! that wraps it in a protocol's [`Scheme`](crate::certificate::Scheme) implementation.
+//! [`Generic`] accepts any signing key that implements [`crate::Signer`]. Each scheme
+//! provides a macro that implements [`crate::certificate::Signer`] for the protocol.
 //! Schemes whose public keys implement [`BatchVerifier`](crate::BatchVerifier) can verify
 //! certificates in batches.
 

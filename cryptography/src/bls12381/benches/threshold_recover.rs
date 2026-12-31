@@ -7,7 +7,7 @@ use commonware_cryptography::{
     ed25519::PrivateKey,
 };
 use commonware_parallel::Sequential;
-use commonware_utils::{Faults, N3f1, TryCollect, test_rng};
+use commonware_utils::{Faults, N3f1, NZU32, TryCollect, test_rng};
 use criterion::{BatchSize, Criterion, criterion_group};
 use std::hint::black_box;
 
@@ -17,7 +17,7 @@ fn bench_threshold_recover(c: &mut Criterion) {
     let msg = b"hello";
     for mode in [Mode::NonZeroCounter, Mode::RootsOfUnity] {
         for &n in &[5, 10, 20, 50, 100, 250, 500, 1000, 2000, 4000] {
-            let t = N3f1::quorum(n);
+            let t = N3f1::quorum(NZU32!(n));
             c.bench_function(
                 &format!("{}/mode={:?} n={} t={}", module_path!(), mode, n, t),
                 |b| {

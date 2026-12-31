@@ -7,7 +7,7 @@ use crate::{
     Reporter,
     simplex::{
         actors::span::ViewSpan,
-        scheme::Scheme,
+        scheme::CertificateVerifier,
         types::{
             Activity, Certificate, ConflictingFinalize, ConflictingNotarize, Kind, NullifyFinalize,
             Proposal, Vote,
@@ -15,7 +15,7 @@ use crate::{
     },
     types::{Attributable, Participant, Round as Rnd},
 };
-use commonware_cryptography::Digest;
+use commonware_cryptography::{Digest, certificate::Attester};
 use commonware_p2p::Blocker;
 use commonware_parallel::Strategy;
 use commonware_utils::{N3f1, ordered::Quorum};
@@ -25,7 +25,7 @@ use tracing::Span;
 
 /// Per-view state for vote accumulation and certificate tracking.
 pub struct Round<
-    S: Scheme<D>,
+    S: Attester,
     B: Blocker<Name = S::Name>,
     D: Digest,
     R: Reporter<Activity = Activity<S, D>>,
@@ -53,8 +53,12 @@ pub struct Round<
     span: ViewSpan,
 }
 
-impl<S: Scheme<D>, B: Blocker<Name = S::Name>, D: Digest, R: Reporter<Activity = Activity<S, D>>>
-    Round<S, B, D, R>
+impl<
+    S: Attester + CertificateVerifier<D>,
+    B: Blocker<Name = S::Name>,
+    D: Digest,
+    R: Reporter<Activity = Activity<S, D>>,
+> Round<S, B, D, R>
 {
     /// Creates a round that retains votes for certificate assembly.
     pub fn new(

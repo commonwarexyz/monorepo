@@ -12,7 +12,8 @@ use std::{sync::Arc, vec::Vec};
 /// Implementing this trait signifies that the encoded representation of this type *always* has the
 /// same byte length, regardless of the specific value.
 ///
-/// This automatically provides implementations of [EncodeSize] and [MaxEncodeSize].
+/// Every fixed-size type implements [EncodeSize] and [MaxEncodeSize] automatically.
+/// Those that implement [Read] also get [ReadSize].
 pub trait FixedSize {
     /// The size of the encoded value (in bytes).
     const SIZE: usize;
@@ -287,6 +288,24 @@ impl<T: Read> Read for Arc<T> {
     }
 }
 
+/// Determines the encoded length of the next value without advancing the buffer.
+///
+/// [FixedSize] values need no input. A variable-size value can use a tag or
+/// length prefix to locate its end without decoding its contents.
+pub trait ReadSize: Read {
+    /// Returns the number of bytes [Read::read_cfg] consumes on success, including
+    /// any prefix. Reject an incomplete or invalid prefix and respect `cfg` limits.
+    /// The caller checks that the full value is available.
+    fn peek_size(buf: &impl Buf, cfg: &Self::Cfg) -> Result<usize, Error>;
+}
+
+impl<T: Read + FixedSize> ReadSize for T {
+    #[inline]
+    fn peek_size(_: &impl Buf, _: &Self::Cfg) -> Result<usize, Error> {
+        Ok(T::SIZE)
+    }
+}
+
 /// Trait combining [Write] and [EncodeSize] for types that can be fully encoded.
 ///
 /// This trait provides the convenience [Encode::encode] method which handles
@@ -401,6 +420,14 @@ pub trait EncodeFixed: Write + FixedSize {
 
 // Automatically implement `EncodeFixed` for types that implement `Write` and `FixedSize`.
 impl<T: Write + FixedSize> EncodeFixed for T {}
+
+/// A value that converts to its `N` encoded bytes.
+///
+/// Conversion to `[u8; N]` must agree with [`EncodeFixed::encode_fixed`].
+/// `#[derive(FixedArray)]` implements this trait at the encoded width.
+pub trait FixedArray<const N: usize>: EncodeFixed + Into<[u8; N]> {}
+
+impl<const N: usize> FixedArray<N> for [u8; N] {}
 
 /// Convenience trait for [FixedSize] types that can be decoded directly from a fixed-size array.
 pub trait DecodeFixed: Read<Cfg = ()> + FixedSize {
@@ -538,12 +565,16 @@ mod tests {
         const SIZE: usize = 2;
     }
 
+    fn into_array<const N: usize>(value: impl FixedArray<N>) -> [u8; N] {
+        value.into()
+    }
+
     #[test]
     fn test_fixed_array() {
         let value = FixedBytes([1, 2]);
         let encoded: [u8; FixedBytes::SIZE] = (&value).into();
         assert_eq!(encoded, [1, 2]);
-        assert_eq!(<[u8; FixedBytes::SIZE]>::from(value), encoded);
+        assert_eq!(into_array(value), encoded);
         assert_eq!(FixedBytes::try_from(encoded).unwrap(), FixedBytes([1, 2]));
         assert_eq!(FixedBytes::try_from(&encoded).unwrap(), FixedBytes([1, 2]));
         assert_eq!(
@@ -601,7 +632,7 @@ mod tests {
         let value = InfallibleFixedBytes([1, 2]);
         let encoded: [u8; InfallibleFixedBytes::SIZE] = (&value).into();
         assert_eq!(encoded, [1, 2]);
-        assert_eq!(<[u8; InfallibleFixedBytes::SIZE]>::from(value), encoded);
+        assert_eq!(into_array(value), encoded);
         assert_eq!(
             InfallibleFixedBytes::from(encoded),
             InfallibleFixedBytes([1, 2])
@@ -647,7 +678,7 @@ mod tests {
         let value = GenericFixed::<3>([1, 2, 3]);
         let encoded: [u8; 3] = (&value).into();
         assert_eq!(encoded, [1, 2, 3]);
-        assert_eq!(<[u8; 3]>::from(value), encoded);
+        assert_eq!(into_array(value), encoded);
         assert_eq!(
             GenericFixed::<3>::try_from(encoded).unwrap(),
             GenericFixed([1, 2, 3])
@@ -662,8 +693,10 @@ mod tests {
         );
     }
 
+    type WireBytes<const N: usize> = [u8; N];
+
     #[derive(Debug, Eq, PartialEq, FixedArray)]
-    #[fixed_array(infallible, bytes([u8; N]))]
+    #[fixed_array(infallible, bytes(WireBytes<N>))]
     struct GenericInfallible<const N: usize>([u8; N]);
 
     impl<const N: usize> Write for GenericInfallible<N> {
@@ -689,7 +722,7 @@ mod tests {
         let value = GenericInfallible::<3>([1, 2, 3]);
         let encoded: [u8; 3] = (&value).into();
         assert_eq!(encoded, [1, 2, 3]);
-        assert_eq!(<[u8; 3]>::from(value), encoded);
+        assert_eq!(into_array(value), encoded);
         assert_eq!(
             GenericInfallible::<3>::from(encoded),
             GenericInfallible([1, 2, 3])
@@ -747,7 +780,7 @@ mod tests {
         };
         let encoded: [u8; 2] = (&value).into();
         assert_eq!(encoded, [1, 2]);
-        assert_eq!(<[u8; 2]>::from(value).as_ref(), &[1, 2]);
+        assert_eq!(into_array(value), encoded);
         assert_eq!(
             BoundedGeneric::<Bounded>::try_from(encoded).unwrap().raw,
             [1, 2]
@@ -800,7 +833,7 @@ mod tests {
         };
         let encoded: [u8; LifetimeFixed::SIZE] = (&value).into();
         assert_eq!(encoded, [1, 2]);
-        assert_eq!(<[u8; LifetimeFixed::SIZE]>::from(value).as_ref(), &[1, 2]);
+        assert_eq!(into_array(value), encoded);
         assert_eq!(LifetimeFixed::try_from(encoded).unwrap().raw, [1, 2]);
         assert_eq!(LifetimeFixed::try_from(&encoded).unwrap().raw, [1, 2]);
         assert_eq!(

@@ -2,15 +2,16 @@
 //!
 //! # Roles
 //!
-//! Multimmit uses a separate certificate scheme for each of three roles.
+//! Each role requires [`certificate::Signer`] because Multimmit recovers without
+//! replaying local signatures.
 //!
-//! - The ordinary [`Bundler`] signs transaction blocks, leader blocks, votes, and novotes. V-QCs
-//!   and L-QCs carry a [`Bundle`](Bundler::Bundle) of attestations. Each certificate's transcript
-//!   identifies the [`OrdinarySubject`] each signer attested to.
-//! - The data-availability [`certificate::Scheme`] signs [`DaSubject`]s and forms DA certificates
-//!   at `n - 2f` ([`Available`]).
-//! - The nullification [`certificate::Scheme`] signs [`NullifySubject`]s and forms nullifications
-//!   at `2f + 1` ([`NullifyFaults`]).
+//! - The ordinary role signs transaction blocks, leader blocks, votes and novotes.
+//!   It also implements [`Bundler`] to form V-QCs and L-QCs. Each certificate's
+//!   transcript identifies the [`OrdinarySubject`] each signer attested to.
+//! - The data availability role signs [`DaSubject`]s. A DA certificate requires
+//!   `n - 2f` signers ([`Available`]).
+//! - The nullification role signs [`NullifySubject`]s. A nullification requires
+//!   `2f + 1` signers ([`NullifyFaults`]).
 //!
 //! A role can only sign its own subject type. A [`Scheme`] names one scheme per role, and
 //! [`Generic`] implements Multimmit's structural checks, signing, verification, and assembly once
@@ -60,7 +61,7 @@ use crate::{
     types::{Epoch, Height, Round},
 };
 use bytes::Bytes;
-use commonware_codec::{Encode, Read};
+use commonware_codec::{Encode, FixedSize, Read};
 use commonware_cryptography::{
     Digest,
     certificate::{
@@ -69,8 +70,7 @@ use commonware_cryptography::{
     sha256,
 };
 use commonware_utils::{Array, Faults, N5f1, union};
-use core::{fmt::Debug, hash::Hash};
-use num_traits::ToPrimitive;
+use core::{fmt::Debug, hash::Hash, num::NonZeroU32};
 
 pub mod fn_dsa;
 #[cfg(any(test, feature = "mocks"))]
@@ -306,11 +306,8 @@ impl Epochable for NullifySubject {
 pub struct Available;
 
 impl Faults for Available {
-    fn max_faults(n: impl ToPrimitive) -> u32 {
-        let n = n
-            .to_u32()
-            .expect("n must be a non-negative integer that fits in u32");
-        n - N5f1::da_quorum(n)
+    fn max_faults(n: NonZeroU32) -> u32 {
+        n.get() - N5f1::da_quorum(n)
     }
 }
 
@@ -319,11 +316,8 @@ impl Faults for Available {
 pub struct NullifyFaults;
 
 impl Faults for NullifyFaults {
-    fn max_faults(n: impl ToPrimitive) -> u32 {
-        let n = n
-            .to_u32()
-            .expect("n must be a non-negative integer that fits in u32");
-        n - N5f1::nullification_quorum(n)
+    fn max_faults(n: NonZeroU32) -> u32 {
+        n.get() - N5f1::nullification_quorum(n)
     }
 }
 
@@ -337,13 +331,13 @@ pub type NullificationOf<S> = <<S as Scheme>::Nullify as Verifier>::Certificate;
 pub type BundleOf<S> = <<S as Scheme>::Ordinary as Bundler>::Bundle;
 
 /// The signature type of a suite's ordinary keys.
-pub type OrdinarySignature<S> = <<S as Scheme>::Ordinary as certificate::Scheme>::Signature;
+pub type OrdinarySignature<S> = <<S as Scheme>::Ordinary as certificate::Attester>::Signature;
 
 /// The signature type of a suite's data-availability keys.
-pub type DaSignature<S> = <<S as Scheme>::Da as certificate::Scheme>::Signature;
+pub type DaSignature<S> = <<S as Scheme>::Da as certificate::Attester>::Signature;
 
 /// The signature type of a suite's nullification keys.
-pub type NullifySignature<S> = <<S as Scheme>::Nullify as certificate::Scheme>::Signature;
+pub type NullifySignature<S> = <<S as Scheme>::Nullify as certificate::Attester>::Signature;
 
 /// A suite of signature schemes for Multimmit's three key roles.
 ///
@@ -362,17 +356,25 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     type Name: Array;
 
     /// Signs blocks and view messages and bundles the attestations for V-QCs and L-QCs.
-    type Ordinary: for<'a> Bundler<Name = Self::Name, Subject<'a, RoleDigest> = OrdinarySubject>;
+    ///
+    /// Sealing needs the exact width of each missing producer signature to check the
+    /// export size before fencing the epoch partition.
+    type Ordinary: Bundler
+        + for<'a> certificate::Signer<
+            Name = Self::Name,
+            Signature: FixedSize,
+            Subject<'a, RoleDigest> = OrdinarySubject,
+        >;
 
     /// Signs data-availability votes and forms DA certificates.
-    type Da: for<'a> certificate::Scheme<
+    type Da: for<'a> certificate::Signer<
             Name = Self::Name,
             Faults = Available,
             Subject<'a, RoleDigest> = &'a DaSubject,
         >;
 
     /// Signs nullify shares and forms nullifications.
-    type Nullify: for<'a> certificate::Scheme<
+    type Nullify: for<'a> certificate::Signer<
             Name = Self::Name,
             Faults = NullifyFaults,
             Subject<'a, RoleDigest> = &'a NullifySubject,

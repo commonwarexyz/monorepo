@@ -13,7 +13,7 @@ use crate::{
     types::{Epoch, View, ViewDelta},
 };
 pub use actor::Actor;
-use commonware_cryptography::certificate::Scheme;
+use commonware_cryptography::certificate::Attester;
 use commonware_p2p::Blocker;
 use commonware_parallel::Strategy;
 pub use ingress::{Mailbox, Message};
@@ -21,7 +21,7 @@ pub use round::Round;
 use std::num::NonZeroUsize;
 pub use verifier::Verifier;
 
-pub struct Config<S: Scheme, B: Blocker, Re: Reporter, Rl: Relay, T: Strategy> {
+pub struct Config<S: Attester, B: Blocker, Re: Reporter, Rl: Relay, T: Strategy> {
     pub scheme: S,
 
     pub blocker: B,
@@ -57,7 +57,7 @@ mod tests {
             config::{ForwardPolicy, SkipBudget},
             elector::RoundRobin,
             metrics::TimeoutReason,
-            mocks, quorum,
+            mocks,
             scheme::{
                 Scheme, bls12381_multisig,
                 bls12381_threshold::{
@@ -77,7 +77,7 @@ mod tests {
     use commonware_cryptography::{
         Hasher as _, Sha256, Signer,
         bls12381::primitives::variant::{MinPk, MinSig, Variant},
-        certificate::mocks::Fixture,
+        certificate::{Roster as _, mocks::Fixture},
         ed25519::{PrivateKey, PublicKey},
         sha256::Digest as Sha256Digest,
     };
@@ -94,7 +94,11 @@ mod tests {
         tokio,
     };
     use commonware_utils::{
-        NZUsize, TestRng, non_empty, ordered::Set, probability, sync::Mutex, test_rng,
+        N3f1, NZUsize, TestRng, non_empty,
+        ordered::{Quorum as _, Set},
+        probability,
+        sync::Mutex,
+        test_rng,
     };
     use std::{marker::PhantomData, num::NonZeroU32, sync::Arc, time::Duration};
     use tracing::{Level, Span};
@@ -323,42 +327,42 @@ mod tests {
     fn build_notarization<S: Scheme<Sha256Digest>>(
         schemes: &[S],
         proposal: &Proposal<Sha256Digest>,
-        count: usize,
     ) -> Notarization<S, Sha256Digest> {
+        let verifier = &schemes[0];
         let votes: Vec<_> = schemes
             .iter()
-            .take(count)
+            .take(verifier.participants().quorum::<N3f1>() as usize)
             .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
             .collect();
-        Notarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential)
+        Notarization::from_notarizes(verifier, non_empty![@&votes], &Sequential)
             .expect("notarization requires a quorum of votes")
     }
 
     fn build_nullification<S: Scheme<Sha256Digest>>(
         schemes: &[S],
         round: Round,
-        count: usize,
     ) -> Nullification<S> {
+        let verifier = &schemes[0];
         let votes: Vec<_> = schemes
             .iter()
-            .take(count)
+            .take(verifier.participants().quorum::<N3f1>() as usize)
             .map(|scheme| Nullify::sign::<Sha256Digest>(scheme, round).unwrap())
             .collect();
-        Nullification::from_nullifies(&schemes[0], non_empty![@&votes], &Sequential)
+        Nullification::from_nullifies(verifier, non_empty![@&votes], &Sequential)
             .expect("nullification requires a quorum of votes")
     }
 
     fn build_finalization<S: Scheme<Sha256Digest>>(
         schemes: &[S],
         proposal: &Proposal<Sha256Digest>,
-        count: usize,
     ) -> Finalization<S, Sha256Digest> {
+        let verifier = &schemes[0];
         let votes: Vec<_> = schemes
             .iter()
-            .take(count)
+            .take(verifier.participants().quorum::<N3f1>() as usize)
             .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
             .collect();
-        Finalization::from_finalizes(&schemes[0], non_empty![@&votes], &Sequential)
+        Finalization::from_finalizes(verifier, non_empty![@&votes], &Sequential)
             .expect("finalization requires a quorum of votes")
     }
 
@@ -490,7 +494,7 @@ mod tests {
                 ..
             } = fixture(&mut rng, b"batcher_optimistic_recovery", 5);
             assert!(!S::is_attributable());
-            let quorum = quorum(schemes.len().try_into().unwrap()) as usize;
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
             let round_id = Round::new(Epoch::new(9), View::new(7));
             let proposal = Proposal::new(round_id, View::new(6), Sha256::hash(&[b"optimistic"]));
             let votes: Vec<_> = schemes
@@ -539,16 +543,12 @@ mod tests {
                 let conflicting =
                     Proposal::new(round_id, View::new(6), Sha256::hash(&[b"conflicting"]));
                 let certificate = match kind {
-                    Kind::Notarization => Certificate::Finalization(build_finalization(
-                        &schemes,
-                        &conflicting,
-                        quorum,
-                    )),
-                    Kind::Finalization => Certificate::Notarization(build_notarization(
-                        &schemes,
-                        &conflicting,
-                        quorum,
-                    )),
+                    Kind::Notarization => {
+                        Certificate::Finalization(build_finalization(&schemes, &conflicting))
+                    }
+                    Kind::Finalization => {
+                        Certificate::Notarization(build_notarization(&schemes, &conflicting))
+                    }
                     Kind::Nullification => unreachable!(),
                 };
                 assert!(!tracked.record_certificate(&certificate));
@@ -587,7 +587,7 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut rng, b"batcher_optimistic_fallback", 7);
-            let quorum = quorum(schemes.len().try_into().unwrap()) as usize;
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
             let round_id = Round::new(Epoch::new(10), View::new(8));
             let proposal = Proposal::new(round_id, View::new(7), Sha256::hash(&[b"fallback"]));
             let mut votes: Vec<_> = schemes
@@ -620,7 +620,7 @@ mod tests {
             if kind == Kind::Notarization {
                 tracked.set_leader(Participant::from_usize(0));
             } else if kind == Kind::Finalization {
-                let notarization = build_notarization(&schemes, &proposal, quorum);
+                let notarization = build_notarization(&schemes, &proposal);
                 tracked.record_certificate(&Certificate::Notarization(notarization));
             }
 
@@ -710,7 +710,7 @@ mod tests {
             b"batcher_optimistic_per_kind",
             5,
         );
-        let quorum = quorum(schemes.len().try_into().unwrap()) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
         let round_id = Round::new(Epoch::new(10), View::new(9));
         let proposal = Proposal::new(round_id, View::new(8), Sha256::hash(&[b"per_kind"]));
         let mut notarizes: Vec<_> = schemes
@@ -792,7 +792,7 @@ mod tests {
             schemes,
             ..
         } = bls12381_threshold_vrf::fixture::<V, _>(&mut rng, b"batcher_vrf_seed_corruption", 5);
-        let quorum = quorum(schemes.len().try_into().unwrap()) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
         let round_id = Round::new(Epoch::new(11), View::new(9));
         let proposal = Proposal::new(round_id, View::new(8), Sha256::hash(&[b"seed"]));
         let mut votes: Vec<_> = schemes
@@ -906,7 +906,7 @@ mod tests {
             schemes,
             ..
         } = ed25519::fixture(&mut rng, b"batcher_test", 5);
-        let quorum = quorum(5) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
         let round_id = Round::new(Epoch::new(0), View::new(1));
         let mut round = super::Round::new(
             round_id,
@@ -997,7 +997,7 @@ mod tests {
 
         // A verified notarization establishes the proposal and drops the
         // verifier's notarize buffers
-        let notarization = build_notarization(&schemes, &proposal, quorum(5) as usize);
+        let notarization = build_notarization(&schemes, &proposal);
         assert!(round.record_certificate(&Certificate::Notarization(notarization)));
         assert!(round.has_certificate(Kind::Notarization));
 
@@ -1041,7 +1041,7 @@ mod tests {
             Kind::Notarization => {
                 let vote = Notarize::sign(&schemes[0], first.clone()).unwrap();
                 assert!(round.add_network(participants[0].clone(), Vote::Notarize(vote)));
-                let certificate = build_notarization(&schemes, &proposal, quorum(5) as usize);
+                let certificate = build_notarization(&schemes, &proposal);
                 assert!(round.record_certificate(&Certificate::Notarization(certificate)));
                 let vote = Notarize::sign(&schemes[0], second.clone()).unwrap();
                 assert!(!round.add_network(participants[0].clone(), Vote::Notarize(vote)));
@@ -1049,7 +1049,7 @@ mod tests {
             Kind::Finalization => {
                 let vote = Finalize::sign(&schemes[0], first.clone()).unwrap();
                 assert!(round.add_network(participants[0].clone(), Vote::Finalize(vote)));
-                let certificate = build_finalization(&schemes, &proposal, quorum(5) as usize);
+                let certificate = build_finalization(&schemes, &proposal);
                 assert!(!round.record_certificate(&Certificate::Finalization(certificate)));
                 let vote = Finalize::sign(&schemes[0], second.clone()).unwrap();
                 assert!(!round.add_network(participants[0].clone(), Vote::Finalize(vote)));
@@ -1137,9 +1137,7 @@ mod tests {
             Vote::Finalize(Finalize::sign(&schemes[1], proposal.clone()).unwrap()),
         ));
         round.record_certificate(&Certificate::Nullification(build_nullification(
-            &schemes,
-            round_id,
-            quorum(5) as usize,
+            &schemes, round_id,
         )));
         assert!(!round.add_network(
             participants[1].clone(),
@@ -1158,9 +1156,7 @@ mod tests {
             Vote::Nullify(Nullify::sign::<Sha256Digest>(&schemes[2], round_id).unwrap()),
         ));
         round.record_certificate(&Certificate::Finalization(build_finalization(
-            &schemes,
-            &proposal,
-            quorum(5) as usize,
+            &schemes, &proposal,
         )));
         assert!(!round.add_network(
             participants[2].clone(),
@@ -1200,9 +1196,7 @@ mod tests {
             Vote::Nullify(Nullify::sign::<Sha256Digest>(&schemes[1], round_id).unwrap()),
         ));
         round.record_certificate(&Certificate::Nullification(build_nullification(
-            &schemes,
-            round_id,
-            quorum(5) as usize,
+            &schemes, round_id,
         )));
         assert!(!round.add_network(
             participants[1].clone(),
@@ -1221,9 +1215,7 @@ mod tests {
             Vote::Finalize(Finalize::sign(&schemes[2], proposal.clone()).unwrap()),
         ));
         round.record_certificate(&Certificate::Finalization(build_finalization(
-            &schemes,
-            &proposal,
-            quorum(5) as usize,
+            &schemes, &proposal,
         )));
         assert!(!round.add_network(
             participants[2].clone(),
@@ -1245,10 +1237,9 @@ mod tests {
             RecordingReporter(activities.clone()),
             false,
         );
-        let quorum = quorum(5) as usize;
 
         round.record_certificate(&Certificate::Notarization(build_notarization(
-            &schemes, &proposal, quorum,
+            &schemes, &proposal,
         )));
         round.accept_vote(
             Vote::Notarize(Notarize::sign(&schemes[0], proposal.clone()).unwrap()),
@@ -1256,7 +1247,7 @@ mod tests {
         );
 
         round.record_certificate(&Certificate::Nullification(build_nullification(
-            &schemes, round_id, quorum,
+            &schemes, round_id,
         )));
         round.accept_vote(
             Vote::Nullify(Nullify::sign::<Sha256Digest>(&schemes[0], round_id).unwrap()),
@@ -1264,7 +1255,7 @@ mod tests {
         );
 
         round.record_certificate(&Certificate::Finalization(build_finalization(
-            &schemes, &proposal, quorum,
+            &schemes, &proposal,
         )));
         round.accept_vote(
             Vote::Finalize(Finalize::sign(&schemes[0], proposal).unwrap()),
@@ -1312,9 +1303,7 @@ mod tests {
 
         round.accept_vote(Vote::Nullify(nullify.clone()), true);
         round.record_certificate(&Certificate::Nullification(build_nullification(
-            &schemes,
-            round_id,
-            quorum(5) as usize,
+            &schemes, round_id,
         )));
         round.accept_vote(Vote::Nullify(nullify), true);
 
@@ -1357,7 +1346,7 @@ mod tests {
 
         // The finalization replaces the leader-selected proposal.
         let proposal = Proposal::new(round_id, View::zero(), Sha256::hash(&[b"finalized"]));
-        let finalization = build_finalization(&schemes, &proposal, quorum(5) as usize);
+        let finalization = build_finalization(&schemes, &proposal);
         assert!(!round.record_certificate(&Certificate::Finalization(finalization)));
         assert!(round.has_certificate(Kind::Finalization));
 
@@ -1410,7 +1399,7 @@ mod tests {
                 verifier,
                 ..
             } = ed25519::fixture(&mut rng, b"batcher_test", 5);
-            let quorum_size = quorum(5) as usize;
+            let quorum_size = schemes[0].participants().quorum::<N3f1>() as usize;
             let round_id = Round::new(Epoch::new(0), View::new(1));
             let proposal = Proposal::new(round_id, View::zero(), Sha256::hash(&[b"certified"]));
             let mut round = super::Round::new(
@@ -1463,16 +1452,12 @@ mod tests {
             let conflicting =
                 Proposal::new(round_id, View::zero(), Sha256::hash(&[b"conflicting"]));
             let conflicting = match kind {
-                Kind::Notarization => Certificate::Finalization(build_finalization(
-                    &schemes,
-                    &conflicting,
-                    quorum_size,
-                )),
-                Kind::Finalization => Certificate::Notarization(build_notarization(
-                    &schemes,
-                    &conflicting,
-                    quorum_size,
-                )),
+                Kind::Notarization => {
+                    Certificate::Finalization(build_finalization(&schemes, &conflicting))
+                }
+                Kind::Finalization => {
+                    Certificate::Notarization(build_notarization(&schemes, &conflicting))
+                }
                 Kind::Nullification => unreachable!(),
             };
             assert!(!round.record_certificate(&conflicting));
@@ -1494,7 +1479,7 @@ mod tests {
             verifier,
             ..
         } = ed25519::fixture(&mut rng, b"batcher_test", 5);
-        let quorum_size = quorum(5) as usize;
+        let quorum_size = schemes[0].participants().quorum::<N3f1>() as usize;
         let round_id = Round::new(Epoch::new(0), View::new(1));
         let mut round = super::Round::new(
             round_id,
@@ -1554,7 +1539,7 @@ mod tests {
             verifier,
             ..
         } = ed25519::fixture(&mut rng, b"batcher_test", 5);
-        let quorum_size = quorum(5) as usize;
+        let quorum_size = schemes[0].participants().quorum::<N3f1>() as usize;
         let round_id = Round::new(Epoch::new(0), View::new(1));
         let mut round = super::Round::new(
             round_id,
@@ -1586,7 +1571,7 @@ mod tests {
         }
 
         // The authoritative notarization restores both sets of votes.
-        let notarization = build_notarization(&schemes, &proposal, quorum_size);
+        let notarization = build_notarization(&schemes, &proposal);
         assert!(round.record_certificate(&Certificate::Notarization(notarization)));
         let Batch {
             processed,
@@ -1616,7 +1601,7 @@ mod tests {
             schemes,
             ..
         } = ed25519::fixture(&mut rng, b"batcher_test", 5);
-        let quorum = quorum(5) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
         let round_id = Round::new(Epoch::new(333), View::new(1));
         let mut round = super::Round::new(
             round_id,
@@ -1797,11 +1782,11 @@ mod tests {
     #[test_traced]
     fn test_finalization_construction_filters_overridden_proposal() {
         let n = 5;
-        let quorum = quorum(n) as usize;
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|_context| async move {
             let mut rng = test_rng();
             let Fixture { schemes, .. } = ed25519::fixture(&mut rng, b"batcher_test", n);
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
             let round_id = Round::new(Epoch::new(333), View::new(7));
             let mut round = super::Round::new(
                 round_id,
@@ -1825,7 +1810,7 @@ mod tests {
                 );
             }
 
-            let notarization_b = build_notarization(&schemes, &proposal_b, quorum);
+            let notarization_b = build_notarization(&schemes, &proposal_b);
             round.record_certificate(&Certificate::Notarization(notarization_b));
             round.accept_vote(
                 Vote::Finalize(Finalize::sign(&schemes[quorum - 1], proposal_b.clone()).unwrap()),
@@ -1847,7 +1832,6 @@ mod tests {
             round.record_certificate(&Certificate::Notarization(build_notarization(
                 &schemes,
                 &proposal_b,
-                quorum,
             )));
             for scheme in schemes.iter().take(quorum) {
                 round.accept_vote(
@@ -1898,7 +1882,6 @@ mod tests {
         context: &mut deterministic::Context,
     ) -> BufferedFinalization {
         let n = 5;
-        let quorum = quorum(n) as usize;
         let namespace = b"batcher_test".to_vec();
         let epoch = Epoch::new(333);
         let Fixture {
@@ -1906,6 +1889,7 @@ mod tests {
             schemes,
             ..
         } = ed25519::fixture(context, &namespace, n);
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
         let oracle =
             start_test_network_with_peers(context.child("network"), participants.clone()).await;
         let reporter = test_reporter(context, &schemes[0]);
@@ -2086,7 +2070,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let notarization = build_notarization(&s.schemes, &s.proposal, s.quorum);
+            let notarization = build_notarization(&s.schemes, &s.proposal);
             certificate_injector.send(
                 Recipients::One(s.me.clone()),
                 Certificate::<ed25519::Scheme<PublicKey>, Sha256Digest>::Notarization(notarization)
@@ -2102,7 +2086,6 @@ mod tests {
     #[test_traced]
     fn test_rejected_finalize_still_detects_conflicting_finalize() {
         let n = 5;
-        let quorum = quorum(n) as usize;
         let namespace = b"batcher_test".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|mut context| async move {
@@ -2123,11 +2106,7 @@ mod tests {
 
             let proposal_a = Proposal::new(round_id, View::new(6), Sha256::hash(&[b"proposal_a"]));
             let proposal_b = Proposal::new(round_id, View::new(6), Sha256::hash(&[b"proposal_b"]));
-            round.record_certificate(&Certificate::Notarization(build_notarization(
-                &schemes,
-                &proposal_b,
-                quorum,
-            )));
+            round.record_certificate(&Certificate::Notarization(build_notarization(&schemes, &proposal_b)));
 
             // The first finalize is reserved in the tracker even though the
             // verifier filters it (it references the displaced proposal).
@@ -2159,7 +2138,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n) as usize;
         let namespace = b"batcher_test".to_vec();
         let epoch = Epoch::new(333);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -2250,9 +2228,9 @@ mod tests {
             let round = Round::new(epoch, view);
             let proposal = Proposal::new(round, View::zero(), Sha256::hash(&[b"test_payload"]));
 
-            let notarization = build_notarization(&schemes, &proposal, quorum);
-            let nullification = build_nullification(&schemes, round, quorum);
-            let finalization = build_finalization(&schemes, &proposal, quorum);
+            let notarization = build_notarization(&schemes, &proposal);
+            let nullification = build_nullification(&schemes, round);
+            let finalization = build_finalization(&schemes, &proposal);
 
             // Send notarization from network
             injector_sender
@@ -2322,7 +2300,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum_size = quorum(n) as usize;
         let namespace = b"batcher_notarization_unlocks_future_finalizes".to_vec();
         let epoch = Epoch::new(333);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -2333,6 +2310,7 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let quorum_size = schemes[0].participants().quorum::<N3f1>() as usize;
 
             // Create simulated network
             let oracle =
@@ -2442,7 +2420,7 @@ mod tests {
 
             // The notarization authenticates the proposal without announcing
             // the future round's leader.
-            let notarization = build_notarization(&schemes, &proposal, quorum_size);
+            let notarization = build_notarization(&schemes, &proposal);
             notarization_sender
                 .send(
                     Recipients::One(me),
@@ -2506,7 +2484,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum_size = quorum(n) as usize;
         let namespace = b"batcher_old_notarization_after_nullification".to_vec();
         let epoch = Epoch::new(333);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -2586,8 +2563,8 @@ mod tests {
             // Build certificates for the same target view.
             let round = Round::new(epoch, target_view);
             let proposal = Proposal::new(round, View::zero(), Sha256::hash(&[b"test_payload"]));
-            let nullification = build_nullification(&schemes, round, quorum_size);
-            let notarization = build_notarization(&schemes, &proposal, quorum_size);
+            let nullification = build_nullification(&schemes, round);
+            let notarization = build_notarization(&schemes, &proposal);
 
             // Send nullification for V first.
             injector_sender
@@ -2652,7 +2629,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum_size = quorum(n) as usize;
         let namespace = b"batcher_invalid_certificate".to_vec();
         let epoch = Epoch::new(333);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -2731,7 +2707,7 @@ mod tests {
             let proposal = Proposal::new(round, View::zero(), Sha256::hash(&[b"test_payload"]));
 
             // A valid certificate must not block the sender.
-            let nullification = build_nullification(&schemes, round, quorum_size);
+            let nullification = build_nullification(&schemes, round);
             injector_sender.send(
                 Recipients::One(me.clone()),
                 Certificate::<S, Sha256Digest>::Nullification(nullification).encode(),
@@ -2747,7 +2723,7 @@ mod tests {
             // Tamper with a valid notarization: the certificate no longer
             // covers the substituted proposal, so verification must fail and
             // the sender must be blocked.
-            let mut notarization = build_notarization(&schemes, &proposal, quorum_size);
+            let mut notarization = build_notarization(&schemes, &proposal);
             notarization.proposal =
                 Proposal::new(round, View::zero(), Sha256::hash(&[b"other_payload"]));
             injector_sender.send(
@@ -2786,7 +2762,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum_size = quorum(n) as usize;
         let namespace = b"batcher_future_notarization_without_leader".to_vec();
         let epoch = Epoch::new(333);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -2869,7 +2844,7 @@ mod tests {
             let future_round = Round::new(epoch, future_view);
             let future_proposal =
                 Proposal::new(future_round, View::zero(), Sha256::hash(&[b"future_payload"]));
-            let notarization = build_notarization(&schemes, &future_proposal, quorum_size);
+            let notarization = build_notarization(&schemes, &future_proposal);
             injector_sender
                 .send(
                     Recipients::One(me.clone()),
@@ -2893,7 +2868,7 @@ mod tests {
 
             // The batcher must still be alive to process further certificates.
             let current_round = Round::new(epoch, current_view);
-            let nullification = build_nullification(&schemes, current_round, quorum_size);
+            let nullification = build_nullification(&schemes, current_round);
             injector_sender
                 .send(
                     Recipients::One(me.clone()),
@@ -2923,7 +2898,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum_size = quorum(n) as usize;
         let namespace = b"batcher_test".to_vec();
         let epoch = Epoch::new(333);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -2934,6 +2908,7 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let quorum_size = schemes[0].participants().quorum::<N3f1>() as usize;
 
             // Create simulated network
             let oracle = start_test_network_with_peers(context.child("network"),
@@ -3129,7 +3104,6 @@ mod tests {
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|mut context| async move {
             let n = 5;
-            let quorum = quorum(n) as usize;
             let epoch = Epoch::new(333);
             let Fixture {
                 participants,
@@ -3140,6 +3114,7 @@ mod tests {
                 b"batcher_actor_optimistic_fallback",
                 n,
             );
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
 
             // Observe peer blocking, voter deliveries, and attempt metrics through
             // the actor's normal network and mailbox inputs.
@@ -3353,7 +3328,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum_size = quorum(n) as usize;
         let namespace = b"batcher_forwarding".to_vec();
         let epoch = Epoch::new(1);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -3364,6 +3338,7 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let quorum_size = schemes[0].participants().quorum::<N3f1>() as usize;
 
             // Create simulated network
             let oracle =
@@ -3753,7 +3728,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum_size = quorum(n) as usize;
         let namespace = b"batcher_network_notarization_forwarding".to_vec();
         let epoch = Epoch::new(333);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -3763,6 +3737,7 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let quorum_size = schemes[0].participants().quorum::<N3f1>() as usize;
 
             // Create simulated network
             let oracle =
@@ -3869,7 +3844,7 @@ mod tests {
 
             // The injected certificate completes notarization, but forwarding
             // still waits for the next view to mark the proposal forwardable.
-            let notarization = build_notarization(&schemes, &proposal, quorum_size);
+            let notarization = build_notarization(&schemes, &proposal);
             injector_sender
                 .send(
                     Recipients::One(me.clone()),
@@ -3968,7 +3943,6 @@ mod tests {
         L: FnOnce(&Fixture<S>, &[u8]) -> S,
     {
         let n = 5;
-        let quorum_size = quorum(n) as usize;
         let namespace = b"batcher_self_excluded_forward_targets".to_vec();
         let epoch = Epoch::new(444);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -4054,7 +4028,7 @@ mod tests {
                 View::zero(),
                 Sha256::hash(&[b"certificate_only_payload"]),
             );
-            let notarization = build_notarization(&schemes, &proposal, quorum_size);
+            let notarization = build_notarization(&schemes, &proposal);
             injector_sender
                 .send(
                     Recipients::One(me.clone()),
@@ -4555,7 +4529,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum_size = quorum(n) as usize;
         let namespace = b"batcher_test".to_vec();
         let epoch = Epoch::new(333);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -4566,6 +4539,7 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let quorum_size = schemes[0].participants().quorum::<N3f1>() as usize;
 
             // Create simulated network
             let oracle = start_test_network_with_peers(context.child("network"),
@@ -4655,7 +4629,7 @@ mod tests {
             // Build proposal, votes, and certificate
             let round = Round::new(epoch, view);
             let proposal = Proposal::new(round, View::zero(), Sha256::hash(&[b"test_payload"]));
-            let notarization = build_notarization(&schemes, &proposal, quorum_size);
+            let notarization = build_notarization(&schemes, &proposal);
 
             // Send some votes (but not enough for quorum), starting with leader (participant 1)
             // This triggers proposal forwarding
@@ -5833,7 +5807,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum_size = quorum(n) as usize;
         let namespace = b"batcher_certificate_activity_test".to_vec();
         let epoch = Epoch::new(333);
         let skip_timeout = 5u64;
@@ -5953,7 +5926,7 @@ mod tests {
             // without any vote traffic, that relay should count as fresh activity.
             let round = Round::new(epoch, active_view);
             let proposal = Proposal::new(round, View::zero(), Sha256::hash(&[b"test_payload"]));
-            let finalization = build_finalization(&schemes, &proposal, quorum_size);
+            let finalization = build_finalization(&schemes, &proposal);
             leader_sender
                 .send(
                     Recipients::One(me.clone()),
@@ -6442,7 +6415,7 @@ mod tests {
             );
 
             // Send quorum votes for an optimistic future view while current remains at view 1.
-            let quorum_votes = usize::try_from(quorum(n)).expect("quorum fits");
+            let quorum_votes = schemes[0].participants().quorum::<N3f1>() as usize;
             for (scheme, sender) in schemes
                 .iter()
                 .skip(1)
@@ -6506,7 +6479,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum_size = quorum(n) as usize;
         let namespace = b"batcher_test".to_vec();
         let epoch = Epoch::new(333);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -6517,6 +6489,7 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let quorum_size = schemes[0].participants().quorum::<N3f1>() as usize;
 
             // Create simulated network
             let oracle =
@@ -7022,7 +6995,7 @@ mod tests {
                 .unwrap();
 
             // Register the participants that will send votes later.
-            let quorum_size = quorum(n) as usize;
+            let quorum_size = schemes[0].participants().quorum::<N3f1>() as usize;
             let mut participant_senders = Vec::new();
             for pk in participants.iter().skip(1).take(quorum_size - 1) {
                 participant_senders.push(
@@ -7119,7 +7092,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum_size = quorum(n) as usize;
         let namespace = b"batcher_test".to_vec();
         let epoch = Epoch::new(333);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -7130,6 +7102,7 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let quorum_size = schemes[0].participants().quorum::<N3f1>() as usize;
 
             // Create simulated network
             let oracle = start_test_network_with_peers(context.child("network"),
@@ -7807,7 +7780,7 @@ mod tests {
         assert!(round.add_network(participants[1].clone(), Vote::Notarize(notarize.clone())));
 
         // A certificate establishes the proposal, and the same vote redelivered is a duplicate
-        let notarization = build_notarization(&schemes, &proposal, 4);
+        let notarization = build_notarization(&schemes, &proposal);
         round.record_certificate(&Certificate::Notarization(notarization));
         assert!(!round.add_network(participants[1].clone(), Vote::Notarize(notarize)));
         assert!(blocked.lock().is_empty());

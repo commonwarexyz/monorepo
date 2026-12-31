@@ -21,7 +21,7 @@ use crate::{
 use bytes::Bytes;
 use commonware_cryptography::{
     Digest, Hasher,
-    certificate::{self, Attestation, Bundler as _, Claim, Scheme as _, Subject, Term},
+    certificate::{self, Attestation, Attester as _, Bundler as _, Claim, Subject, Term},
 };
 use commonware_parallel::Strategy;
 use commonware_utils::Participant;
@@ -43,7 +43,7 @@ pub(super) enum OrdinaryCheck<'k, S: Scheme> {
 }
 
 /// A data-availability or nullification check over one subject.
-pub(super) enum RoleCheck<'k, R: certificate::Scheme, T> {
+pub(super) enum RoleCheck<'k, R: certificate::Attester, T> {
     /// One attestation over one subject.
     Attestation(T, &'k Attestation<R>),
     /// One certificate over one subject.
@@ -494,7 +494,7 @@ fn verify_role<R, T, G>(
     valid: &mut [bool],
     strategy: &impl Strategy,
 ) where
-    R: for<'a> certificate::Scheme<Subject<'a, RoleDigest> = &'a T>,
+    R: for<'a> certificate::Attester<Subject<'a, RoleDigest> = &'a T>,
     for<'a> &'a T: Subject,
     G: CryptoRng,
 {

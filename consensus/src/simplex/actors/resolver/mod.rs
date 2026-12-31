@@ -94,7 +94,7 @@ use crate::{
     types::{Epoch, TermLength},
 };
 pub use actor::Actor;
-use commonware_cryptography::certificate::{Roster, Scheme};
+use commonware_cryptography::certificate::Roster;
 use commonware_p2p::Blocker;
 use commonware_parallel::Strategy;
 use commonware_runtime::Storage;
@@ -111,7 +111,7 @@ use std::{num::NonZeroUsize, time::Duration};
 pub type JournalReader<E, S, D> = Reader<<E as Storage>::Blob, Artifact<S, D>>;
 pub type Inbox<E, S, D> = Mailbox<<S as Roster>::Name, JournalReader<E, S, D>>;
 
-pub struct Config<S: Scheme, B: Blocker, T: Strategy> {
+pub struct Config<S: Roster, B: Blocker, T: Strategy> {
     pub scheme: S,
 
     pub blocker: B,

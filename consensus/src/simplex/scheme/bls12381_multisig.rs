@@ -18,5 +18,5 @@ impl_certificate_bls12381_multisig!(Subject<'a, D>, Namespace, N3f1);
 
 impl<D: Digest, N: Array, V: Variant> CertificateVerifier<D> for Scheme<N, V> {
     #[commonware_macros::stability(ALPHA)]
-    const TRANSFERABLE: bool = true;
+    const TRANSFER: super::Transfer = super::Transfer::All;
 }

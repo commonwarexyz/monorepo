@@ -135,11 +135,10 @@ impl<'a, S: Clone + PartialEq> Local<'a, S> {
         Self { own, last, pairs }
     }
 
-    /// Returns the own suite both ends prefer for a connection under `peer`: the one the
-    /// newest tracked set registers for the local node among those that pair with `peer`.
+    /// Returns the newest tracked local suite that pairs with `peer`.
     ///
-    /// The peer dials the local node under its newest suite, so both ends prefer one pair once
-    /// they track the same sets.
+    /// If the two nodes' newest suites do not pair, they can prefer different pairs
+    /// even when they track the same sets.
     fn newest(&self, peer: &S) -> Option<&S> {
         self.own
             .iter()

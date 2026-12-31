@@ -38,9 +38,9 @@
 //! the same commitment before fetching the block. Without a verification task, certification
 //! can fetch a missing block by round immediately and verify it under its embedded context.
 //! The node may have restarted or verified a different proposal in the same round.
-//! The application may therefore verify more than one block in a round. With a transferable scheme,
-//! certifying a block stops verification of other blocks in that round. A non-transferable
-//! scheme can certify several blocks in a round, so sibling gates stay until claimed or pruned.
+//! The application may therefore verify more than one block in a round. If notarizations
+//! transfer, certifying a block stops verification of other blocks in that round. Otherwise,
+//! several blocks can certify in a round, so sibling gates stay until claimed or pruned.
 //!
 //! # Usage
 //!
@@ -114,7 +114,7 @@ use crate::{
             },
             core,
         },
-        scheme::{CertificateVerifier, is_transferable},
+        scheme::{CertificateVerifier, transfer_notarizations},
         types::{Activity, CertificateActivity, Context},
     },
     types::{Epoch, Epocher, Round, View, coding::Commitment},
@@ -124,7 +124,7 @@ use commonware_codec::Codec;
 use commonware_coding::{Config as CodingConfig, Scheme as CodingScheme};
 use commonware_cryptography::{
     Committable, Digested, Digestible, Hasher,
-    certificate::{Provider, Roster, Scheme as CertificateScheme},
+    certificate::{Attester, Provider, Roster},
 };
 use commonware_macros::select;
 use commonware_parallel::Strategy;
@@ -1162,7 +1162,7 @@ where
         let task = self.gates.claim_with(
             round,
             payload,
-            is_transferable::<Commitment<B, C, H>, Z::Verifier>(),
+            transfer_notarizations::<Commitment<B, C, H>, Z::Verifier>(),
             |block, ack| self.marshal.verified_deferred(round, block, ack),
         );
         if let Some(task) = task {
@@ -1248,10 +1248,7 @@ where
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
     C: CodingScheme,
     H: Hasher,
-    Z: Provider<
-            Scope = Epoch,
-            Verifier: CertificateVerifier<Commitment<B, C, H>> + CertificateScheme,
-        >,
+    Z: Provider<Scope = Epoch, Verifier: CertificateVerifier<Commitment<B, C, H>> + Attester>,
     S: Strategy,
     ES: Epocher,
 {

@@ -2,7 +2,7 @@
 
 use crate::{
     Signer,
-    certificate::{Scheme, mocks::Fixture},
+    certificate::{Roster, mocks::Fixture},
     ed25519,
 };
 use commonware_utils::{TryCollect as _, ordered::BiMap};
@@ -19,7 +19,7 @@ pub fn fixture<S, K, R>(
 where
     K: Signer,
     R: CryptoRng,
-    S: Scheme<Name = ed25519::PublicKey>,
+    S: Roster<Name = ed25519::PublicKey>,
 {
     assert!(n > 0);
 

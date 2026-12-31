@@ -925,6 +925,7 @@ mod tests {
         secp256r1::standard::{PrivateKey, PublicKey, Signature},
     };
     use commonware_cryptography_ml_dsa as ml_dsa;
+    use commonware_parallel::Sequential;
     use commonware_runtime::{Clock, IoBuf, Runner, Supervisor as _, deterministic};
     use commonware_stream::{
         SakeCups, SakeCupsSuite,
@@ -3007,6 +3008,7 @@ mod tests {
                         .with::<Blake3>(ml_dsa, X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
+                    Sequential,
                 );
                 Cups::new(handshake)
             };

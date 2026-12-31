@@ -3,7 +3,7 @@
 use crate::{
     Digest,
     certificate::{
-        AssemblyError, Attestation, Scheme, Signers, Term, distinct_terms, max_listed_size,
+        AssemblyError, Attestation, Attester, Signers, Term, distinct_terms, max_listed_size,
     },
 };
 #[cfg(not(feature = "std"))]
@@ -27,7 +27,7 @@ pub(super) fn collect_signatures<P, T, I, E>(
     entry: impl Fn(Participant, T::Signature) -> E,
 ) -> Result<(Signers, Vec<E>), AssemblyError>
 where
-    T: Scheme,
+    T: Attester,
     I: Iterator,
     I::Item: Borrow<Attestation<T>>,
 {
@@ -85,7 +85,7 @@ impl<S: CodecFixed<Cfg = ()> + Eq> Bundle<S> {
         attestations: NonEmpty<I>,
     ) -> Result<Self, AssemblyError>
     where
-        T: Scheme<Signature = S>,
+        T: Attester<Signature = S>,
         I: Iterator<Item = &'a Attestation<T>>,
     {
         let (_, signatures) = collect_signatures(participants, attestations, |_, signature| {
@@ -113,7 +113,7 @@ impl<S: CodecFixed<Cfg = ()> + Eq> Bundle<S> {
         verify: impl Fn(Participant, &T::Subject<'a, D>, &S) -> bool,
     ) -> bool
     where
-        T: Scheme<Signature = S>,
+        T: Attester<Signature = S>,
         D: Digest,
     {
         // Even known terms must name distinct committee members.

@@ -5,10 +5,10 @@
 //!
 //! # Prefetching
 //!
-//! Each call to [`Contiguous::prefetch`] has a page budget of half the page cache's Main capacity
-//! (rounded down, with a minimum of one page). Frame and offset pages share that budget. Frames
-//! whose offsets are already available go first. The journal skips ranges that exceed the budget
-//! and logs a warning if it skips pages.
+//! Each call to [`Contiguous::prefetch`] has a page budget that the page cache sets (see
+//! [`CacheRef::warm_limit`](commonware_runtime::buffer::paged::CacheRef::warm_limit)). Frame and
+//! offset pages share that budget. Frames whose offsets are already available go first. The
+//! journal skips ranges that exceed the budget and logs a warning if it skips pages.
 //!
 //! # Durability
 //!
@@ -1333,6 +1333,27 @@ impl<E: Context, V: CodecShared> Reader<'_, E, V> {
         }
         Ok(items)
     }
+
+    /// Read `position` from storage, for callers that already missed the page cache. `offset` is
+    /// the frame's offset, if the caller found it in the offsets journal without I/O.
+    ///
+    /// The future is boxed for the same reason as the fixed journal's `read_miss`.
+    #[boxed]
+    async fn read_miss(&self, position: u64, offset: Option<u64>) -> Result<V, Error> {
+        let _timer = self.metrics.read_timer();
+        let offset = match offset {
+            Some(offset) => offset,
+            None => self.offsets.read_miss(position).await?,
+        };
+        let blob = self
+            .data
+            .get(position_to_blob(position, self.items_per_blob.get()))
+            .expect("position in bounds maps to a retained blob");
+        self.metrics.cache_misses.inc();
+        let item = self.read_at_offset(&blob, offset).await?;
+        self.metrics.items_read.inc();
+        Ok(item)
+    }
 }
 
 impl<'a, E: Context, V: CodecShared> super::Contiguous for Reader<'a, E, V> {
@@ -1372,19 +1393,7 @@ impl<'a, E: Context, V: CodecShared> super::Contiguous for Reader<'a, E, V> {
             return Ok(item);
         }
 
-        let _timer = self.metrics.read_timer();
-        let offset = match cached_offset {
-            Some(offset) => offset,
-            None => self.offsets.read_miss(position).await?,
-        };
-        let blob = self
-            .data
-            .get(position_to_blob(position, self.items_per_blob.get()))
-            .expect("position in bounds maps to a retained blob");
-        self.metrics.cache_misses.inc();
-        let item = self.read_at_offset(&blob, offset).await?;
-        self.metrics.items_read.inc();
-        Ok(item)
+        self.read_miss(position, cached_offset).await
     }
 
     async fn read_many(&self, positions: &[impl Borrow<u64> + Sync]) -> Result<Vec<V>, Error> {
@@ -1741,6 +1750,19 @@ impl<E: Context, V: CodecShared> Recovery<E, V> {
             return Err(Error::Corruption(format!(
                 "missing acknowledged data blob {expected}"
             )));
+        }
+
+        // With no frames in the tail, alignment needs the preceding blob's scan.
+        // Start there so we can seek to its last acknowledged frame.
+        if !self.bounded
+            && anchor > start
+            && anchor.is_multiple_of(per_blob)
+            && self
+                .pending
+                .get(&blob)
+                .is_none_or(|writer| writer.size() == 0)
+        {
+            blob -= 1;
         }
 
         // Data owns the derived suffix. Rebuild it without advancing the watermark so an
@@ -2457,17 +2479,21 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         // Find the newest item-bearing blob, truncating torn trailing bytes along the way (the
         // first invalid frame is the end of the journal).
         let scanned: Vec<u64> = pending.keys().rev().copied().collect();
-        let mut items_in_newest = 0;
-        let mut newest_blob = None;
+        let mut data_size = None;
         for &blob in &scanned {
             let writer = pending.remove(&blob).expect("blob came from pending");
             let (mut writer, scan) = match scans.get(&blob) {
                 Some(scan) => (writer, *scan),
                 None => Self::scan_blob(writer, buffer, codec_config, compressed).await?,
             };
-            if scan.items > items_per_blob {
+
+            // A mid-blob start leaves fewer positions for frames in the first retained blob.
+            let base = blob_first_position(blob, items_per_blob)?;
+            let first = base.max(offsets.pruning_boundary());
+            let capacity = items_per_blob.saturating_sub(first - base);
+            if scan.items > capacity {
                 return Err(Error::Corruption(format!(
-                    "blob {blob} has too many items: expected at most {items_per_blob}, got {}",
+                    "blob {blob} has too many items: expected at most {capacity}, got {}",
                     scan.items
                 )));
             }
@@ -2481,20 +2507,17 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
             }
             pending.insert(blob, writer);
             if scan.items > 0 {
-                items_in_newest = scan.items;
-                newest_blob = Some(blob);
+                data_size = Some(first.checked_add(scan.items).ok_or(Error::OffsetOverflow)?);
                 break;
             }
         }
 
-        // The tail blob (where the next append lands) is one past the newest full blob, the
-        // newest partial blob, or the oldest blob when empty (resolved by `align_empty`). Any
-        // blob above it is an empty crash artifact; the loop below removes them.
-        let tail_blob = match newest_blob {
-            Some(blob) if items_in_newest == items_per_blob => blob.saturating_add(1),
-            Some(blob) => blob,
-            None => pending.keys().next().copied().unwrap_or(0),
-        };
+        // Keep the blob that receives the next append. If every blob is empty,
+        // leave the oldest for `align_empty` to reconcile with the offsets.
+        let tail_blob = data_size.map_or_else(
+            || pending.keys().next().copied().unwrap_or(0),
+            |size| position_to_blob(size, items_per_blob),
+        );
         for &blob in &scanned {
             if blob <= tail_blob {
                 break;
@@ -2504,7 +2527,7 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
             partition.remove(blob).await?;
         }
 
-        let Some(newest_blob) = newest_blob else {
+        let Some(data_size) = data_size else {
             return Self::align_empty(partition, pending, offsets, items_per_blob).await;
         };
 
@@ -2543,15 +2566,8 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
             }
         }
 
-        // Re-fetch bounds since prune may have been called above.
+        // Check the watermark against the retained data after pruning offsets.
         let offsets_bounds = offsets.pruning_boundary()..offsets.size();
-
-        // The newest item-bearing blob bounds how far recovery can possibly go. If it is also
-        // the oldest retained blob, its logical start may be a mid-blob pruning boundary.
-        let data_size = blob_first_position(newest_blob, items_per_blob)?
-            .max(offsets_bounds.start)
-            .checked_add(items_in_newest)
-            .ok_or(Error::OffsetOverflow)?;
         let data_sync_start = Self::recovery_anchor(&offsets, &offsets_bounds, data_size)?;
 
         // Final invariant checks. These hold by construction after alignment, but the inputs are
@@ -2726,9 +2742,9 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
 /// ## 1. Offset Recovery
 ///
 /// The watermark advances only after both data and offsets are durable. Recovery trusts
-/// offsets below it. When the watermark falls inside a blob, an unbounded open rechecks
-/// the last acknowledged frame and rebuilds later offsets from data. It reads the frame's
-/// offset only when it can skip earlier frames.
+/// offsets below it and rebuilds later offsets from data. If the last acknowledged
+/// frame is still retained, an unbounded open rechecks it unless replay starts in a
+/// nonempty successor blob. It reads the frame's offset only to skip earlier frames.
 ///
 /// A crash can leave the two journals at different lengths. Recovery rebuilds missing
 /// offsets and discards offsets past the last complete frame. If pruning removed data
@@ -2767,7 +2783,7 @@ impl<E: Context, V: CodecShared> Journal<E, V> {
     /// # Crash Recovery
     ///
     /// Trusts acknowledged offsets and rebuilds the remaining offsets from the data blobs.
-    /// If the watermark falls inside a blob, recovery rechecks its last acknowledged frame.
+    /// See [offset recovery](Journal#1-offset-recovery) for the replay boundary.
     pub async fn init(context: E, cfg: Config<V::Cfg>) -> Result<Self, Error> {
         Ok(Self(Box::new(Inner::init(context, cfg).await?)))
     }
@@ -2891,6 +2907,14 @@ impl<E: Context, V: CodecShared> Journal<E, V> {
     /// appended to the journal will be at this position.
     pub fn size(&self) -> u64 {
         self.0.size()
+    }
+
+    /// Return the exclusive end of the positions one replay handle covers from `position`,
+    /// whether or not they are written yet. A replay across it prepares another handle.
+    pub(crate) fn replay_boundary(&self, position: u64) -> u64 {
+        let items_per_blob = self.0.items_per_blob.get();
+        let blob = super::position_to_blob(position, items_per_blob);
+        super::blob_end_position(blob, items_per_blob, u64::MAX)
     }
 
     /// Prune items at positions strictly less than `min_position`.
@@ -4408,12 +4432,17 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::first_frame(&[7])]
-    #[case::second_frame(&[7, 9])]
-    fn recovery_reads_an_offset_only_to_skip_frames(#[case] items: &'static [u8]) {
+    #[case::first_frame(8, &[7])]
+    #[case::second_frame(8, &[7, 9])]
+    #[case::single_frame_blob(1, &[7])]
+    #[case::full_blob(2, &[7, 9])]
+    fn recovery_reads_an_offset_only_to_skip_frames(
+        #[case] per_blob: u64,
+        #[case] items: &'static [u8],
+    ) {
         deterministic::Runner::default().start(|context| async move {
             // The frames fit in the in-memory tail. Each offset fills a page.
-            let mut cfg = initialization_cfg("offset-read", 8);
+            let mut cfg = initialization_cfg("offset-read", per_blob);
             cfg.page_cache = CacheRef::new(NZU16!(8), NZUsize!(4));
             let journal = Journal::init(context.child("seed"), cfg.clone())
                 .await
@@ -4451,13 +4480,14 @@ mod tests {
 
     #[test]
     fn test_initialization_decodes_each_recovery_frame_once() {
-        for (cap, watermark, expected) in [
-            (None, 13, 1),
-            (None, 12, 2),
-            (Some(13), 13, 3),
-            (Some(u64::MAX), 13, 3),
-            (Some(12), 13, 2),
-            (None, 10, 3),
+        for (stored, cap, watermark, expected) in [
+            (13, None, 13, 1),
+            (13, None, 12, 2),
+            (13, Some(13), 13, 3),
+            (13, Some(u64::MAX), 13, 3),
+            (13, Some(12), 13, 2),
+            (13, None, 10, 3),
+            (10, None, 10, 1),
         ] {
             deterministic::Runner::default().start(|context| async move {
                 let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -4473,7 +4503,7 @@ mod tests {
                 let mut journal = Journal::init(context.child("seed"), cfg.clone())
                     .await
                     .unwrap();
-                for value in 0..13 {
+                for value in 0..stored {
                     (journal, _) = journal.append(&Counted(value)).await.unwrap();
                 }
                 let journal = journal.sync().await.unwrap();
@@ -4493,7 +4523,7 @@ mod tests {
                 }
                 .unwrap();
                 assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), expected);
-                let size = cap.unwrap_or(u64::MAX).min(13);
+                let size = cap.unwrap_or(u64::MAX).min(stored);
                 assert_eq!(journal.bounds(), 0..size);
                 for value in 0..size {
                     assert_eq!(journal.read(value).await.unwrap().0, value);
@@ -8841,10 +8871,7 @@ mod tests {
         });
     }
 
-    /// Over-capacity non-newest data blob detected during offset rebuild replay.
-    /// The preflight check (`items_in_newest`) only validates the newest blob. This test
-    /// overfills blob 0, adds a valid blob 1, and leaves offsets empty so rebuild_offsets
-    /// replays from blob 0 and hits the over-capacity branch.
+    /// Rebuilding offsets must reject an overfull blob even when a valid blob follows it.
     #[test_traced]
     fn test_variable_recovery_rejects_over_capacity_non_newest_blob() {
         let executor = deterministic::Runner::default();
@@ -9218,10 +9245,8 @@ mod tests {
         });
     }
 
-    /// A torn page beneath the offsets recovery watermark is external corruption, not a crash
-    /// artifact: the watermark only advances after the covering data fsync completes. Recovery
-    /// never re-reads blobs wholly below the floor's blob, so it adopts the journal unchanged
-    /// and the damage surfaces as read errors on the affected items.
+    /// The watermark advances only after the covering data sync completes. When it falls
+    /// inside blob 1, recovery skips blob 0 and damage there surfaces on reads.
     #[test_traced]
     fn test_variable_recovery_adopts_torn_page_below_watermark() {
         let executor = deterministic::Runner::default();
@@ -11263,13 +11288,11 @@ mod tests {
             assert_eq!(bounds.end, 10);
             assert_eq!(bounds.start, 7);
 
-            // Sync and reopen
+            // The three frames fill the first retained blob. Keep its empty successor.
             journal.sync().await.unwrap();
-
-            // Reopen
-            let journal = Journal::<_, u64>::init(context.child("second"), cfg.clone())
-                .await
-                .unwrap();
+            let (recorded, recordings) = RecordingContext::new(context.child("second"));
+            let journal = Journal::<_, u64>::init(recorded, cfg).await.unwrap();
+            assert!(recordings.snapshot().removes.is_empty());
 
             // Size and bounds.start should be preserved correctly
             let bounds = journal.bounds();
@@ -11284,6 +11307,10 @@ mod tests {
             // Positions before 7 should be pruned
             assert!(matches!(journal.read(6).await, Err(Error::ItemPruned(6))));
 
+            // The first append lands in the retained tail.
+            let (journal, position) = journal.append(&703).await.unwrap();
+            assert_eq!(position, 10);
+            assert_eq!(journal.read(position).await.unwrap(), 703);
             journal.destroy().await.unwrap();
         });
     }

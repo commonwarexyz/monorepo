@@ -23,7 +23,7 @@
 //! marshal only after consuming the floor._
 //!
 //! With a non-transferable scheme (see
-//! [`CertificateVerifier::TRANSFERABLE`](commonware_consensus::simplex::scheme::CertificateVerifier::TRANSFERABLE)),
+//! [`CertificateVerifier::TRANSFER`](commonware_consensus::simplex::scheme::CertificateVerifier::TRANSFER)),
 //! no reply can verify, so the probe selects no floor. Every subscription closes without
 //! resolving, discovery sends no request and skips every message, and service answers no request.
 //! A node that needs a floor configures one out of band.
@@ -422,8 +422,8 @@ mod test {
     impl<D: commonware_cryptography::Digest>
         commonware_consensus::simplex::scheme::CertificateVerifier<D> for ProbeVerifier
     {
-        const TRANSFERABLE: bool =
-            <Scheme as commonware_consensus::simplex::scheme::CertificateVerifier<D>>::TRANSFERABLE;
+        const TRANSFER: commonware_consensus::simplex::scheme::Transfer =
+            <Scheme as commonware_consensus::simplex::scheme::CertificateVerifier<D>>::TRANSFER;
     }
 
     impl certificate::Roster for ProbeVerifier {

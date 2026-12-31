@@ -185,9 +185,13 @@ impl<E: Context, V: CodecShared> Queue<E, V> {
         Ok((queue, pos))
     }
 
-    /// Append a batch of items with a single commit, returning positions `[start, end)`. The
-    /// reader can receive the items once this returns. If the operation fails or is interrupted, a new
-    /// reader may receive none, some, or all of the batch after restart, in order from the start.
+    /// Append a batch of items and return their positions `[start, end)`.
+    ///
+    /// A single commit makes all pending items durable and visible to the reader, even
+    /// when `items` is empty.
+    ///
+    /// If the operation fails or is interrupted, a new reader may receive none, some, or all
+    /// of the batch after restart, in order from the start.
     ///
     /// # Errors
     ///
@@ -202,11 +206,9 @@ impl<E: Context, V: CodecShared> Queue<E, V> {
             (self, _) = self.append(item.borrow()).await?;
         }
 
-        // Only a nonempty batch needs a commit.
+        // An empty batch can still have earlier appends to commit.
         let end = self.journal.size();
-        if end > start {
-            self = self.commit().await?;
-        }
+        self = self.commit().await?;
         debug!(start, end, "enqueued bulk");
         Ok((self, start..end))
     }
@@ -1477,28 +1479,43 @@ mod tests {
         });
     }
 
-    /// A bulk enqueue publishes its items, in order, with one commit.
+    /// A bulk enqueue publishes and persists earlier appends even when the batch is empty.
+    #[rstest::rstest]
+    // Only the earlier append needs to be committed.
+    #[case::empty(0)]
+    // The batch and the earlier append share a commit.
+    #[case::nonempty(4)]
     #[test_traced]
-    fn test_reader_enqueue_bulk() {
+    fn test_reader_enqueue_bulk(#[case] count: u8) {
+        let end = 1 + u64::from(count);
         let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
-            // Initialize a reader that will observe the entire batch after one commit.
+        let ((), checkpoint) = executor.start_and_recover(|context| async move {
+            // Leave one item pending before the batch.
             let cfg = test_config("test_reader_bulk");
             let (queue, mut reader) = init(context, cfg).await.unwrap();
+            let (queue, _) = queue.append(&vec![0]).await.unwrap();
+            assert!(reader.try_recv().await.unwrap().is_none());
 
-            // Publish the batch with a single commit.
-            let items: Vec<_> = (0..5u8).map(|i| vec![i]).collect();
+            // The earlier append stays outside the returned range.
+            let items: Vec<_> = (1..=count).map(|i| vec![i]).collect();
             let (_queue, range) = queue.enqueue_bulk(&items).await.unwrap();
-            assert_eq!(range, 0..5);
+            assert_eq!(range, 1..end);
 
-            // Verify FIFO delivery and acknowledge every item in the published batch.
-            for i in 0..5 {
-                let (pos, item) = reader.recv().await.unwrap().unwrap();
-                assert_eq!(pos, i);
-                assert_eq!(item, vec![i as u8]);
-                reader.ack(pos).unwrap();
+            // All committed items are immediately readable in order.
+            for i in 0..end {
+                assert_eq!(reader.try_recv().await.unwrap(), Some((i, vec![i as u8])));
+                reader.ack(i).unwrap();
             }
             assert!(reader.is_empty());
+        });
+
+        // Crash without another commit or sync. The acknowledgements were in memory.
+        deterministic::Runner::from(checkpoint).start(|context| async move {
+            let (queue, mut reader) = init(context, test_config("test_reader_bulk"))
+                .await
+                .unwrap();
+            assert_eq!(queue.size(), end);
+            assert_eq!(reader.try_recv().await.unwrap(), Some((0, vec![0])));
         });
     }
 

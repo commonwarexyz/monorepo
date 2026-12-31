@@ -6,7 +6,10 @@ use crate::{
     CertifiableAutomaton, Epochable, Relay, Reporter, Viewable,
     types::{Epoch, View, ViewDelta},
 };
-use commonware_cryptography::{Digest, certificate::Scheme};
+use commonware_cryptography::{
+    Digest,
+    certificate::{StatefulSigner, Verifier},
+};
 use commonware_p2p::Blocker;
 use commonware_parallel::Strategy;
 use commonware_runtime::buffer::paged::CacheRef;
@@ -94,14 +97,14 @@ impl ForwardPolicy {
 /// restarts. A lower floor then neither rolls the voter back nor re-enters views
 /// whose vote records were pruned.
 #[derive(Clone, Debug)]
-pub enum Floor<S: Scheme, D: Digest> {
+pub enum Floor<S: Verifier, D: Digest> {
     /// Start from the epoch genesis payload at view 0.
     Genesis(D),
     /// Start from an already-finalized proposal.
     Finalized(Finalization<S, D>),
 }
 
-impl<S: Scheme, D: Digest> Floor<S, D> {
+impl<S: Verifier, D: Digest> Floor<S, D> {
     /// The finalized view the engine starts from (`View::zero()` for genesis).
     pub(crate) fn view(&self) -> View {
         match self {
@@ -113,7 +116,7 @@ impl<S: Scheme, D: Digest> Floor<S, D> {
     fn assert<Rng>(&self, epoch: Epoch, rng: &mut Rng, scheme: &S, strategy: &impl Strategy)
     where
         Rng: CryptoRng,
-        S: super::scheme::Scheme<D>,
+        S: super::scheme::CertificateVerifier<D>,
     {
         if let Self::Finalized(finalization) = self {
             assert_eq!(
@@ -136,7 +139,7 @@ impl<S: Scheme, D: Digest> Floor<S, D> {
 /// Configuration for the consensus engine.
 pub struct Config<S, L, B, D, A, R, F, T>
 where
-    S: Scheme,
+    S: StatefulSigner,
     L: elector::Config<S>,
     B: Blocker<Name = S::Name>,
     D: Digest,
@@ -203,6 +206,9 @@ where
     pub track_historical_votes: bool,
 
     /// Strategy for parallel operations.
+    ///
+    /// The engine takes its own [`fork`](Strategy::fork), so engines whose schemes differ in cost
+    /// can be given the same strategy.
     pub strategy: T,
 
     /// Journal partition for this node and epoch. Give each listener its own partition too.
@@ -227,9 +233,14 @@ where
     /// Keep this value fixed for the life of a batched [partition](Self::partition).
     /// Startup rejects records whose section does not match `view / views_per_section`.
     /// Existing per-view journals keep one file per view regardless of this setting.
+    ///
+    /// At startup, the voter replays one section at a time and buffers all its records above
+    /// the [floor](Self::floor). More views per section or larger certificates can increase
+    /// peak memory use.
     pub views_per_section: NonZeroU64,
 
-    /// Number of bytes to buffer when replaying during startup.
+    /// Size of the read buffer for the journal scan during startup. It does not limit the
+    /// records startup holds while it replays a section.
     pub replay_buffer: NonZeroUsize,
 
     /// The size of the write buffer to use for each blob in the journal.
@@ -254,9 +265,9 @@ where
 
     /// Number of views behind the finalized tip to track for recent activity.
     ///
-    /// The [journal](crate::simplex#persistence) keeps the section containing the oldest active
-    /// view and all later sections. A stateful signer also retains the prefix back to the vote that
-    /// spent its highest slot if that vote is older.
+    /// The [journal](crate::simplex#persistence) keeps the oldest active view's section and
+    /// all later sections. If a signer needs an older vote for recovery, retention starts
+    /// at that vote's section.
     pub view_retention: ViewDelta,
 
     /// Policy governing whether `nullify(v)` may be broadcast before the normal round deadlines.
@@ -274,7 +285,7 @@ where
 }
 
 impl<
-    S: Scheme,
+    S: StatefulSigner,
     L: elector::Config<S>,
     B: Blocker<Name = S::Name>,
     D: Digest,

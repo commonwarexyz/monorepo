@@ -9,19 +9,19 @@ use crate::{
     types::{View, ViewDelta},
 };
 use commonware_codec::{DecodeExt, Encode};
-use commonware_cryptography::{Hasher, certificate::Scheme};
+use commonware_cryptography::{Hasher, certificate::Attester};
 use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::{Clock, ContextCell, Handle, Spawner, spawn_cell};
 use rand_core::CryptoRng;
 use std::collections::HashMap;
 use tracing::debug;
 
-pub struct Config<S: Scheme> {
+pub struct Config<S: Attester> {
     pub scheme: S,
     pub view_delta: ViewDelta,
 }
 
-pub struct Outdated<E: Clock + CryptoRng + Spawner, S: Scheme, H: Hasher> {
+pub struct Outdated<E: Clock + CryptoRng + Spawner, S: Attester, H: Hasher> {
     context: ContextCell<E>,
     scheme: S,
 
