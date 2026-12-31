@@ -427,11 +427,12 @@ impl Storage {
 impl crate::Storage for Storage {
     type Blob = Blob;
 
-    async fn open_versioned(
+    async fn open_with_mode(
         &self,
         partition: &str,
         name: &[u8],
         versions: RangeInclusive<BlobVersion>,
+        mode: crate::BlobMode,
     ) -> Result<(Blob, u64, BlobVersion), Error> {
         super::validate_names(partition, Some(name))?;
 
@@ -482,10 +483,10 @@ impl crate::Storage for Storage {
 
                 // Handle the header. Existing blobs have their header read. New blobs and blobs left
                 // torn by an interrupted creation get a fresh header written.
-                let access = Access::new(false);
+                let mut access = Access::buffered();
                 let existing = resolve_header(
                     &file,
-                    &access,
+                    &mut access,
                     raw_len,
                     &storage.blob_layouts,
                     &versions,
@@ -515,7 +516,7 @@ impl crate::Storage for Storage {
                         // Retain a creation failure until the blob is removed or recreated.
                         create_header(
                             &file,
-                            &access,
+                            &mut access,
                             &storage.blob_layouts,
                             &versions,
                             &generation,
@@ -548,6 +549,7 @@ impl crate::Storage for Storage {
                     shared,
                     generation,
                     data_offset,
+                    mode,
                 };
                 Ok((blob, logical_len, blob_version, wait, owed))
             })
@@ -621,6 +623,8 @@ pub struct Blob {
     generation: Arc<Generation>,
     /// Physical offset where logical offset 0 begins (the size of the header region).
     data_offset: u64,
+    /// How this open uses the OS page cache.
+    mode: crate::BlobMode,
 }
 
 impl Drop for Blob {
@@ -797,6 +801,7 @@ impl crate::Blob for Blob {
         // The registered read's own buffer is returned, so an uncached direct read hands out its
         // aligned buffer narrowed to the range without a copy.
         let offset = self.physical_offset(offset, len)?;
+        let options = self.mode.read(options);
         let direct = self.prepare_direct_read(options, len).await;
         self.register(direct, offset, len, options).await
     }
@@ -814,6 +819,7 @@ impl crate::Blob for Blob {
         unsafe { bufs.set_len(len) };
 
         let offset = self.physical_offset(offset, len)?;
+        let options = self.mode.read(options);
 
         // Zero-length reads succeed trivially without submitting to the ring.
         if len == 0 {
@@ -865,6 +871,7 @@ impl crate::Blob for Blob {
         // Every range is checked before any read is registered, so a bad range leaves none
         // behind and the stream yields only its error.
         let ranges = self.physical_ranges(ranges);
+        let options = self.mode.read(options);
 
         // Constructing the stream needs no worker. Register all ranges on the
         // worker that observes the descriptor decision.
@@ -894,6 +901,7 @@ impl crate::Blob for Blob {
         };
 
         // Every read is registered before the handle is returned.
+        let options = self.mode.read(options);
         crate::join_reads(self.register_all(&ranges, options).await)
     }
 
@@ -906,6 +914,7 @@ impl crate::Blob for Blob {
         let bufs = bufs.into();
 
         // Reject a start a file cannot represent, even for an empty write.
+        let logical = offset;
         let offset = offset
             .checked_add(self.data_offset)
             .filter(|start| *start <= i64::MAX as u64)
@@ -921,6 +930,7 @@ impl crate::Blob for Blob {
             .checked_add(Widen::widen(bufs.len()))
             .filter(|end| *end <= i64::MAX as u64)
             .ok_or(Error::OffsetOverflow)?;
+        let options = self.mode.write(logical, bufs.len(), options)?;
 
         let cache = if options.contains(WriteOptions::DONT_CACHE) {
             Cache::Disabled
@@ -1223,6 +1233,7 @@ mod tests {
             shared,
             generation,
             data_offset,
+            mode: crate::BlobMode::Buffered,
         }
     }
 

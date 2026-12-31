@@ -1,49 +1,46 @@
 //! Direct I/O on a blob's own descriptor.
 //!
 //! Direct I/O moves bytes between the caller's memory and the device without the page cache, and
-//! requires every offset, length, and buffer address to be a multiple of a block. [Access] tracks
-//! whether an open's descriptor uses it, and [Span] widens a byte range to the blocks that hold it.
+//! requires every offset, length, and buffer address to be a multiple of a block. [Access] turns it
+//! on for a descriptor while its blob is opened, and [Span] widens a byte range to the blocks that
+//! hold it.
 
 use crate::{BLOB_PAGE_SIZE, IoBufMut};
 use bytes::BufMut as _;
-use commonware_utils::{
-    NZUsize,
-    sync::{RwLock, RwLockReadGuard},
-};
+use commonware_utils::NZUsize;
 use std::{fs::File, io, os::unix::fs::FileExt as _};
 
 /// The unit of direct I/O. It is the largest logical block size of supported devices, so it
 /// satisfies the alignment they require of offsets, lengths, and buffers.
 pub(crate) const BLOCK: usize = BLOB_PAGE_SIZE as usize;
 
-/// Whether an open's descriptor uses direct I/O.
+/// Whether a descriptor uses direct I/O while its blob is opened.
 ///
-/// An open starts direct if its filesystem and device allow it. [Self::leave] switches it to
-/// buffered I/O for the rest of its life. Whole-block I/O is valid in both states, so only I/O
-/// that needs the page cache has to leave first.
-///
-/// The lock is held shared by each direct write until it returns, so the switch waits for them. The
-/// page cache can hold several blocks as one unit, and a buffered write to one of them would keep
-/// the kernel from dropping a copy of another that a direct write in flight made stale.
-pub(crate) struct Access(RwLock<bool>);
+/// An open requests direct I/O before it reads or writes the blob's header, so the header bypasses
+/// the page cache too. A descriptor that leaves direct I/O stays buffered.
+pub(crate) struct Access {
+    /// Whether the descriptor uses direct I/O.
+    direct: bool,
+}
 
 impl Access {
-    pub(crate) const fn new(direct: bool) -> Self {
-        Self(RwLock::new(direct))
+    /// Return the access of a descriptor that stays buffered.
+    pub(crate) const fn buffered() -> Self {
+        Self { direct: false }
     }
 
     /// Switch `file` to direct I/O if its filesystem allows it.
     ///
     /// The filesystem can accept the switch and still reject the I/O, for example when the device's
-    /// logical block is larger than [BLOCK]. The caller must read or write the file's first bytes
-    /// with [Self::read_start] or [Self::write_start], which settle that, before any other I/O.
+    /// logical block is larger than [BLOCK]. [Self::read_start] of a file that is not empty and
+    /// [Self::write_start] settle that, so the caller must call one of them before any other I/O.
     pub(crate) fn request(file: &File) -> io::Result<Self> {
         if !cfg!(target_os = "linux") {
-            return Ok(Self::new(false));
+            return Ok(Self::buffered());
         }
         match set_direct(file, true) {
-            Ok(()) => Ok(Self::new(true)),
-            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(Self::new(false)),
+            Ok(()) => Ok(Self { direct: true }),
+            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(Self::buffered()),
             Err(error) => Err(error),
         }
     }
@@ -55,7 +52,7 @@ impl Access {
     /// # Panics
     ///
     /// Panics if `len` is more than [BLOCK].
-    pub(crate) fn read_start(&self, file: &File, len: usize) -> io::Result<IoBufMut> {
+    pub(crate) fn read_start(&mut self, file: &File, len: usize) -> io::Result<IoBufMut> {
         assert!(len <= BLOCK, "the start of a file is at most one block");
         let mut block = IoBufMut::zeroed_with_alignment(BLOCK, NZUsize!(BLOCK));
         loop {
@@ -67,7 +64,7 @@ impl Access {
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) if error.raw_os_error() == Some(libc::EINVAL) && self.is_direct() => {
+                Err(error) if error.raw_os_error() == Some(libc::EINVAL) && self.direct => {
                     self.leave(file)?;
                 }
                 Err(error) => return Err(error),
@@ -79,8 +76,8 @@ impl Access {
     ///
     /// The write leaves the descriptor direct if `bytes` fills whole blocks, unless the device
     /// rejects direct I/O.
-    pub(crate) fn write_start(&self, file: &File, bytes: &[u8]) -> io::Result<()> {
-        if self.is_direct() && bytes.len().is_multiple_of(BLOCK) {
+    pub(crate) fn write_start(&mut self, file: &File, bytes: &[u8]) -> io::Result<()> {
+        if self.direct && bytes.len().is_multiple_of(BLOCK) {
             let mut blocks = IoBufMut::with_alignment(bytes.len(), NZUsize!(BLOCK));
             blocks.put_slice(bytes);
             match file.write_all_at(blocks.as_ref(), 0) {
@@ -92,27 +89,22 @@ impl Access {
         file.write_all_at(bytes, 0)
     }
 
-    /// Return whether the descriptor uses direct I/O. Once this returns `false` it always does.
-    pub(crate) fn is_direct(&self) -> bool {
-        *self.0.read()
-    }
-
-    /// Keep the descriptor direct until the guard drops, or return `None` if it is buffered.
-    pub(crate) fn hold(&self) -> Option<RwLockReadGuard<'_, bool>> {
-        let guard = self.0.read();
-        guard.then_some(guard)
-    }
-
-    /// Switch `file` to buffered I/O once its direct writes in flight return. No effect if it
-    /// already is.
-    pub(crate) fn leave(&self, file: &File) -> io::Result<()> {
-        if !self.is_direct() {
-            return Ok(());
+    /// Return whether `file` uses direct I/O for data that starts at `data_offset`.
+    ///
+    /// Data that does not start on a block boundary cannot, so its descriptor returns to buffered
+    /// I/O.
+    pub(crate) fn for_data(mut self, file: &File, data_offset: u64) -> io::Result<bool> {
+        if !data_offset.is_multiple_of(BLOCK as u64) {
+            self.leave(file)?;
         }
-        let mut direct = self.0.write();
-        if *direct {
+        Ok(self.direct)
+    }
+
+    /// Switch `file` to buffered I/O. No effect if it already is.
+    fn leave(&mut self, file: &File) -> io::Result<()> {
+        if self.direct {
             set_direct(file, false)?;
-            *direct = false;
+            self.direct = false;
         }
         Ok(())
     }
@@ -180,11 +172,6 @@ impl Span {
             .is_some_and(|end| end <= Self::MAX_END)
             .then_some(span)
     }
-
-    /// Return whether the range is exactly its blocks.
-    pub(crate) const fn is_whole(&self) -> bool {
-        self.range == self.len
-    }
 }
 
 #[cfg(test)]
@@ -204,10 +191,10 @@ mod tests {
             let file = File::open(&path).unwrap();
             for direct in [false, true] {
                 for len in [0, 8, BLOCK - 1, BLOCK] {
-                    let access = Access::new(direct);
+                    let mut access = Access { direct };
                     let start = access.read_start(&file, len).unwrap();
                     assert_eq!(start.as_ref(), &data[..len.min(file_len)]);
-                    assert_eq!(access.is_direct(), direct);
+                    assert_eq!(access.direct, direct);
                 }
             }
         }
@@ -227,32 +214,48 @@ mod tests {
                 .truncate(true)
                 .open(&path)
                 .unwrap();
-            let access = Access::request(&file).unwrap();
-            let direct = access.is_direct();
+            let mut access = Access::request(&file).unwrap();
+            let direct = access.direct;
             assert_eq!(direct, cfg!(target_os = "linux"));
 
             let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
             access.write_start(&file, &data).unwrap();
-            assert_eq!(access.is_direct(), direct && whole);
+            assert_eq!(access.direct, direct && whole);
             assert_eq!(fs::read(&path).unwrap(), data);
         }
+        fs::remove_file(path).unwrap();
+    }
+
+    /// Only data that starts on a block boundary keeps a direct descriptor direct.
+    #[test]
+    fn test_for_data() {
+        let path = env::temp_dir().join(format!("storage_for_data_{}", process::id()));
+        let file = File::create(&path).unwrap();
+        for (data_offset, aligned) in [(0, true), (8, false), (BLOCK as u64, true)] {
+            let access = Access::request(&file).unwrap();
+            let direct = access.direct;
+            assert_eq!(
+                access.for_data(&file, data_offset).unwrap(),
+                direct && aligned
+            );
+        }
+        assert!(!Access::buffered().for_data(&file, 0).unwrap());
         fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn test_span() {
         let block = BLOCK as u64;
-        for (offset, len, expected, whole) in [
-            (0, BLOCK, (0, 0, BLOCK), true),
-            (block, 3 * BLOCK, (block, 0, 3 * BLOCK), true),
-            (0, 1, (0, 0, BLOCK), false),
-            (block - 1, 1, (0, BLOCK - 1, BLOCK), false),
-            (block - 1, 2, (0, BLOCK - 1, 2 * BLOCK), false),
-            (block + 7, BLOCK, (block, 7, 2 * BLOCK), false),
+        for (offset, len, expected) in [
+            (0, BLOCK, (0, 0, BLOCK)),
+            (block, 3 * BLOCK, (block, 0, 3 * BLOCK)),
+            (0, 1, (0, 0, BLOCK)),
+            (block - 1, 1, (0, BLOCK - 1, BLOCK)),
+            (block - 1, 2, (0, BLOCK - 1, 2 * BLOCK)),
+            (block + 7, BLOCK, (block, 7, 2 * BLOCK)),
         ] {
             let span = Span::new(offset, len).unwrap();
             assert_eq!((span.offset, span.skip, span.len), expected);
-            assert_eq!(span.is_whole(), whole);
         }
 
         // The blocks of a range near the largest offset can end past it.
@@ -268,9 +271,8 @@ mod tests {
     fn test_request_without_direct_support() {
         // procfs rejects O_DIRECT.
         let file = File::open("/proc/self/stat").unwrap();
-        let access = Access::request(&file).unwrap();
-        assert!(!access.is_direct());
-        assert!(access.hold().is_none());
+        let mut access = Access::request(&file).unwrap();
+        assert!(!access.direct);
         assert_eq!(access.read_start(&file, 1).unwrap().len(), 1);
     }
 }

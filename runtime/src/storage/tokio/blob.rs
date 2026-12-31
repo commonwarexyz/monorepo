@@ -1,8 +1,8 @@
 use crate::{
-    Buf, Error, Handle, IoBufMut, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
+    BlobMode, Buf, Error, Handle, IoBufMut, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
     storage::{
         Generation, Pending, Sender, Tracker,
-        direct::{Access, BLOCK, Span},
+        direct::{BLOCK, Span},
         hold::{Held, Hold},
         read_offset,
     },
@@ -125,8 +125,8 @@ impl Drop for Closed {
 struct Shared {
     /// Taken only in `drop`, when closing can free an unlinked file's blocks.
     files: Option<Files>,
-    /// Whether the descriptor uses direct I/O.
-    access: Access,
+    /// Whether the descriptor uses direct I/O. Every operation of the open then does.
+    direct: bool,
     tracker: Tracker,
     durability: Mutex<()>,
     pending: Arc<Pending>,
@@ -208,25 +208,6 @@ impl Drop for Shared {
 }
 
 impl Shared {
-    /// Return the blocks to read with direct I/O for the `len` bytes at `offset`, or `None` to read
-    /// them through the page cache.
-    ///
-    /// A read that wants the page cache ends direct I/O for the open, as does one whose blocks end
-    /// past the largest file offset.
-    fn direct_read(&self, cache: &Cache, offset: u64, len: usize) -> Result<Option<Span>, Error> {
-        if !self.access.is_direct() {
-            return Ok(None);
-        }
-        let span = match cache {
-            Cache::Disabled => Span::new(offset, len),
-            Cache::Enabled => None,
-        };
-        if span.is_none() {
-            self.access.leave(self)?;
-        }
-        Ok(span)
-    }
-
     /// Serialize a blocking barrier with its terminal accounting.
     fn durability(&self) -> Result<MutexGuard<'_, ()>, Error> {
         let guard = self.durability.lock();
@@ -298,6 +279,8 @@ pub struct Blob {
     generation: Arc<Generation>,
     /// Physical offset where logical offset 0 begins (the size of the header region).
     data_offset: u64,
+    /// How this open uses the OS page cache.
+    mode: BlobMode,
 }
 
 impl Drop for Blob {
@@ -344,7 +327,8 @@ impl Blob {
 
     pub(crate) fn new(
         file: File,
-        access: Access,
+        mode: BlobMode,
+        direct: bool,
         data_offset: u64,
         hold: Arc<Hold>,
         generation: Arc<Generation>,
@@ -355,7 +339,7 @@ impl Blob {
                 #[cfg(test)]
                 closed: Closed::default(),
             }),
-            access,
+            direct,
             tracker: Tracker::default(),
             durability: Mutex::new(()),
             pending: generation.pending.clone(),
@@ -370,6 +354,7 @@ impl Blob {
             shared,
             generation,
             data_offset,
+            mode,
         }
     }
 
@@ -388,7 +373,8 @@ impl Blob {
         offset: u64,
         len: usize,
     ) -> Result<IoBufMut, Error> {
-        if let Some(span) = file.direct_read(&cache, offset, len)? {
+        if file.direct {
+            let span = Span::new(offset, len).ok_or(Error::OffsetOverflow)?;
             return Self::read_direct(file, &span);
         }
         let mut buf = IoBufMut::with_capacity(len);
@@ -565,13 +551,13 @@ impl Blob {
 
     /// Return `bufs`, which hold `len` bytes, in memory that direct I/O can write from, copying them
     /// unless they already are. `len` must be a multiple of a block.
-    fn align(bufs: &IoBufs, len: usize) -> Result<IoBufs, Error> {
+    fn align(bufs: IoBufs, len: usize) -> Result<IoBufs, Error> {
         let aligned = bufs.iter().all(|buf| {
             let chunk: &[u8] = buf.as_ref();
             chunk.as_ptr().addr().is_multiple_of(BLOCK) && chunk.len().is_multiple_of(BLOCK)
         });
         if aligned {
-            return Ok(bufs.clone());
+            return Ok(bufs);
         }
         let mut blocks =
             IoBufMut::try_with_alignment(len, NZUsize!(BLOCK)).ok_or(Error::OffsetOverflow)?;
@@ -688,7 +674,7 @@ impl Blob {
 
 #[cfg(test)]
 impl Blob {
-    /// Make the blob hold exactly `data` without ending direct I/O on it.
+    /// Make the blob hold exactly `data`, whatever mode it was opened in.
     async fn fill(&self, data: &[u8]) {
         use crate::Blob as _;
 
@@ -712,6 +698,7 @@ impl crate::Blob for Blob {
         let physical = read_offset(self.data_offset, offset, len).ok_or(Error::OffsetOverflow)?;
 
         // A direct read hands out the blocks it read, narrowed to the range, without copying.
+        let options = self.mode.read(options);
         if options.contains(ReadOptions::DONT_CACHE) && len > 0 {
             let file = self.shared.clone();
             return task::spawn_blocking(move || {
@@ -741,21 +728,17 @@ impl crate::Blob for Blob {
             return Ok(bufs);
         }
         let file = self.shared.clone();
-        let cache = if options.contains(ReadOptions::DONT_CACHE) {
+        let cache = if self.mode.read(options).contains(ReadOptions::DONT_CACHE) {
             Cache::Disabled
         } else {
             Cache::Enabled
         };
         task::spawn_blocking(move || {
-            // A direct read fills whole blocks, so the range is copied into the caller's buffers.
-            if let Some(span) = file.direct_read(&cache, offset, len)? {
-                let buf = Self::read_direct(&file, &span)?;
-                bufs.copy_from_slice(buf.as_ref());
-                return Ok(bufs);
-            }
-
-            // Otherwise read the range through the page cache.
-            if let Some(buf) = bufs.as_single_mut() {
+            // A direct read fills whole blocks, so only a buffered read can fill the caller's
+            // buffer in place.
+            if !file.direct
+                && let Some(buf) = bufs.as_single_mut()
+            {
                 // Read directly into the single buffer (zero-copy), through its capacity.
                 buf.clear();
                 Self::read_exact_at(cache, &file, &mut buf.chunk_mut()[..len], offset)?;
@@ -777,8 +760,9 @@ impl crate::Blob for Blob {
         ranges: &[(u64, usize)],
         options: ReadOptions,
     ) -> impl futures::Stream<Item = Result<(usize, IoBufsMut), Error>> + Send {
-        // Uncached reads use direct I/O where they can, submitted together so the device sees them
-        // all at once.
+        // Uncached reads use direct I/O where the open does, submitted together so the device sees
+        // them all at once.
+        let options = self.mode.read(options);
         #[cfg(target_os = "linux")]
         if options.contains(ReadOptions::DONT_CACHE) {
             return aio::read_many(&self.shared, self.data_offset, ranges);
@@ -801,7 +785,8 @@ impl crate::Blob for Blob {
         ranges: &[(u64, usize)],
         options: ReadOptions,
     ) -> Handle<Vec<IoBufsMut>> {
-        // Reads the page cache need not retain bypass it with direct I/O, submitted together.
+        // Reads the page cache need not retain bypass it where the open does, submitted together.
+        let options = self.mode.read(options);
         #[cfg(target_os = "linux")]
         if options.contains(ReadOptions::DONT_CACHE) {
             let reads = aio::read_many(&self.shared, self.data_offset, ranges);
@@ -849,6 +834,7 @@ impl crate::Blob for Blob {
         let bufs = bufs.into();
 
         // Reject a start a file cannot represent, even for an empty write.
+        let logical = offset;
         let offset = offset
             .checked_add(self.data_offset)
             .filter(|start| *start <= i64::MAX as u64)
@@ -865,8 +851,9 @@ impl crate::Blob for Blob {
             .filter(|end| *end <= i64::MAX as u64)
             .ok_or(Error::OffsetOverflow)?;
 
-        // Derive per-write policy from the requested options. The blocking worker checks
-        // backend support before each hinted submission.
+        // Derive per-write policy from the open's mode and the requested options. The blocking
+        // worker checks backend support before each hinted submission.
+        let options = self.mode.write(logical, len, options)?;
         let file = self.shared.clone();
         let sync = options.contains(WriteOptions::SYNC);
         if sync && let Some(error) = self.shared.tracker.failure() {
@@ -897,27 +884,10 @@ impl crate::Blob for Blob {
             self.shared.tracker.write();
         }
         task::spawn_blocking(move || {
-            // An uncached write of whole blocks keeps the open direct. Any other write needs the
-            // page cache, which ends direct I/O for the open.
-            let owners;
-            let direct = match cache {
-                Cache::Disabled if Span::new(offset, len).is_some_and(|span| span.is_whole()) => {
-                    file.access.hold()
-                }
-                _ => {
-                    file.access.leave(&file)?;
-                    None
-                }
-            };
-
-            // The caller's buffers are kept until every guard is released, so no buffer destructor
-            // runs under one. A direct write needs no hint to bypass the page cache.
-            let (bufs, cache) = if direct.is_some() {
-                let blocks = Self::align(&bufs, len)?;
-                owners = Some(bufs);
-                (blocks, Cache::Enabled)
+            // A direct write needs no hint to bypass the page cache.
+            let (bufs, cache) = if file.direct {
+                (Self::align(bufs, len)?, Cache::Enabled)
             } else {
-                owners = sync.then(|| bufs.clone());
                 (bufs, cache)
             };
 
@@ -939,7 +909,9 @@ impl crate::Blob for Blob {
 
             // A durable write holds the open's durability guard until it retains a failure, so a
             // concurrent barrier cannot certify earlier writes after the write consumed the
-            // kernel's writeback error.
+            // kernel's writeback error. It keeps the caller's buffers until the guard is released,
+            // so no buffer destructor runs under the guard.
+            let owners = sync.then(|| bufs.clone());
             let durability = if sync { Some(file.durability()?) } else { None };
             let result = Self::write_vectored_at(cache, &file, offset, &mut bufs, flags);
             #[cfg(test)]
@@ -966,7 +938,6 @@ impl crate::Blob for Blob {
                 file.tracker.complete();
             }
             drop(durability);
-            drop(direct);
             drop(owners);
             if sync && !fused {
                 let seen = file.tracker.begin_sync();
@@ -1060,10 +1031,10 @@ mod tests {
         Blob as _, BlobVersion, Storage as _,
         storage::{
             Layout,
+            direct::Access,
             tokio::{Config, Storage},
         },
     };
-    use commonware_utils::futures::try_join_all;
     use futures::{FutureExt as _, TryStreamExt as _};
     use rand::RngExt as _;
     use std::{
@@ -1083,8 +1054,8 @@ mod tests {
     }
 
     /// Create the file `name` and open it as a blob. Whole-block I/O is also valid on an ordinary
-    /// descriptor, so an open that is treated as `direct` can be tested on any platform.
-    fn blob_with_access(storage: &Storage, directory: &Path, name: &str, direct: bool) -> Blob {
+    /// descriptor, so a `direct` open can be tested on any platform.
+    fn blob_with_mode(storage: &Storage, directory: &Path, name: &str, direct: bool) -> Blob {
         let file = File::options()
             .read(true)
             .write(true)
@@ -1097,7 +1068,12 @@ mod tests {
             .unwrap();
         Blob::new(
             file,
-            Access::new(direct),
+            if direct {
+                BlobMode::Direct
+            } else {
+                BlobMode::Buffered
+            },
+            direct,
             0,
             storage.hold.clone(),
             generation,
@@ -1113,7 +1089,7 @@ mod tests {
     #[test]
     fn test_positioned_read_into_spare_capacity() {
         let (storage, directory) = storage_for_reopen_test("positioned_read", Layout::ALL);
-        let blob = blob_with_access(&storage, &directory, "file", false);
+        let blob = blob_with_mode(&storage, &directory, "file", false);
 
         // A sparse file whose only data lies past the largest 32-bit offset.
         let offset = 1u64 << 32;
@@ -1149,179 +1125,81 @@ mod tests {
         flags & libc::O_DIRECT != 0
     }
 
-    /// The first operation that needs the page cache switches the open to buffered I/O for good.
-    /// Uncached reads of any range, uncached writes of whole blocks, resizes, syncs, and reads that
-    /// fail past the end do not.
+    /// Open a blob through storage in the given mode.
+    async fn open_with_mode(storage: &Storage, name: &[u8], mode: BlobMode) -> Blob {
+        let versions = crate::DEFAULT_BLOB_VERSION..=crate::DEFAULT_BLOB_VERSION;
+        let opened = storage.open_with_mode("partition", name, versions, mode);
+        opened.await.unwrap().0
+    }
+
+    /// Only an open that asks for direct I/O gets it, and only when the blob's data starts on a
+    /// block boundary. Without it, a direct open still accepts only whole-page writes.
     #[tokio::test]
-    async fn test_access_leaves_direct_once() {
-        #[derive(Clone, Copy, Debug)]
-        enum Trigger {
-            CachedRead,
-            CachedReadBuf,
-            CachedReadMany,
-            CachedStartReadMany,
-            CachedWrite,
-            PartialWrite,
-            PartialSyncWrite,
-        }
-
-        let (storage, directory) = storage_for_reopen_test("access_leaves", Layout::ALL);
-        for (i, trigger) in [
-            Trigger::CachedRead,
-            Trigger::CachedReadBuf,
-            Trigger::CachedReadMany,
-            Trigger::CachedStartReadMany,
-            Trigger::CachedWrite,
-            Trigger::PartialWrite,
-            Trigger::PartialSyncWrite,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            // An open through storage is direct where the platform allows it.
-            let opened = storage.open("opened", &[i as u8]).await.unwrap().0;
-            let assumed = blob_with_access(&storage, &directory, &format!("{i}"), true);
-            #[cfg(target_os = "linux")]
-            {
-                assert!(
-                    opened.shared.access.is_direct(),
-                    "temporary directory must support O_DIRECT"
-                );
-                assert!(has_direct_flag(&opened));
-            }
-            for blob in [opened, assumed] {
-                let direct = blob.shared.access.is_direct();
-                blob.fill(&[7; BLOCK + 100]).await;
-                blob.write_at(
-                    0,
-                    vec![7; BLOCK],
-                    WriteOptions::SYNC | WriteOptions::DONT_CACHE,
-                )
-                .await
-                .unwrap();
-                blob.sync().await.unwrap();
-                for (offset, len) in [(0, BLOCK), (5, 10), (BLOCK as u64, 100)] {
-                    let read = blob
-                        .read_at(offset, len, ReadOptions::DONT_CACHE)
-                        .await
-                        .unwrap();
-                    assert_eq!(read.coalesce().as_ref(), vec![7; len]);
-                }
-                assert!(matches!(
-                    blob.read_at(BLOCK as u64, 101, ReadOptions::DONT_CACHE)
-                        .await,
-                    Err(Error::BlobInsufficientLength)
-                ));
-                assert_eq!(blob.shared.access.is_direct(), direct);
-
-                match trigger {
-                    Trigger::CachedRead => {
-                        blob.read_at(0, BLOCK, ReadOptions::default())
-                            .await
-                            .unwrap();
-                    }
-                    Trigger::CachedReadBuf => {
-                        let buf = IoBufMut::with_capacity(9);
-                        blob.read_at_buf(3, 9, buf, ReadOptions::default())
-                            .await
-                            .unwrap();
-                    }
-                    Trigger::CachedReadMany => {
-                        blob.read_many(&[(3, 9)], ReadOptions::default())
-                            .try_collect::<Vec<_>>()
-                            .await
-                            .unwrap();
-                    }
-                    Trigger::CachedStartReadMany => {
-                        blob.start_read_many(&[(3, 9)], ReadOptions::default())
-                            .await
-                            .await
-                            .unwrap();
-                    }
-                    Trigger::CachedWrite => blob
-                        .write_at(0, vec![7; BLOCK], WriteOptions::default())
-                        .await
-                        .unwrap(),
-                    Trigger::PartialWrite => blob
-                        .write_at(1, vec![7], WriteOptions::DONT_CACHE)
-                        .await
-                        .unwrap(),
-                    Trigger::PartialSyncWrite => blob
-                        .write_at(1, vec![7], WriteOptions::SYNC | WriteOptions::DONT_CACHE)
-                        .await
-                        .unwrap(),
-                }
-                assert!(!blob.shared.access.is_direct(), "{trigger:?}");
-                #[cfg(target_os = "linux")]
-                assert!(!has_direct_flag(&blob), "{trigger:?}");
-
-                // Whole-block uncached I/O keeps working and does not switch back.
-                blob.write_at(0, vec![8; BLOCK], WriteOptions::DONT_CACHE)
+    async fn test_open_uses_requested_mode() {
+        let (storage, directory) = storage_for_reopen_test("open_mode", Layout::ALL);
+        let v0 = Storage::new(Config::new(directory.join("v0"), Layout::V0..=Layout::V0));
+        for (storage, mode, direct) in [
+            (&storage, BlobMode::Buffered, false),
+            (&storage, BlobMode::Direct, cfg!(target_os = "linux")),
+            (&v0, BlobMode::Buffered, false),
+            (&v0, BlobMode::Direct, false),
+        ] {
+            for _ in 0..2 {
+                let blob = open_with_mode(storage, b"blob", mode).await;
+                let check = || {
+                    assert_eq!(
+                        blob.shared.direct, direct,
+                        "temporary directory must support O_DIRECT"
+                    );
+                    #[cfg(target_os = "linux")]
+                    assert_eq!(has_direct_flag(&blob), direct);
+                };
+                check();
+                blob.write_at(0, vec![9; 2 * BLOCK], WriteOptions::default())
                     .await
                     .unwrap();
-                let read = blob
-                    .read_at(0, BLOCK + 1, ReadOptions::DONT_CACHE)
-                    .await
-                    .unwrap()
-                    .coalesce();
-                assert_eq!(read.as_ref()[..BLOCK], [8; BLOCK]);
-                assert_eq!(read.as_ref()[BLOCK], 7);
-                assert!(!blob.shared.access.is_direct());
+                let write = blob.write_at(1, vec![9; 5], WriteOptions::default()).await;
+                match mode {
+                    BlobMode::Buffered => write.unwrap(),
+                    BlobMode::Direct => assert!(matches!(write, Err(Error::BlobWriteUnaligned))),
+                }
+                for options in [ReadOptions::default(), ReadOptions::DONT_CACHE] {
+                    let read = blob.read_at(3, BLOCK, options).await.unwrap();
+                    assert_eq!(read.coalesce().as_ref(), [9; BLOCK]);
+                    let buf = IoBufMut::with_capacity(BLOCK);
+                    let read = blob.read_at_buf(3, BLOCK, buf, options).await.unwrap();
+                    assert_eq!(read.coalesce().as_ref(), [9; BLOCK]);
+                    let reads = blob.start_read_many(&[(3, BLOCK)], options).await;
+                    assert_eq!(reads.await.unwrap().len(), 1);
+                }
+                check();
             }
         }
-
-        // Reading an existing header leaves the new open direct.
-        let (blob, _) = storage.open("opened", &[0]).await.unwrap();
-        assert_eq!(blob.shared.access.is_direct(), cfg!(target_os = "linux"));
-        drop(blob);
-
-        // Data that does not start on a block boundary can be read directly but not written, and
-        // neither can the header before it.
-        let unaligned = directory.join("v0");
-        let v0 = Storage::new(Config::new(unaligned, Layout::V0..=Layout::V0));
-        let (blob, _) = v0.open("partition", b"blob").await.unwrap();
-        assert!(!blob.shared.access.is_direct());
-        blob.write_at(0, vec![9; BLOCK], WriteOptions::DONT_CACHE)
-            .await
-            .unwrap();
-        assert!(!blob.shared.access.is_direct());
-        drop(blob);
-        let (blob, _) = v0.open("partition", b"blob").await.unwrap();
-        let read = blob
-            .read_at(1, BLOCK - 1, ReadOptions::DONT_CACHE)
-            .await
-            .unwrap();
-        assert_eq!(read.coalesce().as_ref(), [9; BLOCK - 1]);
-        assert_eq!(blob.shared.access.is_direct(), cfg!(target_os = "linux"));
-        drop(blob);
         drop(v0);
         drop(storage);
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    /// The bytes and length of a blob match a byte vector before, across, and after the switch from
-    /// direct to buffered I/O.
+    /// The bytes and length of a blob match a byte vector in both modes.
     #[tokio::test]
-    async fn test_direct_open_matches_model() {
-        let (storage, directory) = storage_for_reopen_test("direct_model", Layout::ALL);
+    async fn test_modes_match_model() {
+        let (storage, directory) = storage_for_reopen_test("mode_model", Layout::ALL);
         let mut rng = commonware_utils::test_rng();
         for round in 0..24u32 {
-            let blob = if round % 2 == 0 {
-                blob_with_access(&storage, &directory, &format!("{round}"), true)
+            // Every third round assumes direct I/O, which exercises it on any platform.
+            let mode = if round % 3 == 2 {
+                BlobMode::Buffered
             } else {
-                let name = round.to_be_bytes();
-                storage.open("partition", &name).await.unwrap().0
+                BlobMode::Direct
             };
-            let direct = blob.shared.access.is_direct();
+            let blob = if round % 3 == 0 {
+                blob_with_mode(&storage, &directory, &format!("{round}"), true)
+            } else {
+                open_with_mode(&storage, &round.to_be_bytes(), mode).await
+            };
+            let direct = blob.shared.direct;
             let mut model: Vec<u8> = Vec::new();
             for step in 0..60u32 {
-                // Only the second half of a round writes partial blocks or uses the page cache.
-                let any = step >= 30;
-                let offset = if any {
-                    rng.random_range(0..=5 * BLOCK)
-                } else {
-                    rng.random_range(0..=5) * BLOCK
-                };
                 match rng.random_range(0..8) {
                     0 => {
                         let len = rng.random_range(0..=6 * BLOCK);
@@ -1330,10 +1208,15 @@ mod tests {
                     }
                     1 if step % 8 == 0 => blob.sync().await.unwrap(),
                     _ => {
-                        let len = if any {
-                            rng.random_range(1..2 * BLOCK)
-                        } else {
-                            rng.random_range(1..=2) * BLOCK
+                        let (offset, len) = match mode {
+                            BlobMode::Buffered => (
+                                rng.random_range(0..=5 * BLOCK),
+                                rng.random_range(1..2 * BLOCK),
+                            ),
+                            BlobMode::Direct => (
+                                rng.random_range(0..=5) * BLOCK,
+                                rng.random_range(1..=2) * BLOCK,
+                            ),
                         };
                         let data: Vec<u8> = (0..len).map(|_| rng.random()).collect();
                         let split = rng.random_range(0..=len);
@@ -1342,7 +1225,7 @@ mod tests {
                             crate::IoBuf::from(data[split..].to_vec()),
                         ]);
                         let mut options = WriteOptions::default();
-                        if !any || rng.random() {
+                        if rng.random() {
                             options |= WriteOptions::DONT_CACHE;
                         }
                         if rng.random_range(0..16) == 0 {
@@ -1360,7 +1243,7 @@ mod tests {
                 );
 
                 // Read the whole blob, a range within it, and a range that ends one byte past it.
-                let options = if any && rng.random() {
+                let options = if rng.random() {
                     ReadOptions::default()
                 } else {
                     ReadOptions::DONT_CACHE
@@ -1382,99 +1265,9 @@ mod tests {
                         .await,
                     Err(Error::BlobInsufficientLength)
                 ));
-                if !any {
-                    assert_eq!(blob.shared.access.is_direct(), direct);
-                }
             }
-            assert!(!blob.shared.access.is_direct());
+            assert_eq!(blob.shared.direct, direct);
         }
-        drop(storage);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    /// Whole-block writes in flight while other writes and reads switch the open to buffered I/O
-    /// all survive, and later reads see them.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_direct_writes_survive_the_switch() {
-        const BLOCKS: usize = 64;
-        let (storage, directory) = storage_for_reopen_test("direct_switch", Layout::ALL);
-        for round in 0..20u8 {
-            let (blob, _) = storage.open("partition", &[round]).await.unwrap();
-            blob.fill(&[0xFF; BLOCKS * BLOCK]).await;
-
-            // Every eighth block is written in two halves, and every other block whole.
-            let writes = (0..BLOCKS).map(|i| {
-                let blob = &blob;
-                async move {
-                    let offset = (i * BLOCK) as u64;
-                    let value = i as u8;
-                    if i % 8 != 7 {
-                        let data = vec![value; BLOCK];
-                        return blob.write_at(offset, data, WriteOptions::DONT_CACHE).await;
-                    }
-                    let half = BLOCK / 2;
-                    futures::try_join!(
-                        blob.write_at(offset, vec![value; half], WriteOptions::DONT_CACHE),
-                        blob.write_at(
-                            offset + half as u64,
-                            vec![value; half],
-                            WriteOptions::default()
-                        ),
-                    )?;
-                    Ok(())
-                }
-            });
-            try_join_all(writes).await.unwrap();
-            assert!(!blob.shared.access.is_direct());
-
-            for options in [ReadOptions::default(), ReadOptions::DONT_CACHE] {
-                let read = blob
-                    .read_at(0, BLOCKS * BLOCK, options)
-                    .await
-                    .unwrap()
-                    .coalesce();
-                for (i, block) in read.as_ref().chunks(BLOCK).enumerate() {
-                    assert!(
-                        block.iter().all(|byte| *byte == i as u8),
-                        "round {round} block {i}"
-                    );
-                }
-            }
-        }
-        storage.remove("partition", None).await.unwrap();
-        drop(storage);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    /// An operation that needs the page cache waits for a direct write in flight.
-    #[tokio::test]
-    async fn test_switch_waits_for_direct_writes() {
-        let (storage, directory) = storage_for_reopen_test("switch_waits", Layout::ALL);
-        let blob = blob_with_access(&storage, &directory, "file", true);
-        blob.fill(&[1; 2 * BLOCK]).await;
-
-        // Pause a direct write inside the blocking pool.
-        let (entered, entry) = oneshot::channel();
-        let (release, gate) = mpsc::channel();
-        *blob.shared.test.before_mutation.lock() = Some((entered, gate));
-        let mut write = Box::pin(blob.write_at(0, vec![2; BLOCK], WriteOptions::DONT_CACHE));
-        assert!(futures::poll!(&mut write).is_pending());
-        entry.await.unwrap();
-
-        let mut read = Box::pin(blob.read_at(0, 2 * BLOCK, ReadOptions::default()));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut read)
-                .await
-                .is_err()
-        );
-        release.send(()).unwrap();
-        write.await.unwrap();
-        let read = read.await.unwrap().coalesce();
-        assert_eq!(read.as_ref()[..BLOCK], [2; BLOCK]);
-        assert_eq!(read.as_ref()[BLOCK..], [1; BLOCK]);
-        assert!(!blob.shared.access.is_direct());
-
-        drop(blob);
         drop(storage);
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -1488,7 +1281,7 @@ mod tests {
         let data: Vec<u8> = (0..3 * BLOCK).map(|i| (i % 251) as u8).collect();
         let (storage, directory) = storage_for_reopen_test("read_direct", Layout::ALL);
         for file_len in [3 * BLOCK - 50, 3 * BLOCK] {
-            let blob = blob_with_access(&storage, &directory, &file_len.to_string(), true);
+            let blob = blob_with_mode(&storage, &directory, &file_len.to_string(), true);
             blob.shared.write_all_at(&data[..file_len], 0).unwrap();
             for (offset, len) in [
                 (0, BLOCK),
@@ -1513,9 +1306,9 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    /// Paged appends, and every repair recovery makes to a paged blob, leave the open direct.
+    /// A direct blob accepts paged appends and every repair recovery makes to a paged blob.
     #[tokio::test]
-    async fn test_paged_recovery_stays_direct() {
+    async fn test_paged_recovery_on_direct_blob() {
         use crate::buffer::paged::{CacheRef, Recovery, Writer, page_size};
         async fn recover(blob: Blob, len: u64) -> Recovery<Blob> {
             let cache = CacheRef::new(page_size(BLOCK as u32), NZUsize!(4));
@@ -1524,14 +1317,13 @@ mod tests {
 
         let (storage, directory) = storage_for_reopen_test("paged_direct", Layout::ALL);
         let data: Vec<u8> = (0..3 * BLOCK).map(|i| (i % 251) as u8).collect();
-        let blob = blob_with_access(&storage, &directory, "file", true);
+        let blob = blob_with_mode(&storage, &directory, "file", true);
         let shared = blob.shared.clone();
         let mut writer: Writer<_> = recover(blob, 0).await.into();
         for chunk in data.chunks(1000) {
             (writer, _) = writer.append(chunk).await.unwrap();
             writer = writer.sync().await.unwrap();
         }
-        assert!(shared.access.is_direct());
         let size = shared.metadata().unwrap().len();
         drop(writer);
         drop(shared);
@@ -1542,7 +1334,14 @@ mod tests {
         let reopen = || {
             let (generation, _, _) = storage.pending.admit("partition", b"file", false).unwrap();
             let file = File::options().read(true).write(true).open(&path).unwrap();
-            Blob::new(file, Access::new(true), 0, storage.hold.clone(), generation)
+            Blob::new(
+                file,
+                BlobMode::Direct,
+                true,
+                0,
+                storage.hold.clone(),
+                generation,
+            )
         };
         let blob = reopen();
         let shared = blob.shared.clone();
@@ -1552,7 +1351,6 @@ mod tests {
         let writer = writer.sync().await.unwrap();
         keep += 50;
         assert_eq!(writer.size(), keep as u64);
-        assert!(shared.access.is_direct());
         drop(writer);
 
         // Leave part of a longer checksum in the unused slot of the last page.
@@ -1574,7 +1372,6 @@ mod tests {
             .read_exact_at(&mut repaired, size - 12 + unused as u64)
             .unwrap();
         assert_eq!(repaired, [0; 6]);
-        assert!(shared.access.is_direct());
 
         drop(recovery);
         drop(shared);
@@ -2022,7 +1819,7 @@ mod tests {
             storage_for_reopen_test("header_shrink", Layout::V0..=Layout::V0);
         let (blob, _) = storage.open("partition", b"blob").await.unwrap();
         let file = File::open(directory.join("partition").join(hex(b"blob"))).unwrap();
-        let access = Access::request(&file).unwrap();
+        let mut access = Access::request(&file).unwrap();
 
         // Capture the raw length before shrinking, then resolve the header with that stale
         // length. The original sizes put the stale length below and above the header read
@@ -2034,7 +1831,7 @@ mod tests {
                 blob.resize(retained).await.unwrap();
                 let (size, _, offset) = crate::storage::resolve_header(
                     &file,
-                    &access,
+                    &mut access,
                     raw_len,
                     &Layout::ALL,
                     &(BlobVersion::new(0)..=BlobVersion::new(0)),
@@ -2060,7 +1857,7 @@ mod tests {
     #[tokio::test]
     async fn test_read_many_indexes_every_range() {
         let (storage, directory) = storage_for_reopen_test("read_many", Layout::ALL);
-        let (blob, _) = storage.open("partition", b"blob").await.unwrap();
+        let blob = open_with_mode(&storage, b"blob", BlobMode::Direct).await;
 
         // 64 blocks of 4096 bytes, each filled with its index.
         const BLOCKS: u64 = 64;
@@ -2132,11 +1929,11 @@ mod tests {
             .unwrap();
         let (storage, directory) = storage_for_reopen_test("read_many_retired", Layout::ALL);
         let blob = runtime.block_on(async {
-            let (blob, _) = storage.open("partition", b"blob").await.unwrap();
+            let blob = open_with_mode(&storage, b"blob", BlobMode::Direct).await;
             blob.fill(b"data").await;
             blob
         });
-        if !blob.shared.access.is_direct() {
+        if !blob.shared.direct {
             drop(blob);
             runtime.block_on(storage.remove("partition", None)).unwrap();
             drop(storage);
@@ -2163,43 +1960,32 @@ mod tests {
     async fn test_read_many_at_signed_limit() {
         let (storage, directory) =
             storage_for_reopen_test("read_many_signed_limit", Layout::V1..=Layout::V1);
-        let (blob, _) = storage.open("partition", b"blob").await.unwrap();
+        for mode in [BlobMode::Buffered, BlobMode::Direct] {
+            let blob = open_with_mode(&storage, b"blob", mode).await;
 
-        // Only some filesystems (such as tmpfs) hold a file this large and serve direct I/O.
-        let len = i64::MAX as u64 - blob.data_offset;
-        if blob.resize(len).await.is_err() || !blob.shared.access.is_direct() {
-            drop(blob);
-            storage.remove("partition", None).await.unwrap();
-            drop(storage);
-            std::fs::remove_dir_all(directory).unwrap();
-            return;
+            // Only some filesystems (such as tmpfs) hold a file this large and serve direct I/O.
+            let len = i64::MAX as u64 - blob.data_offset;
+            let direct = mode == BlobMode::Direct;
+            if blob.resize(len).await.is_err() || blob.shared.direct != direct {
+                break;
+            }
+
+            // The blocks that hold the last byte end beyond the largest signed file offset, so
+            // direct I/O cannot read it.
+            let offset = len - 1;
+            for options in [ReadOptions::DONT_CACHE, ReadOptions::default()] {
+                let batch = blob.start_read_many(&[(offset, 1)], options).await.await;
+                let single = blob.read_at(offset, 1, options).await;
+                if direct {
+                    assert!(matches!(batch, Err(Error::OffsetOverflow)));
+                    assert!(matches!(single, Err(Error::OffsetOverflow)));
+                } else {
+                    let read = batch.unwrap().pop().unwrap();
+                    assert_eq!(read.coalesce().as_ref(), &[0]);
+                    assert_eq!(single.unwrap().coalesce().as_ref(), &[0]);
+                }
+            }
         }
-        let offset = len - 1;
-        // The blocks that hold this byte end beyond the largest signed file offset, so reading it
-        // ends direct I/O.
-        let bufs: Vec<_> = blob
-            .read_many(&[(offset, 1)], ReadOptions::DONT_CACHE)
-            .try_collect()
-            .await
-            .unwrap();
-        assert!(!blob.shared.access.is_direct());
-        assert_eq!(bufs.len(), 1);
-        let (index, buf) = bufs.into_iter().next().unwrap();
-        assert_eq!(index, 0);
-        assert_eq!(buf.coalesce().as_ref(), &[0]);
-
-        for options in [ReadOptions::DONT_CACHE, ReadOptions::default()] {
-            assert_eq!(
-                blob.read_at(offset, 1, options)
-                    .await
-                    .unwrap()
-                    .coalesce()
-                    .as_ref(),
-                &[0]
-            );
-        }
-
-        drop(blob);
         storage.remove("partition", None).await.unwrap();
         drop(storage);
         std::fs::remove_dir_all(directory).unwrap();
@@ -2210,9 +1996,9 @@ mod tests {
     #[ignore = "allocates more than 4 GiB"]
     async fn test_read_many_beyond_single_read_limit() {
         let (storage, directory) = storage_for_reopen_test("read_many_large", Layout::ALL);
-        let (blob, _) = storage.open("partition", b"blob").await.unwrap();
+        let blob = open_with_mode(&storage, b"blob", BlobMode::Direct).await;
         assert!(
-            blob.shared.access.is_direct(),
+            blob.shared.direct,
             "temporary directory must support O_DIRECT"
         );
 
@@ -2264,9 +2050,9 @@ mod tests {
         let data: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
         let (storage, directory) =
             storage_for_reopen_test("read_many_unaligned", Layout::V1..=Layout::V1);
-        let (blob, _) = storage.open("partition", b"blob").await.unwrap();
+        let blob = open_with_mode(&storage, b"blob", BlobMode::Direct).await;
         assert!(
-            blob.shared.access.is_direct(),
+            blob.shared.direct,
             "temporary directory must support O_DIRECT"
         );
         blob.fill(&data).await;
@@ -2325,15 +2111,15 @@ mod tests {
     #[tokio::test]
     async fn test_read_many_sees_unsynced_writes() {
         let (storage, directory) = storage_for_reopen_test("read_many_coherent", Layout::ALL);
-        let (blob, _) = storage.open("partition", b"blob").await.unwrap();
+        let blob = open_with_mode(&storage, b"blob", BlobMode::Direct).await;
         assert!(
-            blob.shared.access.is_direct(),
+            blob.shared.direct,
             "temporary directory must support O_DIRECT"
         );
 
         const RANGES: [(u64, usize); 3] =
             [(0, BLOCK), (BLOCK as u64, BLOCK), (BLOCK as u64 + 100, 300)];
-        async fn read_all(blob: &Blob, direct: usize) -> Vec<Vec<u8>> {
+        async fn read_all(blob: &Blob) -> Vec<Vec<u8>> {
             let before = blob.shared.test.direct_reads.load(Ordering::Relaxed);
             let mut bufs: Vec<(usize, IoBufsMut)> = blob
                 .read_many(&RANGES, ReadOptions::DONT_CACHE)
@@ -2341,10 +2127,9 @@ mod tests {
                 .await
                 .unwrap();
 
-            // `direct` ranges were served by their direct reads, and the others by positioned ones.
             assert_eq!(
                 blob.shared.test.direct_reads.load(Ordering::Relaxed) - before,
-                direct
+                RANGES.len()
             );
             bufs.sort_by_key(|(index, _)| *index);
             bufs.into_iter()
@@ -2359,7 +2144,7 @@ mod tests {
             blob.write_at(0, data.clone(), WriteOptions::DONT_CACHE)
                 .await
                 .unwrap();
-            let bufs = read_all(&blob, RANGES.len()).await;
+            let bufs = read_all(&blob).await;
             for ((offset, len), buf) in RANGES.iter().zip(bufs) {
                 let offset = *offset as usize;
                 assert_eq!(
@@ -2369,15 +2154,6 @@ mod tests {
                 );
             }
         }
-
-        // A partial overwrite inside the second block is seen too. It ends direct I/O.
-        blob.write_at(BLOCK as u64 + 150, vec![0x33; 100], WriteOptions::default())
-            .await
-            .unwrap();
-        let bufs = read_all(&blob, 0).await;
-        assert_eq!(&bufs[2][..50], &[0x22; 50]);
-        assert_eq!(&bufs[2][50..150], &[0x33; 100]);
-        assert_eq!(&bufs[2][150..], &[0x22; 150]);
 
         drop(blob);
         storage.remove("partition", None).await.unwrap();
@@ -2392,8 +2168,8 @@ mod tests {
     async fn test_read_many_reports_unservable_range() {
         let (storage, directory) = storage_for_reopen_test("read_many_unservable", Layout::ALL);
 
-        let direct = blob_with_access(&storage, &directory, "direct", true);
-        let buffered = blob_with_access(&storage, &directory, "buffered", false);
+        let direct = blob_with_mode(&storage, &directory, "direct", true);
+        let buffered = blob_with_mode(&storage, &directory, "buffered", false);
 
         for blob in [&direct, &buffered] {
             blob.fill(&[0; BLOCK]).await;
@@ -2442,7 +2218,7 @@ mod tests {
         const LEN: usize = 2 * BLOCK + 1000;
         let data: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
         let (storage, directory) = storage_for_reopen_test("direct_buffers", Layout::ALL);
-        let blob = blob_with_access(&storage, &directory, "file", true);
+        let blob = blob_with_mode(&storage, &directory, "file", true);
         blob.fill(&data).await;
         for (offset, len) in [(0, BLOCK), (100, 50), (500, BLOCK + 1000), (0, LEN)] {
             let expected = &data[offset..offset + len];
@@ -2523,7 +2299,8 @@ mod tests {
         std::fs::write(&path, b"").unwrap();
         let blob = Blob::new(
             File::options().read(true).open(&path).unwrap(),
-            Access::new(false),
+            BlobMode::Buffered,
+            false,
             0,
             storage.hold.clone(),
             storage
@@ -2569,7 +2346,8 @@ mod tests {
         std::fs::write(&path, b"").unwrap();
         let blob = Blob::new(
             File::options().read(true).open(&path).unwrap(),
-            Access::new(false),
+            BlobMode::Buffered,
+            false,
             0,
             storage.hold.clone(),
             storage
@@ -2627,7 +2405,8 @@ mod tests {
         let open = |file, name: &[u8]| {
             Blob::new(
                 file,
-                Access::new(false),
+                BlobMode::Buffered,
+                false,
                 0,
                 storage.hold.clone(),
                 storage.pending.admit("partition", name, false).unwrap().0,
@@ -2716,7 +2495,8 @@ mod tests {
         let data_offset = Layout::V0.data_offset();
         let blob = Blob::new(
             File::options().read(true).open(&path).unwrap(),
-            Access::new(false),
+            BlobMode::Buffered,
+            false,
             data_offset,
             storage.hold.clone(),
             storage

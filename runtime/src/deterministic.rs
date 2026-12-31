@@ -2320,11 +2320,12 @@ impl crate::Resolver for Context {
 impl crate::Storage for Context {
     type Blob = Blob;
 
-    async fn open_versioned(
+    async fn open_with_mode(
         &self,
         partition: &str,
         name: &[u8],
         versions: std::ops::RangeInclusive<BlobVersion>,
+        mode: crate::BlobMode,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
         // A span subscriber can crash the host before a blob operation starts.
         // Keep the returned handle's revocation check inside metering.
@@ -2347,7 +2348,7 @@ impl crate::Storage for Context {
                         versions.clone(),
                         audited
                             .inner()
-                            .open_versioned_unsettled(partition, name, versions),
+                            .open_versioned_unsettled(partition, name, versions, mode),
                     ),
                 )?;
 

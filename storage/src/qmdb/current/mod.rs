@@ -5057,8 +5057,8 @@ pub mod tests {
     }
 
     /// Run a database through commits, prunes, unclean reopens, and rewinds, then return the
-    /// partitions whose blobs needed the OS page cache.
-    async fn os_cached_partitions<C, Fut>(
+    /// partitions whose blobs were opened buffered. A write that a direct blob cannot take fails.
+    async fn buffered_partitions<C, Fut>(
         context: Context,
         open_db: impl Fn(RecordingContext<Context>, Option<mmr::Location>) -> Fut,
     ) -> BTreeSet<String>
@@ -5097,18 +5097,17 @@ pub mod tests {
             db.get_many(&keys).await.unwrap();
         }
         db.destroy().await.unwrap();
-        recordings.snapshot().os_cached
+        recordings.snapshot().buffered
     }
 
-    /// When a physical page is a multiple of [BLOB_PAGE_SIZE], only a database's metadata needs the
-    /// OS page cache. A journal operation that needed it would end direct I/O for that blob until
-    /// the blob is reopened.
+    /// When a physical page is a multiple of [BLOB_PAGE_SIZE], only a database's metadata is opened
+    /// buffered, and every write its journals make covers whole pages.
     #[test_traced("INFO")]
     fn test_current_journals_bypass_os_page_cache() {
         const DIRECT_PAGE_SIZE: NonZeroU16 = paged::page_size(BLOB_PAGE_SIZE);
 
         deterministic::Runner::default().start(|context| async move {
-            let fixed = os_cached_partitions(context.child("fixed"), |context, max_size| {
+            let fixed = buffered_partitions(context.child("fixed"), |context, max_size| {
                 let mut config = fixed_config::<OneCap>("fixed");
                 config.log.items_per_blob = NZU64!(150);
                 config.log.page_cache = CacheRef::new(DIRECT_PAGE_SIZE, NZUsize!(2));
@@ -5135,7 +5134,7 @@ pub mod tests {
             ];
             assert_eq!(fixed, metadata.map(String::from).into());
 
-            let variable = os_cached_partitions(context.child("variable"), |context, max_size| {
+            let variable = buffered_partitions(context.child("variable"), |context, max_size| {
                 let mut config = variable_config::<OneCap>("variable");
                 config.log.items_per_section = NZU64!(150);
                 config.log.page_cache = CacheRef::new(DIRECT_PAGE_SIZE, NZUsize!(2));

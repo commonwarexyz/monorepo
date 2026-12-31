@@ -158,7 +158,7 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     /// [header::resolve]).
     pub(crate) fn resolve_header(
         file: &File,
-        access: &Access,
+        access: &mut Access,
         raw_len: u64,
         layouts: &RangeInclusive<Layout>,
         versions: &RangeInclusive<BlobVersion>,
@@ -181,7 +181,7 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     /// they are.
     pub(crate) fn create_header(
         file: &File,
-        access: &Access,
+        access: &mut Access,
         layouts: &RangeInclusive<Layout>,
         versions: &RangeInclusive<BlobVersion>,
         generation: &Generation,
@@ -331,6 +331,7 @@ pub(crate) mod tests {
         test_read_at_buf_insufficient_capacity(&storage).await;
         test_read_at_buf_larger_capacity(&storage).await;
         test_read_options(&storage).await;
+        test_blob_modes(&storage).await;
         test_remove_many(&storage).await;
         test_remove_many_invalid_partition(&storage).await;
     }
@@ -1691,6 +1692,103 @@ pub(crate) mod tests {
         )
     }
 
+    /// A direct blob accepts only writes that cover whole pages and rejects any other before
+    /// changing the blob. Reads and resizes cover any range in either mode, whatever their options,
+    /// and a blob may be reopened in the other mode.
+    async fn test_blob_modes<S>(storage: &S)
+    where
+        S: Storage,
+    {
+        const PARTITION: &str = "blob_modes";
+        const PAGE: usize = crate::BLOB_PAGE_SIZE as usize;
+        let open = async |mode| {
+            let versions = crate::DEFAULT_BLOB_VERSION..=crate::DEFAULT_BLOB_VERSION;
+            let (blob, len, _) = storage
+                .open_with_mode(PARTITION, b"blob", versions, mode)
+                .await
+                .unwrap();
+            (blob, len)
+        };
+        let check = async |blob: &S::Blob, expected: &[u8]| {
+            for options in [ReadOptions::default(), ReadOptions::DONT_CACHE] {
+                let ranges = [
+                    (0, expected.len()),
+                    (1, expected.len() - 1),
+                    (expected.len() - 1, 1),
+                ];
+                for (offset, len) in ranges {
+                    let read = blob.read_at(offset as u64, len, options).await.unwrap();
+                    assert_eq!(read.coalesce().as_ref(), &expected[offset..offset + len]);
+                }
+                let past = blob.read_at(0, expected.len() + 1, options).await;
+                assert!(matches!(past, Err(crate::Error::BlobInsufficientLength)));
+            }
+        };
+
+        let (blob, len) = open(crate::BlobMode::Direct).await;
+        assert_eq!(len, 0);
+        let mut expected: Vec<u8> = (0..3 * PAGE).map(|i| (i % 251) as u8).collect();
+        blob.write_at(0, expected[..2 * PAGE].to_vec(), WriteOptions::default())
+            .await
+            .unwrap();
+        blob.write_at(
+            2 * PAGE as u64,
+            expected[2 * PAGE..].to_vec(),
+            WriteOptions::SYNC,
+        )
+        .await
+        .unwrap();
+        for options in [
+            WriteOptions::default(),
+            WriteOptions::DONT_CACHE,
+            WriteOptions::SYNC | WriteOptions::DONT_CACHE,
+        ] {
+            for (offset, len) in [
+                (0, 1),
+                (0, PAGE - 1),
+                (1, PAGE),
+                (PAGE, PAGE + 1),
+                (3 * PAGE, 1),
+            ] {
+                let write = blob.write_at(offset as u64, vec![0xFF; len], options).await;
+                assert!(matches!(write, Err(crate::Error::BlobWriteUnaligned)));
+            }
+            blob.write_at(1, IoBufs::default(), options).await.unwrap();
+        }
+        check(&blob, &expected).await;
+
+        // A rejected write leaves the blob usable, and a direct blob can have any length.
+        blob.resize(PAGE as u64 + 7).await.unwrap();
+        expected.truncate(PAGE + 7);
+        check(&blob, &expected).await;
+        blob.sync().await.unwrap();
+        drop(blob);
+
+        // A buffered open accepts any write, and a later direct one reads it.
+        let (blob, len) = open(crate::BlobMode::Buffered).await;
+        assert_eq!(len, expected.len() as u64);
+        check(&blob, &expected).await;
+        blob.write_at(5, vec![0xEE; PAGE], WriteOptions::default())
+            .await
+            .unwrap();
+        expected[5..5 + PAGE].fill(0xEE);
+        check(&blob, &expected).await;
+        blob.sync().await.unwrap();
+        drop(blob);
+
+        let (blob, len) = open(crate::BlobMode::Direct).await;
+        assert_eq!(len, expected.len() as u64);
+        check(&blob, &expected).await;
+        blob.write_at(PAGE as u64, vec![0xDD; PAGE], WriteOptions::DONT_CACHE)
+            .await
+            .unwrap();
+        expected.resize(2 * PAGE, 0);
+        expected[PAGE..].fill(0xDD);
+        check(&blob, &expected).await;
+        drop(blob);
+        storage.remove(PARTITION, None).await.unwrap();
+    }
+
     /// Test that an empty blob name is rejected without changing the namespace, and that
     /// binary names are accepted.
     async fn test_blob_name_validation<S>(storage: &S)
@@ -2183,10 +2281,11 @@ pub(crate) mod tests {
         let versions = crate::DEFAULT_BLOB_VERSION..=crate::DEFAULT_BLOB_VERSION;
 
         // Reading a header from a write-only descriptor preserves EBADF.
-        let access = super::direct::Access::new(false);
+        let mut access = super::direct::Access::buffered();
         let write_only = std::fs::File::options().write(true).open(&path).unwrap();
-        let err = super::resolve_header(&write_only, &access, 7, &layouts, &versions, "p", b"b")
-            .unwrap_err();
+        let err =
+            super::resolve_header(&write_only, &mut access, 7, &layouts, &versions, "p", b"b")
+                .unwrap_err();
         assert!(
             matches!(&err, crate::Error::Io(io_err) if io_err.raw_os_error() == Some(libc::EBADF)),
             "expected Io(EBADF), got {err:?}"
@@ -2196,7 +2295,7 @@ pub(crate) mod tests {
         let read_only = std::fs::File::options().read(true).open(&path).unwrap();
         let pending = Arc::new(super::Pending::default());
         let (generation, _, _) = pending.admit("p", b"b", false).unwrap();
-        let err = super::create_header(&read_only, &access, &layouts, &versions, &generation)
+        let err = super::create_header(&read_only, &mut access, &layouts, &versions, &generation)
             .unwrap_err();
         assert!(
             matches!(
@@ -2222,7 +2321,7 @@ pub(crate) mod tests {
             let seal = unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_GROW) };
             assert_eq!(seal, 0, "{}", std::io::Error::last_os_error());
 
-            let err = super::create_header(&sealed, &access, &layouts, &versions, &generation)
+            let err = super::create_header(&sealed, &mut access, &layouts, &versions, &generation)
                 .unwrap_err();
             assert!(
                 matches!(&err, crate::Error::Io(e) if e.raw_os_error() == Some(libc::EPERM)),

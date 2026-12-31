@@ -795,13 +795,16 @@ impl<S: crate::Storage> Storage<S> {
         partition: &str,
         name: &[u8],
         versions: std::ops::RangeInclusive<BlobVersion>,
+        mode: crate::BlobMode,
     ) -> Result<(Blob<S::Blob>, u64, BlobVersion), Error> {
         super::validate_names(partition, Some(name))?;
         if self.ctx.should_fail(Op::Open) {
             return Err(injected_io_error().into());
         }
-        let (blob, len, blob_version) =
-            self.inner.open_versioned(partition, name, versions).await?;
+        let (blob, len, blob_version) = self
+            .inner
+            .open_with_mode(partition, name, versions, mode)
+            .await?;
         Ok((
             self.wrap_blob(partition, name, blob, len),
             len,
@@ -964,11 +967,12 @@ fn injected_io_error() -> IoError {
 impl<S: crate::Storage<Blob: Faultable>> crate::Storage for Storage<S> {
     type Blob = Blob<S::Blob>;
 
-    async fn open_versioned(
+    async fn open_with_mode(
         &self,
         partition: &str,
         name: &[u8],
         versions: std::ops::RangeInclusive<BlobVersion>,
+        mode: crate::BlobMode,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
         super::validate_names(partition, Some(name))?;
 
@@ -982,7 +986,7 @@ impl<S: crate::Storage<Blob: Faultable>> crate::Storage for Storage<S> {
             let retired = settle(&mut self.accepted.lock(), &self.ctx, Some(&generation));
             drop(retired);
         }
-        self.open_versioned_unsettled(partition, name, versions)
+        self.open_versioned_unsettled(partition, name, versions, mode)
             .await
     }
 
