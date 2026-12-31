@@ -25,6 +25,7 @@ zeroize = { workspace = true, features = ["zeroize_derive"] }
 commonware-cryptography = { workspace = true, features = ["mocks"] }
 commonware-formatting.workspace = true
 commonware-macros = { workspace = true, features = ["test-utils"] }
+commonware-simd = { workspace = true, features = ["test-utils"] }
 
 [lib]
 bench = false
