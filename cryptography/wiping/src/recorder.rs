@@ -225,8 +225,10 @@ fn parse(log: &[u8]) -> (Vec<Freed>, Vec<&[u8]>) {
 ///     3       later                      |x----|          born after the holder was freed
 /// ```
 ///
-/// A block holds its end too, but a live block that holds the address before its end comes first.
-/// So where one live block ends and another one starts, the address is the start of the second.
+/// A block holds its end too. The first live block in the order of the frees that holds the address
+/// is the target, because a block without a birth in the log can only have used that memory later.
+/// Only if the address is the end of that block and another live block starts there, it is the
+/// start of the second.
 ///
 /// If no such block was live, the word outlived its target, or the run does not free the target. An
 /// address at which any block starts then has distance zero, because such a word mostly points to
@@ -236,10 +238,16 @@ fn parse(log: &[u8]) -> (Vec<Freed>, Vec<&[u8]>) {
 fn distance(blocks: &[Freed], holder: usize, address: usize) -> Option<usize> {
     let holds = |block: &&Freed| (block.start..=block.start + block.size).contains(&address);
     let (before, after) = blocks.split_at(holder);
-    let live = || after.iter().filter(|block| block.born <= holder);
-    let inside = |block: &&Freed| (block.start..block.start + block.size).contains(&address);
-    if let Some(live) = live().find(inside).or_else(|| live().find(holds)) {
-        return Some(address - live.start);
+    let mut live = after
+        .iter()
+        .filter(|block| block.born <= holder)
+        .filter(holds);
+    if let Some(first) = live.next() {
+        let ends = first.start != address && first.start + first.size == address;
+        if ends && live.any(|block| block.start == address) {
+            return Some(0);
+        }
+        return Some(address - first.start);
     }
     if blocks.iter().any(|block| block.start == address) {
         return Some(0);
@@ -468,6 +476,18 @@ fn distance_into_a_target_whose_memory_another_thread_uses_later() {
     assert_eq!(distance(&blocks, 0, 1000), Some(0));
     assert_eq!(distance(&blocks, 0, 1128), Some(128));
     assert_eq!(distance(&blocks, 0, 1512), Some(512));
+}
+
+/// A block without a birth lies across the end of the target. A word that points to that end still
+/// points into the target.
+#[test]
+fn distance_to_the_end_of_a_target_whose_memory_another_thread_uses_later() {
+    let blocks = blocks([(2000, 8, 0), (1024, 512, 0), (1472, 128, 0)]);
+    assert_eq!(distance(&blocks, 0, 1088), Some(64));
+    assert_eq!(distance(&blocks, 0, 1536), Some(512));
+
+    let blocks = self::blocks([(2000, 8, 0), (1000, 128, 0), (1120, 64, 0)]);
+    assert_eq!(distance(&blocks, 0, 1128), Some(128));
 }
 
 /// The memory of the first block is used again before the second one is freed, and after it.
