@@ -1,14 +1,19 @@
 //! Checks the operations of the eVRF key of the Golden DKG.
 
-use crate::residue::{Seed, nothing, residue};
+use crate::{
+    recorder::freed,
+    residue::{Seed, nothing, residue},
+};
 use commonware_codec::{Copying, DecodeExt as _, Encode as _, FixedSize as _, Write as _};
 use commonware_cryptography::{
     Signer as _,
+    banderwagon::F,
     bls12381::{
         dkg::golden::{PrivateKey, fuzz},
         primitives::group::Scalar,
     },
     transcript::Summary,
+    zk::circuit::BoolVar,
 };
 use commonware_math::algebra::Random as _;
 use commonware_utils::TestRng;
@@ -64,6 +69,13 @@ fn evaluation() {
     let message = Summary::random(&mut rng);
     let public = |seed| PrivateKey::random(seed).public();
 
+    // Deriving the public key leaves nothing, so a comparison below cannot hide a block of it on both
+    // of its sides.
+    let derived = residue(public_key, |seed| {
+        black_box(public(seed));
+    });
+    assert_eq!(derived, Ok(vec![]));
+
     let sent = residue(public_key, |seed| {
         black_box(fuzz::send(&PrivateKey::random(seed), &other, &message));
     });
@@ -83,14 +95,57 @@ fn evaluation() {
     assert_eq!(received, hashed);
 }
 
-/// The circuit builder keeps the witness in vectors of [Scalar]s that grow. This case leaves those
-/// blocks out and looks for any other block that holds bits of the key.
+/// Returns the sizes of the blocks that the circuit builder frees while it records the bits of a key.
+///
+/// The builder keeps the witness in two vectors of [Scalar]s that double from four elements, and
+/// each of them outgrows six blocks.
+fn builder_blocks() -> Vec<usize> {
+    let outgrown = [4, 8, 16, 32, 64, 128].map(|scalars| scalars * size_of::<Scalar>());
+    outgrown.into_iter().flat_map(|size| [size, size]).collect()
+}
+
+/// Returns the sorted sizes of the blocks that hold part of the secret of `run`.
+fn sizes(run: impl Fn(Seed) + Sync) -> Vec<usize> {
+    let mut sizes: Vec<_> = residue(nothing, run)
+        .unwrap()
+        .into_iter()
+        .map(|block| block.size)
+        .collect();
+    sizes.sort_unstable();
+    sizes
+}
+
+/// Recording the bits of the key frees the blocks of the builder and no other block that holds them.
 #[test]
 fn witness() {
-    let mut found = residue(public_key, |seed| {
-        fuzz::witness(&PrivateKey::random(seed));
-    })
-    .unwrap();
-    found.retain(|block| block.size % size_of::<Scalar>() != 0);
-    assert_eq!(found, []);
+    let found = sizes(|seed| fuzz::witness(&PrivateKey::random(seed)));
+    assert_eq!(found, builder_blocks());
+}
+
+/// The block of the bit variables is zero when the prover frees it.
+///
+/// A variable only refers to its value, so the bytes of this block depend on the key in some builds
+/// and not in others. Zeros hold in all of them.
+#[test]
+fn witness_wipes_the_bit_variables() {
+    let blocks = freed(|| fuzz::witness(&PrivateKey::random(TestRng::new(0))));
+    let size = F::BITS * size_of::<BoolVar<'_, Scalar>>();
+    let variables: Vec<_> = blocks.iter().filter(|block| block.len() == size).collect();
+    assert_eq!(variables.len(), 1);
+    assert!(variables[0].iter().all(|&byte| byte == 0));
+}
+
+/// A copy of the key in a block of its own does not pass as a block of the builder.
+#[test]
+fn witness_check_finds_a_copy_of_the_key() {
+    let found = sizes(|seed| {
+        let key = PrivateKey::random(seed);
+        let mut copy = Box::new([0u8; PrivateKey::SIZE]);
+        key.write(&mut &mut copy[..]);
+        drop(black_box(copy));
+        fuzz::witness(&key);
+    });
+    let mut expected = builder_blocks();
+    expected.insert(0, PrivateKey::SIZE);
+    assert_eq!(found, expected);
 }

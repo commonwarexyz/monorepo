@@ -115,7 +115,7 @@ impl F {
 
     /// Replaces the value with an encoded one, and leaves no copy of the encoding.
     ///
-    /// The value is not canonical if this fails.
+    /// Discard the value if this fails, because it can hold a rejected encoding.
     pub(crate) fn decode_from(&mut self, buf: &mut impl Buf) -> Result<(), CodecError> {
         at_least(buf, Self::SIZE)?;
         for limb in &mut self.limbs {

@@ -183,9 +183,8 @@ impl crate::Signer for PrivateKey {
     }
 }
 
-/// The secret working values of a signature.
-///
-/// Each of them gives the private key together with the public signature.
+/// The working values of a signature that must be wiped: the encoded private key, the nonce and the
+/// partial products of the response.
 #[derive(Default, Zeroize)]
 struct SignScratch {
     /// The encoded private key.
