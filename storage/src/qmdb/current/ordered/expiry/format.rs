@@ -1,4 +1,4 @@
-//! Private checkpoint and write-ahead formats. Journal frames already have a checksum.
+//! Private checkpoint, manifest and bitmap diff formats.
 
 use super::{Batch, Db, Error, Header, Operation, Policy, Snapshot, auth::Summary};
 use crate::{merkle::Family as _, mmb, qmdb::current::grafting};
@@ -405,6 +405,111 @@ pub(super) fn unpack<const N: usize>(
 mod tests {
     use super::*;
     use crate::qmdb::current::ordered::expiry::{Action, Transaction};
+
+    #[test]
+    fn manifest_requires_a_self_consistent_recovery_range() {
+        let genesis = Db::<1>::new(Policy::default()).unwrap().header();
+        let header = |height, size, live_boundary| Header {
+            height,
+            size,
+            live_boundary,
+            ..genesis
+        };
+        let tip = header(4, 40, 24);
+        let old = header(2, 24, 16);
+        let encode = |tip, header: Header, start, slot| {
+            Manifest {
+                tip,
+                checkpoint: Checkpoint {
+                    header,
+                    slot,
+                    digest: header.root,
+                },
+                start,
+                pinned_nodes: mmb::Family::nodes_to_pin(mmb::Location::new(start))
+                    .map(|_| header.root)
+                    .collect(),
+            }
+            .encode::<1>()
+        };
+        let good = encode(tip, old, 16, 0);
+        assert_eq!(Manifest::decode::<1>(good.clone()).unwrap().tip, tip);
+        assert!(Manifest::decode::<32>(good.clone()).is_err());
+        let mut wrong_version = good.to_vec();
+        wrong_version[0] = 0;
+        assert!(Manifest::decode::<1>(wrong_version.into()).is_err());
+        let mut trailing = good.to_vec();
+        trailing.push(0);
+        assert!(Manifest::decode::<1>(trailing.into()).is_err());
+        for invalid in [
+            encode(tip, old, 0, 2),                // nonexistent checkpoint slot
+            encode(tip, header(5, 24, 16), 0, 0),  // future checkpoint
+            encode(tip, header(2, 41, 16), 0, 0),  // log past the tip
+            encode(tip, old, 24, 0),               // pruned live records
+            encode(tip, header(2, 32, 25), 0, 0),  // receding live boundary
+            encode(tip, old, 9, 0),                // partial chunk
+            encode(tip, header(2, 16, 16), 16, 0), // pending chunk
+        ] {
+            assert!(matches!(
+                Manifest::decode::<1>(invalid),
+                Err(Error::Snapshot)
+            ));
+        }
+    }
+
+    #[test]
+    fn diffs_must_advance_one_block_and_clear_only_current_records() {
+        let base = Db::<1>::new(Policy::default()).unwrap().header();
+        let parent = Header {
+            size: 12,
+            height: 2,
+            live_boundary: 8,
+            ..base
+        };
+        let tip = Header {
+            size: 15,
+            height: 3,
+            ..parent
+        };
+        let mut bits = Prunable::<1>::new_with_pruned_chunks(1).unwrap();
+        for bit in [true, false, true, true] {
+            bits.push(bit);
+        }
+        let apply = |header, clears: &[u64]| {
+            let mut buf = Vec::new();
+            write_tip(header, &mut buf);
+            gaps(clears.iter().copied(), &mut buf);
+            let mut copy = bits.clone();
+            roll_forward(&mut copy, buf.into(), parent, tip)?;
+            Ok::<_, Error>(copy)
+        };
+        // The new block contains an update, a delete, then its commit.
+        let next = apply(tip, &[8, 11, 13]).unwrap();
+        assert!(next.get_bit(12) && !next.get_bit(13) && next.get_bit(14));
+        for loc in [7, 9] {
+            assert!(apply(tip, &[loc, 11]).is_err());
+        }
+        for invalid in [
+            Header {
+                size: u64::MAX,
+                ..tip
+            },
+            Header { size: 0, ..tip },
+            Header {
+                live_boundary: 16,
+                ..tip
+            },
+            Header { height: 15, ..tip },
+            Header { height: 4, ..tip },
+            Header { size: 12, ..tip },
+            Header {
+                live_boundary: 7,
+                ..tip
+            },
+        ] {
+            assert!(matches!(apply(invalid, &[11]), Err(Error::Snapshot)));
+        }
+    }
 
     #[test]
     fn diffs_rebuild_activity_without_operations() {

@@ -6,22 +6,31 @@
 mod input;
 
 use bytes::Bytes;
+use commonware_codec::Encode as _;
 use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest};
 use commonware_parallel::Sequential;
 use commonware_runtime::{
-    Blob as _, Runner as _, Storage as _, Supervisor as _, WriteOptions, buffer::paged::CacheRef,
+    Blob as _, Error as RuntimeError, Runner as _, Storage as _, Supervisor as _, WriteOptions,
+    buffer::paged::CacheRef,
     deterministic,
+    mocks::{
+        DelayedSyncContext, PendingSyncs, ReadGateContext, drive_pending_syncs, next_pending_sync,
+    },
+    reschedule,
 };
 use commonware_storage::{
-    journal::{authenticated, contiguous::variable::Config as JournalConfig},
-    mmb,
+    Error as _,
+    journal::{self, authenticated, contiguous::variable::Config as JournalConfig},
+    metadata, mmb,
     qmdb::{
+        self,
         current::{
             self,
             ordered::{
                 expiry::{
                     Action::{self, Delete, Put, Read},
-                    Archive, Db, Error, MAX_VALUE, Operation, Policy, Snapshot, Store, Transaction,
+                    Archive, Db, Error, Header, MAX_VALUE, Operation, Policy, Snapshot, Store,
+                    Transaction,
                 },
                 variable,
             },
@@ -32,7 +41,7 @@ use commonware_storage::{
 };
 use commonware_utils::{NZU16, NZU64, NZUsize, TestRng};
 use rand::Rng;
-use std::{collections::BTreeMap, env, fs::File, io::BufReader};
+use std::{collections::BTreeMap, env, fs::File, io::BufReader, time::Duration};
 
 const SHORT: Policy = Policy {
     renewal: 2,
@@ -60,8 +69,10 @@ fn step<const N: usize>(db: &mut Db<N>, archive: &mut Archive<N>, actions: Vec<A
     let txs = [tx(actions)];
     let witnesses = db.build(&txs, archive).unwrap();
     let batch = db.prepare(&txs, &witnesses).unwrap();
+    let prune = batch.prunable_end();
     archive.apply(&batch).unwrap();
     db.apply(batch).unwrap();
+    assert_eq!(db.log_start(), prune);
 }
 
 fn cold() -> (Db<1>, Archive<1>) {
@@ -238,6 +249,17 @@ fn submissions_survive_expiry_and_skip_stale_or_unused_proofs() {
     );
     let mut attached = db.submission_witnesses(&request, &archive, 3).unwrap();
     assert_eq!(attached.len(), 2);
+    assert_eq!(
+        db.submission_witnesses(&request, &archive, u64::MAX)
+            .unwrap(),
+        attached
+    );
+    // Even a very long delay cannot produce a permanent proof for the tail.
+    assert!(
+        db.submission_witnesses(&tx(vec![Read(k(120))]), &archive, u64::MAX)
+            .unwrap()
+            .is_empty()
+    );
     assert!(db.select_witnesses(txs, &attached).unwrap().is_empty());
     assert!(db.prepare(txs, &attached).is_err());
     attached.push(archive.witness(&k(50)).unwrap());
@@ -258,6 +280,51 @@ fn submissions_survive_expiry_and_skip_stale_or_unused_proofs() {
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].record.key, k(40));
     db.prepare(txs, &selected).unwrap();
+}
+
+#[test]
+fn archive_must_be_complete_and_follow_the_same_parent() {
+    let (db, _) = cold();
+    assert!(matches!(Archive::new(&db), Err(Error::Snapshot)));
+    let mut db = Db::<1>::new(SHORT).unwrap();
+    let mut archive = Archive::new(&db).unwrap();
+    step(&mut db, &mut archive, vec![put(1), put(2)]);
+    step(&mut db, &mut archive, vec![put(1), Delete(k(2))]);
+    let mut copy = Archive::new(&db).unwrap();
+    assert_eq!(copy.records().map(|r| r.key).collect::<Vec<_>>(), [k(1)]);
+    let batch = db.prepare(&[tx(vec![put(3)])], &[]).unwrap();
+    copy.apply(&batch).unwrap();
+    assert!(matches!(copy.apply(&batch), Err(Error::Stale)));
+    assert!(matches!(db.build(&[], &copy), Err(Error::Stale)));
+}
+
+#[test]
+fn require_bounded_update_witnesses_at_settled_locations() {
+    let (db, archive) = cold();
+    let mut proof = archive.witness(&k(20)).unwrap();
+    let mut delete = proof.location.to_be_bytes().to_vec();
+    delete.extend_from_slice(&Operation::Delete(k(20)).encode());
+    assert!(matches!(db.decode_witness(delete), Err(Error::Witness)));
+    assert!(matches!(
+        db.prepare(&[], std::slice::from_ref(&proof)),
+        Err(Error::Witness)
+    ));
+    proof.record.value = Bytes::from(vec![0; MAX_VALUE + 1]);
+    assert!(!db.verify(&proof));
+    assert!(matches!(
+        db.prepare(&[tx(vec![Read(k(20))])], &[proof]),
+        Err(Error::Witness)
+    ));
+
+    let mut proof = archive.witness(&k(20)).unwrap();
+    for location in [db.live(&k(10)).unwrap().0, db.header().size - 1] {
+        proof.location = location;
+        assert!(!db.verify(&proof));
+        assert!(matches!(
+            db.decode_witness(proof.to_bytes()),
+            Err(Error::Witness)
+        ));
+    }
 }
 
 #[test]
@@ -614,6 +681,19 @@ fn sync_authenticates_pruned_chunks_pending_and_partial_tail() {
     let header = db.header();
     assert_eq!((header.size, header.live_boundary), (25, 16));
     let state = db.snapshot();
+    let mut missing = state.clone();
+    missing.roots.pop();
+    assert!(matches!(Db::sync(header, missing), Err(Error::Snapshot)));
+    let mut short = state.clone();
+    short.log.push_front(Operation::Delete(k(1)));
+    assert!(matches!(
+        Db::sync(header, short.clone()),
+        Err(Error::Snapshot)
+    ));
+    assert!(matches!(
+        Db::<1>::sync_packed(header, &short.summary_bytes(), short.log),
+        Err(Error::Snapshot)
+    ));
     assert!(state.roots.len() >= 2);
     assert!(!state.pinned_nodes.is_empty());
     for i in 0..state.pinned_nodes.len() {
@@ -632,6 +712,13 @@ fn sync_authenticates_pruned_chunks_pending_and_partial_tail() {
     let mut invalid = packed.to_vec();
     invalid.push(0);
     assert!(Db::<1>::sync_packed(header, &invalid, state.log.clone()).is_err());
+    // Only the first bit of the final byte is a real operation.
+    let mut padding = packed.to_vec();
+    *padding.last_mut().unwrap() |= 0x80;
+    assert!(matches!(
+        Db::<1>::sync_packed(header, &padding, state.log.clone()),
+        Err(Error::Snapshot)
+    ));
     assert_eq!(synced.header(), header);
     assert_eq!(synced.active_keys(), db.active_keys());
     check_chunk_binding(&db, 0);
@@ -659,6 +746,66 @@ fn sync_authenticates_pruned_chunks_pending_and_partial_tail() {
         db.prepare(&txs, &witnesses).unwrap().header()
     );
     synced.apply(batch).unwrap();
+}
+
+#[test]
+fn sync_rejects_inconsistent_boundaries_and_oversized_log_entries() {
+    for renewal in [0, SHORT.lifetime] {
+        assert!(matches!(
+            Db::<1>::new(Policy { renewal, ..SHORT }),
+            Err(Error::Policy)
+        ));
+    }
+    let mut db = Db::<1>::new(SHORT).unwrap();
+    let mut archive = Archive::new(&db).unwrap();
+    step(&mut db, &mut archive, vec![put(1), put(2)]);
+    let h = db.header();
+    for invalid in [
+        Header {
+            size: h.size + 1,
+            ..h
+        },
+        Header {
+            live_boundary: h.size + 1,
+            ..h
+        },
+        Header {
+            activation_floor: 1,
+            ..h
+        },
+        Header {
+            activation_size: 0,
+            ..h
+        },
+        Header {
+            activation_size: h.size + 1,
+            ..h
+        },
+        Header { height: 0, ..h },
+        Header { height: 2, ..h },
+        Header {
+            height: h.size,
+            ..h
+        },
+    ] {
+        assert!(matches!(
+            Db::sync(invalid, db.snapshot()),
+            Err(Error::Snapshot)
+        ));
+    }
+    let mut state = db.snapshot();
+    state.log.pop_back();
+    assert!(matches!(Db::sync(h, state), Err(Error::Snapshot)));
+    for i in [1, h.size as usize - 1] {
+        let mut state = db.snapshot();
+        let value = Bytes::from(vec![0; MAX_VALUE + 1]);
+        match &mut state.log[i] {
+            Operation::Update(record) => record.value = value,
+            Operation::Commit(metadata, _) => *metadata = Some(value),
+            Operation::Delete(_) => unreachable!(),
+        }
+        assert!(matches!(Db::sync(h, state), Err(Error::Value)));
+    }
 }
 
 fn random_blocks(n: u64) -> impl Iterator<Item = Vec<Transaction>> {
@@ -733,9 +880,13 @@ fn shorter_paths_preserve_the_root_across_the_cutover_and_recovery() {
         assert_eq!(store.log_start(), 8192);
         let state = store.db().snapshot();
         assert_eq!(state.roots.len(), 17);
-        let mut bad = state.clone();
-        bad.roots[7] = k(0);
-        assert!(Db::sync(tip, bad).is_err());
+        // The last short root, like its enclosing chunk, is still pending
+        // at the log cut. The suffix must authenticate both delayed merges.
+        for i in [7, 16] {
+            let mut bad = state.clone();
+            bad.roots[i] = k(0);
+            assert!(Db::sync(tip, bad).is_err());
+        }
         let synced = Db::<512>::sync_packed(tip, &state.summary_bytes(), state.log).unwrap();
         drop(store);
         let store = Store::<_, 512>::open(context.child("open"), "mixed".into(), None)
@@ -897,6 +1048,18 @@ fn activation_imports_only_the_suffix_of_a_pruned_current_database() {
         assert_eq!(db.log_start(), 8192);
         let snapshot = db.snapshot();
         assert_eq!(snapshot.roots.len(), 16);
+        // The root alone cannot authorize omitting chunks beyond the
+        // authenticated activation floor.
+        let mut bad = db.header();
+        bad.activation_floor = 0;
+        assert!(matches!(
+            Db::sync(bad, snapshot.clone()),
+            Err(Error::Snapshot)
+        ));
+        assert!(matches!(
+            Db::<512>::sync_packed(bad, &snapshot.summary_bytes(), snapshot.log.clone()),
+            Err(Error::Snapshot)
+        ));
         let synced =
             Db::<512>::sync_packed(db.header(), &snapshot.summary_bytes(), snapshot.log).unwrap();
         let reads = [tx(vec![Read(key(1))])];
@@ -1444,6 +1607,200 @@ fn default_lifetime_without_an_archive() {
         }
         db.apply(batch).unwrap();
     }
+}
+
+#[test]
+fn expiry_distinguishes_interruption_from_storage_damage() {
+    for cause in [
+        RuntimeError::Closed,
+        RuntimeError::Aborted,
+        RuntimeError::ReadFailed,
+    ] {
+        let metadata = metadata::Error::Runtime(cause.clone());
+        let interrupted = cause.is_closed_or_aborted();
+        for error in [
+            Error::Runtime(cause.clone()),
+            Error::Current(qmdb::Error::Runtime(cause.clone())),
+            Error::Journal(journal::Error::Runtime(cause.clone())),
+            Error::Metadata(metadata),
+            Error::Merkle(mmb::Error::Metadata(metadata::Error::Runtime(cause))),
+        ] {
+            assert_eq!(error.is_closed_or_aborted(), interrupted);
+        }
+    }
+    assert!(!Error::Snapshot.is_closed_or_aborted());
+}
+
+#[test]
+fn both_journals_sync_before_publication() {
+    for failed in 0..2 {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(move |context| async move {
+            let pending = PendingSyncs::default();
+            let writer = DelayedSyncContext {
+                inner: context.child("writer"),
+                pending: pending.clone(),
+            };
+            let db = Db::<32>::new(SHORT).unwrap();
+            let parent = db.header();
+            let create = Store::create(writer, "parallel".into(), db);
+            let store = drive_pending_syncs(&pending, create).await.unwrap();
+            let batch = store.db().prepare(&[tx(vec![put(1)])], &[]).unwrap();
+            pending.arm();
+            let mut commit = Box::pin(store.commit(batch));
+            // Both journal syncs must start before either is released.
+            while pending.calls() < 2 {
+                assert!(futures::poll!(&mut commit).is_pending());
+                reschedule().await;
+            }
+            assert_eq!(pending.calls(), 2);
+            let failure = pending.lock().remove(failed);
+            let success = next_pending_sync(&pending);
+            success.release.send(Ok(())).unwrap();
+            assert!(futures::poll!(&mut commit).is_pending());
+            failure.release.send(Err(RuntimeError::Closed)).unwrap();
+            let Err(err @ Error::Journal(_)) = commit.await else {
+                panic!("failed journal sync must reach the caller");
+            };
+            assert!(err.is_closed_or_aborted());
+            assert_eq!(pending.calls(), 2, "manifest must remain untouched");
+            let reopened = Store::<_, 32>::open(context.child("recover"), "parallel".into(), None)
+                .await
+                .unwrap();
+            assert_eq!(reopened.db().header(), parent);
+        });
+    }
+}
+
+#[test]
+fn lost_published_diff_is_not_a_shorter_valid_history() {
+    deterministic::Runner::default().start(|context| async move {
+        let db = Db::<32>::new(SHORT).unwrap();
+        let store = Store::create(context.child("writer"), "lost".into(), db)
+            .await
+            .unwrap();
+        let batch = store.db().prepare(&[tx(vec![put(1)])], &[]).unwrap();
+        drop(store.commit(batch).await.unwrap());
+
+        // The journal can recover a complete prefix of zero diffs. The
+        // published tip is the independent evidence that one must exist.
+        let (blob, len) = context
+            .open("lost-clears_data", &0u64.to_be_bytes())
+            .await
+            .unwrap();
+        assert!(len > 0);
+        blob.resize(0).await.unwrap();
+        blob.sync().await.unwrap();
+        drop(blob);
+        assert!(matches!(
+            Store::<_, 32>::open(context.child("recover"), "lost".into(), None).await,
+            Err(Error::Storage("missing durable clear list"))
+        ));
+    });
+}
+
+#[test]
+fn dropping_a_checkpoint_releases_the_bitmap_and_diff_snapshot() {
+    deterministic::Runner::default().start(|context| async move {
+        let (writer, gate) = ReadGateContext::new(context.child("writer"), "cancel-bitmap".into());
+        let db = Db::<32>::new(SHORT).unwrap();
+        let store = Store::create(writer, "cancel".into(), db).await.unwrap();
+        let batch = store.db().prepare(&[tx(vec![put(1)])], &[]).unwrap();
+        let tip = batch.header();
+        let store = store.commit(batch).await.unwrap();
+        gate.arm();
+        let parked = gate.parked();
+        let store = store.stage_checkpoint(tip).await.unwrap();
+        parked.await.unwrap();
+        drop(store);
+        // Reopen without yielding to the cancelled worker.
+        let store = Store::<_, 32>::open(context.child("recover"), "cancel".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(store.db().header(), tip);
+        let store = store.stage_checkpoint(tip).await.unwrap();
+        store.publish_checkpoint().await.unwrap();
+    });
+}
+
+#[test]
+fn cancelling_publication_releases_the_unpublished_slot() {
+    deterministic::Runner::default().start(|context| async move {
+        let pending = PendingSyncs::default();
+        pending.unblock();
+        let writer = DelayedSyncContext {
+            inner: context.child("writer"),
+            pending: pending.clone(),
+        };
+        let db = Db::<32>::new(SHORT).unwrap();
+        let tip = db.header();
+        let store = Store::create(writer, "cancel".into(), db).await.unwrap();
+        pending.arm();
+        let sync = next_pending_sync(&pending);
+        let store = store.stage_checkpoint(tip).await.unwrap();
+        sync.blocked.await.unwrap();
+        let mut publish = Box::pin(store.publish_checkpoint());
+        assert!(futures::poll!(&mut publish).is_pending());
+        drop(publish);
+        // The next checkpoint can reuse the same slot immediately.
+        drop(context.open("cancel-bitmap", &[1]).await.unwrap());
+        assert!(sync.release.send(Ok(())).is_err());
+        let store = Store::<_, 32>::open(context.child("recover"), "cancel".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(store.db().header(), tip);
+        let store = store.stage_checkpoint(tip).await.unwrap();
+        store.publish_checkpoint().await.unwrap();
+    });
+}
+
+#[test]
+fn invalid_checkpoint_transitions_leave_the_published_tip_intact() {
+    deterministic::Runner::default().start(|context| async move {
+        let create = || {
+            Store::create(
+                context.child("writer"),
+                "transitions".into(),
+                Db::<32>::new(SHORT).unwrap(),
+            )
+        };
+        let open = || Store::<_, 32>::open(context.child("open"), "transitions".into(), None);
+        assert!(matches!(
+            open().await,
+            Err(Error::Storage("no published tip"))
+        ));
+        let store = create().await.unwrap();
+        let genesis = store.db().header();
+        let batch = store.db().prepare(&[], &[]).unwrap();
+        let stale = store.db().prepare(&[], &[]).unwrap();
+        let tip = batch.header();
+        let store = store.commit(batch).await.unwrap();
+        assert!(matches!(store.commit(stale).await, Err(Error::Stale)));
+        assert!(matches!(
+            create().await,
+            Err(Error::Storage("store already exists"))
+        ));
+        assert!(matches!(
+            open().await.unwrap().publish_checkpoint().await,
+            Err(Error::Storage("no staged checkpoint"))
+        ));
+        let store = open().await.unwrap();
+        let future = store.db().prepare(&[], &[]).unwrap().header();
+        assert!(matches!(
+            store.stage_checkpoint(future).await,
+            Err(Error::Stale)
+        ));
+        let store = open()
+            .await
+            .unwrap()
+            .stage_checkpoint(genesis)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.stage_checkpoint(tip).await,
+            Err(Error::Storage("checkpoint already in progress"))
+        ));
+        assert_eq!(open().await.unwrap().db().header(), tip);
+    });
 }
 
 #[test]

@@ -220,6 +220,11 @@ sixteen smaller roots back into the normal chunk root and verifies the same
 Current commitment. A 32-byte value takes 490 bytes with twelve siblings or
 362 bytes with eight, including the variable-value length prefix.
 
+For a new chain, 256-operation chunks give the same eight-sibling paths
+with a single proof depth. For a chain already using 4096-operation chunks,
+changing the bitmap width would change the Current root. The optional
+cutover preserves that root and every proof saved for an earlier chunk.
+
 A block must list witnesses in strictly increasing record-key order. Each
 must be current, cold and used. Builders should
 refresh or remove stale witnesses before inclusion. The authenticated
@@ -231,12 +236,17 @@ can store a digest inline and supply larger objects separately.
 
 ## Recovery and sync
 
-`Store::commit` syncs a diff, then the operations, then publishes the new tip
-in the manifest. Each diff records the new header and an increasing list of
-locations. It includes every prior clear, the previous tip and every delete
-in the new block. All other new bits start set. Reconstructing the bitmap
-requires only a checkpoint and diffs. Reopening still reads the retained
-operations to verify the root and rebuild the index.
+`Store::commit` persists the bitmap diff and the operations concurrently.
+It publishes the new tip in the manifest only after both syncs succeed.
+Either journal can have an unpublished suffix after a crash. The manifest
+also tells recovery when a journal is too short. The last complete diff
+alone cannot distinguish an interrupted append from a lost committed diff.
+
+Each diff records the new tip and an increasing list of locations to clear.
+It includes superseded records, the previous tip and every delete in the new
+block. All other new bits start set. A checkpoint and its subsequent diffs
+reconstruct the bitmap. Reopening still reads the retained operations to
+verify the root and rebuild the index.
 
 Pass the **oldest commit the application may reopen** to
 `Store::stage_checkpoint(oldest)`. For a coordinated set of databases, use
@@ -248,7 +258,12 @@ published image and writes the inactive slot. Later commits can proceed
 throughout the merge, encoding, write and sync.
 
 `publish_checkpoint` waits for the image, switches the manifest and retires
-covered diff sections. `prune` releases only whole chunks that were cold and
+covered diff sections. Dropping the store or cancelling publication releases
+the worker's journal snapshot and bitmap handles before returning. A caller
+can reopen immediately in the same runtime. The manifest determines which
+checkpoint recovery uses.
+
+`prune` releases only whole chunks that were cold and
 grafted at the **published checkpoint**. A staged image never authorizes a
 prune. Physical journal sections hold 1,048,576 operations at either bitmap
 width. Logical pruning and index removal still advance by whole bitmap

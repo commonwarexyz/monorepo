@@ -1,6 +1,6 @@
-//! The manifest is the publication point. A commit syncs its bitmap diff, then
-//! the operations it describes, then publishes the new tip. Neither a torn write
-//! nor a synced but unpublished suffix can change the recovered bitmap.
+//! The manifest publishes a tip only after both journals are durable. A
+//! journal can recover a shorter prefix after tail damage. The independent
+//! tip distinguishes a lost committed diff from an interrupted append.
 
 use super::{
     Batch, Db, Error, Header, MAX_VALUE, Operation, Snapshot,
@@ -12,7 +12,7 @@ use crate::{
     journal::{
         authenticated::{Backing as _, BackingRecovery as _},
         contiguous::{
-            Contiguous, Many,
+            Contiguous, Many, Mutable,
             variable::{Config, Journal},
         },
     },
@@ -22,14 +22,60 @@ use bytes::Bytes;
 use commonware_codec::{FixedSize, RangeCfg};
 use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest};
 use commonware_runtime::{
-    AbortOnDrop, Blob as _, ReadOptions, Spawner, WriteOptions, buffer::paged::CacheRef,
+    Blob as _, Handle, ReadOptions, Spawner, WriteOptions, buffer::paged::CacheRef,
 };
-use commonware_utils::{NZU16, NZU64, NZUsize, sequence::U64};
-use futures::{TryStreamExt as _, pin_mut};
-use std::{collections::VecDeque, num::NonZeroU64};
+use commonware_utils::{NZU16, NZU64, NZUsize, sequence::U64, sync::Mutex};
+use futures::{
+    FutureExt as _, TryStreamExt as _,
+    future::{BoxFuture, try_join},
+    pin_mut,
+};
+use std::{collections::VecDeque, future::poll_fn, num::NonZeroU64, sync::Arc};
 
 type Publisher<E> = Metadata<E, U64, Bytes>;
 const KEY: U64 = U64::new(0);
+
+async fn persist<J: Mutable>(journal: J, items: &[J::Item]) -> Result<J, crate::journal::Error> {
+    let (journal, _) = journal.append_many(Many::Flat(items)).await?;
+    journal.commit().await
+}
+
+type Merge = BoxFuture<'static, Result<Checkpoint, Error>>;
+
+// Aborting a spawned task only schedules its destruction. Keep the storage
+// future in a slot the owner can empty before an immediate same-runtime open.
+// The worker holds the lock for one poll, never while waiting for I/O.
+struct Pending {
+    work: Arc<Mutex<Option<Merge>>>,
+    handle: Handle<Result<Checkpoint, Error>>,
+}
+
+impl Pending {
+    fn spawn(context: impl Spawner, merge: Merge) -> Self {
+        let work = Arc::new(Mutex::new(Some(merge)));
+        let worker = Arc::clone(&work);
+        let handle = context.shared(true).spawn(move |_| {
+            poll_fn(move |cx| {
+                let mut work = worker.lock();
+                let merge = work.as_mut().ok_or(commonware_runtime::Error::Aborted)?;
+                merge.poll_unpin(cx)
+            })
+        });
+        Self { work, handle }
+    }
+
+    async fn join(mut self) -> Result<Checkpoint, Error> {
+        (&mut self.handle).await?
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.handle.abort();
+        let work = self.work.lock().take();
+        drop(work);
+    }
+}
 
 /// Durable validator backed by separate Current operation and bitmap diff journals.
 /// Checkpoint at the oldest commit the coordinator can reopen. Every mutating
@@ -42,7 +88,7 @@ pub struct Store<E: Context, const N: usize = 512> {
     diffs: Journal<E, Bytes>,
     publisher: Publisher<E>,
     manifest: Manifest,
-    pending: Option<AbortOnDrop<Result<Checkpoint, Error>>>,
+    pending: Option<Pending>,
 }
 
 fn config<C>(partition: String, items_per_section: NonZeroU64, codec_config: C) -> Config<C> {
@@ -310,32 +356,24 @@ impl<E: Context, const N: usize> Store<E, N> {
         self.manifest.start
     }
 
-    /// Sync the complete bitmap diff before appending even the first operation.
-    async fn write_diff(mut self, batch: &Batch<N>) -> Result<Self, Error> {
+    /// Persist the diff and operations concurrently, then publish their common
+    /// tip. Recovery ignores either journal's unpublished suffix.
+    pub async fn commit(mut self, batch: Batch<N>) -> Result<Self, Error> {
         if self.db.header != batch.parent {
             return Err(Error::Stale);
         }
-        let (diffs, _) = self.diffs.append(&batch.diff()).await?;
-        self.diffs = diffs.commit().await?;
-        Ok(self)
-    }
-
-    async fn write_log(mut self, batch: &Batch<N>) -> Result<Self, Error> {
-        let (log, _) = self.log.append_many(Many::Flat(batch.operations())).await?;
-        self.log = log.commit().await?;
-        Ok(self)
-    }
-
-    /// Durably publish one block. Recovery ignores any unpublished journal tail.
-    pub async fn commit(self, batch: Batch<N>) -> Result<Self, Error> {
-        let mut store = self.write_diff(&batch).await?.write_log(&batch).await?;
-        store.manifest.tip = batch.header;
-        store.publisher = store
+        (self.diffs, self.log) = try_join(
+            persist(self.diffs, &[batch.diff()]),
+            persist(self.log, batch.operations()),
+        )
+        .await?;
+        self.manifest.tip = batch.header;
+        self.publisher = self
             .publisher
-            .put_sync(KEY, store.manifest.encode::<N>())
+            .put_sync(KEY, self.manifest.encode::<N>())
             .await?;
-        store.db.apply_retained(batch)?;
-        Ok(store)
+        self.db.apply_retained(batch)?;
+        Ok(self)
     }
 
     /// Stage the exact image at the oldest commit the coordinator may reopen.
@@ -376,29 +414,22 @@ impl<E: Context, const N: usize> Store<E, N> {
         let (diffs, reader) = self.diffs.snapshot().await?;
         self.diffs = diffs;
         let name = self.name.clone();
-        let task = self
-            .context
-            .child("checkpoint")
-            .shared(true)
-            .spawn(move |context| async move {
-                let Image {
-                    bits,
-                    roots,
-                    grafted_pins,
-                } = load_image::<_, N>(&context, &name, previous, previous_end, &reader, oldest)
-                    .await?;
-                drop(reader);
-                let mut bytes = Vec::new();
-                format::encode_summary(
-                    &grafted_pins,
-                    roots.iter().chain(&added),
-                    &bits,
-                    &mut bytes,
-                );
-                drop((bits, roots, added));
-                write_checkpoint(&context, &name, 1 - previous.slot, oldest, bytes).await
-            });
-        self.pending = Some(task.abort_on_drop());
+        let context = self.context.child("checkpoint");
+        let worker = context.child("worker");
+        let merge = async move {
+            let Image {
+                bits,
+                roots,
+                grafted_pins,
+            } = load_image::<_, N>(&context, &name, previous, previous_end, &reader, oldest)
+                .await?;
+            drop(reader);
+            let mut bytes = Vec::new();
+            format::encode_summary(&grafted_pins, roots.iter().chain(&added), &bits, &mut bytes);
+            drop((bits, roots, added));
+            write_checkpoint(&context, &name, 1 - previous.slot, oldest, bytes).await
+        };
+        self.pending = Some(Pending::spawn(worker, merge.boxed()));
         Ok(self)
     }
 
@@ -409,7 +440,7 @@ impl<E: Context, const N: usize> Store<E, N> {
             .take()
             .ok_or(Error::Storage("no staged checkpoint"))?
             .join()
-            .await??;
+            .await?;
         self.manifest.checkpoint = checkpoint;
         self.publisher = self
             .publisher
@@ -445,7 +476,7 @@ mod tests {
 
     #[test]
     fn unpublished_journal_tails_never_change_the_tip() {
-        for after_log in [false, true] {
+        for (diff, operations) in [(true, false), (false, true), (true, true)] {
             let (expected, checkpoint) =
                 deterministic::Runner::default().start_and_recover(move |context| async move {
                     let db = Db::<32>::new(Policy::default()).unwrap();
@@ -456,9 +487,11 @@ mod tests {
                         revert: false,
                     };
                     let batch = store.db.prepare(&[tx], &[]).unwrap();
-                    let store = store.write_diff(&batch).await.unwrap();
-                    if after_log {
-                        store.write_log(&batch).await.unwrap();
+                    if diff {
+                        persist(store.diffs, &[batch.diff()]).await.unwrap();
+                    }
+                    if operations {
+                        persist(store.log, batch.operations()).await.unwrap();
                     }
                     expected
                 });
