@@ -6,7 +6,7 @@
 //! # Built-in Electors
 //!
 //! - [`RoundRobin`]/[`RoundRobinElector`]: Deterministic rotation through participants
-//!   based on view number. Optionally shuffled using a seed. Works with any signing scheme.
+//!   based on view number. Optionally shuffled using a seed. Works with any roster.
 //!
 //! - [`Random`]/[`RandomElector`]: Uses randomness derived from BLS threshold VRF signatures
 //!   for unpredictable leader selection. Falls back to round-robin for the first view
@@ -314,7 +314,7 @@ pub trait Elector<S: Roster>: Clone + Send + 'static {
 /// stable-leader term containing the view.
 /// The rotation order can be shuffled at construction using a seed.
 ///
-/// Works with any signing scheme.
+/// Works with any [`Roster`].
 #[derive(Debug, Default)]
 pub struct RoundRobin<H: Hasher = Sha256> {
     seed: Option<Vec<u8>>,

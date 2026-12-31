@@ -44,7 +44,8 @@
 //!   sign a vote                  CertificateVerifier<D> + StatefulSigner
 //!   run standard marshal         CertificateVerifier<D> + epoch decoder
 //!   run coding marshal           CertificateVerifier<D> + epoch decoder + Roster
-//!   run the voting engine        Scheme<D>
+//!   run the signed engine        Scheme<D>
+//!   run the unsigned engine      unsigned::Verifier<P>
 //! ```
 //!
 //! # BLS12-381 Threshold Variants

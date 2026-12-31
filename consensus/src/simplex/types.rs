@@ -16,6 +16,18 @@ use commonware_utils::{Array, iter::NonEmpty, max, non_empty};
 use rand_core::CryptoRng;
 use std::{fmt::Debug, hash::Hash};
 
+/// Calls `f` with the fixed-size encoding of `digest`. The byte view can omit fields.
+/// Encodings of up to 128 bytes fit on the stack.
+#[commonware_macros::stability(ALPHA)]
+pub(super) fn with_encoded_digest<D: Digest, T>(digest: &D, f: impl FnOnce(&[u8]) -> T) -> T {
+    let mut scratch = [0; 128];
+    if D::SIZE > scratch.len() {
+        return f(&digest.encode());
+    }
+    digest.write(&mut &mut scratch[..D::SIZE]);
+    f(&scratch[..D::SIZE])
+}
+
 /// Context is a collection of metadata from consensus about a given payload.
 /// It provides information about the current epoch/view and the parent payload that new proposals are built on.
 #[derive(Clone, Debug, PartialEq, Eq)]

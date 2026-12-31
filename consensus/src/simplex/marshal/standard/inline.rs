@@ -706,10 +706,11 @@ where
     }
 }
 
-/// The wrapper is the consensus engine's reporter, as it is its automaton and relay. It reports
-/// through `relay::report`, which releases the state kept per round before it forwards to
-/// marshal. The voter reports from the same task that requests the lock-in broadcast and
-/// certification, so that release is ordered with both.
+/// The wrapper is the reporter of an engine whose scheme signs, as it is its automaton and relay.
+/// It reports through `relay::report`, which releases the state kept per round before it forwards
+/// to marshal. The voter reports from the same task that requests the lock-in broadcast and
+/// certification, so that release is ordered with both. The signature-free engine reports through
+/// [`Inline::report_certificate`], which releases the same state (see `simplex::unsigned::reporter`).
 impl<E, S, A, B, ES, N> Reporter for Inline<E, S, A, B, ES, N>
 where
     E: Send + Sync + 'static,
