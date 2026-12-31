@@ -1,7 +1,7 @@
 //! Cases for WOTS+C.
 
 use super::{
-    support::{Call, FIXED, MESSAGE, NAMESPACE, Operation, catches, seed},
+    support::{MESSAGE, NAMESPACE, Operation, seed},
     workers::Workers,
 };
 use crate::{
@@ -20,7 +20,7 @@ use commonware_cryptography_wots_c::{
 };
 use commonware_parallel::Sequential;
 use commonware_utils::{N3f1, ordered::BiMap};
-use std::{hint::black_box, sync::Arc};
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 const LABEL: wots_c::Label = [3; 16];
@@ -30,7 +30,7 @@ fn prepared<V: wots_c::Variant>(secret: &Secret) -> PreparedKey<V> {
 }
 
 fn chain<V: wots_c::Variant>(secret: &Secret) -> ChainSigner<V> {
-    ChainSigner::new(*seed(secret), LABEL)
+    ChainSigner::new(seed(secret), LABEL)
 }
 
 /// Returns the first `N` public keys.
@@ -106,7 +106,7 @@ fn keys<V: wots_c::Variant>(subject: &'static str) -> Vec<Case> {
             call: "chain new",
             scrub: ("DERIVE", derive),
             setup: |secret| Zeroizing::new(*seed(secret)),
-            scrubbed: |seed| ChainSigner::<V>::new(**seed, LABEL),
+            scrubbed: |seed| ChainSigner::<V>::new(seed, LABEL),
             bare: |seed| bare::chain::<V>(seed, LABEL),
             public: Public::new(public_keys::<V, 2>),
         }
@@ -115,7 +115,7 @@ fn keys<V: wots_c::Variant>(subject: &'static str) -> Vec<Case> {
             call: "epoch build",
             scrub: ("DERIVE", derive),
             setup: |secret| Zeroizing::new(*seed(secret)),
-            scrubbed: |seed| drop(EpochTree::<V, Epoch>::build(**seed, LABEL)),
+            scrubbed: |seed| drop(EpochTree::<V, Epoch>::build(seed, LABEL)),
             bare: |seed| consensus::build::<V, Epoch>(seed, LABEL),
             public: tree.clone(),
         }
@@ -126,7 +126,7 @@ fn keys<V: wots_c::Variant>(subject: &'static str) -> Vec<Case> {
             setup: |secret| Zeroizing::new(*seed(secret)),
             scrubbed: |seed| {
                 drop(EpochTree::<V, Epoch>::build_prefix(
-                    **seed,
+                    seed,
                     LABEL,
                     2,
                     &Sequential,
@@ -146,7 +146,7 @@ fn keys<V: wots_c::Variant>(subject: &'static str) -> Vec<Case> {
                 )
             },
             scrubbed: |(seed, roots)| {
-                assert!(EpochTree::from_roots(**seed, roots.take().unwrap()).is_some());
+                assert!(EpochTree::from_roots(seed, roots.take().unwrap()).is_some());
             },
             bare: |(seed, _)| consensus::build::<V, Epoch>(seed, LABEL),
             public: tree.clone(),
@@ -298,7 +298,7 @@ impl Subject for Vote {
 wots_c::impl_certificate_wots_c!(Vote, Vec<u8>, N3f1);
 
 fn tree_of<V: wots_c::Variant, E: EpochConfig>(secret: &Secret) -> EpochTree<V, E> {
-    EpochTree::build(*seed(secret), LABEL)
+    EpochTree::build(seed(secret), LABEL)
 }
 
 /// Returns the leaves and the roots of a tree whose subtrees have two leaves.
@@ -326,74 +326,6 @@ fn registered<V: wots_c::Variant>(secret: &Secret) -> Scheme<Identity, V, Epoch>
     Scheme::signer(NAMESPACE, participants(&tree), tree).unwrap()
 }
 
-/// Returns calls that take a seed by value and leave early or unwind.
-///
-/// These cover the wipe of the argument in the calls that share the rest of their code with others:
-/// [EpochTree::build_parallel] with [EpochTree::build_prefix], and [EpochTree::from_roots_prefix]
-/// with [EpochTree::from_roots].
-pub fn seeds_by_value() -> Vec<Call> {
-    type V = WotsC<wots_c::Blake3, wots_c::W16>;
-
-    fn with_roots(secret: &Secret) -> (Secret, Option<EpochRoots<V, Epoch>>) {
-        (*secret, Some(tree_of(secret).roots()))
-    }
-
-    let call = |name, setup| Call {
-        name,
-        setup,
-        public: Public::new(tree_nodes::<V, Epoch>),
-    };
-    vec![
-        call(
-            "chain new",
-            catches(false, Clone::clone, |secret| {
-                // A caller that sees this function pass the seed on without a write lends the
-                // original instead of a copy.
-                let new: fn(_, _) -> _ = black_box(ChainSigner::<V>::new);
-                new(*seed(secret), LABEL)
-            }),
-        ),
-        call(
-            "build_parallel, unwinds",
-            catches(true, Clone::clone, |secret| {
-                EpochTree::<V, Epoch>::build_parallel(*seed(secret), LABEL, &Workers::unwinding())
-            }),
-        ),
-        call(
-            "build_prefix, unwinds",
-            catches(true, Clone::clone, |secret| {
-                EpochTree::<V, Epoch>::build_prefix(*seed(secret), LABEL, 2, &Workers::unwinding())
-            }),
-        ),
-        call(
-            "from_roots, other roots",
-            catches(
-                false,
-                |secret| (*secret, Some(tree_of::<V, Epoch>(&FIXED).roots())),
-                |(secret, roots)| {
-                    let roots = roots.take().unwrap();
-                    assert!(EpochTree::<V, Epoch>::from_roots(*seed(secret), roots).is_none());
-                },
-            ),
-        ),
-        call(
-            "from_roots_prefix, no active root",
-            catches(false, with_roots, |(secret, roots)| {
-                let roots = roots.take().unwrap();
-                let tree = EpochTree::<V, Epoch>::from_roots_prefix(*seed(secret), roots, 0);
-                assert!(tree.is_none());
-            }),
-        ),
-        call(
-            "from_roots_prefix",
-            catches(false, with_roots, |(secret, roots)| {
-                let roots = roots.take().unwrap();
-                EpochTree::<V, Epoch>::from_roots_prefix(*seed(secret), roots, 1).unwrap()
-            }),
-        ),
-    ]
-}
-
 /// What a tree leaves on the stacks of the threads that build its subtrees.
 pub struct Spread {
     pub subject: &'static str,
@@ -407,7 +339,7 @@ pub fn workers() -> Vec<Spread> {
     fn build<V: wots_c::Variant>(secret: &Secret) -> Vec<u8> {
         let workers = Workers::new();
         drop(EpochTree::<V, TreeLayout<4, 1>>::build_parallel(
-            *seed(secret),
+            seed(secret),
             LABEL,
             &workers,
         ));

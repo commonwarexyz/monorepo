@@ -5,7 +5,6 @@ use commonware_parallel::{Sequential, Strategy};
 use std::{
     cmp::Ordering,
     fmt,
-    panic::resume_unwind,
     sync::{Arc, Mutex},
     thread,
 };
@@ -15,7 +14,6 @@ use std::{
 #[derive(Clone)]
 pub struct Workers {
     pub left: Arc<Mutex<Vec<u8>>>,
-    unwinds: bool,
 }
 
 impl fmt::Debug for Workers {
@@ -31,15 +29,6 @@ impl Workers {
     pub fn new() -> Self {
         Self {
             left: Arc::default(),
-            unwinds: false,
-        }
-    }
-
-    /// Returns a strategy that unwinds instead of running a map.
-    pub fn unwinding() -> Self {
-        Self {
-            unwinds: true,
-            ..Self::new()
         }
     }
 }
@@ -133,9 +122,6 @@ impl Strategy for Workers {
         F: Fn(I::Item) -> T + Send + Sync,
         T: Send,
     {
-        if self.unwinds {
-            resume_unwind(Box::new(()));
-        }
         let run = |item| {
             thread::scope(|scope| {
                 let map_op = &map_op;

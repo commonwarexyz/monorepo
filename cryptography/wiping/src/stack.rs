@@ -158,18 +158,6 @@ fn residues(calls: Vec<Call>) -> Vec<(&'static str, usize)> {
         .collect()
 }
 
-fn assert_clean(calls: Vec<Call>) {
-    let mut residues = residues(calls);
-    residues.retain(|(_, bytes)| *bytes > 0);
-    assert_eq!(residues, []);
-}
-
-/// A call that takes a seed by value must wipe its copy on every path.
-#[test]
-fn seeds_by_value_leave_no_secret() {
-    assert_clean(schemes::wots_c::seeds_by_value());
-}
-
 /// Checks the stack that each call leaves to a generator or a buffer of its caller.
 fn check_callbacks(sites: Vec<Site>) {
     let failures: Vec<_> = sites.iter().flat_map(Site::check).collect();

@@ -1584,13 +1584,9 @@ impl<V: Variant> Drop for ChainSigner<V> {
 impl<V: Variant> ChainSigner<V> {
     /// Prepares keys 0 and 1. Use a fresh secret seed for each chain, including after a restart.
     ///
-    /// This wipes its copy of the seed and clears the stack that it used. The caller owns the
-    /// original seed and the returned signer.
-    #[inline(never)]
-    pub fn new(seed: [u8; SEED_LEN], label: Label) -> Self {
-        // The caller cannot reach the argument, which is a copy. Inlining could add another.
-        let seed = Zeroizing::new(seed);
-        scrubbed(V::Suite::DERIVE, |scrub| Self::new_in(scrub, &seed, label))
+    /// This clears the stack that it used. The caller owns the seed and the returned signer.
+    pub fn new(seed: &[u8; SEED_LEN], label: Label) -> Self {
+        scrubbed(V::Suite::DERIVE, |scrub| Self::new_in(scrub, seed, label))
     }
 
     /// Prepares keys 0 and 1.
@@ -2207,7 +2203,7 @@ mod tests {
     #[case::sha3_256(PhantomData::<WotsCSha3_256>)]
     fn chained_signer_verifier_roundtrip<V: Variant>(#[case] _v: PhantomData<V>) {
         // Anchor the verifier at the first public key before the signer advances.
-        let mut signer = ChainSigner::<V>::new(SEED, LABEL);
+        let mut signer = ChainSigner::<V>::new(&SEED, LABEL);
         let mut verifier = ChainVerifier::<V>::new(LABEL, signer.public_key());
 
         for i in 0..5u64 {

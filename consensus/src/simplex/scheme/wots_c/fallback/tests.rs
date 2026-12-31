@@ -552,9 +552,9 @@ fn registration_requires_a_matching_full_tree_and_fallback_key(#[case] policy: P
     ])
     .unwrap();
     let tree = |count| {
-        EpochTree::<WotsCBlake3W16, Layout>::build_prefix([0; 32], [1; 16], count, &Sequential)
+        EpochTree::<WotsCBlake3W16, Layout>::build_prefix(&[0; 32], [1; 16], count, &Sequential)
     };
-    let other = EpochTree::<WotsCBlake3W16, Layout>::build([2; 32], [3; 16]);
+    let other = EpochTree::<WotsCBlake3W16, Layout>::build(&[2; 32], [3; 16]);
     let roots = |count| {
         BiMap::try_from([
             (names[0].clone(), tree(count).roots()),

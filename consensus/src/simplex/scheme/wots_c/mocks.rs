@@ -34,7 +34,7 @@ impl<V: Variant, E: EpochConfig> Committee<V, E> {
                 let mut label = [0u8; LABEL_LEN];
                 rng.fill_bytes(&mut seed);
                 rng.fill_bytes(&mut label);
-                (sk.public_key(), sk, EpochTree::<V, E>::build(seed, label))
+                (sk.public_key(), sk, EpochTree::<V, E>::build(&seed, label))
             })
             .collect();
 

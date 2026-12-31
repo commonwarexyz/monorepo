@@ -126,7 +126,7 @@ impl Committees {
             ]);
             let mut label = [0; LABEL_LEN];
             label.copy_from_slice(&Blake3::hash(&[seed.as_ref()])[..LABEL_LEN]);
-            let tree = Tree::build(seed.0, label);
+            let tree = Tree::build(&seed.0, label);
             #[cfg(test)]
             state.builds.fetch_add(1, Ordering::Relaxed);
             let roots = tree.roots();
