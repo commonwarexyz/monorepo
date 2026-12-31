@@ -282,11 +282,13 @@ impl<I> NetFaults<I> {
     /// every engine is correct and sends about one block per view through the
     /// simulated network's quota, and under a forwarding policy at most one
     /// forwarded copy per peer per view, far below the mailbox's capacity;
-    /// the clogs release what they hold paced, one message per poll; and a
+    /// the clogs release what they hold paced, at most four messages at one
+    /// instant and at most half the mailbox's capacity; and a
     /// slow link or a spell changes only the simulated network's links, so
     /// what a spell bunches stays far below the mailbox's capacity, and the
-    /// receivers pace each origin to a quota burst and then the quota's rate
-    /// in any case.
+    /// receivers pace each origin to a quota burst and then the quota's rate,
+    /// or behind a hold queue the rest for the clogs' paced release, in any
+    /// case.
     pub fn run(self, f: impl FnOnce(I) -> RunReport) -> NetFaultsReport {
         let (run, held, slowed) = self.armed(f);
         NetFaultsReport { run, held, slowed }

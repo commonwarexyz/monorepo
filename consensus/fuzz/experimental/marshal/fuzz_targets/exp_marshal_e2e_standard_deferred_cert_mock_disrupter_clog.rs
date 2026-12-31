@@ -15,7 +15,7 @@ mod fuzz {
     // per view through the simulated network's quota, far below the mailbox's
     // capacity.
     // The disrupter sends no blocks, and the clog layer releases what it holds
-    // paced, one message per poll.
+    // paced, at most four messages at one instant.
     fuzz_target!(|input: FramedCloggedDisrupter| {
         ingress::checked(|| {
             input

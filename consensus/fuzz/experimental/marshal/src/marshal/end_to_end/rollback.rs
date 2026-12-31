@@ -168,8 +168,8 @@ fn run<R>(
 /// without waiting on the network. Blocks come only from leaders, about one per
 /// view through the simulated network's quota, far below the mailbox's
 /// capacity. All four nodes are honest; the pair hold releases what it holds
-/// paced, one message per poll; a cut changes only the simulated network's
-/// links; the crashed leader is checked before its abort.
+/// paced, at most four messages at one instant; a cut changes only the
+/// simulated network's links; the crashed leader is checked before its abort.
 pub fn fuzz_marshal_standard_rollback<P: Simplex>(input: RollbackInput) {
     reject_override("fuzz_marshal_standard_rollback");
     let (input, plan) = decode(&input);

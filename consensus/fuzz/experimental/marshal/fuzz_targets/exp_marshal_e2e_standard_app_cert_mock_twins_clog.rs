@@ -15,7 +15,7 @@ mod fuzz {
     // per view through the simulated network's quota, far below the mailbox's
     // capacity.
     // The twin secondary sends no blocks, and the clog layer releases what it
-    // holds paced, one message per poll.
+    // holds paced, at most four messages at one instant.
     fuzz_target!(|input: FramedCloggedTwins| {
         ingress::checked(|| input.into_inner().run(fuzz_marshal_standard_twins));
     });

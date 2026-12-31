@@ -11,9 +11,11 @@
 //!   without waiting on the network, and nothing stalls it;
 //! - quota-bound arrivals: every sender goes through the simulated network's
 //!   quota, every fault layer between the network and the receiver releases
-//!   what it holds paced, at most one message per poll, and the receiver paces
-//!   what an ordered link makes ready at once past one quota burst per origin,
-//!   as after a slow spell (see [`crate::clog::Receiver`]).
+//!   what it holds paced, at most half the mailbox's capacity at one instant
+//!   (the clog layer at most four messages, a gate or a packet pump one per
+//!   poll), and the receiver paces what an ordered link makes ready at once
+//!   past one quota burst per origin, as after a slow spell (see
+//!   [`crate::clog::Receiver`]).
 //!
 //! A run opts in with [`checked`]; each target that does states in its code
 //! why it meets both.
