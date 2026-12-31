@@ -30,7 +30,9 @@
 //! partitions of its own for at most [`BOOTSTRAP_CAP`], until the cluster has
 //! finalized that height, then starts it on its own partitions from the
 //! finalization or the block there. Every later incarnation of the victim
-//! starts from the same finalization or block.
+//! starts from the same finalization or block. When the cluster has not
+//! finalized that height by then, the victim restarts from genesis on the
+//! partitions it ran on, as does every later incarnation.
 
 use super::committee;
 use arbitrary::{Arbitrary, Unstructured};
@@ -95,7 +97,8 @@ const HOST_PLAN_TAG: u8 = 0x7b;
 pub(crate) const START_MODE_TAG: u8 = 0x6a;
 
 /// The longest a floor or anchor start runs its victim from genesis before it
-/// starts it from the finalization or the block at its height. The bootstrap
+/// starts it from the finalization or the block at its height, or, past it,
+/// restarts it from genesis on the same partitions. The bootstrap
 /// is part of the connected lead-in, which ends [`MAX_START`] after the setup.
 pub(crate) const BOOTSTRAP_CAP: Duration = Duration::from_millis(1500);
 
