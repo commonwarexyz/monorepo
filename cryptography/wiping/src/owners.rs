@@ -34,7 +34,7 @@ type Case = (&'static str, Result<Vec<Residue>, Inconclusive>);
 ///
 /// The value sits in a vector that grows in between. This frees the block where the value was, so a
 /// type that keeps a secret inline fails.
-fn case<T>(name: &'static str, public: Public, make: fn(Seed) -> T) -> Case {
+pub fn case<T>(name: &'static str, public: Public, make: fn(Seed) -> T) -> Case {
     let found = residue(public, |seed| {
         let mut values = Vec::with_capacity(1);
         values.push(make(seed));
@@ -45,7 +45,7 @@ fn case<T>(name: &'static str, public: Public, make: fn(Seed) -> T) -> Case {
 }
 
 /// Fails with the name of every case that leaves part of a secret or is inconclusive.
-fn assert_clean<const N: usize>(cases: [Case; N]) {
+pub fn assert_clean<const N: usize>(cases: [Case; N]) {
     let failures: Vec<_> = cases
         .into_iter()
         .filter(|(_, found)| *found != Ok(Vec::new()))
@@ -204,15 +204,17 @@ fn types_wipe_on_drop() {
     wipes::<aes::Aes256>();
 }
 
-/// Checks the BLAKE3, SHA-256 and SHA-512 hashers that the workspace implements. Public hashing
-/// shares these types, so a wipe on drop would slow it down.
+/// Checks the hashers that the workspace implements. Public hashing shares these types, so a wipe on
+/// drop would slow it down.
 ///
-/// No other hasher is checked, because the others have a destructor. The hashers of
-/// `commonware-cryptography-keccak` wipe their state on drop. Those of `commonware-cryptography`
-/// hold the state of external crates, which brings its own.
+/// The hashers of `commonware-cryptography` are not checked. They hold the state of external crates,
+/// which brings a destructor of its own.
 #[test]
 fn hashers_have_no_destructor() {
     const { assert!(!needs_drop::<commonware_cryptography_blake3::Blake3>()) }
     const { assert!(!needs_drop::<commonware_cryptography_sha2::Sha256>()) }
     const { assert!(!needs_drop::<commonware_cryptography_sha2::Sha512>()) }
+    const { assert!(!needs_drop::<commonware_cryptography_keccak::Sha3_256>()) }
+    const { assert!(!needs_drop::<commonware_cryptography_keccak::Keccak256>()) }
+    const { assert!(!needs_drop::<commonware_cryptography_keccak::Hasher>()) }
 }

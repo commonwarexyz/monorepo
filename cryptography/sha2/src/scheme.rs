@@ -7,7 +7,7 @@ use commonware_cryptography::{
 use commonware_parallel::Strategy;
 use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch};
 use core::num::NonZeroUsize;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 /// The SIMD backend determines which equal-length batches can share the compression work.
 enum Layout {
@@ -138,8 +138,7 @@ impl Zeroize for Sha256 {
 
 impl SecretHasher for Sha256 {
     fn snapshot(&self) -> Self::Digest {
-        let mut tail = Zeroizing::new([[0; 64]; 2]);
-        Digest(self.0.finalize_in(&mut tail))
+        Digest(self.0.snapshot())
     }
 }
 

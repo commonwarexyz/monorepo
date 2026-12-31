@@ -2,9 +2,9 @@
 
 use crate::{
     Permute, SHAKE256, Shake, Squeeze, hash_parts, permute_hybrid, permute_many,
-    sponge::{SHA3_SUFFIX, copy_bytes},
+    sponge::{SHA3_SUFFIX, Sponge, copy_bytes},
 };
-use commonware_cryptography::{StridedLayout, strided};
+use commonware_cryptography::{Secret, StridedLayout, secret::WipeOnDrop, strided};
 use commonware_simd::{ArmV9, Operation, Simd, X86V4C, dispatch};
 use core::{convert::Infallible, fmt};
 use rand_core::{CryptoRng, TryCryptoRng, TryRng, utils::next_word_via_fill};
@@ -14,11 +14,19 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 const RATE: usize = SHAKE256;
 
 /// Original Keccak appends the first padding bit without the SHA-3 domain bits.
-const KECCAK_SUFFIX: u8 = 0x01;
+pub(super) const KECCAK_SUFFIX: u8 = 0x01;
 
-/// Incremental SHA3-256 or Keccak-256. The state is cleared on drop.
-#[derive(Clone, Default)]
-pub struct Hasher(Shake<RATE>);
+/// Incremental SHA3-256 or Keccak-256.
+///
+/// Public hashing uses this type, so it has no destructor. Clear a secret message with [Zeroize].
+#[derive(Clone)]
+pub struct Hasher(Sponge<RATE>);
+
+impl Default for Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl fmt::Debug for Hasher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -28,20 +36,18 @@ impl fmt::Debug for Hasher {
 
 impl Zeroize for Hasher {
     fn zeroize(&mut self) {
-        self.reset();
+        self.0.zeroize();
     }
 }
-
-impl ZeroizeOnDrop for Hasher {}
 
 impl Hasher {
     /// Starts an empty message.
     pub const fn new() -> Self {
-        Self(Shake::new())
+        Self(Sponge::new())
     }
 
-    /// Clears the current message and starts an empty one.
-    pub fn reset(&mut self) -> &mut Self {
+    /// Starts an empty message.
+    pub const fn reset(&mut self) -> &mut Self {
         *self = Self::new();
         self
     }
@@ -69,6 +75,15 @@ impl Hasher {
             .digest(suffix, &mut out, |a| dispatch(Permute(a)));
         out
     }
+
+    /// Returns the digest like [Self::finalize] and clears the state that it was computed in.
+    pub(super) fn snapshot(&self, suffix: u8) -> [u8; 32] {
+        let mut sponge = self.0.clone();
+        let mut sponge = WipeOnDrop::new(&mut sponge);
+        let mut out = [0; 32];
+        sponge.digest(suffix, &mut out, |a| dispatch(Permute(a)));
+        out
+    }
 }
 
 pub(super) fn noise(parts: &[&[u8]]) -> impl CryptoRng + ZeroizeOnDrop + use<> {
@@ -76,11 +91,13 @@ pub(super) fn noise(parts: &[&[u8]]) -> impl CryptoRng + ZeroizeOnDrop + use<> {
     for part in parts {
         shake.update(part);
     }
-    Noise(shake.finish())
+    let mut noise = Secret::new(Squeeze::empty());
+    noise.expose_mut(|squeeze| shake.finish_in(squeeze));
+    Noise(noise)
 }
 
 #[derive(ZeroizeOnDrop)]
-struct Noise(Squeeze<RATE>);
+struct Noise(Secret<Squeeze<RATE>>);
 
 impl TryRng for Noise {
     type Error = Infallible;
@@ -94,7 +111,7 @@ impl TryRng for Noise {
     }
 
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
-        self.0.read(dest);
+        self.0.expose_mut(|squeeze| squeeze.read(dest));
         Ok(())
     }
 }
@@ -231,9 +248,9 @@ impl<S: Simd> Operation<S> for Pair<'_> {
 
 impl Pair<'_> {
     #[inline(always)]
-    fn run<S: Simd>(self, simd: S, permute: impl FnOnce(&mut [Shake<RATE>; 2])) {
+    fn run<S: Simd>(self, simd: S, permute: impl FnOnce(&mut [Sponge<RATE>; 2])) {
         // Each message has its own part boundaries and buffered byte count.
-        let mut states = [const { Shake::<RATE>::new() }; 2];
+        let mut states = [const { Sponge::<RATE>::new() }; 2];
         for (state, parts) in states.iter_mut().zip([self.left, self.right]) {
             for part in parts {
                 state.absorb(simd, part);
@@ -251,7 +268,7 @@ impl Pair<'_> {
     }
 }
 
-struct PermuteGroup<'a>(&'a mut [Shake<RATE>]);
+struct PermuteGroup<'a>(&'a mut [Sponge<RATE>]);
 
 impl PermuteGroup<'_> {
     #[inline(always)]
@@ -330,7 +347,7 @@ impl<S: Simd, M: AsRef<[u8]>> Operation<S> for Many<'_, M> {
         self.run::<S, LANES>(simd, S::U64_LANES);
     }
 
-    // Size the array for a pair to avoid initializing and wiping unused states.
+    // Size the array for a pair to avoid initializing unused states.
     #[inline(always)]
     fn wasm(self, simd: S) {
         self.run::<S, 2>(simd, 2);
@@ -351,7 +368,7 @@ impl<M: AsRef<[u8]>> Many<'_, M> {
     fn run<S: Simd, const N: usize>(self, simd: S, width: usize) {
         for (inputs, out) in self.inputs.chunks(width).zip(self.out.chunks_mut(width)) {
             if let [input] = inputs {
-                let mut state = Shake::<RATE>::new();
+                let mut state = Sponge::<RATE>::new();
                 state.absorb(simd, input.as_ref());
                 state.digest(
                     self.suffix,
@@ -364,7 +381,7 @@ impl<M: AsRef<[u8]>> Many<'_, M> {
 
             // Absorb complete blocks together while every message has one.
             let mut sources: [&[u8]; N] = [&[]; N];
-            let mut states = [const { Shake::<RATE>::new() }; N];
+            let mut states = [const { Sponge::<RATE>::new() }; N];
             let sources = &mut sources[..inputs.len()];
             let states = &mut states[..inputs.len()];
             for (source, input) in sources.iter_mut().zip(inputs) {
@@ -399,7 +416,7 @@ impl<M: AsRef<[u8]>> Many<'_, M> {
 #[inline(always)]
 fn gather_word<S: Simd>(
     simd: S,
-    states: &[Shake<RATE>],
+    states: &[Sponge<RATE>],
     row: &mut [u64; LANES],
     i: usize,
 ) -> S::U64 {
@@ -411,7 +428,7 @@ fn gather_word<S: Simd>(
 
 /// Permutes two states on a backend with exactly two `u64` lanes.
 #[inline(never)]
-fn permute_pair<S: Simd>(simd: S, a: &mut Shake<RATE>, b: &mut Shake<RATE>) {
+fn permute_pair<S: Simd>(simd: S, a: &mut Sponge<RATE>, b: &mut Sponge<RATE>) {
     let mut pair = core::array::from_fn(|i| simd.u64_load(&[a.state[i], b.state[i]]));
     permute_many(simd, &mut pair);
     for (i, vector) in pair.into_iter().enumerate() {
@@ -422,7 +439,7 @@ fn permute_pair<S: Simd>(simd: S, a: &mut Shake<RATE>, b: &mut Shake<RATE>) {
 
 /// Each vector holds one word from every message. Ignore the unused lanes of the last group.
 #[inline(always)]
-fn permute_group<S: Simd>(simd: S, states: &mut [Shake<RATE>]) {
+fn permute_group<S: Simd>(simd: S, states: &mut [Sponge<RATE>]) {
     const { assert!(S::U64_LANES <= LANES) };
 
     // Gather the same word from each state directly into the array without zeroing it first or
@@ -464,7 +481,6 @@ fn permute_group<S: Simd>(simd: S, states: &mut [Shake<RATE>]) {
             state.state[i] = word;
         }
     }
-    row.zeroize();
 }
 
 #[cfg(test)]

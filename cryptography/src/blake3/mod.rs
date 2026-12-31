@@ -54,7 +54,7 @@ use zeroize::Zeroize;
 mod transcript;
 mod tree;
 
-pub use transcript::XofReader;
+pub use transcript::{XofReader, XofRng};
 pub use tree::{Backend, hash_across, hash_many};
 
 /// Re-export [blake3::Hasher] as `CoreBlake3` for external use if needed.
@@ -63,6 +63,10 @@ pub type CoreBlake3 = blake3::Hasher;
 const DIGEST_LENGTH: usize = blake3::OUT_LEN;
 
 /// BLAKE3 hasher.
+///
+/// The `blake3` crate computes the digests and does not wipe the buffers that it uses for them.
+/// `commonware_cryptography_blake3::Blake3` returns the same digests and wipes the
+/// buffers of its secret operations.
 #[derive(Clone, Debug, Default, Zeroize)]
 pub struct Blake3 {
     hasher: CoreBlake3,
@@ -140,11 +144,9 @@ impl Hasher for Blake3 {
         self
     }
 
-    fn finalize(mut self) -> (Self, Self::Digest) {
-        let finalized = self.hasher.finalize();
-        self.hasher.reset();
-        let array: [u8; DIGEST_LENGTH] = finalized.into();
-        (self, Self::Digest::from(array))
+    fn finalize(self) -> (Self, Self::Digest) {
+        let digest = self.hasher.finalize().into();
+        (Self::default(), digest)
     }
 }
 

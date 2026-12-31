@@ -66,8 +66,9 @@ commonware_macros::stability_scope!(ALPHA {
         ChunkState, MAX_STACK_DEPTH, Output, compress_subtree_non_root, derive_context_key,
         hash_one_shot, hash_parts_short, parent_cv, parent_output,
     };
+    use commonware_cryptography::secret::WipeOnDrop;
     use subtle::ConstantTimeEq;
-    use zeroize::Zeroize;
+    use zeroize::{Zeroize, optimization_barrier};
 
     /// The default BLAKE3 digest length in bytes (32).
     pub const OUT_LEN: usize = 32;
@@ -354,7 +355,8 @@ commonware_macros::stability_scope!(ALPHA {
     /// Computes a BLAKE3 authentication tag for `input` under `key`.
     #[inline]
     pub fn keyed_hash(key: &[u8; KEY_LEN], input: &[u8]) -> Hash {
-        let key_words = words_from_le_bytes_32(key);
+        let mut key_words = words_from_le_bytes_32(key);
+        let key_words = WipeOnDrop::new(&mut key_words);
         Hash(hash_one_shot(&key_words, input, KEYED_HASH))
     }
 
@@ -482,13 +484,23 @@ commonware_macros::stability_scope!(ALPHA {
 
     /// Incremental BLAKE3 hasher supporting standard, keyed, and derive-key modes as well as
     /// extendable output (XOF).
-    #[derive(Clone, Zeroize)]
+    ///
+    /// Public hashing uses this type, so it has no destructor. Clear a secret key or message with
+    /// [Zeroize].
+    #[derive(Clone)]
     pub struct Hasher {
         chunk_state: ChunkState,
         key: [u32; 8],
         cv_stack: [[u8; 32]; MAX_STACK_DEPTH],
         cv_stack_len: u8,
         initial_chunk_counter: u64,
+    }
+
+    impl Zeroize for Hasher {
+        fn zeroize(&mut self) {
+            *self = const { Self::new() };
+            optimization_barrier(self);
+        }
     }
 
     impl fmt::Debug for Hasher {
@@ -518,6 +530,19 @@ commonware_macros::stability_scope!(ALPHA {
         #[inline]
         pub const fn new_keyed(key: &[u8; KEY_LEN]) -> Self {
             Self::new_internal(words_from_le_bytes_32(key), KEYED_HASH)
+        }
+
+        /// Turns a new hasher into a keyed one that has absorbed `first`. This writes the key only to
+        /// `self`.
+        #[inline]
+        pub(crate) fn start_keyed(&mut self, key: &[u8; KEY_LEN], first: u8) {
+            for (word, bytes) in self.key.iter_mut().zip(key.as_chunks().0) {
+                *word = u32::from_le_bytes(*bytes);
+            }
+            self.chunk_state.cv = self.key;
+            self.chunk_state.flags = KEYED_HASH;
+            self.chunk_state.buf[0] = first;
+            self.chunk_state.buf_len = 1;
         }
 
         /// Constructs a new key-derivation BLAKE3 hasher for context.
@@ -681,6 +706,63 @@ commonware_macros::stability_scope!(ALPHA {
             Hash(self.final_output().root_hash_bytes())
         }
 
+        /// Returns the digest like [Self::finalize] and clears every buffer that it was computed in.
+        ///
+        /// # Panics
+        ///
+        /// Panics if [hazmat::HasherExt::set_input_offset] set a nonzero offset.
+        pub(crate) fn snapshot(&self) -> Hash {
+            let mut output = Output::empty();
+            let mut output = WipeOnDrop::new(&mut output);
+            self.root_output_in(&mut output);
+
+            // The digest is the first half of the block.
+            let mut block = [0; BLOCK_LEN];
+            let mut block = WipeOnDrop::new(&mut block);
+            output.root_block(&mut block);
+            Hash(*block.first_chunk().unwrap())
+        }
+
+        /// Works like [Self::finalize_xof] and writes the reader to the place where its owner keeps
+        /// it.
+        ///
+        /// # Panics
+        ///
+        /// Panics if [hazmat::HasherExt::set_input_offset] set a nonzero offset.
+        pub(crate) fn finalize_xof_in(&self, reader: &mut OutputReader) {
+            self.root_output_in(&mut reader.inner);
+            reader.block_counter = 0;
+            reader.position_within_block = 0;
+        }
+
+        /// Writes the root of the tree to `output`, like [Self::final_output], and clears the
+        /// chaining value that it merges with.
+        fn root_output_in(&self, output: &mut Output) {
+            assert_eq!(
+                self.initial_chunk_counter, 0,
+                "set_input_offset must be used with finalize_non_root"
+            );
+            // At a subtree boundary the stack ends with both children of a parent.
+            let mut stack = &self.cv_stack[..usize::from(self.cv_stack_len)];
+            if self.chunk_state.len() == 0 && !stack.is_empty() {
+                let (rest, [left, right]) = stack
+                    .split_last_chunk()
+                    .expect("a complete final subtree has a left sibling");
+                stack = rest;
+                *output = parent_output(left, right, &self.key, self.chunk_state.flags);
+            } else {
+                self.chunk_state.output_in(output);
+            }
+
+            // Merge the pending subtrees from right to left.
+            let mut right = [0; OUT_LEN];
+            let mut right = WipeOnDrop::new(&mut right);
+            for left in stack.iter().rev() {
+                *right = output.chaining_value();
+                *output = parent_output(left, &right, &self.key, self.chunk_state.flags);
+            }
+        }
+
         /// Finalizes and returns an extendable-output reader without mutating the hasher.
         ///
         /// # Panics
@@ -718,6 +800,15 @@ commonware_macros::stability_scope!(ALPHA {
     }
 
     impl OutputReader {
+        /// Returns a reader that [Hasher::finalize_xof_in] fills.
+        pub(crate) const fn empty() -> Self {
+            Self {
+                inner: Output::empty(),
+                block_counter: 0,
+                position_within_block: 0,
+            }
+        }
+
         /// Fills out_slice with the next bytes from the XOF stream.
         #[inline]
         pub fn fill(&mut self, out_slice: &mut [u8]) {
@@ -1102,6 +1193,51 @@ commonware_macros::stability_scope!(ALPHA {
                 }
                 assert_eq!(h.finalize().as_bytes(), expected.as_bytes(), "digest must be independent of update size {step}");
             }
+        }
+
+        #[test]
+        fn snapshot_matches_finalize_and_zeroize_clears_every_field() {
+            // Cover an empty input, a partial block, pending subtrees with an open chunk after them,
+            // and inputs that end with a complete subtree.
+            for len in [
+                0,
+                1,
+                64,
+                65,
+                CHUNK_LEN,
+                CHUNK_LEN + 1,
+                2 * CHUNK_LEN,
+                3 * CHUNK_LEN,
+                7 * CHUNK_LEN + 9,
+                8 * CHUNK_LEN,
+                11 * CHUNK_LEN,
+            ] {
+                // Chunks that arrive one at a time leave merged children above the live stack.
+                for step in [usize::MAX, CHUNK_LEN] {
+                    let mut state = Hasher::new_keyed(&[0x42; 32]);
+                    for part in pattern(len).chunks(step) {
+                        state.update(part);
+                    }
+                    assert_eq!(state.snapshot(), state.finalize());
+
+                    state.zeroize();
+                    let fresh = Hasher::new();
+                    assert_eq!(state.key, fresh.key);
+                    assert_eq!(state.cv_stack, fresh.cv_stack);
+                    assert_eq!(state.cv_stack_len, 0);
+                    assert_eq!(state.initial_chunk_counter, 0);
+                    assert_eq!(state.chunk_state.cv, fresh.chunk_state.cv);
+                    assert_eq!(state.chunk_state.buf, [0; BLOCK_LEN]);
+                    assert_eq!(state.chunk_state.len(), 0);
+                    assert_eq!(state.chunk_state.flags, 0);
+                }
+            }
+
+            let mut output = Hasher::new_keyed(&[0x42; 32]).update(b"secret").final_output();
+            output.zeroize();
+            assert_eq!(output.input_cv, [0; 8]);
+            assert_eq!(output.block, [0; BLOCK_LEN]);
+            assert_eq!(output.block_len, 0);
         }
 
         #[test]

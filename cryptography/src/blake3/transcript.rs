@@ -1,9 +1,9 @@
 use super::{Blake3, CoreBlake3};
-use crate::{Hasher as _, SecretHasher, transcript};
+use crate::{Hasher as _, Secret, SecretHasher, secret::WipeOnDrop, transcript};
 use blake3::BLOCK_LEN;
 use core::convert::Infallible;
 use rand_core::{CryptoRng, TryCryptoRng, TryRng, utils::next_word_via_fill};
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::ZeroizeOnDrop;
 
 impl SecretHasher for Blake3 {
     fn snapshot(&self) -> Self::Digest {
@@ -12,13 +12,11 @@ impl SecretHasher for Blake3 {
 }
 
 impl transcript::Hasher for Blake3 {
-    fn derive(tag: u8, parent: &[u8; 32]) -> Self {
-        // The parent serves as the BLAKE3 key, leaving the first block for data.
-        let mut state = Self {
-            hasher: CoreBlake3::new_keyed(parent),
-        };
-        state.update(&[tag]);
-        state
+    fn derive(&mut self, tag: u8, parent: &[u8; 32]) {
+        // The parent serves as the BLAKE3 key, leaving the first block for data. The `blake3` crate
+        // sets a key only in a hasher that it returns.
+        self.hasher = CoreBlake3::new_keyed(parent);
+        self.update(&[tag]);
     }
 
     fn noise(
@@ -26,26 +24,22 @@ impl transcript::Hasher for Blake3 {
         parent: &[u8; 32],
         [label, length]: [&[u8]; 2],
     ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<> {
-        let mut state = Zeroizing::new(Self::derive(tag, parent));
+        let mut state = Self::default();
+        let mut state = WipeOnDrop::new(&mut state);
+        let empty = state.hasher.finalize_xof();
+        state.derive(tag, parent);
         state.update(label).update(length);
-        state.hasher.finalize_xof().into_rng()
+        XofRng::new(empty, |reader| *reader = state.hasher.finalize_xof())
     }
 }
 
 /// A BLAKE3 output stream for transcript noise.
-pub trait XofReader: Zeroize + Send + Sync + Sized {
+///
+/// [XofRng] wipes the storage of its reader. A reader that keeps state outside its storage must wipe
+/// that state in its own destructor.
+pub trait XofReader: Send + Sync {
     /// Fill `dest` with the next bytes of the stream.
     fn fill(&mut self, dest: &mut [u8]);
-
-    /// Draw bytes and little-endian integers from the same stream without skipping bytes.
-    /// Secret draws require a secret, unpredictable key.
-    fn into_rng(self) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync {
-        Rng {
-            inner: self,
-            buf: [0; BLOCK_LEN],
-            start: BLOCK_LEN,
-        }
-    }
 }
 
 impl XofReader for blake3::OutputReader {
@@ -54,26 +48,36 @@ impl XofReader for blake3::OutputReader {
     }
 }
 
-/// Buffer small reads so each BLAKE3 output block is compressed only once.
+/// Draws bytes and little-endian integers from one [XofReader] without skipping bytes.
+///
+/// Small reads are buffered, so each output block is compressed only once. Secret draws require a
+/// secret, unpredictable key.
 #[derive(ZeroizeOnDrop)]
-struct Rng<R: XofReader> {
+pub struct XofRng<R: XofReader>(Secret<Buffered<R>>);
+
+impl<R: XofReader> XofRng<R> {
+    /// Moves `reader`, which must hold no secret, to its final place and lets `init` write the
+    /// secret stream there.
+    pub fn new(reader: R, init: impl FnOnce(&mut R)) -> Self {
+        let mut stream = Secret::new(Buffered {
+            inner: reader,
+            buf: [0; BLOCK_LEN],
+            start: BLOCK_LEN,
+        });
+        stream.expose_mut(|stream| init(&mut stream.inner));
+        Self(stream)
+    }
+}
+
+/// A reader with its unread output. The [Secret] of [XofRng] wipes both.
+struct Buffered<R: XofReader> {
     inner: R,
     buf: [u8; BLOCK_LEN],
     start: usize,
 }
 
-impl<R: XofReader> TryRng for Rng<R> {
-    type Error = Infallible;
-
-    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-        next_word_via_fill(self)
-    }
-
-    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-        next_word_via_fill(self)
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+impl<R: XofReader> Buffered<R> {
+    fn fill(&mut self, dest: &mut [u8]) {
         // Drain the previous block before reading any new output.
         let cached = &self.buf[self.start..];
         let (head, dest) = dest.split_at_mut(cached.len().min(dest.len()));
@@ -90,8 +94,37 @@ impl<R: XofReader> TryRng for Rng<R> {
             tail.copy_from_slice(&self.buf[..tail.len()]);
             self.start = tail.len();
         }
+    }
+
+    /// Returns the next bytes if the previous block still holds all of them.
+    fn buffered<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let bytes = *self.buf[self.start..].first_chunk()?;
+        self.start += N;
+        Some(bytes)
+    }
+}
+
+impl<R: XofReader> TryRng for XofRng<R> {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        self.0.expose_mut(Buffered::buffered).map_or_else(
+            || next_word_via_fill(self),
+            |bytes| Ok(u32::from_le_bytes(bytes)),
+        )
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        self.0.expose_mut(Buffered::buffered).map_or_else(
+            || next_word_via_fill(self),
+            |bytes| Ok(u64::from_le_bytes(bytes)),
+        )
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.expose_mut(|reader| reader.fill(dest));
         Ok(())
     }
 }
 
-impl<R: XofReader> TryCryptoRng for Rng<R> {}
+impl<R: XofReader> TryCryptoRng for XofRng<R> {}

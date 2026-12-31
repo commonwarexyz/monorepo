@@ -57,7 +57,7 @@ use core::{
 };
 use ctutils::{Choice, CtEq};
 use rand_core::CryptoRng;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing, optimization_barrier};
 
 /// Returns the scalars of a tile as the null-terminated array that blst reads.
 const fn scalar_pointers([first, second]: [&[u8]; 2]) -> [*const u8; 3] {
@@ -480,6 +480,13 @@ impl GT {
             blst_bendian_from_fp12(slice.as_mut_ptr(), &self.0);
         }
         slice
+    }
+}
+
+impl Zeroize for GT {
+    fn zeroize(&mut self) {
+        self.0 = blst_fp12::default();
+        optimization_barrier(self);
     }
 }
 
@@ -1962,7 +1969,6 @@ commonware_macros::stability_scope!(ALPHA {
     use alloc::boxed::Box;
     use commonware_math::algebra::SecretSpace;
     use core::borrow::Borrow;
-    use zeroize::optimization_barrier;
 
     /// A point on the heap that wipes itself on drop.
     ///

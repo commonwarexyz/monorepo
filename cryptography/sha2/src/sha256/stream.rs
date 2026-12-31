@@ -2,9 +2,10 @@ use super::{
     IV, check_length,
     message::{compress_blocks, init, leave, load},
 };
+use commonware_cryptography::secret::WipeOnDrop;
 use commonware_simd::{Operation, Simd, dispatch, emulated::EmulatedScalar};
 use core::fmt;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, optimization_barrier};
 
 /// Incremental SHA-256. Only the unfinished block is buffered between updates.
 #[derive(Clone, Zeroize)]
@@ -46,6 +47,30 @@ impl<S: Simd> Operation<S> for Blocks<'_> {
     #[inline(always)]
     fn wasm(self, _: S) {
         EmulatedScalar.execute(self)
+    }
+}
+
+/// The chaining state and the padded end of a message, in the buffers that produce its digest.
+#[derive(Clone, Copy)]
+struct Scratch {
+    state: [u32; 8],
+    /// The bytes after the message are zero.
+    tail: [[u8; 64]; 2],
+}
+
+impl Scratch {
+    const fn new() -> Self {
+        Self {
+            state: IV,
+            tail: [[0; 64]; 2],
+        }
+    }
+}
+
+impl Zeroize for Scratch {
+    fn zeroize(&mut self) {
+        *self = Self::new();
+        optimization_barrier(self);
     }
 }
 
@@ -101,14 +126,20 @@ impl Hasher {
 
     /// Returns the digest without consuming the current state.
     pub fn finalize(&self) -> [u8; 32] {
-        self.finalize_in(&mut [[0; 64]; 2])
+        self.finalize_in(&mut Scratch::new())
     }
 
-    // The caller supplies two zeroed blocks so a secret snapshot can wipe the padded input.
-    pub(crate) fn finalize_in(&self, tail: &mut [[u8; 64]; 2]) -> [u8; 32] {
+    /// Returns the digest like [Self::finalize] and clears the buffers that it was computed in.
+    pub(crate) fn snapshot(&self) -> [u8; 32] {
+        let mut scratch = Scratch::new();
+        self.finalize_in(&mut WipeOnDrop::new(&mut scratch))
+    }
+
+    fn finalize_in(&self, scratch: &mut Scratch) -> [u8; 32] {
+        scratch.state = self.state;
         let used = self.bytes as usize % 64;
-        tail[0][..used].copy_from_slice(&self.block[..used]);
-        finish(self.state, tail, used, self.bytes)
+        scratch.tail[0][..used].copy_from_slice(&self.block[..used]);
+        finish(scratch, used, self.bytes)
     }
 }
 
@@ -116,33 +147,33 @@ impl Hasher {
 #[inline(never)]
 pub(super) fn hash_general(parts: &[&[u8]]) -> [u8; 32] {
     // Reserve one byte for the delimiter and eight for the bit length.
-    let mut tail = [[0u8; 64]; 2];
+    let mut scratch = Scratch::new();
     let mut used = 0;
     for (i, part) in parts.iter().enumerate() {
         if part.len() > 2 * 64 - 9 - used {
             let mut hasher = Hasher::new();
-            hasher.update(&tail.as_flattened()[..used]);
+            hasher.update(&scratch.tail.as_flattened()[..used]);
             for part in &parts[i..] {
                 hasher.update(part);
             }
             return hasher.finalize();
         }
-        tail.as_flattened_mut()[used..used + part.len()].copy_from_slice(part);
+        scratch.tail.as_flattened_mut()[used..used + part.len()].copy_from_slice(part);
         used += part.len();
     }
-    finish(IV, &mut tail, used, used as u64)
+    finish(&mut scratch, used, used as u64)
 }
 
 /// Complete a zero-padded tail. The byte count includes all previously compressed blocks.
 #[inline(always)]
-fn finish(mut state: [u32; 8], tail: &mut [[u8; 64]; 2], used: usize, bytes: u64) -> [u8; 32] {
+fn finish(Scratch { state, tail }: &mut Scratch, used: usize, bytes: u64) -> [u8; 32] {
     // The length occupies the last eight bytes of the final block.
     let last = usize::from(used >= 56);
     tail.as_flattened_mut()[used] = 0x80;
     tail[last][56..].copy_from_slice(&(bytes << 3).to_be_bytes());
 
     // Emit the chaining words in digest order.
-    dispatch(Blocks(&mut state, &tail[..=last]));
+    dispatch(Blocks(state, &tail[..=last]));
     let mut out = [0u8; 32];
     for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
         *dst = word.to_be_bytes();
@@ -153,6 +184,19 @@ fn finish(mut state: [u32; 8], tail: &mut [[u8; 64]; 2], used: usize, bytes: u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zeroize_clears_the_scratch() {
+        let mut hasher = Hasher::new();
+        hasher.update(&[7; 100]);
+        let mut scratch = Scratch::new();
+        assert_eq!(hasher.finalize_in(&mut scratch), hasher.snapshot());
+        assert_ne!(scratch.state, IV);
+        assert_ne!(scratch.tail, [[0; 64]; 2]);
+        scratch.zeroize();
+        assert_eq!(scratch.state, IV);
+        assert_eq!(scratch.tail, [[0; 64]; 2]);
+    }
 
     #[test]
     #[should_panic(expected = "SHA-256 bit length exceeds u64")]

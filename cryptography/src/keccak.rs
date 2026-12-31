@@ -102,7 +102,9 @@ macro_rules! impl_variant {
                 shake.0.update(parent);
                 shake.0.update(label);
                 shake.0.update(length);
-                Noise(Secret::new(shake.0.finalize_xof_reset()))
+                let mut noise = Secret::new(None);
+                noise.expose_mut(|reader| *reader = Some(shake.0.finalize_xof_reset()));
+                Noise(noise)
             }
         }
 
@@ -194,9 +196,10 @@ macro_rules! impl_variant {
 impl_variant!(Keccak256, KeccakDigest);
 impl_variant!(Sha3_256, Sha3Digest);
 
-// The reader stores both the sponge and unread output inline.
+// The reader stores both the sponge and unread output inline. The `sha3` crate only returns a reader
+// that holds the stream, so the block is empty until then.
 #[derive(ZeroizeOnDrop)]
-struct Noise(Secret<Shake256Reader>);
+struct Noise(Secret<Option<Shake256Reader>>);
 
 impl TryRng for Noise {
     type Error = Infallible;
@@ -210,7 +213,8 @@ impl TryRng for Noise {
     }
 
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
-        self.0.expose_mut(|reader| reader.read(dest));
+        self.0
+            .expose_mut(|reader| reader.as_mut().unwrap().read(dest));
         Ok(())
     }
 }
