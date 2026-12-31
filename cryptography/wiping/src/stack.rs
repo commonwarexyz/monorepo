@@ -175,13 +175,23 @@ fn ml_dsa_covers_callbacks() {
     check_callbacks(schemes::ml_dsa::callbacks());
 }
 
-/// Each thread that builds a subtree must clear its own stack.
+/// A thread that builds a subtree must clear its own stack.
 #[test]
 fn workers_leave_no_secret() {
     for tree in schemes::wots_c::workers() {
         let residue = differing(PASSES, Some(&tree.public), tree.build);
         assert_eq!(residue.len(), 0, "{}", tree.subject);
     }
+}
+
+/// A call that only uses more stack after a callback, instead of clearing it, fails every check.
+#[test]
+fn check_finds_a_call_that_does_not_cover_its_callback() {
+    let failures = schemes::callbacks::uncovered().check();
+    let [leaves, beyond, allowance] = <[_; 3]>::try_from(failures).unwrap();
+    assert!(leaves.contains("Method leaves"), "{leaves}");
+    assert!(beyond.contains("beyond the scrub"), "{beyond}");
+    assert!(allowance.contains("above the allowance"), "{allowance}");
 }
 
 /// A public value counts in a call that does not release it.

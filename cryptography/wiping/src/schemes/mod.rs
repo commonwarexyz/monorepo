@@ -10,7 +10,6 @@ pub mod callbacks;
 pub mod ml_dsa;
 pub mod ml_kem;
 mod support;
-mod workers;
 pub mod wots_c;
 
 pub use support::Call;

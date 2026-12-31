@@ -84,7 +84,9 @@ pub(super) mod private {
 
         /// Returns the bytes of the public values that a private key holds and does not wipe.
         #[cfg(feature = "fuzz")]
-        fn public(key: &Self::SigningKey) -> Vec<Vec<u8>>;
+        fn public(_: &Self::SigningKey) -> Vec<Vec<u8>> {
+            Vec::new()
+        }
 
         /// Decodes the FIPS 204 private key `sk`.
         #[cfg(test)]

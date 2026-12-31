@@ -97,11 +97,6 @@ macro_rules! impl_backend {
                 verify::<$params>(public_key, context, message, signature)
             }
 
-            #[cfg(feature = "fuzz")]
-            fn public(_: &Self::SigningKey) -> Vec<Vec<u8>> {
-                Vec::new()
-            }
-
             #[cfg(test)]
             #[allow(
                 deprecated,

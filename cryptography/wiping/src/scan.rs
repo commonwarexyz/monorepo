@@ -221,12 +221,6 @@ pub fn stack(passes: usize, setup: &Setup, window: usize, public: Option<&Public
     }
 }
 
-/// Runs `operation` on the stack of this thread and returns the `window` bytes below it.
-pub fn watched(window: usize, operation: &mut dyn FnMut()) -> Vec<u8> {
-    // The frames of the read fit above the window.
-    read(call(operation) - window, window).unwrap()
-}
-
 /// Runs `operation` below `DEPTH` bytes of other stack.
 #[inline(never)]
 pub fn below<const DEPTH: usize, R>(operation: impl FnOnce() -> R) -> R {
@@ -246,6 +240,14 @@ fn call(operation: &mut dyn FnMut()) -> usize {
     operation();
     optimization_barrier(&margin);
     margin.as_ptr() as usize
+}
+
+/// Returns an address in the frame of the caller.
+#[inline(always)]
+pub fn here() -> usize {
+    let local = 0u8;
+    optimization_barrier(&local);
+    &raw const local as usize
 }
 
 /// Overwrites the stack below the caller, where the next call places its frames.

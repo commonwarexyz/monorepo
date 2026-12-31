@@ -13,10 +13,10 @@
 //! A [Site] measures both ends. It then runs the call with a callback that leaves secrets all the
 //! way down to the end of the scrub, and with one that goes a little further.
 
-use crate::scan::{PASSES, Public, Secret, Setup, Stack, WINDOW, below, stack};
+use crate::scan::{PASSES, Public, Secret, Setup, Stack, WINDOW, below, here, stack};
 use bytes::{Buf, BufMut, buf::UninitSlice};
 use commonware_cryptography::secret::{BUFFER_STACK, GENERATOR_STACK};
-use rand_core::{Infallible, TryCryptoRng, TryRng};
+use rand_core::{Infallible, Rng as _, TryCryptoRng, TryRng};
 use std::{
     hint::black_box,
     mem::MaybeUninit,
@@ -126,14 +126,6 @@ pub struct State {
     secret: Secret,
     action: Action,
     probe: Arc<Probe>,
-}
-
-/// Returns an address in the frame of the caller.
-#[inline(always)]
-fn here() -> usize {
-    let local = 0u8;
-    optimization_barrier(&local);
-    &raw const local as usize
 }
 
 /// Overwrites the stack with copies of `secret`, from this frame down to the address `end`.
@@ -392,6 +384,21 @@ impl Site {
         }
         failures
     }
+}
+
+/// Returns a call without a scrub that touches 8 KiB below its generator.
+pub fn uncovered() -> Site {
+    Site::new(
+        "uncovered",
+        "generate",
+        Callback::Generator,
+        |_| [0; 32],
+        |output, state| {
+            Generator(state).fill_bytes(output);
+            below::<{ 8 << 10 }, _>(|| ());
+        },
+        Public::new(|_| vec![Vec::new()]),
+    )
 }
 
 /// How far below the scrub a callback leaves secrets to show where the scrub ends.

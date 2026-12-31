@@ -1,13 +1,10 @@
 //! Cases for WOTS+C.
 
-use super::{
-    support::{MESSAGE, NAMESPACE, Operation, seed},
-    workers::Workers,
-};
+use super::support::{MESSAGE, NAMESPACE, Operation, seed};
 use crate::{
     cases::Case,
     owners::{Cases, drops, moves},
-    scan::{Public, Secret},
+    scan::{Public, Secret, UNTOUCHED, here, mark, read},
 };
 use bytes::Bytes;
 use commonware_cryptography::{
@@ -19,9 +16,9 @@ use commonware_cryptography_wots_c::{
     self as wots_c, ChainSigner, PreparedKey, TreeLayout, WotsC,
     consensus::{EpochConfig, EpochRoots, EpochTree, SlotSigner},
 };
-use commonware_parallel::Sequential;
-use commonware_utils::{N3f1, ordered::BiMap};
-use std::sync::Arc;
+use commonware_parallel::{Rayon, Sequential, mocks::Explorer, rayon::ThreadPoolBuilder};
+use commonware_utils::{N3f1, NZUsize, ordered::BiMap};
+use std::sync::{Arc, mpsc};
 use zeroize::Zeroizing;
 
 const LABEL: wots_c::Label = [3; 16];
@@ -411,25 +408,50 @@ pub fn owners() -> Cases {
     cases
 }
 
-/// What a tree leaves on the stacks of the threads that build its subtrees.
+/// What a tree leaves on the stack of another thread that builds its subtrees.
 pub struct Spread {
     pub subject: &'static str,
-    /// Builds a tree and returns the stacks of the workers.
+    /// Builds a tree and returns the stack of the other thread.
     pub build: fn(&Secret) -> Vec<u8>,
     pub public: Arc<Public>,
 }
 
-/// Returns trees that build every subtree after the first on a thread of its own.
+/// Returns trees that build every subtree after the first on the worker of a pool.
+///
+/// The pool has one worker, so a subtree uses the same part of the stack in every run.
 pub fn workers() -> Vec<Spread> {
+    /// Stack of the worker that a scan reads, which covers the pool and a key derivation.
+    const WINDOW: usize = 128 << 10;
+
     fn build<V: wots_c::Variant>(secret: &Secret) -> Vec<u8> {
-        let workers = Workers::new();
+        // The worker marks its stack before it takes a job.
+        let (started, top) = mpsc::channel();
+        let pool = ThreadPoolBuilder::new(NZUsize!(1))
+            .stack_size(4 << 20)
+            .start_handler(move |_| {
+                mark();
+                started.send(here()).unwrap();
+            })
+            .build()
+            .unwrap();
+
+        // The explorer sends every subtree to the pool, which an adaptive strategy may not.
+        let strategy = Rayon::with_pool(Arc::new(pool)).with_parallelism(NZUsize!(4));
         drop(EpochTree::<V, TreeLayout<4, 1>>::build_parallel(
             seed(secret),
             LABEL,
-            &workers,
+            &Explorer::parallel(&strategy),
         ));
-        let left = std::mem::take(&mut *workers.left.lock());
-        assert_eq!(left.len(), 3 * Workers::WINDOW);
+
+        // The worker outlives the scan, and its idle frames lie above those of a derivation.
+        let left = read(top.recv().unwrap() - WINDOW, WINDOW).unwrap();
+        let [derive, _] = wots_c::fuzz::bare::stacks::<V>();
+        let deepest = left.iter().position(|&byte| byte != UNTOUCHED).unwrap();
+        assert!(deepest > 0, "a subtree reaches the end of the window");
+        assert!(
+            WINDOW - deepest > derive.size(),
+            "no subtree cleared its stack on the worker"
+        );
         left
     }
 
