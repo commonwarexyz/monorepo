@@ -283,7 +283,10 @@ fn slot_hash(tag: &[u8], account: Address, idx: u16) -> U256 {
 
 /// Reads [`AccountMeta`] for `account` from `0x201` storage.
 pub fn read_account_meta(evm: &mut Evm<'_, CwEvmTypes>, account: Address) -> DbResult<AccountMeta> {
-    let slot = slot_account_meta(account);
+    account_meta_at(evm, slot_account_meta(account))
+}
+
+pub(super) fn account_meta_at(evm: &mut Evm<'_, CwEvmTypes>, slot: U256) -> DbResult<AccountMeta> {
     let word = evm
         .state_mut()
         .storage_slot(&ACCOUNT_MANAGER_ADDRESS, slot)?
@@ -411,7 +414,10 @@ pub fn read_key_meta(
     account: Address,
     slot: u16,
 ) -> DbResult<Option<KeySlotMeta>> {
-    let s = slot_key_meta(account, slot);
+    key_meta_at(evm, slot_key_meta(account, slot))
+}
+
+pub(super) fn key_meta_at(evm: &mut Evm<'_, CwEvmTypes>, s: U256) -> DbResult<Option<KeySlotMeta>> {
     let word = evm
         .state_mut()
         .storage_slot(&ACCOUNT_MANAGER_ADDRESS, s)?
@@ -432,7 +438,10 @@ pub fn write_key_meta(
 
 /// Reads `key_id` for `(account, slot)` from `0x201` storage.
 pub fn read_key_id(evm: &mut Evm<'_, CwEvmTypes>, account: Address, slot: u16) -> DbResult<B256> {
-    let s = slot_key_id(account, slot);
+    key_id_at(evm, slot_key_id(account, slot))
+}
+
+pub(super) fn key_id_at(evm: &mut Evm<'_, CwEvmTypes>, s: U256) -> DbResult<B256> {
     let word = evm
         .state_mut()
         .storage_slot(&ACCOUNT_MANAGER_ADDRESS, s)?

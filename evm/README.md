@@ -66,43 +66,88 @@ can select `Whole` or `Coded` with `components`.
 
 ## Executing a block
 
-The proposer and followers independently recover senders and run the signed
-transactions. Each validator derives account and wallet reads from the
-envelopes and adds any storage keys declared by callers. These are hints.
-A contract can read other keys.
+Each validator executes the signed transactions against the named parent.
+Once A has executed, its gas total fixes the fee for B. A stable leader
+can select B while computing the roots for A. A bid that arrives after
+selection waits for the following block, even if it pays more. A different
+parent, leader, epoch or skipped view requires a fresh selection.
+
+A follower can start B as soon as it has the body and A's updated state.
+It keeps the result private until A passes verification. A call that needs
+A's block hash waits for the sealed header.
 
 ```text
-                      staged parent in QMDB
-                    /           |           \
-             group A         group B       group C
-              1, 4              2           3, 5
-                    \           |           /
-                 check actual reads and writes
-                         /              \
-                independent          conflict or miss
-                    |                     |
-             merge in order       run 1..5 in order
-                    |              expand on demand
-                    +----------+----------+
-                               |
-                     receipts and state roots
+leader      seal A -----------------------> disperse A
+            select B -----+
+            update A -----+--> execute B --> seal B
+
+follower    seal A -----------------------> check A ------+
+            receive B ----+                               |
+            update A -----+--> execute B -----------------+--> check B
 ```
 
-Transactions with the same sender or a shared declared slot run together
-in block order. The validator checks for conflicts across groups, including
-reads made by calls that reverted. If it needs the ordered path, it starts
-from the same parent. An undeclared read can suspend the EVM while QMDB
-loads the missing key. Execution resumes at that read. Staging assigns
-each key a local position used for conflicts and writes to the same batch.
+The execution of B belongs to one parent digest, block digest and EVM
+environment. Even a sibling with an identical header must supply its own
+transaction bytes and pass its own checks. If finalization interrupts
+verification of B, the new caller can resume the same computation. It
+still verifies the roots using its own QMDB batches.
 
-Workers check WOTS+C signatures in batches while transactions execute
-against speculative spending keys. A bad signature discards the speculative
-result. The proposer can leave an invalid transaction out when running in
-order. A follower rejects a block containing any invalid transaction.
+By default, execution, signature checks, consensus and QMDB share a
+strategy. Pass a separate strategy to `with_execution_strategy` to reserve
+workers for selection, execution and preparing state changes while the
+other pool finishes the parent.
 
-Validators replay the signed transactions and check the transaction, receipt
-and state roots in the header. Intermediate reads, writes and QMDB positions
-stay local. A transaction can omit its access list entirely.
+After an empty block, a proposer with an empty pool can wait for work.
+Set `EvmConfig::empty_block_wait` below the leader timeout and leave time
+for execution. The first admission wakes the proposer. The default is
+zero, so an idle chain continues proposing without waiting.
+
+### Finding state and conflicts
+
+Each transaction waits for the previous use of its sender, a recipient
+of value or a storage slot in its access list. Two traders can therefore
+work in parallel until their orders reach the same market.
+
+```text
+block order     0. Alice, X     1. Bob, Y     2. Alice, Y
+
+workers         Alice, X ---------+
+                Bob, Y -----------+---> Alice, Y
+```
+
+These dependencies are hints. The validator also checks actual reads,
+including those from reverted calls. A read cannot observe a later write.
+A write cannot follow a higher numbered read or write to the same key.
+If either check fails, the validator replays in order from the same
+parent. Ordered execution can suspend a call while QMDB supplies a
+missing value.
+
+The validator keeps a bounded set of decoded parent values. When they
+cover all reads, only writes need QMDB positions. A cold block can load
+the second half of its inputs while it executes the first half.
+
+```text
+cached parent   execute 0..N ------------> stage writes --> seal
+cold parent     stage A ----+-> execute A ---+--> execute B --> seal
+                            +-> load B ------+
+```
+
+The second half sees the preceding writes. A different branch loads its
+own reads from its QMDB batches.
+
+### Checking signatures and roots
+
+The EVM checks permissions, balances, nonces and spending keys on every
+execution. A proposer can reuse a local WOTS+C verification only when the
+live public key, label, counter, message and signature all match. A relay
+approval supplies no such evidence. Workers check outstanding signatures
+alongside execution. Any failed check discards the speculative results.
+In order, a proposer can omit invalid candidates. A follower rejects the
+whole block if any included transaction is invalid.
+
+The two Ethereum tries commit to the included signed bytes and typed
+receipts in block order. The state root commits to the account, storage
+and code QMDBs. Intermediate writes and QMDB positions stay local.
 
 ## Gas and block size
 

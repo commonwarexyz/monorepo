@@ -24,6 +24,7 @@ use commonware_evm::{
         StateSnapshot, StaticCommitteePolicy,
     },
     state::PreloadedDb,
+    types::{AccountRecord, StateDiff, StorageDiff},
 };
 use commonware_glue::stateful::ExecutionError;
 use commonware_p2p::{
@@ -526,10 +527,75 @@ fn check_beneficiary(staking: &impl StakingPolicy<ed25519::PublicKey>, payout: u
     assert_eq!(final_bal, expected_bal);
 }
 
+#[test]
+fn parallel_snapshot_updates_keep_positions_until_removals() {
+    let pool = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
+    let old = COUNTER_CONTRACT;
+    let recreated = REVERT_CONTRACT;
+    let key = |i: u64| (old, U256::from(i));
+    let value = |i: u64| {
+        if i.is_multiple_of(3) {
+            U256::ZERO
+        } else {
+            U256::from(i + 1)
+        }
+    };
+
+    // Interleave updates of existing keys with insertions and removals.
+    // The map holds the original keys in reverse order.
+    let mut changes: BTreeMap<_, _> = (0..4096).map(|i| (key(i), value(i))).collect();
+    changes.insert((recreated, U256::ONE), U256::from(7));
+    let diff = StateDiff::from_maps(
+        BTreeMap::from([
+            (BENEFICIARY, None),
+            (
+                recreated,
+                Some(AccountRecord {
+                    nonce: 1,
+                    ..Default::default()
+                }),
+            ),
+        ]),
+        changes,
+        BTreeMap::new(),
+        [recreated].into_iter().collect(),
+    );
+    for complete in [true, false] {
+        let mut db = PreloadedDb {
+            complete,
+            ..Default::default()
+        };
+        for i in (0usize..4096).step_by(2).rev() {
+            db.storage.insert(key(i as u64), U256::MAX);
+        }
+        for a in [BENEFICIARY, recreated] {
+            db.insert_storage(a, U256::ZERO, U256::MAX);
+        }
+
+        // Only the recreated account gets a new slot after the wipe.
+        db.apply_diff_with_strategy(&diff, &pool);
+        assert_eq!(db.accounts[&BENEFICIARY], None);
+        assert_eq!(db.accounts[&recreated].unwrap().nonce, 1);
+        assert_eq!(db.storage[&(recreated, U256::ONE)], U256::from(7));
+        for a in [BENEFICIARY, recreated] {
+            assert!(!db.storage.contains_key(&(a, U256::ZERO)));
+            assert_eq!(db.cleared_storage.contains(&a), !complete);
+        }
+
+        // Only partial views must retain an explicitly loaded zero.
+        for i in 0..4096 {
+            let v = value(i);
+            assert_eq!(
+                db.storage.get(&key(i)).copied(),
+                (!complete || !v.is_zero()).then_some(v)
+            );
+        }
+    }
+}
+
 /// Post-block execution must preserve parent misses and known zeroes.
 #[test]
 fn incomplete_db_preserves_parent_misses_and_known_zero_slots() {
-    use commonware_evm::types::{StateDiff, StorageDiff};
     use evm2::evm::DatabaseRef;
 
     let contract = address!("000000000000000000000000000000000000c0de");

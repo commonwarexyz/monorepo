@@ -1,6 +1,7 @@
 //! Stable-leader experiment for commonware-deployer. Each deployment uses
 //! fresh signing keys and a new storage directory on every validator.
 
+mod activity;
 mod config;
 mod load;
 mod workload;
@@ -14,7 +15,7 @@ use commonware_cryptography::Signer as _;
 use commonware_deployer::aws::Hosts;
 use commonware_evm::{
     ChannelSink, EvmConfig, EvmNode, GenesisAccount, NetworkLimits, OrchestratorConfig,
-    OutboxEvent, ValidatorNetwork, WotsCPreset,
+    OutboxEvent, ValidatorNetwork, WotsCPreset, channels,
     consensus::wots::{self, Identity, IdentityKey},
     lookup_peers,
     rules::{AdminValidatorPolicy, PEER_HISTORY, ValidatorPeer, aa::wots::Witness},
@@ -38,9 +39,10 @@ use commonware_utils::{NZDuration, NZU16, NZU32, NZUsize, ordered::Map};
 use config::{Generate, LEADER, PORT, Settings, secret};
 use load::Load;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     fs,
     net::{Ipv4Addr, SocketAddr},
+    num::NonZeroUsize,
     path::PathBuf,
     sync::{
         Arc,
@@ -54,6 +56,7 @@ use tracing::info;
 static ALLOCATOR: MiMalloc = MiMalloc::new(Config::DEFAULT);
 
 const READY: u64 = 7;
+const OPTIMISTIC_VIEWS: usize = 3;
 
 #[derive(Parser)]
 struct Args {
@@ -100,7 +103,7 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         Some((Ipv4Addr::UNSPECIFIED, 9090).into()),
         None,
     );
-    let strategy: Rayon = ctx.strategy(NZUsize!(settings.workers));
+
     let signer =
         IdentityKey::decode(Copying(&hex::decode(&settings.key).unwrap())).expect("identity");
     let name = signer.public_key();
@@ -113,12 +116,18 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
 
     // A single stable term spans every successful view of each real epoch.
     let wallets = settings.addresses();
-    let expected = wallets.len() * settings.rounds;
+    let recorded = settings.activity.as_ref();
+    let expected = recorded.map_or_else(
+        || wallets.len() * settings.rounds,
+        |a| wallets.len() + a.count,
+    );
     let mut evm = EvmConfig {
         term_length: 10_000,
         blocks_per_epoch: wots::EPOCH_LENGTH,
         block_gas_limit: settings.block_gas_limit,
+        empty_block_wait: Duration::from_millis(100),
         state_gas_per_byte: settings.state_gas_per_byte,
+        state_cache_bytes: usize::from(settings.state_cache_mib) << 20,
         partition_prefix: settings.tag.clone(),
         genesis_alloc: wallets
             .iter()
@@ -138,7 +147,7 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
     assert_eq!(evm.genesis_alloc.len(), wallets.len());
     let mut check = settings
         .workload
-        .install(&mut evm.genesis_alloc, wallets.len());
+        .install(&mut evm.genesis_alloc, wallets.len(), recorded);
     info!(
         index,
         expected,
@@ -147,15 +156,35 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         state_gas_per_byte = evm.state_gas_per_byte,
         workers = settings.workers,
         page_cache_mib = settings.page_cache_mib.get(),
+        state_cache_mib = settings.state_cache_mib,
+        wallets = wallets.len(),
+        markets = recorded.map_or(0, |t| t.markets),
         "preparing"
     );
     let mut load = Load::prepare(
         &settings,
         &wallets,
         PreloadedDb::from_genesis_alloc(&evm.genesis_alloc, Default::default()),
-        &strategy,
+        &ctx.strategy(NZUsize!(settings.workers)),
     );
     assert_eq!(load.is_some(), name == leader);
+
+    // Give concurrent stages independent worker budgets. A block with
+    // many ready calls must leave capacity for its parent's commitment.
+    let ingress = if load.is_some() {
+        settings.workers / 3
+    } else {
+        0
+    };
+    let execution = settings.workers / 3;
+    let strategy: Rayon = ctx.strategy(NZUsize!(settings.workers - ingress - execution));
+    let pool = |workers| {
+        NonZeroUsize::new(workers)
+            .map(|n| ctx.strategy(n))
+            .unwrap_or_else(|| strategy.clone())
+    };
+    let admission = pool(ingress);
+    let execution = pool(execution);
 
     // Authenticate the SAKE handshake with SLH-DSA and each SIPS direction with WOTS+C.
     let (transport, entry) = wots::transport(
@@ -205,8 +234,7 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
     let channels = ValidatorNetwork::register(
         |id| {
             let max_size = sizes.channel(id);
-            let capacity = std::num::NonZeroUsize::new((64 << 20) / max_size as usize)
-                .unwrap_or(std::num::NonZeroUsize::MIN);
+            let capacity = queue_capacity(id, max_size);
             network.register_bounded(id, quota, max_size, capacity)
         },
         oracle.clone(),
@@ -256,18 +284,28 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
     info!(index, peers = ready.len(), "connected");
 
     let (sink, mut blocks) = ChannelSink::new();
-    let options = OrchestratorConfig {
+    let mut options = OrchestratorConfig {
         rotate_epoch_leader: false,
         leader_timeout: Duration::from_secs(4),
         certification_timeout: Duration::from_secs(5),
-        optimistic_views: 3,
+        // A missing block holds up every later height. On a single-region
+        // network, try another peer after several block intervals.
+        fetch_timeout: Duration::from_millis(500),
+        optimistic_views: OPTIMISTIC_VIEWS as u64,
         ..Default::default()
     };
+
+    // Keep the same number of epochs available for block backfill and
+    // authenticated lookup while a slower replica finishes the run.
+    if let Some(prune) = &mut options.prune_config {
+        prune.retained_marshal_blocks = PEER_HISTORY * wots::EPOCH_LENGTH as usize;
+    }
     let page_size = NZU16!(4096);
     let pages_per_mib = (1 << 20) / usize::from(page_size.get());
     let pages = usize::from(settings.page_cache_mib.get()) * pages_per_mib;
     let cache = CacheRef::new(page_size, NZUsize!(pages));
     let (node, _driver) = EvmNode::builder(evm, preset, staking, strategy.clone())
+        .with_execution_strategy(execution)
         .with_sink(sink)
         .start(ctx.child("validator"), cache, channels, options)
         .await
@@ -276,11 +314,12 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
     let start = Instant::now();
     if let Some(load) = &mut load {
         info!(index, time_us = now_us(), "submitting");
-        load.start(&pool, &strategy);
+        load.start(&pool, &admission);
     }
 
     // Only contiguous, successful, applied transactions count. Every replica records
     // the same height and hash so the collector can use the last observed finality.
+    let mut traders = HashSet::new();
     let mut total = 0;
     let mut height = 0;
     let mut previous: Option<B256> = None;
@@ -298,18 +337,23 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         assert_eq!(&block.leader[..], leader.as_ref());
         assert_eq!(block.receipts.len(), block.transactions.len());
         assert!(block.receipts.iter().all(|r| r.tx_type == 0x7a && r.status));
+        let opening = recorded.is_some() && total < wallets.len();
+
         // Replenishment uses the applied view while the workload checks the
         // same block. Report it only after both paths agree.
-        let (fills, (openings, bytes)) = strategy.join(
+        let (fills, (openings, bytes)) = admission.join(
             || {
-                let fills = check.applied(&block);
+                let fills = check.applied(&block, opening);
+                if recorded.is_some() && !opening {
+                    traders.extend(block.senders.iter().copied());
+                }
                 if let Some(load) = &mut load {
-                    load.advance(&pool, &strategy, &block);
+                    load.advance(&pool, &admission, &block);
                 }
                 fills
             },
             || {
-                strategy.fold(
+                admission.fold(
                     block.transactions.iter().zip(&block.senders),
                     || (0usize, 0usize),
                     |(openings, bytes), (raw, sender)| {
@@ -320,7 +364,14 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
                         let proof =
                             Witness::parse(&tx.signers[0].signature).expect("WOTS+C payment");
                         assert_eq!(proof.cursor(), tx.nonce);
-                        assert_eq!(tx.value, settings.workload.amount());
+                        assert_eq!(
+                            tx.value,
+                            if opening {
+                                U256::ZERO
+                            } else {
+                                settings.workload.amount()
+                            }
+                        );
                         (
                             openings + usize::from(!tx.bootstrap_spec.is_empty()),
                             bytes + raw.len(),
@@ -331,6 +382,9 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
             },
         );
         let count = block.transactions.len();
+        if recorded.is_some() {
+            assert_eq!(openings, if opening { count } else { 0 });
+        }
         total += count;
         assert!(total <= expected);
         info!(index, height, epoch = block.epoch, view = block.view, elapsed_us, time_us,
@@ -339,8 +393,13 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
             hash = %block.hash, state = %block.header.state_root, next = block.voting_commitment.is_some(), "applied");
     }
     assert!(load.as_ref().is_none_or(Load::drained));
-    check.finish(total);
-    info!(index, height, total, "complete");
+    if let Some(trace) = recorded {
+        assert_eq!(traders.len(), trace.wallets);
+        check.finish(trace.count);
+    } else {
+        check.finish(total);
+    }
+    info!(index, height, total, active = traders.len(), "complete");
     futures::future::pending::<()>().await;
 }
 
@@ -349,4 +408,47 @@ fn now_us() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_micros() as u64
+}
+
+// The broadcast queue receives shards for consecutive proposals from
+// multiple peers. Budget one window for each view the leader can start.
+//
+//   current     optimistic
+//   [ A ]       [ B ][ C ][ D ]
+fn queue_capacity(id: u64, max_size: u32) -> NonZeroUsize {
+    let views = if id == channels::BROADCAST {
+        1 + OPTIMISTIC_VIEWS
+    } else {
+        1
+    };
+    NonZeroUsize::new(views * (64 << 20) / max_size as usize).unwrap_or(NonZeroUsize::MIN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_evm::BlockLimits;
+
+    #[test]
+    fn overlapping_views_can_queue_shards_together() {
+        // A follow-up proposal may arrive while peers relay a previous shard.
+        //
+        //   view 1        [assigned] [relay] [relay]
+        //   view 2                                   [assigned]
+        for gas in [3_112_425_000, 3_047_520_000] {
+            let limits = BlockLimits::new(gas).unwrap();
+            let sizes = NetworkLimits::new::<WotsCPreset>(4, limits).unwrap();
+            let maximum = sizes.channel(channels::BROADCAST);
+            let slots = queue_capacity(channels::BROADCAST, maximum).get();
+            assert!(
+                slots >= 4,
+                "overlapping shard burst needs four slots, got {slots}"
+            );
+            assert!(slots * maximum as usize <= 4 * (64 << 20));
+
+            // Backfill does not carry speculative proposals.
+            let backfill = sizes.channel(channels::BACKFILL);
+            assert_eq!(queue_capacity(channels::BACKFILL, backfill).get(), 1);
+        }
+    }
 }

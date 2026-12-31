@@ -9,6 +9,7 @@ use crate::{
     consensus::{
         EvmApplication, PeerUpdates, SchemeBuilder,
         application::ValidatorUpdate,
+        incoming,
         provider::Applied,
         routing::{Live, Observer, Routes},
     },
@@ -233,6 +234,8 @@ impl Default for OrchestratorConfig {
         }
     }
 }
+
+pub(super) const PENDING_ACKS: usize = 4;
 
 type CodedVariant<P> = Coding<EvmBlock<P, Coded>, ReedSolomon<Blake3>, Blake3, P>;
 type WholeVariant<P> = Standard<EvmBlock<P, Whole>>;
@@ -486,7 +489,10 @@ async fn run<V, F, E, SB, Staking, S, NetS, NetR, P2pProvider, P2pBlocker, B, A>
     genesis: V::Block,
     wrap: impl FnOnce(
         (NetS, NetR),
-        StatefulMailbox<E, EvmApplication<E, SB::Scheme, Staking, S, F>>,
+        incoming::Mailbox<
+            StatefulMailbox<E, EvmApplication<E, SB::Scheme, Staking, S, F>>,
+            EvmBlock<SB::Name, F>,
+        >,
         MarshalMailbox<SB::Scheme, V>,
         FixedEpocher,
     ) -> (B, A),
@@ -676,7 +682,7 @@ where
         value_write_buffer: io_buf,
         block_codec_config: limits,
         max_repair: NZUsize!(16),
-        max_pending_acks: NZUsize!(4),
+        max_pending_acks: NZUsize!(PENDING_ACKS),
         strategy: strategy.clone(),
     };
     let (marshal_actor, marshal_mailbox, floor) = MarshalActor::<_, V, _, _, _, _, _>::init(
@@ -746,6 +752,7 @@ where
     );
     code_resolver_actor.start(qmdb_code_net);
 
+    let incoming = Arc::clone(&application.incoming);
     let staking_for_driver = application.staking().clone();
     // Stateful actor bridging Marshal & 3-QMDB.
     let (stateful_actor, stateful_mailbox) = StatefulActor::new(
@@ -769,14 +776,18 @@ where
         },
     );
 
+    let mailbox = incoming::Mailbox {
+        inner: stateful_mailbox.clone(),
+        incoming,
+    };
     let (buffer, application) = wrap(
         network.broadcast,
-        stateful_mailbox.clone(),
+        mailbox.clone(),
         marshal_mailbox.clone(),
         epocher.clone(),
     );
 
-    marshal_actor.start(stateful_mailbox.clone(), buffer, resolver);
+    marshal_actor.start(mailbox, buffer, resolver);
     probe_mailbox.attach(marshal_mailbox.clone());
     stateful_actor.start();
 

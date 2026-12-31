@@ -1,11 +1,15 @@
 //! The order book holds one bid and ask per market. Each wallet represents one trader.
 //! Every order emits a log, including orders that rest without a fill.
 
+use super::activity::Activity;
 use alloy_eips::eip2930::{AccessList, AccessListItem};
-use alloy_primitives::{Address, B256, Bytes, U256, address, hex};
+use alloy_primitives::{Address, B256, Bytes, TxKind, U256, address, hex};
 use clap::ValueEnum;
 use commonware_cryptography::{Hasher as _, Sha256};
-use commonware_evm::{FinalizedBlock, GenesisAccount};
+use commonware_evm::{
+    FinalizedBlock, GenesisAccount,
+    rules::{TxAaNative, eip1559_effective_gas_price},
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -50,8 +54,20 @@ fn recipient(trader: u64) -> Address {
 }
 
 impl Workload {
-    pub fn install(self, alloc: &mut BTreeMap<Address, GenesisAccount>, traders: usize) -> Check {
+    pub fn install(
+        self,
+        alloc: &mut BTreeMap<Address, GenesisAccount>,
+        traders: usize,
+        activity: Option<&Activity>,
+    ) -> Check {
         if matches!(self, Self::Transfer) {
+            if activity.is_some() {
+                let balances = alloc
+                    .iter()
+                    .map(|(address, account)| (*address, account.balance))
+                    .collect();
+                return Check::Payments(balances);
+            }
             let balances: HashMap<_, _> = (0..traders)
                 .map(|i| (recipient(i as u64), U256::ZERO))
                 .collect();
@@ -72,8 +88,10 @@ impl Workload {
                 .is_none()
         );
         Check::Orders {
-            sequence: vec![0; MARKETS],
-            filled: 0,
+            sequence: vec![0; activity.map_or(MARKETS, |a| a.markets)],
+            // Uniform traders alternate sides. A recording can contain
+            // only resting orders, even when every row is valid.
+            needs_fill: activity.is_none(),
         }
     }
 
@@ -86,18 +104,38 @@ impl Workload {
 
     pub fn call(self, trader: u64, step: u64) -> Call {
         if matches!(self, Self::Transfer) {
-            return Call {
-                target: recipient(trader),
-                value: self.amount(),
-                data: Bytes::new(),
-                access_list: AccessList::default(),
-                gas: 135_000,
-            };
+            return Call::transfer(recipient(trader));
         }
 
         // The side alternates for each trader. Prices cross whenever the opposite side rests.
         let market = trader % MARKETS as u64 + 1;
         let buy = (trader + step) & 1 == 0;
+        Call::order(trader, step, market, buy, step == 0)
+    }
+}
+
+impl Call {
+    pub fn opening(owner: Address) -> Self {
+        Self {
+            target: owner,
+            value: U256::ZERO,
+            data: Bytes::new(),
+            access_list: AccessList::default(),
+            gas: super::load::OPEN_GAS,
+        }
+    }
+
+    pub fn transfer(target: Address) -> Self {
+        Self {
+            target,
+            value: Workload::Transfer.amount(),
+            data: Bytes::new(),
+            access_list: AccessList::default(),
+            gas: 135_000,
+        }
+    }
+
+    pub fn order(trader: u64, step: u64, market: u64, buy: bool, first: bool) -> Self {
         let price = if buy { 5_050u128 } else { 4_950 };
         let quantity = if step & 1 == 0 { 100u128 } else { 60 };
         let trader = trader + 1;
@@ -120,26 +158,78 @@ impl Workload {
             .collect();
         Call {
             target: BOOK,
-            value: self.amount(),
+            value: Workload::Clob.amount(),
             data: data.into(),
             access_list: AccessList(vec![AccessListItem {
                 address: BOOK,
                 storage_keys,
             }]),
-            gas: 240_000,
+            // A first order can create the market sequence, a quote and
+            // the trader's position. Later orders reuse the position.
+            gas: if first { 480_000 } else { 240_000 },
         }
     }
 }
 
 pub enum Check {
     Transfers(HashMap<Address, U256>),
-    Orders { sequence: Vec<u64>, filled: u64 },
+    Payments(HashMap<Address, U256>),
+    Orders {
+        sequence: Vec<u64>,
+        needs_fill: bool,
+    },
 }
 
 impl Check {
-    pub fn applied(&mut self, block: &FinalizedBlock) -> u64 {
-        let (sequence, filled) = match self {
-            Self::Orders { sequence, filled } => (sequence, filled),
+    pub fn applied(&mut self, block: &FinalizedBlock, opening: bool) -> u64 {
+        let (sequence, needs_fill) = match self {
+            Self::Orders { .. } if opening => {
+                assert!(block.receipts.iter().all(|r| r.logs.is_empty()));
+                return 0;
+            }
+            Self::Orders {
+                sequence,
+                needs_fill,
+            } => (sequence, needs_fill),
+            Self::Payments(balances) => {
+                // A wallet can send and receive in the same block. Reconcile
+                // each resulting balance including gas paid on every nonce.
+                let base = block.header.base_fee_per_gas.expect("base fee");
+                let mut prior = 0;
+                let mut touched = HashMap::new();
+                for (raw, receipt) in block.transactions.iter().zip(&block.receipts) {
+                    let tx = TxAaNative::decode_2718(raw).unwrap();
+                    let TxKind::Call(to) = tx.to else {
+                        panic!("expected a transfer")
+                    };
+                    assert!(receipt.logs.is_empty());
+                    let price = eip1559_effective_gas_price(
+                        tx.max_fee_per_gas,
+                        tx.max_priority_fee_per_gas,
+                        base,
+                    );
+                    let gas = receipt.cumulative_gas_used - prior;
+                    prior = receipt.cumulative_gas_used;
+                    touched.entry(tx.sender).or_insert(balances[&tx.sender]);
+                    touched.entry(to).or_insert(balances[&to]);
+                    *balances.get_mut(&tx.sender).unwrap() -=
+                        U256::from(gas) * U256::from(price) + tx.value;
+                    *balances.get_mut(&to).unwrap() += tx.value;
+                }
+                for write in &block.diff.accounts {
+                    if let Some(expected) = balances.get(&write.address) {
+                        assert!(write.exists);
+                        assert_eq!(*expected, write.balance);
+                        touched.remove(&write.address);
+                    }
+                }
+                assert!(
+                    touched
+                        .into_iter()
+                        .all(|(address, original)| balances[&address] == original)
+                );
+                return 0;
+            }
             Self::Transfers(balances) => {
                 assert!(block.receipts.iter().all(|r| r.logs.is_empty()));
                 let mut credited = U256::ZERO;
@@ -160,7 +250,7 @@ impl Check {
 
         // Verify the event and the final sequence number for every market written in this block.
         let mut fills = 0;
-        let mut changed = vec![false; MARKETS];
+        let mut changed = vec![false; sequence.len()];
         for receipt in &block.receipts {
             let [log] = receipt.logs.as_slice() else {
                 panic!("expected one order event")
@@ -187,20 +277,42 @@ impl Check {
             }
         }
         assert!(!changed.contains(&true));
-        *filled += fills;
+        *needs_fill &= fills == 0;
         fills
     }
 
     pub fn finish(&self, total: usize) {
         match self {
+            Self::Payments(_) => {}
             Self::Transfers(balances) => {
                 let expected = Workload::Transfer.amount() * U256::from(total / balances.len());
                 assert!(balances.values().all(|&value| value == expected));
             }
-            Self::Orders { sequence, filled } => {
+            Self::Orders {
+                sequence,
+                needs_fill,
+            } => {
                 assert_eq!(sequence.iter().sum::<u64>(), total as u64);
-                assert!(*filled > 0, "no orders crossed");
+                assert!(!*needs_fill, "no orders crossed");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorded_market_can_close_without_a_fill() {
+        // One buy, with no seller in the input, leaves a resting bid.
+        let row = [0u32.to_le_bytes(), 1i32.to_le_bytes()].concat();
+        let activity = Activity::load(Workload::Clob, &row, 1);
+        let mut check = Workload::Clob.install(&mut BTreeMap::new(), 1, Some(&activity));
+        let Check::Orders { sequence, .. } = &mut check else {
+            panic!("expected an order book");
+        };
+        sequence[0] = 1;
+        check.finish(activity.count);
     }
 }

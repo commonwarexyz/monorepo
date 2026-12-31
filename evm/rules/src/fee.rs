@@ -57,15 +57,20 @@ pub const fn eip1559_effective_gas_price(
 
 /// Computes the next block's EIP-1559 base fee from `parent`, clamped at `min_base_fee`.
 pub const fn eip1559_next_base_fee(parent: &Header, min_base_fee: u64) -> u64 {
-    let parent_base_fee = match parent.base_fee_per_gas {
-        Some(fee) => fee as u128,
-        None => return min_base_fee,
-    };
-    let gas_target = (parent.gas_limit as u128) / BASE_FEE_ELASTICITY;
+    match parent.base_fee_per_gas {
+        Some(fee) => next_base_fee(fee, parent.gas_limit, parent.gas_used, min_base_fee),
+        None => min_base_fee,
+    }
+}
+
+/// The gas total fixes the next base fee before the state and receipt roots are ready.
+pub const fn next_base_fee(fee: u64, gas_limit: u64, gas_used: u64, min_base_fee: u64) -> u64 {
+    let parent_base_fee = fee as u128;
+    let gas_target = (gas_limit as u128) / BASE_FEE_ELASTICITY;
     if gas_target == 0 {
         return min_base_fee;
     }
-    let parent_gas_used = parent.gas_used as u128;
+    let parent_gas_used = gas_used as u128;
     let next = if parent_gas_used == gas_target {
         parent_base_fee
     } else if parent_gas_used > gas_target {

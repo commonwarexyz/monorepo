@@ -27,6 +27,7 @@ alloy-consensus.workspace = true
 alloy-eips.workspace = true
 alloy-primitives = { workspace = true, features = ["map-indexmap"] }
 alloy-rlp.workspace = true
+alloy-trie.workspace = true
 axum = { workspace = true, optional = true }
 bytes.workspace = true
 commonware-actor.workspace = true

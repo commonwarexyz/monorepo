@@ -1,11 +1,13 @@
 //! 3-QMDB authenticated state (`AccountsQmdb`, `StorageQmdb`, `CodeQmdb`), `evm2` database views,
 //! and deduplicated `StateDiff` accumulation.
 
+mod image;
 pub(crate) mod preload;
 mod staged;
 
 use crate::types::{
-    AccountKey, AccountRecord, CodeBytes, CodeHashKey, MAX_CODE_SIZE, StateDiff, StorageSlotValue,
+    AccountDiff, AccountKey, AccountRecord, CodeBytes, CodeHashKey, MAX_CODE_SIZE, StateDiff,
+    StorageSlotValue,
     state::{storage_db_key, storage_value_u256},
 };
 use ahash::{AHashMap, AHashSet, RandomState};
@@ -21,7 +23,7 @@ use commonware_glue::stateful::{
     ExecutionError,
     db::{DatabaseSet, Reader, Single, qmdb::BatchError},
 };
-use commonware_parallel::Strategy;
+use commonware_parallel::{Sequential, Strategy};
 use commonware_runtime::{Spawner, buffer::paged::CacheRef};
 use commonware_storage::{
     Context as StorageContext, Error as _,
@@ -39,11 +41,13 @@ use evm2::{
     bytecode::Bytecode,
     evm::{AccountInfo, DatabaseRef},
 };
-pub(crate) use staged::StagedState;
+pub(crate) use image::Image;
+pub(crate) use staged::{Commit, StagedState};
 use std::{
     collections::{BTreeMap, BTreeSet},
     convert::Infallible,
     future::Future,
+    hash::Hash,
     num::NonZeroUsize,
     sync::Arc,
 };
@@ -475,49 +479,75 @@ impl PreloadedDb {
         self.codes.insert(hash, Self::decode_stored_code(raw));
     }
 
-    /// Applies a [`StateDiff`] in-place to advance an in-memory snapshot across blocks.
+    /// Advances an in-memory snapshot by one block.
     pub fn apply_diff(&mut self, diff: &StateDiff) {
-        for &cleared in &diff.cleared_storage {
-            self.storage.retain(|(addr, _), _| *addr != cleared);
+        self.apply_diff_with_strategy(diff, &Sequential);
+    }
+
+    /// Advances a snapshot using the supplied workers to locate existing keys.
+    pub fn apply_diff_with_strategy(&mut self, diff: &StateDiff, strategy: &impl Strategy) {
+        // A recreated account can write new values after a storage wipe.
+        let cleared = diff
+            .cleared_storage
+            .iter()
+            .copied()
+            .chain(
+                diff.accounts
+                    .iter()
+                    .filter(|a| !a.exists)
+                    .map(|a| a.address),
+            )
+            .collect::<AHashSet<_>>();
+        if !cleared.is_empty() {
+            self.storage.retain(|(addr, _), _| !cleared.contains(addr));
             if !self.complete {
-                self.cleared_storage.insert(cleared);
+                self.cleared_storage.extend(cleared);
             }
         }
-        for acc in &diff.accounts {
-            if acc.exists {
-                self.accounts.insert(
-                    acc.address,
-                    Some(AccountRecord {
-                        nonce: acc.nonce,
-                        balance: acc.balance,
-                        code_hash: acc.code_hash,
-                    }),
-                );
-            } else {
-                self.accounts.insert(acc.address, None);
-                self.storage.retain(|(addr, _), _| *addr != acc.address);
-                if !self.complete {
-                    self.cleared_storage.insert(acc.address);
+
+        // A partial snapshot needs explicit zeroes to distinguish loaded
+        // slots from missing reads. Compact a complete view only after the
+        // last positional update, since removal can move another slot.
+        self.apply_values(diff, strategy, AccountDiff::record);
+        if self.complete {
+            for s in diff.storage.iter().filter(|s| s.value.is_zero()) {
+                let key = (s.address, s.slot);
+                if self.storage.get(&key).is_some_and(U256::is_zero) {
+                    self.storage.swap_remove(&key);
                 }
-            }
-        }
-        for slot in &diff.storage {
-            if slot.value.is_zero() {
-                if self.complete {
-                    self.storage.swap_remove(&(slot.address, slot.slot));
-                } else {
-                    // Keep the zeroed slot marked as loaded so incomplete (`complete == false`)
-                    // snapshots do not misreport subsequent reads of the slot as cache misses.
-                    self.storage.insert((slot.address, slot.slot), U256::ZERO);
-                }
-            } else {
-                self.storage.insert((slot.address, slot.slot), slot.value);
             }
         }
         for code in &diff.code {
-            self.codes
-                .insert(code.hash, Self::decode_stored_code(code.code.clone()));
+            self.insert_code(code.hash, code.code.clone());
         }
+    }
+
+    fn apply_values(
+        &mut self,
+        diff: &StateDiff,
+        strategy: &impl Strategy,
+        record: impl Fn(&AccountDiff) -> Option<AccountRecord> + Sync,
+    ) {
+        strategy.join(
+            || {
+                update_entries(
+                    &mut self.accounts,
+                    &diff.accounts,
+                    strategy,
+                    |a| a.address,
+                    &record,
+                )
+            },
+            || {
+                update_entries(
+                    &mut self.storage,
+                    &diff.storage,
+                    strategy,
+                    |s| (s.address, s.slot),
+                    |s| s.value,
+                )
+            },
+        );
     }
 
     // The outer option distinguishes a missing read from a known empty value.
@@ -543,6 +573,51 @@ impl PreloadedDb {
             (self.complete || self.cleared_storage.contains(address)).then_some(U256::ZERO)
         })
     }
+}
+
+// Parallel lookups use one immutable map. Insertion appends to an
+// IndexMap, so existing positions remain valid until the last update.
+//
+//   before       A   B   C
+//   changes      C=3   D=4   A=1
+//   positions      2     -     0
+//   after        A   B   C   D
+fn update_entries<K: Hash + Eq + Send + Sync, V: Send + Sync, T: Sync>(
+    map: &mut IndexMap<K, V, RandomState>,
+    changes: &[T],
+    strategy: &impl Strategy,
+    key: impl Fn(&T) -> K + Sync,
+    value: impl Fn(&T) -> V + Sync,
+) {
+    strategy.run_batches(changes.len(), NonZeroUsize::MIN, 1, |batches| {
+        if batches.is_whole() {
+            for change in changes {
+                map.insert(key(change), value(change));
+            }
+            return;
+        }
+
+        // Finish every lookup before mutating the table.
+        let positions = batches.map_collect_vec(
+            |ranges| ranges,
+            |range| {
+                changes[range]
+                    .iter()
+                    .map(|c| map.get_index_of(&key(c)))
+                    .collect::<Vec<_>>()
+            },
+        );
+        for (change, index) in changes.iter().zip(positions.into_iter().flatten()) {
+            let v = value(change);
+            if let Some(index) = index {
+                *map.get_index_mut(index)
+                    .expect("append preserves positions")
+                    .1 = v;
+            } else {
+                map.insert(key(change), v);
+            }
+        }
+    });
 }
 
 impl DatabaseRef for PreloadedDb {

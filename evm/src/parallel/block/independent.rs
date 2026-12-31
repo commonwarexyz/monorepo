@@ -1,51 +1,250 @@
-//! Group transactions by sender and shared storage hints. The hints can
-//! omit accesses, so cross-group conflicts still require ordered execution.
+//! Schedule likely dependencies in block order. Every database read
+//! and every surviving write independently checks the observed order.
 //!
 //! ```text
-//! position     0      1      2      3
-//! sender       A      B      A      C
-//! slot         x      y      z      x
-//! group 1      A ----------> A ---> C
-//! group 2             B
+//!   position       0      1      2      3
+//!   sender         A      B      C      A
+//!   slot           x      y      z      y
+//!
+//!   A writes x --+
+//!   B writes y --+--> A writes y
+//!   C writes z
 //! ```
 
 use super::{InputTx, ParallelTxOutcome, execute_detached, wots};
 use crate::{
     state::PreloadedDb,
-    types::{AccountRecord, StateDiff},
+    types::{AccountDiff, AccountRecord, StateDiff, StorageDiff},
 };
-use ahash::AHashMap;
+use ahash::{AHashMap, RandomState};
 use alloy_consensus::Transaction as _;
 use alloy_primitives::{Address, B256, U256};
 use commonware_evm_rules::{CwEvmTypes, EIP2935_HISTORY_ADDRESS, build_evm};
 use commonware_parallel::Strategy;
+use commonware_utils::sync::Mutex;
 use evm2::{
+    BlockStateAccumulator,
     bytecode::Bytecode,
     env::BlockEnv,
-    evm::{AccountInfo, Database, DatabaseRef as _, Db},
+    evm::{
+        AccountChangeRef, AccountInfo, Database, DatabaseRef as _, Db, DbRef, StateChangeSink as _,
+        StorageChange,
+    },
     precompiles::Precompile,
 };
-use std::convert::Infallible;
+use std::{
+    cell::Cell, cmp::Reverse, collections::BinaryHeap, convert::Infallible, hash::Hash,
+    num::NonZeroUsize, ops::Range,
+};
 
-// A staged position identifies one exact EVM key in this parent. A group
-// records all its reads, including those from reverted frames and peeks.
+#[derive(Default)]
+struct Node {
+    waiting: usize,
+    children: Vec<usize>,
+    depth: usize,
+}
+
+struct Schedule {
+    nodes: Vec<Node>,
+    ready: BinaryHeap<(usize, Reverse<usize>)>,
+}
+
+impl Schedule {
+    fn new(txs: &[InputTx]) -> Self {
+        let mut nodes: Vec<Node> = (0..txs.len()).map(|_| Node::default()).collect();
+        let mut accounts = AHashMap::with_capacity(txs.len());
+        let mut slots = AHashMap::new();
+
+        // Link consecutive uses. Each predecessor's children arrive in
+        // block order, even when several keys give the same edge.
+        for (i, input) in txs.iter().enumerate() {
+            let mut link = |previous: Option<usize>| {
+                if let Some(prev) = previous
+                    && prev != i
+                    && nodes[prev].children.last() != Some(&i)
+                {
+                    nodes[prev].children.push(i);
+                    nodes[i].waiting += 1;
+                }
+            };
+            link(accounts.insert(input.tx.signer(), i));
+            let tx = input.tx.inner();
+            if !tx.value().is_zero()
+                && let Some(recipient) = tx.to()
+            {
+                link(accounts.insert(recipient, i));
+            }
+            if let Some(list) = tx.access_list() {
+                for item in list.iter() {
+                    for &slot in &item.storage_keys {
+                        link(slots.insert((item.address, slot), i));
+                    }
+                }
+            }
+        }
+
+        // Start the longest chains first. The priority changes only
+        // scheduling, never the order of transitions for a key.
+        let mut ready = BinaryHeap::new();
+        for i in (0..nodes.len()).rev() {
+            let depth = nodes[i]
+                .children
+                .iter()
+                .map(|&j| nodes[j].depth + 1)
+                .max()
+                .unwrap_or(0);
+            nodes[i].depth = depth;
+            if nodes[i].waiting == 0 {
+                ready.push((depth, Reverse(i)));
+            }
+        }
+        Self { nodes, ready }
+    }
+
+    // Publish writes before releasing successors. No worker waits for
+    // another job, so the same schedule works on a single thread.
+    fn claim(&mut self, finished: Option<usize>) -> Option<usize> {
+        if let Some(i) = finished {
+            let (prefix, suffix) = self.nodes.split_at_mut(i + 1);
+            for &child in &prefix[i].children {
+                let node = &mut suffix[child - i - 1];
+                node.waiting -= 1;
+                if node.waiting == 0 {
+                    self.ready.push((node.depth, Reverse(child)));
+                }
+            }
+        }
+        self.ready.pop().map(|(_, Reverse(i))| i)
+    }
+}
+
+// Position zero is the parent. Only the most recent write and the
+// highest reader of that version are needed to detect a stale read.
+//
+//   read  3 -> write 2   reject, reader 3 missed the write
+//   write 3 -> read  2   reject, reader 2 saw a future version
+//   read  3 -> read  2   both can observe the same value
+struct Version<V> {
+    reader: usize,
+    writer: usize,
+    value: Option<V>,
+}
+
+struct Table<K, V> {
+    hash: RandomState,
+    shards: Vec<Mutex<AHashMap<K, Version<V>>>>,
+}
+
+impl<K: Copy + Eq + Hash, V: Copy> Table<K, V> {
+    fn new(len: usize) -> Self {
+        // Allocate for the block's working set, even with a large parent cache.
+        let count = len.clamp(1, 256);
+        Self {
+            hash: RandomState::new(),
+            shards: (0..count)
+                .map(|_| Mutex::new(AHashMap::with_capacity(len / count)))
+                .collect(),
+        }
+    }
+
+    fn shard(&self, key: K) -> &Mutex<AHashMap<K, Version<V>>> {
+        &self.shards[self.hash.hash_one(key) as usize % self.shards.len()]
+    }
+
+    fn read(&self, key: K, position: usize) -> Result<Option<V>, ()> {
+        let mut shard = self.shard(key).lock();
+        let version = shard.entry(key).or_insert(Version {
+            reader: 0,
+            writer: 0,
+            value: None,
+        });
+        if version.writer > position {
+            return Err(());
+        }
+        version.reader = version.reader.max(position);
+        Ok(version.value)
+    }
+
+    fn write(&self, key: K, position: usize, value: V) -> Option<()> {
+        let mut shard = self.shard(key).lock();
+        let version = shard.entry(key).or_insert(Version {
+            reader: 0,
+            writer: 0,
+            value: None,
+        });
+        if version.reader > position || version.writer >= position {
+            return None;
+        }
+        version.writer = position;
+        version.value = Some(value);
+        Some(())
+    }
+
+    // Resolve writes against the backing snapshot while the tables are
+    // still partitioned. Commit establishes key order after staging.
+    fn collect<T: Send>(
+        self,
+        strategy: &impl Strategy,
+        mut system: Vec<T>,
+        diff: impl Fn(K, V) -> Option<T> + Send + Sync,
+    ) -> Vec<T>
+    where
+        K: Send,
+        V: Send,
+    {
+        let parts = strategy.map_collect_vec(self.shards, |shard| {
+            shard
+                .into_inner()
+                .into_iter()
+                .filter_map(|(key, version)| diff(key, version.value?))
+                .collect::<Vec<_>>()
+        });
+        system.reserve(parts.iter().map(Vec::len).sum());
+        for part in parts {
+            system.extend(part);
+        }
+        system
+    }
+
+    fn writes(self) -> impl Iterator<Item = (K, V)> {
+        self.shards.into_iter().flat_map(|shard| {
+            shard
+                .into_inner()
+                .into_iter()
+                .filter_map(|(k, v)| Some((k, v.value?)))
+        })
+    }
+}
+
+pub(super) struct Changes {
+    accounts: Table<Address, AccountRecord>,
+    storage: Table<(Address, U256), U256>,
+}
+
+// Reads include peeks and reverted frames. An out-of-order read or a
+// history dependency invalidates the pass even if the call reverts.
 struct Reads<'a> {
     parent: &'a PreloadedDb,
-    accounts: Vec<usize>,
-    slots: Vec<usize>,
-    history: bool,
+    changes: &'a Changes,
+    position: usize,
+    invalid: &'a Cell<bool>,
 }
 
 impl Database for Reads<'_> {
     type Error = Infallible;
 
     fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Infallible> {
-        self.history |= *address == EIP2935_HISTORY_ADDRESS;
-        let Some((index, _, record)) = self.parent.accounts.get_full(address) else {
-            return self.parent.get_account(address);
-        };
-        self.accounts.push(index);
-        Ok(record.map(|record| record.to_account_info()))
+        if *address == EIP2935_HISTORY_ADDRESS {
+            self.invalid.set(true);
+        }
+        match self.changes.accounts.read(*address, self.position) {
+            Ok(Some(record)) => Ok(Some(record.to_account_info())),
+            Ok(None) => self.parent.get_account(address),
+            Err(()) => {
+                self.invalid.set(true);
+                Ok(None)
+            }
+        }
     }
 
     fn get_code_by_hash(&mut self, hash: &B256) -> Result<Bytecode, Infallible> {
@@ -53,282 +252,254 @@ impl Database for Reads<'_> {
     }
 
     fn get_storage(&mut self, address: &Address, slot: &U256) -> Result<U256, Infallible> {
-        self.history |= *address == EIP2935_HISTORY_ADDRESS;
-        let Some((index, _, value)) = self.parent.storage.get_full(&(*address, *slot)) else {
-            return self.parent.get_storage(address, slot);
-        };
-        self.slots.push(index);
-        Ok(*value)
+        if *address == EIP2935_HISTORY_ADDRESS {
+            self.invalid.set(true);
+        }
+        match self.changes.storage.read((*address, *slot), self.position) {
+            Ok(Some(value)) => Ok(value),
+            Ok(None) => self.parent.get_storage(address, slot),
+            Err(()) => {
+                self.invalid.set(true);
+                Ok(U256::ZERO)
+            }
+        }
     }
 
     fn get_block_hash(&mut self, number: &U256) -> Result<B256, Infallible> {
-        self.history = true;
+        self.invalid.set(true);
         self.parent.get_block_hash(number)
     }
 }
 
-// A writer owns its position across all transactions in its group. Multiple
-// readers can share a position only while no group writes to it.
-struct Writes<V> {
-    owners: Vec<usize>,
-    values: Vec<Option<V>>,
-}
-
-impl<V: Copy> Writes<V> {
-    fn new(len: usize) -> Self {
-        Self {
-            owners: vec![usize::MAX; len],
-            values: vec![None; len],
-        }
-    }
-
-    fn put(&mut self, index: usize, group: usize, value: V) -> Option<()> {
-        let owner = &mut self.owners[index];
-        if *owner != usize::MAX && *owner != group {
-            return None;
-        }
-        *owner = group;
-        self.values[index] = Some(value);
-        Some(())
-    }
-
-    fn permits(&self, group: usize, reads: &[usize]) -> bool {
-        reads
-            .iter()
-            .all(|&i| self.owners[i] == usize::MAX || self.owners[i] == group)
-    }
-}
-
-pub(super) struct Changes {
-    accounts: Vec<Option<AccountRecord>>,
-    storage: Vec<Option<U256>>,
-}
-
 impl Changes {
-    pub(super) fn account(&self, parent: &PreloadedDb, address: Address) -> Option<AccountInfo> {
-        let index = parent.accounts.get_index_of(&address)?;
-        self.accounts[index].map(|record| record.to_account_info())
+    pub(super) fn account(&self, address: Address) -> Option<AccountInfo> {
+        let shard = self.accounts.shard(address).lock();
+        Some(shard.get(&address)?.value?.to_account_info())
     }
 
-    // The history write is disjoint from the groups. A tip can instead
-    // overwrite the last balance in a group, including the sender's own.
+    // A system call after the user transactions needs every final write.
+    pub(super) fn apply(self, parent: &PreloadedDb, state: &mut BlockStateAccumulator) {
+        for (address, current) in self.accounts.writes() {
+            let original = parent
+                .accounts
+                .get(&address)
+                .copied()
+                .flatten()
+                .map(|a| a.to_account_info());
+            let _ = state.account(AccountChangeRef {
+                address,
+                original: original.as_ref(),
+                current: Some(&current.to_account_info()),
+                created: original.is_none(),
+                selfdestructed: false,
+            });
+        }
+        for ((address, key), current) in self.storage.writes() {
+            let original = parent
+                .storage
+                .get(&(address, key))
+                .copied()
+                .unwrap_or_default();
+            let _ = state.storage(StorageChange {
+                address,
+                key,
+                original,
+                current,
+            });
+        }
+    }
+
     pub(super) fn finish(
-        mut self,
+        self,
         parent: &PreloadedDb,
         mut system: StateDiff,
         strategy: &impl Strategy,
     ) -> StateDiff {
-        let mut new_accounts = Vec::new();
-        for update in system.accounts.drain(..) {
-            let record = AccountRecord {
+        // A tip can change an already written balance. The history update
+        // is disjoint from the user transactions.
+        system.accounts.retain(|update| {
+            let mut shard = self.accounts.shard(update.address).lock();
+            let Some(record) = shard
+                .get_mut(&update.address)
+                .and_then(|v| v.value.as_mut())
+            else {
+                return true;
+            };
+            *record = AccountRecord {
                 nonce: update.nonce,
                 balance: update.balance,
                 code_hash: update.code_hash,
             };
-            if let Some(index) = parent.accounts.get_index_of(&update.address) {
-                self.accounts[index] = Some(record);
-            } else {
-                new_accounts.push((update.address, Some(record)));
-            }
-        }
+            false
+        });
 
-        // Expansion appends slots. Restore key order for the exported diff,
-        // dropping writes that restored the value present before the block.
+        // A later transaction can restore the parent value.
         let (accounts, storage) = strategy.join(
             || {
-                let mut out = self
-                    .accounts
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(i, current)| {
-                        let current = current?;
-                        let (&address, &prior) =
-                            parent.accounts.get_index(i).expect("matched account index");
-                        (prior != Some(current)).then_some((address, Some(current)))
+                self.accounts
+                    .collect(strategy, system.accounts, |address, current| {
+                        let prior = parent.accounts.get(&address).copied().flatten();
+                        (prior != Some(current)).then_some(AccountDiff {
+                            address,
+                            exists: true,
+                            nonce: current.nonce,
+                            balance: current.balance,
+                            code_hash: current.code_hash,
+                        })
                     })
-                    .collect::<Vec<_>>();
-                out.extend(new_accounts);
-                if !out.is_sorted_by_key(|x| x.0) {
-                    strategy.sort_unstable_by(&mut out, |a, b| a.0.cmp(&b.0));
-                }
-                out
             },
             || {
-                let mut out = self
-                    .storage
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(i, current)| {
-                        let current = current?;
-                        let (&key, &prior) =
-                            parent.storage.get_index(i).expect("matched storage index");
-                        (prior != current).then_some((key, current))
+                self.storage
+                    .collect(strategy, system.storage, |(address, slot), value| {
+                        let prior = parent
+                            .storage
+                            .get(&(address, slot))
+                            .copied()
+                            .unwrap_or_default();
+                        (prior != value).then_some(StorageDiff {
+                            address,
+                            slot,
+                            value,
+                        })
                     })
-                    .collect::<Vec<_>>();
-                out.extend(
-                    system
-                        .storage
-                        .drain(..)
-                        .map(|s| ((s.address, s.slot), s.value)),
-                );
-                if !out.is_sorted_by_key(|x| x.0) {
-                    strategy.sort_unstable_by(&mut out, |a, b| a.0.cmp(&b.0));
-                }
-                out
             },
         );
-        let mut diff =
-            StateDiff::from_sorted(accounts, storage, Default::default(), Default::default());
-        diff.code = system.code;
-        diff
+        StateDiff {
+            accounts,
+            storage,
+            code: system.code,
+            cleared_storage: Default::default(),
+        }
     }
 }
 
-/// Join the transitive set of senders and hinted slots before assigning
-/// workers. Scanning by position at the end preserves the order of every group.
-fn groups(txs: &[InputTx]) -> Vec<Vec<usize>> {
-    const fn root(parents: &mut [usize], mut i: usize) -> usize {
-        while parents[i] != i {
-            parents[i] = parents[parents[i]];
-            i = parents[i];
-        }
-        i
-    }
-
-    // Join each transaction with the first user of its sender and each slot.
-    let mut parents: Vec<usize> = (0..txs.len()).collect();
-    let mut senders = AHashMap::new();
-    let mut slots = AHashMap::new();
-    for (i, input) in txs.iter().enumerate() {
-        let tx = &input.tx;
-        let sender = *senders.entry(tx.signer()).or_insert(i);
-        let group = root(&mut parents, sender);
-        parents[i] = group;
-        if let Some(list) = tx.inner().access_list() {
-            for item in list.iter() {
-                for &slot in &item.storage_keys {
-                    let first = *slots.entry((item.address, slot)).or_insert(i);
-                    let other = root(&mut parents, first);
-                    parents[other] = group;
-                }
-            }
-        }
-    }
-
-    // A shared slot may have joined two groups after their first transactions.
-    let mut groups = AHashMap::<usize, Vec<usize>>::new();
-    for i in 0..txs.len() {
-        groups.entry(root(&mut parents, i)).or_default().push(i);
-    }
-    groups.into_values().collect()
+/// A speculative result is private until every signature and access passes.
+pub(super) struct Execution {
+    changes: Changes,
+    ordered: Vec<Option<ParallelTxOutcome>>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn execute<S: Strategy>(
-    batch: &wots::Batch<'_>,
-    chain_id: u64,
-    env: BlockEnv<CwEvmTypes>,
-    strategy: &S,
-    parent: &PreloadedDb,
-    precompiles: &[Precompile<CwEvmTypes>],
-    txs: &[InputTx],
-) -> Option<(Vec<ParallelTxOutcome>, Changes)> {
-    let groups = groups(txs);
-    let runs = strategy.map_collect_vec(&groups, |indices| {
-        let mut reads = Reads {
-            parent,
-            accounts: Vec::new(),
-            slots: Vec::new(),
-            history: false,
-        };
-        let mut evm = build_evm(
-            chain_id,
-            env,
-            Db::new(&mut reads),
-            precompiles.iter().cloned(),
-        );
-        let mut results = Vec::with_capacity(indices.len());
-        for &i in indices {
-            let out = execute_detached(batch, &mut evm, i, &txs[i].tx).ok()?;
-            if Some(&i) != indices.last() {
-                evm.overlay_db_mut().commit_pending(&out.pending_state);
-            }
-            results.push((i, out));
+impl Execution {
+    pub(super) fn new(len: usize) -> Self {
+        Self {
+            changes: Changes {
+                accounts: Table::new(len),
+                storage: Table::new(len),
+            },
+            ordered: (0..len).map(|_| None).collect(),
         }
-        drop(evm);
+    }
 
-        // Resolve writes while their cache lines are local to the worker.
-        // Creation, deletion, code changes and wipes require ordered execution.
-        let mut accounts = Vec::new();
-        let mut slots = Vec::new();
-        for (_, out) in &results {
-            for change in out.pending_state.account_changes() {
-                let addr = change.address;
-                if addr == EIP2935_HISTORY_ADDRESS
-                    || change.created
-                    || change.selfdestructed
-                    || change.storage.wiped
-                    || change.code.is_some()
-                {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run(
+        mut self,
+        chain_id: u64,
+        env: BlockEnv<CwEvmTypes>,
+        strategy: &impl Strategy,
+        signatures: &impl Strategy,
+        parent: &PreloadedDb,
+        precompiles: &[Precompile<CwEvmTypes>],
+        txs: &[InputTx],
+        range: Range<usize>,
+    ) -> Option<Self> {
+        let schedule = Mutex::new(Schedule::new(&txs[range.clone()]));
+        let changes = &self.changes;
+        let execute = |batch: &wots::Batch<'_>| {
+            let invalid = Cell::new(false);
+            let mut evm = build_evm(
+                chain_id,
+                env,
+                DbRef::new(parent),
+                precompiles.iter().cloned(),
+            );
+            let mut finished = None;
+            let mut outcomes = Vec::new();
+            loop {
+                // Release the queue lock before touching the EVM or dispatching
+                // verification. A job can run inline on this same worker.
+                let Some(job) = schedule.lock().claim(finished) else {
+                    break;
+                };
+                let i = range.start + job;
+                let position = i + 1;
+                evm.set_database(Db::new(Reads {
+                    parent,
+                    changes,
+                    position,
+                    invalid: &invalid,
+                }));
+                *evm.ext_mut() = Default::default();
+                let (out, pending) = execute_detached(batch, &mut evm, i, &txs[i]).ok()?;
+                if invalid.get() {
                     return None;
                 }
-                if change.is_info_changed() {
-                    let info = change.current.filter(|info| !info.is_empty())?;
-                    let index = parent.accounts.get_index_of(&addr)?;
-                    accounts.push((
-                        index,
-                        AccountRecord {
-                            nonce: info.nonce,
-                            balance: info.balance,
-                            code_hash: info.code_hash,
-                        },
-                    ));
+
+                // The table holds values only. Code changes, deletions
+                // and wipes require the ordered interpreter.
+                for change in pending.account_changes() {
+                    let addr = change.address;
+                    if addr == EIP2935_HISTORY_ADDRESS
+                        || change.created
+                        || change.selfdestructed
+                        || change.storage.wiped
+                        || change.code.is_some()
+                    {
+                        return None;
+                    }
+                    if change.is_info_changed() {
+                        let info = change.current.filter(|info| !info.is_empty())?;
+                        changes.accounts.write(
+                            addr,
+                            position,
+                            AccountRecord {
+                                nonce: info.nonce,
+                                balance: info.balance,
+                                code_hash: info.code_hash,
+                            },
+                        )?;
+                    }
+                    for (&key, value) in change.storage.changed_slots() {
+                        changes
+                            .storage
+                            .write((addr, key), position, value.current)?;
+                    }
                 }
-                for (&key, value) in change.storage.changed_slots() {
-                    let index = parent.storage.get_index_of(&(addr, key))?;
-                    slots.push((index, value.current));
-                }
+                outcomes.push((i, out));
+                finished = Some(job);
+            }
+            Some(outcomes)
+        };
+
+        // All tasks must complete, even if an earlier worker found a
+        // conflict. No speculative write escapes a rejected pass.
+        let runs = strategy.run_batches(range.len(), NonZeroUsize::MIN, 1, |batches| {
+            batches.map_collect_vec(
+                |ranges| ranges,
+                |_| wots::verify_while(signatures, execute).ok().flatten(),
+            )
+        });
+        for run in runs {
+            for (i, out) in run? {
+                self.ordered[i] = Some(out);
             }
         }
-        Some((reads, accounts, slots, results))
-    });
-
-    // Merge in group order and retain only the last write to each position.
-    let mut accounts = Writes::new(parent.accounts.len());
-    let mut slots = Writes::new(parent.storage.len());
-    let mut ordered = (0..txs.len()).map(|_| None).collect::<Vec<_>>();
-    let mut accesses = Vec::with_capacity(runs.len());
-    for (group, run) in runs.into_iter().enumerate() {
-        let (reads, records, words, outcomes) = run?;
-        if reads.history {
-            return None;
-        }
-        accesses.push(reads);
-        for (index, record) in records {
-            accounts.put(index, group, record)?;
-        }
-        for (index, value) in words {
-            slots.put(index, group, value)?;
-        }
-        for (i, out) in outcomes {
-            ordered[i] = Some(out);
-        }
+        Some(self)
     }
 
-    // Reads outside the staged set either recorded a miss or observed a
-    // definitive absence at genesis. A write outside that set already failed.
-    for (group, reads) in accesses.into_iter().enumerate() {
-        if !accounts.permits(group, &reads.accounts) || !slots.permits(group, &reads.slots) {
-            return None;
-        }
+    pub(super) fn outcomes(&self) -> impl Iterator<Item = &ParallelTxOutcome> {
+        self.ordered
+            .iter()
+            .map(|out| out.as_ref().expect("complete execution"))
     }
-    Some((
-        ordered.into_iter().collect::<Option<_>>()?,
-        Changes {
-            accounts: accounts.values,
-            storage: slots.values,
-        },
-    ))
+
+    pub(super) fn finish(self) -> (Vec<ParallelTxOutcome>, Changes) {
+        let outcomes = self
+            .ordered
+            .into_iter()
+            .map(|out| out.expect("every transaction has an execution result"))
+            .collect();
+        (outcomes, self.changes)
+    }
 }
 
 #[cfg(test)]
@@ -336,7 +507,7 @@ mod tests {
     use super::*;
     use crate::{
         GenesisAccount,
-        parallel::{execute_groups, execute_sequential},
+        parallel::{block::execute_groups, execute_sequential},
     };
     use alloy_consensus::{TxEip1559, transaction::Recovered};
     use alloy_eips::eip2930::{AccessList, AccessListItem};
@@ -344,7 +515,7 @@ mod tests {
     use commonware_cryptography::{Signer as _, ed25519};
     use commonware_evm_rules::{
         CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID,
-        EIP2935_HISTORY_BYTECODE, FeePolicy, StaticCommitteePolicy,
+        EIP2935_HISTORY_BYTECODE, FeePolicy, StakingPolicy as _, StaticCommitteePolicy,
     };
     use commonware_glue::stateful::ExecutionError;
     use commonware_parallel::Sequential;
@@ -353,7 +524,7 @@ mod tests {
     use std::{collections::BTreeMap, sync::Arc};
 
     #[test]
-    fn shared_slot_joins_sender_groups_in_block_order() {
+    fn a_shared_slot_orders_only_its_successors() {
         let order = |trader, market| {
             let tx = TxEip1559 {
                 access_list: AccessList(vec![AccessListItem {
@@ -365,6 +536,7 @@ mod tests {
             InputTx {
                 raw: Bytes::new(),
                 hint: None,
+                verified: None,
                 tx: Recovered::new_unchecked(
                     CwTxEnvelope::Ethereum(TxEnvelope::Eip1559(tx)),
                     Address::repeat_byte(trader),
@@ -372,16 +544,44 @@ mod tests {
             }
         };
 
-        // The last order joins two existing groups. A different market
-        // at the same contract can still execute independently.
+        // Transactions 0 and 1 can run together. Only their joint successor
+        // waits. Transaction 2 touches the same contract but another slot.
         let mut txs = [order(1, 1), order(2, 2), order(3, 3), order(1, 2)];
-        let mut joined = groups(&txs);
-        joined.sort();
-        assert_eq!(joined, [vec![0, 1, 3], vec![2]]);
+        let mut queue = Schedule::new(&txs);
+        assert_eq!(queue.claim(None), Some(0));
+        assert_eq!(queue.claim(None), Some(1));
+        assert_eq!(queue.claim(Some(0)), Some(2));
+        assert_eq!(queue.claim(None), None);
+        assert_eq!(queue.claim(Some(1)), Some(3));
+
+        // Two hints for the same edge must release the successor exactly once.
         txs[3] = order(1, 1);
-        let mut separate = groups(&txs);
-        separate.sort();
-        assert_eq!(separate, [vec![0, 3], vec![1], vec![2]]);
+        let mut queue = Schedule::new(&txs);
+        assert_eq!(queue.claim(None), Some(0));
+        assert_eq!(queue.claim(Some(0)), Some(1));
+        assert_eq!(queue.claim(None), Some(2));
+        assert_eq!(queue.claim(None), Some(3));
+        assert_eq!(queue.claim(None), None);
+    }
+
+    #[test]
+    fn speculation_rejects_reversed_reads_and_writes() {
+        let table = Table::<u64, u64>::new(2);
+
+        // A later read has already returned the parent value.
+        assert_eq!(table.read(7, 2).unwrap(), None);
+        assert!(table.write(7, 1, 41).is_none());
+
+        // An earlier read or write cannot observe a later write.
+        table.write(8, 2, 42).unwrap();
+        assert!(table.read(8, 1).is_err());
+        assert!(table.write(8, 1, 41).is_none());
+
+        // Reading the same version out of order is harmless.
+        assert_eq!(table.read(8, 4).unwrap(), Some(42));
+        assert_eq!(table.read(8, 3).unwrap(), Some(42));
+        table.write(8, 4, 43).unwrap();
+        assert_eq!(table.read(8, 5).unwrap(), Some(43));
     }
 
     #[test]
@@ -420,7 +620,7 @@ mod tests {
             );
         }
         let mut parent = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
-        parent.insert_storage(contract, U256::ZERO, U256::ZERO);
+        assert!(!parent.storage.contains_key(&(contract, U256::ZERO)));
         parent.insert_account(Address::ZERO, None);
         let db = Arc::new(parent);
         let signer = ed25519::PrivateKey::from_seed(19).public_key();
@@ -462,17 +662,20 @@ mod tests {
             )
             .unwrap()
         };
-        let parallel = |parent: &Arc<PreloadedDb>, txs: &[(Bytes, Address)]| {
-            let inputs = txs
-                .iter()
+        let inputs = |txs: &[(Bytes, Address)]| {
+            txs.iter()
                 .map(|(raw, sender)| {
                     Ok::<_, ExecutionError>(InputTx {
                         raw: raw.clone(),
                         hint: None,
+                        verified: None,
                         tx: decode(raw, *sender)?,
                     })
                 })
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let parallel = |parent: &Arc<PreloadedDb>, txs: &[(Bytes, Address)]| {
             execute_groups(
                 DEFAULT_CHAIN_ID,
                 &staking,
@@ -486,7 +689,7 @@ mod tests {
                 DEFAULT_BASE_FEE,
                 Address::ZERO,
                 Default::default(),
-                &inputs,
+                &inputs(txs),
             )
         };
         let proposal = |txs: &[(Bytes, Address)]| parallel(&db, txs);
@@ -528,15 +731,57 @@ mod tests {
         assert_eq!(serial.diff, concurrent.diff);
         assert_eq!(serial.committed_nonces, concurrent.committed_nonces);
 
-        // B now reads A's slot with no declared access list. Its isolated call
-        // would succeed. Serial execution reverts it, so the batch cannot stand.
-        txs[1].0 = Bytes::from_static(&[0, 12]);
-        assert!(!ordered(&txs).receipts[1].status);
-        assert!(proposal(&txs).is_err());
+        // Run the first two transactions in either physical order. A
+        // separate call for the third preserves the sender's nonce order.
+        let across_batches = |txs: &[(Bytes, Address)], first_a: bool| {
+            let inputs = inputs(txs);
+            let batches = if first_a { [0, 1, 2] } else { [1, 0, 2] };
+            let env = BlockEnv::<CwEvmTypes> {
+                number: U256::ONE,
+                timestamp: U256::ONE,
+                gas_limit: U256::from(DEFAULT_BLOCK_GAS_LIMIT),
+                basefee: U256::from(DEFAULT_BASE_FEE),
+                ..Default::default()
+            };
+            batches
+                .into_iter()
+                .try_fold(Execution::new(txs.len()), |partial, i| {
+                    partial.run(
+                        DEFAULT_CHAIN_ID,
+                        env,
+                        &Sequential,
+                        &Sequential,
+                        &db,
+                        &staking.precompiles(),
+                        &inputs,
+                        i..i + 1,
+                    )
+                })
+        };
+        for first_a in [true, false] {
+            let (results, _) = across_batches(&txs, first_a).unwrap().finish();
+            assert_eq!(
+                results.iter().map(|out| out.status).collect::<Vec<_>>(),
+                [true, true, false]
+            );
+        }
 
-        // Two writes to the same slot also require ordered execution.
-        txs[1].0 = Bytes::from_static(&[0, 12, 1]);
-        assert!(ordered(&txs).receipts[1].status);
-        assert!(proposal(&txs).is_err());
+        // Undeclared reads and writes are safe only when they actually
+        // observe block order. B's read now reverts on the newly written slot.
+        for raw in [
+            Bytes::from_static(&[0, 12]),
+            Bytes::from_static(&[0, 12, 1]),
+        ] {
+            let writes = raw.len() > 2;
+            txs[1].0 = raw;
+            let serial = ordered(&txs);
+            assert_eq!(serial.receipts[1].status, writes);
+            let (outcomes, _) = across_batches(&txs, true).unwrap().finish();
+            assert_eq!(outcomes[1].status, writes);
+            assert!(across_batches(&txs, false).is_none());
+            let concurrent = proposal(&txs).unwrap();
+            assert_eq!(concurrent.receipts, serial.receipts);
+            assert_eq!(concurrent.diff, serial.diff);
+        }
     }
 }

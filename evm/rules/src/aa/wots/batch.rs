@@ -2,9 +2,9 @@
 //! head, advances the key and charges gas in transaction order.
 //!
 //! ```text
-//! execution     tx 0 ... tx 15   tx 16 ... tx 31   ...  |
-//! signatures                  +-> verify 0..16          |
-//!                                              +-> ...  |
+//! execution     collect A    collect B    collect C     |
+//! signatures            +--> verify A                   |
+//!                                    +--> verify B     |
 //!                                                       +-> accept or discard
 //! ```
 
@@ -17,13 +17,24 @@ use commonware_utils::sync::Mutex;
 use evm2::{Evm, evm::TxResultWithState, registry::HandlerResult};
 
 /// All inputs to a single payment verification, captured from one execution.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Payment {
     pub(super) key: Key,
     pub(super) label: Head,
     pub(super) counter: u64,
     pub(super) message: [u8; 32 + PREFIX],
     pub(super) signature: Sig,
+}
+
+/// A locally verified payment. A relayer approval cannot construct one.
+/// The EVM derives the payment again from the live key before reuse.
+#[derive(Clone, Debug)]
+pub struct Verified(Payment);
+
+impl Verified {
+    fn covers(verified: &[Self], payments: &[Payment]) -> bool {
+        payments.iter().eq(verified.iter().map(|v| &v.0))
+    }
 }
 
 impl Payment {
@@ -51,6 +62,16 @@ impl Payment {
             )
             .then_some(())
             .ok_or(CryptoError::VerificationFailed)
+    }
+
+    /// Retain the exact inputs of passing checks in their original positions.
+    pub fn authenticate(payments: Vec<Self>) -> Vec<Option<Verified>> {
+        let valid = Self::verify_batch(&payments);
+        payments
+            .into_iter()
+            .zip(valid)
+            .map(|(payment, ok)| ok.then_some(Verified(payment)))
+            .collect()
     }
 
     /// Each verdict belongs to the input at the same index.
@@ -81,11 +102,15 @@ impl Batch<'_> {
         &self,
         evm: &mut Evm<'_, CwEvmTypes>,
         tx: &Recovered<CwTxEnvelope>,
+        verified: &[Verified],
     ) -> HandlerResult<TxResultWithState<CwEvmTypes>> {
         evm.ext_mut().payments = Some(Vec::new());
         let result = evm.transact(tx).map(|executed| executed.detach());
         let payments = evm.ext_mut().payments.take().expect("active payment batch");
-        if !payments.is_empty() {
+
+        // Rotation, a different branch or a changed witness can leave
+        // the transaction digest unchanged. Compare every verifier input.
+        if !payments.is_empty() && !Verified::covers(verified, &payments) {
             (self.enqueue)(payments);
         }
         result
@@ -98,7 +123,7 @@ pub fn verify_while<T>(
     strategy: &impl Strategy,
     execute: impl FnOnce(&Batch<'_>) -> T,
 ) -> Result<T, CryptoError> {
-    const WIDTH: usize = 16;
+    const WIDTH: usize = 128;
 
     // Release the queue before dispatch. The strategy may run a job inline.
     let pending = Mutex::new(Vec::with_capacity(WIDTH));
@@ -128,4 +153,71 @@ pub fn verify_while<T>(
     valid
         .then_some(result)
         .ok_or(CryptoError::VerificationFailed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aa::wots::Profile;
+    use commonware_cryptography_wots_c::PreparedKey;
+
+    fn payment(seed: u8) -> Payment {
+        let label = [seed; 16];
+        let counter = 3;
+        let message = [seed; 32 + PREFIX];
+        let signer = PreparedKey::<Profile>::generate(&[seed; 32], label, counter);
+        Payment {
+            key: signer.public_key(),
+            label,
+            counter,
+            message,
+            signature: signer.sign(PAYMENT_NS, &message),
+        }
+    }
+
+    #[test]
+    fn reuse_requires_the_exact_live_payment() {
+        let first = payment(1);
+        let second = payment(2);
+        let mut forged = first.clone();
+        forged.signature = second.signature.clone();
+
+        // Only the valid witnesses receive evidence, in their original order.
+        let checks = Payment::authenticate(vec![first.clone(), forged.clone(), second.clone()]);
+        assert!(checks[1].is_none());
+        let verified: Vec<_> = checks.into_iter().flatten().collect();
+        assert!(Verified::covers(
+            &verified,
+            &[first.clone(), second.clone()]
+        ));
+        assert!(!Verified::covers(
+            &verified,
+            &[second.clone(), first.clone()]
+        ));
+        assert!(!Verified::covers(&verified, std::slice::from_ref(&first)));
+
+        // A different parent can change the live key without changing the envelope.
+        let proof = &verified[..1];
+        for other in [
+            Payment {
+                key: second.key,
+                ..first.clone()
+            },
+            Payment {
+                label: second.label,
+                ..first.clone()
+            },
+            Payment {
+                counter: 4,
+                ..first.clone()
+            },
+            Payment {
+                message: second.message,
+                ..first.clone()
+            },
+            forged,
+        ] {
+            assert!(!Verified::covers(proof, &[other]));
+        }
+    }
 }

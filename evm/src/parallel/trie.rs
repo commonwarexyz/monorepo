@@ -1,0 +1,102 @@
+//! Build an Ethereum ordered trie from complete branches of 256 leaves.
+//!
+//! ```text
+//! transaction index     RLP key        worker
+//!   1 .. 127             01 .. 7f      |
+//!   0                      80          | top
+//! 128 .. 255             81 80 .. ff   |
+//! 256 .. 511             82 01 | 00 .. ff   A
+//! 512 .. 767             82 02 | 00 .. ff   B
+//! 768 .. 770             82 03 | 00 .. 02   top
+//! ```
+//!
+//! Above 255, every aligned run of 256 indices shares an RLP prefix
+//! and spans every final byte. Its root is a full branch, always large
+//! enough for a hash reference. A partial run can contain a compressed
+//! path or an inline node, so the top builder takes those leaves directly.
+
+use alloy_primitives::B256;
+use alloy_trie::{HashBuilder, Nibbles, root::adjust_index_for_rlp};
+use commonware_parallel::Strategy;
+
+const WIDTH: usize = 256;
+
+pub(crate) fn root<'a, T: Sync, V: AsRef<[u8]>>(
+    items: &'a [T],
+    encode: impl Fn(&'a T) -> V + Sync,
+    strategy: &impl Strategy,
+) -> B256 {
+    // Each worker sees only the final byte of the key.
+    let branches = strategy.map_collect_vec(items.chunks_exact(WIDTH).skip(1), |chunk| {
+        let mut builder = HashBuilder::default();
+        for (offset, item) in chunk.iter().enumerate() {
+            builder.add_leaf(Nibbles::unpack([offset as u8]), encode(item).as_ref());
+        }
+        builder.root()
+    });
+
+    // Only the first run needs to move zero behind 127 in RLP order.
+    let key = |index: usize| Nibbles::unpack(alloy_rlp::encode_fixed_size(&index));
+    let mut top = HashBuilder::default();
+    for i in 0..items.len().min(WIDTH) {
+        let index = adjust_index_for_rlp(i, items.len());
+        top.add_leaf(key(index), encode(&items[index]).as_ref());
+    }
+
+    // Join the complete branches in order and finish the tail.
+    let mut start = WIDTH;
+    for hash in branches {
+        let encoded = alloy_rlp::encode_fixed_size(&start);
+        let prefix = Nibbles::unpack(&encoded[..encoded.len() - 1]);
+        top.add_branch(prefix, hash, false);
+        start += WIDTH;
+    }
+    for (i, item) in items.iter().enumerate().skip(start) {
+        top.add_leaf(key(i), encode(item).as_ref());
+    }
+    top.root()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_evm_rules::{
+        CanonicalReceipt, compute_receipts_root, compute_transactions_root,
+    };
+    use commonware_parallel::Sequential;
+
+    #[test]
+    fn ordered_roots_match_alloy_at_index_widths_and_partial_branches() {
+        // Vary both the bytes and the inline-node boundary. The last full
+        // branch uses a three-byte index with a different RLP prefix.
+        let items: Vec<_> = (0..65_792u32)
+            .map(|i| i.to_be_bytes().repeat(i as usize % 10))
+            .collect();
+        for len in [
+            0, 1, 2, 127, 128, 129, 255, 256, 257, 511, 512, 513, 768, 771, 65_792,
+        ] {
+            let input = &items[..len];
+            assert_eq!(
+                root(input, Vec::as_slice, &Sequential),
+                compute_transactions_root(input),
+                "length {len}"
+            );
+        }
+
+        // Typed receipts include cumulative gas and each receipt's bloom.
+        let receipts: Vec<_> = (0..1031)
+            .map(|i| {
+                CanonicalReceipt::new(
+                    if i % 2 == 0 { 0x7a } else { 2 },
+                    i % 3 != 0,
+                    (i + 1) * 21_000,
+                    vec![],
+                )
+            })
+            .collect();
+        assert_eq!(
+            root(&receipts, CanonicalReceipt::encoded_2718, &Sequential),
+            compute_receipts_root(&receipts).1
+        );
+    }
+}

@@ -1,7 +1,7 @@
 //! Disposable fleet keys. Each host receives only its own signing secrets.
 //! The first leader also receives the seed for the prefunded payment accounts.
 
-use super::workload::Workload;
+use super::{activity::Activity, workload::Workload};
 use alloy_primitives::{Address, hex};
 use clap::Args;
 use commonware_codec::{Copying, DecodeExt as _, Encode as _};
@@ -46,8 +46,14 @@ pub struct Generate {
     #[arg(long, value_enum, default_value = "transfer")]
     workload: Workload,
     /// Number of transactions per wallet, including the opening.
-    #[arg(long, default_value_t = 32)]
+    #[arg(long, default_value_t = 32, conflicts_with = "activity")]
     rounds: usize,
+    /// Ordered wallet and destination pairs. Each wallet opens once before replay.
+    #[arg(long)]
+    activity: Option<PathBuf>,
+    /// Maximum outstanding requests across all wallets during replay.
+    #[arg(long, default_value_t = 65_536, requires = "activity")]
+    window: usize,
     /// Block gas budget. The workload defaults target an 8 MB encoded block.
     #[arg(long)]
     block_gas_limit: Option<u64>,
@@ -56,6 +62,9 @@ pub struct Generate {
     state_gas_per_byte: u16,
     #[arg(long, default_value_t = 10)]
     workers: usize,
+    /// Decoded parent keys and values retained between blocks, in MiB.
+    #[arg(long, default_value_t = 256)]
+    state_cache_mib: u16,
     /// Page cache shared by state and consensus journals on each validator, in MiB.
     #[arg(long, default_value_t = NZU16!(2048))]
     page_cache_mib: NonZeroU16,
@@ -84,9 +93,11 @@ pub struct Settings {
     pub load_seed: Option<String>,
     pub workload: Workload,
     pub rounds: usize,
+    pub activity: Option<Activity>,
     pub block_gas_limit: u64,
     pub state_gas_per_byte: u16,
     pub workers: usize,
+    pub state_cache_mib: u16,
     pub page_cache_mib: NonZeroU16,
 }
 
@@ -137,7 +148,22 @@ impl Generate {
             Workload::Transfer => (100_000, 3_112_425_000),
             Workload::Clob => (50_000, 3_047_520_000),
         };
-        let wallets = self.wallets.unwrap_or(wallets);
+        let activity = self.activity.map(|path| {
+            Activity::load(
+                self.workload,
+                &fs::read(path).expect("read activity"),
+                self.window,
+            )
+        });
+        let wallets = self
+            .wallets
+            .unwrap_or_else(|| activity.as_ref().map_or(wallets, |a| a.wallets));
+        if let Some(trace) = &activity {
+            assert_eq!(
+                wallets, trace.wallets,
+                "activity must use every funded wallet"
+            );
+        }
         let block_gas_limit = self.block_gas_limit.unwrap_or(block_gas_limit);
         assert!((4..=256).contains(&self.validators));
         assert!(self.epochs >= 2 && wallets > 0 && self.rounds >= 2);
@@ -182,11 +208,14 @@ impl Generate {
         // Share only the resulting addresses with the other voters.
         let seed = Secret::new(rand::random::<[u8; 32]>());
         let wallets = pool.map_collect_vec(0..wallets, |i| wallet(&seed, i).address().to_string());
+        // Only the load generator needs the individual requests.
+        let mut activity = activity;
+        let mut rows = activity.as_mut().and_then(|trace| trace.rows.take());
         let mut instances = Vec::new();
         for (i, (key, votes)) in keys.iter().enumerate() {
             let name = peers[i].name.clone();
             let config = dir.join(format!("{name}.yaml"));
-            let settings = Settings {
+            let mut settings = Settings {
                 tag: format!("{}-{}", self.tag, peers[0].key),
                 key: hex::encode(key.encode()),
                 votes: votes.expose(|key| hex::encode(key)),
@@ -195,11 +224,18 @@ impl Generate {
                 load_seed: (i == LEADER).then(|| seed.expose(|key| hex::encode(key))),
                 workload: self.workload,
                 rounds: self.rounds,
+                activity: activity.clone(),
                 block_gas_limit,
                 state_gas_per_byte: self.state_gas_per_byte,
                 workers: self.workers,
+                state_cache_mib: self.state_cache_mib,
                 page_cache_mib: self.page_cache_mib,
             };
+            if i == LEADER
+                && let Some(trace) = &mut settings.activity
+            {
+                trace.rows = rows.take();
+            }
             fs::write(&config, serde_yaml::to_string(&settings).unwrap()).unwrap();
             instances.push(InstanceConfig {
                 name,

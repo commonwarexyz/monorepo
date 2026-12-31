@@ -1,8 +1,8 @@
-//! Execute independent groups over one parent and merge disjoint changes.
+//! Execute scheduled transactions and validate their observed order.
 
 mod independent;
 mod ordered;
-
+mod pipeline;
 use crate::{
     state::{PreloadedDb, state_diff_from_accumulator},
     types::StateDiff,
@@ -24,12 +24,14 @@ use evm2::{
     },
 };
 pub(crate) use ordered::execute_ordered;
+pub(crate) use pipeline::{Prepared, execute_staged};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub(crate) struct InputTx {
     pub(crate) raw: Bytes,
     pub(crate) tx: Recovered<CwTxEnvelope>,
     pub(crate) hint: Option<B256>,
+    pub(crate) verified: Option<Arc<[wots::Verified]>>,
 }
 
 /// Transactions, receipts and state changes in execution order.
@@ -234,7 +236,6 @@ struct ParallelTxOutcome {
     logs: Vec<alloy_primitives::Log>,
     priority_fee: U256,
     new_key_blobs: Vec<(B256, Bytes)>,
-    pending_state: PendingState,
     sender: Address,
     nonce_key: u16,
     sender_nonce: Option<u64>,
@@ -244,14 +245,19 @@ fn execute_detached(
     batch: &wots::Batch<'_>,
     evm: &mut evm2::Evm<'_, CwEvmTypes>,
     i: usize,
-    recovered: &Recovered<CwTxEnvelope>,
-) -> Result<ParallelTxOutcome, ExecutionError> {
+    input: &InputTx,
+) -> Result<(ParallelTxOutcome, PendingState), ExecutionError> {
+    let recovered = &input.tx;
     let sender = recovered.signer();
     let tx_type = alloy_eips::eip2718::Typed2718::ty(recovered.inner());
     let tx_gas_limit = recovered.inner().gas_limit();
 
     let detached = batch
-        .transact(evm, recovered)
+        .transact(
+            evm,
+            recovered,
+            input.verified.as_deref().unwrap_or_default(),
+        )
         .map_err(|e| ExecutionError::Invalid(format!("parallel tx {i} failed: {e}")))?;
 
     let (nonce_key, sender_nonce) = match recovered.inner() {
@@ -265,23 +271,25 @@ fn execute_detached(
         ),
     };
 
-    Ok(ParallelTxOutcome {
-        tx_type,
-        tx_gas_limit,
-        tx_gas: detached.result.tx_gas_used(),
-        status: detached.result.is_success(),
-        logs: detached.result.logs,
-        priority_fee: detached.result.ext.priority_fee,
-        new_key_blobs: detached.result.ext.new_key_blobs,
-        pending_state: detached.pending_state,
-        sender,
-        nonce_key,
-        sender_nonce,
-    })
+    Ok((
+        ParallelTxOutcome {
+            tx_type,
+            tx_gas_limit,
+            tx_gas: detached.result.tx_gas_used(),
+            status: detached.result.is_success(),
+            logs: detached.result.logs,
+            priority_fee: detached.result.ext.priority_fee,
+            new_key_blobs: detached.result.ext.new_key_blobs,
+            sender,
+            nonce_key,
+            sender_nonce,
+        },
+        detached.pending_state,
+    ))
 }
 
 /// Replay against the parent with the supplied epoch and state price.
-/// Fall back to block order when groups cannot execute independently.
+/// Replay in block order if speculation encounters a conflict.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_parallel<P, Staking, S, F>(
     chain_id: u64,
@@ -310,6 +318,7 @@ where
             raw: raw.clone(),
             tx,
             hint: None,
+            verified: None,
         })
     })?;
     match execute_groups(
@@ -347,8 +356,7 @@ where
     }
 }
 
-/// Use isolated overlays for disjoint groups. A conflict or missed read
-/// requires ordered execution against the same parent.
+/// A conflict or missed read requires ordered execution on the same parent.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_groups<P, Staking, S>(
     chain_id: u64,
@@ -381,9 +389,58 @@ where
         ..BlockEnv::<CwEvmTypes>::default()
     };
 
+    let execution = independent::Execution::new(txs.len())
+        .run(
+            chain_id,
+            block_env,
+            strategy,
+            strategy,
+            &preloaded,
+            &staking.precompiles(),
+            txs,
+            0..txs.len(),
+        )
+        .ok_or_else(|| ExecutionError::Invalid("conflicting or invalid candidate".into()))?;
+    let mut result = finish_groups(
+        chain_id,
+        staking,
+        fee_policy,
+        strategy,
+        preloaded,
+        block_env,
+        parent_eth_hash,
+        txs,
+        execution,
+    )?;
+    result.diff.sort_keys(strategy);
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_groups<P, Staking>(
+    chain_id: u64,
+    staking: &Staking,
+    fee_policy: FeePolicy,
+    strategy: &impl Strategy,
+    preloaded: Arc<PreloadedDb>,
+    block_env: BlockEnv<CwEvmTypes>,
+    parent_eth_hash: B256,
+    txs: &[InputTx],
+    execution: independent::Execution,
+) -> Result<BlockExecution, ExecutionError>
+where
+    P: commonware_utils::Array,
+    Staking: StakingPolicy<P>,
+{
+    let height = block_env.number.to::<u64>();
+    let gas_limit = block_env.gas_limit.to::<u64>();
+    let beneficiary = block_env.beneficiary;
+    let ext = block_env.ext;
+    let (mut per_tx_results, changes) = execution.finish();
     let mut accumulator = BlockStateAccumulator::new();
 
-    // The history update precedes all user transactions.
+    // Apply history first. Any call that observed the ring or BLOCKHASH
+    // already forced ordered replay, so its effects are disjoint here.
     if height > 0 {
         let mut sys_evm = build_evm(
             chain_id,
@@ -402,25 +459,9 @@ where
         let _ = detached.pending_state.visit(&mut accumulator);
     }
 
-    // Only publish a group after every deferred signature verifies.
-    let precompiles = staking.precompiles();
-    let (mut per_tx_results, changes) = wots::verify_while(strategy, |batch| {
-        independent::execute(
-            batch,
-            chain_id,
-            block_env,
-            strategy,
-            &preloaded,
-            &precompiles,
-            txs,
-        )
-    })
-    .map_err(|_| ExecutionError::Invalid("invalid WOTS+C payment signature".into()))?
-    .ok_or_else(|| ExecutionError::Invalid("dependent or invalid candidate group".into()))?;
-
     // Assign cumulative gas before distributing the log bloom work.
     let mut extra_key_blobs = BTreeMap::new();
-    let mut committed_nonces = BTreeMap::new();
+    let mut committed_nonces = Vec::with_capacity(per_tx_results.len());
     let mut cumulative_gas = 0u64;
     let mut total_priority_fee = U256::ZERO;
     for out in &mut per_tx_results {
@@ -434,18 +475,14 @@ where
             extra_key_blobs.entry(h).or_insert(blob);
         }
         if let Some(nonce) = out.sender_nonce {
-            committed_nonces.insert((out.sender, out.nonce_key), nonce);
+            committed_nonces.push(((out.sender, out.nonce_key), nonce));
         }
     }
 
     // Only the optional system call needs a full post-transaction snapshot.
     // Newly registered key blobs remain unavailable to later calls in this block.
-    let mut indexed = Some(changes);
-    if let Some(sys_tx) = staking.on_block_end_system_tx(ext.epoch, height) {
-        indexed = None;
-        for out in &per_tx_results {
-            let _ = out.pending_state.visit(&mut accumulator);
-        }
+    let indexed = if let Some(sys_tx) = staking.on_block_end_system_tx(ext.epoch, height) {
+        changes.apply(&preloaded, &mut accumulator);
         let mut snapshot = preloaded.clone_isolated();
         snapshot.apply_diff(&state_diff_from_accumulator(&accumulator, &[]));
         let mut post_evm = build_evm(
@@ -464,7 +501,10 @@ where
             ));
         }
         let _ = detached.pending_state.visit(&mut accumulator);
-    }
+        None
+    } else {
+        Some(changes)
+    };
 
     // Credit the recipient after any system call. A deletion in the accumulator
     // overrides the parent just as a balance update does.
@@ -473,7 +513,7 @@ where
     {
         let original = match indexed
             .as_ref()
-            .and_then(|changes| changes.account(&preloaded, recipient))
+            .and_then(|changes| changes.account(recipient))
         {
             Some(account) => Some(account),
             None => match accumulator
@@ -505,12 +545,23 @@ where
         ));
     }
 
-    // Bloom filters and the state diff depend on separate execution outputs.
-    let (receipts, diff) = strategy.join(
+    // The last nonce in block order owns each sequence. Stable sorting
+    // keeps it first among equal keys after reversing the input.
+    let ((receipts, committed_nonces), diff) = strategy.join(
         || {
-            strategy.map_collect_vec(per_tx_results, |out| {
-                CanonicalReceipt::new(out.tx_type, out.status, out.tx_gas, out.logs)
-            })
+            strategy.join(
+                || {
+                    strategy.map_collect_vec(per_tx_results, |out| {
+                        CanonicalReceipt::new(out.tx_type, out.status, out.tx_gas, out.logs)
+                    })
+                },
+                || {
+                    committed_nonces.reverse();
+                    strategy.sort_by(&mut committed_nonces, |a, b| a.0.cmp(&b.0));
+                    committed_nonces.dedup_by_key(|entry| entry.0);
+                    committed_nonces
+                },
+            )
         },
         || {
             let extra_vec: Vec<_> = extra_key_blobs.into_iter().collect();
@@ -528,6 +579,6 @@ where
         diff,
         gas_used: cumulative_gas,
         rejected_hashes: Vec::new(),
-        committed_nonces: committed_nonces.into_iter().collect(),
+        committed_nonces,
     })
 }

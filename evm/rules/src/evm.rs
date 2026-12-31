@@ -177,7 +177,7 @@ pub fn cw_tx_registry() -> TxRegistry<CwEvmTypes, TxResult<CwEvmTypes>> {
     );
     reg.register(
         TX_AA_NATIVE_TYPE,
-        CwTxEnvelope::as_aa_native,
+        CwTxEnvelope::as_aa_envelope,
         handler(prepare_aa_native, execute_aa_native),
     );
     reg

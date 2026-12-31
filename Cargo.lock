@@ -2986,6 +2986,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-rlp",
  "alloy-sol-types",
+ "alloy-trie",
  "axum",
  "bytes",
  "commonware-actor",

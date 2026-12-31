@@ -111,7 +111,7 @@ pub enum CwTxEnvelope {
     /// Standard Ethereum EIP-2718 envelope (`0x00`, `0x01`, `0x02`, `0x03`, `0x04`).
     Ethereum(TxEnvelope),
     /// Unified Native AA / Post-Quantum transaction (`0x7a`).
-    AaNative(crate::aa::TxAaNative),
+    AaNative(crate::aa::tx::AaEnvelope),
 }
 
 impl From<TxEnvelope> for CwTxEnvelope {
@@ -122,7 +122,7 @@ impl From<TxEnvelope> for CwTxEnvelope {
 
 impl From<crate::aa::TxAaNative> for CwTxEnvelope {
     fn from(tx: crate::aa::TxAaNative) -> Self {
-        Self::AaNative(tx)
+        Self::AaNative(tx.into())
     }
 }
 
@@ -305,6 +305,13 @@ impl CwTxEnvelope {
 
     /// Extracts a Native AA / Post-Quantum (`0x7a`) transaction reference.
     pub const fn as_aa_native(&self) -> Option<&crate::aa::TxAaNative> {
+        match self.as_aa_envelope() {
+            Some(envelope) => Some(envelope.transaction()),
+            None => None,
+        }
+    }
+
+    pub(crate) const fn as_aa_envelope(&self) -> Option<&crate::aa::tx::AaEnvelope> {
         match self {
             Self::AaNative(tx) => Some(tx),
             Self::Ethereum(_) => None,

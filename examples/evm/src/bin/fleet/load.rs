@@ -1,14 +1,16 @@
 //! Closed-loop EVM transactions. Presigning finishes before the network barrier.
-//! Each wallet has one outstanding payment and is refilled only after finality.
+//! Uniform workloads have one outstanding payment per wallet. A recorded
+//! workload can have a contiguous prefix of several payments per wallet.
 
 use super::{
+    activity::{Offer, Window},
     config::{Settings, secret, wallet},
     workload::Call,
 };
-use alloy_primitives::{Address, Bytes, TxKind};
+use alloy_primitives::{Address, Bytes, TxKind, keccak256};
 use commonware_evm::{
-    FinalizedBlock, MempoolHandle,
-    rules::{AaAuthMode, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, TxAaNative},
+    FinalizedBlock, MempoolError, MempoolHandle,
+    rules::{AaAuthMode, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, TxAaNative, aa::wots::wallet::Wallet},
     state::PreloadedDb,
 };
 use commonware_parallel::{Sequential, Strategy};
@@ -18,7 +20,12 @@ pub const OPEN_GAS: u64 = 2_000_000;
 
 pub struct Load {
     state: PreloadedDb,
-    queues: HashMap<Address, VecDeque<Bytes>>,
+    traffic: Traffic,
+}
+
+enum Traffic {
+    Uniform(HashMap<Address, VecDeque<Bytes>>),
+    Recorded(Window),
 }
 
 impl Load {
@@ -29,65 +36,48 @@ impl Load {
         strategy: &impl Strategy,
     ) -> Option<Self> {
         let seed = secret(config.load_seed.as_deref()?);
+        if let Some(activity) = &config.activity {
+            return Some(Self {
+                state,
+                traffic: Traffic::Recorded(activity.prepare(config, senders, strategy)),
+            });
+        }
 
         // One worker owns each disposable wallet. The process cannot reopen the run directory.
         let queues = strategy.map_collect_vec(0..senders.len(), |index| {
             let wallet = wallet(&seed, index);
             assert_eq!(wallet.address(), senders[index]);
             let trader = index as u64;
-            let mut reserved = 0;
+
             (0..config.rounds)
                 .map(|step| {
                     // Prioritize early steps so every wallet opens before steady traffic.
-                    let Call {
-                        target,
-                        value,
-                        data,
-                        access_list,
-                        gas,
-                    } = config.workload.call(trader, step as u64);
-                    let tx = TxAaNative {
-                        chain_id: DEFAULT_CHAIN_ID,
-                        sender: wallet.address(),
-                        auth_mode: AaAuthMode::Registered as u8,
-                        nonce_key: 0,
-                        nonce: step as u64,
-                        max_priority_fee_per_gas: (config.rounds - step) as u128,
-                        max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) * 2,
-                        gas_limit: if step == 0 { OPEN_GAS } else { gas },
-                        to: TxKind::Call(target),
-                        value,
-                        data,
-                        access_list,
-                        access_mode: 0,
-                        bootstrap_spec: Bytes::new(),
-                        signers: vec![],
-                    };
-                    let signed = wallet
-                        .payment(tx, 1, step as u64, |r| {
-                            assert_eq!(r.generation, 0);
-                            assert_eq!(r.position, reserved as u64);
-                            reserved += 1;
-                            true
-                        })
-                        .expect("fresh signing position");
-                    signed.encode_2718()
+                    sign(
+                        &wallet,
+                        config.workload.call(trader, step as u64),
+                        step as u64,
+                        (config.rounds - step) as u128,
+                    )
                 })
                 .collect::<VecDeque<_>>()
         });
         Some(Self {
             state,
-            queues: senders.iter().copied().zip(queues).collect(),
+            traffic: Traffic::Uniform(senders.iter().copied().zip(queues).collect()),
         })
     }
 
-    pub fn start(&self, pool: &MempoolHandle, strategy: &impl Strategy) {
-        let first = self
-            .queues
-            .values()
-            .map(|q| q[0].clone())
-            .collect::<Vec<_>>();
-        self.submit(pool, strategy, 0, &first);
+    pub fn start(&mut self, pool: &MempoolHandle, strategy: &impl Strategy) {
+        match &mut self.traffic {
+            Traffic::Uniform(queues) => {
+                let first = queues.values().map(|q| q[0].clone()).collect::<Vec<_>>();
+                submit(pool, strategy, &self.state, 0, &first);
+            }
+            Traffic::Recorded(window) => {
+                let ready = window.release(std::iter::empty());
+                submit_prefixes(pool, strategy, &self.state, 0, window, ready);
+            }
+        }
     }
 
     pub fn advance(
@@ -96,35 +86,139 @@ impl Load {
         strategy: &impl Strategy,
         block: &FinalizedBlock,
     ) {
-        self.state.apply_diff(&block.diff);
-
-        // One outstanding request per wallet makes its queue head an exact
-        // byte-for-byte witness of what entered the pool.
+        // Publish only after both the queue and the applied view advance.
         assert_eq!(block.senders.len(), block.transactions.len());
-        let mut next = Vec::with_capacity(block.transactions.len());
-        for (sender, raw) in block.senders.iter().zip(&block.transactions) {
-            let queue = self.queues.get_mut(sender).expect("funded wallet");
-            assert_eq!(queue.pop_front().as_ref(), Some(raw));
-            if let Some(raw) = queue.front() {
-                next.push(raw.clone());
+        let applied = block.senders.iter().zip(&block.transactions);
+        let state = &mut self.state;
+        let time = block.header.timestamp;
+        let update = || state.apply_diff_with_strategy(&block.diff, strategy);
+        match &mut self.traffic {
+            Traffic::Uniform(queues) => {
+                let ((), next) = strategy.join(update, || {
+                    let mut next = Vec::with_capacity(block.transactions.len());
+                    for (sender, raw) in applied {
+                        let queue = queues.get_mut(sender).expect("funded wallet");
+                        assert_eq!(queue.pop_front().as_ref(), Some(raw));
+                        if let Some(raw) = queue.front() {
+                            next.push(raw.clone());
+                        }
+                    }
+                    next
+                });
+                submit(pool, strategy, state, time, &next);
+            }
+            Traffic::Recorded(window) => {
+                let ((), ready) = strategy.join(update, || window.release(applied));
+                submit_prefixes(pool, strategy, state, time, window, ready);
             }
         }
-        self.submit(pool, strategy, block.header.timestamp, &next);
-    }
-
-    fn submit(&self, pool: &MempoolHandle, strategy: &impl Strategy, time: u64, raws: &[Bytes]) {
-        // Disjoint senders allow independent admission batches, including
-        // signature verification and publication to the sharded pool.
-        strategy.map_collect_vec(raws.chunks(128), |chunk| {
-            let admitted = pool.submit_batch_with_db(chunk, &self.state, time, &Sequential);
-            assert_eq!(admitted.len(), chunk.len());
-            for result in admitted {
-                result.expect("state-backed admission");
-            }
-        });
     }
 
     pub fn drained(&self) -> bool {
-        self.queues.values().all(VecDeque::is_empty)
+        match &self.traffic {
+            Traffic::Uniform(queues) => queues.values().all(VecDeque::is_empty),
+            Traffic::Recorded(window) => window.drained(),
+        }
+    }
+}
+
+pub(super) fn sign(wallet: &Wallet, call: Call, nonce: u64, tip: u128) -> Bytes {
+    // Wallets open before normal calls. Every subsequent payment signs
+    // a distinct cursor even when several calls share a block.
+    let tx = TxAaNative {
+        chain_id: DEFAULT_CHAIN_ID,
+        sender: wallet.address(),
+        auth_mode: AaAuthMode::Registered as u8,
+        nonce_key: 0,
+        nonce,
+        max_priority_fee_per_gas: tip,
+        max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) * 4,
+        gas_limit: if nonce == 0 { OPEN_GAS } else { call.gas },
+        to: TxKind::Call(call.target),
+        value: call.value,
+        data: call.data,
+        access_list: call.access_list,
+        access_mode: 0,
+        bootstrap_spec: Bytes::new(),
+        signers: vec![],
+    };
+    wallet
+        .payment(tx, 1, nonce, |r| {
+            assert_eq!(r.generation, 0);
+            assert_eq!(r.position, nonce);
+            true
+        })
+        .expect("reserved signing position")
+        .encode_2718()
+}
+
+fn submit(
+    pool: &MempoolHandle,
+    strategy: &impl Strategy,
+    state: &PreloadedDb,
+    time: u64,
+    raws: &[Bytes],
+) {
+    strategy.map_collect_vec(raws.chunks(128), |chunk| {
+        let admitted = pool.submit_batch_with_db(chunk, state, time, &Sequential);
+        assert_eq!(admitted.len(), chunk.len());
+        for result in admitted {
+            result.expect("state-backed admission");
+        }
+    });
+}
+
+pub(super) fn submit_prefixes(
+    pool: &MempoolHandle,
+    strategy: &impl Strategy,
+    state: &PreloadedDb,
+    time: u64,
+    window: &mut Window,
+    mut prefixes: Vec<Offer>,
+) {
+    // Keep dependent nonces on the same worker. Independent wallets
+    // can share a signature verification batch.
+    let mut singles = Vec::with_capacity(prefixes.len());
+    prefixes.retain_mut(|prefix| {
+        if prefix.prior.is_none() && prefix.raws.len() == 1 {
+            singles.push(prefix.raws.pop().unwrap());
+            return false;
+        }
+        true
+    });
+    let ((), deferred) = strategy.join(
+        || submit(pool, strategy, state, time, &singles),
+        || {
+            strategy.map_collect_vec(prefixes, |Offer { prior, raws }| {
+                // A delayed receipt can leave the local snapshot behind the
+                // pool. Wait for it before checking a long dependent suffix.
+                let prior = prior.map(|(sender, oldest)| (sender, keccak256(oldest)));
+                if let Some((sender, hash)) = prior
+                    && pool.pending_tx(hash).is_none()
+                {
+                    return Some((sender, raws.len()));
+                }
+                let results = pool.submit_batch_with_db(&raws, state, time, strategy);
+                assert_eq!(results.len(), raws.len());
+                if results.iter().all(Result::is_ok) {
+                    return None;
+                }
+
+                // Finalization can prune the prefix before its receipt reaches
+                // this snapshot. Only a wholly refused extension can wait.
+                let (sender, hash) = prior.expect("initial payment admission");
+                assert!(
+                    results.iter().all(|result| matches!(
+                        result,
+                        Err(MempoolError::InvalidNonce | MempoolError::InvalidTransaction(_))
+                    )) && pool.pending_tx(hash).is_none(),
+                    "unexpected admission failure for {sender}"
+                );
+                Some((sender, raws.len()))
+            })
+        },
+    );
+    for (sender, count) in deferred.into_iter().flatten() {
+        window.defer(sender, count);
     }
 }

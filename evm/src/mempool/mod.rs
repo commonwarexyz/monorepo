@@ -11,9 +11,16 @@ use crate::{
 };
 use ahash::{AHashMap, AHashSet};
 use alloy_primitives::{Address, B256, Bytes, U256, U512};
-use commonware_evm_rules::{DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, eip1559_effective_gas_price};
+use commonware_evm_rules::{
+    DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, aa::wots::Verified, eip1559_effective_gas_price,
+};
+use commonware_macros::select;
 use commonware_parallel::{Sequential, Strategy};
-use commonware_utils::{channel::ring, sync::Mutex};
+use commonware_runtime::Clock;
+use commonware_utils::{
+    channel::ring,
+    sync::{Mutex, Notify},
+};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, BinaryHeap},
@@ -22,6 +29,7 @@ use std::{
         Arc, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 /// Number of independent mempool shards keyed by sender address.
@@ -161,8 +169,9 @@ impl PoolTx {
 
 type QueueKey = (Address, u16);
 
-struct Queued {
-    tx: Arc<PoolTx>,
+pub(crate) struct Queued {
+    pub(crate) tx: Arc<PoolTx>,
+    pub(crate) verified: Option<Arc<[Verified]>>,
     changes: Box<[Change]>,
 }
 
@@ -174,13 +183,13 @@ impl Queued {
 
 #[derive(Default)]
 struct Queue {
-    entries: BTreeMap<u64, Queued>,
+    entries: BTreeMap<u64, Arc<Queued>>,
     reserved: U512,
 }
 
 impl Queue {
     fn remove(&mut self, nonce: u64) -> Arc<PoolTx> {
-        let tx = self.entries.remove(&nonce).expect("indexed nonce").tx;
+        let tx = Arc::clone(&self.entries.remove(&nonce).expect("indexed nonce").tx);
         self.reserved -= tx.max_cost();
         tx
     }
@@ -241,6 +250,7 @@ struct Position {
     balance: U256,
     allowance: U256,
     payments: Vec<PaymentPlan>,
+    verified: Option<Arc<[Verified]>>,
 }
 
 #[derive(Default)]
@@ -293,15 +303,21 @@ impl ShardState {
                 queue.remove(old.nonce);
             }
             queue.reserved += tx.max_cost();
-            let changes = position
-                .map(|p| p.payments.into_iter().map(|p| p.change).collect())
+            let (changes, verified) = position
+                .map(|p| {
+                    (
+                        p.payments.into_iter().map(|p| p.change).collect(),
+                        p.verified,
+                    )
+                })
                 .unwrap_or_default();
             queue.entries.insert(
                 tx.nonce,
-                Queued {
+                Arc::new(Queued {
                     tx: Arc::new(tx),
                     changes,
-                },
+                    verified,
+                }),
             );
         });
     }
@@ -315,6 +331,7 @@ pub struct Mempool {
     total_bytes: AtomicUsize,
     base_fee: AtomicU64,
     pending_subscribers: Mutex<Vec<ring::Sender<B256>>>,
+    ready: Notify,
 }
 
 impl Mempool {
@@ -334,6 +351,7 @@ impl Mempool {
             total_bytes: AtomicUsize::new(0),
             base_fee: AtomicU64::new(DEFAULT_BASE_FEE),
             pending_subscribers: Mutex::new(Vec::new()),
+            ready: Notify::new(),
         }
     }
 
@@ -365,6 +383,29 @@ impl Mempool {
         let (tx, rx) = ring::channel(self.config.pending_channel_capacity);
         self.pending_subscribers.lock().push(tx);
         rx
+    }
+
+    // Subscribe before checking the queue so a concurrent admission
+    // either wakes this proposal or is already visible to it.
+    pub(crate) async fn wait_for_pending(&self, clock: &impl Clock, limit: Duration) {
+        if limit.is_zero() {
+            return;
+        }
+        let next = self.ready.notified();
+        if self.total_txs.load(Ordering::Acquire) == 0 {
+            select! {
+                _ = next => {},
+                _ = clock.sleep(limit) => {},
+            }
+        }
+    }
+
+    fn publish(&self, hashes: impl IntoIterator<Item = B256>) {
+        self.ready.notify_waiters();
+        let mut subscribers = self.pending_subscribers.lock();
+        for hash in hashes {
+            subscribers.retain(|sub| sub.send_lossy(hash));
+        }
     }
 
     /// Atomically reserves `(tx_delta, byte_delta)` against global pool limits (`max_txs`,
@@ -411,6 +452,7 @@ impl Mempool {
         tx: &PoolTx,
         position: Option<&Position>,
         branch: &Branch,
+        cost: U512,
     ) -> Result<Option<Arc<PoolTx>>, MempoolError> {
         if shard.by_hash.contains_key(&tx.hash) {
             return Err(MempoolError::AlreadyKnown(tx.hash));
@@ -432,7 +474,6 @@ impl Mempool {
         // at double width because sibling branches can spend the same balance.
         let (spent, lane_spent) = branch.spent(shard, (tx.sender, tx.nonce_key));
         let released = old.map_or(U512::ZERO, |previous| previous.tx.max_cost());
-        let cost = tx.max_cost();
         let balance = if let Some(position) = position {
             let floor = position.floor;
             if tx.nonce > floor {
@@ -500,7 +541,7 @@ impl Mempool {
         }
 
         // The slow path drops the sender lock before acquiring all shards in order.
-        let old = self.replacement(&shard, &tx, position.as_ref(), branch)?;
+        let old = self.replacement(&shard, &tx, position.as_ref(), branch, tx.max_cost())?;
         let previous = old.as_ref().map_or(0, |t| t.raw.len());
         if self.try_reserve_capacity(usize::from(old.is_none()), size.saturating_sub(previous)) {
             shard.put(tx, old.as_deref(), position);
@@ -514,9 +555,7 @@ impl Mempool {
             self.insert_at_capacity(tx, position, branch)?;
         }
 
-        self.pending_subscribers
-            .lock()
-            .retain(|sub| sub.send_lossy(hash));
+        self.publish([hash]);
         Ok(hash)
     }
 
@@ -534,7 +573,13 @@ impl Mempool {
             .map(|shard| shard.lock())
             .collect::<Vec<_>>();
         let target = Self::shard_index(tx.sender);
-        let old = self.replacement(&shards[target], &tx, position.as_ref(), branch)?;
+        let old = self.replacement(
+            &shards[target],
+            &tx,
+            position.as_ref(),
+            branch,
+            tx.max_cost(),
+        )?;
         let mut count = self.total_txs.load(Ordering::Relaxed) - usize::from(old.is_some());
         let mut bytes =
             self.total_bytes.load(Ordering::Relaxed) - old.as_ref().map_or(0, |t| t.raw.len());
@@ -612,6 +657,9 @@ impl Mempool {
     /// Selects contiguous nonce prefixes in fee order within the block limits.
     pub fn select_for_block(&self, limits: BlockLimits, base_fee: u64) -> Vec<Arc<PoolTx>> {
         self.select_after(&Sequential, &Ancestors::default(), limits, base_fee)
+            .into_iter()
+            .map(|entry| Arc::clone(&entry.tx))
+            .collect()
     }
 
     /// Apply a parent's consumed nonces and rejections only to its descendants.
@@ -622,7 +670,7 @@ impl Mempool {
         ancestors: &Ancestors,
         limits: BlockLimits,
         base_fee: u64,
-    ) -> Vec<Arc<PoolTx>> {
+    ) -> Vec<Arc<Queued>> {
         // Snapshot each shard under its own lock. A single flat buffer holds
         // all its contiguous lane prefixes, including single-payment lanes.
         let shards = strategy.map_collect_vec(self.shards.as_slice(), |shard| {
@@ -640,7 +688,7 @@ impl Mempool {
                     {
                         break;
                     }
-                    entries.push(Arc::clone(tx));
+                    entries.push(Arc::clone(entry));
                     expected = nonce.checked_add(1);
                 }
                 if entries.len() > start {
@@ -656,7 +704,7 @@ impl Mempool {
             .flat_map(|(entries, ranges)| {
                 ranges.iter().map(|range| {
                     let queue = &entries[range.clone()];
-                    let head = &queue[0];
+                    let head = &queue[0].tx;
                     (head.effective_gas_price(base_fee), head.hash, queue)
                 })
             })
@@ -670,7 +718,8 @@ impl Mempool {
         let mut bytes_left = limits.body();
         while !lanes.is_empty() {
             lanes.retain_mut(|(_, _, queue)| {
-                let (tx, rest) = queue.split_first().expect("nonempty lane");
+                let (entry, rest) = queue.split_first().expect("nonempty lane");
+                let tx = &entry.tx;
                 if tx.gas_limit > gas_left
                     || tx.raw.len() > bytes_left
                     || selected.len() == limits.transactions()
@@ -679,7 +728,7 @@ impl Mempool {
                 }
                 gas_left -= tx.gas_limit;
                 bytes_left -= tx.raw.len();
-                selected.push(Arc::clone(tx));
+                selected.push(Arc::clone(entry));
                 *queue = rest;
                 !rest.is_empty()
             });
@@ -689,10 +738,27 @@ impl Mempool {
 
     /// Removes all transactions with `nonce < committed_next_nonce` for each `(sender, nonce_key)`.
     pub fn prune_nonces(&self, committed: &[(QueueKey, u64)]) {
-        for &(key, floor) in committed {
-            let mut shard = self.shards[Self::shard_index(key.0)].lock();
-            self.prune_before(&mut shard, key, floor);
+        self.prune_finalized(committed, &Sequential);
+    }
+
+    /// Retire disjoint senders concurrently. Each shard releases its
+    /// reservations and the corresponding capacity before unlocking.
+    pub(crate) fn prune_finalized(&self, committed: &[(QueueKey, u64)], strategy: &impl Strategy) {
+        if committed.is_empty() {
+            return;
         }
+
+        // A sender's nonce sequences and shared balance stay together.
+        let mut partitions: [Vec<_>; MEMPOOL_SHARDS] = std::array::from_fn(|_| Vec::new());
+        for &(key, floor) in committed {
+            partitions[Self::shard_index(key.0)].push((key, floor));
+        }
+        strategy.map_collect_vec(self.shards.iter().zip(partitions), |(shard, pending)| {
+            let mut guard = shard.lock();
+            for (key, floor) in pending {
+                self.prune_before(&mut guard, key, floor);
+            }
+        });
     }
 
     fn prune_before(&self, shard: &mut ShardState, key: QueueKey, floor: u64) {
@@ -817,7 +883,60 @@ mod tests {
     use super::*;
     use commonware_evm_rules::tx::TX_AA_NATIVE_TYPE;
     use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
+    use commonware_runtime::{Runner as _, deterministic};
     use commonware_utils::NZUsize;
+    use futures::FutureExt as _;
+
+    #[test]
+    fn an_empty_pool_waits_only_until_admission_or_the_deadline() {
+        deterministic::Runner::default().start(|context| async move {
+            let pool = Mempool::new(MempoolConfig::default());
+            let delay = Duration::from_secs(5);
+
+            // A canceled proposal must not absorb a later notification.
+            assert!(
+                pool.wait_for_pending(&context, delay)
+                    .now_or_never()
+                    .is_none()
+            );
+            let mut next = Box::pin(pool.wait_for_pending(&context, delay));
+            assert!(futures::poll!(&mut next).is_pending());
+
+            // A published entry wakes the waiter before any clock advance.
+            let tx = PoolTx {
+                raw: Bytes::from_static(&[1]),
+                hash: B256::repeat_byte(1),
+                sender: Address::ZERO,
+                relayed_sender: false,
+                nonce_key: 0,
+                nonce: 0,
+                value: U256::ZERO,
+                gas_limit: 21_000,
+                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: 0,
+                tx_type: TX_AA_NATIVE_TYPE,
+                wots_key_id: None,
+            };
+            let hash = pool.insert_validated(tx).unwrap();
+            assert!(next.now_or_never().is_some());
+            assert!(
+                pool.wait_for_pending(&context, delay)
+                    .now_or_never()
+                    .is_some()
+            );
+
+            // Empty proposals can still advance time without a new bid.
+            pool.evict_hashes(&[hash]);
+            assert!(
+                pool.wait_for_pending(&context, Duration::ZERO)
+                    .now_or_never()
+                    .is_some()
+            );
+            let before = context.current();
+            pool.wait_for_pending(&context, delay).await;
+            assert!(context.current() >= before + delay);
+        });
+    }
 
     #[test]
     fn sharded_selection_keeps_fee_order_and_contiguous_rounds() {
@@ -861,7 +980,7 @@ mod tests {
                 10,
             )
             .into_iter()
-            .map(|tx| tx.raw[0])
+            .map(|entry| entry.tx.raw[0])
             .collect::<Vec<_>>()
         };
         assert_eq!(select(210_000), [1, 2, 3, 5, 4]);
@@ -894,7 +1013,8 @@ mod tests {
 
         // A different parent still sees the original head until it finalizes.
         let consumed = [((sender, 1), 1)];
-        let ids = |txs: Vec<Arc<PoolTx>>| txs.iter().map(|tx| tx.raw[0]).collect::<Vec<_>>();
+        let ids =
+            |entries: Vec<Arc<Queued>>| entries.iter().map(|e| e.tx.raw[0]).collect::<Vec<_>>();
         let mut ancestors = Ancestors {
             consumed: consumed.into_iter().collect(),
             ..Default::default()
@@ -915,12 +1035,22 @@ mod tests {
         );
         assert_eq!(ids(eligible), [3]);
         assert_eq!(
-            ids(pool.select_for_block(BlockLimits::new(42_000).unwrap(), DEFAULT_BASE_FEE)),
+            ids(pool.select_after(
+                &Sequential,
+                &Ancestors::default(),
+                BlockLimits::new(42_000).unwrap(),
+                DEFAULT_BASE_FEE
+            )),
             [1, 3]
         );
         pool.prune_nonces(&consumed);
         assert_eq!(
-            ids(pool.select_for_block(BlockLimits::new(42_000).unwrap(), DEFAULT_BASE_FEE)),
+            ids(pool.select_after(
+                &Sequential,
+                &Ancestors::default(),
+                BlockLimits::new(42_000).unwrap(),
+                DEFAULT_BASE_FEE
+            )),
             [2, 3]
         );
     }

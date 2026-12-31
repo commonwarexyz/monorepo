@@ -1,0 +1,140 @@
+//! Keep a bounded set of decoded reads across consecutive blocks.
+//!
+//! ```text
+//!   parent P   -- execute A -->  reads of P + writes of A
+//!                                      |
+//!                                 digest of A
+//!                                      |
+//!   child of A -- take ----------------+
+//!   child of P -- reload from its own batches
+//! ```
+//!
+//! Cached values carry no journal locations. QMDB resolves those
+//! from the batches supplied for each block.
+
+use super::{PreloadedDb, staged::record};
+use crate::types::{AccountRecord, StateDiff};
+use alloy_primitives::{Address, B256, Bytes, U256};
+use commonware_parallel::Strategy;
+use std::sync::Arc;
+
+#[derive(Default)]
+pub(crate) struct Image {
+    pub(crate) db: PreloadedDb,
+    code_bytes: usize,
+}
+
+impl Image {
+    /// Keep the same history window as a fresh read of the ring.
+    pub(crate) fn parent(&mut self, height: u64, hash: B256) {
+        self.db
+            .block_hashes
+            .retain(|&h, _| h >= height.saturating_sub(256) && h < height);
+        self.db.block_hashes.insert(height - 1, hash);
+    }
+
+    /// Incorporate cold reads and advance them to the executed state.
+    /// A wipe discards the view instead of walking all cached slots.
+    pub(crate) fn advance(
+        mut self,
+        loaded: Option<Arc<PreloadedDb>>,
+        diff: &StateDiff,
+        strategy: &impl Strategy,
+        budget: usize,
+    ) -> Option<Self> {
+        if budget == 0 || !diff.cleared_storage.is_empty() {
+            return None;
+        }
+
+        // A complete allocation is installed by the first block's diff.
+        // Partial snapshots include known absences as well as live values.
+        let db = &mut self.db;
+        if let Some(loaded) = loaded {
+            db.block_hashes.clone_from(&loaded.block_hashes);
+            if loaded.complete {
+                db.complete = true;
+            } else if !db.complete {
+                db.accounts
+                    .extend(loaded.accounts.iter().map(|(&k, &v)| (k, v)));
+                db.storage
+                    .extend(loaded.storage.iter().map(|(&k, &v)| (k, v)));
+                for (&hash, code) in &loaded.codes {
+                    if db.codes.insert(hash, code.clone()).is_none() {
+                        self.code_bytes += code.len();
+                    }
+                }
+            }
+        }
+
+        // Never retain a caller's backing buffer for a short slice of code.
+        for update in &diff.code {
+            if let Some(old) = db.codes.get(&update.hash) {
+                self.code_bytes -= old.len();
+            }
+            self.code_bytes += update.code.len();
+            if self.code_bytes > budget {
+                return None;
+            }
+            db.insert_code(update.hash, Bytes::copy_from_slice(&update.code));
+        }
+
+        // An explicit zero is a known value in a partial view.
+        db.apply_values(diff, strategy, record);
+
+        // Only count the final contents. A repeated write occupies the
+        // same position, even when the parent is already at capacity.
+        let bytes = db.accounts.len() * size_of::<(Address, Option<AccountRecord>)>()
+            + db.storage.len() * size_of::<((Address, U256), U256)>()
+            + db.codes.len() * size_of::<B256>()
+            + self.code_bytes;
+        (bytes <= budget).then_some(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{CodeDiff, StorageDiff};
+    use alloy_primitives::keccak256;
+    use commonware_parallel::Sequential;
+
+    #[test]
+    fn image_budget_counts_unique_values_and_discards_wipes() {
+        let code = Bytes::from_static(&[0x60, 0x01, 0x00]);
+        let address = Address::repeat_byte(7);
+        let mut diff = StateDiff {
+            code: vec![CodeDiff {
+                hash: keccak256(&code),
+                code,
+            }],
+            storage: vec![StorageDiff {
+                address,
+                slot: U256::ZERO,
+                value: U256::ONE,
+            }],
+            ..StateDiff::default()
+        };
+        let limit =
+            size_of::<B256>() + diff.code[0].code.len() + size_of::<((Address, U256), U256)>();
+        let advance =
+            |view: Image, diff: &StateDiff, budget| view.advance(None, diff, &Sequential, budget);
+
+        // A disabled cache cannot retain even an empty view.
+        assert!(advance(Image::default(), &StateDiff::default(), 0).is_none());
+        assert!(advance(Image::default(), &diff, limit - 1).is_none());
+        let view = advance(Image::default(), &diff, limit).unwrap();
+
+        // Rewriting a slot at capacity retains a known zero. A new
+        // slot or a storage wipe discards the entire view.
+        diff.storage[0].value = U256::ZERO;
+        let view = advance(view, &diff, limit).unwrap();
+        assert_eq!(
+            view.db.loaded_storage(&address, &U256::ZERO),
+            Some(U256::ZERO)
+        );
+        diff.storage[0].slot = U256::ONE;
+        assert!(advance(view, &diff, limit).is_none());
+        diff.cleared_storage.push(address);
+        assert!(advance(Image::default(), &diff, usize::MAX).is_none());
+    }
+}

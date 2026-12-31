@@ -7,6 +7,7 @@ use commonware_codec::{
 };
 use commonware_cryptography::{Hasher, blake3};
 use commonware_cryptography_blake3::Blake3;
+use commonware_parallel::Strategy;
 use commonware_utils::sequence::FixedBytes;
 use evm2::evm::AccountInfo;
 use std::collections::{BTreeMap, BTreeSet};
@@ -177,6 +178,16 @@ pub struct AccountDiff {
     pub code_hash: B256,
 }
 
+impl AccountDiff {
+    pub(crate) fn record(&self) -> Option<AccountRecord> {
+        self.exists.then_some(AccountRecord {
+            nonce: self.nonce,
+            balance: self.balance,
+            code_hash: self.code_hash,
+        })
+    }
+}
+
 /// Final value of a storage slot written by the block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StorageDiff {
@@ -212,6 +223,24 @@ pub struct StateDiff {
 }
 
 impl StateDiff {
+    /// Restore key order for publication and pending-state lookups.
+    pub(crate) fn sort_keys(&mut self, strategy: &impl Strategy) {
+        strategy.join(
+            || {
+                if !self.accounts.is_sorted_by_key(|a| a.address) {
+                    strategy.sort_unstable_by(&mut self.accounts, |a, b| a.address.cmp(&b.address));
+                }
+            },
+            || {
+                if !self.storage.is_sorted_by_key(|s| (s.address, s.slot)) {
+                    strategy.sort_unstable_by(&mut self.storage, |a, b| {
+                        (a.address, a.slot).cmp(&(b.address, b.slot))
+                    });
+                }
+            },
+        );
+    }
+
     /// Constructs a canonical, strictly deduplicated [`StateDiff`] from maps.
     pub fn from_maps(
         accounts: BTreeMap<Address, Option<AccountRecord>>,

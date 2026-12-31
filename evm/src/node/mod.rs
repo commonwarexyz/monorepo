@@ -37,7 +37,7 @@ use commonware_utils::{
     sync::Mutex,
 };
 use rand_core::CryptoRng;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 /// Configuration for a `commonware-evm` validator node.
 #[derive(Clone, Debug)]
@@ -62,6 +62,12 @@ pub struct EvmConfig {
     pub max_timestamp_drift_secs: u64,
     /// Genesis account allocations (prefunded wallets, deployed contracts).
     pub genesis_alloc: BTreeMap<Address, GenesisAccount>,
+    /// Maximum key and value bytes retained in a decoded parent view.
+    /// Includes code payloads. Set to zero to load from QMDB for every block.
+    pub state_cache_bytes: usize,
+    /// After an empty block, wait up to this long for the first transaction.
+    /// Zero disables the wait. Leave time for execution before the leader timeout.
+    pub empty_block_wait: Duration,
     /// Mempool configuration.
     pub mempool: MempoolConfig,
     /// Partition prefix for QMDB & outbox storage.
@@ -81,6 +87,8 @@ impl Default for EvmConfig {
             genesis_timestamp: 1_700_000_000,
             max_timestamp_drift_secs: 2,
             genesis_alloc: BTreeMap::new(),
+            state_cache_bytes: 256 << 20,
+            empty_block_wait: Duration::ZERO,
             mempool: MempoolConfig::default(),
             partition_prefix: "commonware-evm".to_string(),
         }
@@ -162,6 +170,7 @@ where
     fee_policy: FeePolicy,
     sink: Sink,
     strategy: S,
+    execution: Option<S>,
     bootstrap: Option<Bootstrap<SB::Name, Staking::Peer>>,
     trusted_committees: Vec<(Epoch, Set<SB::Name>)>,
 }
@@ -190,6 +199,7 @@ impl EvmNode {
             fee_policy: FeePolicy::Eip1559CoinbaseEndOfBlock,
             sink: NoopSink,
             strategy,
+            execution: None,
             bootstrap: None,
             trusted_committees: Vec::new(),
         }
@@ -206,6 +216,14 @@ where
     /// Sets the fee settlement policy (default: [`FeePolicy::Eip1559CoinbaseEndOfBlock`]).
     pub const fn with_fee_policy(mut self, fee_policy: FeePolicy) -> Self {
         self.fee_policy = fee_policy;
+        self
+    }
+
+    /// Use a separate strategy for transaction selection, execution and
+    /// preparing state changes. Consensus, signature verification and QMDB
+    /// share the original strategy. By default all use the same resources.
+    pub fn with_execution_strategy(mut self, strategy: S) -> Self {
+        self.execution = Some(strategy);
         self
     }
 
@@ -235,6 +253,7 @@ where
             fee_policy: self.fee_policy,
             sink,
             strategy: self.strategy,
+            execution: self.execution,
             bootstrap: self.bootstrap,
             trusted_committees: self.trusted_committees,
         }
@@ -402,6 +421,7 @@ where
             outbox_sender.clone(),
             finalized_height.clone(),
             metrics.clone(),
+            self.execution.unwrap_or_else(|| self.strategy.clone()),
             self.strategy,
         );
 
@@ -482,6 +502,7 @@ where
     SB: SchemeBuilder,
     SB::Scheme: commonware_cryptography::certificate::UnboundedCodec,
     Staking: StakingPolicy<SB::Name>,
+    F: BlockFormat<SB::Name>,
     S: Strategy,
 {
     /// Peer and voting information used only during state sync.

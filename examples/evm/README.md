@@ -98,6 +98,8 @@ schedule. The deployer runs each validator with `--hosts` and `--config`.
 
 ```bash
 umask 077
+export CARGO_PROFILE_RELEASE_LTO=thin
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 cargo build --release -p commonware-evm-example --features fleet --bin commonware-evm-fleet
 target/release/commonware-evm-fleet generate --tag "$TAG" --output "$RUN"
 deployer aws create --config "$RUN/config.yaml"
@@ -110,9 +112,31 @@ restart in the same directory. It prepares one signature per transaction, then
 waits for authenticated records from all peers. The same physical leader
 opens each epoch's first term. Real epochs, votes and voting keys advance.
 
+An idle leader can run through a finite voting schedule while another
+validator is still applying the final blocks. After an empty block, an
+empty pool waits up to 100 ms for admission. The fleet keeps four epochs
+of finalized blocks available for backfill. A single missing block can
+hold up every later height. The single-region fleet gives a fetch attempt
+500 ms before retrying. Set `OrchestratorConfig::fetch_timeout` for the
+latency and bandwidth of your deployment. Every replica must report the
+full workload before a run is complete.
+
+Pass `--workers` to set the compute budget per validator. The leader
+reserves one third for admission and workload checks, rounded down.
+Each validator reserves one third for execution. The rest handles
+consensus, signature checks and QMDB. For 52 workers the leader has 17
+for admission, 17 for execution and 18 for the shared work. Followers
+have 17 for execution and 35 for shared work. A stage without a dedicated worker
+shares the consensus pool.
+
 Each validator shares a 2,048 MiB page cache across the state and consensus
 journals. Pass `--page-cache-mib` to `generate` to change the budget. Journal
-cache hits include reads served from the in-memory tail.
+cache hits include reads served from the in-memory tail. The separate
+`--state-cache-mib` budget covers the keys, values and code bytes of a
+decoded parent. It defaults to 256 MiB. Zero disables this cache. Its
+budget excludes allocation overhead and concurrent execution snapshots.
+
+### Uniform traffic
 
 The default workload uses 100,000 wallets. Each transfers 1 gwei
 to its own recipient. Every validator checks the credited balances. Pass
@@ -141,3 +165,44 @@ Separate opening payments from steady traffic and include the elapsed
 time for empty blocks and epoch changes. This measures validator throughput
 with local submission and presigned transactions. RPC, wallet signing and
 external indexing are outside the timed path.
+
+### Recorded activity
+
+Pass `--activity FILE` to replace the uniform rounds with a sequence of
+wallet and destination pairs. Each row contains two little-endian
+integers. There is no header.
+
+```text
+              u32                  i32
+transfer      sender               recipient
+clob          trader               +market buys, -market sells
+
+order rows    (0, +3)   (1, -3)   (0, -1)
+wallet 0      buy 3 -------------> sell 1
+wallet 1                sell 3
+```
+
+Wallet IDs start at zero and must be dense. Every wallet must send at
+least once. A transfer needs a different recipient. Market numbers start
+at one. Use `--wallets` to check the number inferred from the input.
+
+The leader opens each funded wallet with a signed, zero-value self-call.
+Once all openings have applied, it admits up to `--window` rows from
+the input, then replaces each applied transaction with the next row.
+The default window is 65,536. Each wallet submits consecutive nonces
+together, up to the sender limit. An applied receipt lets that wallet
+extend its pending prefix. If the pool already retired the prefix, the
+generator waits for the next receipt and offers the same signed bytes.
+The mempool chooses block order across wallets.
+
+The file sets activity and trade direction. An order can rest without
+a fill, including in a recording with only buys. The contract, quantities
+and crossing prices are the same as for uniform traffic. A trader's
+first order in each market reserves gas for a new position. For
+transfers every replica checks the senders' and recipients' balances
+after accounting for value and fees.
+
+Use the last replica's application of the final opening as the start
+and the last replica's application of the final row as the end. Include
+initial admission, empty blocks and the time to drain the window.
+`complete` reports the number of distinct senders after opening.

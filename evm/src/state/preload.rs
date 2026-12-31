@@ -6,14 +6,14 @@
 //!   witness ----> slot ID ---------> public key or WOTS+C spending key
 //! ```
 
-use super::{EvmUnmerkleized, PreloadedDb, StagedState, StateMisses};
+use super::{EvmUnmerkleized, PreloadedDb, StagedState};
 use alloy_consensus::{Transaction as _, transaction::Recovered};
 use alloy_primitives::{Address, B256, TxKind, U256};
 use commonware_evm_rules::{
     ACCOUNT_MANAGER_ADDRESS as MANAGER, AaAuthMode, BootstrapSpec, CwTxEnvelope, KeyType,
     TxAaNative,
     aa::{
-        encode_key_blob, key_blob_id, slot_account_meta, slot_active_key_id,
+        KeySlotMeta, encode_key_blob, key_blob_id, slot_account_meta, slot_active_key_id,
         slot_key_blob_registered, slot_key_escrow, slot_key_id, slot_key_meta, slot_key_selectors,
         slot_key_target, slot_nonce_2d,
         storage::{active_slot, slot_ethereum_signer},
@@ -25,51 +25,79 @@ use commonware_parallel::Strategy;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
 
-// A rotation between admission and proposal can change the key in this slot.
-pub(crate) struct SpendingKey {
-    owner: Address,
-    id_slot: U256,
-    hint: Option<B256>,
-}
-
-impl SpendingKey {
-    fn slots(&self, id: B256) -> [(Address, U256); 2] {
-        [
-            wots::slot_header(self.owner, id),
-            wots::slot_head(self.owner, id),
-        ]
-        .map(|slot| (MANAGER, slot))
-    }
-
-    pub(crate) fn missing(&self, parent: &PreloadedDb) -> Option<[(Address, U256); 2]> {
-        let word = parent.storage[&(MANAGER, self.id_slot)];
-        let id = B256::from(word.to_be_bytes::<32>());
-        if word.is_zero() || self.hint == Some(id) {
-            return None;
-        }
-        Some(self.slots(id))
-    }
+fn payment_slots(owner: Address, id: B256) -> [U256; 2] {
+    [wots::slot_header(owner, id), wots::slot_head(owner, id)]
 }
 
 enum Signer {
     Ethereum(U256),
-    Registered { id: U256, meta: U256 },
+    Registered {
+        id: U256,
+        meta: U256,
+        hint: Option<B256>,
+    },
+}
+
+#[derive(Default)]
+struct Additional {
+    slots: Vec<U256>,
+    codes: Vec<B256>,
+}
+
+impl Additional {
+    // A rotation can change both the algorithm and the key between
+    // admission and execution. Only a matching live ID validates a hint.
+    fn resolve(mut self, db: &PreloadedDb, owner: Address, signer: Signer) -> Self {
+        match signer {
+            Signer::Ethereum(reverse) => {
+                if let Some(slot) = active_slot(db.storage[&(MANAGER, reverse)]) {
+                    self.slots.push(slot_key_meta(owner, slot));
+                }
+            }
+            Signer::Registered { id, meta, hint } => {
+                let word = db.storage[&(MANAGER, id)];
+                if word.is_zero() {
+                    return self;
+                }
+                let id = B256::from(word.to_be_bytes::<32>());
+                if KeySlotMeta::decode_word(db.storage[&(MANAGER, meta)])
+                    .is_some_and(|key| key.key_type == KeyType::WotsC)
+                {
+                    if hint != Some(id) {
+                        self.slots.extend(payment_slots(owner, id));
+                    }
+                } else {
+                    self.codes.push(id);
+                }
+            }
+        }
+        self
+    }
+
+    fn merge(mut self, other: Self) -> Self {
+        self.slots.extend(other.slots);
+        self.codes.extend(other.codes);
+        self
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Preload {
     pub(crate) accounts: Vec<Address>,
     pub(crate) storage: Vec<(Address, U256)>,
-    pub(crate) spending_keys: Vec<SpendingKey>,
     signers: Vec<(Address, Signer)>,
 }
 
 impl Preload {
-    fn payment(&mut self, key: SpendingKey) {
-        if let Some(id) = key.hint {
-            self.storage.extend(key.slots(id));
+    fn registered(&mut self, owner: Address, slot: u16, hint: Option<B256>) {
+        let id = slot_key_id(owner, slot);
+        let meta = slot_key_meta(owner, slot);
+        self.words([meta, id]);
+        if let Some(hint) = hint {
+            self.words(payment_slots(owner, hint));
         }
-        self.spending_keys.push(key);
+        self.signers
+            .push((owner, Signer::Registered { id, meta, hint }));
     }
 
     fn words(&mut self, slots: impl IntoIterator<Item = U256>) {
@@ -113,7 +141,7 @@ impl Preload {
                     slot_key_blob_registered(id),
                 ]);
                 if kind == KeyType::WotsC {
-                    self.words([wots::slot_header(owner, id), wots::slot_head(owner, id)]);
+                    self.words(payment_slots(owner, id));
                 }
             }
         }
@@ -122,19 +150,8 @@ impl Preload {
         if tx.auth_mode == AaAuthMode::BootstrapPq as u8 {
             return;
         }
-        for w in &tx.signers {
-            let id_slot = slot_key_id(owner, w.key_slot);
-            let meta = slot_key_meta(owner, w.key_slot);
-            self.words([meta, id_slot]);
-            self.signers
-                .push((owner, Signer::Registered { id: id_slot, meta }));
-            if wots::Witness::parse(&w.signature).is_ok() {
-                self.payment(SpendingKey {
-                    owner,
-                    id_slot,
-                    hint,
-                });
-            }
+        for witness in &tx.signers {
+            self.registered(owner, witness.key_slot, hint);
         }
         if tx.nonce_key != 0 {
             let slot = tx.nonce_key;
@@ -183,51 +200,74 @@ impl Preload {
     }
 
     pub(crate) async fn stage<E: Context + Spawner, S: Strategy>(
-        self,
+        mut self,
         batches: EvmUnmerkleized<E, S>,
         snapshot: PreloadedDb,
         strategy: &impl Strategy,
     ) -> Result<StagedState<E, S>, ExecutionError> {
-        let staged =
-            StagedState::stage(batches, self.accounts, self.storage, snapshot, strategy).await?;
-        let db = staged.snapshot();
-
-        // The signed envelope names a slot. Only the parent determines its
-        // current key, including after an intervening rotation.
-        let mut extra = StateMisses::default();
-        let heads = strategy.map_collect_vec(self.spending_keys, |key| key.missing(db));
-        extra.storage.extend(heads.into_iter().flatten().flatten());
-        for (owner, kind) in self.signers {
-            match kind {
-                Signer::Ethereum(reverse) => {
-                    if let Some(slot) = active_slot(db.storage[&(MANAGER, reverse)]) {
-                        extra.storage.insert((MANAGER, slot_key_meta(owner, slot)));
-                    }
-                }
-                Signer::Registered { id, meta } => {
-                    let word = db.storage[&(MANAGER, id)];
-                    let meta = db.storage[&(MANAGER, meta)];
-                    let stateful = commonware_evm_rules::aa::KeySlotMeta::decode_word(meta)
-                        .is_some_and(|key| key.key_type == KeyType::WotsC);
-                    if !word.is_zero() && !stateful {
-                        extra.codes.insert(B256::from(word.to_be_bytes::<32>()));
-                    }
-                }
-            }
-        }
-        extra.storage.retain(|key| !db.storage.contains_key(key));
-        if extra.is_empty() {
-            return Ok(staged);
-        }
-        staged.expand(extra).await
+        let accounts = std::mem::take(&mut self.accounts);
+        let storage = std::mem::take(&mut self.storage);
+        let staged = StagedState::stage(batches, accounts, storage, snapshot, strategy).await?;
+        self.resolve(staged, strategy).await
     }
 
-    pub(crate) fn merge(mut self, other: Self) -> Self {
-        self.accounts.extend(other.accounts);
-        self.storage.extend(other.storage);
-        self.spending_keys.extend(other.spending_keys);
-        self.signers.extend(other.signers);
-        self
+    pub(crate) async fn expand_while<E: Context + Spawner, S: Strategy, T>(
+        mut self,
+        staged: StagedState<E, S>,
+        strategy: &impl Strategy,
+        worker: impl Future<Output = T>,
+    ) -> Result<(StagedState<E, S>, T), ExecutionError> {
+        let accounts = std::mem::take(&mut self.accounts);
+        let storage = std::mem::take(&mut self.storage);
+        let (staged, result) = staged
+            .expand_while(accounts, storage, Default::default(), strategy, worker)
+            .await?;
+        Ok((self.resolve(staged, strategy).await?, result))
+    }
+
+    async fn resolve<E: Context + Spawner, S: Strategy>(
+        self,
+        staged: StagedState<E, S>,
+        strategy: &impl Strategy,
+    ) -> Result<StagedState<E, S>, ExecutionError> {
+        // Read each signer's metadata once. Concurrent groups can share
+        // a key, so deduplicate the follow-up reads before assigning slots.
+        let db = staged.snapshot();
+        let mut extra = strategy.fold(
+            self.signers,
+            Additional::default,
+            |extra, (owner, signer)| extra.resolve(db, owner, signer),
+            Additional::merge,
+        );
+        if extra.slots.is_empty() && extra.codes.is_empty() {
+            return Ok(staged);
+        }
+        strategy.sort_unstable_by(&mut extra.slots, Ord::cmp);
+        extra.slots.dedup();
+        let storage = extra
+            .slots
+            .into_iter()
+            .map(|slot| (MANAGER, slot))
+            .collect();
+        let codes = extra.codes.into_iter().collect();
+        let (staged, ()) = staged
+            .expand_while(Vec::new(), storage, codes, strategy, std::future::ready(()))
+            .await?;
+        Ok(staged)
+    }
+
+    pub(crate) fn extend(&mut self, lists: Vec<Self>) {
+        self.accounts
+            .reserve(lists.iter().map(|p| p.accounts.len()).sum());
+        self.storage
+            .reserve(lists.iter().map(|p| p.storage.len()).sum());
+        self.signers
+            .reserve(lists.iter().map(|p| p.signers.len()).sum());
+        for list in lists {
+            self.accounts.extend(list.accounts);
+            self.storage.extend(list.storage);
+            self.signers.extend(list.signers);
+        }
     }
 }
 
@@ -244,28 +284,54 @@ mod tests {
         let old = B256::repeat_byte(3);
         let mut parent = PreloadedDb::default();
         parent.insert_storage(MANAGER, id_slot, U256::from_be_bytes(live.0));
-        let slots = |id| {
-            [
-                (MANAGER, wots::slot_header(owner, id)),
-                (MANAGER, wots::slot_head(owner, id)),
-            ]
+        let mut meta = KeySlotMeta {
+            active: true,
+            role: commonware_evm_rules::TxAuthRole::FullAccess,
+            key_type: KeyType::WotsC,
+            weight: 1,
+            valid_after: 0,
+            valid_until: 0,
+            selector_count: 0,
         };
+        parent.insert_storage(MANAGER, slot_key_meta(owner, 2), meta.encode_word());
 
         // A matching hint puts both reads in the first batch. A stale or
         // missing hint must expand that batch with the parent's slots.
-        for hint in [Some(live), Some(old), None] {
+        let resolve = |hint, db: &PreloadedDb| {
             let mut keys = Preload::default();
-            keys.payment(SpendingKey {
-                owner,
-                id_slot,
-                hint,
-            });
+            keys.registered(owner, 2, hint);
+            let mut expected = vec![slot_key_meta(owner, 2), id_slot];
+            if let Some(id) = hint {
+                expected.extend([wots::slot_header(owner, id), wots::slot_head(owner, id)]);
+            }
             assert_eq!(
                 keys.storage,
-                hint.into_iter().flat_map(slots).collect::<Vec<_>>()
+                expected
+                    .into_iter()
+                    .map(|slot| (MANAGER, slot))
+                    .collect::<Vec<_>>()
             );
-            let missing = keys.spending_keys[0].missing(&parent);
-            assert_eq!(missing, (hint != Some(live)).then(|| slots(live)));
+            let (owner, signer) = keys.signers.pop().unwrap();
+            Additional::default().resolve(db, owner, signer)
+        };
+        for hint in [Some(live), Some(old), None] {
+            let extra = resolve(hint, &parent);
+            assert!(extra.codes.is_empty());
+            if hint == Some(live) {
+                assert!(extra.slots.is_empty());
+            } else {
+                assert_eq!(
+                    extra.slots,
+                    [wots::slot_header(owner, live), wots::slot_head(owner, live)]
+                );
+            }
         }
+
+        // A stateless replacement needs its blob even with a matching hint.
+        meta.key_type = KeyType::MlDsa65;
+        parent.insert_storage(MANAGER, slot_key_meta(owner, 2), meta.encode_word());
+        let extra = resolve(Some(live), &parent);
+        assert_eq!(extra.codes, [live]);
+        assert!(extra.slots.is_empty());
     }
 }

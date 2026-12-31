@@ -47,7 +47,7 @@ use commonware_evm::{
         tx::TX_AA_NATIVE_TYPE,
     },
     state::{EvmDatabases, EvmUnmerkleized, GenesisSnapshot, PreloadedDb, build_genesis_alloc},
-    types::{AccountRecord, CodeBytes, block::Whole},
+    types::{AccountRecord, CodeBytes, block::Whole, state::account_key},
 };
 use commonware_glue::stateful::{
     Application as _, ExecutionError, Finality, Input, Proposed, db::DatabaseSet as _,
@@ -117,7 +117,7 @@ fn eip1559(key: &SigningKey, nonce: u64, to: Address, gas_limit: u64, input: Byt
 fn decode_cw_tx(raw: &Bytes, sender: Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError> {
     if raw.first().copied() == Some(TX_AA_NATIVE_TYPE) {
         let tx = TxAaNative::decode_2718(raw).map_err(ExecutionError::Invalid)?;
-        return Ok(Recovered::new_unchecked(CwTxEnvelope::AaNative(tx), sender));
+        return Ok(Recovered::new_unchecked(CwTxEnvelope::from(tx), sender));
     }
     let mut slice = raw.as_ref();
     let env =
@@ -2999,7 +2999,7 @@ fn state_pricing_meters_a_wallet_once_across_admission_and_execution() {
         signed.push((tx.encode_2718(), wallet.address()));
         pool.submit_raw_tx_with_db(tx.encode_2718(), &db, 0)
             .unwrap();
-        let tx = Recovered::new_unchecked(CwTxEnvelope::AaNative(tx), wallet.address());
+        let tx = Recovered::new_unchecked(CwTxEnvelope::from(tx), wallet.address());
         let result = evm.transact(&tx).unwrap().commit();
         let bytes = if nonce == 0 {
             7 * 64 + key_size as u64
@@ -3202,6 +3202,141 @@ async fn build_at_view(
 }
 
 #[test]
+fn child_execution_uses_the_named_parent_even_after_a_replacement() {
+    deterministic::Runner::default().start(|context| async move {
+        // Both branches consume nonce zero. Only B credits the receiver.
+        //
+        //             +-- A (+0)  --> same payment (+17)
+        //     genesis |
+        //             +-- B (+17) --> same payment (+17)
+        let (key, sender) = secp_key(86);
+        let mut alloc = BTreeMap::new();
+        fund(&mut alloc, sender);
+        fund(&mut alloc, RECEIVER);
+        let gas = payment_call(RECEIVER).gas_limit;
+        let built = proposer(&context, alloc, gas).await;
+        let db = Databases::init(context.child("db"), built.db_config, None).await;
+        let mut app = built.application;
+        let genesis = app.genesis().await;
+        let base = PreloadedDb::from_genesis_alloc(app.genesis_alloc(), Default::default());
+        let submit = |raw| built.mempool.submit_raw_tx_with_db(raw, &base, 0).unwrap();
+        let fee = u128::from(DEFAULT_BASE_FEE);
+        let a = eip1559(&key, 0, RECEIVER, gas, Bytes::new());
+        let b = implicit_call(&key, sender, 0, 4 * fee, Bytes::new());
+        let payment = implicit_call(&key, sender, 1, 2 * fee, Bytes::new());
+
+        // Check the predicted execution on A, then replace A's transaction.
+        submit(a.clone());
+        submit(payment.clone());
+        let left = build_next(
+            &context,
+            &app,
+            &genesis,
+            Databases::new_batches(&db.readers()).await.unwrap(),
+        )
+        .await;
+        assert_eq!(left.block.transactions, [a]);
+        let warm = build_next(
+            &context,
+            &app,
+            &left.block,
+            Databases::fork_batches(&left.merkleized),
+        )
+        .await;
+        assert_eq!(warm.block.transactions, [payment.clone()]);
+        submit(b.clone());
+        let right = build_at_view(
+            &context,
+            &app,
+            &genesis,
+            Databases::new_batches(&db.readers()).await.unwrap(),
+            View::new(3),
+        )
+        .await;
+        assert_eq!(right.block.transactions, [b]);
+
+        // The last cached parent is B. Build on A first with identical
+        // signed bytes and compare the result to the warm execution.
+        for (parent, credit) in [(&left, 17u64), (&right, 34)] {
+            let child = build_at_view(
+                &context,
+                &app,
+                &parent.block,
+                Databases::fork_batches(&parent.merkleized),
+                View::new(4),
+            )
+            .await;
+            assert_eq!(child.block.transactions, [payment.clone()]);
+            let (accounts, _, _) = Databases::fork_batches(&child.merkleized);
+            let account = accounts.get(&account_key(RECEIVER)).await.unwrap().unwrap();
+            assert_eq!(account.balance, U256::from(RICH) + U256::from(credit));
+            if credit == 17 {
+                assert_eq!(child.block.accounts_root, warm.block.accounts_root);
+                assert_eq!(child.block.storage_root, warm.block.storage_root);
+                assert_eq!(
+                    child.block.header.receipts_root,
+                    warm.block.header.receipts_root
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn a_late_bid_waits_for_the_next_selection() {
+    deterministic::Runner::default().start(|context| async move {
+        // Each block fits one bid. C arrives after B has started executing.
+        //
+        //     pool       selected      included
+        //     A B             -            A
+        //       B C           B            B
+        //         C           C            C
+        let mut alloc = BTreeMap::new();
+        let [a, b, c] = [(51, 4), (52, 2), (53, 3)].map(|(seed, multiplier)| {
+            let (key, sender) = secp_key(seed);
+            fund(&mut alloc, sender);
+            implicit_call(
+                &key,
+                sender,
+                0,
+                multiplier * u128::from(DEFAULT_BASE_FEE),
+                Bytes::new(),
+            )
+        });
+        let built = proposer(&context, alloc, payment_call(RECEIVER).gas_limit).await;
+        let db = Databases::init(context.child("db"), built.db_config, None).await;
+        let mut app = built.application;
+        let mut parent = app.genesis().await;
+        let mut batches = Databases::new_batches(&db.readers()).await.unwrap();
+        let snapshot = PreloadedDb::from_genesis_alloc(app.genesis_alloc(), Default::default());
+        let submit = |raw| {
+            built
+                .mempool
+                .submit_raw_tx_with_db(raw, &snapshot, 0)
+                .unwrap()
+        };
+        submit(a.clone());
+        submit(b.clone());
+
+        // Cross a clock tick while B is waiting for its proposal request.
+        for (i, expected) in [a, b, c.clone()].into_iter().enumerate() {
+            if i == 1 {
+                context.sleep(Duration::from_secs(2)).await;
+                submit(c.clone());
+            }
+            let proposed = build_next(&context, &app, &parent, batches).await;
+            parent = proposed.block;
+            assert_eq!(parent.transactions, [expected]);
+            assert_eq!(
+                parent.header.transactions_root,
+                commonware_evm_rules::compute_transactions_root(&parent.transactions)
+            );
+            batches = Databases::fork_batches(&proposed.merkleized);
+        }
+    });
+}
+
+#[test]
 fn dynamic_reads_resume_without_restarting_or_deferring_calls() {
     deterministic::Runner::default().start(|context| async move {
         // Each call follows a different chain of 200 dependent storage reads.
@@ -3355,6 +3490,10 @@ fn mempool_payment_that_lost_its_funding_cannot_block_other_wallets() {
         )
         .await;
         assert!(child.block.transactions.is_empty());
+        assert_eq!(
+            child.block.header.transactions_root,
+            commonware_evm_rules::compute_transactions_root::<Bytes>(&[])
+        );
         let next = build_next(
             &context,
             &app,
@@ -3636,7 +3775,7 @@ fn wots_batch_checks_each_successive_head_even_when_the_call_reverts() {
 
     // Exercise both full groups and the partial group. Each payment needs
     // its predecessor's successor, including the call that reverts.
-    let txs: Vec<_> = (1..=33)
+    let txs: Vec<_> = (1..=257)
         .map(|step| payment(step, if step == 1 { CHASE_CONTRACT } else { RECEIVER }))
         .collect();
     let ordered = propose(&db, 2, &txs, false).unwrap();
@@ -3655,7 +3794,7 @@ fn wots_batch_checks_each_successive_head_even_when_the_call_reverts() {
         tx.signers[0].signature = signature.into();
         tx.encode_2718()
     };
-    for i in [0, 16, 32] {
+    for i in [0, 128, 256] {
         let mut bad = txs.clone();
         bad[i].0 = forged(&txs[i].0);
         assert!(
@@ -3664,6 +3803,36 @@ fn wots_batch_checks_each_successive_head_even_when_the_call_reverts() {
         );
     }
     assert_eq!(wots_cursor(&db, &wallet), 1);
+
+    // A single submission spans several verification batches. A forged
+    // link can never supply a key to the following batch.
+    let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
+    let mut raws: Vec<_> = txs.iter().map(|(raw, _)| raw.clone()).collect();
+    let pool = Mempool::new(MempoolConfig::default());
+    raws[127] = forged(&raws[127]);
+    let results = pool.submit_batch_with_db(&raws, &db, 0, &rayon);
+    assert!(results[..127].iter().all(Result::is_ok));
+    assert!(results[127..].iter().all(Result::is_err));
+    assert_eq!(pool.status().0, 127);
+
+    // The valid suffix extends the original prefix. With one predecessor
+    // retired, the same stale view can no longer authorize the suffix.
+    raws[127] = txs[127].0.clone();
+    let suffix = &raws[127..];
+    let results = pool.submit_batch_with_db(suffix, &db, 0, &rayon);
+    assert_eq!(results.len(), suffix.len());
+    for (result, raw) in results.iter().zip(suffix) {
+        assert_eq!(*result, Ok(keccak256(raw)));
+    }
+    assert_eq!(pool.pending_nonce(owner, 0), Some(258));
+    pool.evict_hashes(&[keccak256(&suffix[0])]);
+    pool.prune_nonces(&[((owner, 0), 2)]);
+    assert!(
+        pool.submit_batch_with_db(suffix, &db, 0, &rayon)
+            .iter()
+            .all(Result::is_err)
+    );
+    assert_eq!(pool.status().0, 126);
 
     // A forged signature cannot reserve the nonce. Both valid payments
     // can then enter the same batch in order.
@@ -3674,7 +3843,6 @@ fn wots_batch_checks_each_successive_head_even_when_the_call_reverts() {
         txs[0].0.clone(),
         txs[1].0.clone(),
     ];
-    let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
     let admitted = pool.submit_batch_with_db(&inputs, &db, 0, &rayon);
     assert_eq!(admitted.len(), inputs.len());
     assert!(admitted[0].is_err() && admitted[1].is_err());
@@ -3682,7 +3850,7 @@ fn wots_batch_checks_each_successive_head_even_when_the_call_reverts() {
     assert_eq!(admitted[3], Ok(keccak256(&txs[1].0)));
     assert_eq!(pool.status().0, 2);
     db.apply_diff(&replay.diff);
-    assert_eq!(wots_cursor(&db, &wallet), 34);
+    assert_eq!(wots_cursor(&db, &wallet), 1 + txs.len() as u64);
 }
 
 #[test]

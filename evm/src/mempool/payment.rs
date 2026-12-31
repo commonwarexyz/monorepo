@@ -46,6 +46,32 @@ pub(super) struct PaymentPlan {
 }
 
 impl PaymentPlan {
+    // Predict the next verification input from the proposed witness.
+    // The prediction is valid only if the entire prefix authenticates.
+    pub(super) fn successor(&self, predecessor: B256, tx: &TxAaNative) -> Option<Self> {
+        let [signer] = tx.signers.as_slice() else {
+            return None;
+        };
+        if tx.auth_mode != AaAuthMode::Registered as u8 || signer.key_slot != self.change.slot {
+            return None;
+        }
+        let proof = Witness::parse(&signer.signature).ok()?;
+        let head = self.change.successor();
+        if wots::cursor(head.word) != Some(proof.cursor()) {
+            return None;
+        }
+        Some(Self {
+            change: Change {
+                slot: signer.key_slot,
+                head,
+                next: proof.successor(),
+                opens: false,
+            },
+            live: self.live,
+            predecessor: Some(predecessor),
+        })
+    }
+
     /// Recheck the prefix under the sender lock. A prerequisite can leave
     /// the pool between signature verification and insertion.
     pub fn check_prefix(&self, queue: &Queue, floor: u64, nonce: u64) -> Result<(), MempoolError> {

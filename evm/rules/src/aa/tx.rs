@@ -11,10 +11,10 @@ use crate::{
             verify_signature,
         },
         storage::{
-            AccountMeta, KeySlotMeta, ethereum_signer, install_key, load_key_blob,
-            read_account_meta, read_key_escrow, read_key_id, read_key_meta, read_key_selectors,
-            read_key_target, read_nonce_2d, selector_allowed, stage_key_blob, write_account_meta,
-            write_key_escrow, write_nonce_2d,
+            AccountMeta, KeySlotMeta, account_meta_at, ethereum_signer, install_key, key_id_at,
+            key_meta_at, load_key_blob, read_key_escrow, read_key_selectors, read_key_target,
+            read_nonce_2d, selector_allowed, slot_account_meta, slot_key_id, slot_key_meta,
+            stage_key_blob, write_account_meta, write_key_escrow, write_nonce_2d,
         },
         wots,
     },
@@ -43,7 +43,7 @@ use evm2::{
     interpreter::GasTracker,
     registry::{HandlerError, HandlerResult, TxRequest},
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::Deref};
 
 /// Maximum number of co-signers permitted in a single `0x7a` multisig transaction.
 pub const MAX_AA_SIGNERS: usize = 16;
@@ -318,6 +318,58 @@ pub struct TxAaNative {
     pub signers: Vec<AaSignerWitness>,
 }
 
+/// An immutable transaction and the hashes that depend only on its bytes.
+/// Decoders can compute these before the preceding calls have finished.
+/// Key IDs, permissions and spending heads still come from live storage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AaEnvelope {
+    tx: TxAaNative,
+    digest: B256,
+    account: U256,
+    slots: Vec<KeySlots>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KeySlots {
+    meta: U256,
+    id: U256,
+}
+
+impl From<TxAaNative> for AaEnvelope {
+    fn from(tx: TxAaNative) -> Self {
+        // Stateless validation rejects any excess witnesses before lookup.
+        let slots = tx
+            .signers
+            .iter()
+            .take(MAX_AA_SIGNERS)
+            .map(|w| KeySlots {
+                meta: slot_key_meta(tx.sender, w.key_slot),
+                id: slot_key_id(tx.sender, w.key_slot),
+            })
+            .collect();
+        Self {
+            digest: tx.signing_digest(),
+            account: slot_account_meta(tx.sender),
+            tx,
+            slots,
+        }
+    }
+}
+
+impl AaEnvelope {
+    pub(crate) const fn transaction(&self) -> &TxAaNative {
+        &self.tx
+    }
+}
+
+impl Deref for AaEnvelope {
+    type Target = TxAaNative;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tx
+    }
+}
+
 impl Decodable for TxAaNative {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let fields = &mut Header::decode_bytes(buf, true)?;
@@ -550,18 +602,19 @@ impl WitnessSource {
 /// A stateful witness is consumed once, before the reversible call frame.
 fn verify_registered(
     evm: &mut Evm<'_, CwEvmTypes>,
-    tx: &TxAaNative,
-    witness: &AaSignerWitness,
+    tx: &AaEnvelope,
+    index: usize,
     kind: KeyType,
-    digest: B256,
-    advances: &mut Vec<(B256, wots::Advance)>,
+    advances: &mut Vec<(U256, wots::Advance)>,
     source: WitnessSource,
 ) -> HandlerResult<u64> {
-    let id = read_key_id(evm, tx.sender, witness.key_slot)?;
+    let witness = &tx.signers[index];
+    let digest = tx.digest;
+    let id = key_id_at(evm, tx.slots[index].id)?;
     if kind == KeyType::WotsC {
         let update =
             wots::verify_live(evm, tx.sender, id, digest, witness, source)?.map_err(invalid)?;
-        advances.push((id, update));
+        advances.push(update);
         return Ok(kind.verify_gas() + wots::ADVANCE_GAS);
     }
     let blob =
@@ -639,7 +692,7 @@ pub fn validate_relayed(
     host: &mut Evm<'_, CwEvmTypes>,
     signed: &Recovered<CwTxEnvelope>,
 ) -> HandlerResult<()> {
-    let Some(tx) = signed.inner().as_aa_native() else {
+    let CwTxEnvelope::AaNative(tx) = signed.inner() else {
         return host.validate_tx(signed);
     };
 
@@ -659,7 +712,7 @@ pub fn validate_relayed(
 
 /// Verify the witnesses, consume their nonces and charge for the call.
 pub fn prepare_aa_native(
-    req: &mut TxRequest<'_, '_, CwEvmTypes, TxAaNative>,
+    req: &mut TxRequest<'_, '_, CwEvmTypes, AaEnvelope>,
 ) -> HandlerResult<PreparedAaTx> {
     prepare(
         req.host,
@@ -673,7 +726,7 @@ pub fn prepare_aa_native(
 fn prepare(
     host: &mut Evm<'_, CwEvmTypes>,
     envelope: &CwTxEnvelope,
-    tx: &TxAaNative,
+    tx: &AaEnvelope,
     signer: Address,
     source: WitnessSource,
 ) -> HandlerResult<PreparedAaTx> {
@@ -729,7 +782,7 @@ fn prepare(
     validate_floor_gas(tx.gas_limit, floor_gas)?;
 
     // The account nonce orders full-access calls, including stateful signatures.
-    let meta = read_account_meta(host, caller)?;
+    let meta = account_meta_at(host, tx.account)?;
     let mode = AaAuthMode::from_u8(tx.auth_mode).ok_or_else(|| invalid("invalid auth_mode"))?;
     let (sender_nonce, balance) = {
         let sender = host.state_mut().account(&caller)?;
@@ -755,7 +808,7 @@ fn prepare(
             got: tx.nonce,
         });
     }
-    let digest = tx.signing_digest();
+    let digest = tx.digest;
     let timestamp = host.block().timestamp.to::<u64>();
     let mut advances = Vec::new();
 
@@ -796,12 +849,11 @@ fn prepare(
                 let mut total_weight: u16 = 0;
                 let mut pq_weight: u16 = 0;
                 let mut all_pq = true;
-                for witness in &tx.signers {
-                    let kmeta =
-                        read_key_meta(host, caller, witness.key_slot)?.ok_or_else(|| {
-                            AaError::Invalid(format!("unknown key slot {}", witness.key_slot))
-                                .into_handler_err()
-                        })?;
+                for (index, witness) in tx.signers.iter().enumerate() {
+                    let kmeta = key_meta_at(host, tx.slots[index].meta)?.ok_or_else(|| {
+                        AaError::Invalid(format!("unknown key slot {}", witness.key_slot))
+                            .into_handler_err()
+                    })?;
                     if !kmeta.is_valid_at(timestamp) {
                         return Err(AaError::Invalid(format!(
                             "key slot {} is inactive or expired",
@@ -815,15 +867,8 @@ fn prepare(
                         )
                         .into_handler_err());
                     }
-                    aa_extra_gas += verify_registered(
-                        host,
-                        tx,
-                        witness,
-                        kmeta.key_type,
-                        digest,
-                        &mut advances,
-                        source,
-                    )?;
+                    aa_extra_gas +=
+                        verify_registered(host, tx, index, kmeta.key_type, &mut advances, source)?;
                     total_weight = total_weight.checked_add(kmeta.weight).ok_or_else(|| {
                         AaError::Invalid("multisig weight overflow".into()).into_handler_err()
                     })?;
@@ -856,8 +901,7 @@ fn prepare(
             } else {
                 // Scoped FunctionCall session key (`nonce_key == key_slot >= 1`).
                 let slot = tx.nonce_key;
-                let witness = &tx.signers[0];
-                let kmeta = read_key_meta(host, caller, slot)?.ok_or_else(|| {
+                let kmeta = key_meta_at(host, tx.slots[0].meta)?.ok_or_else(|| {
                     AaError::Invalid(format!("unknown FunctionCall slot {slot}")).into_handler_err()
                 })?;
                 if !kmeta.is_valid_at(timestamp) {
@@ -902,15 +946,8 @@ fn prepare(
                     );
                 }
 
-                aa_extra_gas += verify_registered(
-                    host,
-                    tx,
-                    witness,
-                    kmeta.key_type,
-                    digest,
-                    &mut advances,
-                    source,
-                )?;
+                aa_extra_gas +=
+                    verify_registered(host, tx, 0, kmeta.key_type, &mut advances, source)?;
                 escrow_slot = Some((slot, allowance));
                 auth_ctx = TxAuthContext {
                     role: TxAuthRole::FunctionCall,
@@ -984,8 +1021,8 @@ fn prepare(
 
     // Authorization writes survive a call revert. A failed gas check discards
     // the whole transaction, including the first session nonce and any keys.
-    for (id, advance) in advances {
-        advance.commit(host, caller, id)?;
+    for (slot, advance) in advances {
+        advance.commit(host, slot)?;
     }
     if tx.nonce_key == 0 {
         host.state_mut()
@@ -1021,7 +1058,7 @@ fn prepare(
 
 /// Executes and settles a prepared `0x7a` [`TxAaNative`] transaction.
 pub fn execute_aa_native(
-    req: TxRequest<'_, '_, CwEvmTypes, TxAaNative>,
+    req: TxRequest<'_, '_, CwEvmTypes, AaEnvelope>,
     prepared: PreparedAaTx,
 ) -> HandlerResult<TxResult<CwEvmTypes>> {
     let PreparedAaTx {
@@ -1131,7 +1168,7 @@ mod tests {
             signers: Vec::new(),
         };
         let tx = wallet.payment(call.clone(), 1, 0, |_| true).unwrap();
-        let recovered = Recovered::new_unchecked(CwTxEnvelope::AaNative(tx), sender);
+        let recovered = Recovered::new_unchecked(CwTxEnvelope::from(tx), sender);
         let build = || {
             let mut db = InMemoryDB::default();
             db.insert_account_info(&sender, AccountInfo::default().with_balance(U256::MAX));
@@ -1149,7 +1186,7 @@ mod tests {
         let mut bytes = altered.signers[0].signature.to_vec();
         bytes[9] ^= 1;
         altered.signers[0].signature = bytes.into();
-        let forged = Recovered::new_unchecked(CwTxEnvelope::AaNative(altered), sender);
+        let forged = Recovered::new_unchecked(CwTxEnvelope::from(altered), sender);
 
         // A relayer verdict cannot prime a local check or consume an opening,
         // even when the next request reuses the same EVM.
@@ -1167,7 +1204,13 @@ mod tests {
         let next = wallet
             .payment(TxAaNative { nonce: 1, ..call }, 1, 1, |_| true)
             .unwrap();
-        let next = Recovered::new_unchecked(CwTxEnvelope::AaNative(next), sender);
+        let next = Recovered::new_unchecked(CwTxEnvelope::from(next), sender);
+
+        // The same key and nonce cannot authorize a change of recipient.
+        let mut redirected = next.inner().as_aa_native().unwrap().clone();
+        redirected.to = TxKind::Call(Address::repeat_byte(0x43));
+        let redirected = Recovered::new_unchecked(CwTxEnvelope::from(redirected), sender);
+        assert!(evm.transact(&redirected).is_err());
         assert!(evm.transact(&next).unwrap().commit().is_success());
         assert!(evm.transact(&next).is_err());
     }

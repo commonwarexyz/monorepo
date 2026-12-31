@@ -100,7 +100,7 @@ fn sign_eip7702(key: &SigningKey, tx: TxEip7702) -> Bytes {
 fn decode_cw_tx(raw: &Bytes, sender: Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError> {
     if raw.first().copied() == Some(TX_AA_NATIVE_TYPE) {
         let tx = TxAaNative::decode_2718(raw).map_err(ExecutionError::Invalid)?;
-        return Ok(Recovered::new_unchecked(CwTxEnvelope::AaNative(tx), sender));
+        return Ok(Recovered::new_unchecked(CwTxEnvelope::from(tx), sender));
     }
     let mut slice = raw.as_ref();
     let env =
@@ -1336,10 +1336,7 @@ fn native_pq_verify_precompiles_tx_auth_and_eip1271() {
     tx1.signers[0].signature =
         Bytes::copy_from_slice(&fndsa.sign(AA_CRYPTO_NAMESPACE, d1.as_slice()).encode());
     let res1 = evm
-        .transact(&Recovered::new_unchecked(
-            CwTxEnvelope::AaNative(tx1),
-            sender,
-        ))
+        .transact(&Recovered::new_unchecked(CwTxEnvelope::from(tx1), sender))
         .unwrap()
         .commit();
     assert!(res1.is_success());
@@ -1382,10 +1379,7 @@ fn native_pq_verify_precompiles_tx_auth_and_eip1271() {
     tx2.signers[0].signature =
         Bytes::copy_from_slice(&fndsa.sign(AA_CRYPTO_NAMESPACE, d2.as_slice()).encode());
     let res2 = evm
-        .transact(&Recovered::new_unchecked(
-            CwTxEnvelope::AaNative(tx2),
-            sender,
-        ))
+        .transact(&Recovered::new_unchecked(CwTxEnvelope::from(tx2), sender))
         .unwrap()
         .commit();
     assert!(res2.is_success());
@@ -1436,10 +1430,7 @@ fn native_pq_verify_precompiles_tx_auth_and_eip1271() {
     tx3.signers[0].signature =
         Bytes::copy_from_slice(&fndsa.sign(AA_CRYPTO_NAMESPACE, d3.as_slice()).encode());
     let res3 = evm
-        .transact(&Recovered::new_unchecked(
-            CwTxEnvelope::AaNative(tx3),
-            sender,
-        ))
+        .transact(&Recovered::new_unchecked(CwTxEnvelope::from(tx3), sender))
         .unwrap()
         .commit();
     assert!(res3.is_success());

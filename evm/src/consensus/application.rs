@@ -2,25 +2,28 @@
 //! authenticated state, `evm2` parallel execution, multi-epoch committee transitions,
 //! and the bounded non-blocking outbox.
 
+mod replay;
+
 use crate::{
-    consensus::{FinalizedHeightTracker, provider::Applied},
-    mempool::{Ancestors, Branch, Mempool, decode},
+    consensus::{FinalizedHeightTracker, incoming::Incoming, provider::Applied},
+    mempool::{Ancestors, Branch, Mempool, Queued, decode},
     metrics::EvmMetrics,
     node::{Bootstrap, EvmConfig, Genesis},
     outbox::OutboxSender,
-    parallel::{BlockExecution, InputTx, execute_groups, execute_ordered},
+    parallel::{BlockExecution, InputTx, Prepared, execute_staged, trie},
     state::{
-        EvmDatabases, EvmMerkleized, EvmReaders, EvmUnmerkleized, GenesisAccount, PreloadedDb,
-        QmdbStateSnapshot, StagedState, compute_genesis_alloc_commitment, merge_genesis_and_diff,
+        Commit, EvmDatabases, EvmMerkleized, EvmReaders, EvmUnmerkleized, GenesisAccount, Image,
+        PreloadedDb, QmdbStateSnapshot, compute_genesis_alloc_commitment, merge_genesis_and_diff,
         preload::Preload, preload_recent_block_hashes_from_ring,
     },
     types::{
         BlockLimits, EvmBlock, FinalizedBlock, QmdbRoots, StateDiff,
         block::{BlockFormat, Whole},
+        state::{storage_db_key, storage_value_u256},
     },
 };
 use ahash::AHashMap;
-use alloy_consensus::{Transaction as _, transaction::Recovered};
+use alloy_consensus::transaction::Recovered;
 use alloy_primitives::{Address, B256, Bloom, Bytes, U256};
 use commonware_codec::{EncodeSize as _, Read};
 use commonware_consensus::{
@@ -37,6 +40,7 @@ use commonware_evm_rules::{
     ACCOUNT_MANAGER_ADDRESS, CanonicalReceipt, CwBlockEnv, CwEvmTypes, EIP2935_HISTORY_ADDRESS,
     ExtraData, FeePolicy, PolicyError, StakingPolicy, VALIDATOR_PRECOMPILE_ADDRESS,
     compute_receipts_root, compute_state_root, compute_transactions_root, eip1559_next_base_fee,
+    fee::next_base_fee,
     header::{OsakaHeaderInput, build_osaka_header},
 };
 use commonware_glue::stateful::{
@@ -49,11 +53,14 @@ use commonware_storage::Context as StorageContext;
 use commonware_utils::{
     NZU64,
     channel::{mpsc, oneshot},
-    sync::{Mutex, OwnedAsyncMutexGuard},
+    sync::{AsyncMutex, Mutex, OwnedAsyncMutexGuard},
 };
 use evm2::env::BlockEnv;
-use futures::StreamExt as _;
-use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc, time::UNIX_EPOCH};
+use futures::{
+    FutureExt as _, StreamExt as _,
+    future::{BoxFuture, MaybeDone, maybe_done},
+};
+use std::{collections::BTreeMap, num::NonZeroU64, pin::Pin, sync::Arc, time::UNIX_EPOCH};
 use tracing::warn;
 
 /// Hard safety ceiling preventing timestamp saturation at `u64::MAX`.
@@ -172,37 +179,71 @@ impl<B: Clone> FinalizedHeightTracker<B> {
     }
 }
 
-/// A worker owns the executed transaction bytes and receipts until both
-/// ordered tries are ready. QMDB can commit the state diff concurrently.
-struct BlockTries {
-    transactions: Vec<Bytes>,
+type ReceiptWork = MaybeDone<BoxFuture<'static, (Vec<CanonicalReceipt>, Bloom, B256)>>;
+
+/// Build the receipt trie while QMDB commits the final state.
+fn receipt_trie<S: Strategy>(
     receipts: Vec<CanonicalReceipt>,
-    transactions_root: B256,
-    receipts_root: B256,
-    logs_bloom: Bloom,
+    strategy: &S,
+) -> impl Future<Output = (Vec<CanonicalReceipt>, Bloom, B256)> + Send + 'static + use<S> {
+    strategy.spawn(receipts.len(), move |pool| {
+        let mut bloom = Bloom::ZERO;
+        for receipt in &receipts {
+            bloom.accrue_bloom(&receipt.logs_bloom);
+        }
+        let root = trie::root(&receipts, CanonicalReceipt::encoded_2718, &pool);
+        (receipts, bloom, root)
+    })
 }
 
-impl BlockTries {
-    fn start<S: Strategy>(
-        strategy: &S,
-        transactions: Vec<Bytes>,
-        receipts: Vec<CanonicalReceipt>,
-    ) -> impl Future<Output = Self> + Send + 'static + use<S> {
-        strategy.spawn(transactions.len(), move |pool| {
-            let (transactions_root, (logs_bloom, receipts_root)) = pool.join(
-                || compute_transactions_root(&transactions),
-                || compute_receipts_root(&receipts),
-            );
-            Self {
-                transactions,
-                receipts,
-                transactions_root,
-                receipts_root,
-                logs_bloom,
-            }
-        })
-    }
+async fn receipts_done(mut trie: ReceiptWork) -> (Vec<CanonicalReceipt>, Bloom, B256) {
+    Pin::new(&mut trie).await;
+    Pin::new(&mut trie)
+        .take_output()
+        .expect("receipt worker finished")
 }
+
+// The parent's gas total fixes the fee for the next selection.
+// New bids join the following selection.
+//
+//   parent N   seal state and receipts ----------> encode and disperse
+//   child N+1  update reads ----+
+//              select ----------+--> execute -------------------> seal
+struct Preview {
+    // A received block can only be reused for its own digest. A local
+    // selection belongs to the next proposal in this leader's term.
+    received: Option<blake3::Digest>,
+    block: BlockEnv<CwEvmTypes>,
+    inputs: Vec<InputTx>,
+    rejected: Vec<B256>,
+    prepared: Option<Prepared>,
+}
+
+#[derive(Default)]
+struct Ready {
+    image: Option<Image>,
+    preview: Option<Preview>,
+}
+
+struct Next {
+    parent: blake3::Digest,
+    worker: AsyncMutex<Option<BoxFuture<'static, Ready>>>,
+}
+
+type NextProposal = Arc<Mutex<Option<Arc<Next>>>>;
+
+// Only the first waiter can use the positions from the worker's batch.
+// A replacement caller accepts the computed values and resolves fresh
+// positions on its own fork.
+struct Execution<E: StorageContext + Spawner, S: Strategy> {
+    output: BlockExecution,
+    root: B256,
+    trie: ReceiptWork,
+    successor: BoxFuture<'static, Ready>,
+    staged: Option<Commit<E, S>>,
+}
+
+type ReplayCache<E, S> = Arc<replay::Cache<Result<Execution<E, S>, ExecutionError>>>;
 
 /// Execution depends only on the certificate verifier and its stable names.
 /// A host can use an indexed verifier across changes of signing scheme.
@@ -210,6 +251,7 @@ pub struct EvmApplication<E, V, Staking, S, F = Whole>
 where
     E: StorageContext + Spawner + Supervisor + Clock + Metrics,
     V: Roster,
+    F: BlockFormat<V::Name>,
     Staking: StakingPolicy<V::Name>,
     S: Strategy,
 {
@@ -220,10 +262,14 @@ where
     staking: Staking,
     fee_policy: FeePolicy,
     mempool: Arc<Mempool>,
+    next: NextProposal,
+    pub(super) incoming: Arc<Incoming<EvmBlock<V::Name, F>>>,
+    replay: ReplayCache<E, S>,
     outbox: OutboxSender,
     finalized_height: FinalizedHeightTracker<EvmMerkleized<E, S>>,
     metrics: EvmMetrics,
     strategy: S,
+    signatures: S,
     recent_eth_hashes: Arc<Mutex<BTreeMap<u64, B256>>>,
     last_outbox_height: Arc<Mutex<Option<u64>>>,
     validator_updates: Option<mpsc::Sender<ValidatorUpdate<V::Name, Staking::Peer>>>,
@@ -235,6 +281,7 @@ impl<E, V, Staking, S, F> Clone for EvmApplication<E, V, Staking, S, F>
 where
     E: StorageContext + Spawner + Supervisor + Clock + Metrics,
     V: Roster,
+    F: BlockFormat<V::Name>,
     Staking: StakingPolicy<V::Name>,
     S: Strategy,
 {
@@ -247,10 +294,14 @@ where
             staking: self.staking.clone(),
             fee_policy: self.fee_policy,
             mempool: Arc::clone(&self.mempool),
+            next: Arc::clone(&self.next),
+            incoming: Arc::clone(&self.incoming),
+            replay: Arc::clone(&self.replay),
             outbox: self.outbox.clone(),
             finalized_height: self.finalized_height.clone(),
             metrics: self.metrics.clone(),
             strategy: self.strategy.clone(),
+            signatures: self.signatures.clone(),
             recent_eth_hashes: Arc::clone(&self.recent_eth_hashes),
             last_outbox_height: Arc::clone(&self.last_outbox_height),
             validator_updates: self.validator_updates.clone(),
@@ -264,6 +315,7 @@ impl<E, V, Staking, S, F> EvmApplication<E, V, Staking, S, F>
 where
     E: StorageContext + Spawner + Supervisor + Clock + Metrics,
     V: Roster,
+    F: BlockFormat<V::Name>,
     Staking: StakingPolicy<V::Name>,
     S: Strategy,
 {
@@ -280,6 +332,7 @@ where
         finalized_height: FinalizedHeightTracker<EvmMerkleized<E, S>>,
         metrics: EvmMetrics,
         strategy: S,
+        signatures: S,
     ) -> Self {
         let epoch_len = NonZeroU64::new(config.blocks_per_epoch).unwrap_or(NZU64!(u64::MAX));
         let epocher = FixedEpocher::new(epoch_len);
@@ -291,10 +344,14 @@ where
             staking,
             fee_policy,
             mempool,
+            next: Arc::default(),
+            incoming: Arc::default(),
+            replay: Arc::default(),
             outbox,
             finalized_height,
             metrics,
             strategy,
+            signatures,
             recent_eth_hashes: Arc::new(Mutex::new(BTreeMap::new())),
             last_outbox_height: Arc::new(Mutex::new(None)),
             validator_updates: None,
@@ -381,53 +438,24 @@ where
     /// Decode once for staging, conflict detection and execution. Only locally
     /// checked Ethereum envelopes may reuse a recovered address.
     fn input(
-        &self,
+        chain_id: u64,
         raw: &Bytes,
         approved: Option<Address>,
         hint: Option<B256>,
     ) -> Result<InputTx, ExecutionError> {
-        let (tx, sender) = decode(raw, self.config.chain_id, approved)
+        let (tx, sender) = decode(raw, chain_id, approved)
             .map_err(|err| ExecutionError::Invalid(err.to_string()))?;
         Ok(InputTx {
             raw: raw.clone(),
             tx: Recovered::new_unchecked(tx, sender),
             hint,
+            verified: None,
         })
     }
 
-    /// Derive a common parent snapshot from signed inputs. Wallet hints only
-    /// accelerate the first read. The parent determines every live key.
-    async fn stage_parent(
-        &self,
-        batches: EvmUnmerkleized<E, S>,
-        height: u64,
-        parent_eth_hash: B256,
-        txs: &[InputTx],
-        beneficiary: Address,
-    ) -> Result<StagedState<E, S>, ExecutionError> {
-        let mut block_hashes = self.recent_hashes_map();
-        block_hashes.insert(height - 1, parent_eth_hash);
-        preload_recent_block_hashes_from_ring(&batches, height, &mut block_hashes).await?;
-
-        // The first commit includes the allocation. A complete genesis view
-        // has no staged slots and no parent records to fetch.
-        if height == 1 && !self.genesis.alloc.is_empty() {
-            let db = PreloadedDb::from_genesis_alloc(&self.genesis.alloc, block_hashes);
-            return StagedState::stage(batches, Vec::new(), Vec::new(), db, &self.strategy).await;
-        }
-
-        // Derive declared accesses and wallet state in parallel.
-        let mut keys = self.strategy.fold(
-            txs,
-            Preload::default,
-            |mut keys, input| {
-                keys.add(&input.tx, input.hint);
-                keys
-            },
-            Preload::merge,
-        );
-
-        // System calls and fee settlement use the same parent.
+    fn system_reads(&self, height: u64, beneficiary: Address) -> Preload {
+        // System calls and fee settlement use the same parent as every worker.
+        let mut keys = Preload::default();
         keys.accounts.extend([
             EIP2935_HISTORY_ADDRESS,
             VALIDATOR_PRECOMPILE_ADDRESS,
@@ -438,118 +466,370 @@ where
         keys.accounts
             .extend(self.fee_policy.tip_recipient(beneficiary));
         keys.accounts.extend(self.staking.system_accounts());
-        keys.dedup(&self.strategy);
-        let db = PreloadedDb {
-            block_hashes,
-            ..Default::default()
-        };
-        keys.stage(batches, db, &self.strategy).await
+        keys
     }
 
-    /// A proposal may omit an invalid candidate. Replay must execute every
-    /// signed envelope at its original position or reject the whole block.
-    #[allow(clippy::too_many_arguments)]
-    async fn execute(
+    // Admission can accept a relayer's sender. Recover it from the original
+    // envelope before proposing and retire rejected entries at finality.
+    fn decode_candidates(
+        chain_id: u64,
+        entries: &[Arc<Queued>],
+        strategy: &impl Strategy,
+    ) -> (Vec<InputTx>, Vec<B256>) {
+        strategy.map_partition_collect_vec(entries, |entry| {
+            let tx = &entry.tx;
+            let approved = (!tx.relayed_sender).then_some(tx.sender);
+            let input = Self::input(chain_id, &tx.raw, approved, tx.wots_key_id)
+                .ok()
+                .filter(|input| input.tx.signer() == tx.sender)
+                .map(|mut input| {
+                    input.verified = entry.verified.clone();
+                    input
+                });
+            (tx.hash, input)
+        })
+    }
+
+    fn set_parent(&self, parent: blake3::Digest, worker: BoxFuture<'static, Ready>) {
+        *self.next.lock() = Some(Arc::new(Next {
+            parent,
+            worker: AsyncMutex::new(Some(worker)),
+        }));
+    }
+
+    // Keep the worker in its slot while waiting. If finalization cancels
+    // a verification, the next caller can finish the same read. A different
+    // parent never waits on this worker.
+    async fn take_parent(&self, parent: blake3::Digest) -> Ready {
+        let Some(next) = self
+            .next
+            .lock()
+            .as_ref()
+            .filter(|n| n.parent == parent)
+            .cloned()
+        else {
+            return Ready::default();
+        };
+        let mut slot = next.worker.lock().await;
+        let Some(worker) = slot.as_mut() else {
+            return Ready::default();
+        };
+        let ready = worker.await;
+        *slot = None;
+        ready
+    }
+
+    fn block_env(
         &self,
-        env: &E,
-        batches: EvmUnmerkleized<E, S>,
         height: u64,
-        parent_eth_hash: B256,
         timestamp: u64,
         base_fee: u64,
         beneficiary: Address,
         epoch: u64,
-        txs: Vec<InputTx>,
-        proposing: bool,
-    ) -> Result<(BlockExecution, StagedState<E, S>), ExecutionError> {
-        let mut staged = self
-            .stage_parent(batches, height, parent_eth_hash, &txs, beneficiary)
-            .await?;
-        let chain_id = self.config.chain_id;
-        let gas_limit = self.config.block_gas_limit;
-        let ext = CwBlockEnv {
-            epoch,
-            state_gas_per_byte: self.config.state_gas_per_byte,
-        };
-        let fee_policy = self.fee_policy;
-        let staking = self.staking.clone();
-        let strategy = self.strategy.clone();
-
-        // Bound speculative work even for a malicious block. Ethereum permits
-        // later transactions to reuse unspent gas, so check those blocks in order.
-        let reserved = txs.iter().try_fold(gas_limit, |left, input| {
-            left.checked_sub(input.tx.inner().gas_limit())
-        });
-        let txs = if reserved.is_some() {
-            let snapshot = Arc::clone(staged.snapshot());
-            let (result, txs) = env
-                .child("parallel_execution")
-                .shared(true)
-                .spawn(move |_| async move {
-                    let result = execute_groups(
-                        chain_id,
-                        &staking,
-                        fee_policy,
-                        &strategy,
-                        snapshot,
-                        height,
-                        parent_eth_hash,
-                        timestamp,
-                        gas_limit,
-                        base_fee,
-                        beneficiary,
-                        ext,
-                        &txs,
-                    );
-                    (result, txs)
-                })
-                .await
-                .map_err(|_| ExecutionError::Closed)?;
-            match result {
-                Ok(output) => return Ok((output, staged)),
-                Err(ExecutionError::Invalid(_)) => {}
-                Err(error) => return Err(error),
-            }
-
-            // Batch all misses observed in the discarded pass. Only the
-            // ordered execution can establish the remaining dynamic reads.
-            let misses = staged.snapshot().take_misses();
-            if !misses.is_empty() {
-                staged = staged.expand(misses).await?;
-            }
-            txs
-        } else {
-            txs
-        };
-
-        // Pause on a dynamic lookup and resume at the same EVM instruction.
-        let block_env = BlockEnv::<CwEvmTypes> {
+    ) -> BlockEnv<CwEvmTypes> {
+        BlockEnv::<CwEvmTypes> {
             number: U256::from(height),
             timestamp: U256::from(timestamp),
-            gas_limit: U256::from(gas_limit),
+            gas_limit: U256::from(self.config.block_gas_limit),
             basefee: U256::from(base_fee),
             beneficiary,
-            ext,
+            ext: CwBlockEnv {
+                epoch,
+                state_gas_per_byte: self.config.state_gas_per_byte,
+            },
+            ..Default::default()
+        }
+    }
+
+    // Only the user transactions can run ahead. The caller of process
+    // checks the header, parent and clock before consuming the result.
+    fn preview_received(
+        chain: u64,
+        parent: BlockEnv<CwEvmTypes>,
+        incoming: (blake3::Digest, Arc<EvmBlock<V::Name, F>>),
+        image: &Image,
+        staking: &Staking,
+        strategy: &S,
+        signatures: &S,
+    ) -> Option<Preview> {
+        let (digest, child) = incoming;
+        let header = &child.header;
+        let limits = BlockLimits::new(parent.gas_limit.to()).ok()?;
+        if child.transactions.is_empty()
+            || header.number != parent.number.to::<u64>().checked_add(1)?
+            || header.gas_limit != limits.gas()
+            || !limits.fits(&child.transactions)
+        {
+            return None;
+        }
+        let block = BlockEnv::<CwEvmTypes> {
+            number: U256::from(header.number),
+            timestamp: U256::from(header.timestamp),
+            gas_limit: parent.gas_limit,
+            basefee: U256::from(header.base_fee_per_gas?),
+            beneficiary: header.beneficiary,
+            ext: CwBlockEnv {
+                epoch: child.context.round.epoch().get(),
+                state_gas_per_byte: parent.ext.state_gas_per_byte,
+            },
             ..Default::default()
         };
+        let inputs = strategy
+            .try_map_collect_vec(&child.transactions, |raw| {
+                Self::input(chain, raw, None, None)
+            })
+            .ok()?;
+        let prepared = Prepared::run(
+            chain, staking, strategy, signatures, &image.db, block, &inputs,
+        );
+        Some(Preview {
+            received: Some(digest),
+            block,
+            inputs,
+            rejected: Vec::new(),
+            prepared,
+        })
+    }
+
+    fn select_next(
+        &self,
+        ancestors: Ancestors,
+        limits: BlockLimits,
+        base_fee: u64,
+    ) -> impl Future<Output = (Vec<InputTx>, Vec<B256>)> + Send + 'static + use<E, V, Staking, S, F>
+    {
+        let pool = Arc::clone(&self.mempool);
+        let chain = self.config.chain_id;
+        self.strategy
+            .spawn(pool.status().0 as usize, move |strategy| {
+                let entries = pool.select_after(&strategy, &ancestors, limits, base_fee);
+                Self::decode_candidates(chain, &entries, &strategy)
+            })
+    }
+
+    async fn start_child(
+        &self,
+        parent: BoxFuture<'static, Ready>,
+        selection: impl Future<Output = (Vec<InputTx>, Vec<B256>)> + Send,
+        block: BlockEnv<CwEvmTypes>,
+    ) -> BoxFuture<'static, Ready> {
+        // The selection and decoded image are independent. Join them before
+        // dispatching the child so no worker waits for a job on its own stack.
+        let chain = self.config.chain_id;
+        let (mut ready, (inputs, rejected)) = futures::join!(parent, selection);
+        if ready.image.is_none() || (inputs.is_empty() && rejected.is_empty()) {
+            return futures::future::ready(ready).boxed();
+        }
+
+        // A read of the parent's hash still requires the sealed header.
         let staking = self.staking.clone();
-        env.child("ordered_execution")
+        let signatures = self.signatures.clone();
+        self.strategy
+            .spawn(inputs.len(), move |strategy| {
+                let image = ready.image.as_ref().expect("decoded parent");
+                let prepared = Prepared::run(
+                    chain,
+                    &staking,
+                    &strategy,
+                    &signatures,
+                    &image.db,
+                    block,
+                    &inputs,
+                );
+                ready.preview = Some(Preview {
+                    received: None,
+                    block,
+                    inputs,
+                    rejected,
+                    prepared,
+                });
+                ready
+            })
+            .boxed()
+    }
+
+    // After a restart the decoded view may lack the next history slot.
+    // Fetch it before detaching the in-memory work from this request.
+    async fn history(
+        image: &mut Option<Image>,
+        batches: &EvmUnmerkleized<E, S>,
+        height: u64,
+        parent: B256,
+    ) -> Result<(), ExecutionError> {
+        let Some(view) = image else { return Ok(()) };
+        view.parent(height, parent);
+        let slot = U256::from((height - 1) % 8191);
+        if view
+            .db
+            .loaded_storage(&EIP2935_HISTORY_ADDRESS, &slot)
+            .is_none()
+        {
+            let key = storage_db_key(EIP2935_HISTORY_ADDRESS, slot);
+            let previous = batches
+                .1
+                .get(&key)
+                .await
+                .map_err(crate::state::map_batch_err)?;
+            view.db.insert_storage(
+                EIP2935_HISTORY_ADDRESS,
+                slot,
+                previous.as_ref().map_or(U256::ZERO, storage_value_u256),
+            );
+        }
+        Ok(())
+    }
+
+    /// Run on the actor's supervised worker. A miss and a cold start
+    /// follow the same staged path and produce the same kind of result.
+    #[allow(clippy::too_many_arguments)]
+    fn execute(
+        &self,
+        env: &E,
+        batches: EvmUnmerkleized<E, S>,
+        parent: B256,
+        block: BlockEnv<CwEvmTypes>,
+        txs: Vec<InputTx>,
+        mut image: Option<Image>,
+        attempt: Option<Option<Prepared>>,
+        received: Option<blake3::Digest>,
+    ) -> BoxFuture<'static, Result<Execution<E, S>, ExecutionError>> {
+        let proposing = received.is_none();
+        let incoming = Arc::clone(&self.incoming);
+        let budget = self.config.state_cache_bytes;
+        let height = block.number.to::<u64>();
+        let mut block_hashes = self.recent_hashes_map();
+        block_hashes.insert(height - 1, parent);
+        let keys = self.system_reads(height, block.beneficiary);
+        let genesis = Arc::clone(&self.genesis);
+        let chain = self.config.chain_id;
+        let fees = self.fee_policy;
+        let staking = self.staking.clone();
+        let strategy = self.strategy.clone();
+        let signatures = self.signatures.clone();
+        let worker = env
+            .child("execution")
             .shared(true)
             .spawn(move |_| async move {
-                execute_ordered(
-                    chain_id,
-                    &staking,
-                    fee_policy,
-                    staged,
-                    block_env,
-                    parent_eth_hash,
-                    txs,
-                    proposing,
-                )
-                .await
+                // History is known only once the parent header is complete.
+                Self::history(&mut image, &batches, height, parent).await?;
+                let mut result = None;
+                if let Some(view) = &mut image {
+                    let trial = attempt.unwrap_or_else(|| {
+                        Prepared::run(
+                            chain,
+                            &staking,
+                            &strategy,
+                            &signatures,
+                            &view.db,
+                            block,
+                            &txs,
+                        )
+                    });
+                    if let Some(trial) = trial {
+                        let db = Arc::new(std::mem::take(&mut view.db));
+                        let finished = trial.finish(
+                            chain,
+                            &staking,
+                            fees,
+                            &strategy,
+                            Arc::clone(&db),
+                            block,
+                            parent,
+                            &txs,
+                        );
+                        view.db = Arc::into_inner(db).expect("execution workers have joined");
+                        match finished {
+                            Ok(pair) => result = Some(pair),
+                            Err(ExecutionError::Invalid(_)) => {
+                                let _ = view.db.take_misses();
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+
+                // A fork without decoded state starts from its own batches.
+                let (mut output, staged, root) = if let Some((output, root)) = result {
+                    (output, Commit::Changed(batches), root)
+                } else {
+                    preload_recent_block_hashes_from_ring(&batches, height, &mut block_hashes)
+                        .await?;
+                    let db = if height == 1 && !genesis.alloc.is_empty() {
+                        PreloadedDb::from_genesis_alloc(&genesis.alloc, block_hashes)
+                    } else {
+                        PreloadedDb {
+                            block_hashes,
+                            ..Default::default()
+                        }
+                    };
+                    let (output, staged, root) = execute_staged(
+                        chain,
+                        &staking,
+                        fees,
+                        &strategy,
+                        &signatures,
+                        batches,
+                        db,
+                        keys,
+                        block,
+                        parent,
+                        txs,
+                        proposing,
+                    )
+                    .await?;
+                    (output, Commit::Loaded(staged), root)
+                };
+
+                // Both the original and any resumed seal include the allocation.
+                if height == 1 && !genesis.alloc.is_empty() {
+                    output.diff = merge_genesis_and_diff(&genesis.alloc, &output.diff);
+                }
+
+                // Advance the private view while the caller seals this block.
+                // Cancellation leaves the work with the replay result. Only
+                // a validated parent publishes it for the next request.
+                let loaded = staged.reads();
+                let diff = output.diff.clone();
+                let successor = strategy
+                    .spawn(diff.accounts.len() + diff.storage.len(), move |pool| {
+                        let image = image
+                            .unwrap_or_default()
+                            .advance(loaded, &diff, &pool, budget);
+                        let preview = image.as_ref().and_then(|image| {
+                            let child = incoming.child(received?)?;
+                            Self::preview_received(
+                                chain,
+                                block,
+                                child,
+                                image,
+                                &staking,
+                                &pool,
+                                &signatures,
+                            )
+                        });
+                        Ready { image, preview }
+                    })
+                    .boxed();
+                let receipts = std::mem::take(&mut output.receipts);
+                Ok(Execution {
+                    output,
+                    root,
+                    trie: maybe_done(receipt_trie(receipts, &strategy).boxed()),
+                    successor,
+                    staged: Some(staged),
+                })
             })
-            .await
-            .map_err(|_| ExecutionError::Closed)?
+            .abort_on_drop();
+
+        // Only cancellation and shutdown can end a worker quietly.
+        async move {
+            match worker.join().await {
+                Ok(result) => result,
+                Err(error) if error.is_closed_or_aborted() => Err(ExecutionError::Closed),
+                Err(error) => Err(ExecutionError::Fatal(Box::new(error))),
+            }
+        }
+        .boxed()
     }
 }
 
@@ -666,6 +946,14 @@ where
         let parent_eth_hash = parent.eth_hash();
         let height = parent.number().saturating_add(1);
         let base_fee = eip1559_next_base_fee(&parent.header, self.config.min_base_fee);
+
+        // An idle chain still advances epochs and consumes voting keys.
+        // Wake on admission and sample the clock after the wait.
+        if parent.transactions.is_empty() {
+            self.mempool
+                .wait_for_pending(&env, self.config.empty_block_wait)
+                .await;
+        }
         let now_secs = env
             .current()
             .duration_since(UNIX_EPOCH)
@@ -695,52 +983,143 @@ where
             }
         }
 
-        // Select against the same gas budget used by execution and block decoding.
+        // Only a consecutive view may use the parent's selection.
+        // Its clock is the one the EVM saw.
         let limits = BlockLimits::new(self.config.block_gas_limit)
             .map_err(|err| ExecutionError::Invalid(err.to_string()))?;
-        let candidates = self
-            .mempool
-            .select_after(&self.strategy, &ancestors, limits, base_fee);
-
-        // A relay verdict is local to admission. Recover its Ethereum signer
-        // before proposing and retire misattributed entries on finalization.
-        let (inputs, rejected) = self.strategy.map_partition_collect_vec(candidates, |tx| {
-            let approved = (!tx.relayed_sender).then_some(tx.sender);
-            let input = self
-                .input(&tx.raw, approved, tx.wots_key_id)
-                .ok()
-                .filter(|input| input.tx.signer() == tx.sender);
-            (tx.hash, input)
+        let Ready { image, preview } = self.take_parent(parent_digest).await;
+        let preview = preview.filter(|p| {
+            p.received.is_none()
+                && parent.context.round.epoch() == consensus_ctx.round.epoch()
+                && parent.context.round.view().get().checked_add(1) == Some(view)
+                && parent.context.leader == consensus_ctx.leader
+                && p.block.timestamp <= U256::from(timestamp)
+                && p.block
+                    == self.block_env(
+                        height,
+                        p.block.timestamp.to(),
+                        base_fee,
+                        self.config.beneficiary,
+                        epoch,
+                    )
         });
-        let (mut output, staged) = self
+        let (env_block, inputs, rejected, attempt) = match preview {
+            Some(p) => (p.block, p.inputs, p.rejected, Some(p.prepared)),
+            None => {
+                let block =
+                    self.block_env(height, timestamp, base_fee, self.config.beneficiary, epoch);
+                let entries =
+                    self.mempool
+                        .select_after(&self.strategy, &ancestors, limits, base_fee);
+                let (inputs, rejected) =
+                    Self::decode_candidates(self.config.chain_id, &entries, &self.strategy);
+                (block, inputs, rejected, None)
+            }
+        };
+        let timestamp = env_block.timestamp.to::<u64>();
+
+        // Select the child while finishing the parent's receipts and diff.
+        // A cold parent supplies the same facts after ordered execution.
+        //
+        //   parent   user calls --> system actions + receipts --> seal
+        //                |                 |
+        //   child        +--> select ------+--> execute
+        let next = height.checked_add(1).filter(|&next| {
+            self.config.term_length > 1
+                && !inputs.is_empty()
+                && self.mempool.status().0 > inputs.len() as u64
+                && self
+                    .epocher
+                    .containing(commonware_consensus::types::Height::new(next))
+                    .is_some_and(|info| info.epoch() == consensus_ctx.round.epoch())
+        });
+        let fee = |gas| {
+            next_base_fee(
+                base_fee,
+                self.config.block_gas_limit,
+                gas,
+                self.config.min_base_fee,
+            )
+        };
+        let early = if next.is_some()
+            && let Some(Some(parent)) = &attempt
+        {
+            let gas = parent.usage(|key, nonce| {
+                ancestors.consumed.insert(key, nonce);
+            });
+            ancestors.rejected.extend(rejected.iter().copied());
+            Some(self.select_next(std::mem::take(&mut ancestors), limits, fee(gas)))
+        } else {
+            None
+        };
+
+        let Execution {
+            mut output,
+            staged,
+            root: transactions_root,
+            trie,
+            successor: worker,
+        } = self
             .execute(
                 &env,
                 batches,
-                height,
                 parent_eth_hash,
-                timestamp,
-                base_fee,
-                self.config.beneficiary,
-                epoch,
+                env_block,
                 inputs,
-                true,
+                image,
+                attempt,
+                None,
             )
             .await?;
+        let staged = staged.expect("proposer owns its batches");
         output.rejected_hashes.extend(rejected);
-
-        let diff = if height == 1 && !self.genesis.alloc.is_empty() {
-            merge_genesis_and_diff(&self.genesis.alloc, &output.diff)
-        } else {
-            output.diff
-        };
+        let diff = output.diff;
         let included_senders = output.included_senders;
         let gas_used = output.gas_used;
         let committed_nonces = output.committed_nonces;
         debug_assert!(limits.fits(&output.included_raws));
 
-        // Commit exactly the included transaction list, after any candidate rejections.
-        let tries = BlockTries::start(&self.strategy, output.included_raws, output.receipts);
-        let (acc_m, stor_m, code_m) = staged.commit(&diff).await?;
+        // The commitment and next execution depend on the same writes.
+        // The next block remains private until the parent is sealed.
+        let transactions = output.included_raws;
+        let warm = matches!(&staged, Commit::Changed(_));
+        let child = async {
+            let Some(next) = next else { return worker };
+            if transactions.is_empty() {
+                return worker;
+            }
+
+            // A failed preview can lead to a different set of inclusions.
+            // Keep the actual image but discard the speculative selection.
+            let selection = match early {
+                Some(job) if warm => job,
+                Some(_) => return worker,
+                None => {
+                    ancestors.consumed.extend(committed_nonces.iter().copied());
+                    ancestors
+                        .rejected
+                        .extend(output.rejected_hashes.iter().copied());
+                    self.select_next(ancestors, limits, fee(gas_used))
+                }
+            };
+            let clock = env
+                .current()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let block_env = self.block_env(
+                next,
+                clock.max(timestamp).min(MAX_VALID_TIMESTAMP),
+                fee(gas_used),
+                self.config.beneficiary,
+                epoch,
+            );
+            self.start_child(worker, selection, block_env).await
+        };
+        // Start selection before QMDB resolves the write positions. A hot
+        // batch can finish most of that work before its first yield.
+        let (worker, commit) = futures::join!(child, staged.commit(diff, &self.strategy));
+        let ((acc_m, stor_m, code_m), diff) = commit?;
         let accounts_root = acc_m.root();
         let storage_root = stor_m.root();
         let accounts_target = acc_m.target();
@@ -752,13 +1131,7 @@ where
             B256::from_slice(storage_root.as_ref()),
             B256::from_slice(code_target.root.as_ref()),
         );
-        let BlockTries {
-            transactions,
-            receipts,
-            transactions_root,
-            receipts_root,
-            logs_bloom,
-        } = tries.await;
+        let (receipts, logs_bloom, receipts_root) = receipts_done(trie).await;
 
         let header = build_osaka_header(OsakaHeaderInput {
             parent_hash: parent_eth_hash,
@@ -804,6 +1177,7 @@ where
                 rejected_hashes: output.rejected_hashes,
             },
         );
+        self.set_parent(digest, worker);
         self.metrics.blocks_proposed.inc();
 
         Ok(Some(Proposed { block, merkleized }))
@@ -890,37 +1264,80 @@ where
             ));
         }
 
-        // Recover signed senders locally. Native authorization always runs
-        // against this block's parent and the preceding writes in its group.
-        let inputs = self
-            .strategy
-            .try_map_collect_vec(&block.transactions, |raw| self.input(raw, None, None))?;
-        let (output, staged) = self
-            .execute(
-                &env,
-                batches,
-                block.number(),
-                block.header.parent_hash,
-                block.header.timestamp,
-                expected_base_fee,
-                block.header.beneficiary,
-                extra.epoch,
-                inputs,
-                false,
-            )
-            .await?;
-        let gas_used = output.gas_used;
-        let committed_nonces = output.committed_nonces;
-        let diff = if block.number() == 1 && !self.genesis.alloc.is_empty() {
-            merge_genesis_and_diff(&self.genesis.alloc, &output.diff)
-        } else {
-            output.diff
+        // A resumed worker already owns its view. A new worker can
+        // reconstruct a missing view from the supplied parent batches.
+        let parent_digest = parent_digested.digest();
+        let Ready { image, preview } = self.take_parent(parent_digest).await;
+        let env_block = self.block_env(
+            expected_height,
+            block.header.timestamp,
+            expected_base_fee,
+            block.header.beneficiary,
+            extra.epoch,
+        );
+
+        // The worker owns its storage reads until completion. Only the
+        // caller seals, so interruption cannot strand a half-sealed batch.
+        let mut batches = Some(batches);
+        let mut pending = self
+            .replay
+            .run(parent_digest, block_digest, || {
+                // The block digest binds the ordered envelopes. A resumed
+                // execution has already recovered these senders locally.
+                let (inputs, attempt) = match preview
+                    .filter(|p| p.received == Some(block_digest) && p.block == env_block)
+                {
+                    Some(preview) => (preview.inputs, Some(preview.prepared)),
+                    None => match self
+                        .strategy
+                        .try_map_collect_vec(&block.transactions, |raw| {
+                            Self::input(self.config.chain_id, raw, None, None)
+                        }) {
+                        Ok(inputs) => (inputs, None),
+                        Err(error) => return futures::future::ready(Err(error)).boxed(),
+                    },
+                };
+                self.execute(
+                    &env,
+                    batches.take().expect("worker starts once"),
+                    block.header.parent_hash,
+                    env_block,
+                    inputs,
+                    image,
+                    attempt,
+                    Some(block_digest),
+                )
+            })
+            .await;
+        let Ok(done) = pending.get() else {
+            return Err(pending.take().err().expect("execution failed"));
         };
 
-        // Followers execute every input or reject the block. Stateful checks
-        // the operations roots, leaving the two current roots to the application.
-        let tries = BlockTries::start(&self.strategy, output.included_raws, output.receipts);
-        let (acc_m, stor_m, code_m) = staged.commit(&diff).await?;
+        // Reuse execution across a canceled seal without reusing the
+        // canceled caller's journal positions or relying on its roots.
+        let staged = match batches {
+            Some(fresh) => Commit::Changed(fresh),
+            None => done
+                .staged
+                .take()
+                .expect("first caller owns the staged positions"),
+        };
+        let ((acc_m, stor_m, code_m), diff) = staged
+            .commit(done.output.diff.clone(), &self.strategy)
+            .await?;
+        Pin::new(&mut done.trie).await;
+        let Execution {
+            output,
+            root: transactions_root,
+            mut trie,
+            successor: worker,
+            ..
+        } = pending.take()?;
+        let (receipts, logs_bloom, receipts_root) = Pin::new(&mut trie)
+            .take_output()
+            .expect("receipt worker finished");
+        let gas_used = output.gas_used;
+        let committed_nonces = output.committed_nonces;
         if acc_m.root() != block.accounts_root || stor_m.root() != block.storage_root {
             return Err(ExecutionError::Invalid(
                 "QMDB canonical root mismatch".into(),
@@ -931,13 +1348,6 @@ where
             B256::from_slice(stor_m.root().as_ref()),
             B256::from_slice(code_m.target().root.as_ref()),
         );
-        let BlockTries {
-            receipts,
-            transactions_root,
-            receipts_root,
-            logs_bloom,
-            ..
-        } = tries.await;
 
         // Full Osaka header reconstruction & exact equality check validates EVERY header field
         // (`ommers_hash`, `difficulty`, `nonce`, `mix_hash`, `withdrawals_root`, `blob_gas_used`,
@@ -982,6 +1392,7 @@ where
                 rejected_hashes: output.rejected_hashes,
             },
         );
+        self.set_parent(block_digest, worker);
         self.metrics.blocks_verified.inc();
 
         Ok(Some(merkleized))
@@ -1032,7 +1443,8 @@ where
         //     capture --> apply --> prune pool --> remove floors
         //     |<---------- cached floors --------->|
         if let Some(outcome) = &captured {
-            self.mempool.prune_nonces(&outcome.committed_nonces);
+            self.mempool
+                .prune_finalized(&outcome.committed_nonces, &self.strategy);
             self.mempool.evict_hashes(&outcome.rejected_hashes);
         }
         self.finalized_height
@@ -1171,5 +1583,395 @@ where
         self.metrics
             .outbox_pending
             .set(self.outbox.pending() as i64);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BuiltEvmNode, Ed25519Preset, EvmNode, SchemeBuilder};
+    use commonware_consensus::simplex::marshal::ancestry;
+    use commonware_cryptography::{Digested, Secret, Signer as _, ed25519};
+    use commonware_evm_rules::{
+        StaticCommitteePolicy, TxAaNative,
+        aa::{AaAuthMode, wots::wallet::Wallet},
+    };
+    use commonware_parallel::Sequential;
+    use commonware_runtime::{Runner as _, buffer::paged::CacheRef, deterministic};
+    use commonware_utils::{NZU16, NZUsize, ordered::Set};
+    use core::task::Poll;
+
+    type Databases = EvmDatabases<deterministic::Context, Sequential>;
+
+    async fn validator(
+        context: &deterministic::Context,
+        config: EvmConfig,
+    ) -> BuiltEvmNode<
+        deterministic::Context,
+        Ed25519Preset,
+        StaticCommitteePolicy<ed25519::PublicKey>,
+        Sequential,
+    > {
+        let preset = Ed25519Preset::new(ed25519::PrivateKey::from_seed(1));
+        let validators = Set::try_from(vec![preset.name()]).unwrap();
+        EvmNode::builder(
+            config,
+            preset,
+            StaticCommitteePolicy::new(validators),
+            Sequential,
+        )
+        .build_components(context, CacheRef::new(NZU16!(4096), NZUsize!(64)))
+        .await
+        .unwrap()
+    }
+
+    #[test]
+    fn cold_replay_keeps_writes_when_the_sealing_caller_leaves() {
+        deterministic::Runner::default().start(|context| async move {
+            let built = validator(&context, EvmConfig::default()).await;
+            let db = Databases::init(context.child("db"), built.db_config, None).await;
+            let mut app = built.application;
+            let genesis = Digested::compute(app.genesis().await, &Sequential).await;
+            let round = Context {
+                round: Round::new(Epoch::zero(), View::new(1)),
+                leader: genesis.inner().context.leader.clone(),
+                parent: (View::zero(), genesis.digest()),
+            };
+
+            // Propose a real history write from the genesis allocation.
+            let proposal = Box::pin(app.clone().propose(
+                (context.child("build"), round.clone()),
+                ancestry::from_iter([genesis.clone()]),
+                Databases::new_batches(&db.readers()).await.unwrap(),
+                Input {
+                    upstream: (),
+                    provider: (),
+                },
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+            let expected = proposal.merkleized;
+            let block = Digested::compute(proposal.block, &Sequential).await;
+            let chain = || ancestry::from_iter([block.clone(), genesis.clone()]);
+
+            // Drop the candidate before the deterministic worker gets to run.
+            let mut verifier = app.clone();
+            let verify = Box::pin(verifier.process(
+                (context.child("verify"), round.clone()),
+                chain(),
+                Databases::new_batches(&db.readers()).await.unwrap(),
+                Finality::Candidate,
+            ));
+            assert!(verify.now_or_never().is_none());
+
+            // A second waiter takes the positions and leaves during sealing.
+            let mut sealing = app
+                .replay
+                .run(genesis.digest(), block.digest(), || {
+                    panic!("lost the candidate")
+                })
+                .await;
+            let done = sealing.get().as_mut().unwrap();
+            assert!(!done.output.diff.storage.is_empty());
+            assert!(matches!(done.staged.take(), Some(Commit::Loaded(_))));
+            drop(sealing);
+
+            // Finalization consumes those writes and resolves its own positions.
+            let actual = Box::pin(app.process(
+                (context.child("finalize"), round),
+                chain(),
+                Databases::new_batches(&db.readers()).await.unwrap(),
+                Finality::Finalized,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+            let remaining = app.replay.run(genesis.digest(), block.digest(), || {
+                futures::future::pending().boxed()
+            });
+            assert!(remaining.now_or_never().is_none(), "unclaimed execution");
+            assert_eq!(expected.0.root(), actual.0.root());
+            assert_eq!(expected.1.root(), actual.1.root());
+            assert_eq!(expected.2.target(), actual.2.target());
+            assert_eq!(expected.0.target(), actual.0.target());
+            assert_eq!(expected.1.target(), actual.1.target());
+        });
+    }
+
+    fn payment(wallet: &Wallet, config: &EvmConfig, nonce: u64) -> Bytes {
+        let call = TxAaNative {
+            chain_id: config.chain_id,
+            sender: wallet.address(),
+            auth_mode: AaAuthMode::BootstrapPq as u8,
+            nonce_key: 0,
+            nonce,
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: u128::from(config.min_base_fee) * 2 + 1,
+            gas_limit: 500_000,
+            to: alloy_primitives::TxKind::Call(Address::repeat_byte(0x52)),
+            value: U256::from(17),
+            data: Bytes::new(),
+            access_list: Default::default(),
+            access_mode: 0,
+            bootstrap_spec: Bytes::new(),
+            signers: Vec::new(),
+        };
+        wallet
+            .payment(call, 1, nonce, |_| true)
+            .unwrap()
+            .encode_2718()
+    }
+
+    #[test]
+    fn a_preview_advances_past_each_unfinalized_payment() {
+        deterministic::Runner::default().start(|context| async move {
+            // Each envelope reserves the entire block. All three stay
+            // in the pool while the leader builds on its own proposals.
+            //
+            //   pool     [opening, spend 1, spend 2]
+            //   block 1   opening  --> prepare 1
+            //   block 2                 spend 1 --> prepare 2
+            //   block 3                             spend 2
+            let mut config = EvmConfig {
+                block_gas_limit: 500_000,
+                ..Default::default()
+            };
+            let wallet = Wallet::native(&Secret::new([14; 32]), config.chain_id);
+            config
+                .genesis_alloc
+                .entry(wallet.address())
+                .or_default()
+                .balance = U256::MAX;
+            let raws = [0, 1, 2].map(|nonce| payment(&wallet, &config, nonce));
+            let built = validator(&context, config).await;
+            let db = Databases::init(context.child("db"), built.db_config, None).await;
+            let mut app = built.application;
+            let state = PreloadedDb::from_genesis_alloc(&app.genesis.alloc, Default::default());
+            let mut parent = Digested::compute(app.genesis().await, &Sequential).await;
+            let timestamp = parent.inner().header.timestamp;
+            for result in app
+                .mempool
+                .submit_batch_with_db(&raws, &state, timestamp, &Sequential)
+            {
+                result.unwrap();
+            }
+
+            // Check both the private selection and the eventual block.
+            let mut batches = Databases::new_batches(&db.readers()).await.unwrap();
+            for (index, raw) in raws.iter().enumerate() {
+                let view = index as u64 + 1;
+                let round = Context {
+                    round: Round::new(Epoch::zero(), View::new(view)),
+                    leader: parent.inner().context.leader.clone(),
+                    parent: (View::new(view - 1), parent.digest()),
+                };
+                let proposal = Box::pin(app.propose(
+                    (context.child("build"), round),
+                    ancestry::from_iter([parent]),
+                    batches,
+                    Input {
+                        upstream: (),
+                        provider: (),
+                    },
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(
+                    proposal.block.transactions.as_slice(),
+                    std::slice::from_ref(raw)
+                );
+                assert_eq!(app.mempool.status().0, 3);
+                batches = Databases::fork_batches(&proposal.merkleized);
+                parent = Digested::compute(proposal.block, &Sequential).await;
+                if let Some(next) = raws.get(index + 1) {
+                    let ready = app.take_parent(parent.digest()).await;
+                    let preview = ready.preview.as_ref().expect("prepared next block");
+                    assert_eq!(preview.inputs.len(), 1);
+                    assert_eq!(&preview.inputs[0].raw, next);
+                    assert!(preview.prepared.is_some());
+                    app.set_parent(parent.digest(), futures::future::ready(ready).boxed());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_sibling_cannot_borrow_a_preview_even_with_the_same_header() {
+        deterministic::Runner::default().start(|context| async move {
+            // Build an empty parent and a child with a funded WOTS+C payment.
+            let mut config = EvmConfig::default();
+            let wallet = Wallet::native(&Secret::new([13; 32]), config.chain_id);
+            config
+                .genesis_alloc
+                .entry(wallet.address())
+                .or_default()
+                .balance = U256::MAX;
+            let built = validator(&context, config).await;
+            let db = Databases::init(context.child("db"), built.db_config, None).await;
+            let mut app = built.application;
+            let genesis = Digested::compute(app.genesis().await, &Sequential).await;
+            let round = |view, parent| Context {
+                round: Round::new(Epoch::zero(), View::new(view)),
+                leader: genesis.inner().context.leader.clone(),
+                parent: (View::new(view - 1), parent),
+            };
+            let first = Box::pin(app.clone().propose(
+                (context.child("first"), round(1, genesis.digest())),
+                ancestry::from_iter([genesis.clone()]),
+                Databases::new_batches(&db.readers()).await.unwrap(),
+                Input {
+                    upstream: (),
+                    provider: (),
+                },
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+            let parent = Digested::compute(first.block, &Sequential).await;
+            let state = PreloadedDb::from_genesis_alloc(&app.genesis.alloc, Default::default());
+            app.mempool
+                .submit_raw_tx_with_db(
+                    payment(&wallet, &app.config, 0),
+                    &state,
+                    parent.inner().header.timestamp,
+                )
+                .unwrap();
+            let second = Box::pin(app.clone().propose(
+                (context.child("second"), round(2, parent.digest())),
+                ancestry::from_iter([parent.clone()]),
+                Databases::fork_batches(&first.merkleized),
+                Input {
+                    upstream: (),
+                    provider: (),
+                },
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+            let child = Digested::compute(second.block, &Sequential).await;
+            assert_eq!(child.inner().transactions.len(), 1);
+
+            // Offer the child before replaying its parent. The follower
+            // must finish the payment work and keep it private.
+            app.incoming.offer(&child);
+            let batches = Box::pin(app.process(
+                (context.child("process"), parent.inner().context.clone()),
+                ancestry::from_iter([parent.clone(), genesis]),
+                Databases::new_batches(&db.readers()).await.unwrap(),
+                Finality::Candidate,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+            let ready = app.take_parent(parent.digest()).await;
+            let preview = ready.preview.as_ref().expect("queued child");
+            assert_eq!(preview.received, Some(child.digest()));
+            assert!(preview.prepared.is_some());
+            app.set_parent(parent.digest(), futures::future::ready(ready).boxed());
+
+            // Keep the header and sender but change the signed bytes. Using
+            // the original computation would reproduce every expected root.
+            let mut sibling = child.inner().clone();
+            let mut raw = sibling.transactions[0].to_vec();
+            *raw.last_mut().unwrap() ^= 1;
+            sibling.transactions[0] = raw.into();
+            let sibling = Digested::compute(sibling, &Sequential).await;
+            let invalid = Box::pin(app.process(
+                (context.child("sibling"), sibling.inner().context.clone()),
+                ancestry::from_iter([sibling, parent.clone()]),
+                Databases::fork_batches(&batches),
+                Finality::Candidate,
+            ))
+            .await;
+            assert!(matches!(invalid, Err(ExecutionError::Invalid(_))));
+
+            // The sibling never publishes a successor or poisons the winner.
+            let actual = Box::pin(app.process(
+                (context.child("winner"), child.inner().context.clone()),
+                ancestry::from_iter([child, parent]),
+                Databases::fork_batches(&batches),
+                Finality::Finalized,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(actual.0.root(), second.merkleized.0.root());
+            assert_eq!(actual.1.root(), second.merkleized.1.root());
+        });
+    }
+
+    #[test]
+    fn canceling_a_parent_wait_preserves_its_decoded_state() {
+        deterministic::Runner::default().start(|context| async move {
+            let app = validator(&context, EvmConfig::default()).await.application;
+            let parent = blake3::Digest::from([3; 32]);
+            let other = blake3::Digest::from([4; 32]);
+            let (tx, rx) = oneshot::channel();
+            app.set_parent(parent, async move { rx.await.unwrap() }.boxed());
+
+            // Finality cancels the caller while the parent is still applying
+            // its writes to the decoded view.
+            assert!(app.take_parent(parent).now_or_never().is_none());
+            assert!(
+                tx.send(Ready {
+                    image: Some(Image::default()),
+                    preview: None,
+                })
+                .is_ok(),
+                "canceled caller discarded the parent worker"
+            );
+
+            // A sibling cannot consume the view, and the replacement
+            // caller can claim it just once.
+            assert!(app.take_parent(other).await.image.is_none());
+            assert!(app.take_parent(parent).await.image.is_some());
+            assert!(app.take_parent(parent).await.image.is_none());
+        });
+    }
+
+    #[test]
+    fn pending_parent_releases_the_worker() {
+        deterministic::Runner::default().start(|context| async move {
+            let preset = Ed25519Preset::new(ed25519::PrivateKey::from_seed(1));
+            let validators = Set::try_from(vec![preset.name()]).unwrap();
+            let built = EvmNode::builder(
+                EvmConfig::default(),
+                preset,
+                StaticCommitteePolicy::new(validators),
+                Sequential,
+            )
+            .build_components(&context, CacheRef::new(NZU16!(4096), NZUsize!(64)))
+            .await
+            .unwrap();
+            let app = built.application;
+            let limits = BlockLimits::new(app.config.block_gas_limit).unwrap();
+
+            // The parent can finish only after its worker returns from
+            // polling the child. A nested blocking wait traps that worker.
+            let (tx, mut rx) = oneshot::channel();
+            let mut waiting = false;
+            let parent = futures::future::poll_fn(move |cx| match Pin::new(&mut rx).poll(cx) {
+                Poll::Ready(result) => Poll::Ready(result.unwrap()),
+                Poll::Pending => {
+                    assert!(!waiting, "child polled its parent again without yielding");
+                    waiting = true;
+                    Poll::Pending
+                }
+            });
+            let block = app.block_env(2, 1, 1, Address::ZERO, 0);
+            let mut child = Box::pin(async {
+                app.start_child(
+                    parent.boxed(),
+                    app.select_next(Ancestors::default(), limits, 1),
+                    block,
+                )
+                .await
+            });
+            assert!(futures::poll!(&mut child).is_pending());
+            assert!(tx.send(Ready::default()).is_ok());
+            assert!(child.await.await.preview.is_none());
+        });
     }
 }

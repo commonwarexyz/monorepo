@@ -10,7 +10,7 @@ use crate::{
 use ahash::AHashSet;
 use alloy_consensus::{Transaction as _, transaction::Recovered};
 use alloy_eips::eip2718::{Decodable2718 as _, Typed2718 as _};
-use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
+use alloy_primitives::{Address, B256, Bytes, U256, U512, keccak256};
 use commonware_evm_rules::{
     ACCOUNT_MANAGER_ADDRESS, AaAuthMode, CwBlockEnv, CwEvmTypes, CwTxEnvelope, TxAaNative,
     aa::{
@@ -267,6 +267,13 @@ impl Mempool {
             ..Default::default()
         };
 
+        // A contiguous signing chain can be checked against one parent
+        // and published under one sender lock. Mixed and partial batches
+        // retain per-entry results, including after a failed predecessor.
+        if let Some(results) = self.admit_chain(entries, state, block, branch, strategy) {
+            return results;
+        }
+
         // Split before the next use of a one-time key. Independent wallets
         // verify together. The next group reads only admitted predecessors.
         //
@@ -291,35 +298,15 @@ impl Mempool {
             remaining = rest;
 
             // Workers share one parent and reuse their EVM read caches.
-            let checked = strategy.map_collect_vec(group.chunks(16), |chunk| {
-                let mut evm =
-                    build_evm(self.config.chain_id, block, DbRef::new(Snapshot(state)), []);
-                let mut payments = Vec::with_capacity(chunk.len());
-                let txs = chunk
-                    .iter()
-                    .map(|entry| {
+            let checked = strategy.map_collect_vec(group.chunks(128), |chunk| {
+                self.check_batch(
+                    state,
+                    block,
+                    chunk.iter().map(|entry| {
                         let entry = entry.as_ref().map_err(Clone::clone)?;
-                        let position = self.plan(entry, &Snapshot(state))?;
-                        let start = payments.len();
-                        let (tx, checks) = self.prepare(entry, &position, &mut evm)?;
-                        payments.extend(checks);
-                        Ok((tx, position, start..payments.len()))
-                    })
-                    .collect::<Vec<Result<_, MempoolError>>>();
-
-                // Each verdict covers only the checks appended by that request.
-                let valid = Payment::verify_batch(&payments);
-                txs.into_iter()
-                    .map(|request| {
-                        let (tx, position, checks) = request?;
-                        if valid[checks].iter().any(|&ok| !ok) {
-                            return Err(MempoolError::InvalidSignature(
-                                "invalid WOTS+C payment".into(),
-                            ));
-                        }
-                        Ok((tx, position))
-                    })
-                    .collect::<Vec<_>>()
+                        Ok((entry, self.plan(entry, &Snapshot(state))?))
+                    }),
+                )
             });
 
             // Publish in input order so a rejected bid never supplies a key.
@@ -329,6 +316,159 @@ impl Mempool {
             }));
         }
         results
+    }
+
+    // Each verdict covers exactly the checks appended by that request.
+    fn check_batch<'a>(
+        &self,
+        state: &PreloadedDb,
+        block: BlockEnv<CwEvmTypes>,
+        entries: impl Iterator<Item = Result<(&'a Decoded, Position), MempoolError>>,
+    ) -> Vec<Result<(PoolTx, Position), MempoolError>> {
+        let mut evm = build_evm(self.config.chain_id, block, DbRef::new(Snapshot(state)), []);
+        let mut payments = Vec::with_capacity(entries.size_hint().0);
+        let txs = entries
+            .map(|entry| {
+                let (entry, position) = entry?;
+                let start = payments.len();
+                let (tx, checks) = self.prepare(entry, &position, &mut evm)?;
+                payments.extend(checks);
+                Ok((tx, position, start..payments.len()))
+            })
+            .collect::<Vec<Result<_, MempoolError>>>();
+
+        // No proof exists for a trusted relay or a failed local check.
+        let mut verified = Payment::authenticate(payments);
+        txs.into_iter()
+            .map(|request| {
+                let (tx, mut position, checks) = request?;
+                if !checks.is_empty() {
+                    let proofs = verified[checks]
+                        .iter_mut()
+                        .map(Option::take)
+                        .collect::<Option<Arc<[_]>>>()
+                        .ok_or_else(|| {
+                            MempoolError::InvalidSignature("invalid WOTS+C payment".into())
+                        })?;
+                    position.verified = Some(proofs);
+                }
+                Ok((tx, position))
+            })
+            .collect()
+    }
+
+    // A failure leaves the queue untouched. The caller can then admit
+    // valid entries individually against their actual predecessors.
+    fn admit_chain(
+        &self,
+        entries: &[Entry],
+        state: &PreloadedDb,
+        block: BlockEnv<CwEvmTypes>,
+        branch: &Branch,
+        strategy: &impl Strategy,
+    ) -> Option<Vec<Result<B256, MempoolError>>> {
+        if entries.len() < 2 || entries.len() > self.config.max_txs_per_sender {
+            return None;
+        }
+        let first = entries[0].as_ref().ok()?;
+        let tx = first.payment_candidate()?;
+        let key = (tx.sender, tx.nonce_key);
+        let second = entries[1].as_ref().ok()?.payment_candidate()?;
+        if second.sender != tx.sender || second.nonce != tx.nonce.checked_add(1)? {
+            return None;
+        }
+
+        // Bind the whole chain to one wallet, nonce sequence and signer.
+        // Project only the signing key. Balances and permissions still
+        // come from the same snapshot for every transaction.
+        let root = self.plan(first, &Snapshot(state)).ok()?;
+        let [mut plan] = *root.payments.as_slice() else {
+            return None;
+        };
+        let end = tx.nonce.checked_add(entries.len() as u64)?;
+        if end - root.floor > self.config.max_txs_per_sender as u64 {
+            return None;
+        }
+        let mut projected = Vec::with_capacity(entries.len());
+        let mut previous = first.hash;
+        for (i, entry) in entries.iter().enumerate() {
+            let entry = entry.as_ref().ok()?;
+            let payment = entry.payment_candidate()?;
+            if entry.relayed
+                || (payment.sender, payment.nonce_key) != key
+                || payment.nonce != tx.nonce + i as u64
+                || payment.signers.len() != 1
+            {
+                return None;
+            }
+            if i != 0 {
+                plan = plan.successor(previous, payment)?;
+            }
+            projected.push((entry, plan));
+            previous = entry.hash;
+        }
+
+        // Verify every link before any part of the prefix can be selected.
+        let checked = strategy.map_collect_vec(projected.chunks(128), |chunk| {
+            self.check_batch(
+                state,
+                block,
+                chunk.iter().map(|&(entry, plan)| {
+                    Ok((
+                        entry,
+                        Position {
+                            floor: root.floor,
+                            balance: root.balance,
+                            allowance: root.allowance,
+                            payments: vec![plan],
+                            verified: None,
+                        },
+                    ))
+                }),
+            )
+        });
+        let checked = checked
+            .into_iter()
+            .flatten()
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        let size = checked
+            .iter()
+            .try_fold(0usize, |sum, (tx, _)| sum.checked_add(tx.raw.len()))?;
+        let cost: U512 = checked.iter().map(|(tx, _)| tx.max_cost()).sum();
+
+        // Recheck the live predecessor and reserve the combined maximum
+        // cost once. Replacement and eviction need the ordinary path.
+        let mut shard = self.shards[Self::shard_index(key.0)].lock();
+        if let Some(queue) = shard.by_sender.get(&key)
+            && (queue.entries.len() > self.config.max_txs_per_sender - checked.len()
+                || queue
+                    .entries
+                    .last_key_value()
+                    .is_some_and(|(&n, _)| n >= tx.nonce))
+        {
+            return None;
+        }
+        let (head, position) = &checked[0];
+        self.replacement(&shard, head, Some(position), branch, cost)
+            .ok()?;
+        if checked
+            .iter()
+            .any(|(tx, pos)| pos.verified.is_none() || shard.by_hash.contains_key(&tx.hash))
+            || !self.try_reserve_capacity(checked.len(), size)
+        {
+            return None;
+        }
+        let mut results = Vec::with_capacity(checked.len());
+        for (tx, position) in checked {
+            results.push(Ok(tx.hash));
+            shard.put(tx, None, Some(position));
+        }
+        drop(shard);
+
+        // Notifications are observable only after the complete prefix.
+        self.publish(results.iter().flatten().copied());
+        Some(results)
     }
 
     fn decode(&self, raw: &Bytes, approval: Option<(B256, Address)>) -> Entry {
@@ -398,6 +538,7 @@ impl Mempool {
             balance: account.balance,
             allowance,
             payments,
+            verified: None,
         })
     }
 

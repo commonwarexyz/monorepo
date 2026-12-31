@@ -1,6 +1,7 @@
 //! Execute signed envelopes against a staged parent.
 
 mod block;
+pub(crate) mod trie;
 
 pub use block::{BlockExecution, execute_parallel, execute_sequential};
-pub(crate) use block::{InputTx, execute_groups, execute_ordered};
+pub(crate) use block::{InputTx, Prepared, execute_staged};

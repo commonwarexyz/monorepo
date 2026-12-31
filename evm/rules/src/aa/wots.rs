@@ -30,7 +30,7 @@ use super::{
 };
 use crate::{ACCOUNT_MANAGER_ADDRESS, CwEvmTypes};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
-pub use batch::{Batch, Payment, verify_while};
+pub use batch::{Batch, Payment, Verified, verify_while};
 use commonware_codec::{Copying, DecodeExt as _, FixedSize};
 use commonware_cryptography_wots_c::{PublicKey, Signature, WotsCBlake3W512};
 use evm2::{Evm, evm::DbResult};
@@ -182,13 +182,8 @@ pub struct Advance {
 }
 
 impl Advance {
-    pub(super) fn commit(
-        self,
-        evm: &mut Evm<'_, CwEvmTypes>,
-        owner: Address,
-        id: B256,
-    ) -> DbResult<()> {
-        put(evm, slot_head(owner, id), self.word)
+    pub(super) fn commit(self, evm: &mut Evm<'_, CwEvmTypes>, slot: U256) -> DbResult<()> {
+        put(evm, slot, self.word)
     }
 }
 
@@ -309,30 +304,33 @@ pub(super) fn verify_live(
     digest: B256,
     witness: &AaSignerWitness,
     source: WitnessSource,
-) -> DbResult<Result<Advance, CryptoError>> {
+) -> DbResult<Result<(U256, Advance), CryptoError>> {
     // The signing step and public key come from this execution's state.
     let proof = match Witness::parse(&witness.signature) {
         Ok(proof) => proof,
         Err(error) => return Ok(Err(error)),
     };
     let header = get(evm, slot_header(owner, id))?;
-    let current = get(evm, slot_head(owner, id))?;
+    let slot = slot_head(owner, id);
+    let current = get(evm, slot)?;
 
     // A relayer can attest to the signature. The validator still checks the cursor.
     if source == WitnessSource::Relayer {
         return Ok(proof
             .payment(digest, header, current)
-            .map(|_| proof.advance()));
+            .map(|_| (slot, proof.advance())));
     }
 
     // The batch owns its verdicts until the complete group has been checked.
     if let Some(checks) = evm.ext_mut().payments.as_mut() {
         return Ok(proof.payment(digest, header, current).map(|check| {
             checks.push(check);
-            proof.advance()
+            (slot, proof.advance())
         }));
     }
-    Ok(proof.verify(digest, header, current))
+    Ok(proof
+        .verify(digest, header, current)
+        .map(|advance| (slot, advance)))
 }
 
 fn verify(
