@@ -14,6 +14,7 @@ use core::{
     mem::needs_drop,
     num::NonZeroU32,
     ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign},
+    slice,
 };
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
@@ -235,16 +236,31 @@ impl<K: Random> Poly<K> {
     // Returns a new polynomial of the given degree where each coefficient is
     // sampled at random from the provided RNG.
     pub fn new(mut rng: impl CryptoRng, degree: u32) -> Self {
-        Self::from_iter_unchecked((0..=degree).map(|_| K::random(&mut rng)))
+        let mut coeffs = Vec::with_capacity(degree as usize + 1);
+        for _ in 0..=degree {
+            coeffs.push(K::random(&mut rng));
+        }
+        Self {
+            coeffs: NonEmptyVec::from_unchecked(coeffs),
+        }
     }
 
     /// Returns a new scalar polynomial with a particular value for the constant coefficient.
     ///
     /// This does the same thing as [`Poly::new`] otherwise.
-    pub fn new_with_constant(mut rng: impl CryptoRng, degree: u32, constant: K) -> Self {
-        Self::from_iter_unchecked(
-            iter::once(constant).chain((0..=degree).skip(1).map(|_| K::random(&mut rng))),
-        )
+    pub fn new_with_constant(mut rng: impl CryptoRng, degree: u32, constant: K) -> Self
+    where
+        K: Clone,
+    {
+        // Clone instead of a move, so that a parameter with a destructor wipes itself.
+        let mut coeffs = Vec::with_capacity(degree as usize + 1);
+        coeffs.extend_from_slice(slice::from_ref(&constant));
+        for _ in 0..degree {
+            coeffs.push(K::random(&mut rng));
+        }
+        Self {
+            coeffs: NonEmptyVec::from_unchecked(coeffs),
+        }
     }
 }
 

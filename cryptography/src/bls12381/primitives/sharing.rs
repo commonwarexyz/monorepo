@@ -19,7 +19,9 @@ use commonware_utils::{TryFromIterator, ordered::BiMap};
 use core::iter;
 use core::num::NonZeroU32;
 #[cfg(feature = "std")]
-use std::sync::{Arc, OnceLock};
+use once_cell::race::OnceBox;
+#[cfg(feature = "std")]
+use std::sync::Arc;
 #[cfg(feature = "std")]
 use std::vec::Vec;
 
@@ -303,7 +305,9 @@ pub struct Sharing<V: Variant> {
     total: NonZeroU32,
     poly: Arc<Poly<V::Public>>,
     #[cfg(feature = "std")]
-    evals: Arc<Vec<OnceLock<V::Public>>>,
+    // A cell without a value is a null pointer. One with space for the value could hold what other
+    // code left on the stack, and with it a part of a share.
+    evals: Arc<Vec<OnceBox<V::Public>>>,
 }
 
 impl<V: Variant> PartialEq for Sharing<V> {
@@ -329,7 +333,7 @@ impl<V: Variant> Sharing<V> {
             total,
             poly: Arc::new(poly),
             #[cfg(feature = "std")]
-            evals: Arc::new(vec![OnceLock::new(); total.get() as usize]),
+            evals: Arc::new((0..total.get()).map(|_| OnceBox::new()).collect()),
         }
     }
 
@@ -388,7 +392,7 @@ impl<V: Variant> Sharing<V> {
             .iter()
             .zip(self.all_scalars())
             .for_each(|(e, s)| {
-                e.get_or_init(|| self.poly.eval_msm(&s, &Sequential));
+                e.get_or_init(|| Box::new(self.poly.eval_msm(&s, &Sequential)));
             })
     }
 
@@ -403,8 +407,8 @@ impl<V: Variant> Sharing<V> {
                     .get(usize::from(i))
                     .map(|e| {
                         *e.get_or_init(|| {
-                            self.poly
-                                .eval_msm(&self.scalar(i).expect("i < total"), &Sequential)
+                            let scalar = self.scalar(i).expect("i < total");
+                            Box::new(self.poly.eval_msm(&scalar, &Sequential))
                         })
                     })
                     .ok_or(Error::InvalidIndex)
