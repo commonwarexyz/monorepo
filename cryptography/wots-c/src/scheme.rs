@@ -1,6 +1,6 @@
 use crate::simd::{self, ChainJob, ChainJobs, MAX_N, extract_digits};
 #[cfg(not(feature = "std"))]
-use alloc::{boxed::Box, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
@@ -1014,20 +1014,15 @@ impl<V: Variant> arbitrary::Arbitrary<'_> for ChainedSignature<V> {
 ///
 /// Use this key for one message only. Signing different messages with the same key can expose
 /// enough chain nodes to forge signatures.
-#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct PreparedKey<V: Variant> {
     /// Public randomizer for this chain set.
-    #[zeroize(skip)]
     label: Label,
     /// Position of this key in its session or tree.
-    #[zeroize(skip)]
     counter: u64,
     /// Commitment to all chain tips.
-    #[zeroize(skip)]
     public_key: PublicKey<V>,
-    /// Secret salt derivation key for this counter. Like the table it is on the heap, so moving the
-    /// key copies no secret.
-    salt_key: Box<V::Digest>,
+    /// Secret salt derivation key for this counter.
+    salt_key: Secret<V::Digest>,
     /// Each row holds one word from the same position in all chains.
     ///
     /// ```text
@@ -1036,6 +1031,14 @@ pub struct PreparedKey<V: Variant> {
     /// ```
     table: Vec<u32>,
 }
+
+impl<V: Variant> Drop for PreparedKey<V> {
+    fn drop(&mut self) {
+        self.table.zeroize();
+    }
+}
+
+impl<V: Variant> ZeroizeOnDrop for PreparedKey<V> {}
 
 impl<V: Variant> PreparedKey<V> {
     /// Generates a precomputed key table and its `PublicKey<V>` for `(seed, label, counter)`.
@@ -1108,7 +1111,10 @@ impl<V: Variant> PreparedKey<V> {
             label,
             counter,
             public_key,
-            salt_key: Box::new(compute_salt_key::<V::Hasher>(scrub, seed, &label, counter)),
+            salt_key: Secret::new(
+                scrub,
+                compute_salt_key::<V::Hasher>(scrub, seed, &label, counter),
+            ),
             table,
         }
     }
@@ -1187,14 +1193,20 @@ impl<V: Variant> PreparedKey<V> {
                 label,
                 counter: c0,
                 public_key: pk0,
-                salt_key: Box::new(compute_salt_key::<V::Hasher>(scrub, seed, &label, c0)),
+                salt_key: Secret::new(
+                    scrub,
+                    compute_salt_key::<V::Hasher>(scrub, seed, &label, c0),
+                ),
                 table: tbl0,
             },
             Self {
                 label,
                 counter: c1,
                 public_key: pk1,
-                salt_key: Box::new(compute_salt_key::<V::Hasher>(scrub, seed, &label, c1)),
+                salt_key: Secret::new(
+                    scrub,
+                    compute_salt_key::<V::Hasher>(scrub, seed, &label, c1),
+                ),
                 table: tbl1,
             },
         )
@@ -1340,14 +1352,9 @@ impl<V: Variant> PreparedKey<V> {
         // Standalone and chained signatures use the same salt and node layout.
         let n = V::N;
         let (salt, nodes) = dst.split_at_mut(n);
-        let digits = grind_salt::<V>(
-            scrub,
-            &self.salt_key,
-            &self.label,
-            self.counter,
-            msg_digest,
-            salt,
-        );
+        let digits = self.salt_key.expose(scrub, |salt_key| {
+            grind_salt::<V>(scrub, salt_key, &self.label, self.counter, msg_digest, salt)
+        });
         let l = V::L;
         let val_words = n / 4;
 
@@ -1565,8 +1572,7 @@ fn chained_digest_parts<V: Variant>(
 /// [Self::sign] prepares the next key before returning if a counter remains. [Self::sign_deferred]
 /// lets the sender transmit a signature before calling [Self::prepare_next] to replenish the cache.
 pub struct ChainSigner<V: Variant> {
-    /// On the heap, so that moving the signer copies no secret.
-    seed: Box<Secret<[u8; SEED_LEN]>>,
+    seed: Secret<[u8; SEED_LEN]>,
     current: PreparedKey<V>,
     next: Option<PreparedKey<V>>,
     next2: Option<PreparedKey<V>>,
@@ -1610,7 +1616,7 @@ impl<V: Variant> ChainSigner<V> {
             )
         };
         Self {
-            seed: Box::new(Secret::new_unscrubbed(*seed)),
+            seed: Secret::new(scrub, *seed),
             current,
             next: Some(next),
             next2: None,
@@ -1661,17 +1667,16 @@ impl<V: Variant> ChainSigner<V> {
         {
             let b0 = core::mem::take(&mut self.spare0);
             let b1 = core::mem::take(&mut self.spare1);
-            let (k1, k2) = self.seed.expose_unscrubbed(|s| {
+            let (k1, k2) = self.seed.expose(scrub, |s| {
                 PreparedKey::generate_pair_with_tables(scrub, s, label, c1, c2, b0, b1)
             });
             self.next = Some(k1);
             self.next2 = Some(k2);
         } else {
             let buf = core::mem::take(&mut self.spare0);
-            self.next =
-                Some(self.seed.expose_unscrubbed(|s| {
-                    PreparedKey::generate_with_table(scrub, s, label, c1, buf)
-                }));
+            self.next = Some(self.seed.expose(scrub, |s| {
+                PreparedKey::generate_with_table(scrub, s, label, c1, buf)
+            }));
         }
     }
 
@@ -2258,17 +2263,6 @@ mod tests {
             // Replay of the same signature fails at the new counter.
             assert!(!verifier.verify(NS, &msg, &sig));
         }
-    }
-
-    #[rstest]
-    #[case::blake3(PhantomData::<WotsCBlake3W16>)]
-    #[case::sha256(PhantomData::<WotsCSha256W16>)]
-    #[case::sha3(PhantomData::<WotsCSha3W16>)]
-    fn prepared_key_wipes_salt_key<V: Variant>(#[case] _v: PhantomData<V>) {
-        let mut key = PreparedKey::<V>::generate(&SEED, LABEL, 7);
-        assert_ne!(*key.salt_key, V::Digest::EMPTY);
-        key.zeroize();
-        assert_eq!(*key.salt_key, V::Digest::EMPTY);
     }
 
     #[test]

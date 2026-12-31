@@ -126,7 +126,7 @@ impl<V: Variant> PrivateKey<V> {
             .expect("the backend must derive a public key of the size of its parameter set");
         Self {
             keys: Arc::new(Keys {
-                seed: Secret::new_unscrubbed(*seed),
+                seed: Secret::new(scrub, *seed),
                 signing_key,
                 public_key,
             }),
@@ -150,7 +150,7 @@ impl<V: Variant> PrivateKey<V> {
 
     /// Encodes the seed.
     fn write_in(&self, scrub: Scrub<'_>, buf: &mut impl BufMut) {
-        self.keys.seed.expose_unscrubbed(|seed| {
+        self.keys.seed.expose(scrub, |seed| {
             scrub.reserve(BUFFER_STACK);
             seed.write(buf);
         });
@@ -194,7 +194,9 @@ pub mod bare {
 
     /// Runs [PartialEq::eq].
     pub fn eq<V: Variant>(a: &PrivateKey<V>, b: &PrivateKey<V>) -> bool {
-        scrubbed(Stack::none(), |_| a.keys.seed.eq_unscrubbed(&b.keys.seed))
+        scrubbed(Stack::none(), |scrub| {
+            a.keys.seed.eq_in(scrub, &b.keys.seed)
+        })
     }
 
     /// Runs [commonware_cryptography::Signer::sign].
@@ -265,7 +267,9 @@ impl<V: Variant> FixedSize for PrivateKey<V> {
 impl<V: Variant> PartialEq for PrivateKey<V> {
     /// Compares two seeds in constant time and clears the stack that this used.
     fn eq(&self, other: &Self) -> bool {
-        scrubbed(COMPARE, |_| self.keys.seed.eq_unscrubbed(&other.keys.seed))
+        scrubbed(COMPARE, |scrub| {
+            self.keys.seed.eq_in(scrub, &other.keys.seed)
+        })
     }
 }
 

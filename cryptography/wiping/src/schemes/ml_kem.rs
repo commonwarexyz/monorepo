@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     cases::Case,
+    owners::{Cases, drops, moves},
     scan::{Public, Secret},
 };
 use commonware_cryptography::secret::GENERATOR_STACK;
@@ -108,6 +109,34 @@ pub fn cases() -> Vec<Case> {
         cases.extend(kem::<ml_kem::MlKem512>("aws-lc ml-kem-512"));
         cases.extend(kem::<ml_kem::MlKem768>("aws-lc ml-kem-768"));
         cases.extend(kem::<ml_kem::MlKem1024>("aws-lc ml-kem-1024"));
+    }
+    cases
+}
+
+/// Adds the cases that move and drop a decapsulation key.
+fn owner<V: ml_kem::Variant>(cases: &mut Cases, subject: &'static str) {
+    let key = Public::new(kem_key::<V>);
+    let name = format!("{subject} decapsulation key");
+    let make = moves(name.clone(), |secret| {
+        let secret = Box::new(Zeroizing::new(*secret));
+        move || V::generate(&mut Replay::new(&secret)).0
+    });
+    let last = drops(name, |secret| V::generate(&mut Replay::new(secret)).0);
+    cases.moves.push(make.with_public(&key));
+    cases.drops.push(last.with_public(&key));
+}
+
+/// Returns the cases that move and drop the keys of ML-KEM.
+pub fn owners() -> Cases {
+    let mut cases = Cases::default();
+    owner::<ml_kem::native::MlKem512>(&mut cases, "ml-kem-512");
+    owner::<ml_kem::native::MlKem768>(&mut cases, "ml-kem-768");
+    owner::<ml_kem::native::MlKem1024>(&mut cases, "ml-kem-1024");
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        owner::<ml_kem::MlKem512>(&mut cases, "aws-lc ml-kem-512");
+        owner::<ml_kem::MlKem768>(&mut cases, "aws-lc ml-kem-768");
+        owner::<ml_kem::MlKem1024>(&mut cases, "aws-lc ml-kem-1024");
     }
     cases
 }

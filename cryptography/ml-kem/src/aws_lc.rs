@@ -81,6 +81,7 @@ fn generate(
 /// Encapsulates a shared secret to `ek` with the FIPS 203 seed `m` and writes the ciphertext to
 /// `ct`, or returns `None` if aws-lc rejects the key.
 fn encapsulate(
+    scrub: Scrub<'_>,
     nid: c_int,
     ek: &[u8],
     seed: &[u8; ENCAPSULATION_SEED_LENGTH],
@@ -115,12 +116,17 @@ fn encapsulate(
     if ok != 1 || ct_len != ct.len() || shared_len != SHARED_SECRET_LENGTH {
         return None;
     }
-    Some(Secret::new_unscrubbed(*shared))
+    Some(Secret::new(scrub, *shared))
 }
 
 /// Decapsulates `ct` with the FIPS 203 decapsulation key `dk`, or returns `None` if aws-lc
 /// rejects the key or the ciphertext.
-fn decapsulate(nid: c_int, dk: &[u8], ct: &[u8]) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>> {
+fn decapsulate(
+    scrub: Scrub<'_>,
+    nid: c_int,
+    dk: &[u8],
+    ct: &[u8],
+) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>> {
     // Import the decapsulation key.
     // SAFETY: `dk` holds `dk.len()` readable bytes, and aws-lc copies them. The result is an
     // owned key or null.
@@ -146,7 +152,7 @@ fn decapsulate(nid: c_int, dk: &[u8], ct: &[u8]) -> Option<Secret<[u8; SHARED_SE
     if ok != 1 || shared_len != SHARED_SECRET_LENGTH {
         return None;
     }
-    Some(Secret::new_unscrubbed(*shared))
+    Some(Secret::new(scrub, *shared))
 }
 
 /// Implements [Backend] for [AwsLc] and the parameter set `$variant`, which aws-lc identifies as
@@ -173,20 +179,20 @@ macro_rules! impl_backend {
             }
 
             fn encapsulate(
-                _: Scrub<'_>,
+                scrub: Scrub<'_>,
                 ek: &[u8],
                 seed: &[u8; ENCAPSULATION_SEED_LENGTH],
                 ct: &mut [u8],
             ) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>> {
-                encapsulate($nid, ek, seed, ct)
+                encapsulate(scrub, $nid, ek, seed, ct)
             }
 
             fn decapsulate(
-                _: Scrub<'_>,
+                scrub: Scrub<'_>,
                 dk: Self::DecapsulationKey,
                 ct: &[u8],
             ) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>> {
-                decapsulate($nid, &dk, ct)
+                decapsulate(scrub, $nid, &dk, ct)
             }
 
             #[cfg(feature = "fuzz")]

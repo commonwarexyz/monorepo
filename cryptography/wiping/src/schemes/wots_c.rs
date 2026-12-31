@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     cases::Case,
+    owners::{Cases, drops, moves},
     scan::{Public, Secret},
 };
 use bytes::Bytes;
@@ -324,6 +325,62 @@ fn assigned<V: wots_c::Variant>(secret: &Secret) -> Assigned<V> {
 fn registered<V: wots_c::Variant>(secret: &Secret) -> Scheme<Identity, V, Epoch> {
     let tree = tree_of(secret);
     Scheme::signer(NAMESPACE, participants(&tree), tree).unwrap()
+}
+
+/// Adds the cases that move and drop every type that holds a secret.
+fn owner<V: wots_c::Variant>(cases: &mut Cases, subject: &'static str) {
+    /// Adds the cases of the type that `make` returns.
+    fn add<T: 'static>(
+        cases: &mut Cases,
+        name: String,
+        make: fn(&Secret) -> T,
+        public: Arc<Public>,
+    ) {
+        let moved = moves(name.clone(), move |secret| {
+            let secret = Box::new(Zeroizing::new(*secret));
+            move || make(&secret)
+        });
+        cases.moves.push(moved.with_public(&public));
+        cases.drops.push(drops(name, make).with_public(&public));
+    }
+
+    let tree = Public::new(tree_nodes::<V, Epoch>);
+    add(
+        cases,
+        format!("{subject} PreparedKey"),
+        prepared::<V>,
+        Public::new(public_keys::<V, 1>),
+    );
+    // The signature leaves used tables behind and, with 16 chains, one more key.
+    add(
+        cases,
+        format!("{subject} ChainSigner"),
+        signed_once::<V>,
+        Public::new(chained_signature::<V>),
+    );
+    add(
+        cases,
+        format!("{subject} EpochTree"),
+        tree_of::<V, Epoch>,
+        tree.clone(),
+    );
+    add(
+        cases,
+        format!("{subject} SlotSigner"),
+        assigned::<V>,
+        tree.clone(),
+    );
+    add(cases, format!("{subject} Generic"), registered::<V>, tree);
+}
+
+/// Returns the cases that move and drop the keys of WOTS+C.
+pub fn owners() -> Cases {
+    let mut cases = Cases::default();
+    owner::<WotsC<wots_c::Blake3, wots_c::W16>>(&mut cases, "wots-c Blake3 W16");
+    owner::<WotsC<wots_c::Sha256, wots_c::W16>>(&mut cases, "wots-c Sha256 W16");
+    owner::<WotsC<wots_c::Sha3, wots_c::W16>>(&mut cases, "wots-c Sha3 W16");
+    owner::<WotsC<wots_c::Blake3, wots_c::W256>>(&mut cases, "wots-c Blake3 W256");
+    cases
 }
 
 /// What a tree leaves on the stacks of the threads that build its subtrees.

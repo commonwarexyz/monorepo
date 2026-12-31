@@ -87,10 +87,11 @@
 //! the seed that it produced.
 //!
 //! The caller owns what an operation returns. A shared secret is a
-//! [commonware_cryptography::Secret], which is zeroized on drop. A decapsulation key holds its
-//! secrets on the heap, so moving it copies none. Dropping it zeroizes the whole FIPS 203 `dk` with
-//! aws-lc, and the secret vector and the seed `z` with the implementation of this crate. aws-lc
-//! also cleanses the copy of a key that it makes for an operation when it frees that copy.
+//! [commonware_cryptography::Secret], which is zeroized on drop. It and a decapsulation key hold
+//! their secrets on the heap, so moving one copies none. Dropping a decapsulation key zeroizes the
+//! whole FIPS 203 `dk` with aws-lc, and the secret vector and the seed `z` with the implementation
+//! of this crate. aws-lc also cleanses the copy of a key that it makes for an operation when it
+//! frees that copy.
 //!
 //! # Example
 //! ```rust

@@ -227,7 +227,7 @@ macro_rules! impl_kem {
 
             /// Encapsulates a shared secret and clears the stack that this used, with the first
             /// [GENERATOR_STACK](commonware_cryptography::secret::GENERATOR_STACK) bytes that
-            /// `rng` used. The caller owns the returned secret, which it should not move.
+            /// `rng` used. The caller owns the returned secret.
             fn encapsulate(
                 rng: &mut impl CryptoRng,
                 ek: &EncapsulationKey<$variant>,
@@ -239,7 +239,7 @@ macro_rules! impl_kem {
             }
 
             /// Decapsulates a shared secret, wipes `dk` and clears the stack that this used. The
-            /// caller owns the returned secret, which it should not move.
+            /// caller owns the returned secret.
             fn decapsulate(
                 dk: DecapsulationKey<$variant>,
                 ct: &Ciphertext<$variant>,
@@ -345,6 +345,7 @@ commonware_macros::stability_scope!(ALPHA {
 mod tests {
     use super::*;
     use commonware_codec::DecodeExt;
+    use commonware_cryptography::secret::Stack;
     use commonware_formatting::{from_hex, hex};
     use commonware_utils::{TestRng, test_rng};
     use rand_core::Rng as _;
@@ -465,7 +466,9 @@ mod tests {
 
     /// Returns the bytes of a secret.
     fn exposed(secret: Secret<[u8; SHARED_SECRET_LENGTH]>) -> [u8; SHARED_SECRET_LENGTH] {
-        secret.expose_unscrubbed(|secret| *secret)
+        scrubbed(Stack::bytes::<4096>(), |scrub| {
+            secret.expose(scrub, |secret| *secret)
+        })
     }
 
     /// Returns a number below `bound` read from `draws`.

@@ -97,7 +97,7 @@ use crate::{
     simd::MAX_N,
 };
 #[cfg(not(feature = "std"))]
-use alloc::{boxed::Box, collections::BTreeSet, sync::Arc, vec, vec::Vec};
+use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read,
@@ -694,8 +694,7 @@ where
 /// One validator's secret seed and public commitments for an epoch. With `std` the tree also
 /// retains the first subtree for the signer.
 pub struct EpochTree<V: Variant, E: EpochConfig> {
-    /// On the heap, so that moving the tree or handing it to a signer copies no secret.
-    seed: Box<Secret<[u8; SEED_LEN]>>,
+    seed: Secret<[u8; SEED_LEN]>,
     label: Label,
     roots: Vec<PublicKey<V>>,
     active_roots: usize,
@@ -762,7 +761,7 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
             let rest: Vec<usize> = (1..active_roots).collect();
             let tail_roots = strategy.map_collect_vec(&rest, |&r| {
                 scrubbed(V::Suite::DERIVE, |scrub| {
-                    seed.expose_unscrubbed(|seed| {
+                    seed.expose(scrub, |seed| {
                         compute_subtree_root::<V, E>(scrub, seed, label, r)
                     })
                 })
@@ -791,9 +790,9 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
         scrub: Scrub<'_>,
         seed: &[u8; SEED_LEN],
         label: Label,
-    ) -> (Box<Secret<[u8; SEED_LEN]>>, FlatSubtree<V, E>) {
+    ) -> (Secret<[u8; SEED_LEN]>, FlatSubtree<V, E>) {
         (
-            Box::new(Secret::new_unscrubbed(*seed)),
+            Secret::new(scrub, *seed),
             FlatSubtree::build(scrub, seed, label, 0),
         )
     }
@@ -1181,7 +1180,7 @@ impl<V: Variant, E: EpochConfig> SlidingState<V, E> {
 
 struct SignerState<V: Variant, E: EpochConfig> {
     index: Participant,
-    seed: Box<Secret<[u8; SEED_LEN]>>,
+    seed: Secret<[u8; SEED_LEN]>,
     label: Label,
     roots: Vec<PublicKey<V>>,
     active_roots: usize,
@@ -1242,7 +1241,7 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
     #[cfg(feature = "std")]
     fn prepare_next_subtree_in(&self, scrub: Scrub<'_>, max_leaves: usize) -> usize {
         let mut guard = self.sliding.lock();
-        self.seed.expose_unscrubbed(|s| {
+        self.seed.expose(scrub, |s| {
             guard.step_next_subtree_batch(scrub, s, self.label, self.active_roots, max_leaves)
         })
     }
@@ -1279,7 +1278,7 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
             let leaf_idx = slot as usize % per_root;
 
             // A failed root check disables further signing with this tree.
-            let path = self.seed.expose_unscrubbed(|s| {
+            let path = self.seed.expose(scrub, |s| {
                 guard
                     .subtree(
                         scrub,
@@ -1302,7 +1301,7 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
 
             // Prepare the next subtree in batches as signing advances.
             if guard.current.root_idx == root_idx && guard.next_built <= leaf_idx {
-                self.seed.expose_unscrubbed(|s| {
+                self.seed.expose(scrub, |s| {
                     guard.step_next_subtree_batch(
                         scrub,
                         s,
@@ -1332,9 +1331,9 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
             // Rebuild and check the reserved slot's subtree before signing.
             let root_idx = slot as usize / per_root;
             let leaf_idx = slot as usize % per_root;
-            let subtree = self
-                .seed
-                .expose_unscrubbed(|s| FlatSubtree::<V, E>::build(scrub, s, self.label, root_idx));
+            let subtree = self.seed.expose(scrub, |s| {
+                FlatSubtree::<V, E>::build(scrub, s, self.label, root_idx)
+            });
             if subtree.root() != self.roots[root_idx] {
                 self.next_slot.store(self.max_slots, AtomicOrdering::SeqCst);
                 return None;
@@ -1343,7 +1342,7 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
         };
 
         // The slot and its path are private to this attempt.
-        let signature = self.seed.expose_unscrubbed(|s| {
+        let signature = self.seed.expose(scrub, |s| {
             PreparedKey::<V>::sign_stateless_in(scrub, s, self.label, u64::from(slot), digest)
         });
         Some(VoteSignature {

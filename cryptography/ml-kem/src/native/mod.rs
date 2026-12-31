@@ -211,7 +211,7 @@ macro_rules! impl_backend {
             }
 
             fn encapsulate(
-                _: Scrub<'_>,
+                scrub: Scrub<'_>,
                 ek: &[u8],
                 seed: &[u8; ENCAPSULATION_SEED_LENGTH],
                 ct: &mut [u8],
@@ -222,11 +222,11 @@ macro_rules! impl_backend {
                     ct,
                     parameters: PhantomData,
                 })?;
-                Some(Secret::new_unscrubbed(*secret))
+                Some(Secret::new(scrub, *secret))
             }
 
             fn decapsulate(
-                _: Scrub<'_>,
+                scrub: Scrub<'_>,
                 dk: Self::DecapsulationKey,
                 ct: &[u8],
             ) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>> {
@@ -235,7 +235,7 @@ macro_rules! impl_backend {
                     ct,
                     parameters: PhantomData,
                 });
-                Some(Secret::new_unscrubbed(*secret))
+                Some(Secret::new(scrub, *secret))
             }
 
             #[cfg(feature = "fuzz")]

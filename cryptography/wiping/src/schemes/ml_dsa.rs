@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     cases::Case,
+    owners::{self, Cases, drops, moves},
     scan::{Public, Secret},
 };
 use bytes::Bytes;
@@ -148,6 +149,53 @@ pub fn stray_signature() -> [Call; 2] {
         ),
         public: Public::new(public),
     })
+}
+
+/// Adds the cases that move a private key and drop its last clone.
+fn owner<V: ml_dsa::Variant>(
+    cases: &mut Cases,
+    subject: &'static str,
+    skips_heap: Option<&'static str>,
+) {
+    let key = Public::new(dsa_key::<V>);
+    let name = format!("{subject} private key");
+    let make = moves(name.clone(), |secret| {
+        let secret = Box::new(Zeroizing::new(*secret));
+        move || signing_key::<V>(&secret)
+    });
+    let last = drops(name, |secret| {
+        let key = signing_key::<V>(secret);
+        drop(key.clone());
+        key
+    });
+    let finish = |case: owners::Case| match skips_heap {
+        Some(reason) => case.with_public(&key).without_heap(reason),
+        None => case.with_public(&key),
+    };
+    cases.moves.push(finish(make));
+    cases.drops.push(finish(last));
+}
+
+/// Returns the cases that move and drop the keys of ML-DSA.
+pub fn owners() -> Cases {
+    use ml_dsa::fuzz::bare::{RustCrypto44, RustCrypto65, RustCrypto87};
+
+    const MATRIX: Option<&str> =
+        Some("the ml-dsa crate does not expose the public matrix it frees");
+    let mut cases = Cases::default();
+    owner::<ml_dsa::native::MlDsa44>(&mut cases, "ml-dsa-44", None);
+    owner::<ml_dsa::native::MlDsa65>(&mut cases, "ml-dsa-65", None);
+    owner::<ml_dsa::native::MlDsa87>(&mut cases, "ml-dsa-87", None);
+    owner::<RustCrypto44>(&mut cases, "rustcrypto ml-dsa-44", MATRIX);
+    owner::<RustCrypto65>(&mut cases, "rustcrypto ml-dsa-65", MATRIX);
+    owner::<RustCrypto87>(&mut cases, "rustcrypto ml-dsa-87", MATRIX);
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        owner::<ml_dsa::MlDsa44>(&mut cases, "aws-lc ml-dsa-44", None);
+        owner::<ml_dsa::MlDsa65>(&mut cases, "aws-lc ml-dsa-65", None);
+        owner::<ml_dsa::MlDsa87>(&mut cases, "aws-lc ml-dsa-87", None);
+    }
+    cases
 }
 
 fn sites<V: ml_dsa::Variant>(subject: &'static str) -> [Site; 3] {

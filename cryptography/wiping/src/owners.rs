@@ -4,7 +4,8 @@
 
 use crate::{
     heap,
-    scan::{self, PASSES, Secret, Setup, WINDOW},
+    scan::{self, PASSES, Public, Secret, Setup, WINDOW},
+    schemes,
     stack::leave,
 };
 use commonware_cryptography::{
@@ -15,13 +16,52 @@ use commonware_cryptography::{
 use commonware_cryptography_blake3 as blake3;
 use commonware_cryptography_keccak as keccak;
 use rand_core::{CryptoRng, Rng as _};
-use std::hint::black_box;
+use std::{hint::black_box, sync::Arc};
 use zeroize::{Zeroize as _, ZeroizeOnDrop, Zeroizing, optimization_barrier};
 
 /// A case that moves or drops the owner of a secret.
-struct Case {
+pub struct Case {
     name: String,
     setup: Setup,
+    public: Option<Arc<Public>>,
+    /// Why the check of freed blocks skips the case.
+    skips_heap: Option<&'static str>,
+}
+
+impl Case {
+    /// Lists the public values that the owner holds.
+    pub fn with_public(mut self, public: &Arc<Public>) -> Self {
+        self.public = Some(public.clone());
+        self
+    }
+
+    /// Checks only the stack.
+    pub fn without_heap(mut self, reason: &'static str) -> Self {
+        self.skips_heap = Some(reason);
+        self
+    }
+}
+
+/// The cases that move an owner and those that drop one.
+#[derive(Default)]
+pub struct Cases {
+    pub moves: Vec<Case>,
+    pub drops: Vec<Case>,
+}
+
+impl Cases {
+    fn all() -> Self {
+        let mut all = library();
+        for cases in [
+            schemes::ml_kem::owners(),
+            schemes::ml_dsa::owners(),
+            schemes::wots_c::owners(),
+        ] {
+            all.moves.extend(cases.moves);
+            all.drops.extend(cases.drops);
+        }
+        all
+    }
 }
 
 /// Secret bytes that a case leaves on the stack and in freed blocks.
@@ -32,11 +72,17 @@ struct Residue {
     heap: usize,
 }
 
-fn residue(Case { name, setup }: Case) -> Residue {
+fn residue(case: Case) -> Residue {
+    let public = case.public.as_deref();
     Residue {
-        name,
-        stack: scan::stack(PASSES, &setup, WINDOW, None).residue.len(),
-        heap: heap::residue(&setup, None),
+        stack: scan::stack(PASSES, &case.setup, WINDOW, public)
+            .residue
+            .len(),
+        heap: match case.skips_heap {
+            Some(_) => 0,
+            None => heap::residue(&case.setup, public),
+        },
+        name: case.name,
     }
 }
 
@@ -62,7 +108,7 @@ struct Holder<T> {
 /// ```
 ///
 /// The holder drops in its place, so only the copies that the moves made can remain.
-fn moves<T: 'static, M: FnMut() -> T + 'static>(
+pub fn moves<T: 'static, M: FnMut() -> T + 'static>(
     name: impl Into<String>,
     setup: impl Fn(&Secret) -> M + Sync + 'static,
 ) -> Case {
@@ -91,13 +137,15 @@ fn moves<T: 'static, M: FnMut() -> T + 'static>(
                 optimization_barrier(&holder);
             })
         }),
+        public: None,
+        skips_heap: None,
     }
 }
 
 /// Drops the only owner of a secret in the place that holds it.
 ///
 /// An assignment runs the destructor there, while [drop] would first move the owner.
-fn drops<T: 'static>(
+pub fn drops<T: 'static>(
     name: impl Into<String>,
     setup: impl Fn(&Secret) -> T + Sync + 'static,
 ) -> Case {
@@ -111,6 +159,8 @@ fn drops<T: 'static>(
                 black_box(&mut owner);
             })
         }),
+        public: None,
+        skips_heap: None,
     }
 }
 
@@ -137,57 +187,52 @@ fn noise<H: transcript::Hasher>(transcript: &Transcript<H>) -> impl CryptoRng + 
     noise
 }
 
-/// Returns the cases of one transcript hasher.
-fn transcripts<H: transcript::Hasher>(hasher: &str) -> (Vec<Case>, Vec<Case>) {
-    (
-        vec![
-            moves(format!("{hasher} transcript"), |secret| {
-                let parent = Box::new(transcript::<H>(secret));
-                move || parent.fork(b"label")
-            }),
-            moves(format!("{hasher} noise"), |secret| {
-                let parent = Box::new(transcript::<H>(secret));
-                move || noise(&parent)
-            }),
-        ],
-        vec![
-            drops(format!("{hasher} transcript"), transcript::<H>),
-            drops(format!("{hasher} noise"), |secret| {
-                noise(&transcript::<H>(secret))
-            }),
-        ],
-    )
+/// Adds the cases of one transcript hasher.
+fn transcripts<H: transcript::Hasher>(cases: &mut Cases, hasher: &str) {
+    cases.moves.extend([
+        moves(format!("{hasher} transcript"), |secret| {
+            let parent = Box::new(transcript::<H>(secret));
+            move || parent.fork(b"label")
+        }),
+        moves(format!("{hasher} noise"), |secret| {
+            let parent = Box::new(transcript::<H>(secret));
+            move || noise(&parent)
+        }),
+    ]);
+    cases.drops.extend([
+        drops(format!("{hasher} transcript"), transcript::<H>),
+        drops(format!("{hasher} noise"), |secret| {
+            noise(&transcript::<H>(secret))
+        }),
+    ]);
 }
 
-/// Returns the cases that move an owner and those that drop one.
-fn all() -> (Vec<Case>, Vec<Case>) {
-    let mut moved = vec![moves("secret", |secret| {
-        let secret = Box::new(Zeroizing::new(*secret));
-        move || wrap(|| **secret)
-    })];
-    let mut dropped = vec![drops("secret", |secret| wrap(|| *secret))];
-    for (moves, drops) in [
-        transcripts::<blake3::Blake3>("blake3"),
-        transcripts::<keccak::Sha3_256>("sha3_256"),
-        transcripts::<keccak::Keccak256>("keccak256"),
-        transcripts::<cryptography::Blake3>("external blake3"),
-        transcripts::<cryptography::Sha3_256>("external sha3_256"),
-        transcripts::<cryptography::Keccak256>("external keccak256"),
-    ] {
-        moved.extend(moves);
-        dropped.extend(drops);
-    }
-    (moved, dropped)
+/// Returns the cases of [secret::Secret] and of transcripts.
+fn library() -> Cases {
+    let mut cases = Cases {
+        moves: vec![moves("secret", |secret| {
+            let secret = Box::new(Zeroizing::new(*secret));
+            move || wrap(|| **secret)
+        })],
+        drops: vec![drops("secret", |secret| wrap(|| *secret))],
+    };
+    transcripts::<blake3::Blake3>(&mut cases, "blake3");
+    transcripts::<keccak::Sha3_256>(&mut cases, "sha3_256");
+    transcripts::<keccak::Keccak256>(&mut cases, "keccak256");
+    transcripts::<cryptography::Blake3>(&mut cases, "external blake3");
+    transcripts::<cryptography::Sha3_256>(&mut cases, "external sha3_256");
+    transcripts::<cryptography::Keccak256>(&mut cases, "external keccak256");
+    cases
 }
 
 #[test]
 fn moves_leave_no_secret() {
-    assert_clean(all().0);
+    assert_clean(Cases::all().moves);
 }
 
 #[test]
 fn drops_leave_no_secret() {
-    assert_clean(all().1);
+    assert_clean(Cases::all().drops);
 }
 
 /// A value whose destructor copies the secret to the stack before it wipes itself.
