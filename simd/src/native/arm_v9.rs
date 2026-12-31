@@ -769,13 +769,11 @@ impl ClMul for NativeArmV9 {
 }
 
 impl Neon for NativeArmV9 {
-    #[commonware_macros::stability(ALPHA)]
     #[inline(always)]
     fn xor_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64 {
         self.0.xor_rotated_u64::<N>(a, b)
     }
 
-    #[commonware_macros::stability(ALPHA)]
     #[inline(always)]
     fn andnot_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64 {
         self.0.andnot_rotated_u64::<N>(a, b)

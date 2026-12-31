@@ -12,7 +12,6 @@ super::common::impl_common!(EmulatedNeon, 16, 8, 4, 2, neon);
 super::common::impl_clmul!(EmulatedNeon);
 
 impl Neon for EmulatedNeon {
-    #[commonware_macros::stability(ALPHA)]
     #[cfg_attr(fuzzing, inline)]
     #[cfg_attr(not(fuzzing), inline(never))]
     fn xor_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64 {
@@ -20,7 +19,6 @@ impl Neon for EmulatedNeon {
         a ^ b.rotate_right(N)
     }
 
-    #[commonware_macros::stability(ALPHA)]
     #[cfg_attr(fuzzing, inline)]
     #[cfg_attr(not(fuzzing), inline(never))]
     fn andnot_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64 {
@@ -229,10 +227,8 @@ mod tests {
     };
     use crate::{Neon, Simd, emulated::EmulatedArmV9};
     use core::array;
-    #[commonware_macros::stability(ALPHA)]
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    #[commonware_macros::stability(ALPHA)]
     #[commonware_macros::test_group("miri")]
     #[test]
     fn rotated_integer_operands() {

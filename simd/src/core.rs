@@ -783,7 +783,6 @@ pub trait X86V4C: ClMul {
     /// Applies the truth table of [Self::u32_ternary] to four 32-bit lanes.
     ///
     /// The immediate must satisfy `0 <= MASK < 256`. Other values may fail to compile or panic.
-    #[commonware_macros::stability(ALPHA)]
     fn u32x4_ternary<const MASK: i32>(
         self,
         a: Self::U32x4,
@@ -794,7 +793,6 @@ pub trait X86V4C: ClMul {
     /// Rotates each pair of 32-bit lanes as a 64-bit word, low lane first.
     ///
     /// Panics if `N >= 64`.
-    #[commonware_macros::stability(ALPHA)]
     fn u32x4_rotate_left64<const N: u32>(self, value: Self::U32x4) -> Self::U32x4;
 
     /// `bit(r[i], j) = bit(MASK, 4*bit(a[i], j) + 2*bit(b[i], j) + bit(c[i], j))`
@@ -965,13 +963,11 @@ pub trait Neon: ClMul {
     /// Returns `a ^ b.rotate_right(N)` (EOR with a rotated operand).
     ///
     /// Panics if `N >= 64`.
-    #[commonware_macros::stability(ALPHA)]
     fn xor_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64;
 
     /// Returns `a & !b.rotate_right(N)` (BIC with a rotated operand).
     ///
     /// Panics if `N >= 64`.
-    #[commonware_macros::stability(ALPHA)]
     fn andnot_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64;
 
     /// `r = [a[1], b[0]]` (EXT at byte offset eight).

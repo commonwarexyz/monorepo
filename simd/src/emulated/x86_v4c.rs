@@ -109,7 +109,6 @@ impl X86V4C for EmulatedX86V4C {
         mask
     }
 
-    #[commonware_macros::stability(ALPHA)]
     #[cfg_attr(not(fuzzing), inline(never))]
     fn u32x4_ternary<const MASK: i32>(
         self,
@@ -120,7 +119,6 @@ impl X86V4C for EmulatedX86V4C {
         ternary_u32::<MASK, 4>(a, b, c)
     }
 
-    #[commonware_macros::stability(ALPHA)]
     #[cfg_attr(not(fuzzing), inline(never))]
     fn u32x4_rotate_left64<const N: u32>(self, value: Self::U32x4) -> Self::U32x4 {
         assert!(N < 64);
@@ -675,7 +673,6 @@ mod tests {
         assert_eq!(words(simd, b), (16..32).collect::<Vec<_>>());
     }
 
-    #[commonware_macros::stability(ALPHA)]
     #[commonware_macros::test_group("miri")]
     #[test]
     fn narrow_boolean_and_rotate() {

@@ -1085,7 +1085,6 @@ impl ClMul for NativeNeon {
 }
 
 impl Neon for NativeNeon {
-    #[commonware_macros::stability(ALPHA)]
     #[inline(always)]
     fn xor_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64 {
         assert!(N < 64);
@@ -1106,7 +1105,6 @@ impl Neon for NativeNeon {
         result
     }
 
-    #[commonware_macros::stability(ALPHA)]
     #[inline(always)]
     fn andnot_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64 {
         assert!(N < 64);

@@ -108,14 +108,12 @@ impl ArmV9 for EmulatedArmV9 {
 }
 
 impl Neon for EmulatedArmV9 {
-    #[commonware_macros::stability(ALPHA)]
     #[cfg_attr(fuzzing, inline)]
     #[cfg_attr(not(fuzzing), inline(never))]
     fn xor_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64 {
         super::neon::EmulatedNeon.xor_rotated_u64::<N>(a, b)
     }
 
-    #[commonware_macros::stability(ALPHA)]
     #[cfg_attr(fuzzing, inline)]
     #[cfg_attr(not(fuzzing), inline(never))]
     fn andnot_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64 {
