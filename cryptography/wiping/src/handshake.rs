@@ -1,26 +1,42 @@
 //! Runs both sides of SAKE handshakes and the connections that they establish.
 //!
-//! The two sides take turns on the thread of the case, so the case sees every block that they free.
+//! # What the connections cover
 //!
-//! The state of an unfinished connection is a future. It has parts that nothing wrote yet, and enums
-//! with variants of different sizes. A move to another block takes along what the stack held in
-//! their place, so such a block can hold bytes of a value that has nothing to do with it. The cases
-//! treat them in two ways:
+//! Both sides are futures that one thread polls in turns, and the frames go through memory. A side
+//! waits at least once at each of these places, also if it could go on:
 //!
 //! ```text
-//! on the stack               in a freed block           handled by
-//! secrets that a case drew   depends on the secret      clear_stack, before each poll
-//! part of an address         changes between the runs   dependent, which skips the byte
+//!     dialer      claim   Syn                            Ack   record
+//!     listener       admission      SynAck                          record
+//!
+//!     send        until the peer has read the frame
+//!     receive     for the first byte of a frame, and again for the rest
+//!     admission   for the decision of the listener
 //! ```
+//!
+//! A case drops both sides after each poll, so it drops them at each of these places in the order
+//! that the polls give. Other orders are not covered. The strategy runs its jobs at once, so a side
+//! does not wait for a signature or a key agreement, and no job runs on another thread.
+//!
+//! What is public depends on how far a connection got. A case compares with the frames that were
+//! sent until its last poll and with what follows from them.
+//!
+//! # The stack
+//!
+//! A future has unwritten parts, and a move to the heap copies what the stack held there. Each poll
+//! starts on a cleared stack, so a block can hold only what the same poll left. Production code does
+//! not clear the stack between polls. An unwritten part can then also hold working values of an
+//! earlier poll, such as those of a key agreement or a signature. The cases do not see that. They
+//! show that no owner of a secret leaves a copy of it.
 
 use crate::{
-    recorder::freed,
-    residue::{Public, Residue, Seed, nothing, residue},
+    recorder::{freed, read},
+    residue::{Noisy, Residue, SECRETS, Seed, nothing, residue, residue_in_noise},
 };
 use commonware_codec::{Copying, Decode as _, DecodeExt as _, Encode, FixedSize, Read};
 use commonware_cryptography::{
     Blake3, ChaCha20Poly1305, Hasher as _, Kem, PublicKey, Secret, SecretHasher as _, Sha3_256,
-    Signer, X25519, bls12381, ed25519,
+    Signer, Verifier, X25519, bls12381, ed25519,
     handshake::sake::{
         self as handshake, Context, EphemeralPublicKey, Names, SecretKey,
         authentication::{Authentication, Keys},
@@ -41,8 +57,7 @@ use commonware_stream::{
 use commonware_utils::{TestRng, sync::Mutex};
 use rand_core::{CryptoRng, Rng as _, TryCryptoRng, TryRng};
 use std::{
-    array,
-    collections::{HashSet, VecDeque},
+    collections::VecDeque,
     convert::Infallible,
     future::{self, Future, poll_fn},
     hint::black_box,
@@ -56,96 +71,6 @@ use std::{
 use zeroize::optimization_barrier;
 
 const NAMESPACE: &[u8] = b"wiping";
-
-/// Number of secrets that [dependent] compares.
-const SECRETS: usize = 8;
-
-/// Size of a machine word.
-const WORD: usize = size_of::<usize>();
-
-/// Number of different bytes that a public position needs before it excuses single bytes.
-const PUBLIC_VALUES: usize = 5;
-
-/// Length of a part of a public value that excuses all its bytes.
-const PUBLIC_PART: usize = 4;
-
-/// Returns the freed blocks that hold part of the secret, like [residue], with three differences.
-///
-/// A byte that changes between runs with one secret does not count. All else in a run follows from
-/// its secret, so only addresses change, and a copy of a secret is the same in every run.
-///
-/// A part of a public value also excuses bytes that have few values. The limbs of a public key have
-/// such bytes.
-///
-/// A single word does not count. A part that nothing wrote can hold a word that a dependency left on
-/// the stack, and every secret that these cases look for has more than one.
-fn dependent(public: Public, run: impl Fn(Seed) + Sync) -> Vec<Residue> {
-    let pass = |number: usize| {
-        // An address can depend on the run before, so every pass takes another order.
-        let mut rng = TestRng::new(number as u64);
-        let mut order: [usize; SECRETS] = array::from_fn(|index| index);
-        order.sort_by_cached_key(|_| rng.next_u64());
-        let mut runs = [const { Vec::new() }; SECRETS];
-        for index in order {
-            runs[index] = freed(|| run(TestRng::new(index as u64)));
-        }
-        runs
-    };
-    pass(0);
-    let passes: [_; 6] = array::from_fn(pass);
-    let first = &passes[0];
-    let sizes = |blocks: &Vec<Vec<u8>>| blocks.iter().map(Vec::len).collect::<Vec<_>>();
-    for runs in &passes {
-        assert!(runs.iter().all(|run| sizes(run) == sizes(&first[0])));
-    }
-
-    // Every secret has public values of the same sizes.
-    let values: [_; SECRETS] = array::from_fn(|index| public(TestRng::new(index as u64)));
-    let part = |values: &[Vec<Vec<u8>>; SECRETS], value: usize, start: usize| {
-        let parts = values
-            .each_ref()
-            .map(|values| values[value][start..].first_chunk());
-        parts.map(|part: Option<&[u8; PUBLIC_PART]>| part.copied())
-    };
-    let mut parts = HashSet::new();
-    let mut bytes = HashSet::new();
-    for (value, contents) in values[0].iter().enumerate() {
-        for at in 0..contents.len() {
-            parts.insert(part(&values, value, at));
-            let column = values.each_ref().map(|values| values[value][at]);
-            if column.iter().collect::<HashSet<_>>().len() >= PUBLIC_VALUES {
-                bytes.insert(column);
-            }
-        }
-    }
-    parts.remove(&[None; SECRETS]);
-
-    let secret = |block: usize, at: usize| {
-        let column = first.each_ref().map(|blocks| blocks[block][at]);
-        column.iter().any(|byte| *byte != column[0])
-            && passes.iter().all(|runs| {
-                let same = runs.each_ref().map(|blocks| blocks[block][at]);
-                same == column
-            })
-            && !bytes.contains(&column)
-            && !(at.saturating_sub(PUBLIC_PART - 1)..=at)
-                .any(|start| parts.contains(&part(first, block, start)))
-    };
-    let mut found = Vec::new();
-    for (block, contents) in first[0].iter().enumerate() {
-        let size = contents.len();
-        let mut words = vec![0; size.div_ceil(WORD)];
-        for at in (0..size).filter(|&at| secret(block, at)) {
-            words[at / WORD] += 1;
-        }
-        let bytes = words.chunk_by(|left, right| *left > 0 && *right > 0);
-        let bytes = bytes.filter(|run| run.len() > 1).flatten().sum();
-        if bytes > 0 {
-            found.push(Residue { size, bytes });
-        }
-    }
-    found
-}
 
 /// Moves a value to another heap block and returns it.
 fn relocate<T>(value: T) -> T {
@@ -161,6 +86,24 @@ fn memory<P: PublicKey>(key: P) -> Vec<Vec<u8>> {
     freed(|| drop(black_box(Box::new(key))))
 }
 
+/// Returns the stack below a function that decodes a public key. The working values of the decoder
+/// follow from the encoding alone.
+fn decoding<P: PublicKey>(encoded: &[u8]) -> Vec<u8> {
+    /// Size of a frame that keeps the values out of the reach of [read].
+    const FRAME: usize = 1 << 13;
+
+    #[inline(never)]
+    fn decode<P: PublicKey>(encoded: &[u8]) -> usize {
+        let frame = black_box([0u8; FRAME]);
+        black_box(P::decode(Copying(encoded)).unwrap());
+        (&raw const frame).addr()
+    }
+
+    clear_stack();
+    let end = decode::<P>(encoded);
+    read(end - FRAME, FRAME).unwrap()
+}
+
 /// Time and randomness of one side. Like the context of a runtime, it holds a pointer to its
 /// generator, so a move copies no part of it.
 struct Local(Arc<Mutex<Secret<Seed>>>);
@@ -173,7 +116,9 @@ impl Local {
     }
 
     fn draw<T>(&self, draw: impl for<'a> FnOnce(&'a mut Seed) -> T) -> T {
-        self.0.lock().expose_mut(draw)
+        let value = self.0.lock().expose_mut(draw);
+        clear_stack();
+        value
     }
 }
 
@@ -211,9 +156,11 @@ impl Clock for Local {
 }
 
 /// A change of one byte on the way to the peer.
-#[derive(Clone, Copy)]
+///
+/// Every value of it writes all of its bytes. An [Option] would put unwritten ones into the futures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Fault {
-    /// The sender, 0 for the dialer and 1 for the listener.
+    /// The sender, 0 for the dialer and 1 for the listener. No other number changes anything.
     side: usize,
     /// Position among the messages of the sender.
     message: usize,
@@ -221,9 +168,12 @@ struct Fault {
     at: isize,
 }
 
-const fn fault(side: usize, message: usize, at: isize) -> Option<Fault> {
-    Some(Fault { side, message, at })
+const fn fault(side: usize, message: usize, at: isize) -> Fault {
+    Fault { side, message, at }
 }
+
+/// All frames arrive as they are.
+const HONEST: Fault = fault(2, 0, 0);
 
 /// What can go wrong in a connection.
 ///
@@ -231,8 +181,8 @@ const fn fault(side: usize, message: usize, at: isize) -> Option<Fault> {
 ///     dialer      claim   Syn                Ack   record
 ///     listener                      SynAck         record
 /// ```
-const FAULTS: [Option<Fault>; 9] = [
-    None,
+const FAULTS: [Fault; 9] = [
+    HONEST,
     // The length of the claim.
     fault(0, 0, 0),
     // The time and the signature of the Syn.
@@ -248,47 +198,125 @@ const FAULTS: [Option<Fault>; 9] = [
     fault(1, 1, -1),
 ];
 
+/// Where a side of a connection waits. A frame has the number of the frames that its sender sent
+/// before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wait {
+    /// For the peer to read a frame.
+    Send(usize),
+    /// For the first byte of a frame.
+    Start(usize),
+    /// For the rest of a frame.
+    Rest(usize),
+    /// For the listener to admit the dialer.
+    Admission,
+}
+
+/// Where the dialer and the listener wait in a connection that works.
+const WAITS: [&[Wait]; 2] = {
+    use Wait::{Admission, Rest, Send, Start};
+    [
+        &[
+            Send(0),
+            Send(1),
+            Start(0),
+            Rest(0),
+            Send(2),
+            Send(3),
+            Start(1),
+            Rest(1),
+        ],
+        &[
+            Start(0),
+            Rest(0),
+            Admission,
+            Start(1),
+            Rest(1),
+            Send(0),
+            Start(2),
+            Rest(2),
+            Start(3),
+            Rest(3),
+            Send(1),
+        ],
+    ]
+};
+
+/// A frame as its sender made it, and as the peer reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Frame {
+    sent: Vec<u8>,
+    received: Vec<u8>,
+}
+
+/// What a side has done so far.
+#[derive(Clone, Default)]
+struct Trace {
+    /// The frames that it sent.
+    frames: Vec<Frame>,
+    /// Where it waited, without repetitions.
+    waits: Vec<Wait>,
+}
+
+type Traces = Arc<Mutex<Trace>>;
+
+/// Waits at least once, and then until `ready` gives a result.
+fn wait<T>(
+    trace: &Traces,
+    wait: Wait,
+    mut ready: impl FnMut() -> Option<T>,
+) -> impl Future<Output = T> {
+    let mut waited = false;
+    poll_fn(move |_| {
+        if waited && let Some(value) = ready() {
+            return Poll::Ready(value);
+        }
+        waited = true;
+        let waits = &mut trace.lock().waits;
+        if waits.last() != Some(&wait) {
+            waits.push(wait);
+        }
+        Poll::Pending
+    })
+}
+
 /// Bytes on the way from one side to the other. A side that is gone has dropped its pointer.
 type Pipe = Arc<Mutex<VecDeque<u8>>>;
 
-/// Sends to the peer and keeps every message.
+/// Sends to the peer and keeps every frame.
 struct Outgoing {
     pipe: Pipe,
     side: usize,
-    fault: Option<Fault>,
-    sent: Arc<Mutex<Vec<Vec<u8>>>>,
+    fault: Fault,
+    trace: Traces,
 }
 
 impl Sink for Outgoing {
     async fn send(&mut self, bufs: impl Into<IoBufs> + Send) -> Result<(), RuntimeError> {
-        let mut message = bufs.into().coalesce().as_ref().to_vec();
-        {
-            let mut sent = self.sent.lock();
-            if let Some(Fault {
-                side,
-                message: number,
-                at,
-            }) = self.fault
-                && (side, number) == (self.side, sent.len())
-            {
+        let sent = bufs.into().coalesce().as_ref().to_vec();
+        let mut received = sent.clone();
+        let number = {
+            let mut trace = self.trace.lock();
+            let Fault { side, message, at } = self.fault;
+            if (side, message) == (self.side, trace.frames.len()) {
                 let at = if at < 0 {
-                    message.len().strict_add_signed(at)
+                    received.len().strict_add_signed(at)
                 } else {
                     at.unsigned_abs()
                 };
-                message[at] ^= 1;
+                received[at] ^= 1;
             }
-            self.pipe.lock().extend(&message);
-            sent.push(message);
-        }
+            self.pipe.lock().extend(&received);
+            trace.frames.push(Frame { sent, received });
+            trace.frames.len() - 1
+        };
 
         // Wait until the peer has read everything.
-        poll_fn(|_| match self.pipe.lock().is_empty() {
-            true => Poll::Ready(Ok(())),
-            false if Arc::strong_count(&self.pipe) == 1 => {
-                Poll::Ready(Err(RuntimeError::SendFailed))
+        wait(&self.trace, Wait::Send(number), || {
+            if self.pipe.lock().is_empty() {
+                return Some(Ok(()));
             }
-            false => Poll::Pending,
+            (Arc::strong_count(&self.pipe) == 1).then_some(Err(RuntimeError::SendFailed))
         })
         .await
     }
@@ -298,21 +326,42 @@ impl Sink for Outgoing {
 struct Incoming {
     pipe: Pipe,
     buffer: Vec<u8>,
+    /// Number of bytes that it returned.
+    read: usize,
+    trace: Traces,
+    peer: Traces,
 }
 
 impl Stream for Incoming {
     async fn recv(&mut self, len: usize) -> Result<IoBufs, RuntimeError> {
-        poll_fn(|_| {
-            let mut pipe = self.pipe.lock();
-            let missing = (len - self.buffer.len()).min(pipe.len());
-            self.buffer.extend(pipe.drain(..missing));
-            if self.buffer.len() == len {
-                return Poll::Ready(Ok(mem::take(&mut self.buffer).into()));
+        // Find the frame that the next byte belongs to.
+        let mut at = self.read;
+        let mut number = 0;
+        for frame in &self.peer.lock().frames {
+            let Some(rest) = at.checked_sub(frame.received.len()) else {
+                break;
+            };
+            at = rest;
+            number += 1;
+        }
+        let place = if at == 0 {
+            Wait::Start(number)
+        } else {
+            Wait::Rest(number)
+        };
+
+        self.read += len;
+        let Self { pipe, buffer, .. } = self;
+        wait(&self.trace, place, || {
+            {
+                let mut pipe = pipe.lock();
+                let missing = (len - buffer.len()).min(pipe.len());
+                buffer.extend(pipe.drain(..missing));
             }
-            if Arc::strong_count(&self.pipe) == 1 {
-                return Poll::Ready(Err(RuntimeError::RecvFailed));
+            if buffer.len() == len {
+                return Some(Ok(mem::take(buffer).into()));
             }
-            Poll::Pending
+            (Arc::strong_count(pipe) == 1).then_some(Err(RuntimeError::RecvFailed))
         })
         .await
     }
@@ -336,13 +385,18 @@ trait Setup: 'static {
     type Hasher: Hasher;
     type Upgrader: Upgrader<Name = ed25519::PublicKey, Suite: Clone + Send>;
 
-    /// Returns what anyone can compute from the public keys and the messages.
-    fn derived(
-        _dialer: &ed25519::PublicKey,
-        _listener: &ed25519::PublicKey,
-        _sent: &[Vec<u8>],
-    ) -> Vec<Vec<u8>> {
-        Vec::new()
+    /// The version of the handshake.
+    const VERSION: handshake::Version;
+
+    /// Size of the tag at the end of a SynAck.
+    const TAG: usize = 32;
+
+    /// Commits what the transcript of a handshake holds of its exchange.
+    fn bind(transcript: Transcript<Self::Hasher>) -> Transcript<Self::Hasher> {
+        match Self::VERSION {
+            handshake::Version::V2(_) => transcript.fork(b"_COMMONWARE_CRYPTOGRAPHY_SAKE_KEM"),
+            _ => transcript,
+        }
     }
 
     /// Returns two nodes with these identities.
@@ -362,6 +416,7 @@ struct Keyed<K, H, const VERSION: usize>(PhantomData<(K, H)>);
 impl<K: Kem + Default, H: Hasher, const VERSION: usize> Setup for Keyed<K, H, VERSION> {
     type Hasher = H;
     type Upgrader = Plain;
+    const VERSION: handshake::Version = [handshake::Version::V0, handshake::Version::V1][VERSION];
 
     fn nodes(dialer: ed25519::PrivateKey, listener: ed25519::PrivateKey) -> Nodes<Plain> {
         let versions = [
@@ -393,6 +448,7 @@ struct Named<K, H>(PhantomData<(K, H)>);
 impl<K: Kem + Default, H: Hasher> Setup for Named<K, H> {
     type Hasher = H;
     type Upgrader = Plain;
+    const VERSION: handshake::Version = handshake::Version::V2(1);
 
     fn nodes(dialer: ed25519::PrivateKey, listener: ed25519::PrivateKey) -> Nodes<Plain> {
         let [caller, name] = [&dialer, &listener].map(Signer::public_key);
@@ -413,15 +469,19 @@ impl<K: Kem + Default, H: Hasher> Setup for Named<K, H> {
 
 /// A signer for tests of its owners. It keeps a secret, and its public key is the hash of the secret.
 /// Anyone can compute a signature, which is a hash of the key, the position and the message.
-struct Numbered;
+///
+/// If `LEAK` is set, a signature leaves a copy of the secret in a block.
+struct Numbered<const LEAK: bool>;
 
-impl Numbered {
+impl<const LEAK: bool> Numbered<LEAK> {
     fn signature(key: &Digest, number: u64, namespace: &[u8], parts: &[&[u8]]) -> Digest {
-        Sha3_256::hash(&[key, &number.to_be_bytes(), namespace, &parts.concat()])
+        let length = (namespace.len() as u64).to_be_bytes();
+        let message = parts.concat();
+        Sha3_256::hash(&[key, &number.to_be_bytes(), &length, namespace, &message])
     }
 }
 
-impl Keys for Numbered {
+impl<const LEAK: bool> Keys for Numbered<LEAK> {
     const DOMAIN: &'static [u8] = b"wiping";
     const PARAMETERS: &'static [u8] = b"";
     type Signer = (u64, Secret<[u8; 32]>);
@@ -445,6 +505,9 @@ impl Keys for Numbered {
         namespace: &[u8],
         parts: &[&[u8]],
     ) -> Option<(Self::Signer, Digest)> {
+        if LEAK {
+            secret.expose(|secret| drop(black_box(secret.to_vec())));
+        }
         let key = secret.expose(|secret| Sha3_256::hash_secret(&[secret]));
         let signature = Self::signature(&key, number, namespace, parts);
         Some(((number + 1, secret), signature))
@@ -462,40 +525,26 @@ impl Keys for Numbered {
 }
 
 /// Peers that exchange signing keys and no shared secret.
-struct Signed;
+struct Signed<const LEAK: bool>;
 
-impl Setup for Signed {
-    /// The session identifier.
-    fn derived(
-        dialer: &ed25519::PublicKey,
-        listener: &ed25519::PublicKey,
-        sent: &[Vec<u8>],
-    ) -> Vec<Vec<u8>> {
-        // Both messages start with their length, the time and the key.
-        let [syn, syn_ack] = [&sent[1], &sent[4]].map(|message| message[1..41].split_at(8));
-        let mut id = Transcript::<Blake3>::new(NAMESPACE, Version::V1)
-            .fork(b"_COMMONWARE_CRYPTOGRAPHY_SAKE");
-        id.commit(&[2u8][..]);
-        let mut id = id.fork(b"_COMMONWARE_CRYPTOGRAPHY_SAKE_AUTHENTICATION");
-        id.commit(Numbered::DOMAIN).commit(Numbered::PARAMETERS);
-        id.commit(&[1u8][..])
-            .commit(dialer.as_ref())
-            .commit(listener.as_ref());
-        id.commit(syn.0)
-            .commit(listener.as_ref())
-            .commit(dialer.as_ref())
-            .commit(syn.1);
-        id.commit(syn_ack.0).commit(syn_ack.1);
-        vec![id.summarize().to_vec()]
-    }
-
+impl<const LEAK: bool> Setup for Signed<LEAK> {
     type Hasher = Blake3;
-    type Upgrader = SakeSips<ed25519::PublicKey, ChaCha20Poly1305, Numbered>;
+    type Upgrader = SakeSips<ed25519::PublicKey, ChaCha20Poly1305, Numbered<LEAK>>;
+    const VERSION: handshake::Version = handshake::Version::V2(1);
+    const TAG: usize = 0;
+
+    fn bind(transcript: Transcript<Blake3>) -> Transcript<Blake3> {
+        let mut transcript = transcript.fork(b"_COMMONWARE_CRYPTOGRAPHY_SAKE_AUTHENTICATION");
+        transcript
+            .commit(Numbered::<LEAK>::DOMAIN)
+            .commit(Numbered::<LEAK>::PARAMETERS);
+        transcript
+    }
 
     fn nodes(dialer: ed25519::PrivateKey, listener: ed25519::PrivateKey) -> Nodes<Self::Upgrader> {
         let [caller, name] = [&dialer, &listener].map(Signer::public_key);
         let [dialer, listener] = [dialer, listener].map(|key| {
-            let exchange = Authentication::<Numbered>::default();
+            let exchange = Authentication::<Numbered<LEAK>>::default();
             let identity = Identity::new(key.public_key()).with::<Blake3>(key, exchange);
             Self::Upgrader::new(sake(identity))
         });
@@ -531,13 +580,38 @@ async fn exchange(
 }
 
 /// Overwrites the stack below the caller.
-///
-/// A future or an enum with parts that nothing wrote is moved to a block together with what the
-/// stack held in their place. The secrets that the case draws must not be there.
 #[inline(never)]
 fn clear_stack() {
     let below = black_box([0u8; 1 << 20]);
     optimization_barrier(&below);
+}
+
+/// Runs a part of a case on a stack that holds nothing.
+///
+/// The frame of [clear_stack] does not end with its zeros, so a frame in the same place could still
+/// find a few old bytes. A frame in between keeps them away.
+///
+/// ```text
+///     clear_stack    | saved |  zeros                               |
+///     call           | padding of 1 KiB |
+///     enter                             | frames of `run` ...
+/// ```
+fn on_clear_stack<T>(run: impl FnOnce() -> T) -> T {
+    #[inline(never)]
+    fn call<T>(run: impl FnOnce() -> T) -> T {
+        let padding = black_box([0u8; 1 << 10]);
+        let value = enter(run);
+        black_box(&padding);
+        value
+    }
+
+    #[inline(never)]
+    fn enter<T>(run: impl FnOnce() -> T) -> T {
+        run()
+    }
+
+    clear_stack();
+    call(run)
 }
 
 /// Returns the number that all secrets of a connection come from.
@@ -562,39 +636,47 @@ struct Outcome {
     connected: bool,
     /// Number of polls until both sides were done.
     polls: usize,
-    /// All messages of both sides.
-    sent: Vec<Vec<u8>>,
+    /// What the dialer and the listener did.
+    traces: [Trace; 2],
 }
 
-/// Connects two nodes with secret identities and stops after `limit` polls.
+/// Connects two nodes with secret identities, and drops both sides after `limit` polls.
 ///
-/// A send waits until the peer reads, so the polls stop each side at every point where it waits.
-fn connect<S: Setup>(seed: u64, fault: Option<Fault>, limit: usize) -> Outcome {
+/// The polls alternate between the sides. A side waits at least once in each [Wait], also if it
+/// could go on.
+fn connect<S: Setup>(seed: u64, fault: Fault, limit: usize) -> Outcome {
+    on_clear_stack(|| connect_here::<S>(seed, fault, limit))
+}
+
+fn connect_here<S: Setup>(seed: u64, fault: Fault, limit: usize) -> Outcome {
     let ([dialer, listener], contexts) = draw(seed);
-    clear_stack();
     let Nodes {
         dialer,
         listener,
         name,
         dialed,
         accepted,
-    } = S::nodes(dialer, listener);
-    clear_stack();
+    } = on_clear_stack(|| S::nodes(dialer, listener));
 
-    let sent = [(); 2].map(|()| Arc::default());
+    let traces: [Traces; 2] = [(); 2].map(|()| Arc::default());
     let pipes: [Pipe; 2] = [(); 2].map(|()| Arc::default());
     let [to_listener, to_dialer] = [0, 1].map(|side| Outgoing {
         pipe: Arc::clone(&pipes[side]),
         side,
         fault,
-        sent: Arc::clone(&sent[side]),
+        trace: Arc::clone(&traces[side]),
     });
-    let [from_dialer, from_listener] = pipes.map(|pipe| Incoming {
-        pipe,
+    let [from_listener, from_dialer] = [0, 1].map(|side| Incoming {
+        pipe: Arc::clone(&pipes[1 - side]),
         buffer: Vec::new(),
+        read: 0,
+        trace: Arc::clone(&traces[side]),
+        peer: Arc::clone(&traces[1 - side]),
     });
+    drop(pipes);
 
     let [dial_context, listen_context] = contexts;
+    let admission = Arc::clone(&traces[1]);
     let dial = async move {
         let connection = dialer.dial(
             dial_context,
@@ -614,7 +696,10 @@ fn connect<S: Setup>(seed: u64, fault: Option<Fault>, limit: usize) -> Outcome {
             listen_context,
             NAMESPACE,
             64,
-            |_| async { vec![accepted].into() },
+            |_| async move {
+                wait(&admission, Wait::Admission, || Some(())).await;
+                vec![accepted].into()
+            },
             from_dialer,
             to_dialer,
         );
@@ -628,9 +713,8 @@ fn connect<S: Setup>(seed: u64, fault: Option<Fault>, limit: usize) -> Outcome {
     let mut connected = true;
     let mut polls = 0;
     while sides.iter().any(Option::is_some) && polls < limit {
-        clear_stack();
         if let Some(side) = &mut sides[polls % 2]
-            && let Poll::Ready(result) = side.as_mut().poll(&mut context)
+            && let Poll::Ready(result) = on_clear_stack(|| side.as_mut().poll(&mut context))
         {
             connected &= result.is_some();
             sides[polls % 2] = None;
@@ -641,63 +725,187 @@ fn connect<S: Setup>(seed: u64, fault: Option<Fault>, limit: usize) -> Outcome {
     Outcome {
         connected,
         polls,
-        sent: sent.iter().flat_map(|sent| sent.lock().clone()).collect(),
+        traces: traces.map(|trace| trace.lock().clone()),
     }
 }
 
 /// More polls than any connection needs.
 const ALL: usize = 100;
 
-/// Returns the messages, the public keys and what follows from them.
-fn wire<S: Setup, const FAULT: usize>(seed: Seed) -> Vec<Vec<u8>> {
+/// Splits a frame of the first two messages into the time, the message of the exchange, and the
+/// signature of the identity. `tag` is the size of what follows the signature.
+///
+/// ```text
+///     | length | time (8) | message | signature (64) | tag |
+/// ```
+///
+/// The length has seven bits per byte.
+fn split(frame: &[u8], tag: usize) -> [&[u8]; 3] {
+    let length = 1 + frame.iter().take_while(|byte| **byte >= 0x80).count();
+    let (time, rest) = frame[length..frame.len() - tag].split_at(8);
+    let (message, signature) = rest.split_at(rest.len() - ed25519::Signature::SIZE);
+    [time, message, signature]
+}
+
+/// Returns the statements that the identities sign. Anyone can compute them from the public keys and
+/// the frames of the first two messages.
+fn statements<S: Setup>(
+    [dialer, listener]: &[ed25519::PublicKey; 2],
+    syn: &[u8],
+    syn_ack: Option<&[u8]>,
+) -> Vec<Vec<u8>> {
+    use handshake::Version::{V0, V1, V2};
+
+    let framing = match S::VERSION {
+        V0 => Version::V0,
+        V1 | V2(_) => Version::V1,
+    };
+    let transcript = Transcript::<S::Hasher>::new(NAMESPACE, framing);
+    let mut transcript = match S::VERSION {
+        V0 => transcript.fork(b"_COMMONWARE_CRYPTOGRAPHY_HANDSHAKE"),
+        V1 | V2(_) => transcript.fork(b"_COMMONWARE_CRYPTOGRAPHY_SAKE"),
+    };
+    match S::VERSION {
+        V0 => {}
+        V1 => {
+            transcript.commit(&[1][..]);
+        }
+        V2(_) => {
+            transcript.commit(&[2][..]);
+        }
+    }
+    let mut transcript = S::bind(transcript);
+    if let V2(scheme) = S::VERSION {
+        let names = [dialer, listener].map(AsRef::as_ref);
+        transcript
+            .commit(&[scheme][..])
+            .commit(names[0])
+            .commit(names[1]);
+    }
+
+    let [time, offer, _] = split(syn, 0);
+    transcript.commit(time).commit(listener.as_ref());
+    if S::VERSION != V0 {
+        transcript.commit(dialer.as_ref());
+    }
+    let mut statements = vec![transcript.commit(offer).summarize().to_vec()];
+    if S::VERSION == V0 {
+        transcript.commit(dialer.as_ref());
+    }
+    if let Some(syn_ack) = syn_ack {
+        let [time, reply, _] = split(syn_ack, S::TAG);
+        statements.push(transcript.commit(time).commit(reply).summarize().to_vec());
+    }
+    statements
+}
+
+/// Returns what a connection makes public until it stops after `limit` polls: the public keys, the
+/// frames that a side sent by then, and what follows from them.
+fn public<S: Setup>(seed: Seed, fault: Fault, limit: usize) -> Vec<Vec<u8>> {
     let seed = number(seed);
-    let mut public = connect::<S>(seed, FAULTS[FAULT], ALL).sent;
-    let honest = connect::<S>(seed, None, ALL).sent;
-    public.extend(honest.iter().cloned());
-    let [dialer, listener] = draw(seed).0.map(|key| key.public_key());
-    public.extend(S::derived(&dialer, &listener, &honest));
-    for key in [dialer, listener] {
+    let mut public = Vec::new();
+    let keys = draw(seed).0.map(|key| key.public_key());
+    let [dialed, listened] = connect::<S>(seed, fault, limit).traces.map(|side| {
+        let forms = side
+            .frames
+            .into_iter()
+            .map(|frame| [frame.sent, frame.received]);
+        forms.collect::<Vec<_>>()
+    });
+    for syn in dialed.get(1).into_iter().flatten() {
+        let replies = listened
+            .first()
+            .into_iter()
+            .flatten()
+            .map(|frame| Some(&frame[..]));
+        for syn_ack in replies.chain([None]) {
+            public.extend(statements::<S>(&keys, syn, syn_ack));
+        }
+    }
+    public.extend([dialed, listened].concat().concat());
+    for key in keys {
         let mut hash = Transcript::<S::Hasher>::new(b"_COMMONWARE_STREAM_SAKE_KEY", Version::V1);
         public.push(hash.commit(key.as_ref()).summarize().to_vec());
+        public.push(decoding::<ed25519::PublicKey>(&key));
         public.extend(memory(key));
     }
     public
 }
 
-/// Checks a connection with one fault, or with none if `FAULT` is zero.
-fn connection<S: Setup, const FAULT: usize>() {
-    let found = dependent(wire::<S, FAULT>, |seed| {
-        let outcome = connect::<S>(number(seed), FAULTS[FAULT], ALL);
-        assert_eq!(outcome.connected, FAULT == 0);
-        assert!(outcome.polls < ALL);
-    });
-    assert_eq!(found, []);
+/// Most words that a case may leave out because they differ between runs with one secret.
+const SKIPPED: usize = 64;
+
+/// Returns the blocks that hold part of the secret of a case.
+fn dependent(public: impl Fn(Seed) -> Vec<Vec<u8>>, run: impl Fn(Seed) + Sync) -> Vec<Residue> {
+    let Noisy { found, skipped } = residue_in_noise(public, run).unwrap();
+    assert!(skipped <= SKIPPED, "left out {skipped} words");
+    found
 }
 
-/// Drops both sides at every point where one of them waits.
-fn dropped<S: Setup>() {
-    let Outcome { polls, .. } = connect::<S>(0, None, ALL);
-    let found = dependent(wire::<S, 0>, |seed| {
-        let seed = number(seed);
-        for limit in 1..polls {
-            assert_eq!(connect::<S>(seed, None, limit).polls, limit);
-        }
-    });
-    assert_eq!(found, []);
+/// Checks a connection that ends by itself.
+fn completed<S: Setup>(fault: Fault) {
+    let found = dependent(
+        |seed| public::<S>(seed, fault, ALL),
+        |seed| {
+            let outcome = connect::<S>(number(seed), fault, ALL);
+            assert_eq!(outcome.connected, fault == HONEST);
+            assert!(outcome.polls < ALL);
+        },
+    );
+    assert_eq!(found, [], "{fault:?}");
 }
 
-/// Checks a connection that works, one for each fault, and one that is dropped.
+/// Checks a connection of which both sides are dropped after `limit` polls.
+fn dropped<S: Setup>(limit: usize) {
+    let found = dependent(
+        |seed| public::<S>(seed, HONEST, limit),
+        |seed| assert_eq!(connect::<S>(number(seed), HONEST, limit).polls, limit),
+    );
+    assert_eq!(found, [], "dropped after {limit} polls");
+}
+
+/// Checks a connection that works, one for each fault, and one that is dropped after each poll.
 fn connections<S: Setup>() {
-    connection::<S, 0>();
-    connection::<S, 1>();
-    connection::<S, 2>();
-    connection::<S, 3>();
-    connection::<S, 4>();
-    connection::<S, 5>();
-    connection::<S, 6>();
-    connection::<S, 7>();
-    connection::<S, 8>();
-    dropped::<S>();
+    // Two runs with one seed send the same frames, so a secret does not change between them.
+    let outcome = connect::<S>(0, HONEST, ALL);
+    let [dialer, listener] = &outcome.traces;
+    let again = connect::<S>(0, HONEST, ALL).traces;
+    assert_eq!(
+        [&dialer.frames, &listener.frames],
+        [&again[0].frames, &again[1].frames]
+    );
+
+    // The drops cover every wait.
+    assert_eq!([&dialer.waits[..], &listener.waits], WAITS);
+    let mut waits = [(); 2].map(|()| Vec::new());
+    for limit in 1..outcome.polls {
+        let side = (limit - 1) % 2;
+        waits[side].extend(
+            connect::<S>(0, HONEST, limit).traces[side]
+                .waits
+                .last()
+                .copied(),
+        );
+    }
+    waits.iter_mut().for_each(Vec::dedup);
+    assert_eq!([&waits[0][..], &waits[1]], WAITS);
+
+    // The list of public values holds what the identities signed.
+    let keys = draw(0).0.map(|key| key.public_key());
+    let [syn, syn_ack] = [&dialer.frames[1].sent, &listener.frames[0].sent];
+    let statements = statements::<S>(&keys, syn, Some(syn_ack));
+    let signatures = [split(syn, 0), split(syn_ack, S::TAG)].map(|[_, _, signature]| signature);
+    for ((key, statement), signature) in keys.iter().zip(&statements).zip(signatures) {
+        let signature = ed25519::Signature::decode(Copying(signature)).unwrap();
+        assert!(Verifier::verify(key, b"", statement, &signature));
+    }
+
+    for fault in FAULTS {
+        completed::<S>(fault);
+    }
+    for limit in 1..outcome.polls {
+        dropped::<S>(limit);
+    }
 }
 
 #[test]
@@ -712,9 +920,117 @@ fn ml_kem_connections() {
     connections::<Named<MlKem768, Sha3_256>>();
 }
 
+/// The case shows that the exchange and the records move and drop a signer without a copy of it. It
+/// says nothing about a signer that keeps its secret inline.
 #[test]
 fn signed_connections() {
-    connections::<Signed>();
+    connections::<Signed<false>>();
+}
+
+/// A copy of the signer's secret in each signature. The dialer signs its proof and a record, and
+/// the listener signs a record.
+#[test]
+fn check_finds_a_leaking_signer() {
+    let found = dependent(
+        |seed| public::<Signed<true>>(seed, HONEST, ALL),
+        |seed| {
+            connect::<Signed<true>>(number(seed), HONEST, ALL);
+        },
+    );
+    let copies = [(); 3].map(|()| Residue {
+        size: 32,
+        bytes: 32,
+    });
+    assert_eq!(found, copies);
+}
+
+/// The dialer has not made its Ack when both sides are dropped, so a copy of the tag in it is not
+/// public yet.
+#[test]
+fn check_finds_an_ack_that_was_not_sent() {
+    type Peers = Named<X25519, Blake3>;
+    let limit = (1..ALL)
+        .find(|&limit| {
+            !connect::<Peers>(0, HONEST, limit).traces[1]
+                .frames
+                .is_empty()
+        })
+        .unwrap();
+    let sent = connect::<Peers>(0, HONEST, limit)
+        .traces
+        .map(|side| side.frames.len());
+    assert_eq!(sent, [2, 1]);
+
+    let tags: Vec<_> = (0..)
+        .map(|index| number(TestRng::new(index)))
+        .take(SECRETS)
+        .map(|seed| {
+            let [dialer, _] = connect::<Peers>(seed, HONEST, ALL).traces;
+            (seed, dialer.frames[2].sent[1..].to_vec())
+        })
+        .collect();
+    let found = dependent(
+        |seed| public::<Peers>(seed, HONEST, limit),
+        |seed| {
+            let seed = number(seed);
+            connect::<Peers>(seed, HONEST, limit);
+            let (_, tag) = tags.iter().find(|(other, _)| *other == seed).unwrap();
+            black_box(tag.clone());
+        },
+    );
+    let copy = Residue {
+        size: 32,
+        bytes: 32,
+    };
+    assert_eq!(found, [copy]);
+}
+
+/// The known owners are freed, and their blocks are wiped. A leaked owner would leave no block.
+#[test]
+fn connections_free_wiped_owners() {
+    /// Checks the owners of a connection. `keys` is the number of blocks with the size of a
+    /// decapsulation key that hold a secret.
+    fn check<S: Setup, K: Kem>(keys: usize) {
+        /// Returns the size of the block that a value keeps its secret in.
+        fn size<T: Send>(value: T) -> usize {
+            let blocks = freed(|| drop(value));
+            let [block] = &blocks[..] else {
+                panic!("the value must have one block");
+            };
+            assert_eq!(*block, vec![0; block.len()]);
+            block.len()
+        }
+
+        let blocks = freed(|| {
+            assert!(connect::<S>(0, HONEST, ALL).connected);
+        });
+        let wiped = |size: usize| {
+            let (wiped, others): (Vec<_>, Vec<_>) = blocks
+                .iter()
+                .filter(|block| block.len() == size)
+                .partition(|block| **block == vec![0; size]);
+            [wiped.len(), others.len()]
+        };
+
+        // Each side has a key per direction.
+        let cipher = ChaCha20Poly1305::random(TestRng::new(0));
+        assert_eq!(wiped(size(cipher)), [4, 0]);
+
+        // Both sides fork several transcripts.
+        let transcript = Transcript::<S::Hasher>::new(NAMESPACE, Version::V1);
+        let [transcripts, others] = wiped(size(transcript));
+        assert!(transcripts >= 2);
+        assert_eq!(others, 0);
+
+        // Messages and hashes can have the size of a decapsulation key.
+        let [found, _] = wiped(size(K::generate(TestRng::new(0)).0));
+        assert_eq!(found, keys);
+    }
+
+    // Both sides have an X25519 key and a shared secret of the same size. Only the dialer has a
+    // decapsulation key of ML-KEM.
+    check::<Named<X25519, Blake3>, X25519>(4);
+    check::<Named<MlKem768, Sha3_256>, MlKem768>(1);
 }
 
 /// [X25519] with a public key of low order in the message of one side. The peer rejects it after it
@@ -759,10 +1075,14 @@ impl<const SIDE: usize> Kem for LowOrder<SIDE> {
 #[test]
 fn rejected_ephemeral_keys() {
     fn rejected<const SIDE: usize>() {
-        let found = dependent(wire::<Named<LowOrder<SIDE>, Blake3>, 0>, |seed| {
-            let outcome = connect::<Named<LowOrder<SIDE>, Blake3>>(number(seed), None, ALL);
-            assert!(!outcome.connected);
-        });
+        type Rejected<const SIDE: usize> = Named<LowOrder<SIDE>, Blake3>;
+        let found = dependent(
+            |seed| public::<Rejected<SIDE>>(seed, HONEST, ALL),
+            |seed| {
+                let outcome = connect::<Rejected<SIDE>>(number(seed), HONEST, ALL);
+                assert!(!outcome.connected);
+            },
+        );
         assert_eq!(found, []);
     }
     rejected::<0>();
@@ -800,9 +1120,12 @@ impl Kem for Leaky {
 #[test]
 fn check_finds_a_copy_in_a_connection() {
     type Leaks = Named<Leaky, Blake3>;
-    let found = dependent(wire::<Leaks, 0>, |seed| {
-        connect::<Leaks>(number(seed), None, ALL);
-    });
+    let found = dependent(
+        |seed| public::<Leaks>(seed, HONEST, ALL),
+        |seed| {
+            connect::<Leaks>(number(seed), HONEST, ALL);
+        },
+    );
     let copy = Residue {
         size: 32,
         bytes: 32,

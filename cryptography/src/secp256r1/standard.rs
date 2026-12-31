@@ -3,8 +3,6 @@ use super::common::{
     impl_private_key_wrapper, impl_public_key_wrapper,
 };
 use crate::parts::with_parts;
-#[cfg(not(feature = "std"))]
-use alloc::string::ToString as _;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use aws_lc_rs::{
     digest,
@@ -122,10 +120,10 @@ impl Read for Signature {
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let raw = <[u8; Self::SIZE]>::read(buf)?;
         let result = p256::ecdsa::Signature::from_slice(&raw);
-        // The error of p256 has uninitialized bytes, which can hold a secret of the caller. Box its
-        // text.
+        // The error of p256 has uninitialized bytes, which can hold a secret of the caller. It says
+        // no more than this one.
         let signature =
-            result.map_err(|e| CodecError::Wrapped(CURVE_NAME, e.to_string().into()))?;
+            result.map_err(|_| CodecError::Invalid(CURVE_NAME, "malformed signature"))?;
         // Reject any signatures with a `s` value in the upper half of the curve order.
         if signature.s().is_high().into() {
             return Err(CodecError::Invalid(CURVE_NAME, "Signature S is high"));

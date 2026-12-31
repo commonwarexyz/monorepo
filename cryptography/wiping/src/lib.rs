@@ -52,6 +52,22 @@
 //!   equal what an address is compared as, which is the fill bytes combined with its distance.
 //! - Any other address counts as data. If it changes between runs, the case is inconclusive.
 //!
+//! # Blocks with unwritten parts
+//!
+//! A future and an enum have parts that nothing wrote, and a move to the heap copies what the stack
+//! held there. Such a block has addresses that the recorder does not resolve, so the check above
+//! would call the case inconclusive. `residue::residue_in_noise` accepts it and has further limits:
+//!
+//! - It leaves out a word that differs between runs with one secret if the word can hold part of an
+//!   address. A secret of less than eight bytes, one with few values and one that looks like an
+//!   address go unseen in such a word. The check counts the words that it leaves out, and a case
+//!   bounds them.
+//! - Four bytes in a row that a public value has for all eight secrets excuse each other, if they
+//!   have at least five different values.
+//!
+//! A copy of eight aligned bytes, a key with gaps between its words and a key that trades places
+//! with another block still count. The tests of `src/residue.rs` run each control in both modes.
+//!
 //! For a field with few values, assert the exact contents of its block, as `src/secret.rs` does.
 //!
 //! This crate holds only tests, for Linux. Miri cannot run them, because it does not provide

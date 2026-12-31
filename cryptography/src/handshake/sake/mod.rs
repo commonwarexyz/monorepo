@@ -139,8 +139,10 @@
 //!
 //! Dropping an owner wipes its secrets. This holds for a finished handshake, for one that a check
 //! rejects, and for one that is abandoned between two steps. A shared secret is only in the state of
-//! the [Transcript](crate::transcript::Transcript) that absorbed it. The keys of a [Kem](crate::Kem)
-//! and the signer of an [authentication] exchange wipe themselves, as their traits require.
+//! the [Transcript](crate::transcript::Transcript) that absorbed it. This needs a
+//! [Kem](crate::Kem) and a signer of an [authentication] exchange that keep their secrets as
+//! [Kem::DecapsulationKey](crate::Kem::DecapsulationKey) and
+//! [Keys::Signer](authentication::Keys::Signer) require.
 //!
 //! Not wiped are copies that the compiler makes on the stack, and registers.
 //!

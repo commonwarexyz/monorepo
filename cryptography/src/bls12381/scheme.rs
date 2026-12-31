@@ -34,7 +34,7 @@ use super::primitives::{
 };
 use crate::{BatchEntry, BatchVerifier, Secret, Signer as _};
 #[cfg(not(feature = "std"))]
-use alloc::{string::ToString as _, vec::Vec};
+use alloc::vec::Vec;
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Copying, DecodeExt, EncodeFixed, Error as CodecError, FixedArray, FixedSize, Read,
@@ -50,15 +50,6 @@ use core::{
     ops::Deref,
 };
 use rand_core::CryptoRng;
-
-const CURVE_NAME: &str = "bls12381";
-
-/// Wraps the text of `error`.
-///
-/// The error itself has padding, which can hold a secret of the caller after a move to a block.
-fn wrapped(error: CodecError) -> CodecError {
-    CodecError::Wrapped(CURVE_NAME, error.to_string().into())
-}
 
 /// BLS12-381 private key.
 #[derive(Clone, Debug)]
@@ -88,9 +79,7 @@ impl Read for PrivateKey {
         at_least(buf, Self::SIZE)?;
         let mut raw = Secret::new([0; Self::SIZE]);
         raw.expose_mut(|raw| buf.copy_to_slice(raw));
-        let key = raw
-            .expose(|raw| Private::decode(Copying(raw)))
-            .map_err(wrapped)?;
+        let key = raw.expose(|raw| Private::decode(Copying(raw)))?;
         Ok(Self { raw, key })
     }
 }
@@ -220,7 +209,7 @@ impl Read for PublicKey {
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let raw = <[u8; Self::SIZE]>::read(buf)?;
-        let key = <MinPk as Variant>::Public::decode(Copying(&raw)).map_err(wrapped)?;
+        let key = <MinPk as Variant>::Public::decode(Copying(&raw))?;
         Ok(Self { raw, key })
     }
 }
@@ -321,7 +310,7 @@ impl Read for Signature {
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let raw = <[u8; Self::SIZE]>::read(buf)?;
-        let signature = <MinPk as Variant>::Signature::decode(Copying(&raw)).map_err(wrapped)?;
+        let signature = <MinPk as Variant>::Signature::decode(Copying(&raw))?;
         Ok(Self { raw, signature })
     }
 }
