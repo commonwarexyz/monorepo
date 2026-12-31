@@ -158,7 +158,7 @@ fn sites<V: ml_dsa::Variant>(subject: &'static str) -> [Site; 3] {
             "random",
             GENERATOR_STACK,
             |_| (),
-            |(), state| PrivateKey::<V>::random(&mut Generator::new(state)),
+            |(), state| PrivateKey::<V>::random(&mut Generator(state)),
             key.clone(),
         ),
         Site::new(

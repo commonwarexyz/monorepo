@@ -164,12 +164,6 @@ fn assert_clean(calls: Vec<Call>) {
     assert_eq!(residues, []);
 }
 
-/// The state of a generator that a call owns can be secret before the call.
-#[test]
-fn keyed_generator_leaves_no_secret() {
-    assert_clean(vec![schemes::ml_kem::keyed_generator()]);
-}
-
 /// A call that takes a seed by value must wipe its copy on every path.
 #[test]
 fn seeds_by_value_leave_no_secret() {

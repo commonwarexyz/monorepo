@@ -108,12 +108,6 @@ enum Action {
     /// The method that produces or takes bytes. The call then ends at once, before later work
     /// overwrites the copies.
     Method,
-    /// The destructor of a generator, after the call succeeded.
-    Destructor,
-    /// The destructor of a generator whose method unwound.
-    DestructorAfterUnwind,
-    /// The destructor of a generator, which then unwinds itself.
-    DestructorUnwinds,
 }
 
 /// Where a call runs its callbacks, relative to a frame that every call of a [Site] shares.
@@ -172,73 +166,39 @@ impl State {
         self.probe.start.fetch_max(start, Relaxed);
     }
 
-    /// Leaves copies of `secret` if one of `actions` is in effect, and returns whether it is.
+    /// Leaves copies of the secret if the action asks for it, and returns whether it does.
     #[inline(always)]
-    fn leave(&self, actions: &[Action], secret: &Secret) -> bool {
-        let leaves = actions.contains(&self.action);
+    fn leave(&self) -> bool {
+        let leaves = self.action == Action::Method;
         if leaves {
             let probe = &self.probe;
-            paint(secret, probe.base.load(Relaxed) - probe.end.load(Relaxed));
+            paint(
+                &self.secret,
+                probe.base.load(Relaxed) - probe.end.load(Relaxed),
+            );
         }
         leaves
     }
 }
 
-/// A random number generator that keeps the block of output that it computed last.
-pub struct Generator {
-    state: *const State,
-    block: Secret,
-}
+/// A random number generator that returns the secret.
+pub struct Generator<'a>(pub &'a State);
 
-impl Generator {
-    pub const fn new(state: &State) -> Self {
-        Self {
-            state,
-            block: [0; 64],
-        }
-    }
-
+impl Generator<'_> {
     #[inline(never)]
     fn fill(&mut self, dest: &mut [u8]) {
-        // SAFETY: the case keeps the state alive for as long as the call runs.
-        let state = unsafe { &*self.state };
+        let state = self.0;
         state.enter();
-        self.block = state.secret;
-        dest.copy_from_slice(&self.block[..dest.len()]);
-        let leaves = state.leave(&[Action::Method], &self.block);
+        dest.copy_from_slice(&state.secret[..dest.len()]);
 
         // A panic hook would run on the scanned stack, so unwind without one.
-        if leaves || state.action == Action::DestructorAfterUnwind {
+        if state.leave() {
             resume_unwind(Box::new(()));
         }
     }
 }
 
-generator!(Generator);
-
-impl Drop for Generator {
-    #[inline(never)]
-    fn drop(&mut self) {
-        // SAFETY: the case keeps the state alive for as long as the call runs.
-        let state = unsafe { &*self.state };
-        state.enter();
-        let actions = [
-            Action::Destructor,
-            Action::DestructorAfterUnwind,
-            Action::DestructorUnwinds,
-        ];
-        state.leave(&actions, &self.block);
-
-        // A generator can clear its own storage and still leave copies on the stack.
-        if actions.contains(&state.action) {
-            self.block = [0; 64];
-            optimization_barrier(&self.block);
-        }
-        if state.action == Action::DestructorUnwinds {
-            resume_unwind(Box::new(()));
-        }
-    }
-}
+generator!(Generator<'_>);
 
 /// A buffer that receives bytes.
 pub struct Sink<'a> {
@@ -267,7 +227,7 @@ unsafe impl BufMut for Sink<'_> {
     fn put_slice(&mut self, bytes: &[u8]) {
         self.state.enter();
         self.bytes.put_slice(bytes);
-        self.state.leave(&[Action::Method], &self.state.secret);
+        self.state.leave();
     }
 }
 
@@ -282,7 +242,7 @@ impl Buf for Source<'_> {
     #[inline(never)]
     fn remaining(&self) -> usize {
         self.state.enter();
-        if self.state.leave(&[Action::Method], &self.state.secret) {
+        if self.state.leave() {
             0
         } else {
             self.state.secret.len() - self.read
@@ -313,8 +273,6 @@ pub struct Site {
     call: &'static str,
     /// Stack that the call promises to its callback.
     allowance: usize,
-    /// Whether the callback is a generator, which the call owns.
-    owns: bool,
     prepare: Prepare,
     public: Arc<Public>,
 }
@@ -329,15 +287,11 @@ impl Site {
         operation: fn(&mut T, &State) -> O,
         public: Arc<Public>,
     ) -> Self {
-        let owns = allowance == GENERATOR_STACK;
+        let generates = allowance == GENERATOR_STACK;
         let prepare: Prepare = Arc::new(move |secret, state| {
             let mut on = Box::new(setup(secret));
             let state = Box::new(state);
-            let unwinds = match state.action {
-                Action::Nothing | Action::Destructor => false,
-                Action::Method => owns,
-                Action::DestructorAfterUnwind | Action::DestructorUnwinds => true,
-            };
+            let unwinds = generates && state.action == Action::Method;
             Box::new(move || {
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     // The frames that run after an unwind reuse this room first.
@@ -353,7 +307,6 @@ impl Site {
             subject,
             call,
             allowance,
-            owns,
             prepare,
             public,
         }
@@ -396,18 +349,7 @@ impl Site {
             ));
         }
 
-        let actions = if self.owns {
-            &[
-                Action::Nothing,
-                Action::Method,
-                Action::Destructor,
-                Action::DestructorAfterUnwind,
-                Action::DestructorUnwinds,
-            ][..]
-        } else {
-            &[Action::Method]
-        };
-        for &action in actions {
+        for action in [Action::Nothing, Action::Method] {
             probe.end.store(end, Relaxed);
             let bytes = self.run(PASSES, action, &probe).residue.len();
             if bytes > 0 {

@@ -85,11 +85,9 @@
 //! The caller chooses the random number generator and the buffers, so only the caller can bound the
 //! stack that they use. The cleared part includes the first
 //! [GENERATOR_STACK](commonware_cryptography::secret::GENERATOR_STACK) bytes below each call to a
-//! generator or its destructor and [BUFFER_STACK](commonware_cryptography::secret::BUFFER_STACK)
-//! bytes below each call to a buffer. A generator or buffer that uses more clears the rest itself.
-//! A generator that the caller lends keeps its state, which can hold the seed that it produced. A
-//! generator that the caller passes by value is dropped and wiped, except for memory that it owns
-//! elsewhere.
+//! generator and [BUFFER_STACK](commonware_cryptography::secret::BUFFER_STACK) bytes below each
+//! call to a buffer. A generator or buffer that uses more clears the rest itself. A generator keeps
+//! its state, which can hold the seed that it produced.
 //!
 //! The caller owns the bytes that a key encodes to or decodes from. A private key holds its secrets
 //! on the heap, so moving it copies none. Clones share one expansion, and the last clone to drop

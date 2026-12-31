@@ -7,7 +7,7 @@ use commonware_codec::{
 };
 use commonware_cryptography::{
     Secret,
-    secret::{BUFFER_STACK, Stack, consume, scrubbed},
+    secret::{BUFFER_STACK, Stack, scrubbed},
 };
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
@@ -218,11 +218,9 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
 impl<V: Variant> Random for PrivateKey<V> {
     /// Generates a key and clears the stack that this used, with the first
     /// [GENERATOR_STACK](commonware_cryptography::secret::GENERATOR_STACK) bytes that `rng` used.
-    ///
-    /// This also wipes an `rng` that is not a reference, but no memory that it owns elsewhere. The
-    /// key holds its secrets on the heap.
+    /// The key holds its secrets on the heap.
     fn random(rng: &mut impl CryptoRng) -> Self {
-        consume(V::Backend::EXPAND, rng, |rng| Self::random_unscrubbed(rng))
+        scrubbed(V::Backend::EXPAND, |_| Self::random_unscrubbed(rng))
     }
 }
 

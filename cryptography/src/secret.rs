@@ -14,7 +14,7 @@ use core::{
 use ctutils::CtEq;
 use zeroize::{ZeroizeOnDrop, optimization_barrier, zeroize_stack};
 
-/// Clears storage on drop, even if the destructor of the value that it held unwinds.
+// Wipe the storage even if the inner destructor unwinds.
 struct WipeStorage<T>(*mut T);
 
 impl<T> Drop for WipeStorage<T> {
@@ -39,17 +39,6 @@ pub(crate) unsafe fn drop_and_wipe<T>(slot: *mut T) {
     let slot = WipeStorage(slot);
     // SAFETY: The caller provides an initialized value and does not use it again.
     unsafe { slot.0.drop_in_place() };
-}
-
-/// Drops the value behind a pointer, but leaves its storage alone.
-struct DropInPlace<T>(*mut T);
-
-impl<T> Drop for DropInPlace<T> {
-    fn drop(&mut self) {
-        // SAFETY: Whoever creates this guard hands over an initialized value, which nothing uses or
-        // drops afterwards. The storage outlives the guard.
-        unsafe { self.0.drop_in_place() };
-    }
 }
 
 /// Largest update that a secret operation may pass to a hasher. Use [updates] to apply it.
@@ -153,35 +142,16 @@ pub mod probe {
     }
 }
 
-/// Stack that an entry point clears below a call to a random number generator of its caller, or to
-/// the destructor of one that it owns.
+/// Stack that an entry point clears below a call to a random number generator of its caller.
 ///
-/// A generator that uses more clears the rest itself. This table gives the most stack that a read
-/// of 64 bytes used at `opt-level` 1 and 3 on x86_64 and AArch64, rounded up:
-///
-/// ```text
-///   transcript noise, SHA3-256 and Keccak-256 of this workspace   8.5 KiB
-///   transcript noise, BLAKE3 of this workspace                    3.3 KiB
-///   system generator (SysRng)                                     2.0 KiB
-///   transcript noise, SHA3-256 and Keccak-256 of the sha3 crate   1.3 KiB
-///   ChaCha20Rng                                                   1.0 KiB
-///   transcript noise, BLAKE3 of the blake3 crate                  0.6 KiB
-///   context of the deterministic runtime                          0.5 KiB
-///   TestRng                                                       0.3 KiB
-/// ```
+/// This covers every generator of this workspace and the system generator. A generator that uses
+/// more clears the rest itself.
 pub const GENERATOR_STACK: usize = 12 << 10;
 
 /// Stack that an entry point clears below a call to a buffer of its caller.
 ///
-/// A buffer that uses more, such as one that encrypts, clears the rest itself. This table gives the
-/// most stack that a write of 32 bytes used at `opt-level` 1 and 3 on x86_64 and AArch64:
-///
-/// ```text
-///   Vec<u8>, growing                 808 bytes
-///   BytesMut, growing                568 bytes
-///   &mut [u8]                         56 bytes
-///   IoBufMut of commonware-runtime    32 bytes
-/// ```
+/// This covers `Vec<u8>`, `BytesMut`, slices and the buffers of commonware-runtime. A buffer that
+/// uses more, such as one that encrypts, clears the rest itself.
 pub const BUFFER_STACK: usize = 2 << 10;
 
 /// Clears the stack below the frame that owns it, even if the operation unwinds.
@@ -339,13 +309,6 @@ fn position() -> usize {
     &raw const local as usize
 }
 
-/// Runs an operation in a frame of its own. An inlined operation would keep its values in the frame
-/// of the caller, above the scrub.
-#[inline(never)]
-fn run<R>(scrub: Scrub<'_>, operation: impl for<'s> FnOnce(Scrub<'s>) -> R) -> R {
-    operation(scrub)
-}
-
 /// Runs a secret operation, then clears the stack that it used.
 ///
 /// The operation receives a [Scrub], which it passes to the functions that need one.
@@ -379,6 +342,12 @@ fn run<R>(scrub: Scrub<'_>, operation: impl for<'s> FnOnce(Scrub<'s>) -> R) -> R
 /// the caller.
 #[inline(always)]
 pub fn scrubbed<R>(stack: Stack, operation: impl for<'s> FnOnce(Scrub<'s>) -> R) -> R {
+    // An inlined operation would keep its values in the frame of the caller, above the scrub.
+    #[inline(never)]
+    fn run<R>(scrub: Scrub<'_>, operation: impl for<'s> FnOnce(Scrub<'s>) -> R) -> R {
+        operation(scrub)
+    }
+
     // A larger result goes straight to the place where the caller keeps it. A smaller one comes
     // back in registers, which the compiler has to save in the frame of the caller while the scrub
     // runs. Keep it in a slot instead and wipe the slot.
@@ -401,50 +370,6 @@ pub fn scrubbed<R>(stack: Stack, operation: impl for<'s> FnOnce(Scrub<'s>) -> R)
 
 /// Size of the largest result that a function returns in registers.
 const IN_REGISTERS: usize = 2 * size_of::<usize>();
-
-/// Runs a secret operation on a value that the caller moved in. Then drops the value, wipes its
-/// storage and clears the stack that both used.
-///
-/// This happens when the operation or the destructor returns or unwinds. Use it for a value such as
-/// a random number generator, which can keep the secrets that it produced. The rules of [scrubbed]
-/// apply to `stack` and to `operation`. `stack` must also cover the destructor.
-///
-/// ```text
-///             during      then         after
-///     high    value       value        zeros
-///             operation   destructor   zeros   \
-///     low     unused      unused       zeros   /   `stack`
-/// ```
-///
-/// Memory that the value owns elsewhere stays the responsibility of its destructor. A copy that the
-/// caller made before it handed the value over is the caller's. A mutable reference is a value of a
-/// few bytes, and what it refers to is the caller's too.
-#[inline(never)]
-pub fn consume<T, R>(stack: Stack, mut value: T, operation: impl FnOnce(&mut T) -> R) -> R {
-    // Locals drop in reverse order, so the scrub runs after the storage was wiped.
-    let _scrub = ScrubOnDrop::new(stack);
-
-    // The move can leave a copy in the argument. A plain move ends before the wipe, while a call
-    // would hold the argument.
-    let argument = &raw mut value;
-    let moved = value;
-    drop(WipeStorage(argument));
-
-    // The destructor runs in the frames below, like the operation, so the scrub covers it.
-    let mut value = MaybeUninit::new(moved);
-    let storage = WipeStorage(value.as_mut_ptr());
-    run(Scrub::below(stack), |_| {
-        let value = DropInPlace(storage.0);
-
-        // SAFETY: The storage holds an initialized value until the guard drops it. Nothing else
-        // accesses the storage while this reference is live.
-        let result = operation(unsafe { &mut *value.0 });
-
-        // An unwinding destructor drops a local, but it would leak a value that was returned.
-        drop(value);
-        result
-    })
-}
 
 /// A secret on the heap that redacts formatted output and wipes its storage on drop.
 ///
@@ -682,23 +607,6 @@ mod tests {
         };
         assert!(panics(|scrub| scrub.reserve(SIZE + 1024)));
         assert!(panics(|scrub| scrub.covers(Stack::bytes::<{ SIZE + 1 }>())));
-    }
-
-    #[test]
-    fn consume_drops_once() {
-        let drops = Cell::new(0);
-        let result = consume(SMALL, (CountsDrops(&drops), 7u8), |value| {
-            assert_eq!(drops.get(), 0);
-            value.1 += 1;
-            value.1
-        });
-        assert_eq!((result, drops.get()), (8, 1));
-
-        let unwound = catch_unwind(AssertUnwindSafe(|| {
-            consume(SMALL, CountsDrops(&drops), |_| resume_unwind(Box::new(())))
-        }));
-        assert!(unwound.is_err());
-        assert_eq!(drops.get(), 2);
     }
 
     /// Counts how many times it is dropped.

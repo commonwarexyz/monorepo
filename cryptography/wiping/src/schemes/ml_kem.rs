@@ -2,16 +2,14 @@
 
 use super::{
     callbacks::{Generator, Replay, Site},
-    support::{Call, FIXED, Operation, catches, nothing, seed, zeros},
+    support::{FIXED, Operation, nothing, seed, zeros},
 };
 use crate::{
     cases::Case,
     scan::{Public, Secret},
 };
-use commonware_cryptography::{Kem as _, secret::GENERATOR_STACK};
+use commonware_cryptography::secret::GENERATOR_STACK;
 use commonware_cryptography_ml_kem::{self as ml_kem, Ciphertext, EncapsulationKey};
-use rand_chacha::ChaCha20Rng;
-use rand_core::{CryptoRng, SeedableRng as _};
 use zeroize::Zeroizing;
 
 /// Returns the secret and an encapsulation key that does not depend on it.
@@ -24,12 +22,7 @@ fn with_fixed_key<V: ml_kem::Variant>(secret: &Secret) -> (Zeroizing<Secret>, En
 
 /// Returns the public values of the key that the secret generates.
 fn kem_key<V: ml_kem::Variant>(secret: &Secret) -> Vec<Vec<u8>> {
-    kem_key_from::<V>(&mut Replay::new(secret))
-}
-
-/// Returns the public values of the key that a generator produces.
-fn kem_key_from<V: ml_kem::Variant>(rng: &mut impl CryptoRng) -> Vec<Vec<u8>> {
-    let (dk, ek) = V::generate(rng);
+    let (dk, ek) = V::generate(&mut Replay::new(secret));
     let mut public = ml_kem::fuzz::bare::public(&dk);
     public.push(ek.to_vec());
     public
@@ -119,27 +112,6 @@ pub fn cases() -> Vec<Case> {
     cases
 }
 
-/// Returns a call that owns a generator whose key is the secret, so the argument is secret before
-/// the call.
-pub fn keyed_generator() -> Call {
-    type V = ml_kem::native::MlKem768;
-
-    fn keyed(secret: &Secret) -> ChaCha20Rng {
-        ChaCha20Rng::from_seed(*seed(secret))
-    }
-
-    Call {
-        name: "ml-kem-768 generate",
-        // The generator moves from its box into the call, so the case keeps no copy of the key.
-        setup: catches(
-            false,
-            |secret| Some(Box::new(keyed(secret))),
-            |rng| V::generate(&mut *rng.take().unwrap()),
-        ),
-        public: Public::new(|secret| kem_key_from::<V>(&mut keyed(secret))),
-    }
-}
-
 fn sites<V: ml_kem::Variant>(subject: &'static str) -> [Site; 2] {
     [
         Site::new(
@@ -147,7 +119,7 @@ fn sites<V: ml_kem::Variant>(subject: &'static str) -> [Site; 2] {
             "generate",
             GENERATOR_STACK,
             |_| (),
-            |(), state| V::generate(&mut Generator::new(state)),
+            |(), state| V::generate(&mut Generator(state)),
             Public::new(kem_key::<V>),
         ),
         Site::new(
@@ -155,7 +127,7 @@ fn sites<V: ml_kem::Variant>(subject: &'static str) -> [Site; 2] {
             "encapsulate",
             GENERATOR_STACK,
             with_fixed_key::<V>,
-            |(_, ek), state| V::encapsulate(&mut Generator::new(state), ek),
+            |(_, ek), state| V::encapsulate(&mut Generator(state), ek),
             Public::new(kem_ciphertext::<V>),
         ),
     ]

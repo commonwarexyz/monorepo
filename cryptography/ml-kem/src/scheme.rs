@@ -1,10 +1,7 @@
 #[cfg(not(feature = "std"))]
 use alloc::vec;
 use commonware_codec::{DecodeExt as _, FixedSize};
-use commonware_cryptography::{
-    Kem, Secret,
-    secret::{consume, scrubbed},
-};
+use commonware_cryptography::{Kem, Secret, secret::scrubbed};
 use commonware_utils::{Array, sequence::FixedBytes};
 use core::hash::Hash;
 use private::Backend;
@@ -198,31 +195,26 @@ macro_rules! impl_kem {
 
             /// Generates a key pair and clears the stack that this used, with the first
             /// [GENERATOR_STACK](commonware_cryptography::secret::GENERATOR_STACK) bytes that
-            /// `rng` used. This also wipes an `rng` that is not a reference, but no memory that it
-            /// owns elsewhere. The caller owns the returned key, which holds its secrets on the
-            /// heap.
+            /// `rng` used. The caller owns the returned key, which holds its secrets on the heap.
             fn generate(
                 rng: &mut impl CryptoRng,
             ) -> (DecapsulationKey<$variant>, EncapsulationKey<$variant>) {
-                consume(
+                scrubbed(
                     <Implementation<$variant> as Backend<$variant>>::GENERATE,
-                    rng,
-                    |rng| generate_unscrubbed::<$variant>(rng),
+                    |_| generate_unscrubbed::<$variant>(rng),
                 )
             }
 
             /// Encapsulates a shared secret and clears the stack that this used, with the first
             /// [GENERATOR_STACK](commonware_cryptography::secret::GENERATOR_STACK) bytes that
-            /// `rng` used. This also wipes an `rng` that is not a reference, but no memory that it
-            /// owns elsewhere. The caller owns the returned secret, which it should not move.
+            /// `rng` used. The caller owns the returned secret, which it should not move.
             fn encapsulate(
                 rng: &mut impl CryptoRng,
                 ek: &EncapsulationKey<$variant>,
             ) -> Option<(Ciphertext<$variant>, Secret<Self::SharedSecret>)> {
-                consume(
+                scrubbed(
                     <Implementation<$variant> as Backend<$variant>>::ENCAPSULATE,
-                    rng,
-                    |rng| encapsulate_unscrubbed::<$variant>(rng, ek),
+                    |_| encapsulate_unscrubbed::<$variant>(rng, ek),
                 )
             }
 
