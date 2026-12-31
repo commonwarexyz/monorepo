@@ -733,6 +733,7 @@ impl G {
     /// `WINDOW` controls how many bits are selected at a time. Selector
     /// monomials are built once per window and reused across every base.
     pub fn scalar_mul_many_in_circuit<'ctx, const WINDOW: usize>(
+        ctx: Context<'ctx, Scalar>,
         bases: &[Self],
         bits: &[BoolVar<'ctx, Scalar>],
     ) -> WipedVec<GVar<'ctx>> {
@@ -740,11 +741,10 @@ impl G {
             assert!(WINDOW >= 1 && WINDOW <= 8, "window size must be in 1..=8");
         }
 
-        let wipe = bits.iter().any(|bit| bit.var().has_values());
-        let mut accs = WipedVec::filled(GVar::identity(), bases.len(), wipe);
+        let mut accs = WipedVec::filled(ctx, GVar::identity(), bases.len());
         let mut shifted = bases.to_vec();
         for window in bits.chunks(WINDOW) {
-            let selector = Selector::new(window);
+            let selector = Selector::new(ctx, window);
             for (acc, base) in accs.iter_mut().zip(&shifted) {
                 let (xs, ys): (Vec<_>, Vec<_>) = (0..(1usize << window.len()))
                     .scan(Self::zero(), |p, _| {
@@ -1494,7 +1494,7 @@ mod tests {
             };
             base.scalar_mul(ctx, &s)
                 .assert_eq(&GVar::constant(&expected));
-            Vec::new()
+            WipedVec::with_capacity(ctx, 0)
         });
         valued.is_satisfied()
     }

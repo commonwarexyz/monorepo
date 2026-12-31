@@ -14,8 +14,10 @@ use zeroize::optimization_barrier;
 /// copy a value into the bytes that the variable leaves unused.
 ///
 /// The destructor of each element still runs. If an element owns memory elsewhere, only that
-/// destructor can wipe it. There is no way to take the elements out, because that would leave their
-/// bytes in a block that nobody wipes.
+/// destructor can wipe it.
+///
+/// Only the block of this vector is wiped. An element that a caller takes out through the mutable
+/// slice, for example with [`std::mem::replace`], is the caller's to wipe.
 ///
 /// [`Var`]: super::circuit::Var
 ///
@@ -35,9 +37,7 @@ use zeroize::optimization_barrier;
 ///         sum += var;
 ///     }
 ///     sum.assert_eq(&Var::constant(ctx, F::from(6u64)));
-///
-///     // The builder wipes the vector that it gets back.
-///     vars.to_vec()
+///     vars
 /// });
 /// assert!(valued.is_satisfied());
 /// assert_eq!(committed.len(), 3);
@@ -51,7 +51,8 @@ pub struct WipedVec<T> {
 impl<T> WipedVec<T> {
     /// Creates an empty vector with space for `capacity` elements.
     ///
-    /// It wipes its blocks if `ctx` records values.
+    /// It wipes its blocks if `ctx` records values. Use the context of the circuit that the elements
+    /// belong to. A gadget that gets only variables should take the context as an argument.
     pub fn with_capacity<F>(ctx: Context<'_, F>, capacity: usize) -> Self {
         Self::reserved(capacity, ctx.has_values())
     }
@@ -76,31 +77,21 @@ impl<T> WipedVec<T> {
     }
 
     /// Like [`Self::new`], with space for `capacity` elements.
-    pub(crate) fn reserved(capacity: usize, wipe: bool) -> Self {
+    fn reserved(capacity: usize, wipe: bool) -> Self {
         Self {
             items: Vec::with_capacity(capacity),
             wipe,
         }
     }
 
-    /// Returns a vector of `len` copies of `item`.
-    pub(crate) fn filled(item: T, len: usize, wipe: bool) -> Self
+    /// Returns a vector of `len` copies of `item`, which wipes its blocks if `ctx` records values.
+    pub(crate) fn filled<F>(ctx: Context<'_, F>, item: T, len: usize) -> Self
     where
         T: Clone,
     {
-        let mut filled = Self::reserved(len, wipe);
+        let mut filled = Self::with_capacity(ctx, len);
         filled.items.resize(len, item);
         filled
-    }
-
-    /// Takes over a vector, and wipes it from now on.
-    pub(crate) const fn take_over(items: Vec<T>) -> Self {
-        Self { items, wipe: true }
-    }
-
-    /// Returns the elements in their block, which the caller now has to wipe.
-    pub(crate) fn into_inner(mut self) -> Vec<T> {
-        std::mem::take(&mut self.items)
     }
 }
 
@@ -129,6 +120,8 @@ impl<T> DerefMut for WipedVec<T> {
 
 impl<T> Drop for WipedVec<T> {
     fn drop(&mut self) {
+        // Elements that wipe themselves are wiped twice. A vector of any type cannot skip their
+        // destructors, and those do not reach the unused bytes and the rest of the block.
         if self.wipe {
             clear_and_wipe(&mut self.items);
         }
@@ -141,6 +134,8 @@ fn clear_and_wipe<T>(items: &mut Vec<T>) {
 
     impl<T> Drop for Wipe<'_, T> {
         fn drop(&mut self) {
+            // SAFETY: No length is shorter. Elements that are still there are leaked.
+            unsafe { self.0.set_len(0) };
             let block = self.0.spare_capacity_mut();
             // SAFETY: The slice is valid for writes of its length, and `MaybeUninit` accepts any
             // bytes.
@@ -149,7 +144,6 @@ fn clear_and_wipe<T>(items: &mut Vec<T>) {
         }
     }
 
-    // The vector is empty before the first destructor runs, so the guard sees the whole block.
     Wipe(items).0.clear();
 }
 
@@ -216,7 +210,6 @@ mod tests {
                 items.push(Box::new(item));
             }
             assert!(items.iter().map(|item| **item).eq(0..100));
-            assert_eq!(items.into_inner().len(), 100);
         }
     }
 }

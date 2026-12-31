@@ -97,7 +97,7 @@
 //! let (witness, claim) = Witness::new_with_claim(
 //!     &setup,
 //!     F::one(),
-//!     [
+//!     &[
 //!         (F::from(3u64), F::from(4u64)),
 //!         (F::from(5u64), F::from(6u64)),
 //!         (F::from(7u64), F::from(8u64)),
@@ -131,10 +131,7 @@
 //! The [Dalek crate](https://doc-internal.dalek.rs/bulletproofs/notes/inner_product_proof/index.html)
 //! was an invaluable reference when implementing and documenting this module.
 
-use crate::{
-    transcript::{Summary, Transcript},
-    zk::circuit::WipedVec,
-};
+use crate::transcript::{Summary, Transcript};
 use bytes::BufMut;
 use commonware_codec::{Buf, Encode, EncodeSize, Error, RangeCfg, Read, ReadExt, Write};
 use commonware_math::{
@@ -355,24 +352,29 @@ pub struct Witness<F> {
 impl<F> Witness<F> {
     /// Create a new witness, from the two vectors whose product we're taking.
     ///
-    /// This function returns `None` if the iterator does not produce a power of
-    /// two number of elements.
-    pub fn new(elements: impl IntoIterator<Item = (F, F)>) -> Option<Self> {
-        // The iterator need not know its length, so these can grow.
-        let elements = elements.into_iter();
-        let capacity = elements.size_hint().0;
-        let mut a = WipedVec::reserved(capacity, true);
-        let mut b = WipedVec::reserved(capacity, true);
-        for (a_i, b_i) in elements {
-            a.push(a_i);
-            b.push(b_i);
+    /// This function returns `None` if the number of elements is not a power of
+    /// two.
+    ///
+    /// The elements are cloned. They stay with the caller, whose copy wipes itself
+    /// on drop if `F` does. Taking them out of a vector would leave them in its
+    /// block.
+    pub fn new(elements: &[(F, F)]) -> Option<Self>
+    where
+        F: Clone,
+    {
+        if !elements.len().is_power_of_two() {
+            return None;
         }
-        Self::from_vecs(a.into_inner(), b.into_inner())
+        let mut a = Vec::with_capacity(elements.len());
+        let mut b = Vec::with_capacity(elements.len());
+        for (a_i, b_i) in elements {
+            a.push(a_i.clone());
+            b.push(b_i.clone());
+        }
+        Some(Self { a, b })
     }
 
-    /// Like [`Self::new`], but keeps the vectors in their blocks.
-    ///
-    /// Taking the elements out of a vector would leave them in its block.
+    /// Like [`Self::new`], but takes over the blocks of two vectors.
     pub(super) fn from_vecs(a: Vec<F>, b: Vec<F>) -> Option<Self> {
         if a.len() != b.len() || !a.len().is_power_of_two() {
             return None;
@@ -394,7 +396,7 @@ impl<F: Field> Witness<F> {
     pub fn new_with_claim<G: Space<F>>(
         setup: &Setup<G>,
         y: F,
-        elements: impl IntoIterator<Item = (F, F)>,
+        elements: &[(F, F)],
     ) -> Option<(Self, Claim<F, G>)> {
         let witness = Self::new(elements)?;
         // By invariant, h has the same len as g, and b has the same len as a,
@@ -905,9 +907,9 @@ pub mod fuzz {
 
     impl<'a> Prover<'a> {
         fn new(setup: &'a Setup<G>, y: F, a: &[F], b: &[F]) -> Self {
-            let (witness, claim) =
-                Witness::new_with_claim(setup, y, a.iter().zip(b).map(|(&a, &b)| (a, b)))
-                    .expect("prover expects arguments to match setup");
+            let elements: Vec<_> = a.iter().copied().zip(b.iter().copied()).collect();
+            let (witness, claim) = Witness::new_with_claim(setup, y, &elements)
+                .expect("prover expects arguments to match setup");
             let proof = prove(
                 &mut Transcript::new(NAMESPACE, Version::V1),
                 setup,

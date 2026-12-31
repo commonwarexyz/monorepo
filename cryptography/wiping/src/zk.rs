@@ -1,7 +1,7 @@
 //! Checks the construction of circuits with values and the proofs over them.
 
 use crate::{
-    recorder::{freed, read},
+    recorder::{FILL, freed, read},
     residue::{Inconclusive, Residue, Seed, nothing, residue},
 };
 use commonware_codec::{
@@ -33,9 +33,9 @@ use commonware_parallel::Sequential;
 use commonware_utils::TestRng;
 use rand_core::{TryCryptoRng, TryRng};
 use std::{
+    collections::BTreeMap,
     convert::Infallible,
     hint::black_box,
-    iter,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::LazyLock,
 };
@@ -46,6 +46,10 @@ const CLEAN: Result<Vec<Residue>, Inconclusive> = Ok(Vec::new());
 ///
 /// The top byte of a coordinate has few values. With this seed, each public one still has enough of
 /// them for the check to recognize it.
+///
+/// A change to the transcript or to an encoding changes all challenges, and can bring back a
+/// residue of one byte in a block of public points. Pick another seed then. If the byte is the last
+/// one of a coordinate and is gone with most seeds, it is this. A leak stays with every seed.
 static GENERATORS: LazyLock<Vec<G1>> = LazyLock::new(|| {
     let mut rng = TestRng::new(103);
     let mut generators = Vec::new();
@@ -71,22 +75,27 @@ fn transcript() -> Transcript {
 }
 
 /// Records a circuit that multiplies, adds and selects two secret scalars, and commits to both.
-fn valued(seed: &mut Seed) -> (ValuedCircuit<Scalar>, Vec<CircuitIdx>) {
-    build_with_values(|ctx| {
-        let mut committed = Vec::with_capacity(2);
-        for _ in 0..2 {
-            committed.push(Var::witness(ctx, |_| Scalar::random(&mut *seed)));
-        }
-        let bit = BoolVar::witness(ctx, |_| true);
-        let mut product = committed[0].clone();
-        for _ in 0..2 {
-            product = product * &committed[1] + &committed[0];
-        }
-        let selected = bit.select(&product, &committed[0]);
-        Var::witness(ctx, |values| selected.value(values)).assert_eq(&selected);
-        committed
-    })
+fn record<'ctx>(ctx: Context<'ctx, Scalar>, seed: &mut Seed) -> WipedVec<Var<'ctx, Scalar>> {
+    let mut committed = WipedVec::with_capacity(ctx, 2);
+    for _ in 0..2 {
+        committed.push(Var::witness(ctx, |_| Scalar::random(&mut *seed)));
+    }
+    let bit = BoolVar::witness(ctx, |_| true);
+    let mut product = committed[0].clone();
+    for _ in 0..2 {
+        product = product * &committed[1] + &committed[0];
+    }
+    let selected = bit.select(&product, &committed[0]);
+    Var::witness(ctx, |values| selected.value(values)).assert_eq(&selected);
+    committed
 }
+
+fn valued(seed: &mut Seed) -> (ValuedCircuit<Scalar>, Vec<CircuitIdx>) {
+    build_with_values(|ctx| record(ctx, seed))
+}
+
+/// What a case unwinds with on purpose.
+struct Interrupted;
 
 /// The circuit of the Golden eVRF leaves nothing. The public keys, the message and with them all
 /// constants are the same for every secret, so the recorded output does not match the key.
@@ -125,12 +134,12 @@ fn variables() {
 /// block that it outgrows and the last one, and does neither for a verifier.
 #[test]
 fn outside_variables() {
-    fn record<'ctx>(ctx: Context<'ctx, Scalar>) -> Vec<Var<'ctx, Scalar>> {
+    fn record<'ctx>(ctx: Context<'ctx, Scalar>) -> WipedVec<Var<'ctx, Scalar>> {
         let mut vars = WipedVec::with_capacity(ctx, 4);
         for _ in 0..5 {
             vars.push(Var::witness(ctx, |_| Scalar::from(7)));
         }
-        Vec::new()
+        vars
     }
     let blocks = |run: fn()| {
         let mut blocks = freed(run);
@@ -164,17 +173,33 @@ fn evrf(mut seed: Seed) {
     black_box(fuzz::circuit(&key, &sender, &receiver, &message, &output));
 }
 
+fn convert(mut seed: Seed) {
+    let (valued, committed) = valued(&mut seed);
+    black_box(circuit::zkc_to_circuit_and_witness(
+        Some(&mut seed),
+        valued,
+        &committed,
+    ));
+}
+
 #[test]
 fn conversion() {
-    let found = residue(nothing, |mut seed| {
-        let (valued, committed) = valued(&mut seed);
-        black_box(circuit::zkc_to_circuit_and_witness(
-            Some(&mut seed),
-            valued,
-            &committed,
-        ));
-    });
-    assert_eq!(found, CLEAN);
+    assert_eq!(residue(nothing, convert), CLEAN);
+}
+
+/// The prover wipes the vector of linear combinations.
+///
+/// The combinations are public, and only some builds copy a value into their unused bytes. Zeros
+/// hold in all builds. A combination has 48 bytes, and the vector doubles from four of them.
+#[test]
+fn linear_combinations() {
+    let blocks = freed(|| convert(TestRng::new(0)));
+    for combinations in [4, 8, 16] {
+        let zeros = blocks.iter().filter(|block| {
+            block.len() == combinations * 48 && block.iter().all(|&byte| byte == 0)
+        });
+        assert_eq!(zeros.count(), 1, "{combinations}");
+    }
 }
 
 /// A prover that unwinds while it computes a value wipes the earlier ones.
@@ -186,11 +211,11 @@ fn interrupted_construction() {
                 for _ in 0..10 {
                     Var::witness(ctx, |_| Scalar::random(&mut seed));
                 }
-                Var::<Scalar>::witness(ctx, |_| resume_unwind(Box::new(())));
-                Vec::new()
+                Var::<Scalar>::witness(ctx, |_| resume_unwind(Box::new(Interrupted)));
+                WipedVec::with_capacity(ctx, 0)
             })
         }));
-        assert!(interrupted.is_err());
+        assert!(interrupted.err().unwrap().is::<Interrupted>());
     });
     assert_eq!(found, CLEAN);
 }
@@ -236,18 +261,56 @@ fn fold(transcript: &mut Transcript, claim: &ipa::Claim<Scalar, G1>, encoded: &[
 
 type InnerProduct = (ipa::Claim<Scalar, G1>, ipa::Proof<Scalar, G1>);
 
-fn inner_product(mut seed: Seed) -> InnerProduct {
-    let setup = &*IPA;
-    let mut a = Vec::with_capacity(8);
-    let mut b = Vec::with_capacity(8);
-    for _ in 0..8 {
-        a.push(Scalar::random(&mut seed));
-        b.push(Scalar::random(&mut seed));
+fn elements(seed: &mut Seed, n: usize) -> Vec<(Scalar, Scalar)> {
+    let mut elements = Vec::with_capacity(n);
+    for _ in 0..n {
+        elements.push((Scalar::random(&mut *seed), Scalar::random(&mut *seed)));
     }
-    let elements = (0..8).map(|i| (a[i].clone(), b[i].clone()));
-    let (witness, claim) = ipa::Witness::new_with_claim(setup, Scalar::from(3), elements).unwrap();
+    elements
+}
+
+fn inner_product(seed: &mut Seed) -> InnerProduct {
+    let setup = &*IPA;
+    let (witness, claim) =
+        ipa::Witness::new_with_claim(setup, Scalar::from(3), &elements(seed, 8)).unwrap();
     let proof = ipa::prove(&mut transcript(), setup, &claim, witness, &Sequential).unwrap();
     (claim, proof)
+}
+
+/// Limits for the decoder of a proof with three rounds.
+const PROOF: (usize, ((), ScalarReadCfg)) = (8, ((), ScalarReadCfg::AllowZero));
+
+/// The bytes of the block that holds the commitments of three rounds, which has space for a fourth.
+///
+/// They are the published points, but in projective form, as the secret sums left them. What this
+/// form reveals is not analysed.
+const ROUNDS: Residue = Residue {
+    size: 4 * size_of::<(G1, G1)>(),
+    bytes: 3 * size_of::<(G1, G1)>(),
+};
+
+/// Checks that the proof of `run` frees its commitments in one block with nothing behind them.
+///
+/// A clone has a block of the exact size, so it does not take over the bytes behind the points.
+fn assert_rounds<P: Clone + Sync>(run: impl Fn() -> P + Send + Sync) {
+    let proof = run();
+    let points = freed(|| {
+        black_box(proof.clone());
+    });
+    let [points] = &points[..] else {
+        panic!("a proof has one block");
+    };
+    assert_eq!(points.len(), ROUNDS.bytes);
+    let blocks = freed(|| {
+        black_box(run());
+    });
+    let found: Vec<_> = blocks
+        .iter()
+        .filter(|block| block.starts_with(points))
+        .collect();
+    let mut expected = points.clone();
+    expected.resize(ROUNDS.size, FILL);
+    assert_eq!(found, [&expected]);
 }
 
 /// Returns what anyone can compute from an inner product proof with an encoding of `encoded`.
@@ -267,39 +330,74 @@ fn inner_product_public(
     public
 }
 
-#[test]
-fn inner_products() {
-    let found = residue(
-        |seed| {
-            let (claim, proof) = inner_product(seed);
-            let mut public = inner_product_public(transcript(), &claim, &proof.encode());
-            public.extend(freed(|| {
-                let verify = |setup: &_| ipa::verify(&mut transcript(), setup, &claim, proof);
-                assert_eq!(IPA.eval(verify, &Sequential), Some(G1::zero()));
-            }));
-            public
-        },
-        |seed| {
-            black_box(inner_product(seed));
-        },
-    );
-    assert_eq!(found, CLEAN);
+fn inner_product_replayed(mut seed: Seed) -> Vec<Vec<u8>> {
+    let (claim, proof) = inner_product(&mut seed);
+    let encoded = proof.encode();
+    let mut public = inner_product_public(transcript(), &claim, &encoded);
+
+    // A verifier has only public inputs, so all that it frees is public. The proof is decoded,
+    // because the one of the prover brings blocks of the prover with it.
+    let proof = ipa::Proof::decode_cfg(Copying(&encoded[..]), &PROOF).unwrap();
+    public.extend(freed(|| {
+        let verify = |setup: &_| ipa::verify(&mut transcript(), setup, &claim, proof);
+        assert_eq!(IPA.eval(verify, &Sequential), Some(G1::zero()));
+    }));
+    public
 }
 
-/// A witness from an iterator that does not know its length, and a claim that does not fit it.
+#[test]
+fn inner_products() {
+    let found = residue(inner_product_replayed, |mut seed| {
+        black_box(inner_product(&mut seed));
+    });
+    assert_eq!(found, Ok(vec![ROUNDS]));
+    assert_rounds(|| inner_product(&mut TestRng::new(0)).1);
+}
+
+/// A secret point behind the published ones does not pass as part of the proof.
+#[test]
+fn check_finds_a_point_behind_the_rounds() {
+    let found = residue(inner_product_replayed, |mut seed| {
+        let encoded = inner_product(&mut seed).1.encode();
+        let cfg = (RangeCfg::from(..=3), ((), ()));
+        let published = Vec::<(G1, G1)>::read_cfg(&mut Copying(&encoded[..]), &cfg).unwrap();
+        let mut rounds = Vec::with_capacity(4);
+        rounds.extend_from_slice(&published);
+        let secret = G1::generator() * &Scalar::random(&mut seed);
+        rounds.push((secret, secret));
+        rounds.pop();
+        black_box(rounds);
+    });
+    let behind = Residue {
+        size: ROUNDS.size,
+        bytes: size_of::<(G1, G1)>(),
+    };
+    assert_eq!(found, Ok(vec![ROUNDS, behind]));
+}
+
+/// The caller keeps the vector of elements, and it wipes itself whether they fit or not.
+#[test]
+fn elements_of_inner_products() {
+    for (n, fits) in [(8, true), (7, false)] {
+        let found = residue(nothing, |mut seed| {
+            let elements = elements(&mut seed, n);
+            let witness = ipa::Witness::new(&elements);
+            assert_eq!(witness.is_some(), fits);
+            black_box(witness);
+        });
+        assert_eq!(found, CLEAN, "{n}");
+    }
+}
+
+/// A claim that does not fit the witness.
 #[test]
 fn rejected_inner_products() {
     let found = residue(nothing, |mut seed| {
-        let pair = || (Scalar::random(&mut seed), Scalar::random(&mut seed));
-        let elements = iter::repeat_with(pair).take_while(|_| true).take(8);
+        let elements = elements(&mut seed, 8);
         let (witness, mut claim) =
-            ipa::Witness::new_with_claim(&IPA, Scalar::from(3), elements).unwrap();
+            ipa::Witness::new_with_claim(&IPA, Scalar::from(3), &elements).unwrap();
         claim.log_len = 2;
         assert!(ipa::prove(&mut transcript(), &IPA, &claim, witness, &Sequential).is_none());
-        assert!(
-            ipa::Witness::new((0..7).map(|_| (Scalar::random(&mut seed), Scalar::from(1))))
-                .is_none()
-        );
     });
     assert_eq!(found, CLEAN);
 }
@@ -311,10 +409,10 @@ type Proven = (
 );
 
 /// Proves a circuit with secret values. `left` limits the draws of the prover, which unwinds after.
-fn prove(mut seed: Seed, left: usize) -> Proven {
-    let (valued, committed) = valued(&mut seed);
+fn prove(seed: &mut Seed, left: usize) -> Proven {
+    let (valued, committed) = valued(seed);
     let (circuit, witness) =
-        circuit::zkc_to_circuit_and_witness(Some(&mut seed), valued, &committed);
+        circuit::zkc_to_circuit_and_witness(Some(&mut *seed), valued, &committed);
     assert_eq!(circuit.internal_vars(), INTERNAL);
     let claim = witness.claim(&SETUP);
     let proof = circuit::prove(
@@ -334,12 +432,12 @@ fn prove(mut seed: Seed, left: usize) -> Proven {
 const INTERNAL: usize = 7;
 
 /// A generator that unwinds once its draws are used up.
-struct Draws {
-    seed: Seed,
+struct Draws<'a> {
+    seed: &'a mut Seed,
     left: usize,
 }
 
-impl TryRng for Draws {
+impl TryRng for Draws<'_> {
     type Error = Infallible;
 
     fn try_next_u32(&mut self) -> Result<u32, Infallible> {
@@ -352,33 +450,91 @@ impl TryRng for Draws {
 
     fn try_fill_bytes(&mut self, bytes: &mut [u8]) -> Result<(), Infallible> {
         if self.left == 0 {
-            resume_unwind(Box::new(()));
+            resume_unwind(Box::new(Interrupted));
         }
         self.left -= 1;
         self.seed.try_fill_bytes(bytes)
     }
 }
 
-impl TryCryptoRng for Draws {}
+impl TryCryptoRng for Draws<'_> {}
 
-/// Returns what anyone can compute from the circuit, the claim and the proof.
-fn proof_public(seed: Seed) -> Vec<Vec<u8>> {
-    let (circuit, claim, proof) = prove(seed, usize::MAX);
-    let encoded = proof.encode();
+/// Frees what the prover computes for its three sums with public scalars.
+///
+/// The scalars follow from the weights of the circuit and the challenges `y` and `z`. A secret can
+/// take the place of the second scalar of the first sum.
+fn public_sums(encoded: &[u8], y: &Scalar, z: &Scalar, secret: Option<Scalar>) {
+    let mut encoded = Copying(encoded);
+    let any = RangeCfg::from(..);
+    let committed = usize::read_cfg(&mut encoded, &any).unwrap();
+    let internal = usize::read_cfg(&mut encoded, &any).unwrap();
+    let _width = usize::read_cfg(&mut encoded, &any).unwrap();
+    let height = usize::read_cfg(&mut encoded, &any).unwrap();
+    let cfg = (any, ((any, any), ScalarReadCfg::AllowZero));
+    let weights = BTreeMap::<(usize, usize), Scalar>::read_cfg(&mut encoded, &cfg).unwrap();
 
-    // Follow the transcript to the inner product. The proof starts with eight points, the masked
-    // scalar, the product, its blinding and the commitment to the vectors.
+    // Add up the rows, each with its power of `z`. The columns are one, the committed values, and
+    // the left, right and output wires.
+    let powers_of_z: Vec<_> = powers(z.clone(), z).take(height).collect();
+    let mut columns = vec![Scalar::zero(); 1 + committed + 3 * internal];
+    for ((row, column), weight) in weights {
+        columns[column] += &(weight * &powers_of_z[row]);
+    }
+    let wires = &columns[1 + committed..];
+    let (left, wires) = wires.split_at(internal);
+    let (right, output) = wires.split_at(internal);
+
+    let padded = internal.next_power_of_two();
+    let y_inv = y.inv();
+    let powers_of_y: Vec<_> = powers(Scalar::from(1), y).take(padded).collect();
+    let weigh = |column: Vec<Scalar>| -> Vec<Scalar> {
+        powers(Scalar::from(1), &y_inv)
+            .zip(column)
+            .map(|(power, weight)| power * &weight)
+            .collect()
+    };
+    let output = (0..padded).map(|i| {
+        let weight = output.get(i).cloned().unwrap_or_else(Scalar::zero);
+        weight - &powers_of_y[i]
+    });
+    let mut first = weigh(output.collect());
+    if let Some(secret) = secret {
+        first[1] = secret;
+    }
+    let g: Vec<_> = GENERATORS[..16].iter().step_by(2).copied().collect();
+    let h: Vec<_> = GENERATORS[1..16].iter().step_by(2).copied().collect();
+    G1::msm(&h[..padded], &first, &Sequential);
+    G1::msm(&g[..internal], &weigh(right.to_vec()), &Sequential);
+    G1::msm(&h[..internal], &weigh(left.to_vec()), &Sequential);
+}
+
+/// Returns the circuit as a verifier builds it.
+fn verifier_circuit() -> circuit::Circuit<Scalar> {
+    let (circuit, committed) = build(|ctx| record(ctx, &mut TestRng::new(0)));
+    circuit::zkc_to_circuit(circuit, &committed)
+}
+
+/// Follows the transcript of a proof and returns the challenges `y` and `z` and the claim about the
+/// inner product, with the transcript up to it and the encoding of its proof.
+fn follow<'a>(
+    circuit: &[u8],
+    claim: &[u8],
+    encoded: &'a [u8],
+) -> ([Scalar; 2], Transcript, ipa::Claim<Scalar, G1>, &'a [u8]) {
+    // The proof starts with eight points, the masked scalar, the product, its blinding and the
+    // commitment to the vectors.
     let (commitments, rest) = encoded.split_at(8 * G1::SIZE);
     let (scalars, rest) = rest.split_at(3 * Scalar::SIZE);
     let (commitment, inner) = rest.split_at(G1::SIZE);
     let mut transcript = transcript();
-    transcript.commit(circuit.encode());
-    transcript.commit(claim.encode());
+    transcript.commit(circuit);
+    transcript.commit(claim);
     let (masked, products) = commitments.split_at(3 * G1::SIZE);
     for commitment in masked.chunks(G1::SIZE) {
         transcript.commit(commitment);
     }
     let y = Scalar::random(transcript.noise(b"y"));
+    let z = Scalar::random(transcript.noise(b"z"));
     for commitment in products.chunks(G1::SIZE) {
         transcript.commit(commitment);
     }
@@ -389,10 +545,27 @@ fn proof_public(seed: Seed) -> Vec<Vec<u8>> {
         y: y.inv(),
         log_len: 3,
     };
-    let mut public = inner_product_public(transcript, &inner_claim, inner);
-    public.extend([claim.encode().to_vec(), encoded.to_vec()]);
+    ([y, z], transcript, inner_claim, inner)
+}
 
-    // A verifier has only public inputs, so all that it frees is public.
+/// Returns what anyone can compute from the circuit, the claim and the proof.
+fn proof_public(mut seed: Seed) -> Vec<Vec<u8>> {
+    let (circuit, claim, proof) = prove(&mut seed, usize::MAX);
+    let (claim, encoded) = (claim.encode(), proof.encode());
+    let published = circuit.encode();
+    let circuit = verifier_circuit();
+    assert_eq!(circuit.encode(), published);
+
+    let ([y, z], transcript, inner_claim, inner) = follow(&published, &claim, &encoded);
+    let mut public = inner_product_public(transcript, &inner_claim, inner);
+    public.extend(freed(|| public_sums(&published, &y, &z, None)));
+    public.extend([claim.to_vec(), encoded.to_vec()]);
+
+    // The verifier gets decoded inputs, because those of the prover bring its blocks with them.
+    let claim = circuit::Claim {
+        commitments: Vec::read_cfg(&mut Copying(&claim[..]), &(RangeCfg::from(..=2), ())).unwrap(),
+    };
+    let proof = circuit::Proof::decode_cfg(Copying(&encoded[..]), &PROOF).unwrap();
     public.extend(freed(|| {
         let mut rng = TestRng::new(100);
         let verify = |setup: &_| {
@@ -412,36 +585,67 @@ fn proof_public(seed: Seed) -> Vec<Vec<u8>> {
     public
 }
 
-/// A proof leaves the packed scalars of its three public sums, and nothing else that anyone else
-/// could not compute.
+/// The block of the two commitments in a claim. They are in projective form too.
+const COMMITMENTS: Residue = Residue {
+    size: 2 * size_of::<G1>(),
+    bytes: 2 * size_of::<G1>(),
+};
+
+/// A proof leaves its commitments and those of its claim, and nothing else that anyone else could
+/// not compute.
 #[test]
 fn proofs() {
-    let found = residue(proof_public, |seed| {
-        black_box(prove(seed, usize::MAX));
-    })
-    .unwrap();
-    let mut found: Vec<_> = found
-        .into_iter()
-        .map(|block| (block.size / Scalar::SIZE, block.bytes / Scalar::SIZE))
-        .collect();
-    found.sort_unstable();
+    let found = residue(proof_public, |mut seed| {
+        black_box(prove(&mut seed, usize::MAX));
+    });
+    assert_eq!(found, Ok(vec![COMMITMENTS, ROUNDS]));
+    assert_rounds(|| prove(&mut TestRng::new(0), usize::MAX).2);
 
-    // Each sum collects its scalars into a block that doubles. In the two blocks of eight,
-    // four and seven of the scalars differ between the secrets.
-    let mut expected = [1, 2, 4].map(|scalars| [(scalars, scalars); 3]).concat();
-    expected.extend([(8, 4), (8, 7)]);
-    assert_eq!(found, expected);
+    let claim = prove(&mut TestRng::new(0), usize::MAX).1;
+    let commitments = read(claim.commitments.as_ptr().addr(), COMMITMENTS.size).unwrap();
+    let blocks = freed(|| {
+        black_box(prove(&mut TestRng::new(0), usize::MAX));
+    });
+    let found = blocks.iter().filter(|block| **block == commitments);
+    assert_eq!(found.count(), 1);
 }
 
-/// The prover draws two masks for each wire, three for the commitments and one before the last
-/// that this lets it have. It holds every secret vector by then, and none of the public sums ran.
+/// A secret in place of one public scalar leaves blocks of the same sizes, and does not pass.
+#[test]
+fn check_finds_a_secret_in_a_public_sum() {
+    let sums = |mut seed: Seed, substitute: bool| {
+        let (circuit, claim, proof) = prove(&mut seed, usize::MAX);
+        let published = circuit.encode();
+        let ([y, z], ..) = follow(&published, &claim.encode(), &proof.encode());
+        let secret = substitute.then(|| Scalar::random(&mut seed));
+        public_sums(&published, &y, &z, secret);
+    };
+    let found = residue(proof_public, |seed| sums(seed, false));
+    assert_eq!(found, Ok(vec![ROUNDS, COMMITMENTS]));
+
+    // The sum packs the scalar into a block of two, and copies it to blocks of four and eight.
+    let scalar = |scalars| Residue {
+        size: scalars * Scalar::SIZE,
+        bytes: Scalar::SIZE,
+    };
+    let found = residue(proof_public, |seed| sums(seed, true));
+    let expected = vec![scalar(2), scalar(4), scalar(8), ROUNDS, COMMITMENTS];
+    assert_eq!(found, Ok(expected));
+}
+
+/// The prover unwinds at the second of its five draws for the blinding of the products. It has
+/// drawn two masks for each wire and three for the commitments by then.
+///
+/// It holds the masks and the weighted wires at that point, but not yet the two vectors of the
+/// inner product. No draw follows after it computes those, so unwinding with them is not covered.
 #[test]
 fn interrupted_proofs() {
-    let found = residue(proof_public, |seed| {
+    let found = residue(proof_public, |mut seed| {
         let draws = 2 * INTERNAL + 3 + 1;
-        assert!(catch_unwind(|| prove(seed, draws)).is_err());
+        let interrupted = catch_unwind(AssertUnwindSafe(|| prove(&mut seed, draws)));
+        assert!(interrupted.err().unwrap().is::<Interrupted>());
     });
-    assert_eq!(found, CLEAN);
+    assert_eq!(found, Ok(vec![COMMITMENTS]));
 }
 
 #[test]

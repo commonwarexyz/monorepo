@@ -789,7 +789,7 @@ pub mod fuzz {
         key.inner.expose(|x| {
             circuit::build_with_values(|ctx| {
                 banderwagon::exponent_bits(ctx, Some(x));
-                Vec::new()
+                circuit::WipedVec::with_capacity(ctx, 0)
             })
         });
     }

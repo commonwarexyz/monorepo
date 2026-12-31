@@ -3,7 +3,7 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs::File,
     hint::black_box,
     io,
@@ -30,11 +30,16 @@ const HEADER: usize = 2 * WORD;
 /// Length of a log that ran out of space. No entry follows it.
 const FULL: usize = usize::MAX;
 
-/// Where a thread logs the blocks that it frees.
+/// Takes the place of the length in the entry of a new block, which has no contents.
+///
+/// No block is that large.
+const NEW: usize = usize::MAX;
+
+/// Where a thread logs the blocks that it allocates and frees.
 ///
 /// ```text
-///     | address | length | contents | address | length | contents | unused |
-///     ^ start                                                     ^ start + len
+///     | address | NEW | address | length | contents | unused |
+///     ^ start                                       ^ start + len
 /// ```
 #[derive(Clone, Copy)]
 struct Log {
@@ -61,6 +66,29 @@ const fn extended(len: usize, size: usize) -> usize {
     if end > CAPACITY { FULL } else { end }
 }
 
+impl Log {
+    /// Returns the log with one more entry for `block`, and copies `size` bytes of it.
+    ///
+    /// # Safety
+    ///
+    /// The log must have a buffer, and `block` must be valid for reads of `size` bytes.
+    unsafe fn with(self, block: *const u8, length: usize, size: usize) -> Self {
+        let end = extended(self.len, size);
+        if end != FULL {
+            // SAFETY: The log has space for the entry, and the caller provides the block, which is
+            // another allocation. Copying as [MaybeUninit] allows uninitialized bytes.
+            unsafe {
+                let entry = self.start.add(self.len);
+                entry
+                    .cast::<[usize; 2]>()
+                    .write_unaligned([block.addr(), length]);
+                ptr::copy_nonoverlapping(block.cast(), entry.add(HEADER), size);
+            }
+        }
+        Self { len: end, ..self }
+    }
+}
+
 struct Recorder;
 
 // SAFETY: Every block comes from and returns to [System] with the layout of the caller. The other
@@ -69,10 +97,17 @@ unsafe impl GlobalAlloc for Recorder {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: The caller upholds the contract of [GlobalAlloc].
         let block = unsafe { System.alloc(layout) };
-        if !LOG.get().start.is_null() && !block.is_null() {
-            // A new block can hold what an earlier owner of the memory left in it.
-            // SAFETY: The block is new and has `layout.size()` bytes.
+        if layout.size() < CAPACITY && !block.is_null() {
+            // A new block can hold what an earlier owner of the memory left in it. Every thread
+            // fills its blocks, because a run can free a block that a thread pool allocated. The
+            // buffer of a log is left out for speed. SAFETY: The block is new and has
+            // `layout.size()` bytes.
             unsafe { block.write_bytes(FILL, layout.size()) };
+        }
+        let log = LOG.get();
+        if !log.start.is_null() && !block.is_null() {
+            // SAFETY: The log has a buffer, and the entry takes no bytes from the block.
+            LOG.set(unsafe { log.with(block, NEW, 0) });
         }
         block
     }
@@ -80,20 +115,8 @@ unsafe impl GlobalAlloc for Recorder {
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
         let log = LOG.get();
         if !log.start.is_null() {
-            let end = extended(log.len, layout.size());
-            if end != FULL {
-                // SAFETY: The caller still owns the block, the log has space for the entry, and the
-                // two are different allocations. Copying as [MaybeUninit] allows uninitialized
-                // bytes.
-                unsafe {
-                    let entry = log.start.add(log.len);
-                    entry
-                        .cast::<[usize; 2]>()
-                        .write_unaligned([block as usize, layout.size()]);
-                    ptr::copy_nonoverlapping(block.cast(), entry.add(HEADER), layout.size());
-                }
-            }
-            LOG.set(Log { len: end, ..log });
+            // SAFETY: The log has a buffer, and the caller still owns the block.
+            LOG.set(unsafe { log.with(block, layout.size(), layout.size()) });
         }
         // SAFETY: The caller upholds the contract of [GlobalAlloc].
         unsafe { System.dealloc(block, layout) }
@@ -150,40 +173,79 @@ fn within(ranges: &BTreeMap<usize, usize>, address: usize) -> bool {
     range.is_some_and(|(_, end)| address <= *end)
 }
 
+/// A block that a run freed.
+#[derive(Clone, Copy)]
+struct Freed {
+    start: usize,
+    size: usize,
+    /// Number of blocks that the run had freed when it allocated this one. It is zero if another
+    /// thread allocated the block, or if it is older than the run.
+    born: usize,
+}
+
+/// Returns the blocks that a log says were freed, and their contents.
+fn parse(log: &[u8]) -> (Vec<Freed>, Vec<&[u8]>) {
+    let mut rest = log;
+    let mut contents = Vec::new();
+    let mut blocks = Vec::new();
+    let mut born = HashMap::new();
+    while let Some((header, entry)) = rest.split_first_chunk::<HEADER>() {
+        let [start, size] =
+            [0, WORD].map(|at| usize::from_ne_bytes(header[at..][..WORD].try_into().unwrap()));
+        if size == NEW {
+            born.insert(start, blocks.len());
+            rest = entry;
+            continue;
+        }
+        let (block, next) = entry.split_at(size);
+        blocks.push(Freed {
+            start,
+            size,
+            born: born.remove(&start).unwrap_or(0),
+        });
+        contents.push(block);
+        rest = next;
+    }
+    (blocks, contents)
+}
+
 /// Returns the distance of `address` from the start of the block that it points into, for a word in
-/// block `holder`. `blocks` holds the start and the size of every block in the order of the frees.
+/// block `holder`. `blocks` holds every block in the order of the frees.
 ///
-/// Freed memory is used again, so more than one block can hold an address:
+/// Freed memory is used again, so more than one block can hold an address. The one that was live
+/// when the holder was freed is the target, wherever other blocks started at another time:
 ///
 /// ```text
 ///     freed
-///     0       holder      |x|
-///     1       target               |------------x-----|
-///     2       later                          |--x---|
+///     0       earlier             |--x---|
+///     1       holder      |x|
+///     2       target               |-----x-----------|
+///     3       later                      |x----|          born after the holder was freed
 /// ```
 ///
-/// The rule takes the first block that holds the address and is freed with the holder or after it.
-/// If the target was live when the holder was freed, this is the target, because every other such
-/// block got that memory later. Without such a block, the rule takes the last block that holds the
-/// address and was freed before the holder.
-///
-/// The log does not say when a block was allocated. For a word that outlived its target, the rule
-/// can therefore take a block that got that memory later. For a word whose target the run does not
-/// free, it takes a block that had that memory earlier.
-///
-/// An address at which any block starts has distance zero. A word that outlived its target mostly
-/// points to its start, and another block in that memory must not change what the word reads as.
-fn distance(blocks: &[(usize, usize)], holder: usize, address: usize) -> Option<usize> {
-    if blocks.iter().any(|&(start, _)| start == address) {
+/// If no such block was live, the word outlived its target, or the run does not free the target. An
+/// address at which any block starts then has distance zero, because such a word mostly points to
+/// the start, and another block in that memory must not change what it reads as. Otherwise the rule
+/// takes the last block that holds the address and was freed before the holder, and then the first
+/// after it.
+fn distance(blocks: &[Freed], holder: usize, address: usize) -> Option<usize> {
+    let holds = |block: &&Freed| (block.start..=block.start + block.size).contains(&address);
+    let (before, after) = blocks.split_at(holder);
+    if let Some(live) = after
+        .iter()
+        .filter(|block| block.born <= holder)
+        .find(holds)
+    {
+        return Some(address - live.start);
+    }
+    if blocks.iter().any(|block| block.start == address) {
         return Some(0);
     }
-    let holds = |&&(start, size): &&(usize, usize)| (start..=start + size).contains(&address);
-    let (before, after) = blocks.split_at(holder);
-    after
+    before
         .iter()
-        .find(holds)
-        .or_else(|| before.iter().rfind(holds))
-        .map(|&(start, _)| address - start)
+        .rfind(holds)
+        .or_else(|| after.iter().find(holds))
+        .map(|block| address - block.start)
 }
 
 /// Returns the contents of the blocks that `run` frees on its own thread, in order.
@@ -240,27 +302,19 @@ pub fn freed(run: impl FnOnce() + Send) -> Vec<Vec<u8>> {
     );
 
     let log = read(start, len).unwrap();
-    let mut rest = &log[..];
-    let mut entries = Vec::new();
-    while let Some((header, entry)) = rest.split_first_chunk::<HEADER>() {
-        let [start, size] =
-            [0, WORD].map(|at| usize::from_ne_bytes(header[at..][..WORD].try_into().unwrap()));
-        let (block, next) = entry.split_at(size);
-        entries.push((start, block));
-        rest = next;
-    }
+    let (mut blocks, contents) = parse(&log);
 
     // The stack outlives every block.
-    let blocks: Vec<_> = entries
-        .iter()
-        .map(|(start, block)| (*start, block.len()))
-        .chain([(top - STACK, STACK)])
-        .collect();
-    let ranges = ranges(blocks.iter().copied());
-    entries
+    blocks.push(Freed {
+        start: top - STACK,
+        size: STACK,
+        born: 0,
+    });
+    let ranges = ranges(blocks.iter().map(|block| (block.start, block.size)));
+    contents
         .into_iter()
         .enumerate()
-        .map(|(holder, (_, block))| {
+        .map(|(holder, block)| {
             let mut block = block.to_vec();
             for word in block.as_chunks_mut::<WORD>().0 {
                 let address = usize::from_ne_bytes(*word);
@@ -328,39 +382,72 @@ fn ranges_hold_their_blocks_and_ends() {
     assert!(within(&ranges, 2008));
 }
 
-/// A later block in the memory of the target does not move the start that a word into the target is
-/// measured from.
+/// Returns blocks from their start, size and birth.
+fn blocks<const N: usize>(blocks: [(usize, usize, usize); N]) -> [Freed; N] {
+    blocks.map(|(start, size, born)| Freed { start, size, born })
+}
+
+/// Other blocks in the memory of the target do not move the start that a word into it is measured
+/// from, even if they start where the word points to.
 #[test]
 fn distance_is_from_the_block_that_was_live() {
-    let blocks = [(2000, 8), (1000, 512), (1128, 64)];
-    assert_eq!(distance(&blocks, 0, 1032), Some(32));
-    assert_eq!(distance(&blocks, 0, 1160), Some(160));
-    assert_eq!(distance(&blocks, 0, 1512), Some(512));
-    assert_eq!(distance(&blocks, 0, 1513), None);
+    let blocks = blocks([(1128, 64, 0), (2000, 8, 0), (1000, 512, 1), (1128, 64, 3)]);
+    assert_eq!(distance(&blocks, 1, 1032), Some(32));
+    assert_eq!(distance(&blocks, 1, 1128), Some(128));
+    assert_eq!(distance(&blocks, 1, 1160), Some(160));
+    assert_eq!(distance(&blocks, 1, 1512), Some(512));
+    assert_eq!(distance(&blocks, 1, 1513), None);
 
     // The holder points into itself.
-    assert_eq!(distance(&blocks, 0, 2004), Some(4));
+    assert_eq!(distance(&blocks, 1, 2004), Some(4));
 }
 
 #[test]
 fn distance_of_a_word_that_outlived_its_target() {
-    // The last block that was freed before the holder counts.
-    let blocks = [(1000, 512), (1128, 64), (2000, 8)];
+    // The last block that was freed before the holder counts, and not one that is born later.
+    let blocks = blocks([
+        (1000, 512, 0),
+        (1128, 64, 1),
+        (2000, 8, 0),
+        (1064, 128, 3),
+        (3000, 64, 4),
+    ]);
     assert_eq!(distance(&blocks, 2, 1160), Some(32));
     assert_eq!(distance(&blocks, 2, 1032), Some(32));
 
-    // A block that gets the memory after the holder is freed is taken for the target.
-    let blocks = [(1000, 512), (2000, 8), (1128, 64), (1064, 128)];
-    assert_eq!(distance(&blocks, 1, 1032), Some(32));
-    assert_eq!(distance(&blocks, 1, 1160), Some(32));
-
-    // The start of any block has distance zero, whatever else holds it.
-    let blocks = [(1000, 512), (1128, 64), (2000, 8)];
+    // The start of any block has distance zero.
+    assert_eq!(distance(&blocks, 2, 1064), Some(0));
     assert_eq!(distance(&blocks, 2, 1128), Some(0));
+
+    // Only a later block holds the address.
+    assert_eq!(distance(&blocks, 2, 3032), Some(32));
+}
+
+/// The memory of the first block is used again before the second one is freed, and after it.
+#[test]
+fn log_tells_when_a_block_is_born() {
+    let mut log = Vec::new();
+    let mut entry = |start: usize, length: usize, contents: &[u8]| {
+        log.extend([start, length].map(usize::to_ne_bytes).as_flattened());
+        log.extend(contents);
+    };
+    entry(3000, NEW, &[]);
+    entry(1000, 2, &[1, 2]);
+    entry(1000, NEW, &[]);
+    entry(3000, 1, &[3]);
+    entry(1000, 1, &[4]);
+    entry(1000, NEW, &[]);
+    entry(1000, 0, &[]);
+    let (blocks, contents) = parse(&log);
+    let blocks: Vec<_> = blocks
+        .iter()
+        .map(|block| (block.start, block.size, block.born))
+        .collect();
     assert_eq!(
-        distance(&[(2000, 8), (1000, 512), (1128, 64)], 0, 1128),
-        Some(0)
+        blocks,
+        [(1000, 2, 0), (3000, 1, 0), (1000, 1, 1), (1000, 0, 3)]
     );
+    assert_eq!(contents, [&[1, 2][..], &[3], &[4], &[]]);
 }
 
 #[test]
@@ -373,4 +460,17 @@ fn full_log_stays_full() {
     // A later block does not fit even if it is small, and no size wraps around.
     assert_eq!(extended(FULL, 0), FULL);
     assert_eq!(extended(HEADER, usize::MAX), FULL);
+}
+
+/// A run can free a block that a thread pool allocated. The unused part of it must not show what
+/// that thread freed before.
+#[test]
+fn blocks_of_other_threads_are_filled() {
+    let block = thread::spawn(|| {
+        drop(black_box(vec![7u8; 64]));
+        Vec::<u8>::with_capacity(64)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(freed(|| drop(black_box(block))), [[FILL; 64]]);
 }

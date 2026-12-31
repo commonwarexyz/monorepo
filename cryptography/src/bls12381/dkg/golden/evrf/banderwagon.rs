@@ -142,7 +142,7 @@ fn build_circuit<'ctx>(
     msg: &[u8],
     secret: Option<&F>,
     outputs: Option<&[Scalar]>,
-) -> Vec<Var<'ctx, Scalar>> {
+) -> WipedVec<Var<'ctx, Scalar>> {
     let mut output_vars = WipedVec::with_capacity(ctx, receivers.len());
     for i in 0..receivers.len() {
         output_vars.push(Var::witness(ctx, |_| {
@@ -160,7 +160,7 @@ fn build_circuit<'ctx>(
     let mut x_bases = Vec::with_capacity(receivers.len() + 1);
     x_bases.push(G::generator());
     x_bases.extend_from_slice(receivers);
-    let x_points = G::scalar_mul_many_in_circuit::<SECRET_WINDOW>(&x_bases, &x_bits);
+    let x_points = G::scalar_mul_many_in_circuit::<SECRET_WINDOW>(ctx, &x_bases, &x_bits);
     x_points[0].assert_eq(&GVar::constant(sender));
 
     let beta = Var::native(BETA.clone());
@@ -169,14 +169,14 @@ fn build_circuit<'ctx>(
         // Squared shared abscissa, representative-independent (see module docs).
         let k = shared.x_squared();
         let k_bits = scalar_bits_le(ctx, &k);
-        let t_points = G::scalar_mul_many_in_circuit::<OUTPUT_WINDOW>(&[t0, t1], &k_bits);
+        let t_points = G::scalar_mul_many_in_circuit::<OUTPUT_WINDOW>(ctx, &[t0, t1], &k_bits);
         let t0k = t_points[0].x_squared();
         let t1k = t_points[1].x_squared();
         let out = beta.clone() * &t0k + &t1k;
         out.assert_eq(&output_vars[i]);
     }
 
-    output_vars.into_inner()
+    output_vars
 }
 
 /// Record the VRF gadget with its values, and return the indices of the outputs.
@@ -257,6 +257,17 @@ mod tests {
         }
     }
 
+    fn bit_vars<'ctx>(
+        ctx: zk::Context<'ctx, Scalar>,
+        bits: &[BoolVar<'ctx, Scalar>],
+    ) -> WipedVec<Var<'ctx, Scalar>> {
+        let mut vars = WipedVec::with_capacity(ctx, bits.len());
+        for bit in bits {
+            vars.push(bit.var().clone());
+        }
+        vars
+    }
+
     #[test]
     fn exponent_bits_hold_the_key() {
         use commonware_math::algebra::Ring as _;
@@ -265,7 +276,7 @@ mod tests {
         let (valued, committed) = zk::build_with_values(|ctx| {
             let bits = exponent_bits(ctx, Some(&x));
             assert_eq!(bits.len(), F::BITS);
-            bits.iter().map(|bit| bit.var().clone()).collect()
+            bit_vars(ctx, &bits)
         });
         assert!(valued.is_satisfied());
         assert_eq!(committed.len(), F::BITS);
@@ -279,12 +290,7 @@ mod tests {
         }
 
         // The verifier records the same circuit without a key.
-        let (circuit, _) = zk::build::<Scalar>(|ctx| {
-            exponent_bits(ctx, None)
-                .iter()
-                .map(|bit| bit.var().clone())
-                .collect()
-        });
+        let (circuit, _) = zk::build::<Scalar>(|ctx| bit_vars(ctx, &exponent_bits(ctx, None)));
         assert_eq!(circuit.witnesses, valued.circuit.witnesses);
         assert_eq!(circuit.nodes.len(), valued.circuit.nodes.len());
         assert_eq!(circuit.assertions, valued.circuit.assertions);

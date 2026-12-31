@@ -366,7 +366,10 @@ mod zkc {
     use commonware_math::algebra::{Field, Random, Ring};
     use commonware_utils::ordered::Map;
     use rand_core::CryptoRng;
-    use std::{borrow::Cow, collections::BTreeMap};
+    use std::{
+        borrow::Cow,
+        collections::{BTreeMap, btree_map::Entry},
+    };
 
     /// A column of the bulletproofs weight matrix.
     ///
@@ -469,32 +472,55 @@ mod zkc {
     /// The linear combinations of circuit indices.
     ///
     /// They are public, but the compiler can copy a value of the prover into the unused bytes of a
-    /// variant. The map therefore holds only positions, and the vector wipes its blocks for the
-    /// prover.
-    struct LinCombs<F> {
-        positions: BTreeMap<zk::CircuitIdx, usize>,
-        combs: WipedVec<LinComb<F>>,
+    /// variant. The prover therefore keeps them in a vector that wipes its blocks, and the map holds
+    /// only their positions.
+    enum LinCombs<F> {
+        Verifier(BTreeMap<zk::CircuitIdx, LinComb<F>>),
+        Prover {
+            positions: BTreeMap<zk::CircuitIdx, usize>,
+            combs: WipedVec<LinComb<F>>,
+        },
     }
 
     impl<F> LinCombs<F> {
         const fn new(has_values: bool) -> Self {
-            Self {
-                positions: BTreeMap::new(),
-                combs: WipedVec::new(has_values),
+            if has_values {
+                Self::Prover {
+                    positions: BTreeMap::new(),
+                    combs: WipedVec::new(true),
+                }
+            } else {
+                Self::Verifier(BTreeMap::new())
             }
         }
 
         fn contains_key(&self, i: &zk::CircuitIdx) -> bool {
-            self.positions.contains_key(i)
+            match self {
+                Self::Verifier(combs) => combs.contains_key(i),
+                Self::Prover { positions, .. } => positions.contains_key(i),
+            }
         }
 
         fn get(&self, i: &zk::CircuitIdx) -> Option<&LinComb<F>> {
-            self.positions.get(i).map(|&at| &self.combs[at])
+            match self {
+                Self::Verifier(combs) => combs.get(i),
+                Self::Prover { positions, combs } => positions.get(i).map(|&at| &combs[at]),
+            }
         }
 
         fn insert(&mut self, i: zk::CircuitIdx, comb: LinComb<F>) {
-            self.positions.insert(i, self.combs.len());
-            self.combs.push(comb);
+            match self {
+                Self::Verifier(combs) => {
+                    combs.insert(i, comb);
+                }
+                Self::Prover { positions, combs } => match positions.entry(i) {
+                    Entry::Occupied(at) => combs[*at.get()] = comb,
+                    Entry::Vacant(at) => {
+                        at.insert(combs.len());
+                        combs.push(comb);
+                    }
+                },
+            }
         }
     }
 
@@ -2190,7 +2216,7 @@ mod test {
             let b = zk::Var::witness(ctx, |_| F::zero());
             let product = a * &b;
             product.assert_eq(&product);
-            Vec::new()
+            zk::WipedVec::with_capacity(ctx, 0)
         });
         let one_internal_var = super::zkc_to_circuit(one_internal_var, &[]);
 
@@ -2201,7 +2227,7 @@ mod test {
             w1.assert_eq(&w1);
             w0.assert_eq(&w0);
             w2.assert_eq(&w2);
-            Vec::new()
+            zk::WipedVec::with_capacity(ctx, 0)
         });
         let two_internal_vars = super::zkc_to_circuit(two_internal_vars, &[]);
 
@@ -2229,7 +2255,7 @@ mod test {
             let b = zk::Var::witness(ctx, |_| F::from(2u64));
             let c = a * &b;
             c.assert_eq(&zk::Var::constant(ctx, F::from(2u64)));
-            Vec::new()
+            zk::WipedVec::with_capacity(ctx, 0)
         });
         let (circuit, witness) = super::zkc_to_circuit_and_witness(
             Some(&mut test_rng()),
@@ -2262,7 +2288,7 @@ mod test {
                 x = x.clone() + &x;
             }
             x.assert_eq(&zk::Var::constant(ctx, expected));
-            Vec::new()
+            zk::WipedVec::with_capacity(ctx, 0)
         });
         let (circuit, witness) = super::zkc_to_circuit_and_witness(
             Some(&mut test_rng()),
