@@ -260,13 +260,14 @@ const CACHE_ARCHIVES: [&str; 5] = [
 const ARCHIVE_PARTITIONS: [&str; 3] = ["metadata", "key", "value"];
 
 /// Every storage partition of the engine whose partitions start with
-/// `prefix`, over backend `B`, in epoch zero, with the page size whose
-/// physical page a flip slices its blobs by: [`PAGE_SIZE`] for the Simplex
-/// voter journal and the keys of marshal's finalization archive and its
-/// epoch cache, the page size they are opened with, and for the values of
-/// those archives, framed blobs without pages sliced at the same stride; none
-/// for the metadata of marshal's archives, its application and epoch cache,
-/// and the startup plan, and for the keys and values of marshal's
+/// `prefix`, over backend `B`, in epoch zero, with what a flip may land in
+/// among its blobs: the Simplex voter journal and the keys of marshal's
+/// finalization archive and its epoch cache, sliced by the physical page of
+/// [`PAGE_SIZE`], the page size they are opened with, and the values of those
+/// archives, framed blobs without pages, sliced at the same stride; the
+/// metadata stores of marshal's archives, its application and epoch cache,
+/// and the startup plan, which only a flip of both copies lands in
+/// ([`storage_io::Partition::metadata`]); the keys and values of marshal's
 /// finalized-block archive, which no flip lands in
 /// ([`storage_io::Partition::unflipped`]); and the database's partitions as
 /// [`Backend::partitions`] gives them under [`QMDB_PAGE_SIZE`], the page size
@@ -303,7 +304,9 @@ fn node_partitions<B: Backend>(
     epochs: RangeInclusive<u64>,
 ) -> Vec<storage_io::Partition> {
     let archive = |archive: &str, name: String, kind: &str| {
-        if kind == "metadata" || archive == FINALIZED_BLOCKS {
+        if kind == "metadata" {
+            storage_io::Partition::metadata(name)
+        } else if archive == FINALIZED_BLOCKS {
             storage_io::Partition::unflipped(name)
         } else {
             storage_io::Partition::sliced(name, PAGE_SIZE)
@@ -314,9 +317,9 @@ fn node_partitions<B: Backend>(
         .map(|journal| storage_io::Partition::sliced(journal, PAGE_SIZE))
         .collect();
     partitions.extend([
-        storage_io::Partition::unflipped(format!("{prefix}-application-metadata")),
-        storage_io::Partition::unflipped(format!("{prefix}-cache-metadata")),
-        storage_io::Partition::unflipped(format!("{prefix}-state_sync_metadata")),
+        storage_io::Partition::metadata(format!("{prefix}-application-metadata")),
+        storage_io::Partition::metadata(format!("{prefix}-cache-metadata")),
+        storage_io::Partition::metadata(format!("{prefix}-state_sync_metadata")),
     ]);
     for name in ARCHIVES {
         for kind in ARCHIVE_PARTITIONS {
@@ -1285,33 +1288,100 @@ mod tests {
         });
     }
 
-    /// No flip lands in a metadata store or in the keys or values of
-    /// marshal's finalized-block archive, over any backend and in any epoch:
-    /// the partitions no flip lands in are exactly those, and every other
-    /// partition is sliced. The list still names all of them.
+    /// Over any backend and in any epoch, each partition is classified by
+    /// what it holds: the metadata stores of marshal's application, epoch
+    /// cache and archives, of the startup plan and of the database are
+    /// metadata partitions, the keys and values of marshal's finalized-block
+    /// archive are unflipped, and every other partition, the voter journals,
+    /// the other archives' keys and values and the database's logs and
+    /// journals, is sliced. The list still names all of them.
     #[cfg(any(
         feature = "stateful-cert-mock-restarts-db",
         feature = "stateful-cert-mock-rollback-db",
         feature = "stateful-db-sync"
     ))]
     #[test]
-    fn no_flip_lands_in_a_metadata_store_or_the_finalized_block_archive() {
+    fn each_partition_is_classified_by_what_it_holds() {
         use crate::stateful::backend::{
             Any, Current, ImmutableCompact, ImmutableStandard, KeylessCompact, KeylessStandard,
         };
+        use storage_io::PartitionKind;
+        let standard = [
+            "engine-2-qmdb-mmr-metadata",
+            "engine-2-qmdb-log-journal-metadata",
+        ];
+        let standard_logs = [
+            "engine-2-qmdb-log-journal",
+            "engine-2-qmdb-log-journal-blobs",
+        ];
+        let current = [
+            "engine-2-qmdb-mmr-metadata",
+            "engine-2-qmdb-log-journal-metadata",
+            "engine-2-qmdb-grafted-metadata",
+        ];
+        let compact = ["engine-2-qmdb-witness_offsets-metadata"];
+        let compact_logs = [
+            "engine-2-qmdb-witness_data",
+            "engine-2-qmdb-witness_offsets",
+            "engine-2-qmdb-witness_offsets-blobs",
+        ];
+        let journal = ["engine-2-simplex"];
         #[allow(unused_mut, reason = "extended by the multi-epoch feature")]
         let mut lists = vec![
-            partitions::<Any>("engine-2"),
-            partitions::<Current>("engine-2"),
-            partitions::<ImmutableStandard>("engine-2"),
-            partitions::<ImmutableCompact>("engine-2"),
-            partitions::<KeylessStandard>("engine-2"),
-            partitions::<KeylessCompact>("engine-2"),
+            (
+                partitions::<Any>("engine-2"),
+                &standard[..],
+                &standard_logs[..],
+                &journal[..],
+            ),
+            (
+                partitions::<Current>("engine-2"),
+                &current[..],
+                &standard_logs[..],
+                &journal[..],
+            ),
+            (
+                partitions::<ImmutableStandard>("engine-2"),
+                &standard[..],
+                &standard_logs[..],
+                &journal[..],
+            ),
+            (
+                partitions::<ImmutableCompact>("engine-2"),
+                &compact[..],
+                &compact_logs[..],
+                &journal[..],
+            ),
+            (
+                partitions::<KeylessStandard>("engine-2"),
+                &standard[..],
+                &standard_logs[..],
+                &journal[..],
+            ),
+            (
+                partitions::<KeylessCompact>("engine-2"),
+                &compact[..],
+                &compact_logs[..],
+                &journal[..],
+            ),
         ];
         #[cfg(feature = "stateful-cert-mock-multi-epoch")]
-        lists.push(epoch_partitions::<Any>("engine-2", 2));
-        let finalized_blocks = ["engine-2-blocks-key", "engine-2-blocks-value"];
-        let listed = [
+        let journals = [
+            "engine-2-simplex-e0",
+            "engine-2-simplex-e1",
+            "engine-2-simplex-e2",
+        ];
+        #[cfg(feature = "stateful-cert-mock-multi-epoch")]
+        lists.push((
+            epoch_partitions::<Any>("engine-2", 2),
+            &standard,
+            &standard_logs,
+            &journals,
+        ));
+        let finalized_blocks: BTreeSet<&str> = ["engine-2-blocks-key", "engine-2-blocks-value"]
+            .into_iter()
+            .collect();
+        let stack_metadata = [
             "engine-2-application-metadata",
             "engine-2-cache-metadata",
             "engine-2-state_sync_metadata",
@@ -1319,38 +1389,45 @@ mod tests {
             "engine-2-finalizations-metadata",
             "engine-2-cache-cache-0-verified-metadata",
         ];
-        for list in lists {
-            let unflipped: BTreeSet<&str> = list
-                .iter()
-                .filter(|partition| partition.page_size.is_none())
-                .map(|partition| partition.name.as_str())
-                .collect();
+        for (list, database_metadata, database_logs, journals) in lists {
+            let of_kind = |kind: fn(&PartitionKind) -> bool| -> BTreeSet<&str> {
+                list.iter()
+                    .filter(|partition| kind(&partition.kind))
+                    .map(|partition| partition.name.as_str())
+                    .collect()
+            };
+            let metadata = of_kind(|kind| *kind == PartitionKind::Metadata);
+            let unflipped = of_kind(|kind| *kind == PartitionKind::Unflipped);
+            let sliced = of_kind(|kind| *kind == PartitionKind::Sliced(PAGE_SIZE));
+            let database_sliced = of_kind(|kind| *kind == PartitionKind::Sliced(QMDB_PAGE_SIZE));
+            assert_eq!(
+                metadata.len() + unflipped.len() + sliced.len() + database_sliced.len(),
+                list.len()
+            );
             let named: BTreeSet<&str> = list
                 .iter()
                 .map(|partition| partition.name.as_str())
-                .filter(|name| name.ends_with("metadata") || finalized_blocks.contains(name))
+                .filter(|name| name.ends_with("metadata"))
                 .collect();
-            assert_eq!(unflipped, named);
-            for name in finalized_blocks.iter().chain(&listed) {
-                assert!(unflipped.contains(name), "{name}");
+            assert_eq!(metadata, named);
+            for name in stack_metadata {
+                assert!(metadata.contains(name), "{name}");
             }
-            assert!(
-                unflipped
-                    .iter()
-                    .any(|name| name.starts_with("engine-2-qmdb-")),
-                "{unflipped:?}"
-            );
-            let sliced: Vec<&str> = list
+            let database: BTreeSet<&str> = metadata
                 .iter()
-                .filter(|partition| partition.page_size.is_some())
-                .map(|partition| partition.name.as_str())
+                .copied()
+                .filter(|name| name.starts_with("engine-2-qmdb-"))
                 .collect();
-            for name in [
+            assert_eq!(database, database_metadata.iter().copied().collect());
+            assert_eq!(unflipped, finalized_blocks);
+            assert_eq!(database_sliced, database_logs.iter().copied().collect());
+            for name in journals.iter().chain(&[
                 "engine-2-finalizations-key",
                 "engine-2-finalizations-value",
                 "engine-2-cache-cache-0-verified-key",
-            ] {
-                assert!(sliced.contains(&name), "{name}");
+                "engine-2-cache-cache-0-verified-value",
+            ]) {
+                assert!(sliced.contains(name), "{name}");
             }
             assert!(
                 sliced.iter().all(|name| !name.contains("metadata")

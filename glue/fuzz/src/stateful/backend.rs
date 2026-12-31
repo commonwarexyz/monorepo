@@ -328,8 +328,9 @@ pub(super) trait Backend: Clone + Send + Sync + 'static {
 
     /// Every storage partition of the database [`Self::config`] configures
     /// under `prefix`, with the page size of its paged blobs when the
-    /// configuration's page cache holds pages of `page_size`; a metadata
-    /// partition is one no flip lands in ([`Partition::unflipped`]).
+    /// configuration's page cache holds pages of `page_size`; a partition of
+    /// a metadata store is one only a flip of both copies lands in
+    /// ([`Partition::metadata`]).
     fn partitions(prefix: &str, page_size: NonZeroU16) -> Vec<Partition>;
 
     /// The commitment the genesis block carries, matching a freshly
@@ -1519,9 +1520,9 @@ fn digest_to_u64(digest: &Digest) -> u64 {
 fn standard_partitions(prefix: &str, page_size: NonZeroU16) -> Vec<Partition> {
     let log = log_partition(prefix);
     vec![
-        Partition::unflipped(merkle_partition(prefix)),
+        Partition::metadata(merkle_partition(prefix)),
         Partition::sliced(format!("{log}-blobs"), page_size),
-        Partition::unflipped(format!("{log}-metadata")),
+        Partition::metadata(format!("{log}-metadata")),
         Partition::sliced(log, page_size),
     ]
 }
@@ -1550,7 +1551,7 @@ fn compact_partitions(prefix: &str, page_size: NonZeroU16) -> Vec<Partition> {
         Partition::sliced(format!("{witness}_data"), page_size),
         Partition::sliced(format!("{witness}_offsets"), page_size),
         Partition::sliced(format!("{witness}_offsets-blobs"), page_size),
-        Partition::unflipped(format!("{witness}_offsets-metadata")),
+        Partition::metadata(format!("{witness}_offsets-metadata")),
     ]
 }
 
@@ -1804,7 +1805,7 @@ mod current_backend {
 
         fn partitions(prefix: &str, page_size: NonZeroU16) -> Vec<Partition> {
             let mut partitions = standard_partitions(prefix, page_size);
-            partitions.push(Partition::unflipped(grafted_partition(prefix)));
+            partitions.push(Partition::metadata(grafted_partition(prefix)));
             partitions
         }
 
@@ -3174,7 +3175,7 @@ mod tests {
                 let log = operation_log_partition::<B>(&prefix);
                 let mut log_spans = false;
                 for partition in B::partitions(&prefix, QMDB_PAGE_SIZE) {
-                    let Some(page_size) = partition.page_size else {
+                    let storage_io::PartitionKind::Sliced(page_size) = partition.kind else {
                         continue;
                     };
                     assert_eq!(page_size, QMDB_PAGE_SIZE);
@@ -3256,7 +3257,12 @@ mod tests {
                 let engine_sized: Vec<_> = partitions
                     .into_iter()
                     .map(|partition| storage_io::Partition {
-                        page_size: partition.page_size.map(|_| PAGE_SIZE),
+                        kind: match partition.kind {
+                            storage_io::PartitionKind::Sliced(_) => {
+                                storage_io::PartitionKind::Sliced(PAGE_SIZE)
+                            }
+                            kind => kind,
+                        },
                         ..partition
                     })
                     .collect();

@@ -699,7 +699,7 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   each all-correct run's `WARN` and `ERROR` events, and their exact-match check.
 - `storage_io.rs` — the storage faults of §7.2, which §7.1, §7.4 and §7.8 draw too: the plan and
   its decoding, the controller and the storage wrapper that fail the victim's storage, the panic
-  hook that tells the victim's stops from stray panics, the bit flip in a closed blob, and the
+  hook that tells the victim's stops from stray panics, the bit flip in closed blobs, and the
   driver that arms the plan and judges every engine's end.
 - `invariants.rs` — the checks in §8; `invariants/carry.rs` gives an engine's records as text
   fields and reads them back, so a release fixture carries them to a restart in another process.
@@ -1078,7 +1078,7 @@ byte 6. Each draws its storage fault plan and its restart from the tape without 
    no scan of the marshal's epoch-cache partitions (`-cache-cache-`): at its start the marshal
    takes a scan error on one of them for a present partition and goes on. Half
    of the plans are off, a quarter fail the victim's storage operations of one of eight classes,
-   an eighth flip one bit, and an eighth fail its opens, reads and scans at a restart:
+   an eighth flip bits, and an eighth fail its opens, reads and scans at a restart:
    - **I/O error.** From the event on, the first operation of the class that the plan's draw
      at its rate (5 to 100 percent) hits fails. The failure reaches the victim's code when its
      error is delivered: at the call, or for a started sync when its handle is first polled. The
@@ -1108,21 +1108,32 @@ byte 6. Each draws its storage fault plan and its restart from the tape without 
      it held, each at the same offset with the same bytes, so only appended records and pruned
      oldest sections differ. The victim then restarts without faults, and no panic of that
      incarnation is excused.
-   - **Bit flip.** At the victim's crash at the event, one bit of a non-final page of one of its
-     closed blobs of more than one page flips. When the victim has no such blob, nothing flips:
-     the plan is spent, and the victim restarts with no panic excused and stays watched under I16.
+   - **Bit flip.** At the victim's crash at the event, the plan's bit select picks what flips.
+     Bit select 0 or 2 flips one bit of a non-final page of one of its closed blobs of more than
+     one page. Bit select 1 or 3 flips one bit in each of the two copies of one of its metadata
+     stores whose copies both hold at least 12 bytes, a version and a checksum, and when it has
+     no such store, one bit of such a closed blob. When the victim has nothing the flip may land
+     in, nothing flips: the plan is spent, and the victim restarts with no panic excused and stays
+     watched under I16.
      The flip slices a blob in the pages its partition is opened with: 128 data bytes in the
      database's partitions, 1024 in the voter journal and marshal's archive keys. Marshal's
      archive values are framed blobs without pages, sliced at the same 1036-byte stride with the
      last stride excluded. A closed blob of every adapter's
      operation log (its witness journal in a compact adapter) spans more than one page and can
      flip. An empty blob and a blob of one page or less never flip: all of it lies in its last
-     page, which recovery trims when it fails its check, as after a torn write. No metadata store
-     flips: each of its two blobs holds a whole copy of the store under one checksum, and its
-     open falls back to the other copy when one fails validation. The keys and values of
-     marshal's finalized-block archive (`-blocks-key`, `-blocks-value`) never flip. They stay in
-     the list of the victim's partitions, which names every partition of a node. Each of these
-     stores recovers from a torn write the same way, so it cannot tell a flip from one. A flip
+     page, which recovery trims when it fails its check, as after a torn write. No flip of one
+     blob lands in a metadata store: each of its two blobs holds a whole copy of the store under
+     one checksum, and its open falls back to the other copy when one fails validation, as after
+     a torn write of one copy. A flip of both copies lands only where both copies hold at least
+     a version and a checksum: a copy that passed validation then fails it, since its checksum
+     catches any one flipped bit, and the open of a store whose two copies both passed
+     validation fails with a corruption error and falls back to neither copy. An empty copy
+     opens as an empty store, so a store with an empty copy takes no flip of both copies. The
+     keys and values of marshal's finalized-block archive (`-blocks-key`, `-blocks-value`) never
+     flip: their recovery truncates a section at the first key page or value that fails its
+     check, as after a torn write, so it cannot tell a flip from one. Every one of these
+     partitions stays in the list of the victim's partitions, which names every partition of a
+     node. A flip
      changes bytes that are durable after the crash, a fault beyond the durability contract of
      `runtime::Blob`: it tests that the victim stops on the corruption its stack reports and that
      the other nodes go on without it, not that synced bytes survive, and a truncation or a
@@ -1136,8 +1147,9 @@ byte 6. Each draws its storage fault plan and its restart from the tape without 
      run a panic of any of its tasks is accepted when its message holds a corruption error (a
      journal's checksum mismatch or corruption, a failed page checksum, an archive record that
      fails its check, a variable journal whose offsets and data disagree, a database or Merkle
-     structure that fails a consistency check, or a database that recovers to another target
-     than the one it synced) or equals a fixed stop message that drops one (an epoch-cache
+     structure that fails a consistency check, a metadata store whose two copies both fail
+     validation, or a database that recovers to another target than the one it synced) or equals
+     a fixed stop message that drops one (an epoch-cache
      archive that fails to initialize); a victim that stops on one stays down. A victim down
      after a flip is outside R12's bound of one identity down at a time: the schedule's restarts
      of the other identities go on. On a run with a flip, I16 watches the other three nodes (R8).
@@ -2331,8 +2343,9 @@ reference implementation and may change without amending this document.
   a fixed stop message that drops one, nor, once a panic of its incarnation was accepted, equals a
   fixed stop message of a task that joins a victim task that panicked, and an end of any other
   engine fail the run, because a storage failure is fatal and never a miss. A bit flip lands only
-  between a crash and a restart, in a non-final page of a closed blob of more than one page,
-  outside the metadata stores and marshal's finalized-block archive (§7.2). It is beyond the
+  between a crash and a restart: in a non-final page of a closed blob of more than one page,
+  outside the metadata stores and marshal's finalized-block archive, or in both copies of a
+  metadata store whose copies both hold at least a version and a checksum (§7.2). It is beyond the
   durability contract of `runtime::Blob` and tests only error propagation and cluster isolation:
   a truncation of the section at the flipped page, which recovery of marshal's archives can
   make, is no defect. After a flip in the voter
