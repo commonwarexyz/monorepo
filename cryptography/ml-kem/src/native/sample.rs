@@ -20,6 +20,7 @@ use super::{
     keccak::{SHAKE, SHAKE128, SHAKE256, States},
     poly::{MAX_LANES, N, Poly},
 };
+use commonware_cryptography::secret::WipeOnDrop;
 use commonware_simd::{Neon, Operation, Simd, X86V4C};
 use zeroize::Zeroize;
 
@@ -43,6 +44,20 @@ const HALF_WORDS: usize = 3 * N / 64;
 
 /// Words retained from the first SHAKE block to start the second half.
 const CARRY_WORDS: usize = NOISE_WORDS - HALF_WORDS;
+
+/// Number of coefficients that take the space of [CARRY_WORDS].
+const CARRY_COEFFICIENTS: usize = 4 * CARRY_WORDS;
+
+/// A buffer of words that one step takes from a secret stream.
+struct Words<T, const LEN: usize>([T; LEN]);
+
+impl<T: Copy + Default, const LEN: usize> Zeroize for Words<T, LEN> {
+    fn zeroize(&mut self) {
+        // Store all the zeros together and keep the store observable.
+        self.0 = [T::default(); LEN];
+        zeroize::optimization_barrier(self);
+    }
+}
 
 /// Reads two candidates of 12 bits from every three bytes of a block of SHAKE128 and writes the
 /// candidates below `q` to `coefficients`, until the block ends or `coefficients` is full. Returns
@@ -481,12 +496,13 @@ impl<S: Simd> Operation<S> for Binomial3<'_> {
 
         // Spread three input words into eight lanes. Only the low 24 bits
         // of each lane contribute to the four coefficients it produces.
-        let mut groups = [0; N / 8];
+        let mut groups = Words([0u32; N / 8]);
+        let mut groups = WipeOnDrop::new(&mut groups);
         for (words, groups) in words
             .as_chunks::<3>()
             .0
             .iter()
-            .zip(groups.as_chunks_mut::<8>().0)
+            .zip(groups.0.as_chunks_mut::<8>().0)
         {
             let [first, second, third] = *words;
             *groups = [
@@ -502,15 +518,14 @@ impl<S: Simd> Operation<S> for Binomial3<'_> {
             .map(|group| group as u32);
         }
 
-        // Expand independent groups and erase the packed noise.
+        // Expand independent groups.
         for (bits, output) in groups
+            .0
             .chunks_exact(S::U32_LANES)
             .zip(coefficients.chunks_exact_mut(2 * S::U16_LANES))
         {
             expand_groups(simd, simd.u32_load(bits), output);
         }
-        groups = [0; N / 8];
-        zeroize::optimization_barrier(&groups);
     }
 
     #[inline(always)]
@@ -598,17 +613,22 @@ fn expand_groups<S: Simd>(simd: S, bits: S::U32, coefficients: &mut [u16]) {
 /// `PRF(seed, nonce)` and are between `-eta` and `eta` (FIPS 203, Algorithm 8 on
 /// the output of the function `PRF` of Section 4.1).
 ///
-/// The coefficients are residues below `q`. The seed is secret, so the stream zeroizes the words
+/// The coefficients are residues below `q`. The seed is secret, so each step zeroizes the words
 /// that it reads, and the time it takes does not depend on them.
 pub struct Noise<'a> {
     seed: &'a [u8; 32],
     nonce: u8,
     eta: usize,
-    poly: &'a mut Poly,
 
-    /// The last words of the first block of a stream with `eta = 3`, which the stream reads with
-    /// the second block.
-    carry: [u64; CARRY_WORDS],
+    /// The polynomial. Between the two blocks of a stream with `eta = 3`, its second half holds
+    /// the words that the first block leaves over. The owner of the polynomial zeroizes it, so the
+    /// stream has nothing else to zeroize.
+    ///
+    /// ```text
+    /// after block 1    [ 128 coefficients | 5 words | unused ]
+    /// after block 2    [ 128 coefficients | 128 coefficients ]
+    /// ```
+    poly: &'a mut Poly,
 
     /// Whether the stream has read its first block.
     read: bool,
@@ -628,7 +648,6 @@ impl<'a> Noise<'a> {
             nonce,
             eta,
             poly,
-            carry: [0; CARRY_WORDS],
             read: false,
         }
     }
@@ -647,35 +666,41 @@ impl<'a> Noise<'a> {
     #[inline(always)]
     pub fn step<S: Simd>(&mut self, simd: S, states: &States, state: usize) -> bool {
         // Eta selects one whole polynomial or two successive halves.
-        let mut words = [0; NOISE_WORDS];
-        let full = if self.eta == 2 {
-            states.read_words(state, &mut words);
+        let mut words = Words([0u64; NOISE_WORDS]);
+        let mut words = WipeOnDrop::new(&mut words);
+        let words = &mut words.0;
+        if self.eta == 2 {
+            states.read_words(state, words);
             simd.execute(
                 #[inline(always)]
-                |simd: S| binomial2(simd, &words, self.poly),
+                |simd: S| binomial2(simd, words, self.poly),
             );
-            true
-        } else if !self.read {
-            states.read_words(state, &mut words);
+            return true;
+        }
+        let (first_half, second_half) = self.poly.0.split_at_mut(N / 2);
+        let carried = second_half[..CARRY_COEFFICIENTS].as_chunks_mut::<4>().0;
+        if !self.read {
+            states.read_words(state, words);
             let (first, carry) = words.split_at(HALF_WORDS);
-            binomial3(simd, first, &mut self.poly.0[..N / 2]);
-            self.carry.copy_from_slice(carry);
+            binomial3(simd, first, first_half);
+            for (coefficients, word) in carried.iter_mut().zip(carry) {
+                *coefficients = [0, 16, 32, 48].map(|shift| (word >> shift) as u16);
+            }
             self.read = true;
             false
         } else {
             let words = &mut words[..HALF_WORDS];
             let (carry, rest) = words.split_at_mut(CARRY_WORDS);
-            carry.copy_from_slice(&self.carry);
+            for (word, coefficients) in carry.iter_mut().zip(carried) {
+                *word = coefficients
+                    .iter()
+                    .rev()
+                    .fold(0, |word, &part| word << 16 | u64::from(part));
+            }
             states.read_words(state, rest);
-            binomial3(simd, words, &mut self.poly.0[N / 2..]);
-            self.carry.as_mut_slice().zeroize();
+            binomial3(simd, words, second_half);
             true
-        };
-
-        // Clear the extracted words together and keep the stores observable.
-        words = [0; NOISE_WORDS];
-        zeroize::optimization_barrier(&words);
-        full
+        }
     }
 }
 
@@ -894,8 +919,15 @@ pub mod fuzz {
 
     #[cfg(test)]
     mod tests {
-        use super::Plan;
+        use super::*;
         use commonware_invariants::minifuzz;
+
+        #[test]
+        fn words_zeroize() {
+            let mut words = Words([u64::MAX; NOISE_WORDS]);
+            words.zeroize();
+            assert_eq!(words.0, [0; NOISE_WORDS]);
+        }
 
         #[test]
         fn minifuzz_reject() {

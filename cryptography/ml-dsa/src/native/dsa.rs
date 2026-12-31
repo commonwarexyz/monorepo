@@ -31,16 +31,18 @@
 use super::field::Q;
 use super::{
     encode,
-    keccak::{SHAKE256, Shake},
+    keccak::{Batch, HashState, SHAKE256, Sponge},
     ntt,
     params::{D, Parameters},
-    poly::{self, N, Poly},
+    poly::{self, MAX_LANES, N, Poly},
     round, sample,
 };
 #[cfg(not(feature = "std"))]
 use alloc::{boxed::Box, vec, vec::Vec};
+use commonware_cryptography::{Secret, secret::WipeOnDrop};
 use commonware_simd::Simd;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use core::ops::RangeInclusive;
+use zeroize::{Zeroize, ZeroizeOnDrop, optimization_barrier};
 
 /// Length in bytes of the seed `xi` that a key pair expands from.
 pub const SEED: usize = 32;
@@ -59,14 +61,15 @@ const RND: [u8; 32] = [0; 32];
 /// transforms of the private vectors.
 ///
 /// The secret parts of the key are zeroized on drop.
-#[derive(Zeroize, ZeroizeOnDrop)]
+#[derive(ZeroizeOnDrop)]
 pub struct SigningKey<const K: usize, const L: usize> {
     /// The seed `rho` of the matrix, which only the encoding of the key in tests needs.
     #[cfg(test)]
+    #[zeroize(skip)]
     rho: [u8; 32],
 
     /// The seed `K` of the masks.
-    key: [u8; 32],
+    key: Secret<[u8; 32]>,
 
     /// The hash `tr` of the public key.
     #[zeroize(skip)]
@@ -85,47 +88,143 @@ pub struct SigningKey<const K: usize, const L: usize> {
     vectors: Box<[Poly]>,
 }
 
-/// Returns SHAKE256 of the concatenation of `parts`, the function `H` of FIPS 204.
-fn h<S: Simd, const LEN: usize>(simd: S, parts: &[&[u8]]) -> [u8; LEN] {
-    let mut shake = Shake::<SHAKE256>::new();
-    for part in parts {
-        shake.absorb(simd, part);
-    }
-    let mut output = [0; LEN];
-    shake.finish().squeeze(simd, &mut output);
-    output
+/// The working values of [generate].
+struct GenerateScratch {
+    sponge: Sponge<SHAKE256>,
+    /// The seeds of the matrix, of the private vectors, and of the masks.
+    seeds: [u8; 128],
+    streams: sample::SecretStreams,
 }
 
-/// Returns the message representative `mu`, the hash of `tr` and of the message that pure ML-DSA
+impl GenerateScratch {
+    const ZERO: Self = Self {
+        sponge: Sponge::new(),
+        seeds: [0; 128],
+        streams: sample::SecretStreams::ZERO,
+    };
+}
+
+impl Zeroize for GenerateScratch {
+    fn zeroize(&mut self) {
+        // The compiler stores the zeros as whole vectors, and the barrier makes it keep the store.
+        *self = Self::ZERO;
+        optimization_barrier(self);
+    }
+}
+
+/// The working values of [sign].
+///
+/// The `z`, `w1`, hint and challenge of the attempt that passes are public in the end. Those of an
+/// attempt that fails are not.
+struct SignScratch<const K: usize, const L: usize> {
+    hash: HashState,
+    /// The message representative.
+    mu: [u8; 64],
+    /// The seed `rho''` of FIPS 204, which every mask of this signature expands from.
+    mask_seed: [u8; 64],
+    batch: Batch<SHAKE256>,
+    /// The encoding of the mask.
+    masks: [[u8; sample::MASK_BYTES]; L],
+    y: [Poly; L],
+    z: [Poly; L],
+    w: [Poly; K],
+    w1: [Poly; K],
+    r: [Poly; K],
+    /// The low bits of `r`, and then `c * t0`.
+    low: [Poly; K],
+    hint: [Poly; K],
+    challenge: [u8; CHALLENGE],
+    c: Poly,
+    /// The vector lanes that a norm or the size of a hint is summed up from.
+    lanes: [u32; MAX_LANES],
+}
+
+impl<const K: usize, const L: usize> SignScratch<K, L> {
+    const ZERO: Self = Self {
+        hash: HashState::ZERO,
+        mu: [0; 64],
+        mask_seed: [0; 64],
+        batch: Batch::EMPTY,
+        masks: [[0; sample::MASK_BYTES]; L],
+        y: [Poly::ZERO; L],
+        z: [Poly::ZERO; L],
+        w: [Poly::ZERO; K],
+        w1: [Poly::ZERO; K],
+        r: [Poly::ZERO; K],
+        low: [Poly::ZERO; K],
+        hint: [Poly::ZERO; K],
+        challenge: [0; CHALLENGE],
+        c: Poly::ZERO,
+        lanes: [0; MAX_LANES],
+    };
+}
+
+impl<const K: usize, const L: usize> Zeroize for SignScratch<K, L> {
+    fn zeroize(&mut self) {
+        // The compiler stores the zeros as whole vectors, and the barrier makes it keep the store.
+        *self = Self::ZERO;
+        optimization_barrier(self);
+    }
+}
+
+/// Fills `output` with SHAKE256 of the concatenation of `parts`, the function `H` of FIPS 204.
+///
+/// The computation runs in `sponge`, which the caller zeroizes if a part is secret.
+fn h<S: Simd>(simd: S, parts: &[&[u8]], output: &mut [u8], sponge: &mut Sponge<SHAKE256>) {
+    *sponge = Sponge::new();
+    for part in parts {
+        sponge.absorb(simd, part);
+    }
+    sponge.finish().squeeze(simd, output);
+}
+
+/// Writes to `mu` the message representative, the hash of `tr` and of the message that pure ML-DSA
 /// signs. Algorithm 2 of FIPS 204 forms that message from a zero byte, the length of the context,
 /// the context, and the message. Algorithm 7 hashes it with `tr`.
 ///
 /// # Panics
 ///
 /// Panics if `context` holds more than 255 bytes.
-fn representative<S: Simd>(simd: S, tr: &[u8; 64], context: &[u8], message: &[u8]) -> [u8; 64] {
+fn representative<S: Simd>(
+    simd: S,
+    tr: &[u8; 64],
+    context: &[u8],
+    message: &[u8],
+    mu: &mut [u8; 64],
+    sponge: &mut Sponge<SHAKE256>,
+) {
     let context_length =
         u8::try_from(context.len()).expect("a context must hold at most 255 bytes");
-    h(simd, &[tr, &[0, context_length], context, message])
+    h(
+        simd,
+        &[tr, &[0, context_length], context, message],
+        mu,
+        sponge,
+    );
 }
 
 /// Fills `challenge` with the challenge hash `c~`, which commits to the message and to the high
 /// bits `w1`.
 ///
-/// The `w1` of a signer is secret until its attempt passes the checks, so the function zeroizes the
-/// buffer that holds its encoding.
-fn commit<S: Simd, P: Parameters>(simd: S, mu: &[u8; 64], w1: &[Poly], challenge: &mut [u8]) {
-    let mut shake = Shake::<SHAKE256>::new();
-    shake.absorb(simd, mu);
+/// The `w1` of a signer is secret until its attempt passes the checks, and the signer then zeroizes
+/// `hash`, which receives the encoding.
+fn commit<S: Simd, P: Parameters>(
+    simd: S,
+    mu: &[u8; 64],
+    w1: &[Poly],
+    challenge: &mut [u8],
+    HashState { sponge, buffer }: &mut HashState,
+) {
     // Six bits is the widest coefficient of w1, that of ML-DSA-44.
-    let mut encoded = [0; N * 6 / 8];
-    let encoded = &mut encoded[..N * P::W1_BITS as usize / 8];
+    const { assert!(HashState::BUFFER == N * 6 / 8 && P::W1_BITS <= 6) };
+    *sponge = Sponge::new();
+    sponge.absorb(simd, mu);
+    let encoded = &mut buffer[..N * P::W1_BITS as usize / 8];
     for w1 in w1 {
         encode::pack(w1, P::W1_BITS, encoded);
-        shake.absorb(simd, encoded);
+        sponge.absorb(simd, encoded);
     }
-    encoded.zeroize();
-    shake.finish().squeeze(simd, challenge);
+    sponge.finish().squeeze(simd, challenge);
 }
 
 /// Returns a matrix of `K` rows of zeros, which lives on the heap because it is too large for the
@@ -157,32 +256,47 @@ pub fn generate<S: Simd, P: Parameters, const K: usize, const L: usize>(
     simd: S,
     xi: &[u8; SEED],
 ) -> (SigningKey<K, L>, Vec<u8>) {
+    let mut scratch = GenerateScratch::ZERO;
+    generate_with::<S, P, K, L>(simd, xi, &mut scratch)
+}
+
+/// Works like [generate] and zeroizes `scratch` on return and unwind.
+fn generate_with<S: Simd, P: Parameters, const K: usize, const L: usize>(
+    simd: S,
+    xi: &[u8; SEED],
+    scratch: &mut GenerateScratch,
+) -> (SigningKey<K, L>, Vec<u8>) {
     const { assert!(K == P::K && L == P::L) };
+    let mut scratch = WipeOnDrop::new(scratch);
+    let GenerateScratch {
+        sponge,
+        seeds,
+        streams,
+    } = &mut *scratch;
 
     // Split the hash of the seed into the seeds of the matrix, of the private vectors, and of the
     // masks.
-    let seeds = Zeroizing::new(h::<S, 128>(simd, &[xi, &[K as u8, L as u8]]));
+    h(simd, &[xi, &[K as u8, L as u8]], seeds, sponge);
     let (rho, seeds) = seeds
         .split_first_chunk::<32>()
         .expect("the hash of the seed must hold 128 bytes");
-    let (rho_prime, key) = seeds
+    let (rho_prime, mask_seed) = seeds
         .split_first_chunk::<64>()
         .expect("the hash of the seed must hold 128 bytes");
     let mut key = SigningKey {
         #[cfg(test)]
         rho: *rho,
-        key: key
-            .try_into()
-            .expect("the hash of the seed must hold 128 bytes"),
+        key: Secret::new([0; 32]),
         tr: [0; 64],
         a: matrix::<K, L>(),
         vectors: vec![Poly::ZERO; L + 2 * K].into_boxed_slice(),
     };
+    key.key.expose_mut(|key| key.copy_from_slice(mask_seed));
 
     // Expand both private vectors in one sequence of streams.
     sample::expand_a(simd, rho, &mut key.a, None);
     let (s, t0) = key.vectors.split_at_mut(L + K);
-    sample::expand_s::<S, P>(simd, rho_prime, s);
+    sample::expand_s::<S, P>(simd, rho_prime, s, streams);
     let (s1, s2) = s.split_at_mut(L);
 
     // t = A * s1 + s2. The public key holds its high bits t1 and the private key its low bits t0.
@@ -200,7 +314,12 @@ pub fn generate<S: Simd, P: Parameters, const K: usize, const L: usize>(
     for (t1, encoded) in t1.iter().zip(encoded.as_chunks_mut::<{ N * 10 / 8 }>().0) {
         encode::pack(t1, T1_BITS, encoded);
     }
-    key.tr = h(simd, &[&public_key]);
+    h(
+        simd,
+        &[&public_key],
+        &mut key.tr,
+        &mut Sponge::<SHAKE256>::new(),
+    );
 
     // Signing multiplies the private vectors in the domain of the NTT.
     ntt::forward(simd, &mut key.vectors[L..]);
@@ -225,75 +344,92 @@ pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
     context: &[u8],
     message: &[u8],
 ) -> Vec<u8> {
+    // The attempts end while `kappa + L - 1` still fits the 16 bits of the counter, so no two of
+    // them draw the same mask.
+    let attempts = 0..=u16::MAX - (L as u16 - 1);
+    let mut scratch = SignScratch::ZERO;
+    sign_with::<S, P, K, L>(simd, key, context, message, attempts, &mut scratch)
+}
+
+/// Works like [sign] for the masks that start at every `L`th counter in `attempts`, and zeroizes
+/// `scratch` on return and unwind.
+fn sign_with<S: Simd, P: Parameters, const K: usize, const L: usize>(
+    simd: S,
+    key: &SigningKey<K, L>,
+    context: &[u8],
+    message: &[u8],
+    attempts: RangeInclusive<u16>,
+    scratch: &mut SignScratch<K, L>,
+) -> Vec<u8> {
     const { assert!(K == P::K && L == P::L) };
+    let mut scratch = WipeOnDrop::new(scratch);
+    let SignScratch {
+        hash,
+        mu,
+        mask_seed,
+        batch,
+        masks,
+        y,
+        z,
+        w,
+        w1,
+        r,
+        low,
+        hint,
+        challenge,
+        c,
+        lanes,
+    } = &mut *scratch;
+    let challenge = &mut challenge[..P::CHALLENGE];
 
     // Borrow the three transforms without copying the expanded key.
     let (s1, rest) = key.vectors.split_at(L);
     let (s2, t0) = rest.split_at(K);
 
     // Bind the message and context to this public key.
-    let mu = representative(simd, &key.tr, context, message);
+    representative(simd, &key.tr, context, message, mu, &mut hash.sponge);
+    key.key
+        .expose(|key| h(simd, &[key, &RND, mu], mask_seed, &mut hash.sponge));
 
-    // The seed `rho''` of FIPS 204, which every mask of this signature expands from.
-    let mask_seed = Zeroizing::new(h::<S, 64>(simd, &[&key.key, &RND, &mu]));
-
-    // A mask and every value computed from it are secret, so signing zeroizes the buffers that hold
-    // them, with three exceptions. Each attempt overwrites `z` and `w1`, and each attempt that
-    // reaches the hint overwrites `hint`. A signature reveals the three of the attempt that passed:
-    // it holds `z` and the hint, and any verifier recomputes `w1`.
-    let mut masks = Zeroizing::new(vec![0; L * sample::MASK_BYTES]);
-    let (masks, _) = masks.as_chunks_mut::<{ sample::MASK_BYTES }>();
-    let mut y = Zeroizing::new([Poly::ZERO; L]);
-    let mut w = Zeroizing::new([Poly::ZERO; K]);
-    let mut r = Zeroizing::new([Poly::ZERO; K]);
-    let mut scratch = Zeroizing::new([Poly::ZERO; K]);
-    let mut z = [Poly::ZERO; L];
-    let mut w1 = [Poly::ZERO; K];
-    let mut hint = [Poly::ZERO; K];
-    let mut challenge = Zeroizing::new([0; CHALLENGE]);
-    let challenge = &mut challenge[..P::CHALLENGE];
-    let mut c = Zeroizing::new(Poly::ZERO);
-
-    // Each attempt numbers the `L` polynomials of its mask from `kappa`. The loop ends while
-    // `kappa + L - 1` still fits the 16 bits of the counter, so no two attempts draw the same mask.
-    for kappa in (0..=u16::MAX - (L as u16 - 1)).step_by(L) {
+    // Each attempt numbers the `L` polynomials of its mask from `kappa`.
+    for kappa in attempts.step_by(L) {
         // Commit to a fresh mask y with the high bits of w = A * y.
-        sample::expand_mask::<S, P>(simd, &mask_seed, kappa, &mut *y, masks);
-        z.clone_from_slice(&*y);
-        ntt::forward(simd, &mut z);
+        sample::expand_mask::<S, P>(simd, mask_seed, kappa, y, masks, batch);
+        z.clone_from_slice(y);
+        ntt::forward(simd, z);
         for (row, w) in key.a.iter().zip(w.iter_mut()) {
-            ntt::dot(simd, row, &z, w);
+            ntt::dot(simd, row, z, w);
         }
-        ntt::inverse(simd, &mut *w);
-        round::high_bits::<S, P>(simd, &*w, &mut w1);
-        commit::<S, P>(simd, &mu, &w1, challenge);
-        sample::sample_in_ball::<S, P>(simd, challenge, &mut c);
-        ntt::forward(simd, core::slice::from_mut(&mut *c));
+        ntt::inverse(simd, w);
+        round::high_bits::<S, P>(simd, w, w1);
+        commit::<S, P>(simd, mu, w1, challenge, hash);
+        sample::sample_in_ball::<S, P>(simd, challenge, c, hash);
+        ntt::forward(simd, core::slice::from_mut(c));
 
         // z = y + c * s1 must hide s1.
-        multiply(simd, &c, s1, &mut z);
-        poly::add(simd, &mut z, &*y);
-        if poly::norm(simd, &z) >= P::GAMMA1 - P::BETA {
+        multiply(simd, c, s1, z);
+        poly::add(simd, z, y);
+        if poly::norm(simd, z, lanes) >= P::GAMMA1 - P::BETA {
             continue;
         }
 
         // Subtracting c * s2 must not change the high bits of w.
-        multiply(simd, &c, s2, &mut *r);
-        poly::sub_from(simd, &*w, &mut *r);
-        round::low_bits::<S, P>(simd, &*r, &mut *scratch);
-        if poly::norm(simd, &*scratch) >= P::GAMMA2 - P::BETA {
+        multiply(simd, c, s2, r);
+        poly::sub_from(simd, w, r);
+        round::low_bits::<S, P>(simd, r, low);
+        if poly::norm(simd, low, lanes) >= P::GAMMA2 - P::BETA {
             continue;
         }
 
         // The hint lets a verifier, who lacks t0, recover those high bits.
-        let ct0 = &mut *scratch;
-        multiply(simd, &c, t0, ct0);
-        if poly::norm(simd, ct0) >= P::GAMMA2 {
+        let ct0 = &mut *low;
+        multiply(simd, c, t0, ct0);
+        if poly::norm(simd, ct0, lanes) >= P::GAMMA2 {
             continue;
         }
         // The hint marks where adding c * t0 to r = w - c * s2 changes the high bits, which is
         // MakeHint(-c * t0, w - c * s2 + c * t0) of Algorithm 7.
-        if round::make_hint::<S, P>(simd, &*r, ct0, &mut hint) > P::OMEGA {
+        if round::make_hint::<S, P>(simd, r, ct0, hint, lanes) > P::OMEGA {
             continue;
         }
 
@@ -305,7 +441,7 @@ pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
         for (z, encoded) in z.iter().zip(chunks) {
             encode::pack_signed(z, P::GAMMA1, P::Z_BITS, encoded);
         }
-        encode::pack_hint(&hint, P::OMEGA, encoded_hint);
+        encode::pack_hint(hint, P::OMEGA, encoded_hint);
         return signature;
     }
     panic!("a mask must pass the checks within the range of the 16-bit counter");
@@ -342,7 +478,7 @@ pub fn verify<S: Simd, P: Parameters, const K: usize, const L: usize>(
     if !encode::unpack_hint(encoded_hint, P::OMEGA, &mut hint) {
         return false;
     }
-    if poly::norm(simd, &z) >= P::GAMMA1 - P::BETA {
+    if poly::norm(simd, &z, &mut [0; MAX_LANES]) >= P::GAMMA1 - P::BETA {
         return false;
     }
 
@@ -363,16 +499,16 @@ pub fn verify<S: Simd, P: Parameters, const K: usize, const L: usize>(
     // On Armv9 the public key hash can share permutations with matrix expansion. Finish any
     // remaining input on every backend.
     let mut a = matrix::<K, L>();
-    let mut hash = Shake::<SHAKE256>::new();
+    let mut hash = HashState::ZERO;
     let mut unhashed = public_key;
-    sample::expand_a(simd, rho, &mut a, Some((&mut hash, &mut unhashed)));
-    hash.absorb(simd, unhashed);
+    sample::expand_a(simd, rho, &mut a, Some((&mut hash.sponge, &mut unhashed)));
+    hash.sponge.absorb(simd, unhashed);
     let mut tr = [0; 64];
-    hash.finish().squeeze(simd, &mut tr);
+    hash.sponge.finish().squeeze(simd, &mut tr);
 
     // Recover w1 from w' = A * z - c * t1 * 2^d and the hint.
     let mut c = Poly::ZERO;
-    sample::sample_in_ball::<S, P>(simd, challenge, &mut c);
+    sample::sample_in_ball::<S, P>(simd, challenge, &mut c, &mut hash);
     ntt::forward(simd, core::slice::from_mut(&mut c));
     ntt::forward(simd, &mut z);
     ntt::forward(simd, &mut t1);
@@ -398,10 +534,11 @@ pub fn verify<S: Simd, P: Parameters, const K: usize, const L: usize>(
     round::use_hint::<S, P>(simd, &hint, &mut w);
 
     // The signature is valid if the signer committed to the same w1.
-    let mu = representative(simd, &tr, context, message);
+    let mut mu = [0; 64];
+    representative(simd, &tr, context, message, &mut mu, &mut hash.sponge);
     let mut expected = [0; CHALLENGE];
     let expected = &mut expected[..P::CHALLENGE];
-    commit::<S, P>(simd, &mu, &w, expected);
+    commit::<S, P>(simd, &mu, &w, expected, &mut hash);
     challenge == expected
 }
 
@@ -445,7 +582,7 @@ impl<const K: usize, const L: usize> SigningKey<K, L> {
         ntt::forward(simd, &mut vectors);
         Self {
             rho: *rho,
-            key: *key,
+            key: Secret::new(*key),
             tr: *tr,
             a,
             vectors,
@@ -460,7 +597,9 @@ impl<const K: usize, const L: usize> SigningKey<K, L> {
             ntt::fuzz::reference_inverse(&mut coefficients);
             Poly(coefficients)
         };
-        let mut bytes = [&self.rho[..], &self.key, &self.tr].concat();
+        let mut bytes = self
+            .key
+            .expose(|key| [&self.rho[..], key, &self.tr].concat());
 
         // Pack both short vectors before the low bits of the product.
         let (s, t0) = self.vectors.split_at(L + K);
@@ -664,8 +803,13 @@ pub mod fuzz {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::native::keccak::is_new;
         use commonware_invariants::minifuzz;
         use commonware_simd::emulated::EmulatedScalar;
+        use std::{
+            mem::needs_drop,
+            panic::{AssertUnwindSafe, catch_unwind},
+        };
 
         /// Checks that verification accepts a `z` whose infinity norm is one below `gamma1 - beta`
         /// and rejects a `z` whose norm reaches it, as FIPS 204 requires.
@@ -678,7 +822,10 @@ pub mod fuzz {
             let simd = EmulatedScalar;
             let public_key = vec![0; P::PUBLIC_KEY];
             let message = b"message";
-            let mu = representative(simd, &h(simd, &[&public_key]), &[], message);
+            let mut hash = HashState::ZERO;
+            let [mut tr, mut mu] = [[0; 64]; 2];
+            h(simd, &[&public_key], &mut tr, &mut hash.sponge);
+            representative(simd, &tr, &[], message, &mut mu, &mut hash.sponge);
             let mut a = matrix::<K, L>();
             sample::expand_a(simd, &[0; 32], &mut a, None);
             let bound = P::GAMMA1 - P::BETA;
@@ -701,7 +848,7 @@ pub mod fuzz {
                 let mut w1 = [Poly::ZERO; K];
                 round::high_bits::<_, P>(simd, &w, &mut w1);
                 let mut signature = vec![0; P::CHALLENGE];
-                commit::<_, P>(simd, &mu, &w1, &mut signature);
+                commit::<_, P>(simd, &mu, &w1, &mut signature, &mut hash);
                 for z in &z {
                     let mut encoded = vec![0; N * P::Z_BITS as usize / 8];
                     encode::pack_signed(z, P::GAMMA1, P::Z_BITS, &mut encoded);
@@ -715,6 +862,75 @@ pub mod fuzz {
                     "coefficient {coefficient}"
                 );
             }
+        }
+
+        impl GenerateScratch {
+            fn is_zero(&self) -> bool {
+                is_new(&self.sponge)
+                    && self.seeds == [0; 128]
+                    && self.streams == sample::SecretStreams::ZERO
+            }
+        }
+
+        impl<const K: usize, const L: usize> SignScratch<K, L> {
+            fn is_zero(&self) -> bool {
+                self.hash.is_zero()
+                    && self.mu == [0; 64]
+                    && self.mask_seed == [0; 64]
+                    && self.batch == Batch::EMPTY
+                    && self.masks == [[0; sample::MASK_BYTES]; L]
+                    && [&self.y, &self.z].iter().all(|v| **v == [Poly::ZERO; L])
+                    && [&self.w, &self.w1, &self.r, &self.low, &self.hint]
+                        .iter()
+                        .all(|v| **v == [Poly::ZERO; K])
+                    && self.challenge == [0; CHALLENGE]
+                    && self.c == Poly::ZERO
+                    && self.lanes == [0; MAX_LANES]
+            }
+        }
+
+        /// Runs both private operations in a scratch that the test keeps, and checks that nothing
+        /// is left. The signer runs out of attempts for one message and signs another.
+        fn operations_zeroize_their_scratch<P: Parameters, const K: usize, const L: usize>() {
+            let simd = EmulatedScalar;
+            let mut scratch = GenerateScratch::ZERO;
+            let (key, public_key) = generate_with::<_, P, K, L>(simd, &[1; SEED], &mut scratch);
+            assert!(scratch.is_zero());
+
+            let mut outcomes = [false; 2];
+            for message in 0u8.. {
+                let mut scratch = SignScratch::ZERO;
+                let signature = catch_unwind(AssertUnwindSafe(|| {
+                    sign_with::<_, P, K, L>(simd, &key, &[], &[message], 0..=0, &mut scratch)
+                }));
+                assert!(scratch.is_zero());
+                if let Ok(signature) = &signature {
+                    assert!(verify::<_, P, K, L>(
+                        simd,
+                        &public_key,
+                        &[],
+                        &[message],
+                        signature
+                    ));
+                }
+                outcomes[usize::from(signature.is_ok())] = true;
+                if outcomes == [true; 2] {
+                    break;
+                }
+            }
+        }
+
+        /// Verification shares these types, so a wipe on drop would slow it down.
+        #[test]
+        fn hash_states_have_no_destructor() {
+            const { assert!(!needs_drop::<HashState>() && !needs_drop::<Batch<SHAKE256>>()) }
+        }
+
+        #[test]
+        fn operations_zeroize_their_scratch_for_every_parameter_set() {
+            operations_zeroize_their_scratch::<MlDsa44, 4, 4>();
+            operations_zeroize_their_scratch::<MlDsa65, 6, 5>();
+            operations_zeroize_their_scratch::<MlDsa87, 8, 7>();
         }
 
         #[test]

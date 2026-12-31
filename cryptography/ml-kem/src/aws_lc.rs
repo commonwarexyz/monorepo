@@ -14,7 +14,6 @@ use aws_lc_sys::{
     EVP_PKEY_kem_new_raw_public_key, EVP_PKEY_kem_new_raw_secret_key,
     EVP_PKEY_keygen_deterministic, EVP_PKEY_keygen_init, NID_MLKEM512, NID_MLKEM768, NID_MLKEM1024,
 };
-use commonware_cryptography::Secret;
 use core::{
     ffi::c_int,
     ptr::{self, NonNull},
@@ -76,13 +75,14 @@ fn generate(
 }
 
 /// Encapsulates a shared secret to `ek` with the FIPS 203 seed `m` and writes the ciphertext to
-/// `ct`, or returns `None` if aws-lc rejects the key.
+/// `ct` and the secret to `shared`, or returns `None` if aws-lc rejects the key.
 fn encapsulate(
     nid: c_int,
     ek: &[u8],
     seed: &[u8; ENCAPSULATION_SEED_LENGTH],
     ct: &mut [u8],
-) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>> {
+    shared: &mut [u8; SHARED_SECRET_LENGTH],
+) -> Option<()> {
     // Import the encapsulation key.
     // SAFETY: `ek` holds `ek.len()` readable bytes, and aws-lc copies them. The result is an
     // owned key or null.
@@ -92,7 +92,6 @@ fn encapsulate(
 
     // Encapsulate. aws-lc first applies the FIPS 203 modulus check to the key.
     let mut ct_len = ct.len();
-    let mut shared = Zeroizing::new([0u8; SHARED_SECRET_LENGTH]);
     let mut shared_len = shared.len();
     let mut seed_len = seed.len();
     // SAFETY: `ctx` is a live context for an encapsulation key, `ct` and `shared` hold as many
@@ -109,15 +108,17 @@ fn encapsulate(
             &mut seed_len,
         )
     };
-    if ok != 1 || ct_len != ct.len() || shared_len != SHARED_SECRET_LENGTH {
-        return None;
-    }
-    Some(Secret::new(*shared))
+    (ok == 1 && ct_len == ct.len() && shared_len == SHARED_SECRET_LENGTH).then_some(())
 }
 
-/// Decapsulates `ct` with the FIPS 203 decapsulation key `dk`, or returns `None` if aws-lc
-/// rejects the key or the ciphertext.
-fn decapsulate(nid: c_int, dk: &[u8], ct: &[u8]) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>> {
+/// Decapsulates `ct` with the FIPS 203 decapsulation key `dk` and writes the secret to `shared`, or
+/// returns `None` if aws-lc rejects the key or the ciphertext.
+fn decapsulate(
+    nid: c_int,
+    dk: &[u8],
+    ct: &[u8],
+    shared: &mut [u8; SHARED_SECRET_LENGTH],
+) -> Option<()> {
     // Import the decapsulation key.
     // SAFETY: `dk` holds `dk.len()` readable bytes, and aws-lc copies them. The result is an
     // owned key or null.
@@ -126,7 +127,6 @@ fn decapsulate(nid: c_int, dk: &[u8], ct: &[u8]) -> Option<Secret<[u8; SHARED_SE
     let ctx = pkey.context()?;
 
     // Decapsulate. A valid decapsulation key yields a secret for any well-sized ciphertext.
-    let mut shared = Zeroizing::new([0u8; SHARED_SECRET_LENGTH]);
     let mut shared_len = shared.len();
     // SAFETY: `ctx` is a live context for a decapsulation key, `shared` holds `shared_len`
     // writable bytes, and `ct` holds `ct.len()` readable bytes. aws-lc keeps no pointer to either
@@ -140,10 +140,7 @@ fn decapsulate(nid: c_int, dk: &[u8], ct: &[u8]) -> Option<Secret<[u8; SHARED_SE
             ct.len(),
         )
     };
-    if ok != 1 || shared_len != SHARED_SECRET_LENGTH {
-        return None;
-    }
-    Some(Secret::new(*shared))
+    (ok == 1 && shared_len == SHARED_SECRET_LENGTH).then_some(())
 }
 
 /// Implements [Backend] for [AwsLc] and the parameter set `$variant`, which aws-lc identifies as
@@ -161,15 +158,17 @@ macro_rules! impl_backend {
                 ek: &[u8],
                 seed: &[u8; ENCAPSULATION_SEED_LENGTH],
                 ct: &mut [u8],
-            ) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>> {
-                encapsulate($nid, ek, seed, ct)
+                shared: &mut [u8; SHARED_SECRET_LENGTH],
+            ) -> Option<()> {
+                encapsulate($nid, ek, seed, ct, shared)
             }
 
             fn decapsulate(
                 dk: Self::DecapsulationKey,
                 ct: &[u8],
-            ) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>> {
-                decapsulate($nid, &dk, ct)
+                shared: &mut [u8; SHARED_SECRET_LENGTH],
+            ) -> Option<()> {
+                decapsulate($nid, &dk, ct, shared)
             }
 
             #[cfg(test)]

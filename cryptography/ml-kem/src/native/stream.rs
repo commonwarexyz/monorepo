@@ -11,6 +11,7 @@ use super::{
     poly::Poly,
     sample::{Matrix, Noise},
 };
+use commonware_cryptography::secret::WipeOnDrop;
 use commonware_simd::{ArmV9, Operation, Simd};
 
 /// A SHA-3 or SHAKE computation that hashes the concatenation of two byte strings and writes the
@@ -147,10 +148,16 @@ impl<'a> Stream<'a> {
     }
 }
 
-/// Starts streams in input order and zeroizes the states on return. Supply the
-/// longest streams first so they can overlap the shorter ones.
+/// Starts streams with public inputs in input order. Supply the longest streams first so they can
+/// overlap the shorter ones.
 pub fn run<'a, S: Simd>(simd: S, streams: impl IntoIterator<Item = Stream<'a>>) {
     simd.execute(Run(streams.into_iter()));
+}
+
+/// Works like [run] and zeroizes the states on return and unwind. Use it if any stream has a secret
+/// input.
+pub fn run_secret<'a, S: Simd>(simd: S, streams: impl IntoIterator<Item = Stream<'a>>) {
+    simd.execute(RunSecret(streams.into_iter()));
 }
 
 struct Run<I>(I);
@@ -160,7 +167,7 @@ impl<'a, S: Simd, I: Iterator<Item = Stream<'a>>> Operation<S> for Run<I> {
 
     #[inline(always)]
     fn portable(self, simd: S) {
-        schedule::<S, STATES>(simd, self.0);
+        schedule::<S, STATES>(simd, &mut States::new(), self.0);
     }
 
     #[inline(always)]
@@ -168,7 +175,28 @@ impl<'a, S: Simd, I: Iterator<Item = Stream<'a>>> Operation<S> for Run<I> {
     where
         S: ArmV9,
     {
-        schedule::<S, 3>(simd, self.0);
+        schedule::<S, 3>(simd, &mut States::new(), self.0);
+    }
+}
+
+struct RunSecret<I>(I);
+
+impl<'a, S: Simd, I: Iterator<Item = Stream<'a>>> Operation<S> for RunSecret<I> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        let mut states = States::new();
+        schedule::<S, STATES>(simd, &mut WipeOnDrop::new(&mut states), self.0);
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, simd: S)
+    where
+        S: ArmV9,
+    {
+        let mut states = States::new();
+        schedule::<S, 3>(simd, &mut WipeOnDrop::new(&mut states), self.0);
     }
 }
 
@@ -176,10 +204,10 @@ impl<'a, S: Simd, I: Iterator<Item = Stream<'a>>> Operation<S> for Run<I> {
 #[inline(always)]
 fn schedule<'a, S: Simd, const WIDTH: usize>(
     simd: S,
+    states: &mut States,
     mut streams: impl Iterator<Item = Stream<'a>>,
 ) {
     const { assert!(WIDTH > 0 && WIDTH <= STATES) };
-    let mut states = States::new();
     let mut running: [Option<Stream<'a>>; WIDTH] = [const { None }; WIDTH];
     loop {
         // Start a waiting stream in every state that is free.
@@ -188,7 +216,7 @@ fn schedule<'a, S: Simd, const WIDTH: usize>(
             if slot.is_none() {
                 *slot = streams.next();
                 if let Some(stream) = slot {
-                    stream.start(&mut states, state);
+                    stream.start(states, state);
                 }
             }
             active |= u8::from(slot.is_some()) << state;
@@ -205,7 +233,7 @@ fn schedule<'a, S: Simd, const WIDTH: usize>(
             |simd: S| {
                 for (state, slot) in running.iter_mut().enumerate() {
                     if let Some(stream) = slot
-                        && stream.step(simd, &mut states, state)
+                        && stream.step(simd, states, state)
                     {
                         *slot = None;
                     }

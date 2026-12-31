@@ -91,13 +91,13 @@ struct Keys<V: Variant> {
 
 impl<V: Variant> PrivateKey<V> {
     /// Expands `seed` with FIPS 204 `ML-DSA.KeyGen_internal`.
-    fn expand(seed: &[u8; SEED_LENGTH]) -> Self {
-        let (signing_key, public_key) = V::Backend::expand(seed);
+    fn expand(seed: Secret<[u8; SEED_LENGTH]>) -> Self {
+        let (signing_key, public_key) = seed.expose(V::Backend::expand);
         let public_key = PublicKey::decode(public_key)
             .expect("the backend must derive a public key of the size of its parameter set");
         Self {
             keys: Arc::new(Keys {
-                seed: Secret::new(*seed),
+                seed,
                 signing_key,
                 public_key,
             }),
@@ -115,7 +115,9 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
         // FIPS 204 caps the context string at 255 bytes and permits an empty default (`0x00 ||
         // 0x00` still separates pure ML-DSA from HashML-DSA). Because `namespace` is unbounded,
         // domain separation lives in `union_unique(namespace, msg)` under an empty context.
-        let message = union_unique(namespace, msg);
+        //
+        // A message can be secret, such as the summary of a transcript, so the frame is wiped.
+        let message = Zeroizing::new(union_unique(namespace, msg));
         let signature = V::Backend::sign(&self.keys.signing_key, &[], &message);
         assert_eq!(signature.len(), Signature::<V>::SIZE);
         Signature {
@@ -131,9 +133,9 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
 
 impl<V: Variant> Random for PrivateKey<V> {
     fn random(mut rng: impl CryptoRng) -> Self {
-        let mut seed = Zeroizing::new([0u8; SEED_LENGTH]);
-        rng.fill_bytes(&mut *seed);
-        Self::expand(&seed)
+        let mut seed = Secret::new([0u8; SEED_LENGTH]);
+        seed.expose_mut(|seed| rng.fill_bytes(seed));
+        Self::expand(seed)
     }
 }
 
@@ -147,8 +149,10 @@ impl<V: Variant> Read for PrivateKey<V> {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let seed = Zeroizing::new(<[u8; SEED_LENGTH]>::read(buf)?);
-        Ok(Self::expand(&seed))
+        let mut seed = Secret::new([0u8; SEED_LENGTH]);
+        seed.expose_mut(|seed| buf.try_copy_to_slice(seed))
+            .map_err(|_| CodecError::EndOfBuffer)?;
+        Ok(Self::expand(seed))
     }
 }
 
@@ -179,8 +183,9 @@ impl<V: Variant> Display for PrivateKey<V> {
 #[cfg(feature = "arbitrary")]
 impl<V: Variant> arbitrary::Arbitrary<'_> for PrivateKey<V> {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let seed = Zeroizing::new(u.arbitrary::<[u8; SEED_LENGTH]>()?);
-        Ok(Self::expand(&seed))
+        let mut seed = Secret::new([0u8; SEED_LENGTH]);
+        seed.expose_mut(|seed| u.fill_buffer(seed))?;
+        Ok(Self::expand(seed))
     }
 }
 
