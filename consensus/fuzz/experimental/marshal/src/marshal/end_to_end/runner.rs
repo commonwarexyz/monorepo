@@ -991,7 +991,8 @@ pub(super) enum Boot<S: commonware_cryptography::certificate::Verifier, C: Diges
     /// From genesis, on the node's own Marshal partitions.
     Genesis,
     /// From genesis, on the bootstrap partitions of a crash victim
-    /// ([`storage_io::bootstrap_prefix`]).
+    /// ([`storage_io::bootstrap_prefix`]): its bootstrap incarnation, and every
+    /// later one when that bootstrap found no start ([`boot_after`]).
     Bootstrap,
     /// From `Start::Floor` with the finalization, on the node's own
     /// partitions.
@@ -1104,17 +1105,51 @@ where
 }
 
 /// The boot of a crash victim's marshal after its bootstrap toward a start
-/// of `mode`, given what [`bootstrapped`] found: genesis when it found
-/// nothing.
+/// of `mode`, given what [`bootstrapped`] found. When it found nothing, the
+/// victim stays on the bootstrap partitions it ran on, from genesis: its
+/// voter journal may hold votes for blocks that only that storage holds.
 fn boot_after<S: commonware_cryptography::certificate::Verifier, C: Digest, Bk>(
     mode: CrashStartMode,
     found: Option<(Bk, Finalization<S, C>)>,
 ) -> Boot<S, C, Bk> {
     match (mode, found) {
+        (CrashStartMode::Genesis, _) => Boot::Genesis,
         (CrashStartMode::Floor, Some((_, finalization))) => Boot::Floor(finalization),
         (CrashStartMode::Anchor, Some((block, _))) => Boot::Anchor(block),
-        (CrashStartMode::Genesis, _) | (_, None) => Boot::Genesis,
+        (CrashStartMode::Floor | CrashStartMode::Anchor, None) => Boot::Bootstrap,
     }
+}
+
+/// What the next incarnation of crash victim `idx`, validator `validator`,
+/// keeps of its bootstrap incarnation, whose sink is `application`, under
+/// `boot`. Under [`Boot::Bootstrap`] it keeps that storage, so it keeps the
+/// sink too, and the storage plan of `faults` moves onto the bootstrap
+/// partitions ([`Faults::moved_to`], drawing from `tape`): the sink and the
+/// length of its delivery log, where the next incarnation continues it. Under
+/// any other boot it keeps nothing, and the sink goes to `retired`.
+fn keep_bootstrap<S, C, Bk, B>(
+    boot: &Boot<S, C, Bk>,
+    idx: usize,
+    validator: &impl fmt::Display,
+    application: Application<B>,
+    retired: &mut Vec<(usize, Application<B>)>,
+    faults: &mut Option<Faults>,
+    tape: &[u8],
+) -> Option<(Application<B>, usize)>
+where
+    S: commonware_cryptography::certificate::Verifier,
+    C: Digest,
+    B: Block,
+{
+    if !matches!(boot, Boot::Bootstrap) {
+        retired.push((idx, application));
+        return None;
+    }
+    *faults = faults
+        .take()
+        .map(|faults| faults.moved_to(storage_io::bootstrap_prefix(validator), tape));
+    let at = application.delivered().len();
+    Some((application, at))
 }
 
 /// Runs `run` on `executor` under the trace oracle of `profile`: on hosts as
@@ -1313,7 +1348,17 @@ pub(super) fn record_restarts(
             *restart,
         ));
     }
-    restarts.push((idx, incarnations));
+    push_restarts(restarts, idx, incarnations);
+}
+
+/// Adds `own`, in order, to the restarts of node `idx` in `restarts`, after
+/// those recorded for it already: the in-order check reads one entry per
+/// node.
+fn push_restarts(restarts: &mut Vec<(usize, Vec<Restart>)>, idx: usize, own: Vec<Restart>) {
+    match restarts.iter_mut().find(|(node, _)| *node == idx) {
+        Some((_, recorded)) => recorded.extend(own),
+        None => restarts.push((idx, own)),
+    }
 }
 
 /// Applies a planted [`seams::CrashPlant::UnjournaledVote`] to what a crash victim
@@ -2362,7 +2407,7 @@ where
         // its leader instead (see [`Schedule`]).
         let mut restarts = Vec::new();
         // Where the crash victim's marshal started, and the sink of its
-        // bootstrap incarnation.
+        // bootstrap incarnation when the next incarnation does not keep it.
         let mut victim_start = None;
         let mut retired: HonestApps<P> = Vec::new();
         if let (Some(schedule), Some((node, application, header_mismatch, mailbox, reported))) =
@@ -2374,7 +2419,9 @@ where
             // block and the finalization at its height, the bootstrap
             // incarnation stops and the victim starts on its own partitions from
             // them, with a new sink, the same voter journal and its storage plan
-            // armed. Past the cap it starts there from genesis.
+            // armed. Past the cap it restarts from genesis on the storage and
+            // the sink of its bootstrap incarnation, the switch recorded as a
+            // restart, with its storage plan moved there and armed.
             let (node, application, mailbox, boot, start) = match start_mode {
                 None => (node, application, mailbox, Boot::Genesis, StartAt::Genesis),
                 Some((mode, height)) => {
@@ -2403,9 +2450,17 @@ where
                     .await;
                     check_reported_durable(&participants[idx], &reported.lock(), &journaled);
                     reschedule().await;
-                    retired.push((idx, application));
                     let boot = boot_after(mode, found);
                     let (start, label) = start_of::<_, Standard<B<P>>>(&boot, height);
+                    let kept = keep_bootstrap(
+                        &boot,
+                        idx,
+                        &participants[idx],
+                        application,
+                        &mut retired,
+                        &mut faults,
+                        &input.raw_bytes,
+                    );
                     let channels = register_engine_networks::<P>(
                         host_or(&context, victim_host.as_ref()),
                         &oracle,
@@ -2413,19 +2468,23 @@ where
                     )
                     .await;
                     let (node, parent) = node_task(host_or(&context, victim_host.as_ref())).await;
-                    let (application, _, mailbox, tasks) = start_honest(
+                    let (application, (from, _), mailbox, tasks) = start_honest(
                         &mut oracle,
                         &parent,
                         idx,
                         channels,
                         None,
-                        None,
+                        kept.as_ref().map(|(application, _)| application.clone()),
                         header_mismatch.clone(),
                         schedule.ack_delay(),
                         Some((signer_of::<P>(&schemes[idx]), reported.clone())),
                         &boot,
                     )
                     .await;
+                    if let Some((_, at)) = kept {
+                        let from = start.recovered(from);
+                        push_restarts(&mut restarts, idx, vec![Restart { at, from }]);
+                    }
                     match &faults {
                         Some(faults) => faults.started(&context, tasks.into_storage()),
                         None => live.watch(idx, tasks),
@@ -4618,7 +4677,7 @@ where
             slow::slowed_run(),
         );
         // Where the crash victim's marshal started, and the sink of its
-        // bootstrap incarnation.
+        // bootstrap incarnation when the next incarnation does not keep it.
         let mut victim_start = None;
         let mut retired: Vec<(usize, Application<CodingB<P>>)> = Vec::new();
         if let (Some(schedule), Some((node, application, header_mismatch, mailbox, reported))) =
@@ -4662,9 +4721,17 @@ where
                     .await;
                     check_reported_durable(&participants[idx], &reported.lock(), &journaled);
                     reschedule().await;
-                    retired.push((idx, application));
                     let boot = boot_after(mode, found);
                     let (start, label) = start_of::<_, CodingVariant<P>>(&boot, height);
+                    let kept = keep_bootstrap(
+                        &boot,
+                        idx,
+                        &participants[idx],
+                        application,
+                        &mut retired,
+                        &mut faults,
+                        &input.raw_bytes,
+                    );
                     let channels = register_engine_networks::<P>(
                         host_or(&context, victim_host.as_ref()),
                         &oracle,
@@ -4672,19 +4739,23 @@ where
                     )
                     .await;
                     let (node, parent) = node_task(host_or(&context, victim_host.as_ref())).await;
-                    let (application, shards, _, mailbox, tasks) = start_honest(
+                    let (application, shards, (from, _), mailbox, tasks) = start_honest(
                         &mut oracle,
                         &parent,
                         idx,
                         channels,
                         None,
-                        None,
+                        kept.as_ref().map(|(application, _)| application.clone()),
                         header_mismatch.clone(),
                         schedule.ack_delay(),
                         Some((signer_of::<P>(&schemes[idx]), reported.clone())),
                         &boot,
                     )
                     .await;
+                    if let Some((_, at)) = kept {
+                        let from = start.recovered(from);
+                        push_restarts(&mut restarts, idx, vec![Restart { at, from }]);
+                    }
                     match &faults {
                         Some(faults) => faults.started(&context, tasks.into_storage()),
                         None => live.watch(idx, tasks),
@@ -6549,6 +6620,129 @@ mod tests {
             (plans[2], CrashStartMode::Floor, 1),
         ] {
             let _start = crash::seams::plant_start_mode(mode, Height::new(height));
+            for stack in [0, 2] {
+                let run = || storage_run(stack, smoke_input(vec![0], 3), replaying_crash(), plan);
+                assert_eq!(run(), run(), "stack={stack} {plan} {mode:?}");
+            }
+        }
+    }
+
+    /// The height of a floor or anchor start that no bootstrap finds: far
+    /// above any height a cluster finalizes within [`crash::BOOTSTRAP_CAP`].
+    const UNFOUND_HEIGHT: u64 = 1_000_000;
+
+    /// After a bootstrap that found nothing, a floor or an anchor start
+    /// restarts the victim from genesis on the bootstrap partitions it ran
+    /// on, with no reach label of its own; a found floor or anchor starts
+    /// there on the victim's own partitions; a genesis start stays on them.
+    #[test]
+    fn a_bootstrap_that_finds_nothing_keeps_its_partitions() {
+        use commonware_consensus::simplex::types::{Finalize, Proposal};
+        deterministic::Runner::default().start(|mut context| async move {
+            let (participants, schemes) =
+                SimplexCertificateMock::setup(&mut context, b"boot_after", 4);
+            let block = Sha256Digest::from([7; 32]);
+            let proposal =
+                Proposal::new(Round::new(Epoch::zero(), View::new(1)), View::zero(), block);
+            let finalizes: Vec<_> = schemes[..3]
+                .iter()
+                .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
+                .collect();
+            let finalization = Finalization::from_finalizes(
+                &schemes[0],
+                commonware_utils::non_empty![@&finalizes],
+                &commonware_parallel::Sequential,
+            )
+            .unwrap();
+            let found = || Some((block, finalization.clone()));
+            let validator = &participants[1];
+            let own = |boot: &Boot<_, _, Sha256Digest>| boot.prefix(validator);
+            for mode in [CrashStartMode::Floor, CrashStartMode::Anchor] {
+                let boot = boot_after(mode, None);
+                assert!(matches!(boot, Boot::Bootstrap), "{mode:?}");
+                assert_eq!(
+                    own(&boot),
+                    Some(storage_io::bootstrap_prefix(validator)),
+                    "{mode:?}"
+                );
+                let boot: StandardBoot<SimplexCertificateMock> = boot_after(mode, None);
+                assert_eq!(
+                    start_of::<_, Standard<B<SimplexCertificateMock>>>(&boot, Height::new(2)),
+                    (StartAt::Genesis, None),
+                    "{mode:?}"
+                );
+            }
+            let floor = boot_after(CrashStartMode::Floor, found());
+            assert!(matches!(floor, Boot::Floor(ref kept) if *kept == finalization));
+            let anchor = boot_after(CrashStartMode::Anchor, found());
+            assert!(matches!(anchor, Boot::Anchor(kept) if kept == block));
+            for boot in [floor, anchor] {
+                assert_eq!(own(&boot), None);
+            }
+            for found in [None, found()] {
+                let boot = boot_after(CrashStartMode::Genesis, found);
+                assert!(matches!(boot, Boot::Genesis));
+                assert_eq!(own(&boot), None);
+            }
+        });
+    }
+
+    /// The restarts of a node, recorded at a switch and then at a crash,
+    /// stay one entry in order, which the in-order check reads; another
+    /// node's restarts are an entry of their own.
+    #[test]
+    fn restarts_of_a_node_stay_one_entry_in_order() {
+        let restart = |at, from| Restart {
+            at,
+            from: Height::new(from),
+        };
+        let mut restarts = Vec::new();
+        push_restarts(&mut restarts, 1, vec![restart(3, 2)]);
+        push_restarts(&mut restarts, 2, vec![restart(5, 4)]);
+        push_restarts(&mut restarts, 1, vec![restart(7, 5), restart(8, 6)]);
+        assert_eq!(
+            restarts,
+            vec![
+                (1, vec![restart(3, 2), restart(7, 5), restart(8, 6)]),
+                (2, vec![restart(5, 4)]),
+            ]
+        );
+    }
+
+    /// A floor and an anchor start whose bootstrap finds nothing, after a
+    /// lead-in and with an immediate crash, replay exactly on the deferred
+    /// and the coding stack, and under the I/O error and the bit flip plan,
+    /// which move onto the bootstrap partitions before they arm.
+    #[test]
+    fn starts_whose_bootstrap_finds_nothing_replay_exactly() {
+        for (mode, lead_in) in [
+            (CrashStartMode::Floor, true),
+            (CrashStartMode::Anchor, false),
+        ] {
+            let _start = crash::seams::plant_start_mode(mode, Height::new(UNFOUND_HEIGHT));
+            let (input, crash) = start_crash_input(lead_in);
+            let run = || {
+                run_digest::capture(|| {
+                    let (honest, end, restarts) = crash_run(false, input.clone(), crash);
+                    (delivery_logs(&honest), end, restarts, reach::snapshot())
+                })
+            };
+            assert_eq!(run(), run(), "{mode:?} lead_in={lead_in}");
+            let coding = || {
+                run_digest::capture(|| {
+                    let (run, restarts, checks) = coding_crash_run(input.clone(), crash);
+                    (run.state, run.end, run.delivered, restarts, checks)
+                })
+            };
+            assert_eq!(coding(), coding(), "coding {mode:?} lead_in={lead_in}");
+        }
+        let _sizes = sizes::force(sizes::Sizes::default());
+        let plans = super::storage_io::seams::plans();
+        for (plan, mode) in [
+            (plans[0], CrashStartMode::Floor),
+            (plans[2], CrashStartMode::Anchor),
+        ] {
+            let _start = crash::seams::plant_start_mode(mode, Height::new(UNFOUND_HEIGHT));
             for stack in [0, 2] {
                 let run = || storage_run(stack, smoke_input(vec![0], 3), replaying_crash(), plan);
                 assert_eq!(run(), run(), "stack={stack} {plan} {mode:?}");

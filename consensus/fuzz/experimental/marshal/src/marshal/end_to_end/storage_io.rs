@@ -9,8 +9,11 @@
 //! crash victim. Its controller's victim partitions are the Marshal partitions
 //! under `validator-{public key}` and the victim's Simplex voter journals
 //! (the prefixes [`standard_prefixes`], [`coding_prefixes`] and
-//! [`multi_epoch_prefixes`] name). Each storage-owning part of every honest
-//! node runs on [`storage_io::wrap_context`]; only the victim's match.
+//! [`multi_epoch_prefixes`] name). A victim whose floor or anchor start found
+//! no start in its bootstrap stays on its bootstrap partitions
+//! ([`bootstrap_prefix`]), and its faults move there before they arm
+//! ([`Faults::moved_to`]). Each storage-owning part of every honest node runs
+//! on [`storage_io::wrap_context`]; only the victim's match.
 //!
 //! - An I/O error plan arms the controller once when the victim first starts
 //!   ([`Faults::started`]): the first failure drawn at the plan's rate on its
@@ -281,8 +284,9 @@ pub(crate) fn marshal_prefix(key: &impl std::fmt::Display) -> String {
 }
 
 /// The partition prefix of the Marshal storage a crash victim, the validator
-/// `key`, runs from genesis on before a floor or anchor start. No victim
-/// prefix covers it, so no storage plan reaches it.
+/// `key`, runs from genesis on before a floor or anchor start. A storage plan
+/// reaches it only once the victim stays on it, when its bootstrap found no
+/// start ([`Faults::moved_to`]).
 pub(crate) fn bootstrap_prefix(key: &impl std::fmt::Display) -> String {
     format!("bootstrap-{key}")
 }
@@ -760,6 +764,22 @@ impl Faults {
             verdict: Arc::default(),
             _scope: scope,
         })
+    }
+
+    /// The faults of the same plan on the same victim, whose Marshal storage
+    /// is under `marshal` from now on and whose voter journals stay where they
+    /// are, drawing from `tape`: a crash victim whose bootstrap found no start
+    /// stays on its bootstrap partitions. Fails the run first on what
+    /// [`Self::check`] fails, before the controller of `self` leaves force.
+    /// Its controller is disarmed until [`Self::started`] and draws nothing
+    /// before, so the new controller draws what it would have drawn.
+    pub(crate) fn moved_to(self, marshal: String, tape: &[u8]) -> Self {
+        self.check();
+        let (victim, journals) = (self.victim, self.journals.clone());
+        // The scope of `self` is restored before the next one is put in force.
+        drop(self);
+        Self::start(victim, vec![marshal, journals], tape)
+            .expect("the plan of running faults is armed")
     }
 
     /// Whether the run checks safety only: a flip changed a victim blob, or
@@ -2640,6 +2660,57 @@ mod tests {
         let _forced = seams::force(seams::plans()[2]);
         assert!(seams::take_readbacks().is_empty());
         assert!(seams::take_flips().is_empty());
+    }
+
+    /// Faults moved onto the bootstrap partitions of a victim cover those and
+    /// its voter journal, and no longer its own Marshal partitions, under every
+    /// plan; their controller is the one in force, and none is once they
+    /// drop.
+    #[test]
+    fn moved_faults_cover_the_bootstrap_partitions_and_the_journal() {
+        let key = "key";
+        for plan in seams::plans() {
+            ARMED.set(plan);
+            let _armed = Armed;
+            let faults = Faults::start(1, standard_prefixes(&key, 1), &[7; 8]).expect("armed");
+            assert!(
+                storage_io::victim("validator-key-blocks").is_some(),
+                "{plan}"
+            );
+            let faults = faults.moved_to(bootstrap_prefix(&key), &[7; 8]);
+            for partition in [
+                "bootstrap-key",
+                "bootstrap-key-blocks",
+                "marshal-liveness-1",
+            ] {
+                let victim = storage_io::victim(partition).expect("a victim partition");
+                assert!(
+                    Arc::ptr_eq(&victim, &faults.controller),
+                    "{plan} {partition}"
+                );
+            }
+            for partition in ["validator-key", "validator-key-blocks", "bootstrap-key2"] {
+                assert!(
+                    storage_io::victim(partition).is_none(),
+                    "{plan} {partition}"
+                );
+            }
+            assert_eq!(storage_io::controllers().len(), 1, "{plan}");
+            drop(faults);
+            assert!(storage_io::controllers().is_empty(), "{plan}");
+        }
+    }
+
+    /// Planted control: a stray panic while the bootstrap runs fails the move
+    /// of the faults, before the next scope clears it.
+    #[test]
+    #[should_panic(expected = "MARSHAL-STORAGE-IO violated: stray panic")]
+    fn a_stray_panic_before_a_move_fails_it() {
+        ARMED.set(seams::plans()[0]);
+        let _armed = Armed;
+        let faults = Faults::start(1, standard_prefixes(&"key", 1), &[7; 8]).expect("armed");
+        let _ = std::panic::catch_unwind(|| panic!("planted stray panic"));
+        let _ = faults.moved_to(bootstrap_prefix(&"key"), &[7; 8]);
     }
 
     /// Bit selects `0` and `2` pick a flip of one blob, and `1` and `3` a flip
