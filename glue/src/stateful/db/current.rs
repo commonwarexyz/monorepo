@@ -263,10 +263,10 @@ where
 {
     /// Like [`Self::merkleize`], also encode this batch's journal entries for a later apply.
     ///
-    /// Use this when batches are usually applied in order. Clones share the encoded bytes until
-    /// the batch is applied or all clones are dropped. Preparing a batch never publishes it.
-    /// If apply includes pending ancestors, storage appends the whole chain in one call and
-    /// discards this batch's encoding.
+    /// Use this when batches are usually applied in order. Preparing a batch never publishes it.
+    /// Applying this batch takes the encoding shared by its clones. If ancestors are still pending,
+    /// storage re-encodes the whole chain in one append. Any cached clones of those ancestors
+    /// retain their own encodings until dropped.
     ///
     /// # Errors
     ///
