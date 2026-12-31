@@ -201,7 +201,7 @@ where
             let guard = db.read().await?;
             staged.merkleize(slots, unstaged, &guard).await?
         };
-        Ok(Merkleized::new(inner, db))
+        Ok(Merkleized { inner, db })
     }
 }
 
@@ -240,7 +240,7 @@ where
             let guard = db.read().await?;
             staged.merkleize(slots, unstaged, &guard).await?
         };
-        Ok(Merkleized::new(inner, db))
+        Ok(Merkleized { inner, db })
     }
 }
 
@@ -251,7 +251,7 @@ impl<F, E, I, H, K, V, const N: usize, S>
     CurrentStaged<F, E, VariableLog<F, E, ordered::Update<K, V>>, I, H, ordered::Update<K, V>, N, S>
 where
     VariableDb<F, E, I, H, ordered::Update<K, V>, N, S>:
-        Qmdb<Family = F, MerkleizedBatch = MerkleizedBatch<F, H, ordered::Update<K, V>, N, S>>,
+        Qmdb<MerkleizedBatch = MerkleizedBatch<F, H, ordered::Update<K, V>, N, S>>,
     F: Graftable,
     E: Context,
     K: Key,
@@ -283,16 +283,11 @@ where
     ) -> Result<Merkleized<VariableDb<F, E, I, H, ordered::Update<K, V>, N, S>>, BatchError<F>>
     {
         let Self { staged, db } = self;
-        let proposal = {
+        let inner = {
             let guard = db.read().await?;
             staged.merkleize_prepared(slots, unstaged, &guard).await?
         };
-        let inner = Arc::clone(proposal.tip());
-        Ok(Merkleized::prepared(
-            inner,
-            db,
-            Box::new(move |db| Box::pin(proposal.apply(db))),
-        ))
+        Ok(Merkleized { inner, db })
     }
 }
 
@@ -767,7 +762,7 @@ mod tests {
             assert_eq!(parent.root(), reference.root());
             assert!(Set::matches_sync_targets(&parent, &reference.target()));
 
-            // Discard a competing proposal while the winner is still speculative.
+            // Discard a competing batch while the winner is still speculative.
             let rejected = staged()
                 .await
                 .merkleize_prepared(vec![Slot::Delete], vec![])

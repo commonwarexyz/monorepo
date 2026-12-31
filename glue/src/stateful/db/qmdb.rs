@@ -31,11 +31,7 @@ use commonware_storage::{
         sync::{self, MerkleizedBatch as _},
     },
 };
-use commonware_utils::{
-    channel::{mpsc, ring},
-    sync::Mutex,
-};
-use futures::future::BoxFuture;
+use commonware_utils::channel::{mpsc, ring};
 use std::{future::Future, ops::Deref, sync::Arc};
 use thiserror::Error as ThisError;
 
@@ -127,44 +123,17 @@ impl<D: Qmdb> UnmerkleizedTrait for Unmerkleized<D> {
             let guard = db.read().await?;
             guard.merkleize(batch).await?
         };
-        Ok(Merkleized::new(inner, db))
+        Ok(Merkleized { inner, db })
     }
 }
-
-// The actor may apply a clone while the original batch remains in the execution cache.
-// Share one encoding across all clones and release it as soon as any one of them applies.
-type ApplyFuture<D> = BoxFuture<'static, Result<D, Error<<D as sync::Database>::Family>>>;
-type ApplyOnce<D> = Box<dyn FnOnce(D) -> ApplyFuture<D> + Send>;
-type PendingApply<D> = Arc<Mutex<Option<ApplyOnce<D>>>>;
 
 /// A [`Qmdb`] batch after merkleization, reading through to its database's applied state.
 pub struct Merkleized<D: Qmdb> {
     pub(super) inner: Arc<D::MerkleizedBatch>,
-    prepared: Option<PendingApply<D>>,
     pub(super) db: Reader<D>,
 }
 
 impl<D: Qmdb> Merkleized<D> {
-    pub(super) fn new(inner: Arc<D::MerkleizedBatch>, db: Reader<D>) -> Self {
-        Self {
-            inner,
-            db,
-            prepared: None,
-        }
-    }
-
-    pub(super) fn prepared(
-        inner: Arc<D::MerkleizedBatch>,
-        db: Reader<D>,
-        apply: ApplyOnce<D>,
-    ) -> Self {
-        Self {
-            inner,
-            db,
-            prepared: Some(Arc::new(Mutex::new(Some(apply)))),
-        }
-    }
-
     /// Sync target reached once this batch is applied.
     pub fn target(&self) -> sync::Target<D::Family, D::Digest> {
         self.inner.target()
@@ -175,7 +144,6 @@ impl<D: Qmdb> Clone for Merkleized<D> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
-            prepared: self.prepared.clone(),
             db: self.db.clone(),
         }
     }
@@ -242,11 +210,6 @@ impl<D: Qmdb> ManagedDb<D::Context> for D {
     }
 
     async fn apply(self, batch: Merkleized<D>) -> Result<Self, Error<D::Family>> {
-        // Take the proposal without holding the lock across the await.
-        let prepared = batch.prepared.and_then(|slot| slot.lock().take());
-        if let Some(apply) = prepared {
-            return apply(self).await;
-        }
         Qmdb::apply_batch(self, batch.inner).await
     }
 
