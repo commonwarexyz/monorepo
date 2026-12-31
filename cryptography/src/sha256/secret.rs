@@ -1,6 +1,6 @@
 //! One-shot SHA-256 of a secret.
 
-use super::{BLOCK_LENGTH, Digest, IV, digest_from_state};
+use super::{BLOCK_LENGTH, DIGEST_LENGTH, Digest, IV};
 use crate::secret::WipeOnDrop;
 use sha2::block_api::compress256;
 use zeroize::{Zeroize, optimization_barrier};
@@ -46,7 +46,13 @@ impl<const BLOCKS: usize> SecretScratch<BLOCKS> {
         let end = message.len();
         message[end - 8..].copy_from_slice(&(len as u64 * 8).to_be_bytes());
         compress256(state, message.as_chunks().0);
-        Digest(digest_from_state(*state))
+
+        // Serialize from the guarded words, so that no second copy of the state exists.
+        let mut digest = [0; DIGEST_LENGTH];
+        for (bytes, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(state.iter()) {
+            *bytes = word.to_be_bytes();
+        }
+        Digest(digest)
     }
 }
 
