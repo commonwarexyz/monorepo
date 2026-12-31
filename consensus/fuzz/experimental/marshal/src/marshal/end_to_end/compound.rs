@@ -16,13 +16,15 @@
 //! until GST, [`FAULT_PHASE`] after setup; a checked slow run without a crash
 //! can heal at the epoch-headroom trigger. Every clog ends by the fixed GST.
 //!
-//! Before the run `prepare` builds the run's [`FaultBudget`] of four
-//! validators and one tolerated fault, with its barrier at [`FAULT_PHASE`]:
+//! Before the run `prepare` builds the run's [`FaultBudget`] of the armed
+//! committee's validators (`committee`; the entries draw it from the runtime
+//! tape) and the faults `n` validators tolerate, with its barrier at
+//! [`FAULT_PHASE`]:
 //! - an input with no axis gets reliable links, so the empty input runs the
 //!   fault-free baseline;
 //! - a run that checks only safety (a faulty application, or [`Settings`]
 //!   that make it safety-only, below) enters [`Phase::SafetyOnly`] first;
-//! - the Byzantine node is a persistent fault; a crash makes its victim
+//! - each Byzantine node is a persistent fault; a crash makes its victim
 //!   [`Fault::Crashed`] until the restart and every node
 //!   [`Fault::Partitioned`] until GST, as does the input's own cut without a
 //!   crash; degraded links make their victim [`Fault::Slowed`] until GST; the
@@ -58,7 +60,7 @@ use super::{
     app::ApplicationChoice,
     channel_cut,
     coding_stack::CommitmentOf,
-    congestion,
+    committee, congestion,
     hetero::{self, Settings, VerifyDelayPlan},
     invariants::Liveness,
     knobs::{self, Stack},
@@ -70,11 +72,10 @@ use super::{
     },
 };
 use commonware_consensus::simplex::{
-    marshal::mocks::harness::{LINK, NUM_VALIDATORS},
-    scheme::Scheme as SimplexScheme,
+    marshal::mocks::harness::LINK, scheme::Scheme as SimplexScheme,
 };
 use commonware_consensus_fuzz_core::{
-    BYZANTINE_IDX, FAULT_PHASE,
+    FAULT_PHASE,
     channel_cut::ChannelCutPlan,
     clog,
     congestion::CongestionPlan,
@@ -165,8 +166,9 @@ impl fmt::Display for Report {
 /// ([`clog::with_burst_release`]) hands the mailbox a clog's whole backlog
 /// in one poll, so it checks no RD-2 (`congestion::bursts`).
 pub fn fuzz_marshal_standard_compound<P: Simplex>(
-    envelope: FaultEnvelope<MarshalDisrupterInput>,
+    mut envelope: FaultEnvelope<MarshalDisrupterInput>,
 ) -> Report {
+    let _committee = committee::arm::<P>(&mut envelope.inner);
     let _knobs = knobs::arm(&envelope.inner, Stack::Standard);
     ingress::checked(|| {
         run(envelope, |input| {
@@ -187,8 +189,9 @@ pub fn fuzz_marshal_standard_compound<P: Simplex>(
 /// verdicts (`check_inline_rejected_rounds`). The run records the reach label
 /// `marshal_inline_compound` once its runner returned.
 pub fn fuzz_marshal_standard_inline_compound<P: Simplex>(
-    envelope: FaultEnvelope<MarshalDisrupterInput>,
+    mut envelope: FaultEnvelope<MarshalDisrupterInput>,
 ) -> Report {
+    let _committee = committee::arm::<P>(&mut envelope.inner);
     let _knobs = knobs::arm(&envelope.inner, Stack::Standard);
     let report = ingress::checked(|| {
         run(envelope, |input| {
@@ -216,11 +219,12 @@ pub fn fuzz_marshal_standard_inline_compound<P: Simplex>(
 /// current incarnation of a judged node got a shard at its shard engine
 /// ([`ingress::end_sample`]), and a run whose congestion bursts checks no
 /// RD-1.
-pub fn fuzz_marshal_coding_compound<P>(envelope: FaultEnvelope<MarshalDisrupterInput>) -> Report
+pub fn fuzz_marshal_coding_compound<P>(mut envelope: FaultEnvelope<MarshalDisrupterInput>) -> Report
 where
     P: Simplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
+    let _committee = committee::arm::<P>(&mut envelope.inner);
     let _knobs = knobs::arm(&envelope.inner, Stack::Coding);
     run(forged(envelope), |input| {
         let _ = run_coding_disrupter::<P>(input, false, None);
@@ -361,7 +365,8 @@ pub(crate) fn prepare_with<I>(
     Settings,
     ChannelCutPlan,
 ) {
-    let n = NUM_VALIDATORS as usize;
+    let committee = committee::armed();
+    let n = committee.n as usize;
     let until_gst = Lifetime::Temporary {
         heal_by: FAULT_PHASE,
     };
@@ -384,17 +389,19 @@ pub(crate) fn prepare_with<I>(
     if liveness(input, &settings) == Liveness::SafetyOnly {
         budget.enter(Phase::SafetyOnly);
     }
-    grant(
-        &mut budget,
-        BYZANTINE_IDX,
-        Fault::Byzantine,
-        Lifetime::Persistent,
-    );
+    for byzantine in committee::byzantine(committee) {
+        grant(
+            &mut budget,
+            byzantine,
+            Fault::Byzantine,
+            Lifetime::Persistent,
+        );
+    }
 
     let crash = third
         .and_then(|stream| Crash::draw(&stream))
         .filter(|crash| {
-            let plan = crash.plan(&input.partition);
+            let plan = crash.plan_for(&input.partition, committee);
             let restart = Lifetime::Temporary {
                 heal_by: super::MAX_START + plan.isolate + plan.down,
             };
@@ -417,7 +424,7 @@ pub(crate) fn prepare_with<I>(
         },
     );
     let cut = channel_cut::plan_of(envelope.axes, &base(&mut envelope.inner).raw_bytes);
-    let cut = channel_cut::admit(cut, &mut budget, n);
+    let cut = channel_cut::admit(cut, &mut budget, committee);
     (envelope, crash, budget, settings, cut)
 }
 
@@ -434,11 +441,11 @@ pub(crate) mod tests {
     };
     use commonware_consensus::{
         Handoff,
-        simplex::ForwardPolicy,
+        simplex::{ForwardPolicy, marshal::mocks::harness::NUM_VALIDATORS},
         types::{TermLength, ViewDelta},
     };
     use commonware_consensus_fuzz_core::{
-        SimplexCertificateMock,
+        BYZANTINE_IDX, SimplexCertificateMock,
         channel_cut::{Channel, ChannelCutMode, ChannelMask, Direction, Scope},
         congestion::{CongestionMode, Direction as CongestionDirection, Scope as CongestionScope},
         fault_envelope::Plans,
@@ -646,6 +653,31 @@ pub(crate) mod tests {
             );
             assert_eq!(report.channel_cut, ChannelCutPlan::OFF);
             assert_eq!(report.congestion, CongestionPlan::OFF);
+        }
+    }
+
+    /// Under each committee the preparation of the empty input grants every
+    /// Byzantine validator, the first `faults`, a persistent Byzantine fault
+    /// and nothing else, in a budget of the committee's validators.
+    #[test]
+    fn the_budget_holds_every_byzantine_validator_of_the_committee() {
+        for configuration in committee::COMMITTEES {
+            let _committee = committee::arm_configuration(configuration);
+            let (_, crash, budget, _, cut) = prepare(decode(&[]));
+            assert!(crash.is_none() && cut == ChannelCutPlan::OFF);
+            assert_eq!(
+                budget.faulty(),
+                configuration.faults as usize,
+                "{configuration:?}"
+            );
+            for node in 0..configuration.n as usize {
+                let expected = if committee::byzantine(configuration).contains(&node) {
+                    vec![Fault::Byzantine]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(budget.faults(node), expected, "{configuration:?} {node}");
+            }
         }
     }
 

@@ -6,7 +6,7 @@
 
 use super::{
     app::ApplicationChoice,
-    channel_cut, congestion, crash, hetero,
+    channel_cut, committee, congestion, crash, hetero,
     input::{MarshalDisrupterInput, MarshalTwinsInput, NotarizationBlockSplitScenarioInput},
     knobs,
     multi_epoch::MarshalMultiEpochInput,
@@ -127,18 +127,21 @@ pub(crate) fn record_disrupter_stack<P: Simplex>(variant: Variant) {
     reach::record(labels::audit::elector(elector_kind::<P>()));
 }
 
-/// Records the modes of a disrupter run of `input`: four validators, the first
-/// of them a Byzantine one that runs the input's strategy, except in a
-/// gray-failure or rollback run, whose four validators are honest; the
-/// application. The degraded links are those of the input's degraded victim.
+/// Records the modes of a disrupter run of `input`: the validators of the
+/// armed committee ([`committee::armed`]), the first `faults` of them
+/// Byzantine ones that run the input's strategy, except in a gray-failure or
+/// rollback run, whose four validators are honest; the application. The
+/// degraded links are those of the input's degraded victim.
 pub(crate) fn record_marshal_disrupter_modes(input: &MarshalDisrupterInput) {
     let all_honest = gray_failure::armed().is_some() || rollback::armed().is_some();
-    reach::record(labels::mode::N4);
-    reach::record(if all_honest {
-        labels::mode::F0
-    } else {
-        labels::mode::F1
-    });
+    let committee = committee::armed();
+    if let Some(label) = labels::mode::committee(committee.n) {
+        reach::record(label);
+    }
+    let faults = if all_honest { 0 } else { committee.faults };
+    if let Some(label) = labels::mode::faults(faults) {
+        reach::record(label);
+    }
     reach::record_handoff(input.handoff);
     reach::record_term_and_lookahead(input.term_length, input.optimistic_views);
     reach::record_partition(&input.partition);
@@ -149,7 +152,7 @@ pub(crate) fn record_marshal_disrupter_modes(input: &MarshalDisrupterInput) {
         }
     }
     reach::record_forwarding(input.forwarding);
-    if !all_honest {
+    if faults > 0 {
         reach::record_strategy(&input.strategy);
     }
     reach::record(match input.application {
@@ -309,6 +312,51 @@ mod tests {
                     .iter()
                     .any(|label| label.starts_with("mode_strategy_")),
                 "{recorded:?}"
+            );
+        }
+    }
+
+    /// A disrupter run records the size and the Byzantine count of the
+    /// armed committee, and the strategy only when it has a Byzantine
+    /// validator.
+    #[test]
+    fn disrupter_runs_record_their_committee() {
+        use commonware_consensus_fuzz_core::{N4F0C4, N4F1C3, N5F1C4, N6F1C5, N7F2C5};
+        let input = input();
+        for (configuration, n, f) in [
+            (N4F1C3, labels::mode::N4, labels::mode::F1),
+            (N4F0C4, labels::mode::N4, labels::mode::F0),
+            (N5F1C4, labels::mode::N5, labels::mode::F1),
+            (N6F1C5, labels::mode::N6, labels::mode::F1),
+            (N7F2C5, labels::mode::N7, labels::mode::F2),
+        ] {
+            let _committee = committee::arm_configuration(configuration);
+            let recorded = labels_of(|| record_marshal_disrupter_modes(&input));
+            let committee: Vec<&str> = recorded
+                .iter()
+                .copied()
+                .filter(|label| {
+                    [
+                        labels::mode::N4,
+                        labels::mode::N5,
+                        labels::mode::N6,
+                        labels::mode::N7,
+                        labels::mode::F0,
+                        labels::mode::F1,
+                        labels::mode::F2,
+                    ]
+                    .contains(label)
+                })
+                .collect();
+            let mut expected = vec![n, f];
+            expected.sort_unstable();
+            assert_eq!(committee, expected, "{configuration:?}");
+            assert_eq!(
+                recorded
+                    .iter()
+                    .any(|label| label.starts_with("mode_strategy_")),
+                configuration.faults > 0,
+                "{configuration:?} {recorded:?}"
             );
         }
     }

@@ -32,10 +32,11 @@
 //! finalization or the block there. Every later incarnation of the victim
 //! starts from the same finalization or block.
 
+use super::committee;
 use arbitrary::{Arbitrary, Unstructured};
-use commonware_consensus::{simplex::marshal::mocks::harness::NUM_VALIDATORS, types::Height};
+use commonware_consensus::types::Height;
 use commonware_consensus_fuzz_core::{
-    BYZANTINE_IDX, FAULT_PHASE,
+    Configuration, FAULT_PHASE,
     clog::{CLOG_STEP, PLAN_TAIL_BYTES},
     hosts::{draw_plan, validator_ip},
     reach,
@@ -45,7 +46,7 @@ use commonware_consensus_fuzz_core::{
 };
 use commonware_p2p::{Manager as _, Provider as _, simulated::Oracle};
 use commonware_runtime::deterministic::{self, Host, World};
-use commonware_utils::{Array, Faults as _, FuzzRng, N3f1, ordered::Set};
+use commonware_utils::{Array, FuzzRng, ordered::Set};
 use rand::RngExt as _;
 use std::{cell::Cell, time::Duration};
 
@@ -210,22 +211,27 @@ impl Crash {
     }
 
     /// The schedule of this crash on a run whose input holds `partition` before
-    /// GST. The input's own cut is kept when it leaves an honest node on a side
-    /// without a quorum; otherwise (no cut, or one that isolates only the
-    /// Byzantine node) the cut is drawn from the cuts that do.
+    /// GST, under the armed committee ([`committee::armed`]): [`Self::plan_for`].
     pub(crate) fn plan(&self, partition: &Partition) -> Plan {
+        self.plan_for(partition, committee::armed())
+    }
+
+    /// The schedule of this crash on a run of `committee` whose input holds
+    /// `partition` before GST. The input's own cut is kept when it leaves an
+    /// honest node on a side without a quorum; otherwise (no cut, or one that
+    /// isolates only Byzantine nodes) the cut is drawn from the cuts that do
+    /// ([`cuts`]).
+    pub(crate) fn plan_for(&self, partition: &Partition, committee: Configuration) -> Plan {
         let cut = partition
             .set_partition()
             .copied()
-            .filter(|cut| !isolated(cut).is_empty())
+            .filter(|cut| cut.nodes() == committee.n as usize)
+            .filter(|cut| !isolated(cut, committee).is_empty())
             .unwrap_or_else(|| {
-                let cuts: Vec<SetPartition> = SetPartition::N4
-                    .into_iter()
-                    .filter(|cut| !isolated(cut).is_empty())
-                    .collect();
+                let cuts = cuts(committee);
                 cuts[usize::from(self.cut) % cuts.len()]
             });
-        let victims = isolated(&cut);
+        let victims = isolated(&cut, committee);
         Plan {
             victim: victims[usize::from(self.node) % victims.len()],
             cut,
@@ -237,14 +243,38 @@ impl Crash {
     }
 }
 
-/// The honest nodes that `cut` leaves on a side without a quorum.
-fn isolated(cut: &SetPartition) -> Vec<usize> {
-    let nodes = NUM_VALIDATORS as usize;
-    let quorum = N3f1::quorum(commonware_utils::NZU32!(
-        u32::try_from(nodes).expect("committee size fits in u32")
-    )) as usize;
-    (0..nodes)
-        .filter(|node| *node != BYZANTINE_IDX)
+/// The cuts a crash of a run of `committee` draws from, each leaving an
+/// honest node on a side without a quorum: of four validators, the canonical
+/// four-node partitions that do; of more, the cut of each honest validator
+/// alone, then the static partitions of the first [`SAMPLED_CUTS`] seeds
+/// ([`committee::static_partition`]) that do.
+fn cuts(committee: Configuration) -> Vec<SetPartition> {
+    let n = committee.n as usize;
+    if n == 4 {
+        return SetPartition::N4
+            .into_iter()
+            .filter(|cut| !isolated(cut, committee).is_empty())
+            .collect();
+    }
+    let alone = committee::honest(committee).map(|victim| {
+        let blocks: Vec<u8> = (0..n).map(|node| u8::from(node == victim)).collect();
+        SetPartition::from_blocks(&blocks)
+    });
+    let sampled = (0..SAMPLED_CUTS)
+        .map(|seed| committee::static_partition(n, seed))
+        .filter(|cut| !isolated(cut, committee).is_empty());
+    alone.chain(sampled).collect()
+}
+
+/// The sampled cuts of a crash of more than four validators.
+const SAMPLED_CUTS: u16 = 64;
+
+/// The honest nodes of `committee` that `cut` leaves on a side without a
+/// quorum.
+fn isolated(cut: &SetPartition, committee: Configuration) -> Vec<usize> {
+    let nodes = committee.n as usize;
+    let quorum = committee::quorum(committee);
+    committee::honest(committee)
         .filter(|node| {
             (0..nodes)
                 .filter(|peer| cut.connected(*node, *peer))
@@ -606,6 +636,7 @@ pub fn crashed_with_state() -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_consensus_fuzz_core::{BYZANTINE_IDX, N4F1C3};
 
     #[test]
     fn draw_covers_its_ranges_before_gst() {
@@ -673,6 +704,57 @@ mod tests {
         assert_eq!(victims.into_iter().collect::<Vec<_>>(), [1, 2, 3]);
         // Every cut but the trivial one and the one isolating only node 0.
         assert_eq!(cuts.len(), 13);
+        assert_eq!(super::cuts(N4F1C3).len(), 13);
+    }
+
+    /// On every committee a plan crashes an honest node, never one of the
+    /// first `faults`, that its cut of the committee's validators leaves on a
+    /// side without a quorum, and every honest node is reachable; a cut of
+    /// another size is replaced.
+    #[test]
+    fn plan_crashes_an_honest_node_of_every_committee() {
+        for configuration in committee::COMMITTEES {
+            let n = configuration.n as usize;
+            let quorum = committee::quorum(configuration);
+            let partitions = [
+                Partition::Connected,
+                Partition::Static(SetPartition::n4(1)),
+                Partition::Static(committee::static_partition(n, 3)),
+            ];
+            let mut victims = std::collections::BTreeSet::new();
+            for partition in &partitions {
+                // Sixteen node bytes reach every residue of the at most five
+                // victims of a cut.
+                for node in 0..16 {
+                    for cut in (0..=u8::MAX).step_by(7) {
+                        let crash = Crash {
+                            node,
+                            cut,
+                            start: Duration::ZERO,
+                            isolate: Duration::ZERO,
+                            down: CLOG_STEP,
+                            ack_delay: Duration::ZERO,
+                        };
+                        let plan = crash.plan_for(partition, configuration);
+                        assert_eq!(plan.cut.nodes(), n, "{configuration:?} {plan:?}");
+                        assert!(
+                            committee::honest(configuration).contains(&plan.victim),
+                            "{configuration:?} {plan:?}"
+                        );
+                        let side = (0..n)
+                            .filter(|peer| plan.cut.connected(plan.victim, *peer))
+                            .count();
+                        assert!(side < quorum, "{configuration:?} {plan:?}");
+                        victims.insert(plan.victim);
+                    }
+                }
+            }
+            assert_eq!(
+                victims,
+                committee::honest(configuration).collect(),
+                "{configuration:?}"
+            );
+        }
     }
 
     /// Empty bytes start from genesis; otherwise every mode is drawn, a

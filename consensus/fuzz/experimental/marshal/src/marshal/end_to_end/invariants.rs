@@ -13,6 +13,7 @@
 use super::{
     MAX_REQUIRED,
     app::{ApplicationChoice, BlockContextRegistry},
+    committee,
     finalized_log::{FinalizedLog, Link},
     scenario::{Role, SETTLE, ScenarioOutcome},
     twins::stack::MarshalChoice,
@@ -28,7 +29,6 @@ use commonware_consensus::{
     types::{Epocher, Height, Round, TermLength, ViewDelta, coding::Commitment},
 };
 use commonware_consensus_fuzz_core::{
-    N4F1C3,
     mode_liveness::{self, ElectorKind, LivenessDecision, ModeLivenessInput},
     network::CertificatePoison,
     reach,
@@ -121,8 +121,10 @@ impl From<LivenessDecision> for Liveness {
 
 impl Liveness {
     /// The modes of a marshal run whose handoff, lookahead and term length
-    /// are sampled, every other axis liveness-safe: `N4F1C3` under a round
-    /// robin (the block-dissemination elector is one after its first term),
+    /// are sampled, every other axis liveness-safe: the armed committee
+    /// ([`committee::armed`], `N4F1C3` unless a run armed another) under a
+    /// round robin (the block-dissemination elector is one after its first
+    /// term),
     /// every honest engine at the run's handoff, an always-accepting
     /// application, no forged workload, no withheld block, default knobs,
     /// homogeneous settings, no congestion, channel cut or fault profile past
@@ -132,9 +134,10 @@ impl Liveness {
         optimistic_views: ViewDelta,
         term_length: TermLength,
     ) -> ModeLivenessInput {
+        let committee = committee::armed();
         ModeLivenessInput {
-            configuration_valid: N4F1C3.is_valid(),
-            faults: N4F1C3.faults,
+            configuration_valid: committee.is_valid(),
+            faults: committee.faults,
             elector: ElectorKind::Cyclic,
             handoff,
             any_honest_votes_early: handoff == Handoff::Vote(()),
@@ -1768,6 +1771,9 @@ pub(crate) async fn check_network_blocks<K: Array>(
         let of = match peer {
             plant::Peer::Honest => honest_indexes.next(),
             plant::Peer::Compromised => (0..participants.len()).find(|index| !honest(*index)),
+            plant::Peer::LastCompromised => {
+                (0..participants.len()).rev().find(|index| !honest(*index))
+            }
         }
         .expect("the planted peer exists");
         let mut control = oracle.control(participants[by].clone());
@@ -1775,6 +1781,11 @@ pub(crate) async fn check_network_blocks<K: Array>(
         let _ = commonware_p2p::Blocker::block(&mut control, participants[of].clone());
     }
     let pairs = oracle.blocked().await.expect("network is running");
+    #[cfg(test)]
+    if plant::single_fault() {
+        check_no_honest_blocked(&pairs, participants, |index| index != 0);
+        return pairs;
+    }
     check_no_honest_blocked(&pairs, participants, honest);
     pairs
 }
@@ -1866,12 +1877,41 @@ pub(crate) mod plant {
         Honest,
         /// The lowest compromised participant.
         Compromised,
+        /// The highest compromised participant.
+        LastCompromised,
     }
 
     thread_local! {
         /// The peer the lowest honest participant blocks before the next
         /// end-of-run block check on this thread.
         static BLOCK: Cell<Option<Peer>> = const { Cell::new(None) };
+        /// Whether the end-of-run block checks on this thread take every
+        /// participant but the first as honest.
+        static SINGLE_FAULT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Makes the end-of-run block checks on this thread take every
+    /// participant but the first as honest, as if a run had one Byzantine
+    /// validator whatever its committee, until the returned guard drops, also
+    /// on unwind.
+    pub(crate) fn assume_single_fault() -> SingleFault {
+        SingleFault(SINGLE_FAULT.replace(true))
+    }
+
+    /// Whether [`assume_single_fault`] is armed on this thread.
+    pub(super) fn single_fault() -> bool {
+        SINGLE_FAULT.get()
+    }
+
+    /// Guard of [`assume_single_fault`]: restores the previous setting on
+    /// drop.
+    #[must_use = "the plant is removed when the guard drops"]
+    pub(crate) struct SingleFault(bool);
+
+    impl Drop for SingleFault {
+        fn drop(&mut self) {
+            SINGLE_FAULT.set(self.0);
+        }
     }
 
     /// Makes the lowest honest participant block `peer` before the next

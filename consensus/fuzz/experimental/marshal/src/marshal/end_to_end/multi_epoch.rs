@@ -1,6 +1,7 @@
 //! Multi-epoch end-to-end runs of the standard deferred marshal
-//! (`exp_marshal_e2e_standard_deferred_cert_mock_multi_epoch`): `N4F1C3` with
-//! short epochs, crossing one to three epoch boundaries under the clogs, slow
+//! (`exp_marshal_e2e_standard_deferred_cert_mock_multi_epoch`): the committee
+//! the runtime tape draws (`committee`: `N4F1C3`, `N4F0C4`, `N5F1C4`, `N6F1C5`
+//! or `N7F2C5`) with short epochs, crossing one to three epoch boundaries under the clogs, slow
 //! links and crash of [`FaultEnvelope`]. The coding marshal's runs
 //! (`exp_marshal_e2e_coding_cert_mock_multi_epoch`) share the input, the
 //! epochs, the orchestration and the checks ([`fuzz_marshal_coding_multi_epoch`]).
@@ -17,7 +18,7 @@
 //! the target height, so it lands before, at or after any boundary.
 //!
 //! Every validator holds a scheme for each epoch `0..=MAX_EPOCHS`, all over the
-//! same four identities and one signing ledger, each under its own namespace
+//! same identities and one signing ledger, each under its own namespace
 //! ([`epoch_namespace`]), so a certificate of one epoch never verifies under the
 //! scheme of another. The round-robin elector shifts the leader order by one
 //! participant per epoch.
@@ -39,7 +40,7 @@
 //!   armed it then waits until marshal processed the boundary and asks it to
 //!   prune below it.
 //!
-//! The Byzantine node runs one disrupter per epoch, each on that epoch's
+//! Each Byzantine node runs one disrupter per epoch, each on that epoch's
 //! subchannel, started when the first honest node enters the epoch. For each
 //! epoch above zero a draw from the tape makes that disrupter stale: it signs
 //! and stamps its messages for the epoch before.
@@ -68,7 +69,7 @@ use super::{
         SelectedBlockBuilderApp,
     },
     block_disrupter::LeadPublisher,
-    channel_cut, compound, congestion, crash,
+    channel_cut, committee, compound, congestion, crash,
     finalized_log::FinalizedLog,
     framing::{FramedInput, MarshalConfigExt, framed_input},
     hetero,
@@ -107,7 +108,7 @@ use commonware_consensus::{
             core::{Actor, Mailbox, Variant},
             mocks::{
                 block::ready,
-                harness::{LINK, NUM_VALIDATORS, PAGE_CACHE_SIZE, PAGE_SIZE, TEST_QUOTA},
+                harness::{LINK, PAGE_CACHE_SIZE, PAGE_SIZE, TEST_QUOTA},
             },
             resolver::p2p as resolver,
             standard::{Deferred, Standard},
@@ -119,7 +120,7 @@ use commonware_consensus::{
     types::{Epoch, Epocher as _, FixedEpocher, Height, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    BYZANTINE_IDX, EngineSettings, FAULT_PHASE, SimplexCertificateMock,
+    EngineSettings, FAULT_PHASE, SimplexCertificateMock,
     channel_cut::Channel as CutChannel,
     clog, disrupter,
     durability::{DurabilityTap, ReportedArtifacts, check_reported_durable},
@@ -532,8 +533,9 @@ struct Outcome {
 /// broadcast and clog layers, and a [`Muxer`] forwards each message it reads
 /// to its subchannel without waiting.
 pub fn fuzz_marshal_standard_multi_epoch<P: MultiEpochSimplex>(
-    envelope: FaultEnvelope<MarshalMultiEpochInput>,
+    mut envelope: FaultEnvelope<MarshalMultiEpochInput>,
 ) -> Report {
+    let _committee = committee::arm::<P>(&mut envelope.inner.base);
     let _knobs = knobs::arm(&envelope.inner.base, Stack::Standard);
     ingress::checked(|| run_envelope(envelope, run_multi_epoch::<P>))
 }
@@ -1766,8 +1768,9 @@ async fn prune_below<P: Simplex, V: Variant>(
     }
 }
 
-/// Starts the Byzantine node: one disrupter per epoch on that epoch's
-/// subchannels, each started once an honest node entered its epoch. The
+/// Starts Byzantine validator `idx`: one disrupter per epoch on that epoch's
+/// subchannels, each started once an honest node entered its epoch with the
+/// validator's own plan ([`committee::with_own_plan`]). The
 /// disrupter of an epoch above zero is stale when `stale` says so. With
 /// `lead`, the publisher of epoch 0 of a leading plan, each disrupter
 /// publishes its blocks through the publisher of its subchannel's epoch,
@@ -1777,6 +1780,7 @@ async fn prune_below<P: Simplex, V: Variant>(
 #[allow(clippy::too_many_arguments)]
 async fn start_byzantine<P: MultiEpochSimplex>(
     context: deterministic::Context,
+    idx: usize,
     schemes: Vec<SchemeOf<P>>,
     input: MarshalDisrupterInput,
     stale: Vec<bool>,
@@ -1827,17 +1831,20 @@ async fn start_byzantine<P: MultiEpochSimplex>(
                     Arc::new(lead.of_epoch(entered, anchor))
                         as Arc<dyn disrupter::Publisher<PublicKeyOf<P>>>
                 });
-                start_disrupter_with_epoch::<P>(
-                    context.child("disrupter").with_attribute("epoch", next),
-                    scheme,
-                    &input.strategy,
-                    input.required_containers,
-                    epoch,
-                    vote,
-                    certificate,
-                    resolver,
-                    publisher,
-                );
+                let (tape, term_length) = (&input.raw_bytes, input.term_length);
+                committee::with_own_plan(tape, idx, term_length, true, || {
+                    start_disrupter_with_epoch::<P>(
+                        context.child("disrupter").with_attribute("epoch", next),
+                        scheme,
+                        &input.strategy,
+                        input.required_containers,
+                        epoch,
+                        vote,
+                        certificate,
+                        resolver,
+                        publisher,
+                    );
+                });
                 next += 1;
             }
             context.sleep(POLL).await;
@@ -1851,6 +1858,12 @@ fn stale_draws(tape: &[u8]) -> Vec<bool> {
     (0..=MAX_EPOCHS)
         .map(|epoch| epoch > 0 && stream.random_range(0..STALE_ONE_IN) == STALE_ONE_IN - 1)
         .collect()
+}
+
+/// The stale draws ([`stale_draws`]) of Byzantine validator `idx` in the run
+/// whose runtime tape is `tape`, over its own tape ([`committee::own_tape`]).
+fn byzantine_stale_draws(tape: &[u8], idx: usize) -> Vec<bool> {
+    stale_draws(&committee::own_tape(tape, idx))
 }
 
 /// The post-GST window of a run whose slowest honest node is at `lowest`:
@@ -1939,6 +1952,7 @@ where
 /// Runs one multi-epoch case (see the module documentation).
 fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outcome {
     let _reach = reach::RunLog::start();
+    let committee = committee::armed();
     let base = input.base.clone();
     let target = input.target_height();
     let epocher = input.epocher();
@@ -1992,7 +2006,7 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
         let (participants, _) = P::setup(
             &mut context,
             commonware_consensus_fuzz_core::NAMESPACE,
-            NUM_VALIDATORS,
+            committee.n,
         );
         let shared = Shared::default();
         let schemes: Vec<Vec<SchemeOf<P>>> = (0..=MAX_EPOCHS)
@@ -2093,15 +2107,18 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
         let mut honest: Vec<usize> = Vec::new();
         let mut victim_task = None;
         for (idx, validator) in participants.iter().enumerate() {
-            if idx == BYZANTINE_IDX {
+            if committee::byzantine(committee).contains(&idx) {
                 let channels =
                     register_engine_networks::<P>(&context, &oracle, validator.clone()).await;
                 let byzantine = context
                     .child("validator")
                     .with_attribute("public_key", validator);
                 // A leading plan publishes the Disrupters' blocks on a
-                // block-gossip engine of the Byzantine node's own.
-                let lead = if disrupter::plan().lead {
+                // block-gossip engine of the Byzantine node's own. Each
+                // Byzantine validator follows its own plan.
+                let (tape, term_length) = (&base.raw_bytes, base.term_length);
+                let plan = committee::with_own_plan(tape, idx, term_length, true, disrupter::plan);
+                let lead = if plan.lead {
                     Some(
                         LeadPublisher::<P>::start(
                             byzantine.child("lead_publisher"),
@@ -2116,11 +2133,12 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
                 } else {
                     None
                 };
-                let stale = stale_draws(&base.raw_bytes);
+                let stale = byzantine_stale_draws(&base.raw_bytes, idx);
                 #[cfg(test)]
                 let stale = seams::stale(stale);
                 start_byzantine::<P>(
                     byzantine,
+                    idx,
                     schemes.iter().map(|by| by[idx].clone()).collect(),
                     base.clone(),
                     stale,
@@ -2317,6 +2335,11 @@ fn run_multi_epoch<P: MultiEpochSimplex>(input: MarshalMultiEpochInput) -> Outco
                 None,
             );
             invariants::check_finalized_delivery(&apps, &cluster.finalized, &cluster.log, &stack);
+            // Every proposer of a committee without a Byzantine validator
+            // registers the context of each block it builds.
+            if committee::byzantine(committee).is_empty() {
+                invariants::check_block_contexts_registered(&cluster.header_mismatch);
+            }
             invariants::check_network_blocks(&oracle, &participants, |index| {
                 honest.contains(&index)
             })
@@ -2816,10 +2839,11 @@ mod tests {
     };
     use commonware_consensus::{
         Handoff,
-        simplex::ForwardPolicy,
+        simplex::{ForwardPolicy, marshal::mocks::harness::NUM_VALIDATORS},
         types::{Round, TermLength, View},
     };
     use commonware_consensus_fuzz_core::{
+        N4F0C4,
         fault_envelope::Plans,
         hetero::{HANDOFF, HeteroMode, HeteroPlan, LOOKAHEAD, Pattern, TIMERS},
         strategy::StrategyChoice,
@@ -2833,6 +2857,35 @@ mod tests {
 
     pub(super) fn decode(data: &[u8]) -> FaultEnvelope<MarshalMultiEpochInput> {
         super::super::framing::FramedMultiEpoch::decode(data).into_inner()
+    }
+
+    /// Planted control of the block-context check of a committee without a
+    /// Byzantine validator: a refused block without its context fails the
+    /// run.
+    #[test]
+    fn an_unregistered_refused_block_fails_an_n4f0c4_run() {
+        let _committee = committee::arm_configuration(N4F0C4);
+        let _planted = invariants::seams::plant_unregistered_refusal();
+        let message = failure(|| {
+            run_multi_epoch::<Mock>(input(2, 1, 1, false, vec![9; 16]));
+        });
+        assert!(
+            message.starts_with(invariants::UNREGISTERED_BLOCK_CONTEXTS),
+            "{message}"
+        );
+    }
+
+    /// The first Byzantine validator keeps the run's stale draws, and the
+    /// second draws its own: on some tape the two differ.
+    #[test]
+    fn each_byzantine_validator_draws_its_own_stale_disrupters() {
+        let tapes = || (0..=u8::MAX).map(|byte| vec![byte; 8]);
+        for tape in tapes() {
+            assert_eq!(byzantine_stale_draws(&tape, 0), stale_draws(&tape));
+        }
+        assert!(
+            tapes().any(|tape| byzantine_stale_draws(&tape, 1) != byzantine_stale_draws(&tape, 0))
+        );
     }
 
     /// A checked base input: single-view terms, no lookahead, handoff `Wait`,

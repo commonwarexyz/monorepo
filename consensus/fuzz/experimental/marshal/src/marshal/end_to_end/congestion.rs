@@ -24,9 +24,9 @@
 //! transfer it held at once, so what the limits held arrives within its
 //! link's latency. A persistent plan holds for the whole run.
 
-use commonware_consensus::simplex::marshal::mocks::harness::NUM_VALIDATORS;
+use super::committee;
 use commonware_consensus_fuzz_core::{
-    BYZANTINE_IDX, FAULT_PHASE, FUZZ_LOG_ENV, N4F1C3,
+    FAULT_PHASE, FUZZ_LOG_ENV,
     congestion::{self, CongestionExt, CongestionPlan},
     fault_budget::{Decision, Fault, FaultBudget, Lifetime, Phase},
     fault_envelope::Axes,
@@ -39,11 +39,6 @@ use std::cell::Cell;
 
 /// Mixed into the disrupter input's raw bytes for the congestion plan.
 pub const MARSHAL_CONGESTION_TAG: u8 = 0x4f;
-
-/// The Byzantine participants of a Marshal run: the first one.
-const FAULTS: usize = N4F1C3.faults as usize;
-
-const _: () = assert!(BYZANTINE_IDX == 0 && N4F1C3.n as usize == NUM_VALIDATORS as usize);
 
 thread_local! {
     static ARMED: Cell<CongestionPlan> = const { Cell::new(CongestionPlan::OFF) };
@@ -119,9 +114,16 @@ pub(crate) fn admit(
     }
 }
 
-/// [`admit`] for a Marshal run: four validators, the first one Byzantine.
+/// [`admit`] for a Marshal run of the armed committee ([`committee::armed`]),
+/// whose first validators are Byzantine.
 pub(crate) fn admit_marshal(plan: CongestionPlan, budget: &mut FaultBudget) -> CongestionPlan {
-    admit(plan, budget, NUM_VALIDATORS as usize, FAULTS)
+    let committee = committee::armed();
+    admit(
+        plan,
+        budget,
+        committee.n as usize,
+        committee.faults as usize,
+    )
 }
 
 /// Arms `plan` on this thread for the life of the guard: every run inside it
@@ -171,13 +173,13 @@ pub(crate) fn bursts() -> bool {
 }
 
 /// Puts the limits of the armed plan on the network of `participants`, the
-/// run's four validators ([`congestion::apply`]). Without limits it does
-/// nothing.
+/// validators of the armed committee ([`congestion::apply`]). Without limits
+/// it does nothing.
 pub(crate) async fn apply_armed<K: Array>(
     oracle: &Oracle<K, deterministic::Context>,
     participants: &[K],
 ) {
-    congestion::apply(oracle, participants, &armed(), N4F1C3).await;
+    congestion::apply(oracle, participants, &armed(), committee::armed()).await;
 }
 
 /// Lifts the limits of an armed temporary plan from the network of
@@ -236,7 +238,9 @@ pub(crate) mod seams {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_consensus::simplex::marshal::mocks::harness::NUM_VALIDATORS;
     use commonware_consensus_fuzz_core::{
+        N4F1C3, N7F2C5,
         block_relay::PER_REQUEST_TAG,
         channel_cut::CHANNEL_CUT_TAG,
         congestion::{CONGESTION_TAG, CongestionMode, Direction, Scope},
@@ -251,6 +255,9 @@ mod tests {
         storage_io::STORAGE_IO_TAG,
     };
     use std::{collections::BTreeSet, num::NonZeroUsize};
+
+    /// The Byzantine participants of an `N4F1C3` run: the first one.
+    const FAULTS: usize = N4F1C3.faults as usize;
 
     fn budget() -> FaultBudget {
         FaultBudget::new(NUM_VALIDATORS as usize, FAULTS).with_barrier(FAULT_PHASE)
@@ -412,6 +419,30 @@ mod tests {
             }
             budget.enter(Phase::HealBarrier);
             budget.enter(Phase::MeasuredProgress);
+        }
+    }
+
+    /// Under the armed `N7F2C5` committee a temporary plan asks for its
+    /// honest targets only: neither of the two Byzantine validators.
+    #[test]
+    fn a_temporary_plan_of_n7f2c5_leaves_both_byzantine_nodes_out() {
+        let _committee = committee::arm_configuration(N7F2C5);
+        for (scope, targets) in [
+            (Scope::SingleHonest, vec![2]),
+            (Scope::PairHonest, vec![2, 3]),
+            (Scope::Majority, vec![2, 3, 4, 5, 6]),
+            (Scope::All, vec![2, 3, 4, 5, 6]),
+        ] {
+            let temporary = plan(CongestionMode::Temporary, scope, false);
+            let mut budget = FaultBudget::new(7, 2).with_barrier(FAULT_PHASE);
+            assert_eq!(admit_marshal(temporary, &mut budget), temporary);
+            for node in 0..7 {
+                assert_eq!(
+                    budget.faults(node).contains(&Fault::Congested),
+                    targets.contains(&node),
+                    "{temporary} {node}"
+                );
+            }
         }
     }
 

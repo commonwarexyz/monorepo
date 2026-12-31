@@ -5,7 +5,7 @@ use commonware_consensus::{
     types::{TermLength, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    FUZZ_LOG_ENV, MAX_RAW_BYTES, SimplexCertificateMock,
+    FUZZ_LOG_ENV, MAX_RAW_BYTES, N4F1C3, SimplexCertificateMock,
     SimplexCertificateMockByzantineFirstLeader,
     byzantine::{self, TWIN_SECONDARY},
     reach,
@@ -21,7 +21,7 @@ use commonware_consensus_fuzz_core::{
 };
 use commonware_consensus_fuzz_marshal::marshal::{
     MarshalDisrupterInput, MarshalTwinsInput, RingDisrupterInput, RingTwinsInput,
-    end_to_end::{HeightOffset, app::ApplicationChoice},
+    end_to_end::{HeightOffset, app::ApplicationChoice, committee},
     fuzz_marshal_coding_twins, fuzz_marshal_coding_twins_ring,
     fuzz_marshal_standard_block_dissemination, fuzz_marshal_standard_block_dissemination_ring,
     fuzz_marshal_standard_disrupter, fuzz_marshal_standard_disrupter_ring,
@@ -1566,6 +1566,7 @@ fn r15_liveness_kept_when_forged_on_coding_twins() {
 
 #[test]
 fn r16_basic_targets_unchanged_and_emit_no_workload_activity() {
+    let _committee = committee::force(N4F1C3);
     if std::env::var(CHILD_MODE_ENV).as_deref() == Ok("r16-basic-log") {
         fuzz_marshal_standard_block_dissemination::<SimplexCertificateMockByzantineFirstLeader>(
             decode(&[]),
@@ -1628,6 +1629,7 @@ fn r16_basic_targets_unchanged_and_emit_no_workload_activity() {
 
 #[test]
 fn r17_exact_five_workload_targets_and_inline_disrupter_basic_target() {
+    let _committee = committee::force(N4F1C3);
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let manifest =
         fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("marshal Cargo.toml must exist");

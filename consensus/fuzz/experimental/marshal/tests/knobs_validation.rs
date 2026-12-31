@@ -36,7 +36,7 @@ use commonware_consensus::{
     types::{TermLength, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    SimplexCertificateMock,
+    N4F1C3, SimplexCertificateMock,
     knobs::{KNOB_OVERRIDE_ENV, Knob, KnobPlan, Pick},
     reach::{self, labels},
     strategy::StrategyChoice,
@@ -47,6 +47,7 @@ use commonware_consensus_fuzz_marshal::marshal::{
     end_to_end::{
         HeightOffset,
         app::ApplicationChoice,
+        committee,
         knobs::{
             self, MarshalKnobPlan, PRODUCTION_SAFE, ProductionKnob, ProductionPlan,
             ProductionValue, RESOLVER_KNOBS, Records, SHARD_KNOBS, Stack,
@@ -115,8 +116,9 @@ impl Variant {
         }
     }
 
-    /// Runs the variant's disrupter entry on `input`.
+    /// Runs the variant's disrupter entry on `input`, on four validators.
     fn run(self, input: MarshalDisrupterInput) {
+        let _committee = committee::force(N4F1C3);
         match self {
             Self::Deferred => fuzz_marshal_standard_disrupter::<SimplexCertificateMock>(input),
             Self::Inline => fuzz_marshal_standard_inline_disrupter::<SimplexCertificateMock>(input),

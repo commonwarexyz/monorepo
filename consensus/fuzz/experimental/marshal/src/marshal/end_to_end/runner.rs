@@ -1,6 +1,9 @@
 //! Multi-node marshal end-to-end harness runner.
 //!
-//! Runs `N4F1C3` (three honest validators plus one byzantine `Disrupter`)
+//! Runs the committee armed on its thread ([`committee::armed`]): `N4F1C3`
+//! (three honest validators plus one byzantine `Disrupter`) unless the entry of
+//! a certificate-mock disrupter target drew `N4F0C4`, `N5F1C4`, `N6F1C5` or
+//! `N7F2C5`, whose first `faults` validators each run a `Disrupter`,
 //! over the simulated network and reuses the shared fuzz infrastructure
 //! (`setup_network`-style helpers, the byzantine `Disrupter`, strategy
 //! sampling) with [`MarshalDisrupterInput`]. The honest validators are
@@ -68,8 +71,8 @@
 //! messages at epoch 0.
 //!
 //! Each actor's votes share both the epoch and payload type with its honest
-//! engines, so both are fully in-epoch equivocating adversaries. The three
-//! honest validators must still deliver the target number of ordered blocks.
+//! engines, so both are fully in-epoch equivocating adversaries. The honest
+//! validators must still deliver the target number of ordered blocks.
 
 use super::{
     BLOCKS_PER_EPOCH, MAX_REQUIRED,
@@ -86,7 +89,7 @@ use super::{
         ShardsMailbox, coding_genesis, coding_marshaled, sample_shards_mailbox_size,
         setup_validator_coding_recorded, start_engine_coding_with_networks,
     },
-    congestion,
+    committee, congestion,
     crash::{self, CrashStartMode, VictimHost},
     finalized_log::FinalizedLog,
     gray, hetero,
@@ -251,12 +254,23 @@ pub(super) fn byzantine_led<P: Simplex>(
     scheme: &SchemeOf<P>,
     term_length: TermLength,
 ) -> impl Fn(View) -> bool + Send + 'static + use<P> {
+    led_by::<P>(scheme, term_length, BYZANTINE_IDX)
+}
+
+/// The views participant `leader` leads in epoch zero, as [`byzantine_led`]
+/// reads them for the first Byzantine node: none under an elector without a
+/// schedule before the run.
+pub(super) fn led_by<P: Simplex>(
+    scheme: &SchemeOf<P>,
+    term_length: TermLength,
+    leader: usize,
+) -> impl Fn(View) -> bool + Send + 'static + use<P> {
     let elector = P::elector(term_length, PINNED_OPTIMISTIC_VIEWS).build(scheme.participants());
     move |view| {
         <<P::Elector as ElectorConfig<SchemeOf<P>>>::Elector as Elector<SchemeOf<P>>>::Mode::early()
             .is_some_and(|input| {
                 elector.elect(Round::new(Epoch::zero(), view), input)
-                    == Participant::from_usize(BYZANTINE_IDX)
+                    == Participant::from_usize(leader)
             })
     }
 }
@@ -1321,9 +1335,12 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
 /// or the production `SimplexBls12381ThresholdVrf` with its
 /// certificate-driven `Random` elector, whose engines run every input at
 /// single-view terms with no lookahead and the `Wait` handoff). Marshal:
-/// standard, deferred. Cluster: `N4F1C3`, disrupter only (no Twins).
+/// standard, deferred. Cluster: the committee the runtime tape draws under
+/// the certificate mock ([`committee`]), `N4F1C3` under the production
+/// schemes; disrupter only (no Twins).
 /// Liveness: checked except under a faulty application. App: from fuzz input.
-pub fn fuzz_marshal_standard_disrupter<P: Simplex>(input: MarshalDisrupterInput) {
+pub fn fuzz_marshal_standard_disrupter<P: Simplex>(mut input: MarshalDisrupterInput) {
+    let _committee = committee::arm::<P>(&mut input);
     let _knobs = knobs::arm(&input, Stack::Standard);
     let _ = run_standard_disrupter::<P>(input, None, None, None);
 }
@@ -1331,7 +1348,8 @@ pub fn fuzz_marshal_standard_disrupter<P: Simplex>(input: MarshalDisrupterInput)
 /// [`fuzz_marshal_standard_disrupter`] with the inline wrapper instead of the
 /// deferred one: the same input, cluster, faults and checks. Crypto: `P`.
 /// Marshal: standard, inline.
-pub fn fuzz_marshal_standard_inline_disrupter<P: Simplex>(input: MarshalDisrupterInput) {
+pub fn fuzz_marshal_standard_inline_disrupter<P: Simplex>(mut input: MarshalDisrupterInput) {
+    let _committee = committee::arm::<P>(&mut input);
     let _knobs = knobs::arm(&input, Stack::Standard);
     let _ = run_standard_disrupter_with::<P, InlineMarshal>(
         MarshalChoice::Inline,
@@ -1514,6 +1532,7 @@ where
     // With the fuzz log on, the run prints the counts it reached.
     let _reach = reach::RunLog::start();
     let input = input.for_engines::<P>();
+    let committee = committee::armed();
     let rng = FuzzRng::new(input.raw_bytes.clone());
     // A crash run takes a storage plan, but not on hosts; one that is not off
     // catches task panics.
@@ -1528,9 +1547,8 @@ where
     modes::record_marshal_disrupter_modes(&input);
     modes::record_disrupter_stack::<P>(modes::Variant::standard(marshal));
     modes::record_armed_faults();
-    let _disrupter = hook
-        .is_none()
-        .then(|| disrupter::arm(&input.raw_bytes, input.term_length));
+    let planned = hook.is_none();
+    let _disrupter = planned.then(|| disrupter::arm(&input.raw_bytes, input.term_length));
     let executor = deterministic::Runner::new(cfg);
 
     let term_length = input.term_length;
@@ -1570,11 +1588,11 @@ where
         let ledger = poison.clone().filter(CertificatePoison::has_ledger);
         let _clock = LedgerClock(ledger.clone());
         // Shared fixture: the same participants/schemes drive the byzantine
-        // disrupter, the honest engines, and the marshal providers.
+        // disrupters, the honest engines, and the marshal providers.
         let (participants, schemes) = P::setup(
             &mut context,
             commonware_consensus_fuzz_core::NAMESPACE,
-            NUM_VALIDATORS,
+            committee.n,
         );
 
         let mut oracle = setup_network::<P>(context.child("network"), participants.clone()).await;
@@ -1646,6 +1664,12 @@ where
             gray.is_some() || rollback,
             "harness bug: the tracing profile disagrees with the armed plans"
         );
+        // Every proposer of a gray-failure or rollback run, or of a run whose
+        // committee has no Byzantine validator, registers the context of each
+        // block it builds.
+        let honest_proposers = gray.is_some()
+            || rollback
+            || (runner.is_none() && committee::byzantine(committee).is_empty());
         // Congestion limits go only on a run the three phases end, whose
         // fault phase clears a temporary plan's limits before the heal.
         assert!(
@@ -1934,8 +1958,12 @@ where
                 validator.clone(),
             )
             .await;
+            #[cfg(test)]
+            if committee::seams::stopped(idx) {
+                continue;
+            }
 
-            if idx == BYZANTINE_IDX && gray.is_none() && !rollback {
+            if committee::byzantine(committee).contains(&idx) && gray.is_none() && !rollback {
                 if let Some(runner) = runner.as_mut() {
                     // The prefix acts as the byzantine node; its actor starts at the
                     // release.
@@ -1980,12 +2008,16 @@ where
                     )
                     .await;
                 } else {
-                    // A leading plan publishes the Disrupter's blocks on a
+                    // Each Byzantine validator follows its own plan. A
+                    // leading plan publishes the Disrupter's blocks on a
                     // block-gossip engine of its own, unless the workload
                     // judges block contents the Disrupter's blocks do not
                     // carry.
+                    let tape = &input.raw_bytes;
+                    let plan =
+                        committee::with_own_plan(tape, idx, term_length, planned, disrupter::plan);
                     let publisher: Option<Arc<dyn disrupter::Publisher<PublicKeyOf<P>>>> =
-                        if disrupter::plan().lead && !workload.judges_contents() {
+                        if plan.lead && !workload.judges_contents() {
                             Some(Arc::new(
                                 block_disrupter::LeadPublisher::<P>::start(
                                     validator_ctx.child("lead_publisher"),
@@ -2000,17 +2032,19 @@ where
                         } else {
                             None
                         };
-                    start_disrupter_with_epoch::<P>(
-                        validator_ctx.child("disrupter"),
-                        scheme,
-                        &input.strategy,
-                        required,
-                        Epoch::zero(),
-                        vote,
-                        certificate,
-                        resolver,
-                        publisher,
-                    );
+                    committee::with_own_plan(tape, idx, term_length, planned, || {
+                        start_disrupter_with_epoch::<P>(
+                            validator_ctx.child("disrupter"),
+                            scheme,
+                            &input.strategy,
+                            required,
+                            Epoch::zero(),
+                            vote,
+                            certificate,
+                            resolver,
+                            publisher,
+                        );
+                    });
                 }
                 continue;
             }
@@ -2424,7 +2458,7 @@ where
                 &stack_label,
             );
             invariants::check_finalized_delivery(&judged, &finalized, &log, &stack_label);
-            if trace_profile.all_honest {
+            if honest_proposers {
                 invariants::check_block_contexts_registered(&header_mismatches);
             }
             if marshal == MarshalChoice::Inline {
@@ -2691,7 +2725,10 @@ pub(super) fn end_shard_check<T: std::fmt::Display>(honest: &[T]) -> fn(&str) {
     }
 }
 
-/// Crypto: `P`. Marshal: coding. Cluster: `N4F1C3`, disrupter only (no Twins).
+/// Crypto: `P`. Marshal: coding. Cluster: the committee the runtime tape
+/// draws under the certificate mock ([`committee`]), `N4F1C3` under any
+/// other scheme; disrupter only (no Twins). Each Byzantine validator runs its
+/// own coding disrupter.
 /// Liveness: checked under every handoff with the always-accepting
 /// application; the faulty application makes the run safety-only. App:
 /// selected by the input; its `Faulty` table rejects the last view of every
@@ -2704,11 +2741,12 @@ pub(super) fn end_shard_check<T: std::fmt::Display>(honest: &[T]) -> fn(&str) {
 /// and, on the views it leads, may propose coded blocks whose commitment does
 /// not describe their bytes. Honest shard engines must block it and still
 /// reconstruct from the honest quorum.
-pub fn fuzz_marshal_coding_disrupter<P>(input: MarshalDisrupterInput)
+pub fn fuzz_marshal_coding_disrupter<P>(mut input: MarshalDisrupterInput)
 where
     P: Simplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
+    let _committee = committee::arm::<P>(&mut input);
     let _knobs = knobs::arm(&input, Stack::Coding);
     let _ = run_coding_disrupter::<P>(input, false, None);
 }
@@ -3737,6 +3775,7 @@ where
 {
     // A poison run forges no height; any other forges a forged run's.
     let input = if poison { input } else { input.forge() };
+    let committee = committee::armed();
     // With the fuzz log on, the run prints the counts it reached.
     let _reach = reach::RunLog::start();
     coding_disrupter::reset_records();
@@ -3774,7 +3813,7 @@ where
         let (participants, schemes) = P::setup(
             &mut context,
             commonware_consensus_fuzz_core::NAMESPACE,
-            NUM_VALIDATORS,
+            committee.n,
         );
 
         let mut oracle = setup_network::<P>(context.child("network"), participants.clone()).await;
@@ -3859,6 +3898,12 @@ where
             gray.is_some() || rollback,
             "harness bug: the tracing profile disagrees with the armed plans"
         );
+        // Every proposer of a gray-failure or rollback run, or of a run whose
+        // committee has no Byzantine validator, registers the context of each
+        // block it builds.
+        let honest_proposers = gray.is_some()
+            || rollback
+            || (runner.is_none() && committee::byzantine(committee).is_empty());
         // Congestion limits go only on a run the three phases end, whose
         // fault phase clears a temporary plan's limits before the heal.
         assert!(
@@ -4133,13 +4178,18 @@ where
                 trusted::adopt_byzantine(&context, runner, &oracle, validator, channels).await;
                 continue;
             }
-            if idx == BYZANTINE_IDX && gray.is_none() && !rollback {
+            if committee::byzantine(committee).contains(&idx) && gray.is_none() && !rollback {
                 // The honest stacks register backfill=1 and shards=2. The
                 // poisoner holds only the backfill channel: honest resolvers
                 // never ask a blocked peer, and equivocation gets a peer blocked
                 // at once.
                 let control = oracle.control(validator.clone());
-                let rng = disrupter_rng.take().expect("one byzantine node");
+                // The first Byzantine node takes the run's fault stream, every
+                // other one a stream of its own ([`committee::salted`]).
+                let rng = match disrupter_rng.take() {
+                    Some(rng) => rng,
+                    None => committee::salted(&input.raw_bytes, idx),
+                };
                 if poison {
                     let (backfill_sender, backfill_receiver) = control
                         .register(1, TEST_QUOTA)
@@ -4173,7 +4223,7 @@ where
                     epoch: Epoch::zero(),
                     shards: Some((
                         shards,
-                        Box::new(byzantine_led::<P>(&scheme, input.term_length)),
+                        Box::new(led_by::<P>(&scheme, input.term_length, idx)),
                     )),
                     rng,
                     forged_height: input.height_offset != HeightOffset::Zero,
@@ -4615,7 +4665,7 @@ where
                 &stack_label,
             );
             invariants::check_finalized_delivery(&judged, &finalized, &log, &stack_label);
-            if trace_profile.all_honest {
+            if honest_proposers {
                 invariants::check_block_contexts_registered(&header_mismatches);
             }
             let mut blocked = Vec::new();

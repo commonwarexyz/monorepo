@@ -16,8 +16,8 @@
 //!   makes the run safety-only ([`Settings::liveness`]); a liveness-safe one
 //!   stretches the post-GST window by its slowest engine
 //!   ([`Settings::window_scale`]).
-//! - [`VerifyDelayPlan`] makes one or two honest validators verify slowly
-//!   before GST: each sleeps 125% to 150% of its own certification timeout
+//! - [`VerifyDelayPlan`] makes one honest validator, or every honest
+//!   validator but one, verify slowly before GST: each sleeps 125% to 150% of its own certification timeout
 //!   in its first two or three verifications, so the view's certification
 //!   timeout fires while its verification is still pending. The runner lifts
 //!   it ([`lift`]) when phase 1 ends, before the heal and before the clogs
@@ -28,14 +28,13 @@
 //! [`armed`]), as it reads the crash and the clogs; a run nothing armed keeps
 //! the run's own settings on every node.
 
-use super::{MarshalDisrupterInput, invariants::Liveness, knobs};
+use super::{MarshalDisrupterInput, committee, invariants::Liveness, knobs};
 use commonware_consensus::{
     Handoff,
-    simplex::marshal::mocks::harness::NUM_VALIDATORS,
     types::{TermLength, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    BYZANTINE_IDX, FUZZ_LOG_ENV, N4F1C3,
+    Configuration, FUZZ_LOG_ENV, N4F1C3, N7F2C5,
     fault_envelope::Axes,
     hetero::{HeteroExt, HeteroPlan, NodeConfig, WindowScale},
     mode_liveness::ModeLivenessInput,
@@ -46,7 +45,7 @@ use rand::RngExt as _;
 use std::{
     cell::RefCell,
     fmt,
-    ops::{Range, RangeInclusive},
+    ops::RangeInclusive,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -60,13 +59,11 @@ pub const MARSHAL_HETERO_TAG: u8 = 0x42;
 /// Mixed into every byte of the runtime tape for the slow verification.
 pub const MARSHAL_VERIFY_DELAY_TAG: u8 = 0x43;
 
-/// The validators of a run.
-const NODES: usize = NUM_VALIDATORS as usize;
+/// The most validators a plan names: one bit of [`VerifyDelayPlan::nodes`]
+/// each.
+const NODES: usize = u8::BITS as usize;
 
-/// The honest validators: every validator after the Byzantine one.
-const HONEST: Range<usize> = BYZANTINE_IDX + 1..NODES;
-
-const _: () = assert!(BYZANTINE_IDX == 0 && N4F1C3.n as usize == NODES);
+const _: () = assert!(N7F2C5.n as usize <= NODES);
 
 /// One run in this many slows verification.
 const SLOW_VERIFY_ONE_IN: u8 = 4;
@@ -104,21 +101,28 @@ impl VerifyDelayPlan {
         verifications: 0,
     };
 
-    /// The plan of `stream`: one draw in four slows one honest validator, or
-    /// every honest validator but one, by 125% to 150% of its certification
-    /// timeout for two or three verifications; every other draw is
-    /// [`Self::OFF`]. Every draw takes the same values from the stream.
+    /// The plan of `stream` on an `N4F1C3` run ([`Self::draw_for`]).
     pub fn draw(stream: Vec<u8>) -> Self {
+        Self::draw_for(stream, N4F1C3)
+    }
+
+    /// The plan of `stream` on a run of `committee`: one draw in four slows
+    /// one honest validator, or every honest validator but one, by 125% to
+    /// 150% of its certification timeout for two or three verifications;
+    /// every other draw is [`Self::OFF`]. Every draw takes the same values
+    /// from the stream.
+    pub fn draw_for(stream: Vec<u8>, committee: Configuration) -> Self {
+        let honest = committee::honest(committee);
         let mut stream = FuzzRng::new(stream);
         let slow = stream.random_range(0..SLOW_VERIFY_ONE_IN) == 0;
         let pair = stream.random::<bool>();
-        let picked = HONEST.start + stream.random_range(0..HONEST.len());
+        let picked = honest.start + stream.random_range(0..honest.len());
         let factor_pct = stream.random_range(FACTOR_PCT);
         let verifications = stream.random_range(DELAYED_VERIFICATIONS);
         if !slow {
             return Self::OFF;
         }
-        let nodes = HONEST
+        let nodes = honest
             .filter(|node| (*node == picked) != pair)
             .fold(0u8, |nodes, node| nodes | 1 << node);
         Self {
@@ -205,8 +209,9 @@ impl Settings {
     /// from two bytes of a stream over `tape` XOR [`MARSHAL_HETERO_TAG`]
     /// ([`HeteroExt::resolve`]: half the draws homogeneous, three in eight
     /// liveness-safe, one in eight aggressive), and the slow verification
-    /// from a stream over `tape` XOR [`MARSHAL_VERIFY_DELAY_TAG`]
-    /// ([`VerifyDelayPlan::draw`]).
+    /// from a stream over `tape` XOR [`MARSHAL_VERIFY_DELAY_TAG`] over the
+    /// honest validators of the armed committee
+    /// ([`VerifyDelayPlan::draw_for`]).
     pub fn draw(axes: Axes, tape: &[u8]) -> Self {
         #[cfg(test)]
         if let Some(settings) = seams::FORCED.get() {
@@ -219,15 +224,19 @@ impl Settings {
         let raw = [rng.random::<u8>(), rng.random::<u8>()];
         Self {
             hetero: HeteroExt { raw }.resolve(),
-            verify_delay: VerifyDelayPlan::draw(stream(tape, MARSHAL_VERIFY_DELAY_TAG)),
+            verify_delay: VerifyDelayPlan::draw_for(
+                stream(tape, MARSHAL_VERIFY_DELAY_TAG),
+                committee::armed(),
+            ),
         }
     }
 
     /// The settings of node `node`'s engine under `term_length`, from the
-    /// run's own settings `base`: changed for an honest node the plan's
-    /// pattern picks ([`HeteroPlan::node_config`]).
+    /// run's own settings `base`: changed for an honest node of the armed
+    /// committee the plan's pattern picks ([`HeteroPlan::node_config`]).
     pub fn node(&self, node: usize, term_length: TermLength, base: NodeConfig) -> NodeConfig {
-        self.hetero.node_config(node, N4F1C3, term_length, base)
+        self.hetero
+            .node_config(node, committee::armed(), term_length, base)
     }
 
     /// The settings of every honest engine.
@@ -236,7 +245,7 @@ impl Settings {
         term_length: TermLength,
         base: NodeConfig,
     ) -> impl Iterator<Item = NodeConfig> + '_ {
-        HONEST.map(move |node| self.node(node, term_length, base))
+        committee::honest(committee::armed()).map(move |node| self.node(node, term_length, base))
     }
 
     /// The largest lookahead of `base` and of any honest engine under these
@@ -554,11 +563,44 @@ mod tests {
             framing::MARSHAL_TAPE_PAD_TAG,
             framing::SPLIT_TAPE_TAG,
             super::super::crash::START_MODE_TAG,
+            super::super::committee::MARSHAL_COMMITTEE_TAG,
         ];
         assert_eq!(BTreeSet::from(ours).len(), ours.len());
         for tag in ours {
             assert!(!others.contains(&tag), "{tag:#04x} in {others:#04x?}");
         }
+    }
+
+    /// On every committee a slow verification delays one honest validator
+    /// or every honest validator but one, never a Byzantine one, and every
+    /// honest validator is drawn.
+    #[test]
+    fn slow_verification_delays_only_honest_nodes_of_every_committee() {
+        for configuration in committee::COMMITTEES {
+            let honest = committee::honest(configuration);
+            let mut delayed = BTreeSet::new();
+            for seed in 0..1024 {
+                let plan = VerifyDelayPlan::draw_for(tape(seed), configuration);
+                let nodes: Vec<usize> = plan.nodes().collect();
+                if plan.is_off() {
+                    continue;
+                }
+                assert!(
+                    nodes.len() == 1 || nodes.len() == honest.len() - 1,
+                    "{configuration:?} {plan}"
+                );
+                assert!(
+                    nodes.iter().all(|node| honest.contains(node)),
+                    "{configuration:?} {plan}"
+                );
+                delayed.extend(nodes);
+            }
+            assert_eq!(delayed, honest.clone().collect(), "{configuration:?}");
+        }
+        assert_eq!(
+            VerifyDelayPlan::draw(tape(3)),
+            VerifyDelayPlan::draw_for(tape(3), N4F1C3)
+        );
     }
 
     /// A run without a fault axis, the empty input's, draws no settings
@@ -588,7 +630,7 @@ mod tests {
             }
             let nodes: Vec<usize> = plan.nodes().collect();
             assert!(matches!(nodes.len(), 1 | 2), "{plan}");
-            assert!(nodes.iter().all(|node| HONEST.contains(node)), "{plan}");
+            assert!(nodes.iter().all(|node| (1..4).contains(node)), "{plan}");
             assert!(
                 DELAYED_VERIFICATIONS.contains(&plan.verifications()),
                 "{plan}"
