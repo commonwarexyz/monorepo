@@ -40,8 +40,8 @@ use commonware_coding::ReedSolomon;
 use commonware_cryptography::{
     Committable as _, Digested, Digestible as _, Hasher as _, Sha256,
     certificate::{
-        ConstantProvider, Provider, Roster, Scheme as _, ScopeCfg, Scoped, UnboundedCodec,
-        Verifier, mocks::Fixture,
+        Attester as _, ConstantProvider, Provider, Roster, ScopeCfg, Scoped, Signer as _,
+        UnboundedCodec, Verifier, mocks::Fixture,
     },
 };
 use commonware_macros::{select, test_traced};
@@ -2009,10 +2009,14 @@ fn test_transfer_cache_notarizations_archive_through_an_epoch<S: TestScheme>(
                 S::certificate_codec_config_unbounded(),
             )
             .await;
-            let (mgr, block_sync) = mgr.put_notarized(round, block.digest(), &block).await;
+            let (mgr, block_sync) = mgr
+                .put_notarized(round, block.digest(), &block)
+                .await
+                .unwrap();
             let (mgr, put) = mgr
                 .put_notarization(round, block.digest(), &notarization)
-                .await;
+                .await
+                .unwrap();
             let (mgr, sync) = mgr.start_sync_notarizations(round).await;
             block_sync.await.expect("block sync");
             put.await.expect("notarization put");

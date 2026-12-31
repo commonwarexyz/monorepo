@@ -14,7 +14,7 @@ use crate::{
 };
 use commonware_cryptography::{
     Digest,
-    certificate::{Attestation, Scheme as _},
+    certificate::{Attestation, Signer as _},
 };
 use commonware_utils::Participant;
 

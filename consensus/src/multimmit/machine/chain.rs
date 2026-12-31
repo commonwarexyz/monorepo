@@ -27,7 +27,6 @@ use crate::{
     types::{Epoch, Height, Participant, View},
 };
 use commonware_cryptography::{Digest, Hasher};
-use commonware_utils::{Faults as _, N5f1};
 use std::{ops::Bound, sync::Arc};
 
 /// The greatest known, DA-certified, and locally DA-voted heights on one chain.
@@ -60,15 +59,9 @@ pub(crate) struct ChainHeights {
 /// `n * ceil(n / (f + 1))` views, every validator is therefore a candidate on the entry before
 /// every schedule position. A certificate that one correct forwarder holds reaches every scheduled
 /// leader, whatever the schedule.
-pub(crate) fn forwards_at(view: View, participant: Participant, participants: usize) -> bool {
-    let Ok(count) = u32::try_from(participants) else {
-        return false;
-    };
-    if count == 0 {
-        return false;
-    }
-    let width = u64::from(N5f1::max_faults(count) + 1);
-    let count = u64::from(count);
+pub(crate) fn forwards_at(view: View, participant: Participant, codec: CodecConfig) -> bool {
+    let width = codec.safe_rank() as u64;
+    let count = codec.participants() as u64;
     let view = view.get();
     let rotation = ((view % count) + (view / count) % count) % count;
     let start = rotation * width % count;

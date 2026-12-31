@@ -5,7 +5,7 @@ use crate::simplex::{
     types::{Finalize, Notarize, Proposal, Vote},
 };
 use commonware_codec::{DecodeExt, Encode};
-use commonware_cryptography::{Hasher, certificate::Scheme};
+use commonware_cryptography::{Hasher, certificate::Attester};
 use commonware_math::algebra::Random;
 use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::{Clock, ContextCell, Handle, Spawner, spawn_cell};
@@ -13,11 +13,11 @@ use rand_core::CryptoRng;
 use std::marker::PhantomData;
 use tracing::debug;
 
-pub struct Config<S: Scheme> {
+pub struct Config<S: Attester> {
     pub scheme: S,
 }
 
-pub struct Conflicter<E: Clock + CryptoRng + Spawner, S: Scheme, H: Hasher> {
+pub struct Conflicter<E: Clock + CryptoRng + Spawner, S: Attester, H: Hasher> {
     context: ContextCell<E>,
     scheme: S,
     _hasher: PhantomData<H>,

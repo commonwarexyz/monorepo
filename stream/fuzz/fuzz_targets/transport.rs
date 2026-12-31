@@ -4,6 +4,7 @@ use commonware_cryptography::{
     Blake3, ChaCha20Poly1305, Signer,
     ed25519::{PrivateKey, PublicKey},
 };
+use commonware_parallel::Sequential;
 use commonware_runtime::{Runner, Spawner, Supervisor as _, deterministic, mocks};
 use commonware_stream::{
     Entry as _, SakeCups, SakeCupsSuite, Upgrader as _,
@@ -62,6 +63,7 @@ fn fuzz(input: FuzzInput) {
             Identity::new(dialer_signer.public_key()).with::<Blake3>(dialer_signer.clone(), X25519),
             Duration::from_secs(1),
             Duration::from_secs(1),
+            Sequential,
         ));
         let suite = suite_of(&dialer_handshake, listener_signer.public_key(), sake, cups);
         let dialer_handshake = Timeout::new(dialer_handshake, NZDuration!(Duration::from_secs(1)));
@@ -71,6 +73,7 @@ fn fuzz(input: FuzzInput) {
                 .with::<Blake3>(listener_signer.clone(), X25519),
             Duration::from_secs(1),
             Duration::from_secs(1),
+            Sequential,
         ));
         let listener_suite = suite_of(&listener_handshake, dialer_signer.public_key(), sake, cups);
         let listener_handshake =

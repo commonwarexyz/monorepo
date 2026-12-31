@@ -48,6 +48,7 @@ impl<S: Simd> Operation<S> for Group<'_> {
         if self.inputs.len() >= x86_v4c_min_width(self.inputs[0].len()) {
             wide(simd, self.inputs, self.out);
         } else {
+            simd.zero_upper();
             narrow(simd, self.inputs, self.out);
         }
     }

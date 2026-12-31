@@ -1,16 +1,19 @@
 //! Certificates with a signer bitmap and one signature per set bit.
 
 use super::Bundle;
-use crate::{Signature, certificate::Signers};
+use crate::{
+    PublicKey, Signature,
+    certificate::{Signers, Subject},
+};
 #[cfg(not(feature = "std"))]
 use alloc::{sync::Arc, vec::Vec};
 use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error, Read, Write, types::lazy::Lazy};
 use commonware_utils::{
     Faults, Widen,
-    ordered::{Quorum, Set},
+    ordered::{BiMap, Set},
 };
-use core::fmt;
+use core::{fmt, num::NonZeroU32};
 #[cfg(feature = "std")]
 use std::sync::Arc;
 
@@ -49,8 +52,9 @@ impl<S: Signature> Certificate<S> {
         if self.signers().len() != participants.len() {
             return None;
         }
+        let n = NonZeroU32::new(participants.len().try_into().ok()?)?;
         let count = self.signers().count();
-        (count == self.signatures().len() && count >= Widen::widen(participants.quorum::<F>()))
+        (count == self.signatures().len() && count >= Widen::widen(F::quorum(n)))
             .then_some(&self.inner.bundle)
     }
 
@@ -73,6 +77,34 @@ impl<S: Signature> Certificate<S> {
     /// Returns the signatures in signer index order.
     pub fn signatures(&self) -> &[Lazy<S>] {
         self.inner.bundle.signatures()
+    }
+
+    /// Checks the quorum required by `F` and verifies each signature on `subject`
+    /// against the authenticated public keys in participant order.
+    pub fn verify<F: Faults, T: Subject>(
+        &self,
+        participants: &BiMap<impl Ord, impl PublicKey<Signature = S>>,
+        namespace: &T::Namespace,
+        subject: T,
+    ) -> bool {
+        // Check the signer count and quorum before decoding signatures.
+        let Some(bundle) = self.bundle_for::<F>(participants.keys()) else {
+            return false;
+        };
+
+        // Prepare the shared subject once for the whole bundle.
+        let namespace = subject.namespace(namespace);
+        let message = subject.message();
+        bundle.verify_each(self.signers().iter(), |signer, signature| {
+            participants
+                .value(signer.into())
+                .is_some_and(|key| key.verify(namespace, &message, signature))
+        })
+    }
+
+    /// Bounds the signer bitmap and one signature per participant, saturating at `usize::MAX`.
+    pub fn max_encode_size(participants: u32) -> usize {
+        crate::certificate::max_individual_certificate_size(participants, S::SIZE)
     }
 }
 

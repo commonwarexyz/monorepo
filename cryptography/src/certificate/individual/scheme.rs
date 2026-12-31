@@ -4,14 +4,14 @@ use super::{Bundle, Certificate, bundle::collect_signatures};
 use crate::{
     BatchEntry, BatchVerifier, Digest, Signer, Verifier as _,
     certificate::{
-        AssemblyError, Attestation, Bundler, Claim, Namespace, Scheme, Subject, Term, Verification,
-        Verifier,
+        self, AssemblyError, Attestation, Attester, Bundler, Claim, Namespace, Subject, Term,
+        Verification, Verifier,
     },
 };
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, vec::Vec};
 use bytes::Bytes;
-use commonware_codec::{FixedSize, Read, types::lazy::Lazy};
+use commonware_codec::{Read, types::lazy::Lazy};
 use commonware_parallel::Strategy;
 use commonware_utils::{
     Array, Faults, Participant,
@@ -101,7 +101,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
     /// Signs a subject and returns the attestation.
     pub fn sign<S>(&self, subject: impl Subject<Namespace = N>) -> Option<Attestation<S>>
     where
-        S: Scheme<Signature = K::Signature>,
+        S: certificate::Signer<Signature = K::Signature>,
     {
         let (index, private_key) = self.signer.as_ref()?;
 
@@ -120,7 +120,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         attestation: &Attestation<S>,
     ) -> bool
     where
-        S: Scheme<Signature = K::Signature>,
+        S: Attester<Signature = K::Signature>,
     {
         let Some(public_key) = self.participants.value(attestation.signer.into()) else {
             return false;
@@ -144,7 +144,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         attestations: I,
     ) -> Verification<S>
     where
-        S: Scheme<Signature = K::Signature>,
+        S: Attester<Signature = K::Signature>,
         R: CryptoRng,
         I: IntoIterator<Item = Attestation<S>>,
     {
@@ -180,7 +180,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         attestations: NonEmpty<I>,
     ) -> Result<Certificate<K::Signature>, AssemblyError>
     where
-        S: Scheme<Signature = K::Signature>,
+        S: Attester<Signature = K::Signature>,
         I: Iterator<Item = Attestation<S>>,
     {
         // Require a quorum of distinct signers before sorting.
@@ -212,19 +212,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         S: Verifier,
         R: CryptoRng,
     {
-        // Check the signer count and quorum before decoding signatures.
-        let Some(bundle) = certificate.bundle_for::<S::Faults>(self.participants()) else {
-            return false;
-        };
-
-        // Prepare the shared subject once for the whole bundle.
-        let namespace = subject.namespace(&self.namespace);
-        let message = subject.message();
-        bundle.verify_each(certificate.signers().iter(), |signer, signature| {
-            self.participants
-                .value(signer.into())
-                .is_some_and(|key| key.verify(namespace, &message, signature))
-        })
+        certificate.verify::<S::Faults, _>(&self.participants, &self.namespace, subject)
     }
 
     /// Lists signatures in the order supplied by the caller.
@@ -233,7 +221,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         attestations: NonEmpty<I>,
     ) -> Result<Bundle<K::Signature>, AssemblyError>
     where
-        S: Scheme<Signature = K::Signature>,
+        S: Attester<Signature = K::Signature>,
         I: Iterator<Item = &'a Attestation<S>>,
     {
         Bundle::assemble(self.participants.keys(), attestations)
@@ -246,7 +234,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         bundle: &Bundle<K::Signature>,
     ) -> bool
     where
-        S: Scheme<Signature = K::Signature>,
+        S: Attester<Signature = K::Signature>,
         S::Subject<'a, D>: Subject<Namespace = N>,
         D: Digest,
     {
@@ -293,10 +281,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
     /// Returns an upper bound on the encoded certificate size for at most `participants`
     /// participants.
     pub fn max_certificate_size(participants: u32) -> usize {
-        crate::certificate::max_individual_certificate_size(
-            participants,
-            <K::Signature as FixedSize>::SIZE,
-        )
+        Certificate::<K::Signature>::max_encode_size(participants)
     }
 
     /// Encoding configuration for bounded-size certificate decoding used in network payloads.
@@ -329,7 +314,7 @@ where
         strategy: &impl Strategy,
     ) -> Verification<S>
     where
-        S: Scheme<Signature = K::Signature>,
+        S: Attester<Signature = K::Signature>,
         R: CryptoRng,
         I: IntoIterator<Item = Attestation<S>>,
     {
@@ -498,10 +483,9 @@ where
 /// scheme for signing keys of type `$private_key`.
 ///
 /// Prefix with `batch,` when `<$private_key as Signer>::PublicKey` implements [`BatchVerifier`].
-/// A scheme declared with `batch,` verifies attestations and certificates in batches, isolates
-/// invalid certificates by bisection in `Verifier::verify_certificates`, and reports
-/// `Scheme::is_batchable` as `true`. Without `batch,`, the scheme verifies signatures one by one
-/// and reports `Scheme::is_batchable` as `false`.
+/// This batches both attestations and certificates. `Verifier::verify_certificates` bisects
+/// failed batches to isolate bad certificates. Without `batch,` the scheme checks signatures
+/// individually. `Attester::is_batchable` reports whether batching is enabled.
 ///
 /// `$name` names the signature scheme in the generated docs. The optional `$param: $bound` adds a
 /// type parameter to `Scheme`, after the identity type, that `$private_key` may use. The other
@@ -598,12 +582,24 @@ macro_rules! impl_certificate_individual {
         }
 
         #[doc = ::core::concat!($name, " signing scheme wrapper.")]
-        #[derive(Clone, Debug)]
+        #[derive(Clone)]
         pub struct Scheme<N: commonware_utils::Array $(, $param: $bound)?> {
             /// Verification state, plus the signing material of a signer.
             generic: $crate::certificate::individual::Generic<N, $private_key, $namespace>,
             /// Index of the local participant name for an instance built with [`Self::member`].
             member: Option<commonware_utils::Participant>,
+        }
+
+        // Generic formats the signer index without requiring Debug on the signing key.
+        impl<N: commonware_utils::Array $(, $param: $bound)?> ::core::fmt::Debug
+            for Scheme<N $(, $param)?>
+        {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                f.debug_struct("Scheme")
+                    .field("generic", &self.generic)
+                    .field("member", &self.member)
+                    .finish()
+            }
         }
 
         impl<N: commonware_utils::Array $(, $param: $bound)?> Scheme<N $(, $param)?> {
@@ -777,17 +773,10 @@ macro_rules! impl_certificate_individual {
             }
         }
 
-        impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Scheme
+        impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Attester
             for Scheme<N $(, $param)?>
         {
             type Signature = <$private_key as $crate::Signer>::Signature;
-
-            fn sign<D: $crate::Digest>(
-                &self,
-                subject: Self::Subject<'_, D>,
-            ) -> Option<$crate::certificate::Attestation<Self>> {
-                self.generic.sign(subject)
-            }
 
             fn verify_attestation<R, D>(
                 &self,
@@ -865,6 +854,17 @@ macro_rules! impl_certificate_individual {
 
             fn is_batchable() -> bool {
                 $crate::impl_certificate_individual!(@mode $mode, single { false } batch { true })
+            }
+        }
+
+        impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Signer
+            for Scheme<N $(, $param)?>
+        {
+            fn sign<D: $crate::Digest>(
+                &self,
+                subject: Self::Subject<'_, D>,
+            ) -> Option<$crate::certificate::Attestation<Self>> {
+                self.generic.sign(subject)
             }
         }
 

@@ -31,9 +31,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 ///
 /// Clones start with the same state. Updating or clearing one must leave the other unchanged.
 ///
-/// Transcript state can contain shared secrets. `zeroize` must clear the state and all buffered
-/// input. Implementations must also wipe any hashers they create for `snapshot` or `noise`.
-pub trait Hasher: crate::Hasher + Clone + Zeroize {
+/// Implementations must wipe temporary hashers after deriving noise.
+pub trait Hasher: crate::SecretHasher<Digest: FixedArray<32>> + Clone {
     /// Start a derived state bound to the operation tag and parent summary.
     ///
     /// The default feeds `tag` and then `parent` to `update`. If `update` can panic after
@@ -43,9 +42,6 @@ pub trait Hasher: crate::Hasher + Clone + Zeroize {
         hasher.update(&[tag]).update(parent);
         hasher
     }
-
-    /// Return the 32-byte digest without disturbing the running state.
-    fn snapshot(&self) -> [u8; 32];
 
     /// Derive a deterministic byte stream from the tag, parent summary and label. The
     /// label slices hold the payload and its encoded length, in that order.
@@ -419,7 +415,7 @@ impl<H: Hasher> Transcript<H> {
             flush(&mut *hasher, self.pending, self.version);
             hasher.snapshot()
         };
-        Summary { hash }
+        Summary { hash: hash.into() }
     }
 
     /// Use a signer to create a signature over this transcript.
@@ -564,7 +560,7 @@ impl arbitrary::Arbitrary<'_> for Summary {
 mod test {
     use super::*;
     use crate::{
-        BatchEntry, BatchVerifier,
+        BatchEntry, BatchVerifier, SecretHasher as _,
         ed25519::{PrivateKey, PublicKey},
     };
     use blake3::BLOCK_LEN;
@@ -642,7 +638,7 @@ mod test {
     ) {
         let mut actual = Blake3::default();
         flush(&mut actual, u64::MAX, version);
-        assert_eq!(actual.snapshot(), *blake3::hash(&length).as_bytes());
+        assert_eq!(actual.snapshot().as_ref(), blake3::hash(&length).as_bytes());
     }
 
     #[test]

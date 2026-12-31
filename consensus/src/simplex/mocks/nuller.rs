@@ -5,17 +5,17 @@ use crate::simplex::{
     types::{Finalize, Nullify, Vote},
 };
 use commonware_codec::{DecodeExt, Encode};
-use commonware_cryptography::{Hasher, certificate::Scheme};
+use commonware_cryptography::{Hasher, certificate::Attester};
 use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::{ContextCell, Handle, Spawner, spawn_cell};
 use std::marker::PhantomData;
 use tracing::debug;
 
-pub struct Config<S: Scheme> {
+pub struct Config<S: Attester> {
     pub scheme: S,
 }
 
-pub struct Nuller<E: Spawner, S: Scheme, H: Hasher> {
+pub struct Nuller<E: Spawner, S: Attester, H: Hasher> {
     context: ContextCell<E>,
     scheme: S,
     _hasher: PhantomData<H>,

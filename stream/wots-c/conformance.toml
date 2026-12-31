@@ -1,3 +1,7 @@
 ["commonware_stream_wots_c::conformance::WotsCWire"]
 n_cases = 8
-hash = "f883ba6176824e45f5a25664bf4de3bf4342ba68aaf50bd3b152d433a0ec6a3a"
+hash = "f15f12ca1f2fd4da8c1488541e249365f08cb421b51ba7ae1b7a5681266bb322"
+
+["commonware_stream_wots_c::conformance::codec::CodecConformance<ChainKey<WotsCBlake3W256Balanced>>"]
+n_cases = 65536
+hash = "c0501d4a691d1fccec7c5906e8608228569d24164150edd215838593e3b77512"

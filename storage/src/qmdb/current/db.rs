@@ -18,6 +18,7 @@ use crate::{
             operation::{Operation, update::Update},
         },
         current::{
+            batch::MerkleizedBatch,
             grafting,
             proof::{OpsRootWitness, RangeProof, RangeProofSpec, constant::OperationProof},
         },
@@ -334,16 +335,15 @@ where
         self.any.prefetch(keys)
     }
 
-    /// Return a future that reads the first `candidates` operations at or above `floor` that this
-    /// database counts as active into the page cache. See
-    /// [`any::Db::prefetch_floor`](crate::qmdb::any::Db::prefetch_floor).
-    pub fn prefetch_floor(
+    /// Return a future that reads the operations a child of `batch` is likely to read when it
+    /// raises the inactivity floor into the page cache. See
+    /// [`any::Db::prefetch_child_floor`](crate::qmdb::any::Db::prefetch_child_floor).
+    pub fn prefetch_child_floor(
         &self,
-        floor: Location<F>,
-        candidates: usize,
+        batch: &MerkleizedBatch<F, H, U, N, S>,
     ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<F, E, C, I, H, U, N, S>
     {
-        self.any.prefetch_floor(floor, candidates)
+        self.any.prefetch_child_floor(&batch.inner)
     }
 
     /// Return the readable operation range `[start, end)`.

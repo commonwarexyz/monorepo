@@ -37,7 +37,7 @@ use core::{
 compile_error!(concat!(
     "a stability cfg must be set when building in the monorepo\n",
     "\n",
-    "RUSTFLAGS, RUSTDOCFLAGS or target rustflags replaced the flags in `.cargo/config.toml`.\n",
+    "RUSTFLAGS or RUSTDOCFLAGS replaced the flags in `.cargo/config.toml`.\n",
     "Add one of these to the flags you set:\n",
     "  --cfg commonware_stability_WIP    compiles everything (the default here)\n",
     "  --cfg commonware_stability_ALPHA  compiles what consumers get",

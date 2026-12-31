@@ -8,12 +8,12 @@ use commonware_cryptography::{
             variant::{MinPk, MinSig, Variant},
         },
     },
-    certificate::{Attestation, Scheme as _},
+    certificate::{Attestation, Signer as _},
     ed25519::{self, PrivateKey},
     impl_certificate_bls12381_threshold,
     sha256::Digest as Sha256Digest,
 };
-use commonware_utils::{Faults, N3f1, TestRng, TryCollect, ordered::Set};
+use commonware_utils::{Faults, N3f1, NZU32, TestRng, TryCollect, ordered::Set};
 use criterion::{Criterion, criterion_group};
 use rand::seq::SliceRandom;
 
@@ -40,7 +40,7 @@ fn setup<V: Variant>(mode: Mode, n: u32) -> (Threshold<V>, Vec<Attestation<Thres
     // Scheme construction warms the shared partial-public-key cache before timing.
     let attestations = selected
         .into_iter()
-        .take(N3f1::quorum(n) as usize + 1)
+        .take(N3f1::quorum(NZU32!(n)) as usize + 1)
         .map(|share| {
             Scheme::signer(NAMESPACE, participants.clone(), sharing.clone(), share)
                 .expect("share must match a participant")
@@ -58,7 +58,7 @@ fn setup<V: Variant>(mode: Mode, n: u32) -> (Threshold<V>, Vec<Attestation<Thres
 fn bench_variant<V: Variant>(c: &mut Criterion, variant: &str) {
     for mode in [Mode::NonZeroCounter, Mode::RootsOfUnity] {
         for (n, quorum) in [(100, 67), (298, 199)] {
-            assert_eq!(N3f1::quorum(n), quorum);
+            assert_eq!(N3f1::quorum(NZU32!(n)), quorum);
             let (scheme, attestations) = setup::<V>(mode, n);
             for case in [Case::Valid, Case::Bad, Case::Spare, Case::Split] {
                 bench_case::<_, Sha256Digest>(

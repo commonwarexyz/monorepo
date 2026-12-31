@@ -44,7 +44,7 @@ impl<R> Counted<R> {
 
 fn unwrap<R>(attestation: &certificate::Attestation<Counted<R>>) -> certificate::Attestation<R>
 where
-    R: certificate::Scheme,
+    R: certificate::Attester,
 {
     certificate::Attestation {
         signer: attestation.signer,
@@ -54,7 +54,7 @@ where
 
 fn wrap<R>(attestation: certificate::Attestation<R>) -> certificate::Attestation<Counted<R>>
 where
-    R: certificate::Scheme,
+    R: certificate::Attester,
 {
     certificate::Attestation {
         signer: attestation.signer,
@@ -64,7 +64,7 @@ where
 
 fn wrap_verification<R>(verification: Verification<R>) -> Verification<Counted<R>>
 where
-    R: certificate::Scheme,
+    R: certificate::Attester,
 {
     Verification::new(
         verification.verified.into_iter().map(wrap).collect(),
@@ -74,7 +74,7 @@ where
 
 impl<R> Verifier for Counted<R>
 where
-    R: certificate::Scheme,
+    R: certificate::Attester,
 {
     type Subject<'a, D: DigestTrait> = R::Subject<'a, D>;
     type Faults = R::Faults;
@@ -120,7 +120,7 @@ where
     }
 }
 
-impl<R: certificate::Scheme> certificate::Roster for Counted<R> {
+impl<R: certificate::Attester> certificate::Roster for Counted<R> {
     type Name = R::Name;
 
     fn me(&self) -> Option<Membership> {
@@ -132,18 +132,11 @@ impl<R: certificate::Scheme> certificate::Roster for Counted<R> {
     }
 }
 
-impl<R: certificate::Scheme> certificate::Scheme for Counted<R> {
+impl<R: certificate::Attester> certificate::Attester for Counted<R> {
     type Signature = R::Signature;
 
     fn is_batchable() -> bool {
         R::is_batchable()
-    }
-
-    fn sign<D: DigestTrait>(
-        &self,
-        subject: Self::Subject<'_, D>,
-    ) -> Option<certificate::Attestation<Self>> {
-        self.inner.sign::<D>(subject).map(wrap)
     }
 
     fn verify_attestation<G, D>(
@@ -232,16 +225,17 @@ impl<R: certificate::Scheme> certificate::Scheme for Counted<R> {
         )
     }
 
-    fn is_stateful(&self) -> bool {
-        self.inner.is_stateful()
-    }
-
-    fn recover_signature(&self, signature: &Self::Signature) -> Option<u64> {
-        self.inner.recover_signature(signature)
-    }
-
     fn is_attributable() -> bool {
         R::is_attributable()
+    }
+}
+
+impl<R: certificate::Signer> certificate::Signer for Counted<R> {
+    fn sign<D: DigestTrait>(
+        &self,
+        subject: Self::Subject<'_, D>,
+    ) -> Option<certificate::Attestation<Self>> {
+        self.inner.sign::<D>(subject).map(wrap)
     }
 }
 

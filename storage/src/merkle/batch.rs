@@ -804,7 +804,7 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
     /// # Errors
     ///
     /// Returns [`Error::LeafOutOfBounds`] if `loc` is beyond the current leaf count, or
-    /// [`Error::ElementPruned`] if the leaf has been pruned.
+    /// [`Error::ElementPruned`] if the leaf is below the parent's pruning boundary.
     fn validate_loc(&self, loc: Location<F>) -> Result<Position<F>, Error<F>> {
         if loc >= self.leaves() {
             return Err(Error::LeafOutOfBounds(loc));
@@ -820,7 +820,9 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
     /// # Errors
     ///
     /// Returns [`Error::LeafOutOfBounds`] if `loc` is not an existing leaf.
-    /// Returns [`Error::ElementPruned`] if the leaf has been pruned.
+    /// Returns [`Error::ElementPruned`] if the leaf is below the parent's pruning boundary, which
+    /// is the base's boundary when the parent was created or merkleized. A later prune of the base
+    /// is not detected here (see [`Self::merkleize`]).
     pub fn update_leaf(
         mut self,
         hasher: &impl Hasher<F, Digest = D>,
@@ -922,7 +924,7 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
                 tip_peaks,
             }),
             base_size: self.parent.base_size,
-            pruning_boundary: self.parent.pruning_boundary(),
+            pruning_boundary: base.pruning_boundary(),
             ancestors,
             strategy: self.parent.strategy.clone(),
         })
@@ -1113,8 +1115,8 @@ pub struct MerkleizedBatch<F: Family, D: Digest, S: Strategy> {
     /// by all descendants.
     pub(crate) base_size: Position<F>,
 
-    /// Pruning boundary of the [`Mem`] when the batch chain was forked. Inherited
-    /// unchanged by all descendants, like `base_size`.
+    /// Pruning boundary of the base when this batch was merkleized, or of the [`Mem`] a batch
+    /// created from it represents. A child rejects updates to leaves below it.
     pruning_boundary: Location<F>,
 
     /// Records of the non-empty ancestors retained at merkleize, in root-to-tip order: every one
@@ -1815,6 +1817,33 @@ mod tests {
             .merkleize(&base, &hasher);
         base.apply_batch(&batch).unwrap();
         assert_eq!(batch_root(&m, &hasher), mem_root(&base, &hasher));
+    }
+
+    /// A child rejects updates to leaves the base pruned before its parent was merkleized, even
+    /// when the parent was created before that prune.
+    fn update_leaf_pruned_before_parent_merkleized<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let mut base = build_reference::<F>(&hasher, 100);
+        let element = hasher.digest(&100u64.to_be_bytes());
+        let parent = base.new_batch().add(&hasher, &element);
+        base.prune(Location::new(27)).unwrap();
+        let parent = parent.merkleize(&base, &hasher);
+        assert_eq!(parent.pruning_boundary(), base.pruning_boundary());
+
+        let pruned = parent
+            .new_batch()
+            .update_leaf(&hasher, Location::new(5), b"updated-element");
+        assert!(matches!(pruned, Err(Error::ElementPruned(_))));
+
+        // A leaf the base still holds can be updated, and the chain applies to the pruned base.
+        let child = parent
+            .new_batch()
+            .update_leaf(&hasher, Location::new(80), b"updated-element")
+            .unwrap()
+            .merkleize(&base, &hasher);
+        base.apply_batch(&parent).unwrap();
+        base.apply_batch(&child).unwrap();
+        assert_eq!(batch_root(&child, &hasher), mem_root(&base, &hasher));
     }
 
     fn update_out_of_bounds<F: Family>() {
@@ -2563,6 +2592,10 @@ mod tests {
         update_leaf_element::<crate::mmr::Family>();
     }
     #[test]
+    fn mmr_update_leaf_pruned_before_parent_merkleized() {
+        update_leaf_pruned_before_parent_merkleized::<crate::mmr::Family>();
+    }
+    #[test]
     fn mmr_update_out_of_bounds() {
         update_out_of_bounds::<crate::mmr::Family>();
     }
@@ -2748,6 +2781,10 @@ mod tests {
     #[test]
     fn mmb_update_leaf_element() {
         update_leaf_element::<crate::mmb::Family>();
+    }
+    #[test]
+    fn mmb_update_leaf_pruned_before_parent_merkleized() {
+        update_leaf_pruned_before_parent_merkleized::<crate::mmb::Family>();
     }
     #[test]
     fn mmb_update_out_of_bounds() {

@@ -29,6 +29,13 @@ pub(crate) fn validate_frame_len(len: usize, max_message_size: u32) -> Result<u3
         .ok_or(Error::SendTooLarge(len))
 }
 
+/// Returns the prefix of a frame of `len` bytes, as [recv_frame] reads it.
+///
+/// Senders that build frames in their own buffers use it to size and write the prefix.
+pub(crate) const fn frame_prefix(len: u32) -> UInt<u32> {
+    UInt(len)
+}
+
 /// Sends data to the sink with a varint length prefix.
 ///
 /// The prefix is prepended to the message as its own buffer, so this function does not copy the
@@ -42,7 +49,7 @@ pub async fn send_frame<S: Sink>(
 ) -> Result<(), Error> {
     let mut bufs = bufs.into();
     let len = validate_frame_len(bufs.len(), max_message_size)?;
-    bufs.prepend(IoBuf::from(UInt(len).encode()));
+    bufs.prepend(IoBuf::from(frame_prefix(len).encode()));
     sink.send(bufs).await.map_err(Error::SendFailed)
 }
 

@@ -156,7 +156,12 @@ where
     U: Update,
     S: Strategy,
     Operation<F, U>: Codec,
-    Self: BatchableDb<Family = F, Key = U::Key, Value = U::Value>,
+    Self: BatchableDb<
+            Family = F,
+            Key = U::Key,
+            Value = U::Value,
+            Merkleized = Arc<MerkleizedBatch<F, H, U, S>>,
+        >,
 {
     type Digest = H::Digest;
 
@@ -178,12 +183,11 @@ where
         Self::prefetch(self, keys)
     }
 
-    fn prefetch_floor(
+    fn prefetch_child_floor(
         &self,
-        floor: Location<F>,
-        candidates: usize,
+        batch: &Self::Merkleized,
     ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
-        Self::prefetch_floor(self, floor, candidates)
+        Self::prefetch_child_floor(self, batch)
     }
 
     fn root(&self) -> H::Digest {
@@ -237,7 +241,12 @@ where
     U: Update,
     S: Strategy,
     Operation<F, U>: Codec,
-    Self: BatchableDb<Family = F, Key = U::Key, Value = U::Value>,
+    Self: BatchableDb<
+            Family = F,
+            Key = U::Key,
+            Value = U::Value,
+            Merkleized = Arc<MerkleizedBatch<F, H, U, S>>,
+        >,
 {
     type Operation = Operation<F, U>;
 

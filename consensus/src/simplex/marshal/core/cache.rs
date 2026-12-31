@@ -1,3 +1,4 @@
+use super::durability::{Interrupted, written};
 use crate::{
     simplex::{
         marshal::core::{Buffer, Variant},
@@ -104,7 +105,6 @@ where
 {
     /// Prune view-indexed archives to the given view.
     async fn prune_by_view(mut self, min_view: View) -> Self {
-        // View retention is a minimum. A restart may recover a section still being deleted.
         // Each archive keeps the completion for epoch teardown.
         (
             (self.verified_blocks, _),
@@ -128,6 +128,21 @@ where
         .unwrap_or_else(|e| panic!("failed to prune archives: {e}"));
         debug!(min_view = %min_view, "pruned archives");
         self
+    }
+
+    /// First view of the oldest section that pruning keeps in any view-indexed archive.
+    fn retained_view(&self) -> View {
+        let retained = self
+            .verified_blocks
+            .retained_start()
+            .min(self.notarized_blocks.retained_start())
+            .min(
+                self.notarizations
+                    .as_ref()
+                    .map_or(u64::MAX, |archive| archive.retained_start()),
+            )
+            .min(self.finalizations.retained_start());
+        View::new(retained)
     }
 
     /// Prune height-indexed archives to the given height.
@@ -202,6 +217,11 @@ where
     /// the current epoch) therefore has nothing stored for most of the range.
     metadata: Metadata<R, u8, (Epoch, Epoch)>,
 
+    /// Where the kept view sections started when a prune last deleted one, or `None` if no prune
+    /// has. The archives forget their floor on restart, so opening this epoch prunes it to this
+    /// view again.
+    view_floor: Option<Round>,
+
     /// A map from epoch to its cache
     caches: BTreeMap<Epoch, Cache<R, V, S>>,
 }
@@ -248,8 +268,24 @@ where
             block_codec_config,
             certificate_codec_config,
             metadata,
+            view_floor: None,
             caches: BTreeMap::new(),
         }
+    }
+
+    /// Restore the floor that [`Self::view_floor`] returned before a restart. Call this before
+    /// opening any epoch.
+    pub(crate) fn restore_view_floor(&mut self, floor: Option<Round>) {
+        assert!(self.caches.is_empty(), "an open epoch would miss the floor");
+        self.view_floor = floor;
+    }
+
+    /// The round at which the kept view sections started when a prune last deleted one.
+    ///
+    /// The archives enforce at least this floor, so restoring it skips no write they would have
+    /// accepted. Restoring an older one only repeats old writes.
+    pub(crate) const fn view_floor(&self) -> Option<Round> {
+        self.view_floor
     }
 
     /// Load the persisted epoch caches so that lookups by digest find blocks written before the
@@ -314,13 +350,15 @@ where
     ///
     /// If the epoch is less than the minimum cached epoch, then it has already been pruned,
     /// and this will return `None` without running `op`.
+    ///
+    /// An interrupted `op` consumes the archive it wrote to, so it ends the whole cache.
     async fn with_epoch<T, Fut>(
         mut self,
         epoch: Epoch,
         op: impl FnOnce(Cache<R, V, S>) -> Fut,
-    ) -> (Self, Option<T>)
+    ) -> Result<(Self, Option<T>), Interrupted>
     where
-        Fut: Future<Output = (Cache<R, V, S>, T)>,
+        Fut: Future<Output = Result<(Cache<R, V, S>, T), Interrupted>>,
     {
         let cache = if let Some(cache) = self.caches.remove(&epoch) {
             cache
@@ -328,7 +366,7 @@ where
             // If the epoch is less than the epoch floor, then it has already been pruned
             let (floor, ceiling) = self.get_metadata();
             if epoch < floor {
-                return (self, None);
+                return Ok((self, None));
             }
 
             // Update the metadata (metadata-first is safe; init is idempotent)
@@ -340,9 +378,9 @@ where
             self.init_epoch(epoch).await;
             self.caches.remove(&epoch).expect("epoch just initialized")
         };
-        let (cache, out) = op(cache).await;
+        let (cache, out) = op(cache).await?;
         self.caches.insert(epoch, cache);
-        (self, Some(out))
+        Ok((self, Some(out)))
     }
 
     /// Helper to initialize the cache for a given epoch.
@@ -395,16 +433,22 @@ where
                 self.certificate_codec_config.clone(),
             ),
         );
-        let existing = self.caches.insert(
-            epoch,
-            Cache {
-                verified_blocks,
-                notarized_blocks,
-                certified_blocks,
-                notarizations,
-                finalizations,
-            },
-        );
+        let mut cache = Cache {
+            verified_blocks,
+            notarized_blocks,
+            certified_blocks,
+            notarizations,
+            finalizations,
+        };
+
+        // Skip writes to deleted sections, as before the restart, and finish deleting any that
+        // remain.
+        if let Some(floor) = self.view_floor
+            && floor.epoch() == epoch
+        {
+            cache = cache.prune_by_view(floor.view()).await;
+        }
+        let existing = self.caches.insert(epoch, cache);
         assert!(existing.is_none(), "cache already exists for epoch {epoch}");
     }
 
@@ -464,18 +508,25 @@ where
         round: Round,
         digest: <V::Block as Digestible>::Digest,
         block: &V::Block,
-    ) -> (Self, Handle<()>) {
+    ) -> Result<(Self, Handle<()>), Interrupted> {
         let handle;
         (self, handle) = self
             .with_epoch(round.epoch(), |mut cache| async move {
                 let handle;
+                let archive = Self::buffer_once_at_view(
+                    cache.verified_blocks,
+                    round,
+                    digest,
+                    block,
+                    "verified block",
+                )
+                .await?;
                 (cache.verified_blocks, handle) =
-                    Self::put_once_at_view(cache.verified_blocks, round, digest, block, "verified")
-                        .await;
-                (cache, handle)
+                    written(archive.start_sync().await, "verified block")?;
+                Ok((cache, handle))
             })
-            .await;
-        (self, handle.unwrap_or_else(|| Handle::ready(Ok(()))))
+            .await?;
+        Ok((self, handle.unwrap_or_else(|| Handle::ready(Ok(())))))
     }
 
     /// Start a write to the height-indexed cache for a fetched block, certified or otherwise.
@@ -491,12 +542,12 @@ where
         height: Height,
         digest: <V::Block as Digestible>::Digest,
         block: &V::Block,
-    ) -> (Self, bool, Option<Handle<()>>) {
+    ) -> Result<(Self, bool, Option<Handle<()>>), Interrupted> {
         // Startup checks each epoch from the floor to the ceiling for persisted archives, so an
         // epoch derived from a possibly unchecked height must not raise the ceiling.
         let (_, ceiling) = self.get_metadata();
         if epoch > ceiling {
-            return (self, false, None);
+            return Ok((self, false, None));
         }
         let (cache, sync) = self
             .with_epoch(epoch, |mut cache| async move {
@@ -508,21 +559,21 @@ where
                 };
                 if exists {
                     // The actor waits for each certified write before processing another delivery.
-                    return (cache, None);
+                    return Ok((cache, None));
                 }
 
                 let stored: V::StoredBlock = block.clone().into();
-                let sync;
-                (cache.certified_blocks, sync) = cache
+                let result = cache
                     .certified_blocks
                     .put_multi_start_sync(height.get(), digest, &stored)
-                    .await
-                    .unwrap_or_else(|e| panic!("failed to insert certified block: {e}"));
+                    .await;
+                let sync;
+                (cache.certified_blocks, sync) = written(result, "certified block")?;
                 debug!(%height, "started certified block sync");
-                (cache, Some(sync))
+                Ok((cache, Some(sync)))
             })
-            .await;
-        (cache, sync.is_some(), sync.flatten())
+            .await?;
+        Ok((cache, sync.is_some(), sync.flatten()))
     }
 
     /// Add a notarized block to the prunable archive and start syncing it.
@@ -536,50 +587,42 @@ where
         round: Round,
         digest: <V::Block as Digestible>::Digest,
         block: &V::Block,
-    ) -> (Self, Handle<()>) {
+    ) -> Result<(Self, Handle<()>), Interrupted> {
         let handle;
         (self, handle) = self
             .with_epoch(round.epoch(), |mut cache| async move {
                 let handle;
-                (cache.notarized_blocks, handle) = Self::put_once_at_view(
+                let archive = Self::buffer_once_at_view(
                     cache.notarized_blocks,
                     round,
                     digest,
                     block,
-                    "notarized",
+                    "notarized block",
                 )
-                .await;
-                (cache, handle)
+                .await?;
+                (cache.notarized_blocks, handle) =
+                    written(archive.start_sync().await, "notarized block")?;
+                Ok((cache, handle))
             })
-            .await;
-        (self, handle.unwrap_or_else(|| Handle::ready(Ok(()))))
+            .await?;
+        Ok((self, handle.unwrap_or_else(|| Handle::ready(Ok(())))))
     }
 
-    /// Stores `block` under `digest` at the view of `round` in `archive` with multi-put
-    /// semantics, one copy for each `(view, digest)`, and starts syncing. If the archive holds
-    /// `digest` at this view already, the returned handle covers its earlier write.
-    ///
-    /// The cache stores a digest once per view. A boundary re-proposal needs its own copy in the
+    /// Store each digest once per view. A boundary re-proposal needs its own copy in the
     /// later view so pruning the earlier view cannot remove it.
-    async fn put_once_at_view(
+    async fn buffer_once_at_view(
         archive: BlockArchive<R, V>,
         round: Round,
         digest: <V::Block as Digestible>::Digest,
         block: &V::Block,
         name: &'static str,
-    ) -> (BlockArchive<R, V>, Handle<()>) {
+    ) -> Result<BlockArchive<R, V>, Interrupted> {
         let view = round.view().get();
-        let exists = match archive.has_at(view, &digest).await {
-            Ok(exists) => exists,
-            Err(e) => panic!("failed to check {name} blocks: {e}"),
-        };
-        if exists {
-            Self::handle_start_result(archive.start_sync().await, round, name)
-        } else {
-            let stored: V::StoredBlock = block.clone().into();
-            let result = archive.put_multi_start_sync(view, digest, &stored).await;
-            Self::handle_start_result(result, round, name)
+        if written(archive.has_at(view, &digest).await, name)? {
+            return Ok(archive);
         }
+        let stored: V::StoredBlock = block.clone().into();
+        written(archive.put_multi(view, digest, &stored).await, name)
     }
 
     /// Returns a handle covering every write accepted by the round's verified-block
@@ -633,21 +676,21 @@ where
         round: Round,
         digest: <V::Block as Digestible>::Digest,
         notarization: &Notarization<S, V::Commitment>,
-    ) -> (Self, Handle<()>) {
+    ) -> Result<(Self, Handle<()>), Interrupted> {
         let view = round.view().get();
         let handle;
         (self, handle) = self
             .with_epoch(round.epoch(), |mut cache| async move {
                 let Some(archive) = cache.notarizations.take() else {
-                    return (cache, Handle::ready(Ok(())));
+                    return Ok((cache, Handle::ready(Ok(()))));
                 };
                 let result = archive.put_start_sync(view, digest, notarization).await;
-                let (archive, handle) = Self::handle_start_result(result, round, "notarization");
+                let (archive, handle) = written(result, "notarization")?;
                 cache.notarizations = Some(archive);
-                (cache, handle)
+                Ok((cache, handle))
             })
-            .await;
-        (self, handle.unwrap_or_else(|| Handle::ready(Ok(()))))
+            .await?;
+        Ok((self, handle.unwrap_or_else(|| Handle::ready(Ok(())))))
     }
 
     /// Wait for the certificate to be durable before returning the cache.
@@ -658,7 +701,10 @@ where
         digest: <V::Block as Digestible>::Digest,
         finalization: &Finalization<S, V::Commitment>,
     ) -> Self {
-        let (cache, sync) = self.start_finalization(round, digest, finalization).await;
+        let (cache, sync) = self
+            .start_finalization(round, digest, finalization)
+            .await
+            .expect("finalization write interrupted");
         sync.await.expect("failed to sync finalization");
         cache
     }
@@ -671,7 +717,7 @@ where
         round: Round,
         digest: <V::Block as Digestible>::Digest,
         finalization: &Finalization<S, V::Commitment>,
-    ) -> (Self, Handle<()>) {
+    ) -> Result<(Self, Handle<()>), Interrupted> {
         let view = round.view().get();
         let handle;
         (self, handle) = self
@@ -681,12 +727,115 @@ where
                     .put_start_sync(view, digest, finalization)
                     .await;
                 let handle;
-                (cache.finalizations, handle) =
-                    Self::handle_start_result(result, round, "finalization");
-                (cache, handle)
+                (cache.finalizations, handle) = written(result, "finalization")?;
+                Ok((cache, handle))
             })
-            .await;
-        (self, handle.unwrap_or_else(|| Handle::ready(Ok(()))))
+            .await?;
+        Ok((self, handle.unwrap_or_else(|| Handle::ready(Ok(())))))
+    }
+
+    /// Buffer a notarization. [Self::start_sync_notarizations] makes it durable.
+    pub(super) async fn buffer_notarization(
+        mut self,
+        round: Round,
+        digest: <V::Block as Digestible>::Digest,
+        notarization: &Notarization<S, V::Commitment>,
+    ) -> Result<Self, Interrupted> {
+        (self, _) = self
+            .with_epoch(round.epoch(), |mut cache| async move {
+                if let Some(archive) = cache.notarizations.take() {
+                    let result = archive.put(round.view().get(), digest, notarization).await;
+                    cache.notarizations = Some(written(result, "notarization")?);
+                }
+                Ok((cache, ()))
+            })
+            .await?;
+        Ok(self)
+    }
+
+    /// Buffer a notarized block that the round's verified archive does not hold, in that archive
+    /// if `verified`. [Self::start_sync_verified] or [Self::start_sync_notarized] makes it durable.
+    pub(super) async fn buffer_notarized(
+        mut self,
+        round: Round,
+        digest: <V::Block as Digestible>::Digest,
+        block: &V::Block,
+        verified: bool,
+    ) -> Result<Self, Interrupted> {
+        let view = round.view().get();
+        (self, _) = self
+            .with_epoch(round.epoch(), |mut cache| async move {
+                if verified {
+                    let stored: V::StoredBlock = block.clone().into();
+                    let result = cache.verified_blocks.put_multi(view, digest, &stored).await;
+                    cache.verified_blocks = written(result, "verified block")?;
+                } else {
+                    cache.notarized_blocks = Self::buffer_once_at_view(
+                        cache.notarized_blocks,
+                        round,
+                        digest,
+                        block,
+                        "notarized block",
+                    )
+                    .await?;
+                }
+                Ok((cache, ()))
+            })
+            .await?;
+        Ok(self)
+    }
+
+    /// Returns a handle covering every notarized block accepted for the round's epoch.
+    pub(super) async fn start_sync_notarized(mut self, round: Round) -> (Self, Handle<()>) {
+        let epoch = round.epoch();
+        let Some(mut cache) = self.caches.remove(&epoch) else {
+            return (self, Handle::ready(Ok(())));
+        };
+        let handle;
+        (cache.notarized_blocks, handle) = Self::handle_start_result(
+            cache.notarized_blocks.start_sync().await,
+            round,
+            "notarized",
+        );
+        self.caches.insert(epoch, cache);
+        (self, handle)
+    }
+
+    /// Buffer a finalization. [Self::start_sync_finalizations] makes it durable.
+    pub(super) async fn buffer_finalization(
+        mut self,
+        round: Round,
+        digest: <V::Block as Digestible>::Digest,
+        finalization: &Finalization<S, V::Commitment>,
+    ) -> Result<Self, Interrupted> {
+        (self, _) = self
+            .with_epoch(round.epoch(), |mut cache| async move {
+                let result = cache
+                    .finalizations
+                    .put(round.view().get(), digest, finalization)
+                    .await;
+                cache.finalizations = written(result, "finalization")?;
+                Ok((cache, ()))
+            })
+            .await?;
+        Ok(self)
+    }
+
+    /// Returns a handle covering every finalization accepted for the round's epoch before this
+    /// call. A pruned epoch holds none, so its handle resolves immediately.
+    pub(super) async fn start_sync_finalizations(mut self, round: Round) -> (Self, Handle<()>) {
+        let epoch = round.epoch();
+        let Some(mut cache) = self.caches.remove(&epoch) else {
+            return (self, Handle::ready(Ok(())));
+        };
+        let handle;
+        (cache.finalizations, handle) = Self::handle_start_result(
+            cache.finalizations.start_sync().await,
+            round,
+            "finalization",
+        );
+        self.caches.insert(epoch, cache);
+        (self, handle)
     }
 
     /// Helper to debug cache sync start results.
@@ -889,7 +1038,17 @@ where
     /// Prune the view-indexed caches below the given round.
     ///
     /// Destroy older epochs and hide earlier views in the retained epoch. A restart can
-    /// expose a retained section's prefix or a section whose deletion was interrupted.
+    /// expose a retained section's prefix. Once [`Self::view_floor`] is restored, deleted
+    /// sections stay hidden and skip writes.
+    ///
+    /// ```text
+    /// sections of 10 views, prune to 25
+    ///
+    /// section          0 .. 9    10 .. 19    20 .. 24 | 25 .. 29
+    /// running          deleted   deleted     hidden   | kept
+    /// after restart    deleted   deleted     kept     | kept
+    ///                                        ^ view floor
+    /// ```
     pub(crate) async fn prune_by_view(mut self, round: Round) -> Self {
         // Finish destroying older epochs before publishing the new floor.
         let new_floor = round.epoch();
@@ -910,7 +1069,16 @@ where
         let min_view = round.view();
         if let Some(prunable) = self.caches.remove(&round.epoch()) {
             let prunable = prunable.prune_by_view(min_view).await;
+            let retained = prunable.retained_view();
             self.caches.insert(round.epoch(), prunable);
+
+            // Only a prune that moves past a section deletes one. An epoch that is not open
+            // enforces no floor and moves none.
+            if !retained.is_zero() {
+                self.view_floor = self
+                    .view_floor
+                    .max(Some(Round::new(round.epoch(), retained)));
+            }
         }
         self
     }

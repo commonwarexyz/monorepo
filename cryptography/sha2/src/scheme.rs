@@ -1,10 +1,13 @@
 use crate::{sha256, sha512};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-use commonware_cryptography::{Hasher, StridedLayout, hash::hash_many_bytes, strided};
+use commonware_cryptography::{
+    Hasher, SecretHasher, StridedLayout, hash::hash_many_bytes, sha256::Digest, strided,
+};
 use commonware_parallel::Strategy;
 use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch};
 use core::num::NonZeroUsize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The SIMD backend determines which equal-length batches can share the compression work.
 enum Layout {
@@ -127,6 +130,19 @@ macro_rules! impl_hasher {
 impl_hasher!(Sha256, "SHA-256", sha256, 32, 16, 1);
 impl_hasher!(Sha512, "SHA-512", sha512, 64, 8, 8);
 
+impl Zeroize for Sha256 {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl SecretHasher for Sha256 {
+    fn snapshot(&self) -> Self::Digest {
+        let mut tail = Zeroizing::new([[0; 64]; 2]);
+        Digest(self.0.finalize_in(&mut tail))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +180,7 @@ mod tests {
     #[test]
     fn sha256_matches_reference() {
         test::same_digest::<Sha256, commonware_cryptography::Sha256>();
+        test::secret_hasher::<Sha256>();
         assert_eq!(
             Sha256::strided_pair_layout(72),
             dispatch(Layout::Sha256(72))

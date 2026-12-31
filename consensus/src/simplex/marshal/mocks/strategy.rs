@@ -4,7 +4,15 @@ use commonware_utils::{
     channel::{fallible::OneshotExt as _, oneshot},
     sync::Mutex,
 };
-use std::{cmp::Ordering, fmt, future::Future, sync::Arc};
+use std::{
+    cmp::Ordering,
+    fmt,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{self, AtomicUsize},
+    },
+};
 
 /// Controls one submitted job independently of the future waiting for its result.
 pub struct Gate {
@@ -22,6 +30,8 @@ struct Pending {
 pub struct GatedStrategy {
     context: Arc<deterministic::Context>,
     pending: Arc<Mutex<Option<Pending>>>,
+    failures: Arc<AtomicUsize>,
+    forks: Arc<AtomicUsize>,
 }
 
 impl fmt::Debug for GatedStrategy {
@@ -36,7 +46,19 @@ impl GatedStrategy {
         Self {
             context: Arc::new(context),
             pending: Arc::new(Mutex::new(None)),
+            failures: Arc::default(),
+            forks: Arc::default(),
         }
+    }
+
+    /// Returns how many `try_spawn` jobs returned an error.
+    pub fn failures(&self) -> usize {
+        self.failures.load(atomic::Ordering::Relaxed)
+    }
+
+    /// Returns how many times this strategy or a clone of it was forked.
+    pub fn forks(&self) -> usize {
+        self.forks.load(atomic::Ordering::Relaxed)
     }
 
     /// Gates exactly the next call to `spawn`.
@@ -74,6 +96,29 @@ impl Strategy for GatedStrategy {
                 result_tx.send_lossy(result);
             });
         async move { result_rx.await.expect("job result dropped") }
+    }
+
+    fn try_spawn<F, R, E>(
+        &self,
+        len: usize,
+        f: F,
+    ) -> impl Future<Output = Result<R, E>> + Send + 'static + use<F, R, E>
+    where
+        F: FnOnce(Self) -> Result<R, E> + Send + 'static,
+        R: Send + 'static,
+        E: Send + 'static,
+    {
+        let failures = self.failures.clone();
+        self.spawn(len, move |strategy| {
+            f(strategy).inspect_err(|_| {
+                failures.fetch_add(1, atomic::Ordering::Relaxed);
+            })
+        })
+    }
+
+    fn fork(&self) -> Self {
+        self.forks.fetch_add(1, atomic::Ordering::Relaxed);
+        self.clone()
     }
 
     fn run<R, SEQ, PAR>(&self, len: usize, serial: SEQ, parallel: PAR) -> R
