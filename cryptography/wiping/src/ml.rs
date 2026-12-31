@@ -7,16 +7,16 @@
 use crate::{
     owners::{assert_clean, case},
     recorder::freed,
-    residue::{Seed, bytes, nothing},
+    residue::{Residue, Seed, bytes, nothing, residue, residue_beside},
 };
 use commonware_codec::{Copying, DecodeExt, Encode, FixedSize as _, Write as _};
 use commonware_cryptography::{Kem, Signer as _, Verifier as _};
 use commonware_cryptography_keccak::shake256;
-use commonware_cryptography_ml_dsa::{self as ml_dsa, PrivateKey, Variant};
+use commonware_cryptography_ml_dsa::{self as ml_dsa, PrivateKey, Signature, Variant};
 use commonware_cryptography_ml_kem::{self as ml_kem};
 use commonware_math::algebra::Random as _;
 use commonware_utils::TestRng;
-use std::mem::forget;
+use std::hint::black_box;
 use zeroize::Zeroizing;
 
 /// Decodes the bytes that `change` makes of the encoding of a value.
@@ -26,46 +26,73 @@ fn changed<T: Encode + DecodeExt<()>>(value: &T, change: impl FnOnce(&mut [u8]))
     T::decode(Copying(&encoded)).unwrap()
 }
 
+/// Returns the encapsulation key, the ciphertext and the ciphertext with one bit flipped.
+fn exchanged<K>(mut seed: Seed) -> Vec<Vec<u8>>
+where
+    K: Kem<Ciphertext: DecodeExt<()>>,
+{
+    let (_, ek) = K::generate(&mut seed);
+    let (ct, _) = K::encapsulate(&mut seed, &ek).unwrap();
+    let flipped = changed(&ct, |bytes| bytes[0] ^= 1);
+    vec![
+        ek.encode().to_vec(),
+        ct.encode().to_vec(),
+        flipped.encode().to_vec(),
+    ]
+}
+
+/// Makes the first coefficient of an encapsulation key 4095, which is not below q.
+fn invalid<T: Encode + DecodeExt<()>>(ek: &T) -> T {
+    changed(ek, |bytes| {
+        bytes[0] = 0xff;
+        bytes[1] |= 0x0f;
+    })
+}
+
+/// Returns an encapsulation key and the invalid key made from it. No ciphertext is public.
+fn rejected<K>(seed: Seed) -> Vec<Vec<u8>>
+where
+    K: Kem<EncapsulationKey: DecodeExt<()>>,
+{
+    let (_, ek) = K::generate(seed);
+    vec![ek.encode().to_vec(), invalid(&ek).encode().to_vec()]
+}
+
 /// Checks a key pair, an exchange, a ciphertext that no one encapsulated and an invalid
 /// encapsulation key.
 fn kem<K>(name: &'static str)
 where
-    K: Kem<EncapsulationKey: Encode + DecodeExt<()>, Ciphertext: Encode + DecodeExt<()>>,
+    K: Kem<EncapsulationKey: DecodeExt<()>, Ciphertext: DecodeExt<()>>,
 {
-    /// Returns the encapsulation key, the ciphertext and the ciphertext with one bit flipped.
-    fn public<K>(mut seed: Seed) -> Vec<Vec<u8>>
-    where
-        K: Kem<EncapsulationKey: Encode, Ciphertext: Encode + DecodeExt<()>>,
-    {
-        let (_, ek) = K::generate(&mut seed);
-        let (ct, _) = K::encapsulate(&mut seed, &ek).unwrap();
-        let flipped = changed(&ct, |bytes| bytes[0] ^= 1);
-        vec![
-            ek.encode().to_vec(),
-            ct.encode().to_vec(),
-            flipped.encode().to_vec(),
-        ]
-    }
-
     assert_clean([
-        case(name, public::<K>, |mut seed| {
+        case(name, exchanged::<K>, |mut seed| {
             let (dk, ek) = K::generate(&mut seed);
             let (ct, sent) = K::encapsulate(&mut seed, &ek).unwrap();
             [sent, K::decapsulate(dk, &ct).unwrap()]
         }),
-        case(name, public::<K>, |mut seed| {
+        case(name, exchanged::<K>, |mut seed| {
             let (dk, ek) = K::generate(&mut seed);
             let (ct, _) = K::encapsulate(&mut seed, &ek).unwrap();
             let flipped = changed(&ct, |bytes| bytes[0] ^= 1);
             K::decapsulate(dk, &flipped).unwrap()
         }),
-        case(name, public::<K>, |mut seed| {
-            // The first coefficient is 4095, which is not below q.
+        case(name, rejected::<K>, |mut seed| {
             let (_, ek) = K::generate(&mut seed);
-            let invalid = changed(&ek, |bytes| bytes[..2].fill(0xff));
-            assert!(K::encapsulate(&mut seed, &invalid).is_none());
+            assert!(K::encapsulate(&mut seed, &invalid(&ek)).is_none());
         }),
     ]);
+}
+
+/// The check of an invalid key must not excuse a ciphertext for the valid one.
+#[test]
+fn check_of_an_invalid_key_finds_a_ciphertext() {
+    type K = ml_kem::native::MlKem768;
+    let size = <K as Kem>::Ciphertext::SIZE;
+    let found = residue(rejected::<K>, |mut seed| {
+        let (_, ek) = K::generate(&mut seed);
+        black_box(K::encapsulate(&mut seed, &ek).unwrap().0.encode().to_vec());
+    });
+    assert!(found.unwrap().contains(&Residue { size, bytes: size }));
 }
 
 #[test]
@@ -84,13 +111,20 @@ const SEED: usize = PrivateKey::<ml_dsa::MlDsa44>::SIZE;
 const NAMESPACE: &[u8] = b"wiping";
 const MESSAGE: &[u8] = b"message";
 
-/// Signs and leaks the block of the signature. A signature is public, but the bytes that encode its
-/// hint take too few values for a list of public values to excuse them.
-fn sign<V: Variant>(key: &PrivateKey<V>, message: &[u8]) {
-    forget(key.sign(NAMESPACE, message));
+/// Signs with a secret key.
+fn secret_key<V: Variant>(seed: Seed) -> Signature<V> {
+    PrivateKey::<V>::random(seed).sign(NAMESPACE, MESSAGE)
 }
 
-/// Checks a key with its encoding and a clone, and a signature.
+/// Signs a secret message.
+fn secret_message<V: Variant>(seed: Seed) -> Signature<V> {
+    PrivateKey::<V>::random(TestRng::new(0)).sign(NAMESPACE, &bytes(seed)[..])
+}
+
+/// Checks a key with its encoding and a clone, and signatures.
+///
+/// A signature is published, but some bytes of its hint take too few values for a list of public
+/// values to excuse them. The check therefore takes out one block that equals the signature.
 fn dsa<V: Variant>(name: &'static str) {
     /// Returns the public key, its hash, and the blocks that a verifier frees. One of them holds
     /// the matrix that the public key expands to.
@@ -115,13 +149,26 @@ fn dsa<V: Variant>(name: &'static str) {
             let decoded = PrivateKey::<V>::decode(Copying(&encoded[..])).unwrap();
             [key.clone(), key, decoded]
         }),
-        case(name, public::<V>, |seed| {
-            sign(&PrivateKey::<V>::random(seed), MESSAGE);
-        }),
-        case(name, nothing, |seed| {
-            // The message is the secret.
-            sign(&PrivateKey::<V>::random(TestRng::new(0)), &bytes(seed)[..]);
-        }),
+        (
+            name,
+            residue_beside(
+                |seed| vec![secret_key::<V>(seed).to_vec()],
+                public::<V>,
+                |seed| {
+                    black_box(secret_key::<V>(seed));
+                },
+            ),
+        ),
+        (
+            name,
+            residue_beside(
+                |seed| vec![secret_message::<V>(seed).to_vec()],
+                nothing,
+                |seed| {
+                    black_box(secret_message::<V>(seed));
+                },
+            ),
+        ),
     ]);
 }
 

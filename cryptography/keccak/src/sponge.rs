@@ -110,12 +110,41 @@ pub(super) fn copy_bytes(state: &[u64; WORDS], offset: usize, bytes: &mut [u8]) 
 /// shake.finish().read(&mut expected);
 /// assert_eq!(output, expected);
 /// ```
+///
+/// A sponge takes input until [Self::finish]. After that, more input or another finish panics until
+/// [Self::new] or [Zeroize] starts over:
+///
+/// ```should_panic
+/// # use commonware_cryptography_keccak::{SHAKE256, Sponge};
+/// let mut sponge = Sponge::<SHAKE256>::new();
+/// sponge.finish();
+/// sponge.update(b"late");
+/// ```
+///
+/// `RATE` must be a positive multiple of eight and at most [SHAKE128]. Any other rate does not
+/// compile:
+///
+/// ```compile_fail,E0080
+/// # use commonware_cryptography_keccak::Sponge;
+/// Sponge::<0>::new();
+/// ```
+///
+/// ```compile_fail,E0080
+/// # use commonware_cryptography_keccak::Sponge;
+/// Sponge::<9>::default();
+/// ```
+///
+/// ```compile_fail,E0080
+/// # use commonware_cryptography_keccak::Sponge;
+/// Sponge::<176>::new();
+/// ```
 #[derive(Clone)]
 pub struct Sponge<const RATE: usize> {
     /// Keccak state after XORing the buffered input into the rate portion.
     pub(super) state: [u64; WORDS],
 
-    /// Number of bytes absorbed since the last permutation, below `RATE`.
+    /// Number of bytes absorbed since the last permutation, below `RATE`. It is `RATE` once
+    /// [Self::finish] has padded the input.
     absorbed: usize,
 }
 
@@ -129,6 +158,7 @@ impl<const RATE: usize> Zeroize for Sponge<RATE> {
 impl<const RATE: usize> Sponge<RATE> {
     /// Starts a computation with no input.
     pub const fn new() -> Self {
+        const { assert!(RATE != 0 && RATE.is_multiple_of(8) && RATE <= SHAKE128) };
         Self {
             state: [0; WORDS],
             absorbed: 0,
@@ -136,6 +166,10 @@ impl<const RATE: usize> Sponge<RATE> {
     }
 
     /// Absorbs another part of the input.
+    ///
+    /// # Panics
+    ///
+    /// Panics after [Self::finish].
     pub fn update(&mut self, input: &[u8]) {
         if input.len() < RATE - self.absorbed {
             add_bytes(&mut self.state, self.absorbed, input);
@@ -149,6 +183,10 @@ impl<const RATE: usize> Sponge<RATE> {
     }
 
     /// Absorbs another part of the input on the caller's SIMD backend.
+    ///
+    /// # Panics
+    ///
+    /// Panics after [Self::finish].
     #[inline]
     pub fn absorb<S: Simd>(&mut self, simd: S, input: &[u8]) {
         simd.execute(Absorb {
@@ -161,8 +199,13 @@ impl<const RATE: usize> Sponge<RATE> {
     ///
     /// Advances `input` past the absorbed bytes. If a block fills, the caller must
     /// permute the returned state exactly once before absorbing more or finishing.
+    ///
+    /// # Panics
+    ///
+    /// Panics after [Self::finish].
     #[inline]
     pub fn absorb_block(&mut self, input: &mut &[u8]) -> Option<&mut [u64; WORDS]> {
+        self.assert_open();
         let (block, rest) = input.split_at(input.len().min(RATE - self.absorbed));
         add_bytes(&mut self.state, self.absorbed, block);
         self.absorbed += block.len();
@@ -173,12 +216,26 @@ impl<const RATE: usize> Sponge<RATE> {
         })
     }
 
+    /// Panics if [Self::finish] has padded the input.
+    #[inline(always)]
+    const fn assert_open(&self) {
+        assert!(self.absorbed < RATE, "the sponge must not be finished");
+    }
+
     /// Ends a SHAKE input and returns a reader of the output, which squeezes in the same state.
+    ///
+    /// The output cannot be read again once the reader is dropped.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the input has ended before.
     #[inline]
     pub fn finish(&mut self) -> SpongeReader<'_, RATE> {
         const { assert!(RATE == SHAKE128 || RATE == SHAKE256) };
+        self.assert_open();
         // Defer the permutation until the first read.
         self.pad_block(SHAKE_SUFFIX);
+        self.absorbed = RATE;
         SpongeReader {
             state: &mut self.state,
             squeezed: RATE,
@@ -565,9 +622,13 @@ pub fn sha3_256(parts: &[&[u8]]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_simd::{check_consistent, emulated::EmulatedNeon};
+    use commonware_simd::{
+        check_consistent,
+        emulated::{EmulatedNeon, EmulatedScalar},
+    };
     use core::{array, mem::MaybeUninit};
     use sha3::digest::{Digest as _, ExtendableOutput as _, Update as _, XofReader as _};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     /// Drops a value and returns the state that it leaves in its place.
     ///
@@ -604,6 +665,43 @@ mod tests {
         // SAFETY: As above.
         let squeeze = unsafe { dropped(squeeze, |squeeze| &raw const (*squeeze).state) };
         assert_eq!(squeeze, [0; WORDS]);
+    }
+
+    /// Checks that every use of a finished sponge panics and leaves the state alone, for a reader
+    /// that is never read and for one that stops inside a block.
+    #[test]
+    fn finished_sponge_rejects_input() {
+        type Use = fn(&mut Sponge<SHAKE256>);
+        let uses: [Use; 6] = [
+            |sponge| sponge.update(&[]),
+            |sponge| sponge.update(&[1]),
+            |sponge| sponge.update(&[1; 2 * SHAKE256]),
+            |sponge| sponge.absorb(EmulatedScalar, &[1]),
+            |sponge| {
+                sponge.absorb_block(&mut &[1u8; 8][..]);
+            },
+            |sponge| {
+                sponge.finish();
+            },
+        ];
+        for read in [0, 7, SHAKE256, SHAKE256 + 7] {
+            let mut sponge = Sponge::<SHAKE256>::new();
+            sponge.update(b"message");
+            sponge.finish().read(&mut vec![0; read]);
+            let state = sponge.state;
+            for run in uses {
+                assert!(catch_unwind(AssertUnwindSafe(|| run(&mut sponge))).is_err());
+                assert_eq!(sponge.state, state);
+            }
+
+            // Zeroizing starts a new computation.
+            sponge.zeroize();
+            sponge.update(b"message");
+            let [mut output, mut expected] = [[0; 32]; 2];
+            sponge.finish().read(&mut output);
+            shake256(&[b"message"], &mut expected);
+            assert_eq!(output, expected);
+        }
     }
 
     #[test]

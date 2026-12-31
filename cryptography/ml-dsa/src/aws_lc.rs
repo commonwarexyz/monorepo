@@ -283,12 +283,25 @@ macro_rules! impl_backend {
                 expand(&$algorithm, seed)
             }
 
-            fn sign(key: &Self::SigningKey, context: &[u8], message: &[u8]) -> Vec<u8> {
-                sign(&$algorithm, key, context, message)
+            fn sign(key: &Self::SigningKey, context: &[u8], message: &[&[u8]]) -> Vec<u8> {
+                // aws-lc reads one slice. The message can be secret, so its copy is wiped.
+                let message = Zeroizing::new(message.concat());
+                sign(&$algorithm, key, context, &message)
             }
 
-            fn verify(public_key: &[u8], context: &[u8], message: &[u8], signature: &[u8]) -> bool {
-                verify(&$algorithm, public_key, context, message, signature)
+            fn verify(
+                public_key: &[u8],
+                context: &[u8],
+                message: &[&[u8]],
+                signature: &[u8],
+            ) -> bool {
+                verify(
+                    &$algorithm,
+                    public_key,
+                    context,
+                    &message.concat(),
+                    signature,
+                )
             }
 
             #[cfg(test)]

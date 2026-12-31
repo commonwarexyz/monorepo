@@ -180,7 +180,8 @@ fn h<S: Simd>(simd: S, parts: &[&[u8]], output: &mut [u8], sponge: &mut Sponge<S
 
 /// Writes to `mu` the message representative, the hash of `tr` and of the message that pure ML-DSA
 /// signs. Algorithm 2 of FIPS 204 forms that message from a zero byte, the length of the context,
-/// the context, and the message. Algorithm 7 hashes it with `tr`.
+/// the context, and the message, which is the concatenation of the parts in `message`. Algorithm 7
+/// hashes it with `tr`.
 ///
 /// # Panics
 ///
@@ -189,18 +190,18 @@ fn representative<S: Simd>(
     simd: S,
     tr: &[u8; 64],
     context: &[u8],
-    message: &[u8],
+    message: &[&[u8]],
     mu: &mut [u8; 64],
     sponge: &mut Sponge<SHAKE256>,
 ) {
     let context_length =
         u8::try_from(context.len()).expect("a context must hold at most 255 bytes");
-    h(
-        simd,
-        &[tr, &[0, context_length], context, message],
-        mu,
-        sponge,
-    );
+    let prefix: [&[u8]; 3] = [tr, &[0, context_length], context];
+    *sponge = Sponge::new();
+    for part in prefix.iter().chain(message) {
+        sponge.absorb(simd, part);
+    }
+    sponge.finish().squeeze(simd, mu);
 }
 
 /// Fills `challenge` with the challenge hash `c~`, which commits to the message and to the high
@@ -326,8 +327,8 @@ fn generate_with<S: Simd, P: Parameters, const K: usize, const L: usize>(
     (key, public_key)
 }
 
-/// Signs `message` under `context` with the deterministic variant of pure ML-DSA and returns the
-/// encoded signature (FIPS 204, Algorithms 2 and 7).
+/// Signs the concatenation of the parts in `message` under `context` with the deterministic variant
+/// of pure ML-DSA and returns the encoded signature (FIPS 204, Algorithms 2 and 7).
 ///
 /// The time taken depends on how many masks the loop rejects, on which check rejects each, and on
 /// the challenge of each attempt. The arithmetic on the private key and on a mask takes time that
@@ -342,7 +343,7 @@ pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
     simd: S,
     key: &SigningKey<K, L>,
     context: &[u8],
-    message: &[u8],
+    message: &[&[u8]],
 ) -> Vec<u8> {
     // The attempts end while `kappa + L - 1` still fits the 16 bits of the counter, so no two of
     // them draw the same mask.
@@ -357,7 +358,7 @@ fn sign_with<S: Simd, P: Parameters, const K: usize, const L: usize>(
     simd: S,
     key: &SigningKey<K, L>,
     context: &[u8],
-    message: &[u8],
+    message: &[&[u8]],
     attempts: RangeInclusive<u16>,
     scratch: &mut SignScratch<K, L>,
 ) -> Vec<u8> {
@@ -447,8 +448,10 @@ fn sign_with<S: Simd, P: Parameters, const K: usize, const L: usize>(
     panic!("a mask must pass the checks within the range of the 16-bit counter");
 }
 
-/// Verifies `signature` over `message` under `context` with pure ML-DSA (FIPS 204, Algorithms 3 and
-/// 8).
+/// Verifies `signature` over the concatenation of the parts in `message` under `context` with pure
+/// ML-DSA (FIPS 204, Algorithms 3 and 8).
+///
+/// The inputs are public. The function does not wipe the values that it computes from them.
 ///
 /// # Panics
 ///
@@ -458,7 +461,7 @@ pub fn verify<S: Simd, P: Parameters, const K: usize, const L: usize>(
     simd: S,
     public_key: &[u8],
     context: &[u8],
-    message: &[u8],
+    message: &[&[u8]],
     signature: &[u8],
 ) -> bool {
     const { assert!(K == P::K && L == P::L) };
@@ -658,9 +661,9 @@ pub mod fuzz {
 
         fn portable(self, simd: S) -> Self::Output {
             let (key, public_key) = generate::<S, P, K, L>(simd, &self.seed);
-            let signature = sign::<S, P, K, L>(simd, &key, &self.context, &self.message);
+            let signature = sign::<S, P, K, L>(simd, &key, &self.context, &self.parts());
             let verify = |signature: &[u8]| {
-                verify::<S, P, K, L>(simd, &public_key, &self.context, &self.message, signature)
+                verify::<S, P, K, L>(simd, &public_key, &self.context, &self.parts(), signature)
             };
             let mut changed = signature.clone();
             let bit = self.flip % (8 * changed.len());
@@ -671,6 +674,12 @@ pub mod fuzz {
     }
 
     impl<P: Parameters, const K: usize, const L: usize> Scheme<P, K, L> {
+        /// Returns the message in three parts, which end where the bit to flip says.
+        fn parts(&self) -> [&[u8]; 3] {
+            let (left, right) = self.message.split_at(self.flip % (self.message.len() + 1));
+            [left, &[], right]
+        }
+
         /// Draws a seed, a context of any length FIPS 204 allows, and a message.
         fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
             let seed = u.arbitrary()?;
@@ -718,7 +727,7 @@ pub mod fuzz {
                 simd,
                 &self.public_key,
                 &self.context,
-                &self.message,
+                &[&self.message],
                 &self.signature,
             )
         }
@@ -825,7 +834,7 @@ pub mod fuzz {
             let mut hash = HashState::ZERO;
             let [mut tr, mut mu] = [[0; 64]; 2];
             h(simd, &[&public_key], &mut tr, &mut hash.sponge);
-            representative(simd, &tr, &[], message, &mut mu, &mut hash.sponge);
+            representative(simd, &tr, &[], &[message], &mut mu, &mut hash.sponge);
             let mut a = matrix::<K, L>();
             sample::expand_a(simd, &[0; 32], &mut a, None);
             let bound = P::GAMMA1 - P::BETA;
@@ -857,7 +866,7 @@ pub mod fuzz {
                 signature.resize(P::SIGNATURE, 0);
 
                 assert_eq!(
-                    verify::<_, P, K, L>(simd, &public_key, &[], message, &signature),
+                    verify::<_, P, K, L>(simd, &public_key, &[], &[message], &signature),
                     valid,
                     "coefficient {coefficient}"
                 );
@@ -898,26 +907,32 @@ pub mod fuzz {
             assert!(scratch.is_zero());
 
             let mut outcomes = [false; 2];
-            for message in 0u8.. {
+            for message in 0..=u8::MAX {
+                let message: &[&[u8]] = &[&[message]];
                 let mut scratch = SignScratch::ZERO;
-                let signature = catch_unwind(AssertUnwindSafe(|| {
-                    sign_with::<_, P, K, L>(simd, &key, &[], &[message], 0..=0, &mut scratch)
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    sign_with::<_, P, K, L>(simd, &key, &[], message, 0..=0, &mut scratch)
                 }));
                 assert!(scratch.is_zero());
-                if let Ok(signature) = &signature {
-                    assert!(verify::<_, P, K, L>(
+                outcomes[usize::from(result.is_ok())] = true;
+                match result {
+                    Ok(signature) => assert!(verify::<_, P, K, L>(
                         simd,
                         &public_key,
                         &[],
-                        &[message],
-                        signature
-                    ));
+                        message,
+                        &signature
+                    )),
+                    Err(panic) => assert_eq!(
+                        panic.downcast_ref(),
+                        Some(&"a mask must pass the checks within the range of the 16-bit counter")
+                    ),
                 }
-                outcomes[usize::from(signature.is_ok())] = true;
                 if outcomes == [true; 2] {
-                    break;
+                    return;
                 }
             }
+            panic!("one message must need a second attempt and another must not");
         }
 
         /// Verification shares these types, so a wipe on drop would slow it down.

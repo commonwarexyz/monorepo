@@ -131,12 +131,12 @@ impl<const K: usize> Zeroize for GenerateScratch<K> {
 #[cfg_attr(test, derive(PartialEq))]
 struct EncryptScratch<const K: usize> {
     y: [Poly; K],
+    /// The twist of `y`, and then the polynomial of the message.
     y_twisted: [Poly; K],
     e1: [Poly; K],
     e2: Poly,
     u: [Poly; K],
     v: Poly,
-    mu: Poly,
 }
 
 impl<const K: usize> EncryptScratch<K> {
@@ -147,7 +147,6 @@ impl<const K: usize> EncryptScratch<K> {
         e2: Poly::ZERO,
         u: [Poly::ZERO; K],
         v: Poly::ZERO,
-        mu: Poly::ZERO,
     };
 }
 
@@ -381,9 +380,8 @@ fn encrypt<S: Simd, P: Parameters, const K: usize>(
         e2,
         u,
         v,
-        mu,
     } = scratch;
-    let [e2, v, mu] = [e2, v, mu].map(core::slice::from_mut);
+    let [e2, v] = [e2, v].map(core::slice::from_mut);
 
     // The nonces of the streams count the polynomials of `y`, then those of `e1`, then `e2`.
     stream::run_secret(
@@ -406,9 +404,11 @@ fn encrypt<S: Simd, P: Parameters, const K: usize>(
     ntt::inverse(simd, u);
     ntt::inverse(simd, v);
 
-    // u = A^T * y + e1, and v = t^T * y + e2 + mu.
+    // u = A^T * y + e1, and v = t^T * y + e2 + mu. The twist of y is not needed any more, so mu
+    // takes the place of its first polynomial.
     poly::add(simd, u, e1);
     poly::add(simd, v, e2);
+    let mu = &mut y_twisted[..1];
     encode::unpack(m, 1, &mut mu[0]);
     encode::decompress(simd, mu, 1);
     poly::add(simd, v, mu);

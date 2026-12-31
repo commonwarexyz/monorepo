@@ -207,6 +207,12 @@ impl States {
         }
     }
 
+    /// Returns whether this equals [Self::new].
+    #[cfg(test)]
+    pub fn is_zero(&self) -> bool {
+        self.words == [[0; STATES]; WORDS] && self.single == [0; WORDS]
+    }
+
     /// Replaces one state with a SHAKE input that fits in the first five words.
     /// `suffix` includes the domain byte and the first padding bit.
     #[inline(always)]
@@ -495,9 +501,9 @@ pub mod fuzz {
             let mut states = States::new();
             states.permute(EmulatedScalar, 1);
             assert_ne!(states.single, [0; WORDS]);
+            assert!(!states.is_zero());
             states.zeroize();
-            assert_eq!(states.words, [[0; STATES]; WORDS]);
-            assert_eq!(states.single, [0; WORDS]);
+            assert!(states.is_zero());
         }
 
         #[test]

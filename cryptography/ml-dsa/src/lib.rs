@@ -57,7 +57,7 @@
 //! minimum or a comparison of secret values with a branch, so the time of key generation and
 //! signing may depend on secrets there.
 //!
-//! Verification reads only public values, and its time depends on them.
+//! Verification treats all of its inputs as public, also the message, and its time depends on them.
 //!
 //! # Zeroization
 //!
@@ -65,7 +65,10 @@
 //! the secret parts of the expansion. The `ml-dsa` crate does not wipe the intermediate values
 //! of key generation and signing from the stack.
 //!
-//! Signing also zeroizes its copy of the message. Verification does not.
+//! A message can be secret, for example the summary of a transcript. Signing in the implementation
+//! of this crate makes no copy of the message, and signing in the others zeroizes the copy that
+//! they need. Verification treats the message as public. It leaves hashes of the message on the
+//! stack, and with aws-lc and the `ml-dsa` crate also a freed copy of the message.
 //!
 //! In the implementation of this crate, key generation and signing also zeroize the buffers that
 //! hold seeds, hash states, masks, and values computed from a mask, on every way out. A kernel does

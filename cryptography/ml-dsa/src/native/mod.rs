@@ -127,7 +127,7 @@ impl<S: Simd, P: Parameters, const K: usize, const L: usize> Operation<S>
 struct Sign<'a, P, const K: usize, const L: usize> {
     key: &'a SigningKey<K, L>,
     context: &'a [u8],
-    message: &'a [u8],
+    message: &'a [&'a [u8]],
     parameters: PhantomData<P>,
 }
 
@@ -143,7 +143,7 @@ impl<S: Simd, P: Parameters, const K: usize, const L: usize> Operation<S> for Si
 struct Verify<'a, P, const K: usize, const L: usize> {
     public_key: &'a [u8],
     context: &'a [u8],
-    message: &'a [u8],
+    message: &'a [&'a [u8]],
     signature: &'a [u8],
     parameters: PhantomData<P>,
 }
@@ -186,7 +186,7 @@ macro_rules! impl_backend {
                 dispatch(Generate::<$variant, $k, $l>(seed, PhantomData))
             }
 
-            fn sign(key: &Self::SigningKey, context: &[u8], message: &[u8]) -> Vec<u8> {
+            fn sign(key: &Self::SigningKey, context: &[u8], message: &[&[u8]]) -> Vec<u8> {
                 dispatch(Sign::<$variant, $k, $l> {
                     key,
                     context,
@@ -195,7 +195,12 @@ macro_rules! impl_backend {
                 })
             }
 
-            fn verify(public_key: &[u8], context: &[u8], message: &[u8], signature: &[u8]) -> bool {
+            fn verify(
+                public_key: &[u8],
+                context: &[u8],
+                message: &[&[u8]],
+                signature: &[u8],
+            ) -> bool {
                 dispatch(Verify::<$variant, $k, $l> {
                     public_key,
                     context,

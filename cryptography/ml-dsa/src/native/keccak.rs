@@ -17,7 +17,6 @@
 use commonware_cryptography_keccak::{self as keccak, WORDS};
 pub use commonware_cryptography_keccak::{SHAKE128, SHAKE256, Sponge};
 use commonware_simd::{ArmV9, Operation, Simd};
-use zeroize::optimization_barrier;
 
 /// Number of streams of a [Batch]: the most lanes of 64 bits that a vector has on any backend.
 pub const STREAMS: usize = 8;
@@ -62,6 +61,8 @@ pub fn is_new(sponge: &Sponge<SHAKE256>) -> bool {
 /// may also overwrite unused columns.
 struct PermuteStreams<'a> {
     state: &'a mut [[u64; STREAMS]; WORDS],
+    /// Holds one state while it is permuted outside a vector.
+    single: &'a mut [u64; WORDS],
     streams: usize,
 }
 
@@ -84,16 +85,13 @@ impl PermuteStreams<'_> {
         }
     }
 
-    /// Returns state `stream` as words.
-    #[inline(always)]
-    fn words(&self, stream: usize) -> [u64; WORDS] {
-        core::array::from_fn(|word| self.state[word][stream])
-    }
-
-    /// Writes back the words that [Self::words] returned for state `stream`.
-    #[inline(always)]
-    fn set_words(&mut self, stream: usize, words: &[u64; WORDS]) {
-        for (lanes, word) in self.state.iter_mut().zip(words) {
+    /// Permutes state `stream` in 64-bit registers.
+    fn registers(&mut self, stream: usize) {
+        for (word, lanes) in self.single.iter_mut().zip(self.state.iter()) {
+            *word = lanes[stream];
+        }
+        keccak::permute(self.single);
+        for (lanes, word) in self.state.iter_mut().zip(self.single.iter()) {
             lanes[stream] = *word;
         }
     }
@@ -130,21 +128,11 @@ impl<S: Simd> Operation<S> for PermuteStreams<'_> {
         // A tail of one or two states needs only the registers or the vector.
         let first = self.streams / 3 * 3;
         match self.streams - first {
-            1 => {
-                let mut words = self.words(first);
-                keccak::permute(&mut words);
-                self.set_words(first, &words);
-
-                // Only secret inputs leave a tail, because the matrix has a kernel of its own.
-                words = [0; WORDS];
-                optimization_barrier(&words);
-            }
+            1 => self.registers(first),
             2 => {
                 let mut pair = self.load(simd, first);
                 keccak::permute_many(simd, &mut pair);
                 self.store(simd, first, &pair);
-                pair = [simd.u64_splat(0); WORDS];
-                optimization_barrier(&pair);
             }
             _ => {}
         }
@@ -160,6 +148,9 @@ pub struct Batch<const RATE: usize> {
     /// `state[i][j]` is word `i` of the state of stream `j`.
     state: [[u64; STREAMS]; WORDS],
 
+    /// The copy of a state that [Self::squeeze] works on when it permutes the state alone.
+    single: [u64; WORDS],
+
     /// Number of streams in use.
     streams: usize,
 }
@@ -168,6 +159,7 @@ impl<const RATE: usize> Batch<RATE> {
     /// A batch with no streams.
     pub const EMPTY: Self = Self {
         state: [[0; STREAMS]; WORDS],
+        single: [0; WORDS],
         streams: 0,
     };
 
@@ -237,6 +229,7 @@ impl<const RATE: usize> Batch<RATE> {
         const { assert!(STREAMS.is_multiple_of(S::U64_LANES)) };
         simd.execute(PermuteStreams {
             state: &mut self.state,
+            single: &mut self.single,
             streams: self.streams,
         });
 
