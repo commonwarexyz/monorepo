@@ -138,7 +138,8 @@ use commonware_consensus::{
     types::{Epoch, FixedEpocher, Height, Participant, Round, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    BYZANTINE_IDX, FAULT_PHASE, FUZZ_LOG_ENV, NetworkChannels, PINNED_OPTIMISTIC_VIEWS, clog,
+    BYZANTINE_IDX, FAULT_PHASE, FUZZ_LOG_ENV, JournaledVotes, NetworkChannels,
+    PINNED_OPTIMISTIC_VIEWS, clog,
     continuation::{
         Channel, Hook, ReplicaTap, gate, tap_automaton, tap_blocker, tap_elector, tap_finalized,
         tap_reporter,
@@ -984,21 +985,23 @@ fn restart_victim_host(host: &mut Option<VictimHost>) -> Option<deterministic::C
 }
 
 /// How an incarnation of an honest node's marshal starts
-/// ([`crash::start_mode`]). Its Simplex engine starts from the genesis floor
-/// under every boot and resumes from its voter journal, which every
-/// incarnation of the node shares.
+/// ([`crash::start_mode`]). Its Simplex engine starts from the floor of the
+/// boot ([`Self::simplex_floor`]) and resumes from its voter journal, which
+/// every incarnation of the node shares.
 pub(super) enum Boot<S: commonware_cryptography::certificate::Verifier, C: Digest, Bk> {
     /// From genesis, on the node's own Marshal partitions.
     Genesis,
     /// From genesis, on the bootstrap partitions of a crash victim
     /// ([`storage_io::bootstrap_prefix`]): its bootstrap incarnation, and every
-    /// later one when that bootstrap found no start ([`boot_after`]).
+    /// later one when that bootstrap found no start or the victim's voter
+    /// journal does not let it join there ([`boot_after`]).
     Bootstrap,
     /// From `Start::Floor` with the finalization, on the node's own
     /// partitions.
     Floor(Finalization<S, C>),
-    /// From `Start::Anchor` with the block, on the node's own partitions.
-    Anchor(Bk),
+    /// From `Start::Anchor` with the block, on the node's own partitions; the
+    /// finalization of the block is the floor of the node's Simplex engine.
+    Anchor(Bk, Finalization<S, C>),
 }
 
 impl<S: commonware_cryptography::certificate::Verifier, C: Digest, Bk: Clone> Boot<S, C, Bk> {
@@ -1007,7 +1010,7 @@ impl<S: commonware_cryptography::certificate::Verifier, C: Digest, Bk: Clone> Bo
         match self {
             Self::Genesis | Self::Bootstrap => Start::Genesis(genesis),
             Self::Floor(finalization) => Start::Floor(finalization.clone()),
-            Self::Anchor(block) => Start::Anchor(block.clone()),
+            Self::Anchor(block, _) => Start::Anchor(block.clone()),
         }
     }
 
@@ -1016,7 +1019,19 @@ impl<S: commonware_cryptography::certificate::Verifier, C: Digest, Bk: Clone> Bo
     fn prefix(&self, validator: &impl fmt::Display) -> Option<String> {
         match self {
             Self::Bootstrap => Some(storage_io::bootstrap_prefix(validator)),
-            Self::Genesis | Self::Floor(_) | Self::Anchor(_) => None,
+            Self::Genesis | Self::Floor(_) | Self::Anchor(..) => None,
+        }
+    }
+
+    /// The floor the Simplex engine starts from, where `genesis` is the
+    /// commitment of the genesis block: the finalization of a floor or an
+    /// anchor start, as a node that joins there starts, and genesis otherwise.
+    fn simplex_floor(&self, genesis: C) -> Floor<S, C> {
+        match self {
+            Self::Genesis | Self::Bootstrap => Floor::Genesis(genesis),
+            Self::Floor(finalization) | Self::Anchor(_, finalization) => {
+                Floor::Finalized(finalization.clone())
+            }
         }
     }
 }
@@ -1094,7 +1109,7 @@ where
             },
             Some(modes::CRASH_START_FLOOR),
         ),
-        Boot::Anchor(block) => (
+        Boot::Anchor(block, _) => (
             StartAt::Anchor {
                 height,
                 digest: block.digest(),
@@ -1105,19 +1120,65 @@ where
 }
 
 /// The boot of a crash victim's marshal after its bootstrap toward a start
-/// of `mode`, given what [`bootstrapped`] found. When it found nothing, the
-/// victim stays on the bootstrap partitions it ran on, from genesis: its
-/// voter journal may hold votes for blocks that only that storage holds.
+/// of `mode`, given what [`bootstrapped`] found and what its voter journal
+/// held when the bootstrap incarnation stopped. The victim leaves the
+/// bootstrap partitions only when it can join at the found finalization
+/// ([`joins_at`]). Otherwise it stays on them, from genesis: its voter
+/// journal may hold votes for blocks that only that storage holds.
 fn boot_after<S: commonware_cryptography::certificate::Verifier, C: Digest, Bk>(
     mode: CrashStartMode,
     found: Option<(Bk, Finalization<S, C>)>,
+    journaled: &JournaledVotes<C>,
 ) -> Boot<S, C, Bk> {
     match (mode, found) {
         (CrashStartMode::Genesis, _) => Boot::Genesis,
-        (CrashStartMode::Floor, Some((_, finalization))) => Boot::Floor(finalization),
-        (CrashStartMode::Anchor, Some((block, _))) => Boot::Anchor(block),
-        (CrashStartMode::Floor | CrashStartMode::Anchor, None) => Boot::Bootstrap,
+        (CrashStartMode::Floor, Some((_, finalization))) if joins_at(journaled, &finalization) => {
+            Boot::Floor(finalization)
+        }
+        (CrashStartMode::Anchor, Some((block, finalization)))
+            if joins_at(journaled, &finalization) =>
+        {
+            Boot::Anchor(block, finalization)
+        }
+        (CrashStartMode::Floor | CrashStartMode::Anchor, _) => Boot::Bootstrap,
     }
+}
+
+/// Whether a crash victim whose voter journal holds `journaled` can start on
+/// empty Marshal partitions from `finalization`, as a node that joins there.
+/// Its journal holds no own notarize or finalize vote and no certification
+/// above the view of `finalization`: a certification and an own finalize vote
+/// follow the sync of their block into the bootstrap partitions, and an own
+/// notarize vote names a block that the victim proposed or verified, whose
+/// store into them runs beside the vote. A nullify names no block. And its
+/// journal holds `finalization` itself, so its Simplex engine, which reports
+/// that floor at once and journals it only after its replay when the journal
+/// holds no finalization at or above it, reports nothing that is not
+/// durable.
+fn joins_at<S: commonware_cryptography::certificate::Verifier, C: Digest>(
+    journaled: &JournaledVotes<C>,
+    finalization: &Finalization<S, C>,
+) -> bool {
+    #[cfg(test)]
+    if seams::join_forced() {
+        return true;
+    }
+    let view = finalization.view();
+    journaled
+        .notarizes
+        .last()
+        .is_none_or(|(above, _)| *above <= view)
+        && journaled
+            .finalizes
+            .last()
+            .is_none_or(|(above, _)| *above <= view)
+        && journaled
+            .certifications
+            .last()
+            .is_none_or(|above| *above <= view)
+        && journaled
+            .finalizations
+            .contains(&(view, finalization.proposal.payload))
 }
 
 /// What the next incarnation of crash victim `idx`, validator `validator`,
@@ -2152,7 +2213,7 @@ where
                 automaton,
                 builder.clone(),
                 reporter,
-                Floor::Genesis(genesis_commitment),
+                boot.simplex_floor(genesis_commitment),
                 storage_io::standard_journal(idx),
                 config.forwarding,
                 &config.knobs,
@@ -2418,10 +2479,12 @@ where
             // A floor or anchor start: once another honest marshal holds the
             // block and the finalization at its height, the bootstrap
             // incarnation stops and the victim starts on its own partitions from
-            // them, with a new sink, the same voter journal and its storage plan
-            // armed. Past the cap it restarts from genesis on the storage and
-            // the sink of its bootstrap incarnation, the switch recorded as a
-            // restart, with its storage plan moved there and armed.
+            // them, with a new sink, the same voter journal, its Simplex engine
+            // on that finalization and its storage plan armed, when its journal
+            // lets it join there ([`joins_at`]). Otherwise, or past the cap, it
+            // restarts from genesis on the storage and the sink of its bootstrap
+            // incarnation, the switch recorded as a restart, with its storage
+            // plan moved there and armed.
             let (node, application, mailbox, boot, start) = match start_mode {
                 None => (node, application, mailbox, Boot::Genesis, StartAt::Genesis),
                 Some((mode, height)) => {
@@ -2450,7 +2513,7 @@ where
                     .await;
                     check_reported_durable(&participants[idx], &reported.lock(), &journaled);
                     reschedule().await;
-                    let boot = boot_after(mode, found);
+                    let boot = boot_after(mode, found, &journaled);
                     let (start, label) = start_of::<_, Standard<B<P>>>(&boot, height);
                     let kept = keep_bootstrap(
                         &boot,
@@ -3404,6 +3467,7 @@ pub(crate) mod seams {
         static ACCEPTING_PLANT: Cell<bool> = const { Cell::new(false) };
         static SHARD_PLANT: Cell<Option<(ShardPlant, ShardSite)>> = const { Cell::new(None) };
         static START_PLANT: Cell<Option<StartPlant>> = const { Cell::new(None) };
+        static JOIN_FORCED: Cell<bool> = const { Cell::new(false) };
     }
 
     /// The guard of [`plant_start`]: on drop, the plant goes back to the
@@ -3426,6 +3490,30 @@ pub(crate) mod seams {
     /// Whether `plant` is planted into the start checks on this thread.
     pub(crate) fn start_planted(plant: StartPlant) -> bool {
         START_PLANT.get() == Some(plant)
+    }
+
+    /// The guard of [`force_join`]: on drop, the force goes back to the state
+    /// it had before.
+    #[must_use = "the force clears when the guard drops"]
+    pub(crate) struct JoinForced(bool);
+
+    impl Drop for JoinForced {
+        fn drop(&mut self) {
+            JOIN_FORCED.set(self.0);
+        }
+    }
+
+    /// Makes a crash victim whose bootstrap found its floor or anchor start
+    /// join there whatever its voter journal holds ([`super::joins_at`]), in
+    /// the crash runs on this thread for the life of the guard, so that a
+    /// control of the start checks judges a start on every schedule.
+    pub(crate) fn force_join() -> JoinForced {
+        JoinForced(JOIN_FORCED.replace(true))
+    }
+
+    /// Whether [`force_join`] holds on this thread.
+    pub(crate) fn join_forced() -> bool {
+        JOIN_FORCED.get()
     }
 
     /// `delivered` and `first`, the deliveries and the parents of the first
@@ -4403,7 +4491,7 @@ where
                         DurabilityTap::new(tap_finalized(tap, marshaled), durability),
                         finalized.clone(),
                     ),
-                    Floor::Genesis(genesis_commitment),
+                    boot.simplex_floor(genesis_commitment),
                     config.forwarding,
                     &config.knobs,
                     (vote_sender, gate(tap, vote_receiver, Channel::Vote)),
@@ -4711,7 +4799,7 @@ where
                     .await;
                     check_reported_durable(&participants[idx], &reported.lock(), &journaled);
                     reschedule().await;
-                    let boot = boot_after(mode, found);
+                    let boot = boot_after(mode, found, &journaled);
                     let (start, label) = start_of::<_, CodingVariant<P>>(&boot, height);
                     let kept = keep_bootstrap(
                         &boot,
@@ -6621,59 +6709,177 @@ mod tests {
     /// above any height a cluster finalizes within [`crash::BOOTSTRAP_CAP`].
     const UNFOUND_HEIGHT: u64 = 1_000_000;
 
+    /// The block at view 1 and its finalization by three of four
+    /// validators, and the validators.
+    fn found_at_view_one(
+        context: &mut deterministic::Context,
+    ) -> (
+        Vec<PublicKeyOf<SimplexCertificateMock>>,
+        Sha256Digest,
+        Finalization<SchemeOf<SimplexCertificateMock>, Sha256Digest>,
+    ) {
+        use commonware_consensus::simplex::types::{Finalize, Proposal};
+        let (participants, schemes) = SimplexCertificateMock::setup(context, b"boot_after", 4);
+        let block = Sha256Digest::from([7; 32]);
+        let proposal = Proposal::new(Round::new(Epoch::zero(), View::new(1)), View::zero(), block);
+        let finalizes: Vec<_> = schemes[..3]
+            .iter()
+            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
+            .collect();
+        let finalization = Finalization::from_finalizes(
+            &schemes[0],
+            commonware_utils::non_empty![@&finalizes],
+            &commonware_parallel::Sequential,
+        )
+        .unwrap();
+        (participants, block, finalization)
+    }
+
     /// After a bootstrap that found nothing, a floor or an anchor start
     /// restarts the victim from genesis on the bootstrap partitions it ran
     /// on, with no reach label of its own; a found floor or anchor starts
-    /// there on the victim's own partitions; a genesis start stays on them.
+    /// there on the victim's own partitions when its journal lets it join;
+    /// a genesis start stays on them.
     #[test]
     fn a_bootstrap_that_finds_nothing_keeps_its_partitions() {
-        use commonware_consensus::simplex::types::{Finalize, Proposal};
         deterministic::Runner::default().start(|mut context| async move {
-            let (participants, schemes) =
-                SimplexCertificateMock::setup(&mut context, b"boot_after", 4);
-            let block = Sha256Digest::from([7; 32]);
-            let proposal =
-                Proposal::new(Round::new(Epoch::zero(), View::new(1)), View::zero(), block);
-            let finalizes: Vec<_> = schemes[..3]
-                .iter()
-                .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
-                .collect();
-            let finalization = Finalization::from_finalizes(
-                &schemes[0],
-                commonware_utils::non_empty![@&finalizes],
-                &commonware_parallel::Sequential,
-            )
-            .unwrap();
+            let (participants, block, finalization) = found_at_view_one(&mut context);
             let found = || Some((block, finalization.clone()));
+            let mut joined = JournaledVotes::default();
+            joined.finalizations.insert((View::new(1), block));
             let validator = &participants[1];
             let own = |boot: &Boot<_, _, Sha256Digest>| boot.prefix(validator);
             for mode in [CrashStartMode::Floor, CrashStartMode::Anchor] {
-                let boot = boot_after(mode, None);
+                let boot = boot_after(mode, None, &joined);
                 assert!(matches!(boot, Boot::Bootstrap), "{mode:?}");
                 assert_eq!(
                     own(&boot),
                     Some(storage_io::bootstrap_prefix(validator)),
                     "{mode:?}"
                 );
-                let boot: StandardBoot<SimplexCertificateMock> = boot_after(mode, None);
+                let boot: StandardBoot<SimplexCertificateMock> = boot_after(mode, None, &joined);
                 assert_eq!(
                     start_of::<_, Standard<B<SimplexCertificateMock>>>(&boot, Height::new(2)),
                     (StartAt::Genesis, None),
                     "{mode:?}"
                 );
             }
-            let floor = boot_after(CrashStartMode::Floor, found());
+            let floor = boot_after(CrashStartMode::Floor, found(), &joined);
             assert!(matches!(floor, Boot::Floor(ref kept) if *kept == finalization));
-            let anchor = boot_after(CrashStartMode::Anchor, found());
-            assert!(matches!(anchor, Boot::Anchor(kept) if kept == block));
+            let anchor = boot_after(CrashStartMode::Anchor, found(), &joined);
+            assert!(
+                matches!(anchor, Boot::Anchor(kept, ref floor) if kept == block && *floor == finalization)
+            );
             for boot in [floor, anchor] {
                 assert_eq!(own(&boot), None);
             }
             for found in [None, found()] {
-                let boot = boot_after(CrashStartMode::Genesis, found);
+                let boot = boot_after(CrashStartMode::Genesis, found, &joined);
                 assert!(matches!(boot, Boot::Genesis));
                 assert_eq!(own(&boot), None);
             }
+        });
+    }
+
+    /// A found floor or anchor start leaves the bootstrap partitions only
+    /// when the victim's voter journal holds the found finalization and no
+    /// own notarize or finalize vote and no certification above its view; a
+    /// vote at its view, a nullify or a certificate above it does not stop
+    /// it. The engine of a start that leaves them starts from that
+    /// finalization, and every other boot from genesis. A forced join
+    /// ([`seams::force_join`]) leaves them whatever the journal holds, until
+    /// its guard drops.
+    #[test]
+    fn a_found_start_joins_only_without_a_vote_above_its_finalization() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let (_, block, finalization) = found_at_view_one(&mut context);
+            let genesis = Sha256Digest::from([0; 32]);
+            let journal = |plant: fn(&mut JournaledVotes, Sha256Digest)| {
+                let mut journaled = JournaledVotes::default();
+                journaled.finalizations.insert((View::new(1), block));
+                plant(&mut journaled, block);
+                journaled
+            };
+            let joins: [fn(&mut JournaledVotes, Sha256Digest); 3] = [
+                |_, _| {},
+                |journaled, block| {
+                    journaled.notarizes.insert((View::new(1), block));
+                    journaled.finalizes.insert((View::new(1), block));
+                    journaled.certifications.insert(View::new(1));
+                    journaled.notarizations.insert((View::new(2), block));
+                },
+                |journaled, _| {
+                    journaled.nullifies.insert(View::new(2));
+                    journaled.nullifications.insert(View::new(2));
+                },
+            ];
+            let stays: [fn(&mut JournaledVotes, Sha256Digest); 6] = [
+                |journaled, block| {
+                    journaled.notarizes.insert((View::new(2), block));
+                },
+                |journaled, block| {
+                    journaled.finalizes.insert((View::new(2), block));
+                },
+                |journaled, _| {
+                    journaled.certifications.insert(View::new(2));
+                },
+                |journaled, _| journaled.finalizations.clear(),
+                |journaled, block| {
+                    journaled.finalizations.clear();
+                    journaled.finalizations.insert((View::new(2), block));
+                },
+                |journaled, _| {
+                    journaled.finalizations.clear();
+                    journaled
+                        .finalizations
+                        .insert((View::new(1), Sha256Digest::from([8; 32])));
+                },
+            ];
+            for mode in [CrashStartMode::Floor, CrashStartMode::Anchor] {
+                let found = || Some((block, finalization.clone()));
+                for (case, plant) in joins.into_iter().enumerate() {
+                    let boot = boot_after(mode, found(), &journal(plant));
+                    assert!(
+                        matches!(
+                            (mode, &boot),
+                            (CrashStartMode::Floor, Boot::Floor(_))
+                                | (CrashStartMode::Anchor, Boot::Anchor(..))
+                        ),
+                        "{mode:?} joins {case}"
+                    );
+                    assert!(
+                        matches!(
+                            boot.simplex_floor(genesis),
+                            Floor::Finalized(ref floor) if *floor == finalization
+                        ),
+                        "{mode:?} joins {case}"
+                    );
+                }
+                for (case, plant) in stays.into_iter().enumerate() {
+                    let boot = boot_after(mode, found(), &journal(plant));
+                    assert!(matches!(boot, Boot::Bootstrap), "{mode:?} stays {case}");
+                    assert!(
+                        matches!(boot.simplex_floor(genesis), Floor::Genesis(at) if at == genesis),
+                        "{mode:?} stays {case}"
+                    );
+                }
+            }
+            {
+                let _join = seams::force_join();
+                let boot = boot_after(
+                    CrashStartMode::Floor,
+                    Some((block, finalization.clone())),
+                    &journal(stays[0]),
+                );
+                assert!(matches!(boot, Boot::Floor(_)), "a forced join");
+            }
+            assert!(!seams::join_forced());
+            let boot: Boot<_, _, Sha256Digest> = boot_after(
+                CrashStartMode::Genesis,
+                Some((block, finalization)),
+                &journal(joins[0]),
+            );
+            assert!(matches!(boot.simplex_floor(genesis), Floor::Genesis(at) if at == genesis));
         });
     }
 
@@ -6743,7 +6949,8 @@ mod tests {
     /// The run of [`floor_and_anchor_crash_runs_replay_exactly`] on the
     /// deferred wrapper with its victim started from `mode` at height 2, after
     /// a lead-in, and `plant` planted into its start checks or `crash` into
-    /// its crash.
+    /// its crash. The victim joins at the start it found whatever its voter
+    /// journal holds ([`seams::force_join`]).
     fn planted_start_run(
         mode: CrashStartMode,
         plant: Option<seams::StartPlant>,
@@ -6751,6 +6958,7 @@ mod tests {
     ) {
         let _off = super::storage_io::seams::force(StorageIoPlan::OFF);
         let _start = crash::seams::plant_start_mode(mode, Height::new(2));
+        let _join = seams::force_join();
         let (input, schedule) = start_crash_input(true);
         seams::reset();
         let _plant = plant.map(seams::plant_start);
@@ -6821,11 +7029,13 @@ mod tests {
 
     /// A faulty restart of a victim started from a floor whose second
     /// incarnation recovers below its start fails the recovery check, on the
-    /// standard and the coding stack.
+    /// standard and the coding stack. The victim joins at the floor it found
+    /// whatever its voter journal holds.
     #[test]
     fn floor_start_rejects_a_regressed_retry() {
         for stack in [0, 2] {
             let _start = crash::seams::plant_start_mode(CrashStartMode::Floor, Height::new(1));
+            let _join = seams::force_join();
             let failure = failure(|| regressed_retry_run(stack));
             assert!(
                 failure.starts_with(RECOVERY_BRACKET),
@@ -6877,12 +7087,14 @@ mod tests {
 
     /// The coding crash run judges the start of its victim the same way: an
     /// anchor it lost or a restart below its start fails the run, and so does
-    /// a shard dropped before the bootstrap incarnation stopped.
+    /// a shard dropped before the bootstrap incarnation stopped. The victim
+    /// joins at the start it found whatever its voter journal holds.
     #[test]
     fn coding_floor_and_anchor_starts_reject_each_plant() {
         let run = |mode, plant: Option<seams::StartPlant>, shards: bool| {
             let _off = super::storage_io::seams::force(StorageIoPlan::OFF);
             let _start = crash::seams::plant_start_mode(mode, Height::new(2));
+            let _join = seams::force_join();
             let (input, schedule) = start_crash_input(true);
             seams::reset();
             let _plant = plant.map(seams::plant_start);

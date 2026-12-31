@@ -10,7 +10,8 @@
 //! under `validator-{public key}` and the victim's Simplex voter journals
 //! (the prefixes [`standard_prefixes`], [`coding_prefixes`] and
 //! [`multi_epoch_prefixes`] name). A victim whose floor or anchor start found
-//! no start in its bootstrap stays on its bootstrap partitions
+//! no start in its bootstrap, or whose voter journal does not let it join at
+//! the start it found, stays on its bootstrap partitions
 //! ([`bootstrap_prefix`]), and its faults move there before they arm
 //! ([`Faults::moved_to`]). Each storage-owning part of every honest node runs
 //! on [`storage_io::wrap_context`]; only the victim's match.
@@ -286,7 +287,8 @@ pub(crate) fn marshal_prefix(key: &impl std::fmt::Display) -> String {
 /// The partition prefix of the Marshal storage a crash victim, the validator
 /// `key`, runs from genesis on before a floor or anchor start. A storage plan
 /// reaches it only once the victim stays on it, when its bootstrap found no
-/// start ([`Faults::moved_to`]).
+/// start or its voter journal does not let it join at the start it found
+/// ([`Faults::moved_to`]).
 pub(crate) fn bootstrap_prefix(key: &impl std::fmt::Display) -> String {
     format!("bootstrap-{key}")
 }
@@ -768,7 +770,8 @@ impl Faults {
 
     /// The faults of the same plan on the same victim, whose Marshal storage
     /// is under `marshal` from now on and whose voter journals stay where they
-    /// are, drawing from `tape`: a crash victim whose bootstrap found no start
+    /// are, drawing from `tape`: a crash victim whose bootstrap found no start,
+    /// or whose voter journal does not let it join at the start it found,
     /// stays on its bootstrap partitions. Fails the run first on what
     /// [`Self::check`] fails, before the controller of `self` leaves force.
     /// Its controller is disarmed until [`Self::started`] and draws nothing
