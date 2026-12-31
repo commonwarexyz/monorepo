@@ -246,6 +246,17 @@ jobs:
       uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
         tool: cargo-nextest@0.9.152
+    # Debug info is most of the disk that the macOS test build uses. Without it, a panic still
+    # reports its file and line; only backtrace frames lose theirs. The Linux build keeps it.
+    - name: Leave debug info out of the macOS test build
+      if: runner.os == 'macOS'
+      run: |
+        {
+          echo "CARGO_PROFILE_TEST_DEBUG=0"
+          echo "CARGO_PROFILE_DEV_DEBUG=0"
+          echo "CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG=0"
+          echo "CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG=0"
+        } >> "$GITHUB_ENV"
     - name: Build and archive tests
       run: cargo nextest archive --archive-file "$RUNNER_TEMP/tests.tar.zst"
     # No test runs a non-test executable, such as a fuzz target that Cargo builds with its
