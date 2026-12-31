@@ -1,4 +1,9 @@
-//! Deterministic QUASI quorum one-time signatures.
+//! Deterministic QUASI and Salted Sugar-QUASI quorum one-time signatures.
+//!
+//! - Top-level [Quasi] provides Deterministic QUASI for statements that honest signers validate and
+//!   agree on before signing.
+//! - [sugar] provides Salted Sugar-QUASI for unvalidated or conflicting proposals signed in the
+//!   same slot.
 //!
 //! Call [QuorumVariant::supports_committee] to check that a variant is sound for a
 //! committee size and slot count.
@@ -23,7 +28,7 @@
 //!
 //! Every committee at least as large as the `n >=` column is sound. Because `f = (n - 1) / 3` steps
 //! at `3k + 1`, a few smaller sizes (such as `n = 90` for `Q1`) are also sound. Call
-//! [QuorumVariant::supports_committee] for an exact check.
+//! [QuorumVariant::supports_committee] or [rs::is_sound] for an exact check.
 //!
 //! Under `N3f1`, any quorum of `n - f` signers contains at least `h = n - 2f` honest signers
 //! spanning at least `c_min(n) = ceil(h / ceil(n / min(n, 256)))` distinct evaluation coordinates.
@@ -52,6 +57,7 @@ commonware_macros::stability_mod!(ALPHA, mod engine);
 commonware_macros::stability_mod!(ALPHA, pub mod rs);
 commonware_macros::stability_mod!(ALPHA, mod scheme);
 commonware_macros::stability_mod!(ALPHA, mod simd);
+commonware_macros::stability_mod!(ALPHA, pub mod sugar);
 
 commonware_macros::stability_scope!(ALPHA {
     #[cfg(not(feature = "std"))]
@@ -69,5 +75,16 @@ commonware_macros::stability_scope!(ALPHA {
         QuasiSha3Q8, QuasiSha3Q16, QuasiSha256Q1, QuasiSha256Q2, QuasiSha256Q3, QuasiSha256Q4,
         QuasiSha256Q6, QuasiSha256Q8, QuasiSha256Q16, Signature, Variant, recover_public_key,
         recover_public_keys_batch, verify_batch,
+    };
+    pub use sugar::{
+        S2W1024, S2W1024Compact, S3W512Compact, S3W512K1Compact, S3W1024, S3W1024K1, S3W2048,
+        S3W2048Compact, Sugar, SugarBlake3S2W1024, SugarBlake3S2W1024Compact,
+        SugarBlake3S3W512Compact, SugarBlake3S3W512K1Compact, SugarBlake3S3W1024,
+        SugarBlake3S3W1024K1, SugarBlake3S3W2048, SugarBlake3S3W2048Compact, SugarSha3S2W1024,
+        SugarSha3S2W1024Compact, SugarSha3S3W512Compact, SugarSha3S3W512K1Compact,
+        SugarSha3S3W1024, SugarSha3S3W1024K1, SugarSha3S3W2048, SugarSha3S3W2048Compact,
+        SugarSha256S2W1024, SugarSha256S2W1024Compact, SugarSha256S3W512Compact,
+        SugarSha256S3W512K1Compact, SugarSha256S3W1024, SugarSha256S3W1024K1,
+        SugarSha256S3W2048, SugarSha256S3W2048Compact,
     };
 });

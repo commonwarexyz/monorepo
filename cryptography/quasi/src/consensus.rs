@@ -1,4 +1,4 @@
-//! Deterministic QUASI consensus votes authenticated by Merkle roots
+//! Deterministic QUASI and Salted Sugar-QUASI consensus votes authenticated by Merkle roots
 //! registered for one epoch.
 //!
 //! A full tree divides `E::SLOTS` one-time keys among `E::NUM_ROOTS` subtrees. A
@@ -27,11 +27,12 @@
 //! [SlotSigner].
 //!
 //! Deterministic QUASI variants (`Quasi<H, Qd>`) are sound only when every honest signer of a
-//! slot signs the same validated statement. Use WOTS+C when honest signers can sign conflicting
-//! proposals in the same slot.
+//! slot signs the same validated statement. Use Salted Sugar-QUASI (`Sugar<H, P>`) or WOTS+C when
+//! honest signers can sign conflicting proposals in the same slot.
 //!
 //! Callers of [Generic] or `QuorumVerifier` must check that each individual vote carries the slot
-//! assigned to its subject. They must also bind the slot or view inside `Subject::message()`.
+//! assigned to its subject. They must also bind the slot or view inside `Subject::message()`. The
+//! per-view stretching bound of Salted Sugar-QUASI depends on this binding.
 //!
 //! Unforgeability holds for a quorum of votes. An individual share is not attributable to its
 //! signer.
@@ -2317,7 +2318,9 @@ mod tests {
     use super::*;
     use crate::{
         QuasiBlake3Q1, QuasiBlake3Q2, QuasiBlake3Q6, QuasiBlake3Q8, QuasiBlake3Q16, QuasiSha3Q1,
-        QuasiSha256Q1, TreeLayout, rs,
+        QuasiSha256Q1, SugarBlake3S2W1024, SugarBlake3S3W512K1Compact, SugarBlake3S3W1024,
+        SugarSha3S3W512K1Compact, SugarSha256S3W512K1Compact, TreeLayout, rs,
+        sugar::Signature as SugarSignature,
     };
     use bytes::Bytes;
     use commonware_codec::{Copying, Decode, DecodeExt, Encode};
@@ -3476,6 +3479,266 @@ mod tests {
         assert!(!partial_lv.verify_certificate(&mut rng, subject, &full_light, &strategy));
     }
 
+    /// Checks that S3W1024 rejects committees below `g = 3` across all constructors and that
+    /// S2W1024 rejects `g = 1` and accepts `g = 2` in [Generic::new].
+    #[test]
+    fn sugar_committee_soundness_enforced_at_construction() {
+        let strategy = Sequential;
+        let ns = b"sugar-soundness-check";
+
+        // S3W1024 requires g = n - 3f >= 3, so n = 4 (g = 1), 5 (g = 2) and 64 (g = 1) must be
+        // rejected.
+        for bad_n in [4usize, 5, 64] {
+            let offset: u64 = Widen::widen(bad_n);
+            let (p, t) = build_committee::<SugarBlake3S3W1024, SlotMajor64>(
+                bad_n,
+                1,
+                500 + offset,
+                &strategy,
+            );
+            assert!(
+                Generic::<EdPublicKey, SugarBlake3S3W1024, SlotMajor64, TestNs>::new(ns, p.clone())
+                    .is_none()
+            );
+            assert!(
+                SlotSigner::<EdPublicKey, SugarBlake3S3W1024, SlotMajor64, TestNs>::new(
+                    ns,
+                    &p,
+                    t.into_iter().next().unwrap(),
+                )
+                .is_none()
+            );
+            assert!(EpochSuperTree::build(&p, &strategy).is_none());
+            assert!(
+                LightClientVerifier::<EdPublicKey, SugarBlake3S3W1024, SlotMajor64, TestNs>::new(
+                    ns,
+                    EpochCommitment {
+                        participants: NonZeroU32::new(bad_n as u32).unwrap(),
+                        root: <SugarBlake3S3W1024 as QuorumVariant>::Digest::EMPTY,
+                    },
+                )
+                .is_none()
+            );
+        }
+
+        // S3W1024 must accept n = 6 (g = 3).
+        let (p6, _) = build_committee::<SugarBlake3S3W1024, SlotMajor64>(6, 1, 510, &strategy);
+        assert!(
+            Generic::<EdPublicKey, SugarBlake3S3W1024, SlotMajor64, TestNs>::new(ns, p6).is_some()
+        );
+
+        // S2W1024 requires g >= 2, so it must reject n = 4 (g = 1) and accept n = 5 (g = 2).
+        let (p4, _) = build_committee::<SugarBlake3S2W1024, SlotMajor64>(4, 1, 511, &strategy);
+        assert!(
+            Generic::<EdPublicKey, SugarBlake3S2W1024, SlotMajor64, TestNs>::new(ns, p4).is_none()
+        );
+        let (p5, _) = build_committee::<SugarBlake3S2W1024, SlotMajor64>(5, 1, 512, &strategy);
+        assert!(
+            Generic::<EdPublicKey, SugarBlake3S2W1024, SlotMajor64, TestNs>::new(ns, p5).is_some()
+        );
+    }
+
+    /// Covers each hash family, both tree layouts and honest overlaps of 2 and 3.
+    #[rstest]
+    // BLAKE3 unstretched g >= 3 profile on slot-major layout.
+    #[case::b3_k1_slot_major(PhantomData::<(SugarBlake3S3W512K1Compact, SlotMajor64)>, 6, 2, 600)]
+    // BLAKE3 unstretched g >= 3 profile on subtree layout.
+    #[case::b3_k1_subtree(PhantomData::<(SugarBlake3S3W512K1Compact, Subtree16x4)>, 6, 2, 601)]
+    // BLAKE3 stretched g >= 3 profile.
+    #[case::b3_s3(PhantomData::<(SugarBlake3S3W1024, SlotMajor64)>, 6, 2, 602)]
+    // SHA-256 unstretched g >= 3 profile.
+    #[case::sha256_k1(PhantomData::<(SugarSha256S3W512K1Compact, SlotMajor64)>, 6, 2, 603)]
+    // SHA3-256 unstretched g >= 3 profile.
+    #[case::sha3_k1(PhantomData::<(SugarSha3S3W512K1Compact, SlotMajor64)>, 6, 2, 604)]
+    // BLAKE3 stretched g >= 2 profile.
+    #[case::b3_s2(PhantomData::<(SugarBlake3S2W1024, SlotMajor64)>, 5, 2, 605)]
+    #[test]
+    fn sugar_committee_roundtrips<V: QuorumVariant, E: EpochConfig>(
+        #[case] _types: PhantomData<(V, E)>,
+        #[case] n: usize,
+        #[case] active_roots: usize,
+        #[case] seed_offset: u64,
+    ) {
+        verify_committee_roundtrip::<V, E>(n, active_roots, seed_offset);
+    }
+
+    /// Pins encoded sizes for 65 of 96 validators over 4,096 slots and rejects a tampered salt.
+    #[test]
+    fn sugar_slot_major_sizes() {
+        let strategy = Sequential;
+        let n = 96usize;
+        let quorum = 65usize;
+        let (participants, trees) =
+            build_committee::<SugarBlake3S3W1024, SlotMajor4096>(n, 2, 700, &strategy);
+        let ns = b"sugar-size-test";
+        let subject = TestSubject {
+            tag: b"notarize",
+            digest: Sha256Digest::from([0xbb; 32]),
+        };
+
+        let atts: Vec<Attestation<QuorumVerifier<EdPublicKey, SugarBlake3S3W1024, SlotMajor4096>>> =
+            trees
+                .into_iter()
+                .take(quorum)
+                .map(|t| {
+                    let mut signer = SlotSigner::new(ns, &participants, t).unwrap();
+                    Attestation {
+                        signer: signer.index(),
+                        signature: signer.sign(0, subject).unwrap().into(),
+                    }
+                })
+                .collect();
+        let verifier = QuorumVerifier::<EdPublicKey, SugarBlake3S3W1024, SlotMajor4096>::new(
+            ns,
+            participants.clone(),
+        )
+        .unwrap();
+        let cert = verifier
+            .assemble(NonEmpty::try_new(atts.into_iter()).unwrap(), &Sequential)
+            .unwrap();
+
+        let mut rng = test_rng();
+        assert!(verifier.verify_certificate(&mut rng, subject, &cert, &strategy));
+
+        let super_tree = verifier.epoch_super_tree(&strategy).unwrap();
+        let proof = super_tree.prove(&cert).unwrap();
+        let light = LightCertificate {
+            certificate: cert.clone(),
+            proof: proof.clone(),
+        };
+
+        // Pin the vote, certificate, proof and light certificate sizes.
+        assert_eq!(
+            VoteSignature::<SugarBlake3S3W1024, SlotMajor4096>::SIZE,
+            148
+        );
+        assert_eq!(cert.encode().len(), 9_640);
+        assert_eq!(proof.encode().len(), 3_698);
+        assert_eq!(light.encode().len(), 13_338);
+
+        let lc =
+            LightClientVerifier::<EdPublicKey, SugarBlake3S3W1024, SlotMajor4096, TestNs>::new(
+                ns,
+                super_tree.commitment(),
+            )
+            .unwrap();
+        assert!(lc.verify_certificate::<N3f1>(
+            subject,
+            &light.certificate,
+            &light.proof,
+            &strategy
+        ));
+
+        // Changing the first signer's committed salt must fail in both verifiers.
+        let mut bad_cert = cert;
+        let mut bad_raw = bad_cert.signatures[0].signature.as_ref().to_vec();
+        bad_raw[0] ^= 0x01;
+        bad_cert.signatures[0].signature =
+            SugarSignature::<SugarBlake3S3W1024>::decode(Copying(bad_raw.as_slice())).unwrap();
+        assert!(!verifier.verify_certificate(&mut rng, subject, &bad_cert, &strategy));
+        assert!(!lc.verify_certificate::<N3f1>(subject, &bad_cert, &proof, &strategy));
+
+        // A registration must verify only under its own namespace.
+        let sk = EdPrivateKey::from_seed(998);
+        let reg = EpochRegistration::<EdPublicKey, SugarBlake3S3W1024, SlotMajor4096>::sign(
+            &sk,
+            b"sugar-reg",
+            7,
+            participants.value(0).unwrap().as_ref().unwrap().clone(),
+        );
+        assert!(reg.verify(&sk.public_key(), b"sugar-reg"));
+        assert!(!reg.verify(&sk.public_key(), b"wrong-ns"));
+    }
+
+    /// Checks that Sugar-QUASI votes from different slots cannot assemble, verify or prove as one
+    /// certificate.
+    #[test]
+    fn sugar_mixed_slots_rejected() {
+        let strategy = Sequential;
+        let ns = b"sugar-mixed-slot";
+        let (p, trees) =
+            build_committee::<SugarBlake3S3W512K1Compact, SlotMajor64>(6, 64, 840, &strategy);
+        let subject = TestSubject {
+            tag: b"notarize",
+            digest: Sha256Digest::from([0xaa; 32]),
+        };
+        let verifier = QuorumVerifier::<EdPublicKey, SugarBlake3S3W512K1Compact, SlotMajor64>::new(
+            ns,
+            p.clone(),
+        )
+        .unwrap();
+        let mut signers: Vec<_> = trees
+            .into_iter()
+            .take(5)
+            .map(|t| {
+                SlotSigner::<EdPublicKey, SugarBlake3S3W512K1Compact, SlotMajor64, TestNs>::new(
+                    ns, &p, t,
+                )
+                .unwrap()
+            })
+            .collect();
+
+        // Assembly must fail when five valid votes use five different slots.
+        let mixed_atts: Vec<
+            Attestation<QuorumVerifier<EdPublicKey, SugarBlake3S3W512K1Compact, SlotMajor64>>,
+        > = signers
+            .iter_mut()
+            .enumerate()
+            .map(|(i, s)| Attestation {
+                signer: s.index(),
+                signature: s.sign(i as u32, subject).unwrap().into(),
+            })
+            .collect();
+        assert_eq!(
+            verifier.assemble(
+                NonEmpty::try_new(mixed_atts.clone().into_iter()).unwrap(),
+                &strategy,
+            ),
+            Err(AssemblyError::RecoveryFailed)
+        );
+        let mut rng = test_rng();
+        let opt_err = verifier
+            .optimistic_assemble(&mut rng, subject, mixed_atts.clone(), [], &strategy)
+            .unwrap_err();
+        assert_eq!(opt_err.verified.len(), mixed_atts.len());
+        assert!(opt_err.invalid.is_empty());
+
+        // A mixed certificate built by hand must fail full verification, proving and light
+        // verification.
+        let mut mixed_entries: Vec<_> = mixed_atts
+            .into_iter()
+            .map(|a| (a.signer, a.signature.get().unwrap().clone()))
+            .collect();
+        mixed_entries.sort_by_key(|(s, _)| *s);
+        let mixed_cert = Certificate {
+            signers: Signers::new(p.len() as u32, mixed_entries.iter().map(|(s, _)| *s)).unwrap(),
+            signatures: mixed_entries.into_iter().map(|(_, v)| v).collect(),
+        };
+        assert!(!verifier.verify_certificate(&mut rng, subject, &mixed_cert, &strategy));
+
+        let super_tree = verifier.epoch_super_tree(&strategy).unwrap();
+        assert!(super_tree.prove(&mixed_cert).is_none());
+        let lc = LightClientVerifier::<
+            EdPublicKey,
+            SugarBlake3S3W512K1Compact,
+            SlotMajor64,
+            TestNs,
+        >::new(ns, super_tree.commitment())
+        .unwrap();
+        let fake_proof = CertificateProof::new(
+            mixed_cert
+                .signers
+                .iter()
+                .map(|s| SignerProof {
+                    identity: p.get(usize::from(s)).unwrap().clone(),
+                    label: p.value(usize::from(s)).unwrap().as_ref().unwrap().label,
+                })
+                .collect(),
+            Vec::new(),
+        );
+        assert!(!lc.verify_certificate::<N3f1>(subject, &mixed_cert, &fake_proof, &strategy));
+    }
+
     /// Checks that a certificate needs at least one signer and exactly one signature per signer.
     #[test]
     fn certificate_rejects_empty_and_count_mismatch() {
@@ -3506,6 +3769,13 @@ mod tests {
             CodecConformance<Certificate<QuasiBlake3Q1, TreeLayout<8, 0>>>,
             CodecConformance<CertificateProof<EdPublicKey, QuasiBlake3Q1, TreeLayout<8, 0>>>,
             CodecConformance<LightCertificate<EdPublicKey, QuasiBlake3Q1, TreeLayout<8, 0>>>,
+            CodecConformance<EpochRoots<SugarBlake3S3W1024, TreeLayout<8, 0>>>,
+            CodecConformance<EpochRegistration<EdPublicKey, SugarBlake3S3W1024, TreeLayout<8, 0>>>,
+            CodecConformance<VoteSignature<SugarBlake3S3W1024, TreeLayout<8, 0>>>,
+            CodecConformance<VoteSignature<SugarBlake3S3W1024, TreeLayout<4, 2>>>,
+            CodecConformance<Certificate<SugarBlake3S3W1024, TreeLayout<8, 0>>>,
+            CodecConformance<CertificateProof<EdPublicKey, SugarBlake3S3W1024, TreeLayout<8, 0>>>,
+            CodecConformance<LightCertificate<EdPublicKey, SugarBlake3S3W1024, TreeLayout<8, 0>>>,
         }
     }
 }

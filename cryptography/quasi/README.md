@@ -3,7 +3,8 @@
 [![Crates.io](https://img.shields.io/crates/v/commonware-cryptography-quasi.svg)](https://crates.io/crates/commonware-cryptography-quasi)
 [![Docs.rs](https://docs.rs/commonware-cryptography-quasi/badge.svg)](https://docs.rs/commonware-cryptography-quasi)
 
-SIMD-accelerated Deterministic QUASI quorum one-time signatures over GF(2^8) Reed-Solomon codes.
+SIMD-accelerated Deterministic QUASI (GF(2^8) Reed-Solomon) and Salted Sugar-QUASI (constant-sum
+unranking with root-committed secret salts) quorum one-time signatures.
 
 ## Status
 
