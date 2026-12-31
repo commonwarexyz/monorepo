@@ -3,12 +3,14 @@
 //!
 //! Unlike Deterministic QUASI (which requires honest voters to agree on a pre-validated statement
 //! before signing), Salted Sugar-QUASI supports arbitrary adversarial proposals such as Simplex
-//! `Notarize` whenever two `N3f1` quorums share at least `g = n - 3f >= 2` honest voters
-//! (`n = 3f + 2` or `n = 3f + 3`, including `n = 63` and `n = 96`).
+//! `Notarize`. Honest overlap `g = n - 3f >= 2` (`n = 3f + 2` or `n = 3f + 3`, including `n = 63`
+//! and `n = 96`) is necessary, and [Variant::supports_committee] checks the full profile and view
+//! horizon predicate.
 //!
-//! Profiles suffixed with `Compact` target a `2^-40` multi-view split margin at `Q = 2^64`
-//! quantum queries (and equivalent classical budgets), while unsuffixed profiles target a flat
-//! `2^-64` margin. All profiles keep classical single-stage and 2-stage break costs `>= 2^128`.
+//! Profiles suffixed with `Compact` enforce a `2^-40` multi-view split margin at `Q = 2^64`
+//! quantum queries, while unsuffixed profiles enforce a flat `2^-64` quantum split margin. All
+//! profiles keep classical single-stage break cost `>= 2^128`, and every 2-stage split either
+//! costs `>= 2^128` classically or is horizon-capped per epoch (`V * C(H, l) <= 2^(l * b)`).
 //!
 //! ```text
 //!   profile                    g_min  split    K      L     W   Vsteps   b   sig bytes

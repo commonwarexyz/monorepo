@@ -235,25 +235,26 @@ pub(crate) fn quorum_three(
     counter: Option<&Signers>,
     fallback: Option<&Signers>,
 ) -> Result<(), AssemblyError> {
+    let required = N3f1::quorum(participants);
     let n = participants.get() as usize;
+    let mut parts = [None; 3];
+    let mut num_parts = 0usize;
     for part in [tier1, counter, fallback].into_iter().flatten() {
         if part.len() != n || part.count() == 0 {
-            return Err(AssemblyError::InsufficientAttestations(
-                N3f1::quorum(participants),
-                0,
-            ));
+            return Err(AssemblyError::InsufficientAttestations(required, 0));
         }
+        parts[num_parts] = Some(part);
+        num_parts += 1;
     }
-    let combined = Signers::new(
-        participants.get(),
-        tier1
-            .into_iter()
-            .flat_map(Signers::iter)
-            .chain(counter.into_iter().flat_map(Signers::iter))
-            .chain(fallback.into_iter().flat_map(Signers::iter)),
-    )?;
-    let required = N3f1::quorum(participants);
-    let found = combined.count();
+    let found = match num_parts {
+        0 => return Err(AssemblyError::InsufficientAttestations(required, 0)),
+        1 => parts[0].expect("one part present").count(),
+        _ => Signers::new(
+            participants.get(),
+            parts[..num_parts].iter().flatten().flat_map(|s| s.iter()),
+        )?
+        .count(),
+    };
     if found < required as usize {
         return Err(AssemblyError::InsufficientAttestations(
             required,

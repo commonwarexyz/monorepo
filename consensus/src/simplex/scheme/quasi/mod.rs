@@ -41,9 +41,10 @@
 //! - **Zero-delay tier-priority assembly and shrinking**: Let `q = N3f1::quorum(n) = n - f`
 //!   (where `f = (n - 1) / 3`). Assembly builds an exact `q`-signer quorum immediately without
 //!   waiting, ordering tiers by preference: Tier-1, then Counter WOTS+C, then stateless fallback.
-//!   Inbound or local certificates carrying lower-priority or surplus votes shrink using matching
-//!   local votes without waiting (dropping fallback signatures and light-client rosters whenever
-//!   preferred votes replace them):
+//!   Locally assembled and batcher-delivered inbound certificates carrying lower-priority or
+//!   surplus votes shrink using matching local votes without waiting (dropping fallback signatures
+//!   and light-client rosters whenever preferred votes replace them). Resolver repair delivers
+//!   verified certificates directly to the voter without shrinking:
 //!
 //! ```text
 //!   tier priority order (preferred -> fallback, exact q = n - f):

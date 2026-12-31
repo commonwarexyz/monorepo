@@ -253,24 +253,13 @@ impl<
     pub fn record_certificate(&mut self, certificate: &Certificate<S, D>) -> bool {
         let process_votes = match certificate {
             Certificate::Notarization(notarization) => {
-                self.set_authoritative_proposal(&notarization.proposal)
+                self.set_authoritative_proposal(&notarization.proposal, Some(Kind::Notarization))
             }
             Certificate::Finalization(finalization) => {
                 // A finalization may replace the leader-selected proposal. Its certificate
                 // completes finalization, while matching notarizes filtered by the conflicting
                 // leader proposal are restored so a later notarization can still shrink.
-                let update = self
-                    .verifier
-                    .set_proposal(ProposalState::Certificate(finalization.proposal.clone()));
-                if update.replaced {
-                    for notarize in self
-                        .votes
-                        .iter_notarizes()
-                        .filter(|notarize| notarize.proposal == finalization.proposal)
-                    {
-                        self.verifier.add(Vote::Notarize(notarize.clone()), false);
-                    }
-                }
+                self.set_authoritative_proposal(&finalization.proposal, Some(Kind::Finalization));
                 false
             }
             Certificate::Nullification(_) => false,
@@ -310,7 +299,7 @@ impl<
         if constructed && let Vote::Finalize(finalize) = &message {
             // The voter only constructs a finalize after independently
             // authenticating the proposal.
-            self.set_authoritative_proposal(&finalize.proposal);
+            self.set_authoritative_proposal(&finalize.proposal, None);
         }
 
         let retained = match self.votes.record(&message, self.verifier.proposal()) {
@@ -350,23 +339,42 @@ impl<
     }
 
     /// Makes an independently authenticated proposal authoritative, restoring
-    /// finalize votes filtered by a conflicting leader proposal.
+    /// tracked votes for incomplete phases filtered by a conflicting leader proposal.
     ///
     /// Returns whether the selected proposal changed.
-    fn set_authoritative_proposal(&mut self, proposal: &Proposal<D>) -> bool {
+    fn set_authoritative_proposal(
+        &mut self,
+        proposal: &Proposal<D>,
+        completing: Option<Kind>,
+    ) -> bool {
         let update = self
             .verifier
             .set_proposal(ProposalState::Certificate(proposal.clone()));
         if update.replaced {
-            // Matching tracked finalizes are unverified network votes: the conflicting
-            // leader proposal filtered them, while constructed finalizes establish the
-            // proposal before entering the tracker.
-            for finalize in self
-                .votes
-                .iter_finalizes()
-                .filter(|finalize| &finalize.proposal == proposal)
+            // Matching tracked votes are unverified network votes filtered by the conflicting
+            // leader proposal. Constructed finalizes establish the proposal before entering the
+            // tracker.
+            if completing != Some(Kind::Notarization)
+                && !self.verifier.has_certificate(Kind::Notarization)
             {
-                self.verifier.add(Vote::Finalize(finalize.clone()), false);
+                for notarize in self
+                    .votes
+                    .iter_notarizes()
+                    .filter(|notarize| &notarize.proposal == proposal)
+                {
+                    self.verifier.add(Vote::Notarize(notarize.clone()), false);
+                }
+            }
+            if completing != Some(Kind::Finalization)
+                && !self.verifier.has_certificate(Kind::Finalization)
+            {
+                for finalize in self
+                    .votes
+                    .iter_finalizes()
+                    .filter(|finalize| &finalize.proposal == proposal)
+                {
+                    self.verifier.add(Vote::Finalize(finalize.clone()), false);
+                }
             }
         }
         update.changed

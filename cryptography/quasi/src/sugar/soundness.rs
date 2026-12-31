@@ -48,10 +48,10 @@ const fn le_shifted(a: u128, a_shift: u32, b: u128, b_shift: u32) -> bool {
 /// NIST Category 1 Salted Sugar-QUASI soundness conditions under `N3f1`:
 ///
 /// 1. Honest overlap `g = n - 3f >= min_overlap` (with `min_overlap >= 2`).
-/// 2. Classical single-stage and 2-stage break cost `>= 2^128` across adaptive honest pool
-///    `H = n - f`: `C(H, g) * 2^128 <= K * 2^(g * b)` and, for every 2-stage split
-///    `1 <= c < g, l = g - c`, either `V * C(H, l) <= 2^(l * b)` or
-///    `C(H, c) * C(H, l) * 2^128 <= K * 2^(g * b)`.
+/// 2. Classical single-stage break cost `>= 2^128` across adaptive honest pool `H = n - f`
+///    (`C(H, g) * 2^128 <= K * 2^(g * b)`), and for every 2-stage split `1 <= c < g, l = g - c`,
+///    either the view horizon caps per-epoch success (`V * C(H, l) <= 2^(l * b)`) or the
+///    classical 2-stage cost is `>= 2^128` (`C(H, c) * C(H, l) * 2^128 <= K * 2^(g * b)`).
 /// 3. Depth-unbounded QROM break cost `Q >= 2^64` (conservative constant `8`, which also bounds
 ///    NIST `MAXDEPTH = 2^40` failure to `<= 2^-24`):
 ///    `8 * C(H, g) * 2^128 <= K^2 * 2^(g * b)`.

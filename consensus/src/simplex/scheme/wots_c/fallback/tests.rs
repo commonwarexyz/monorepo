@@ -534,6 +534,27 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
         .unwrap();
     assert!(cert.wots.is_none());
     assert!(cert.fallback.is_some());
+    // Exact fallback quorum with zero WOTS+C registrations cannot shrink.
+    assert!(!zero.verifier.can_shrink_certificate(&cert));
+    // Over-quorum fallback certificate with zero registrations still trims surplus signers.
+    let over_fb = Certificate {
+        wots: None,
+        fallback: Some(
+            zero.verifier
+                .fallback
+                .assemble(
+                    non_empty![
+                        zero.schemes[0].fallback.sign(subject).unwrap(),
+                        zero.schemes[1].fallback.sign(subject).unwrap(),
+                        zero.schemes[2].fallback.sign(subject).unwrap(),
+                        zero.schemes[3].fallback.sign(subject).unwrap(),
+                    ],
+                    &Sequential,
+                )
+                .unwrap(),
+        ),
+    };
+    assert!(zero.verifier.can_shrink_certificate(&over_fb));
     assert!(
         zero.verifier
             .verify_certificate(&mut rng, subject, &cert, &Sequential)
@@ -824,7 +845,6 @@ fn shrink_certificate_swaps_fallback_for_wots_strips_surplus_and_reports_invalid
     let f0 = fallback_attestation(&schemes[0], subject);
     let f1 = fallback_attestation(&schemes[1], subject);
     let f2 = fallback_attestation(&schemes[2], subject);
-    let f3 = fallback_attestation(&schemes[3], subject);
 
     // Pure exact-quorum WOTS+C certificate cannot be shrunk.
     let pure = verifier
@@ -921,18 +941,35 @@ fn shrink_certificate_swaps_fallback_for_wots_strips_surplus_and_reports_invalid
     assert!(trimmed_wots.fallback.is_none());
 
     // 5. Invalid pending WOTS+C candidate is reported and leaves the certificate unchanged.
-    // a pending fallback candidate is ignored since it cannot shrink the certificate.
+    // A pending fallback candidate from a distinct signer is ignored since it cannot shrink.
     let bad_w3 = schemes[3].sign_after(timeout(2), 0).unwrap();
     let (unchanged, invalid) = verifier.shrink_certificate(
         &mut rng,
         subject,
         mixed.clone(),
-        [bad_w3, f3],
+        [bad_w3, f2],
         [],
         &Sequential,
     );
     assert_eq!(invalid, [Participant::new(3)]);
     assert_eq!(unchanged, mixed);
+
+    // 6. Raw assemble rejects a ready WOTS+C vote whose slot is out of range.
+    let w0_valid = schemes[0].sign_after(timeout(3), 0).unwrap();
+    let Proof::Wots(mut oob_vote) = w0_valid.signature.get().unwrap().clone() else {
+        panic!("expected wots vote");
+    };
+    oob_vote.slot = Layout::SLOTS as u32;
+    let bad_att = Attestation::<TestScheme> {
+        signer: w0_valid.signer,
+        signature: Proof::Wots(oob_vote).into(),
+    };
+    assert_eq!(
+        verifier
+            .assemble(non_empty![bad_att], &Sequential)
+            .unwrap_err(),
+        AssemblyError::MalformedSignature(w0_valid.signer)
+    );
 }
 
 #[test]

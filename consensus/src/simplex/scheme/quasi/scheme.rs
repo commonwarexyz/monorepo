@@ -1027,6 +1027,8 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
         let mut quasi_votes = Vec::new();
         let mut counter_votes = Vec::new();
         let mut fallback_votes = Vec::new();
+        let mut notarize_slot: Option<u32> = None;
+        let mut quasi_slot: Option<u32> = None;
 
         for att in attestations {
             if usize::from(att.signer) >= n {
@@ -1043,16 +1045,38 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
                     if !NotarizeEngineOf::<S>::has_roots(&self.notarize, att.signer) {
                         return Err(AssemblyError::MalformedSignature(att.signer));
                     }
+                    let slot = NotarizeEngineOf::<S>::vote_slot(vote);
+                    if slot >= self.horizon.get() {
+                        return Err(AssemblyError::MalformedSignature(att.signer));
+                    }
+                    match notarize_slot {
+                        Some(expected) if expected != slot => {
+                            return Err(AssemblyError::RecoveryFailed);
+                        }
+                        None => notarize_slot = Some(slot),
+                        _ => {}
+                    }
                     notarize_votes.push((att.signer, vote.clone()));
                 }
                 Proof::Quasi(vote) => {
-                    if !self.quasi.has_roots(att.signer) {
+                    if !self.quasi.has_roots(att.signer)
+                        || u64::from(vote.slot) >= u64::from(self.horizon.get()) * 2
+                    {
                         return Err(AssemblyError::MalformedSignature(att.signer));
+                    }
+                    match quasi_slot {
+                        Some(expected) if expected != vote.slot => {
+                            return Err(AssemblyError::RecoveryFailed);
+                        }
+                        None => quasi_slot = Some(vote.slot),
+                        _ => {}
                     }
                     quasi_votes.push((att.signer, vote.clone()));
                 }
                 Proof::Counter(vote) => {
-                    if !self.counter.has_roots(att.signer) {
+                    if !self.counter.has_roots(att.signer)
+                        || (vote.slot as usize) >= S::CounterLayout::SLOTS
+                    {
                         return Err(AssemblyError::MalformedSignature(att.signer));
                     }
                     counter_votes.push((att.signer, vote.clone()));
@@ -1123,6 +1147,17 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
         let Some(route) = Route::new(self.epoch, self.horizon, subject) else {
             return (certificate, Vec::new());
         };
+
+        // Past H1, an exact-quorum pure Counter certificate cannot shrink further.
+        if route == Route::Overflow
+            && let Certificate::Overflow(o) = &certificate
+            && o.fallback.is_none()
+            && o.wots
+                .as_ref()
+                .is_some_and(|w| w.signatures().len() <= quorum)
+        {
+            return (certificate, Vec::new());
+        }
 
         // Extract already-verified votes from the certificate by tier.
         let mut notarize_map: BTreeMap<Participant, <S::Notarize as Notarizer>::Vote> =
@@ -1195,11 +1230,6 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
             quorum.saturating_sub(old_t1),
             old_t1 + old_c + old_fb,
         );
-
-        // Past H1, a pure Counter certificate already at exact quorum cannot shrink further.
-        if route == Route::Overflow && old_fb == 0 && old_c <= quorum {
-            return (certificate, Vec::new());
-        }
 
         // Absorb already-verified local votes up to quorum in tier priority order.
         for att in verified {

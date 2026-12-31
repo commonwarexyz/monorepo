@@ -116,7 +116,7 @@ use commonware_utils::{
     ordered::{BiMap, Map, Set},
 };
 use core::{
-    fmt::Debug,
+    fmt::{self, Debug},
     hash::Hash,
     marker::PhantomData,
     num::{NonZeroU32, NonZeroUsize},
@@ -395,6 +395,10 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig> EpochRegistration<P
     }
 
     /// Checks the registration under `identity` and `namespace`.
+    ///
+    /// Verification binds only the identity signature, not proof of possession of the underlying
+    /// one-time keys. Registration collectors should reject duplicate root sets before committee
+    /// construction.
     pub fn verify(&self, identity: &P, namespace: &[u8]) -> bool {
         let payload = Self::registration_payload(self.epoch_id, &self.roots);
         identity.verify(namespace, &payload, &self.signature)
@@ -833,12 +837,23 @@ fn has_unique_roots<V: QuorumVariant, E: EpochConfig>(roots: &[Option<EpochRoots
 
 /// Slot-assigned `N3f1` quorum verifier and assembler for identity keys `P`, variant `V`,
 /// epoch tree `E` and subject namespace `N`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Generic<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> {
     committee_size: NonZeroU32,
     participants: Arc<Set<P>>,
     roots: Arc<Vec<Option<EpochRoots<V, E>>>>,
     namespace: N,
+}
+
+impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> fmt::Debug
+    for Generic<P, V, E, N>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Generic")
+            .field("committee_size", &self.committee_size)
+            .field("participants", &self.participants)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Generic<P, V, E, N> {
@@ -861,7 +876,8 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
     /// Creates a verifier when zero or more participants registered epoch roots.
     ///
     /// Returns `None` if the committee size fails `V::supports_committee_for_slots` or two
-    /// participants share identical registered roots.
+    /// participants share identical registered roots. Collectors should reject duplicate root sets
+    /// as registrations arrive.
     pub fn verifier_optional(
         namespace: &[u8],
         participants: Map<P, Option<EpochRoots<V, E>>>,
@@ -1627,7 +1643,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig> AlignedEpochSuperTr
 
 /// Verifies aligned light certificates against a trusted [AlignedEpochCommitment] and protocol
 /// namespace under `N3f1`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AlignedLightClientVerifier<
     P: IdentityPublicKey,
     V: QuorumVariant,
@@ -1637,6 +1653,16 @@ pub struct AlignedLightClientVerifier<
     namespace: N,
     commitment: AlignedEpochCommitment<V::Digest>,
     _phantom: PhantomData<(P, V, E)>,
+}
+
+impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> fmt::Debug
+    for AlignedLightClientVerifier<P, V, E, N>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlignedLightClientVerifier")
+            .field("commitment", &self.commitment)
+            .finish_non_exhaustive()
+    }
 }
 
 type LightVoteCheckItem<'a, P, V, E> = (
@@ -3566,8 +3592,9 @@ mod tests {
 
     #[allow(dead_code)]
     mod macro_hygiene {
-        // Shadow prelude types, constructors, and Vec with zero-arity structs so any unqualified
-        // reference inside impl_certificate_quasi! fails to compile.
+        // Shadow prelude types, constructors, and Vec with zero-arity structs and use a Clone-only
+        // Namespace (no Debug) so any unqualified name or undocumented N: Debug bound fails to
+        // compile.
         struct Option;
         struct Result;
         struct Some;
@@ -3576,9 +3603,45 @@ mod tests {
         struct Err;
         struct Vec;
 
-        use super::{TestNs, TestSubject};
+        #[derive(Clone)]
+        pub struct CloneOnlyNs(std::vec::Vec<u8>);
 
-        crate::impl_certificate_quasi!(TestSubject<'a, D>, TestNs);
+        impl commonware_cryptography::certificate::Namespace for CloneOnlyNs {
+            fn derive(namespace: &[u8]) -> Self {
+                Self(namespace.to_vec())
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        pub struct HygieneSubject<'a, D: commonware_cryptography::Digest> {
+            digest: &'a D,
+        }
+
+        impl<'a, D: commonware_cryptography::Digest> commonware_cryptography::certificate::Subject
+            for HygieneSubject<'a, D>
+        {
+            type Namespace = CloneOnlyNs;
+
+            fn namespace<'b>(&self, derived: &'b Self::Namespace) -> &'b [u8] {
+                &derived.0
+            }
+
+            fn message(&self) -> bytes::Bytes {
+                bytes::Bytes::copy_from_slice(self.digest.as_ref())
+            }
+        }
+
+        crate::impl_certificate_quasi!(HygieneSubject<'a, D>, CloneOnlyNs);
+
+        fn assert_verifiers<
+            P: commonware_cryptography::PublicKey,
+            V: crate::QuorumVariant,
+            E: crate::consensus::EpochConfig,
+        >() {
+            fn check<T: commonware_cryptography::certificate::Verifier>() {}
+            check::<QuorumVerifier<P, V, E>>();
+            check::<AlignedLightVerifier<P, V, E>>();
+        }
     }
 
     #[cfg(feature = "arbitrary")]

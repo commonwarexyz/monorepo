@@ -12,7 +12,7 @@ use crate::{
 use bytes::Bytes;
 use commonware_actor::Feedback;
 use commonware_codec::{
-    DecodeExt, Encode, Error as CodecError, FixedSize, MaxEncodeSize, ReadSize,
+    Decode, DecodeExt, Encode, Error as CodecError, FixedSize, MaxEncodeSize, ReadSize,
 };
 use commonware_cryptography::{
     Blake3, Hasher, Sha3_256, Sha256, Signer as _,
@@ -1351,8 +1351,9 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
             <= LightVerifier::<ed25519::PublicKey, TestWotsSuite, ed25519::PublicKey>::max_certificate_size(4)
     );
 
-    // 2. HybridNotarize with empty overflow or cross-tier duplicate signer is rejected everywhere.
-    let Certificate::HybridNotarize(ref n_part, ref o_part) = hybrid_notarize else {
+    // 2. HybridNotarize with empty overflow, empty wire Overflow, or cross-tier duplicate signer
+    // is rejected everywhere without oversized bitmap allocations.
+    let Certificate::HybridNotarize(ref n_part, _) = hybrid_notarize else {
         panic!("expected HybridNotarize");
     };
     let empty_overflow_hybrid = Certificate::HybridNotarize(
@@ -1364,6 +1365,78 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
     );
     assert!(!verifier.verify_certificate(&mut rng, s1, &empty_overflow_hybrid, &Sequential));
     assert!(prover.prove(empty_overflow_hybrid).is_none());
+
+    // Empty wire Overflow ([2, 0, 0]) and quorum_three at u32::MAX fail closed with zero allocation.
+    assert!(proof::quorum_three(NZU32!(u32::MAX), None, None, None).is_err());
+    let empty_wire_overflow = <Scheme<
+        ed25519::PublicKey,
+        TestWotsSuite,
+        ed25519::PrivateKey,
+    > as Verifier>::Certificate::decode_cfg(
+        Bytes::from_static(&[2u8, 0, 0]),
+        &verifier.certificate_codec_config(),
+    )
+    .unwrap();
+    assert!(!verifier.verify_certificate(&mut rng, s1, &empty_wire_overflow, &Sequential));
+    assert!(prover.prove(empty_wire_overflow).is_none());
+
+    // Cross-tier overlapping signer: n_part has valid Tier-1 votes from {0, 1}, and signer 0 also
+    // contributes a valid Counter vote for the same subject s1. Summed counts reach quorum (2 + 1)
+    // while distinct signers are only 2, so full and light verification must reject it.
+    let dup_counter_att = schemes[0].counter.sign_after(s1, 0).unwrap();
+    let dup_counter_cert = verifier
+        .counter
+        .assemble(non_empty![dup_counter_att], &Sequential)
+        .unwrap();
+    let dup_hybrid = Certificate::HybridNotarize(
+        n_part.clone(),
+        crate::simplex::scheme::wots_c::fallback::Certificate {
+            wots: Some(dup_counter_cert),
+            fallback: None,
+        },
+    );
+    assert!(!verifier.verify_certificate(&mut rng, s1, &dup_hybrid, &Sequential));
+    let dup_hybrid_light = prover.prove(dup_hybrid).unwrap();
+    assert!(!light.verify_certificate(&mut rng, s1, &dup_hybrid_light, &Sequential));
+
+    // Raw assemble rejects mixed-slot and out-of-horizon aligned Notarize votes while keeping
+    // mixed-slot Counter votes valid.
+    let p_other = proposal(2);
+    let s_other = Subject::Notarize { proposal: &p_other };
+    let v1_slot1 = schemes[1].sign_after(s_other, 0).unwrap();
+    assert_eq!(
+        verifier
+            .assemble(
+                non_empty![v0.clone(), v1_slot1.clone(), v2.clone()],
+                &Sequential
+            )
+            .unwrap_err(),
+        AssemblyError::RecoveryFailed
+    );
+    let Proof::Notarize(mut ooh_vote) = v0.signature.get().unwrap().clone() else {
+        panic!("expected Tier-1 Notarize vote");
+    };
+    ooh_vote.slot = h1.get();
+    let ooh_att = Attestation::<Scheme<ed25519::PublicKey, TestWotsSuite, ed25519::PrivateKey>> {
+        signer: v0.signer,
+        signature: Proof::Notarize(ooh_vote).into(),
+    };
+    assert_eq!(
+        verifier
+            .assemble(non_empty![ooh_att, v1.clone(), v2.clone()], &Sequential)
+            .unwrap_err(),
+        AssemblyError::MalformedSignature(v0.signer)
+    );
+    // Mixed-slot Counter votes (signer 0 at slot 1, signer 1 at slot 0, signer 2 at slot 1) assemble.
+    let c0_slot1 = schemes[0].sign_after(timeout(5), 0).unwrap();
+    let c1_slot0 = schemes[1].sign_after(timeout(5), 0).unwrap();
+    let c2_slot1 = schemes[2].sign_after(timeout(5), 0).unwrap();
+    assert!(matches!(
+        verifier
+            .assemble(non_empty![c0_slot1, c1_slot0, c2_slot1], &Sequential)
+            .unwrap(),
+        Certificate::Overflow(_)
+    ));
 
     // Tampered checkpoint roster digest rejects FallbackProof light certificates.
     let mut bad_cp = cp;
@@ -1518,9 +1591,6 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
         >::max_certificate_size(u32::MAX)
             > 0
     );
-
-    // Silence unused o_part binding check while keeping HybridNotarize extraction clear.
-    assert!(o_part.wots.is_some());
 }
 
 /// Checks that non-attributable QUASI schemes suppress per-vote activity and fault proofs in

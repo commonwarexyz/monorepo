@@ -16,8 +16,9 @@
 //! [Policy::Counter] spends one-time keys in signing order across any view until exhausted, then
 //! switches to the fallback key. A quorum can mix both signature types from distinct signers.
 //!
-//! Certificate assembly and shrinking prefer WOTS+C signatures up to quorum and drop unneeded
-//! fallback signatures without waiting for extra votes.
+//! Local certificate assembly and batcher-delivered inbound certificate shrinking prefer WOTS+C
+//! signatures up to quorum and drop unneeded fallback signatures without waiting for extra votes.
+//! Resolver repair delivers verified certificates directly to the voter without shrinking.
 //!
 //! ```text
 //!   local votes + verified/inbound cert (zero delay, exact q = n - f):

@@ -3,7 +3,9 @@
 //! - Top-level [Quasi] provides Deterministic QUASI for pre-validated consensus statements such
 //!   as Simplex `Finalize` and `Nullify`.
 //! - [sugar] provides Salted Sugar-QUASI with root-committed secret salts and constant-sum
-//!   unranking for arbitrary adversarial proposals such as Simplex `Notarize` when `g = n - 3f >= 2`.
+//!   unranking for arbitrary adversarial proposals such as Simplex `Notarize`. Honest overlap
+//!   `g = n - 3f >= 2` is necessary, and each profile validates the committee and slot count via
+//!   [QuorumVariant::supports_committee_for_slots].
 //!
 //! A Deterministic QUASI [Variant] pairs a [HashFamily] ([Blake3], [Sha256] or [Sha3]) with a
 //! [Parameters] profile (`Q1` through `Q16`). Instead of authenticating a full 256-bit message

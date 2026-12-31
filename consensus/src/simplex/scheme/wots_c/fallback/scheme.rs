@@ -46,6 +46,7 @@ pub struct Scheme<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> {
     epoch: Epoch,
     policy: Policy,
     committee_size: NonZeroU32,
+    has_wots_roots: bool,
     pub(super) wots: Wots<P, V, E>,
     pub(super) fallback: Arc<Fallback<P, K>>,
     pub(super) assigned: Option<SharedSigner<P, V, E>>,
@@ -126,6 +127,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
                 .zip(participants.values().iter().map(|r| r.wots.clone())),
         )
         .ok()?;
+        let has_wots_roots = wots_roots.values().iter().any(Option::is_some);
         let digest = roster_commitment::<V::Hasher>(&roster);
         let (wots_ns, fallback_ns) = namespaces::<V, E>(base, epoch, policy, &digest);
 
@@ -168,6 +170,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
             epoch,
             policy,
             committee_size,
+            has_wots_roots,
             wots,
             fallback: Arc::new(fallback),
             assigned,
@@ -617,7 +620,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Attester for Scheme<P,
             }
             match att.signature.get() {
                 Some(Proof::Wots(s)) => {
-                    if !self.wots.has_roots(att.signer) {
+                    if !self.wots.has_roots(att.signer) || (s.slot as usize) >= E::SLOTS {
                         return Err(AssemblyError::MalformedSignature(att.signer));
                     }
                     wots.push((att.signer, s.clone()));
@@ -641,11 +644,15 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Attester for Scheme<P,
 
     fn can_shrink_certificate(&self, certificate: &Self::Certificate) -> bool {
         let quorum = N3f1::quorum(self.committee_size) as usize;
-        certificate.fallback.is_some()
-            || certificate
-                .wots
+        let total = certificate
+            .wots
+            .as_ref()
+            .map_or(0, |w| w.signatures().len())
+            + certificate
+                .fallback
                 .as_ref()
-                .is_some_and(|w| w.signatures().len() > quorum)
+                .map_or(0, |f| f.signatures().len());
+        total > quorum || (certificate.fallback.is_some() && self.has_wots_roots)
     }
 
     fn shrink_certificate<'a, R, D, I, J>(

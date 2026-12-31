@@ -600,6 +600,17 @@
 //! Verifier                  accepts valid WOTS+C or fallback at any view >= 1
 //! ```
 //!
+//! ### [scheme::quasi]
+//!
+//! [commonware_cryptography_quasi] combines three signature tiers in one non-attributable Simplex
+//! scheme: Tier-1 aligned [WotsNotarize](scheme::quasi::WotsNotarize) or
+//! [SugarNotarize](scheme::quasi::SugarNotarize) for `Notarize` and Deterministic QUASI for
+//! `Finalize`/`Nullify` within a configured [ViewHorizon](scheme::quasi::ViewHorizon), Tier-2
+//! Counter WOTS+C for overflow views, and a mandatory stateless fallback key (such as SLH-DSA).
+//! Validators may omit any one-time tree at registration or restart with `None` after state loss,
+//! while certificate assembly and shrinking prefer higher tiers. Use `simplex::max_payload_size`
+//! to size network frames for the full fallback bound.
+//!
 //! ### [scheme::bls12381_threshold]
 //!
 //! [scheme::bls12381_threshold] employs threshold cryptography (BLS12-381 threshold signatures with a `2f+1` of `3f+1` quorum)

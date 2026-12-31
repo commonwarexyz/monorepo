@@ -514,7 +514,7 @@ pub trait Attester: Roster {
     ///
     /// Schemes order signatures by their own tier preference (for example, one-time signatures
     /// before large stateless fallback signatures such as SLH-DSA), reducing wire size whenever
-    /// preferred signatures are smaller than replaced ones.
+    /// preferred signatures outweigh per-tier framing overhead.
     ///
     /// ```text
     ///   verified certificate (has lower-priority or surplus sigs)

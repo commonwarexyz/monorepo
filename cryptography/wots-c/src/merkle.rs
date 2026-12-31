@@ -397,8 +397,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
         active_roots: NonZeroUsize,
     ) -> Option<Self> {
         let count = active_roots.get();
-        debug_assert_eq!(roots.len(), E::NUM_ROOTS);
-        if count > E::NUM_ROOTS {
+        if roots.len() != E::NUM_ROOTS || count > E::NUM_ROOTS {
             return None;
         }
         if (0..count).any(|r| roots[r] == empty_subtree_root::<K>(&label, r as u32)) {
@@ -1522,8 +1521,9 @@ impl<P: IdentityPublicKey, H: Hasher> ChunkMajorCore<P, H> {
         domains: SuperTreeDomains,
         strategy: &impl Strategy,
     ) -> Option<Self> {
-        debug_assert_eq!(identities.len(), labels.len());
-        debug_assert_eq!(identities.len(), roots.len());
+        if identities.len() != labels.len() || identities.len() != roots.len() {
+            return None;
+        }
         let registrations: Vec<Option<(Label, &[K])>> = labels
             .into_iter()
             .zip(roots.iter().copied())
@@ -1553,7 +1553,23 @@ impl<P: IdentityPublicKey, H: Hasher> ChunkMajorCore<P, H> {
         strategy: &impl Strategy,
     ) -> Option<Self> {
         let n = identities.len();
-        debug_assert_eq!(registrations.len(), n);
+        if registrations.len() != n
+            || num_roots == 0
+            || !num_roots.is_power_of_two()
+            || node_len == 0
+        {
+            return None;
+        }
+        for entry in registrations {
+            if let Some((_, participant_roots)) = entry
+                && (participant_roots.len() != num_roots
+                    || participant_roots
+                        .iter()
+                        .any(|root| root.as_ref().len() != node_len))
+            {
+                return None;
+            }
+        }
         let count = NonZeroU32::new(n.try_into().ok()?)?;
         let padded = n.checked_next_power_of_two()?;
         let val_depth = tree_depth(count.get());
@@ -1601,10 +1617,9 @@ impl<P: IdentityPublicKey, H: Hasher> ChunkMajorCore<P, H> {
             let Some((_, participant_roots)) = entry else {
                 continue;
             };
-            debug_assert_eq!(participant_roots.len(), num_roots);
             for (r, root) in participant_roots.iter().enumerate() {
                 let off = r * stride + i * node_len;
-                chunk_roots_raw[off..off + node_len].copy_from_slice(&root.as_ref()[..node_len]);
+                chunk_roots_raw[off..off + node_len].copy_from_slice(root.as_ref());
             }
         }
 
@@ -1739,6 +1754,9 @@ impl<P: IdentityPublicKey, H: Hasher> ChunkMajorCore<P, H> {
         leaves: &[Option<(u32, u32, H::Digest)>],
         proof: &[H::Digest],
     ) -> bool {
+        if num_roots == 0 || !num_roots.is_power_of_two() {
+            return false;
+        }
         let Some(Some((chunk_idx, _, _))) = leaves.first() else {
             return false;
         };

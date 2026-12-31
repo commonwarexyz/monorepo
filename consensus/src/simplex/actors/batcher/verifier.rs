@@ -116,8 +116,9 @@ impl<C, S: Attester> Certification<C, S> {
 
     /// Processes pending votes and assembles any resulting quorum in one worker.
     /// Pending verification requires one context, retained with every attestation so
-    /// proposal changes can filter both buffers. An existing verified quorum skips
-    /// pending votes and can complete before proposal selection.
+    /// proposal changes can filter both buffers. An existing verified quorum assembles
+    /// without pending votes and can complete before proposal selection, verifying only
+    /// matching pending votes that can shrink the certificate.
     async fn try_construct<R, D, F, G>(
         &mut self,
         scheme: &Arc<S>,
@@ -400,7 +401,8 @@ impl<D: Digest> ProposalState<D> {
 /// together could form a quorum. Other schemes check each vote as it arrives.
 ///
 /// [Optimistic assembly](Attester::optimistic_assemble) keeps verified votes between
-/// attempts. A verified quorum can skip all pending votes.
+/// attempts. A verified quorum skips pending votes unless [Attester::can_shrink_certificate]
+/// asks to shrink the assembled certificate with matching preferred candidates.
 ///
 /// The first poll moves both sets of votes into the worker. Cancel construction
 /// only if the verifier will also be discarded.

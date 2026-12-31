@@ -927,64 +927,16 @@ pub fn recover_public_key<V: Variant>(
     Some(hash_pk_from_tips::<V>(&label, counter, &tips[..l]))
 }
 
-/// Recovers candidate public keys for a batch of QOTS signatures, pooling all chains into one
-/// SIMD execution. Entries whose `symbols.len() != V::D` yield `None`.
-pub fn recover_public_keys_batch<V: Variant>(
-    items: &[(Label, u64, &[u8], &Signature<V>)],
-) -> Vec<Option<PublicKey<V>>> {
-    let n = V::N;
-    let l = V::L;
-    let mut jobs = Vec::with_capacity(items.len() * l);
-    let mut valid_indices = Vec::with_capacity(items.len());
-    let mut positions = [0u16; MAX_L];
-
-    for (idx, &(label, counter, symbols, sig)) in items.iter().enumerate() {
-        if symbols.len() != V::D {
-            continue;
-        }
-        encode_positions(V::D, symbols, &mut positions[..l]);
-        let key = derive_key_tweak::<V::Hasher>(&label, counter);
-        let sig_bytes = sig.as_ref();
-        for i in 0..l {
-            let pos = u32::from(positions[i]);
-            let mut val = [0u8; MAX_N];
-            val[..n].copy_from_slice(&sig_bytes[i * n..(i + 1) * n]);
-            jobs.push(ChainJob {
-                key,
-                val,
-                start_pos: chain_tweak(i, pos),
-                steps: V::max_pos(i) - pos,
-            });
-        }
-        valid_indices.push(idx);
-    }
-
-    chains::run_chains::<V::Hash>(&mut jobs, n, None);
-
-    let mut out = vec![None; items.len()];
-    let mut tips = [[0u8; MAX_N]; MAX_L];
-    for (&orig_idx, chunk) in valid_indices.iter().zip(jobs.chunks_exact(l)) {
-        let (label, counter, _, _) = items[orig_idx];
-        for (i, job) in chunk.iter().enumerate() {
-            tips[i] = job.val;
-        }
-        out[orig_idx] = Some(hash_pk_from_tips::<V>(&label, counter, &tips[..l]));
-    }
-    out
-}
-
-/// Zero-slice-lifetime batch recovery for consensus quorum verification where every item carries
-/// fixed-width storage `[u8; DIGEST_LEN]` (first `V::D` bytes active).
-pub(crate) fn recover_public_keys_batch_symbols<V: Variant>(
-    items: &[(Label, u64, [u8; DIGEST_LEN], &Signature<V>)],
+fn recover_keys_impl<'a, V: Variant>(
+    items: impl ExactSizeIterator<Item = (Label, u64, &'a [u8], &'a Signature<V>)> + Clone,
 ) -> Vec<PublicKey<V>> {
     let n = V::N;
     let l = V::L;
     let mut jobs = Vec::with_capacity(items.len() * l);
     let mut positions = [0u16; MAX_L];
 
-    for &(label, counter, ref symbols, sig) in items {
-        encode_positions(V::D, &symbols[..V::D], &mut positions[..l]);
+    for (label, counter, symbols, sig) in items.clone() {
+        encode_positions(V::D, symbols, &mut positions[..l]);
         let key = derive_key_tweak::<V::Hasher>(&label, counter);
         let sig_bytes = sig.as_ref();
         for i in 0..l {
@@ -1004,13 +956,43 @@ pub(crate) fn recover_public_keys_batch_symbols<V: Variant>(
 
     let mut out = Vec::with_capacity(items.len());
     let mut tips = [[0u8; MAX_N]; MAX_L];
-    for (&(label, counter, _, _), chunk) in items.iter().zip(jobs.chunks_exact(l)) {
+    for ((label, counter, _, _), chunk) in items.zip(jobs.chunks_exact(l)) {
         for (i, job) in chunk.iter().enumerate() {
             tips[i] = job.val;
         }
         out.push(hash_pk_from_tips::<V>(&label, counter, &tips[..l]));
     }
     out
+}
+
+/// Recovers candidate public keys for a batch of QOTS signatures, pooling all chains into one
+/// SIMD execution. Entries whose `symbols.len() != V::D` yield `None`.
+pub fn recover_public_keys_batch<V: Variant>(
+    items: &[(Label, u64, &[u8], &Signature<V>)],
+) -> Vec<Option<PublicKey<V>>> {
+    let valid_indices: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &(_, _, symbols, _))| (symbols.len() == V::D).then_some(idx))
+        .collect();
+    let recovered = recover_keys_impl::<V>(valid_indices.iter().map(|&idx| items[idx]));
+    let mut out = vec![None; items.len()];
+    for (orig_idx, pk) in valid_indices.into_iter().zip(recovered) {
+        out[orig_idx] = Some(pk);
+    }
+    out
+}
+
+/// Zero-slice-lifetime batch recovery for consensus quorum verification where every item carries
+/// fixed-width storage `[u8; DIGEST_LEN]` (first `V::D` bytes active).
+pub(crate) fn recover_public_keys_batch_symbols<V: Variant>(
+    items: &[(Label, u64, [u8; DIGEST_LEN], &Signature<V>)],
+) -> Vec<PublicKey<V>> {
+    recover_keys_impl::<V>(
+        items
+            .iter()
+            .map(|&(label, counter, ref symbols, sig)| (label, counter, &symbols[..V::D], sig)),
+    )
 }
 
 /// Verifies a batch of QOTS signatures in one pooled SIMD chain execution.
