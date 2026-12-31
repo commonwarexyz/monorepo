@@ -3833,8 +3833,16 @@ fn run_returning_node_closes_view<F: SimFinalizer>() {
                     Record::Vote(Vote::Nullify(round)) if round.view() == u
                 )));
             }
+            // Let L hear only A until it installs the proof. Summaries from three
+            // distinct holders would trigger R4 and make L vote Notarized first.
+            for &idx in &cde {
+                sim.nodes[idx].online = false;
+            }
             sim.nodes[l_idx].online = true;
             sim.recover_to(&[l_idx], &p);
+            for &idx in &cde {
+                sim.nodes[idx].online = true;
+            }
         } else {
             // L returns and receives Finalized(p) from Z1, Z2, and A's summary BEFORE any votes
             // from C, D, E.
