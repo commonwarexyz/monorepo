@@ -82,9 +82,6 @@
 )]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
-#[cfg(not(feature = "std"))]
-extern crate alloc;
-
 // Gate the module directly so its exported macro remains accessible by absolute path.
 #[cfg(not(any(
     commonware_stability_BETA,
@@ -94,10 +91,48 @@ extern crate alloc;
     commonware_stability_RESERVED
 )))] // ALPHA
 pub mod consensus;
+commonware_macros::stability_mod!(ALPHA, pub mod merkle);
 commonware_macros::stability_mod!(ALPHA, mod scheme);
 commonware_macros::stability_mod!(ALPHA, mod simd);
 
 commonware_macros::stability_scope!(ALPHA {
+    #[cfg(not(feature = "std"))]
+    extern crate alloc;
+    use commonware_utils::MAX_ALLOCATION_BYTES;
+
+    /// Low-level hashing for one-time key chains.
+    #[doc(hidden)]
+    pub mod chains {
+        use crate::scheme::{HashFamily, private::HashSuite as _};
+        pub use crate::{
+            scheme::chain_tweak as tweak,
+            simd::{ChainJob as Job, MAX_N},
+        };
+
+        /// Expands framed key material into concatenated starting chain nodes.
+        #[inline]
+        pub fn expand_starts<H: HashFamily>(parts: &[&[u8]], out: &mut [u8]) {
+            H::Suite::expand_chain_starts(parts, out);
+        }
+
+        /// Advances independent chains in place with the hash family `H`.
+        ///
+        /// Returns immediately when `jobs` is empty. Otherwise `n` must be `16`, `24`, or `32`
+        /// bytes (panics for other widths). When `table` is
+        /// `Some((buf, stride))`, `stride` must be at least `jobs.len()` and `buf` must hold at
+        /// least `(max_steps + 1) * (n / 4) * stride` words. Each step `completed_steps` (starting
+        /// at `0` for the initial node) writes word `w` (`0..n / 4`, little-endian `u32`) of job
+        /// `j` at index `(completed_steps * (n / 4) + w) * stride + j`.
+        #[inline]
+        pub fn run<H: HashFamily>(
+            jobs: &mut [Job],
+            n: usize,
+            table: Option<(&mut [u32], usize)>,
+        ) {
+            H::Suite::run_chains(jobs, n, table);
+        }
+    }
+
     /// A forest of `ROOTS` complete binary Merkle trees, each `HEIGHT` edges tall.
     ///
     /// Each path carries one hash per level. The root count must be a power of two
@@ -119,8 +154,8 @@ commonware_macros::stability_scope!(ALPHA {
             assert!(HEIGHT < u32::BITS as usize && ROOTS <= (u32::MAX as usize >> HEIGHT));
 
             // Each packed subtree and the tree above the roots must fit in a single allocation.
-            assert!((1usize << HEIGHT) <= isize::MAX as usize / (2 * simd::MAX_N));
-            assert!(ROOTS <= isize::MAX as usize / (2 * 32));
+            assert!((1usize << HEIGHT) <= MAX_ALLOCATION_BYTES / (2 * simd::MAX_N));
+            assert!(ROOTS <= MAX_ALLOCATION_BYTES / (2 * 32));
             ROOTS << HEIGHT
         };
     }
