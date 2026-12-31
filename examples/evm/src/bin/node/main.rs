@@ -186,7 +186,7 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
         Some(lookup_peers(oracle, entry)),
     );
     let _peers = network.start();
-    let (node, mut engine) = start_validator(
+    let (node, mut engine) = Box::pin(start_validator(
         context.child("validator"),
         &config,
         &preset,
@@ -195,7 +195,7 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
         channels,
         OrchestratorConfig::default(),
         Sequential,
-    )
+    ))
     .await?;
 
     // The driver opens the databases asynchronously. Wait for its initial roster
