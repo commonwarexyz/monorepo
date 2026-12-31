@@ -9,54 +9,61 @@ use crate::{
         unsigned::{
             actor::{Actor, ActorConfig},
             config::Config,
-            verifier::Verifier,
+            verifier::{Finalizer, Unsigned, Verifier},
         },
     },
 };
 use commonware_cryptography::{Digest, PublicKey};
 use commonware_p2p::{Blocker, Receiver, Sender};
 use commonware_runtime::{Clock, ContextCell, Handle, Metrics, Spawner, Storage, spawn_cell};
+use rand_core::CryptoRng;
 use tracing::debug;
 
 /// Signature-free Simplex consensus engine.
 ///
 /// Wraps a single consensus actor that owns the protocol state machine, segmented journal,
 /// runtime timers, application interfaces, and one authenticated p2p channel.
-pub struct Engine<E, P, L, B, D, A, R, Rep>
+pub struct Engine<E, P, L, B, D, A, R, Rep, F = Unsigned>
 where
-    E: Clock + Spawner + Storage + Metrics,
+    E: Clock + CryptoRng + Spawner + Storage + Metrics,
     P: PublicKey,
-    L: elector::Config<Verifier<P>>,
-    L::Elector: Elector<Verifier<P>, Mode = Scheduled>,
+    F: Finalizer,
+    L: elector::Config<Verifier<P, F>>,
+    L::Elector: Elector<Verifier<P, F>, Mode = Scheduled>,
     B: Blocker<Name = P>,
     D: Digest,
     A: CertifiableAutomaton<Context = Context<D, P>, Digest = D>,
     R: Relay<Digest = D, Name = P, Plan = Plan<P>>,
-    Rep: Reporter<Activity = CertificateActivity<Verifier<P>, D>>,
+    Rep: Reporter<Activity = CertificateActivity<Verifier<P, F>, D>>,
 {
     context: ContextCell<E>,
-    actor: Actor<E, P, L::Elector, B, D, A, R, Rep>,
+    actor: Actor<E, P, L::Elector, B, D, A, R, Rep, F>,
 }
 
-impl<E, P, L, B, D, A, R, Rep> Engine<E, P, L, B, D, A, R, Rep>
+impl<E, P, L, B, D, A, R, Rep, F> Engine<E, P, L, B, D, A, R, Rep, F>
 where
-    E: Clock + Spawner + Storage + Metrics,
+    E: Clock + CryptoRng + Spawner + Storage + Metrics,
     P: PublicKey,
-    L: elector::Config<Verifier<P>>,
-    L::Elector: Elector<Verifier<P>, Mode = Scheduled>,
+    F: Finalizer,
+    L: elector::Config<Verifier<P, F>>,
+    L::Elector: Elector<Verifier<P, F>, Mode = Scheduled>,
     B: Blocker<Name = P>,
     D: Digest,
     A: CertifiableAutomaton<Context = Context<D, P>, Digest = D>,
     R: Relay<Digest = D, Name = P, Plan = Plan<P>>,
-    Rep: Reporter<Activity = CertificateActivity<Verifier<P>, D>>,
+    Rep: Reporter<Activity = CertificateActivity<Verifier<P, F>, D>>,
 {
     /// Creates a new signature-free Simplex engine after validating `cfg`.
+    ///
+    /// For signed `Finalize` votes, the engine seeds one generator from `context` for both
+    /// floor verification and live checks. The pure variant draws no randomness.
     ///
     /// # Panics
     ///
     /// Panics if `cfg` fails [`Config::assert`].
-    pub fn new(context: E, cfg: Config<P, L, B, D, A, R, Rep>) -> Self {
-        let (elector, floor) = cfg.validate();
+    pub fn new(mut context: E, cfg: Config<P, L, B, D, A, R, Rep, F>) -> Self {
+        let mut generator = F::generator(&mut context);
+        let (elector, floor, floor_cert) = cfg.validate(&mut generator);
         let actor = Actor::new(
             context.child("actor"),
             ActorConfig {
@@ -69,6 +76,8 @@ where
                 partition: cfg.partition,
                 epoch: cfg.epoch,
                 floor,
+                floor_cert,
+                generator,
                 replay_buffer: cfg.replay_buffer,
                 write_buffer: cfg.write_buffer,
                 page_cache: cfg.page_cache,
@@ -90,15 +99,16 @@ where
     ///
     /// # Network Channel
     ///
-    /// `network` must be dedicated to this engine's application and epoch, because any
+    /// `network` must be dedicated to this engine's application, variant and epoch, because any
     /// peer outside this epoch's participant set is blocked on its first message.
     /// Each bounded [`Batch`](super::Batch) can carry live votes, `Finalized` statements or a
-    /// summary of the node's own statements.
+    /// summary of the node's own statements. With signed `Finalize` votes, members also broadcast
+    /// `Have` messages. Only the requested member can answer with a certificate.
     /// Peers are authenticated exclusively by their connection identity. The actor blocks unknown
     /// peers, malformed messages and conflicting votes. It drops decoded statements from another
-    /// epoch.
-    /// Size the channel using [`max_payload_size`](super::max_payload_size) and the quota guidance
-    /// on [`Config`].
+    /// epoch. With signed `Finalize` votes, the actor also blocks peers when it detects an
+    /// invalid signature or certificate.
+    /// See [`Config`] for payload limits and rate quotas.
     ///
     /// # Stop
     ///

@@ -13,6 +13,8 @@
 //! Every step also checks that each candidate with `Q - f` honest `Finalize` votes lies on one
 //! chain with every honest decision, and that each honest floor above genesis has its record in the
 //! node's surviving journal.
+//! In signed mode, the floor record carries a certificate for the exact candidate. Private
+//! certificates must verify and lie on the same chain as the honest decisions.
 
 use super::{
     actor::section,
@@ -22,29 +24,43 @@ use super::{
         Batch, Candidate, FUTURE_VIEW_BUDGET, Floor, Id, MAX_SUMMARY_BATCHES_PER_TICK, Record,
         Statement, Vote,
     },
-    verifier::{Certificate, Verifier, fixture},
+    verifier::{
+        Certificate, Finalizer, Signature, Signed, Unsigned, Verifier, ed25519 as u_ed25519,
+        fixture, signed_ed25519_fixture,
+    },
 };
 use crate::{
     Reporter as _, Viewable,
     simplex::{
         elector::{Config as ElectorConfig, RoundRobin, RoundRobinElector},
-        types::{CertificateActivity, Context},
+        types::{CertificateActivity, Context, Finalization},
     },
     types::{Epoch, Participant, Round, View},
 };
+use commonware_codec::Read;
 use commonware_cryptography::{
-    Sha256, certificate::Roster as _, ed25519::PublicKey, sha256::Digest as Sha256Digest,
+    Sha256,
+    certificate::{Roster as _, ScopeCfg},
+    ed25519::PublicKey,
+    sha256::Digest as Sha256Digest,
 };
-use commonware_utils::{Faults, N3f1};
+use commonware_parallel::Sequential;
+use commonware_utils::{Faults, N3f1, NZU32, ordered::Quorum, test_rng};
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::collections::{BTreeMap, BTreeSet};
 
-fn max_faults(n: usize) -> usize {
-    N3f1::max_faults(commonware_utils::NZU32!(n.try_into().unwrap())) as usize
-}
+mod signed;
 
-type SimOutput = Output<PublicKey, Sha256Digest>;
+type SimOutput<F = Unsigned> = Output<PublicKey, Sha256Digest, F>;
+type SimRecord<F> =
+    Record<Sha256Digest, <F as Finalizer>::WireSignature, <F as Finalizer>::Certificate>;
+type SimFinalization<F> = Finalization<Verifier<PublicKey, F>, Sha256Digest>;
+
+fn max_faults(n: usize) -> usize {
+    let n = u32::try_from(n).expect("participant count must fit in u32");
+    N3f1::max_faults(NZU32!(n)) as usize
+}
 
 /// Share of the turns with two or more records in one journal section that a crash during the
 /// journal sync cuts. A turn with records in two sections always crashes.
@@ -65,11 +81,11 @@ const CRASH_SEED: u64 = 0x7042_5359_4e43;
 /// `two_sections` crashes without a draw for the choice. The actor syncs a section before it
 /// appends to another one, so the crash keeps a prefix of the records. The relays before the
 /// first record already ran. No other effect of the turn ran.
-fn crash_during_sync(
-    outputs: &[SimOutput],
+fn crash_during_sync<F: Finalizer>(
+    outputs: &[SimOutput<F>],
     two_sections: bool,
     rng: &mut ChaCha8Rng,
-) -> Option<Vec<SimOutput>> {
+) -> Option<Vec<SimOutput<F>>> {
     let records = outputs
         .iter()
         .filter(|o| matches!(o, Output::Record(_)))
@@ -96,35 +112,90 @@ fn crash_during_sync(
     Some(kept)
 }
 
-type SimState = State<PublicKey, Sha256Digest, RoundRobinElector<Verifier<PublicKey>>>;
+pub(super) type SignedEd = Signed<u_ed25519::Scheme<PublicKey>>;
+type SimState<F = Unsigned> =
+    State<PublicKey, Sha256Digest, RoundRobinElector<Verifier<PublicKey, F>>, F>;
+pub(super) type SimFloor<F> =
+    Floor<Sha256Digest, <F as Finalizer>::FloorAnchor<PublicKey, Sha256Digest>>;
+/// Finalizer under simulation.
+pub(super) trait SimFinalizer: Finalizer<Certificate: Read<Cfg: ScopeCfg<Epoch>>> {
+    /// Returns the verifiers of all `n` participants and a verifier for their certificates.
+    fn committee(
+        rng: &mut ChaCha8Rng,
+        n: u32,
+    ) -> (Vec<Verifier<PublicKey, Self>>, Verifier<PublicKey, Self>);
 
-/// Returns genesis at view zero or a finalized candidate on genesis at `floor_view`.
-pub(super) fn start_floor(
-    genesis: &Candidate<Sha256Digest>,
-    floor_view: u64,
-) -> Floor<Sha256Digest> {
-    if floor_view == 0 {
-        return Floor::Genesis(genesis.payload);
+    /// Returns the signature field for a simulated `Finalize` vote of `verifier` on `c`.
+    fn finalize_sig(
+        verifier: &Verifier<PublicKey, Self>,
+        c: &Candidate<Sha256Digest>,
+        valid: bool,
+    ) -> Self::WireSignature;
+
+    /// Returns a trusted floor at `candidate` for the committee of `verifiers`.
+    fn trusted_floor(
+        verifiers: &[Verifier<PublicKey, Self>],
+        candidate: &Candidate<Sha256Digest>,
+    ) -> SimFloor<Self>;
+
+    /// Returns the configured floor of a run that starts at `floor_view` (genesis at view 0), and
+    /// the candidate of a floor above genesis: a candidate on genesis.
+    fn start_floor(
+        verifiers: &[Verifier<PublicKey, Self>],
+        genesis: &Candidate<Sha256Digest>,
+        floor_view: u64,
+    ) -> (SimFloor<Self>, Option<Candidate<Sha256Digest>>) {
+        if floor_view == 0 {
+            return (Floor::Genesis(genesis.payload), None);
+        }
+        let candidate = Candidate::new(
+            Round::new(genesis.round.epoch(), View::new(floor_view)),
+            View::zero(),
+            genesis.id(),
+            Sha256Digest::from([0xF1; 32]),
+        );
+        (Self::trusted_floor(verifiers, &candidate), Some(candidate))
     }
-    Floor::Finalized(Candidate::new(
-        Round::new(genesis.round.epoch(), View::new(floor_view)),
-        View::zero(),
-        genesis.id(),
-        Sha256Digest::from([0xF1; 32]),
-    ))
+}
+
+impl SimFinalizer for Unsigned {
+    fn committee(
+        rng: &mut ChaCha8Rng,
+        n: u32,
+    ) -> (Vec<Verifier<PublicKey, Self>>, Verifier<PublicKey, Self>) {
+        let fx = fixture(rng, n);
+        (fx.schemes, fx.verifier)
+    }
+
+    fn finalize_sig(
+        _verifier: &Verifier<PublicKey, Self>,
+        _c: &Candidate<Sha256Digest>,
+        _valid: bool,
+    ) -> Signature {
+        Signature
+    }
+
+    fn trusted_floor(
+        _verifiers: &[Verifier<PublicKey, Self>],
+        candidate: &Candidate<Sha256Digest>,
+    ) -> SimFloor<Self> {
+        Floor::Finalized(candidate.clone())
+    }
 }
 
 #[derive(Clone, Debug)]
-enum WireMsg {
-    Single(Statement<Sha256Digest>),
-    Batch(Batch<Sha256Digest>),
+enum WireMsg<F: Finalizer = Unsigned> {
+    Single(Statement<Sha256Digest, F::WireSignature>),
+    Batch(Batch<Sha256Digest, F::WireSignature>),
+    Have(Round, Option<Participant>),
+    Finalization(SimFinalization<F>),
 }
 
 #[derive(Clone, Debug)]
-struct InFlight {
+struct InFlight<F: Finalizer = Unsigned> {
     from: Participant,
     to: usize,
-    msg: WireMsg,
+    msg: WireMsg<F>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +203,7 @@ enum CertifyPolicy {
     AlwaysTrue,
     FalseOnView(View),
     NeverOnView(View),
+    NeverAbove(View),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,21 +212,21 @@ enum ByzantinePolicy {
     EquivocatingAndChaos,
 }
 
-struct HonestNode {
+struct HonestNode<F: Finalizer> {
     id: Participant,
-    verifier: Verifier<PublicKey>,
-    elector: RoundRobinElector<Verifier<PublicKey>>,
-    state: SimState,
+    verifier: Verifier<PublicKey, F>,
+    elector: RoundRobinElector<Verifier<PublicKey, F>>,
+    state: SimState<F>,
     online: bool,
     /// Every record the node journaled, also those pruned since.
-    journal: Vec<Record<Sha256Digest>>,
+    journal: Vec<SimRecord<F>>,
     /// Journal records in write order, excluding sections the actor has pruned.
-    surviving: Vec<Record<Sha256Digest>>,
+    surviving: Vec<SimRecord<F>>,
     finalized: BTreeMap<View, Candidate<Sha256Digest>>,
     notarized: BTreeMap<View, BTreeSet<Id>>,
     nullified: BTreeSet<View>,
     /// Every activity the node reported in a completed turn.
-    reports: Vec<CertificateActivity<Verifier<PublicKey>, Sha256Digest>>,
+    reports: Vec<CertificateActivity<Verifier<PublicKey, F>, Sha256Digest>>,
     blocked: BTreeMap<Participant, Vec<BlockReason>>,
     pending_propose: Option<Context<Sha256Digest, PublicKey>>,
     /// View of the pending proposal request. Entering a higher view cancels the request.
@@ -166,17 +238,23 @@ struct HonestNode {
     pending_certify: BTreeMap<(View, Sha256Digest), Round>,
     /// Restarts whose replay read records of two or more journal sections.
     two_section_restarts: usize,
+    /// RNG stream for signature verification, independent of the schedule.
+    checks: ChaCha8Rng,
+    /// Requester eligible for a certificate in the current turn.
+    requester: Option<Participant>,
+    answered: BTreeSet<Participant>,
 }
 
-impl HonestNode {
+impl<F: Finalizer> HonestNode<F> {
     fn new(
         id: Participant,
         epoch: Epoch,
-        verifier: Verifier<PublicKey>,
-        elector: RoundRobinElector<Verifier<PublicKey>>,
-        floor: Floor<Sha256Digest>,
+        verifier: Verifier<PublicKey, F>,
+        elector: RoundRobinElector<Verifier<PublicKey, F>>,
+        floor: SimFloor<F>,
+        mut checks: ChaCha8Rng,
     ) -> Self {
-        let state = State::with_floor(epoch, verifier.clone(), elector.clone(), floor);
+        let state = State::with_floor(epoch, verifier.clone(), elector.clone(), floor, &mut checks);
         Self {
             id,
             verifier,
@@ -196,11 +274,14 @@ impl HonestNode {
             pending_verify: None,
             pending_certify: BTreeMap::new(),
             two_section_restarts: 0,
+            checks,
+            requester: None,
+            answered: BTreeSet::new(),
         }
     }
 
     /// Appends `rec` to the journal and to the surviving journal.
-    fn journal_record(&mut self, rec: Record<Sha256Digest>) {
+    fn journal_record(&mut self, rec: SimRecord<F>) {
         self.journal.push(rec.clone());
         self.surviving.push(rec);
     }
@@ -208,13 +289,14 @@ impl HonestNode {
     fn restart_from_journal(
         &mut self,
         epoch: Epoch,
-        configured_floor: Floor<Sha256Digest>,
-    ) -> Vec<Output<PublicKey, Sha256Digest>> {
+        configured_floor: SimFloor<F>,
+    ) -> Vec<SimOutput<F>> {
         let mut fresh = State::with_floor(
             epoch,
             self.verifier.clone(),
             self.elector.clone(),
             configured_floor,
+            &mut self.checks,
         );
         // The actor replays sections in ascending order, and each section in write order.
         let mut replayed = self.surviving.clone();
@@ -236,6 +318,7 @@ impl HonestNode {
         self.requested_views.clear();
         self.pending_verify = None;
         self.pending_certify.clear();
+        self.answered.clear();
         let out = fresh.end_replay();
         // A crash keeps a prefix of a turn's records, so the journal holds the entry of the view
         // of each own Echo record. After a restart, the current view is at least the view of every
@@ -265,7 +348,7 @@ struct Block {
     holders: BTreeSet<usize>,
 }
 
-struct Sim {
+struct Sim<F: SimFinalizer = Unsigned> {
     seed: u64,
     rng: ChaCha8Rng,
     epoch: Epoch,
@@ -274,8 +357,10 @@ struct Sim {
     genesis: Candidate<Sha256Digest>,
     /// Indices `0..honest_count` are honest nodes. Remaining indices are Byzantine.
     honest_count: usize,
-    nodes: Vec<HonestNode>,
-    pool: Vec<InFlight>,
+    nodes: Vec<HonestNode<F>>,
+    verifiers: Vec<Verifier<PublicKey, F>>,
+    verifier: Verifier<PublicKey, F>,
+    pool: Vec<InFlight<F>>,
     known_candidates: BTreeMap<Id, Candidate<Sha256Digest>>,
     /// Blocks that some honest node holds, by payload commitment.
     blocks: BTreeMap<Sha256Digest, Block>,
@@ -296,13 +381,17 @@ struct Sim {
     removing_prunes: usize,
     /// The floor that each node is configured with at its start and at every restart. A floor
     /// above genesis is a trusted start, not a decision of the run.
-    configured_floor: Floor<Sha256Digest>,
+    configured_floor: SimFloor<F>,
+    start_floor: Option<Candidate<Sha256Digest>>,
     /// Honest nodes that cast or replayed an own `Finalize` vote, by candidate. These votes
     /// are never pruned from this record.
     lockers: BTreeMap<(View, Id), BTreeSet<usize>>,
+    /// Certificates held only by Byzantine nodes.
+    private_certs: Vec<(Candidate<Sha256Digest>, SimFinalization<F>)>,
+    invalid_signature_blocks: usize,
 }
 
-impl Sim {
+impl<F: SimFinalizer> Sim<F> {
     fn new(
         seed: u64,
         n: usize,
@@ -376,27 +465,30 @@ impl Sim {
         );
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let epoch = Epoch::new(0);
-        let schemes = fixture(&mut rng, n as u32).schemes;
+        let (verifiers, verifier) = F::committee(&mut rng, n as u32);
         let genesis = Candidate::genesis(epoch, Sha256Digest::from([0u8; 32]));
         let honest_count = n - num_byzantine;
 
         let mut known_candidates = BTreeMap::new();
         known_candidates.insert(genesis.id(), genesis.clone());
-        let configured_floor = start_floor(&genesis, floor_view);
-        if let Floor::Finalized(floor) = &configured_floor {
+        let (configured_floor, start_floor) = F::start_floor(&verifiers, &genesis, floor_view);
+        if let Some(floor) = &start_floor {
             known_candidates.insert(floor.id(), floor.clone());
         }
 
         let mut nodes = Vec::with_capacity(honest_count);
-        for (i, verifier) in schemes.iter().enumerate().take(honest_count) {
+        for (i, verifier) in verifiers.iter().enumerate().take(honest_count) {
             let verifier = verifier.clone();
             let elector = elector.clone().build(verifier.participants());
+            let mut checks = ChaCha8Rng::seed_from_u64(seed);
+            checks.set_stream(1 + i as u64);
             nodes.push(HonestNode::new(
                 Participant::from_usize(i),
                 epoch,
                 verifier,
                 elector,
                 configured_floor.clone(),
+                checks,
             ));
         }
 
@@ -409,6 +501,8 @@ impl Sim {
             genesis,
             honest_count,
             nodes,
+            verifiers,
+            verifier,
             pool: Vec::new(),
             known_candidates,
             blocks: BTreeMap::new(),
@@ -423,11 +517,14 @@ impl Sim {
             two_section_crashes: 0,
             removing_prunes: 0,
             configured_floor,
+            start_floor: start_floor.clone(),
             lockers: BTreeMap::new(),
+            private_certs: Vec::new(),
+            invalid_signature_blocks: 0,
         };
 
         // Every honest node holds the block of a floor above genesis.
-        if let Floor::Finalized(floor) = sim.configured_floor.clone() {
+        if let Some(floor) = start_floor {
             sim.add_block(
                 floor.payload,
                 (View::zero(), sim.genesis.payload),
@@ -491,7 +588,7 @@ impl Sim {
         panic!("{}", dump);
     }
 
-    fn enqueue(&mut self, from: Participant, to: usize, msg: WireMsg) {
+    fn enqueue(&mut self, from: Participant, to: usize, msg: WireMsg<F>) {
         if !self.nodes[to].online {
             return;
         }
@@ -501,7 +598,7 @@ impl Sim {
         self.pool.push(InFlight { from, to, msg });
     }
 
-    fn process_outputs(&mut self, idx: usize, outputs: Vec<Output<PublicKey, Sha256Digest>>) {
+    fn process_outputs(&mut self, idx: usize, outputs: Vec<SimOutput<F>>) {
         let two_sections = outputs
             .iter()
             .filter_map(|o| match o {
@@ -539,7 +636,7 @@ impl Sim {
     fn process_outputs_inner(
         &mut self,
         idx: usize,
-        outputs: Vec<Output<PublicKey, Sha256Digest>>,
+        outputs: Vec<SimOutput<F>>,
         allow_journaled_finalization: bool,
     ) {
         self.apply_outputs(idx, outputs, allow_journaled_finalization);
@@ -550,7 +647,7 @@ impl Sim {
     fn apply_outputs(
         &mut self,
         idx: usize,
-        outputs: Vec<Output<PublicKey, Sha256Digest>>,
+        outputs: Vec<SimOutput<F>>,
         allow_journaled_finalization: bool,
     ) {
         let reports = outputs.iter().filter_map(|o| match o {
@@ -559,7 +656,7 @@ impl Sim {
         });
         self.nodes[idx].reports.extend(reports);
         let from = Participant::from_usize(idx);
-        let mut recorded_votes: Vec<Vote<Sha256Digest>> = Vec::new();
+        let mut recorded_votes: Vec<Vote<Sha256Digest, F::WireSignature>> = Vec::new();
         let mut recorded_notarized = BTreeSet::new();
         let mut recorded_nullified = BTreeSet::new();
         let mut recorded_finalized = BTreeSet::new();
@@ -572,7 +669,7 @@ impl Sim {
                             if let Some(c) = v.candidate() {
                                 self.known_candidates.insert(c.id(), c.clone());
                             }
-                            if let Vote::Finalize(c) = v {
+                            if let Vote::Finalize(c, _) = v {
                                 self.lockers
                                     .entry((c.view(), c.id()))
                                     .or_default()
@@ -599,10 +696,27 @@ impl Sim {
                             recorded_nullified.insert(round.view());
                             self.nodes[idx].nullified.insert(round.view());
                         }
-                        Record::Finalized { candidate, .. } => {
+                        Record::Finalized { candidate, signers } => {
                             self.known_candidates
                                 .insert(candidate.id(), candidate.clone());
                             recorded_finalized.insert(candidate.view());
+                            if F::TRANSFER.finalizations()
+                                && !(matches!(signers, Certificate::Finalization { parent_id, .. } if *parent_id == candidate.parent_id)
+                                    && (Finalization::<Verifier<PublicKey, F>, _> {
+                                        proposal: candidate.proposal(),
+                                        certificate: signers.clone(),
+                                    })
+                                    .verify(
+                                        &mut test_rng(),
+                                        &self.verifier,
+                                        &Sequential,
+                                    ))
+                            {
+                                self.fail(&format!(
+                                    "node {idx} journaled v{} without a certificate for it",
+                                    candidate.view()
+                                ));
+                            }
                             if let Some(prev) = self.nodes[idx]
                                 .finalized
                                 .insert(candidate.view(), candidate.clone())
@@ -617,6 +731,9 @@ impl Sim {
                         }
                         Record::Certified { .. } => {}
                         Record::Floor(candidate) => {
+                            if F::TRANSFER.finalizations() {
+                                self.fail("signed node journaled a Floor record");
+                            }
                             self.known_candidates
                                 .insert(candidate.id(), candidate.clone());
                             recorded_finalized.insert(candidate.view());
@@ -657,13 +774,47 @@ impl Sim {
                         }
                     }
                 }
+                Output::BroadcastHave(round, target) => {
+                    self.nodes[idx].answered.clear();
+                    for to in 0..self.honest_count {
+                        if to != idx {
+                            self.enqueue(from, to, WireMsg::Have(round, target));
+                        }
+                    }
+                }
+                Output::SendFinalization { to, finalization } => {
+                    if self.nodes[idx].requester.take() != Some(to) {
+                        self.fail(&format!(
+                            "node {idx} sent a certificate without a targeted Have from {to}"
+                        ));
+                    }
+                    if !self.nodes[idx].answered.insert(to) {
+                        self.fail(&format!(
+                            "node {idx} sent two certificates to {to} in one tick"
+                        ));
+                    }
+                    let floor = self.nodes[idx].state.highest_finalized();
+                    if finalization.proposal != floor.proposal()
+                        || !matches!(&finalization.certificate, Certificate::Finalization { parent_id, .. } if *parent_id == floor.parent_id)
+                        || !self.nodes[idx].surviving.iter().any(|record| matches!(
+                            record,
+                            Record::Finalized { candidate, signers } if candidate == floor && signers == &finalization.certificate
+                        ))
+                    {
+                        self.fail(&format!("node {idx} did not send its latest durable certificate"));
+                    }
+                    let to = to.get() as usize;
+                    if to < self.honest_count {
+                        self.enqueue(from, to, WireMsg::Finalization(finalization));
+                    }
+                }
                 Output::BroadcastBatch(batch) => {
                     for stmt in batch.statements() {
                         match stmt {
                             Statement::Notarize(c)
                             | Statement::Echo(c)
                             | Statement::Notarized(c)
-                            | Statement::Finalize(c)
+                            | Statement::Finalize(c, _)
                             | Statement::Finalized(c) => {
                                 self.known_candidates.insert(c.id(), c.clone());
                             }
@@ -757,6 +908,9 @@ impl Sim {
                     _ => {}
                 },
                 Output::Block { sender, reason } => {
+                    if reason == BlockReason::InvalidSignature {
+                        self.invalid_signature_blocks += 1;
+                    }
                     self.nodes[idx]
                         .blocked
                         .entry(sender)
@@ -818,7 +972,7 @@ impl Sim {
         idx: usize,
         ctx: &Context<Sha256Digest, PublicKey>,
         payload: Sha256Digest,
-    ) -> Vec<SimOutput> {
+    ) -> Vec<SimOutput<F>> {
         self.add_block(payload, ctx.parent, [idx]);
         self.nodes[idx].live_request = None;
         self.nodes[idx]
@@ -957,7 +1111,7 @@ impl Sim {
             }
             let ok = node.surviving.iter().any(|r| match r {
                 Record::Finalized { candidate, .. } => candidate == floor,
-                Record::Floor(candidate) => candidate == floor,
+                Record::Floor(candidate) => !F::TRANSFER.finalizations() && candidate == floor,
                 _ => false,
             });
             if !ok {
@@ -1025,12 +1179,24 @@ impl Sim {
         //    notarizes another candidate there, and c lies on one chain with every honest
         //    decision.
         let min_honest_lockers = self.nodes[0].state.quorum().saturating_sub(self.f);
-        let locked: Vec<&Candidate<Sha256Digest>> = self
+        let mut locked: Vec<&Candidate<Sha256Digest>> = self
             .lockers
             .iter()
             .filter(|(_, nodes)| nodes.len() >= min_honest_lockers)
             .map(|((_, id), _)| &self.known_candidates[id])
             .collect();
+        for (c, finalization) in &self.private_certs {
+            if finalization.proposal != c.proposal()
+                || !matches!(&finalization.certificate, Certificate::Finalization { parent_id, .. } if *parent_id == c.parent_id)
+                || !finalization.verify(&mut test_rng(), &self.verifier, &Sequential)
+            {
+                self.fail(&format!(
+                    "invalid private certificate for view {}",
+                    c.view()
+                ));
+            }
+            locked.push(c);
+        }
         for c in locked {
             let v = c.view();
             let id = c.id();
@@ -1184,7 +1350,8 @@ impl Sim {
                 self.known_candidates.insert(c.id(), c.clone());
                 let to = self.rng.random_range(0..self.honest_count);
                 self.enqueue(byz, to, WireMsg::Single(Statement::Nullify(round)));
-                self.enqueue(byz, to, WireMsg::Single(Statement::Finalize(c)));
+                let vote = self.finalize_vote(byz, &c, true);
+                self.enqueue(byz, to, WireMsg::Single(Statement::from(vote)));
             }
             2 => {
                 // Unknown candidate Echo/Notarized/Finalize.
@@ -1195,7 +1362,7 @@ impl Sim {
                 let stmt = match self.rng.random_range(0..3u8) {
                     0 => Statement::Echo(c),
                     1 => Statement::Notarized(c),
-                    _ => Statement::Finalize(c),
+                    _ => Statement::from(self.finalize_vote(byz, &c, true)),
                 };
                 self.enqueue(byz, to, WireMsg::Single(stmt));
             }
@@ -1208,6 +1375,16 @@ impl Sim {
                     to,
                     WireMsg::Single(Statement::Nullified(Round::new(self.epoch, future_v))),
                 );
+                if F::TRANSFER.finalizations() {
+                    self.enqueue(
+                        byz,
+                        to,
+                        WireMsg::Have(
+                            Round::new(self.epoch, View::zero()),
+                            Some(Participant::from_usize(to)),
+                        ),
+                    );
+                }
             }
             4 => {
                 // Junk Finalized statement.
@@ -1220,6 +1397,20 @@ impl Sim {
                     payload,
                 );
                 let to = self.rng.random_range(0..self.honest_count);
+                if F::TRANSFER.finalizations() {
+                    let receipt = self
+                        .verifier
+                        .receipt((0..self.nodes[0].state.quorum()).map(Participant::from_usize))
+                        .expect("quorum of distinct signers");
+                    self.enqueue(
+                        byz,
+                        to,
+                        WireMsg::Finalization(Finalization {
+                            proposal: c.proposal(),
+                            certificate: receipt,
+                        }),
+                    );
+                }
                 self.enqueue(byz, to, WireMsg::Single(Statement::Finalized(c)));
             }
             5 => {
@@ -1254,7 +1445,11 @@ impl Sim {
                             if self.rng.random_bool(0.75) {
                                 let stmt = match kind {
                                     0 => Statement::Notarized(c.clone()),
-                                    1 => Statement::Finalize(c.clone()),
+                                    1 => {
+                                        let valid = !F::TRANSFER.finalizations()
+                                            || self.rng.random_bool(0.5);
+                                        Statement::from(self.finalize_vote(from, &c, valid))
+                                    }
                                     _ => Statement::Finalized(c.clone()),
                                 };
                                 self.enqueue(from, to, WireMsg::Single(stmt));
@@ -1266,15 +1461,40 @@ impl Sim {
         }
     }
 
-    fn deliver(&mut self, msg: InFlight) {
+    fn finalize_vote(
+        &self,
+        from: Participant,
+        c: &Candidate<Sha256Digest>,
+        valid: bool,
+    ) -> Vote<Sha256Digest, F::WireSignature> {
+        Vote::Finalize(
+            c.clone(),
+            F::finalize_sig(&self.verifiers[from.get() as usize], c, valid),
+        )
+    }
+
+    fn deliver(&mut self, msg: InFlight<F>) {
         if !self.nodes[msg.to].online || self.nodes[msg.to].blocked.contains_key(&msg.from) {
             return;
         }
         let out = match msg.msg {
             WireMsg::Single(s) => self.nodes[msg.to].state.statement(msg.from, s),
             WireMsg::Batch(b) => self.nodes[msg.to].state.batch(msg.from, b),
+            WireMsg::Have(round, target) => {
+                if target == Some(Participant::from_usize(msg.to))
+                    && round.epoch() == self.epoch
+                    && round.view() < self.nodes[msg.to].state.highest_finalized().view()
+                {
+                    self.nodes[msg.to].requester = Some(msg.from);
+                }
+                self.nodes[msg.to].state.have(msg.from, round, target)
+            }
+            WireMsg::Finalization(finalization) => self.nodes[msg.to]
+                .state
+                .finalization(msg.from, finalization),
         };
         self.process_outputs(msg.to, out);
+        self.nodes[msg.to].requester = None;
         self.check_invariants();
     }
 
@@ -1290,7 +1510,7 @@ impl Sim {
 
     /// Delivers the pooled messages that `select` accepts, including messages that their
     /// delivery produces, until none remain. The other messages stay pooled.
-    fn deliver_selected(&mut self, select: impl Fn(&InFlight) -> bool) {
+    fn deliver_selected(&mut self, select: impl Fn(&InFlight<F>) -> bool) {
         while let Some(pos) = self.pool.iter().position(&select) {
             let msg = self.pool.remove(pos);
             self.deliver(msg);
@@ -1355,6 +1575,7 @@ impl Sim {
     const fn certify_answers(&self, v: View) -> bool {
         match self.certify_policy {
             CertifyPolicy::NeverOnView(bad) => v.get() != bad.get(),
+            CertifyPolicy::NeverAbove(max) => v.get() <= max.get(),
             CertifyPolicy::AlwaysTrue | CertifyPolicy::FalseOnView(_) => true,
         }
     }
@@ -1463,6 +1684,24 @@ impl Sim {
         self.check_invariants();
     }
 
+    /// Runs periodic recovery without answering proposals or firing a view timeout.
+    fn recover_to(&mut self, nodes: &[usize], floor: &Candidate<Sha256Digest>) {
+        for _ in 0..2 * self.n {
+            if nodes
+                .iter()
+                .all(|&i| self.nodes[i].state.highest_finalized() == floor)
+            {
+                return;
+            }
+            self.fire_all_summary_ticks();
+            self.deliver_selected(|_| true);
+        }
+        self.fail(&format!(
+            "nodes {nodes:?} did not recover to view {}",
+            floor.view()
+        ));
+    }
+
     fn fire_all_summary_ticks(&mut self) {
         for i in self.online_honest_indices() {
             self.fire_summary_tick(i);
@@ -1547,6 +1786,13 @@ impl Sim {
             .max()
             .unwrap_or(0);
         let mut seen_fin_views: BTreeSet<View> = BTreeSet::new();
+        let common_floor = |sim: &Self| {
+            !F::TRANSFER.finalizations()
+                || active.iter().all(|&i| {
+                    sim.nodes[i].state.highest_finalized()
+                        == sim.nodes[active[0]].state.highest_finalized()
+                })
+        };
 
         for _round in 0..120 {
             self.drain_steps(250);
@@ -1561,7 +1807,12 @@ impl Sim {
             if seen_fin_views.len() >= min_new_finalizations {
                 // Pause new proposals briefly and run summary ticks so active honest nodes
                 // converge on the tip view and quorum facts without racing ahead.
-                for _ in 0..4 {
+                let ticks = if F::TRANSFER.finalizations() {
+                    2 * self.n
+                } else {
+                    4
+                };
+                for _ in 0..ticks {
                     for &i in &active {
                         self.nodes[i].pending_propose = None;
                     }
@@ -1576,7 +1827,7 @@ impl Sim {
                 let all_same_cv = active
                     .iter()
                     .all(|&i| self.nodes[i].state.current_view() == max_cv);
-                if max_cv > start_max_cv && all_same_cv {
+                if max_cv > start_max_cv && all_same_cv && common_floor(self) {
                     self.check_e1();
                     return;
                 }
@@ -1605,7 +1856,10 @@ impl Sim {
                 .iter()
                 .all(|&i| self.nodes[i].state.current_view() == max_cv);
 
-            if seen_fin_views.len() >= min_new_finalizations && max_cv > start_max_cv && all_same_cv
+            if seen_fin_views.len() >= min_new_finalizations
+                && max_cv > start_max_cv
+                && all_same_cv
+                && common_floor(self)
             {
                 self.check_e1();
                 return;
@@ -1632,7 +1886,7 @@ impl Sim {
 #[test]
 fn sim_a_views_desynced() {
     for seed in 0..500u64 {
-        let mut sim = Sim::new(
+        let mut sim = Sim::<Unsigned>::new(
             10_000 + seed,
             4,
             1,
@@ -1711,7 +1965,7 @@ fn sim_a_views_desynced() {
 #[test]
 fn sim_b_returning_node_at_tip_without_finality() {
     for seed in 0..500u64 {
-        let mut sim = Sim::new(
+        let mut sim = Sim::<Unsigned>::new(
             20_000 + seed,
             4,
             0,
@@ -1816,7 +2070,7 @@ fn sim_c_withheld_finalize() {
     for n in [4usize, 7] {
         let f = max_faults(n);
         for seed in 0..250u64 {
-            let mut sim = Sim::new(
+            let mut sim = Sim::<Unsigned>::new(
                 30_000 + (n as u64) * 1000 + seed,
                 n,
                 0,
@@ -1962,7 +2216,7 @@ fn sim_d_cluster_restart_mid_view() {
     for n in [4usize, 5, 7] {
         let f = max_faults(n);
         for seed in 0..170u64 {
-            let mut sim = Sim::new(
+            let mut sim = Sim::<Unsigned>::new(
                 40_000 + (n as u64) * 1000 + seed,
                 n,
                 f,
@@ -2010,7 +2264,7 @@ fn sim_d_cluster_restart_mid_view() {
 
     // Restart during a view while different nodes hold Finalize, Notarize and Nullify.
     for seed in 0..100u64 {
-        let mut sim = Sim::new(
+        let mut sim = Sim::<Unsigned>::new(
             45_000 + seed,
             4,
             1,
@@ -2097,7 +2351,7 @@ fn sim_d_cluster_restart_mid_view() {
 #[test]
 fn sim_e_split_exits() {
     for seed in 0..500u64 {
-        let mut sim = Sim::new(
+        let mut sim = Sim::<Unsigned>::new(
             50_000 + seed,
             4,
             1,
@@ -2214,7 +2468,7 @@ fn sim_f_byzantine_leader_equivocates_and_echoes_all() {
     for n in [4usize, 7] {
         let f = max_faults(n);
         for seed in 0..250u64 {
-            let mut sim = Sim::new(
+            let mut sim = Sim::<Unsigned>::new(
                 60_000 + (n as u64) * 1000 + seed,
                 n,
                 f,
@@ -2287,7 +2541,7 @@ fn sim_g_byzantine_proposal_nonexistent_ancestry() {
     for n in [4usize, 7] {
         let f = max_faults(n);
         for seed in 0..250u64 {
-            let mut sim = Sim::new(
+            let mut sim = Sim::<Unsigned>::new(
                 70_000 + (n as u64) * 1000 + seed,
                 n,
                 f,
@@ -2354,7 +2608,7 @@ fn sim_h_restart_echo_attack() {
     for &(n, restarts) in &[(7usize, 3usize), (13usize, 2usize)] {
         let f = max_faults(n);
         for seed in 0..250u64 {
-            let mut sim = Sim::new(
+            let mut sim = Sim::<Unsigned>::new(
                 100_000 + (n as u64) * 1000 + seed,
                 n,
                 f,
@@ -2468,7 +2722,7 @@ fn sim_h_restart_echo_attack() {
 #[test]
 fn sim_i_finality_knowers_apart_on_chain() {
     for seed in 0..500u64 {
-        let mut sim = Sim::new(
+        let mut sim = Sim::<Unsigned>::new(
             110_000 + seed,
             7,
             2,
@@ -2585,7 +2839,7 @@ fn sim_i_finality_knowers_apart_on_chain() {
 fn sim_j_boot_and_restart_silent_leader() {
     for seed in 0..500u64 {
         // Part 1: boot under silent leader of view 1.
-        let mut sim = Sim::new(
+        let mut sim = Sim::<Unsigned>::new(
             120_000 + seed,
             4,
             0,
@@ -2617,7 +2871,7 @@ fn sim_j_boot_and_restart_silent_leader() {
         sim.run_fair_suffix(2);
 
         // Part 2: restart mid-view under silent leader before timeout.
-        let mut sim2 = Sim::new(
+        let mut sim2 = Sim::<Unsigned>::new(
             125_000 + seed,
             4,
             0,
@@ -2778,7 +3032,7 @@ fn sim_k_half_batch_receiver_long_window() {
 #[test]
 fn sim_l_restart_older_configured_floor() {
     for seed in 0..500u64 {
-        let mut sim = Sim::new(
+        let mut sim = Sim::<Unsigned>::new(
             140_000 + seed,
             4,
             1,
@@ -3134,7 +3388,7 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
                     Output::Record(Record::Vote(Vote::Notarize(c))) => {
                         votes_ref[idx].insert((c.view(), false));
                     }
-                    Output::Record(Record::Vote(Vote::Finalize(c))) => {
+                    Output::Record(Record::Vote(Vote::Finalize(c, _))) => {
                         votes_ref[idx].insert((c.view(), true));
                     }
                     Output::Block { sender, reason } => {
@@ -3187,6 +3441,9 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
                     let out = match msg {
                         WireMsg::Single(s) => states[to].statement(from, s),
                         WireMsg::Batch(b) => states[to].batch(from, b),
+                        WireMsg::Have(..) | WireMsg::Finalization(_) => {
+                            unreachable!("pure wire traffic")
+                        }
                     };
                     dispatch_outputs(
                         to,
@@ -3406,7 +3663,11 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
 /// The test runs 2,000 seeds from genesis in total.
 #[test]
 fn sim_lossy_adversarial_many_seeds_and_sizes() {
-    let seeds_per_n: u64 = 400;
+    run_lossy_adversarial::<Unsigned>(400);
+}
+
+fn run_lossy_adversarial<F: SimFinalizer>(seeds_per_n: u64) -> usize {
+    let mut invalid_signature_blocks = 0;
     let (mut crashes, mut two_section_crashes, mut removing_prunes, mut two_section_restarts) =
         (0, 0, 0, 0);
     for n in [4usize, 5, 6, 7, 10] {
@@ -3414,7 +3675,7 @@ fn sim_lossy_adversarial_many_seeds_and_sizes() {
         let floored = (0..seeds_per_n.div_ceil(4)).map(|seed| (1_000_000 + seed, START_FLOOR_VIEW));
         for (seed, floor_view) in (0..seeds_per_n).map(|seed| (seed, 0)).chain(floored) {
             let full_seed = 80_000 + (n as u64) * 10_000 + seed;
-            let mut sim = Sim::with_start_floor(
+            let mut sim = Sim::<F>::with_start_floor(
                 full_seed,
                 n,
                 f,
@@ -3427,6 +3688,7 @@ fn sim_lossy_adversarial_many_seeds_and_sizes() {
             two_section_crashes += sim.two_section_crashes;
             sim.run_fair_suffix(2);
             check_reports(&sim, 0..sim.honest_count);
+            invalid_signature_blocks += sim.invalid_signature_blocks;
             removing_prunes += sim.removing_prunes;
             two_section_restarts += sim
                 .nodes
@@ -3439,18 +3701,22 @@ fn sim_lossy_adversarial_many_seeds_and_sizes() {
     assert!(two_section_crashes > 0);
     assert!(removing_prunes > 0);
     assert!(two_section_restarts > 0);
+    invalid_signature_blocks
 }
 
 /// Certify-false and certify-never-answers under lossy links.
 #[test]
 fn sim_certify_false_and_never_answers_lossy() {
-    let seeds: u64 = 250;
+    run_certify_false_and_never::<Unsigned>(250);
+}
+
+fn run_certify_false_and_never<F: SimFinalizer>(seeds: u64) {
     for policy in [
         CertifyPolicy::FalseOnView(View::new(1)),
         CertifyPolicy::NeverOnView(View::new(1)),
     ] {
         for seed in 0..seeds {
-            let mut sim = Sim::new(90_000 + seed, 4, 1, policy, ByzantinePolicy::Silent);
+            let mut sim = Sim::<F>::new(90_000 + seed, 4, 1, policy, ByzantinePolicy::Silent);
             sim.run_adversarial_phase(100, 0.3);
             sim.run_fair_suffix(2);
             for node in &sim.nodes {
@@ -3472,10 +3738,14 @@ fn sim_certify_false_and_never_answers_lossy() {
 /// - Every honest node finalizes views strictly above u.
 #[test]
 fn sim_n7_returning_node_statement_floor_closes_view() {
+    run_returning_node_closes_view::<Unsigned>();
+}
+
+fn run_returning_node_closes_view<F: SimFinalizer>() {
     let mut tested = 0u64;
     let mut seed = 0u64;
     while tested < 5 {
-        let mut sim = Sim::new(
+        let mut sim = Sim::<F>::new(
             230_000 + seed,
             7,
             2,
@@ -3530,14 +3800,15 @@ fn sim_n7_returning_node_statement_floor_closes_view() {
                     .state
                     .own_votes(u)
                     .iter()
-                    .any(|v| matches!(v, Vote::Finalize(c) if *c == p)),
+                    .any(|v| matches!(v, Vote::Finalize(c, _) if *c == p)),
                 "seed={}: node {idx} must be locked on p in view {u}",
                 sim.seed
             );
         }
 
         // Z1 sends Finalize(p) to A only so only A reaches Q = 5 and finalizes p.
-        let out_a = sim.nodes[a_idx].state.vote(z1, Vote::Finalize(p.clone()));
+        let vote = sim.finalize_vote(z1, &p, true);
+        let out_a = sim.nodes[a_idx].state.vote(z1, vote);
         sim.process_outputs(a_idx, out_a);
         sim.check_invariants();
 
@@ -3553,27 +3824,40 @@ fn sim_n7_returning_node_statement_floor_closes_view() {
             );
         }
 
-        // L returns and receives Finalized(p) from Z1, Z2, and A's summary BEFORE any votes
-        // from C, D, E.
-        sim.pool.clear();
-        sim.nodes[l_idx].online = true;
-        let out_z1 = sim.nodes[l_idx]
-            .state
-            .statement(z1, Statement::Finalized(p.clone()));
-        sim.process_outputs(l_idx, out_z1);
-        let out_z2 = sim.nodes[l_idx]
-            .state
-            .statement(z2, Statement::Finalized(p.clone()));
-        sim.process_outputs(l_idx, out_z2);
-
-        // Deliver A's summary batch (starts with Statement::Finalized(p)) directly to L.
-        let a_summary = sim.nodes[a_idx].state.build_summary();
-        assert!(!a_summary.is_empty());
-        for batch in a_summary {
-            let out_l = sim.nodes[l_idx]
+        if F::TRANSFER.finalizations() {
+            sim.recover_to(&cde, &p);
+            for &idx in &cde {
+                assert_eq!(sim.nodes[idx].state.current_view(), View::new(2));
+                assert!(!sim.nodes[idx].journal.iter().any(|r| matches!(
+                    r,
+                    Record::Vote(Vote::Nullify(round)) if round.view() == u
+                )));
+            }
+            sim.nodes[l_idx].online = true;
+            sim.recover_to(&[l_idx], &p);
+        } else {
+            // L returns and receives Finalized(p) from Z1, Z2, and A's summary BEFORE any votes
+            // from C, D, E.
+            sim.pool.clear();
+            sim.nodes[l_idx].online = true;
+            let out_z1 = sim.nodes[l_idx]
                 .state
-                .batch(Participant::from_usize(a_idx), batch);
-            sim.process_outputs(l_idx, out_l);
+                .statement(z1, Statement::Finalized(p.clone()));
+            sim.process_outputs(l_idx, out_z1);
+            let out_z2 = sim.nodes[l_idx]
+                .state
+                .statement(z2, Statement::Finalized(p.clone()));
+            sim.process_outputs(l_idx, out_z2);
+
+            // Deliver A's summary batch (starts with Statement::Finalized(p)) directly to L.
+            let a_summary = sim.nodes[a_idx].state.build_summary();
+            assert!(!a_summary.is_empty());
+            for batch in a_summary {
+                let out_l = sim.nodes[l_idx]
+                    .state
+                    .batch(Participant::from_usize(a_idx), batch);
+                sim.process_outputs(l_idx, out_l);
+            }
         }
         sim.check_invariants();
 
@@ -3613,9 +3897,12 @@ fn sim_n7_returning_node_statement_floor_closes_view() {
 /// A's Finalized(c) statement completes FV(c) at B and C.
 #[test]
 fn sim_n4_slow_certify_statement_closes_finality() {
-    let seeds: u64 = 5;
+    run_slow_certify::<Unsigned>(5);
+}
+
+fn run_slow_certify<F: SimFinalizer>(seeds: u64) {
     for seed in 0..seeds {
-        let mut sim = Sim::new(
+        let mut sim = Sim::<F>::new(
             240_000 + seed,
             4,
             1,
@@ -3705,7 +3992,8 @@ fn sim_n4_slow_certify_statement_closes_finality() {
                 sim.nodes[a_idx].pending_certify.contains_key(&(v, payload)),
                 "seed={seed} v={v}: A must have certify pending"
             );
-            let out_z = sim.nodes[a_idx].state.vote(z, Vote::Finalize(c_v.clone()));
+            let vote = sim.finalize_vote(z, &c_v, true);
+            let out_z = sim.nodes[a_idx].state.vote(z, vote);
             sim.process_outputs(a_idx, out_z);
             sim.drain_messages_only(500);
 
@@ -3723,9 +4011,15 @@ fn sim_n4_slow_certify_statement_closes_finality() {
             );
             assert!(!sim.nodes[a_idx].journal.iter().any(|r| matches!(
                 r,
-                Record::Vote(Vote::Finalize(c)) if *c == c_v
+                Record::Vote(Vote::Finalize(c, _)) if *c == c_v
             )));
 
+            if F::TRANSFER.finalizations() {
+                for &idx in &bc {
+                    assert!(sim.nodes[idx].state.highest_finalized().view() < v);
+                }
+                sim.recover_to(&bc, &c_v);
+            }
             sim.fire_all_summary_ticks();
             sim.drain_messages_only(500);
             sim.check_invariants();
@@ -3753,11 +4047,14 @@ fn sim_n4_slow_certify_statement_closes_finality() {
 /// statements combined with peers' Finalize votes.
 #[test]
 fn sim_n7_fixed_laggard_private_checkpoints_reach_common_finality() {
-    let seeds: u64 = 3;
+    run_fixed_laggard_private_checkpoints::<Unsigned>(3);
+}
+
+fn run_fixed_laggard_private_checkpoints<F: SimFinalizer>(seeds: u64) {
     use std::collections::VecDeque;
 
     for seed in 0..seeds {
-        let mut sim = Sim::new(
+        let mut sim = Sim::<F>::new(
             250_000 + seed,
             7,
             0,
@@ -3779,29 +4076,24 @@ fn sim_n7_fixed_laggard_private_checkpoints_reach_common_finality() {
         let h_set = [c_idx, d_idx, e_idx];
         let honest = [x_idx, y_idx, c_idx, d_idx, e_idx];
 
-        let deliver_fifo = |sim: &mut Sim,
-                            delay_y_to_x: bool,
-                            y_to_x_q: &mut VecDeque<InFlight>| {
-            let mut rounds = 0usize;
-            while !sim.pool.is_empty() && rounds < 2000 {
-                rounds += 1;
-                let batch = std::mem::take(&mut sim.pool);
-                for pkt in batch {
-                    if pkt.to == z1_idx || pkt.to == z2_idx {
-                        continue;
+        let deliver_fifo =
+            |sim: &mut Sim<F>, delay_y_to_x: bool, y_to_x_q: &mut VecDeque<InFlight<F>>| {
+                let mut rounds = 0usize;
+                while !sim.pool.is_empty() && rounds < 2000 {
+                    rounds += 1;
+                    let batch = std::mem::take(&mut sim.pool);
+                    for pkt in batch {
+                        if pkt.to == z1_idx || pkt.to == z2_idx {
+                            continue;
+                        }
+                        if delay_y_to_x && pkt.from == y_part && pkt.to == x_idx {
+                            y_to_x_q.push_back(pkt);
+                            continue;
+                        }
+                        sim.deliver(pkt);
                     }
-                    if delay_y_to_x && pkt.from == y_part && pkt.to == x_idx {
-                        y_to_x_q.push_back(pkt);
-                        continue;
-                    }
-                    let out = match pkt.msg {
-                        WireMsg::Single(stmt) => sim.nodes[pkt.to].state.statement(pkt.from, stmt),
-                        WireMsg::Batch(b) => sim.nodes[pkt.to].state.batch(pkt.from, b),
-                    };
-                    sim.process_outputs(pkt.to, out);
                 }
-            }
-        };
+            };
 
         // Establish initial common finalized block at v = 1 (Z1's first slot).
         let round1 = Round::new(sim.epoch, View::new(1));
@@ -3809,7 +4101,7 @@ fn sim_n7_fixed_laggard_private_checkpoints_reach_common_finality() {
         let c1 = Candidate::new(round1, View::zero(), sim.genesis.id(), p1);
         sim.known_candidates.insert(c1.id(), c1.clone());
         sim.publish(&c1, honest);
-        let mut y_to_x_q: VecDeque<InFlight> = VecDeque::new();
+        let mut y_to_x_q: VecDeque<InFlight<F>> = VecDeque::new();
         for &idx in &honest {
             let out = sim.nodes[idx].state.vote(z1, Vote::Notarize(c1.clone()));
             sim.process_outputs(idx, out);
@@ -3980,21 +4272,23 @@ fn sim_n7_fixed_laggard_private_checkpoints_reach_common_finality() {
 
                 // Both faulty Finalize(e_cand) go ONLY to X -> X decides e_cand and prunes segment.
                 for fz in [z1, z2] {
-                    let o = sim.nodes[x_idx]
-                        .state
-                        .vote(fz, Vote::Finalize(e_cand.clone()));
+                    let vote = sim.finalize_vote(fz, &e_cand, true);
+                    let o = sim.nodes[x_idx].state.vote(fz, vote);
                     sim.process_outputs(x_idx, o);
                 }
                 deliver_fifo(&mut sim, true, &mut y_to_x_q);
                 assert_eq!(sim.nodes[x_idx].state.highest_finalized(), &e_cand);
 
+                if F::TRANSFER.finalizations() {
+                    for &idx in &honest {
+                        if idx != x_idx {
+                            assert!(sim.nodes[idx].state.highest_finalized().view() < v);
+                        }
+                    }
+                }
                 // Now deliver Y's delayed FIFO queue to X (after X already pruned the segment).
                 while let Some(pkt) = y_to_x_q.pop_front() {
-                    let out = match pkt.msg {
-                        WireMsg::Single(stmt) => sim.nodes[pkt.to].state.statement(pkt.from, stmt),
-                        WireMsg::Batch(b) => sim.nodes[pkt.to].state.batch(pkt.from, b),
-                    };
-                    sim.process_outputs(pkt.to, out);
+                    sim.deliver(pkt);
                 }
                 // Let Y certify e_cand once it holds notarized(e_cand) and exchange summaries.
                 for _ in 0..20 {
@@ -4018,6 +4312,11 @@ fn sim_n7_fixed_laggard_private_checkpoints_reach_common_finality() {
                         View::new(view_num + 1),
                         "seed={seed} v={v}: honest node {idx} failed to advance"
                     );
+                }
+                if F::TRANSFER.finalizations() {
+                    for &idx in &honest {
+                        assert_eq!(sim.nodes[idx].state.highest_finalized(), &e_cand);
+                    }
                 }
                 last_block = e_cand;
             }
@@ -4063,9 +4362,12 @@ fn sim_n7_fixed_laggard_private_checkpoints_reach_common_finality() {
 /// A's and D's Finalized statements.
 #[test]
 fn sim_n7_alternating_private_checkpoints_reach_common_finality() {
-    let seeds: u64 = 3;
+    run_alternating_private_checkpoints::<Unsigned>(3);
+}
+
+fn run_alternating_private_checkpoints<F: SimFinalizer>(seeds: u64) {
     for seed in 0..seeds {
-        let mut sim = Sim::new(
+        let mut sim = Sim::<F>::new(
             260_000 + seed,
             7,
             0,
@@ -4089,7 +4391,7 @@ fn sim_n7_alternating_private_checkpoints_reach_common_finality() {
         let mut certify_due: BTreeMap<(usize, View, Sha256Digest), u64> = BTreeMap::new();
         let mut now_ms: u64 = 0;
 
-        let deliver_all_fifo = |sim: &mut Sim| {
+        let deliver_all_fifo = |sim: &mut Sim<F>| {
             let mut rounds = 0usize;
             while !sim.pool.is_empty() && rounds < 2000 {
                 rounds += 1;
@@ -4098,17 +4400,13 @@ fn sim_n7_alternating_private_checkpoints_reach_common_finality() {
                     if pkt.to == x_idx || pkt.to == y_idx {
                         continue;
                     }
-                    let out = match pkt.msg {
-                        WireMsg::Single(stmt) => sim.nodes[pkt.to].state.statement(pkt.from, stmt),
-                        WireMsg::Batch(b) => sim.nodes[pkt.to].state.batch(pkt.from, b),
-                    };
-                    sim.process_outputs(pkt.to, out);
+                    sim.deliver(pkt);
                 }
             }
         };
 
         let schedule_new_certifies =
-            |sim: &Sim,
+            |sim: &Sim<F>,
              now_ms: u64,
              certify_due: &mut BTreeMap<(usize, View, Sha256Digest), u64>| {
                 for &idx in &honest {
@@ -4214,18 +4512,35 @@ fn sim_n7_alternating_private_checkpoints_reach_common_finality() {
                 // Selective faulty Finalize votes: X's slot -> A only, Y's slot -> D only.
                 if leader_idx == x_idx {
                     for fz in [x_part, y_part] {
-                        let out = sim.nodes[a_idx].state.vote(fz, Vote::Finalize(c_v.clone()));
+                        let vote = sim.finalize_vote(fz, &c_v, true);
+                        let out = sim.nodes[a_idx].state.vote(fz, vote);
                         sim.process_outputs(a_idx, out);
                     }
                     deliver_all_fifo(&mut sim);
                 } else if leader_idx == y_idx {
                     for fz in [x_part, y_part] {
-                        let out = sim.nodes[d_idx].state.vote(fz, Vote::Finalize(c_v.clone()));
+                        let vote = sim.finalize_vote(fz, &c_v, true);
+                        let out = sim.nodes[d_idx].state.vote(fz, vote);
                         sim.process_outputs(d_idx, out);
                     }
                     deliver_all_fifo(&mut sim);
                 }
                 schedule_new_certifies(&sim, now_ms, &mut certify_due);
+            }
+
+            if F::TRANSFER.finalizations()
+                && let Some(holder) = match leader_idx {
+                    i if i == x_idx => Some(a_idx),
+                    i if i == y_idx => Some(d_idx),
+                    _ => None,
+                }
+            {
+                assert_eq!(sim.nodes[holder].state.highest_finalized(), &c_v);
+                for &idx in &honest {
+                    if idx != holder {
+                        assert!(sim.nodes[idx].state.highest_finalized().view() < v);
+                    }
+                }
             }
 
             // Exchange summaries from all 5 honest nodes.
@@ -4239,6 +4554,16 @@ fn sim_n7_alternating_private_checkpoints_reach_common_finality() {
                 sim.nodes[idx].pending_certify.contains_key(&(cv, payload))
             });
             last_block = c_v;
+        }
+
+        if F::TRANSFER.finalizations() {
+            let latest = honest
+                .iter()
+                .map(|&i| sim.nodes[i].state.highest_finalized())
+                .max_by_key(|c| c.view())
+                .expect("honest peers hold a floor")
+                .clone();
+            sim.recover_to(&honest, &latest);
         }
 
         let summary: Vec<String> = [
@@ -4286,7 +4611,7 @@ struct JumpedPeerOutcome {
 /// at A so A latches Record::Notarized(c2), certifies c2, casts Finalize(c2), leaves view 2
 /// without Nullify(2), and lets every honest node finalize above view 5.
 fn run_jumped_peer_skipped_views(seed: u64, xy_advance_after_v5: bool) -> JumpedPeerOutcome {
-    let mut sim = Sim::new(
+    let mut sim = Sim::<Unsigned>::new(
         270_000 + seed,
         7,
         0,
@@ -4334,6 +4659,9 @@ fn run_jumped_peer_skipped_views(seed: u64, xy_advance_after_v5: bool) -> Jumped
                 let out = match pkt.msg {
                     WireMsg::Single(stmt) => sim.nodes[pkt.to].state.statement(pkt.from, stmt),
                     WireMsg::Batch(b) => sim.nodes[pkt.to].state.batch(pkt.from, b),
+                    WireMsg::Have(..) | WireMsg::Finalization(_) => {
+                        unreachable!("pure wire traffic")
+                    }
                 };
                 sim.process_outputs(pkt.to, out);
             }
@@ -4456,7 +4784,7 @@ fn run_jumped_peer_skipped_views(seed: u64, xy_advance_after_v5: bool) -> Jumped
                 sim.nodes[idx]
                     .state
                     .own_votes(v)
-                    .contains(&Vote::Finalize(c_v.clone()))
+                    .contains(&Vote::Finalize(c_v.clone(), Signature))
             );
         }
         assert_eq!(sim.nodes[a_idx].state.current_view(), View::new(2));
@@ -4495,7 +4823,7 @@ fn run_jumped_peer_skipped_views(seed: u64, xy_advance_after_v5: bool) -> Jumped
             sim.nodes[idx]
                 .state
                 .own_votes(View::new(5))
-                .contains(&Vote::Finalize(y5.clone()))
+                .contains(&Vote::Finalize(y5.clone(), Signature))
         );
     }
 
@@ -4515,7 +4843,7 @@ fn run_jumped_peer_skipped_views(seed: u64, xy_advance_after_v5: bool) -> Jumped
     for (k, sender) in fin_senders.into_iter().enumerate() {
         let out = sim.nodes[d_idx]
             .state
-            .vote(sender, Vote::Finalize(y5.clone()));
+            .vote(sender, Vote::Finalize(y5.clone(), Signature));
         if k == 2 {
             d_notarized_y5_on_third = out
                 .iter()
@@ -4548,6 +4876,7 @@ fn run_jumped_peer_skipped_views(seed: u64, xy_advance_after_v5: bool) -> Jumped
         let out = match pkt.msg {
             WireMsg::Single(stmt) => sim.nodes[pkt.to].state.statement(pkt.from, stmt),
             WireMsg::Batch(b) => sim.nodes[pkt.to].state.batch(pkt.from, b),
+            WireMsg::Have(..) | WireMsg::Finalization(_) => unreachable!("pure wire traffic"),
         };
         sim.process_outputs(pkt.to, out);
     }
@@ -4754,11 +5083,11 @@ fn run_jumped_peer_skipped_views(seed: u64, xy_advance_after_v5: bool) -> Jumped
     let a_journaled_finalize_c2 = sim.nodes[a_idx]
         .journal
         .iter()
-        .any(|r| matches!(r, Record::Vote(Vote::Finalize(c)) if *c == c2));
+        .any(|r| matches!(r, Record::Vote(Vote::Finalize(c, _)) if *c == c2));
     let a_journaled_finalize_y5 = sim.nodes[a_idx]
         .journal
         .iter()
-        .any(|r| matches!(r, Record::Vote(Vote::Finalize(c)) if *c == y5));
+        .any(|r| matches!(r, Record::Vote(Vote::Finalize(c, _)) if *c == y5));
     let a_journaled_notarized_c2_signers: Option<Vec<u32>> =
         sim.nodes[a_idx].journal.iter().find_map(|r| match r {
             Record::Notarized { candidate, signers } if *candidate == c2 => {
@@ -4771,7 +5100,7 @@ fn run_jumped_peer_skipped_views(seed: u64, xy_advance_after_v5: bool) -> Jumped
         .journal
         .iter()
         .filter_map(|r| match r {
-            Record::Vote(Vote::Finalize(c)) => Some(c.view().get()),
+            Record::Vote(Vote::Finalize(c, _)) => Some(c.view().get()),
             _ => None,
         })
         .collect();
@@ -4886,7 +5215,7 @@ fn sim_n7_jumped_peer_statement_notarizes_skipped_views_faulty_silent() {
 fn sim_n4_laggard_beyond_future_view_budget_decides_tip() {
     let tip_view = 40u64;
     for seed in 0..3u64 {
-        let mut sim = Sim::new(
+        let mut sim = Sim::<Unsigned>::new(
             290_000 + seed,
             4,
             1,
@@ -4915,6 +5244,9 @@ fn sim_n4_laggard_beyond_future_view_budget_decides_tip() {
                     let out = match pkt.msg {
                         WireMsg::Single(stmt) => sim.nodes[pkt.to].state.statement(pkt.from, stmt),
                         WireMsg::Batch(b) => sim.nodes[pkt.to].state.batch(pkt.from, b),
+                        WireMsg::Have(..) | WireMsg::Finalization(_) => {
+                            unreachable!("pure wire traffic")
+                        }
                     };
                     sim.process_outputs(pkt.to, out);
                     did = true;
@@ -4999,7 +5331,9 @@ fn sim_n4_laggard_beyond_future_view_budget_decides_tip() {
                 }
                 settle(&mut sim);
                 // D sends Finalize only to A, so A decides and B does not.
-                let out = sim.nodes[a_idx].state.vote(d, Vote::Finalize(c_v.clone()));
+                let out = sim.nodes[a_idx]
+                    .state
+                    .vote(d, Vote::Finalize(c_v.clone(), Signature));
                 sim.process_outputs(a_idx, out);
                 settle(&mut sim);
                 assert_eq!(sim.nodes[a_idx].state.highest_finalized(), &c_v);
@@ -5050,7 +5384,7 @@ fn sim_n4_nullified_bitmap_beyond_future_view_budget_blocks_genesis_parent_until
     let skipped = 2..=LAST_NULLIFIED - FUTURE_VIEW_BUDGET as u64;
     assert_eq!(skipped, 2..=4);
     for l_leads in [true, false] {
-        let mut sim = Sim::new(
+        let mut sim = Sim::<Unsigned>::new(
             310_000,
             4,
             1,
@@ -5204,7 +5538,7 @@ fn sim_n4_nullified_bitmap_beyond_future_view_budget_blocks_genesis_parent_until
 ///   read c3, and with A and B offline C, which never fetched c3, cannot.
 #[test]
 fn sim_app_fetches_blocks_only_from_reachable_holders() {
-    let mut sim = Sim::new(
+    let mut sim = Sim::<Unsigned>::new(
         300_000,
         4,
         1,
@@ -5304,7 +5638,7 @@ fn sim_app_fetches_blocks_only_from_reachable_holders() {
 /// - With A offline, C can still fetch p and c from B alone.
 #[test]
 fn sim_app_keeps_blocks_fetched_for_a_deciding_certify() {
-    let mut sim = Sim::new(
+    let mut sim = Sim::<Unsigned>::new(
         310_000,
         4,
         1,
@@ -5335,7 +5669,9 @@ fn sim_app_keeps_blocks_fetched_for_a_deciding_certify() {
 
     // Finalize(c) from A and D makes B cast Notarized(c), notarize c, and request certify.
     for sender in [Participant::from_usize(a), d] {
-        let out = sim.nodes[b].state.vote(sender, Vote::Finalize(c.clone()));
+        let out = sim.nodes[b]
+            .state
+            .vote(sender, Vote::Finalize(c.clone(), Signature));
         sim.process_outputs(b, out);
     }
     assert!(sim.nodes[b].state.is_notarized(View::new(2), &c.id()));
@@ -5364,7 +5700,7 @@ fn sim_app_keeps_blocks_fetched_for_a_deciding_certify() {
 fn sim_app_keeps_relayed_block_when_crash_loses_the_proposal_vote() {
     let mut seed = 320_000;
     let mut sim = loop {
-        let sim = Sim::new(
+        let sim = Sim::<Unsigned>::new(
             seed,
             4,
             1,
@@ -5423,26 +5759,35 @@ fn carries_finalized(m: &InFlight, c: &Candidate<Sha256Digest>) -> bool {
     matches!(&m.msg, WireMsg::Single(Statement::Finalized(x)) if x == c)
 }
 
-/// Feeds every report of `nodes`, in this order, to the reporter oracle of the end-to-end tests.
-/// A node journals its start floor and must not report it.
-fn check_reports(sim: &Sim, nodes: impl IntoIterator<Item = usize>) {
+/// Runs the end-to-end reporter checks on every simulated report.
+fn check_reports<F: SimFinalizer>(sim: &Sim<F>, nodes: impl IntoIterator<Item = usize>) {
     let reporters: Vec<_> = nodes
         .into_iter()
         .map(|i| {
-            let mut reporter = UnsignedReporter::new(sim.nodes[i].verifier.clone());
-            for act in sim.nodes[i].reports.clone() {
+            let node = &sim.nodes[i];
+            let mut reporter = UnsignedReporter::new(node.verifier.clone());
+            for act in node.reports.clone() {
                 let _ = reporter.report(act);
+            }
+            let reports = reporter.finalized_map();
+            if let Some(floor) = &sim.start_floor {
+                let reported = reports.get(&floor.view()).cloned();
+                if F::TRANSFER.finalizations() {
+                    assert_eq!(reported, Some((floor.proposal(), Some(floor.parent_id))));
+                } else {
+                    assert_eq!(reported, None, "a node reported its start floor");
+                }
+            }
+            if F::TRANSFER.finalizations() {
+                for (view, key) in reports {
+                    let candidate = &node.finalized[&view];
+                    assert_eq!(key, (candidate.proposal(), Some(candidate.parent_id)));
+                }
             }
             reporter
         })
         .collect();
-    if let Floor::Finalized(floor) = &sim.configured_floor {
-        for reporter in &reporters {
-            let reported = reporter.finalized_map().remove(&floor.view());
-            assert_eq!(reported, None, "a node reported its start floor");
-        }
-    }
-    assert_reports_safe(&reporters);
+    assert_reports_safe(&reporters, sim.start_floor.as_ref().map(Candidate::view));
 }
 
 /// Statements can decide an ancestor in a view that the deciding node reported nullified, and a
@@ -5468,7 +5813,7 @@ fn sim_reports_name_a_rival_on_another_branch_below_a_final_candidate() {
     let is_faulty = |p: Participant| p.get() >= 5;
     let (mut sim, leaders) = (0u64..1_000)
         .find_map(|s| {
-            let sim = Sim::with_elector(
+            let sim = Sim::<Unsigned>::with_elector(
                 390_000,
                 7,
                 2,
@@ -5605,14 +5950,18 @@ fn sim_reports_name_a_rival_on_another_branch_below_a_final_candidate() {
         for i in [a, b, c] {
             sim.enqueue(from, i, WireMsg::Single(Statement::Notarize(t.clone())));
         }
-        sim.enqueue(from, a, WireMsg::Single(Statement::Finalize(t.clone())));
+        sim.enqueue(
+            from,
+            a,
+            WireMsg::Single(Statement::Finalize(t.clone(), Signature)),
+        );
     }
     sim.deliver_selected(|m| to_any(m, &[a, b, c]) && carries_notarize(m, &t));
     for i in [a, b, c] {
         sim.answer_node(i);
     }
     sim.deliver_selected(|m| {
-        m.to == a && matches!(&m.msg, WireMsg::Single(Statement::Finalize(y)) if *y == t)
+        m.to == a && matches!(&m.msg, WireMsg::Single(Statement::Finalize(y, _)) if *y == t)
     });
     assert_eq!(sim.nodes[a].finalized.get(&View::new(4)), Some(&t));
 
@@ -5664,7 +6013,7 @@ fn sim_reports_name_a_rival_on_another_branch_below_a_final_candidate() {
 /// the view-1 decision with parent view 2 is not on its chain.
 #[test]
 fn sim_ancestry_walk_checks_the_parent_view_of_each_edge() {
-    let mut sim = Sim::new(
+    let mut sim = Sim::<Unsigned>::new(
         330_000,
         4,
         1,

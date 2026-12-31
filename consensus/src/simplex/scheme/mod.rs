@@ -45,7 +45,7 @@
 //!   run standard marshal         CertificateVerifier<D> + epoch decoder
 //!   run coding marshal           CertificateVerifier<D> + epoch decoder + Roster
 //!   run the signed engine        Scheme<D>
-//!   run the unsigned engine      unsigned::Verifier<P>
+//!   run the unsigned engine      unsigned::Verifier<P, F> with F = Unsigned or Signed<I>
 //! ```
 //!
 //! # BLS12-381 Threshold Variants
@@ -154,7 +154,8 @@ impl<'a, D: Digest> CertificateSubject for Subject<'a, D> {
 pub enum Transfer {
     /// Every certificate transfers. Only one payload can be notarized in a round.
     All,
-    /// Only finalizations transfer. A round can have several notarized payloads.
+    /// Only finalizations transfer. Every finalization reported to Marshal must verify
+    /// for a peer. A round can have several notarized payloads.
     Finalizations,
     /// All certificates are local receipts.
     Nothing,
