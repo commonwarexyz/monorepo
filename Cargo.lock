@@ -2042,6 +2042,7 @@ dependencies = [
  "commonware-cryptography-faest",
  "commonware-cryptography-fn-dsa",
  "commonware-cryptography-ml-dsa",
+ "commonware-cryptography-quasi",
  "commonware-cryptography-slh-dsa",
  "commonware-cryptography-wots-c",
  "commonware-formatting",

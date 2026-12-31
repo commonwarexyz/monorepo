@@ -420,8 +420,8 @@
 //! ### Batched Verification
 //!
 //! The batcher can [defer verification] until pending and verified votes together reach
-//! quorum. [scheme::ed25519], [scheme::bls12381_multisig], [scheme::bls12381_threshold] and
-//! [scheme::wots_c] support this optimization.
+//! quorum. [scheme::ed25519], [scheme::bls12381_multisig], [scheme::bls12381_threshold],
+//! [scheme::wots_c] and [scheme::quasi] support this optimization.
 //!
 //! For [scheme::secp256r1], [scheme::ml_dsa], [scheme::fn_dsa], [scheme::faest] and
 //! [scheme::slh_dsa], the batcher checks each signature as it arrives.
@@ -593,6 +593,18 @@
 //! optional WOTS+C roots. Peers accept fallback signatures at any view, so validators without
 //! WOTS+C keys can keep voting. Certificates prefer WOTS+C votes when they are available. See
 //! [scheme::wots_c::fallback] for the assigned and counter slot rules.
+//!
+//! ### [scheme::quasi]
+//!
+//! [scheme::quasi] pairs view-assigned one-time keys with a mandatory stateless fallback key (such
+//! as SLH-DSA). Within each tree layout's slot capacity, [Wots](scheme::quasi::Wots)
+//! signs `Notarize` with WOTS+C and [Sugar](scheme::quasi::Sugar) signs `Notarize` with
+//! Salted Sugar-QUASI, while both sign `Finalize` and `Nullify` with Deterministic QUASI. Later
+//! views use the stateless fallback key.
+//!
+//! Validators may omit either one-time tree at registration or after losing its state.
+//! Certificates prefer one-time votes over fallback votes. Votes are not attributable. Use
+//! [`max_payload_size`] to size network frames for a full fallback certificate.
 //!
 //! ### [scheme::bls12381_threshold]
 //!
@@ -1048,7 +1060,7 @@ mod tests {
                     standard as bls12381_threshold_std,
                     vrf::{self as bls12381_threshold_vrf, Seedable},
                 },
-                ed25519, faest, fn_dsa, ml_dsa, secp256r1, slh_dsa, wots_c,
+                ed25519, faest, fn_dsa, ml_dsa, quasi, secp256r1, slh_dsa, wots_c,
             },
             types::{
                 Certificate, Finalization as TFinalization, Finalize as TFinalize,
@@ -1069,8 +1081,9 @@ mod tests {
     use commonware_cryptography_faest::FaestEm128f;
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
+    use commonware_cryptography_quasi::{QuasiBlake3Q16, SugarBlake3S2W1024Compact};
     use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
-    use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W512};
+    use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16, WotsCBlake3W512};
     use commonware_macros::{select, test_group, test_traced};
     use commonware_p2p::{
         Manager as _, Recipients, Sender as _, TrackedPeers, max_message_size,
@@ -1753,6 +1766,73 @@ mod tests {
             wots_c::fixture::<WotsCBlake3W512, TreeLayout<4, 8>, _>,
             RoundRobin::default(),
             |_| Sequential,
+        );
+    }
+
+    /// WOTS+C / Deterministic QUASI suite with 8-view one-time layouts for online tests.
+    type QuasiWots =
+        quasi::Wots<WotsCBlake3W16, TreeLayout<8, 0>, QuasiBlake3Q16, TreeLayout<16, 0>>;
+
+    /// Salted Sugar-QUASI / Deterministic QUASI suite with 32-view one-time layouts for online
+    /// tests.
+    type QuasiSugar = quasi::Sugar<
+        SugarBlake3S2W1024Compact,
+        TreeLayout<32, 0>,
+        QuasiBlake3Q16,
+        TreeLayout<64, 0>,
+    >;
+
+    /// Checks that an online `quasi::Wots` committee reaches consensus across
+    /// one-time and fallback views.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_online_quasi_wots() {
+        all_online::<_, _, RoundRobin, _>(
+            |ctx, ns, n| {
+                quasi::fixture::<QuasiWots, PrivateKey, _>(ctx, ns, Epoch::new(333), n, n, n)
+            },
+            RoundRobin::default(),
+            |_| Sequential,
+        );
+    }
+
+    /// Checks recovery from a crash after nullifying view 1. The 10-view run
+    /// spends the 8 one-time views and finishes on fallback keys.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_crash_after_nullify_quasi_wots() {
+        all_crash_after_nullify::<_, _, RoundRobin>(
+            |ctx, ns, n| {
+                quasi::fixture::<QuasiWots, PrivateKey, _>(ctx, ns, Epoch::new(333), n, n, n)
+            },
+            RoundRobin::default(),
+        );
+    }
+
+    /// Checks that an online `quasi::Sugar` committee reaches consensus across
+    /// one-time and fallback views.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_online_quasi_sugar() {
+        all_online::<_, _, RoundRobin, _>(
+            |ctx, ns, n| {
+                quasi::fixture::<QuasiSugar, PrivateKey, _>(ctx, ns, Epoch::new(333), n, n, n)
+            },
+            RoundRobin::default(),
+            |_| Sequential,
+        );
+    }
+
+    /// Checks progress with one validator offline across one-time and fallback
+    /// views with `quasi::Sugar` (100 views, n = 5, 32 one-time views).
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_one_offline_quasi_sugar() {
+        one_offline::<_, _, RoundRobin>(
+            |ctx, ns, n| {
+                quasi::fixture::<QuasiSugar, PrivateKey, _>(ctx, ns, Epoch::new(333), n, n, n)
+            },
+            RoundRobin::default(),
         );
     }
 

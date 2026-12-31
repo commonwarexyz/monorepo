@@ -59,7 +59,7 @@ mod tests {
             },
             scheme::{
                 Scheme, bls12381_multisig, bls12381_threshold, ed25519, faest, fn_dsa, ml_dsa,
-                secp256r1, slh_dsa, wots_c,
+                quasi, secp256r1, slh_dsa, wots_c,
             },
             types::{Finalization, Notarization, Proposal, Subject},
         },
@@ -71,12 +71,13 @@ mod tests {
         Committable, Sha256 as Sha256Hasher,
         bls12381::primitives::variant::{MinPk, MinSig},
         certificate::{Scoped, mocks::Fixture},
-        ed25519::PublicKey,
+        ed25519::{PrivateKey, PublicKey},
         sha256::Digest as Sha256,
     };
     use commonware_cryptography_faest::FaestEm128f;
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
+    use commonware_cryptography_quasi::{QuasiBlake3Q16, SugarBlake3S2W1024Compact};
     use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
     use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16};
     use commonware_math::algebra::Random as _;
@@ -95,10 +96,21 @@ mod tests {
     type StandardVariant = Standard<CodingB>;
     type CodingVariant = Coding<CodingB, RS, Sha256Hasher, PublicKey>;
 
-    /// Checks backfill bounds and encodings for application blocks of at most `application` bytes.
-    fn check_encoding<V: Variant, S: Scheme<V::Commitment>>(
+    /// WOTS+C / Deterministic QUASI suite with 4-view notarize and decision layouts for bound checks.
+    type QuasiWots =
+        quasi::Wots<WotsCBlake3W16, TreeLayout<4, 0>, QuasiBlake3Q16, TreeLayout<8, 0>>;
+
+    /// Salted Sugar-QUASI / Deterministic QUASI suite with 4-view notarize and decision layouts for
+    /// bound checks.
+    type QuasiSugar =
+        quasi::Sugar<SugarBlake3S2W1024Compact, TreeLayout<4, 0>, QuasiBlake3Q16, TreeLayout<8, 0>>;
+
+    /// Checks backfill bounds and encodings across `rounds` for application blocks of at most
+    /// `application` bytes.
+    fn check_encoding_rounds<V: Variant, S: Scheme<V::Commitment>>(
         fixture: Fixture<S>,
         application: usize,
+        rounds: &[(Epoch, u64)],
     ) {
         let schemes = fixture.schemes;
         let participants = u32::try_from(schemes.len()).unwrap();
@@ -133,21 +145,18 @@ mod tests {
         }
         assert!(block + MAX_RESPONSE_OVERHEAD <= backfill);
 
-        // Certificates for views around the one-byte varint boundary and the largest view, from a
-        // quorum or every signer, fit `max_certificate_size` and decode. A notarized response adds
-        // the backfill block to a notarization and a finalized response the application block to a
-        // finalization. Each fits the limit.
-        for view in [1, 127, 128, u64::MAX] {
+        // Sign each round's Notarize and Finalize once per validator so stateful
+        // schemes cover both roles at quorum and full committee size without
+        // reusing a slot.
+        for &(epoch, view) in rounds {
             let proposal = Proposal::new(
-                Round::new(Epoch::new(view), View::new(view)),
+                Round::new(epoch, View::new(view)),
                 View::new(view - 1),
                 V::Commitment::random(test_rng()),
             );
-            for count in [
-                Widen::widen(schemes[0].participants().quorum::<S::Faults>()),
-                schemes.len(),
-            ] {
-                let attestations = schemes.iter().take(count).map(|scheme| {
+            let notarize_votes: Vec<_> = schemes
+                .iter()
+                .map(|scheme| {
                     scheme
                         .sign_after::<V::Commitment>(
                             Subject::Notarize {
@@ -156,22 +165,52 @@ mod tests {
                             0,
                         )
                         .unwrap()
-                });
-                let certificate = schemes[0]
-                    .assemble(non_empty![@attestations], &Sequential)
+                })
+                .collect();
+            let finalize_votes: Vec<_> = schemes
+                .iter()
+                .map(|scheme| {
+                    scheme
+                        .sign_after::<V::Commitment>(
+                            Subject::Finalize {
+                                proposal: &proposal,
+                            },
+                            0,
+                        )
+                        .unwrap()
+                })
+                .collect();
+            for count in [
+                Widen::widen(schemes[0].participants().quorum::<S::Faults>()),
+                schemes.len(),
+            ] {
+                let notarize_cert = schemes[0]
+                    .assemble(
+                        non_empty![@notarize_votes[..count].iter().cloned()],
+                        &Sequential,
+                    )
                     .unwrap();
-                let encoded = certificate.encode();
-                assert!(encoded.len() <= max_certificate_size);
-                assert!(
-                    S::Certificate::decode_cfg(encoded, &scoped.certificate_codec_config()).is_ok()
-                );
+                let finalize_cert = schemes[0]
+                    .assemble(
+                        non_empty![@finalize_votes[..count].iter().cloned()],
+                        &Sequential,
+                    )
+                    .unwrap();
+                for certificate in [&notarize_cert, &finalize_cert] {
+                    let encoded = certificate.encode();
+                    assert!(encoded.len() <= max_certificate_size);
+                    assert!(
+                        S::Certificate::decode_cfg(encoded, &scoped.certificate_codec_config())
+                            .is_ok()
+                    );
+                }
                 let notarization = Notarization::<S, V::Commitment> {
                     proposal: proposal.clone(),
-                    certificate: certificate.clone(),
+                    certificate: notarize_cert,
                 };
                 let finalization = Finalization::<S, V::Commitment> {
                     proposal: proposal.clone(),
-                    certificate,
+                    certificate: finalize_cert,
                 };
                 let notarized = notarization.encode().len() + block + MAX_RESPONSE_OVERHEAD;
                 let finalized = finalization.encode().len() + application + MAX_RESPONSE_OVERHEAD;
@@ -179,6 +218,24 @@ mod tests {
                 assert!(finalized <= backfill);
             }
         }
+    }
+
+    /// Checks backfill bounds and encodings for application blocks of at most `application` bytes.
+    fn check_encoding<V: Variant, S: Scheme<V::Commitment>>(
+        fixture: Fixture<S>,
+        application: usize,
+    ) {
+        // Views cover the one-byte varint boundary and the largest view.
+        check_encoding_rounds::<V, S>(
+            fixture,
+            application,
+            &[
+                (Epoch::new(1), 1),
+                (Epoch::new(127), 127),
+                (Epoch::new(128), 128),
+                (Epoch::new(u64::MAX), u64::MAX),
+            ],
+        );
     }
 
     #[test]
@@ -398,6 +455,50 @@ mod tests {
             assert_eq!(buffer, expected);
             assert_eq!(widest.1, n);
         }
+    }
+
+    /// Checks that certificates from the WOTS+C fallback scheme and the QUASI
+    /// suites, including hybrid ones, fit their declared bounds.
+    #[test]
+    fn epoch_bound_fallback_certificate_overhead() {
+        let mut rng = test_rng();
+        let epoch = Epoch::new(7);
+
+        // View 1 uses one-time keys. Views 5 and 20 are past both 4-view
+        // layouts and use fallback keys.
+        let rounds = [(epoch, 1), (epoch, 5), (epoch, 20)];
+
+        // Every validator registers one-time roots and a fallback key.
+        check_encoding_rounds::<StandardVariant, _>(
+            wots_c::fallback::fixture::<WotsCBlake3W16, TreeLayout<2, 2>, PrivateKey, _>(
+                &mut rng,
+                NAMESPACE,
+                epoch,
+                wots_c::fallback::Policy::Counter,
+                4,
+                4,
+            ),
+            0,
+            &rounds,
+        );
+        check_encoding_rounds::<StandardVariant, _>(
+            quasi::fixture::<QuasiWots, PrivateKey, _>(&mut rng, NAMESPACE, epoch, 4, 4, 4),
+            0,
+            &rounds,
+        );
+        check_encoding_rounds::<StandardVariant, _>(
+            quasi::fixture::<QuasiSugar, PrivateKey, _>(&mut rng, NAMESPACE, epoch, 5, 5, 5),
+            0,
+            &rounds,
+        );
+
+        // Partial registrations produce both HybridNotarize and HybridDecision
+        // certificates.
+        check_encoding_rounds::<StandardVariant, _>(
+            quasi::fixture::<QuasiWots, PrivateKey, _>(&mut rng, NAMESPACE, epoch, 4, 2, 3),
+            0,
+            &rounds,
+        );
     }
 
     #[test]
