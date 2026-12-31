@@ -196,6 +196,33 @@ impl<S: Simd> Operation<S> for Pair<'_> {
 
     #[inline(always)]
     fn portable(self, simd: S) {
+        self.run(
+            simd,
+            #[inline(always)]
+            |states| {
+                for chunk in states.chunks_mut(S::U64_LANES) {
+                    permute_group(simd, chunk);
+                }
+            },
+        );
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S)
+    where
+        S: X86V4C,
+    {
+        self.run(
+            simd,
+            #[inline(always)]
+            |[a, b]| crate::permutation::permute_narrow(simd, &mut a.state, Some(&mut b.state)),
+        );
+    }
+}
+
+impl Pair<'_> {
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S, permute: impl FnOnce(&mut [Shake<RATE>; 2])) {
         // Each message has its own part boundaries and buffered byte count.
         let mut states = [const { Shake::<RATE>::new() }; 2];
         for (state, parts) in states.iter_mut().zip([self.left, self.right]) {
@@ -208,9 +235,7 @@ impl<S: Simd> Operation<S> for Pair<'_> {
         for state in states.iter_mut() {
             state.pad_block(SHA3_SUFFIX);
         }
-        for chunk in states.chunks_mut(S::U64_LANES) {
-            permute_group(simd, chunk);
-        }
+        permute(&mut states);
         for (state, dst) in states.iter().zip(self.out.iter_mut()) {
             copy_bytes(&state.state, 0, dst);
         }
