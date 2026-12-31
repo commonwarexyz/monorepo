@@ -183,6 +183,7 @@ impl Certificate<Never> {
     }
 
     /// Converts a pure receipt into a [`Certificate::Receipt`] for any inner certificate type.
+    #[cfg(any(not(target_arch = "wasm32"), test, feature = "arbitrary"))]
     pub(crate) fn into_certificate<C>(self) -> Certificate<C> {
         match self {
             Self::Receipt(signers) => Certificate::Receipt(signers),
@@ -603,6 +604,7 @@ impl<P: Array, F: Finalizer> Verifier<P, F> {
     }
 
     /// Builds a local receipt from distinct in-range participant indices meeting quorum.
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(crate) fn receipt(
         &self,
         signers: impl IntoIterator<Item = Participant>,
