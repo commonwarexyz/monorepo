@@ -640,8 +640,9 @@ where
     /// Like [Self::merkleize], also encode this batch's journal entries while computing the root.
     ///
     /// Apply the result with [apply_batch](super::db::Db::apply_batch). Clones share one
-    /// encoding, which the first apply can reuse when the journal is at this batch's base.
-    /// If ancestors are still pending, the journal appends the entire chain in one call.
+    /// encoding. Applying this batch takes its encoding and reuses it if no ancestors are
+    /// pending. Otherwise the journal encodes and appends the whole pending chain in one call.
+    /// Applying a descendant leaves this batch's encoding alive until its last clone drops.
     ///
     /// # Errors
     ///
@@ -811,8 +812,9 @@ where
     /// Like [Self::merkleize], also encode this batch's journal entries while computing the root.
     ///
     /// Apply the result with [apply_batch](super::db::Db::apply_batch). Clones share one
-    /// encoding, which the first apply can reuse when the journal is at this batch's base.
-    /// If ancestors are still pending, the journal appends the entire chain in one call.
+    /// encoding. Applying this batch takes its encoding and reuses it if no ancestors are
+    /// pending. Otherwise the journal encodes and appends the whole pending chain in one call.
+    /// Applying a descendant leaves this batch's encoding alive until its last clone drops.
     ///
     /// # Errors
     ///

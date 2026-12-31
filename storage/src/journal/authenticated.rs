@@ -835,14 +835,17 @@ where
         )?;
 
         // Take the encoding after validation and release the lock before any I/O.
-        // It covers only this batch's items, starting at its immediate parent's tip.
         let prepared = batch.prepared.as_ref().and_then(|slot| slot.lock().take());
         let mut appended = None;
         if let Some(encoded) = prepared
             && remaining == 0
             && !batch.items.is_empty()
-            && self.journal.bounds().end == batch.size() - batch.items.len() as u64
         {
+            // With no pending ancestors, validation matched this batch's immediate parent.
+            debug_assert_eq!(
+                self.journal.bounds().end,
+                batch.size() - batch.items.len() as u64
+            );
             (self.journal, appended) = self.journal.try_append_prepared(encoded).await?;
         }
         if appended.is_none() {

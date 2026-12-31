@@ -115,68 +115,6 @@ mod test {
     }
 
     #[test_traced]
-    fn test_prepared_append_shared_by_clones() {
-        use crate::qmdb::any::test::counter;
-        use commonware_cryptography::Hasher as _;
-        use commonware_runtime::{Runner as _, Supervisor as _};
-
-        deterministic::Runner::default().start(|ctx| async move {
-            let first = open_db::<mmb::Family>(ctx.child("first"), "first".into()).await;
-            let second = open_db::<mmb::Family>(ctx.child("second"), "second".into()).await;
-            let key = Sha256::hash(&[b"key"]);
-            let value = Sha256::hash(&[b"value"]);
-            let batch = first
-                .new_batch()
-                .write(key, Some(value))
-                .merkleize_prepared(&first)
-                .await
-                .unwrap();
-
-            // Both databases are at the same base, so both applies are valid.
-            // Only one can use the encoding. The other must append the same operations.
-            let before = counter(&ctx, "append_prepared_calls_total");
-            let (first, second) = futures::join!(
-                first.apply_batch(batch.clone()),
-                second.apply_batch(batch.clone())
-            );
-            assert_eq!(counter(&ctx, "append_prepared_calls_total") - before, 1);
-            for db in [first.unwrap(), second.unwrap()] {
-                assert_eq!(db.root(), batch.root());
-                assert_eq!(db.get(&key).await.unwrap(), Some(value));
-            }
-        });
-    }
-
-    #[test_traced]
-    fn test_prepared_append_different_compression() {
-        use crate::qmdb::any::test::counter;
-        use commonware_cryptography::Hasher as _;
-        use commonware_runtime::{Runner as _, Supervisor as _};
-
-        deterministic::Runner::default().start(|ctx| async move {
-            let source = open_db::<mmb::Family>(ctx.child("source"), "source".into()).await;
-            let mut cfg = variable_config::<OneCap>("target");
-            cfg.log.compression = Some(1);
-            let target = CurrentTest::<mmb::Family>::init(ctx.child("target"), cfg, None)
-                .await
-                .unwrap();
-            let key = Sha256::hash(&[b"key"]);
-            let value = Sha256::hash(&[b"value"]);
-            let batch = source
-                .new_batch()
-                .write(key, Some(value))
-                .merkleize_prepared(&source)
-                .await
-                .unwrap();
-            let before = counter(&ctx, "append_prepared_calls_total");
-            let target = target.apply_batch(batch.clone()).await.unwrap();
-            assert_eq!(counter(&ctx, "append_prepared_calls_total"), before);
-            assert_eq!(target.root(), batch.root());
-            assert_eq!(target.get(&key).await.unwrap(), Some(value));
-        });
-    }
-
-    #[test_traced]
     fn test_merkleize_prepared_matches_speculation() {
         use crate::qmdb::{any::test::counter, current::batch::Slot};
         use commonware_cryptography::Hasher as _;

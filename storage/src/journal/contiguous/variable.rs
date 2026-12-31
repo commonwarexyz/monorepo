@@ -3096,9 +3096,6 @@ impl<E: Context, V: CodecShared> Mutable for Journal<E, V> {
         self,
         prepared: PreparedAppend<V>,
     ) -> Result<(Self, Option<u64>), Error> {
-        if prepared.compressed != self.0.compression.is_some() {
-            return Ok((self, None));
-        }
         let (journal, position) = self.append_prepared(prepared).await?;
         Ok((journal, Some(position)))
     }
@@ -5549,6 +5546,20 @@ mod tests {
             }
 
             journal.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
+    fn test_prepared_append_rejects_compression_mismatch() {
+        deterministic::Runner::default().start(|context| async move {
+            let journal = Journal::<_, u64>::init(context, initialization_cfg("prepared", 10))
+                .await
+                .unwrap();
+            let prepared = Encoder(Some(1)).prepare(&[42u64]).unwrap();
+            assert!(matches!(
+                journal.try_append_prepared(prepared).await,
+                Err(Error::InvalidConfiguration(_))
+            ));
         });
     }
 

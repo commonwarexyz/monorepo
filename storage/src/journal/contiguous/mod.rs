@@ -416,10 +416,14 @@ pub trait Mutable: Contiguous + Sized {
         items: Many<'_, Self::Item>,
     ) -> impl std::future::Future<Output = Result<(Self, u64), Error>> + Send;
 
-    /// Append a batch encoded by a variable journal if the encoding is compatible.
+    /// Append entries encoded by a variable journal, returning the last appended position.
     ///
-    /// Returns the last appended position, or `None` with the journal unchanged if this
-    /// journal cannot use the encoding. An append failure always returns an error.
+    /// Journals that do not support this format return `None` without writing anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal and the encoded entries disagree on whether
+    /// compression is enabled, or if the append fails.
     fn try_append_prepared(
         self,
         _prepared: variable::PreparedAppend<Self::Item>,
