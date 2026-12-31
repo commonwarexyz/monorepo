@@ -492,7 +492,7 @@ where
         //        |<---------- pending ---------->|<------ appended ------->|
         let bounds = batch.bounds();
         let pending = (*bounds.tip.size).saturating_sub(*self.log.size());
-        let appended = *bounds.tip.size - *bounds.base.size;
+        let appended = *bounds.tip.size - *bounds.base().size;
         let candidates = usize::try_from(pending.saturating_add(appended)).unwrap_or(usize::MAX);
         self.prefetch_floor(bounds.inactivity_floor, candidates)
     }

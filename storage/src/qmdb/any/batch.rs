@@ -1426,7 +1426,6 @@ where
             total_active_keys: total_active_keys as usize,
             ancestor_diffs: self.ancestor_diffs,
             bounds: chain::Bounds {
-                base: self.base_state,
                 db: self.db_state,
                 tip: Commitment {
                     size: commit_loc + 1,
@@ -3039,7 +3038,7 @@ impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H,
     /// Includes the floor walk's operations and the trailing commit.
     pub fn operations(&self) -> (Location<F>, Arc<Vec<Operation<F, U>>>) {
         (
-            self.bounds.base.size,
+            self.bounds.base().size,
             Arc::clone(self.journal_batch.items()),
         )
     }
@@ -3102,7 +3101,7 @@ where
         level = "debug",
         skip_all,
         fields(
-            base_size = *self.bounds.base.size,
+            base_size = *self.bounds.base().size,
             total_size = *self.bounds.tip.size,
             ancestor_batches = self.ancestor_diffs.len() as u64,
         ),

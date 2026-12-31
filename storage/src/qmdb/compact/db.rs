@@ -803,7 +803,6 @@ where
             merkle_batch: merkle,
             operations,
             bounds: Bounds {
-                base: self.base,
                 db: boundary,
                 tip: Commitment {
                     size: total_size,
@@ -851,7 +850,7 @@ impl<F: Family, H: Hasher, O: Operation<F>, S: Strategy> MerkleizedBatch<F, H, O
 
     /// Return the operations this batch appends to the log and the location of the first.
     pub fn operations(&self) -> (Location<F>, Arc<Vec<O>>) {
-        (self.bounds.base.size, Arc::clone(&self.operations))
+        (self.bounds.base().size, Arc::clone(&self.operations))
     }
 
     /// Inclusion proof for the operations returned by [`Self::operations`], anchored at
@@ -881,7 +880,7 @@ impl<F: Family, H: Hasher, O: Operation<F>, S: Strategy> MerkleizedBatch<F, H, O
             .range_proof(
                 db.merkle.mem(),
                 &hasher,
-                self.bounds.base.size..self.bounds.tip.size,
+                self.bounds.base().size..self.bounds.tip.size,
                 inactive_peaks,
             )
             .map_err(Into::into)
@@ -907,7 +906,7 @@ impl<F: Family, H: Hasher, O: Operation<F>, S: Strategy> MerkleizedBatch<F, H, O
     {
         let db = self.bounds.compatible(db, db.commitment())?;
         self.merkle_batch
-            .pinned_nodes_at(db.merkle.mem(), self.bounds.base.size)
+            .pinned_nodes_at(db.merkle.mem(), self.bounds.base().size)
             .map_err(Into::into)
     }
 

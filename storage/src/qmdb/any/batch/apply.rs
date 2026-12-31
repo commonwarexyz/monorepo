@@ -204,7 +204,7 @@ where
         skip_all,
         fields(
             batch_total_size = *batch.bounds.tip.size,
-            batch_base_size = *batch.bounds.base.size,
+            batch_base_size = *batch.bounds.base().size,
             db_size = *self.log.size(),
             ancestor_batches = batch.ancestor_diffs.len() as u64,
         ),

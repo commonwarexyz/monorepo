@@ -339,7 +339,6 @@ where
         let batch = MerkleizedBatch {
             journal_batch: journal,
             bounds: chain::Bounds {
-                base: self.base,
                 db: boundary,
                 tip: Commitment {
                     size: total_size,
@@ -384,7 +383,7 @@ where
     #[allow(clippy::type_complexity)]
     pub fn operations(&self) -> (Location<F>, Arc<Vec<Operation<F, K, V>>>) {
         (
-            self.bounds.base.size,
+            self.bounds.base().size,
             Arc::clone(self.journal_batch.items()),
         )
     }

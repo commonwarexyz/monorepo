@@ -4611,7 +4611,7 @@ pub(crate) mod test {
         // Apply the parent, then merkleize a batch started before the apply. The database then
         // holds the parent's update, which the batch decides with the others.
         let batch = parent.new_batch();
-        let base = parent.bounds().base.size;
+        let base = parent.bounds().base().size;
         let db = db.apply_batch(parent).await.unwrap();
         let before = counter(&context, "log_journal_items_read_total");
         let (merkleized, decided) = decide(&db, batch, keep).await;
@@ -4911,7 +4911,7 @@ pub(crate) mod test {
         // the expected updates.
         let proportional = build(&db, D::child(&parent), &writes).await;
         assert!(
-            D::span(&proportional).inactivity_floor > D::span(&parent).base.size,
+            D::span(&proportional).inactivity_floor > D::span(&parent).base().size,
             "the walk passes the grandparent's operations",
         );
         assert_serves(&db, &proportional, &model).await;
