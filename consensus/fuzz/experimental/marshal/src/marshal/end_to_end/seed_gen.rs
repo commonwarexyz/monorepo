@@ -2650,7 +2650,6 @@ mod tests {
     /// every required axis, with the committees its tapes draw.
     #[test]
     fn seed_gen_batches_pass_the_decode_checks() {
-        let _draw = super::super::committee::seams::draw();
         for count in BATCH_COUNTS.chain([MAX_COUNT]) {
             for target in &TARGETS {
                 let name = format!("{} at {count}", target.name);
@@ -2676,7 +2675,6 @@ mod tests {
     /// hold its prefix or plan slot, with the committee its tape draws.
     #[test]
     fn seed_gen_inspectors_take_short_inputs() {
-        let _draw = super::super::committee::seams::draw();
         for target in &TARGETS {
             for len in [0, 1, 4, 5, 16, 20, 21, 32] {
                 let _ = (target.inspect)(&vec![0; len]);
@@ -2689,7 +2687,6 @@ mod tests {
     /// without a short input.
     #[test]
     fn seed_gen_batches_pass_the_reach_audit_decode_gates() {
-        let _draw = super::super::committee::seams::draw();
         for profiled in &reach_audit::TARGETS {
             let name = profiled.profile.target;
             let seeds = (target(name).generate)(DEFAULT_COUNT);
@@ -2737,6 +2734,7 @@ mod tests {
     /// does not drops exactly that label.
     #[test]
     fn every_decoder_records_what_its_runner_records() {
+        let _committee = committee::force(N4F1C3);
         const PLANTED: &str = "planted_decode_only_label";
         for profiled in &reach_audit::TARGETS {
             let name = profiled.profile.target;
@@ -2788,7 +2786,7 @@ mod tests {
 
     /// The seeds of every covering row of the `N4F1C3` subspace of the
     /// Marshal mode space ([`reach_audit::MARSHAL_N4F1C3_MODES`]), whose
-    /// tapes decode at `N4F1C3` under the committee the crate's tests arm.
+    /// tapes run at `N4F1C3` under a forced committee ([`committee::force`]).
     fn n4f1c3_covering_seeds() -> Vec<CoveringSeed> {
         let rows = reach_audit::MARSHAL_N4F1C3_MODES.covering_rows();
         let count = rows.len();
@@ -2804,7 +2802,6 @@ mod tests {
     /// on every call.
     #[test]
     fn every_marshal_covering_seed_decodes_to_its_row() {
-        let _draw = super::super::committee::seams::draw();
         let seeds = covering_seeds();
         assert_eq!(seeds, covering_seeds());
         for seed in &seeds {
@@ -2832,7 +2829,6 @@ mod tests {
     /// Marshal mode space and witnesses none: a decoded run reaches no oracle.
     #[test]
     fn a_decode_audit_of_the_marshal_covering_seeds_witnesses_no_cell() {
-        let _draw = super::super::committee::seams::draw();
         let runs: Vec<Counts> = covering_seeds()
             .iter()
             .map(|seed| audit::run_one(audit_target(seed), audit::Mode::Decode, &seed.data))
@@ -2869,6 +2865,7 @@ mod tests {
             Gap,
             labels::oracle::{LIVENESS_CHECKED, LIVENESS_SAFETY_ONLY, SAFETY_MEASURED},
         };
+        let _committee = committee::force(N4F1C3);
         let profile = &reach_audit::MARSHAL_N4F1C3_MODES;
         let seeds = n4f1c3_covering_seeds();
         let runs: Vec<Counts> = seeds
@@ -2972,6 +2969,7 @@ mod tests {
     /// The first seed of fast targets runs through the target's entry.
     #[test]
     fn seed_gen_first_seeds_execute() {
+        let _committee = committee::force(N4F1C3);
         for name in [
             "exp_marshal_e2e_standard_deferred_cert_mock_disrupter",
             "exp_marshal_ancestry_stream",

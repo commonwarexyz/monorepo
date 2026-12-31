@@ -2889,7 +2889,7 @@ mod tests {
         types::{Round, TermLength, View},
     };
     use commonware_consensus_fuzz_core::{
-        N4F0C4,
+        N4F0C4, N4F1C3,
         fault_envelope::Plans,
         hetero::{HANDOFF, HeteroMode, HeteroPlan, LOOKAHEAD, Pattern, TIMERS},
         strategy::StrategyChoice,
@@ -3195,6 +3195,7 @@ mod tests {
     /// runs again.
     #[test]
     fn a_vote_run_passes_and_repeats() {
+        let _committee = committee::force(N4F1C3);
         let mut vote = input(3, 2, 2, false, vec![6; 16]);
         vote.base.handoff = Handoff::Vote(());
         vote.base.term_length = TermLength::new(NZU32!(3));
@@ -3207,6 +3208,7 @@ mod tests {
     /// panic.
     #[test]
     fn small_inputs_run() {
+        let _committee = committee::force(N4F1C3);
         fuzz_marshal_standard_multi_epoch::<Mock>(decode(&[]));
         fuzz_marshal_standard_multi_epoch::<Mock>(decode(&[3, 2, 1, 1]));
         fuzz_marshal_standard_multi_epoch::<Mock>(envelope(input(2, 3, 2, true, vec![7; 16]), &[]));
@@ -3862,6 +3864,7 @@ mod tests {
     /// the input's bytes draw a burst, and a run that bursts checks no RD-2.
     #[test]
     fn a_pruning_run_under_an_all_scope_relay_cut_passes_rd2() {
+        let _committee = committee::force(N4F1C3);
         let _congestion = congestion::seams::force(
             commonware_consensus_fuzz_core::congestion::CongestionPlan::OFF,
         );

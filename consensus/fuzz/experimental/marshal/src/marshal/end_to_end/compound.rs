@@ -445,7 +445,7 @@ pub(crate) mod tests {
         types::{TermLength, ViewDelta},
     };
     use commonware_consensus_fuzz_core::{
-        BYZANTINE_IDX, SimplexCertificateMock,
+        BYZANTINE_IDX, N4F1C3, SimplexCertificateMock,
         channel_cut::{Channel, ChannelCutMode, ChannelMask, Direction, Scope},
         congestion::{CongestionMode, Direction as CongestionDirection, Scope as CongestionScope},
         fault_envelope::Plans,
@@ -698,6 +698,7 @@ pub(crate) mod tests {
     /// same report, with the same restarts, when it runs again.
     #[test]
     fn a_vote_compound_run_passes_and_repeats() {
+        let _committee = committee::force(N4F1C3);
         let data = bytes(7, 64);
         let input = MarshalDisrupterInput {
             term_length: TermLength::new(NZU32!(3)),
@@ -838,6 +839,7 @@ pub(crate) mod tests {
     /// a panic.
     #[test]
     fn small_inline_compound_inputs_run() {
+        let _committee = committee::force(N4F1C3);
         for data in [&[][..], &[3, 2, 1, 1], &bytes(7, 64)] {
             let _ = fuzz_marshal_standard_inline_compound::<SimplexCertificateMock>(decode(data));
         }
@@ -1757,6 +1759,7 @@ pub(crate) mod tests {
     /// [`CODING_CUT`]'s.
     #[test]
     fn a_longer_safety_only_coding_run_under_an_all_node_cut_passes_rd1() {
+        let _committee = committee::force(N4F1C3);
         assert_coding_cut(&CODING_CUT_LONG);
         let _ = fuzz_marshal_coding_compound::<SimplexCertificateMock>(decode(&CODING_CUT_LONG));
     }
@@ -1766,6 +1769,7 @@ pub(crate) mod tests {
     /// broadcast block, so RD-2 needs no decode sample at its end.
     #[test]
     fn a_checked_crash_run_without_a_judged_broadcast_passes_rd2() {
+        let _committee = committee::force(N4F1C3);
         assert_standard_crash(&STANDARD_CRASH);
         let _ = fuzz_marshal_standard_compound::<SimplexCertificateMock>(decode(&STANDARD_CRASH));
     }
@@ -1774,6 +1778,7 @@ pub(crate) mod tests {
     /// [`STANDARD_CRASH_LONG`], as [`STANDARD_CRASH`]'s.
     #[test]
     fn a_longer_checked_crash_run_without_a_judged_broadcast_passes_rd2() {
+        let _committee = committee::force(N4F1C3);
         assert_standard_crash(&STANDARD_CRASH_LONG);
         let _ =
             fuzz_marshal_standard_compound::<SimplexCertificateMock>(decode(&STANDARD_CRASH_LONG));
@@ -1784,6 +1789,7 @@ pub(crate) mod tests {
     /// [`STANDARD_CRASH`], though neither needs a decode sample.
     #[test]
     fn a_dropped_message_fails_the_regression_runs() {
+        let _committee = committee::force(N4F1C3);
         let message = panic_of(|| {
             let _planted = seams::plant_shard_fault(ShardPlant::Dropped, ShardSite::End);
             let _ = fuzz_marshal_coding_compound::<SimplexCertificateMock>(decode(&CODING_CUT));
@@ -1846,6 +1852,7 @@ pub(crate) mod tests {
     /// metrics lose the decode counter.
     #[test]
     fn a_longer_tail_of_the_crash_run_requires_and_gets_a_sample() {
+        let _committee = committee::force(N4F1C3);
         seams::extend_phase2(2);
         let _ = fuzz_marshal_standard_compound::<SimplexCertificateMock>(decode(&STANDARD_CRASH));
         let message = panic_of(|| {
@@ -2128,6 +2135,7 @@ pub(crate) mod tests {
     #[test]
     fn temporary_congestion_runs_pass_and_repeat() {
         use commonware_consensus_fuzz_core::reach;
+        let _committee = committee::force(N4F1C3);
         let all = congestion_plan(CongestionMode::Temporary, CongestionScope::All, 0);
         let single = congestion_plan(CongestionMode::Temporary, CongestionScope::SingleHonest, 64);
         for coding in [false, true] {
@@ -2157,6 +2165,7 @@ pub(crate) mod tests {
     #[test]
     fn a_persistent_congestion_run_checks_safety_only() {
         use commonware_consensus_fuzz_core::reach::{self, labels::oracle};
+        let _committee = committee::force(N4F1C3);
         let plan = congestion_plan(CongestionMode::Persistent, CongestionScope::All, 0);
         for coding in [false, true] {
             let report = congestion_run(plan, coding);
@@ -2228,6 +2237,7 @@ pub(crate) mod tests {
     /// without a panic; with it the progress check reports the stall.
     #[test]
     fn a_release_that_frees_nothing_fails_liveness() {
+        let _committee = committee::force(N4F1C3);
         let plan = congestion_plan(CongestionMode::Temporary, CongestionScope::All, 0);
         let checked_run = || {
             let _forced = congestion::seams::force(plan);

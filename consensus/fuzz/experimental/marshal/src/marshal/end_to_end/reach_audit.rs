@@ -1359,8 +1359,8 @@ pub static MARSHAL_MODES: JointProfile = marshal_modes!(
 );
 
 /// [`MARSHAL_MODES`] at `N4F1C3` alone: the mode space of a run whose entry
-/// draws no committee, as this crate's tests run every entry
-/// ([`committee::seams`]).
+/// draws no committee, or of a test that forces `N4F1C3`
+/// ([`committee::force`]).
 #[cfg(test)]
 pub(crate) static MARSHAL_N4F1C3_MODES: JointProfile = marshal_modes!(
     "marshal_modes_n4f1c3",
@@ -1681,7 +1681,6 @@ mod tests {
 
     #[test]
     fn every_decode_profile_passes_on_a_batch() {
-        let _draw = committee::seams::draw();
         let inputs = batch();
         for target in &TARGETS {
             let name = target.profile.target;
@@ -2129,7 +2128,6 @@ mod tests {
     /// only decoded; a target without a joint profile refuses the flag.
     #[test]
     fn the_joint_gate_fails_on_a_decoded_only_corpus() {
-        let _draw = committee::seams::draw();
         let name = "exp_marshal_e2e_standard_deferred_cert_mock_disrupter";
         let seeds: Vec<Vec<u8>> = super::super::seed_gen::covering_seeds()
             .into_iter()
