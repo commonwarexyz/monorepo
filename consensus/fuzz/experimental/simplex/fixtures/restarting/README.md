@@ -5,8 +5,8 @@ four-validator committee as the code of `<release>` wrote them, with the
 facts the restart checks them against (`src/release.rs`, `capture`): each
 journal's durable votes and certificates, the number and digest of its
 records, each validator's key and the frontier. The test
-`tests/restarting_release.rs` restarts the committee of every fixture here on
-the current code. The format of a fixture is that of
+`src/integration/restarting_release.rs` restarts the committee of every
+fixture here on the current code. The format of a fixture is that of
 `consensus/fuzz/experimental/core/src/storage_fixture.rs`.
 
 | Release | Captured from | Command |

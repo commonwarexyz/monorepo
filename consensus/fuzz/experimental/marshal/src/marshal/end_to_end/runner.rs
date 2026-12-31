@@ -3331,16 +3331,6 @@ pub(crate) mod seams {
         /// The held-block probe discarded, at the given simulated time, a hold of
         /// a node's incarnation that was no longer installed.
         HoldDiscarded(Duration, usize, u32),
-        /// A victim's buffer adapter answered the `lookup`th lookup of the planned
-        /// block: `found` when the answer is a block, `acted` when the leader's
-        /// messages were delivered in this lookup, `still` when the engine holds the
-        /// block after the lookup (`found` when `acted` is false).
-        PressureLookup {
-            lookup: u64,
-            found: bool,
-            acted: bool,
-            still: bool,
-        },
     }
 
     /// A fault planted into what a crash run's checks compare, after the abort and

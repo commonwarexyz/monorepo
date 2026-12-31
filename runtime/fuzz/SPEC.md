@@ -1624,7 +1624,8 @@ file leaves one open, `IB-V` verification steps.
      `FuzzInput` is the same before and after the move. The input decodes as libFuzzer's entry
      decodes it, with `FuzzInput::arbitrary_take_rest(Unstructured::new(bytes))`. The digests
      from before the move are taken once, with the pin script of IB-V5, in a disposable
-     worktree at the base commit, and kept in `runtime/fuzz/tests/iobuf_move_pin.inc`.
+     worktree at the base commit, and kept in
+     `runtime/fuzz/src/integration/iobuf_move_pin.inc`.
   2. The same code, in order. The move script of IB-V6 reads the old target file at the base
      commit and the two new files. It removes blank lines, comment lines and leading white
      space, and takes each `use` statement as one unit:
@@ -1665,8 +1666,8 @@ file leaves one open, `IB-V` verification steps.
   and MUST NOT copy them.
 - **IB-R5.** The feature `iobuf-ops` and the bin entry of Placement and build gate the target.
   `runtime-all` holds the feature. `iobuf` keeps its feature and its entry.
-- **IB-R6.** `runtime/fuzz/tests/iobuf_replay.rs` follows the move. It calls
-  `commonware_runtime_fuzz::iobuf::fuzz` and does not include the target file. It replays its
+- **IB-R6.** `runtime/fuzz/src/integration/iobuf_replay.rs` follows the move. It calls
+  `crate::iobuf::fuzz` and does not include the target file. It replays its
   seeds through `iobuf` and through `iobuf_ops`, the files of `IOBUF_REPLAY_DIR` through `iobuf`,
   and the files of `IOBUF_OPS_REPLAY_DIR` through `iobuf_ops`.
 
@@ -1958,9 +1959,9 @@ form of `iobuf`. The class depends only on the check that fired.
 | `runtime/fuzz/fuzz_targets/iobuf_ops.rs` | New. Only `#![no_main]`, imports and the typed entry (IB-R4) |
 | `runtime/fuzz/src/iobuf_ops.rs` | New. Input, extension operations, tail record, seam, `run`, the new classes |
 | `runtime/fuzz/src/lib.rs` | Declares the two modules. The shared `decode` is used unchanged |
-| `runtime/fuzz/tests/iobuf_replay.rs` | Changed as IB-R6 says |
-| `runtime/fuzz/tests/iobuf_move_pin.inc` | New. The 257 digests of IB-R2 item 1, as the pin script of IB-V5 writes them |
-| `runtime/fuzz/tests/iobuf_ops_acceptance.rs` | New. The regression suite of IB-R25 |
+| `runtime/fuzz/src/integration/iobuf_replay.rs` | Changed as IB-R6 says |
+| `runtime/fuzz/src/integration/iobuf_move_pin.inc` | New. The 257 digests of IB-R2 item 1, as the pin script of IB-V5 writes them |
+| `runtime/fuzz/src/integration/iobuf_ops_acceptance.rs` | New. The regression suite of IB-R25 |
 | `runtime/fuzz/Cargo.toml` | The feature and the bin entry of Placement and build |
 | `runtime/src/iobuf/{buf,bufs,owner,mod}.rs` | Code under test, unchanged [5] |
 | `codec/src/buf.rs`, `codec/src/codec.rs` | The codec traits the codec operations call, unchanged |
@@ -1973,7 +1974,7 @@ IB-I1 to IB-I15.
 ### Regression suite
 
 - **IB-R25.** The suite is a set of `#[test]` functions in
-  `runtime/fuzz/tests/iobuf_ops_acceptance.rs`, written from this spec. It MUST hold:
+  `runtime/fuzz/src/integration/iobuf_ops_acceptance.rs`, written from this spec. It MUST hold:
   1. Every fixed input decodes and runs through `run` with no violation. The union of the
      `Measured` sets of the fixed inputs holds IB-I1 to IB-I15. This union is a prediction from
      reading; the build measures it, and a missing id is a finding against this spec.
@@ -2064,7 +2065,7 @@ does not try to reach.
 
 | Id | Choice | Reason | What it costs |
 |---|---|---|---|
-| IB-C1 | Decision, 2026-12-04, within [3]: a new typed target `iobuf_ops` runs the old operations and the new ones. The harness and the model of `iobuf` move into a library module that both thin targets use. A pinned test proves that every fixed input decodes and runs the same in `iobuf` before and after the move. `tests/iobuf_replay.rs` follows the move | New operations change the corpus of the target that gets them. `derive(Arbitrary)` picks an enum variant from a `u32` scaled by the number of variants, so a new variant, even at the end, maps old bytes to other operations. [3] keeps an existing target unchanged and puts new operations in a new target. The move is the exception [3] allows, because IB-R2 proves that the old target decodes and runs the same | Two targets share one harness. `iobuf_ops` starts from an empty corpus. This narrows nothing: the baseline reaches the code from an empty corpus (IB-R7a), and `iobuf` keeps its own corpus |
+| IB-C1 | Decision, within [3]: a new typed target `iobuf_ops` runs the old operations and the new ones. The harness and the model of `iobuf` move into a library module that both thin targets use. A pinned test proves that every fixed input decodes and runs the same in `iobuf` before and after the move. `src/integration/iobuf_replay.rs` follows the move | New operations change the corpus of the target that gets them. `derive(Arbitrary)` picks an enum variant from a `u32` scaled by the number of variants, so a new variant, even at the end, maps old bytes to other operations. [3] keeps an existing target unchanged and puts new operations in a new target. The move is the exception [3] allows, because IB-R2 proves that the old target decodes and runs the same | Two targets share one harness. `iobuf_ops` starts from an empty corpus. This narrows nothing: the baseline reaches the code from an empty corpus (IB-R7a), and `iobuf` keeps its own corpus |
 | IB-C2 | New choices get new enums. The enums of `iobuf` stay as they are, `Slice` without an excluded start bound included | The same reason as IB-C1 [3]: a new variant in a shared enum would change how `iobuf` decodes | Two operations slice an `IoBuf` (`BufSlice`, `BufSliceExcluded`) |
 | IB-C3 | `iobuf_ops` has its own feature `iobuf-ops` in `runtime-all`, and runs on FuzzCorp only | The rule this spec has for the other new targets (SF-C8, SR-C1) | It does not run in `slow.yml` |
 | IB-C4 | `AnyOp` draws a base operation in half of the draws | `derive(Arbitrary)` splits the draws evenly over the two variants | A base operation is drawn half as often as in `iobuf` |
@@ -2392,7 +2393,7 @@ of the message starts with the same `[class]` tag followed by the invariant id, 
 | `runtime/fuzz/fuzz_targets/shared_reads.rs` | New. Only imports and `fuzz_target!(|input: FuzzInput| { fuzz(input); });` |
 | `runtime/fuzz/src/shared_reads.rs` | New library module: input, decoding, samplers, `Counter`, the run, the oracle |
 | `runtime/fuzz/src/lib.rs` | Declares the module. The shared `decode` is used unchanged |
-| `runtime/fuzz/tests/shared_reads_acceptance.rs` | New. The regression suite of SR-R18 |
+| `runtime/fuzz/src/integration/shared_reads_acceptance.rs` | New. The regression suite of SR-R18 |
 | `runtime/fuzz/Cargo.toml` | The feature and the bin entry of Placement and build |
 | `runtime/src/utils/buffer/paged/{cache,sealed,writer,view}.rs` | Code under test, unchanged: `Sealed` reads, `Writer::new`, `append`, `seal`, `CacheRef::new`, `CacheRef::clear` |
 | `runtime/src/mocks.rs` | `MigratingReadBlob`, unchanged |
@@ -2418,7 +2419,7 @@ of the message starts with the same `[class]` tag followed by the invariant id, 
 
 ### Regression suite
 
-- **SR-R18.** The suite MUST be a set of `#[test]` functions in `runtime/fuzz/tests/
+- **SR-R18.** The suite MUST be a set of `#[test]` functions in `runtime/fuzz/src/integration/
   shared_reads_acceptance.rs`, written from this spec. It MUST hold:
   1. The fixed inputs of SR-V6 (the empty input and the 256 inputs of 8 bytes) decode and run
      with no violation. Every one has `measured` equal to SR-I1, SR-I2a, SR-I2b and SR-I3, at
@@ -2785,12 +2786,12 @@ repo root.
 | SR-V2 | Read `runtime/fuzz/fuzz_targets/shared_reads.rs` | Only imports and the typed `fuzz_target!` entry | SR-R16 |
 | SR-V3 | `cargo +N fuzz build --fuzz-dir runtime/fuzz --features runtime-all`, then the same without `--features` | Both succeed. The second builds only `buffer`, `blob_integrity` and `blob_creation` | SR-C1 |
 | SR-V4 | Clippy with `-D warnings` on `runtime/fuzz/Cargo.toml` with `--all-targets --features runtime-all`, and `rustfmt --check` on the changed files, both with the pins of `.github/toolchains.toml` | Clean | fuzzing guide |
-| SR-V5 | `cargo +N test --manifest-path runtime/fuzz/Cargo.toml --test shared_reads_acceptance` | The suite of SR-R18 passes: the fixed inputs run clean and measure SR-I1 to SR-I3, each fixed input run twice gives equal outcomes, one negative control per invariant names its invariant, the samplers give their fixed values, and both plant inputs run clean | SR-I1 to SR-I4, SR-R5 to SR-R8, SR-R15, SR-R17, [7, 13, 16] |
+| SR-V5 | `cargo +N test --manifest-path runtime/fuzz/Cargo.toml --lib integration::shared_reads_acceptance::` | The suite of SR-R18 passes: the fixed inputs run clean and measure SR-I1 to SR-I3, each fixed input run twice gives equal outcomes, one negative control per invariant names its invariant, the samplers give their fixed values, and both plant inputs run clean | SR-I1 to SR-I4, SR-R5 to SR-R8, SR-R15, SR-R17, [7, 13, 16] |
 | SR-V6 | The fixed inputs: the empty input and the 256 inputs of 8 bytes that hold `i` as a little-endian `u64`, for `i` from 0 to 255. The suite builds them in memory; no file is needed | Used by SR-V5 items 1 and 2, and as the entropies of SR-F2 | SR-R17, [16] |
 | SR-V7 | The reach script below, `bash <file> N` | `REACH OK` and exit 0: from an empty corpus, a 300-second run reaches SR-B1 to SR-B4. The script prints the lines and hit counts it used, which go into the evidence | SR-R19, [14] |
 | SR-V8 | The plant script below, `bash <file> N F1`, then `bash <file> N F2` | Each prints `PATCH OK` and `PLANT F1 OK` or `PLANT F2 OK` and exits 0: in the worktree the plant test fails with the named class and invariant, a fuzz run from an empty corpus fails the same way within 300 seconds and writes one artifact, the artifact passes in the repository tree, and `runtime/src` holds no change afterwards | SR-F1, SR-F2, SR-I1, SR-I2b, [15] |
 | SR-V9 | `cargo +N fuzz run --fuzz-dir runtime/fuzz --features runtime-all shared_reads "$(mktemp -d)" -- -max_total_time=600 -timeout=60` | From an empty corpus: no crash, no hang, no out-of-memory, no invariant fires. The executions per second are reported | SR-I1 to SR-I4, [17] |
-| SR-V10 | `cargo +N test --manifest-path runtime/fuzz/Cargo.toml --test shared_reads_acceptance -- --ignored batch_read_counts --nocapture` | The test passes: no page is read more often than the free-phase reads that touch it. The per-page counts of every fixed input go into the build report, with the reasons of "Not judged" that each run admits: eviction in every run, and a cancelled sole standalone waiter or batch starter only in a run with a cancellation. The report does not have to say which reason produced a given duplicate: the public API does not show it | [12], [22] |
+| SR-V10 | `cargo +N test --manifest-path runtime/fuzz/Cargo.toml --lib -- --ignored integration::shared_reads_acceptance::batch_read_counts --nocapture` | The test passes: no page is read more often than the free-phase reads that touch it. The per-page counts of every fixed input go into the build report, with the reasons of "Not judged" that each run admits: eviction in every run, and a cancelled sole standalone waiter or batch starter only in a run with a cancellation. The report does not have to say which reason produced a given duplicate: the public API does not show it | [12], [22] |
 | SR-V11 | SR-V3 passed and `shared_reads` is in `runtime-all` | The target is ready for the next FuzzCorp bundle. Uploading is a separate, manual step | SR-C1 |
 
 The reach script of SR-V7. Copy the block into a file and run the file with `bash` from the repo
@@ -2894,7 +2895,7 @@ caught() {
     if (cd "$W" && "$@") > "$T/log" 2>&1; then echo "not caught: $*"; return 1; fi
     grep -F "$CLASS" "$T/log" | grep -F "$INV" | cut -c 1-100 || { tail -n 20 "$T/log"; return 1; }
 }
-caught cargo "+$N" test --manifest-path runtime/fuzz/Cargo.toml --test shared_reads_acceptance "$TEST"
+caught cargo "+$N" test --manifest-path runtime/fuzz/Cargo.toml --lib "integration::shared_reads_acceptance::$TEST"
 mkdir "$T/corpus" "$T/found"
 caught cargo "+$N" fuzz run --fuzz-dir runtime/fuzz --features runtime-all shared_reads "$T/corpus" \
     -- -max_total_time=300 -artifact_prefix="$T/found/"
@@ -2923,11 +2924,11 @@ scripts add it themselves.
 | IB-V2 | Read `runtime/fuzz/fuzz_targets/iobuf.rs`, `runtime/fuzz/fuzz_targets/iobuf_ops.rs` and the items of `runtime/fuzz/src/iobuf_ops.rs` | The two target files hold only `#![no_main]`, imports and the typed `fuzz_target!` entry. `iobuf_ops.rs` takes the base operations, the model, the base checks and the samplers from the module and defines none of them | IB-R1, IB-R4 |
 | IB-V3 | `cargo +N fuzz build --fuzz-dir runtime/fuzz --features runtime-all`, then the same without `--features` | Both succeed. The second builds only `buffer`, `blob_integrity` and `blob_creation` | IB-R5, IB-C3 |
 | IB-V4 | Clippy with `-D warnings` on `runtime/fuzz/Cargo.toml` with `--all-targets --features runtime-all`, and `rustfmt --check` on the changed files, both with the pins of `.github/toolchains.toml` | Clean | fuzzing guide |
-| IB-V5 | Before the build: the pin script below, `bash <file> N` | `PINS OK` and exit 0. `runtime/fuzz/tests/iobuf_move_pin.inc` holds 257 digests, one per fixed input, the empty input first | IB-R2 item 1 |
+| IB-V5 | Before the build: the pin script below, `bash <file> N` | `PINS OK` and exit 0. `runtime/fuzz/src/integration/iobuf_move_pin.inc` holds 257 digests, one per fixed input, the empty input first | IB-R2 item 1 |
 | IB-V6 | The move script below: `bash <file>` reads the move from the work tree, `bash <file> <commit>` from the commit that holds it | `MOVE OK` and `CONTROL OK` and exit 0. Each row of the visibility table is named in the build report with what needs it | IB-R2 item 2, IB-R3 |
-| IB-V7 | `cargo +N test --manifest-path runtime/fuzz/Cargo.toml --test iobuf_ops_acceptance --test iobuf_replay` | The suite of IB-R25 passes: the fixed inputs run clean and together measure IB-I1 to IB-I15, each fixed input run twice gives equal sets, the pins match, every negative control names its invariant, the IB-I7 input runs clean, and the empty and one-byte inputs each measure IB-I15 and the id of their `first`. The replay test runs its seeds through both targets | IB-I1 to IB-I16, IB-R2 item 1, IB-R6, IB-R7 to IB-R7b, IB-R24, IB-R25, IB-R26 |
+| IB-V7 | `cargo +N test --manifest-path runtime/fuzz/Cargo.toml --lib -- integration::iobuf_ops_acceptance:: integration::iobuf_replay::` | The suite of IB-R25 passes: the fixed inputs run clean and together measure IB-I1 to IB-I15, each fixed input run twice gives equal sets, the pins match, every negative control names its invariant, the IB-I7 input runs clean, and the empty and one-byte inputs each measure IB-I15 and the id of their `first`. The replay test runs its seeds through both targets | IB-I1 to IB-I16, IB-R2 item 1, IB-R6, IB-R7 to IB-R7b, IB-R24, IB-R25, IB-R26 |
 | IB-V8 | The same-end script below, `bash <file> N`, or `bash <file> N <dir>` with a copy of the stored corpus of `iobuf` in `<dir>` | `SAME OK` and exit 0. The script prints how many inputs end in each way | IB-R2 item 3 |
-| IB-V9 | `MIRIFLAGS=-Zmiri-disable-isolation cargo +N miri test --manifest-path runtime/fuzz/Cargo.toml --test iobuf_replay`, then the same with `--test iobuf_ops_acceptance advance_mut_runs_clean` | Both pass with no undefined behaviour. The times go into the build report | IB-I16 for the seeds, IB-R16 |
+| IB-V9 | `MIRIFLAGS=-Zmiri-disable-isolation cargo +N miri test --manifest-path runtime/fuzz/Cargo.toml --lib integration::iobuf_replay::`, then the same with `--lib integration::iobuf_ops_acceptance::advance_mut_runs_clean` | Both pass with no undefined behaviour. The times go into the build report | IB-I16 for the seeds, IB-R16 |
 | IB-V10 | The reach script below, `bash <file> N` | `REACH OK` and exit 0: from an empty corpus, a 300-second run reaches IB-B1 to IB-B21. The script prints the covered and instrumented lines of `buf.rs` and `bufs.rs` and the line and hit count of every row, which go into the evidence | IB-R27, IB-G1 |
 | IB-V11 | `cargo +N fuzz run --fuzz-dir runtime/fuzz --features runtime-all iobuf_ops "$(mktemp -d)" -- -max_total_time=600 -timeout=60` | From an empty corpus: no crash, no hang, no out-of-memory, no invariant fires. The executions per second are reported | IB-I1 to IB-I16 |
 | IB-V12 | `cargo +N fuzz run --fuzz-dir runtime/fuzz --features runtime-all iobuf "$(mktemp -d)" -- -max_total_time=600 -timeout=60` | From an empty corpus: no failure class that `iobuf` did not report before the move. The executions per second are reported | IB-R2 item 4 |
@@ -2973,7 +2974,7 @@ EOF
 PIN_OUT="$T/pins.inc" cargo "+$N" test --manifest-path "$W/runtime/fuzz/Cargo.toml" --test iobuf_pin_gen
 test "$(grep -c '^    "[0-9a-f]\{64\}",$' "$T/pins.inc")" = 257                  # one digest per fixed input
 test "$(grep -c "" "$T/pins.inc")" = 259
-cp "$T/pins.inc" runtime/fuzz/tests/iobuf_move_pin.inc
+cp "$T/pins.inc" runtime/fuzz/src/integration/iobuf_move_pin.inc
 echo "PINS OK"
 ```
 
@@ -3339,7 +3340,7 @@ Each choice below narrows coverage or scope. The table records why it was made a
 | 14 | Filesystem decides the Linux I/O paths | On tmpfs, O_DIRECT, AIO and `RWF_DONTCACHE` may fall back silently | Point `COMMONWARE_RUNTIME_FUZZ_DIR` at ext4 or xfs on fuzzcorp, and check `storage/tokio/blob/aio.rs` in the lineage coverage |
 | 15 | One tokio worker thread | Fewer interleavings in the executor and supervision code | Vary `worker_threads` per input once 4 is in place |
 | 16 | `iobuf` and `iobuf_ops` built for 64-bit only | The 32-bit descriptor (128-byte tail threshold) goes unfuzzed | Add an i686 build where fuzzcorp supports it |
-| 17 | No Miri replay of the corpora | Partly lifted: `tests/iobuf_replay.rs` decodes inputs with the same `Arbitrary` code, and IB-V9 runs its seeds and the `advance_mut` input of `iobuf_ops` under Miri. Undefined behaviour that ASan cannot see (uninitialised `&mut [u8]`, provenance) in other inputs is missed | Replay a sample of the FuzzCorp corpora under Miri through `IOBUF_REPLAY_DIR` and `IOBUF_OPS_REPLAY_DIR` |
+| 17 | No Miri replay of the corpora | Partly lifted: `src/integration/iobuf_replay.rs` decodes inputs with the same `Arbitrary` code, and IB-V9 runs its seeds and the `advance_mut` input of `iobuf_ops` under Miri. Undefined behaviour that ASan cannot see (uninitialised `&mut [u8]`, provenance) in other inputs is missed | Replay a sample of the FuzzCorp corpora under Miri through `IOBUF_REPLAY_DIR` and `IOBUF_OPS_REPLAY_DIR` |
 | 18 | `iobuf` and `iobuf_ops` single-threaded | Races in clone, drop and promotion (`owner.rs` compare-exchange, IB-X3) are not fuzzed | Add a multi-threaded stress mode or a Shuttle model. Loom already covers parts of `owner.rs` |
 | 19 | Network differential deferred | `Sink`/`Stream` semantics on tokio (poisoning after cancel, partial reads, `peek`) are not compared against the deterministic network | Add a target that runs one script over loopback TCP on tokio and over the deterministic network |
 | 20 | Paged-buffer oracles deferred | Partly lifted: `shared_reads` checks `Sealed::read_at`, `read_into` and `read_ranges_into` against a model, with concurrent readers of one cache. `recoverable_prefix_len`, the writer's reads and `mocks::ReadGate` stay unchecked. `buffer` discards every result | Add oracles to `buffer` and a paged-writer target with a model |

@@ -1,5 +1,7 @@
 //! Shared input decoding and storage models for the runtime fuzz targets.
 
+#[cfg(test)]
+mod integration;
 pub mod iobuf;
 pub mod iobuf_ops;
 pub mod shared_reads;
