@@ -126,6 +126,20 @@ hold up every later height. The single-region fleet gives a fetch attempt
 latency and bandwidth of your deployment. Every replica must report the
 full workload before a run is complete.
 
+The fixed committee gives every follower one shard from the leader and
+one relay from each other follower. The broadcast receiver and the
+decoder each need room for the views that can arrive together.
+
+```text
+50 validators      1 assigned + 48 relayed = 49 shards per view
+ 4 live views      1 current  +  3 ahead   = 196 queue slots
+```
+
+The fleet caps each broadcast queue at 192 MiB of payload per live view.
+If larger gas limits make that budget bind, a simultaneous burst can
+drop shards. Backfill and the other channels each use a separate 64 MiB
+budget with room for at least one message.
+
 Pass `--workers` to set the compute budget per validator. With 52 workers,
 the leader uses 35 for admission and workload checks, 10 for execution
 and 7 for shared work. Followers use 10 for execution and 42 for shared

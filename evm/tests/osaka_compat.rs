@@ -26,14 +26,23 @@ use alloy_eips::{
 use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address, keccak256};
 use alloy_sol_types::SolCall as _;
 use commonware_codec::{Copying, Encode as _, MaxEncodeSize as _, Read as _};
+use commonware_coding::Scheme as _;
+use commonware_coding_reed_solomon::ReedSolomon;
 use commonware_consensus::{
     BoundedBlock as _,
-    simplex::{marshal::ancestry, types::Context},
+    simplex::{
+        marshal::{
+            ancestry,
+            coding::types::{CodedBlock, Shard, coding_config_for_participants},
+        },
+        types::Context,
+    },
     types::{Epoch, Round, View},
 };
 use commonware_cryptography::{
     Digested, Digestible as _, Signer as _, ed25519, keccak256 as hash_suite,
 };
+use commonware_cryptography_keccak::Keccak256;
 use commonware_cryptography_wots_c::consensus::EpochCommitment;
 use commonware_evm::{
     BlockLimits, Bootstrap, ChannelSink, Ed25519Preset, EvmBlock, EvmConfig, EvmError, EvmNode,
@@ -46,7 +55,10 @@ use commonware_evm::{
         StaticCommitteePolicy, Submission, VALIDATOR_PRECOMPILE_ADDRESS, ValidatorPeer,
     },
     state::{EvmDatabases, PreloadedDb},
-    types::block::{Coded, Whole},
+    types::{
+        block::{Coded, CodingCommitment, Whole},
+        shard::ShardHash,
+    },
 };
 use commonware_glue::stateful::{Application as _, Input, db::DatabaseSet as _};
 use commonware_p2p::{
@@ -1296,6 +1308,39 @@ fn network_budget_includes_block_framing_before_coding() {
         max_p2p_message_size::<Ed25519Preset>(4, limits),
         Err(EvmError::Config(_))
     ));
+}
+
+#[test]
+fn fixed_committee_broadcast_fits_every_encoded_shard() {
+    type Name = <WotsCPreset as SchemeBuilder>::Name;
+    type Block = EvmBlock<Name, Coded>;
+    type Code = ReedSolomon<ShardHash>;
+
+    // Code the full payload bound with the same committee that receives it.
+    let limits = BlockLimits::new(3_000_000).unwrap();
+    let application = Block::max_encode_size(&limits);
+    let data = vec![0xab; CodedBlock::<Block, Code, Keccak256>::max_encode_size(application)];
+    let config = coding_config_for_participants(50);
+    let (root, shards) = Code::encode(&config, data.as_slice(), &Sequential).unwrap();
+    let commitment = CodingCommitment::<Name>::from((root, root, root, config));
+
+    // The network carries the proof, commitment and index alongside each shard.
+    let fixed =
+        commonware_evm::NetworkLimits::for_fixed_committee::<WotsCPreset>(50, limits).unwrap();
+    let maximum = fixed.channel(channels::BROADCAST) as usize;
+    for (index, shard) in shards.into_iter().enumerate() {
+        let message = Shard::new(commitment, index.try_into().unwrap(), shard);
+        assert!(message.encode().len() <= maximum);
+    }
+
+    // Changing committee size can require wider shards. Backfill is unchanged.
+    let variable = commonware_evm::NetworkLimits::new::<WotsCPreset>(50, limits).unwrap();
+    assert!(maximum < application);
+    assert!(maximum < variable.channel(channels::BROADCAST) as usize);
+    assert_eq!(
+        fixed.channel(channels::BACKFILL),
+        variable.channel(channels::BACKFILL)
+    );
 }
 
 #[test]

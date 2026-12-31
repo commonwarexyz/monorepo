@@ -218,7 +218,7 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         .collect::<Vec<_>>();
     let peers = Map::try_from(addresses).unwrap();
     let limit = authenticated::peer_set_limit(names.iter(), &name);
-    let sizes = NetworkLimits::new::<WotsCPreset>(names.len() as u32, limits)
+    let sizes = NetworkLimits::for_fixed_committee::<WotsCPreset>(names.len() as u32, limits)
         .expect("valid network budget");
     let mut config = lookup::Config::recommended(
         transport,
@@ -239,7 +239,7 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
     let channels = ValidatorNetwork::register(
         |id| {
             let max_size = sizes.channel(id);
-            let capacity = queue_capacity(id, max_size);
+            let capacity = queue_capacity(id, max_size, names.len());
             network.register_bounded(id, quota, max_size, capacity)
         },
         oracle.clone(),
@@ -428,18 +428,21 @@ fn now_us() -> u64 {
         .as_micros() as u64
 }
 
-// The broadcast queue receives shards for consecutive proposals from
-// multiple peers. Budget one window for each view the leader can start.
+// A follower can receive one shard per remote member in each live view.
+// Cap the bytes as well as the fanout when the host raises the gas limit.
 //
-//   current     optimistic
-//   [ A ]       [ B ][ C ][ D ]
-fn queue_capacity(id: u64, max_size: u32) -> NonZeroUsize {
-    let views = if id == channels::BROADCAST {
-        1 + OPTIMISTIC_VIEWS
+//   one view      1 assigned + (validators - 2) relayed
+//   live views    1 current  + optimistic successors
+fn queue_capacity(id: u64, max_size: u32, validators: usize) -> NonZeroUsize {
+    let slots = if id == channels::BROADCAST {
+        let views = 1 + OPTIMISTIC_VIEWS;
+        let burst = views * (validators - 1);
+        let budget = views * (192 << 20);
+        burst.min(budget / max_size as usize)
     } else {
-        1
+        (64 << 20) / max_size as usize
     };
-    NonZeroUsize::new(views * (64 << 20) / max_size as usize).unwrap_or(NonZeroUsize::MIN)
+    NonZeroUsize::new(slots).unwrap_or(NonZeroUsize::MIN)
 }
 
 #[cfg(test)]
@@ -448,25 +451,25 @@ mod tests {
     use commonware_evm::BlockLimits;
 
     #[test]
-    fn overlapping_views_can_queue_shards_together() {
-        // A follow-up proposal may arrive while peers relay a previous shard.
-        //
-        //   view 1        [assigned] [relay] [relay]
-        //   view 2                                   [assigned]
-        for gas in [3_112_425_000, 3_047_520_000] {
-            let limits = BlockLimits::new(gas).unwrap();
-            let sizes = NetworkLimits::new::<WotsCPreset>(4, limits).unwrap();
-            let maximum = sizes.channel(channels::BROADCAST);
-            let slots = queue_capacity(channels::BROADCAST, maximum).get();
-            assert!(
-                slots >= 4,
-                "overlapping shard burst needs four slots, got {slots}"
-            );
-            assert!(slots * maximum as usize <= 4 * (64 << 20));
+    fn a_follower_can_queue_the_full_shard_burst() {
+        // All peers can relay their assigned shards before the first view drains.
+        for validators in [4, 50, 256] {
+            for gas in [3_112_425_000, 3_735_000_000] {
+                let limits = BlockLimits::new(gas).unwrap();
+                let sizes =
+                    NetworkLimits::for_fixed_committee::<WotsCPreset>(validators, limits).unwrap();
+                let count = validators as usize;
+                let maximum = sizes.channel(channels::BROADCAST);
+                let slots = queue_capacity(channels::BROADCAST, maximum, count).get();
+                let burst = (count - 1) * (1 + OPTIMISTIC_VIEWS);
+                assert_eq!(slots, burst);
+                assert!(slots * maximum as usize <= (1 + OPTIMISTIC_VIEWS) * (192 << 20));
 
-            // Backfill does not carry speculative proposals.
-            let backfill = sizes.channel(channels::BACKFILL);
-            assert_eq!(queue_capacity(channels::BACKFILL, backfill).get(), 1);
+                // Backfill still admits a whole block and its certificate.
+                let backfill = sizes.channel(channels::BACKFILL);
+                assert!(backfill as usize > limits.body());
+                assert_eq!(queue_capacity(channels::BACKFILL, backfill, count).get(), 1);
+            }
         }
     }
 }

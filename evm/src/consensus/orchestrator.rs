@@ -23,9 +23,10 @@ use crate::{
 };
 use commonware_broadcast::buffered;
 use commonware_codec::FixedSize as _;
+use commonware_coding::Scheme as _;
 use commonware_coding_reed_solomon::ReedSolomon;
 use commonware_consensus::{
-    CertifiableAutomaton, Relay, Reporter, Viewable as _,
+    BoundedBlock as _, CertifiableAutomaton, Relay, Reporter, Viewable as _,
     simplex::{
         self, Plan,
         config::{Floor, ForwardPolicy, SkipPolicy},
@@ -35,7 +36,7 @@ use commonware_consensus::{
             ancestry::BlockProvider,
             coding::{
                 Coding, Marshaled, MarshaledConfig, shards,
-                types::{CodedBlock, coding_config_for_participants},
+                types::{CodedBlock, Shard, coding_config_for_participants},
             },
             core::{Actor as MarshalActor, Buffer, CheckPayload, Mailbox as MarshalMailbox},
             resolver::p2p as marshal_resolver,
@@ -251,7 +252,8 @@ type WholeVariant<P> = Standard<EvmBlock<P, Whole>>;
 #[derive(Clone, Copy, Debug)]
 pub struct NetworkLimits {
     consensus: u32,
-    blocks: u32,
+    backfill: u32,
+    broadcast: u32,
     sync: u32,
     probe: u32,
 }
@@ -307,18 +309,46 @@ impl NetworkLimits {
             u32::try_from(value)
                 .map_err(|_| EvmError::Config("validator payload exceeds network frame".into()))
         };
+        let blocks = fit(blocks)?;
         Ok(Self {
             consensus: fit(consensus)?,
-            blocks: fit(blocks)?,
+            backfill: blocks,
+            broadcast: blocks,
             sync: fit(sync)?,
             probe: fit(probe)?,
         })
     }
 
+    /// Size broadcasts for a committee whose size stays constant across all
+    /// served epochs. Smaller committees can require wider shards.
+    pub fn for_fixed_committee<SB: SchemeBuilder>(
+        participants: u32,
+        limits: BlockLimits,
+    ) -> Result<Self, EvmError> {
+        let mut sizes = Self::new::<SB>(participants, limits)?;
+        if (participants as usize) < <Coded as BlockFormat<SB::Name>>::MIN_VALIDATORS {
+            return Ok(sizes);
+        }
+
+        // Backfill carries the entire block. A broadcast carries one shard
+        // of the coded block, its proof and the consensus commitment.
+        type Block<N> = EvmBlock<N, Coded>;
+        type Code = ReedSolomon<ShardHash>;
+        let config =
+            coding_config_for_participants(participants.try_into().expect("validated committee"));
+        let application = Block::<SB::Name>::max_encode_size(&limits);
+        let coded = CodedBlock::<Block<SB::Name>, Code, Keccak256>::max_encode_size(application);
+        let shard = Code::max_shard_size(&config, coded);
+        let broadcast = Shard::<Block<SB::Name>, Code, Keccak256>::max_encode_size(shard);
+        sizes.broadcast = u32::try_from(broadcast).expect("validated broadcast bound");
+        Ok(sizes)
+    }
+
     /// Limit for the shared authenticated stream.
     pub fn max_message_size(self) -> u32 {
         self.consensus
-            .max(self.blocks)
+            .max(self.backfill)
+            .max(self.broadcast)
             .max(self.sync)
             .max(self.probe)
     }
@@ -327,7 +357,8 @@ impl NetworkLimits {
     pub const fn channel(self, id: Channel) -> u32 {
         match id {
             channels::VOTES | channels::CERTIFICATES | channels::RESOLVER => self.consensus,
-            channels::BACKFILL | channels::BROADCAST => self.blocks,
+            channels::BACKFILL => self.backfill,
+            channels::BROADCAST => self.broadcast,
             channels::QMDB_SYNC => self.sync,
             channels::PROBE => self.probe,
             _ => panic!("unknown validator channel"),

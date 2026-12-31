@@ -225,6 +225,12 @@ including framing, coding and certificates. Use `channel` for each protocol's
 payload limit and bound its receive queue separately. A full queue can drop
 messages. Leave room for in-flight frames and decoded data as well.
 
+When the committee size stays fixed across every served epoch, use
+`NetworkLimits::for_fixed_committee`. A coded broadcast carries one
+shard. Backfill still needs room for the whole block and its certificate.
+If the committee can shrink, use `new` because fewer validators can mean
+wider shards.
+
 ## Pricing new state
 
 `EvmConfig::state_gas_per_byte` is committed at genesis. All validators,
