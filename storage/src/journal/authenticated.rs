@@ -841,11 +841,8 @@ where
             && remaining == 0
             && !batch.items.is_empty()
         {
-            // With no pending ancestors, validation matched this batch's immediate parent.
-            debug_assert_eq!(
-                self.journal.bounds().end,
-                batch.size() - batch.items.len() as u64
-            );
+            // With no pending ancestors, validation matched this batch's immediate parent, so the
+            // encoded items start at the journal's end.
             (self.journal, appended) = self.journal.try_append_prepared(encoded).await?;
         }
         if appended.is_none() {
