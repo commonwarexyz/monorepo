@@ -16,20 +16,18 @@
 //! An enrollment proof uses position zero. A separate full-access
 //! quorum can rotate this slot through the account manager.
 
-mod batch;
 pub mod wallet;
 
 use super::{
     AaSignerWitness, BootstrapKey, BootstrapSpec, CryptoError, KeyType,
     crypto::{encode_key_blob, key_blob_id},
     storage::put,
-    tx::WitnessSource,
+    verification::WitnessSource,
 };
 use crate::{ACCOUNT_MANAGER_ADDRESS, CwEvmTypes};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
-pub use batch::{Batch, Payment, Verification, Verified};
 use commonware_codec::{Copying, DecodeExt as _, FixedSize};
-use commonware_cryptography_wots_c::{PublicKey, Signature, WotsCKeccakW512};
+use commonware_cryptography_wots_c::{BatchItem, PublicKey, Signature, WotsCKeccakW512};
 use evm2::{Evm, evm::DbResult};
 
 const PAYMENT_NS: &[u8] = b"_COMMONWARE_EVM_WOTS_C_PAYMENT_V2";
@@ -198,6 +196,43 @@ impl SigningState {
     }
 }
 
+/// All inputs to a single payment verification, captured from one execution.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Payment {
+    key: Key,
+    label: Head,
+    counter: u64,
+    message: [u8; 32 + PREFIX],
+    signature: Sig,
+}
+
+impl Payment {
+    /// Checks one signature immediately.
+    pub fn verify(&self) -> Result<(), CryptoError> {
+        self.key
+            .verify(
+                self.label,
+                self.counter,
+                PAYMENT_NS,
+                &self.message,
+                &self.signature,
+            )
+            .then_some(())
+            .ok_or(CryptoError::VerificationFailed)
+    }
+
+    pub(super) fn item(&self) -> BatchItem<'_, Profile> {
+        BatchItem {
+            public_key: &self.key,
+            label: self.label,
+            counter: self.counter,
+            namespace: PAYMENT_NS,
+            message: &self.message,
+            signature: &self.signature,
+        }
+    }
+}
+
 /// Parsed payment witness. No key is accepted until the current head verifies it.
 pub struct Witness<'a> {
     cursor: u64,
@@ -269,7 +304,7 @@ pub(super) fn verify_live(
     id: B256,
     digest: B256,
     witness: &AaSignerWitness,
-    source: WitnessSource,
+    source: &mut WitnessSource,
 ) -> DbResult<Result<(U256, Advance), CryptoError>> {
     // The signing step and public key come from this execution's state.
     let proof = match Witness::parse(&witness.signature) {
@@ -280,23 +315,10 @@ pub(super) fn verify_live(
     let slot = slot_head(owner, id);
     let current = get(evm, slot)?;
 
-    // A relayer can attest to the signature. The validator still checks the cursor.
-    if source == WitnessSource::Relayer {
-        return Ok(proof
-            .payment(digest, label, current)
-            .map(|_| (slot, proof.advance())));
-    }
-
-    // The batch owns its verdicts until the complete group has been checked.
-    if let Some(checks) = evm.ext_mut().payments.as_mut() {
-        return Ok(proof.payment(digest, label, current).map(|check| {
-            checks.push(check);
-            (slot, proof.advance())
-        }));
-    }
-    Ok(proof
-        .verify(digest, label, current)
-        .map(|advance| (slot, advance)))
+    Ok(proof.payment(digest, label, current).and_then(|payment| {
+        source.check(payment.into())?;
+        Ok((slot, proof.advance()))
+    }))
 }
 
 #[cfg(test)]
@@ -307,23 +329,23 @@ std::thread_local! {
 /// A proof of possession consumes a real first payment key, just like a bootstrap witness.
 pub(super) fn verify_initial(
     kt: KeyType,
-    public: &[u8],
+    public: &Bytes,
     digest: B256,
-    signature: &[u8],
-    source: WitnessSource,
+    signature: &Bytes,
+    source: &mut WitnessSource,
 ) -> Result<Option<Advance>, CryptoError> {
     if kt != KeyType::WotsC {
-        source.check(kt, public, digest, signature)?;
+        source.stateless(kt, public.clone(), digest, signature)?;
         return Ok(None);
     }
     let keys = Opening::parse(public)?;
     let w = Witness::parse(signature)?;
     let payment = w.payment(digest, keys.label_word(), head_word(0, keys.spending))?;
-    if source == WitnessSource::Local {
-        #[cfg(test)]
+    #[cfg(test)]
+    if matches!(source, WitnessSource::Local) {
         OPENING_CHECKS.set(OPENING_CHECKS.get() + 1);
-        payment.verify()?;
     }
+    source.check(payment.into())?;
     Ok(Some(w.advance()))
 }
 
@@ -342,4 +364,75 @@ pub(super) fn enroll(
     put(evm, slot_label(owner, id), keys.label_word())?;
     put(evm, slot_head(owner, id), word)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aa::verification::{Check, Verified};
+    use commonware_cryptography_wots_c::PreparedKey;
+
+    fn payment(seed: u8) -> Payment {
+        let label = [seed; 16];
+        let counter = 3;
+        let message = [seed; 32 + PREFIX];
+        let signer = PreparedKey::<Profile>::generate(&[seed; 32], label, counter);
+        Payment {
+            key: signer.public_key(),
+            label,
+            counter,
+            message,
+            signature: signer.sign(PAYMENT_NS, &message),
+        }
+    }
+
+    #[test]
+    fn reuse_requires_the_exact_live_payment() {
+        let first = payment(1);
+        let second = payment(2);
+        let mut forged = first.clone();
+        forged.signature = second.signature.clone();
+
+        // Only the valid witnesses receive evidence, in their original order.
+        let checks = Check::authenticate(vec![
+            first.clone().into(),
+            forged.clone().into(),
+            second.clone().into(),
+        ]);
+        assert!(checks[1].is_none());
+        let verified: Vec<_> = checks.into_iter().flatten().collect();
+        assert!(Verified::covers(
+            &verified,
+            &[first.clone().into(), second.clone().into()]
+        ));
+        assert!(!Verified::covers(
+            &verified,
+            &[second.clone().into(), first.clone().into()]
+        ));
+        assert!(!Verified::covers(&verified, &[first.clone().into()]));
+
+        // A different parent can change the live key without changing the envelope.
+        let proof = &verified[..1];
+        for other in [
+            Payment {
+                key: second.key,
+                ..first.clone()
+            },
+            Payment {
+                label: second.label,
+                ..first.clone()
+            },
+            Payment {
+                counter: 4,
+                ..first.clone()
+            },
+            Payment {
+                message: second.message,
+                ..first.clone()
+            },
+            forged,
+        ] {
+            assert!(!Verified::covers(proof, &[other.into()]));
+        }
+    }
 }

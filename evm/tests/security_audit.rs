@@ -40,6 +40,7 @@ use commonware_evm::{
             AccountMeta, EIP1271_INVALID, EIP1271_MAGIC, eip1271_digest, encode_key_blob,
             key_blob_id, pop_digest, slot_account_meta, slot_active_key_id, slot_key_meta,
             tx::{MAX_AA_SIGNERS, MAX_BOOTSTRAP_KEYS},
+            verification::{Batch as SignatureBatch, Check},
             verify_signature,
             wots::{self, wallet::Wallet},
         },
@@ -56,7 +57,7 @@ use commonware_p2p::{
     Manager as _,
     simulated::{Config as SimNetConfig, Link, Network},
 };
-use commonware_parallel::{Rayon, Sequential, rayon::ThreadPoolBuilder};
+use commonware_parallel::{Rayon, Sequential, Strategy as _, rayon::ThreadPoolBuilder};
 use commonware_runtime::{
     Clock as _, Quota, Runner as _, Strategizer as _, Supervisor as _, buffer::paged::CacheRef,
     deterministic,
@@ -3926,6 +3927,98 @@ fn wots_batch_checks_each_successive_head_even_when_the_call_reverts() {
     assert_eq!(pool.status().0, 2);
     db.apply_diff(&replay.diff);
     assert_eq!(wots_cursor(&db, &wallet), 1 + txs.len() as u64);
+}
+
+#[test]
+fn mixed_witnesses_must_all_pass_even_above_threshold() {
+    // Either owner alone is enough. Both slots are bound into this payment.
+    let wallet = Wallet::native(&Secret::new([73; 32]), DEFAULT_CHAIN_ID);
+    let owner = wallet.address();
+    let second = MlDsaPrivateKey::<MlDsa65>::from_seed(74);
+    let sign = |digest: B256| {
+        Bytes::copy_from_slice(&second.sign(AA_CRYPTO_NAMESPACE, digest.as_slice()).encode())
+    };
+    let (_, add) = add_full_access_key_calldata(
+        owner,
+        KeyType::MlDsa65,
+        &Bytes::copy_from_slice(&second.public_key().encode()),
+        0,
+        sign,
+    );
+    let mut alloc = base_alloc();
+    fund(&mut alloc, owner);
+    let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    let opening = TxAaNative {
+        value: U256::ZERO,
+        gas_limit: 2_000_000,
+        data: add,
+        ..payment_call(ACCOUNT_MANAGER_ADDRESS)
+    };
+    let opening = wallet.payment(opening, 1, 0, |_| true).unwrap();
+    apply_checked(&mut db, 1, &[(opening.encode_2718(), owner)], &[true]);
+
+    // Prepare local evidence that matches this exact pair of witnesses.
+    let mut tx = TxAaNative {
+        sender: owner,
+        nonce: 1,
+        signers: (1..=2)
+            .map(|key_slot| AaSignerWitness {
+                key_slot,
+                signature: Bytes::new(),
+            })
+            .collect(),
+        ..payment_call(RECEIVER)
+    };
+    tx.signers[0].signature = wallet.cosign(&tx, 1, |_| true).unwrap();
+    tx.signers[1].signature = sign(tx.signing_digest());
+    let raw = tx.encode_2718();
+    let block = evm2::env::BlockEnv::<CwEvmTypes> {
+        gas_limit: U256::from(DEFAULT_BLOCK_GAS_LIMIT),
+        ..Default::default()
+    };
+    let mut evm =
+        commonware_evm_rules::build_evm(DEFAULT_CHAIN_ID, block, evm2::evm::DbRef::new(&db), []);
+    let checks = Check::prepare(&mut evm, &decode_cw_tx(&raw, owner).unwrap()).unwrap();
+    let verified: Vec<_> = Check::authenticate(checks)
+        .into_iter()
+        .map(Option::unwrap)
+        .collect();
+    assert_eq!(verified.len(), 2);
+
+    // The detached call succeeds with either signature corrupted. The final
+    // verdict must still reject the block and leave the nonce available.
+    let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
+    let pool = Mempool::new(MempoolConfig::default());
+    for bad in 0..2 {
+        let mut altered = tx.clone();
+        let mut bytes = altered.signers[bad].signature.to_vec();
+        *bytes.last_mut().unwrap() ^= 1;
+        altered.signers[bad].signature = bytes.into();
+        let forged = altered.encode_2718();
+        let signed = decode_cw_tx(&forged, owner).unwrap();
+        let checks = Check::authenticate(Check::prepare(&mut evm, &signed).unwrap());
+        assert!(checks[bad].is_none());
+        assert!(checks[1 - bad].is_some());
+        let mut batch = SignatureBatch::new(&rayon);
+        batch.transact(&mut evm, &signed, &verified).unwrap();
+        assert!(rayon.block_on(batch.finish()).is_err());
+        assert!(matches!(
+            pool.submit_raw_tx_with_db(forged.clone(), &db, 0),
+            Err(MempoolError::InvalidSignature(_))
+        ));
+        assert_eq!(pool.status().0, 0);
+        assert!(matches!(
+            follow(&db, 2, &[(forged, owner)]),
+            Err(ExecutionError::Invalid(_))
+        ));
+    }
+
+    // The original payment consumes exactly one account nonce and one position.
+    pool.submit_raw_tx_with_db(raw.clone(), &db, 0).unwrap();
+    drop(evm);
+    apply_checked(&mut db, 2, &[(raw, owner)], &[true]);
+    assert_eq!(db.accounts[&owner].as_ref().unwrap().nonce, 2);
+    assert_eq!(wots_cursor(&db, &wallet), 2);
 }
 
 #[test]

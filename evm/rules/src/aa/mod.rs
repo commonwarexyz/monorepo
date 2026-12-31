@@ -8,6 +8,7 @@ pub mod eip7702;
 pub mod precompile;
 pub mod storage;
 pub mod tx;
+pub mod verification;
 pub mod wots;
 
 pub use crypto::{

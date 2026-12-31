@@ -14,8 +14,8 @@ use alloy_consensus::Transaction as _;
 use alloy_eips::eip2718::Typed2718 as _;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use commonware_evm_rules::{
-    CanonicalReceipt, CwEvmTypes, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, FeePolicy, StakingPolicy,
-    build_evm,
+    CanonicalReceipt, CwEvmExt, CwEvmTypes, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, FeePolicy,
+    StakingPolicy, aa::verification::Batch, build_evm,
 };
 use commonware_glue::stateful::ExecutionError;
 use commonware_parallel::Strategy;
@@ -51,12 +51,18 @@ impl<E: Context + Spawner, S: Strategy> Parent<E, S> {
             .map_err(|_| ReadFailed)
     }
 
-    async fn load(&mut self, missing: StateMisses) -> Result<&PreloadedDb, ReadFailed> {
+    async fn load<F>(
+        &mut self,
+        expand: impl FnOnce(StagedState<E, S>) -> F,
+    ) -> Result<&PreloadedDb, ReadFailed>
+    where
+        F: Future<Output = Result<StagedState<E, S>, ExecutionError>>,
+    {
         if self.0.is_err() {
             return Err(ReadFailed);
         }
         let prior = std::mem::replace(&mut self.0, Err(ExecutionError::Closed));
-        self.0 = prior.expect("live batch").expand(missing).await;
+        self.0 = expand(prior.expect("live batch")).await;
         self.snapshot()
     }
 }
@@ -69,9 +75,11 @@ impl<E: Context + Spawner, S: Strategy> AsyncDatabase for Parent<E, S> {
             return Ok(record);
         }
         let db = self
-            .load(StateMisses {
-                accounts: [address].into(),
-                ..Default::default()
+            .load(|state| {
+                state.expand(StateMisses {
+                    accounts: [address].into(),
+                    ..Default::default()
+                })
             })
             .await?;
         Ok(db.loaded_account(&address).expect("expanded account"))
@@ -82,10 +90,7 @@ impl<E: Context + Spawner, S: Strategy> AsyncDatabase for Parent<E, S> {
             return Ok(word);
         }
         let db = self
-            .load(StateMisses {
-                storage: [(address, key)].into(),
-                ..Default::default()
-            })
+            .load(|state| state.expand_storage(address, key))
             .await?;
         Ok(db.storage[&(address, key)])
     }
@@ -95,9 +100,11 @@ impl<E: Context + Spawner, S: Strategy> AsyncDatabase for Parent<E, S> {
             return Ok(code);
         }
         let db = self
-            .load(StateMisses {
-                codes: [hash].into(),
-                ..Default::default()
+            .load(|state| {
+                state.expand(StateMisses {
+                    codes: [hash].into(),
+                    ..Default::default()
+                })
             })
             .await?;
         Ok(db.codes[&hash].clone())
@@ -120,6 +127,12 @@ struct Machine(Evm<'static, CwEvmTypes>);
 // provider are checked by evm_is_send before each suspension. There is no
 // inspector. Only evm2's Send futures can hold a running interpreter.
 unsafe impl Send for Machine {}
+
+impl AsMut<CwEvmExt> for Machine {
+    fn as_mut(&mut self) -> &mut CwEvmExt {
+        self.0.ext_mut()
+    }
+}
 
 impl Machine {
     fn new<E: Context + Spawner, S: Strategy>(mut evm: Evm<'static, CwEvmTypes>) -> Self {
@@ -164,6 +177,7 @@ fn failure(error: AsyncError<HandlerError>) -> ExecutionError {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_ordered<E, S, P, Staking>(
     chain_id: u64,
+    signatures: &S,
     staking: &Staking,
     fee_policy: FeePolicy,
     staged: StagedState<E, S>,
@@ -205,6 +219,7 @@ where
 
     // A revert still pays gas and consumes its nonce. A handler error never
     // advances the overlay and is fatal to a received block.
+    let mut batch = Batch::new(signatures);
     for input in txs {
         let tx = input.tx.inner();
         if tx.gas_limit() > block.gas_limit.to::<u64>() - gas {
@@ -214,18 +229,22 @@ where
             return Err(ExecutionError::Invalid("block gas limit exceeded".into()));
         }
         let sender = input.tx.signer();
-        let result = vm.0.transact_async_send(&input.tx).await.map(|out| {
-            let (lane, nonce) = match tx {
-                CwTxEnvelope::AaNative(aa) => (aa.nonce_key, aa.nonce.checked_add(1)),
-                CwTxEnvelope::Ethereum(_) => (
-                    0,
-                    out.changes()
-                        .account_changes_for(&sender)
-                        .and_then(|c| c.current.map(|a| a.nonce)),
-                ),
-            };
-            (lane, nonce, out.commit_to(&mut changes))
-        });
+        let result = batch
+            .ordered(&mut vm, proposing, input.verified, async |vm| {
+                vm.0.transact_async_send(&input.tx).await.map(|out| {
+                    let (lane, nonce) = match tx {
+                        CwTxEnvelope::AaNative(aa) => (aa.nonce_key, aa.nonce.checked_add(1)),
+                        CwTxEnvelope::Ethereum(_) => (
+                            0,
+                            out.changes()
+                                .account_changes_for(&sender)
+                                .and_then(|c| c.current.map(|a| a.nonce)),
+                        ),
+                    };
+                    (lane, nonce, out.commit_to(&mut changes))
+                })
+            })
+            .await;
         vm.check::<E, S>()?;
         let (lane, nonce, result) = match result.map_err(failure) {
             Ok(out) => out,
@@ -285,6 +304,12 @@ where
         };
         let _ = changes.account(change);
     }
+
+    // Failed checks discard the entire private overlay, including system writes.
+    batch
+        .finish()
+        .await
+        .map_err(|_| ExecutionError::Invalid("invalid account signature".into()))?;
 
     // Publish only writes that survived frame rollback.
     let diff = state_diff_from_accumulator(&changes, &blobs.into_iter().collect::<Vec<_>>());

@@ -158,20 +158,22 @@ can then suspend the call and delay the rest of the block.
 ### Checking signatures and roots
 
 The EVM checks permissions, balances, nonces and spending keys on every
-execution. A proposer can reuse a local WOTS+C verification only when the
-live public key, label, counter, message and signature all match. A relay
-approval supplies no such evidence.
+execution. A proposer can reuse a local check only when the scheme, live
+public key, signed message and signature match. For WOTS+C, the label and
+counter must match too. A relay approval supplies no such evidence.
 
-Each follower checks WOTS+C signatures as it executes the block. With
-the parent state in memory, it can also start computing the same block's
-roots before the last batch of signatures finishes.
+A follower checks all native transaction signatures while executing the
+block. Workers verify WOTS+C chains in batches and use each other scheme's
+own verifier. With the parent state in memory, the follower can start
+computing roots before the last checks finish. A contract that asks for
+a signature verdict or changes a key gets the answer during its call.
 
 ```text
 signed bytes  +--> transaction root ------------------+
               |                                       |
               +--> execute calls ---+--> QMDB roots --+
                       |             +--> receipt root +
-                      +--> verify WOTS+C batches -----+--> check header
+                      +--> verify AA signatures ------+--> check header
 ```
 
 The follower keeps these results private until every signature and

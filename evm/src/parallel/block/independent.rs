@@ -11,7 +11,7 @@
 //!   C writes z
 //! ```
 
-use super::{InputTx, ParallelTxOutcome, execute_detached, wots};
+use super::{InputTx, ParallelTxOutcome, execute_detached, verification};
 use crate::{
     state::{PreloadedDb, preload::Preload},
     types::{AccountDiff, AccountRecord, StateDiff, StorageDiff},
@@ -419,7 +419,7 @@ impl Changes {
 
 /// The access checks finish here. Signature work can outlive the EVM workers.
 pub(super) struct Execution {
-    checks: wots::Verification,
+    checks: verification::Verification,
     changes: Changes,
     ordered: Vec<Option<ParallelTxOutcome>>,
 }
@@ -427,7 +427,7 @@ pub(super) struct Execution {
 impl Execution {
     pub(super) fn new(len: usize) -> Self {
         Self {
-            checks: wots::Verification::default(),
+            checks: verification::Verification::default(),
             changes: Changes {
                 accounts: Table::new(len),
                 storage: Table::new(len),
@@ -450,7 +450,7 @@ impl Execution {
     ) -> Option<Self> {
         let schedule = Mutex::new(Schedule::new(&txs[range.clone()]));
         let changes = &self.changes;
-        let execute = |batch: &mut wots::Batch<'_>| {
+        let execute = |batch: &mut verification::Batch<'_, _>| {
             let invalid = Cell::new(false);
             let mut evm = build_evm(
                 chain_id,
@@ -541,7 +541,7 @@ impl Execution {
         keys
     }
 
-    pub(super) fn finish(self) -> (Vec<ParallelTxOutcome>, Changes, wots::Verification) {
+    pub(super) fn finish(self) -> (Vec<ParallelTxOutcome>, Changes, verification::Verification) {
         let outcomes = self
             .ordered
             .into_iter()

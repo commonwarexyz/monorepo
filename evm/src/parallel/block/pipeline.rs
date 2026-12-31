@@ -20,7 +20,7 @@ use crate::{
 };
 use alloy_consensus::Transaction as _;
 use alloy_primitives::B256;
-use commonware_evm_rules::{CwEvmTypes, FeePolicy, StakingPolicy, aa::wots::Verification};
+use commonware_evm_rules::{CwEvmTypes, FeePolicy, StakingPolicy, aa::verification::Verification};
 use commonware_glue::stateful::ExecutionError;
 use commonware_parallel::Strategy;
 use commonware_runtime::Spawner;
@@ -278,7 +278,9 @@ where
     // A complete pass preserves both the order and membership of the input.
     let candidate_root = root.await;
     let mut txs = Arc::into_inner(txs).expect("transaction workers have joined");
-    if let Some(execution) = execution {
+    if let Some(execution) = execution
+        && staged.snapshot().misses.lock().is_empty()
+    {
         let result = settle(execution, block.gas_limit.to(), strategy).and_then(|settled| {
             finish_groups(
                 chain_id,
@@ -308,6 +310,7 @@ where
     let count = txs.len();
     let (output, staged) = execute_ordered(
         chain_id,
+        signatures,
         staking,
         fee_policy,
         staged,

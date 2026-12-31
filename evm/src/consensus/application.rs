@@ -1037,7 +1037,7 @@ where
                     checks
                         .finish()
                         .await
-                        .map_err(|_| ExecutionError::Invalid("invalid WOTS+C signature".into()))?;
+                        .map_err(|_| ExecutionError::Invalid("invalid account signature".into()))?;
                     Ok(trie.await)
                 };
                 Ok(Execution {
@@ -2148,7 +2148,7 @@ mod tests {
             .await;
             assert!(matches!(
                 result,
-                Err(ExecutionError::Invalid(ref s)) if s == "invalid WOTS+C signature"
+                Err(ExecutionError::Invalid(ref s)) if s == "invalid account signature"
             ));
             assert!(
                 !follower

@@ -93,6 +93,27 @@ impl<E: Context + Spawner, S: Strategy> StagedState<E, S> {
         Arc::into_inner(self.snapshot).expect("execution workers have joined")
     }
 
+    /// Resume one SLOAD without building a read set or joining unrelated databases.
+    pub(crate) async fn expand_storage(
+        mut self,
+        address: Address,
+        slot: U256,
+    ) -> Result<Self, ExecutionError> {
+        let key = storage_db_key(address, slot);
+        let (storage, range, mut values) =
+            self.storage.expand(&[key]).await.map_err(map_batch_err)?;
+        let parent = Arc::get_mut(&mut self.snapshot).expect("execution workers have joined");
+        assert_eq!(range.start, parent.storage.len());
+        let value = values.pop().expect("one staged slot");
+        parent.insert_storage(
+            address,
+            slot,
+            value.as_ref().map_or(U256::ZERO, storage_value_u256),
+        );
+        self.storage = storage;
+        Ok(self)
+    }
+
     /// Expansion only appends missing keys. Previously assigned slots stay valid.
     pub(crate) async fn expand(self, misses: StateMisses) -> Result<Self, ExecutionError> {
         let (state, ()) = self

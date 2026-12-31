@@ -16,9 +16,8 @@ use commonware_cryptography_keccak::Keccak256;
 use commonware_evm_rules::{
     ACCOUNT_MANAGER_ADDRESS, AaAuthMode, CwBlockEnv, CwEvmTypes, CwTxEnvelope, TxAaNative,
     aa::{
-        slot_active_key_id, slot_key_escrow, slot_nonce_2d,
-        storage::write_nonce_2d,
-        wots::{self, Payment},
+        slot_active_key_id, slot_key_escrow, slot_nonce_2d, storage::write_nonce_2d,
+        verification::Check, wots,
     },
     build_evm,
     tx::{TX_AA_NATIVE_TYPE, recover_eth_tx_sender},
@@ -331,19 +330,19 @@ impl Mempool {
         entries: impl Iterator<Item = Result<(&'a Decoded, Position), MempoolError>>,
     ) -> Vec<Result<(PoolTx, Position), MempoolError>> {
         let mut evm = build_evm(self.config.chain_id, block, DbRef::new(Snapshot(state)), []);
-        let mut payments = Vec::with_capacity(entries.size_hint().0);
+        let mut witnesses = Vec::with_capacity(entries.size_hint().0);
         let txs = entries
             .map(|entry| {
                 let (entry, position) = entry?;
-                let start = payments.len();
+                let start = witnesses.len();
                 let (tx, checks) = self.prepare(entry, &position, &mut evm)?;
-                payments.extend(checks);
-                Ok((tx, position, start..payments.len()))
+                witnesses.extend(checks);
+                Ok((tx, position, start..witnesses.len()))
             })
             .collect::<Vec<Result<_, MempoolError>>>();
 
         // No proof exists for a trusted relay or a failed local check.
-        let mut verified = Payment::authenticate(payments);
+        let mut verified = Check::authenticate(witnesses);
         txs.into_iter()
             .map(|request| {
                 let (tx, mut position, checks) = request?;
@@ -353,7 +352,7 @@ impl Mempool {
                         .map(Option::take)
                         .collect::<Option<Arc<[_]>>>()
                         .ok_or_else(|| {
-                            MempoolError::InvalidSignature("invalid WOTS+C payment".into())
+                            MempoolError::InvalidSignature("invalid account signature".into())
                         })?;
                     position.verified = Some(proofs);
                 }
@@ -577,7 +576,7 @@ impl Mempool {
         entry: &Decoded,
         position: &Position,
         evm: &mut Evm<'_, CwEvmTypes>,
-    ) -> Result<(PoolTx, Vec<Payment>), MempoolError> {
+    ) -> Result<(PoolTx, Vec<Check>), MempoolError> {
         let recovered = &entry.recovered;
         let sender = recovered.signer();
         let tx = recovered.inner();
@@ -610,7 +609,7 @@ impl Mempool {
             commonware_evm_rules::aa::tx::validate_relayed(evm, recovered)?;
             Vec::new()
         } else {
-            Payment::prepare(evm, recovered)?
+            Check::prepare(evm, recovered)?
         };
 
         // The proposer treats the key ID as a read hint and reloads it from its parent.

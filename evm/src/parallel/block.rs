@@ -11,7 +11,7 @@ use alloy_consensus::{Transaction as _, transaction::Recovered};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use commonware_evm_rules::{
     CanonicalReceipt, CwBlockEnv, CwEvmTypes, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, FeePolicy,
-    StakingPolicy, aa::wots, build_evm,
+    StakingPolicy, aa::verification, build_evm,
 };
 use commonware_glue::stateful::ExecutionError;
 use commonware_parallel::Strategy;
@@ -31,7 +31,7 @@ pub(crate) struct InputTx {
     pub(crate) raw: Bytes,
     pub(crate) tx: Arc<Recovered<CwTxEnvelope>>,
     pub(crate) hint: Option<B256>,
-    pub(crate) verified: Option<Arc<[wots::Verified]>>,
+    pub(crate) verified: Option<Arc<[verification::Verified]>>,
 }
 
 /// Transactions, receipts and state changes in execution order.
@@ -242,7 +242,7 @@ struct ParallelTxOutcome {
 }
 
 fn execute_detached(
-    batch: &mut wots::Batch<'_>,
+    batch: &mut verification::Batch<'_, impl Strategy>,
     evm: &mut evm2::Evm<'_, CwEvmTypes>,
     i: usize,
     input: &InputTx,
@@ -419,7 +419,7 @@ where
 // Gas, logs and nonces are final for this transaction order. They can
 // guide the next selection while the parent header is still being built.
 struct Settled {
-    checks: wots::Verification,
+    checks: verification::Verification,
     changes: independent::Changes,
     receipts: Vec<CanonicalReceipt>,
     committed_nonces: Vec<((Address, u16), u64)>,
@@ -518,7 +518,7 @@ where
     // a complete view can pass its checks on to the seal instead.
     strategy
         .block_on(checks.finish())
-        .map_err(|_| ExecutionError::Invalid("invalid WOTS+C signature".into()))?;
+        .map_err(|_| ExecutionError::Invalid("invalid account signature".into()))?;
     let mut accumulator = BlockStateAccumulator::new();
 
     // Apply history first. Any call that observed the ring or BLOCKHASH

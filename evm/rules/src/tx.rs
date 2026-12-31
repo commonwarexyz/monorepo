@@ -89,7 +89,7 @@ pub struct CwEvmExt {
     /// Content-addressed key blobs staged during the current transaction; liveness is gated by
     /// journaled transient storage under [`KEY_BLOB_TSTORE_ADDR`] so frame reverts discard them.
     pub staged_key_blobs: B256Map<Bytes>,
-    pub(crate) payments: Option<Vec<crate::aa::wots::Payment>>,
+    pub(crate) witnesses: crate::aa::verification::WitnessSource,
     // AA writes bypass SSTORE. Preparation and the reversible manager call
     // settle these charges separately at their respective rollback boundaries.
     pub(crate) native_state_gas: u64,

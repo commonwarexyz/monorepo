@@ -13,7 +13,7 @@ use ahash::{AHashMap, AHashSet};
 use alloy_consensus::transaction::Recovered;
 use alloy_primitives::{Address, B256, Bytes, U256, U512};
 use commonware_evm_rules::{
-    CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, aa::wots::Verified,
+    CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, aa::verification::Verified,
     eip1559_effective_gas_price,
 };
 use commonware_macros::select;

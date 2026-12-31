@@ -4,11 +4,9 @@
 use crate::{
     ACCOUNT_MANAGER_ADDRESS, CwEvmTypes, CwTxEnvelope, TxAuthContext, TxAuthRole,
     aa::{
-        CryptoError,
         crypto::{
             DOMAIN_AA_TX, DOMAIN_PQ_ADDR, KEY_BLOB_DEPOSIT_GAS_PER_BYTE, KEY_BLOB_LOAD_GAS,
             KeyType, MAX_SIGNATURE_LEN, decode_key_blob, encode_key_blob, key_blob_id,
-            verify_signature,
         },
         storage::{
             AccountMeta, KeySlotMeta, account_meta_at, account_meta_input, ethereum_signer,
@@ -16,6 +14,7 @@ use crate::{
             read_key_escrow, read_key_selectors, read_key_target, read_nonce_2d, selector_allowed,
             stage_key_blob, write_account_meta, write_key_escrow, write_nonce_2d,
         },
+        verification::WitnessSource,
         wots,
     },
     evm::CwHooks,
@@ -161,15 +160,15 @@ impl Decodable for BootstrapSpec {
     }
 }
 
-struct VerifiedKey {
+struct InitialKey {
     kind: KeyType,
     blob: Bytes,
     weight: u16,
     first: Option<wots::Advance>,
 }
 
-struct VerifiedBootstrap {
-    keys: Vec<VerifiedKey>,
+struct PreparedBootstrap {
+    keys: Vec<InitialKey>,
     total: u16,
     signed: u16,
     gas: u64,
@@ -204,12 +203,12 @@ impl BootstrapSpec {
         Address::from_slice(&hash[12..32])
     }
 
-    fn verify(
+    fn prepare(
         &self,
         digest: B256,
         signers: &[AaSignerWitness],
-        source: WitnessSource,
-    ) -> Result<VerifiedBootstrap, String> {
+        source: &mut WitnessSource,
+    ) -> Result<PreparedBootstrap, String> {
         if self.keys.is_empty() || self.keys.len() > MAX_BOOTSTRAP_KEYS {
             return Err("invalid BootstrapSpec key count".into());
         }
@@ -237,7 +236,7 @@ impl BootstrapSpec {
             total_weight = total_weight
                 .checked_add(k.weight)
                 .ok_or_else(|| "bootstrap total weight overflow".to_string())?;
-            validated_keys.push(VerifiedKey {
+            validated_keys.push(InitialKey {
                 kind: kt,
                 blob,
                 weight: k.weight,
@@ -275,7 +274,7 @@ impl BootstrapSpec {
             return Err("BootstrapPq witnesses must be PQ and meet threshold".into());
         }
 
-        Ok(VerifiedBootstrap {
+        Ok(PreparedBootstrap {
             keys: validated_keys,
             total: total_weight,
             signed: signed_pq_weight,
@@ -601,30 +600,6 @@ fn invalid(reason: impl ToString) -> HandlerError {
     AaError::Invalid(reason.to_string()).into_handler_err()
 }
 
-// Only validation can rely on a relayer. This choice lives on the stack,
-// outside the EVM, the proposal's signature cache and the block.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum WitnessSource {
-    Local,
-    Relayer,
-}
-
-impl WitnessSource {
-    pub(super) fn check(
-        self,
-        kind: KeyType,
-        public: &[u8],
-        digest: B256,
-        signature: &[u8],
-    ) -> Result<(), CryptoError> {
-        match self {
-            Self::Local => verify_signature(kind, public, digest, signature),
-            Self::Relayer if signature.len() <= kind.max_signature_len() => Ok(()),
-            Self::Relayer => Err(CryptoError::InvalidSignature("oversized relayed witness")),
-        }
-    }
-}
-
 /// A stateful witness is consumed once, before the reversible call frame.
 fn verify_registered(
     evm: &mut Evm<'_, CwEvmTypes>,
@@ -632,7 +607,7 @@ fn verify_registered(
     index: usize,
     kind: KeyType,
     advances: &mut Vec<(U256, wots::Advance)>,
-    source: WitnessSource,
+    source: &mut WitnessSource,
 ) -> HandlerResult<u64> {
     let witness = &tx.signers[index];
     let digest = tx.digest;
@@ -650,7 +625,7 @@ fn verify_registered(
         return Err(invalid("key blob type mismatch"));
     }
     source
-        .check(kind, public, digest, &witness.signature)
+        .stateless(kind, blob.slice_ref(public), digest, &witness.signature)
         .map_err(invalid)?;
     Ok(KEY_BLOB_LOAD_GAS + kind.verify_gas())
 }
@@ -728,7 +703,7 @@ pub fn validate_relayed(
         signed.inner(),
         tx,
         signed.signer(),
-        WitnessSource::Relayer,
+        &mut WitnessSource::Relayer,
     );
     host.state_mut().clear_transaction_state();
     host.ext_mut().staged_key_blobs.clear();
@@ -740,13 +715,18 @@ pub fn validate_relayed(
 pub fn prepare_aa_native(
     req: &mut TxRequest<'_, '_, CwEvmTypes, AaEnvelope>,
 ) -> HandlerResult<PreparedAaTx> {
-    prepare(
+    // Only transaction witnesses may be deferred. Contract signature queries
+    // and enrollment proofs must return their verdict to the current call.
+    let mut source = std::mem::take(&mut req.host.ext_mut().witnesses);
+    let result = prepare(
         req.host,
         req.envelope,
         req.tx.inner(),
         req.tx.signer(),
-        WitnessSource::Local,
-    )
+        &mut source,
+    );
+    req.host.ext_mut().witnesses = source;
+    result
 }
 
 fn prepare(
@@ -754,7 +734,7 @@ fn prepare(
     envelope: &CwTxEnvelope,
     tx: &AaEnvelope,
     signer: Address,
-    source: WitnessSource,
+    source: &mut WitnessSource,
 ) -> HandlerResult<PreparedAaTx> {
     // Discard key blobs that a previous failed transaction could have staged.
     host.ext_mut().staged_key_blobs.clear();
@@ -851,9 +831,9 @@ fn prepare(
             aa_extra_gas = aa_extra_gas.saturating_add(KeyType::Secp256k1.verify_gas());
             let witness = &tx.signers[0];
             source
-                .check(
+                .stateless(
                     KeyType::Secp256k1,
-                    caller.as_slice(),
+                    Bytes::copy_from_slice(caller.as_slice()),
                     digest,
                     &witness.signature,
                 )
@@ -984,7 +964,7 @@ fn prepare(
             }
         }
         AaAuthMode::BootstrapPq => {
-            // Counterfactual PQ-from-Block-0 activation!
+            // Only an unused address can install its initial keys.
             let spec = BootstrapSpec::from_rlp_bytes(&tx.bootstrap_spec)
                 .map_err(|e| AaError::Invalid(e).into_handler_err())?;
             if meta.aa_enabled {
@@ -1009,11 +989,11 @@ fn prepare(
                 }
             }
 
-            // Install the verified opening and charge for every persistent word.
-            let verified = spec.verify(digest, &tx.signers, source).map_err(invalid)?;
-            aa_extra_gas += verified.gas + 20_000;
-            let mut staged_keys = Vec::with_capacity(verified.keys.len());
-            for (i, key) in verified.keys.into_iter().enumerate() {
+            // Install the opening and charge for every persistent word.
+            let prepared = spec.prepare(digest, &tx.signers, source).map_err(invalid)?;
+            aa_extra_gas += prepared.gas + 20_000;
+            let mut staged_keys = Vec::with_capacity(prepared.keys.len());
+            for (i, key) in prepared.keys.into_iter().enumerate() {
                 let blob_len = key.blob.len() as u64;
                 let (key_id, is_new) = stage_key_blob(host, key.blob)?;
                 if is_new {
@@ -1030,7 +1010,7 @@ fn prepare(
                 staged_keys.push((key.kind, key_id, key.weight));
             }
 
-            activate(host, caller, spec.threshold, verified.total, &staged_keys)?;
+            activate(host, caller, spec.threshold, prepared.total, &staged_keys)?;
 
             auth_ctx = TxAuthContext {
                 role: TxAuthRole::FullAccess,
@@ -1040,7 +1020,7 @@ fn prepare(
                     0
                 },
                 is_pq: true,
-                pq_verified_weight: verified.signed,
+                pq_verified_weight: prepared.signed,
             };
         }
     }
