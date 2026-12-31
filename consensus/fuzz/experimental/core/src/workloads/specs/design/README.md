@@ -13,7 +13,7 @@ This is how the feature meets the contract of [../REQUIREMENTS.md](../REQUIREMEN
 7. **End.** Make the ring check on every honest ledger. Then run the end checks of the basic target, with its liveness check where the basic target makes it, whatever the Byzantine blocks carried. (R8, R15)
 8. **Report.** A check that fails ends the run with the failure text. The log switch prints the start line. (R21, R22)
 
-Around the method: the ring behaves the same in every workload target (R11). No existing fuzz target and no existing test gets new behaviour (R16); the test `r16_basic_targets_unchanged_and_emit_no_workload_activity` (`marshal/src/integration/workloads_acceptance.rs`) checks that the existing targets do no workload activity.
+Around the method: the ring behaves the same in every workload target (R11). No existing fuzz target and no existing test gets new behaviour (R16): the existing targets run with `NoWorkload` (`marshal/src/marshal/end_to_end/ring.rs`), which leaves their applications unchanged, so they record no workload label and print no start line.
 
 The late-delivery runs and the empty input have their own rule (R12, R13). A node that starts from a floor gets a trusted copy of the ring before it starts (R19). A check that fails on correct code has its procedure (R23).
 

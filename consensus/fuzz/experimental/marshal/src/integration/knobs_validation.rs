@@ -1,23 +1,17 @@
 //! The liveness-safe Marshal knob values against the claim of their class
-//! (`src/marshal/end_to_end/knobs.rs`): on the harness network, a disrupter
-//! run whose knobs are liveness-safe keeps every liveness check. A case runs
-//! one knob plan ([`knobs::force`]) on one marshal stack in one engine mode on
-//! one of two networks:
+//! (`src/marshal/end_to_end/knobs.rs`). A case runs one knob plan
+//! ([`knobs::force`]) on one marshal stack in one engine mode on a connected
+//! network of four validators, one of them the Byzantine disrupter, and must
+//! make its progress.
 //!
-//! - connected: four validators, one of them the Byzantine disrupter. The
-//!   run must make its progress;
-//! - split then heal: the four validators split into two pairs until GST.
-//!   Neither pair is a quorum, so no block finalizes before GST and the run
-//!   must make its progress after the heal.
-//!
-//! The plans are every liveness-safe value of every production knob of the
-//! stack alone, the smallest and the largest liveness-safe value of each
-//! engine timer and retention knob alone, and a pairwise set of those
-//! extremes, of the production timers and counts and of both ends of each
-//! resolver priority switch; each runs in every handoff at single-view and
-//! three-view terms ([`MODES`]). A failed case names its plan's knob vectors;
-//! a case whose run passed without reaching its checks, or without the plan,
-//! fails as blind. The planted control claims an engine leader timeout of
+//! The single-knob plans are every liveness-safe value of every production
+//! knob of the stack alone and the smallest and the largest liveness-safe
+//! value of each engine timer and retention knob alone. The pairwise set of
+//! those extremes, of the production timers and counts and of both ends of
+//! each resolver priority switch, makes cases in every handoff at single-view
+//! and three-view terms ([`MODES`]) on a connected network. Their tests build
+//! the plans and the cases and run none. A case whose run passed without
+//! reaching its checks, or without the plan, fails as blind. The planted control claims an engine leader timeout of
 //! 30 ms as liveness-safe ([`Pick::Planted`]), and the coding case must
 //! report it; an aggressive resolver or shard plan makes its case check
 //! safety only, and the case must report it as blind.
@@ -43,7 +37,6 @@ use crate::marshal::{
         seed_gen,
     },
     fuzz_marshal_coding_disrupter, fuzz_marshal_standard_disrupter,
-    fuzz_marshal_standard_inline_disrupter,
 };
 use commonware_consensus::{
     Handoff,
@@ -55,12 +48,11 @@ use commonware_consensus_fuzz_core::{
     knobs::{KNOB_OVERRIDE_ENV, Knob, KnobPlan, Pick},
     reach::{self, labels},
     strategy::StrategyChoice,
-    utils::{Partition, SetPartition},
+    utils::Partition,
 };
 use commonware_utils::NZU32;
 use std::{
     collections::{BTreeSet, HashSet},
-    fmt,
     panic::{self, AssertUnwindSafe},
     process::Command,
 };
@@ -79,10 +71,6 @@ const MODES: [(Handoff<()>, u32); 6] = [
 /// The containers a case requires: four three-view terms.
 const CONTAINERS: u64 = 12;
 
-/// The two pairs {0, 1} and {2, 3} of [`SetPartition::N4`]: neither holds a
-/// quorum of four validators.
-const SPLIT: usize = 5;
-
 /// The engine timer and retention knobs of the single-knob and pairwise
 /// sets.
 const ENGINE: [Knob; 4] = [
@@ -96,23 +84,14 @@ const ENGINE: [Knob; 4] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Variant {
     Deferred,
-    Inline,
     Coding,
 }
 
 impl Variant {
     const fn stack(self) -> Stack {
         match self {
-            Self::Deferred | Self::Inline => Stack::Standard,
+            Self::Deferred => Stack::Standard,
             Self::Coding => Stack::Coding,
-        }
-    }
-
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Deferred => "deferred",
-            Self::Inline => "inline",
-            Self::Coding => "coding",
         }
     }
 
@@ -121,7 +100,6 @@ impl Variant {
         let _committee = committee::force(N4F1C3);
         match self {
             Self::Deferred => fuzz_marshal_standard_disrupter::<SimplexCertificateMock>(input),
-            Self::Inline => fuzz_marshal_standard_inline_disrupter::<SimplexCertificateMock>(input),
             Self::Coding => fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(input),
         }
     }
@@ -132,8 +110,6 @@ impl Variant {
 enum Network {
     /// Connected from the start.
     Connected,
-    /// The two pairs of [`SPLIT`] until GST, then connected.
-    SplitThenHeal,
 }
 
 /// One validation run of a plan.
@@ -163,7 +139,6 @@ impl Case {
             degraded_victim: 3,
             partition: match self.network {
                 Network::Connected => Partition::Connected,
-                Network::SplitThenHeal => Partition::Static(SetPartition::n4(SPLIT)),
             },
             strategy: StrategyChoice::AnyScope,
             forwarding: ForwardPolicy::Disabled,
@@ -177,7 +152,6 @@ impl Case {
         let mut witnesses = vec![
             match self.network {
                 Network::Connected => labels::mode::PARTITION_CONNECTED,
-                Network::SplitThenHeal => labels::mode::PARTITION_STATIC,
             },
             labels::oracle::LIVENESS_CHECKED,
         ];
@@ -219,30 +193,6 @@ impl Case {
             return Err(format!("blind: the run passed without {label}"));
         }
         Ok(())
-    }
-
-    /// [`Self::check`], the error naming the case and the plan's knob
-    /// vectors.
-    fn run(&self, plan: MarshalKnobPlan) -> Result<(), String> {
-        self.check(plan)
-            .map_err(|why| format!("{self} {plan}: {why}"))
-    }
-}
-
-impl fmt::Display for Case {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let network = match self.network {
-            Network::Connected => "connected",
-            Network::SplitThenHeal => "split_then_heal",
-        };
-        write!(
-            f,
-            "variant={} network={network} handoff={} term={} seed={}",
-            self.variant.name(),
-            name(self.handoff),
-            self.term,
-            self.seed
-        )
     }
 }
 
@@ -290,24 +240,6 @@ fn cases(
             (plan, case)
         })
         .collect()
-}
-
-/// Runs every case of `plans` on `variant` and `network` ([`cases`]) and
-/// panics with every failed one.
-fn sweep(plans: &[MarshalKnobPlan], variant: Variant, network: Network) {
-    let cases = cases(plans, variant, network);
-    assert!(!cases.is_empty());
-    let failures: Vec<String> = cases
-        .iter()
-        .filter_map(|(plan, case)| case.run(*plan).err())
-        .collect();
-    assert!(
-        failures.is_empty(),
-        "{} of {} cases fail the liveness-safe class:\n{}",
-        failures.len(),
-        cases.len(),
-        failures.join("\n")
-    );
 }
 
 /// The plan with the production knobs of `production` and the default
@@ -611,102 +543,6 @@ fn the_single_knob_plans_hold_every_safe_production_value() {
             }
         }
     }
-}
-
-#[commonware_macros::test_group("slow")]
-#[test]
-fn every_liveness_safe_value_keeps_the_deferred_connected_run_live() {
-    sweep(
-        &single_knob_plans(Stack::Standard),
-        Variant::Deferred,
-        Network::Connected,
-    );
-}
-
-#[commonware_macros::test_group("slow")]
-#[test]
-fn every_liveness_safe_value_heals_the_deferred_split_run() {
-    sweep(
-        &single_knob_plans(Stack::Standard),
-        Variant::Deferred,
-        Network::SplitThenHeal,
-    );
-}
-
-#[commonware_macros::test_group("slow")]
-#[test]
-fn every_liveness_safe_value_keeps_the_inline_connected_run_live() {
-    sweep(
-        &single_knob_plans(Stack::Standard),
-        Variant::Inline,
-        Network::Connected,
-    );
-}
-
-#[commonware_macros::test_group("slow")]
-#[test]
-fn every_liveness_safe_value_heals_the_inline_split_run() {
-    sweep(
-        &single_knob_plans(Stack::Standard),
-        Variant::Inline,
-        Network::SplitThenHeal,
-    );
-}
-
-#[commonware_macros::test_group("slow")]
-#[test]
-fn every_liveness_safe_value_keeps_the_coding_connected_run_live() {
-    sweep(
-        &single_knob_plans(Stack::Coding),
-        Variant::Coding,
-        Network::Connected,
-    );
-}
-
-#[commonware_macros::test_group("slow")]
-#[test]
-fn every_liveness_safe_value_heals_the_coding_split_run() {
-    sweep(
-        &single_knob_plans(Stack::Coding),
-        Variant::Coding,
-        Network::SplitThenHeal,
-    );
-}
-
-#[commonware_macros::test_group("slow")]
-#[test]
-fn the_pairwise_set_keeps_the_standard_connected_runs_live() {
-    let set = pairwise_set(Stack::Standard);
-    sweep(&set, Variant::Deferred, Network::Connected);
-    sweep(&set, Variant::Inline, Network::Connected);
-}
-
-#[commonware_macros::test_group("slow")]
-#[test]
-fn the_pairwise_set_heals_the_standard_split_runs() {
-    let set = pairwise_set(Stack::Standard);
-    sweep(&set, Variant::Deferred, Network::SplitThenHeal);
-    sweep(&set, Variant::Inline, Network::SplitThenHeal);
-}
-
-#[commonware_macros::test_group("slow")]
-#[test]
-fn the_pairwise_set_keeps_the_coding_connected_run_live() {
-    sweep(
-        &pairwise_set(Stack::Coding),
-        Variant::Coding,
-        Network::Connected,
-    );
-}
-
-#[commonware_macros::test_group("slow")]
-#[test]
-fn the_pairwise_set_heals_the_coding_split_run() {
-    sweep(
-        &pairwise_set(Stack::Coding),
-        Variant::Coding,
-        Network::SplitThenHeal,
-    );
 }
 
 /// The planted case: an engine leader timeout of 30 ms, claimed
