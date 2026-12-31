@@ -7,7 +7,9 @@ use alloc::borrow::{Cow, ToOwned};
 #[cfg(all(not(feature = "std"), feature = "arbitrary"))]
 use alloc::vec::Vec;
 use bytes::BufMut;
-use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
+use commonware_codec::{
+    Buf, Encode as _, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write,
+};
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_parallel::Strategy;
@@ -20,7 +22,6 @@ use core::{
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
 use std::borrow::{Cow, ToOwned};
-use zeroize::Zeroizing;
 
 const CURVE_NAME: &str = "ed25519";
 const PRIVATE_KEY_LENGTH: usize = 32;
@@ -53,18 +54,20 @@ impl crate::Signer for PrivateKey {
 impl PrivateKey {
     #[inline(always)]
     fn sign_inner(&self, namespace: Option<&[u8]>, msg: &[u8]) -> Signature {
-        let payload = namespace
-            .map(|namespace| Cow::Owned(union_unique(namespace, msg)))
-            .unwrap_or_else(|| Cow::Borrowed(msg));
-        self.key.expose(|key| Signature::from(key.sign(&payload)))
+        // Signing hashes the parts of [union_unique] one by one, so no copy of the message is made.
+        self.key.expose(|key| {
+            Signature::from(namespace.map_or_else(
+                || key.sign(&[msg]),
+                |namespace| key.sign(&[&namespace.len().encode(), namespace, msg]),
+            ))
+        })
     }
 }
 
 impl Random for PrivateKey {
     fn random(rng: impl CryptoRng) -> Self {
-        let key = ed_core::SigningKey::new(rng);
         Self {
-            key: Secret::new(key),
+            key: ed_core::SigningKey::new(rng),
         }
     }
 }
@@ -79,24 +82,16 @@ impl Read for PrivateKey {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let raw = Zeroizing::new(<[u8; Self::SIZE]>::read(buf)?);
-        let key = ed_core::SigningKey::from(*raw);
-        Ok(Self {
-            key: Secret::new(key),
-        })
+        let key = ed_core::SigningKey::try_from_seed(|seed| {
+            buf.try_copy_to_slice(seed)
+                .map_err(|_| CodecError::EndOfBuffer)
+        })?;
+        Ok(Self { key })
     }
 }
 
 impl FixedSize for PrivateKey {
     const SIZE: usize = PRIVATE_KEY_LENGTH;
-}
-
-impl From<ed_core::SigningKey> for PrivateKey {
-    fn from(key: ed_core::SigningKey) -> Self {
-        Self {
-            key: Secret::new(key),
-        }
-    }
 }
 
 impl Display for PrivateKey {
@@ -983,14 +978,6 @@ mod tests {
         }
         let bad_signature = Signature::decode(bad_signature).unwrap();
         assert!(!public_key.verify_inner(None, &message, &bad_signature));
-    }
-
-    #[test]
-    fn test_from_signing_key() {
-        let signing_key = ed_core::SigningKey::new(test_rng());
-        let expected_public = signing_key.verification_key();
-        let private_key = PrivateKey::from(signing_key);
-        assert_eq!(private_key.public_key().key, expected_public);
     }
 
     #[test]

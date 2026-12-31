@@ -1091,6 +1091,11 @@ impl G1 {
         }
     }
 
+    /// Creates a G1 point from a raw `blst_p1`.
+    pub(crate) const fn from_blst_p1(p: blst_p1) -> Self {
+        Self(p)
+    }
+
     /// Converts the G1 point to its affine representation.
     pub(crate) fn as_blst_p1_affine(&self) -> blst_p1_affine {
         let mut affine = blst_p1_affine::default();
@@ -1553,6 +1558,11 @@ impl G2 {
         unsafe {
             blst_p2_cneg(ptr, true);
         }
+    }
+
+    /// Creates a G2 point from a raw `blst_p2`.
+    pub(crate) const fn from_blst_p2(p: blst_p2) -> Self {
+        Self(p)
     }
 
     /// Converts the G2 point to its affine representation.

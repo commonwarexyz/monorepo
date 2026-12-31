@@ -10,7 +10,9 @@ use super::common::{
     impl_private_key_wrapper, impl_public_key_wrapper,
 };
 use bytes::BufMut;
-use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
+use commonware_codec::{
+    Buf, Encode as _, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write,
+};
 use commonware_formatting::Hex;
 use commonware_utils::{Array, Span, union_unique};
 use core::{
@@ -19,7 +21,10 @@ use core::{
     ops::Deref,
 };
 use ecdsa::RecoveryId;
-use p256::{ecdsa::VerifyingKey, elliptic_curve::scalar::IsHigh};
+use p256::{
+    ecdsa::{VerifyingKey, signature::MultipartSigner},
+    elliptic_curve::scalar::IsHigh,
+};
 
 const BASE_SIGNATURE_LENGTH: usize = 64; // R || S
 const SIGNATURE_LENGTH: usize = 1 + BASE_SIGNATURE_LENGTH; // RecoveryId || R || S
@@ -46,11 +51,15 @@ impl crate::Signer for PrivateKey {
 impl PrivateKey {
     #[inline(always)]
     fn sign_inner(&self, namespace: Option<&[u8]>, msg: &[u8]) -> Signature {
-        let payload = namespace.map_or(Cow::Borrowed(msg), |namespace| {
-            Cow::Owned(union_unique(namespace, msg))
-        });
-        let (mut signature, mut recovery_id) =
-            self.0.key.expose(|key| key.sign_recoverable(&payload));
+        // Signing hashes the parts of [union_unique] one by one, so no copy of the message is made.
+        let prefix = namespace.map(|namespace| namespace.len().encode());
+        let parts = [
+            prefix.as_deref().unwrap_or_default(),
+            namespace.unwrap_or_default(),
+            msg,
+        ];
+        let (mut signature, mut recovery_id): (p256::ecdsa::Signature, RecoveryId) =
+            self.0.key.expose(|key| key.multipart_sign(&parts));
 
         // The signing algorithm generates k, then calculates r <- x(k * G). Normalizing s by negating it is equivalent
         // to negating k. This has no effect on x(k * G) but y(-k * G) = -y(k * G), hence the need to flip the bit if

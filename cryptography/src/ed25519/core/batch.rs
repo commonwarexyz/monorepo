@@ -273,11 +273,11 @@ mod tests {
         let mut items = Vec::with_capacity(signers * per_signer);
         for _ in 0..signers {
             let sk = SigningKey::new(&mut rng);
-            let vk = sk.verification_key();
+            let vk = sk.expose(SigningKey::verification_key);
             for _ in 0..per_signer {
                 let mut msg = [0u8; 32];
                 rng.fill(&mut msg);
-                items.push((vk, sk.sign(&msg), msg));
+                items.push((vk, sk.expose(|sk| sk.sign(&[&msg])), msg));
             }
         }
         items

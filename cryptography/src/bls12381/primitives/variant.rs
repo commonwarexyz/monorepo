@@ -10,7 +10,10 @@ use super::{
 use crate::secret::WipeOnDrop;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-use blst::{blst_final_exp, blst_miller_loop, blst_p1_affine, blst_p2_affine};
+use blst::{
+    blst_final_exp, blst_hash_to_g1, blst_hash_to_g2, blst_miller_loop, blst_p1, blst_p1_affine,
+    blst_p2, blst_p2_affine,
+};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, EncodeSize, Error as CodecError, FixedSize, Read, ReadExt as _, Write,
@@ -50,6 +53,9 @@ pub trait Variant: Clone + Send + Sync + Hash + Eq + Debug + 'static {
 
     /// The domain separator tag (DST) for a message.
     const MESSAGE: DST;
+
+    /// Hash the concatenation of `prefix` and `message` to the curve without joining them in memory.
+    fn hash_with_prefix(dst: DST, prefix: &[u8], message: &[u8]) -> Self::Signature;
 
     /// Verify the signature from the provided public key and pre-hashed message.
     /// Identity signatures are invalid.
@@ -124,6 +130,24 @@ impl Variant for MinPk {
 
     const PROOF_OF_POSSESSION: DST = G2_PROOF_OF_POSSESSION;
     const MESSAGE: DST = G2_MESSAGE;
+
+    fn hash_with_prefix(dst: DST, prefix: &[u8], message: &[u8]) -> Self::Signature {
+        let mut out = blst_p2::default();
+        // SAFETY: Every pointer is valid for the length next to it. blst reads the inputs and writes
+        // `out`. It hashes the augmentation, which is the prefix, before the message.
+        unsafe {
+            blst_hash_to_g2(
+                &mut out,
+                message.as_ptr(),
+                message.len(),
+                dst.as_ptr(),
+                dst.len(),
+                prefix.as_ptr(),
+                prefix.len(),
+            );
+        }
+        G2::from_blst_p2(out)
+    }
 
     /// Verifies that `e(hm,pk)` is equal to `e(sig,G1::one())` using a single product check with
     /// a negated G1 generator (`e(hm,pk) * e(sig,-G1::one()) == 1`).
@@ -227,6 +251,24 @@ impl Variant for MinSig {
 
     const PROOF_OF_POSSESSION: DST = G1_PROOF_OF_POSSESSION;
     const MESSAGE: DST = G1_MESSAGE;
+
+    fn hash_with_prefix(dst: DST, prefix: &[u8], message: &[u8]) -> Self::Signature {
+        let mut out = blst_p1::default();
+        // SAFETY: Every pointer is valid for the length next to it. blst reads the inputs and writes
+        // `out`. It hashes the augmentation, which is the prefix, before the message.
+        unsafe {
+            blst_hash_to_g1(
+                &mut out,
+                message.as_ptr(),
+                message.len(),
+                dst.as_ptr(),
+                dst.len(),
+                prefix.as_ptr(),
+                prefix.len(),
+            );
+        }
+        G1::from_blst_p1(out)
+    }
 
     /// Verifies that `e(pk,hm)` is equal to `e(G2::one(),sig)` using a single product check with
     /// a negated G2 generator (`e(pk,hm) * e(-G2::one(),sig) == 1`).

@@ -86,7 +86,9 @@ impl Kem for X25519 {
         if !out.was_contributory() {
             return None;
         }
-        Some(Secret::new(*out.as_bytes()))
+        let mut shared = Secret::new([0; 32]);
+        shared.expose_mut(|shared| shared.copy_from_slice(out.as_bytes()));
+        Some(shared)
     }
 }
 

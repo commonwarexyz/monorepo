@@ -13,8 +13,9 @@
 //! [Ed25519, section 4]: https://ed25519.cr.yp.to/ed25519-20110926.pdf
 
 use super::{Backend, F, G, GAffine, Niels, WithBackend, with_backend};
+use commonware_cryptography::secret::WipeOnDrop;
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
-use zeroize::Zeroizing;
+use zeroize::optimization_barrier;
 
 /// `TABLE[j][k]` is `(k + 1) * 256^j * B` for the Ed25519 basepoint `B`.
 pub(super) static TABLE: [[Niels; 8]; 32] = table();
@@ -67,40 +68,74 @@ impl WithBackend for MulBase<'_> {
     // point operations can inline.
     #[inline(always)]
     fn call<B: Backend>(self, backend: B) -> G {
-        // The secret digits are recoded directly into the buffer cleared on drop, so no other copy
-        // of the array is made.
-        let mut digits = Zeroizing::new([0; 64]);
-        recode(self.0, &mut digits);
-        mul_base(backend, &digits)
+        mul_base(self.0, &mut [0; 64], &mut Scratch::new(backend))
     }
 }
 
-/// Returns `sum e[i] * 16^i * B` for the radix-16 digits `e` of [`recode`].
+/// Points of a multiplication by a secret scalar.
+struct Scratch<B: Backend> {
+    backend: B,
+    /// The sum of the multiples added so far.
+    sum: B::Extended,
+    /// The sum while it is doubled.
+    doubled: B::Projective,
+}
+
+impl<B: Backend> Scratch<B> {
+    #[inline(always)]
+    fn new(backend: B) -> Self {
+        let sum = backend.load(&G::IDENTITY);
+        Self {
+            backend,
+            sum,
+            doubled: backend.project(sum),
+        }
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.sum = self.backend.load(&G::IDENTITY);
+        self.doubled = self.backend.project(self.sum);
+        optimization_barrier(self);
+    }
+}
+
+/// Returns `scalar * B` as `sum e[i] * 16^i * B` for the radix-16 digits `e` of [`recode`].
+///
+/// `digits` and `scratch` hold the working values, and the sum starts as the identity. The digits
+/// are wiped on return and on unwind. The points are cleared before the return, but not on unwind.
+/// Only an overflow check of the field arithmetic could unwind, and the limb bounds of [`F`] rule
+/// that out. A guard would keep the points in memory at each of these checks, which slows the
+/// loops.
 ///
 /// Pair `j` holds digits `e[2j]` and `e[2j+1]`, both read from row `j`. Adding the odd digits,
 /// multiplying by 16 with four doublings, and then adding the even digits gives
 /// `sum (16 * e[2j+1] + e[2j]) * 256^j * B`. Every digit costs one constant-time
 /// [`Backend::add_selected`].
 #[inline(always)]
-fn mul_base<B: Backend>(backend: B, digits: &[i8; 64]) -> G {
+fn mul_base<B: Backend>(scalar: &[u8; 32], digits: &mut [i8; 64], scratch: &mut Scratch<B>) -> G {
+    let backend = scratch.backend;
+    let mut digits = WipeOnDrop::new(digits);
+    recode(scalar, &mut digits);
     let pairs = digits.as_chunks::<2>().0;
-    let mut result = backend.load(&G::IDENTITY);
     for (row, pair) in TABLE.iter().zip(pairs) {
-        result = backend.to_extended(backend.add_selected(result, row, pair[1]));
+        scratch.sum = backend.to_extended(backend.add_selected(scratch.sum, row, pair[1]));
     }
 
     // Four doublings multiply by 16. Only the last feeds an addition, which reads `T`, so the
     // first three finish in projective coordinates.
-    let mut multiple = backend.project(result);
+    scratch.doubled = backend.project(scratch.sum);
     for _ in 0..3 {
-        multiple = backend.to_projective(backend.double(multiple));
+        scratch.doubled = backend.to_projective(backend.double(scratch.doubled));
     }
-    result = backend.to_extended(backend.double(multiple));
+    scratch.sum = backend.to_extended(backend.double(scratch.doubled));
 
     for (row, pair) in TABLE.iter().zip(pairs) {
-        result = backend.to_extended(backend.add_selected(result, row, pair[0]));
+        scratch.sum = backend.to_extended(backend.add_selected(scratch.sum, row, pair[0]));
     }
-    backend.store(result)
+    let product = backend.store(scratch.sum);
+    scratch.clear();
+    product
 }
 
 /// Recodes a scalar below `2^255` into `digits` as `sum e[i] * 16^i`, with `e[i]` in `[-8, 7]`
@@ -137,7 +172,8 @@ pub(super) fn select(row: &[Niels; 8], digit: i8) -> Niels {
     for (k, entry) in (1u8..).zip(row) {
         point.conditional_assign(entry, magnitude.ct_eq(&k));
     }
-    Niels::conditional_select(&point, &point.negate(), Choice::from(negative))
+    point = Niels::conditional_select(&point, &point.negate(), Choice::from(negative));
+    point
 }
 
 /// Builds [`TABLE`] at compile time from [`GAffine::BASEPOINT`].
@@ -234,6 +270,7 @@ const fn to_niels<const ROWS: usize, const COLS: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::curve::test_backend;
 
     /// Returns the bits of a little-endian scalar, most significant first.
     fn bits(scalar: &[u8; 32]) -> impl Iterator<Item = bool> + '_ {
@@ -299,6 +336,29 @@ mod tests {
             assert_eq!(carry, 0);
             assert_eq!(bytes, scalar);
         }
+    }
+
+    #[test]
+    fn multiplication_clears_its_working_values() {
+        let backend = test_backend();
+        let point = backend.load(&GAffine::BASEPOINT.to_extended());
+        let mut digits = [1; 64];
+        let mut scratch = Scratch {
+            backend,
+            sum: backend.load(&G::IDENTITY),
+            doubled: backend.project(point),
+        };
+        let product = mul_base(&[0x77; 32], &mut digits, &mut scratch);
+        assert!(!product.is_identity());
+
+        let Scratch {
+            backend: _,
+            sum,
+            doubled,
+        } = scratch;
+        assert_eq!(digits, [0; 64]);
+        assert!(backend.store(sum).is_identity());
+        assert!(backend.store_projective(doubled).is_identity());
     }
 
     #[test]

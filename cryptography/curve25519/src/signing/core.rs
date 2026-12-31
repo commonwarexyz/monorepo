@@ -14,7 +14,7 @@ use commonware_parallel::{Sequential, Strategy};
 use core::num::NonZeroUsize;
 use msm::Term;
 use rand_core::CryptoRng;
-pub(super) use scalar::Scalar;
+pub(super) use scalar::{Scalar, SecretArithmetic};
 
 /// The exact byte encoding used to identify an Ed25519 verifying key.
 ///

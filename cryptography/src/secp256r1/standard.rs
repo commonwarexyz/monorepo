@@ -12,7 +12,9 @@ use super::common::{
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 use bytes::BufMut;
-use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
+use commonware_codec::{
+    Buf, Encode as _, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write,
+};
 use commonware_formatting::Hex;
 use commonware_utils::{Array, Span, union_unique};
 use core::{
@@ -22,7 +24,7 @@ use core::{
 };
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 use p256::ecdsa::signature::Verifier;
-use p256::{ecdsa::signature::Signer, elliptic_curve::scalar::IsHigh};
+use p256::{ecdsa::signature::MultipartSigner, elliptic_curve::scalar::IsHigh};
 
 const SIGNATURE_LENGTH: usize = 64; // R || S
 
@@ -48,10 +50,14 @@ impl crate::Signer for PrivateKey {
 impl PrivateKey {
     #[inline(always)]
     fn sign_inner(&self, namespace: Option<&[u8]>, msg: &[u8]) -> Signature {
-        let payload = namespace.map_or(Cow::Borrowed(msg), |namespace| {
-            Cow::Owned(union_unique(namespace, msg))
-        });
-        let signature: p256::ecdsa::Signature = self.0.key.expose(|key| key.sign(&payload));
+        // Signing hashes the parts of [union_unique] one by one, so no copy of the message is made.
+        let prefix = namespace.map(|namespace| namespace.len().encode());
+        let parts = [
+            prefix.as_deref().unwrap_or_default(),
+            namespace.unwrap_or_default(),
+            msg,
+        ];
+        let signature: p256::ecdsa::Signature = self.0.key.expose(|key| key.multipart_sign(&parts));
         let signature = signature.normalize_s();
         Signature::try_from(signature).expect("freshly signed signature is valid")
     }

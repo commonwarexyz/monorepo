@@ -1,4 +1,4 @@
-use crate::Secret;
+use crate::{Secret, secret::WipeOnDrop};
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
 use commonware_formatting::Hex;
@@ -15,7 +15,6 @@ use p256::{
     elliptic_curve::Generate,
 };
 use rand_core::CryptoRng;
-use zeroize::Zeroizing;
 
 pub const CURVE_NAME: &str = "secp256r1";
 pub const PRIVATE_KEY_LENGTH: usize = 32;
@@ -38,9 +37,12 @@ impl Eq for PrivateKeyInner {}
 
 impl PrivateKeyInner {
     pub fn new(key: SigningKey) -> Self {
-        let raw = Zeroizing::new(key.to_bytes().into());
+        let mut encoded = key.to_bytes();
+        let encoded = WipeOnDrop::new(encoded.as_mut_slice());
+        let mut raw = Secret::new([0; PRIVATE_KEY_LENGTH]);
+        raw.expose_mut(|raw| raw.copy_from_slice(&encoded));
         Self {
-            raw: Secret::new(*raw),
+            raw,
             key: Secret::new(key),
         }
     }
@@ -67,14 +69,19 @@ impl Read for PrivateKeyInner {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let raw = Zeroizing::new(<[u8; PRIVATE_KEY_LENGTH]>::read(buf)?);
-        let key = SigningKey::from_slice(raw.as_ref());
+        let mut raw = Secret::new([0; PRIVATE_KEY_LENGTH]);
+        raw.expose_mut(|raw| buf.try_copy_to_slice(raw))
+            .map_err(|_| CodecError::EndOfBuffer)?;
+        let key = raw.expose(|raw| SigningKey::from_slice(raw));
         #[cfg(feature = "std")]
         let key = key.map_err(|e| CodecError::Wrapped(CURVE_NAME, e.into()))?;
         #[cfg(not(feature = "std"))]
         let key =
             key.map_err(|e| CodecError::Wrapped(CURVE_NAME, alloc::format!("{:?}", e).into()))?;
-        Ok(Self::new(key))
+        Ok(Self {
+            raw,
+            key: Secret::new(key),
+        })
     }
 }
 

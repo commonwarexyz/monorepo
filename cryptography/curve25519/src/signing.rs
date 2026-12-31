@@ -28,7 +28,7 @@ mod core;
 #[cfg(any(test, feature = "arbitrary"))]
 mod zip215;
 
-use self::core::Scalar;
+use self::core::{Scalar, SecretArithmetic};
 use crate::curve::{G, GAffine};
 use ::core::{
     fmt::{self, Debug, Display},
@@ -38,108 +38,99 @@ use ::core::{
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use bytes::BufMut;
-use commonware_codec::{Buf, FixedSize, Read, Write, util::at_least_items};
+use commonware_codec::{Buf, Encode as _, FixedSize, Read, Write, util::at_least_items};
 #[cfg(feature = "arbitrary")]
 use commonware_codec::{Copying, DecodeExt as _};
-use commonware_cryptography::{BatchEntry, BatchVerifier, Signer, Verifier};
+use commonware_cryptography::{
+    BatchEntry, BatchVerifier, Secret, Signer, Verifier, secret::WipeOnDrop,
+};
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_parallel::Strategy;
 use commonware_utils::{Array, Span, union_unique};
 use rand_core::CryptoRng;
-use sha2::{
-    Digest,
-    digest::{FixedOutput, Update},
-};
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use sha2::Digest;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing, optimization_barrier};
 #[cfg(any(test, feature = "arbitrary"))]
 pub(crate) use zip215::ZIP215_POINTS;
 
 /// An Ed25519 signing key.
 ///
-/// Secret material is zeroized when the key is dropped.
+/// Secret material is wiped when the key is dropped.
 /// Serialization writes the raw secret seed, so callers must protect the encoded bytes as
 /// secret key material.
-#[derive(Clone, ZeroizeOnDrop)]
+#[derive(Clone)]
 pub struct SigningKey {
+    secret: Secret<Expanded>,
+    /// The verifying key derived from the secret scalar.
+    verifying_key: VerifyingKey,
+}
+
+impl ZeroizeOnDrop for SigningKey {}
+
+/// The secret part of a [`SigningKey`].
+#[derive(Clone)]
+struct Expanded {
     /// When serializing, we want to just write the seed, so we keep it around.
     seed: [u8; 32],
     /// The private prefix we use to derive a deterministic nonce for each message.
     prefix: [u8; 32],
     /// The pruned secret scalar, reduced modulo the basepoint order.
     scalar: Scalar,
-    /// The verifying key derived from the secret scalar.
-    #[zeroize(skip)]
-    verifying_key: VerifyingKey,
+}
+
+/// Working values of a key expansion or a signature.
+struct Scratch {
+    digest: [u8; 64],
+    /// The scalar that multiplies the basepoint.
+    bytes: [u8; 32],
+    /// The product in projective coordinates, which depend on the scalar beyond the point itself.
+    point: G,
+    nonce: Scalar,
+    /// The product of the challenge and the secret scalar.
+    product: Scalar,
+    arithmetic: SecretArithmetic,
+}
+
+impl Scratch {
+    const ZERO: Self = Self {
+        digest: [0; 64],
+        bytes: [0; 32],
+        point: G::IDENTITY,
+        nonce: Scalar::ZERO,
+        product: Scalar::ZERO,
+        arithmetic: SecretArithmetic::ZERO,
+    };
+}
+
+impl Zeroize for Scratch {
+    fn zeroize(&mut self) {
+        *self = Self::ZERO;
+        optimization_barrier(self);
+    }
 }
 
 impl SigningKey {
     fn from_seed(seed: &[u8; 32]) -> Self {
-        // Following: https://www.rfc-editor.org/rfc/rfc8032.html#section-5.1.5.
-        // The first half becomes our secret scalar material, while the second half
-        // is the private prefix we use to derive deterministic nonces.
-        let mut h = Zeroizing::new([0u8; 64]);
-        FixedOutput::finalize_into(sha2::Sha512::new().chain(seed), (&mut *h).into());
-        let mut scalar_le_bytes: Zeroizing<[u8; 32]> =
-            Zeroizing::new(h[..32].try_into().expect("h is 64 bytes"));
-        let prefix: Zeroizing<[u8; 32]> =
-            Zeroizing::new(h[32..].try_into().expect("h is 64 bytes"));
-        // We want the integer represented by these little-endian bytes to be a
-        // multiple of the curve's cofactor, 8, so we "clamp" it by zeroing its
-        // three least-significant bits. This is part of Ed25519 key derivation too,
-        // not just key exchange.
-        scalar_le_bytes[0] &= 0b1111_1000;
-        // We also want the scalar to fit in 255 bits, so we unset bit 255. This
-        // doesn't put it below L; scalar-field arithmetic still has to reduce it
-        // modulo L.
-        scalar_le_bytes[31] &= 0b0111_1111;
-        // The RFC also requires us to set bit 254, giving the scalar a fixed 255-bit
-        // length. Among other things, this forces scalar-multiplication implementations
-        // that start at the highest set bit to use the same number of iterations. It
-        // doesn't make a variable-time implementation safe by itself.
-        scalar_le_bytes[31] |= 0b0100_0000;
-        let mut wide_scalar = Zeroizing::new([0u8; 64]);
-        wide_scalar[..32].copy_from_slice(&scalar_le_bytes[..]);
-        let scalar = Zeroizing::new(Scalar::from_bytes_mod_order_wide(&wide_scalar));
-
-        let point = G::mul_base_secret(&scalar_le_bytes).to_affine();
-        let verifying_key = VerifyingKey {
-            bytes: core::VerifyingKeyBytes::new(point.compress()),
-            point,
-        };
-
+        let mut secret = Secret::new(Expanded {
+            seed: [0; 32],
+            prefix: [0; 32],
+            scalar: Scalar::ZERO,
+        });
+        let point = secret.expose_mut(|secret| secret.expand(seed, &mut { Scratch::ZERO }));
         Self {
-            seed: *seed,
-            prefix: *prefix,
-            scalar: *scalar,
-            verifying_key,
+            secret,
+            verifying_key: VerifyingKey {
+                bytes: core::VerifyingKeyBytes::new(point.compress()),
+                point,
+            },
         }
     }
 
-    fn sign_message(&self, msg: &[u8]) -> Signature {
-        let mut nonce_digest = Zeroizing::new([0u8; 64]);
-        FixedOutput::finalize_into(
-            sha2::Sha512::new().chain(self.prefix.as_slice()).chain(msg),
-            (&mut *nonce_digest).into(),
-        );
-        let nonce = Zeroizing::new(Scalar::from_bytes_mod_order_wide(&nonce_digest));
-        let nonce_bytes = Zeroizing::new(nonce.to_bytes());
-        let r_bytes = G::mul_base_secret(&nonce_bytes).compress();
-
-        let challenge_digest: [u8; 64] = sha2::Sha512::new()
-            .chain(r_bytes)
-            .chain(self.verifying_key.bytes.as_bytes())
-            .chain(msg)
-            .finalize_fixed()
-            .into();
-        let challenge = Scalar::from_bytes_mod_order_wide(&challenge_digest);
-        let challenge_scalar = Zeroizing::new(challenge.mul_mod_l(&self.scalar));
-        let s_bytes = nonce.add_mod_l(&challenge_scalar).to_bytes();
-
-        let mut bytes = [0u8; 64];
-        bytes[..32].copy_from_slice(&r_bytes);
-        bytes[32..].copy_from_slice(&s_bytes);
-        Signature { bytes }
+    /// Signs the concatenation of `parts`.
+    fn sign_parts(&self, parts: &[&[u8]]) -> Signature {
+        self.secret
+            .expose(|secret| secret.sign(&self.verifying_key, parts, &mut { Scratch::ZERO }))
     }
 
     /// The verifying key associated with this signing key.
@@ -162,14 +153,95 @@ impl SigningKey {
     ///
     /// [RFC 8032]: https://www.rfc-editor.org/rfc/rfc8032
     pub fn sign(&self, namespace: &[u8], msg: &[u8]) -> Signature {
-        let msg = union_unique(namespace, msg);
-        self.sign_message(&msg)
+        // These are the parts of [`union_unique`]. Hashing them one by one copies no message.
+        self.sign_parts(&[&namespace.len().encode(), namespace, msg])
     }
 
     /// Signs an unframed message for raw Ed25519 test-vector checks.
     #[cfg(test)]
     pub(crate) fn sign_raw(&self, msg: &[u8]) -> Signature {
-        self.sign_message(msg)
+        self.sign_parts(&[msg])
+    }
+}
+
+impl Expanded {
+    /// Derives every field from `seed`, and wipes `scratch` on return and unwind. Returns the point
+    /// of the verifying key.
+    fn expand(&mut self, seed: &[u8; 32], scratch: &mut Scratch) -> GAffine {
+        let mut scratch = WipeOnDrop::new(scratch);
+        let scratch = &mut *scratch;
+
+        // Following: https://www.rfc-editor.org/rfc/rfc8032.html#section-5.1.5.
+        // The first half becomes our secret scalar material, while the second half
+        // is the private prefix we use to derive deterministic nonces.
+        self.seed.copy_from_slice(seed);
+        let mut hasher = sha2::Sha512::new();
+        hasher.update(seed);
+        Digest::finalize_into_reset(&mut hasher, (&mut scratch.digest).into());
+        let (low, high) = scratch.digest.split_at_mut(32);
+        self.prefix.copy_from_slice(high);
+
+        // We want the integer represented by these little-endian bytes to be a
+        // multiple of the curve's cofactor, 8, so we "clamp" it by zeroing its
+        // three least-significant bits. This is part of Ed25519 key derivation too,
+        // not just key exchange.
+        low[0] &= 0b1111_1000;
+        // We also want the scalar to fit in 255 bits, so we unset bit 255. This
+        // doesn't put it below L; scalar-field arithmetic still has to reduce it
+        // modulo L.
+        low[31] &= 0b0111_1111;
+        // The RFC also requires us to set bit 254, giving the scalar a fixed 255-bit
+        // length. Among other things, this forces scalar-multiplication implementations
+        // that start at the highest set bit to use the same number of iterations. It
+        // doesn't make a variable-time implementation safe by itself.
+        low[31] |= 0b0100_0000;
+        scratch.bytes.copy_from_slice(low);
+        high.fill(0);
+        self.scalar = scratch.arithmetic.reduce_bytes(&scratch.digest);
+
+        scratch.point = G::mul_base_secret(&scratch.bytes);
+        scratch.point.to_affine()
+    }
+
+    /// Signs the concatenation of `parts` for `verifying_key`, and wipes `scratch` on return and
+    /// unwind.
+    fn sign(
+        &self,
+        verifying_key: &VerifyingKey,
+        parts: &[&[u8]],
+        scratch: &mut Scratch,
+    ) -> Signature {
+        let mut scratch = WipeOnDrop::new(scratch);
+        let scratch = &mut *scratch;
+
+        // The `zeroize` feature of `sha2` makes a hasher wipe itself on drop.
+        let mut hasher = sha2::Sha512::new();
+        hasher.update(self.prefix.as_slice());
+        for part in parts {
+            hasher.update(part);
+        }
+        Digest::finalize_into_reset(&mut hasher, (&mut scratch.digest).into());
+        scratch.nonce = scratch.arithmetic.reduce_bytes(&scratch.digest);
+        scratch.bytes = scratch.nonce.to_bytes();
+        scratch.point = G::mul_base_secret(&scratch.bytes);
+        let r_bytes = scratch.point.compress();
+
+        let mut challenge = sha2::Sha512::new();
+        challenge.update(r_bytes);
+        challenge.update(verifying_key.bytes.as_bytes());
+        for part in parts {
+            challenge.update(part);
+        }
+        let challenge = Scalar::from_bytes_mod_order_wide(&challenge.finalize().into());
+        scratch.product = scratch.arithmetic.mul_mod_l(&challenge, &self.scalar);
+        let s = scratch
+            .arithmetic
+            .add_mod_l(&scratch.nonce, &scratch.product);
+
+        let mut bytes = [0u8; 64];
+        bytes[..32].copy_from_slice(&r_bytes);
+        bytes[32..].copy_from_slice(&s.to_bytes());
+        Signature { bytes }
     }
 }
 
@@ -198,7 +270,7 @@ impl Random for SigningKey {
 
 impl Write for SigningKey {
     fn write(&self, buf: &mut impl BufMut) {
-        self.seed.write(buf);
+        self.secret.expose(|secret| secret.seed.write(buf));
     }
 }
 
@@ -593,7 +665,7 @@ impl arbitrary::Arbitrary<'_> for Signature {
 
 #[cfg(test)]
 mod tests {
-    use super::{SigningKey, VerifyingKey};
+    use super::{Scalar, Scratch, SecretArithmetic, SigningKey, VerifyingKey};
     use commonware_codec::{Copying, DecodeExt, Encode};
     use commonware_cryptography::{BatchEntry, BatchVerifier as _, PrivateKey, Verifier};
     use commonware_parallel::Sequential;
@@ -798,7 +870,49 @@ mod tests {
         fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
 
         assert_zeroize_on_drop::<SigningKey>();
+        assert_zeroize_on_drop::<sha2::Sha512>();
         assert!(core::mem::needs_drop::<SigningKey>());
+    }
+
+    #[test]
+    fn signing_and_expansion_wipe_their_working_values() {
+        fn assert_wiped(scratch: &Scratch) {
+            let Scratch {
+                digest,
+                bytes,
+                point,
+                nonce,
+                product,
+                arithmetic,
+            } = scratch;
+            assert_eq!(digest, &[0; 64]);
+            assert_eq!(bytes, &[0; 32]);
+            assert!(point.is_identity());
+            assert_eq!(nonce.to_bytes(), [0; 32]);
+            assert_eq!(product.to_bytes(), [0; 32]);
+            assert!(arithmetic.is_zero());
+        }
+
+        let used = || Scratch {
+            digest: [1; 64],
+            bytes: [1; 32],
+            point: crate::curve::GAffine::BASEPOINT.to_extended(),
+            nonce: Scalar::from_u128(1),
+            product: Scalar::from_u128(1),
+            arithmetic: SecretArithmetic::ZERO,
+        };
+        let key = SigningKey::from_seed(&[9; 32]);
+        key.secret.clone().expose_mut(|secret| {
+            let mut scratch = used();
+            let signature = secret.sign(&key.verifying_key, &[b"message"], &mut scratch);
+            assert!(key.verifying_key.verify_raw(b"message", &signature));
+            assert_wiped(&scratch);
+
+            let mut scratch = used();
+            let point = secret.expand(&[9; 32], &mut scratch);
+            assert_eq!(point.compress(), *key.verifying_key.bytes.as_bytes());
+            assert_wiped(&scratch);
+        });
     }
 
     #[cfg(feature = "arbitrary")]

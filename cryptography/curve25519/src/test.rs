@@ -492,7 +492,7 @@ impl KeyExchange {
         let dalek_shared = dalek_secret
             .diffie_hellman(&x25519_dalek::PublicKey::from(public_key_bytes))
             .to_bytes();
-        let shared = shared.as_ref().map(|shared| *shared.as_bytes());
+        let shared = shared.as_ref().map(|shared| shared.expose(|bytes| *bytes));
         let dalek_shared = (dalek_shared != [0; 32]).then_some(dalek_shared);
         assert_eq!(shared, dalek_shared, "key exchange: {self:#?}");
     }
@@ -892,7 +892,7 @@ mod tests {
             let shared_secret = SecretKey::from_raw(vector.scalar)
                 .exchange(&public_key)
                 .expect("RFC 7748 output is contributory");
-            assert_eq!(shared_secret.as_bytes(), &vector.output);
+            shared_secret.expose(|bytes| assert_eq!(bytes, &vector.output));
         }
     }
 
@@ -912,8 +912,8 @@ mod tests {
         let bob_shared = bob
             .exchange(&alice_public)
             .expect("RFC 7748 Alice public key is contributory");
-        assert_eq!(alice_shared.as_bytes(), &vector.shared_secret);
-        assert_eq!(bob_shared.as_bytes(), &vector.shared_secret);
+        alice_shared.expose(|bytes| assert_eq!(bytes, &vector.shared_secret));
+        bob_shared.expose(|bytes| assert_eq!(bytes, &vector.shared_secret));
     }
 
     #[test]
@@ -922,7 +922,7 @@ mod tests {
             let public_key = ExchangePublicKey::decode(Copying(&vector.public_key)).unwrap();
             let shared_secret = SecretKey::from_raw(vector.private_key)
                 .exchange(&public_key)
-                .map(|shared_secret| *shared_secret.as_bytes());
+                .map(|shared_secret| shared_secret.expose(|bytes| *bytes));
             assert_eq!(
                 shared_secret, vector.shared_secret,
                 "Wycheproof X25519 test {}",

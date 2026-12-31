@@ -52,7 +52,8 @@ pub fn hash<V: Variant>(dst: DST, message: &[u8]) -> V::Signature {
 /// Hashes the provided message with the domain separation tag (DST) and namespace to
 /// the curve.
 pub fn hash_with_namespace<V: Variant>(dst: DST, namespace: &[u8], message: &[u8]) -> V::Signature {
-    V::Signature::hash_to_group(dst, &union_unique(namespace, message))
+    // The framed namespace of [union_unique] goes in as a prefix, so no copy of the message is made.
+    V::hash_with_prefix(dst, &union_unique(namespace, &[]), message)
 }
 
 /// Signs the provided message with the private key.
@@ -82,7 +83,8 @@ pub fn sign_message<V: Variant>(
     namespace: &[u8],
     message: &[u8],
 ) -> V::Signature {
-    sign::<V>(private, V::MESSAGE, &union_unique(namespace, message))
+    let hm = hash_with_namespace::<V>(V::MESSAGE, namespace, message);
+    private.expose(|scalar| hm * scalar)
 }
 
 /// Verifies the signature with the provided public key.
@@ -97,12 +99,8 @@ pub fn verify_message<V: Variant>(
     message: &[u8],
     signature: &V::Signature,
 ) -> Result<(), Error> {
-    verify::<V>(
-        public,
-        V::MESSAGE,
-        &union_unique(namespace, message),
-        signature,
-    )
+    let hm = hash_with_namespace::<V>(V::MESSAGE, namespace, message);
+    V::verify(public, &hm, signature)
 }
 
 /// Generates a proof of possession for the private key.
@@ -246,6 +244,24 @@ mod tests {
             }
             _ => panic!("Unsupported Variant"),
         }
+    }
+
+    /// The prefix and the message hash like one buffer that holds both.
+    fn namespace_matches_frame<V: Variant>() {
+        for namespace in [&b""[..], b"test", &[7; 200]] {
+            for message in [&b""[..], b"message", &[9; 200]] {
+                assert_eq!(
+                    hash_with_namespace::<V>(V::MESSAGE, namespace, message),
+                    hash::<V>(V::MESSAGE, &union_unique(namespace, message))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_namespace_matches_frame() {
+        namespace_matches_frame::<MinPk>();
+        namespace_matches_frame::<MinSig>();
     }
 
     fn bad_namespace<V: Variant>() {

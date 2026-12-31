@@ -5,7 +5,12 @@
 //! - Uses [`curve25519_dalek`] rather than [`curve25519_dalek_ng`] to support AVX2/AVX512 on x86 platforms.
 //! - Reduces the clamped Ed25519 scalar with [`Scalar::from_bytes_mod_order`] before public-key
 //!   derivation and scalar-scalar arithmetic (equivalent to [`ed25519_zebra`]).
-//! - Zeroizes the signing key's prefix, along with the seed and scalar.
+//! - Keeps the signing key in a [`Secret`](crate::Secret). It has no `Debug` output and no
+//!   conversions.
+//! - Wipes the working values of key expansion and signing on return and on unwind.
+//! - Signs a message in parts, so callers do not copy it into one buffer.
+//! - Derives the point of a generated key from its encoding, so the key holds no projective
+//!   coordinates of the secret multiplication.
 //! - Removed `serde` dependency.
 //! - Swapped `hex` dependency to [`commonware_formatting::Hex`].
 //! - Adapted code to `commonware`'s clippy rules.

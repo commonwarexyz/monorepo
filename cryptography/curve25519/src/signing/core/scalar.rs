@@ -2,7 +2,6 @@
 //! point, `L = 2^252 + 27742317777372353535851937790883648493`.
 
 use subtle::{Choice, ConditionallySelectable};
-use zeroize::Zeroize;
 
 /// `L`, as four little-endian 64-bit limbs.
 const L: [u64; 4] = [
@@ -24,7 +23,7 @@ const MU: [u64; 5] = [
 ];
 
 /// An integer modulo `L`, always canonically reduced (`< L`).
-#[derive(Copy, Clone, Zeroize)]
+#[derive(Copy, Clone)]
 pub struct Scalar([u64; 4]);
 
 /// Returns `true` if `a < b`, comparing as 256-bit unsigned integers (little-endian limbs).
@@ -133,6 +132,94 @@ fn barrett_reduce(x: [u64; 8]) -> Scalar {
     r = limbs_conditional_sub(&r, &l5);
     debug_assert_eq!(r[4], 0, "residue must fit in L's 4 limbs after reduction");
     Scalar([r[0], r[1], r[2], r[3]])
+}
+
+/// Arithmetic on secret scalars.
+///
+/// It gives the results of the functions of [`Scalar`] and keeps every array it computes in `self`,
+/// so its owner can wipe them. The other functions leave these arrays on the stack.
+pub struct SecretArithmetic {
+    /// The value to reduce.
+    x: [u64; 8],
+    /// The product of the high limbs of `x` and [`MU`]. Its high limbs estimate the quotient.
+    scaled: [u64; 10],
+    /// The product of the estimate and `L`.
+    multiple: [u64; 9],
+    /// The remainder, and the remainder less `L`.
+    remainder: [u64; 5],
+    difference: [u64; 5],
+}
+
+impl SecretArithmetic {
+    pub const ZERO: Self = Self {
+        x: [0; 8],
+        scaled: [0; 10],
+        multiple: [0; 9],
+        remainder: [0; 5],
+        difference: [0; 5],
+    };
+
+    /// Returns whether no working value is left.
+    #[cfg(test)]
+    pub fn is_zero(&self) -> bool {
+        let Self {
+            x,
+            scaled,
+            multiple,
+            remainder,
+            difference,
+        } = self;
+        [&x[..], scaled, multiple, remainder, difference]
+            .into_iter()
+            .flatten()
+            .all(|&limb| limb == 0)
+    }
+
+    /// Returns what [`Scalar::from_bytes_mod_order_wide`] does.
+    pub fn reduce_bytes(&mut self, bytes: &[u8; 64]) -> Scalar {
+        for (limb, chunk) in self.x.iter_mut().zip(bytes.as_chunks::<8>().0) {
+            *limb = u64::from_le_bytes(*chunk);
+        }
+        self.reduce()
+    }
+
+    /// Returns what [`Scalar::mul_mod_l`] does.
+    pub fn mul_mod_l(&mut self, a: &Scalar, b: &Scalar) -> Scalar {
+        self.x = limbs_mul_wide(&a.0, &b.0);
+        self.reduce()
+    }
+
+    /// Returns what [`Scalar::add_mod_l`] does.
+    pub fn add_mod_l(&mut self, a: &Scalar, b: &Scalar) -> Scalar {
+        self.x = [0; 8];
+        self.x[..4].copy_from_slice(&limbs_add(&a.0, &b.0));
+        self.reduce()
+    }
+
+    /// Reduces `x` modulo `L` with the steps of [`barrett_reduce`], which explains them.
+    fn reduce(&mut self) -> Scalar {
+        const FITS: &str = "the array has more than 5 limbs";
+        self.scaled = limbs_mul_wide(self.x.last_chunk::<5>().expect(FITS), &MU);
+        self.multiple = limbs_mul_wide(self.scaled.last_chunk::<5>().expect(FITS), &L);
+        self.remainder = limbs_sub5(
+            self.x.first_chunk().expect(FITS),
+            self.multiple.first_chunk().expect(FITS),
+        );
+
+        let l5 = [L[0], L[1], L[2], L[3], 0];
+        for _ in 0..2 {
+            let underflow;
+            (self.difference, underflow) = limbs_sub_with_borrow(&self.remainder, &l5);
+            self.remainder = limbs_select(
+                &self.difference,
+                &self.remainder,
+                Choice::from(underflow as u8),
+            );
+        }
+        let [a, b, c, d, top] = self.remainder;
+        debug_assert_eq!(top, 0, "residue must fit in L's 4 limbs after reduction");
+        Scalar([a, b, c, d])
+    }
 }
 
 impl Scalar {
@@ -384,9 +471,8 @@ impl<'a> arbitrary::Arbitrary<'a> for Scalar {
 
 #[cfg(test)]
 mod tests {
-    use super::{L, Scalar, limbs_lt, limbs_sub};
+    use super::{L, Scalar, SecretArithmetic, limbs_lt, limbs_sub};
     use commonware_invariants::minifuzz::Builder;
-    use zeroize::Zeroize;
 
     /// Returns `(2*a + bit) mod 2^256`, the left-shift-by-one step of the bit-serial reduction
     /// [`reduce_wide_naive`] uses.
@@ -480,6 +566,34 @@ mod tests {
                 assert_eq!(a.mul_mod_l(&b).0, expected.0);
                 Ok(())
             });
+    }
+
+    /// One instance runs every operation, so values of an earlier one must not change a result.
+    #[test]
+    fn secret_arithmetic_matches_public() {
+        let mut arithmetic = SecretArithmetic::ZERO;
+        Builder::default()
+            .with_seed(0)
+            .with_search_limit(1024)
+            .test(|u| {
+                let bytes: [u8; 64] = u.arbitrary()?;
+                let a: Scalar = u.arbitrary()?;
+                let b: Scalar = u.arbitrary()?;
+                assert_eq!(
+                    arithmetic.reduce_bytes(&bytes).0,
+                    Scalar::from_bytes_mod_order_wide(&bytes).0
+                );
+                assert_eq!(arithmetic.mul_mod_l(&a, &b).0, a.mul_mod_l(&b).0);
+                assert_eq!(arithmetic.add_mod_l(&a, &b).0, a.add_mod_l(&b).0);
+                Ok(())
+            });
+        for byte in [0, 0xff] {
+            let bytes = [byte; 64];
+            assert_eq!(
+                arithmetic.reduce_bytes(&bytes).0,
+                Scalar::from_bytes_mod_order_wide(&bytes).0
+            );
+        }
     }
 
     #[test]
@@ -685,12 +799,5 @@ mod tests {
                 }
                 Ok(())
             });
-    }
-
-    #[test]
-    fn zeroize_clears_scalar() {
-        let mut scalar = Scalar([u64::MAX; 4]);
-        scalar.zeroize();
-        assert_eq!(scalar.0, [0; 4]);
     }
 }

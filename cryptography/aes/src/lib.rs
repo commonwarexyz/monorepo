@@ -4,9 +4,10 @@
 //! instructions on NEON and Armv9 through `commonware-simd`. Extended-block Rijndael and the AES
 //! fallback use a table-free bitsliced implementation.
 //!
-//! Cipher objects erase their round keys on drop. Batch operations clear the buffers that gather
-//! keys and store reusable schedules. Registers and compiler-generated copies may retain key
-//! material.
+//! Cipher objects erase their round keys on drop. They hold the keys inline, so moving one leaves a
+//! copy behind. Keep a cipher with a secret key in a `commonware_cryptography::Secret`, which moves
+//! as a pointer. Batch operations clear the buffers that gather keys and store reusable schedules.
+//! Registers and compiler-generated copies may retain key material.
 //!
 //! # Two counter blocks per key
 //!
