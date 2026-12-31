@@ -346,9 +346,10 @@
 //! | `get_finalization` | Returns the stored finalization | Returns the stored local receipt, or `None` if Marshal has no finalization for that height. |
 //! | Stored block above every finalization | Released by `hint_finalized` or a later finalization | Marshal can restore a cached finalization on restart. A covering finalization or a floor can also release the block. |
 //!
-//! Signature-free Simplex (`crate::simplex::unsigned`) uses a non-transferable verifier. Its local
-//! quorum bitmaps contain at least `Q` participants. Finalizations based on `Finalized` statements
-//! contain at least `f + 1`. Its module docs explain how a lagging node crosses an epoch boundary.
+//! The pure `simplex::unsigned` engine uses `Transfer::Nothing`. Its quorum receipts contain at
+//! least `Q` participants. A decision based on `Finalized` statements needs at least `f + 1`.
+//! The signed variant uses `Transfer::Finalizations`. A covering certificate lets Marshal
+//! recover ancestor blocks without a certificate at each height.
 //!
 //! ### Counted Pages
 //!
@@ -358,9 +359,9 @@
 //! parent walk continues. A fetch for a height that another path stores in the
 //! meantime stays in the resolver until the resolver accepts a response or the processed height
 //! reaches that height.
-//! Counted pages can recover commitments only at or below the local finalized tip. A lagging node
-//! still needs local finality evidence or a configured floor to raise its tip across an epoch
-//! boundary.
+//! Counted pages recover commitments only at or below the local finalized tip. To cross an
+//! epoch boundary, a lagging node needs local finality evidence, a configured floor or a
+//! transferable finalization from a peer.
 //! The [`counted`] module describes the channel, its wire format and the bounds an operator
 //! configures.
 //!

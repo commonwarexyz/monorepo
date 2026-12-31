@@ -537,3 +537,31 @@ hash = "2ce8beed4a11c22fcb65c614f250f5758d71229a729a2fef13faf765b2d9a5ea"
 ["commonware_consensus::types::tests::conformance::CodecConformance<View>"]
 n_cases = 65536
 hash = "56ab85978136cb50f12ea89c8d25ce24451788172fe9d3d3c063f7ae6342d279"
+
+["commonware_consensus::simplex::unsigned::verifier::tests::conformance::CodecConformance<Ed25519FinalizationCertificate>"]
+n_cases = 65536
+hash = "2c161baaafcba2cbc83d72e5a5cde1b112ff06eca83403eb95f817a2ec6c6763"
+
+["commonware_consensus::simplex::unsigned::verifier::tests::conformance::CodecConformance<Signature>"]
+n_cases = 65536
+hash = "07854d2fef297a06ba81685e660c332de36d5d18d546927d30daad6d7fda1541"
+
+["commonware_consensus::simplex::unsigned::types::tests::conformance::CodecConformance<SignedBatch>"]
+n_cases = 65536
+hash = "79e8d1fcd72c2e06e87cb2f5a8ae31b3d8fd157598cff68a1b03dafe4a3505b2"
+
+["commonware_consensus::simplex::unsigned::types::tests::conformance::CodecConformance<SignedMessage>"]
+n_cases = 65536
+hash = "5367f26b2bd431a8545351bb824d8c6b3b2b6e7e768f33839b2c151050617fa7"
+
+["commonware_consensus::simplex::unsigned::types::tests::conformance::CodecConformance<SignedRecord>"]
+n_cases = 65536
+hash = "233eea3abbee2b1877125a40ab3c3321078b2730706981eea369471fbdb9f0a9"
+
+["commonware_consensus::simplex::unsigned::types::tests::conformance::CodecConformance<SignedStatement>"]
+n_cases = 65536
+hash = "b897e99175280f9ab430220d94aff7b0368322111d04d465b24cacad1b28c69a"
+
+["commonware_consensus::simplex::unsigned::types::tests::conformance::CodecConformance<SignedVote>"]
+n_cases = 65536
+hash = "02112feabb1cfec3af8117fa82cedcab29ebc4949ac1ce2acc6dabf216c5cc44"

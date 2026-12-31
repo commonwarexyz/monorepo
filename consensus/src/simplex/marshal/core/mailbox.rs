@@ -1053,6 +1053,10 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// epocher cannot map the height to an epoch, or the provider cannot verify
     /// certificates for that epoch, any response to the hinted fetch is ignored.
     ///
+    /// With signed `Finalize` votes, choose a height for which a target holds a certificate.
+    /// A certificate for a later block can establish finality for this height through parent
+    /// links, but it cannot answer a request for this height's own certificate.
+    ///
     /// Without transferable finalizations, this method does nothing, because no peer can prove the
     /// finality of a height. The consensus engine of an epoch is then the only source of its
     /// finality. Keep a finished epoch's engine and Marshal wrapper running (without pruning the

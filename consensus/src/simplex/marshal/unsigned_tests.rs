@@ -27,16 +27,19 @@ use crate::{
             Batch, Candidate, Config as UnsignedEngineConfig, Engine as UnsignedEngine,
             Floor as UnsignedFloor, Statement, Verifier as UnsignedVerifier,
             max_payload_size as unsigned_max_payload_size, reporter as unsigned_reporter,
-            verifier::{Certificate as UnsignedCertificate, fixture as unsigned_fixture},
+            verifier::{
+                Certificate as UnsignedCertificate, Finalizer, Unsigned,
+                fixture as unsigned_fixture,
+            },
         },
     },
     types::{Epoch, FixedEpocher, Height, Participant, Round, View, ViewDelta},
 };
 use commonware_broadcast::{Broadcaster as _, buffered};
-use commonware_codec::Encode as _;
+use commonware_codec::{Encode as _, Read};
 use commonware_cryptography::{
     Digested, Digestible as _, Sha256,
-    certificate::{ConstantProvider, Roster as _},
+    certificate::{ConstantProvider, Roster as _, ScopeCfg},
     sha256::Digest as Sha256Digest,
 };
 use commonware_macros::test_traced;
@@ -51,9 +54,12 @@ use commonware_runtime::{
 use commonware_utils::{NZDuration, NZU64, NZUsize, probability, sync::Mutex};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    marker::PhantomData,
     sync::Arc,
     time::Duration,
 };
+
+mod signed;
 
 type UVerifier = UnsignedVerifier<K>;
 type UStandard = Standard<B>;
@@ -234,12 +240,12 @@ fn test_unsigned_local_reports_small_and_repeated_finalizations() {
 
 /// Chain-building application for Marshal's signature-free Simplex tests.
 #[derive(Clone)]
-struct ChainApp;
+struct ChainApp<F>(PhantomData<F>);
 
-impl AppTrait<deterministic::Context> for ChainApp {
+impl<F: Finalizer> AppTrait<deterministic::Context> for ChainApp<F> {
     type Block = B;
     type Context = Ctx;
-    type Verifier = UVerifier;
+    type Verifier = UnsignedVerifier<K, F>;
     type Input = ();
 
     async fn propose(
@@ -264,27 +270,29 @@ impl AppTrait<deterministic::Context> for ChainApp {
     }
 }
 
-struct E2eNode {
+struct E2eNode<F: Finalizer = Unsigned> {
     delivery: MockDeliveryApp<B>,
-    mailbox: Mailbox<UVerifier, UStandard>,
+    mailbox: Mailbox<UnsignedVerifier<K, F>, UStandard>,
     notarizations: Arc<Mutex<BTreeMap<View, BTreeSet<D>>>>,
     _handles: Vec<Handle<()>>,
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn spawn_e2e_validator(
+async fn spawn_e2e_validator<F: Finalizer>(
     context: &deterministic::Context,
     oracle: &mut Oracle<K, deterministic::Context>,
     me: K,
-    verifier: UVerifier,
+    verifier: UnsignedVerifier<K, F>,
     epoch: Epoch,
     genesis: Digested<B>,
-    app: ChainApp,
     partition_prefix: &str,
     leader_timeout: Duration,
     certification_timeout: Duration,
     summary_interval: Duration,
-) -> E2eNode {
+) -> E2eNode<F>
+where
+    F::Certificate: Read<Cfg: ScopeCfg<Epoch>>,
+{
     spawn_e2e_validator_with_epoch_length(
         context,
         oracle,
@@ -293,7 +301,6 @@ async fn spawn_e2e_validator(
         epoch,
         NZU64!(1000),
         genesis,
-        app,
         partition_prefix,
         leader_timeout,
         certification_timeout,
@@ -304,21 +311,23 @@ async fn spawn_e2e_validator(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn spawn_e2e_validator_with_epoch_length(
+async fn spawn_e2e_validator_with_epoch_length<F: Finalizer>(
     context: &deterministic::Context,
     oracle: &mut Oracle<K, deterministic::Context>,
     me: K,
-    verifier: UVerifier,
+    verifier: UnsignedVerifier<K, F>,
     epoch: Epoch,
     epoch_length: std::num::NonZeroU64,
     genesis: Digested<B>,
-    app: ChainApp,
     partition_prefix: &str,
     leader_timeout: Duration,
     certification_timeout: Duration,
     summary_interval: Duration,
     counted: bool,
-) -> E2eNode {
+) -> E2eNode<F>
+where
+    F::Certificate: Read<Cfg: ScopeCfg<Epoch>>,
+{
     let vctx = context.child("validator").with_attribute("public_key", &me);
     let control = oracle.control(me.clone());
     let consensus_ch = control.register(0, TEST_QUOTA).await.unwrap();
@@ -327,7 +336,7 @@ async fn spawn_e2e_validator_with_epoch_length(
 
     let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
     let (finalizations, blocks) =
-        init_archives::<UVerifier>(&vctx, partition_prefix, &page_cache).await;
+        init_archives::<UnsignedVerifier<K, F>>(&vctx, partition_prefix, &page_cache).await;
 
     let epocher = FixedEpocher::new(epoch_length);
     let marshal_cfg = Config {
@@ -393,7 +402,12 @@ async fn spawn_e2e_validator_with_epoch_length(
         marshal_actor.start(delivery.clone(), buffer, resolver)
     };
 
-    let inline = Inline::new(vctx.child("inline"), app, marshal_mailbox.clone(), epocher);
+    let inline = Inline::new(
+        vctx.child("inline"),
+        ChainApp(PhantomData),
+        marshal_mailbox.clone(),
+        epocher,
+    );
 
     // The reporter records the payloads notarized in each view and passes every activity to the
     // wrapper.
@@ -478,7 +492,6 @@ fn test_e2e_unsigned_engine_with_marshal_inline_offline_catchup() {
                 fx.schemes[idx].clone(),
                 epoch,
                 genesis.clone(),
-                ChainApp,
                 &format!("e2e-offline-{idx}"),
                 Duration::from_secs(1),
                 Duration::from_secs(2),
@@ -627,7 +640,6 @@ fn test_e2e_unsigned_engine_with_marshal_inline_two_notarizations_in_one_view() 
                 fx.schemes[idx].clone(),
                 epoch,
                 genesis.clone(),
-                ChainApp,
                 &format!("e2e-byz-{idx}"),
                 Duration::from_secs(1),
                 Duration::from_secs(2),
@@ -716,7 +728,7 @@ fn test_e2e_unsigned_engine_with_marshal_inline_two_notarizations_in_one_view() 
 
         // A wire message is a bare batch.
         let wire = |cand| {
-            Batch::new(vec![Statement::Notarize(cand)])
+            Batch::<D>::new(vec![Statement::Notarize(cand)])
                 .unwrap()
                 .encode()
         };
@@ -813,7 +825,6 @@ fn test_e2e_unsigned_engine_statement_finality_long_parent_chain_repair() {
                 fx.schemes[idx].clone(),
                 epoch,
                 genesis.clone(),
-                ChainApp,
                 &format!("e2e-long-repair-{idx}"),
                 Duration::from_secs(1),
                 Duration::from_secs(2),
@@ -942,7 +953,6 @@ fn test_e2e_unsigned_epoch_boundary_catchup_from_summaries() {
                 epoch,
                 NZU64!(last_height + 1),
                 genesis.clone(),
-                ChainApp,
                 &format!("e2e-epoch-end-{idx}"),
                 Duration::from_secs(1),
                 Duration::from_secs(2),
@@ -1080,7 +1090,6 @@ async fn counted_catch_up(context: &mut deterministic::Context, n: u32, silent: 
             epoch,
             NZU64!(1_000_000),
             genesis.clone(),
-            ChainApp,
             &format!("e2e-counted-{n}-{idx}"),
             Duration::from_secs(1),
             Duration::from_secs(2),

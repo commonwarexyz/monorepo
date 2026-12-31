@@ -7,7 +7,10 @@ use crate::{
         Plan,
         elector::{self, Elector, Scheduled},
         types::{CertificateActivity, Context},
-        unsigned::{types::Candidate, verifier::Verifier},
+        unsigned::{
+            types::Candidate,
+            verifier::{Certificate, Finalizer, Unsigned, Verifier},
+        },
     },
     types::{Epoch, TermLength},
 };
@@ -15,16 +18,19 @@ use commonware_actor::Feedback;
 use commonware_cryptography::{Digest, PublicKey, certificate::Roster as _};
 use commonware_p2p::Blocker;
 use commonware_runtime::buffer::paged::CacheRef;
+use rand_core::CryptoRng;
 use std::{marker::PhantomData, num::NonZeroUsize, time::Duration};
 
 /// Returns a [`Reporter`] that passes each activity of the engine to `report`.
 ///
 /// See [`Config::reporter`] for the use with a Marshal application wrapper.
-pub fn reporter<P, D, F>(report: F) -> impl Reporter<Activity = CertificateActivity<Verifier<P>, D>>
+pub fn reporter<P, D, F>(
+    report: impl FnMut(CertificateActivity<Verifier<P, F>, D>) -> Feedback + Clone + Send + 'static,
+) -> impl Reporter<Activity = CertificateActivity<Verifier<P, F>, D>>
 where
     P: PublicKey,
     D: Digest,
-    F: FnMut(CertificateActivity<Verifier<P>, D>) -> Feedback + Clone + Send + 'static,
+    F: Finalizer,
 {
     Closure {
         report,
@@ -55,16 +61,18 @@ where
 ///
 /// # Network Channel Sizing
 ///
-/// The engine uses a single authenticated p2p channel. Every message is a bounded
-/// [`Batch`](super::Batch) of at most `MAX_BATCH_SIZE` statements.
+/// Use a separate authenticated p2p channel and journal for each variant. Both variants send
+/// bounded [`Batch`](super::Batch) messages of at most `MAX_BATCH_SIZE` statements. With signed
+/// `Finalize` votes, members also broadcast `Have` and send certificates to individual peers.
 ///
 /// - **Payload limit**: set the channel maximum payload size to at least
-///   [`max_payload_size::<D>()`](super::max_payload_size) (wrapped with
-///   `commonware_p2p::max_message_size`).
+///   [`max_payload_size::<D>()`](super::max_payload_size) for pure consensus or
+///   [`signed_max_payload_size::<D, I>(n)`](super::signed_max_payload_size) for signed
+///   `Finalize` votes with `n` participants. Apply `commonware_p2p::max_message_size` to the limit.
 /// - **Summary bytes**: one summary emission is at most `B` =
 ///   [`MAX_SUMMARY_BATCHES_PER_TICK`](super::types::MAX_SUMMARY_BATCHES_PER_TICK) batches, each
-///   within that payload limit, so it carries at most `B * max_payload_size::<D>()` bytes to each
-///   peer.
+///   within that payload limit. Summary batches carry only the node's own statements. They
+///   never carry certificates.
 /// - **Rate limit**: live messages and summaries share each peer's single p2p rate-limiter bucket.
 ///   Live messages carry votes and the `Finalized` statement of a decision. Setting
 ///   `priority = true` on them orders queued frames ahead of summaries on the wire but does not
@@ -85,6 +93,13 @@ where
 ///   view timeout and allow up to 15 live messages in an equivocated view. Allow bursts of
 ///   `3 * B + 15` (27) messages and extra capacity for decisions of older views.
 ///
+///   With signed `Finalize` votes, each member also sends one `Have` per periodic tick and
+///   answers each peer at most once per tick. Add `2 / summary_interval` messages per second
+///   and allow three more messages in a burst, for a `Have` and replies on either side of a tick.
+///   One holder can serve up to `n - 1` proofs per tick, including up to `f` for faulty
+///   requesters. Reserve bandwidth for live votes under that load. To limit overlapping
+///   replies, allow a round trip, queueing, verification and a journal sync between ticks.
+///
 /// # Timer Sizing Recipe
 ///
 /// Use the following deployment bounds.
@@ -93,12 +108,14 @@ where
 /// - `C`: upper bound on application `verify` or `certify` latency (including payload fetch).
 /// - `S`: maximum time between the first and last honest voter entering this view.
 /// - `V`: total processing and queueing time along the critical path, including journal syncs.
+///   Include signing, quorum checks and certificate assembly for signed `Finalize` votes.
+///   Allow for verification and a journal sync if a peer supplies a certificate.
 /// - `t_s`: [`summary_interval`](Self::summary_interval), `t_l`:
 ///   [`leader_timeout`](Self::leader_timeout), `t_a`:
 ///   [`certification_timeout`](Self::certification_timeout).
 ///
 /// Choose `t_s > 0` first (fast enough for prompt recovery without exceeding the p2p quota). In
-/// lossless test runs with 32-byte digests, a periodic summary typically carried one `Finalized`
+/// lossless pure test runs with 32-byte digests, a periodic summary typically carried one `Finalized`
 /// statement (about 71 bytes of payload before framing) when `t_s` was above about 1.5 view
 /// times, and 133 to 143 bytes on average when `t_s` was below one view time, because it then
 /// also carried own votes.
@@ -118,25 +135,27 @@ where
 /// Both estimates include one summary interval of slack. Delivery of `Finalize` votes takes
 /// another message delay. These estimates do not bound how often such views occur or how
 /// long recovery takes. Configuration validation enforces `0 < t_s < t_l < t_a`.
-pub struct Config<P, L, B, D, A, R, Rep>
+pub struct Config<P, L, B, D, A, R, Rep, F = Unsigned>
 where
     P: PublicKey,
-    L: elector::Config<Verifier<P>>,
-    L::Elector: Elector<Verifier<P>, Mode = Scheduled>,
+    F: Finalizer,
+    L: elector::Config<Verifier<P, F>>,
+    L::Elector: Elector<Verifier<P, F>, Mode = Scheduled>,
     B: Blocker<Name = P>,
     D: Digest,
     A: CertifiableAutomaton<Context = Context<D, P>, Digest = D>,
     R: Relay<Digest = D, Name = P, Plan = Plan<P>>,
-    Rep: Reporter<Activity = CertificateActivity<Verifier<P>, D>>,
+    Rep: Reporter<Activity = CertificateActivity<Verifier<P, F>, D>>,
 {
     /// Certificate verifier carrying the ordered epoch participant set and the local membership
     /// role.
-    pub verifier: Verifier<P>,
+    pub verifier: Verifier<P, F>,
 
     /// Scheduled leader election configuration with single-view rotating terms (`TermLength::ONE`).
     pub elector: L,
 
-    /// Peer blocker used for non-participants, malformed wire messages and local voting faults.
+    /// Blocks unknown peers and senders of malformed messages or conflicting votes.
+    /// With signed `Finalize` votes, it also blocks peers that fail a signature or certificate check.
     pub blocker: B,
 
     /// Application automaton for proposal building, verification, and certification.
@@ -164,7 +183,7 @@ where
     pub reporter: Rep,
 
     /// Storage partition for the consensus journal. Must be unique per application,
-    /// validator, and epoch.
+    /// variant, validator, and epoch.
     ///
     /// A non-voter (`Verifier::member` or `Verifier::observer`) fails to replay the own votes in a
     /// voter's journal, and a voter must not start from a non-voter's journal.
@@ -174,7 +193,9 @@ where
     pub epoch: Epoch,
 
     /// Starting finalized root for this engine.
-    pub floor: Floor<D>,
+    /// With signed `Finalize` votes, supply genesis or a finalization certificate. The engine
+    /// verifies the certificate before it opens the journal.
+    pub floor: Floor<D, F::FloorAnchor<P, D>>,
 
     /// Number of bytes buffered per section when replaying the journal on startup.
     pub replay_buffer: NonZeroUsize,
@@ -206,26 +227,33 @@ where
     pub summary_interval: Duration,
 }
 
-impl<P, L, B, D, A, R, Rep> Config<P, L, B, D, A, R, Rep>
+impl<P, L, B, D, A, R, Rep, F> Config<P, L, B, D, A, R, Rep, F>
 where
     P: PublicKey,
-    L: elector::Config<Verifier<P>>,
-    L::Elector: Elector<Verifier<P>, Mode = Scheduled>,
+    F: Finalizer,
+    L: elector::Config<Verifier<P, F>>,
+    L::Elector: Elector<Verifier<P, F>, Mode = Scheduled>,
     B: Blocker<Name = P>,
     D: Digest,
     A: CertifiableAutomaton<Context = Context<D, P>, Digest = D>,
     R: Relay<Digest = D, Name = P, Plan = Plan<P>>,
-    Rep: Reporter<Activity = CertificateActivity<Verifier<P>, D>>,
+    Rep: Reporter<Activity = CertificateActivity<Verifier<P, F>, D>>,
 {
-    /// Validates all configuration invariants and panics on invalid settings.
-    pub fn assert(&self) {
-        let _ = self.validate();
+    /// Checks the configuration and panics if it is invalid.
+    /// The signed variant seeds a generator from `rng` to check the starting certificate.
+    pub fn assert(&self, rng: &mut impl CryptoRng) {
+        let _ = self.validate(&mut F::generator(rng));
     }
 
-    /// Validates all configuration invariants and panics on invalid settings. Returns the built
-    /// elector and the floor candidate, so that the engine builds the elector and resolves the
-    /// floor once.
-    pub(super) fn validate(&self) -> (L::Elector, Candidate<D>) {
+    /// Validates the configuration and builds the elector and starting floor once.
+    pub(super) fn validate(
+        &self,
+        generator: &mut F::Generator,
+    ) -> (
+        L::Elector,
+        Candidate<D>,
+        Option<Certificate<F::Certificate>>,
+    ) {
         assert!(
             !self.verifier.participants().is_empty(),
             "there must be at least one participant"
@@ -248,7 +276,10 @@ where
             self.certification_timeout > self.leader_timeout,
             "certification timeout must be greater than leader timeout"
         );
-        (elector, self.floor.resolve(self.epoch))
+        let (floor, floor_cert) =
+            self.floor
+                .resolve::<P, F>(self.epoch, self.verifier.finalizer(), generator);
+        (elector, floor, floor_cert)
     }
 }
 
@@ -256,17 +287,28 @@ where
 mod tests {
     use super::*;
     use crate::{
-        simplex::unsigned::types::{Candidate, Id},
+        simplex::unsigned::{
+            types::{Candidate, Id},
+            verifier::Unsigned,
+        },
         types::{Round, View},
     };
-    use commonware_cryptography::sha256::Digest as Sha256Digest;
+    use commonware_cryptography::{ed25519::PublicKey as Ed25519, sha256::Digest as Sha256Digest};
+
+    /// Validates a pure floor and returns its candidate, as [`Config::assert`] does.
+    fn resolve(floor: Floor<Sha256Digest>, epoch: Epoch) -> Candidate<Sha256Digest> {
+        let (candidate, certificate) =
+            floor.resolve::<Ed25519, Unsigned>(epoch, &Unsigned, &mut ());
+        assert!(certificate.is_none());
+        candidate
+    }
 
     #[test]
     fn test_floor_validation_and_candidate() {
         let epoch = Epoch::new(7);
         let genesis_payload = Sha256Digest::from([1u8; 32]);
         assert_eq!(
-            Floor::Genesis(genesis_payload).resolve(epoch),
+            resolve(Floor::Genesis(genesis_payload), epoch),
             Candidate::genesis(epoch, genesis_payload)
         );
 
@@ -276,7 +318,7 @@ mod tests {
             Id::ZERO,
             Sha256Digest::from([2u8; 32]),
         );
-        assert_eq!(Floor::Finalized(cand.clone()).resolve(epoch), cand);
+        assert_eq!(resolve(Floor::Finalized(cand.clone()), epoch), cand);
 
         // A floor at the last real view is valid. Its node starts in the terminal view.
         let last_real = Candidate::new(
@@ -285,7 +327,7 @@ mod tests {
             Id::ZERO,
             Sha256Digest::from([3u8; 32]),
         );
-        Floor::Finalized(last_real).resolve(epoch);
+        resolve(Floor::Finalized(last_real), epoch);
     }
 
     #[test]
@@ -297,14 +339,14 @@ mod tests {
             Id::ZERO,
             Sha256Digest::from([2u8; 32]),
         );
-        Floor::Finalized(cand).resolve(Epoch::new(1));
+        resolve(Floor::Finalized(cand), Epoch::new(1));
     }
 
     #[test]
     #[should_panic(expected = "use Floor::Genesis for view 0")]
     fn test_floor_rejects_view_zero() {
         let cand = Candidate::genesis(Epoch::new(1), Sha256Digest::from([1u8; 32]));
-        Floor::Finalized(cand).resolve(Epoch::new(1));
+        resolve(Floor::Finalized(cand), Epoch::new(1));
     }
 
     #[test]
@@ -316,7 +358,7 @@ mod tests {
             Id::ZERO,
             Sha256Digest::from([2u8; 32]),
         );
-        Floor::Finalized(cand).resolve(Epoch::new(1));
+        resolve(Floor::Finalized(cand), Epoch::new(1));
     }
 
     #[test]
@@ -328,6 +370,6 @@ mod tests {
             Id::ZERO,
             Sha256Digest::from([2u8; 32]),
         );
-        Floor::Finalized(cand).resolve(Epoch::new(1));
+        resolve(Floor::Finalized(cand), Epoch::new(1));
     }
 }

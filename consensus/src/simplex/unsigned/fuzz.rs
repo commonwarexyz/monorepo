@@ -7,49 +7,59 @@
 //! the actor. It prunes below the floor's section and replays in section order.
 //! Checks per-node lock discipline, per-view Echo and Notarized bounds, honest Notarize evidence,
 //! durability ordering, global chain agreement, and fair-suffix liveness. Each floor above genesis
-//! has its record in the node's surviving journal.
+//! has its record in the node's surviving journal. In signed mode, the record carries a
+//! certificate for the exact candidate. Faulty senders can send invalid Finalize signatures,
+//! targeted Have requests, and valid or tampered certificates.
 //! After a restart, the current view is at least the view of every own `Echo` record that it
 //! replays. Each process of a node has at most one live `propose` call and calls `propose` at most
 //! once for each view, counted after the view filter of the actor.
 
 use super::{
     actor::section,
-    sim::{START_FLOOR_VIEW, start_floor},
-    state::{Output, State, TimeoutReason},
+    sim::{START_FLOOR_VIEW, SignedEd, SimFinalizer, SimFloor},
+    state::{BlockReason, Output, State, TimeoutReason},
     types::{
-        Batch, Candidate, Floor, Id, MAX_SUMMARY_BATCHES_PER_TICK, NullifiedBitmap, Record,
-        Statement, Vote,
+        Batch, Candidate, Id, MAX_SUMMARY_BATCHES_PER_TICK, NullifiedBitmap, Record, Statement,
+        Vote,
     },
-    verifier::{Verifier, fixture},
+    verifier::{Certificate, Finalizer, Unsigned, Verifier},
 };
 use crate::{
     Viewable,
-    simplex::elector::{Config as ElectorConfig, RoundRobin, RoundRobinElector},
+    simplex::{
+        elector::{Config as ElectorConfig, RoundRobin, RoundRobinElector},
+        types::Finalization,
+    },
     types::{Epoch, Participant, Round, View},
 };
 use commonware_cryptography::{
     Sha256, certificate::Roster as _, ed25519::PublicKey, sha256::Digest as D,
 };
+use commonware_parallel::Sequential;
+use commonware_utils::test_rng;
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::collections::{BTreeMap, BTreeSet};
 
-type FuzzState = State<PublicKey, D, RoundRobinElector<Verifier<PublicKey>>>;
-type Out = Output<PublicKey, D>;
+type FuzzState<F> = State<PublicKey, D, RoundRobinElector<Verifier<PublicKey, F>>, F>;
+type Out<F> = Output<PublicKey, D, F>;
+type FuzzRecord<F> = Record<D, <F as Finalizer>::WireSignature, <F as Finalizer>::Certificate>;
 
 #[derive(Clone, Debug)]
-enum Msg {
-    One(Statement<D>),
-    Many(Batch<D>),
+enum Msg<F: Finalizer> {
+    One(Statement<D, F::WireSignature>),
+    Many(Batch<D, F::WireSignature>),
+    Have(Round, Option<Participant>),
+    Finalization(Finalization<Verifier<PublicKey, F>, D>),
 }
 
-struct Node {
-    verifier: Verifier<PublicKey>,
-    state: FuzzState,
+struct Node<F: Finalizer> {
+    verifier: Verifier<PublicKey, F>,
+    state: FuzzState<F>,
     /// Every record the node journaled, also those pruned since.
-    journal: Vec<Record<D>>,
+    journal: Vec<FuzzRecord<F>>,
     /// Journal records in write order, excluding sections the actor has pruned.
-    kept: Vec<Record<D>>,
+    kept: Vec<FuzzRecord<F>>,
     /// View and parent of the pending proposal.
     propose: Option<(View, (View, D))>,
     /// View of the pending proposal request. Entering a higher view cancels the request.
@@ -68,9 +78,14 @@ struct Node {
     notarized: BTreeMap<View, BTreeSet<Id>>,
     finalized: BTreeMap<View, Candidate<D>>,
     restarts: usize,
+    checks: ChaCha8Rng,
+    /// Faulty senders blocked since restart.
+    blocked: BTreeSet<Participant>,
+    /// Requester eligible for a certificate in the current turn.
+    requester: Option<Participant>,
 }
 
-struct Harness {
+struct Harness<F: SimFinalizer> {
     seed: u64,
     rng: ChaCha8Rng,
     n: usize,
@@ -78,38 +93,50 @@ struct Harness {
     q: usize,
     genesis: Candidate<D>,
     /// The floor that each node is configured with at its start and at every restart.
-    configured_floor: Floor<D>,
-    nodes: Vec<Node>,
-    pool: Vec<(Participant, usize, Msg)>,
+    configured_floor: SimFloor<F>,
+    nodes: Vec<Node<F>>,
+    verifiers: Vec<Verifier<PublicKey, F>>,
+    verifier: Verifier<PublicKey, F>,
+    pool: Vec<(Participant, usize, Msg<F>)>,
     known: BTreeMap<Id, Candidate<D>>,
     /// Maps each block that an honest node holds to the parent view and payload it commits to.
     /// Honest nodes stay online, so fetching a block needs no entry for the extra copy.
     blocks: BTreeMap<D, (View, D)>,
     by_view: BTreeMap<View, Vec<Candidate<D>>>,
     all_final: BTreeMap<View, Candidate<D>>,
+    /// Journaled certificates available to faulty senders.
+    certs: BTreeMap<View, Finalization<Verifier<PublicKey, F>, D>>,
     stats: BTreeMap<&'static str, u64>,
     byz_on: bool,
+    /// Limits faults to signed Finalize votes and handover traffic.
+    quiet_byz: bool,
     chaos: bool,
     log: Vec<String>,
 }
 
-fn make_state(verifier: &Verifier<PublicKey>, floor: Floor<D>) -> FuzzState {
+fn make_state<F: Finalizer>(
+    verifier: &Verifier<PublicKey, F>,
+    floor: SimFloor<F>,
+    checks: &mut ChaCha8Rng,
+) -> FuzzState<F> {
     let elector = RoundRobin::<Sha256>::default().build(verifier.participants());
-    State::with_floor(Epoch::new(0), verifier.clone(), elector, floor)
+    State::with_floor(Epoch::new(0), verifier.clone(), elector, floor, checks)
 }
 
-impl Harness {
+impl<F: SimFinalizer> Harness<F> {
     /// Creates a harness whose nodes start and restart at a trusted floor at `floor_view` (genesis
     /// at view 0).
     fn new(seed: u64, n: usize, byz: usize, floor_view: u64) -> Self {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let schemes = fixture(&mut rng, n as u32).schemes;
+        let (verifiers, verifier) = F::committee(&mut rng, n as u32);
         let genesis = Candidate::genesis(Epoch::new(0), D::from([0u8; 32]));
-        let configured_floor = start_floor(&genesis, floor_view);
+        let (configured_floor, floor) = F::start_floor(&verifiers, &genesis, floor_view);
         let h = n - byz;
         let mut nodes = Vec::with_capacity(h);
-        for verifier in schemes.iter().take(h) {
-            let state = make_state(verifier, configured_floor.clone());
+        for (i, verifier) in verifiers.iter().take(h).enumerate() {
+            let mut checks = ChaCha8Rng::seed_from_u64(seed);
+            checks.set_stream(1 + i as u64);
+            let state = make_state(verifier, configured_floor.clone(), &mut checks);
             nodes.push(Node {
                 verifier: verifier.clone(),
                 state,
@@ -128,6 +155,9 @@ impl Harness {
                 notarized: BTreeMap::new(),
                 finalized: BTreeMap::new(),
                 restarts: 0,
+                checks,
+                blocked: BTreeSet::new(),
+                requester: None,
             });
         }
         let q = nodes[0].state.quorum();
@@ -135,7 +165,7 @@ impl Harness {
         known.insert(genesis.id(), genesis.clone());
         // Every honest node holds the block of a floor above genesis.
         let mut blocks = BTreeMap::new();
-        if let Floor::Finalized(floor) = &configured_floor {
+        if let Some(floor) = &floor {
             known.insert(floor.id(), floor.clone());
             blocks.insert(floor.payload, (View::zero(), genesis.payload));
         }
@@ -148,13 +178,17 @@ impl Harness {
             genesis,
             configured_floor,
             nodes,
+            verifiers,
+            verifier,
             pool: Vec::new(),
             known,
             blocks,
             by_view: BTreeMap::new(),
             all_final: BTreeMap::new(),
+            certs: BTreeMap::new(),
             stats: BTreeMap::new(),
             byz_on: true,
+            quiet_byz: false,
             chaos: true,
             log: Vec::new(),
         };
@@ -284,7 +318,7 @@ impl Harness {
         }
     }
 
-    fn on_own_vote(&mut self, i: usize, vote: &Vote<D>) {
+    fn on_own_vote(&mut self, i: usize, vote: &Vote<D, F::WireSignature>) {
         let v = vote.view();
         match vote {
             Vote::Notarize(c) => {
@@ -352,7 +386,7 @@ impl Harness {
                     self.fail(format!("node {i} duplicate Nullified record in v{v}"));
                 }
             }
-            Vote::Finalize(c) => {
+            Vote::Finalize(c, _) => {
                 let id = c.id();
                 let nd = &self.nodes[i];
                 if nd.finalize.contains_key(&v) {
@@ -395,7 +429,9 @@ impl Harness {
         {
             self.fail(format!("node {i} finalized two candidates in v{v}"));
         }
-        if signers >= self.q {
+        if F::TRANSFER.finalizations() {
+            self.stat("final_by_certificate");
+        } else if signers >= self.q {
             self.stat("final_by_votes");
         } else {
             self.stat("final_by_statements");
@@ -451,7 +487,11 @@ impl Harness {
 
     fn restart(&mut self, i: usize) {
         let verifier = self.nodes[i].verifier.clone();
-        let mut fresh = make_state(&verifier, self.configured_floor.clone());
+        let mut fresh = make_state(
+            &verifier,
+            self.configured_floor.clone(),
+            &mut self.nodes[i].checks,
+        );
         // The actor replays sections in ascending order, and each section in write order.
         let mut journal = self.nodes[i].kept.clone();
         journal.sort_by_key(|r| section(r.view()));
@@ -479,6 +519,7 @@ impl Harness {
         nd.requested_views.clear();
         nd.verify = None;
         nd.certify.clear();
+        nd.blocked.clear();
         nd.restarts += 1;
         let before_cv = nd.state.current_view();
         let out = fresh.end_replay();
@@ -511,7 +552,7 @@ impl Harness {
         self.apply_inner(i, out);
     }
 
-    fn apply(&mut self, i: usize, outs: Vec<Out>) {
+    fn apply(&mut self, i: usize, outs: Vec<Out<F>>) {
         // Every turn with records in two journal sections is cut.
         let sections: BTreeSet<u64> = outs
             .iter()
@@ -563,7 +604,7 @@ impl Harness {
     }
 
     /// Applies the outputs of one completed turn at node `i`, then checks its floor.
-    fn apply_inner(&mut self, i: usize, outs: Vec<Out>) {
+    fn apply_inner(&mut self, i: usize, outs: Vec<Out<F>>) {
         self.apply_effects(i, outs);
         self.check_floor(i);
         self.nodes[i].state.check_exit_index();
@@ -571,9 +612,9 @@ impl Harness {
 
     /// Applies the outputs of one turn at node `i`. After a crash, the outputs that survive it
     /// apply and no check of a completed turn runs.
-    fn apply_effects(&mut self, i: usize, outs: Vec<Out>) {
+    fn apply_effects(&mut self, i: usize, outs: Vec<Out<F>>) {
         let me = Participant::from_usize(i);
-        let mut recorded: Vec<Vote<D>> = Vec::new();
+        let mut recorded: Vec<Vote<D, F::WireSignature>> = Vec::new();
         for o in outs {
             match o {
                 Output::Record(rec) => {
@@ -594,9 +635,31 @@ impl Harness {
                         Record::Notarized { candidate, .. } => {
                             self.learn(candidate);
                         }
+                        Record::Floor(_) if F::TRANSFER.finalizations() => {
+                            self.fail(format!("signed node {i} journaled a Floor record"));
+                        }
                         Record::Finalized { candidate, signers } => {
                             self.learn(candidate);
-                            let cnt = signers.signers().count();
+                            let cnt = signers.receipt_signers().map_or(self.q, |s| s.count());
+                            if F::TRANSFER.finalizations() {
+                                let finalization = Finalization {
+                                    proposal: candidate.proposal(),
+                                    certificate: signers.clone(),
+                                };
+                                if !matches!(signers, Certificate::Finalization { parent_id, .. } if *parent_id == candidate.parent_id)
+                                    || !finalization.verify(
+                                        &mut test_rng(),
+                                        &self.verifier,
+                                        &Sequential,
+                                    )
+                                {
+                                    self.fail(format!(
+                                        "node {i} journaled v{} without a verifying certificate",
+                                        candidate.view()
+                                    ));
+                                }
+                                self.certs.insert(candidate.view(), finalization);
+                            }
                             self.log.push(format!(
                                 "node {i} FINAL v{} signers={cnt}",
                                 candidate.view()
@@ -632,12 +695,41 @@ impl Harness {
                         }
                     }
                 }
+                Output::BroadcastHave(round, target) => {
+                    for to in 0..self.h {
+                        if to != i {
+                            self.pool.push((me, to, Msg::Have(round, target)));
+                        }
+                    }
+                }
+                Output::SendFinalization { to, finalization } => {
+                    if self.nodes[i].requester.take() != Some(to) {
+                        self.fail(format!(
+                            "node {i} sent a certificate without a targeted Have from {to}"
+                        ));
+                    }
+                    let floor = self.nodes[i].state.highest_finalized();
+                    if finalization.proposal != floor.proposal()
+                        || !self.nodes[i].kept.iter().any(|record| matches!(
+                            record,
+                            Record::Finalized { candidate, signers } if candidate == floor && signers == &finalization.certificate
+                        ))
+                    {
+                        self.fail(format!("node {i} did not send its latest durable certificate"));
+                    }
+                    let to = to.get() as usize;
+                    if to < self.h {
+                        self.pool.push((me, to, Msg::Finalization(finalization)));
+                    } else {
+                        self.stat("answers_to_byzantine");
+                    }
+                }
                 Output::BroadcastBatch(b) => {
                     for s in b.statements() {
                         if let Statement::Notarize(c)
                         | Statement::Echo(c)
                         | Statement::Notarized(c)
-                        | Statement::Finalize(c)
+                        | Statement::Finalize(c, _)
                         | Statement::Finalized(c) = s
                         {
                             let c = c.clone();
@@ -725,7 +817,13 @@ impl Harness {
                             "honest node {i} blocked honest {sender} for {reason:?}"
                         ));
                     }
+                    self.nodes[i].blocked.insert(sender);
                     self.stat("blocks_of_byzantine");
+                    match reason {
+                        BlockReason::InvalidSignature => self.stat("blocks_invalid_signature"),
+                        BlockReason::InvalidCertificate => self.stat("blocks_invalid_certificate"),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -738,7 +836,7 @@ impl Harness {
         if !floor.view().is_zero()
             && !self.nodes[i].kept.iter().any(|r| match r {
                 Record::Finalized { candidate, .. } => candidate == floor,
-                Record::Floor(candidate) => candidate == floor,
+                Record::Floor(candidate) => !F::TRANSFER.finalizations() && candidate == floor,
                 _ => false,
             })
         {
@@ -762,9 +860,22 @@ impl Harness {
         };
         let before_cv = self.nodes[to].state.current_view();
         let before_hf = self.nodes[to].state.highest_finalized().view();
+        let handover = matches!(msg, Msg::Finalization(_));
         let out = match msg {
             Msg::One(s) => self.nodes[to].state.statement(from, s),
             Msg::Many(b) => self.nodes[to].state.batch(from, b),
+            Msg::Have(round, target) => {
+                if target == Some(Participant::from_usize(to))
+                    && round.epoch() == Epoch::new(0)
+                    && round.view() < before_hf
+                {
+                    self.nodes[to].requester = Some(from);
+                }
+                self.nodes[to].state.have(from, round, target)
+            }
+            Msg::Finalization(finalization) => {
+                self.nodes[to].state.finalization(from, finalization)
+            }
         };
         let after_cv = self.nodes[to].state.current_view();
         let after_hf = self.nodes[to].state.highest_finalized().view();
@@ -772,6 +883,13 @@ impl Harness {
             self.stat("floor_adopted_same_cv");
         }
         self.apply(to, out);
+        if handover
+            && self.nodes[to].state.highest_finalized().view() > before_hf
+            && (from.get() as usize) >= self.h
+        {
+            self.stat("installs_from_byzantine");
+        }
+        self.nodes[to].requester = None;
         true
     }
 
@@ -933,6 +1051,18 @@ impl Harness {
         }
         let e = Epoch::new(0);
         let b = Participant::from_usize(self.rng.random_range(self.h..self.n));
+        if self.quiet_byz {
+            if self.rng.random_bool(0.5) {
+                self.byz_handover(b);
+            } else {
+                self.byz_finalize();
+            }
+            return;
+        }
+        if F::TRANSFER.finalizations() && self.rng.random_bool(0.2) {
+            self.byz_handover(b);
+            return;
+        }
         match self.rng.random_range(0..10u8) {
             0 | 1 => {
                 // Build a fork on a plausible parent. A Byzantine leader can propose it.
@@ -986,7 +1116,14 @@ impl Harness {
                             0 => Statement::Notarize(c.clone()),
                             1 => Statement::Echo(c.clone()),
                             2 | 4 => Statement::Notarized(c.clone()),
-                            _ => Statement::Finalize(c.clone()),
+                            _ => {
+                                let valid =
+                                    !F::TRANSFER.finalizations() || self.rng.random_bool(0.5);
+                                Statement::Finalize(
+                                    c.clone(),
+                                    F::finalize_sig(&self.verifiers[bz], &c, valid),
+                                )
+                            }
                         };
                         self.pool.push((from, to, Msg::One(s)));
                     }
@@ -1052,27 +1189,110 @@ impl Harness {
         }
     }
 
+    /// Hand-over traffic from faulty sender `b` (signed-finalize only) to nodes that did not
+    /// block it: a `Have` that claims nothing, the highest journaled certificate, or that
+    /// certificate with another payload.
+    fn byz_handover(&mut self, b: Participant) {
+        let kind = self.rng.random_range(0..3u8);
+        if kind == 0 {
+            let round = Round::new(Epoch::new(0), View::zero());
+            for to in self.subset() {
+                if !self.nodes[to].blocked.contains(&b) {
+                    self.pool
+                        .push((b, to, Msg::Have(round, Some(Participant::from_usize(to)))));
+                }
+            }
+            self.stat("byz_handover");
+            return;
+        }
+        let msg = {
+            let Some(mut fin) = self.certs.values().next_back().cloned() else {
+                return;
+            };
+            if kind == 2 {
+                fin.proposal.payload = self.fresh();
+            }
+            Msg::Finalization(fin)
+        };
+        for to in self.subset() {
+            if !self.nodes[to].blocked.contains(&b) {
+                self.pool.push((b, to, msg.clone()));
+            }
+        }
+        self.stat("byz_handover");
+    }
+
+    /// Every faulty sender signs one known candidate near the tip, validly or not, for nodes
+    /// that did not block it (signed-finalize only).
+    fn byz_finalize(&mut self) {
+        let Some(c) = self.pick_known_near() else {
+            return;
+        };
+        for bz in self.h..self.n {
+            let from = Participant::from_usize(bz);
+            let valid = self.rng.random_bool(0.5);
+            let s = Statement::Finalize(c.clone(), F::finalize_sig(&self.verifiers[bz], &c, valid));
+            for to in self.subset() {
+                if !self.nodes[to].blocked.contains(&from) {
+                    self.pool.push((from, to, Msg::One(s.clone())));
+                }
+            }
+        }
+    }
+
     fn timeout(&mut self, i: usize, reason: TimeoutReason) {
         let v = self.nodes[i].state.current_view();
         let out = self.nodes[i].state.timeout(v, reason);
         self.check_summary(i, &out);
+        self.check_haves(i, &out);
         self.apply(i, out);
     }
 
     fn tick(&mut self, i: usize) {
         let out = self.nodes[i].state.summary_tick();
         self.check_summary(i, &out);
+        self.check_periodic_have(i, &out);
         self.apply(i, out);
     }
 
     /// Checks that node `i` sends at most B summary batches.
-    fn check_summary(&self, i: usize, out: &[Out]) {
+    fn check_summary(&self, i: usize, out: &[Out<F>]) {
         let batches = out
             .iter()
             .filter(|o| matches!(o, Output::BroadcastBatch(_)))
             .count();
         if batches > MAX_SUMMARY_BATCHES_PER_TICK {
             self.fail(format!("node {i} summary emitted {batches} batches"));
+        }
+    }
+
+    fn check_haves(&self, i: usize, out: &[Out<F>]) {
+        if out.iter().any(|o| matches!(o, Output::BroadcastHave(..))) {
+            self.fail(format!("node {i} sent Have on a timeout"));
+        }
+    }
+
+    fn check_periodic_have(&self, i: usize, out: &[Out<F>]) {
+        let mut haves = out.iter().filter_map(|o| match o {
+            Output::BroadcastHave(round, target) => Some((*round, *target)),
+            _ => None,
+        });
+        let view = self.nodes[i].state.highest_finalized().view();
+        let expected = Round::new(Epoch::new(0), view);
+        if F::TRANSFER.finalizations() {
+            match haves.next() {
+                Some((round, target))
+                    if round == expected
+                        && target.is_none_or(|p| {
+                            p.get() as usize != i && (p.get() as usize) < self.n
+                        }) => {}
+                have => self.fail(format!("node {i} sent invalid periodic Have {have:?}")),
+            }
+        }
+        if haves.next().is_some() {
+            self.fail(format!(
+                "node {i} sent an unexpected Have on its periodic tick"
+            ));
         }
     }
 
@@ -1186,7 +1406,7 @@ impl Harness {
 
 /// Runs the fuzz harness for each of `seeds` from genesis, and for a quarter as many seeds (at
 /// least 40) from a trusted floor at the end of journal section 0.
-fn run_fuzz(
+fn run_fuzz<F: SimFinalizer>(
     n: usize,
     byz: usize,
     seeds: std::ops::Range<u64>,
@@ -1196,7 +1416,8 @@ fn run_fuzz(
     let floored = (seeds.end - seeds.start).div_ceil(4).max(40);
     let floored = (FLOORED_SEEDS..FLOORED_SEEDS + floored).map(|seed| (seed, START_FLOOR_VIEW));
     for (seed, floor_view) in seeds.map(|seed| (seed, 0)).chain(floored) {
-        let mut h = Harness::new(seed, n, byz, floor_view);
+        let mut h = Harness::<F>::new(seed, n, byz, floor_view);
+        h.quiet_byz = F::TRANSFER.finalizations() && seed % 2 == 1;
         h.adversarial(steps);
         h.check_map_bounds();
         assert!(
@@ -1228,7 +1449,7 @@ fn assert_section_coverage(sets: &[&BTreeMap<&'static str, u64>]) {
 
 #[test]
 fn fuzz_n4_coordinated_byz_restarts_and_crash_cuts() {
-    let stats = run_fuzz(4, 1, 0..1000, 500);
+    let stats = run_fuzz::<Unsigned>(4, 1, 0..1000, 500);
     assert_section_coverage(&[&stats]);
     assert!(*stats.get("finalize_without_own_notarize").unwrap_or(&0) > 0);
     assert!(*stats.get("crash_cuts").unwrap_or(&0) > 0);
@@ -1241,8 +1462,8 @@ fn fuzz_n4_coordinated_byz_restarts_and_crash_cuts() {
 
 #[test]
 fn fuzz_n5_n6_coordinated_byz_restarts_and_crash_cuts() {
-    let s5 = run_fuzz(5, 1, 0..250, 700);
-    let s6 = run_fuzz(6, 1, 0..250, 700);
+    let s5 = run_fuzz::<Unsigned>(5, 1, 0..250, 700);
+    let s6 = run_fuzz::<Unsigned>(6, 1, 0..250, 700);
     assert_section_coverage(&[&s5, &s6]);
     assert!(*s5.get("crash_cuts").unwrap_or(&0) > 0);
     assert!(*s6.get("crash_cuts").unwrap_or(&0) > 0);
@@ -1250,7 +1471,7 @@ fn fuzz_n5_n6_coordinated_byz_restarts_and_crash_cuts() {
 
 #[test]
 fn fuzz_n7_coordinated_byz_restarts_and_crash_cuts() {
-    let stats = run_fuzz(7, 2, 0..350, 800);
+    let stats = run_fuzz::<Unsigned>(7, 2, 0..350, 800);
     assert_section_coverage(&[&stats]);
     assert!(*stats.get("finalize_without_own_notarize").unwrap_or(&0) > 0);
     assert!(*stats.get("crash_cuts").unwrap_or(&0) > 0);
@@ -1259,8 +1480,39 @@ fn fuzz_n7_coordinated_byz_restarts_and_crash_cuts() {
 
 #[test]
 fn fuzz_n4_long_runs() {
-    let stats = run_fuzz(4, 1, 5000..5200, 2500);
+    let stats = run_fuzz::<Unsigned>(4, 1, 5000..5200, 2500);
     assert_section_coverage(&[&stats]);
     assert!(*stats.get("final_by_statements").unwrap_or(&0) > 0);
     assert!(*stats.get("final_by_votes").unwrap_or(&0) > 0);
+}
+/// The fuzz harness with signed finalize votes and certificate hand-over: safety, certified
+/// floors, and fair-suffix liveness. Faulty signatures fail quorum attempts at n = 4 and n = 7.
+/// At n = 4, where floors also move before the fair suffix, faulty senders also fail the
+/// hand-over check, and honest nodes answer their `Have` and install the
+/// certificates they hand over. The run at n = 7 does not require one.
+#[test]
+fn fuzz_signed_n4_n7_coordinated_byz_restarts_and_crash_cuts() {
+    let s4 = run_fuzz::<SignedEd>(4, 1, 0..60, 500);
+    let s7 = run_fuzz::<SignedEd>(7, 2, 0..20, 800);
+    assert_section_coverage(&[&s4, &s7]);
+    let n4_only = [
+        "blocks_invalid_certificate",
+        "installs_from_byzantine",
+        "answers_to_byzantine",
+    ];
+    for (stats, extra) in [(&s4, &n4_only[..]), (&s7, &[][..])] {
+        for key in [
+            "crash_cuts",
+            "restarts",
+            "byz_forks",
+            "blocks_invalid_signature",
+            "final_by_certificate",
+        ]
+        .iter()
+        .chain(extra)
+        {
+            assert!(*stats.get(key).unwrap_or(&0) > 0, "{key}: {stats:?}");
+        }
+        assert_eq!(stats.get("final_by_statements"), None);
+    }
 }
