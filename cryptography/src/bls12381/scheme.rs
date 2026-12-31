@@ -38,7 +38,7 @@ use alloc::vec::Vec;
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Copying, DecodeExt, EncodeFixed, Error as CodecError, FixedArray, FixedSize, Read,
-    ReadExt, Write,
+    ReadExt, Write, util::at_least,
 };
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
@@ -50,7 +50,6 @@ use core::{
     ops::Deref,
 };
 use rand_core::CryptoRng;
-use zeroize::Zeroizing;
 
 const CURVE_NAME: &str = "bls12381";
 
@@ -79,13 +78,13 @@ impl Read for PrivateKey {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let raw = Zeroizing::new(<[u8; Self::SIZE]>::read(buf)?);
-        let key = Private::decode(Copying(raw.as_ref()))
+        at_least(buf, Self::SIZE)?;
+        let mut raw = Secret::new([0; Self::SIZE]);
+        raw.expose_mut(|raw| buf.copy_to_slice(raw));
+        let key = raw
+            .expose(|raw| Private::decode(Copying(raw)))
             .map_err(|e| CodecError::Wrapped(CURVE_NAME, e.into()))?;
-        Ok(Self {
-            raw: Secret::new(*raw),
-            key,
-        })
+        Ok(Self { raw, key })
     }
 }
 
@@ -95,11 +94,9 @@ impl FixedSize for PrivateKey {
 
 impl From<Private> for PrivateKey {
     fn from(key: Private) -> Self {
-        let raw = Zeroizing::new(key.expose(|s| s.encode_fixed()));
-        Self {
-            raw: Secret::new(*raw),
-            key,
-        }
+        let mut raw = Secret::new([0; group::PRIVATE_KEY_LENGTH]);
+        raw.expose_mut(|raw| key.write(&mut raw.as_mut_slice()));
+        Self { raw, key }
     }
 }
 

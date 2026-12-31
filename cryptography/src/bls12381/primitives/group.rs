@@ -16,7 +16,7 @@
 use super::variant::Variant;
 use crate::Secret;
 #[cfg(not(feature = "std"))]
-use alloc::{vec, vec::Vec};
+use alloc::{boxed::Box, vec, vec::Vec};
 use blst::{
     BLS12_381_G1, BLS12_381_G2, BLST_ERROR, Pairing, blst_bendian_from_fp12,
     blst_bendian_from_scalar, blst_expand_message_xmd, blst_fp12, blst_fr, blst_fr_add,
@@ -37,6 +37,7 @@ use commonware_codec::{
     Buf, EncodeSize,
     Error::{self, Invalid},
     FixedArray, FixedSize, Read, ReadExt, Write,
+    util::at_least,
 };
 use commonware_formatting::Hex;
 use commonware_math::algebra::{
@@ -46,6 +47,7 @@ use commonware_math::algebra::{
 use commonware_parallel::{Grid, Strategy};
 use commonware_utils::{Participant, Widen};
 use core::{
+    borrow::{Borrow, BorrowMut},
     fmt::{Debug, Display, Formatter},
     hash::{Hash, Hasher},
     iter,
@@ -55,7 +57,70 @@ use core::{
 };
 use ctutils::{Choice, CtEq};
 use rand_core::CryptoRng;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing, optimization_barrier};
+
+/// Returns the scalars of a tile as the null-terminated array that blst reads.
+const fn scalar_pointers([first, second]: [&[u8]; 2]) -> [*const u8; 3] {
+    let second = if second.is_empty() {
+        ptr::null()
+    } else {
+        second.as_ptr()
+    };
+    [first.as_ptr(), second, ptr::null()]
+}
+
+/// A point on the heap that wipes itself on drop.
+///
+/// A multi-scalar multiplication keeps its partial sums in it if the scalars are secret, because the
+/// strategy can move them between buffers.
+struct WipedPoint<P: Default>(Box<P>);
+
+impl<P: Default> Default for WipedPoint<P> {
+    fn default() -> Self {
+        Self(Box::default())
+    }
+}
+
+impl<P: Default> Borrow<P> for WipedPoint<P> {
+    fn borrow(&self) -> &P {
+        &self.0
+    }
+}
+
+impl<P: Default> BorrowMut<P> for WipedPoint<P> {
+    fn borrow_mut(&mut self) -> &mut P {
+        &mut self.0
+    }
+}
+
+impl<P: Default> Drop for WipedPoint<P> {
+    fn drop(&mut self) {
+        // The default point is the one at infinity, which blst represents by zeros.
+        *self.0 = P::default();
+        optimization_barrier(&*self.0);
+    }
+}
+
+/// Returns the terms of a multi-scalar multiplication that are not zero, with the scalars as the
+/// adjacent little-endian integers that blst reads.
+fn pack_secret<G: Additive + Copy>(
+    points: &[G],
+    scalars: &[Scalar],
+) -> (Vec<G>, Zeroizing<Vec<u8>>) {
+    assert_eq!(points.len(), scalars.len(), "mismatched lengths");
+    let mut kept = Vec::with_capacity(points.len());
+    let mut packed = Zeroizing::new(Vec::with_capacity(points.len() * SCALAR_LENGTH));
+    for (point, scalar) in points.iter().zip(scalars) {
+        // The type of blst wipes itself on drop.
+        let scalar = scalar.as_blst_scalar();
+        if *point == G::zero() || all_zero(&scalar.b).into() {
+            continue;
+        }
+        kept.push(*point);
+        packed.extend_from_slice(&scalar.b);
+    }
+    (kept, packed)
+}
 
 fn all_zero(bytes: &[u8]) -> Choice {
     bytes
@@ -82,6 +147,9 @@ const MAX_WINDOW: usize = 24;
 /// tiles of a window are added, and the window sums are combined from the highest with `window`
 /// doublings between them.
 ///
+/// `compute_tile` takes the scalars of its points in one slice. The second slice is empty, unless the
+/// tile has two points whose scalars are not adjacent. Each slice then holds one scalar.
+///
 /// `affine_points` must hold at least two points.
 #[allow(clippy::too_many_arguments)]
 fn msm_tiled<A, P>(
@@ -90,7 +158,7 @@ fn msm_tiled<A, P>(
     nbits: usize,
     scratch_words: usize,
     strategy: &impl Strategy,
-    compute_tile: impl Fn(&[A], &[u8], &mut [u64], usize, usize) -> P + Sync,
+    compute_tile: impl Fn(&[A], [&[u8]; 2], &mut [u64], usize, usize) -> P + Sync,
     add: impl Fn(&P, &P) -> P + Sync,
     double: impl Fn(&P) -> P + Sync,
 ) -> P
@@ -142,17 +210,15 @@ where
                 // points. A one-point tile pads with a copy of its point under a zero scalar,
                 // which adds nothing.
                 let sum = if let [point] = points {
-                    let mut padded = [0u8; 2 * SCALAR_LENGTH];
-                    padded[..nbytes].copy_from_slice(scalars);
                     compute_tile(
                         &[*point; 2],
-                        &padded[..2 * nbytes],
+                        [scalars, &[0; SCALAR_LENGTH][..nbytes]],
                         scratch,
                         row * window,
                         window,
                     )
                 } else {
-                    compute_tile(points, scalars, scratch, row * window, window)
+                    compute_tile(points, [scalars, &[]], scratch, row * window, window)
                 };
                 (row, sum)
             },
@@ -213,7 +279,9 @@ pub struct Scalar(pub(crate) blst_fr);
 impl arbitrary::Arbitrary<'_> for Scalar {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         let ikm = u.arbitrary::<[u8; IKM_LENGTH]>()?;
-        Ok(Self::from_ikm(&ikm))
+        let mut out = Self::zero();
+        out.set_from_ikm(&ikm);
+        Ok(out)
     }
 }
 
@@ -290,13 +358,13 @@ impl SmallScalar {
 
 impl From<SmallScalar> for Scalar {
     fn from(small: SmallScalar) -> Self {
-        let mut fr = blst_fr::default();
+        let mut out = Self::zero();
         // SAFETY: small.inner is a valid blst_scalar with only the lower 128 bits set,
         // which is well within the field modulus.
         unsafe {
-            blst_fr_from_scalar(&mut fr, &small.inner);
+            blst_fr_from_scalar(&mut out.0, &small.inner);
         }
-        Self(fr)
+        out
     }
 }
 
@@ -476,9 +544,10 @@ pub struct Private {
 impl Private {
     /// Creates a new private key from a scalar.
     pub fn new(private: Scalar) -> Self {
-        Self {
-            scalar: Secret::new(private),
-        }
+        // Copy instead of a move, so that the parameter wipes itself on drop.
+        let mut scalar = Secret::new(Scalar::zero());
+        scalar.expose_mut(|scalar| scalar.0.clone_from(&private.0));
+        Self { scalar }
     }
 
     /// Temporarily exposes the inner scalar to a closure.
@@ -506,8 +575,9 @@ impl Read for Private {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
-        let scalar = Scalar::read_cfg(buf, &ScalarReadCfg::RejectZero)?;
-        Ok(Self::new(scalar))
+        let mut scalar = Secret::new(Scalar::zero());
+        scalar.expose_mut(|scalar| scalar.decode_from(buf, &ScalarReadCfg::RejectZero))?;
+        Ok(Self { scalar })
     }
 }
 
@@ -516,8 +586,10 @@ impl FixedSize for Private {
 }
 
 impl Random for Private {
-    fn random(rng: impl CryptoRng) -> Self {
-        Self::new(Scalar::random(rng))
+    fn random(mut rng: impl CryptoRng) -> Self {
+        let mut scalar = Secret::new(Scalar::zero());
+        scalar.expose_mut(|scalar| scalar.randomize(&mut rng));
+        Self { scalar }
     }
 }
 
@@ -532,18 +604,51 @@ impl arbitrary::Arbitrary<'_> for Private {
 pub const PRIVATE_KEY_LENGTH: usize = SCALAR_LENGTH;
 
 impl Scalar {
-    /// Creates a scalar from input key material.
+    /// Replaces the value with a scalar from input key material.
     ///
     /// Uses IETF BLS KeyGen which loops internally until a non-zero value is produced.
-    fn from_ikm(ikm: &[u8; IKM_LENGTH]) -> Self {
+    fn set_from_ikm(&mut self, ikm: &[u8; IKM_LENGTH]) {
+        // The type of blst wipes itself on drop.
         let mut sc = blst_scalar::default();
-        let mut ret = blst_fr::default();
         // SAFETY: ikm is a valid 64-byte buffer; blst_keygen handles null key_info.
         unsafe {
             blst_keygen(&mut sc, ikm.as_ptr(), ikm.len(), ptr::null(), 0);
-            blst_fr_from_scalar(&mut ret, &sc);
+            blst_fr_from_scalar(&mut self.0, &sc);
         }
-        Self(ret)
+    }
+
+    /// Replaces the value with a random **non-zero** one.
+    fn randomize(&mut self, rng: &mut impl CryptoRng) {
+        let mut ikm = Zeroizing::new([0u8; IKM_LENGTH]);
+        rng.fill_bytes(ikm.as_mut());
+        self.set_from_ikm(&ikm);
+    }
+
+    /// Replaces the value with an encoded one, and leaves no copy of the encoding.
+    ///
+    /// If this fails, the value is unspecified.
+    fn decode_from(&mut self, buf: &mut impl Buf, cfg: &ScalarReadCfg) -> Result<(), Error> {
+        at_least(buf, Self::SIZE)?;
+        let mut bytes = Zeroizing::new([0u8; Self::SIZE]);
+        buf.copy_to_slice(bytes.as_mut());
+        // SAFETY: bytes is a valid 32-byte array. blst_scalar_fr_check validates in-range.
+        //
+        // For private key material, callers pass `RejectZero` to preserve the
+        // IETF BLS non-zero secret-key requirement:
+        // * https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-bls-signature-03#section-2.3
+        // * https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-bls-signature-04#section-2.3
+        unsafe {
+            let mut scalar = blst_scalar::default();
+            blst_scalar_from_bendian(&mut scalar, bytes.as_ptr());
+            if !blst_scalar_fr_check(&scalar) {
+                return Err(Invalid("Scalar", "Invalid"));
+            }
+            blst_fr_from_scalar(&mut self.0, &scalar);
+        }
+        if *cfg == ScalarReadCfg::RejectZero && *self == Self::zero() {
+            return Err(Invalid("Scalar", "Invalid"));
+        }
+        Ok(())
     }
 
     /// Maps arbitrary bytes to a scalar using RFC9380 hash-to-field.
@@ -576,15 +681,15 @@ impl Scalar {
         }
 
         // Transform expanded bytes with modular reduction
-        let mut fr = blst_fr::default();
+        let mut out = Self::zero();
         // SAFETY: uniform_bytes is a valid 48-byte buffer.
         unsafe {
             let mut scalar = blst_scalar::default();
             blst_scalar_from_be_bytes(&mut scalar, uniform_bytes.as_ptr(), L);
-            blst_fr_from_scalar(&mut fr, &scalar);
+            blst_fr_from_scalar(&mut out.0, &scalar);
         }
 
-        Self(fr)
+        out
     }
 
     /// Creates a new scalar from the given limbs in little-endian representation.
@@ -592,13 +697,13 @@ impl Scalar {
     /// The limbs represent an integer `l[0] + l[1]*2^64 + l[2]*2^128 + l[3]*2^192`, which is then
     /// converted into [`blst_fr`]'s internal Montgomery form.
     pub fn from_limbs(limbs: [u64; 4]) -> Self {
-        let mut ret = blst_fr::default();
+        let mut ret = Self::zero();
 
         // SAFETY: blst_fr_from_uint64 reads exactly 4 u64 values from the buffer.
         //
         // Reference: https://github.com/supranational/blst/blob/415d4f0e2347a794091836a3065206edfd9c72f3/bindings/blst.h#L102
-        unsafe { blst_fr_from_uint64(&mut ret, limbs.as_ptr()) };
-        Self(ret)
+        unsafe { blst_fr_from_uint64(&mut ret.0, limbs.as_ptr()) };
+        ret
     }
 
     /// Creates a new scalar from the provided integer.
@@ -722,26 +827,8 @@ impl Read for Scalar {
     type Cfg = ScalarReadCfg;
 
     fn read_cfg(buf: &mut impl Buf, cfg: &ScalarReadCfg) -> Result<Self, Error> {
-        let bytes = Zeroizing::new(<[u8; Self::SIZE]>::read(buf)?);
-        let mut ret = blst_fr::default();
-        // SAFETY: bytes is a valid 32-byte array. blst_scalar_fr_check validates in-range.
-        //
-        // For private key material, callers pass `RejectZero` to preserve the
-        // IETF BLS non-zero secret-key requirement:
-        // * https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-bls-signature-03#section-2.3
-        // * https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-bls-signature-04#section-2.3
-        unsafe {
-            let mut scalar = blst_scalar::default();
-            blst_scalar_from_bendian(&mut scalar, bytes.as_ptr());
-            if !blst_scalar_fr_check(&scalar) {
-                return Err(Invalid("Scalar", "Invalid"));
-            }
-            blst_fr_from_scalar(&mut ret, &scalar);
-        }
-        let out = Self(ret);
-        if *cfg == ScalarReadCfg::RejectZero && out == Self::zero() {
-            return Err(Invalid("Scalar", "Invalid"));
-        }
+        let mut out = Self::zero();
+        out.decode_from(buf, cfg)?;
         Ok(out)
     }
 }
@@ -896,19 +983,19 @@ impl Field for Scalar {
         if *self == Self::zero() {
             return Self::zero();
         }
-        let mut ret = blst_fr::default();
+        let mut ret = Self::zero();
         // SAFETY: Input is non-zero (checked above); blst_fr_inverse is defined for non-zero.
-        unsafe { blst_fr_inverse(&mut ret, &self.0) };
-        Self(ret)
+        unsafe { blst_fr_inverse(&mut ret.0, &self.0) };
+        ret
     }
 }
 
 impl Random for Scalar {
     /// Returns a random **non-zero** scalar.
     fn random(mut rng: impl CryptoRng) -> Self {
-        let mut ikm = Zeroizing::new([0u8; IKM_LENGTH]);
-        rng.fill_bytes(ikm.as_mut());
-        Self::from_ikm(&ikm)
+        let mut out = Self::zero();
+        out.randomize(&mut rng);
+        out
     }
 }
 
@@ -936,10 +1023,10 @@ impl FieldNTT for Scalar {
     }
 
     fn div_2(&self) -> Self {
-        let mut ret = blst_fr::default();
+        let mut ret = Self::zero();
         // SAFETY: blst_fr_rshift supports in-place (ret==a). Both pointers valid.
-        unsafe { blst_fr_rshift(&mut ret, &self.0, 1) };
-        Self(ret)
+        unsafe { blst_fr_rshift(&mut ret.0, &self.0, 1) };
+        ret
     }
 }
 
@@ -1111,23 +1198,38 @@ impl G1 {
             })
             .unzip();
 
-        if points_filtered.is_empty() {
-            return Self::zero();
-        }
-        let npoints = points_filtered.len();
-
-        // Convert to affine points
-        let affine_points = Self::batch_to_affine(&points_filtered);
-
         // Flatten scalars into contiguous byte array
         let scalar_bytes: Vec<u8> = scalars_filtered
             .iter()
             .flat_map(|s| s[..nbytes].iter().copied())
             .collect();
 
+        Self::msm_packed::<blst_p1>(&points_filtered, &scalar_bytes, nbits, strategy)
+    }
+
+    /// Multiplies points by adjacent scalars of `nbits` bits. No point or scalar may be zero.
+    ///
+    /// `P` holds the partial sums. blst zeroes its scratch before it returns.
+    fn msm_packed<P>(
+        points: &[Self],
+        scalar_bytes: &[u8],
+        nbits: usize,
+        strategy: &impl Strategy,
+    ) -> Self
+    where
+        P: Default + BorrowMut<blst_p1> + Send,
+    {
+        if points.is_empty() {
+            return Self::zero();
+        }
+        let npoints = points.len();
+
+        // Convert to affine points
+        let affine_points = Self::batch_to_affine(points);
+
         // One point has no grid to tile, and blst multiplies it through a window table.
         if npoints == 1 {
-            return Self::msm_sequential(&affine_points, &scalar_bytes, nbits);
+            return Self::msm_sequential(&affine_points, scalar_bytes, nbits);
         }
 
         // blst's whole-input MSM multiplies a few points through per-point tables and more
@@ -1135,8 +1237,8 @@ impl G1 {
         // takes them where that finishes first.
         strategy.run(
             npoints,
-            || Self::msm_sequential(&affine_points, &scalar_bytes, nbits),
-            || Self::msm_parallel(&affine_points, &scalar_bytes, nbits, strategy),
+            || Self::msm_sequential(&affine_points, scalar_bytes, nbits),
+            || Self::msm_parallel::<P>(&affine_points, scalar_bytes, nbits, strategy),
         )
     }
 
@@ -1170,32 +1272,35 @@ impl G1 {
     }
 
     /// Runs blst's Pippenger bucket method in tiles cut by `strategy`.
-    fn msm_parallel(
+    fn msm_parallel<P>(
         affine_points: &[blst_p1_affine],
         scalars: &[u8],
         nbits: usize,
         strategy: &impl Strategy,
-    ) -> Self {
+    ) -> Self
+    where
+        P: Default + BorrowMut<blst_p1> + Send,
+    {
         // SAFETY: blst_p1s_mult_pippenger_scratch_sizeof(0) returns base scratch size.
         let scratch_size = unsafe { blst_p1s_mult_pippenger_scratch_sizeof(0) } / 8;
 
-        let result = msm_tiled(
+        let result: P = msm_tiled(
             affine_points,
             scalars,
             nbits,
             scratch_size,
             strategy,
             |points, scalars, scratch, bit0, window| {
-                let mut result = blst_p1::default();
+                let mut result = P::default();
                 // blst uses null-terminated pointer arrays
                 let p: [*const blst_p1_affine; 2] = [points.as_ptr(), ptr::null()];
-                let s: [*const u8; 2] = [scalars.as_ptr(), ptr::null()];
+                let s = scalar_pointers(scalars);
                 // SAFETY: `points` holds at least two points for the tile routine to read one
                 // ahead, `scalars` holds one `nbits` scalar per point, and scratch is sized for
                 // `window`.
                 unsafe {
                     blst_p1s_tile_pippenger(
-                        &mut result,
+                        result.borrow_mut(),
                         p.as_ptr(),
                         points.len(),
                         s.as_ptr(),
@@ -1208,19 +1313,19 @@ impl G1 {
                 result
             },
             |a, b| {
-                let mut result = blst_p1::default();
+                let mut result = P::default();
                 // SAFETY: blst_p1_add_or_double is safe for valid blst_p1 points.
-                unsafe { blst_p1_add_or_double(&mut result, a, b) };
+                unsafe { blst_p1_add_or_double(result.borrow_mut(), a.borrow(), b.borrow()) };
                 result
             },
             |a| {
-                let mut result = blst_p1::default();
+                let mut result = P::default();
                 // SAFETY: blst_p1_double is safe for valid blst_p1 points.
-                unsafe { blst_p1_double(&mut result, a) };
+                unsafe { blst_p1_double(result.borrow_mut(), a.borrow()) };
                 result
             },
         );
-        Self::from_blst_p1(result)
+        Self(*result.borrow())
     }
 }
 
@@ -1411,6 +1516,11 @@ impl Space<Scalar> for G1 {
             strategy,
         )
     }
+
+    fn msm_secret(points: &[Self], scalars: &[Scalar], strategy: &impl Strategy) -> Self {
+        let (points, scalars) = pack_secret(points, scalars);
+        Self::msm_packed::<WipedPoint<blst_p1>>(&points, &scalars, SCALAR_BITS, strategy)
+    }
 }
 
 impl Space<SmallScalar> for G1 {
@@ -1541,23 +1651,38 @@ impl G2 {
             })
             .unzip();
 
-        if points_filtered.is_empty() {
-            return Self::zero();
-        }
-        let npoints = points_filtered.len();
-
-        // Convert to affine points
-        let affine_points = Self::batch_to_affine(&points_filtered);
-
         // Flatten scalars into contiguous byte array
         let scalar_bytes: Vec<u8> = scalars_filtered
             .iter()
             .flat_map(|s| s[..nbytes].iter().copied())
             .collect();
 
+        Self::msm_packed::<blst_p2>(&points_filtered, &scalar_bytes, nbits, strategy)
+    }
+
+    /// Multiplies points by adjacent scalars of `nbits` bits. No point or scalar may be zero.
+    ///
+    /// `P` holds the partial sums. blst zeroes its scratch before it returns.
+    fn msm_packed<P>(
+        points: &[Self],
+        scalar_bytes: &[u8],
+        nbits: usize,
+        strategy: &impl Strategy,
+    ) -> Self
+    where
+        P: Default + BorrowMut<blst_p2> + Send,
+    {
+        if points.is_empty() {
+            return Self::zero();
+        }
+        let npoints = points.len();
+
+        // Convert to affine points
+        let affine_points = Self::batch_to_affine(points);
+
         // One point has no grid to tile, and blst multiplies it through a window table.
         if npoints == 1 {
-            return Self::msm_sequential(&affine_points, &scalar_bytes, nbits);
+            return Self::msm_sequential(&affine_points, scalar_bytes, nbits);
         }
 
         // blst's whole-input MSM multiplies a few points through per-point tables and more
@@ -1565,8 +1690,8 @@ impl G2 {
         // takes them where that finishes first.
         strategy.run(
             npoints,
-            || Self::msm_sequential(&affine_points, &scalar_bytes, nbits),
-            || Self::msm_parallel(&affine_points, &scalar_bytes, nbits, strategy),
+            || Self::msm_sequential(&affine_points, scalar_bytes, nbits),
+            || Self::msm_parallel::<P>(&affine_points, scalar_bytes, nbits, strategy),
         )
     }
 
@@ -1600,32 +1725,35 @@ impl G2 {
     }
 
     /// Runs blst's Pippenger bucket method in tiles cut by `strategy`.
-    fn msm_parallel(
+    fn msm_parallel<P>(
         affine_points: &[blst_p2_affine],
         scalars: &[u8],
         nbits: usize,
         strategy: &impl Strategy,
-    ) -> Self {
+    ) -> Self
+    where
+        P: Default + BorrowMut<blst_p2> + Send,
+    {
         // SAFETY: blst_p2s_mult_pippenger_scratch_sizeof(0) returns base scratch size.
         let scratch_size = unsafe { blst_p2s_mult_pippenger_scratch_sizeof(0) } / 8;
 
-        let result = msm_tiled(
+        let result: P = msm_tiled(
             affine_points,
             scalars,
             nbits,
             scratch_size,
             strategy,
             |points, scalars, scratch, bit0, window| {
-                let mut result = blst_p2::default();
+                let mut result = P::default();
                 // blst uses null-terminated pointer arrays
                 let p: [*const blst_p2_affine; 2] = [points.as_ptr(), ptr::null()];
-                let s: [*const u8; 2] = [scalars.as_ptr(), ptr::null()];
+                let s = scalar_pointers(scalars);
                 // SAFETY: `points` holds at least two points for the tile routine to read one
                 // ahead, `scalars` holds one `nbits` scalar per point, and scratch is sized for
                 // `window`.
                 unsafe {
                     blst_p2s_tile_pippenger(
-                        &mut result,
+                        result.borrow_mut(),
                         p.as_ptr(),
                         points.len(),
                         s.as_ptr(),
@@ -1638,19 +1766,19 @@ impl G2 {
                 result
             },
             |a, b| {
-                let mut result = blst_p2::default();
+                let mut result = P::default();
                 // SAFETY: blst_p2_add_or_double is safe for valid blst_p2 points.
-                unsafe { blst_p2_add_or_double(&mut result, a, b) };
+                unsafe { blst_p2_add_or_double(result.borrow_mut(), a.borrow(), b.borrow()) };
                 result
             },
             |a| {
-                let mut result = blst_p2::default();
+                let mut result = P::default();
                 // SAFETY: blst_p2_double is safe for valid blst_p2 points.
-                unsafe { blst_p2_double(&mut result, a) };
+                unsafe { blst_p2_double(result.borrow_mut(), a.borrow()) };
                 result
             },
         );
-        Self::from_blst_p2(result)
+        Self(*result.borrow())
     }
 }
 
@@ -1840,6 +1968,11 @@ impl Space<Scalar> for G2 {
             SCALAR_BITS,
             strategy,
         )
+    }
+
+    fn msm_secret(points: &[Self], scalars: &[Scalar], strategy: &impl Strategy) -> Self {
+        let (points, scalars) = pack_secret(points, scalars);
+        Self::msm_packed::<WipedPoint<blst_p2>>(&points, &scalars, SCALAR_BITS, strategy)
     }
 }
 
@@ -2422,6 +2555,14 @@ mod tests {
             <G as Space<Scalar>>::msm(&points, &scalars, &shared),
             expected
         );
+        assert_eq!(
+            explore(|strategy| <G as Space<Scalar>>::msm_secret(&points, &scalars, strategy)),
+            expected
+        );
+        assert_eq!(
+            <G as Space<Scalar>>::msm_secret(&points, &scalars, &shared),
+            expected
+        );
 
         // The same points with 128-bit scalars take the tiled path with fewer bits.
         let mut rng = test_rng();
@@ -2475,13 +2616,17 @@ mod tests {
                     windows.lock().insert(window);
                     assert_eq!(scratch.len(), scratch_words << (window - 1));
                     assert_eq!(bit0 % window, 0);
-                    assert_eq!(scalars.len(), points.len() * nbytes);
+                    let [scalars, padding] = scalars;
+                    assert_eq!(scalars.len() + padding.len(), points.len() * nbytes);
                     let points = match points {
-                        [point, padding] if point == padding => {
-                            assert!(scalars[nbytes..].iter().all(|&byte| byte == 0));
+                        [point, copy] if point == copy => {
+                            assert_eq!(padding, vec![0; nbytes]);
                             &points[..1]
                         }
-                        [_, _, ..] => points,
+                        [_, _, ..] => {
+                            assert!(padding.is_empty());
+                            points
+                        }
                         _ => panic!("a tile must hold at least two points, got {}", points.len()),
                     };
                     let mut shortest = shortest.lock();
@@ -2576,6 +2721,10 @@ mod tests {
             for strategy in &cutting_strategies() {
                 assert_eq!(
                     <G1 as Space<Scalar>>::msm(&points, &scalars, strategy),
+                    expected
+                );
+                assert_eq!(
+                    <G1 as Space<Scalar>>::msm_secret(&points, &scalars, strategy),
                     expected
                 );
             }

@@ -2450,6 +2450,7 @@ dependencies = [
  "commonware-cryptography-sha2",
  "commonware-cryptography-wots-c",
  "commonware-math",
+ "commonware-parallel",
  "commonware-utils",
  "rand_core 0.10.1",
  "zeroize",

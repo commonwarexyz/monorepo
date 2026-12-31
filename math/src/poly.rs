@@ -11,6 +11,7 @@ use commonware_utils::{TryCollect, non_empty_vec, ordered::Map, vec::NonEmptyVec
 use core::{
     fmt::Debug,
     iter,
+    mem::needs_drop,
     num::NonZeroU32,
     ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign},
 };
@@ -22,6 +23,10 @@ use std::borrow::Cow;
 const MIN_POINTS_FOR_MSM: usize = 2;
 
 /// A polynomial, with coefficients in `K`.
+///
+/// If the coefficients are secret, `K` must wipe itself on drop. Construction,
+/// arithmetic, evaluation and commitment then free no block that still holds one
+/// of them. [`Space::msm`] over polynomials does not promise this.
 #[derive(Clone)]
 pub struct Poly<K> {
     // Invariant: (1..=u32::MAX).contains(coeffs.len())
@@ -261,8 +266,19 @@ impl<K: Additive> Eq for Poly<K> {}
 
 impl<K: Additive> Poly<K> {
     fn merge_with(&mut self, rhs: &Self, f: impl Fn(&mut K, &K)) {
-        self.coeffs
-            .resize(self.coeffs.len().max(rhs.coeffs.len()), K::zero());
+        if self.len() < rhs.len() {
+            if needs_drop::<K>() {
+                // Coefficients that wipe themselves can be secret. Copy them to a block of the
+                // final size, because growing the vector would free its old block with the
+                // coefficients still in it.
+                let zero = K::zero();
+                *self = Self::from_iter_unchecked(
+                    (0..rhs.len_usize()).map(|i| self.coeffs.get(i).unwrap_or(&zero).clone()),
+                );
+            } else {
+                self.coeffs.resize(rhs.coeffs.len(), K::zero());
+            }
+        }
         self.coeffs
             .iter_mut()
             .zip(&rhs.coeffs)

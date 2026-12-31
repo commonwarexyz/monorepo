@@ -241,6 +241,18 @@ pub trait Space<R>:
     fn msm(points: &[Self], scalars: &[R], _strategy: &impl Strategy) -> Self {
         msm_naive(points, scalars)
     }
+
+    /// Calculate the same sum as [`Space::msm`] for secret scalars.
+    ///
+    /// No block that this frees holds a scalar or a partial sum. The time can
+    /// still depend on which scalars are zero. The caller owns the result, and
+    /// wipes it if it is secret.
+    ///
+    /// The default adds one product at a time and copies no scalar. A type
+    /// whose [`Space::msm`] is faster should override both.
+    fn msm_secret(points: &[Self], scalars: &[R], _strategy: &impl Strategy) -> Self {
+        msm_naive(points, scalars)
+    }
 }
 
 /// A naive implementation of [`Space::msm`].
