@@ -425,7 +425,7 @@ cfg_if::cfg_if! {
             future::AtomicWaker,
             sync::{
                 Arc, Mutex, MutexGuard,
-                atomic::{AtomicBool, AtomicUsize, Ordering},
+                atomic::{AtomicBool, AtomicUsize, Ordering, fence},
             },
         };
 
@@ -437,23 +437,17 @@ cfg_if::cfg_if! {
             mutex.lock().unwrap()
         }
 
-        struct ReadyState<T> {
-            published: VecDeque<T>,
-            reserved: usize,
-        }
-
         struct Ready<T> {
-            state: Mutex<ReadyState<T>>,
+            published: Mutex<VecDeque<T>>,
+            occupied: AtomicUsize,
             capacity: usize,
         }
 
         impl<T> Ready<T> {
             fn new(capacity: usize) -> Self {
                 Self {
-                    state: Mutex::new(ReadyState {
-                        published: VecDeque::new(),
-                        reserved: 0,
-                    }),
+                    published: Mutex::new(VecDeque::new()),
+                    occupied: AtomicUsize::new(0),
                     capacity,
                 }
             }
@@ -463,34 +457,35 @@ cfg_if::cfg_if! {
             }
 
             fn push(&self, message: T) -> Result<(), T> {
+                // A reservation occupies a slot before the message is visible.
+                if self
+                    .occupied
+                    .fetch_update(Ordering::SeqCst, Ordering::Relaxed, |n| {
+                        (n < self.capacity).then_some(n + 1)
+                    })
+                    .is_err()
                 {
-                    let mut state = lock(&self.state);
-                    if state.published.len() + state.reserved >= self.capacity {
-                        return Err(message);
-                    }
-                    state.reserved += 1;
+                    return Err(message);
                 }
 
                 loom::thread::yield_now();
-
-                let mut state = lock(&self.state);
-                state.reserved -= 1;
-                state.published.push_back(message);
+                lock(&self.published).push_back(message);
                 Ok(())
             }
 
             fn pop(&self) -> Option<T> {
-                loop {
-                    let mut state = lock(&self.state);
-                    if let Some(message) = state.published.pop_front() {
+                // Taking the mutex on an empty pop would order close before a
+                // racing push. ArrayQueue can observe an empty queue without it.
+                while self.occupied.load(Ordering::Relaxed) != 0 {
+                    let mut published = lock(&self.published);
+                    if let Some(message) = published.pop_front() {
+                        self.occupied.fetch_sub(1, Ordering::SeqCst);
                         return Some(message);
                     }
-                    if state.reserved == 0 {
-                        return None;
-                    }
-                    drop(state);
+                    drop(published);
                     loom::thread::yield_now();
                 }
+                None
             }
         }
     } else {
@@ -499,7 +494,7 @@ cfg_if::cfg_if! {
         use parking_lot::{Mutex, MutexGuard};
         use std::sync::{
             Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering, fence},
         };
 
         fn register_waker(waker: &AtomicWaker, task: &std::task::Waker) {
@@ -678,6 +673,14 @@ impl<T, M: Mode<T>> State<T, M> {
         // Common case: publish directly to ready without taking overflow lock.
         let message = match self.overflow.try_ready(&self.ready, message) {
             Ok(()) => {
+                // Either close drains this message or the sender observes close
+                // and drains it. The fences prevent both checks from missing.
+                //
+                // sender                   receiver
+                // push to ready            store closed
+                // fence(SeqCst)            fence(SeqCst)
+                // load closed              drain ready
+                fence(Ordering::SeqCst);
                 if self.closed.load(Ordering::Acquire) {
                     self.overflow.drain(&self.ready);
                     return M::ready_feedback(Feedback::Closed);
@@ -769,7 +772,9 @@ impl<T, M: Mode<T>> State<T, M> {
     }
 
     fn close(&self) {
+        // Pair with the sender's fence between its ready push and close check.
         self.closed.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
         self.overflow.drain(&self.ready);
     }
 }
