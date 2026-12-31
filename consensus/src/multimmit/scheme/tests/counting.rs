@@ -229,8 +229,12 @@ impl<R: certificate::Attester> certificate::Attester for Counted<R> {
         R::is_attributable()
     }
 
-    fn can_shrink_certificate(&self, certificate: &Self::Certificate) -> bool {
-        self.inner.can_shrink_certificate(certificate)
+    fn can_shrink_certificate<D: DigestTrait>(
+        &self,
+        subject: Self::Subject<'_, D>,
+        certificate: &Self::Certificate,
+    ) -> bool {
+        self.inner.can_shrink_certificate(subject, certificate)
     }
 
     fn shrink_certificate<'a, G, D, I, J>(

@@ -194,7 +194,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
         }
 
         // Prefer WOTS+C votes up to quorum so fallback signatures (and light-client rosters)
-        // are included only when needed to complete 2f+1.
+        // are included only when needed to reach quorum.
         wots.sort_by_key(|(signer, _)| *signer);
         let w_take = wots.len().min(quorum);
         wots.truncate(w_take);
@@ -611,6 +611,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Attester for Scheme<P,
         let mut seen = BTreeSet::new();
         let mut wots = Vec::new();
         let mut fallback = Vec::new();
+        let mut assigned_slot: Option<u32> = None;
         for att in attestations {
             if usize::from(att.signer) >= n {
                 return Err(AssemblyError::UnknownSigner(att.signer));
@@ -622,6 +623,15 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Attester for Scheme<P,
                 Some(Proof::Wots(s)) => {
                     if !self.wots.has_roots(att.signer) || (s.slot as usize) >= E::SLOTS {
                         return Err(AssemblyError::MalformedSignature(att.signer));
+                    }
+                    if self.policy == Policy::Assigned {
+                        match assigned_slot {
+                            Some(expected) if expected != s.slot => {
+                                return Err(AssemblyError::RecoveryFailed);
+                            }
+                            None => assigned_slot = Some(s.slot),
+                            _ => {}
+                        }
                     }
                     wots.push((att.signer, s.clone()));
                 }
@@ -642,7 +652,11 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Attester for Scheme<P,
         true
     }
 
-    fn can_shrink_certificate(&self, certificate: &Self::Certificate) -> bool {
+    fn can_shrink_certificate<D: Digest>(
+        &self,
+        subject: Subject<'_, D>,
+        certificate: &Self::Certificate,
+    ) -> bool {
         let quorum = N3f1::quorum(self.committee_size) as usize;
         let total = certificate
             .wots
@@ -652,7 +666,16 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Attester for Scheme<P,
                 .fallback
                 .as_ref()
                 .map_or(0, |f| f.signatures().len());
-        total > quorum || (certificate.fallback.is_some() && self.has_wots_roots)
+        if total > quorum {
+            return true;
+        }
+        if certificate.fallback.is_none() || !self.has_wots_roots {
+            return false;
+        }
+        let Some(route) = Route::new::<E, _>(self.policy, self.epoch, subject) else {
+            return false;
+        };
+        route.policy == Policy::Counter || route.assigned.is_some()
     }
 
     fn shrink_certificate<'a, R, D, I, J>(

@@ -501,11 +501,15 @@ pub trait Attester: Roster {
     /// are verified as they arrive.
     fn is_batchable() -> bool;
 
-    /// Returns whether `certificate` can be improved by replacing lower-priority signatures
-    /// with preferred local attestations or dropping surplus signers beyond quorum.
+    /// Returns whether `certificate` for `subject` can be improved by replacing lower-priority
+    /// signatures with preferred local attestations or dropping surplus signers beyond quorum.
     ///
     /// The default returns `false` so callers skip extra work for uniform or fixed-size schemes.
-    fn can_shrink_certificate(&self, _certificate: &Self::Certificate) -> bool {
+    fn can_shrink_certificate<D: Digest>(
+        &self,
+        _subject: Self::Subject<'_, D>,
+        _certificate: &Self::Certificate,
+    ) -> bool {
         false
     }
 
@@ -2487,8 +2491,12 @@ mod tests {
             S::is_batchable()
         }
 
-        fn can_shrink_certificate(&self, certificate: &Self::Certificate) -> bool {
-            self.inner.can_shrink_certificate(certificate)
+        fn can_shrink_certificate<D: Digest>(
+            &self,
+            subject: Self::Subject<'_, D>,
+            certificate: &Self::Certificate,
+        ) -> bool {
+            self.inner.can_shrink_certificate(subject, certificate)
         }
 
         fn shrink_certificate<'a, R, D, I, J>(

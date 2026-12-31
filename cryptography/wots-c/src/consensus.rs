@@ -1936,28 +1936,30 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
             return None;
         }
 
-        let entries: Vec<(u32, &P, Option<&EpochRoots<V, E>>)> = participants
+        let entries: Vec<_> = participants
             .iter()
             .zip(roots.iter())
             .enumerate()
             .map(|(i, (id, root))| (i as u32, id, root.as_ref()))
             .collect();
 
-        let built = strategy.map_collect_vec(&entries, |&(idx, id, roots)| match roots {
-            Some(roots) => {
-                let root_tree = build_roots_tree::<V>(idx, &roots.label, roots.roots());
-                let val_leaf =
-                    hash_validator_leaf::<P, V>(idx, id, &roots.label, root_tree[1].as_ref());
-                (
-                    Some(ValidatorOpening {
-                        identity: id.clone(),
-                        label: roots.label,
-                        root_tree,
-                    }),
-                    val_leaf,
-                )
-            }
-            None => (None, hash_empty_validator_leaf::<V>(idx)),
+        let built = strategy.map_collect_vec(&entries, |&(idx, id, roots)| {
+            roots.map_or_else(
+                || (None, hash_empty_validator_leaf::<V>(idx)),
+                |roots| {
+                    let root_tree = build_roots_tree::<V>(idx, &roots.label, roots.roots());
+                    let val_leaf =
+                        hash_validator_leaf::<P, V>(idx, id, &roots.label, root_tree[1].as_ref());
+                    (
+                        Some(ValidatorOpening {
+                            identity: id.clone(),
+                            label: roots.label,
+                            root_tree,
+                        }),
+                        val_leaf,
+                    )
+                },
+            )
         });
 
         let mut signers = Vec::with_capacity(n);
@@ -2509,7 +2511,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> AlignedEpochSuperTree<P, 
             return None;
         }
         let identities: Vec<P> = participants.iter().cloned().collect();
-        let registrations: Vec<Option<(Label, &[PublicKey<V>])>> = roots
+        let registrations: Vec<_> = roots
             .iter()
             .map(|entry| entry.as_ref().map(|r| (r.label, r.roots())))
             .collect();
@@ -3070,7 +3072,7 @@ macro_rules! impl_certificate_wots_c {
             where
                 R: $crate::consensus::__private::rand_core::CryptoRng,
                 D: $crate::consensus::__private::commonware_cryptography::Digest,
-                I: IntoIterator<
+                I: ::core::iter::IntoIterator<
                     Item = $crate::consensus::__private::commonware_cryptography::certificate::Attestation<
                         Self,
                     >,
@@ -3096,13 +3098,13 @@ macro_rules! impl_certificate_wots_c {
             where
                 R: $crate::consensus::__private::rand_core::CryptoRng,
                 D: $crate::consensus::__private::commonware_cryptography::Digest,
-                I: IntoIterator<
+                I: ::core::iter::IntoIterator<
                     Item = $crate::consensus::__private::commonware_cryptography::certificate::Attestation<
                         Self,
                     >,
                 >,
-                I::IntoIter: ExactSizeIterator,
-                J: IntoIterator<
+                I::IntoIter: ::core::iter::ExactSizeIterator,
+                J: ::core::iter::IntoIterator<
                     Item = &'a $crate::consensus::__private::commonware_cryptography::certificate::Attestation<
                         Self,
                     >,
@@ -3122,7 +3124,7 @@ macro_rules! impl_certificate_wots_c {
                 $crate::consensus::__private::commonware_cryptography::certificate::AssemblyError,
             >
             where
-                I: Iterator<
+                I: ::core::iter::Iterator<
                     Item = $crate::consensus::__private::commonware_cryptography::certificate::Attestation<
                         Self,
                     >,
@@ -4139,7 +4141,7 @@ mod tests {
             1 + AlignedOpening::SIZE + 1 + V::Digest::SIZE
         );
         assert_eq!(
-            AlignedProof::<V>::decode_cfg(aligned_bytes.clone(), &2).unwrap(),
+            AlignedProof::<V>::decode_cfg(aligned_bytes, &2).unwrap(),
             aligned
         );
         let limit = max_aligned_proof_hashes::<TreeLayout<4, 3>>(2, 1);
@@ -4739,7 +4741,7 @@ mod tests {
         let _ = max_aligned_proof_hashes::<TreeLayout<4096, 5>>(usize::MAX, u32::MAX as usize);
         let _ = max_aligned_proof_hashes_for_committee::<TreeLayout<4096, 5>>(u32::MAX);
 
-        // Verify widest decodable proofs fit their static bounds for both layouts.
+        // Verify aligned synthetic proofs at the committee-wide hash bound fit static size bounds.
         type V = WotsCBlake3W512;
         type E = TreeLayout<8, 3>;
         for n in [1u32, 4, 7, 16, 100] {
@@ -4825,7 +4827,7 @@ mod tests {
                 &Sequential,
             )
             .unwrap();
-        let aligned_one = aligned_tree.prove_certificate(cert_one.clone()).unwrap();
+        let aligned_one = aligned_tree.prove_certificate(cert_one).unwrap();
         assert!(aligned_one.proof.proof.len() <= max_aligned_proof_hashes::<E>(N, QUORUM));
         let one_val_siblings = aligned_one.proof.proof.len() - 3;
         assert!(aligned_lc.verify_certificate(&mut rng, sub_one, &aligned_one, &Sequential));
@@ -5321,7 +5323,7 @@ mod tests {
         let v1 = signer1.sign_after::<Sha256Digest>(subject, 0).unwrap();
         let v3 = signer3.sign_after::<Sha256Digest>(subject, 0).unwrap();
         let cert = partial_verifier
-            .assemble(non_empty![v0.clone(), v1.clone(), v3.clone()], &Sequential)
+            .assemble(non_empty![v0.clone(), v1.clone(), v3], &Sequential)
             .unwrap();
         assert!(partial_verifier.verify_certificate::<_, Sha256Digest>(
             &mut rng,
@@ -5538,6 +5540,9 @@ mod tests {
         struct Ok;
         struct Err;
         struct Vec;
+        struct Iterator;
+        struct IntoIterator;
+        struct ExactSizeIterator;
 
         #[derive(Clone)]
         pub struct CloneOnlyNs(std::vec::Vec<u8>);

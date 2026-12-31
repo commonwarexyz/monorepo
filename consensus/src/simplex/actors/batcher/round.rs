@@ -155,9 +155,20 @@ impl<
     ) -> (Certificate<S, D>, Vec<Participant>) {
         let scheme = self.verifier.scheme();
         let can_shrink = match &certificate {
-            Certificate::Notarization(n) => scheme.can_shrink_certificate(&n.certificate),
-            Certificate::Nullification(n) => scheme.can_shrink_certificate(&n.certificate),
-            Certificate::Finalization(f) => scheme.can_shrink_certificate(&f.certificate),
+            Certificate::Notarization(n) => scheme.can_shrink_certificate::<D>(
+                Subject::Notarize {
+                    proposal: &n.proposal,
+                },
+                &n.certificate,
+            ),
+            Certificate::Nullification(n) => scheme
+                .can_shrink_certificate::<D>(Subject::Nullify { round: n.round }, &n.certificate),
+            Certificate::Finalization(f) => scheme.can_shrink_certificate::<D>(
+                Subject::Finalize {
+                    proposal: &f.proposal,
+                },
+                &f.certificate,
+            ),
         };
         if !can_shrink {
             return (certificate, Vec::new());

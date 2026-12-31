@@ -156,7 +156,7 @@ pub(crate) const fn chain_max_pos(d: usize, chain: usize) -> u32 {
 /// Maps `d >= 1` codeword bytes into `L` antichain signing positions `out[0..L]`.
 #[inline]
 pub(crate) fn encode_positions(d: usize, symbols: &[u8], out: &mut [u16]) {
-    debug_assert!(d >= 1 && d <= MAX_D);
+    debug_assert!((1..=MAX_D).contains(&d));
     debug_assert_eq!(symbols.len(), d);
     match d {
         1 => {

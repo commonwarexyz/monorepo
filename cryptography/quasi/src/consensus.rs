@@ -1570,7 +1570,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig> AlignedEpochSuperTr
         }
         let _ = check_committee_size::<V, E>(participants.len())?;
         let identities: Vec<P> = participants.iter().cloned().collect();
-        let registrations: Vec<Option<(Label, &[V::Key])>> = roots
+        let registrations: Vec<_> = roots
             .iter()
             .map(|entry| entry.as_ref().map(|r| (r.label, r.roots())))
             .collect();
@@ -1837,14 +1837,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace>
         let participants = self.commitment.participants;
         let mut digest_index: BTreeMap<[u8; DIGEST_LEN], usize> = BTreeMap::new();
         let mut unique_digests: Vec<[u8; DIGEST_LEN]> = Vec::new();
-        let mut staged: Vec<(
-            Option<(
-                usize,
-                &'a Certificate<V, E>,
-                &'a AlignedCertificateProof<P, V, E>,
-            )>,
-            &'a [V::Digest],
-        )> = Vec::new();
+        let mut staged = Vec::new();
 
         for (subject, certificate, proof) in certificates {
             if !self.check_light_structure::<F>(certificate, proof) {
@@ -1870,7 +1863,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace>
         });
 
         let mut items = Vec::new();
-        let spans: Vec<(Option<Range<usize>>, &'a [V::Digest])> = staged
+        let spans: Vec<_> = staged
             .into_iter()
             .map(|(entry, proof_hashes)| {
                 let span = entry.map(|(idx, certificate, proof)| {
@@ -2642,7 +2635,7 @@ mod tests {
         let strategy = Sequential;
         let ns = b"soundness-check";
 
-        // Q1 requires n >= 92 under N3f1. Reject n = 91 across every entry point.
+        // Q1 uninterrupted threshold is n >= 92 under N3f1 (n = 90 also passes). Reject n = 91.
         let (p91, t91) = build_committee::<QuasiBlake3Q1, SlotMajor64>(91, 2, 10, &strategy);
         assert!(
             Generic::<EdPublicKey, QuasiBlake3Q1, SlotMajor64, TestNs>::verifier(ns, p91.clone())
@@ -2668,7 +2661,7 @@ mod tests {
             .is_none()
         );
 
-        // Q2 requires n >= 44 under N3f1. Reject n = 43.
+        // Q2 uninterrupted threshold is n >= 44 under N3f1 (n = 42 also passes). Reject n = 43.
         let (p43, _) = build_committee::<QuasiBlake3Q2, SlotMajor64>(43, 2, 11, &strategy);
         assert!(
             Generic::<EdPublicKey, QuasiBlake3Q2, SlotMajor64, TestNs>::verifier(ns, p43).is_none()
@@ -3602,6 +3595,9 @@ mod tests {
         struct Ok;
         struct Err;
         struct Vec;
+        struct Iterator;
+        struct IntoIterator;
+        struct ExactSizeIterator;
 
         #[derive(Clone)]
         pub struct CloneOnlyNs(std::vec::Vec<u8>);

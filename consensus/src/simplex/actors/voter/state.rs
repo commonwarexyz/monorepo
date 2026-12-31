@@ -4398,7 +4398,7 @@ mod tests {
         });
     }
 
-    /// An optimistic child cannot spend the key needed to abandon its parent.
+    /// An optimistic child may spend the last one-time key while the parent times out via fallback.
     #[test]
     fn optimistic_notarize_preserves_the_current_timeout() {
         deterministic::Runner::default().start(|mut context| async move {

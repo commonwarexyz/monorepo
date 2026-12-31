@@ -74,8 +74,8 @@
 //!
 //! Because Tier-1 Deterministic QUASI (and Salted Sugar-QUASI) authenticates quorum-level
 //! statements, `Attester::is_attributable()` returns `false`. [AttributableReporter] therefore
-//! drops per-vote activity and fault proofs for the whole scheme while continuing to verify and
-//! forward certificates.
+//! drops per-vote activity and fault proofs for the whole scheme while forwarding
+//! consensus-verified certificates without re-verifying them.
 //!
 //! [AttributableReporter]: crate::simplex::scheme::reporter::AttributableReporter
 

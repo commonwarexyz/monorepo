@@ -354,8 +354,12 @@ where
         S::is_batchable()
     }
 
-    fn can_shrink_certificate(&self, certificate: &Self::Certificate) -> bool {
-        self.inner.can_shrink_certificate(certificate)
+    fn can_shrink_certificate<D: Digest>(
+        &self,
+        subject: Self::Subject<'_, D>,
+        certificate: &Self::Certificate,
+    ) -> bool {
+        self.inner.can_shrink_certificate(subject, certificate)
     }
 
     fn shrink_certificate<'a, R, D, I, J>(

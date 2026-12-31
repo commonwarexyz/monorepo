@@ -39,11 +39,12 @@ use commonware_math::algebra::Random;
 use commonware_parallel::Sequential;
 use commonware_utils::{
     Faults as _, N3f1, NZU32, NZUsize, TestRng, TryFromIterator as _, non_empty, ordered::Map,
+    sync::Mutex,
 };
 use core::{iter::empty, marker::PhantomData};
 use rand_core::Rng as _;
 use rstest::rstest;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 type NotarizeLayout = TreeLayout<16, 0>;
 type QuasiLayout = TreeLayout<32, 0>;
@@ -99,7 +100,7 @@ impl Reporter for Collector {
             Activity::ConflictingFinalize(_) => "conflicting_finalize",
             Activity::NullifyFinalize(_) => "nullify_finalize",
         };
-        self.0.lock().unwrap().push(tag.to_string());
+        self.0.lock().push(tag.to_string());
         Feedback::Ok
     }
 }
@@ -358,7 +359,7 @@ fn per_role_slots_mutual_exclusion_and_crash_replay<S: Suite>(
 #[case::wots(PhantomData::<TestWotsSuite>, 4u32)]
 // SugarSuite committee.
 #[case::sugar(PhantomData::<TestSugarSuite>, 6u32)]
-fn cross_role_cross_slot_and_cross_scheme_forgeries_rejected<S: Suite>(
+fn cross_role_cross_slot_and_cross_epoch_forgeries_rejected<S: Suite>(
     #[case] _suite: PhantomData<S>,
     #[case] n: u32,
 ) {
@@ -550,7 +551,7 @@ fn stable_leader_k_terms_overflow_and_exhaustion<S: Suite>(
     ));
 }
 
-/// Checks zero registrations (SLH-DSA from view 1), partial Tier-1 and Counter registrations with
+/// Checks zero registrations (fallback from view 1), partial Tier-1 and Counter registrations with
 /// hybrid full/light certificates, and mid-epoch restart after losing Tier-1 or Counter trees.
 #[rstest]
 // WotsSuite committee (n = 4, q = 3).
@@ -653,7 +654,7 @@ fn optional_registrations_zero_partial_hybrid_and_lost_keys<S: Suite>(
     );
     let hybrid_n_light = partial_prover.prove(hybrid_n_cert.clone()).unwrap();
     assert!(partial_light.verify_certificate(&mut rng, n1_subj, &hybrid_n_light, &Sequential));
-    // HybridNotarize rejected for Finalize and past H1.
+    // HybridNotarize rejected for Finalize on full and light verifiers.
     assert!(!partial.verifier.verify_certificate(
         &mut rng,
         Subject::Finalize { proposal: &p1 },
@@ -895,7 +896,7 @@ fn shrink_certificate_upgrades_tiers_strips_surplus_and_reports_invalid<S: Suite
         .assemble(non_empty![@fb_votes], &Sequential)
         .unwrap();
     assert!(matches!(fb_cert, Certificate::Overflow(_)));
-    assert!(verifier.can_shrink_certificate(&fb_cert));
+    assert!(verifier.can_shrink_certificate(subj1, &fb_cert));
 
     let t1_votes: Vec<_> = schemes[..q]
         .iter()
@@ -926,7 +927,7 @@ fn shrink_certificate_upgrades_tiers_strips_surplus_and_reports_invalid<S: Suite
     );
     assert_eq!(invalid, vec![bad_t1.signer]);
     assert!(matches!(shrunk, Certificate::Notarize(_)));
-    assert!(!verifier.can_shrink_certificate(&shrunk));
+    assert!(!verifier.can_shrink_certificate(subj1, &shrunk));
     assert!(verifier.verify_certificate(&mut rng, subj1, &shrunk, &Sequential));
     let shrunk_light = prover.prove(shrunk).unwrap();
     assert!(matches!(shrunk_light, Certificate::Notarize(_)));
@@ -998,7 +999,7 @@ fn shrink_certificate_upgrades_tiers_strips_surplus_and_reports_invalid<S: Suite
             .assemble(raw_quasi_atts, &Sequential)
             .unwrap(),
     );
-    assert!(verifier.can_shrink_certificate(&bloated));
+    assert!(verifier.can_shrink_certificate(f2_subj, &bloated));
     let (trimmed, trimmed_bad) =
         verifier.shrink_certificate(&mut rng, f2_subj, bloated, empty(), empty(), &Sequential);
     assert!(trimmed_bad.is_empty());
@@ -1006,7 +1007,7 @@ fn shrink_certificate_upgrades_tiers_strips_surplus_and_reports_invalid<S: Suite
         panic!("expected Certificate::Quasi");
     };
     assert_eq!(q_inner.signatures().len(), q);
-    assert!(!verifier.can_shrink_certificate(&trimmed));
+    assert!(!verifier.can_shrink_certificate(f2_subj, &trimmed));
     assert!(verifier.verify_certificate(&mut rng, f2_subj, &trimmed, &Sequential));
 }
 
@@ -1406,10 +1407,7 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
     let v1_slot1 = schemes[1].sign_after(s_other, 0).unwrap();
     assert_eq!(
         verifier
-            .assemble(
-                non_empty![v0.clone(), v1_slot1.clone(), v2.clone()],
-                &Sequential
-            )
+            .assemble(non_empty![v0.clone(), v1_slot1, v2.clone()], &Sequential)
             .unwrap_err(),
         AssemblyError::RecoveryFailed
     );
@@ -1533,6 +1531,7 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
     let counter_cert = verifier
         .assemble(non_empty![@c5_votes], &Sequential)
         .unwrap();
+    assert!(!verifier.can_shrink_certificate(s5, &counter_cert));
     let (after_noop, inv_noop) = verifier.shrink_certificate(
         &mut rng,
         s5,
@@ -1560,7 +1559,7 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
         .verifier
         .assemble(non_empty![@z_votes], &Sequential)
         .unwrap();
-    assert!(!zero_fx.verifier.can_shrink_certificate(&z_cert));
+    assert!(!zero_fx.verifier.can_shrink_certificate(s1, &z_cert));
 
     // 6. Static max_certificate_size and Notarization::max_encode_size saturate without overflow.
     assert!(SlhScheme::max_certificate_size(u32::MAX) > 0);
@@ -1635,7 +1634,7 @@ fn non_attributable_scheme_filters_votes_and_passes_certificates_in_reporter() {
     reporter.report(Activity::Notarize(votes[0].clone()));
     reporter.report(Activity::ConflictingNotarize(conflict));
     reporter.report(Activity::Notarization(cert));
-    assert_eq!(*collector.0.lock().unwrap(), vec!["notarization"]);
+    assert_eq!(*collector.0.lock(), vec!["notarization"]);
 }
 
 /// Checks lazy enum framing across all four Proof tags with SLH-DSA fallback and verifies that
@@ -1724,7 +1723,7 @@ fn lazy_framing_slh_dsa_fallback_and_unknown_tag_rejection() {
 }
 
 /// Checks exact happy-path full and light certificate sizes for large n = 100 WotsSuite and
-/// n = 96 / 63 / 62 SugarSuite committees.
+/// n = 96 SugarSuite committees, plus soundness config checks at n = 63 and n = 62.
 #[test]
 fn slot_major_large_committees_end_to_end_and_exact_sizes() {
     // 1. WotsSuite at n = 100 (n = 3f + 1): W512 Notarize + Q1 Fin/Null + W512 Counter.

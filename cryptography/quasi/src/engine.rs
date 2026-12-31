@@ -7,7 +7,7 @@
 use crate::{HashFamily, Label, SEED_LEN, consensus::EpochConfig};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-use commonware_codec::{FixedArray, FixedSize};
+use commonware_codec::FixedArray;
 use commonware_cryptography::{Digest, SecretHasher};
 use commonware_cryptography_wots_c::chains::MAX_N;
 use commonware_utils::Array;
@@ -155,10 +155,10 @@ pub trait QuorumVariant:
     type Hasher: SecretHasher<Digest = Self::Digest>;
 
     /// One-time public key stored at epoch tree leaves and subtree roots (`N` bytes).
-    type Key: Array + FixedSize;
+    type Key: Array;
 
     /// One-time signature carried inside [crate::consensus::VoteSignature].
-    type Sig: Array + FixedSize;
+    type Sig: Array;
 
     /// Returns whether a committee of size `participants` over `slots` epoch slots satisfies
     /// this variant's `N3f1` soundness condition.

@@ -57,15 +57,18 @@ type QuasiSlotSigner<P, S> = Arc<
     >,
 >;
 
+type QuasiVote<S> = quasi_consensus::VoteSignature<<S as Suite>::Quasi, <S as Suite>::QuasiLayout>;
+type CounterVote<S> =
+    wots_consensus::VoteSignature<<S as Suite>::Counter, <S as Suite>::CounterLayout>;
+type OverflowCert<S, K> = fallback::Certificate<
+    wots_consensus::Certificate<<S as Suite>::Counter, <S as Suite>::CounterLayout>,
+    individual::Certificate<<K as Signer>::Signature>,
+>;
+
 enum Tier1Votes<S: Suite> {
     None,
     Notarize(Vec<(Participant, <S::Notarize as Notarizer>::Vote)>),
-    Quasi(
-        Vec<(
-            Participant,
-            quasi_consensus::VoteSignature<S::Quasi, S::QuasiLayout>,
-        )>,
-    ),
+    Quasi(Vec<(Participant, QuasiVote<S>)>),
 }
 
 /// Three-tier Simplex consensus scheme for suite `S` with identity keys `P` and stateless
@@ -313,10 +316,7 @@ impl<P: PublicKey, S: Suite, K: Signer> Scheme<P, S, K> {
     fn pack_smallest_quorum(
         &self,
         tier1: Tier1Votes<S>,
-        mut counter: Vec<(
-            Participant,
-            wots_consensus::VoteSignature<S::Counter, S::CounterLayout>,
-        )>,
+        mut counter: Vec<(Participant, CounterVote<S>)>,
         mut fallback: Vec<(Participant, Lazy<K::Signature>)>,
         strategy: &impl Strategy,
     ) -> Result<<Self as Verifier>::Certificate, AssemblyError> {
@@ -1112,17 +1112,25 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
         true
     }
 
-    fn can_shrink_certificate(&self, certificate: &Self::Certificate) -> bool {
+    fn can_shrink_certificate<D: Digest>(
+        &self,
+        subject: Subject<'_, D>,
+        certificate: &Self::Certificate,
+    ) -> bool {
         let quorum = N3f1::quorum(self.committee_size) as usize;
+        let Some(route) = Route::new(self.epoch, self.horizon, subject) else {
+            return false;
+        };
         match certificate {
             Certificate::Notarize(c) => NotarizeEngineOf::<S>::cert_len(c) > quorum,
             Certificate::Quasi(c) => c.signatures().len() > quorum,
             Certificate::Overflow(o) => {
                 let total = o.wots.as_ref().map_or(0, |w| w.signatures().len())
                     + o.fallback.as_ref().map_or(0, |f| f.signatures().len());
+                let can_tier1 = !matches!(route, Route::Overflow) && self.has_tier1_roots;
                 total > quorum
-                    || (o.fallback.is_some() && (self.has_tier1_roots || self.has_counter_roots))
-                    || (o.wots.is_some() && self.has_tier1_roots)
+                    || (o.fallback.is_some() && (can_tier1 || self.has_counter_roots))
+                    || (o.wots.is_some() && can_tier1)
             }
             Certificate::HybridNotarize(_, _) | Certificate::HybridQuasi(_, _) => true,
         }
@@ -1172,23 +1180,19 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
         > = BTreeMap::new();
         let mut fallback_cert_entries: Vec<(Participant, Lazy<K::Signature>)> = Vec::new();
 
-        let absorb_overflow = |o: &fallback::Certificate<
-            wots_consensus::Certificate<S::Counter, S::CounterLayout>,
-            individual::Certificate<K::Signature>,
-        >,
-                               c_map: &mut BTreeMap<_, _>,
-                               fb_entries: &mut Vec<_>| {
-            if let Some(w) = &o.wots {
-                for (signer, sig) in w.signers().iter().zip(w.signatures().iter()) {
-                    c_map.insert(signer, sig.clone());
+        let absorb_overflow =
+            |o: &OverflowCert<S, K>, c_map: &mut BTreeMap<_, _>, fb_entries: &mut Vec<_>| {
+                if let Some(w) = &o.wots {
+                    for (signer, sig) in w.signers().iter().zip(w.signatures().iter()) {
+                        c_map.insert(signer, sig.clone());
+                    }
                 }
-            }
-            if let Some(fb) = &o.fallback {
-                for (signer, sig) in fb.signers().iter().zip(fb.signatures().iter()) {
-                    fb_entries.push((signer, sig.clone()));
+                if let Some(fb) = &o.fallback {
+                    for (signer, sig) in fb.signers().iter().zip(fb.signatures().iter()) {
+                        fb_entries.push((signer, sig.clone()));
+                    }
                 }
-            }
-        };
+            };
 
         match &certificate {
             Certificate::Notarize(c) => {

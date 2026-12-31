@@ -47,6 +47,19 @@ use rand_core::CryptoRng;
 use std::{marker::PhantomData, num::NonZeroU32};
 
 type NotarizeEngineOf<S> = <<S as Suite>::Notarize as SealedNotarizer>::Engine;
+type FullOverflow<S, F> = fallback::Certificate<
+    wots_consensus::Certificate<<S as Suite>::Counter, <S as Suite>::CounterLayout>,
+    individual::Certificate<<F as commonware_cryptography::Verifier>::Signature>,
+>;
+type LightOverflow<P, S, F> = fallback::Certificate<
+    wots_consensus::LightCertificate<P, <S as Suite>::Counter, <S as Suite>::CounterLayout>,
+    FallbackProof<P, F>,
+>;
+type FullCertificate<S, F> = Certificate<
+    <<S as Suite>::Notarize as Notarizer>::Cert,
+    quasi_consensus::Certificate<<S as Suite>::Quasi, <S as Suite>::QuasiLayout>,
+    FullOverflow<S, F>,
+>;
 
 /// Epoch-boundary light-client checkpoint binding all three tiers of a Simplex QUASI [Suite].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -155,18 +168,7 @@ impl<P: PublicKey, S: Suite, F: PublicKey> Prover<P, S, F> {
         }
     }
 
-    fn prove_overflow(
-        &self,
-        overflow: fallback::Certificate<
-            wots_consensus::Certificate<S::Counter, S::CounterLayout>,
-            individual::Certificate<F::Signature>,
-        >,
-    ) -> Option<
-        fallback::Certificate<
-            wots_consensus::LightCertificate<P, S::Counter, S::CounterLayout>,
-            FallbackProof<P, F>,
-        >,
-    > {
+    fn prove_overflow(&self, overflow: FullOverflow<S, F>) -> Option<LightOverflow<P, S, F>> {
         if overflow.wots.is_none() && overflow.fallback.is_none() {
             return None;
         }
@@ -181,17 +183,7 @@ impl<P: PublicKey, S: Suite, F: PublicKey> Prover<P, S, F> {
     }
 
     /// Attaches membership evidence to a full consensus certificate without verifying signatures.
-    pub fn prove(
-        &self,
-        certificate: Certificate<
-            <S::Notarize as Notarizer>::Cert,
-            quasi_consensus::Certificate<S::Quasi, S::QuasiLayout>,
-            fallback::Certificate<
-                wots_consensus::Certificate<S::Counter, S::CounterLayout>,
-                individual::Certificate<F::Signature>,
-            >,
-        >,
-    ) -> Option<LightCertificate<P, S, F>> {
+    pub fn prove(&self, certificate: FullCertificate<S, F>) -> Option<LightCertificate<P, S, F>> {
         match certificate {
             Certificate::Notarize(cert) => {
                 NotarizeEngineOf::<S>::prove_certificate(&self.notarize, cert)

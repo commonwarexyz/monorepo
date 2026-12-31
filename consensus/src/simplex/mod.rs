@@ -420,8 +420,8 @@
 //! ### Batched Verification
 //!
 //! The batcher can [defer verification] until pending and verified votes together reach
-//! quorum. [scheme::ed25519], [scheme::bls12381_multisig], [scheme::bls12381_threshold] and
-//! [scheme::wots_c] support this optimization.
+//! quorum. [scheme::ed25519], [scheme::bls12381_multisig], [scheme::bls12381_threshold],
+//! [scheme::wots_c] and [scheme::quasi] support this optimization.
 //!
 //! For [scheme::secp256r1], [scheme::ml_dsa], [scheme::fn_dsa], [scheme::faest] and
 //! [scheme::slh_dsa], the batcher checks each signature as it arrives.
@@ -597,7 +597,8 @@
 //! Assigned Notarize         slot 0   slot 2         slot SLOTS - 2   fallback
 //! Assigned Finalize/Nullify slot 1   slot 3         slot SLOTS - 1   fallback
 //! Counter                   next WOTS+C slot until exhausted, then fallback
-//! Verifier                  accepts valid WOTS+C or fallback at any view >= 1
+//! Assigned Verifier         accepts assigned WOTS+C (1..=SLOTS/2) or fallback (>= 1)
+//! Counter Verifier          accepts valid WOTS+C or fallback at any view >= 1
 //! ```
 //!
 //! ### [scheme::quasi]

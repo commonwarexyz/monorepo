@@ -15096,7 +15096,7 @@ mod tests {
     #[test_traced("WARN")]
     fn wots_c_counter_spends_saved_keys_across_skipped_views() {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
-            // Validator 0 leads view 11 after skipping past the eight-view window.
+            // Validator 0 leads view 11 after skipping views 1..=10.
             let Fixture {
                 participants,
                 schemes,

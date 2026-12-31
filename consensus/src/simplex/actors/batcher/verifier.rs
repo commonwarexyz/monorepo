@@ -173,7 +173,7 @@ impl<C, S: Attester> Certification<C, S> {
                     &strategy,
                 ) {
                     let (certificate, processed, invalid) =
-                        if scheme.can_shrink_certificate(&certificate) {
+                        if scheme.can_shrink_certificate::<D>(subject(&context), &certificate) {
                             let matching: Vec<_> = pending
                                 .into_iter()
                                 .filter_map(|(c, a)| (c == context).then_some(a))

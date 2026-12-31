@@ -291,23 +291,30 @@ fn wrong_assigned_slot_and_unregistered_wots_are_rejected() {
     assert_eq!(checked.invalid, [bad.signer]);
     assert_eq!(checked.verified, std::slice::from_ref(&good));
 
-    // Raw assembly has no subject. Verification rejects the wrong slot on both full and light paths.
-    for inputs in [
-        [bad, &wrong_slot[1], &good],
-        [&good, bad, &wrong_slot[1]],
-        [bad, &wrong_slot[1], &wrong_slot[2]],
-    ] {
-        let candidate = verifier
-            .assemble(non_empty![@inputs.into_iter().cloned()], &Sequential)
-            .unwrap();
-        assert!(!verifier.verify_certificate(&mut rng, subject, &candidate, &Sequential));
+    // Under Policy::Assigned, raw assembly rejects mixed WOTS+C slots.
+    for mixed_inputs in [[bad, &wrong_slot[1], &good], [&good, bad, &wrong_slot[1]]] {
         assert_eq!(
-            verifier.verify_certificates(&mut rng, &[(subject, &candidate)], &Sequential),
-            [false]
+            verifier
+                .assemble(non_empty![@mixed_inputs.into_iter().cloned()], &Sequential)
+                .unwrap_err(),
+            AssemblyError::RecoveryFailed
         );
-        let proof = prover.prove(candidate).unwrap();
-        assert!(!light.verify_certificate(&mut rng, subject, &proof, &Sequential));
     }
+
+    // Raw assembly has no subject, so uniform wrong-slot votes assemble and fail verification.
+    let candidate = verifier
+        .assemble(
+            non_empty![bad.clone(), wrong_slot[1].clone(), wrong_slot[2].clone()],
+            &Sequential,
+        )
+        .unwrap();
+    assert!(!verifier.verify_certificate(&mut rng, subject, &candidate, &Sequential));
+    assert_eq!(
+        verifier.verify_certificates(&mut rng, &[(subject, &candidate)], &Sequential),
+        [false]
+    );
+    let proof = prover.prove(candidate).unwrap();
+    assert!(!light.verify_certificate(&mut rng, subject, &proof, &Sequential));
 }
 
 fn spend_pairs(signer: &TestScheme, through: u64) {
@@ -535,7 +542,7 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
     assert!(cert.wots.is_none());
     assert!(cert.fallback.is_some());
     // Exact fallback quorum with zero WOTS+C registrations cannot shrink.
-    assert!(!zero.verifier.can_shrink_certificate(&cert));
+    assert!(!zero.verifier.can_shrink_certificate(subject, &cert));
     // Over-quorum fallback certificate with zero registrations still trims surplus signers.
     let over_fb = Certificate {
         wots: None,
@@ -554,7 +561,7 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
                 .unwrap(),
         ),
     };
-    assert!(zero.verifier.can_shrink_certificate(&over_fb));
+    assert!(zero.verifier.can_shrink_certificate(subject, &over_fb));
     assert!(
         zero.verifier
             .verify_certificate(&mut rng, subject, &cert, &Sequential)
@@ -797,7 +804,7 @@ fn assemble_and_optimistic_assemble_prefer_wots_and_skip_unneeded_fallback(#[cas
         .optimistic_assemble(
             &mut rng,
             subject,
-            [bad_f3, w0.clone(), w1.clone(), w2.clone()],
+            [bad_f3, w0.clone(), w1.clone(), w2],
             [],
             &Sequential,
         )
@@ -850,14 +857,14 @@ fn shrink_certificate_swaps_fallback_for_wots_strips_surplus_and_reports_invalid
     let pure = verifier
         .assemble(non_empty![w0.clone(), w1.clone(), w2.clone()], &Sequential)
         .unwrap();
-    assert!(!verifier.can_shrink_certificate(&pure));
+    assert!(!verifier.can_shrink_certificate(subject, &pure));
 
     // 1. Mixed (2 WOTS + 1 fallback) shrunk to pure WOTS (3 WOTS, fallback: None) with a local
     // pending WOTS+C vote, removing FallbackProof for light clients.
     let mixed = verifier
         .assemble(non_empty![w0.clone(), w1.clone(), f2.clone()], &Sequential)
         .unwrap();
-    assert!(verifier.can_shrink_certificate(&mixed));
+    assert!(verifier.can_shrink_certificate(subject, &mixed));
     let (shrunk, invalid) = verifier.shrink_certificate(
         &mut rng,
         subject,
@@ -877,9 +884,13 @@ fn shrink_certificate_swaps_fallback_for_wots_strips_surplus_and_reports_invalid
     // 2. Pure fallback (3 fallback) shrunk using 1 verified + 1 pending WOTS+C vote
     // (including a signer already in fallback -> bitmaps stay strictly disjoint!).
     let all_fb = verifier
-        .assemble(non_empty![f0.clone(), f1.clone(), f2.clone()], &Sequential)
+        .assemble(non_empty![f0, f1, f2.clone()], &Sequential)
         .unwrap();
-    assert!(verifier.can_shrink_certificate(&all_fb));
+    assert!(verifier.can_shrink_certificate(subject, &all_fb));
+    if policy == Policy::Assigned {
+        // Past the assigned window (view 9 > SLOTS / 2 = 8), exact fallback cannot shrink.
+        assert!(!verifier.can_shrink_certificate(timeout(9), &all_fb));
+    }
     let (partial_shrunk, invalid) =
         verifier.shrink_certificate(&mut rng, subject, all_fb, [w3.clone()], [&w1], &Sequential);
     assert!(invalid.is_empty());
@@ -910,7 +921,7 @@ fn shrink_certificate_swaps_fallback_for_wots_strips_surplus_and_reports_invalid
         ),
     };
     assert!(verifier.verify_certificate(&mut rng, subject, &bloated, &Sequential));
-    assert!(verifier.can_shrink_certificate(&bloated));
+    assert!(verifier.can_shrink_certificate(subject, &bloated));
     let (trimmed, invalid) =
         verifier.shrink_certificate(&mut rng, subject, bloated, [], [], &Sequential);
     assert!(invalid.is_empty());
@@ -933,7 +944,7 @@ fn shrink_certificate_swaps_fallback_for_wots_strips_surplus_and_reports_invalid
         ),
         fallback: None,
     };
-    assert!(verifier.can_shrink_certificate(&bloated_wots));
+    assert!(verifier.can_shrink_certificate(subject, &bloated_wots));
     let (trimmed_wots, invalid) =
         verifier.shrink_certificate(&mut rng, subject, bloated_wots, [], [], &Sequential);
     assert!(invalid.is_empty());

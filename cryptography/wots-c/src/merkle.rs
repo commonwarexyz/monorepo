@@ -550,18 +550,39 @@ impl<K: EpochKeyEngine, E: EpochConfig> SlidingState<K, E> {
             return 0;
         }
 
-        let count = (per_root - self.next_built).min(max_leaves);
-        let start_slot = (self.next_root_idx * per_root + self.next_built) as u64;
-        let pks = K::public_keys_batch(seed, label, start_slot, count);
+        let total = (per_root - self.next_built).min(max_leaves);
         let n = K::NODE_LEN;
-        for (k, pk) in pks.iter().enumerate() {
-            let off = (self.next_built + k) * n;
-            self.next_leaves[off..off + n].copy_from_slice(pk.as_ref());
+        let mut built = 0;
+        while built < total {
+            let count = (total - built).min(KEYGEN_LEAF_CHUNK);
+            let start_slot = (self.next_root_idx * per_root + self.next_built) as u64;
+            let pks = K::public_keys_batch(seed, label, start_slot, count);
+            for (k, pk) in pks.iter().enumerate() {
+                let off = (self.next_built + k) * n;
+                self.next_leaves[off..off + n].copy_from_slice(pk.as_ref());
+            }
+            self.next_built += count;
+            built += count;
         }
-        self.next_built += count;
-        count
+        built
     }
 }
+
+/// Signature and Merkle path produced by [SlotSignerCore].
+pub type SignedVote<K, E> = (
+    <K as EpochKeyEngine>::Sig,
+    <E as EpochConfig>::Path<<K as EpochKeyEngine>::Key>,
+);
+
+/// Slot, signature, and Merkle path produced by [CounterSignerCore].
+pub type CounterSignedVote<K, E> = (
+    u32,
+    <K as EpochKeyEngine>::Sig,
+    <E as EpochConfig>::Path<<K as EpochKeyEngine>::Key>,
+);
+
+/// Signer records and Merkle sibling digests returned by [ChunkMajorCore::prove].
+pub type ChunkProofParts<P, H> = (Vec<ChunkSignerProof<P>>, Vec<<H as Hasher>::Digest>);
 
 /// Internal stateful signer engine shared by [CounterSignerCore] and [SlotSignerCore].
 struct SignerStateCore<K: EpochKeyEngine, E: EpochConfig> {
@@ -652,7 +673,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> SignerStateCore<K, E> {
         &self,
         requested: Option<u32>,
         payload: &K::Payload,
-    ) -> Option<(u32, K::Sig, E::Path<K::Key>)> {
+    ) -> Option<CounterSignedVote<K, E>> {
         let per_root = slots_per_root::<E>();
         #[cfg(feature = "std")]
         let (slot, path) = {
@@ -828,7 +849,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> CounterSignerCore<K, E> {
     }
 
     /// Reserves and signs the next unused counter slot.
-    pub fn sign(&self, payload: &K::Payload) -> Option<(u32, K::Sig, E::Path<K::Key>)> {
+    pub fn sign(&self, payload: &K::Payload) -> Option<CounterSignedVote<K, E>> {
         self.state.sign(None, payload)
     }
 
@@ -892,7 +913,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> SlotSignerCore<K, E> {
     }
 
     /// Marks `slot` spent and signs `payload` at `slot`.
-    pub fn sign(&mut self, slot: u32, payload: &K::Payload) -> Option<(K::Sig, E::Path<K::Key>)> {
+    pub fn sign(&mut self, slot: u32, payload: &K::Payload) -> Option<SignedVote<K, E>> {
         if !self.mark_spent(slot) {
             return None;
         }
@@ -913,7 +934,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> SlotSignerCore<K, E> {
         slot: u32,
         exclude: u32,
         payload: &K::Payload,
-    ) -> Option<(K::Sig, E::Path<K::Key>)> {
+    ) -> Option<SignedVote<K, E>> {
         let limit = self.state.max_slots();
         if slot >= limit
             || exclude >= limit
@@ -959,7 +980,7 @@ pub(crate) const fn tree_depth(leaves: u32) -> usize {
 /// Saturating encoded-size bound for a length-prefixed sequence of `count` fixed-width items,
 /// reserving the maximum `UInt<u32>` length-prefix width.
 #[inline]
-pub(crate) fn max_items_size_saturating(count: usize, item_size: usize) -> usize {
+pub(crate) const fn max_items_size_saturating(count: usize, item_size: usize) -> usize {
     UInt::<u32>::MAX_ENCODE_SIZE.saturating_add(count.saturating_mul(item_size))
 }
 
@@ -1210,6 +1231,7 @@ fn chunk_subtree_root<H: Hasher>(
 
 /// Emits canonical multiproof siblings for `indices` inside chunk `chunk_idx`, evaluating only
 /// the missing sibling subtrees instead of hashing selected signer branches.
+#[allow(clippy::too_many_arguments)]
 fn prove_chunk_multiproof_into<H: Hasher>(
     domains: &SuperTreeDomains,
     node_len: usize,
@@ -1626,18 +1648,19 @@ impl<P: IdentityPublicKey, H: Hasher> ChunkMajorCore<P, H> {
         let chunk_roots: Vec<H::Digest> = if num_roots == 1 {
             let mut leaves = strategy.map_collect_vec(&indices, |&idx| {
                 let i = idx as usize;
-                if let Some(meta) = &signer_metas[i] {
-                    let off = i * node_len;
-                    hash_chunk_leaf::<H>(
-                        domains.chunk_leaf,
-                        0,
-                        idx,
-                        meta,
-                        &chunk_roots_raw[off..off + node_len],
-                    )
-                } else {
-                    hash_empty_chunk_leaf::<H>(domains.empty_chunk_leaf, 0, idx)
-                }
+                signer_metas[i].as_ref().map_or_else(
+                    || hash_empty_chunk_leaf::<H>(domains.empty_chunk_leaf, 0, idx),
+                    |meta| {
+                        let off = i * node_len;
+                        hash_chunk_leaf::<H>(
+                            domains.chunk_leaf,
+                            0,
+                            idx,
+                            meta,
+                            &chunk_roots_raw[off..off + node_len],
+                        )
+                    },
+                )
             });
             leaves.reserve(padded - n);
             for pad_idx in n..padded {
@@ -1694,10 +1717,7 @@ impl<P: IdentityPublicKey, H: Hasher> ChunkMajorCore<P, H> {
 
     /// Proves strictly ascending `(participant_idx, chunk_idx)` pairs that all share one chunk.
     /// Returns `None` if empty, non-ascending, out of range, or spanning more than one chunk.
-    pub fn prove(
-        &self,
-        signer_chunks: &[(u32, usize)],
-    ) -> Option<(Vec<ChunkSignerProof<P>>, Vec<H::Digest>)> {
+    pub fn prove(&self, signer_chunks: &[(u32, usize)]) -> Option<ChunkProofParts<P, H>> {
         let &(_, chunk_idx) = signer_chunks.first()?;
         let num_roots = self.chunks_tree.len() / 2;
         if chunk_idx >= num_roots {

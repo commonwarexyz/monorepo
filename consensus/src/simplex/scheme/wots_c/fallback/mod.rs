@@ -9,7 +9,8 @@
 //! Assigned   Notarize          slot 0            slot 14     fallback
 //! Assigned   Finalize/Nullify  slot 1            slot 15     fallback
 //! Counter    any vote          next WOTS+C slot until exhausted, then fallback
-//! Verifier   any vote          accepts valid WOTS+C or fallback at any view >= 1
+//! Verifier   Assigned          accepts assigned WOTS+C (1..=8) or fallback (>= 1)
+//! Verifier   Counter           accepts valid WOTS+C or fallback at any view >= 1
 //! ```
 //!
 //! [Policy::Assigned] fixes each view's WOTS+C slots and never falls back after spending a slot.
