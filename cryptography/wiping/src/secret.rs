@@ -17,7 +17,6 @@ const SIZE: usize = size_of::<Padded<()>>();
 impl<E> Padded<E> {
     /// Lets [paint] write to a value that its owner lends.
     const fn new(end: E) -> UnsafeCell<Self> {
-        const { assert!(size_of::<E>() == 0) }
         UnsafeCell::new(Self(0, [0; 6], end))
     }
 }
@@ -33,8 +32,14 @@ impl Drop for Unwinds {
 
 /// Fills the block that holds `value`, with its padding.
 const fn paint<E>(value: &UnsafeCell<Padded<E>>) {
-    // SAFETY: The cell allows the write, and nothing else borrows the value. Its integers accept any
-    // bytes.
+    const {
+        assert!(
+            size_of::<E>() == 0,
+            "the write must not reach the last field"
+        )
+    }
+    // SAFETY: The cell allows the write, and nothing else borrows the value. The integers accept
+    // any bytes, and the last field has none.
     unsafe { value.get().write_bytes(FILL, 1) };
 }
 

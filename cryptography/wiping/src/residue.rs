@@ -1,27 +1,45 @@
 //! Finds the bytes of freed blocks that depend on a secret.
 
-use crate::recorder::freed;
+use crate::recorder::{FILL, freed};
 use commonware_utils::TestRng;
 use rand_core::Rng as _;
-use std::{collections::HashSet, hint::black_box};
+use std::{
+    array,
+    collections::HashSet,
+    hint::black_box,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use zeroize::Zeroizing;
 
 /// Number of secrets that a check compares.
 const SECRETS: usize = 8;
 
-/// Number of passes over the secrets before a check reports a byte.
+/// Number of passes over the secrets.
 ///
 /// Every pass takes the secrets in another order, so an address that varies between runs does not
 /// look like a function of the secret.
 const PASSES: usize = 6;
 
+/// Number of different bytes that a public position needs before it excuses anything.
+///
+/// A flag that is secret can equal a flag that is public for all eight secrets by chance.
+const PUBLIC_VALUES: usize = 5;
+
+/// Size and alignment of an address.
+const WORD: usize = size_of::<usize>();
+
 /// The secret of one run. A case draws every secret value from it.
 pub type Seed = TestRng;
 
-/// What one position holds for each secret.
+/// The blocks of each secret.
+type Blocks = [Vec<Vec<u8>>; SECRETS];
+
+/// What one position holds for each secret, or [None] where the secret has no such position.
 type Column = [Option<u8>; SECRETS];
 
 /// Returns the bytes of the values that are public although they depend on the secret.
+///
+/// A list may only hold encodings that the protocol publishes and what follows from them alone.
 pub type Public = fn(Seed) -> Vec<Vec<u8>>;
 
 /// The list of a case that makes nothing public.
@@ -38,10 +56,21 @@ pub struct Residue {
     pub bytes: usize,
 }
 
+/// Why a check cannot tell which bytes depend on the secret.
+///
+/// `block` counts the blocks that a run frees, from zero.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Inconclusive {
+    /// Runs with the same secret free blocks of other sizes.
+    Sizes { block: usize },
+    /// Runs with the same secret leave different bytes in a block, and these are not addresses.
+    Contents { block: usize, size: usize },
+}
+
 /// Runs the case once for each secret, in an order that depends on `number`.
-fn pass(number: usize, run: &(impl Fn(Seed) + Sync)) -> [Vec<Vec<u8>>; SECRETS] {
+fn pass(number: usize, run: &(impl Fn(Seed) + Sync)) -> Blocks {
     let mut rng = TestRng::new(number as u64);
-    let mut order: [usize; SECRETS] = std::array::from_fn(|index| index);
+    let mut order: [usize; SECRETS] = array::from_fn(|index| index);
     order.sort_by_cached_key(|_| rng.next_u64());
     let mut runs = [const { Vec::new() }; SECRETS];
     for index in order {
@@ -50,46 +79,119 @@ fn pass(number: usize, run: &(impl Fn(Seed) + Sync)) -> [Vec<Vec<u8>>; SECRETS] 
     runs
 }
 
+/// Returns the size of a block for each secret.
+fn sizes(runs: &Blocks, block: usize) -> [Option<usize>; SECRETS] {
+    array::from_fn(|index| runs[index].get(block).map(Vec::len))
+}
+
+/// Returns the word of a block that starts at `at`. It is shorter at the end of the block, and
+/// empty if the run has no such word.
+fn word(run: &[Vec<u8>], block: usize, at: usize) -> &[u8] {
+    run.get(block)
+        .and_then(|block| block.get(at..))
+        .map_or(&[], |rest| &rest[..rest.len().min(WORD)])
+}
+
+/// Returns whether a word can be an address. Linux does not map the first 64 KiB by default, and
+/// gives a process less than 48 bits of addresses unless it asks for more.
+fn is_address(word: &[u8]) -> bool {
+    <[u8; WORD]>::try_from(word)
+        .is_ok_and(|word| (1 << 16..1 << 48).contains(&usize::from_ne_bytes(word)))
+}
+
+fn column(runs: &Blocks, block: usize, at: usize) -> Column {
+    array::from_fn(|index| runs[index].get(block)?.get(at).copied())
+}
+
+/// Returns whether a position that every pass agrees on depends on the secret.
+///
+/// If a secret does not reach the position, the other bytes can depend on the secret without a
+/// difference between them. They count unless they are wiped or were never written.
+fn depends(column: Column) -> bool {
+    let mut bytes = column.into_iter().flatten();
+    let first = bytes.next();
+    bytes.any(|byte| Some(byte) != first)
+        || (column.contains(&None) && first.is_some_and(|byte| byte != 0 && byte != FILL))
+}
+
 /// Returns the blocks that `run` frees and that hold part of the secret.
 ///
-/// A byte holds part of the secret if it differs between secrets and every pass gives the same byte
-/// for the same secret. Bytes of a `public` value do not count.
-pub fn residue(public: Public, run: impl Fn(Seed) + Sync) -> Vec<Residue> {
+/// All passes must agree on the sizes of the blocks and on every byte that is not part of an
+/// address. A position then means the same in each of them, and a byte that differs between
+/// secrets holds part of the secret.
+///
+/// ```text
+///                 secret 0       secret 1
+///     pass 0      [00 7f]        [00 31]
+///     pass 1      [00 7f]        [00 31]           the second byte holds part of it
+///
+///     pass 0      [00 7f]        [00 31]
+///     pass 1      [aa] [00 7f]   [aa] [00 31]      inconclusive
+/// ```
+///
+/// A byte does not count if a position of a `public` value equals it for every secret and has at
+/// least [PUBLIC_VALUES] different values.
+pub fn residue(public: Public, run: impl Fn(Seed) + Sync) -> Result<Vec<Residue>, Inconclusive> {
     // The first runs can initialize state that later ones only read.
     pass(0, &run);
+    let passes: [Blocks; PASSES] = array::from_fn(|number| pass(number, &run));
+    let [first, others @ ..] = &passes;
 
-    // A byte that is not public has no more than a negligible chance to match a public one for
-    // every secret.
-    let values: Vec<_> = (0..SECRETS)
-        .map(|index| public(TestRng::new(index as u64)).concat())
-        .collect();
+    let values: Blocks = array::from_fn(|index| public(TestRng::new(index as u64)));
     let public: HashSet<Column> = (0..values.iter().map(Vec::len).max().unwrap())
-        .map(|at| std::array::from_fn(|index| values[index].get(at).copied()))
+        .flat_map(|value| {
+            let size = sizes(&values, value).into_iter().flatten().max().unwrap();
+            let values = &values;
+            (0..size).map(move |at| column(values, value, at))
+        })
+        .filter(|column| column.iter().flatten().collect::<HashSet<_>>().len() >= PUBLIC_VALUES)
         .collect();
 
-    let passes: Vec<_> = (0..PASSES).map(|number| pass(number, &run)).collect();
-    let column = |pass: usize, block: usize, at: usize| -> Column {
-        std::array::from_fn(|index| passes[pass][index].get(block)?.get(at).copied())
-    };
-    let blocks = passes[0].iter().map(Vec::len).max().unwrap();
-    (0..blocks)
-        .filter_map(|block| {
-            let size = passes[0]
-                .iter()
-                .filter_map(|run| run.get(block).map(Vec::len))
-                .max()
-                .unwrap();
-            let bytes = (0..size)
-                .filter(|&at| {
-                    let first = column(0, block, at);
-                    first != [first[0]; SECRETS]
-                        && (1..PASSES).all(|pass| column(pass, block, at) == first)
-                        && !public.contains(&first)
-                })
+    // Compare the shape of every pass before any contents.
+    let blocks = passes.iter().flatten().map(Vec::len).max().unwrap();
+    if let Some(block) = (0..blocks).find(|&block| {
+        others
+            .iter()
+            .any(|pass| sizes(pass, block) != sizes(first, block))
+    }) {
+        return Err(Inconclusive::Sizes { block });
+    }
+
+    let mut found = Vec::new();
+    for block in 0..blocks {
+        let size = sizes(first, block).into_iter().flatten().max().unwrap();
+        let mut bytes = 0;
+        for start in (0..size).step_by(WORD) {
+            // A word that changes between passes must be an address, whatever the secret.
+            let varies = (0..SECRETS).any(|index| {
+                let expected = word(&first[index], block, start);
+                others
+                    .iter()
+                    .any(|pass| word(&pass[index], block, start) != expected)
+            });
+            if varies {
+                let addresses = passes
+                    .iter()
+                    .flatten()
+                    .map(|run| word(run, block, start))
+                    .filter(|word| !word.is_empty())
+                    .all(is_address);
+                if !addresses {
+                    return Err(Inconclusive::Contents { block, size });
+                }
+                continue;
+            }
+
+            bytes += (start..size.min(start + WORD))
+                .map(|at| column(first, block, at))
+                .filter(|&column| depends(column) && !public.contains(&column))
                 .count();
-            (bytes > 0).then_some(Residue { size, bytes })
-        })
-        .collect()
+        }
+        if bytes > 0 {
+            found.push(Residue { size, bytes });
+        }
+    }
+    Ok(found)
 }
 
 /// Returns 64 secret bytes.
@@ -106,10 +208,10 @@ fn check_finds_a_freed_copy() {
     });
     assert_eq!(
         found,
-        [Residue {
+        Ok(vec![Residue {
             size: 64,
             bytes: 64
-        }]
+        }])
     );
 }
 
@@ -124,10 +226,10 @@ fn check_finds_a_moved_block() {
     });
     assert_eq!(
         found,
-        [Residue {
+        Ok(vec![Residue {
             size: 64,
             bytes: 64
-        }]
+        }])
     );
 }
 
@@ -141,9 +243,83 @@ fn check_skips_public_values() {
     );
     assert_eq!(
         found,
-        [Residue {
+        Ok(vec![Residue {
             size: 64,
             bytes: 32
-        }]
+        }])
+    );
+}
+
+/// The public flag has the same value as the secret one for every secret.
+#[test]
+fn check_finds_a_flag_that_equals_a_public_one() {
+    fn flag(seed: Seed) -> Vec<Vec<u8>> {
+        vec![vec![bytes(seed)[0] & 1]]
+    }
+
+    let found = residue(flag, |seed| {
+        black_box(flag(seed).remove(0));
+    });
+    assert_eq!(found, Ok(vec![Residue { size: 1, bytes: 1 }]));
+}
+
+/// Returns the number of earlier passes of a case that counts its runs in `runs`.
+fn earlier_passes(runs: &AtomicUsize) -> usize {
+    runs.fetch_add(1, Ordering::Relaxed) / SECRETS
+}
+
+/// Leaks the secret behind a block that only every other pass frees.
+pub fn leak_behind_a_shifted_free(runs: &AtomicUsize, seed: Seed) {
+    if earlier_passes(runs).is_multiple_of(2) {
+        black_box(vec![0u8]);
+    }
+    black_box(bytes(seed).to_vec());
+}
+
+/// The position of the leak differs between passes, so none of its bytes looks stable.
+#[test]
+fn check_rejects_a_shifted_free() {
+    let runs = AtomicUsize::new(0);
+    let found = residue(nothing, |seed| leak_behind_a_shifted_free(&runs, seed));
+    assert_eq!(found, Err(Inconclusive::Sizes { block: 0 }));
+}
+
+/// Blocks of one size can trade places without a change of the sizes.
+#[test]
+fn check_rejects_another_order() {
+    let runs = AtomicUsize::new(0);
+    let found = residue(nothing, |seed| {
+        let secret = bytes(seed);
+        let mut halves = [secret[..32].to_vec(), secret[32..].to_vec()];
+        halves.rotate_left(earlier_passes(&runs) % 2);
+        black_box(halves);
+    });
+    assert_eq!(found, Err(Inconclusive::Contents { block: 0, size: 32 }));
+}
+
+/// A length can depend on the secret while no byte does.
+#[test]
+fn check_skips_zeros_of_any_length() {
+    let found = residue(nothing, |seed| {
+        black_box(vec![0u8; 1 + usize::from(bytes(seed)[0])]);
+    });
+    assert_eq!(found, Ok(vec![]));
+}
+
+/// No other secret has bytes to compare with.
+#[test]
+fn check_finds_a_block_of_one_secret() {
+    let found = residue(nothing, |seed| {
+        let secret = bytes(seed);
+        if *secret == *bytes(TestRng::new(1)) {
+            black_box(secret.to_vec());
+        }
+    });
+    assert_eq!(
+        found,
+        Ok(vec![Residue {
+            size: 64,
+            bytes: 64
+        }])
     );
 }

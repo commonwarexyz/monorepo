@@ -1,13 +1,12 @@
 //! Creates, moves and drops types that keep a secret in a [Secret].
 //!
-//! To cover a type, return it from a function of the [Seed] and add a [case]. List the values that
-//! become public with it, such as its public key.
+//! To cover a type, return it from a function of the [Seed] and add a [case]. If a freed block
+//! holds an encoding that the protocol publishes, such as a public key, list the encoding.
 
-use crate::{
-    recorder::freed,
-    residue::{Public, Residue, Seed, bytes, nothing, residue},
+use crate::residue::{
+    Inconclusive, Public, Residue, Seed, bytes, leak_behind_a_shifted_free, nothing, residue,
 };
-use commonware_codec::{DecodeExt as _, Encode as _};
+use commonware_codec::Encode as _;
 use commonware_cryptography::{
     ChaCha20Poly1305, Kem, Secret, Sha3_256, Signer, X25519,
     bls12381::{
@@ -25,18 +24,17 @@ use commonware_cryptography_wots_c::{PreparedKey, WotsCBlake3W16};
 use commonware_math::algebra::Random;
 use commonware_utils::{Participant, TestRng};
 use rand_core::{CryptoRng, Rng as _};
-use std::{hint::black_box, mem::needs_drop};
+use std::{hint::black_box, mem::needs_drop, sync::atomic::AtomicUsize};
 use zeroize::ZeroizeOnDrop;
+
+/// The name of a type and what the check of it found.
+type Case = (&'static str, Result<Vec<Residue>, Inconclusive>);
 
 /// Returns the name of a type and what it leaves in freed blocks from its creation to its drop.
 ///
 /// The value sits in a vector that grows in between. This frees the block where the value was, so a
 /// type that keeps a secret inline fails.
-fn case<T>(
-    name: &'static str,
-    public: Public,
-    make: fn(Seed) -> T,
-) -> (&'static str, Vec<Residue>) {
+fn case<T>(name: &'static str, public: Public, make: fn(Seed) -> T) -> Case {
     let found = residue(public, |seed| {
         let mut values = Vec::with_capacity(1);
         values.push(make(seed));
@@ -46,12 +44,13 @@ fn case<T>(
     (name, found)
 }
 
-fn assert_clean<const N: usize>(cases: [(&str, Vec<Residue>); N]) {
+/// Fails with the name of every case that leaves part of a secret or is inconclusive.
+fn assert_clean<const N: usize>(cases: [Case; N]) {
     let failures: Vec<_> = cases
         .into_iter()
-        .filter(|(_, found)| !found.is_empty())
+        .filter(|(_, found)| *found != Ok(Vec::new()))
         .collect();
-    assert!(failures.is_empty(), "freed secrets: {failures:#?}");
+    assert!(failures.is_empty(), "not clean: {failures:#?}");
 }
 
 /// Returns a key and a clone of it.
@@ -60,15 +59,18 @@ fn cloned<T: Random + Clone>(seed: Seed) -> [T; 2] {
     [key.clone(), key]
 }
 
-/// Returns the public key and the blocks that it frees when it is decoded and dropped, which hold
-/// what it derives from its encoding.
+/// Returns the encoded public key.
 fn public_key<S: Signer>(seed: Seed) -> Vec<Vec<u8>> {
-    let encoded = S::random(seed).public_key().encode();
-    let mut public = freed(|| {
-        black_box(S::PublicKey::decode(encoded.clone()).unwrap());
-    });
-    public.push(encoded.to_vec());
-    public
+    vec![S::random(seed).public_key().encode().to_vec()]
+}
+
+#[test]
+#[should_panic(expected = "shifted")]
+fn inconclusive_case_fails_with_its_name() {
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    assert_clean([case("shifted", nothing, |seed| {
+        leak_behind_a_shifted_free(&RUNS, seed);
+    })]);
 }
 
 #[test]
@@ -81,22 +83,22 @@ fn curves() {
     assert_clean([
         case(
             "ed25519::PrivateKey",
-            public_key::<ed25519::PrivateKey>,
+            nothing,
             cloned::<ed25519::PrivateKey>,
         ),
         case(
             "secp256r1::standard::PrivateKey",
-            public_key::<secp256r1::standard::PrivateKey>,
+            nothing,
             cloned::<secp256r1::standard::PrivateKey>,
         ),
         case(
             "secp256r1::recoverable::PrivateKey",
-            public_key::<secp256r1::recoverable::PrivateKey>,
+            nothing,
             cloned::<secp256r1::recoverable::PrivateKey>,
         ),
         case(
             "bls12381::PrivateKey",
-            public_key::<bls12381::PrivateKey>,
+            nothing,
             cloned::<bls12381::PrivateKey>,
         ),
         case("Private", nothing, cloned::<Private>),
@@ -106,11 +108,7 @@ fn curves() {
         case("DealerPrivMsg", nothing, |seed| {
             DealerPrivMsg::new(Scalar::random(seed))
         }),
-        case(
-            "golden::PrivateKey",
-            public_key::<golden::PrivateKey>,
-            cloned::<golden::PrivateKey>,
-        ),
+        case("golden::PrivateKey", nothing, cloned::<golden::PrivateKey>),
     ]);
 }
 
@@ -206,7 +204,12 @@ fn types_wipe_on_drop() {
     wipes::<aes::Aes256>();
 }
 
-/// Public hashing shares these types, so a wipe on drop would slow it down.
+/// Checks the BLAKE3, SHA-256 and SHA-512 hashers that the workspace implements. Public hashing
+/// shares these types, so a wipe on drop would slow it down.
+///
+/// No other hasher is checked, because the others have a destructor. The hashers of
+/// `commonware-cryptography-keccak` wipe their state on drop. Those of `commonware-cryptography`
+/// hold the state of external crates, which brings its own.
 #[test]
 fn hashers_have_no_destructor() {
     const { assert!(!needs_drop::<commonware_cryptography_blake3::Blake3>()) }
