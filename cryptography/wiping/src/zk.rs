@@ -333,10 +333,15 @@ fn inner_product_public(
 fn inner_product_replayed(mut seed: Seed) -> Vec<Vec<u8>> {
     let (claim, proof) = inner_product(&mut seed);
     let encoded = proof.encode();
-    let mut public = inner_product_public(transcript(), &claim, &encoded);
 
-    // A verifier has only public inputs, so all that it frees is public. The proof is decoded,
-    // because the one of the prover brings blocks of the prover with it.
+    // A verifier has only public inputs, so all that it frees is public. The claim and the proof
+    // are decoded. Those of the prover hold its projective points and bring its blocks with them.
+    let claim = ipa::Claim::<Scalar, G1>::decode_cfg(
+        Copying(&claim.encode()[..]),
+        &((), ScalarReadCfg::AllowZero),
+    )
+    .unwrap();
+    let mut public = inner_product_public(transcript(), &claim, &encoded);
     let proof = ipa::Proof::decode_cfg(Copying(&encoded[..]), &PROOF).unwrap();
     public.extend(freed(|| {
         let verify = |setup: &_| ipa::verify(&mut transcript(), setup, &claim, proof);
@@ -373,6 +378,20 @@ fn check_finds_a_point_behind_the_rounds() {
         bytes: size_of::<(G1, G1)>(),
     };
     assert_eq!(found, Ok(vec![ROUNDS, behind]));
+}
+
+/// The commitment of the prover is in projective form. A freed copy of it does not pass as the
+/// commitment that a verifier decodes.
+#[test]
+fn check_finds_a_copy_of_the_claim() {
+    let found = residue(inner_product_replayed, |mut seed| {
+        let (claim, _proof) = inner_product(&mut seed);
+        drop(black_box(vec![claim.commitment]));
+    })
+    .unwrap();
+    assert_eq!(found.len(), 2);
+    assert!(found.contains(&ROUNDS));
+    assert!(found.iter().any(|block| block.size == size_of::<G1>()));
 }
 
 /// The caller keeps the vector of elements, and it wipes itself whether they fit or not.

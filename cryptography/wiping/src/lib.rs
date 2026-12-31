@@ -40,8 +40,10 @@
 //!   compared as its distance from the start of that block or from the low end of the stack. Which
 //!   block a word points to is not compared, so a secret that only decides this goes unseen.
 //! - Freed memory is used again, so several blocks of a run can hold one address. A word counts as
-//!   a pointer into the one that was live when the word was freed. If none was, the word outlived
-//!   its target or the run does not free it. An address at which any block of the run starts then
+//!   a pointer into the one that was live when the word was freed. A block that another thread
+//!   allocated, or that is older than the run, counts as live from the start of the run. Where one
+//!   live block ends and another starts, the address counts as the start. If no block was live, the
+//!   word outlived its target or the run does not free it. An address at which any block of the run starts then
 //!   counts as the start of a block, and any other one as a pointer into the last block freed
 //!   before the word that holds it, or else into the first freed after it. That can be a block that
 //!   had the memory at another time, so two such words with different distances can compare as

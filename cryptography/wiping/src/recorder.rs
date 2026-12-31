@@ -100,8 +100,9 @@ unsafe impl GlobalAlloc for Recorder {
         if layout.size() < CAPACITY && !block.is_null() {
             // A new block can hold what an earlier owner of the memory left in it. Every thread
             // fills its blocks, because a run can free a block that a thread pool allocated. The
-            // buffer of a log is left out for speed. SAFETY: The block is new and has
-            // `layout.size()` bytes.
+            // buffer of a log is left out for speed.
+            //
+            // SAFETY: The block is new and has `layout.size()` bytes.
             unsafe { block.write_bytes(FILL, layout.size()) };
         }
         let log = LOG.get();
@@ -179,7 +180,8 @@ struct Freed {
     start: usize,
     size: usize,
     /// Number of blocks that the run had freed when it allocated this one. It is zero if another
-    /// thread allocated the block, or if it is older than the run.
+    /// thread allocated the block, or if it is older than the run. Such a block counts as live from
+    /// the start of the run.
     born: usize,
 }
 
@@ -223,6 +225,9 @@ fn parse(log: &[u8]) -> (Vec<Freed>, Vec<&[u8]>) {
 ///     3       later                      |x----|          born after the holder was freed
 /// ```
 ///
+/// A block holds its end too. If one live block ends where another one starts, the address is the
+/// start of the second.
+///
 /// If no such block was live, the word outlived its target, or the run does not free the target. An
 /// address at which any block starts then has distance zero, because such a word mostly points to
 /// the start, and another block in that memory must not change what it reads as. Otherwise the rule
@@ -231,11 +236,11 @@ fn parse(log: &[u8]) -> (Vec<Freed>, Vec<&[u8]>) {
 fn distance(blocks: &[Freed], holder: usize, address: usize) -> Option<usize> {
     let holds = |block: &&Freed| (block.start..=block.start + block.size).contains(&address);
     let (before, after) = blocks.split_at(holder);
-    if let Some(live) = after
-        .iter()
-        .filter(|block| block.born <= holder)
-        .find(holds)
-    {
+    let live = || after.iter().filter(|block| block.born <= holder);
+    if live().any(|block| block.start == address) {
+        return Some(0);
+    }
+    if let Some(live) = live().find(holds) {
         return Some(address - live.start);
     }
     if blocks.iter().any(|block| block.start == address) {
@@ -267,6 +272,37 @@ fn distance(blocks: &[Freed], holder: usize, address: usize) -> Option<usize> {
 /// A distance that depends on the secret stays visible this way. Which block a word points to does
 /// not.
 pub fn freed(run: impl FnOnce() + Send) -> Vec<Vec<u8>> {
+    let (log, top) = record(run);
+    let (mut blocks, contents) = parse(&log);
+
+    // The stack outlives every block.
+    blocks.push(Freed {
+        start: top - STACK,
+        size: STACK,
+        born: 0,
+    });
+    let ranges = ranges(blocks.iter().map(|block| (block.start, block.size)));
+    contents
+        .into_iter()
+        .enumerate()
+        .map(|(holder, block)| {
+            let mut block = block.to_vec();
+            for word in block.as_chunks_mut::<WORD>().0 {
+                let address = usize::from_ne_bytes(*word);
+                if within(&ranges, address)
+                    && let Some(distance) = distance(&blocks, holder, address)
+                {
+                    *word = (usize::from_ne_bytes([FILL; WORD]) ^ distance).to_ne_bytes();
+                }
+            }
+            block
+        })
+        .collect()
+}
+
+/// Runs `run` on a thread of its own, and returns the log of that thread and an address above the
+/// frames of the run.
+fn record(run: impl FnOnce() + Send) -> (Vec<u8>, usize) {
     #[inline(never)]
     fn call(run: impl FnOnce()) {
         run();
@@ -296,37 +332,23 @@ pub fn freed(run: impl FnOnce() + Send) -> Vec<Vec<u8>> {
             .join()
             .unwrap()
     });
-    assert!(
-        len != FULL,
-        "the freed blocks need more than {CAPACITY} bytes"
-    );
+    assert!(len != FULL, "the log needs more than {CAPACITY} bytes");
+    (read(start, len).unwrap(), top)
+}
 
-    let log = read(start, len).unwrap();
-    let (mut blocks, contents) = parse(&log);
-
-    // The stack outlives every block.
-    blocks.push(Freed {
-        start: top - STACK,
-        size: STACK,
-        born: 0,
+/// The second block is allocated after the first one is freed.
+#[test]
+fn births_of_a_run_are_logged() {
+    let (log, _) = record(|| {
+        drop(black_box(vec![1u8; 8]));
+        drop(black_box(vec![2u8; 16]));
     });
-    let ranges = ranges(blocks.iter().map(|block| (block.start, block.size)));
-    contents
-        .into_iter()
-        .enumerate()
-        .map(|(holder, block)| {
-            let mut block = block.to_vec();
-            for word in block.as_chunks_mut::<WORD>().0 {
-                let address = usize::from_ne_bytes(*word);
-                if within(&ranges, address)
-                    && let Some(distance) = distance(&blocks, holder, address)
-                {
-                    *word = (usize::from_ne_bytes([FILL; WORD]) ^ distance).to_ne_bytes();
-                }
-            }
-            block
-        })
-        .collect()
+    let born: Vec<_> = parse(&log)
+        .0
+        .iter()
+        .map(|block| (block.size, block.born))
+        .collect();
+    assert_eq!(born, [(8, 0), (16, 1)]);
 }
 
 /// A block holds the start, the middle and the end of another one, and an address on the stack.
@@ -421,6 +443,23 @@ fn distance_of_a_word_that_outlived_its_target() {
 
     // Only a later block holds the address.
     assert_eq!(distance(&blocks, 2, 3032), Some(32));
+}
+
+/// The log has no birth for a block that another thread allocated, so it counts as live from the
+/// start, also for a word that was freed before the block existed.
+#[test]
+fn distance_into_a_block_without_a_birth() {
+    let blocks = blocks([(1000, 512, 0), (2000, 8, 0), (1128, 64, 0)]);
+    assert_eq!(distance(&blocks, 1, 1160), Some(32));
+    assert_eq!(distance(&blocks, 1, 1032), Some(32));
+}
+
+#[test]
+fn distance_where_two_live_blocks_touch() {
+    let blocks = blocks([(2000, 8, 0), (1000, 128, 0), (1128, 512, 0)]);
+    assert_eq!(distance(&blocks, 0, 1127), Some(127));
+    assert_eq!(distance(&blocks, 0, 1128), Some(0));
+    assert_eq!(distance(&blocks, 0, 1256), Some(128));
 }
 
 /// The memory of the first block is used again before the second one is freed, and after it.
