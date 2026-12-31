@@ -3,7 +3,7 @@
 //! Wraps the [`any::batch`] API.
 
 #[commonware_macros::stability(ALPHA)]
-use crate::journal::contiguous::{Many, variable};
+use crate::journal::contiguous::variable;
 pub use crate::qmdb::any::batch::Slot;
 use crate::{
     Context,
@@ -191,124 +191,39 @@ type MerkleizeResult<F, H, U, const N: usize, S> =
     Result<Arc<MerkleizedBatch<F, H, U, N, S>>, Error<F>>;
 
 #[commonware_macros::stability(ALPHA)]
-type ProposalResult<F, H, U, const N: usize, S> = Result<Proposal<F, H, U, N, S>, Error<F>>;
-
-#[commonware_macros::stability(ALPHA)]
 type VariableDb<F, E, I, H, U, const N: usize, S> =
     super::db::Db<F, E, variable::Journal<E, Operation<F, U>>, I, H, U, N, S>;
 
-/// A speculative tip with this batch's journal entries already encoded.
-///
-/// Inspect [Self::tip] before deciding whether to call [Self::apply]. Dropping a
-/// proposal releases the extra buffer without changing the database. The tip
-/// remains an ordinary speculative batch and can be used to build children.
 #[commonware_macros::stability(ALPHA)]
-pub struct Proposal<F: Graftable, H: Hasher, U: update::Update, const N: usize, S: Strategy>
-where
-    Operation<F, U>: Codec,
-{
-    tip: Arc<MerkleizedBatch<F, H, U, N, S>>,
-    frames: Frames<Operation<F, U>>,
-}
-
-#[commonware_macros::stability(ALPHA)]
-impl<F: Graftable, H: Hasher, U: update::Update, const N: usize, S: Strategy>
-    Proposal<F, H, U, N, S>
-where
-    Operation<F, U>: Codec,
-{
-    /// Return the tip, including its root and the operation-root witness.
-    pub const fn tip(&self) -> &Arc<MerkleizedBatch<F, H, U, N, S>> {
-        &self.tip
-    }
-
-    /// Apply this proposal and any ancestors still pending. If a parent has
-    /// already been applied, only the remaining suffix is appended. Use
-    /// `commit` or `sync` to make the published state durable.
-    ///
-    /// # Errors
-    ///
-    /// A stale batch or a storage failure consumes the database.
-    #[commonware_macros::boxed]
-    pub async fn apply<E, I>(
-        self,
-        db: VariableDb<F, E, I, H, U, N, S>,
-    ) -> Result<VariableDb<F, E, I, H, U, N, S>, Error<F>>
-    where
-        E: Context,
-        I: UnorderedIndex<Value = Location<F>> + 'static,
-    {
-        db.apply_batch_using(self.tip, self.frames).await
-    }
-}
-
-#[commonware_macros::stability(ALPHA)]
-impl<F, H, K, V, const N: usize, S> Proposal<F, H, update::Ordered<K, V>, N, S>
+async fn merkleize_prepared<F, E, I, H, K, V, const N: usize, S>(
+    inner: any::batch::UnmerkleizedBatch<F, H, update::Ordered<K, V>, S>,
+    staged: any::batch::StagedUpdates<F, update::Ordered<K, V>>,
+    db: &VariableDb<F, E, I, H, update::Ordered<K, V>, N, S>,
+    parent: &Arc<GenericMerkleizedBatch<F, H::Digest, S>>,
+    bitmap: BitmapView<'_, N>,
+) -> MerkleizeResult<F, H, update::Ordered<K, V>, N, S>
 where
     F: Graftable,
+    E: Context,
+    I: crate::index::Ordered<Value = Location<F>> + 'static,
     H: Hasher,
     K: Key,
     V: ValueEncoding,
     S: Strategy,
     Operation<F, update::Ordered<K, V>>: Codec,
 {
-    async fn prepare<E, I>(
-        inner: any::batch::UnmerkleizedBatch<F, H, update::Ordered<K, V>, S>,
-        staged: any::batch::StagedUpdates<F, update::Ordered<K, V>>,
-        db: &VariableDb<F, E, I, H, update::Ordered<K, V>, N, S>,
-        parent: &Arc<GenericMerkleizedBatch<F, H::Digest, S>>,
-        bitmap: BitmapView<'_, N>,
-    ) -> Result<Self, Error<F>>
-    where
-        E: Context,
-        I: crate::index::Ordered<Value = Location<F>> + 'static,
-    {
-        let prepared = inner.prepare(&db.any)?;
-        let encode = db.any.log.journal.encoder();
-        // Once the operation list is final, both trees can run beside encoding. Only the
-        // proposed batch is encoded here. Its ancestors may be applied independently.
-        let (inner, encoding) = prepared
-            .walk_floor_and_merkleize_with(staged, &bitmap, &mut Proportional, |items| {
-                db.strategy.try_spawn(items.len(), move |_| {
-                    let encoded = encode(&items)?;
-                    Ok::<_, crate::journal::Error>(Frames { items, encoded })
-                })
-            })
-            .await?;
-        let tip = compute_current_layer(inner, db, parent, bitmap).await?;
-        Ok(Self {
-            tip,
-            frames: encoding.await?,
-        })
-    }
-}
-
-/// Keep the source alive so a slice comparison identifies the exact operations.
-#[commonware_macros::stability(ALPHA)]
-struct Frames<T> {
-    items: Arc<Vec<T>>,
-    encoded: variable::PreparedAppend<T>,
-}
-
-#[commonware_macros::stability(ALPHA)]
-impl<E: Context, T: commonware_codec::CodecShared>
-    crate::journal::authenticated::AppendUsing<variable::Journal<E, T>> for Frames<T>
-{
-    async fn append(
-        self,
-        journal: variable::Journal<E, T>,
-        items: Many<'_, T>,
-    ) -> Result<(variable::Journal<E, T>, u64), crate::journal::Error> {
-        if let Many::Nested([only]) = &items
-            && std::ptr::eq(*only, self.items.as_slice())
-        {
-            return journal.append_prepared(self.encoded).await;
-        }
-        // Applying the youngest batch can include pending ancestors. Keep
-        // the journal's one-call append of that entire validated suffix.
-        drop(self);
-        journal.append_many(items).await
-    }
+    let prepared = inner.prepare(&db.any)?;
+    let (inner, encoding) = prepared
+        .walk_floor_and_merkleize_with(
+            staged,
+            &bitmap,
+            &mut Proportional,
+            Some(db.any.log.journal.encoder()),
+        )
+        .await?;
+    let batch = compute_current_layer(inner, db, parent, bitmap).await?;
+    encoding.expect("requested journal encoding").await?;
+    Ok(batch)
 }
 
 /// A speculative batch of mutations whose root digest has not yet been computed,
@@ -722,10 +637,11 @@ where
         compute_current_layer(inner, db, &grafted_parent, bitmap_parent).await
     }
 
-    /// Like [Self::merkleize], also encode this batch for a later append.
-    /// Inspect [Proposal::tip] and either [apply](Proposal::apply) the proposal
-    /// or drop it without updating the database. Intended for callers that
-    /// usually apply one batch at a time, including in height order.
+    /// Like [Self::merkleize], also encode this batch's journal entries while computing the root.
+    ///
+    /// Apply the result with [apply_batch](super::db::Db::apply_batch). Clones share one
+    /// encoding, which the first apply can reuse when the journal is at this batch's base.
+    /// If ancestors are still pending, the journal appends the entire chain in one call.
     ///
     /// # Errors
     ///
@@ -746,7 +662,7 @@ where
         slots: Vec<Slot<V::Value>>,
         unstaged: Vec<(K, Option<V::Value>)>,
         db: &VariableDb<F, E, I, H, update::Ordered<K, V>, N, S>,
-    ) -> ProposalResult<F, H, update::Ordered<K, V>, N, S>
+    ) -> MerkleizeResult<F, H, update::Ordered<K, V>, N, S>
     where
         E: Context,
         I: crate::index::Ordered<Value = Location<F>> + 'static,
@@ -761,7 +677,7 @@ where
             BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap))
                 .ok_or(Error::StaleBatch)?;
         let (inner, staged) = inner.resolve_updates(slots, unstaged, db.any.strategy());
-        Proposal::prepare(inner, staged, db, &grafted_parent, bitmap_parent).await
+        merkleize_prepared(inner, staged, db, &grafted_parent, bitmap_parent).await
     }
 }
 
@@ -892,10 +808,11 @@ where
         compute_current_layer(inner, db, &grafted_parent, bitmap_parent).await
     }
 
-    /// Like [Self::merkleize], also encode this batch for a later append.
-    /// Inspect [Proposal::tip] and either [apply](Proposal::apply) the proposal
-    /// or drop it without updating the database. Intended for callers that
-    /// usually apply one batch at a time, including in height order.
+    /// Like [Self::merkleize], also encode this batch's journal entries while computing the root.
+    ///
+    /// Apply the result with [apply_batch](super::db::Db::apply_batch). Clones share one
+    /// encoding, which the first apply can reuse when the journal is at this batch's base.
+    /// If ancestors are still pending, the journal appends the entire chain in one call.
     ///
     /// # Errors
     ///
@@ -909,7 +826,7 @@ where
     pub async fn merkleize_prepared<E, I>(
         self,
         db: &VariableDb<F, E, I, H, update::Ordered<K, V>, N, S>,
-    ) -> ProposalResult<F, H, update::Ordered<K, V>, N, S>
+    ) -> MerkleizeResult<F, H, update::Ordered<K, V>, N, S>
     where
         E: Context,
         I: crate::index::Ordered<Value = Location<F>> + 'static,
@@ -923,7 +840,7 @@ where
         let bitmap_parent =
             BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap))
                 .ok_or(Error::StaleBatch)?;
-        Proposal::prepare(inner, Vec::new(), db, &grafted_parent, bitmap_parent).await
+        merkleize_prepared(inner, Vec::new(), db, &grafted_parent, bitmap_parent).await
     }
 }
 

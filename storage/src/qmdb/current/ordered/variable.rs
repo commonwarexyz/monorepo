@@ -115,6 +115,68 @@ mod test {
     }
 
     #[test_traced]
+    fn test_prepared_append_shared_by_clones() {
+        use crate::qmdb::any::test::counter;
+        use commonware_cryptography::Hasher as _;
+        use commonware_runtime::{Runner as _, Supervisor as _};
+
+        deterministic::Runner::default().start(|ctx| async move {
+            let first = open_db::<mmb::Family>(ctx.child("first"), "first".into()).await;
+            let second = open_db::<mmb::Family>(ctx.child("second"), "second".into()).await;
+            let key = Sha256::hash(&[b"key"]);
+            let value = Sha256::hash(&[b"value"]);
+            let batch = first
+                .new_batch()
+                .write(key, Some(value))
+                .merkleize_prepared(&first)
+                .await
+                .unwrap();
+
+            // Both databases are at the same base, so both applies are valid.
+            // Only one can use the encoding. The other must append the same operations.
+            let before = counter(&ctx, "append_prepared_calls_total");
+            let (first, second) = futures::join!(
+                first.apply_batch(batch.clone()),
+                second.apply_batch(batch.clone())
+            );
+            assert_eq!(counter(&ctx, "append_prepared_calls_total") - before, 1);
+            for db in [first.unwrap(), second.unwrap()] {
+                assert_eq!(db.root(), batch.root());
+                assert_eq!(db.get(&key).await.unwrap(), Some(value));
+            }
+        });
+    }
+
+    #[test_traced]
+    fn test_prepared_append_different_compression() {
+        use crate::qmdb::any::test::counter;
+        use commonware_cryptography::Hasher as _;
+        use commonware_runtime::{Runner as _, Supervisor as _};
+
+        deterministic::Runner::default().start(|ctx| async move {
+            let source = open_db::<mmb::Family>(ctx.child("source"), "source".into()).await;
+            let mut cfg = variable_config::<OneCap>("target");
+            cfg.log.compression = Some(1);
+            let target = CurrentTest::<mmb::Family>::init(ctx.child("target"), cfg, None)
+                .await
+                .unwrap();
+            let key = Sha256::hash(&[b"key"]);
+            let value = Sha256::hash(&[b"value"]);
+            let batch = source
+                .new_batch()
+                .write(key, Some(value))
+                .merkleize_prepared(&source)
+                .await
+                .unwrap();
+            let before = counter(&ctx, "append_prepared_calls_total");
+            let target = target.apply_batch(batch.clone()).await.unwrap();
+            assert_eq!(counter(&ctx, "append_prepared_calls_total"), before);
+            assert_eq!(target.root(), batch.root());
+            assert_eq!(target.get(&key).await.unwrap(), Some(value));
+        });
+    }
+
+    #[test_traced]
     fn test_merkleize_prepared_matches_speculation() {
         use crate::qmdb::{any::test::counter, current::batch::Slot};
         use commonware_cryptography::Hasher as _;
@@ -170,7 +232,7 @@ mod test {
                 let values = expected.get_many(&all, &db).await.unwrap();
                 let old_root = db.root();
                 let old_bounds = db.bounds();
-                let proposal = if (round / 4) % 2 == 1 {
+                let tip = if (round / 4) % 2 == 1 {
                     let (staged, _) = trial.stage(&keys, &db).await.unwrap();
                     let slots = (0..keys.len())
                         .map(|i| {
@@ -190,12 +252,11 @@ mod test {
                 };
                 assert_eq!(db.root(), old_root);
                 assert_eq!(db.bounds(), old_bounds);
-                let tip = proposal.tip().clone();
                 assert_eq!(tip.root(), expected.root());
 
                 // The encoded entries are appended only when no ancestor is still pending.
                 let before = counter(&ctx, "append_prepared_calls_total");
-                db = proposal.apply(db).await.unwrap();
+                db = db.apply_batch(tip.clone()).await.unwrap();
                 assert_eq!(
                     counter(&ctx, "append_prepared_calls_total") - before,
                     u64::from(parent.is_none())
@@ -282,18 +343,18 @@ mod test {
                 .merkleize(&db)
                 .await
                 .unwrap();
-            let proposal = parent
+            let child = parent
                 .new_batch()
                 .write(key(112), Some(key(441)))
                 .merkleize_prepared(&db)
                 .await
                 .unwrap();
-            let expected = proposal.tip().root();
+            let expected = child.root();
             db = db.apply_batch(parent).await.unwrap();
 
             // The parent is no longer pending, so the encoded entries are appended.
             let before = counter(&ctx, "append_prepared_calls_total");
-            db = proposal.apply(db).await.unwrap();
+            db = db.apply_batch(child).await.unwrap();
             assert_eq!(counter(&ctx, "append_prepared_calls_total") - before, 1);
             assert_eq!(db.root(), expected);
             db = db.sync().await.unwrap();
@@ -316,7 +377,7 @@ mod test {
                 .unwrap();
             let db = db.apply_batch(sibling).await.unwrap();
             assert!(matches!(
-                stale.apply(db).await,
+                db.apply_batch(stale).await,
                 Err(crate::qmdb::Error::StaleBatch)
             ));
         });
