@@ -215,7 +215,7 @@ macro_rules! impl_backend {
 }
 
 impl_backend!(MlKem512, NID_MLKEM512, 1632, [18, 23, 26]);
-impl_backend!(MlKem768, NID_MLKEM768, 2400, [25, 30, 33]);
+impl_backend!(MlKem768, NID_MLKEM768, 2400, [25, 30, 35]);
 impl_backend!(MlKem1024, NID_MLKEM1024, 3168, [32, 39, 44]);
 
 /// Owned reference to an aws-lc key, released on drop.

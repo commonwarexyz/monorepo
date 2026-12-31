@@ -2856,11 +2856,19 @@ pub(crate) mod bare {
     use commonware_cryptography::secret::Stack;
 
     /// Runs the derivations of [EpochTree::build_prefix] on this thread.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `active_roots == 0` or `active_roots > E::NUM_ROOTS`.
     pub fn build_prefix<V: Variant, E: EpochConfig>(
         seed: &[u8; SEED_LEN],
         label: Label,
         active_roots: usize,
     ) {
+        assert!(
+            active_roots >= 1 && active_roots <= E::NUM_ROOTS,
+            "active_roots must be in 1..=E::NUM_ROOTS"
+        );
         scrubbed(Stack::none(), |scrub| {
             EpochTree::<V, E>::open(scrub, seed, label);
             for root in 1..active_roots {
