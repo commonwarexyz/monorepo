@@ -91,7 +91,8 @@ where
 /// - `Delta`: post-GST one-way network message delay bound between honest participants.
 /// - `P`: upper bound on application `propose` latency.
 /// - `C`: upper bound on application `verify` or `certify` latency (including payload fetch).
-/// - `V`: upper bound on syncing the journal in one view.
+/// - `S`: maximum time between the first and last honest voter entering this view.
+/// - `V`: total processing and queueing time along the critical path, including journal syncs.
 /// - `t_s`: [`summary_interval`](Self::summary_interval), `t_l`:
 ///   [`leader_timeout`](Self::leader_timeout), `t_a`:
 ///   [`certification_timeout`](Self::certification_timeout).
@@ -100,11 +101,23 @@ where
 /// lossless test runs with 32-byte digests, a periodic summary typically carried one `Finalized`
 /// statement (about 71 bytes of payload before framing) when `t_s` was above about 1.5 view
 /// times, and 133 to 143 bytes on average when `t_s` was below one view time, because it then
-/// also carried own votes. Set `t_l >= 3 * Delta + C + P + V + t_s` so it covers up to
-/// `2 * Delta` of view-entry spread, `Delta` for the leader's proposal to arrive, `P` to propose,
-/// `C` to verify, `V`, and one `t_s` summary tick. Set `t_a >= 4 * Delta + 3 * C + P + V + t_s`
-/// so an honest leader's view can complete certification and finalization before `Nullify`
-/// fires. Configuration validation enforces `0 < t_s < t_l < t_a`.
+/// also carried own votes.
+///
+/// Budget for a fresh view with an honest leader. Assume all honest voters enter within `S`,
+/// retain messages received before entry and stay until the view's exit condition holds or
+/// they finalize this view or a later one. The leader's parent and intervening
+/// nullifications must be ready on entry and remain usable. All application calls must
+/// succeed within their bounds.
+///
+/// - Allow `t_l >= S + P + Delta + C + V + t_s` for proposal delivery and verification.
+/// - Allow `t_a >= S + P + 3 * Delta + 2 * C + V + t_s` to cast `Finalize` before `Nullify`.
+///   A voter can certify and leave before the leader's proposal arrives. Other voters can
+///   then lack a quorum of initial votes. Allow two more message delays after the proposal
+///   for voters to send and collect `Notarized`, and another `C` to certify the payload.
+///
+/// Both estimates include one summary interval of slack. Delivery of `Finalize` votes takes
+/// another message delay. These estimates do not bound how often such views occur or how
+/// long recovery takes. Configuration validation enforces `0 < t_s < t_l < t_a`.
 pub struct Config<P, L, B, D, A, R, Rep>
 where
     P: PublicKey,
@@ -175,15 +188,14 @@ where
     /// The leader timeout (`t_l`) sets how long to wait for a proposal before sending
     /// `Nullify` and an immediate summary.
     ///
-    /// Must satisfy `t_l >= 3 * Delta + C + P + V + t_s` and
-    /// `summary_interval < leader_timeout < certification_timeout`.
+    /// Choose a value between `summary_interval` and `certification_timeout` using the
+    /// timer sizing recipe above.
     pub leader_timeout: Duration,
 
     /// The certification timeout (`t_a`) sets how long an unlocked participant waits before sending
     /// `Nullify` and an immediate summary. Never cancelled by a proposal or `Finalize`.
     ///
-    /// Must satisfy `t_a >= 4 * Delta + 3 * C + P + V + t_s` and
-    /// `certification_timeout > leader_timeout`.
+    /// Choose a value above `leader_timeout` using the timer sizing recipe above.
     pub certification_timeout: Duration,
 
     /// The summary interval (`t_s`) sets how often a node repeats its own statements
