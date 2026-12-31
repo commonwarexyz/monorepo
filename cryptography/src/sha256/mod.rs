@@ -149,20 +149,6 @@ fn hash_specialized(parts: &[&[u8]]) -> Digest {
 #[inline(never)]
 fn hash_general(parts: &[&[u8]]) -> Digest {
     let mut scratch = [0u8; 2 * BLOCK_LENGTH];
-
-    // A positioned record has a fixed prefix even when its data varies.
-    // Copy the position at its known width and pad the two parts together.
-    if let [position, element] = parts
-        && position.len() == 8
-        && element.len() <= MAX_FIXED - 8
-    {
-        let len = 8 + element.len();
-        scratch[..8].copy_from_slice(position);
-        scratch[8..len].copy_from_slice(element);
-        return Digest(finalize_fixed_fresh(&mut scratch, len));
-    }
-
-    // Switch to streaming when the message and its padding no longer fit.
     let mut len = 0usize;
     let mut parts = parts.iter();
     loop {
@@ -493,15 +479,6 @@ mod tests {
             let (_, streamed) = hasher.finalize();
 
             assert_eq!(oneshot, streamed, "mismatch for total={total}");
-
-            // A positioned record crosses both padding boundaries as its data grows.
-            if let Some((position, element)) = data.split_at_checked(8) {
-                assert_eq!(
-                    hash_specialized(&[position, element]),
-                    streamed,
-                    "positioned record of {total} bytes"
-                );
-            }
         }
     }
 

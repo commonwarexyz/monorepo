@@ -331,8 +331,6 @@ const RHO_PI: [(usize, u32); WORDS] = {
     moves
 };
 
-pub(super) const ROTATED_LANES: bool = cfg!(target_arch = "aarch64");
-
 /// On AArch64, EOR and BIC can rotate one operand. Keep scalar words rotated across
 /// rounds so that these instructions absorb the rotations when combining words.
 ///
@@ -345,7 +343,7 @@ pub(super) const ROTATED_LANES: bool = cfg!(target_arch = "aarch64");
 /// Word 0 stays fixed, so iota uses the round constant as written.
 const SHIFT: [u32; WORDS] = {
     let mut shift = [0; WORDS];
-    if ROTATED_LANES {
+    if cfg!(target_arch = "aarch64") {
         let mut i = 1;
         while RHO_PI[i].0 != 1 {
             let (j, rotation) = RHO_PI[i];
@@ -443,8 +441,8 @@ fn rounds<W: Words>(words: W, a: &mut [W::Word; WORDS]) {
     }
 }
 
-/// Keeps the scalar state rotated between blocks. Pass `last` only after
-/// full blocks. With no input, permute once for padding or squeezing.
+/// Keeps the scalar state rotated between blocks. With no input,
+/// permute once for padding or squeezing.
 ///
 /// ```text
 /// state ^ first block -> rotate -> rounds -> restore state
@@ -457,7 +455,6 @@ pub(super) fn arm_blocks<S: Neon, const RATE: usize>(
     simd: S,
     lanes: &mut [u64; WORDS],
     blocks: &[[u8; RATE]],
-    mut last: Option<&[u8; RATE]>,
 ) {
     const { assert!(RATE.is_multiple_of(8) && RATE <= 8 * WORDS) };
 
@@ -479,7 +476,7 @@ pub(super) fn arm_blocks<S: Neon, const RATE: usize>(
             arm_round(simd, lanes, second);
         }
 
-        let Some(block) = blocks.next().or_else(|| last.take()) else {
+        let Some(block) = blocks.next() else {
             break;
         };
         let data = block.as_chunks::<8>().0;
@@ -563,7 +560,7 @@ fn arm_round<S: Neon>(simd: S, a: &mut [u64; WORDS], constant: u64) {
 }
 
 /// Permutes one state in place.
-#[inline(never)]
+#[inline]
 pub fn permute(state: &mut [u64; WORDS]) {
     rounds(Registers, state);
 }
