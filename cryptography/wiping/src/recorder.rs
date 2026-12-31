@@ -12,7 +12,7 @@ use std::{
     ptr, thread,
 };
 
-/// Fills new blocks, and takes the place of addresses in the blocks that [freed] returns.
+/// Fills new blocks, and marks the addresses in the blocks that [freed] returns.
 pub const FILL: u8 = 0xaa;
 
 /// Bytes that the log of one run can hold.
@@ -115,7 +115,7 @@ pub fn read(address: usize, len: usize) -> io::Result<Vec<u8>> {
 /// Returns the furthest end of all blocks that start at or before the start of each block.
 ///
 /// Blocks can overlap, because freed memory is used again. An address is in one of them, or at its
-/// end, if it is not past the end that belongs to the last start before it.
+/// end, if it is not past the end that belongs to the last start at or before it.
 ///
 /// ```text
 ///     block 1     |-----------------|
@@ -141,13 +141,19 @@ fn furthest_ends(blocks: impl Iterator<Item = (usize, usize)>) -> BTreeMap<usize
 /// The result does not include blocks that other threads free.
 ///
 /// Addresses change between runs that do the same. A word that points into one of the blocks or the
-/// stack of the run, or to its end, therefore reads as if it was never written:
+/// stack of the run, or to its end, therefore reads as its distance from the last start of a block
+/// at or before it, or from the low end of the stack. The distance is combined with the fill bytes
+/// by exclusive or, so the start of a block reads as if the word was never written:
 ///
 /// ```text
 ///     address     freed                      returned
-///     0x7f20c0    07                         07
+///     0x7f20c0    07 00                      07 00
 ///     0x7f20e0    c0207f0000000000 01..      aaaaaaaaaaaaaaaa 01..
+///     0x7f2100    c1207f0000000000           abaaaaaaaaaaaaaa
 /// ```
+///
+/// A distance that depends on the secret stays visible this way. Which block a word points to does
+/// not.
 pub fn freed(run: impl FnOnce() + Send) -> Vec<Vec<u8>> {
     #[inline(never)]
     fn call(run: impl FnOnce()) {
@@ -206,9 +212,10 @@ pub fn freed(run: impl FnOnce() + Send) -> Vec<Vec<u8>> {
             let mut block = block.to_vec();
             for word in block.as_chunks_mut::<WORD>().0 {
                 let address = usize::from_ne_bytes(*word);
-                let before = ends.range(..=address).next_back();
-                if before.is_some_and(|(_, end)| address <= *end) {
-                    *word = [FILL; WORD];
+                if let Some((start, end)) = ends.range(..=address).next_back()
+                    && address <= *end
+                {
+                    *word = (usize::from_ne_bytes([FILL; WORD]) ^ (address - start)).to_ne_bytes();
                 }
             }
             block
@@ -219,16 +226,36 @@ pub fn freed(run: impl FnOnce() + Send) -> Vec<Vec<u8>> {
 /// A block holds the start, the middle and the end of another one, and an address on the stack.
 #[test]
 fn addresses_are_replaced() {
-    let blocks = freed(|| {
-        let local = 0u8;
-        let target = vec![7u8; 2];
-        let start = target.as_ptr().addr();
-        let stack = (&raw const local).addr();
-        black_box(vec![start, start + 1, start + 2, stack, 1]);
-        drop(black_box(target));
-    });
-    let owner = [[FILL; 4 * WORD].as_slice(), &1usize.to_ne_bytes()].concat();
-    assert_eq!(blocks, [owner, vec![7; 2]]);
+    let run = || {
+        freed(|| {
+            let local = 0u8;
+            let target = vec![7u8; 2];
+            let start = target.as_ptr().addr();
+            let stack = (&raw const local).addr();
+            black_box(vec![start, start + 1, start + 2, stack, 1]);
+            drop(black_box(target));
+        })
+    };
+    let blocks = run();
+    let fill = usize::from_ne_bytes([FILL; WORD]);
+    let [owner, target] = &blocks[..] else {
+        panic!("the run frees two blocks");
+    };
+    let words: Vec<_> = owner
+        .as_chunks::<WORD>()
+        .0
+        .iter()
+        .map(|word| usize::from_ne_bytes(*word))
+        .collect();
+    let [start, middle, end, stack, data] = words[..] else {
+        panic!("the block holds five words");
+    };
+    assert_eq!([start, middle, end, data], [fill, fill ^ 1, fill ^ 2, 1]);
+    assert_eq!(target, &[7; 2]);
+
+    // The local is at the same distance from the low end of the stack in every run.
+    assert!((stack ^ fill) < STACK);
+    assert_eq!(run(), blocks);
 }
 
 #[test]

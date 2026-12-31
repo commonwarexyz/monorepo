@@ -326,6 +326,32 @@ fn check_finds_a_secret_in_place_of_an_address() {
     assert_eq!(found, Ok(vec![Residue { size: 8, bytes: 8 }]));
 }
 
+/// The secret decides where in a block an address points.
+#[test]
+fn check_finds_an_address_that_the_secret_chooses() {
+    let found = residue(nothing, |seed| {
+        let secret = bytes(seed);
+        let table = vec![0u8; 512];
+        black_box(vec![&raw const table[256 + usize::from(secret[0])]]);
+        drop(black_box(table));
+    });
+    assert_eq!(found, Ok(vec![Residue { size: 8, bytes: 1 }]));
+}
+
+/// A secret byte takes the place of the last byte of an address. The word still points into the
+/// block, and the rest of it changes between runs or not.
+#[test]
+fn check_does_not_pass_a_secret_in_part_of_an_address() {
+    let found = residue(nothing, |seed| {
+        let secret = bytes(seed);
+        let table = vec![0u8; 512];
+        let middle = (&raw const table[256]).addr();
+        black_box(vec![middle & !0xff | usize::from(secret[0])]);
+        drop(black_box(table));
+    });
+    assert_ne!(found, Ok(vec![]));
+}
+
 /// The block of an exception holds an address on the stack.
 #[test]
 fn check_accepts_an_unwinding_case() {

@@ -32,13 +32,14 @@
 //! - A public value excuses every byte that equals it for all eight secrets, wherever the byte is,
 //!   if the public position has at least five different values. The byte need not be a copy of the
 //!   public value.
-//! - If only some secrets reach a position, a byte there that is zero or `0xaa` is not reported,
-//!   even if the case wrote it. The allocator fills new blocks with `0xaa`.
-//! - An address in a block that the same run frees, or on its stack, is not compared. So nothing
-//!   checks whether the secret decides where it points. The check knows such an address as an
-//!   aligned word without a tag.
-//! - Any other address counts as data, such as one with a tag. If it changes between runs, the case
-//!   is inconclusive.
+//! - If only some secrets reach a position and the bytes of those that do are all zero, or all
+//!   `0xaa`, the position is not reported, even if the case wrote them. The allocator fills new
+//!   blocks with `0xaa`.
+//! - An aligned word that points into a block that the same run frees, or into its stack, is
+//!   compared as its distance from the start of that block or from the end of the stack. Which
+//!   block it points to is not compared, so a secret that only decides this goes unseen. A word of
+//!   data with the value of such an address is treated the same.
+//! - Any other address counts as data. If it changes between runs, the case is inconclusive.
 //!
 //! For a field with few values, assert the exact contents of its block, as `src/secret.rs` does.
 //!
