@@ -7,6 +7,7 @@ use std::{
     array,
     collections::HashSet,
     hint::black_box,
+    panic::{catch_unwind, resume_unwind},
     sync::atomic::{AtomicUsize, Ordering},
 };
 use zeroize::Zeroizing;
@@ -16,17 +17,14 @@ const SECRETS: usize = 8;
 
 /// Number of passes over the secrets.
 ///
-/// Every pass takes the secrets in another order, so an address that varies between runs does not
-/// look like a function of the secret.
+/// Every pass takes the secrets in another order, so a value that varies between runs does not look
+/// like a function of the secret.
 const PASSES: usize = 6;
 
 /// Number of different bytes that a public position needs before it excuses anything.
 ///
 /// A flag that is secret can equal a flag that is public for all eight secrets by chance.
 const PUBLIC_VALUES: usize = 5;
-
-/// Size and alignment of an address.
-const WORD: usize = size_of::<usize>();
 
 /// The secret of one run. A case draws every secret value from it.
 pub type Seed = TestRng;
@@ -63,7 +61,7 @@ pub struct Residue {
 pub enum Inconclusive {
     /// Runs with the same secret free blocks of other sizes.
     Sizes { block: usize },
-    /// Runs with the same secret leave different bytes in a block, and these are not addresses.
+    /// Runs with the same secret leave different bytes in a block.
     Contents { block: usize, size: usize },
 }
 
@@ -84,21 +82,6 @@ fn sizes(runs: &Blocks, block: usize) -> [Option<usize>; SECRETS] {
     array::from_fn(|index| runs[index].get(block).map(Vec::len))
 }
 
-/// Returns the word of a block that starts at `at`. It is shorter at the end of the block, and
-/// empty if the run has no such word.
-fn word(run: &[Vec<u8>], block: usize, at: usize) -> &[u8] {
-    run.get(block)
-        .and_then(|block| block.get(at..))
-        .map_or(&[], |rest| &rest[..rest.len().min(WORD)])
-}
-
-/// Returns whether a word can be an address. Linux does not map the first 64 KiB by default, and
-/// gives a process less than 48 bits of addresses unless it asks for more.
-fn is_address(word: &[u8]) -> bool {
-    <[u8; WORD]>::try_from(word)
-        .is_ok_and(|word| (1 << 16..1 << 48).contains(&usize::from_ne_bytes(word)))
-}
-
 fn column(runs: &Blocks, block: usize, at: usize) -> Column {
     array::from_fn(|index| runs[index].get(block)?.get(at).copied())
 }
@@ -116,9 +99,9 @@ fn depends(column: Column) -> bool {
 
 /// Returns the blocks that `run` frees and that hold part of the secret.
 ///
-/// All passes must agree on the sizes of the blocks and on every byte that is not part of an
-/// address. A position then means the same in each of them, and a byte that differs between
-/// secrets holds part of the secret.
+/// All passes must free the same blocks with the same bytes, where [freed] has replaced addresses.
+/// A position then means the same in each of them, and a byte that differs between secrets holds
+/// part of the secret.
 ///
 /// ```text
 ///                 secret 0       secret 1
@@ -160,33 +143,18 @@ pub fn residue(public: Public, run: impl Fn(Seed) + Sync) -> Result<Vec<Residue>
     let mut found = Vec::new();
     for block in 0..blocks {
         let size = sizes(first, block).into_iter().flatten().max().unwrap();
-        let mut bytes = 0;
-        for start in (0..size).step_by(WORD) {
-            // A word that changes between passes must be an address, whatever the secret.
-            let varies = (0..SECRETS).any(|index| {
-                let expected = word(&first[index], block, start);
-                others
-                    .iter()
-                    .any(|pass| word(&pass[index], block, start) != expected)
-            });
-            if varies {
-                let addresses = passes
-                    .iter()
-                    .flatten()
-                    .map(|run| word(run, block, start))
-                    .filter(|word| !word.is_empty())
-                    .all(is_address);
-                if !addresses {
-                    return Err(Inconclusive::Contents { block, size });
-                }
-                continue;
-            }
-
-            bytes += (start..size.min(start + WORD))
-                .map(|at| column(first, block, at))
-                .filter(|&column| depends(column) && !public.contains(&column))
-                .count();
+        if others
+            .iter()
+            .flat_map(|pass| pass.iter().zip(first))
+            .any(|(run, first)| run.get(block) != first.get(block))
+        {
+            return Err(Inconclusive::Contents { block, size });
         }
+
+        let bytes = (0..size)
+            .map(|at| column(first, block, at))
+            .filter(|&column| depends(column) && !public.contains(&column))
+            .count();
         if bytes > 0 {
             found.push(Residue { size, bytes });
         }
@@ -322,4 +290,47 @@ fn check_finds_a_block_of_one_secret() {
             bytes: 64
         }])
     );
+}
+
+/// One secret has an address that changes, and the others have a word that depends on them.
+#[test]
+fn check_rejects_a_secret_behind_a_changing_address() {
+    static VALUES: [u64; 2] = [1, 2];
+    let runs = AtomicUsize::new(0);
+    let found = residue(nothing, |seed| {
+        let secret = bytes(seed);
+        let address = (&raw const VALUES[earlier_passes(&runs) % 2]).addr();
+        let word = if *secret == *bytes(TestRng::new(0)) {
+            address
+        } else {
+            1 << 32 | usize::from(secret[0])
+        };
+        black_box(vec![word]);
+    });
+    assert_eq!(found, Err(Inconclusive::Contents { block: 0, size: 8 }));
+}
+
+/// An address of one secret must not hide what the others have in its place.
+#[test]
+fn check_finds_a_secret_in_place_of_an_address() {
+    let found = residue(nothing, |seed| {
+        let secret = bytes(seed);
+        let target = Box::new(0u8);
+        let word = if *secret == *bytes(TestRng::new(0)) {
+            (&raw const *target).addr()
+        } else {
+            1 << 32 | usize::from(secret[0])
+        };
+        black_box(vec![word]);
+    });
+    assert_eq!(found, Ok(vec![Residue { size: 8, bytes: 8 }]));
+}
+
+/// The block of an exception holds an address on the stack.
+#[test]
+fn check_accepts_an_unwinding_case() {
+    let found = residue(nothing, |_| {
+        assert!(catch_unwind(|| resume_unwind(Box::new(()))).is_err());
+    });
+    assert_eq!(found, Ok(vec![]));
 }

@@ -3,21 +3,29 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    collections::BTreeMap,
     fs::File,
+    hint::black_box,
     io,
     mem::MaybeUninit,
     os::unix::fs::FileExt as _,
     ptr, thread,
 };
 
-/// Fills new blocks.
+/// Fills new blocks, and takes the place of addresses in the blocks that [freed] returns.
 pub const FILL: u8 = 0xaa;
 
 /// Bytes that the log of one run can hold.
 const CAPACITY: usize = 32 << 20;
 
-/// Size of the length that precedes each block in a log.
-const HEADER: usize = size_of::<usize>();
+/// Size of the stack of a run.
+const STACK: usize = 8 << 20;
+
+/// Size of an address or a length.
+const WORD: usize = size_of::<usize>();
+
+/// Size of the address and the length that precede each block in a log.
+const HEADER: usize = 2 * WORD;
 
 /// Length of a log that ran out of space. No entry follows it.
 const FULL: usize = usize::MAX;
@@ -25,8 +33,8 @@ const FULL: usize = usize::MAX;
 /// Where a thread logs the blocks that it frees.
 ///
 /// ```text
-///     | length | contents | length | contents | unused |
-///     ^ start                                 ^ start + len
+///     | address | length | contents | address | length | contents | unused |
+///     ^ start                                                     ^ start + len
 /// ```
 #[derive(Clone, Copy)]
 struct Log {
@@ -79,7 +87,9 @@ unsafe impl GlobalAlloc for Recorder {
                 // bytes.
                 unsafe {
                     let entry = log.start.add(log.len);
-                    entry.cast::<usize>().write_unaligned(layout.size());
+                    entry
+                        .cast::<[usize; 2]>()
+                        .write_unaligned([block as usize, layout.size()]);
                     ptr::copy_nonoverlapping(block.cast(), entry.add(HEADER), layout.size());
                 }
             }
@@ -102,26 +112,69 @@ pub fn read(address: usize, len: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Returns the furthest end of all blocks that start at or before the start of each block.
+///
+/// Blocks can overlap, because freed memory is used again. An address is in one of them, or at its
+/// end, if it is not past the end that belongs to the last start before it.
+///
+/// ```text
+///     block 1     |-----------------|
+///     block 2          |---|
+///     start       0    1            the end of both is that of block 1
+/// ```
+fn furthest_ends(blocks: impl Iterator<Item = (usize, usize)>) -> BTreeMap<usize, usize> {
+    let mut ends = BTreeMap::new();
+    for (start, size) in blocks {
+        let end = ends.entry(start).or_insert(start);
+        *end = (*end).max(start + size);
+    }
+    let mut furthest = 0;
+    for end in ends.values_mut() {
+        furthest = furthest.max(*end);
+        *end = furthest;
+    }
+    ends
+}
+
 /// Returns the contents of the blocks that `run` frees on its own thread, in order.
 ///
 /// The result does not include blocks that other threads free.
+///
+/// Addresses change between runs that do the same. A word that points into one of the blocks or the
+/// stack of the run, or to its end, therefore reads as if it was never written:
+///
+/// ```text
+///     address     freed                      returned
+///     0x7f20c0    07                         07
+///     0x7f20e0    c0207f0000000000 01..      aaaaaaaaaaaaaaaa 01..
+/// ```
 pub fn freed(run: impl FnOnce() + Send) -> Vec<Vec<u8>> {
+    #[inline(never)]
+    fn call(run: impl FnOnce()) {
+        run();
+    }
+
     let mut buffer = vec![MaybeUninit::<u8>::uninit(); CAPACITY];
     let start = buffer.as_mut_ptr() as usize;
-    let len = thread::scope(|scope| {
-        scope
-            .spawn(|| {
+    let (len, top) = thread::scope(|scope| {
+        thread::Builder::new()
+            .stack_size(STACK)
+            .spawn_scoped(scope, || {
+                // The run gets a frame of its own, so its stack is below this value.
+                let top = 0u8;
+                let top = black_box(&raw const top).addr();
                 LOG.set(Log {
                     start: start as *mut _,
                     len: 0,
                 });
-                run();
-                LOG.replace(Log {
+                call(run);
+                let log = LOG.replace(Log {
                     start: ptr::null_mut(),
                     len: 0,
-                })
-                .len
+                });
+                (log.len, top)
             })
+            .unwrap()
             .join()
             .unwrap()
     });
@@ -132,13 +185,56 @@ pub fn freed(run: impl FnOnce() + Send) -> Vec<Vec<u8>> {
 
     let log = read(start, len).unwrap();
     let mut rest = &log[..];
-    let mut blocks = Vec::new();
-    while let Some((size, entry)) = rest.split_first_chunk::<HEADER>() {
-        let (block, next) = entry.split_at(usize::from_ne_bytes(*size));
-        blocks.push(block.to_vec());
+    let mut entries = Vec::new();
+    while let Some((header, entry)) = rest.split_first_chunk::<HEADER>() {
+        let [start, size] =
+            [0, WORD].map(|at| usize::from_ne_bytes(header[at..][..WORD].try_into().unwrap()));
+        let (block, next) = entry.split_at(size);
+        entries.push((start, block));
         rest = next;
     }
-    blocks
+
+    let ends = furthest_ends(
+        entries
+            .iter()
+            .map(|(start, block)| (*start, block.len()))
+            .chain([(top - STACK, STACK)]),
+    );
+    entries
+        .into_iter()
+        .map(|(_, block)| {
+            let mut block = block.to_vec();
+            for word in block.as_chunks_mut::<WORD>().0 {
+                let address = usize::from_ne_bytes(*word);
+                let before = ends.range(..=address).next_back();
+                if before.is_some_and(|(_, end)| address <= *end) {
+                    *word = [FILL; WORD];
+                }
+            }
+            block
+        })
+        .collect()
+}
+
+/// A block holds the start, the middle and the end of another one, and an address on the stack.
+#[test]
+fn addresses_are_replaced() {
+    let blocks = freed(|| {
+        let local = 0u8;
+        let target = vec![7u8; 2];
+        let start = target.as_ptr().addr();
+        let stack = (&raw const local).addr();
+        black_box(vec![start, start + 1, start + 2, stack, 1]);
+        drop(black_box(target));
+    });
+    let owner = [[FILL; 4 * WORD].as_slice(), &1usize.to_ne_bytes()].concat();
+    assert_eq!(blocks, [owner, vec![7; 2]]);
+}
+
+#[test]
+fn block_in_the_place_of_a_larger_one_keeps_its_end() {
+    let ends = furthest_ends([(100, 50), (100, 10), (110, 10), (200, 10)].into_iter());
+    assert_eq!(ends, BTreeMap::from([(100, 150), (110, 150), (200, 210)]));
 }
 
 #[test]

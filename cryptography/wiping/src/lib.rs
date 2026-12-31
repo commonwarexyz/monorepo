@@ -27,18 +27,20 @@
 //! # Limits
 //!
 //! - The checks do not see the stack, registers or memory that C code allocates.
-//! - The eight secrets are fixed. A path that none of them takes goes unchecked, and so does a byte
-//!   that happens to be the same for all of them. For a secret flag the chance is 1 in 128.
-//! - A word that differs between two runs with one secret counts as an address if its value is in
-//!   the range of addresses.
-//! - A public value excuses every byte that matches it for all eight secrets, wherever the byte is.
-//!   A match does not prove that the byte is a copy of the public value. A public position excuses
-//!   nothing unless it has five different values, so a secret byte with at most four values, such
-//!   as a flag, never passes this way. A uniformly random secret byte matches a given position with
-//!   a chance of at most 1 in 2^40.
+//! - The eight secrets are fixed. A path that none of them takes goes unchecked, and so does a
+//!   value that is the same for all of them.
+//! - A public value excuses every byte that equals it for all eight secrets, wherever the byte is,
+//!   if the public position has at least five different values. The byte need not be a copy of the
+//!   public value.
+//! - If only some secrets reach a position, a byte there that is zero or `0xaa` is not reported,
+//!   even if the case wrote it. The allocator fills new blocks with `0xaa`.
+//! - An address in a block that the same run frees, or on its stack, is not compared. So nothing
+//!   checks whether the secret decides where it points. The check knows such an address as an
+//!   aligned word without a tag.
+//! - Any other address counts as data, such as one with a tag. If it changes between runs, the case
+//!   is inconclusive.
 //!
-//! To rule out these chances for a field with few values, assert the exact contents of its block,
-//! as `src/secret.rs` does.
+//! For a field with few values, assert the exact contents of its block, as `src/secret.rs` does.
 //!
 //! This crate holds only tests, for Linux. Miri cannot run them, because it does not provide
 //! `/proc/self/mem`.
