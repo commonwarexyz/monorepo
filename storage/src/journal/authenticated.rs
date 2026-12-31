@@ -47,7 +47,7 @@ use crate::{
     Context,
     journal::{
         Error as JournalError,
-        contiguous::{Batch, Contiguous, Many, Mutable},
+        contiguous::{Batch, Contiguous, Many, Mutable, variable},
     },
     merkle::{
         self, Bagging, Family, Location, Position, Proof, Readable, batch,
@@ -64,7 +64,7 @@ use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
 use commonware_runtime::{Error as RuntimeError, Handle, ReadOptions, Spawner};
-use commonware_utils::{NZU64, channel::mpsc};
+use commonware_utils::{NZU64, channel::mpsc, sync::Mutex};
 use core::{
     borrow::Borrow,
     num::{NonZeroU64, NonZeroUsize},
@@ -95,32 +95,21 @@ pub enum Error<F: Family> {
     Journal(#[from] super::Error),
 }
 
-/// Supply the append operation, after validation has determined exactly which
-/// items must be published. The ordinary path just calls append_many.
-pub(crate) trait AppendUsing<C: Mutable>: Send {
-    fn append(
-        self,
-        journal: C,
-        items: Many<'_, C::Item>,
-    ) -> impl Future<Output = Result<(C, u64), JournalError>> + Send;
-}
-
-impl<C: Mutable> AppendUsing<C> for () {
-    fn append(
-        self,
-        journal: C,
-        items: Many<'_, C::Item>,
-    ) -> impl Future<Output = Result<(C, u64), JournalError>> + Send {
-        journal.append_many(items)
-    }
-}
+// Clones share one encoding. A child retains only the parent's items.
+type PreparedSlot<Item> = Arc<Mutex<Option<variable::PreparedAppend<Item>>>>;
 
 /// Strong ref to a [`MerkleizedBatch`] in the journal-batch chain.
 type MerkleizedBatchArc<F, H, Item, S> = Arc<MerkleizedBatch<F, H, Item, S>>;
 
-/// The batch and post-apply root returned by journal hashing.
-type MerkleizeResult<F, H, Item, S> =
-    Result<(MerkleizedBatchArc<F, H, Item, S>, <H as Hasher>::Digest), merkle::Error<F>>;
+/// A hashed batch, its root, and the optional journal encoding job.
+type WithEncoding<F, H, Item, S, Job> = Result<
+    (
+        MerkleizedBatchArc<F, H, Item, S>,
+        <H as Hasher>::Digest,
+        Option<Job>,
+    ),
+    merkle::Error<F>,
+>;
 
 /// A speculative batch whose root digest has not yet been computed,
 /// in contrast to [`MerkleizedBatch`].
@@ -168,7 +157,7 @@ impl<F: Family, H: Hasher, Item: Encode + Send + Sync, S: Strategy>
     /// Merkleize the batch.
     /// `base` provides committed node data as fallback during hash computation.
     pub fn merkleize(self, base: &Mem<F, H::Digest>) -> MerkleizedBatchArc<F, H, Item, S> {
-        self.merkleize_with(base, None)
+        self.merkleize_with(base, None, None)
     }
 
     /// When provided, `shared` supplies the items for both hashing and the resulting batch.
@@ -176,6 +165,7 @@ impl<F: Family, H: Hasher, Item: Encode + Send + Sync, S: Strategy>
         self,
         base: &Mem<F, H::Digest>,
         shared: Option<Arc<Vec<Item>>>,
+        prepared: Option<PreparedSlot<Item>>,
     ) -> MerkleizedBatchArc<F, H, Item, S> {
         let Self {
             mut inner,
@@ -202,6 +192,7 @@ impl<F: Family, H: Hasher, Item: Encode + Send + Sync, S: Strategy>
             inner: merkle,
             bagging: hasher.root_bagging(),
             items,
+            prepared,
             parent: parent.as_ref().map(Arc::downgrade),
             ancestor_items,
         })
@@ -233,6 +224,8 @@ pub struct MerkleizedBatch<F: Family, H: Hasher, Item: Send + Sync, S: Strategy>
     bagging: Bagging,
     /// The items to append from this batch.
     items: Arc<Vec<Item>>,
+    /// A deferred encoding of just `items`, shared by all clones until the first apply.
+    prepared: Option<PreparedSlot<Item>>,
     /// This batch's parent, or None if the parent is the journal itself.
     parent: Option<Weak<Self>>,
     /// Ancestor item batches collected at merkleize time (root-to-tip order).
@@ -247,6 +240,7 @@ impl<F: Family, H: Hasher, Item: Send + Sync, S: Strategy> Clone
             inner: Arc::clone(&self.inner),
             bagging: self.bagging,
             items: Arc::clone(&self.items),
+            prepared: self.prepared.clone(),
             parent: self.parent.clone(),
             ancestor_items: self.ancestor_items.clone(),
         }
@@ -437,35 +431,62 @@ where
         batch: UnmerkleizedBatch<F, H, C::Item, S>,
         items: Vec<C::Item>,
         inactive_peaks: usize,
-    ) -> MerkleizeResult<F, H, C::Item, S>
+    ) -> Result<(MerkleizedBatchArc<F, H, C::Item, S>, H::Digest), merkle::Error<F>>
     where
         C::Item: 'static,
     {
-        self.merkleize_shared(batch, Arc::new(items), inactive_peaks)
-            .await
+        let (batch, root, _) = self
+            .merkleize_with_encoding(batch, items, inactive_peaks, None)
+            .await?;
+        Ok((batch, root))
     }
 
-    /// Start hashing an immutable list that may also be read by an encoder.
-    /// Submission happens before the caller first polls the returned future.
-    pub(crate) fn merkleize_shared(
+    /// Submit hashing first, then start encoding the same immutable items before
+    /// waiting for the root. The caller must await the encoding job, if present,
+    /// before handing out the batch.
+    pub(crate) async fn merkleize_with_encoding(
         &self,
         batch: UnmerkleizedBatch<F, H, C::Item, S>,
-        items: Arc<Vec<C::Item>>,
+        items: Vec<C::Item>,
         inactive_peaks: usize,
-    ) -> impl Future<Output = MerkleizeResult<F, H, C::Item, S>> + Send
+        encoder: Option<variable::Encoder>,
+    ) -> WithEncoding<
+        F,
+        H,
+        C::Item,
+        S,
+        impl Future<Output = Result<(), JournalError>> + Send + 'static + use<F, E, C, H, S>,
+    >
     where
         C::Item: 'static,
     {
         let ancestors = batch.inner.retain_ancestors();
         let mem = self.merkle.view();
         let hasher = self.hasher.clone();
-        let strategy = self.strategy().clone();
-        strategy.spawn(items.len(), move |_| {
-            let merkleized = batch.merkleize_with(&mem, Some(items));
+        let strategy = self.strategy();
+        let len = items.len();
+        let items = Arc::new(items);
+        let (slot, encode) = encoder
+            .map(|encoder| {
+                let slot = PreparedSlot::default();
+                let items = Arc::clone(&items);
+                (Arc::clone(&slot), move |_| {
+                    let encoded = encoder.prepare(&items)?;
+                    *slot.lock() = Some(encoded);
+                    Ok(())
+                })
+            })
+            .unzip();
+
+        let hashing = strategy.spawn(len, move |_| {
+            let merkleized = batch.merkleize_with(&mem, Some(items), slot);
             let root = merkleized.root(&hasher, inactive_peaks)?;
             drop(ancestors);
-            Ok((merkleized, root))
-        })
+            Ok::<_, merkle::Error<F>>((merkleized, root))
+        });
+        let encoding = encode.map(|job| strategy.try_spawn(len, job));
+        let (batch, root) = hashing.await?;
+        Ok((batch, root, encoding))
     }
 
     /// Create an owned [`MerkleizedBatch`] representing the current committed state.
@@ -477,6 +498,7 @@ where
             inner: self.merkle.to_batch(),
             bagging: self.hasher.root_bagging(),
             items: Arc::new(Vec::new()),
+            prepared: None,
             parent: None,
             ancestor_items: Vec::new(),
         })
@@ -793,16 +815,8 @@ where
     /// Already-committed ancestors are skipped automatically.
     /// Applying a batch from a different fork returns an error.
     pub async fn apply_batch(
-        self,
-        batch: &MerkleizedBatch<F, H, C::Item, S>,
-    ) -> Result<Self, Error<F>> {
-        self.apply_batch_using(batch, ()).await
-    }
-
-    pub(crate) async fn apply_batch_using(
         mut self,
         batch: &MerkleizedBatch<F, H, C::Item, S>,
-        append: impl AppendUsing<C>,
     ) -> Result<Self, Error<F>> {
         // Validate before appending any item, so a rejected batch writes nothing.
         let start = self.merkle.mem().validate_batch(&batch.inner)?;
@@ -820,19 +834,31 @@ where
             },
         )?;
 
-        // Append the remaining ancestor items in root-to-tip order, then this batch's items, in
-        // one append_many call so the journal's write lock is taken once.
-        let mut batches: Vec<&[C::Item]> = Vec::with_capacity(remaining + 1);
-        batches.extend(
-            batch.ancestor_items[first..]
-                .iter()
-                .map(|items| items.as_slice()),
-        );
-        if !batch.items.is_empty() {
-            batches.push(&batch.items);
+        // Take the encoding after validation and release the lock before any I/O.
+        // It covers only this batch's items, starting at its immediate parent's tip.
+        let prepared = batch.prepared.as_ref().and_then(|slot| slot.lock().take());
+        let mut appended = None;
+        if let Some(encoded) = prepared
+            && remaining == 0
+            && !batch.items.is_empty()
+            && self.journal.bounds().end == batch.size() - batch.items.len() as u64
+        {
+            (self.journal, appended) = self.journal.try_append_prepared(encoded).await?;
         }
-        if !batches.is_empty() {
-            (self.journal, _) = append.append(self.journal, Many::Nested(&batches)).await?;
+        if appended.is_none() {
+            // Append the entire outstanding suffix in one call, in root-to-tip order.
+            let mut batches: Vec<&[C::Item]> = Vec::with_capacity(remaining + 1);
+            batches.extend(
+                batch.ancestor_items[first..]
+                    .iter()
+                    .map(|items| items.as_slice()),
+            );
+            if !batch.items.is_empty() {
+                batches.push(&batch.items);
+            }
+            if !batches.is_empty() {
+                (self.journal, _) = self.journal.append_many(Many::Nested(&batches)).await?;
+            }
         }
 
         self.merkle = self.merkle.apply_batch(&batch.inner)?;

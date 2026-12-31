@@ -9,7 +9,7 @@ use crate::{
     index::{Ordered as OrderedIndex, Unordered as UnorderedIndex},
     journal::{
         authenticated,
-        contiguous::{Contiguous, Mutable},
+        contiguous::{Contiguous, Mutable, variable},
     },
     merkle::{Family, Location, Proof},
     qmdb::{
@@ -658,9 +658,9 @@ type AncestorBatch<F, H, U, S> = Arc<MerkleizedBatch<F, H, U, S>>;
 /// Result of merkleizing a batch.
 type MerkleizeResult<F, H, U, S> = Result<Arc<MerkleizedBatch<F, H, U, S>>, crate::qmdb::Error<F>>;
 
-/// The hash result and the value returned by the operation consumer.
-type WithOperations<F, H, U, S, R> =
-    Result<(Arc<MerkleizedBatch<F, H, U, S>>, R), crate::qmdb::Error<F>>;
+/// The merkleized batch and any pending encoding job.
+type WithEncoding<F, H, U, S, Job> =
+    Result<(Arc<MerkleizedBatch<F, H, U, S>>, Option<Job>), crate::qmdb::Error<F>>;
 
 /// Batch-infrastructure state used during merkleization.
 ///
@@ -1403,14 +1403,20 @@ where
     }
 
     /// Append the Commit and sort the diff while the journal computes the batch root.
-    async fn finish<E, C, I, const N: usize, R: Send>(
+    async fn finish<E, C, I, const N: usize>(
         self,
         walked: Walked<F, U>,
         mut floor: Location<F>,
         metadata: Option<U::Value>,
         db: Compatible<'_, Db<F, E, C, I, H, U, S, N>>,
-        start: impl FnOnce(Arc<Vec<Operation<F, U>>>) -> R + Send,
-    ) -> WithOperations<F, H, U, S, R>
+        encoder: Option<variable::Encoder>,
+    ) -> WithEncoding<
+        F,
+        H,
+        U,
+        S,
+        impl Future<Output = Result<(), crate::journal::Error>> + Send + 'static,
+    >
     where
         E: Context,
         C: Contiguous<Item = Operation<F, U>>,
@@ -1458,14 +1464,10 @@ where
         let leaves = commit_loc + 1;
         let inactive_peaks = F::inactive_peaks(leaves, floor);
 
-        // Both jobs can read the final operations. Submit hashing first so any inline
-        // work in `start` overlaps the hash job before its wait timer starts.
-        let ops = Arc::new(ops);
-        let hashing = db
+        let (journal, root, encoding) = db
             .log
-            .merkleize_shared(self.journal_batch, Arc::clone(&ops), inactive_peaks);
-        let output = start(ops);
-        let (journal, root) = hashing.await?;
+            .merkleize_with_encoding(self.journal_batch, ops, inactive_peaks, encoder)
+            .await?;
         if let Some(job) = diff_sort {
             diff = job.await;
         }
@@ -1505,7 +1507,7 @@ where
                 "retained diffs must have retained operations"
             );
         }
-        Ok((batch, output))
+        Ok((batch, encoding))
     }
 }
 
@@ -2467,9 +2469,9 @@ where
         // Advance the floor and emit any deferred decisions.
         let (floor, decided) = m.walk(&mut walked, policy, prefetched, source, db).await?;
         walked.emit(decided);
-        m.finish(walked, floor, metadata, db, drop)
+        m.finish(walked, floor, metadata, db, None)
             .await
-            .map(|(batch, ())| batch)
+            .map(|(batch, _)| batch)
     }
 }
 
@@ -2554,19 +2556,25 @@ where
     where
         P: Policy<F, K, V::Value>,
     {
-        self.walk_floor_and_merkleize_with(staged_updates, source, policy, drop)
+        self.walk_floor_and_merkleize_with(staged_updates, source, policy, None)
             .await
-            .map(|(batch, ())| batch)
+            .map(|(batch, _)| batch)
     }
 
-    /// Give the consumer the final operation list after submitting journal hashing.
-    pub(crate) async fn walk_floor_and_merkleize_with<T: Candidates<F>, P, R: Send>(
+    /// Optionally prepare the journal append alongside hashing.
+    pub(crate) async fn walk_floor_and_merkleize_with<T: Candidates<F>, P>(
         mut self,
         staged_updates: StagedUpdates<F, update::Ordered<K, V>>,
         source: T,
         policy: &mut P,
-        start: impl FnOnce(Arc<Vec<Operation<F, update::Ordered<K, V>>>>) -> R + Send,
-    ) -> WithOperations<F, H, update::Ordered<K, V>, S, R>
+        encoder: Option<variable::Encoder>,
+    ) -> WithEncoding<
+        F,
+        H,
+        update::Ordered<K, V>,
+        S,
+        impl Future<Output = Result<(), crate::journal::Error>> + Send + 'static,
+    >
     where
         P: Policy<F, K, V::Value>,
     {
@@ -2583,7 +2591,7 @@ where
         let (floor, decided) = m.walk(&mut walked, policy, prefetched, source, db).await?;
         let decided = m.repair_links(&walked, decided, db).await?;
         walked.emit(decided);
-        m.finish(walked, floor, metadata, db, start).await
+        m.finish(walked, floor, metadata, db, encoder).await
     }
 
     /// Emit ordered mutations with their successors in the resulting key set.
