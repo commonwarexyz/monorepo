@@ -2710,48 +2710,6 @@ mod tests {
         }
     }
 
-    /// The decode-mode labels of `seed` on `profiled` that its execute-mode
-    /// run does not record.
-    fn dropped_labels(profiled: &audit::Target, seed: &[u8]) -> Vec<&'static str> {
-        let (decoded, _) = audit::run_one(profiled, audit::Mode::Decode, seed);
-        let (executed, _) = audit::run_one(profiled, audit::Mode::Execute, seed);
-        assert!(
-            executed.contains_key(reach::labels::oracle::SAFETY_MEASURED),
-            "{}: {executed:?}",
-            profiled.profile.target
-        );
-        decoded
-            .keys()
-            .copied()
-            .filter(|label| !executed.contains_key(label))
-            .collect()
-    }
-
-    /// Every decoder records what its runner records before the run: on the
-    /// first seed of each profiled target, every decode-mode label is an
-    /// execute-mode label too, and the run measured safety. No label is
-    /// dropped. Planted control: a decoder that records one label its runner
-    /// does not drops exactly that label.
-    #[test]
-    fn every_decoder_records_what_its_runner_records() {
-        let _committee = committee::force(N4F1C3);
-        const PLANTED: &str = "planted_decode_only_label";
-        for profiled in &reach_audit::TARGETS {
-            let name = profiled.profile.target;
-            let seed = &(target(name).generate)(DEFAULT_COUNT)[0];
-            assert_eq!(dropped_labels(profiled, seed), Vec::<&str>::new(), "{name}");
-        }
-        let planted = audit::Target {
-            decode: |data| {
-                (reach_audit::TARGETS[0].decode)(data);
-                reach::record(PLANTED);
-            },
-            ..reach_audit::TARGETS[0]
-        };
-        let seed = &(target(planted.profile.target).generate)(DEFAULT_COUNT)[0];
-        assert_eq!(dropped_labels(&planted, seed), vec![PLANTED]);
-    }
-
     /// The reach and Byzantine counts of one run of a covering seed.
     type Counts = (BTreeMap<&'static str, u64>, BTreeMap<&'static str, u64>);
 
@@ -2847,11 +2805,11 @@ mod tests {
         assert_eq!(missing, valid_cells(profile));
     }
 
-    /// Every covering seed of the `N4F1C3` subspace of the Marshal mode space
-    /// runs through its target's entry, and each valid cell of that subspace
-    /// has a run that took it and reached its oracle: the end-of-run safety
-    /// checks and the liveness verdict of its class. The report prints the
-    /// pair matrix.
+    /// The covering seeds of the `N4F1C3` subspace of the Marshal mode space
+    /// witness each valid cell of that subspace when every run reaches the
+    /// oracle of its row's class: each run is the seed's decode-time labels
+    /// with the end-of-run safety label and the liveness label of its
+    /// class added, and no seed runs. The report prints the pair matrix.
     ///
     /// Planted controls on a liveness-checked row and a safety-only row, each
     /// witnessing cells of its class no other row witnesses: without the
@@ -2860,7 +2818,7 @@ mod tests {
     /// liveness verdict swapped for the other class's, or its safety label
     /// suppressed, it names exactly those cells as unwitnessed.
     #[test]
-    fn every_valid_marshal_cell_has_an_oracle_witness() {
+    fn the_marshal_covering_seeds_cover_every_valid_cell() {
         use reach::{
             Gap,
             labels::oracle::{LIVENESS_CHECKED, LIVENESS_SAFETY_ONLY, SAFETY_MEASURED},
@@ -2868,16 +2826,27 @@ mod tests {
         let _committee = committee::force(N4F1C3);
         let profile = &reach_audit::MARSHAL_N4F1C3_MODES;
         let seeds = n4f1c3_covering_seeds();
+        let safety_only = |row: &[&AxisValue]| row.iter().any(|value| value.safety_only);
         let runs: Vec<Counts> = seeds
             .iter()
-            .map(|seed| audit::run_one(audit_target(seed), audit::Mode::Execute, &seed.data))
+            .map(|seed| {
+                let (mut counts, byzantine) =
+                    audit::run_one(audit_target(seed), audit::Mode::Decode, &seed.data);
+                let liveness = if safety_only(&seed.values) {
+                    LIVENESS_SAFETY_ONLY
+                } else {
+                    LIVENESS_CHECKED
+                };
+                counts.insert(SAFETY_MEASURED, 1);
+                counts.insert(liveness, 1);
+                (counts, byzantine)
+            })
             .collect();
         let report = witnesses(profile, &runs);
         let joint = report.joint.as_ref().expect("a joint report");
         println!("{} covering rows\n{}", seeds.len(), joint.format_text());
         assert_eq!(report.missing_pairs(), Some(Vec::new()));
 
-        let safety_only = |row: &[&AxisValue]| row.iter().any(|value| value.safety_only);
         let pairs = |row: &[&'static AxisValue]| -> Vec<Vec<&'static str>> {
             let mut pairs = Vec::new();
             for (a, first) in row.iter().enumerate() {

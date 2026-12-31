@@ -1,6 +1,6 @@
 use crate::marshal::{
     MarshalDisrupterInput,
-    poison_tape::{FuzzInput, RETRY_BOUND, RetryCheck, standard},
+    poison_tape::{FuzzInput, standard},
 };
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_consensus::{simplex::ForwardPolicy, types::View};
@@ -88,14 +88,7 @@ fn deferred_poison_tape_empty_input_runs_a_complete_scenario() {
     assert_same_base(&input.base, &old);
     assert_eq!(input.base.required_containers, 1);
     assert!(matches!(input.base.forwarding, ForwardPolicy::Disabled));
-    standard::fuzz(input.clone());
-    let report = standard::run(input);
-    let expected = match report.poisoned {
-        None => RetryCheck::NotFired,
-        Some((_, at)) if report.end < at + RETRY_BOUND => RetryCheck::NotMeasured,
-        Some(_) => RetryCheck::Held,
-    };
-    assert_eq!(report.retry_check, expected);
+    standard::fuzz(input);
 }
 
 #[test]

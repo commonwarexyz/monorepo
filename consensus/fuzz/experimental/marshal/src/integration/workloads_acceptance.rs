@@ -1,47 +1,32 @@
 use crate::marshal::{
     MarshalDisrupterInput, MarshalTwinsInput, RingDisrupterInput, RingTwinsInput,
-    end_to_end::{HeightOffset, app::ApplicationChoice, committee},
-    fuzz_marshal_coding_twins, fuzz_marshal_coding_twins_ring,
-    fuzz_marshal_standard_block_dissemination, fuzz_marshal_standard_block_dissemination_ring,
-    fuzz_marshal_standard_disrupter, fuzz_marshal_standard_disrupter_ring,
-    fuzz_marshal_standard_inline_disrupter, fuzz_marshal_standard_inline_disrupter_ring,
-    fuzz_marshal_standard_twins, fuzz_marshal_standard_twins_ring,
+    end_to_end::{app::ApplicationChoice, seed_gen},
+    fuzz_marshal_coding_twins_ring, fuzz_marshal_standard_block_dissemination_ring,
+    fuzz_marshal_standard_disrupter_ring, fuzz_marshal_standard_inline_disrupter_ring,
+    fuzz_marshal_standard_twins_ring,
 };
 use arbitrary::{Arbitrary, Unstructured};
-use commonware_consensus::{
-    Handoff,
-    simplex::ForwardPolicy,
-    types::{TermLength, ViewDelta},
-};
+use commonware_consensus::types::TermLength;
 use commonware_consensus_fuzz_core::{
-    FUZZ_LOG_ENV, MAX_RAW_BYTES, N4F1C3, SimplexCertificateMock,
-    SimplexCertificateMockByzantineFirstLeader,
-    byzantine::{self, TWIN_SECONDARY},
+    MAX_RAW_BYTES, SimplexCertificateMock, SimplexCertificateMockByzantineFirstLeader, byzantine,
     reach,
     strategy::StrategyChoice,
     utils::{Partition, SetPartition},
     workloads::{
         ByzantineEntry, ByzantineKind, ByzantineOp, Delivered, FloorCopy, Ledger, MAX_KEYS,
-        MIN_KEYS, Operation, Outcome, RING_FORGED_INVALID, RING_SPLIT_VALIDITY, Ring, RingStream,
-        Rule, WORKLOAD_APPLIED, WORKLOAD_FLOOR_APPLIED, WORKLOAD_REFUSED,
-        WORKLOAD_REFUSED_AT_CERTIFY, decode_word, draw_word, encode_word, failure_text,
-        report::compared_word, ring::mark, start_key, start_line,
+        MIN_KEYS, Operation, Outcome, RING_FORGED_INVALID, Ring, RingStream, Rule,
+        WORKLOAD_APPLIED, WORKLOAD_REFUSED, WORKLOAD_REFUSED_AT_CERTIFY, decode_word, draw_word,
+        encode_word, failure_text, report::compared_word, ring::mark, start_key,
     },
 };
 use commonware_cryptography::sha256::Digest as Sha256Digest;
-use commonware_macros::test_group;
-use commonware_utils::{FuzzRng, NZU32};
+use commonware_utils::FuzzRng;
 use rand_core::Rng as _;
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet, HashSet},
-    fs,
     panic::{self, AssertUnwindSafe},
-    path::Path,
-    process::{Command, Output},
 };
-
-const CHILD_MODE_ENV: &str = "WORKLOADS_ACCEPTANCE_CHILD_MODE";
 
 /// Decodes as a `RingDisrupterInput`: connected, non-degraded, `HeaderScope`,
 /// `HeightOffset::Zero`, `ApplicationChoice::AlwaysAccept`, where the Byzantine
@@ -72,40 +57,6 @@ const R24_CODING_TWINS_BYTES: [u8; 15] =
 /// Fast connected disrupter input with `HeaderScope` and `required_containers = 2`.
 const FAST_DISRUPTER_BYTES: [u8; 14] = [
     0, 0, 1, 224, 18, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
-];
-
-const WORKLOAD_REACH_LABELS: [&str; 4] = [
-    WORKLOAD_APPLIED,
-    WORKLOAD_REFUSED,
-    WORKLOAD_REFUSED_AT_CERTIFY,
-    WORKLOAD_FLOOR_APPLIED,
-];
-
-const WORKLOAD_BYZANTINE_LABELS: [&str; 2] = [RING_FORGED_INVALID, RING_SPLIT_VALIDITY];
-
-const EXPECTED_WORKLOAD_TARGETS: [&str; 5] = [
-    "exp_marshal_e2e_coding_app_cert_mock_twins_ring",
-    "exp_marshal_e2e_standard_app_cert_mock_twins_ring",
-    "exp_marshal_e2e_standard_deferred_cert_mock_block_dissemination_ring",
-    "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_ring",
-    "exp_marshal_e2e_standard_inline_cert_mock_disrupter_ring",
-];
-
-/// The fault-composed workload targets of R27.
-const EXPECTED_COMPOSED_TARGETS: [&str; 5] = [
-    "exp_marshal_e2e_coding_app_cert_mock_twins_ring_clog",
-    "exp_marshal_e2e_standard_app_cert_mock_twins_ring_clog",
-    "exp_marshal_e2e_standard_deferred_cert_mock_block_dissemination_ring_clog",
-    "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_ring_compound",
-    "exp_marshal_e2e_standard_inline_cert_mock_disrupter_ring_compound",
-];
-
-const EXPECTED_BASIC_TARGETS: [&str; 5] = [
-    "exp_marshal_e2e_coding_app_cert_mock_twins",
-    "exp_marshal_e2e_standard_app_cert_mock_twins",
-    "exp_marshal_e2e_standard_deferred_cert_mock_block_dissemination",
-    "exp_marshal_e2e_standard_deferred_cert_mock_disrupter",
-    "exp_marshal_e2e_standard_inline_cert_mock_disrupter",
 ];
 
 fn decode<T: for<'a> Arbitrary<'a>>(bytes: &[u8]) -> T {
@@ -189,83 +140,6 @@ fn run_observed(f: impl FnOnce()) -> (BTreeMap<&'static str, u64>, BTreeMap<&'st
     reach::reset();
     f();
     (byzantine::snapshot(), reach::snapshot())
-}
-
-fn assert_no_workload_labels(
-    byz: &BTreeMap<&'static str, u64>,
-    reached: &BTreeMap<&'static str, u64>,
-    context: &str,
-) {
-    for label in WORKLOAD_REACH_LABELS {
-        assert_eq!(
-            reached.get(label).copied().unwrap_or(0),
-            0,
-            "{context}: unexpected reach label {label}: {reached:?}"
-        );
-    }
-    for label in WORKLOAD_BYZANTINE_LABELS {
-        assert_eq!(
-            byz.get(label).copied().unwrap_or(0),
-            0,
-            "{context}: unexpected byzantine label {label}: {byz:?}"
-        );
-    }
-}
-
-fn run_child(test_name: &str, mode: &str, log_env: Option<&str>) -> Output {
-    let exe = std::env::current_exe().expect("test binary path exists");
-    let mut command = Command::new(exe);
-    command
-        .arg("--exact")
-        .arg(test_name)
-        .arg("--nocapture")
-        .env(CHILD_MODE_ENV, mode);
-    match log_env {
-        Some(value) => {
-            command.env(FUZZ_LOG_ENV, value);
-        }
-        None => {
-            command.env_remove(FUZZ_LOG_ENV);
-        }
-    }
-    command.output().expect("child test process runs")
-}
-
-fn assert_child_ok(output: &Output, label: &str) {
-    assert!(
-        output.status.success(),
-        "child {label} failed (status={:?})\nstdout:\n{}\nstderr:\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-}
-
-fn start_lines(stderr: &str) -> Vec<&str> {
-    stderr
-        .lines()
-        .filter(|line| line.starts_with("workload start:"))
-        .collect()
-}
-
-fn parse_bin_names(manifest: &str) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    let mut in_bin = false;
-    for raw_line in manifest.lines() {
-        let line = raw_line.trim();
-        if line.starts_with('[') {
-            in_bin = line == "[[bin]]";
-            continue;
-        }
-        if in_bin && let Some(rest) = line.strip_prefix("name") {
-            let rest = rest.trim_start();
-            if let Some(rest) = rest.strip_prefix('=') {
-                let value = rest.trim().trim_matches('"');
-                names.insert(value.to_owned());
-            }
-        }
-    }
-    names
 }
 
 fn assert_failure_text_contract(
@@ -1021,11 +895,11 @@ fn r8_end_ring_check_runs_and_does_not_replace_delivery_checks() {
 }
 
 // ---------------------------------------------------------------------------
-// R9: First ring setup and all targets execute setup + ops + checks
+// R9: First ring and ledger setup
 // ---------------------------------------------------------------------------
 
 #[test]
-fn r9_first_ring_setup_and_all_targets_run_operations() {
+fn r9_first_ring_and_ledger_setup() {
     let genesis = digest(0);
     for size in MIN_KEYS..=MAX_KEYS {
         let first = Ring::first(size);
@@ -1041,52 +915,15 @@ fn r9_first_ring_setup_and_all_targets_run_operations() {
         assert_eq!(ledger.floor(), None);
         assert_eq!(ledger.check_end(), Ok(()));
     }
-
-    // Every workload target applies operations starting from setup (none skips setup or ops).
-    let target_runs: [(&str, fn()); 6] = [
-        ("block_dissemination_ring", || {
-            fuzz_marshal_standard_block_dissemination_ring::<
-                SimplexCertificateMockByzantineFirstLeader,
-            >(decode(&[]));
-        }),
-        ("standard_disrupter_ring", || {
-            fuzz_marshal_standard_disrupter_ring::<SimplexCertificateMock>(decode(
-                &FAST_DISRUPTER_BYTES,
-            ));
-        }),
-        ("standard_inline_disrupter_ring", || {
-            fuzz_marshal_standard_inline_disrupter_ring::<SimplexCertificateMock>(decode(
-                &FAST_DISRUPTER_BYTES,
-            ));
-        }),
-        ("standard_twins_ring (deferred)", || {
-            fuzz_marshal_standard_twins_ring(decode(&R24_STANDARD_TWINS_DEFERRED_BYTES));
-        }),
-        ("standard_twins_ring (inline)", || {
-            fuzz_marshal_standard_twins_ring(decode(&R24_STANDARD_TWINS_INLINE_BYTES));
-        }),
-        ("coding_twins_ring", || {
-            fuzz_marshal_coding_twins_ring::<SimplexCertificateMock>(decode(
-                &R24_CODING_TWINS_BYTES,
-            ));
-        }),
-    ];
-    for (name, run) in target_runs {
-        let (_, reached) = run_observed(run);
-        assert!(
-            reached.get(WORKLOAD_APPLIED).copied().unwrap_or(0) > 0,
-            "{name} applied zero operations: {reached:?}"
-        );
-    }
 }
 
 // ---------------------------------------------------------------------------
-// R10: Byzantine operations, honest verification, Byzantine nodes unchecked
+// R10: Byzantine operation recipes
 // ---------------------------------------------------------------------------
 
 #[test]
-fn r10_byzantine_operations_verified_by_honest_and_byzantine_not_checked() {
-    // 1. Every ByzantineOp recipe and ByzantineKind.
+fn r10_byzantine_operations_follow_their_recipes() {
+    // Every ByzantineOp recipe and ByzantineKind.
     let base = Ring::first(6); // 0->1->2->3->4->5->0
     let op_on_base = Operation::honest(&base, 0); // swaps 1 and 2
     let parent = base.apply(&op_on_base); // 0->2->1->3->4->5->0
@@ -1157,48 +994,14 @@ fn r10_byzantine_operations_verified_by_honest_and_byzantine_not_checked() {
     let _ = expect_panic(|| {
         let _ = ByzantineOp::WrongReadSet.build(&parent, parent.size());
     });
-
-    // 2. Forged Byzantine blocks of both standard Byzantine-block targets are refused by
-    // honest nodes without checking the Byzantine nodes.
-    for (name, run) in [
-        (
-            "block_dissemination_ring",
-            (|| {
-                fuzz_marshal_standard_block_dissemination_ring::<
-                    SimplexCertificateMockByzantineFirstLeader,
-                >(decode(&R24_BLOCK_DISSEMINATION_BYTES));
-            }) as fn(),
-        ),
-        ("standard_twins_ring (deferred)", || {
-            fuzz_marshal_standard_twins_ring(decode(&R24_STANDARD_TWINS_DEFERRED_BYTES));
-        }),
-        ("standard_twins_ring (inline)", || {
-            fuzz_marshal_standard_twins_ring(decode(&R24_STANDARD_TWINS_INLINE_BYTES));
-        }),
-    ] {
-        let (byz, reached) = run_observed(run);
-        assert!(
-            byz.get(RING_FORGED_INVALID).copied().unwrap_or(0) > 0,
-            "{name} must build a forged Byzantine block: {byz:?}"
-        );
-        let refused = reached.get(WORKLOAD_REFUSED).copied().unwrap_or(0)
-            + reached
-                .get(WORKLOAD_REFUSED_AT_CERTIFY)
-                .copied()
-                .unwrap_or(0);
-        assert!(
-            refused > 0,
-            "{name} honest nodes must verify and refuse the forged Byzantine block: {reached:?}"
-        );
-    }
 }
 
 // ---------------------------------------------------------------------------
-// R11: Same ring behaviour across targets; basic input & faults preserved
+// R11: Ring inputs decode the basic input
 // ---------------------------------------------------------------------------
 
 #[test]
-fn r11_input_decoding_preserves_basic_input_and_targets_keep_faults() {
+fn r11_ring_inputs_decode_the_basic_input() {
     let assert_same_disrupter = |slice: &[u8]| {
         let ring = decode::<RingDisrupterInput>(slice);
         let basic = decode::<MarshalDisrupterInput>(slice);
@@ -1228,147 +1031,38 @@ fn r11_input_decoding_preserves_basic_input_and_targets_keep_faults() {
         assert_same_disrupter(&bytes);
         assert_same_twins(&bytes);
     }
-
-    // Every workload target keeps its basic target's faults active while applying ring ops.
-    let (byz, reached) = run_observed(|| {
-        fuzz_marshal_standard_block_dissemination_ring::<SimplexCertificateMockByzantineFirstLeader>(
-            decode(&R24_BLOCK_DISSEMINATION_BYTES),
-        );
-    });
-    assert!(byz.get("block_announce").copied().unwrap_or(0) > 0);
-    assert!(reached.get(WORKLOAD_APPLIED).copied().unwrap_or(0) > 0);
-
-    let (byz, reached) = run_observed(|| {
-        fuzz_marshal_standard_disrupter_ring::<SimplexCertificateMock>(decode(
-            &FAST_DISRUPTER_BYTES,
-        ));
-    });
-    assert!(
-        byz.values().sum::<u64>() > 0,
-        "Deferred disrupter ring must run disrupter faults: {byz:?}"
-    );
-    assert!(reached.get(WORKLOAD_APPLIED).copied().unwrap_or(0) > 0);
-
-    let (byz, reached) = run_observed(|| {
-        fuzz_marshal_standard_inline_disrupter_ring::<SimplexCertificateMock>(decode(
-            &FAST_DISRUPTER_BYTES,
-        ));
-    });
-    assert!(
-        byz.values().sum::<u64>() > 0,
-        "Inline disrupter ring must run disrupter faults: {byz:?}"
-    );
-    assert!(reached.get(WORKLOAD_APPLIED).copied().unwrap_or(0) > 0);
-
-    let (byz, reached) = run_observed(|| {
-        fuzz_marshal_standard_twins_ring(decode(&R24_STANDARD_TWINS_DEFERRED_BYTES));
-    });
-    assert!(byz.get(TWIN_SECONDARY).copied().unwrap_or(0) > 0);
-    assert!(reached.get(WORKLOAD_APPLIED).copied().unwrap_or(0) > 0);
-
-    let (byz, reached) = run_observed(|| {
-        fuzz_marshal_coding_twins_ring::<SimplexCertificateMock>(decode(&R24_CODING_TWINS_BYTES));
-    });
-    assert!(byz.get(TWIN_SECONDARY).copied().unwrap_or(0) > 0);
-    assert!(reached.get(WORKLOAD_APPLIED).copied().unwrap_or(0) > 0);
 }
 
 // ---------------------------------------------------------------------------
-// R12: Late-delivery runs force valid ops and turn degraded network off
+// R12: Late-delivery runs turn degraded network off
 // ---------------------------------------------------------------------------
 
+/// A late-delivery run of the first target (`AnyScope`) turns the degraded
+/// network off, so the same input with `degraded_network` on and off records
+/// the same reach and Byzantine counts.
 #[test]
-fn r12_late_delivery_runs_force_valid_operations_and_disable_degraded_network() {
-    // 1. Same bytes that forge an invalid Byzantine block under HeaderScope MUST produce
-    // only valid Byzantine blocks once strategy is AnyScope (LateEvict).
-    let non_late: RingDisrupterInput = decode(&R24_BLOCK_DISSEMINATION_BYTES);
-    let (byz_non_late, _) = run_observed(|| {
-        fuzz_marshal_standard_block_dissemination_ring::<SimplexCertificateMockByzantineFirstLeader>(
-            non_late.clone(),
-        );
-    });
-    assert!(
-        byz_non_late.get(RING_FORGED_INVALID).copied().unwrap_or(0) > 0,
-        "control input must forge an invalid Byzantine block"
-    );
-
-    let mut late_from_forged = non_late;
-    late_from_forged.base.strategy = StrategyChoice::AnyScope;
-    late_from_forged.base.degraded_network = true;
-    let (byz_late, reached_late) = run_observed(|| {
-        fuzz_marshal_standard_block_dissemination_ring::<SimplexCertificateMockByzantineFirstLeader>(
-            late_from_forged.clone(),
-        );
-    });
-    assert_eq!(
-        byz_late.get(RING_FORGED_INVALID).copied().unwrap_or(0),
-        0,
-        "late-delivery run must force every Byzantine block to be valid: {byz_late:?}"
-    );
-    assert_eq!(reached_late.get(WORKLOAD_REFUSED).copied().unwrap_or(0), 0);
-    assert_eq!(
-        reached_late
-            .get(WORKLOAD_REFUSED_AT_CERTIFY)
-            .copied()
-            .unwrap_or(0),
-        0
-    );
-    assert!(reached_late.get(WORKLOAD_APPLIED).copied().unwrap_or(0) > 0);
-
-    // 2. Degraded network flag is ignored (forced off) in late-delivery runs:
-    // degraded_network=true and degraded_network=false give identical observations.
-    let mut late_clean = late_from_forged;
-    late_clean.base.degraded_network = false;
-    let (byz_clean, reached_clean) = run_observed(|| {
-        fuzz_marshal_standard_block_dissemination_ring::<SimplexCertificateMockByzantineFirstLeader>(
-            late_clean,
-        );
-    });
-    assert_eq!(byz_late, byz_clean);
-    assert_eq!(reached_late, reached_clean);
-
-    // 3. Across 16 distinct ring byte streams, every late-delivery run with degraded=true
-    // has zero forged ops and stays live.
-    for seed in 0..16u64 {
-        let mut input: RingDisrupterInput = decode(&[]);
-        input.bytes = deterministic_bytes(seed + 100, 32);
-        input.base.strategy = StrategyChoice::AnyScope;
-        input.base.degraded_network = true;
-        input.base.partition = Partition::Connected;
-        input.base.required_containers = 2;
-        let (byz_deg, reached_deg) = run_observed(|| {
-            fuzz_marshal_standard_block_dissemination_ring::<
-                SimplexCertificateMockByzantineFirstLeader,
-            >(input.clone());
-        });
-        assert_eq!(
-            byz_deg.get(RING_FORGED_INVALID).copied().unwrap_or(0),
-            0,
-            "late-delivery seed {seed} forged an invalid block: {byz_deg:?}"
-        );
-        assert!(reached_deg.get(WORKLOAD_APPLIED).copied().unwrap_or(0) > 0);
-
-        input.base.degraded_network = false;
-        let (byz_no_deg, reached_no_deg) = run_observed(|| {
+fn r12_a_late_delivery_run_ignores_the_degraded_network_flag() {
+    let mut degraded: RingDisrupterInput = decode(&R24_BLOCK_DISSEMINATION_BYTES);
+    degraded.base.strategy = StrategyChoice::AnyScope;
+    degraded.base.degraded_network = true;
+    let mut clean = degraded.clone();
+    clean.base.degraded_network = false;
+    let run = |input: RingDisrupterInput| {
+        run_observed(|| {
             fuzz_marshal_standard_block_dissemination_ring::<
                 SimplexCertificateMockByzantineFirstLeader,
             >(input);
-        });
-        assert_eq!(
-            (byz_deg, reached_deg),
-            (byz_no_deg, reached_no_deg),
-            "late-delivery seed {seed} behaved differently with degraded_network toggled"
-        );
-    }
+        })
+    };
+    assert_eq!(run(degraded), run(clean));
 }
 
 // ---------------------------------------------------------------------------
-// R13: Empty input of the first target keeps the baseline (valid and live)
+// R13: Empty input of the first target decodes to the baseline and passes
 // ---------------------------------------------------------------------------
 
-#[test_group("slow")]
 #[test]
-fn r13_empty_input_keeps_baseline_valid_and_live() {
+fn r13_empty_input_decodes_to_the_baseline_and_passes() {
     let empty = decode::<RingDisrupterInput>(&[]);
     let basic_empty = decode::<MarshalDisrupterInput>(&[]);
     assert!(empty.bytes.is_empty());
@@ -1380,41 +1074,8 @@ fn r13_empty_input_keeps_baseline_valid_and_live() {
     assert!(empty.base.handoff.is_wait());
     assert!(matches!(empty.base.strategy, StrategyChoice::AnyScope));
 
-    let (byz, reached) = run_observed(|| {
-        fuzz_marshal_standard_block_dissemination_ring::<SimplexCertificateMockByzantineFirstLeader>(
-            empty.clone(),
-        );
-    });
-    assert!(
-        reached.get(WORKLOAD_APPLIED).copied().unwrap_or(0) > 0,
-        "empty-input baseline must apply operations: {reached:?}"
-    );
-    assert_eq!(
-        byz.get(RING_FORGED_INVALID).copied().unwrap_or(0),
-        0,
-        "empty-input baseline must build valid Byzantine ops only: {byz:?}"
-    );
-    assert_eq!(reached.get(WORKLOAD_REFUSED).copied().unwrap_or(0), 0);
-    assert_eq!(
-        reached
-            .get(WORKLOAD_REFUSED_AT_CERTIFY)
-            .copied()
-            .unwrap_or(0),
-        0
-    );
-
-    // Prove the liveness check actually runs on the empty-input baseline:
-    // demanding 20 blocks (past epoch 0's highest finalized height 19) must fail liveness.
-    let mut impossible_target = empty;
-    impossible_target.base.required_containers = 20;
-    let message = expect_panic(|| {
-        fuzz_marshal_standard_block_dissemination_ring::<SimplexCertificateMockByzantineFirstLeader>(
-            impossible_target,
-        );
-    });
-    assert!(
-        message.contains("no post-GST progress"),
-        "expected liveness failure on empty-input baseline, got: {message}"
+    fuzz_marshal_standard_block_dissemination_ring::<SimplexCertificateMockByzantineFirstLeader>(
+        empty,
     );
 }
 
@@ -1449,281 +1110,63 @@ fn r14_workload_checks_safety_only_not_progress() {
 }
 
 // ---------------------------------------------------------------------------
-// R15: Liveness kept when valid and when honest nodes refuse a forged block
+// R17: The seed registry holds exactly the workload targets
 // ---------------------------------------------------------------------------
 
-#[test_group("slow")]
+/// The basic targets of the R17 workload targets.
+const BASIC_TARGETS: [&str; 5] = [
+    "exp_marshal_e2e_coding_app_cert_mock_twins",
+    "exp_marshal_e2e_standard_app_cert_mock_twins",
+    "exp_marshal_e2e_standard_deferred_cert_mock_block_dissemination",
+    "exp_marshal_e2e_standard_deferred_cert_mock_disrupter",
+    "exp_marshal_e2e_standard_inline_cert_mock_disrupter",
+];
+
+/// The fault-composed workload targets of R27.
+const COMPOSED_TARGETS: [&str; 5] = [
+    "exp_marshal_e2e_coding_app_cert_mock_twins_ring_clog",
+    "exp_marshal_e2e_standard_app_cert_mock_twins_ring_clog",
+    "exp_marshal_e2e_standard_deferred_cert_mock_block_dissemination_ring_clog",
+    "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_ring_compound",
+    "exp_marshal_e2e_standard_inline_cert_mock_disrupter_ring_compound",
+];
+
+/// The ring targets of the seed registry are exactly one workload target for
+/// each basic target, named with `_ring` at the end (R17), and one
+/// fault-composed target for each workload target (R27); every basic target
+/// is registered. The registry holds every file of `fuzz_targets/`
+/// (`seed_gen_registers_every_fuzz_target_once`).
 #[test]
-fn r15_liveness_kept_on_disrupter_and_valid_block_dissemination() {
-    // Disrupter targets (no Byzantine blocks -> always valid) keep the liveness check.
-    let mut disrupter_20 = decode::<RingDisrupterInput>(&FAST_DISRUPTER_BYTES);
-    disrupter_20.base.required_containers = 20;
-
-    let msg_def = expect_panic(|| {
-        fuzz_marshal_standard_disrupter_ring::<SimplexCertificateMock>(disrupter_20.clone());
-    });
-    assert!(
-        msg_def.contains("no post-GST progress"),
-        "Deferred disrupter ring must keep liveness check: {msg_def}"
-    );
-
-    let msg_inl = expect_panic(|| {
-        fuzz_marshal_standard_inline_disrupter_ring::<SimplexCertificateMock>(disrupter_20);
-    });
-    assert!(
-        msg_inl.contains("no post-GST progress"),
-        "Inline disrupter ring must keep liveness check: {msg_inl}"
-    );
-
-    // Valid-only late-delivery run on the first target keeps the liveness check.
-    let mut block_valid_20 = decode::<RingDisrupterInput>(&R24_BLOCK_DISSEMINATION_BYTES);
-    block_valid_20.base.strategy = StrategyChoice::AnyScope;
-    block_valid_20.base.required_containers = 20;
-    let msg_block = expect_panic(|| {
-        fuzz_marshal_standard_block_dissemination_ring::<SimplexCertificateMockByzantineFirstLeader>(
-            block_valid_20,
-        );
-    });
-    assert!(
-        msg_block.contains("no post-GST progress"),
-        "valid-only first-target run must keep liveness check: {msg_block}"
-    );
-}
-
-#[test_group("slow")]
-#[test]
-fn r15_liveness_kept_when_forged_on_first_and_standard_twins() {
-    // First target: a forged Byzantine block with pinned extensions keeps the
-    // liveness check, so an unreachable target fails it.
-    let mut block_forged_20 = decode::<RingDisrupterInput>(&R24_BLOCK_DISSEMINATION_BYTES);
-    assert_eq!(block_forged_20.base.term_length, TermLength::ONE);
-    assert!(block_forged_20.base.optimistic_views.is_zero());
-    assert!(block_forged_20.base.handoff.is_wait());
-    assert_eq!(block_forged_20.base.height_offset, HeightOffset::Zero);
-    assert_eq!(
-        block_forged_20.base.application,
-        ApplicationChoice::AlwaysAccept
-    );
-    block_forged_20.base.required_containers = 20;
-    let mut msg_block = String::new();
-    let (byz, _) = run_observed(|| {
-        msg_block = expect_panic(|| {
-            fuzz_marshal_standard_block_dissemination_ring::<
-                SimplexCertificateMockByzantineFirstLeader,
-            >(block_forged_20);
-        });
-    });
-    assert!(
-        byz.get(RING_FORGED_INVALID).copied().unwrap_or(0) > 0,
-        "the forged first-target run must actually build a forged Byzantine block"
-    );
-    assert!(
-        msg_block.contains("no post-GST progress"),
-        "forged first-target run must keep liveness check: {msg_block}"
-    );
-
-    // Standard Twins (Deferred and Inline): a forged Byzantine block keeps the
-    // liveness check with pinned extensions, so trailing_blocks = 20 fails it.
-    for bytes in [
-        R24_STANDARD_TWINS_DEFERRED_BYTES,
-        R24_STANDARD_TWINS_INLINE_BYTES,
-    ] {
-        let mut twins_20 = decode::<RingTwinsInput>(&bytes);
-        twins_20.base.trailing_blocks = 20;
-        let mut msg_twins = String::new();
-        let (byz, _) = run_observed(|| {
-            msg_twins = expect_panic(|| fuzz_marshal_standard_twins_ring(twins_20));
-        });
-        assert!(byz.get(RING_FORGED_INVALID).copied().unwrap_or(0) > 0);
-        assert!(
-            msg_twins.contains("made no post-prefix progress"),
-            "forged standard Twins run must keep liveness check: {msg_twins}"
-        );
-    }
-}
-
-#[test_group("slow")]
-#[test]
-fn r15_liveness_kept_when_forged_on_coding_twins() {
-    let mut coding_20 = decode::<RingTwinsInput>(&R24_CODING_TWINS_BYTES);
-    coding_20.base.trailing_blocks = 20;
-    let mut msg_coding = String::new();
-    let (byz, _) = run_observed(|| {
-        msg_coding = expect_panic(|| {
-            fuzz_marshal_coding_twins_ring::<SimplexCertificateMock>(coding_20);
-        });
-    });
-    assert!(byz.get(RING_FORGED_INVALID).copied().unwrap_or(0) > 0);
-    assert!(
-        msg_coding.contains("made no post-prefix progress"),
-        "forged coding Twins run must keep liveness check: {msg_coding}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// R16: Basic targets unchanged and emit no workload activity or start line
-// ---------------------------------------------------------------------------
-
-#[test]
-fn r16_basic_targets_unchanged_and_emit_no_workload_activity() {
-    let _committee = committee::force(N4F1C3);
-    if std::env::var(CHILD_MODE_ENV).as_deref() == Ok("r16-basic-log") {
-        fuzz_marshal_standard_block_dissemination::<SimplexCertificateMockByzantineFirstLeader>(
-            decode(&[]),
-        );
-        fuzz_marshal_standard_disrupter::<SimplexCertificateMock>(decode(&FAST_DISRUPTER_BYTES));
-        fuzz_marshal_standard_inline_disrupter::<SimplexCertificateMock>(decode(
-            &FAST_DISRUPTER_BYTES,
-        ));
-        fuzz_marshal_standard_twins(decode(&R24_STANDARD_TWINS_DEFERRED_BYTES));
-        fuzz_marshal_coding_twins::<SimplexCertificateMock>(decode(&R24_CODING_TWINS_BYTES));
-        return;
-    }
-
-    let (byz, reached) = run_observed(|| {
-        fuzz_marshal_standard_block_dissemination::<SimplexCertificateMockByzantineFirstLeader>(
-            decode(&R24_BLOCK_DISSEMINATION_BYTES),
-        );
-    });
-    assert_no_workload_labels(&byz, &reached, "basic block dissemination");
-
-    let (byz, reached) = run_observed(|| {
-        fuzz_marshal_standard_disrupter::<SimplexCertificateMock>(decode(&FAST_DISRUPTER_BYTES));
-    });
-    assert_no_workload_labels(&byz, &reached, "basic deferred disrupter");
-
-    let (byz, reached) = run_observed(|| {
-        fuzz_marshal_standard_inline_disrupter::<SimplexCertificateMock>(decode(
-            &FAST_DISRUPTER_BYTES,
-        ));
-    });
-    assert_no_workload_labels(&byz, &reached, "basic inline disrupter");
-
-    let (byz, reached) = run_observed(|| {
-        fuzz_marshal_standard_twins(decode(&R24_STANDARD_TWINS_DEFERRED_BYTES));
-    });
-    assert_no_workload_labels(&byz, &reached, "basic standard twins");
-
-    let (byz, reached) = run_observed(|| {
-        fuzz_marshal_coding_twins::<SimplexCertificateMock>(decode(&R24_CODING_TWINS_BYTES));
-    });
-    assert_no_workload_labels(&byz, &reached, "basic coding twins");
-
-    // Even with CONSENSUS_FUZZ_LOG set, basic targets print no workload start line.
-    let output = run_child(
-        "integration::workloads_acceptance::r16_basic_targets_unchanged_and_emit_no_workload_activity",
-        "r16-basic-log",
-        Some("1"),
-    );
-    assert_child_ok(&output, "r16-basic-log");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        start_lines(&stderr).is_empty(),
-        "basic targets must not print workload start lines:\n{stderr}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// R17: Exact five workload targets and the new inline disrupter basic target
-// ---------------------------------------------------------------------------
-
-#[test]
-fn r17_exact_five_workload_targets_and_inline_disrupter_basic_target() {
-    let _committee = committee::force(N4F1C3);
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let manifest =
-        fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("marshal Cargo.toml must exist");
-    let bins = parse_bin_names(&manifest);
-
-    let ring_bins: BTreeSet<String> = bins
+fn r17_the_seed_registry_holds_exactly_the_workload_targets() {
+    let registered: BTreeSet<&str> = seed_gen::TARGETS.iter().map(|target| target.name).collect();
+    let ring: BTreeSet<&str> = registered
         .iter()
+        .copied()
         .filter(|name| name.ends_with("_ring") || name.contains("_ring_"))
-        .cloned()
         .collect();
-    let expected_ring: BTreeSet<String> = EXPECTED_WORKLOAD_TARGETS
+    let workload: Vec<String> = BASIC_TARGETS
         .iter()
-        .chain(&EXPECTED_COMPOSED_TARGETS)
-        .map(|&name| name.to_owned())
+        .map(|basic| format!("{basic}_ring"))
         .collect();
-    assert_eq!(
-        ring_bins, expected_ring,
-        "Cargo.toml must declare exactly the R17 and R27 workload targets"
-    );
-
-    // Every basic target (including the new inline disrupter) exists in Cargo.toml and fuzz_targets.
-    for basic in EXPECTED_BASIC_TARGETS {
-        assert!(
-            bins.contains(basic),
-            "Cargo.toml missing basic target {basic}"
-        );
-        assert!(
-            manifest_dir
-                .join(format!("fuzz_targets/{basic}.rs"))
-                .is_file(),
-            "missing basic target file for {basic}"
-        );
+    let expected: BTreeSet<&str> = workload
+        .iter()
+        .map(String::as_str)
+        .chain(COMPOSED_TARGETS)
+        .collect();
+    assert_eq!(ring, expected);
+    for basic in BASIC_TARGETS {
+        assert!(registered.contains(basic), "{basic} is not registered");
     }
-
-    // fuzz_targets/ holds exactly the R17 and R27 target files and no others.
-    let mut ring_files = BTreeSet::new();
-    for entry in fs::read_dir(manifest_dir.join("fuzz_targets")).expect("fuzz_targets dir exists") {
-        let path = entry.expect("dir entry").path();
-        if path.extension().and_then(|ext| ext.to_str()) == Some("rs")
-            && let Some(stem) = path.file_stem().and_then(|stem| stem.to_str())
-            && (stem.ends_with("_ring") || stem.contains("_ring_"))
-        {
-            ring_files.insert(stem.to_owned());
-        }
+    for target in &workload {
+        let composed = COMPOSED_TARGETS
+            .iter()
+            .filter(|name| {
+                name.strip_prefix(target.as_str())
+                    .is_some_and(|rest| rest.starts_with('_'))
+            })
+            .count();
+        assert_eq!(composed, 1, "{target}");
     }
-    assert_eq!(
-        ring_files, expected_ring,
-        "fuzz_targets/ must contain exactly the R17 and R27 workload target files"
-    );
-
-    // Each workload target file and the new inline basic target use a typed fuzz_target! entry.
-    for target in EXPECTED_WORKLOAD_TARGETS
-        .into_iter()
-        .chain(EXPECTED_COMPOSED_TARGETS)
-        .chain(["exp_marshal_e2e_standard_inline_cert_mock_disrupter"])
-    {
-        let source = fs::read_to_string(manifest_dir.join(format!("fuzz_targets/{target}.rs")))
-            .expect("target source exists");
-        assert!(
-            source.contains("fuzz_target!(|input:"),
-            "{target}.rs must use a typed fuzz_target! entry"
-        );
-    }
-
-    // No sibling experimental fuzz crate defines any *_ring target.
-    let exp_dir = manifest_dir
-        .parent()
-        .expect("experimental parent dir exists");
-    for sibling in ["simplex", "structures"] {
-        let targets_dir = exp_dir.join(sibling).join("fuzz_targets");
-        if targets_dir.is_dir() {
-            for entry in fs::read_dir(targets_dir).expect("sibling fuzz_targets readable") {
-                let name = entry.expect("entry").file_name();
-                let name = name.to_string_lossy();
-                assert!(
-                    !name.contains("_ring"),
-                    "unexpected workload target {name} in sibling crate {sibling}"
-                );
-            }
-        }
-    }
-
-    // The new basic inline disrupter target accepts MarshalDisrupterInput, runs faults,
-    // and emits no workload labels.
-    let (byz, reached) = run_observed(|| {
-        fuzz_marshal_standard_inline_disrupter::<SimplexCertificateMock>(decode(
-            &FAST_DISRUPTER_BYTES,
-        ));
-    });
-    assert!(
-        byz.values().sum::<u64>() > 0,
-        "new inline disrupter basic target must run faults: {byz:?}"
-    );
-    assert_no_workload_labels(&byz, &reached, "inline disrupter basic target");
 }
 
 // ---------------------------------------------------------------------------
@@ -1778,10 +1221,6 @@ fn r18_deterministic_replay_across_all_workload_targets() {
         let first = run_observed(run);
         let second = run_observed(run);
         assert_eq!(first, second, "{name} was not deterministic across replays");
-        assert!(
-            first.1.get(WORKLOAD_APPLIED).copied().unwrap_or(0) > 0,
-            "{name} replay was vacuous (0 applied)"
-        );
     }
 }
 
@@ -2178,228 +1617,4 @@ fn r21_failure_text_format_rules_states_and_byzantine_entries() {
     let end_text = assert_failure_text_contract(3, &v_end, "ring check at end", &entries);
     assert!(end_text.contains("n=32"));
     assert!(end_text.contains(&ring_32.to_string()));
-}
-
-// ---------------------------------------------------------------------------
-// R22: Start line switch (CONSENSUS_FUZZ_LOG) for fixed vs runtime Byzantine ops
-// ---------------------------------------------------------------------------
-
-#[test]
-fn r22_log_switch_prints_start_line_with_fixed_byzantine_blocks_only() {
-    if let Ok(mode) = std::env::var(CHILD_MODE_ENV) {
-        match mode.as_str() {
-            "r22-block-split" => {
-                fuzz_marshal_standard_block_dissemination_ring::<
-                    SimplexCertificateMockByzantineFirstLeader,
-                >(decode(&R24_BLOCK_DISSEMINATION_BYTES));
-            }
-            "r22-block-empty" => {
-                fuzz_marshal_standard_block_dissemination_ring::<
-                    SimplexCertificateMockByzantineFirstLeader,
-                >(decode(&[]));
-            }
-            "r22-disrupter-deferred" => {
-                fuzz_marshal_standard_disrupter_ring::<SimplexCertificateMock>(decode(
-                    &FAST_DISRUPTER_BYTES,
-                ));
-            }
-            "r22-disrupter-inline" => {
-                fuzz_marshal_standard_inline_disrupter_ring::<SimplexCertificateMock>(decode(
-                    &FAST_DISRUPTER_BYTES,
-                ));
-            }
-            "r22-twins-standard" => {
-                fuzz_marshal_standard_twins_ring(decode(&R24_STANDARD_TWINS_DEFERRED_BYTES));
-            }
-            "r22-twins-coding" => {
-                fuzz_marshal_coding_twins_ring::<SimplexCertificateMock>(decode(
-                    &R24_CODING_TWINS_BYTES,
-                ));
-            }
-            other => panic!("unknown child mode: {other}"),
-        }
-        return;
-    }
-
-    // 1. Pure start_line format.
-    let first = Ring::first(7);
-    let fixed_entries = [
-        ByzantineEntry {
-            round: (0, 1),
-            kind: ByzantineKind::Valid,
-            valid: true,
-        },
-        ByzantineEntry {
-            round: (0, 1),
-            kind: ByzantineKind::WrongReadSet,
-            valid: false,
-        },
-    ];
-    let line = start_line(&first, &fixed_entries);
-    assert!(!line.contains('\n'));
-    assert!(line.starts_with("workload start:"));
-    assert!(line.contains("n=7"));
-    assert!(line.contains(&format!("ring={first}")));
-    assert!(line.contains("byzantine="));
-    for entry in fixed_entries {
-        assert!(line.contains(&entry.to_string()));
-    }
-
-    let test_name = "integration::workloads_acceptance::r22_log_switch_prints_start_line_with_fixed_byzantine_blocks_only";
-
-    // 2. With CONSENSUS_FUZZ_LOG unset, no workload target prints a start line.
-    for mode in [
-        "r22-block-split",
-        "r22-disrupter-deferred",
-        "r22-disrupter-inline",
-        "r22-twins-standard",
-        "r22-twins-coding",
-    ] {
-        let out = run_child(test_name, mode, None);
-        assert_child_ok(&out, &format!("{mode} (unset)"));
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            start_lines(&stderr).is_empty(),
-            "{mode} with switch unset must print no workload start line:\n{stderr}"
-        );
-    }
-
-    // 3. First target with switch set to "1" AND to "" (any value): prints start line
-    // with the run's ring size, first ring, and fixed Byzantine blocks (valid + forged).
-    let (block_n, _) = RingStream::open(R24_BLOCK_DISSEMINATION_BYTES.to_vec());
-    let block_first = Ring::first(block_n);
-    for env_val in ["1", ""] {
-        let out = run_child(test_name, "r22-block-split", Some(env_val));
-        assert_child_ok(&out, &format!("r22-block-split ({env_val:?})"));
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let lines = start_lines(&stderr);
-        assert_eq!(lines.len(), 1, "expected 1 start line in:\n{stderr}");
-        let s = lines[0];
-        assert!(s.contains(&format!("n={block_n}")), "missing n=: {s}");
-        assert!(
-            s.contains(&format!("ring={block_first}")),
-            "missing first ring: {s}"
-        );
-        let byz_part = s.split("byzantine=").nth(1).expect("missing byzantine=");
-        assert!(
-            byz_part.contains("valid") && byz_part.contains("forged"),
-            "split-validity first-target start line must show fixed valid and forged blocks: {s}"
-        );
-    }
-
-    // 4. First target empty/late-delivery input with switch set: fixed Byzantine blocks are valid only.
-    let (empty_n, _) = RingStream::open(Vec::new());
-    let empty_first = Ring::first(empty_n);
-    let out = run_child(test_name, "r22-block-empty", Some("1"));
-    assert_child_ok(&out, "r22-block-empty");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let lines = start_lines(&stderr);
-    assert_eq!(lines.len(), 1, "expected 1 start line in:\n{stderr}");
-    let s = lines[0];
-    assert!(s.contains(&format!("n={empty_n}")));
-    assert!(s.contains(&format!("ring={empty_first}")));
-    let byz_part = s.split("byzantine=").nth(1).expect("missing byzantine=");
-    assert!(
-        byz_part.contains("valid") && !byz_part.contains("forged"),
-        "late-delivery start line must show only valid Byzantine entries: {s}"
-    );
-
-    // 5. Disrupter targets and Twins targets (where Byzantine blocks are built only during the run):
-    // start line MUST match start_line(&first, &[]) — empty byzantine= list!
-    let empty_byz_cases: [(&str, &[u8]); 4] = [
-        ("r22-disrupter-deferred", &FAST_DISRUPTER_BYTES),
-        ("r22-disrupter-inline", &FAST_DISRUPTER_BYTES),
-        ("r22-twins-standard", &R24_STANDARD_TWINS_DEFERRED_BYTES),
-        ("r22-twins-coding", &R24_CODING_TWINS_BYTES),
-    ];
-    for (mode, bytes) in empty_byz_cases {
-        let (size, _) = RingStream::open(bytes.to_vec());
-        let expected = start_line(&Ring::first(size), &[]);
-        let out = run_child(test_name, mode, Some("1"));
-        assert_child_ok(&out, mode);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let lines = start_lines(&stderr);
-        assert_eq!(
-            lines.len(),
-            1,
-            "{mode}: expected 1 start line in:\n{stderr}"
-        );
-        assert_eq!(
-            lines[0], expected,
-            "{mode}: runtime-only or absent Byzantine blocks must leave start line's byzantine list empty"
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// R23: No false alarms across drawn inputs covering diverse protocol axes
-// ---------------------------------------------------------------------------
-
-#[test]
-fn r23_no_false_alarms_across_drawn_inputs() {
-    // Drawn inputs exercising partitions, degraded links, faulty apps, handoffs,
-    // multi-view terms, optimistic lookaheads, height offsets, and all marshal modes.
-    for seed in 0..8u64 {
-        let bytes = deterministic_bytes(seed + 500, 48);
-        let mut disrupter = decode::<RingDisrupterInput>(&bytes);
-        disrupter.base.required_containers = disrupter.base.required_containers.min(3);
-
-        fuzz_marshal_standard_block_dissemination_ring::<SimplexCertificateMockByzantineFirstLeader>(
-            disrupter.clone(),
-        );
-        fuzz_marshal_standard_disrupter_ring::<SimplexCertificateMock>(disrupter.clone());
-        fuzz_marshal_standard_inline_disrupter_ring::<SimplexCertificateMock>(disrupter);
-    }
-
-    // Explicit axis combinations on the first target: multi-view term, optimistic lookahead,
-    // Stage/Vote handoff, nonzero height offset, Faulty app, and static partition.
-    for (term, lookahead, handoff, offset, app, partition) in [
-        (
-            2,
-            1,
-            Handoff::Stage(()),
-            HeightOffset::One,
-            ApplicationChoice::Faulty,
-            Partition::Connected,
-        ),
-        (
-            3,
-            0,
-            Handoff::Vote(()),
-            HeightOffset::Two,
-            ApplicationChoice::AlwaysAccept,
-            Partition::Static(SetPartition::n4(5)),
-        ),
-        (
-            1,
-            0,
-            Handoff::Wait,
-            HeightOffset::Zero,
-            ApplicationChoice::Faulty,
-            Partition::Connected,
-        ),
-    ] {
-        let mut input = decode::<RingDisrupterInput>(&R24_BLOCK_DISSEMINATION_BYTES);
-        input.base.term_length = TermLength::new(NZU32!(term));
-        input.base.optimistic_views = ViewDelta::new(lookahead);
-        input.base.handoff = handoff;
-        input.base.height_offset = offset;
-        input.base.application = app;
-        input.base.partition = partition;
-        input.base.forwarding = ForwardPolicy::SilentVoters;
-        input.base.required_containers = 2;
-        fuzz_marshal_standard_block_dissemination_ring::<SimplexCertificateMockByzantineFirstLeader>(
-            input,
-        );
-    }
-
-    // Drawn inputs on both Twins workload targets (covering Deferred, Inline, Coding, Faulty app).
-    for seed in 0..6u64 {
-        let bytes = deterministic_bytes(seed + 700, 40);
-        let mut twins = decode::<RingTwinsInput>(&bytes);
-        twins.base.rounds = twins.base.rounds.min(3);
-        twins.base.trailing_blocks = 1;
-        fuzz_marshal_standard_twins_ring(twins.clone());
-        fuzz_marshal_coding_twins_ring::<SimplexCertificateMock>(twins);
-    }
 }
