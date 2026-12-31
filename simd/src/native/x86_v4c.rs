@@ -981,7 +981,6 @@ impl X86V4C for NativeX86V4C {
         unsafe { _mm512_gf2p8mul_epi8(a, b) }
     }
 
-    #[commonware_macros::stability(ALPHA)]
     #[inline]
     fn u8_gf_affine<const XOR: i32>(self, value: __m512i, matrix: __m512i) -> __m512i {
         assert!((0..256).contains(&XOR));

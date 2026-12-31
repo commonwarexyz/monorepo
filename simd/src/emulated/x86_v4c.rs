@@ -296,7 +296,6 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[commonware_macros::stability(ALPHA)]
     #[cfg_attr(not(fuzzing), inline(never))]
     fn u8_gf_affine<const XOR: i32>(self, value: Self::U8, matrix: Self::U64) -> Self::U8 {
         assert!((0..256).contains(&XOR));
@@ -893,7 +892,6 @@ mod tests {
     }
 
     /// Each 64-bit matrix acts on its own group of eight bytes.
-    #[commonware_macros::stability(ALPHA)]
     #[commonware_macros::test_group("miri")]
     #[test]
     fn gfni_affine() {

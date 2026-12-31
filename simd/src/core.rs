@@ -829,7 +829,6 @@ pub trait X86V4C: ClMul {
     /// `bit(r[i], j) = parity(value[i] & row) XOR bit(XOR, j)`.
     ///
     /// - **Immediate:** `0 <= XOR < 256`. Invalid values may fail to compile or panic.
-    #[commonware_macros::stability(ALPHA)]
     fn u8_gf_affine<const XOR: i32>(self, value: Self::U8, matrix: Self::U64) -> Self::U8;
 
     /// Let `p = (a[i] mod 2^52) * (b[i] mod 2^52)`.
@@ -906,21 +905,17 @@ pub trait ArmV9: Neon {
     ///   sha512_h2(t, [C, D], [A, B])     -> [A'', A']
     ///   t + [C, D]                       -> [E'', E']
     /// ```
-    #[commonware_macros::stability(ALPHA)]
     fn sha512_h(self, v: Self::U64, fg: Self::U64, de: Self::U64) -> Self::U64;
 
     /// Adds the majority and Sigma0 terms to [Self::sha512_h]'s two sums (SHA512H2).
-    #[commonware_macros::stability(ALPHA)]
     fn sha512_h2(self, t: Self::U64, cd: Self::U64, ab: Self::U64) -> Self::U64;
 
     /// Adds sigma0 of `[a[1], b[0]]` to `a` modulo 2^64 (SHA512SU0).
     /// `sigma0(x) = rotr_64(x,1) ^ rotr_64(x,8) ^ (x >> 7)`.
-    #[commonware_macros::stability(ALPHA)]
     fn sha512_su0(self, a: Self::U64, b: Self::U64) -> Self::U64;
 
     /// Returns `a + sigma1(b) + c` modulo 2^64 (SHA512SU1).
     /// `sigma1(x) = rotr_64(x,19) ^ rotr_64(x,61) ^ (x >> 6)`.
-    #[commonware_macros::stability(ALPHA)]
     fn sha512_su1(self, a: Self::U64, b: Self::U64, c: Self::U64) -> Self::U64;
 
     /// `r[i] = rotr_32(a[i] ^ b[i], N)` (SVE2 XAR).
@@ -971,7 +966,6 @@ pub trait Neon: ClMul {
     fn andnot_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64;
 
     /// `r = [a[1], b[0]]` (EXT at byte offset eight).
-    #[commonware_macros::stability(ALPHA)]
     fn u64_ext(self, a: Self::U64, b: Self::U64) -> Self::U64;
 
     /// Four SHA-256 rounds, returning `[A, B, C, D]` (SHA256H).

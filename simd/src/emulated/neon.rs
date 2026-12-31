@@ -26,7 +26,6 @@ impl Neon for EmulatedNeon {
         a & !b.rotate_right(N)
     }
 
-    #[commonware_macros::stability(ALPHA)]
     #[cfg_attr(fuzzing, inline)]
     #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_ext(self, a: Self::U64, b: Self::U64) -> Self::U64 {
