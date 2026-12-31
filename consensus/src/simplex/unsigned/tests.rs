@@ -43,7 +43,7 @@ use commonware_runtime::{
 };
 use commonware_storage::journal::segmented::variable::{Config as JConfig, Journal};
 use commonware_utils::{
-    Faults as _, N3f1, NZDuration, NZU16, NZU32, NZUsize,
+    N3f1, NZDuration, NZU16, NZU32, NZUsize,
     channel::{fallible::OneshotExt as _, oneshot, ring},
     ordered::Quorum as _,
     probability,
@@ -134,8 +134,8 @@ impl<P: PublicKeyTrait, D: Digest> ReporterTrait for UnsignedReporter<P, D> {
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         let n = self.verifier.participants().len();
-        let quorum = N3f1::quorum(n) as usize;
-        let weak = N3f1::max_faults(n) as usize + 1;
+        let quorum = self.verifier.participants().quorum::<N3f1>() as usize;
+        let weak = self.verifier.participants().max_faults::<N3f1>() as usize + 1;
         let cfg = self.verifier.certificate_codec_config();
 
         match activity {
