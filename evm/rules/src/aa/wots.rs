@@ -428,7 +428,7 @@ mod tests {
             },
             Payment {
                 message: second.message,
-                ..first.clone()
+                ..first
             },
             forged,
         ] {
