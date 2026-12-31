@@ -146,8 +146,6 @@ where
 /// Position and inactivity-floor state for a merkleized QMDB batch.
 #[derive(Clone)]
 pub struct Bounds<F: Family, D: Digest> {
-    /// [`Commitment`] immediately before this batch's own operations.
-    pub base: Commitment<F, D>,
     /// [`Commitment`] at the recorded database boundary: the database's state when this batch was
     /// merkleized.
     pub db: Commitment<F, D>,
@@ -166,12 +164,17 @@ impl<F: Family, D: Digest> Bounds<F, D> {
     /// The base, recorded database boundary, and tip all coincide at `state`, with no ancestors.
     pub(crate) const fn from_db(state: Commitment<F, D>, inactivity_floor: Location<F>) -> Self {
         Self {
-            base: state,
             db: state,
             tip: state,
             ancestors: Vec::new(),
             inactivity_floor,
         }
+    }
+
+    /// Return the [`Commitment`] immediately before this batch's own operations: the tip of the
+    /// newest ancestor it retains, or the recorded database boundary when it retains none.
+    pub fn base(&self) -> Commitment<F, D> {
+        self.ancestors.first().copied().unwrap_or(self.db)
     }
 
     /// Check that `current` is a state of this batch's chain: the batch's tip, the recorded
@@ -218,9 +221,6 @@ impl<F: Family, D: Digest> Bounds<F, D> {
     /// Return how many of this batch's retained ancestors, newest first, a database at `current`
     /// has not applied. Returns `None` when `current` is neither the recorded database boundary
     /// nor an ancestor's tip.
-    ///
-    /// The base of a batch that retains no ancestor is the recorded database boundary, and the
-    /// base of any other batch is its newest ancestor's tip, so the base needs no separate check.
     fn pending(&self, current: Commitment<F, D>) -> Option<usize> {
         if current == self.db {
             return Some(self.ancestors.len());
@@ -343,12 +343,12 @@ mod tests {
     fn compatible_accepts_own_states_only() {
         // Ancestors are newest-first, and the batch builds on the newest one's tip.
         let bounds = Bounds::<F, D> {
-            base: state(16, 16),
             db: state(10, 1),
             tip: state(18, 18),
             ancestors: vec![state(16, 16), state(12, 12)],
             inactivity_floor: loc(14),
         };
+        assert_eq!(bounds.base(), state(16, 16));
 
         // Own tip, database boundary, and ancestor tips are readable.
         assert!(bounds.compatible(&(), state(18, 18)).is_ok());
@@ -388,7 +388,6 @@ mod tests {
     /// the database at `db`.
     fn parent_bounds() -> Bounds<F, D> {
         Bounds {
-            base: state(16, 16),
             db: state(10, 1),
             tip: state(18, 18),
             ancestors: vec![state(16, 16), state(12, 12)],
@@ -432,7 +431,6 @@ mod tests {
     #[test]
     fn bounds_validates_apply_to_current_state() {
         let bounds = Bounds::<F, D> {
-            base: state(12, 12),
             db: state(10, 1),
             tip: state(14, 14),
             ancestors: vec![state(12, 12)],
@@ -460,6 +458,7 @@ mod tests {
     #[test]
     fn view_at_the_database_state_has_nothing_pending() {
         let view = Bounds::<F, D>::from_db(state(10, 1), loc(4));
+        assert_eq!(view.base(), state(10, 1));
 
         // Reads, applies and merkleizes a child at the view's state, with nothing to apply.
         assert!(view.compatible(&(), state(10, 1)).is_ok());

@@ -94,7 +94,7 @@ where
     Operation<F, V>: EncodeShared,
 {
     let journal = &batch.journal_batch;
-    let base = *batch.bounds.base.size;
+    let base = *batch.bounds.base().size;
     if loc >= base {
         return &journal.items()[(loc - base) as usize];
     }
@@ -332,7 +332,6 @@ where
         Ok(Arc::new(MerkleizedBatch {
             journal_batch: journal,
             bounds: chain::Bounds {
-                base: self.base,
                 db: boundary,
                 tip: Commitment {
                     size: total_size,
@@ -367,7 +366,7 @@ where
     /// Return the operations this batch appends to the log and the location of the first.
     pub fn operations(&self) -> (Location<F>, Arc<Vec<Operation<F, V>>>) {
         (
-            self.bounds.base.size,
+            self.bounds.base().size,
             Arc::clone(self.journal_batch.items()),
         )
     }

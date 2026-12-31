@@ -698,7 +698,7 @@ mod tests {
                             let ancestor = Arc::clone(&held[held.len() - 3]);
                             db = db.apply_batch(ancestor).await.unwrap();
                             let size = db.bounds().end;
-                            assert!(size > leaf.bounds.db.size && size < leaf.bounds.base.size);
+                            assert!(size > leaf.bounds.db.size && size < leaf.bounds.base().size);
                         } else if phase == 2 {
                             held.clear();
                         } else if phase == 3 {
