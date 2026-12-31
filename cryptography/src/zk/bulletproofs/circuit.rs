@@ -136,7 +136,9 @@ use crate::transcript::Transcript;
 use bytes::BufMut;
 use commonware_codec::{Buf, Encode, EncodeSize, Error, Read, Write};
 use commonware_math::{
-    algebra::{Additive, CryptoGroup, Field, HashToGroup, Random, Ring, Space, powers},
+    algebra::{
+        Additive, CryptoGroup, Field, HashToGroup, Random, Ring, SecretSpace, Space, powers,
+    },
     synthetic::Synthetic,
 };
 use commonware_parallel::{Sequential, Strategy};
@@ -360,7 +362,7 @@ impl<F: Ring> Circuit<F> {
 /// new column. Each assertion `(l, r)` then becomes a matrix row enforcing
 /// `l - r = 0`.
 mod zkc {
-    use crate::zk::circuit as zk;
+    use crate::zk::circuit::{self as zk, WipedVec};
     use commonware_math::algebra::{Field, Random, Ring};
     use commonware_utils::ordered::Map;
     use rand_core::CryptoRng;
@@ -464,6 +466,38 @@ mod zkc {
         }
     }
 
+    /// The linear combinations of circuit indices.
+    ///
+    /// They are public, but the compiler can copy a value of the prover into the unused bytes of a
+    /// variant. The map therefore holds only positions, and the vector wipes its blocks for the
+    /// prover.
+    struct LinCombs<F> {
+        positions: BTreeMap<zk::CircuitIdx, usize>,
+        combs: WipedVec<LinComb<F>>,
+    }
+
+    impl<F> LinCombs<F> {
+        const fn new(has_values: bool) -> Self {
+            Self {
+                positions: BTreeMap::new(),
+                combs: WipedVec::new(has_values),
+            }
+        }
+
+        fn contains_key(&self, i: &zk::CircuitIdx) -> bool {
+            self.positions.contains_key(i)
+        }
+
+        fn get(&self, i: &zk::CircuitIdx) -> Option<&LinComb<F>> {
+            self.positions.get(i).map(|&at| &self.combs[at])
+        }
+
+        fn insert(&mut self, i: zk::CircuitIdx, comb: LinComb<F>) {
+            self.positions.insert(i, self.combs.len());
+            self.combs.push(comb);
+        }
+    }
+
     /// State for converting a `zk::Circuit` into a bulletproofs circuit.
     ///
     /// `circuit` performs the verifier-side conversion, and
@@ -473,7 +507,7 @@ mod zkc {
         /// Scratch stack of indices waiting to be linearized.
         linearize_queue: Vec<zk::CircuitIdx>,
         /// The linear combination computed for each visited index.
-        linearize_cache: BTreeMap<zk::CircuitIdx, LinComb<F>>,
+        linearize_cache: LinCombs<F>,
         /// The assertions of the source circuit.
         assertions: Vec<(zk::CircuitIdx, zk::CircuitIdx)>,
         /// Assertions pinning a value to a specific location, used to bind
@@ -499,8 +533,8 @@ mod zkc {
 
     impl<F: Field + Random> ZKCConverter<F> {
         /// Create a converter committing the values at `committed_indices`,
-        /// in order.
-        pub fn new(committed_indices: Vec<zk::CircuitIdx>) -> Self {
+        /// in order. `has_values` tells whether the circuit comes with an assignment.
+        pub fn new(committed_indices: Vec<zk::CircuitIdx>, has_values: bool) -> Self {
             let mut committed_positions = BTreeMap::new();
             for (i, &idx) in committed_indices.iter().enumerate() {
                 // Duplicates keep the first position, so every occurrence of
@@ -510,7 +544,7 @@ mod zkc {
             }
             Self {
                 linearize_queue: Vec::new(),
-                linearize_cache: BTreeMap::new(),
+                linearize_cache: LinCombs::new(has_values),
                 assertions: Vec::new(),
                 extra_assertions: Vec::new(),
                 witness_locations: BTreeMap::new(),
@@ -535,19 +569,15 @@ mod zkc {
             zkc: zk::ValuedCircuit<F>,
         ) -> (super::Circuit<F>, super::Witness<F>) {
             self.populate(&zkc.circuit);
-            let blinding = blinding_rng.map_or_else(
-                || vec![F::zero(); self.committed_indices.len()],
-                |rng| {
-                    (0..self.committed_indices.len())
-                        .map(|_| F::random(&mut *rng))
-                        .collect::<Vec<_>>()
-                },
-            );
-            let values = self
-                .committed_indices
-                .iter()
-                .map(|&i| zkc[i].clone())
-                .collect::<Vec<_>>();
+            let committed = self.committed_indices.len();
+            let mut blinding = Vec::with_capacity(committed);
+            if let Some(rng) = blinding_rng {
+                blinding.extend((0..committed).map(|_| F::random(&mut *rng)));
+            } else {
+                blinding.resize(committed, F::zero());
+            }
+            let mut values = Vec::with_capacity(committed);
+            values.extend(self.committed_indices.iter().map(|&i| zkc[i].clone()));
             let mut left = Vec::with_capacity(self.internal_vars.len());
             let mut right = Vec::with_capacity(self.internal_vars.len());
             let mut out = Vec::with_capacity(self.internal_vars.len());
@@ -678,7 +708,7 @@ mod zkc {
                         Cow::Borrowed(
                             self.linearize_cache
                                 .get(l)
-                                .expect("linearize_cache_should_be_populated"),
+                                .expect("linearize_cache should be populated"),
                         ),
                         Cow::Borrowed(
                             self.linearize_cache
@@ -821,7 +851,7 @@ pub fn zkc_to_circuit<F: Field + Random>(
     zkc: crate::zk::circuit::Circuit<F>,
     committed_indices: &[crate::zk::circuit::CircuitIdx],
 ) -> Circuit<F> {
-    zkc::ZKCConverter::new(committed_indices.to_vec()).circuit(zkc)
+    zkc::ZKCConverter::new(committed_indices.to_vec(), false).circuit(zkc)
 }
 
 /// Convert a ZK circuit and witness assignment into a bulletproofs circuit and
@@ -838,7 +868,7 @@ pub fn zkc_to_circuit_and_witness<F: Field + Random>(
     zkc: crate::zk::circuit::ValuedCircuit<F>,
     committed_indices: &[crate::zk::circuit::CircuitIdx],
 ) -> (Circuit<F>, Witness<F>) {
-    zkc::ZKCConverter::new(committed_indices.to_vec()).circuit_and_witness(blinding_rng, zkc)
+    zkc::ZKCConverter::new(committed_indices.to_vec(), true).circuit_and_witness(blinding_rng, zkc)
 }
 
 /// Generators used by the circuit proof system.
@@ -1072,7 +1102,8 @@ impl<G: Read> Read for Setup<G> {
 /// A prover-side assignment for a circuit proof.
 ///
 /// This contains the committed values, their Pedersen blindings, and the
-/// internal left, right, and output wire values.
+/// internal left, right, and output wire values. They are secret, so `F` must
+/// wipe itself on drop outside of tests.
 pub struct Witness<F> {
     values: Vec<F>,
     blinding: Vec<F>,
@@ -1256,7 +1287,7 @@ impl<F: Read, G: Read> Read for Proof<F, G> {
 /// This returns `None` if the setup does not support the circuit size, if the
 /// witness lengths are inconsistent with the circuit, or if the claim does not
 /// match the witness.
-pub fn prove<F: Field + Encode + Random, G: CryptoGroup<Scalar = F> + Encode>(
+pub fn prove<F: Field + Encode + Random, G: CryptoGroup<Scalar = F> + SecretSpace<F> + Encode>(
     rng: &mut impl CryptoRng,
     transcript: &mut Transcript,
     setup: &Setup<G>,
@@ -1483,24 +1514,22 @@ pub fn prove<F: Field + Encode + Random, G: CryptoGroup<Scalar = F> + Encode>(
     // Now, let's write some Rust.
     //
     // First, let's commit to our internal variables, and to our masks:
-    let l_tilde = (0..circuit.internal_vars)
-        .map(|_| F::random(&mut *rng))
-        .collect::<Vec<_>>();
-    let r_tilde = (0..circuit.internal_vars)
-        .map(|_| F::random(&mut *rng))
-        .collect::<Vec<_>>();
+    let mut l_tilde = Vec::with_capacity(circuit.internal_vars);
+    l_tilde.extend((0..circuit.internal_vars).map(|_| F::random(&mut *rng)));
+    let mut r_tilde = Vec::with_capacity(circuit.internal_vars);
+    r_tilde.extend((0..circuit.internal_vars).map(|_| F::random(&mut *rng)));
     let m = F::random(&mut *rng);
     let o_tilde = F::random(&mut *rng);
     let m_tilde = F::random(&mut *rng);
     let g_internal = &setup.ipa.g()[..circuit.internal_vars];
     let h_internal = &setup.ipa.h()[..circuit.internal_vars];
-    let m_big = G::msm(g_internal, &witness.left, strategy)
-        + &G::msm(h_internal, &witness.right, strategy)
+    let m_big = G::msm_secret(g_internal, &witness.left, strategy)
+        + &G::msm_secret(h_internal, &witness.right, strategy)
         + &(setup.blinding_generator.clone() * &m);
-    let o_big =
-        G::msm(g_internal, &witness.out, strategy) + &(setup.blinding_generator.clone() * &o_tilde);
-    let m_big_tilde = G::msm(g_internal, &l_tilde, strategy)
-        + &G::msm(h_internal, &r_tilde, strategy)
+    let o_big = G::msm_secret(g_internal, &witness.out, strategy)
+        + &(setup.blinding_generator.clone() * &o_tilde);
+    let m_big_tilde = G::msm_secret(g_internal, &l_tilde, strategy)
+        + &G::msm_secret(h_internal, &r_tilde, strategy)
         + &(setup.blinding_generator.clone() * &m_tilde);
     // Now, commit to all the this information.
     circuit.commit(transcript);
@@ -1578,18 +1607,22 @@ pub fn prove<F: Field + Encode + Random, G: CryptoGroup<Scalar = F> + Encode>(
         .zip(&omega_minus_y)
         .map(|(y_inv_i, omega_minus_y_i)| y_inv_i * omega_minus_y_i)
         .collect::<Vec<_>>();
-    let y_r = y_powers
-        .iter()
-        .cloned()
-        .zip(&witness.right)
-        .map(|(y_i, r_i)| y_i * r_i)
-        .collect::<Vec<_>>();
-    let y_r_tilde = y_powers
-        .iter()
-        .cloned()
-        .zip(&r_tilde)
-        .map(|(y_i, r_i)| y_i * r_i)
-        .collect::<Vec<_>>();
+    let mut y_r = Vec::with_capacity(circuit.internal_vars);
+    y_r.extend(
+        y_powers
+            .iter()
+            .cloned()
+            .zip(&witness.right)
+            .map(|(y_i, r_i)| y_i * r_i),
+    );
+    let mut y_r_tilde = Vec::with_capacity(circuit.internal_vars);
+    y_r_tilde.extend(
+        y_powers
+            .iter()
+            .cloned()
+            .zip(&r_tilde)
+            .map(|(y_i, r_i)| y_i * r_i),
+    );
 
     let delta_y_z = <F as Space<F>>::msm(&y_inv_rho, &lambda, strategy);
 
@@ -1663,23 +1696,19 @@ pub fn prove<F: Field + Encode + Random, G: CryptoGroup<Scalar = F> + Encode>(
         y: y_inv,
         log_len: padded_vars.ilog2().try_into().ok()?,
     };
-    let mut f_x = (0..circuit.internal_vars)
-        .map(|i| {
-            (witness.left[i].clone() + &y_inv_rho[i]) * &x[0]
-                + &(witness.out[i].clone() * &x[1])
-                + &(l_tilde[i].clone() * &x[2])
-        })
-        .collect::<Vec<_>>();
+    let mut f_x = Vec::with_capacity(padded_vars);
+    f_x.extend((0..circuit.internal_vars).map(|i| {
+        (witness.left[i].clone() + &y_inv_rho[i]) * &x[0]
+            + &(witness.out[i].clone() * &x[1])
+            + &(l_tilde[i].clone() * &x[2])
+    }));
     f_x.resize(padded_vars, F::zero());
-    let mut g_x = (0..circuit.internal_vars)
-        .map(|i| {
-            (y_r[i].clone() + &lambda[i]) * &x[0]
-                + &omega_minus_y[i]
-                + &(y_r_tilde[i].clone() * &x[2])
-        })
-        .collect::<Vec<_>>();
+    let mut g_x = Vec::with_capacity(padded_vars);
+    g_x.extend((0..circuit.internal_vars).map(|i| {
+        (y_r[i].clone() + &lambda[i]) * &x[0] + &omega_minus_y[i] + &(y_r_tilde[i].clone() * &x[2])
+    }));
     g_x.extend_from_slice(&omega_minus_y[circuit.internal_vars..]);
-    let witness = ipa::Witness::new(f_x.into_iter().zip(g_x))?;
+    let witness = ipa::Witness::from_vecs(f_x, g_x)?;
     let ipa_proof = ipa::prove(transcript, &setup.ipa, &ipa_claim, witness, strategy)?;
     Some(Proof {
         m_big,

@@ -63,3 +63,4 @@ mod owners;
 mod recorder;
 mod residue;
 mod secret;
+mod zk;

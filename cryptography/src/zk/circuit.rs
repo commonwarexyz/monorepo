@@ -51,6 +51,7 @@
 //! with no error when building. Generic code relying on `inv(0) = 0` will
 //! produce circuits that can never be satisfied.
 
+pub use super::wiped::WipedVec;
 use commonware_math::algebra::{Additive, Field, Multiplicative, Object, Ring};
 use commonware_utils::sync::Mutex;
 use std::{
@@ -137,8 +138,8 @@ impl<F> Circuit<F> {
 /// whether the values satisfy the circuit's assertions.
 pub struct ValuedCircuit<F> {
     pub(crate) circuit: Circuit<F>,
-    pub(crate) witnesses: Vec<F>,
-    pub(crate) nodes: Vec<F>,
+    pub(crate) witnesses: WipedVec<F>,
+    pub(crate) nodes: WipedVec<F>,
 }
 
 #[doc(hidden)]
@@ -166,8 +167,8 @@ impl<F: PartialEq> ValuedCircuit<F> {
 }
 
 struct ValuesBuilder<F> {
-    witnesses: Vec<F>,
-    nodes: Vec<F>,
+    witnesses: WipedVec<F>,
+    nodes: WipedVec<F>,
 }
 
 /// A view of the values assigned so far during prover-mode construction.
@@ -257,6 +258,11 @@ impl<F> Clone for Context<'_, F> {
 impl<F> Copy for Context<'_, F> {}
 
 impl<'ctx, F> Context<'ctx, F> {
+    /// Whether this records values, as the prover does.
+    pub(crate) const fn has_values(self) -> bool {
+        self.inner.values.is_some()
+    }
+
     fn allocate_constant(self, combine: impl Fn(&[F]) -> F) -> CircuitIdx {
         let mut circuit = self.inner.circuit.lock();
         let combined = combine(&circuit.constants);
@@ -448,6 +454,14 @@ impl<'ctx, F> Var<'ctx, F> {
             (VarInner::Circuit { ctx, idx: a }, VarInner::Circuit { idx: b, .. }) => {
                 ctx.assert_eq(*a, *b);
             }
+        }
+    }
+
+    /// Whether this belongs to a circuit that records values, as the prover does.
+    pub(crate) const fn has_values(&self) -> bool {
+        match &self.inner {
+            VarInner::Native(_) => false,
+            VarInner::Circuit { ctx, .. } => ctx.has_values(),
         }
     }
 
@@ -821,7 +835,7 @@ impl<'ctx, F: Ring> BitOr for BoolVar<'ctx, F> {
 /// This is a generalization of using a [`BoolVar`] to select among two items,
 /// letting you use `k` bits to select among `2^k` items.
 pub struct Selector<'ctx, F> {
-    monomials: Vec<Var<'ctx, F>>,
+    monomials: WipedVec<Var<'ctx, F>>,
 }
 
 impl<'ctx, F: Ring> Selector<'ctx, F> {
@@ -836,7 +850,8 @@ impl<'ctx, F: Ring> Selector<'ctx, F> {
     /// In other words, if you pass in, e.g. 010 to this function, you then
     /// will always get the 3rd (index 2) of 8 items.
     pub fn new(bits: &[BoolVar<'ctx, F>]) -> Self {
-        let mut monomials = vec![Var::one(); 1usize << bits.len()];
+        let wipe = bits.iter().any(|bit| bit.var().has_values());
+        let mut monomials = WipedVec::filled(Var::one(), 1usize << bits.len(), wipe);
         for mask in 1..monomials.len() {
             let bit = mask.trailing_zeros() as usize;
             let prev = mask ^ (1usize << bit);
@@ -873,7 +888,7 @@ impl<'ctx, F: Ring> Selector<'ctx, F> {
 
         values
             .into_iter()
-            .zip(&self.monomials)
+            .zip(self.monomials.iter())
             .map(|(v_i, m_i)| Var::native(v_i) * m_i)
             .reduce(|acc, x| acc + &x)
             .expect("values is non empty")
@@ -911,11 +926,13 @@ pub fn build<F: Ring>(
 /// Build a circuit while simultaneously computing the assignment (prover mode).
 ///
 /// Each witness's value comes from the `init` closure passed to
-/// [`Var::witness`].
+/// [`Var::witness`]. The blocks of these values are wiped before they are
+/// freed. If `F` holds memory elsewhere, only its own destructor can wipe that.
+/// Keep vars in a [`WipedVec`], because a plain vector of them is not wiped.
 ///
 /// The closure returns the vars whose circuit indices the caller wants back
 /// (e.g. the committed outputs of a circuit); the returned indices are in the
-/// same order. Return an empty vec to ignore this.
+/// same order. Return an empty vec to ignore this. The returned vec is wiped.
 ///
 /// # Panics
 ///
@@ -925,18 +942,17 @@ pub fn build_with_values<F: Ring>(
 ) -> (ValuedCircuit<F>, Vec<CircuitIdx>) {
     let inner = ContextInner {
         values: Some(Mutex::new(ValuesBuilder {
-            witnesses: Vec::new(),
-            nodes: Vec::new(),
+            witnesses: WipedVec::new(true),
+            nodes: WipedVec::new(true),
         })),
         circuit: Mutex::new(Circuit::default()),
     };
-    let indices = f(Context {
+    let vars = WipedVec::take_over(f(Context {
         inner: &inner,
         _brand: PhantomData,
-    })
-    .iter()
-    .map(Var::circuit_idx)
-    .collect();
+    }));
+    let indices = vars.iter().map(Var::circuit_idx).collect();
+    drop(vars);
     let circuit = inner.circuit.into_inner();
     let values = inner.values.unwrap().into_inner();
     (

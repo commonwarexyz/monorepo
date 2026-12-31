@@ -131,11 +131,14 @@
 //! The [Dalek crate](https://doc-internal.dalek.rs/bulletproofs/notes/inner_product_proof/index.html)
 //! was an invaluable reference when implementing and documenting this module.
 
-use crate::transcript::{Summary, Transcript};
+use crate::{
+    transcript::{Summary, Transcript},
+    zk::circuit::WipedVec,
+};
 use bytes::BufMut;
 use commonware_codec::{Buf, Encode, EncodeSize, Error, RangeCfg, Read, ReadExt, Write};
 use commonware_math::{
-    algebra::{CryptoGroup, Field, Random, Space, powers},
+    algebra::{CryptoGroup, Field, Random, SecretSpace, Space, powers},
     synthetic::Synthetic,
 };
 use commonware_parallel::{Sequential, Strategy};
@@ -341,7 +344,8 @@ where
 
 /// The witness contains the actual vectors `a_i` and `b_i` for the inner product argument.
 ///
-/// This struct guarantees that their lengths are equal, and a power of two.
+/// This struct guarantees that their lengths are equal, and a power of two. If
+/// the vectors are secret, `F` must wipe itself on drop.
 #[derive(Clone)]
 pub struct Witness<F> {
     a: Vec<F>,
@@ -354,8 +358,23 @@ impl<F> Witness<F> {
     /// This function returns `None` if the iterator does not produce a power of
     /// two number of elements.
     pub fn new(elements: impl IntoIterator<Item = (F, F)>) -> Option<Self> {
-        let (a, b): (Vec<F>, Vec<F>) = elements.into_iter().collect();
-        if !a.len().is_power_of_two() {
+        // The iterator need not know its length, so these can grow.
+        let elements = elements.into_iter();
+        let capacity = elements.size_hint().0;
+        let mut a = WipedVec::reserved(capacity, true);
+        let mut b = WipedVec::reserved(capacity, true);
+        for (a_i, b_i) in elements {
+            a.push(a_i);
+            b.push(b_i);
+        }
+        Self::from_vecs(a.into_inner(), b.into_inner())
+    }
+
+    /// Like [`Self::new`], but keeps the vectors in their blocks.
+    ///
+    /// Taking the elements out of a vector would leave them in its block.
+    pub(super) fn from_vecs(a: Vec<F>, b: Vec<F>) -> Option<Self> {
+        if a.len() != b.len() || !a.len().is_power_of_two() {
             return None;
         }
         Some(Self { a, b })
@@ -487,7 +506,7 @@ where
 ///
 /// This returns `None` if the setup is too short for the witness, or if the
 /// claim's vector length does not match the witness length.
-pub fn prove<F: Field + Random, G: CryptoGroup<Scalar = F> + Encode>(
+pub fn prove<F: Field + Random, G: CryptoGroup<Scalar = F> + SecretSpace<F> + Encode>(
     transcript: &mut Transcript,
     setup: &Setup<G>,
     claim: &Claim<F, G>,
@@ -609,11 +628,11 @@ where
         let (b_lo, b_hi) = b.split_at_mut(mid);
         let (g_lo, g_hi) = g.split_at(mid);
         let (h_lo, h_hi) = h.split_at(mid);
-        let l = G::msm(g_hi, a_lo, strategy)
-            + &G::msm(h_lo, b_hi, strategy)
+        let l = G::msm_secret(g_hi, a_lo, strategy)
+            + &G::msm_secret(h_lo, b_hi, strategy)
             + &(w_q.clone() * &F::msm(a_lo, b_hi, strategy));
-        let r = G::msm(g_lo, a_hi, strategy)
-            + &G::msm(h_hi, b_lo, strategy)
+        let r = G::msm_secret(g_lo, a_hi, strategy)
+            + &G::msm_secret(h_hi, b_lo, strategy)
             + &(w_q.clone() * &F::msm(a_hi, b_lo, strategy));
         l_r_coms.push((l.clone(), r.clone()));
         transcript.commit(l.encode());

@@ -1,5 +1,9 @@
-use crate::algebra::{Additive, CryptoGroup, Field, Multiplicative, Object, Random, Ring, Space};
+use crate::algebra::{
+    Additive, CryptoGroup, Field, Multiplicative, Object, Random, Ring, SecretSpace, Space,
+    msm_naive,
+};
 use commonware_codec::{Buf, FixedSize, Read, ReadExt, Write};
+use commonware_parallel::Strategy;
 use core::{
     fmt::Debug,
     ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign},
@@ -236,6 +240,14 @@ impl<'a> MulAssign<&'a F> for G {
 }
 
 impl Space<F> for G {}
+
+impl SecretSpace<F> for G {
+    fn msm_secret(points: &[Self], scalars: &[F], _strategy: &impl Strategy) -> Self {
+        assert_eq!(points.len(), scalars.len(), "mismatched lengths");
+        // The elements are integers, so nothing here is on the heap.
+        msm_naive(points, scalars)
+    }
+}
 
 impl CryptoGroup for G {
     type Scalar = F;
