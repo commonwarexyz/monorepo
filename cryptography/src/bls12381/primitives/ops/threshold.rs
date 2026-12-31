@@ -205,10 +205,7 @@ where
 ///
 /// # Warning
 ///
-/// Each partial signature must belong to the signature subgroup. For each
-/// in-range signer index in `partials`, [`Sharing::partial_public`] must
-/// return a non-identity point.
-///
+/// This function assumes a group check was already performed on each `signature`.
 /// Duplicate signers are safe because random scalar weights ensure each
 /// (public key, signature) pair is verified independently.
 pub fn batch_verify_same_message<'a, R, V, I>(
