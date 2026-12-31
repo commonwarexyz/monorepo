@@ -441,6 +441,8 @@ pub struct Validator<P: Simplex> {
     pub(crate) dispatch_from: Height,
     /// The processed height its actor records, also after the actor ends.
     pub(crate) processed: ProcessedTap,
+    /// The task of its block buffer's broadcast engine.
+    pub(crate) broadcast: Handle<()>,
 }
 
 impl<P: Simplex> Validator<P> {
@@ -747,7 +749,7 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
             wedge,
             WedgeChannel::MarshalBroadcast,
         ));
-    broadcast_engine.start((
+    let broadcast = broadcast_engine.start((
         broadcast_sender,
         ingress::counted(&validator, broadcast_receiver),
     ));
@@ -850,6 +852,7 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
             .processed()
             .map_or(Height::zero(), |processed| processed.height().next()),
         processed,
+        broadcast,
     }
 }
 
