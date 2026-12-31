@@ -277,7 +277,8 @@ fn label_stack<H: transcript::Hasher>(len: usize) -> Scrub {
 pub struct Case {
     pub subject: &'static str,
     pub call: String,
-    pub scrub: Scrub,
+    /// Every scrub of the call, in order. A size that repeats appears once.
+    pub scrubs: Vec<Scrub>,
     pub scrubbed: Setup,
     /// The same call without the scrub.
     pub bare: Setup,
@@ -426,7 +427,7 @@ pub fn hashers() -> Vec<Case> {
                 Case {
                     subject,
                     call,
-                    scrub,
+                    scrubs: vec![scrub],
                     scrubbed,
                     bare,
                     public: public.clone(),

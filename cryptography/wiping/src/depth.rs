@@ -145,27 +145,33 @@ fn depth(setup: &Setup) -> usize {
     depths.into_values().next().unwrap()
 }
 
-/// Checks that each scrub of a call clears 1.35 times what its operation uses.
+/// Checks that a call runs the scrubs that its case lists and no other, and that each clears 1.35
+/// times what its operation uses.
 fn check(cases: Vec<Case>) {
     let mut failures = Vec::new();
     for Case {
         subject,
         call,
-        scrub: Scrub { method, size },
+        scrubs,
         scrubbed,
         ..
     } in cases
     {
         let depths = measure(&scrubbed);
-        if !depths.contains_key(&size) {
-            failures.push(format!("{subject} {call}: no scrub clears {size} bytes."));
+        for size in depths.keys() {
+            if scrubs.iter().all(|scrub| scrub.size != *size) {
+                failures.push(format!("{subject} {call}: a scrub clears {size} bytes."));
+            }
         }
-        for (cleared, depth) in depths {
-            let name = if cleared == size { &*method } else { "another" };
-            let report = format!("{subject} {call}: `{name}` clears {cleared} bytes for {depth}.");
+        for Scrub { method, size } in scrubs {
+            let Some(depth) = depths.get(&size) else {
+                failures.push(format!("{subject} {call}: no scrub clears `{method}`."));
+                continue;
+            };
+            let report = format!("{subject} {call}: `{method}` clears {size} bytes for {depth}.");
             println!("{report}");
             let least = (depth * 135).div_ceil(100);
-            if cleared < least {
+            if size < least {
                 failures.push(format!("{report} Return at least {least}."));
             }
         }

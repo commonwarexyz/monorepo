@@ -36,7 +36,7 @@ impl Plan {
     }
 }
 
-/// The secret operations without their scrub, which show how much stack a scrub has to cover.
+/// The secret operations without their scrub, which show what a call leaves behind without one.
 pub mod bare {
     pub use crate::scheme::{public, stacks};
     use crate::{

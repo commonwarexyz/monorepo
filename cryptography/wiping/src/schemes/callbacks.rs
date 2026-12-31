@@ -148,7 +148,8 @@ fn paint(secret: &Secret, end: usize) {
             // SAFETY: the offset is inside the area.
             unsafe { start.add(at).write(secret[at % secret.len()]) };
         }
-        optimization_barrier(&area);
+        // The lower part is uninitialized, so nothing may read the area as bytes.
+        black_box(&area);
     }
 
     if here() - end < 192 << 10 {

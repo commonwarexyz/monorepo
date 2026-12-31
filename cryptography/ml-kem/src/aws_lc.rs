@@ -30,6 +30,7 @@ pub struct AwsLc;
 /// Derives the key pair of the parameter set `nid` from the FIPS 203 seed `d || z`. Writes the
 /// encapsulation key to `ek` and returns the decapsulation key `dk`, of `dk_len` bytes.
 fn generate(
+    _scrub: Scrub<'_>,
     nid: c_int,
     dk_len: usize,
     seed: &[u8; KEY_SEED_LENGTH],
@@ -171,11 +172,11 @@ macro_rules! impl_backend {
             const DECAPSULATE: Stack = Stack::bytes::<{ $decapsulate << 10 }>();
 
             fn generate(
-                _: Scrub<'_>,
+                scrub: Scrub<'_>,
                 seed: &[u8; KEY_SEED_LENGTH],
                 ek: &mut [u8],
             ) -> Self::DecapsulationKey {
-                generate($nid, $dk_len, seed, ek)
+                generate(scrub, $nid, $dk_len, seed, ek)
             }
 
             fn encapsulate(

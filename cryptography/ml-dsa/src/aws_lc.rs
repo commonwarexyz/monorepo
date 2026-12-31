@@ -174,7 +174,11 @@ pub struct AwsLc;
 
 /// Expands `seed` with FIPS 204 `ML-DSA.KeyGen_internal` into the private key `sk` and the encoded
 /// public key.
-fn expand(algorithm: &Algorithm, seed: &[u8; SEED_LENGTH]) -> (Zeroizing<Box<[u8]>>, Vec<u8>) {
+fn expand(
+    _scrub: Scrub<'_>,
+    algorithm: &Algorithm,
+    seed: &[u8; SEED_LENGTH],
+) -> (Zeroizing<Box<[u8]>>, Vec<u8>) {
     // aws-lc cleanses its copies of the seed and the expanded key when `pair` drops, and
     // aws-lc-rs zeroizes `exported` when it drops.
     let pair = PqdsaKeyPair::from_seed(algorithm.signing, seed)
@@ -197,7 +201,13 @@ fn expand(algorithm: &Algorithm, seed: &[u8; SEED_LENGTH]) -> (Zeroizing<Box<[u8
 
 /// Signs `message` under `context` with the private key `signing_key` and the deterministic
 /// variant of FIPS 204 `ML-DSA.Sign_internal`.
-fn sign(algorithm: &Algorithm, signing_key: &[u8], context: &[u8], message: &[u8]) -> Vec<u8> {
+fn sign(
+    _scrub: Scrub<'_>,
+    algorithm: &Algorithm,
+    signing_key: &[u8],
+    context: &[u8],
+    message: &[u8],
+) -> Vec<u8> {
     assert_eq!(
         signing_key.len(),
         algorithm.signing_key_length,
@@ -284,17 +294,17 @@ macro_rules! impl_backend {
             const EXPAND: Stack = Stack::bytes::<{ $expand << 10 }>();
             const SIGN: Stack = Stack::bytes::<{ $sign << 10 }>();
 
-            fn expand(_: Scrub<'_>, seed: &[u8; SEED_LENGTH]) -> (Self::SigningKey, Vec<u8>) {
-                expand(&$algorithm, seed)
+            fn expand(scrub: Scrub<'_>, seed: &[u8; SEED_LENGTH]) -> (Self::SigningKey, Vec<u8>) {
+                expand(scrub, &$algorithm, seed)
             }
 
             fn sign(
-                _: Scrub<'_>,
+                scrub: Scrub<'_>,
                 key: &Self::SigningKey,
                 context: &[u8],
                 message: &[u8],
             ) -> Vec<u8> {
-                sign(&$algorithm, key, context, message)
+                sign(scrub, &$algorithm, key, context, message)
             }
 
             fn verify(public_key: &[u8], context: &[u8], message: &[u8], signature: &[u8]) -> bool {

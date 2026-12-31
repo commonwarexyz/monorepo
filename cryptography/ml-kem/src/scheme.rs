@@ -214,8 +214,8 @@ macro_rules! impl_kem {
             type SharedSecret = [u8; SHARED_SECRET_LENGTH];
 
             /// Generates a key pair and clears the stack that this used, with the first
-            /// [GENERATOR_STACK](commonware_cryptography::secret::GENERATOR_STACK) bytes that
-            /// `rng` used. The caller owns the returned key, which holds its secrets on the heap.
+            /// [GENERATOR_STACK] bytes that `rng` used. The caller owns the returned key,
+            /// which holds its secrets on the heap.
             fn generate(
                 rng: &mut impl CryptoRng,
             ) -> (DecapsulationKey<$variant>, EncapsulationKey<$variant>) {
@@ -226,8 +226,7 @@ macro_rules! impl_kem {
             }
 
             /// Encapsulates a shared secret and clears the stack that this used, with the first
-            /// [GENERATOR_STACK](commonware_cryptography::secret::GENERATOR_STACK) bytes that
-            /// `rng` used. The caller owns the returned secret.
+            /// [GENERATOR_STACK] bytes that `rng` used. The caller owns the returned secret.
             fn encapsulate(
                 rng: &mut impl CryptoRng,
                 ek: &EncapsulationKey<$variant>,

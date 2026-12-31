@@ -60,6 +60,14 @@ pub fn nothing() -> Arc<Public> {
     Public::new(|_| Vec::new())
 }
 
+/// Names the constant that sizes a scrub.
+fn scrub((method, stack): (&str, Stack)) -> Scrub {
+    Scrub {
+        method: method.into(),
+        size: stack.size(),
+    }
+}
+
 /// One operation of a scheme on a state of type `T`.
 pub struct Operation<T, O> {
     pub call: &'static str,
@@ -67,7 +75,7 @@ pub struct Operation<T, O> {
     pub scrub: (&'static str, Stack),
     pub setup: fn(&Secret) -> T,
     pub scrubbed: fn(&mut T) -> O,
-    /// The same operation without the scrub.
+    /// The secret work of the same operation, without the scrub.
     pub bare: fn(&mut T) -> O,
     pub public: Arc<Public>,
 }
@@ -86,15 +94,19 @@ impl<T: 'static, O: 'static> Operation<T, O> {
         Case {
             subject,
             call: self.call.into(),
-            scrub: Scrub {
-                method: self.scrub.0.into(),
-                size: self.scrub.1.size(),
-            },
+            scrubs: vec![scrub(self.scrub)],
             scrubbed: run(self.scrubbed),
             bare: run(self.bare),
             public: self.public,
             leaves_nothing: None,
         }
+    }
+
+    /// Returns a case that runs another scrub before the one of the operation.
+    pub fn case_after(self, subject: &'static str, first: (&'static str, Stack)) -> Case {
+        let mut case = self.case(subject);
+        case.scrubs.insert(0, scrub(first));
+        case
     }
 
     /// Returns a case that may leave nothing without its scrub.

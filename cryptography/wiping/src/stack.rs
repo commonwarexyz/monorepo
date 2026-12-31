@@ -102,18 +102,23 @@ fn check(cases: Vec<Case>) {
     for Case {
         subject,
         call,
-        scrub: Scrub { method, size },
+        scrubs,
         scrubbed,
         bare,
         public,
         leaves_nothing,
     } in cases
     {
-        // The call returns some outputs above its scrub.
-        let window = size + (32 << 10);
+        // The call returns some outputs above its scrubs.
+        let largest = scrubs.iter().map(|scrub| scrub.size).max().unwrap();
+        let window = largest + (32 << 10);
         let bare = stack(1, &bare, window, Some(&public));
         let clean = stack(PASSES, &scrubbed, window, Some(&public));
-        let report = format!("{subject} {call}: `{method}` clears {size} bytes.");
+        let sizes: Vec<_> = scrubs
+            .iter()
+            .map(|Scrub { method, size }| format!("`{method}` clears {size} bytes"))
+            .collect();
+        let report = format!("{subject} {call}: {}.", sizes.join(", "));
         println!("{report}");
         if let (Some(low), Some(high)) = (clean.residue.iter().max(), clean.residue.iter().min()) {
             failures.push(format!(

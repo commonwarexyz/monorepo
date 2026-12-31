@@ -34,39 +34,62 @@ fn chain<V: wots_c::Variant>(secret: &Secret) -> ChainSigner<V> {
     ChainSigner::new(seed(secret), LABEL)
 }
 
-/// Returns the first `N` public keys.
-fn public_keys<V: wots_c::Variant, const N: u64>(secret: &Secret) -> Vec<Vec<u8>> {
+/// Returns whether a refill derives two keys at once, which needs 16 chains of 16-byte nodes.
+const fn paired<V: wots_c::Variant>() -> bool {
+    V::N == 16 && V::L == 16
+}
+
+/// Returns the first `count` public keys.
+fn public_keys<V: wots_c::Variant>(secret: &Secret, count: u64) -> Vec<Vec<u8>> {
     let key = |slot| PreparedKey::<V>::public_key_only(seed(secret), LABEL, slot).to_vec();
-    (0..N).map(key).collect()
+    (0..count).map(key).collect()
+}
+
+/// Returns the public keys that exist after the first refill of a chain.
+fn refilled_keys<V: wots_c::Variant>(secret: &Secret) -> Vec<Vec<u8>> {
+    public_keys::<V>(secret, if paired::<V>() { 4 } else { 3 })
 }
 
 /// Returns the first public key and a signature by it.
 fn signature<V: wots_c::Variant>(secret: &Secret) -> Vec<Vec<u8>> {
-    let mut public = public_keys::<V, 1>(secret);
+    let mut public = public_keys::<V>(secret, 1);
     public.push(prepared::<V>(secret).sign(NAMESPACE, MESSAGE).to_vec());
     public
 }
 
-/// Returns the first `N` public keys, the first chained signature and the digest that it covers.
-///
-/// The signature names the second key. A call that also derives the next keys holds up to four.
-fn chained_signature<V: wots_c::Variant, const N: u64>(secret: &Secret) -> Vec<Vec<u8>> {
-    let mut public = public_keys::<V, N>(secret);
-    let next = prepared_after_first::<V>(secret).public_key();
+/// Returns the first two public keys, the first chained signature and the digest that it covers.
+fn chained_signature<V: wots_c::Variant>(secret: &Secret) -> Vec<Vec<u8>> {
+    let mut public = public_keys::<V>(secret, 2);
+    let next = PreparedKey::<V>::public_key_only(seed(secret), LABEL, 1);
     public.push(wots_c::fuzz::bare::chained_digest(&next, NAMESPACE, MESSAGE).to_vec());
     let chained = chain::<V>(secret).sign(NAMESPACE, MESSAGE).unwrap();
     public.push(chained.to_vec());
     public
 }
 
-/// Returns the first four public keys, the second chained signature and the digest that it covers.
+/// Adds the keys of the refill that follows the first chained signature.
+fn refilled_signature<V: wots_c::Variant>(secret: &Secret) -> Vec<Vec<u8>> {
+    let mut public = chained_signature::<V>(secret);
+    public.extend(refilled_keys::<V>(secret));
+    public
+}
+
+/// Returns the public keys that exist by the second chained signature, that signature and the
+/// digest that it covers.
 fn second_chained_signature<V: wots_c::Variant>(secret: &Secret) -> Vec<Vec<u8>> {
-    let mut public = public_keys::<V, 4>(secret);
+    let mut public = refilled_keys::<V>(secret);
     let next = PreparedKey::<V>::public_key_only(seed(secret), LABEL, 2);
     public.push(wots_c::fuzz::bare::chained_digest(&next, NAMESPACE, MESSAGE).to_vec());
     let mut signer = signed_once::<V>(secret);
     public.push(signer.sign(NAMESPACE, MESSAGE).unwrap().to_vec());
     public
+}
+
+/// Returns a signer that made one signature and has not derived the next key.
+fn deferred_once<V: wots_c::Variant>(secret: &Secret) -> ChainSigner<V> {
+    let mut signer = chain(secret);
+    signer.sign_deferred(NAMESPACE, MESSAGE).unwrap();
+    signer
 }
 
 fn signed_once<V: wots_c::Variant>(secret: &Secret) -> ChainSigner<V> {
@@ -75,16 +98,12 @@ fn signed_once<V: wots_c::Variant>(secret: &Secret) -> ChainSigner<V> {
     signer
 }
 
-fn prepared_after_first<V: wots_c::Variant>(secret: &Secret) -> PreparedKey<V> {
-    PreparedKey::generate(seed(secret), LABEL, 1)
-}
-
 /// Returns the calls that derive keys.
 fn keys<V: wots_c::Variant>(subject: &'static str) -> Vec<Case> {
     use wots_c::fuzz::bare::{self, consensus};
 
     let [derive, _] = bare::stacks::<V>();
-    let first = Public::new(public_keys::<V, 1>);
+    let first = Public::new(|secret| public_keys::<V>(secret, 1));
     let tree = Public::new(tree_nodes::<V, Epoch>);
     vec![
         Operation {
@@ -111,7 +130,7 @@ fn keys<V: wots_c::Variant>(subject: &'static str) -> Vec<Case> {
             setup: |secret| Zeroizing::new(*seed(secret)),
             scrubbed: |seed| ChainSigner::<V>::new(seed, LABEL),
             bare: |seed| bare::chain::<V>(seed, LABEL),
-            public: Public::new(public_keys::<V, 2>),
+            public: Public::new(|secret| public_keys::<V>(secret, 2)),
         }
         .case(subject),
         Operation {
@@ -119,7 +138,7 @@ fn keys<V: wots_c::Variant>(subject: &'static str) -> Vec<Case> {
             scrub: ("DERIVE", derive),
             setup: |secret| Zeroizing::new(*seed(secret)),
             scrubbed: |seed| drop(EpochTree::<V, Epoch>::build(seed, LABEL)),
-            bare: |seed| consensus::build::<V, Epoch>(seed, LABEL),
+            bare: |seed| consensus::build_prefix::<V, Epoch>(seed, LABEL, 2),
             public: tree.clone(),
         }
         .case(subject),
@@ -135,7 +154,7 @@ fn keys<V: wots_c::Variant>(subject: &'static str) -> Vec<Case> {
                     &Sequential,
                 ));
             },
-            bare: |seed| consensus::build::<V, Epoch>(seed, LABEL),
+            bare: |seed| consensus::build_prefix::<V, Epoch>(seed, LABEL, 2),
             public: tree.clone(),
         }
         .case(subject),
@@ -151,7 +170,7 @@ fn keys<V: wots_c::Variant>(subject: &'static str) -> Vec<Case> {
             scrubbed: |(seed, roots)| {
                 assert!(EpochTree::from_roots(seed, roots.take().unwrap()).is_some());
             },
-            bare: |(seed, _)| consensus::build::<V, Epoch>(seed, LABEL),
+            bare: |(seed, _)| consensus::from_roots::<V, Epoch>(seed, LABEL),
             public: tree.clone(),
         }
         .case(subject),
@@ -195,14 +214,10 @@ fn signing<V: wots_c::Variant>(subject: &'static str) -> Vec<Case> {
         Operation {
             call: "chain prepare_next",
             scrub: ("DERIVE", derive),
-            setup: |secret| {
-                let mut signer = chain::<V>(secret);
-                signer.sign_deferred(NAMESPACE, MESSAGE).unwrap();
-                signer
-            },
+            setup: deferred_once::<V>,
             scrubbed: ChainSigner::prepare_next,
             bare: bare::prepare_next,
-            public: Public::new(public_keys::<V, 4>),
+            public: Public::new(refilled_keys::<V>),
         }
         .case(subject),
         Operation {
@@ -211,9 +226,22 @@ fn signing<V: wots_c::Variant>(subject: &'static str) -> Vec<Case> {
             setup: chain::<V>,
             scrubbed: |signer| signer.sign_deferred(NAMESPACE, MESSAGE),
             bare: |signer| Ok(bare::sign_deferred(signer, NAMESPACE, MESSAGE)),
-            public: Public::new(chained_signature::<V, 2>),
+            public: Public::new(chained_signature::<V>),
         }
         .case(subject),
+        // The signer has no next key, so this refills under one scrub and signs under another.
+        Operation {
+            call: "chain sign_deferred, no key left",
+            scrub: ("SIGN", sign),
+            setup: deferred_once::<V>,
+            scrubbed: |signer| signer.sign_deferred(NAMESPACE, MESSAGE),
+            bare: |signer| {
+                bare::prepare_next(signer);
+                Ok(bare::sign_deferred(signer, NAMESPACE, MESSAGE))
+            },
+            public: Public::new(second_chained_signature::<V>),
+        }
+        .case_after(subject, ("DERIVE", derive)),
         // The signer has one more key, so this also derives the next ones.
         Operation {
             call: "chain sign",
@@ -221,7 +249,7 @@ fn signing<V: wots_c::Variant>(subject: &'static str) -> Vec<Case> {
             setup: chain::<V>,
             scrubbed: |signer| signer.sign(NAMESPACE, MESSAGE),
             bare: |signer| Ok(bare::sign_record(signer, NAMESPACE, MESSAGE)),
-            public: Public::new(chained_signature::<V, 4>),
+            public: Public::new(refilled_signature::<V>),
         }
         .case(subject),
         // The last slot belongs to the subtree that the signer has not built yet.
@@ -258,9 +286,8 @@ fn signing<V: wots_c::Variant>(subject: &'static str) -> Vec<Case> {
         .case(subject),
     ];
 
-    // Only a profile of 16 chains with 16-byte nodes derives two keys at once. The first signature
-    // left one of them, so the second one derives nothing.
-    if V::N == 16 && V::L == 16 {
+    // The refill of the first signature left one of its two keys, so the second derives nothing.
+    if paired::<V>() {
         cases.push(
             Operation {
                 call: "chain sign, key left",
@@ -305,7 +332,7 @@ fn tree_of<V: wots_c::Variant, E: EpochConfig>(secret: &Secret) -> EpochTree<V, 
 
 /// Returns the leaves and the roots of a tree whose subtrees have two leaves.
 fn tree_nodes<V: wots_c::Variant, E: EpochConfig>(secret: &Secret) -> Vec<Vec<u8>> {
-    let mut public = public_keys::<V, 4>(secret);
+    let mut public = public_keys::<V>(secret, 4);
     let roots = tree_of::<V, E>(secret).roots();
     public.extend(roots.roots().iter().map(|root| root.to_vec()));
     public
@@ -350,14 +377,14 @@ fn owner<V: wots_c::Variant>(cases: &mut Cases, subject: &'static str) {
         cases,
         format!("{subject} PreparedKey"),
         prepared::<V>,
-        Public::new(public_keys::<V, 1>),
+        Public::new(|secret| public_keys::<V>(secret, 1)),
     );
     // The signature leaves used tables behind and, with 16 chains, one more key.
     add(
         cases,
         format!("{subject} ChainSigner"),
         signed_once::<V>,
-        Public::new(chained_signature::<V, 4>),
+        Public::new(refilled_signature::<V>),
     );
     add(
         cases,
@@ -401,7 +428,7 @@ pub fn workers() -> Vec<Spread> {
             LABEL,
             &workers,
         ));
-        let left = std::mem::take(&mut *workers.left.lock().unwrap());
+        let left = std::mem::take(&mut *workers.left.lock());
         assert_eq!(left.len(), 3 * Workers::WINDOW);
         left
     }
@@ -411,7 +438,7 @@ pub fn workers() -> Vec<Spread> {
             subject,
             build: build::<V>,
             public: Public::new(|secret| {
-                let mut public = public_keys::<V, 8>(secret);
+                let mut public = public_keys::<V>(secret, 8);
                 let roots = tree_of::<V, TreeLayout<4, 1>>(secret).roots();
                 public.extend(roots.roots().iter().map(|root| root.to_vec()));
                 public

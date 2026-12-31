@@ -22,7 +22,10 @@ pub struct RustCrypto;
 
 /// Expands `seed` with FIPS 204 `ML-DSA.KeyGen_internal` into the private key and the encoded
 /// public key.
-fn expand<P: MlDsaParams>(seed: &[u8; SEED_LENGTH]) -> (ExpandedSigningKey<P>, Vec<u8>) {
+fn expand<P: MlDsaParams>(
+    _scrub: Scrub<'_>,
+    seed: &[u8; SEED_LENGTH],
+) -> (ExpandedSigningKey<P>, Vec<u8>) {
     // The key zeroizes when it drops. The caller clears the values that it was derived from.
     let seed: &Seed = seed.into();
     let key = ExpandedSigningKey::<P>::from_seed(seed);
@@ -31,7 +34,12 @@ fn expand<P: MlDsaParams>(seed: &[u8; SEED_LENGTH]) -> (ExpandedSigningKey<P>, V
 }
 
 /// Signs `message` under `context` with the deterministic variant of pure FIPS 204 `ML-DSA.Sign`.
-fn sign<P: MlDsaParams>(key: &ExpandedSigningKey<P>, context: &[u8], message: &[u8]) -> Vec<u8> {
+fn sign<P: MlDsaParams>(
+    _scrub: Scrub<'_>,
+    key: &ExpandedSigningKey<P>,
+    context: &[u8],
+    message: &[u8],
+) -> Vec<u8> {
     key.sign_deterministic(message, context)
         .expect("ml-dsa must find a signature under a context of at most 255 bytes")
         .encode()
@@ -67,17 +75,17 @@ macro_rules! impl_backend {
             const EXPAND: Stack = Stack::bytes::<{ $expand << 10 }>();
             const SIGN: Stack = Stack::bytes::<{ $sign << 10 }>();
 
-            fn expand(_: Scrub<'_>, seed: &[u8; SEED_LENGTH]) -> (Self::SigningKey, Vec<u8>) {
-                expand::<$params>(seed)
+            fn expand(scrub: Scrub<'_>, seed: &[u8; SEED_LENGTH]) -> (Self::SigningKey, Vec<u8>) {
+                expand::<$params>(scrub, seed)
             }
 
             fn sign(
-                _: Scrub<'_>,
+                scrub: Scrub<'_>,
                 key: &Self::SigningKey,
                 context: &[u8],
                 message: &[u8],
             ) -> Vec<u8> {
-                sign::<$params>(key, context, message)
+                sign::<$params>(scrub, key, context, message)
             }
 
             fn verify(

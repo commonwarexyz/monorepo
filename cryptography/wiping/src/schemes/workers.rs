@@ -2,12 +2,8 @@
 
 use crate::scan::watched;
 use commonware_parallel::{Sequential, Strategy};
-use std::{
-    cmp::Ordering,
-    fmt,
-    sync::{Arc, Mutex},
-    thread,
-};
+use commonware_utils::sync::Mutex;
+use std::{cmp::Ordering, fmt, sync::Arc, thread};
 
 /// Runs each item of a map on a thread of its own and keeps what the item left on the stack of that
 /// thread.
@@ -132,7 +128,7 @@ impl Strategy for Workers {
                         let left = watched(Self::WINDOW, &mut || {
                             output = Some(map_op(item.take().unwrap()));
                         });
-                        self.left.lock().unwrap().extend(left);
+                        self.left.lock().extend(left);
                         output.unwrap()
                     })
                     .join()

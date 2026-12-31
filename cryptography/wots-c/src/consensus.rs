@@ -2851,26 +2851,40 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
 
 /// The secret operations of this module without their scrub.
 #[cfg(feature = "fuzz")]
-pub mod bare {
+pub(crate) mod bare {
     use super::*;
     use commonware_cryptography::secret::Stack;
 
-    /// Runs the derivations of [EpochTree::build] on this thread.
-    pub fn build<V: Variant, E: EpochConfig>(seed: &[u8; SEED_LEN], label: Label) {
+    /// Runs the derivations of [EpochTree::build_prefix] on this thread.
+    pub fn build_prefix<V: Variant, E: EpochConfig>(
+        seed: &[u8; SEED_LEN],
+        label: Label,
+        active_roots: usize,
+    ) {
         scrubbed(Stack::none(), |scrub| {
             EpochTree::<V, E>::open(scrub, seed, label);
-            for root in 1..E::NUM_ROOTS {
+            for root in 1..active_roots {
                 compute_subtree_root::<V, E>(scrub, seed, label, root);
             }
         });
     }
 
-    /// Runs [SlotSigner::sign] on a slot that may be spent.
+    /// Runs the derivation of [EpochTree::from_roots], which builds only the first subtree.
+    pub fn from_roots<V: Variant, E: EpochConfig>(seed: &[u8; SEED_LEN], label: Label) {
+        scrubbed(Stack::none(), |scrub| {
+            EpochTree::<V, E>::open(scrub, seed, label);
+        });
+    }
+
+    /// Runs [SlotSigner::sign].
     pub fn sign<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>(
-        signer: &SlotSigner<P, V, E, N>,
+        signer: &mut SlotSigner<P, V, E, N>,
         slot: u32,
         subject: impl Subject<Namespace = N>,
     ) -> Option<VoteSignature<V, E>> {
+        if !signer.mark_spent(slot) {
+            return None;
+        }
         let digest = signer.digest(subject);
         scrubbed(Stack::none(), |scrub| {
             signer.signer.sign_digest_in(scrub, Some(slot), &digest)

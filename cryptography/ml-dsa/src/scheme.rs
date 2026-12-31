@@ -235,8 +235,7 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
 
 impl<V: Variant> Random for PrivateKey<V> {
     /// Generates a key and clears the stack that this used, with the first
-    /// [GENERATOR_STACK](commonware_cryptography::secret::GENERATOR_STACK) bytes that `rng` used.
-    /// The key holds its secrets on the heap.
+    /// [GENERATOR_STACK] bytes that `rng` used. The key holds its secrets on the heap.
     fn random(rng: &mut impl CryptoRng) -> Self {
         scrubbed(V::Backend::EXPAND, |scrub| Self::random_in(scrub, rng))
     }
