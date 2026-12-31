@@ -15,8 +15,10 @@
 
 use super::variant::Variant;
 use crate::Secret;
+#[cfg(any(test, feature = "arbitrary"))]
+use crate::secret::WipeOnDrop;
 #[cfg(not(feature = "std"))]
-use alloc::{boxed::Box, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 use blst::{
     BLS12_381_G1, BLS12_381_G2, BLST_ERROR, Pairing, blst_bendian_from_fp12,
     blst_bendian_from_scalar, blst_expand_message_xmd, blst_fp12, blst_fr, blst_fr_add,
@@ -47,7 +49,7 @@ use commonware_math::algebra::{
 use commonware_parallel::{Grid, Strategy};
 use commonware_utils::{Participant, Widen};
 use core::{
-    borrow::{Borrow, BorrowMut},
+    borrow::BorrowMut,
     fmt::{Debug, Display, Formatter},
     hash::{Hash, Hasher},
     iter,
@@ -57,7 +59,7 @@ use core::{
 };
 use ctutils::{Choice, CtEq};
 use rand_core::CryptoRng;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing, optimization_barrier};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Returns the scalars of a tile as the null-terminated array that blst reads.
 const fn scalar_pointers([first, second]: [&[u8]; 2]) -> [*const u8; 3] {
@@ -67,59 +69,6 @@ const fn scalar_pointers([first, second]: [&[u8]; 2]) -> [*const u8; 3] {
         second.as_ptr()
     };
     [first.as_ptr(), second, ptr::null()]
-}
-
-/// A point on the heap that wipes itself on drop.
-///
-/// A multi-scalar multiplication keeps its partial sums in it if the scalars are secret, because the
-/// strategy can move them between buffers.
-struct WipedPoint<P: Default>(Box<P>);
-
-impl<P: Default> Default for WipedPoint<P> {
-    fn default() -> Self {
-        Self(Box::default())
-    }
-}
-
-impl<P: Default> Borrow<P> for WipedPoint<P> {
-    fn borrow(&self) -> &P {
-        &self.0
-    }
-}
-
-impl<P: Default> BorrowMut<P> for WipedPoint<P> {
-    fn borrow_mut(&mut self) -> &mut P {
-        &mut self.0
-    }
-}
-
-impl<P: Default> Drop for WipedPoint<P> {
-    fn drop(&mut self) {
-        // The default point is the one at infinity, which blst represents by zeros.
-        *self.0 = P::default();
-        optimization_barrier(&*self.0);
-    }
-}
-
-/// Returns the terms of a multi-scalar multiplication that are not zero, with the scalars as the
-/// adjacent little-endian integers that blst reads.
-fn pack_secret<G: Additive + Copy>(
-    points: &[G],
-    scalars: &[Scalar],
-) -> (Vec<G>, Zeroizing<Vec<u8>>) {
-    assert_eq!(points.len(), scalars.len(), "mismatched lengths");
-    let mut kept = Vec::with_capacity(points.len());
-    let mut packed = Zeroizing::new(Vec::with_capacity(points.len() * SCALAR_LENGTH));
-    for (point, scalar) in points.iter().zip(scalars) {
-        // The type of blst wipes itself on drop.
-        let scalar = scalar.as_blst_scalar();
-        if *point == G::zero() || all_zero(&scalar.b).into() {
-            continue;
-        }
-        kept.push(*point);
-        packed.extend_from_slice(&scalar.b);
-    }
-    (kept, packed)
 }
 
 fn all_zero(bytes: &[u8]) -> Choice {
@@ -278,7 +227,8 @@ pub struct Scalar(pub(crate) blst_fr);
 #[cfg(any(test, feature = "arbitrary"))]
 impl arbitrary::Arbitrary<'_> for Scalar {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let ikm = u.arbitrary::<[u8; IKM_LENGTH]>()?;
+        let mut ikm = u.arbitrary::<[u8; IKM_LENGTH]>()?;
+        let ikm = WipeOnDrop::new(&mut ikm);
         let mut out = Self::zero();
         out.set_from_ikm(&ikm);
         Ok(out)
@@ -1126,11 +1076,6 @@ impl G1 {
         affine
     }
 
-    /// Creates a G1 point from a raw `blst_p1`.
-    pub(crate) const fn from_blst_p1(p: blst_p1) -> Self {
-        Self(p)
-    }
-
     /// Batch converts projective G1 points to affine.
     ///
     /// This uses Montgomery's trick to reduce n field inversions to 1,
@@ -1207,7 +1152,7 @@ impl G1 {
         Self::msm_packed::<blst_p1>(&points_filtered, &scalar_bytes, nbits, strategy)
     }
 
-    /// Multiplies points by adjacent scalars of `nbits` bits. No point or scalar may be zero.
+    /// Multiplies points by adjacent scalars of `nbits` bits. No point may be at infinity.
     ///
     /// `P` holds the partial sums. blst zeroes its scratch before it returns.
     fn msm_packed<P>(
@@ -1256,11 +1201,11 @@ impl G1 {
         let p: [*const blst_p1_affine; 2] = [affine_points.as_ptr(), ptr::null()];
         let s: [*const u8; 2] = [scalars.as_ptr(), ptr::null()];
 
-        let mut result = blst_p1::default();
+        let mut result = Self::zero();
         // SAFETY: All pointer arrays are valid and point to data that outlives this call.
         unsafe {
             blst_p1s_mult_pippenger(
-                &mut result,
+                &mut result.0,
                 p.as_ptr(),
                 npoints,
                 s.as_ptr(),
@@ -1268,7 +1213,7 @@ impl G1 {
                 scratch.as_mut_ptr(),
             );
         }
-        Self::from_blst_p1(result)
+        result
     }
 
     /// Runs blst's Pippenger bucket method in tiles cut by `strategy`.
@@ -1296,8 +1241,9 @@ impl G1 {
                 let p: [*const blst_p1_affine; 2] = [points.as_ptr(), ptr::null()];
                 let s = scalar_pointers(scalars);
                 // SAFETY: `points` holds at least two points for the tile routine to read one
-                // ahead, `scalars` holds one `nbits` scalar per point, and scratch is sized for
-                // `window`.
+                // ahead. Either the second slice of `scalars` is empty and the first holds one
+                // `nbits` scalar per point, or the tile has exactly two points and each slice holds
+                // one scalar. Scratch is sized for `window`.
                 unsafe {
                     blst_p1s_tile_pippenger(
                         result.borrow_mut(),
@@ -1516,11 +1462,6 @@ impl Space<Scalar> for G1 {
             strategy,
         )
     }
-
-    fn msm_secret(points: &[Self], scalars: &[Scalar], strategy: &impl Strategy) -> Self {
-        let (points, scalars) = pack_secret(points, scalars);
-        Self::msm_packed::<WipedPoint<blst_p1>>(&points, &scalars, SCALAR_BITS, strategy)
-    }
 }
 
 impl Space<SmallScalar> for G1 {
@@ -1594,11 +1535,6 @@ impl G2 {
         affine
     }
 
-    /// Creates a G2 point from a raw `blst_p2`.
-    pub(crate) const fn from_blst_p2(p: blst_p2) -> Self {
-        Self(p)
-    }
-
     /// Batch converts projective G2 points to affine.
     ///
     /// This uses Montgomery's trick to reduce n field inversions to 1,
@@ -1660,7 +1596,7 @@ impl G2 {
         Self::msm_packed::<blst_p2>(&points_filtered, &scalar_bytes, nbits, strategy)
     }
 
-    /// Multiplies points by adjacent scalars of `nbits` bits. No point or scalar may be zero.
+    /// Multiplies points by adjacent scalars of `nbits` bits. No point may be at infinity.
     ///
     /// `P` holds the partial sums. blst zeroes its scratch before it returns.
     fn msm_packed<P>(
@@ -1709,11 +1645,11 @@ impl G2 {
         let p: [*const blst_p2_affine; 2] = [affine_points.as_ptr(), ptr::null()];
         let s: [*const u8; 2] = [scalars.as_ptr(), ptr::null()];
 
-        let mut result = blst_p2::default();
+        let mut result = Self::zero();
         // SAFETY: All pointer arrays are valid and point to data that outlives this call.
         unsafe {
             blst_p2s_mult_pippenger(
-                &mut result,
+                &mut result.0,
                 p.as_ptr(),
                 npoints,
                 s.as_ptr(),
@@ -1721,7 +1657,7 @@ impl G2 {
                 scratch.as_mut_ptr(),
             );
         }
-        Self::from_blst_p2(result)
+        result
     }
 
     /// Runs blst's Pippenger bucket method in tiles cut by `strategy`.
@@ -1749,8 +1685,9 @@ impl G2 {
                 let p: [*const blst_p2_affine; 2] = [points.as_ptr(), ptr::null()];
                 let s = scalar_pointers(scalars);
                 // SAFETY: `points` holds at least two points for the tile routine to read one
-                // ahead, `scalars` holds one `nbits` scalar per point, and scratch is sized for
-                // `window`.
+                // ahead. Either the second slice of `scalars` is empty and the first holds one
+                // `nbits` scalar per point, or the tile has exactly two points and each slice holds
+                // one scalar. Scratch is sized for `window`.
                 unsafe {
                     blst_p2s_tile_pippenger(
                         result.borrow_mut(),
@@ -1969,11 +1906,6 @@ impl Space<Scalar> for G2 {
             strategy,
         )
     }
-
-    fn msm_secret(points: &[Self], scalars: &[Scalar], strategy: &impl Strategy) -> Self {
-        let (points, scalars) = pack_secret(points, scalars);
-        Self::msm_packed::<WipedPoint<blst_p2>>(&points, &scalars, SCALAR_BITS, strategy)
-    }
 }
 
 impl Space<SmallScalar> for G2 {
@@ -2019,6 +1951,83 @@ impl HashToGroup for G2 {
     }
 }
 
+commonware_macros::stability_scope!(ALPHA {
+    #[cfg(not(feature = "std"))]
+    use alloc::boxed::Box;
+    use commonware_math::algebra::SecretSpace;
+    use core::borrow::Borrow;
+    use zeroize::optimization_barrier;
+
+    /// A point on the heap that wipes itself on drop.
+    ///
+    /// A multi-scalar multiplication keeps its partial sums in it if the scalars are secret,
+    /// because the strategy can move them between buffers.
+    struct WipedPoint<P: Default>(Box<P>);
+
+    impl<P: Default> Default for WipedPoint<P> {
+        fn default() -> Self {
+            Self(Box::default())
+        }
+    }
+
+    impl<P: Default> Borrow<P> for WipedPoint<P> {
+        fn borrow(&self) -> &P {
+            &self.0
+        }
+    }
+
+    impl<P: Default> BorrowMut<P> for WipedPoint<P> {
+        fn borrow_mut(&mut self) -> &mut P {
+            &mut self.0
+        }
+    }
+
+    impl<P: Default> Drop for WipedPoint<P> {
+        fn drop(&mut self) {
+            // The default point is the one at infinity, which blst represents by zeros.
+            *self.0 = P::default();
+            optimization_barrier(&*self.0);
+        }
+    }
+
+    /// Returns the points that are not at infinity, and their scalars as the adjacent little-endian
+    /// integers that blst reads.
+    ///
+    /// blst cannot take a point at infinity. A scalar that is zero stays, because the points are
+    /// not wiped and must not show which scalars are zero.
+    fn pack_secret<G: Additive + Copy>(
+        points: &[G],
+        scalars: &[Scalar],
+    ) -> (Vec<G>, Zeroizing<Vec<u8>>) {
+        assert_eq!(points.len(), scalars.len(), "mismatched lengths");
+        let mut kept = Vec::with_capacity(points.len());
+        let mut packed = Zeroizing::new(Vec::with_capacity(points.len() * SCALAR_LENGTH));
+        for (point, scalar) in points.iter().zip(scalars) {
+            if *point == G::zero() {
+                continue;
+            }
+            kept.push(*point);
+            // The type of blst wipes itself on drop.
+            packed.extend_from_slice(&scalar.as_blst_scalar().b);
+        }
+        (kept, packed)
+    }
+
+    impl SecretSpace<Scalar> for G1 {
+        fn msm_secret(points: &[Self], scalars: &[Scalar], strategy: &impl Strategy) -> Self {
+            let (points, scalars) = pack_secret(points, scalars);
+            Self::msm_packed::<WipedPoint<blst_p1>>(&points, &scalars, SCALAR_BITS, strategy)
+        }
+    }
+
+    impl SecretSpace<Scalar> for G2 {
+        fn msm_secret(points: &[Self], scalars: &[Scalar], strategy: &impl Strategy) -> Self {
+            let (points, scalars) = pack_secret(points, scalars);
+            Self::msm_packed::<WipedPoint<blst_p2>>(&points, &scalars, SCALAR_BITS, strategy)
+        }
+    }
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2026,7 +2035,10 @@ mod tests {
     use commonware_codec::{Copying, Decode, DecodeExt, Encode, EncodeFixed};
     use commonware_invariants::minifuzz;
     use commonware_macros::test_group;
-    use commonware_math::algebra::{Random, test_suites};
+    use commonware_math::{
+        algebra::{Random, test_suites},
+        poly::Poly,
+    };
     use commonware_parallel::{
         Rayon, Sequential,
         mocks::{Explorer, explore, pooled},
@@ -2533,7 +2545,7 @@ mod tests {
 
     fn test_msm_parallel_impl<G>(points: Vec<G>, scalars: Vec<Scalar>)
     where
-        G: Space<Scalar> + Space<SmallScalar> + Copy,
+        G: SecretSpace<Scalar> + Space<SmallScalar> + Copy,
     {
         // Planning more workers than the pool has threads runs more tasks than threads. These
         // point counts are cut as whole rows, so threads that finish early claim pending rows.
@@ -2556,11 +2568,11 @@ mod tests {
             expected
         );
         assert_eq!(
-            explore(|strategy| <G as Space<Scalar>>::msm_secret(&points, &scalars, strategy)),
+            explore(|strategy| <G as SecretSpace<Scalar>>::msm_secret(&points, &scalars, strategy)),
             expected
         );
         assert_eq!(
-            <G as Space<Scalar>>::msm_secret(&points, &scalars, &shared),
+            <G as SecretSpace<Scalar>>::msm_secret(&points, &scalars, &shared),
             expected
         );
 
@@ -2724,10 +2736,72 @@ mod tests {
                     expected
                 );
                 assert_eq!(
-                    <G1 as Space<Scalar>>::msm_secret(&points, &scalars, strategy),
+                    <G1 as SecretSpace<Scalar>>::msm_secret(&points, &scalars, strategy),
                     expected
                 );
             }
+        }
+    }
+
+    /// A zero scalar stays in a secret sum. One point takes a table of its own, fewer than 32 take
+    /// tables together, and more take buckets.
+    #[test]
+    fn msm_secret_accepts_zero_scalars() {
+        fn check<G: CryptoGroup<Scalar = Scalar> + SecretSpace<Scalar> + Copy>() {
+            let mut rng = test_rng();
+            let strategies = cutting_strategies();
+            assert_eq!(G::msm_secret(&[], &[], &Sequential), G::zero());
+            for npoints in [1, 2, 5, 31, 32, 60] {
+                let points: Vec<G> = (0..npoints)
+                    .map(|_| G::generator() * &Scalar::random(&mut rng))
+                    .collect();
+                let zeros = vec![Scalar::zero(); npoints];
+                let mut first = zeros.clone();
+                first[0] = Scalar::random(&mut rng);
+                let mut last = zeros.clone();
+                last[npoints - 1] = Scalar::random(&mut rng);
+                for scalars in [zeros, first, last] {
+                    let expected = naive_msm(&points, &scalars);
+                    assert_eq!(G::msm_secret(&points, &scalars, &Sequential), expected);
+                    for strategy in &strategies {
+                        assert_eq!(G::msm_secret(&points, &scalars, strategy), expected);
+                    }
+                }
+
+                // Points at infinity leave the sum.
+                let scalars: Vec<_> = (0..npoints).map(|_| Scalar::random(&mut rng)).collect();
+                let mut points = points;
+                points[0] = G::zero();
+                assert_eq!(
+                    G::msm_secret(&points, &scalars, &Sequential),
+                    naive_msm(&points, &scalars)
+                );
+                let infinity = vec![G::zero(); npoints];
+                assert_eq!(G::msm_secret(&infinity, &scalars, &Sequential), G::zero());
+            }
+        }
+        check::<G1>();
+        check::<G2>();
+    }
+
+    /// A polynomial frees its products with their contents, so it must not offer a secret sum.
+    #[test]
+    fn polynomials_have_no_secret_sum() {
+        struct Check<T>(core::marker::PhantomData<T>);
+        trait Otherwise {
+            const SECRET_SUM: bool = false;
+        }
+        impl<T> Otherwise for Check<T> {}
+
+        // The inherent constant wins wherever its bound holds.
+        impl<T: SecretSpace<Scalar>> Check<T> {
+            const SECRET_SUM: bool = true;
+        }
+        const {
+            assert!(Check::<G1>::SECRET_SUM);
+            assert!(Check::<G2>::SECRET_SUM);
+            assert!(!Check::<Poly<G1>>::SECRET_SUM);
+            assert!(!Check::<Poly<G2>>::SECRET_SUM);
         }
     }
 

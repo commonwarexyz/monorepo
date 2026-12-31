@@ -170,7 +170,10 @@ impl<K> Poly<K> {
             };
 
             let len = self.len_usize();
-            let mut out: Vec<_> = powers(a0, b0.as_ref()).take(len).collect();
+            // `collect` does not know the length of the powers, and would free smaller blocks that
+            // hold them.
+            let mut out = Vec::with_capacity(len);
+            out.extend(powers(a0, b0.as_ref()).take(len));
             for (ai, bi) in iter {
                 powers(ai, bi.as_ref())
                     .take(len)
@@ -271,10 +274,10 @@ impl<K: Additive> Poly<K> {
                 // Coefficients that wipe themselves can be secret. Copy them to a block of the
                 // final size, because growing the vector would free its old block with the
                 // coefficients still in it.
-                let zero = K::zero();
-                *self = Self::from_iter_unchecked(
-                    (0..rhs.len_usize()).map(|i| self.coeffs.get(i).unwrap_or(&zero).clone()),
-                );
+                let mut coeffs = Vec::with_capacity(rhs.len_usize());
+                coeffs.extend_from_slice(&self.coeffs);
+                coeffs.resize(rhs.len_usize(), K::zero());
+                self.coeffs = NonEmptyVec::from_unchecked(coeffs);
             } else {
                 self.coeffs.resize(rhs.coeffs.len(), K::zero());
             }
