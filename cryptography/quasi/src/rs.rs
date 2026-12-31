@@ -20,20 +20,21 @@ pub const MAX_DOMAIN: usize = gf256::MAX_DOMAIN;
 
 /// Returns the evaluation domain size `min(participants, 256)`.
 #[inline(always)]
-pub const fn domain_size(participants: NonZeroU32) -> usize {
+pub const fn domain_size(participants: NonZeroU32) -> NonZeroUsize {
     let n = participants.get();
-    if n >= MAX_DOMAIN as u32 {
+    let d = if n >= MAX_DOMAIN as u32 {
         MAX_DOMAIN
     } else {
         n as usize
-    }
+    };
+    NonZeroUsize::new(d).expect("non-empty committee has domain in 1..=256")
 }
 
 /// Returns the deterministic evaluation coordinate `i mod min(participants, 256)` for participant
 /// `index`.
 #[inline(always)]
 pub const fn coordinate(participants: NonZeroU32, index: u32) -> u8 {
-    let m = domain_size(participants) as u32;
+    let m = domain_size(participants).get() as u32;
     (index % m) as u8
 }
 
@@ -44,7 +45,7 @@ pub const fn min_honest_coordinates(participants: NonZeroU32) -> NonZeroU32 {
     let n = participants.get() as u64;
     let f = (n - 1) / 3;
     let h = n - 2 * f;
-    let m = domain_size(participants) as u64;
+    let m = domain_size(participants).get() as u64;
     let max_mult = n.div_ceil(m);
     NonZeroU32::new(h.div_ceil(max_mult) as u32).expect("non-empty committee has >= 1 coordinate")
 }
@@ -75,8 +76,8 @@ pub const fn min_symbols(participants: NonZeroU32) -> NonZeroUsize {
 /// contiguous vector stores and quorum verification indexes each signer's coordinate directly.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Codeword {
-    symbols: usize,
-    domain: usize,
+    symbols: NonZeroUsize,
+    domain: NonZeroUsize,
     data: Vec<u8>,
 }
 
@@ -95,10 +96,10 @@ impl Codeword {
         let d = symbols.get();
         assert!(d <= DIGEST_LEN, "symbols must be in 1..=32");
         let domain = domain_size(participants);
-        let mut data = vec![0u8; d * domain];
-        gf256::encode_all(digest, d, domain, &mut data);
+        let mut data = vec![0u8; d * domain.get()];
+        gf256::encode_all(digest, d, domain.get(), &mut data);
         Self {
-            symbols: d,
+            symbols,
             domain,
             data,
         }
@@ -106,13 +107,13 @@ impl Codeword {
 
     /// Number of symbols per participant.
     #[inline(always)]
-    pub const fn symbols(&self) -> usize {
+    pub const fn symbols(&self) -> NonZeroUsize {
         self.symbols
     }
 
     /// Number of distinct evaluation points in this codeword (`min(participants, 256)`).
     #[inline(always)]
-    pub const fn domain(&self) -> usize {
+    pub const fn domain(&self) -> NonZeroUsize {
         self.domain
     }
 
@@ -120,18 +121,20 @@ impl Codeword {
     ///
     /// # Panics
     ///
-    /// Panics if `out.len() != self.symbols()` or `usize::from(coord) >= self.domain()`.
+    /// Panics if `out.len() != self.symbols().get()` or `usize::from(coord) >= self.domain().get()`.
     #[inline]
     pub fn copy_coordinate(&self, coord: u8, out: &mut [u8]) {
-        assert_eq!(out.len(), self.symbols);
+        let d = self.symbols.get();
+        let domain = self.domain.get();
+        assert_eq!(out.len(), d);
         let c = usize::from(coord);
-        assert!(c < self.domain);
-        if self.symbols == 1 {
+        assert!(c < domain);
+        if d == 1 {
             out[0] = self.data[c];
             return;
         }
         for (stripe, dst) in out.iter_mut().enumerate() {
-            *dst = self.data[stripe * self.domain + c];
+            *dst = self.data[stripe * domain + c];
         }
     }
 
@@ -158,7 +161,7 @@ pub fn encode_all(
 ) {
     let d = symbols.get();
     assert!(d <= DIGEST_LEN, "symbols must be in 1..=32");
-    let domain = domain_size(participants);
+    let domain = domain_size(participants).get();
     assert_eq!(out.len(), d * domain);
     gf256::encode_all(digest, d, domain, out);
 }
@@ -287,7 +290,7 @@ mod tests {
             let d_nz = NonZeroUsize::new(symbols).unwrap();
             assert!(is_sound(n_nz, d_nz));
             let cw = Codeword::encode(&digest, n_nz, d_nz);
-            assert_eq!(cw.symbols(), symbols);
+            assert_eq!(cw.symbols(), d_nz);
             assert_eq!(cw.domain(), domain_size(n_nz));
 
             // Every party's encode_party must match Codeword::copy_participant.
@@ -302,7 +305,7 @@ mod tests {
             // MDS property: for every stripe of length k_l, any k_l distinct coordinates uniquely
             // recover the exact stripe bytes from the original digest.
             let mut recovered = [0u8; DIGEST_LEN];
-            let coords: Vec<u8> = (0..cw.domain()).map(|i| i as u8).collect();
+            let coords: Vec<u8> = (0..cw.domain().get()).map(|i| i as u8).collect();
             for stripe in 0..symbols {
                 let (start, k) = stripe_range(symbols, stripe);
                 let step = (coords.len() / k).max(1);

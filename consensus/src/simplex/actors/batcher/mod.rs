@@ -8103,7 +8103,7 @@ mod tests {
             let Certificate::Notarization(shrunk_n) = shrunk else {
                 panic!("expected notarization");
             };
-            assert_eq!(shrunk_n.certificate.wots.as_ref().unwrap().signatures.len(), 4);
+            assert_eq!(shrunk_n.certificate.wots.as_ref().unwrap().signatures().len(), 4);
             assert!(shrunk_n.certificate.fallback.is_none());
             assert!(shrunk_n.verify(&mut context, &verifier, &Sequential));
 
@@ -8154,7 +8154,7 @@ mod tests {
             let Certificate::Notarization(shrunk_bn) = shrunk_b else {
                 panic!("expected notarization");
             };
-            assert_eq!(shrunk_bn.certificate.wots.as_ref().unwrap().signatures.len(), 4);
+            assert_eq!(shrunk_bn.certificate.wots.as_ref().unwrap().signatures().len(), 4);
             assert!(shrunk_bn.certificate.fallback.is_none());
             assert!(shrunk_bn.verify(&mut context, &verifier, &Sequential));
 
@@ -8265,7 +8265,7 @@ mod tests {
                 } = msg
                 {
                     assert_eq!(null.round, view2);
-                    assert_eq!(null.certificate.wots.as_ref().unwrap().signatures.len(), 3);
+                    assert_eq!(null.certificate.wots.as_ref().unwrap().signatures().len(), 3);
                     assert_eq!(
                         null.certificate.fallback.as_ref().unwrap().signatures().len(),
                         2

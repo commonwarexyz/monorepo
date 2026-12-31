@@ -2503,7 +2503,10 @@ mod tests {
         let Certificate::Notarization(cert) = result.certificate.unwrap() else {
             panic!("expected notarization");
         };
-        assert_eq!(cert.certificate.wots.as_ref().unwrap().signatures.len(), 2);
+        assert_eq!(
+            cert.certificate.wots.as_ref().unwrap().signatures().len(),
+            2
+        );
         assert_eq!(
             cert.certificate
                 .fallback

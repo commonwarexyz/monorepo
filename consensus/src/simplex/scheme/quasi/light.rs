@@ -372,10 +372,10 @@ impl<P: PublicKey, S: Suite, F: PublicKey> Verifier for LightVerifier<P, S, F> {
                     notarize_batch.push((*subject, cert));
                 }
                 (Route::Quasi(slot), Certificate::Quasi(cert)) => {
-                    if !cert.certificate.signatures.iter().all(|s| s.slot == slot)
+                    if !cert.certificate.signatures().iter().all(|s| s.slot == slot)
                         || quorum_three(
                             self.participants,
-                            Some(&cert.certificate.signers),
+                            Some(cert.certificate.signers()),
                             None,
                             None,
                         )
@@ -393,7 +393,7 @@ impl<P: PublicKey, S: Suite, F: PublicKey> Verifier for LightVerifier<P, S, F> {
                     if quorum_three(
                         self.participants,
                         None,
-                        wots.map(|c| &c.certificate.signers),
+                        wots.map(|c| c.certificate.signers()),
                         fb.map(|c| c.certificate().signers()),
                     )
                     .is_err()
@@ -425,7 +425,7 @@ impl<P: PublicKey, S: Suite, F: PublicKey> Verifier for LightVerifier<P, S, F> {
                         || quorum_three(
                             self.participants,
                             Some(NotarizeEngineOf::<S>::light_cert_signers(notarize)),
-                            wots.map(|c| &c.certificate.signers),
+                            wots.map(|c| c.certificate.signers()),
                             fb.map(|c| c.certificate().signers()),
                         )
                         .is_err()
@@ -455,11 +455,15 @@ impl<P: PublicKey, S: Suite, F: PublicKey> Verifier for LightVerifier<P, S, F> {
                     let wots = overflow.wots.as_ref();
                     let fb = overflow.fallback.as_ref();
                     if (wots.is_none() && fb.is_none())
-                        || !quasi.certificate.signatures.iter().all(|s| s.slot == slot)
+                        || !quasi
+                            .certificate
+                            .signatures()
+                            .iter()
+                            .all(|s| s.slot == slot)
                         || quorum_three(
                             self.participants,
-                            Some(&quasi.certificate.signers),
-                            wots.map(|c| &c.certificate.signers),
+                            Some(quasi.certificate.signers()),
+                            wots.map(|c| c.certificate.signers()),
                             fb.map(|c| c.certificate().signers()),
                         )
                         .is_err()

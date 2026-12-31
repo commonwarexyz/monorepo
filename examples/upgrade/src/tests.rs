@@ -657,7 +657,7 @@ fn wots_c_stream_and_votes_survive_restart() {
                 .participants()
                 .position(&world.name(RESTARTED))
                 .unwrap();
-            assert!(wots.signers.iter().any(|i| usize::from(i) == restarted));
+            assert!(wots.signers().iter().any(|i| usize::from(i) == restarted));
 
             // The same names and keys with a different boundary must fail.
             let wrong = other.verifier(finalization.epoch()).unwrap();

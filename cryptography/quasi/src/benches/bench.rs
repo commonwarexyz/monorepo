@@ -23,7 +23,7 @@ fn bench_rs(c: &mut Criterion) {
     for &(n, d) in &[(100u32, 1usize), (46, 2), (256, 1)] {
         let n_nz = NonZeroU32::new(n).unwrap();
         let d_nz = NonZeroUsize::new(d).unwrap();
-        let mut out = vec![0u8; d * rs::domain_size(n_nz)];
+        let mut out = vec![0u8; d * rs::domain_size(n_nz).get()];
         c.bench_function(
             &format!("{}::rs_encode_all/n={} d={}", module_path!(), n, d),
             |b| {

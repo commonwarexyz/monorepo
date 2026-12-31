@@ -462,7 +462,10 @@ fn counter_counts_each_identity_once_across_both_schemes() {
     let mut short = mixed.clone();
     short.fallback = None;
     let mut wrong = mixed.clone();
-    wrong.wots.as_mut().unwrap().signatures[0].slot ^= 1;
+    let old_wots = wrong.wots.as_ref().unwrap();
+    let mut bad_sigs = old_wots.signatures().to_vec();
+    bad_sigs[0].slot ^= 1;
+    wrong.wots = Some(consensus::Certificate::new(old_wots.signers().clone(), bad_sigs).unwrap());
     let mut bad_fallback = mixed.clone();
     let wrong_view = Subject::Notarize {
         proposal: &proposal(2),
@@ -561,8 +564,8 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
             .assemble(non_empty![v0.clone(), v1.clone(), fake_wots_from_2.clone()], &Sequential),
         Err(AssemblyError::MalformedSignature(p)) if p == Participant::new(2)
     ));
-    let forged_wots = consensus::Certificate {
-        signers: Signers::new(
+    let forged_wots = consensus::Certificate::new(
+        Signers::new(
             4,
             [
                 Participant::new(0),
@@ -571,14 +574,15 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
             ],
         )
         .unwrap(),
-        signatures: [v0, v1, fake_wots_from_2]
+        [v0, v1, fake_wots_from_2]
             .into_iter()
             .map(|a| match a.signature.get().unwrap() {
                 Proof::Wots(s) => s.clone(),
                 Proof::Fallback(_) => unreachable!(),
             })
             .collect(),
-    };
+    )
+    .unwrap();
     let forged_cert = Certificate {
         wots: Some(forged_wots),
         fallback: None,
@@ -746,7 +750,7 @@ fn assemble_and_optimistic_assemble_prefer_wots_and_skip_unneeded_fallback(#[cas
             &Sequential,
         )
         .unwrap();
-    assert_eq!(cert.wots.as_ref().unwrap().signatures.len(), 3);
+    assert_eq!(cert.wots.as_ref().unwrap().signatures().len(), 3);
     assert!(cert.fallback.is_none());
     assert!(verifier.verify_certificate(&mut rng, subject, &cert, &Sequential));
     let proof = prover.prove(cert).unwrap();
@@ -761,7 +765,7 @@ fn assemble_and_optimistic_assemble_prefer_wots_and_skip_unneeded_fallback(#[cas
             &Sequential,
         )
         .unwrap();
-    assert_eq!(mixed.wots.as_ref().unwrap().signatures.len(), 2);
+    assert_eq!(mixed.wots.as_ref().unwrap().signatures().len(), 2);
     assert_eq!(mixed.fallback.as_ref().unwrap().signatures().len(), 1);
     assert!(verifier.verify_certificate(&mut rng, subject, &mixed, &Sequential));
 
@@ -779,7 +783,7 @@ fn assemble_and_optimistic_assemble_prefer_wots_and_skip_unneeded_fallback(#[cas
         .unwrap_or_else(|_| {
             panic!("pure WOTS+C quorum must succeed without checking unneeded fallback")
         });
-    assert_eq!(fast.wots.as_ref().unwrap().signatures.len(), 3);
+    assert_eq!(fast.wots.as_ref().unwrap().signatures().len(), 3);
     assert!(fast.fallback.is_none());
     assert!(verifier.verify_certificate(&mut rng, subject, &fast, &Sequential));
 
@@ -794,7 +798,7 @@ fn assemble_and_optimistic_assemble_prefer_wots_and_skip_unneeded_fallback(#[cas
     let recovered = verifier
         .assemble(non_empty![@err.verified], &Sequential)
         .unwrap();
-    assert_eq!(recovered.wots.as_ref().unwrap().signatures.len(), 2);
+    assert_eq!(recovered.wots.as_ref().unwrap().signatures().len(), 2);
     assert_eq!(recovered.fallback.as_ref().unwrap().signatures().len(), 1);
     assert!(verifier.verify_certificate(&mut rng, subject, &recovered, &Sequential));
 }
@@ -843,7 +847,7 @@ fn shrink_certificate_swaps_fallback_for_wots_strips_surplus_and_reports_invalid
         &Sequential,
     );
     assert!(invalid.is_empty());
-    assert_eq!(shrunk.wots.as_ref().unwrap().signatures.len(), 3);
+    assert_eq!(shrunk.wots.as_ref().unwrap().signatures().len(), 3);
     assert!(shrunk.fallback.is_none());
     assert!(verifier.verify_certificate(&mut rng, subject, &shrunk, &Sequential));
     let light_proof = prover.prove(shrunk).unwrap();
@@ -859,7 +863,7 @@ fn shrink_certificate_swaps_fallback_for_wots_strips_surplus_and_reports_invalid
     let (partial_shrunk, invalid) =
         verifier.shrink_certificate(&mut rng, subject, all_fb, [w3.clone()], [&w1], &Sequential);
     assert!(invalid.is_empty());
-    assert_eq!(partial_shrunk.wots.as_ref().unwrap().signatures.len(), 2);
+    assert_eq!(partial_shrunk.wots.as_ref().unwrap().signatures().len(), 2);
     assert_eq!(
         partial_shrunk.fallback.as_ref().unwrap().signatures().len(),
         1
@@ -894,23 +898,26 @@ fn shrink_certificate_swaps_fallback_for_wots_strips_surplus_and_reports_invalid
 
     // 4. Bloated 4-WOTS certificate trims to exact quorum 3.
     let bloated_wots = Certificate {
-        wots: Some(consensus::Certificate {
-            signers: Signers::new(4, (0..4).map(Participant::new)).unwrap(),
-            signatures: [w0, w1, w2, w3]
-                .into_iter()
-                .map(|a| match a.signature.get().unwrap() {
-                    Proof::Wots(s) => s.clone(),
-                    Proof::Fallback(_) => unreachable!(),
-                })
-                .collect(),
-        }),
+        wots: Some(
+            consensus::Certificate::new(
+                Signers::new(4, (0..4).map(Participant::new)).unwrap(),
+                [w0, w1, w2, w3]
+                    .into_iter()
+                    .map(|a| match a.signature.get().unwrap() {
+                        Proof::Wots(s) => s.clone(),
+                        Proof::Fallback(_) => unreachable!(),
+                    })
+                    .collect(),
+            )
+            .unwrap(),
+        ),
         fallback: None,
     };
     assert!(verifier.can_shrink_certificate(&bloated_wots));
     let (trimmed_wots, invalid) =
         verifier.shrink_certificate(&mut rng, subject, bloated_wots, [], [], &Sequential);
     assert!(invalid.is_empty());
-    assert_eq!(trimmed_wots.wots.as_ref().unwrap().signatures.len(), 3);
+    assert_eq!(trimmed_wots.wots.as_ref().unwrap().signatures().len(), 3);
     assert!(trimmed_wots.fallback.is_none());
 
     // 5. Invalid pending WOTS+C candidate is reported and leaves the certificate unchanged.

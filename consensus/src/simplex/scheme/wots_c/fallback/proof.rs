@@ -155,7 +155,7 @@ impl Route {
     ) -> bool {
         let n = participants.get() as usize;
         if let Some(c) = wots
-            && (c.signers.len() != n || !c.signatures.iter().all(|s| self.accepts_wots(s.slot)))
+            && (c.signers().len() != n || !c.signatures().iter().all(|s| self.accepts_wots(s.slot)))
         {
             return false;
         }
@@ -164,6 +164,11 @@ impl Route {
         {
             return false;
         }
-        quorum(participants, wots.map(|c| &c.signers), fallback).is_ok()
+        quorum(
+            participants,
+            wots.map(consensus::Certificate::signers),
+            fallback,
+        )
+        .is_ok()
     }
 }

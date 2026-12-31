@@ -625,13 +625,35 @@ impl<V: QuorumVariant, E: EpochConfig> arbitrary::Arbitrary<'_> for VoteSignatur
     }
 }
 
-/// A signer bitmap followed by one [VoteSignature] per set bit.
+/// A signer bitmap followed by one [VoteSignature] per set bit. Always carries at least one
+/// signer.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Certificate<V: QuorumVariant, E: EpochConfig> {
-    /// Bitmap of participants who signed this certificate.
-    pub signers: Signers,
-    /// Per-signer vote signatures in ascending participant order matching `signers`.
-    pub signatures: Vec<VoteSignature<V, E>>,
+    signers: Signers,
+    signatures: Vec<VoteSignature<V, E>>,
+}
+
+impl<V: QuorumVariant, E: EpochConfig> Certificate<V, E> {
+    /// Pairs one vote signature per set bit in `signers` in ascending participant order.
+    ///
+    /// Returns `None` if `signers` is empty or `signatures.len() != signers.count()`.
+    pub fn new(signers: Signers, signatures: Vec<VoteSignature<V, E>>) -> Option<Self> {
+        let count = signers.count();
+        (count != 0 && signatures.len() == count).then_some(Self {
+            signers,
+            signatures,
+        })
+    }
+
+    /// Returns the bitmap of participants who signed this certificate.
+    pub const fn signers(&self) -> &Signers {
+        &self.signers
+    }
+
+    /// Returns the per-signer vote signatures in ascending participant order.
+    pub fn signatures(&self) -> &[VoteSignature<V, E>] {
+        &self.signatures
+    }
 }
 
 impl<V: QuorumVariant, E: EpochConfig> Write for Certificate<V, E> {
@@ -654,18 +676,11 @@ impl<V: QuorumVariant, E: EpochConfig> Read for Certificate<V, E> {
 
     fn read_cfg(buf: &mut impl Buf, max_participants: &usize) -> Result<Self, CodecError> {
         let signers = Signers::read_cfg(buf, max_participants)?;
-        let count = signers.count();
-        if count == 0 {
-            return Err(CodecError::Invalid(
-                "quasi::consensus::Certificate",
-                "empty signers",
-            ));
-        }
-        let signatures = commonware_codec::util::read_fixed_vec(buf, count, &())?;
-        Ok(Self {
-            signers,
-            signatures,
-        })
+        let signatures = commonware_codec::util::read_fixed_vec(buf, signers.count(), &())?;
+        Self::new(signers, signatures).ok_or(CodecError::Invalid(
+            "quasi::consensus::Certificate",
+            "empty signers",
+        ))
     }
 }
 
@@ -1204,8 +1219,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
             return false;
         }
         let quorum = F::quorum(self.committee_size) as usize;
-        let count = certificate.signers.count();
-        if count == 0 || count < quorum || certificate.signatures.len() != count {
+        if certificate.signatures.len() < quorum {
             return false;
         }
 
@@ -1575,10 +1589,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig> AlignedEpochSuperTr
         if certificate.signers.len() != self.core.commitment().participants.get() as usize {
             return None;
         }
-        let count = certificate.signers.count();
-        if count == 0 || certificate.signatures.len() != count {
-            return None;
-        }
+        let count = certificate.signatures.len();
 
         let per_root = slots_per_root::<E>();
         let mut common_slot: Option<u32> = None;
@@ -1877,12 +1888,8 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace>
             return false;
         }
         let quorum = F::quorum(self.commitment.participants) as usize;
-        let count = certificate.signers.count();
-        if count == 0
-            || count < quorum
-            || certificate.signatures.len() != count
-            || proof.signers.len() != count
-        {
+        let count = certificate.signatures.len();
+        if count < quorum || proof.signers.len() != count {
             return false;
         }
 
@@ -3543,57 +3550,31 @@ mod tests {
     }
 
     #[test]
-    fn empty_certificate_rejected_even_for_zero_quorum_faults() {
-        #[derive(Clone, Copy, Debug)]
-        struct ZeroFaults;
+    fn certificate_rejects_empty_and_mismatched_construction_and_decode() {
+        type Cert = Certificate<QuasiBlake3Q16, SlotMajor64>;
 
-        impl Faults for ZeroFaults {
-            fn quorum(_total: NonZeroU32) -> u32 {
-                0
-            }
+        let empty_signers = Signers::new(4, []).unwrap();
+        assert!(Cert::new(empty_signers.clone(), Vec::new()).is_none());
 
-            fn max_faults(_total: NonZeroU32) -> u32 {
-                0
-            }
-        }
+        let one_signer = Signers::new(4, [Participant::new(0)]).unwrap();
+        assert!(Cert::new(one_signer, Vec::new()).is_none());
 
-        let strategy = Sequential;
-        let ns = b"zero-faults-empty-cert";
-        let (p, _) = build_committee::<QuasiBlake3Q16, SlotMajor64>(4, 4, 830, &strategy);
-        let generic =
-            Generic::<EdPublicKey, QuasiBlake3Q16, SlotMajor64, TestNs>::verifier(ns, p.clone())
-                .unwrap();
-        let super_tree = generic.aligned_epoch_super_tree(&strategy).unwrap();
-        let lc =
-            AlignedLightClientVerifier::<EdPublicKey, QuasiBlake3Q16, SlotMajor64, TestNs>::new(
-                ns,
-                super_tree.commitment(),
-            )
-            .unwrap();
-        let subject = TestSubject {
-            tag: b"empty",
-            digest: Sha256Digest::from([0u8; 32]),
-        };
-        let empty_cert = Certificate::<QuasiBlake3Q16, SlotMajor64> {
-            signers: Signers::new(4, []).unwrap(),
-            signatures: Vec::new(),
-        };
-        let empty_proof = AlignedCertificateProof::new(Vec::new(), Vec::new());
-
-        assert!(!generic.verify_certificate_with::<ZeroFaults>(subject, &empty_cert, &strategy));
-        assert!(!lc.verify_certificate_with::<ZeroFaults>(
-            subject,
-            &empty_cert,
-            &empty_proof,
-            &strategy
-        ));
+        // Wire decoding also rejects an empty signer bitmap.
+        let encoded_empty = empty_signers.encode();
+        assert!(Cert::decode_cfg(encoded_empty, &4).is_err());
     }
 
     #[allow(dead_code)]
     mod macro_hygiene {
-        // Shadow Result and Option to verify impl_certificate_quasi! qualifies core types.
-        type Result<T> = ::core::result::Result<T, ()>;
-        type Option<T> = ::core::option::Option<T>;
+        // Shadow prelude types, constructors, and Vec with zero-arity structs so any unqualified
+        // reference inside impl_certificate_quasi! fails to compile.
+        struct Option;
+        struct Result;
+        struct Some;
+        struct None;
+        struct Ok;
+        struct Err;
+        struct Vec;
 
         use super::{TestNs, TestSubject};
 

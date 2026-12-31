@@ -529,21 +529,21 @@ impl<V: WotsVariant, EW: EpochConfig> private::NotarizeEngine<Self> for WotsNota
     }
 
     fn cert_slots_match(cert: &Self::Cert, expected_slot: u32) -> bool {
-        cert.signatures.iter().all(|s| s.slot == expected_slot)
+        cert.signatures().iter().all(|s| s.slot == expected_slot)
     }
 
     fn cert_signers(cert: &Self::Cert) -> &Signers {
-        &cert.signers
+        cert.signers()
     }
 
     fn cert_len(cert: &Self::Cert) -> usize {
-        cert.signatures.len()
+        cert.signatures().len()
     }
 
     fn cert_entries(cert: &Self::Cert) -> Vec<(Participant, Self::Vote)> {
-        cert.signers
+        cert.signers()
             .iter()
-            .zip(cert.signatures.iter().cloned())
+            .zip(cert.signatures().iter().cloned())
             .collect()
     }
 
@@ -678,13 +678,13 @@ impl<V: WotsVariant, EW: EpochConfig> private::NotarizeEngine<Self> for WotsNota
 
     fn light_cert_slots_match<P: PublicKey>(cert: &Self::LightCert<P>, expected_slot: u32) -> bool {
         cert.certificate
-            .signatures
+            .signatures()
             .iter()
             .all(|s| s.slot == expected_slot)
     }
 
     fn light_cert_signers<P: PublicKey>(cert: &Self::LightCert<P>) -> &Signers {
-        &cert.certificate.signers
+        cert.certificate.signers()
     }
 
     fn verify_light_certificates_partial<'a, P: PublicKey, R: CryptoRng, D: Digest>(
@@ -766,21 +766,21 @@ impl<S: SugarVariant, ES: EpochConfig> private::NotarizeEngine<Self> for SugarNo
     }
 
     fn cert_slots_match(cert: &Self::Cert, expected_slot: u32) -> bool {
-        cert.signatures.iter().all(|s| s.slot == expected_slot)
+        cert.signatures().iter().all(|s| s.slot == expected_slot)
     }
 
     fn cert_signers(cert: &Self::Cert) -> &Signers {
-        &cert.signers
+        cert.signers()
     }
 
     fn cert_len(cert: &Self::Cert) -> usize {
-        cert.signatures.len()
+        cert.signatures().len()
     }
 
     fn cert_entries(cert: &Self::Cert) -> Vec<(Participant, Self::Vote)> {
-        cert.signers
+        cert.signers()
             .iter()
-            .zip(cert.signatures.iter().cloned())
+            .zip(cert.signatures().iter().cloned())
             .collect()
     }
 
@@ -915,13 +915,13 @@ impl<S: SugarVariant, ES: EpochConfig> private::NotarizeEngine<Self> for SugarNo
 
     fn light_cert_slots_match<P: PublicKey>(cert: &Self::LightCert<P>, expected_slot: u32) -> bool {
         cert.certificate
-            .signatures
+            .signatures()
             .iter()
             .all(|s| s.slot == expected_slot)
     }
 
     fn light_cert_signers<P: PublicKey>(cert: &Self::LightCert<P>) -> &Signers {
-        &cert.certificate.signers
+        cert.certificate.signers()
     }
 
     fn verify_light_certificates_partial<'a, P: PublicKey, R: CryptoRng, D: Digest>(

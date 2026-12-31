@@ -352,10 +352,8 @@ impl<P: PublicKey, S: Suite, K: Signer> Scheme<P, S, K> {
                 .then(|| {
                     let signers = Signers::new(n, counter.iter().map(|(s, _)| *s))?;
                     let signatures = counter.into_iter().map(|(_, s)| s).collect();
-                    Ok(wots_consensus::Certificate {
-                        signers,
-                        signatures,
-                    })
+                    Ok(wots_consensus::Certificate::new(signers, signatures)
+                        .expect("non-empty unique signers match signatures"))
                 })
                 .transpose()?;
             let fb = (!fallback.is_empty())
@@ -476,8 +474,8 @@ impl<P: PublicKey, S: Suite, K: Signer> Verifier for Scheme<P, S, K> {
                     notarize_batch.push((*subject, cert));
                 }
                 (Route::Quasi(slot), Certificate::Quasi(cert)) => {
-                    if !cert.signatures.iter().all(|s| s.slot == slot)
-                        || quorum_three(self.committee_size, Some(&cert.signers), None, None)
+                    if !cert.signatures().iter().all(|s| s.slot == slot)
+                        || quorum_three(self.committee_size, Some(cert.signers()), None, None)
                             .is_err()
                     {
                         continue;
@@ -492,7 +490,7 @@ impl<P: PublicKey, S: Suite, K: Signer> Verifier for Scheme<P, S, K> {
                     if quorum_three(
                         self.committee_size,
                         None,
-                        wots.map(|c| &c.signers),
+                        wots.map(wots_consensus::Certificate::signers),
                         fb.map(individual::Certificate::signers),
                     )
                     .is_err()
@@ -518,7 +516,7 @@ impl<P: PublicKey, S: Suite, K: Signer> Verifier for Scheme<P, S, K> {
                         || quorum_three(
                             self.committee_size,
                             Some(NotarizeEngineOf::<S>::cert_signers(notarize)),
-                            wots.map(|c| &c.signers),
+                            wots.map(wots_consensus::Certificate::signers),
                             fb.map(individual::Certificate::signers),
                         )
                         .is_err()
@@ -542,11 +540,11 @@ impl<P: PublicKey, S: Suite, K: Signer> Verifier for Scheme<P, S, K> {
                     let wots = overflow.wots.as_ref();
                     let fb = overflow.fallback.as_ref();
                     if (wots.is_none() && fb.is_none())
-                        || !quasi.signatures.iter().all(|s| s.slot == slot)
+                        || !quasi.signatures().iter().all(|s| s.slot == slot)
                         || quorum_three(
                             self.committee_size,
-                            Some(&quasi.signers),
-                            wots.map(|c| &c.signers),
+                            Some(quasi.signers()),
+                            wots.map(wots_consensus::Certificate::signers),
                             fb.map(individual::Certificate::signers),
                         )
                         .is_err()
@@ -1094,9 +1092,9 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
         let quorum = N3f1::quorum(self.committee_size) as usize;
         match certificate {
             Certificate::Notarize(c) => NotarizeEngineOf::<S>::cert_len(c) > quorum,
-            Certificate::Quasi(c) => c.signatures.len() > quorum,
+            Certificate::Quasi(c) => c.signatures().len() > quorum,
             Certificate::Overflow(o) => {
-                let total = o.wots.as_ref().map_or(0, |w| w.signatures.len())
+                let total = o.wots.as_ref().map_or(0, |w| w.signatures().len())
                     + o.fallback.as_ref().map_or(0, |f| f.signatures().len());
                 total > quorum
                     || (o.fallback.is_some() && (self.has_tier1_roots || self.has_counter_roots))
@@ -1146,7 +1144,7 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
                                c_map: &mut BTreeMap<_, _>,
                                fb_entries: &mut Vec<_>| {
             if let Some(w) = &o.wots {
-                for (signer, sig) in w.signers.iter().zip(w.signatures.iter()) {
+                for (signer, sig) in w.signers().iter().zip(w.signatures().iter()) {
                     c_map.insert(signer, sig.clone());
                 }
             }
@@ -1164,7 +1162,7 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
                 }
             }
             Certificate::Quasi(c) => {
-                for (signer, sig) in c.signers.iter().zip(c.signatures.iter()) {
+                for (signer, sig) in c.signers().iter().zip(c.signatures().iter()) {
                     quasi_map.insert(signer, sig.clone());
                 }
             }
@@ -1178,7 +1176,7 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
                 absorb_overflow(o, &mut counter_map, &mut fallback_cert_entries);
             }
             Certificate::HybridQuasi(q, o) => {
-                for (signer, sig) in q.signers.iter().zip(q.signatures.iter()) {
+                for (signer, sig) in q.signers().iter().zip(q.signatures().iter()) {
                     quasi_map.insert(signer, sig.clone());
                 }
                 absorb_overflow(o, &mut counter_map, &mut fallback_cert_entries);

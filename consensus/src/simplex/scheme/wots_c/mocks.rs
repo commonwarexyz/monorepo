@@ -75,7 +75,7 @@ pub fn fixture<V: Variant, E: EpochConfig, R: CryptoRng>(
         participants: roots.keys().iter().cloned().collect(),
         private_keys: identities,
         schemes,
-        verifier: Scheme::verifier(namespace, roots),
+        verifier: Scheme::verifier(namespace, roots).expect("fixture committee must be non-empty"),
     }
 }
 

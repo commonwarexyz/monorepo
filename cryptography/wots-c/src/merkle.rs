@@ -992,9 +992,6 @@ pub(crate) const fn max_single_tree_hashes_for_committee(participants: u32) -> u
 /// Upper bound on validator-major committee multiproof siblings for `signers` validators in a
 /// committee of at most `max_participants`.
 pub(crate) fn max_validator_proof_hashes(max_participants: usize, signers: usize) -> usize {
-    if max_participants <= 1 || signers == 0 {
-        return 0;
-    }
     let s = signers.min(max_participants);
     let best = single_tree_max_hashes(max_participants as u128, s as u128);
     usize::try_from(best.min(u128::from(u32::MAX))).unwrap_or(usize::MAX)

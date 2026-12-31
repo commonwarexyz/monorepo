@@ -209,10 +209,8 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
             .then(|| {
                 let signers = Signers::new(n, wots.iter().map(|(s, _)| *s))?;
                 let signatures = wots.into_iter().map(|(_, s)| s).collect();
-                Ok(consensus::Certificate {
-                    signers,
-                    signatures,
-                })
+                Ok(consensus::Certificate::new(signers, signatures)
+                    .expect("non-empty unique signers match signatures"))
             })
             .transpose()?;
         let fallback_cert = (!fallback.is_empty())
@@ -647,7 +645,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Attester for Scheme<P,
             || certificate
                 .wots
                 .as_ref()
-                .is_some_and(|w| w.signatures.len() > quorum)
+                .is_some_and(|w| w.signatures().len() > quorum)
     }
 
     fn shrink_certificate<'a, R, D, I, J>(
@@ -673,7 +671,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Attester for Scheme<P,
         // Start from the WOTS+C signatures already present in the verified certificate.
         let mut wots_map: BTreeMap<Participant, VoteSignature<V, E>> = BTreeMap::new();
         if let Some(w) = &certificate.wots {
-            for (signer, sig) in w.signers.iter().zip(w.signatures.iter()) {
+            for (signer, sig) in w.signers().iter().zip(w.signatures().iter()) {
                 wots_map.insert(signer, sig.clone());
             }
         }
@@ -751,7 +749,10 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Attester for Scheme<P,
             Vec::new()
         };
 
-        let old_wots = certificate.wots.as_ref().map_or(0, |w| w.signatures.len());
+        let old_wots = certificate
+            .wots
+            .as_ref()
+            .map_or(0, |w| w.signatures().len());
         let old_fb = certificate
             .fallback
             .as_ref()

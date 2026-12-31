@@ -1005,7 +1005,7 @@ fn shrink_certificate_upgrades_tiers_strips_surplus_and_reports_invalid<S: Suite
     let Certificate::Quasi(ref q_inner) = trimmed else {
         panic!("expected Certificate::Quasi");
     };
-    assert_eq!(q_inner.signatures.len(), q);
+    assert_eq!(q_inner.signatures().len(), q);
     assert!(!verifier.can_shrink_certificate(&trimmed));
     assert!(verifier.verify_certificate(&mut rng, f2_subj, &trimmed, &Sequential));
 }
