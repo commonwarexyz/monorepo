@@ -194,7 +194,7 @@
 //! # Deviations from IT-Kuplex and Safety Rationale
 //!
 //! - **No aged quorums**: Plain quorums avoid synchronized clocks. Safety does not rely on
-//!   ageing, and leader timeouts absorb the `2*delta` view-entry spread.
+//!   ageing. Include the spread in view entry times when sizing the leader timeout.
 //! - **Application certification**: `certify` gates R7, notarized exit, and parent eligibility.
 //!   These are extra preconditions on honest actions, preserving safety.
 //! - **Direct `Nullify` on timeout (no `Bot1`/`W1`)**: Prevents a view whose payload cannot be
