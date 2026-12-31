@@ -1,4 +1,4 @@
-//! A disposable chain with one FN-DSA validator and a fresh WOTS+C wallet.
+//! A disposable chain with one WOTS+C validator and a fresh WOTS+C wallet.
 
 #[cfg(feature = "exoware")]
 mod exoware;
@@ -6,12 +6,13 @@ mod exoware;
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::Parser;
+use commonware_allocator::mailloc::Mailloc;
+use commonware_consensus::types::Epoch;
 use commonware_cryptography::{Secret, Signer as _};
-use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey};
 use commonware_evm::{
-    ChannelSink, EvmConfig, EvmNode, FinalizedBlock, FnDsa512Preset, GenesisAccount, NetworkLimits,
-    OrchestratorConfig, OutboxEvent, ValidatorNetwork,
-    consensus::start_validator,
+    ChannelSink, EvmConfig, EvmNode, FinalizedBlock, GenesisAccount, NetworkLimits,
+    OrchestratorConfig, OutboxEvent, ValidatorNetwork, WotsCPreset,
+    consensus::{start_validator, wots},
     lookup_peers,
     rules::{
         AaAuthMode, AdminValidatorPolicy, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, PEER_HISTORY,
@@ -35,13 +36,16 @@ use std::{
     time::Duration,
 };
 
+#[global_allocator]
+static ALLOCATOR: Mailloc = Mailloc::new();
+
 const BOB: Address = Address::repeat_byte(0x22);
 const AMOUNT: u64 = 17;
 
 #[derive(Parser)]
 #[command(about = "Finalize two WOTS+C payments on a local Commonware EVM chain")]
 struct Args {
-    /// Local validator seed. Each invocation generates a separate wallet.
+    /// Demo handshake seed. Voting and wallet keys are fresh on every run.
     #[arg(long, default_value_t = 1)]
     seed: u64,
     #[arg(long, default_value_t = DEFAULT_CHAIN_ID)]
@@ -102,6 +106,7 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
     let config = EvmConfig {
         chain_id: args.chain_id,
         state_gas_per_byte: args.state_gas_per_byte,
+        empty_block_wait: Duration::from_millis(250),
         genesis_alloc: [(
             wallet.address(),
             GenesisAccount {
@@ -123,13 +128,19 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
         signed.push(tx.encode_2718());
     }
 
-    // The genesis registry supplies both the voting name and the lookup credentials.
-    let key = PrivateKey::<FnDsa512>::from_seed(args.seed);
+    // The demo discards its vote journal at exit. Never reuse the tree,
+    // even when the next run has the same handshake key.
+    let key = wots::IdentityKey::from_seed(args.seed);
     let name = key.public_key();
-    let preset = FnDsa512Preset::new(key);
+    let votes = Secret::new(rand::random());
+    let roots = wots::roots(&votes, &name, Epoch::zero(), &Sequential);
+    let committee = wots::Committee::try_from([(name.clone(), roots)]).expect("one validator");
+    let preset = WotsCPreset::new(name.clone(), Some(&votes), vec![committee])?;
+
+    // The genesis registry supplies the voting name and lookup credentials.
     let listen = (Ipv4Addr::LOCALHOST, args.port.get()).into();
     let peer = ValidatorPeer::symmetric(name.clone(), listen);
-    let peers = Map::try_from([(name, peer)]).expect("one validator");
+    let peers = Map::try_from([(name.clone(), peer)]).expect("one validator");
     let policy = AdminValidatorPolicy::new(wallet.address(), peers);
     let cache = CacheRef::new(NZU16!(4096), NZUsize!(1024));
     let (sink, mut finalized) = ChannelSink::new();
@@ -144,9 +155,14 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
     let alloc = built.application.genesis_alloc().clone();
 
     // Use authenticated lookup even on loopback. This committee has no remote peers.
-    let (transport, entry) =
-        preset.p2p_transport(Duration::from_secs(30), Duration::from_secs(60), Sequential);
-    let sizes = NetworkLimits::new::<FnDsa512Preset>(1, built.limits)?;
+    let (transport, entry) = wots::transport(
+        name,
+        key,
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+        Sequential,
+    );
+    let sizes = NetworkLimits::new::<WotsCPreset>(1, built.limits)?;
     let mut p2p = lookup::Config::local(
         transport,
         P2P_NAMESPACE,

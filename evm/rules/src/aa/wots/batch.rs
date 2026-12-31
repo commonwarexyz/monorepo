@@ -152,7 +152,7 @@ impl Verification {
         strategy: &impl Strategy,
         execute: impl FnOnce(&mut Batch<'_>) -> T,
     ) -> T {
-        const WIDTH: usize = 128;
+        const WIDTH: usize = 16;
 
         // Each worker owns its queue. Only completed groups leave the worker.
         let mut pending = Vec::with_capacity(WIDTH);

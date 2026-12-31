@@ -10,11 +10,14 @@
 use super::{CodeQmdb, EvmMerkleized, EvmUnmerkleized, PreloadedDb, StateMisses, map_batch_err};
 use crate::types::{
     AccountDiff, AccountKey, AccountRecord, CodeBytes, StateDiff, StorageDiff, StorageSlotValue,
-    state::{account_key, code_hash_key, storage_db_key, storage_slot_value, storage_value_u256},
+    state::{
+        account_key, code_hash_key, storage_db_key, storage_db_keys, storage_slot_value,
+        storage_value_u256,
+    },
 };
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
-use commonware_cryptography::blake3;
-use commonware_cryptography_blake3::Blake3;
+use commonware_cryptography::keccak256;
+use commonware_cryptography_keccak::Keccak256;
 use commonware_glue::stateful::{
     ExecutionError,
     db::{Unmerkleized as _, current::CurrentStaged, qmdb::Unmerkleized},
@@ -27,7 +30,7 @@ use commonware_storage::{
     journal::contiguous::fixed::Journal,
     mmr,
     qmdb::current::{batch::Slot, unordered::fixed},
-    translator::TwoCap,
+    translator::FourCap,
 };
 use std::{collections::BTreeSet, hash::Hash, sync::Arc};
 
@@ -35,8 +38,8 @@ type Staged<E, S, K, V> = CurrentStaged<
     mmr::Family,
     E,
     Journal<E, fixed::Operation<mmr::Family, K, V>>,
-    Index<TwoCap, mmr::Location, 1>,
-    Blake3,
+    Index<FourCap, mmr::Location, 1>,
+    Keccak256,
     fixed::Update<K, V>,
     32,
     S,
@@ -47,7 +50,7 @@ type Writes<K, V> = (Vec<Slot<V>>, Vec<(K, Option<V>)>);
 
 pub(crate) struct StagedState<E: Context + Spawner, S: Strategy> {
     accounts: Staged<E, S, AccountKey, AccountRecord>,
-    storage: Staged<E, S, blake3::Digest, StorageSlotValue>,
+    storage: Staged<E, S, keccak256::Digest, StorageSlotValue>,
     code: Unmerkleized<CodeQmdb<E, S>>,
     // Insertion order matches QMDB slot order. Only expansion can append keys.
     snapshot: Arc<PreloadedDb>,
@@ -65,7 +68,7 @@ impl<E: Context + Spawner, S: Strategy> StagedState<E, S> {
         // Only the immutable code database can be read independently of the staged slots.
         let (accounts, storage, code) = batches;
         let account_keys: Vec<_> = addresses.iter().copied().map(account_key).collect();
-        let storage_keys = strategy.map_collect_vec(&slots, |&(a, s)| storage_db_key(a, s));
+        let storage_keys = storage_db_keys(slots.iter().copied(), strategy);
         let ((accounts, records), (storage, values)) =
             futures::try_join!(accounts.stage(&account_keys), storage.stage(&storage_keys))
                 .map_err(map_batch_err)?;
@@ -119,7 +122,7 @@ impl<E: Context + Spawner, S: Strategy> StagedState<E, S> {
         addresses.retain(|a| !self.snapshot.accounts.contains_key(a));
         slots.retain(|key| !self.snapshot.storage.contains_key(key));
         let account_keys: Vec<_> = addresses.iter().copied().map(account_key).collect();
-        let storage_keys = strategy.map_collect_vec(&slots, |&(a, s)| storage_db_key(a, s));
+        let storage_keys = storage_db_keys(slots.iter().copied(), strategy);
 
         // QMDB owns the journal positions. Neither read mutates the EVM snapshot.
         let (accounts, storage) = futures::try_join!(
@@ -248,7 +251,7 @@ impl<E: Context + Spawner, S: Strategy> Commit<E, S> {
                     .map(|a| account_key(a.address))
                     .collect::<Vec<_>>();
                 let slots =
-                    strategy.map_collect_vec(&diff.storage, |s| storage_db_key(s.address, s.slot));
+                    storage_db_keys(diff.storage.iter().map(|s| (s.address, s.slot)), strategy);
                 let ((accounts, _), (storage, _)) =
                     futures::try_join!(accounts.stage(&addresses), storage.stage(&slots))
                         .map_err(map_batch_err)?;
@@ -342,6 +345,19 @@ mod tests {
     use evm2::evm::DatabaseRef as _;
 
     type Databases = EvmDatabases<deterministic::Context, Sequential>;
+
+    #[test]
+    fn batch_keys_follow_the_original_storage_slots() {
+        let keys = (0..513u64)
+            .map(|n| (Address::repeat_byte(n as u8), U256::from(n)))
+            .collect::<Vec<_>>();
+        let actual = storage_db_keys(keys.iter().copied(), &Sequential);
+        let expected = keys
+            .into_iter()
+            .map(|(address, slot)| storage_db_key(address, slot))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn staged_and_expanded_reads_match_explicit_writes() {

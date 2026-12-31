@@ -104,18 +104,6 @@ impl Prepared {
         })
     }
 
-    /// A complete pass has already settled user gas and nonces, including
-    /// reverted calls. System actions consume neither reservation.
-    pub(crate) fn usage(
-        &self,
-        mut consume: impl FnMut((alloy_primitives::Address, u16), u64),
-    ) -> u64 {
-        for &(key, nonce) in &self.settled.committed_nonces {
-            consume(key, nonce);
-        }
-        self.settled.cumulative_gas
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish<P: Array>(
         mut self,

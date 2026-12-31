@@ -10,9 +10,11 @@ use crate::{
     BlockLimits, consensus::application::CachedOutcome, state::PreloadedDb, types::MAX_TX_BYTES,
 };
 use ahash::{AHashMap, AHashSet};
+use alloy_consensus::transaction::Recovered;
 use alloy_primitives::{Address, B256, Bytes, U256, U512};
 use commonware_evm_rules::{
-    DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, aa::wots::Verified, eip1559_effective_gas_price,
+    CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, aa::wots::Verified,
+    eip1559_effective_gas_price,
 };
 use commonware_macros::select;
 use commonware_parallel::{Sequential, Strategy};
@@ -171,6 +173,9 @@ type QueueKey = (Address, u16);
 
 pub(crate) struct Queued {
     pub(crate) tx: Arc<PoolTx>,
+    /// Only local decoding can supply this entry. A relayed Ethereum
+    /// sender and a trusted host insertion still need recovery.
+    pub(crate) recovered: Option<Arc<Recovered<CwTxEnvelope>>>,
     pub(crate) verified: Option<Arc<[Verified]>>,
     changes: Box<[Change]>,
 }
@@ -246,6 +251,7 @@ impl Branch {
 
 // A raw submission must extend the nonce sequence of its chosen parent.
 struct Position {
+    recovered: Arc<Recovered<CwTxEnvelope>>,
     floor: u64,
     balance: U256,
     allowance: U256,
@@ -303,11 +309,12 @@ impl ShardState {
                 queue.remove(old.nonce);
             }
             queue.reserved += tx.max_cost();
-            let (changes, verified) = position
+            let (changes, verified, recovered) = position
                 .map(|p| {
                     (
                         p.payments.into_iter().map(|p| p.change).collect(),
                         p.verified,
+                        (!tx.relayed_sender).then_some(p.recovered),
                     )
                 })
                 .unwrap_or_default();
@@ -317,6 +324,7 @@ impl ShardState {
                     tx: Arc::new(tx),
                     changes,
                     verified,
+                    recovered,
                 }),
             );
         });

@@ -5,8 +5,8 @@ use crate::state::PreloadedDb;
 use ahash::AHashMap;
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::{
-    blake3,
     certificate::{Provider, Scoped, UnboundedCodec},
+    keccak256,
 };
 use commonware_utils::sync::{AsyncMutex, Mutex, RwLock};
 use std::{
@@ -68,7 +68,7 @@ impl<V: UnboundedCodec> Provider for DynamicProvider<V> {
 
 /// Admission reads the allocation until block one installs it in QMDB.
 pub(crate) struct Applied {
-    pub digest: Option<blake3::Digest>,
+    pub digest: Option<keccak256::Digest>,
     pub timestamp: u64,
     pub genesis: Option<Arc<PreloadedDb>>,
 }
@@ -76,7 +76,7 @@ pub(crate) struct Applied {
 /// The height is readable without waiting for an in-progress database apply.
 #[derive(Clone)]
 pub struct FinalizedHeightTracker<B> {
-    pub(crate) executed: Arc<Mutex<AHashMap<blake3::Digest, Executed<B>>>>,
+    pub(crate) executed: Arc<Mutex<AHashMap<keccak256::Digest, Executed<B>>>>,
     height: Arc<AtomicU64>,
     pub(crate) view: Arc<AsyncMutex<Option<Applied>>>,
 }

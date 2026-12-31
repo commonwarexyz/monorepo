@@ -18,6 +18,7 @@ use crate::{
     types::{
         AccountKey, AccountRecord, BlockLimits, EvmBlock, EvmError, StorageSlotValue,
         block::{BlockFormat, Coded, CodingCommitment, Whole},
+        shard::ShardHash,
     },
 };
 use commonware_broadcast::buffered;
@@ -48,10 +49,11 @@ use commonware_consensus::{
     },
 };
 use commonware_cryptography::{
-    Digested, Digestible as _, blake3,
+    Digested, Digestible as _,
     certificate::{Provider as _, Roster, ScopeCfg, UnboundedCodec, Verifier},
+    keccak256,
 };
-use commonware_cryptography_blake3::Blake3;
+use commonware_cryptography_keccak::Keccak256;
 use commonware_evm_rules::{PolicyError, StakingPolicy, eip1559_next_base_fee};
 use commonware_glue::stateful::{
     Application as _, Config as StatefulConfig, Mailbox as StatefulMailbox, PruneConfig,
@@ -157,7 +159,7 @@ struct Schedule<T> {
     rotate_epoch: bool,
 }
 
-impl<S: Roster> elector::Config<S> for Schedule<RoundRobin<Blake3>> {
+impl<S: Roster> elector::Config<S> for Schedule<RoundRobin<Keccak256>> {
     type Elector = Schedule<RoundRobinElector<S>>;
 
     fn build(self, participants: &commonware_utils::ordered::Set<S::Name>) -> Self::Elector {
@@ -241,7 +243,7 @@ pub(super) const PENDING_ACKS: usize = 4;
 // Use the same span for proofs and votes to limit file churn.
 const ITEMS_PER_SECTION: NonZeroU64 = NZU64!(512);
 
-type CodedVariant<P> = Coding<EvmBlock<P, Coded>, ReedSolomon<Blake3>, Blake3, P>;
+type CodedVariant<P> = Coding<EvmBlock<P, Coded>, ReedSolomon<ShardHash>, Keccak256, P>;
 type WholeVariant<P> = Standard<EvmBlock<P, Whole>>;
 
 /// Maximum payloads for the validator protocols, including their multiplexing
@@ -267,7 +269,7 @@ impl NetworkLimits {
         }
 
         // The whole-block and coded variants carry different commitments.
-        let mut consensus = prefixed(simplex::max_payload_size::<SB::Scheme, blake3::Digest>(
+        let mut consensus = prefixed(simplex::max_payload_size::<SB::Scheme, keccak256::Digest>(
             participants,
         ));
         let mut blocks =
@@ -291,18 +293,16 @@ impl NetworkLimits {
             current::unordered::fixed::Operation::<mmr::Family, AccountKey, AccountRecord>::SIZE;
         let stor_op = current::unordered::fixed::Operation::<
             mmr::Family,
-            blake3::Digest,
+            keccak256::Digest,
             StorageSlotValue,
         >::SIZE;
         let max_op = acc_op
             .max(stor_op)
             .max(crate::state::max_code_op_bytes().get());
-        let sync = prefixed(
-            qmdb_resolver::max_payload_size::<mmr::Family, blake3::Digest>(
-                DEFAULT_SYNC_BATCH_SIZE,
-                max_op,
-            ),
-        );
+        let sync = prefixed(qmdb_resolver::max_payload_size::<
+            mmr::Family,
+            keccak256::Digest,
+        >(DEFAULT_SYNC_BATCH_SIZE, max_op));
         let fit = |value| {
             u32::try_from(value)
                 .map_err(|_| EvmError::Config("validator payload exceeds network frame".into()))
@@ -949,13 +949,13 @@ where
 
             let make_elector = || {
                 if term > 1 {
-                    RoundRobin::<Blake3>::default().with_term(
+                    RoundRobin::<Keccak256>::default().with_term(
                         TermLength::new(std::num::NonZeroU32::new(term).unwrap_or(NZU32!(1))),
                         NZDuration!(recovery_timeout),
                         ViewDelta::new(orchestrator.optimistic_views),
                     )
                 } else {
-                    RoundRobin::<Blake3>::default()
+                    RoundRobin::<Keccak256>::default()
                 }
             };
 

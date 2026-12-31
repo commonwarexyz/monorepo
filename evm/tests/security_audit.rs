@@ -2707,6 +2707,40 @@ fn mempool_unfunded_or_gapped_aa_cannot_starve_another_sender() {
 }
 
 #[test]
+fn oversized_entries_do_not_shift_hashes_in_a_mixed_batch() {
+    // Interleave good calls, a truncated envelope and two size errors.
+    let (key, sender) = secp_key(163);
+    let mut alloc = base_alloc();
+    fund(&mut alloc, sender);
+    let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    let pool = Mempool::new(MempoolConfig {
+        max_bytes: 8192,
+        ..Default::default()
+    });
+    let mut messages = (0..17)
+        .map(|nonce| eip1559(&key, nonce, RECEIVER, 21000, Bytes::new()))
+        .collect::<Vec<_>>();
+    messages.insert(0, Bytes::from(vec![0; 8193]));
+    messages.insert(7, Bytes::from_static(&[TX_AA_NATIVE_TYPE]));
+    messages.insert(
+        9,
+        Bytes::from(vec![0; commonware_evm::types::MAX_TX_BYTES + 1]),
+    );
+
+    // Every valid result must still name the exact signed bytes.
+    let pool_threads = Rayon::new(ThreadPoolBuilder::new(NZUsize!(2))).unwrap();
+    let results = pool.submit_batch_with_db(&messages, &db, 0, &pool_threads);
+    assert_eq!(messages.len(), results.len());
+    for (i, (raw, result)) in messages.iter().zip(results).enumerate() {
+        match i {
+            0 => assert_eq!(result, Err(MempoolError::Full)),
+            7 | 9 => assert!(matches!(result, Err(MempoolError::InvalidEncoding(_)))),
+            _ => assert_eq!(result, Ok(keccak256(raw))),
+        }
+    }
+}
+
+#[test]
 fn mempool_finalized_ethereum_and_aa_replays_cannot_hide_the_current_nonce() {
     // Both transaction types consume the same account nonce.
     let (key, sender) = secp_key(83);

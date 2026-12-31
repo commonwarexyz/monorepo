@@ -1,11 +1,8 @@
 //! Post-quantum and classical consensus + P2P presets.
 //!
-//! - [`FnDsa512Preset`]: Default PQ validator preset (**FN-DSA-512** consensus + **ML-KEM-768**
-//!   `SakeCups` Named (`cups::Version::V1`) P2P). Compact certificates (22.6 KB at `n=50`); note
-//!   `fn-dsa` is ALPHA and pre-final FIPS 206.
-//! - [`MlDsa65Preset`]: Finalized **NIST FIPS 204** (`BETA`) PQ preset (**ML-DSA-65** consensus +
-//!   **ML-KEM-768** `SakeCups` Named P2P) — one-line drop-in swap.
-//! - [`Ed25519Preset`]: Classical Ed25519 preset for fast deterministic unit testing.
+//! Both examples use [`super::WotsCPreset`] for Keccak-256 votes and signed streams.
+//! [`FnDsa512Preset`] and [`MlDsa65Preset`] pair stateless votes with encrypted
+//! ML-KEM-768 streams. [`Ed25519Preset`] supports deterministic tests.
 
 use crate::types::{CONSENSUS_NAMESPACE, EvmError, block::CodingCommitment};
 use commonware_consensus::{
@@ -13,9 +10,9 @@ use commonware_consensus::{
     types::Epoch,
 };
 use commonware_cryptography::{
-    ChaCha20Poly1305, Sha3_256, Signer as _, blake3,
+    ChaCha20Poly1305, Sha3_256, Signer as _,
     certificate::{Roster, StatefulSigner},
-    ed25519,
+    ed25519, keccak256,
 };
 use commonware_cryptography_fn_dsa::{self as cw_fndsa, FnDsa512};
 use commonware_cryptography_ml_dsa::{self as cw_mldsa, MlDsa65};
@@ -40,7 +37,7 @@ pub trait SchemeBuilder: Clone + Send + Sync + 'static {
     /// Stable routing name. Each epoch can bind it to a new voting key.
     type Name: Array;
     /// Simplex signing/verifying scheme type.
-    type Scheme: SimplexScheme<blake3::Digest, Name = Self::Name>
+    type Scheme: SimplexScheme<keccak256::Digest, Name = Self::Name>
         + SimplexScheme<CodingCommitment<Self::Name>>
         + StatefulSigner<Name = Self::Name>
         + Roster<Name = Self::Name>;
@@ -56,12 +53,12 @@ pub trait SchemeBuilder: Clone + Send + Sync + 'static {
     fn voting_commitments(
         &self,
         _blocks_per_epoch: u64,
-    ) -> Result<Arc<[EpochCommitment<blake3::Digest>]>, EvmError> {
+    ) -> Result<Arc<[EpochCommitment<keccak256::Digest>]>, EvmError> {
         Ok(Arc::default())
     }
 }
 
-/// Default Post-Quantum consensus preset using **FN-DSA-512** (Falcon-512, ALPHA / pre-FIPS 206)
+/// Consensus preset using **FN-DSA-512** (Falcon-512, ALPHA / pre-FIPS 206)
 /// for compact Simplex certificates and **ML-KEM-768** (`BETA`) + `ChaCha20Poly1305` for P2P.
 #[derive(Clone)]
 pub struct FnDsa512Preset {

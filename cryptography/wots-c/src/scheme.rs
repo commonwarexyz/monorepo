@@ -71,7 +71,7 @@ pub enum Error {
 
 /// Hash family powering a WOTS+C instantiation.
 ///
-/// Sealed to [Blake3], [Sha256], and [Sha3].
+/// Sealed to [Blake3], [Sha256], [Sha3] and [Keccak].
 pub trait HashFamily:
     Copy + Debug + Default + Hash + Ord + Send + Sync + 'static + private::SealedHash
 {
@@ -314,30 +314,42 @@ impl HashFamily for Sha256 {
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Sha3;
 
-impl private::HashSuite for Sha3 {
-    fn salt_hash(base_key: &DigestOf<Self::Hasher>, salt: &[u8], n: usize) -> [u8; MAX_N] {
-        Self::hash_n(&[base_key, &salt[..n]], n)
-    }
+/// Ethereum Keccak-256 with SHAKE256 expansion of the secret chain starts.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Keccak;
 
-    fn grind_salt(input: simd::Grind<'_>) -> (u32, [u8; MAX_N]) {
-        commonware_simd::dispatch(simd::Sha3GrindOp(input))
-    }
+// The sponge delimiter must agree in message hashes, salt search and chain steps.
+macro_rules! keccak_family {
+    ($family:ident, $hasher:ident, $suffix:literal) => {
+        impl private::HashSuite for $family {
+            fn salt_hash(base_key: &DigestOf<Self::Hasher>, salt: &[u8], n: usize) -> [u8; MAX_N] {
+                Self::hash_n(&[base_key, &salt[..n]], n)
+            }
 
-    fn expand_chain_starts(parts: &[&[u8]], out: &mut [u8]) {
-        shake256(parts, out);
-    }
+            fn grind_salt(input: simd::Grind<'_>) -> (u32, [u8; MAX_N]) {
+                commonware_simd::dispatch(simd::Sha3GrindOp::<$suffix>(input))
+            }
 
-    fn run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&mut [u32], usize)>) {
-        simd::sha3_run_chains(jobs, n, table);
-    }
+            fn expand_chain_starts(parts: &[&[u8]], out: &mut [u8]) {
+                shake256(parts, out);
+            }
+
+            fn run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&mut [u32], usize)>) {
+                simd::sha3_run_chains::<$suffix>(jobs, n, table);
+            }
+        }
+
+        impl private::SealedHash for $family {
+            type Suite = Self;
+        }
+        impl HashFamily for $family {
+            type Hasher = commonware_cryptography_keccak::$hasher;
+        }
+    };
 }
 
-impl private::SealedHash for Sha3 {
-    type Suite = Self;
-}
-impl HashFamily for Sha3 {
-    type Hasher = commonware_cryptography_keccak::Sha3_256;
-}
+keccak_family!(Sha3, Sha3_256, 0x06);
+keccak_family!(Keccak, Keccak256, 0x01);
 
 /// Eleven chains with 16-byte nodes give a 192-byte signature. The low 121 bits encode eleven
 /// eleven-bit digits. The top seven bits must be zero. The target sum of 13,300 leaves exactly
@@ -542,6 +554,9 @@ pub type WotsCSha3W1024 = WotsC<Sha3, W1024>;
 
 /// SHA3-256 with the `W512` profile.
 pub type WotsCSha3W512 = WotsC<Sha3, W512>;
+
+/// Keccak-256 with W512 parameters and SHAKE256 secret expansion.
+pub type WotsCKeccakW512 = WotsC<Keccak, W512>;
 
 /// SHA3-256 with the `W256` profile.
 pub type WotsCSha3W256 = WotsC<Sha3, W256>;
@@ -1751,6 +1766,8 @@ impl_fixed_array!(
     Signature<WotsCBlake3W512>,
     PublicKey<WotsCSha256W512>,
     Signature<WotsCSha256W512>,
+    PublicKey<WotsCKeccakW512>,
+    Signature<WotsCKeccakW512>,
     PublicKey<WotsCSha3W512>,
     Signature<WotsCSha3W512>,
     PublicKey<WotsCBlake3W256>,
@@ -2120,6 +2137,9 @@ mod tests {
             CodecConformance<PublicKey<WotsCBlake3W1024>> => 64,
             CodecConformance<Signature<WotsCBlake3W1024>> => 64,
             CodecConformance<ChainedSignature<WotsCBlake3W1024>> => 64,
+            CodecConformance<PublicKey<WotsCKeccakW512>> => 64,
+            CodecConformance<Signature<WotsCKeccakW512>> => 64,
+            CodecConformance<ChainedSignature<WotsCKeccakW512>> => 64,
             CodecConformance<PublicKey<WotsCBlake3W512>> => 64,
             CodecConformance<Signature<WotsCBlake3W512>> => 64,
             CodecConformance<ChainedSignature<WotsCBlake3W512>> => 64,

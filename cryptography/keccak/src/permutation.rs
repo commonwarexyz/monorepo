@@ -1,4 +1,4 @@
-use commonware_simd::{ArmV9, Operation, Simd};
+use commonware_simd::{ArmV9, Operation, Simd, X86V4C};
 
 /// Number of 64-bit words of a Keccak state.
 pub const WORDS: usize = 25;
@@ -288,7 +288,7 @@ const fn adjustment(from: usize, to: usize) -> u32 {
 
 /// One round of `Keccak-f[1600]` (FIPS 202, Section 3.3).
 #[inline(always)]
-fn round<W: Words>(words: W, a: &mut [W::Word; WORDS], constant: u64) {
+fn round<W: Words, const TERNARY: bool>(words: W, a: &mut [W::Word; WORDS], constant: u64) {
     // Keep each column parity aligned with the first word in that column.
     let mut c = [a[0]; 5];
     for x in 0..5 {
@@ -297,15 +297,21 @@ fn round<W: Words>(words: W, a: &mut [W::Word; WORDS], constant: u64) {
         c[x] = words.xor3(low, column(x + 15), column(x + 20));
     }
 
-    // Align each theta correction with the preceding column. Reuse each parity register after its
-    // second use to limit register pressure.
-    let mut d = c;
-    for x in [0, 2, 4, 1, 3] {
-        let prev = (x + 4) % 5;
-        let next = (x + 1) % 5;
-        let aligned = words.align(c[next], adjustment(next, prev));
-        d[x] = words.xor(c[prev], words.rotate_left::<1>(aligned));
-    }
+    // AVX-512 can combine the source and both parities in one ternary
+    // instruction. Keep the other layouts aligned to the preceding column.
+    let d = if TERNARY {
+        c.map(|v| words.rotate_left::<1>(v))
+    } else {
+        let mut d = c;
+        for x in [0, 2, 4, 1, 3] {
+            let prev = (x + 4) % 5;
+            let next = (x + 1) % 5;
+            let aligned = words.align(c[next], adjustment(next, prev));
+            d[x] = words.xor(c[prev], words.rotate_left::<1>(aligned));
+        }
+
+        d
+    };
 
     // Rho and pi move each word to (y, 2x + 3y) modulo 5. The macro keeps
     // each vector rotation immediate. The scalar shift includes the change
@@ -315,14 +321,29 @@ fn round<W: Words>(words: W, a: &mut [W::Word; WORDS], constant: u64) {
         ($($from:literal),*) => {$({
             const TO: usize = RHO_PI[$from].0;
             const ROT: u32 = RHO_PI[$from].1;
-            let parity = words.align(d[$from % 5], adjustment(($from + 4) % 5, $from));
-            let word = words.rho::<ROT, { (64 - ROT) % 64 }, { TO / 5 }>(a[$from], parity);
+            let word = if TERNARY {
+                let corrected = words.xor3(a[$from], c[($from + 4) % 5], d[($from + 1) % 5]);
+                words.rotate_left::<ROT>(corrected)
+            } else {
+                let parity = words.align(d[$from % 5], adjustment(($from + 4) % 5, $from));
+                words.rho::<ROT, { (64 - ROT) % 64 }, { TO / 5 }>(a[$from], parity)
+            };
             b[TO] = words.align(word, (adjustment($from, TO) + ROT) % 64);
         })*};
     }
-    rho_pi!(
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24
-    );
+    if TERNARY {
+        // Finish the inputs of each chi row together to shorten the lives
+        // of its temporary vectors.
+        rho_pi!(
+            0, 6, 12, 18, 24, 3, 9, 10, 16, 22, 1, 7, 13, 19, 20, 4, 5, 11, 17, 23, 2, 8, 14, 15,
+            21
+        );
+    } else {
+        rho_pi!(
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24
+        );
+    }
 
     // Chi updates each row with `a[x] = b[x] ^ (!b[x + 1] & b[x + 2])`.
     for row in (0..WORDS).step_by(5) {
@@ -349,7 +370,7 @@ fn rounds<W: Words>(words: W, a: &mut [W::Word; WORDS]) {
 
     // All rounds use the same layout.
     for constant in ROUND_CONSTANTS {
-        round(words, a, constant);
+        round::<_, false>(words, a, constant);
     }
 
     // Undo each scalar rotation before returning the state.
@@ -380,6 +401,17 @@ impl<S: Simd> Operation<S> for PermuteMany<'_, S> {
     #[inline(always)]
     fn portable(self, simd: S) {
         rounds(Vectors(simd), self.0);
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S)
+    where
+        S: X86V4C,
+    {
+        let words = Vectors(simd);
+        for constant in ROUND_CONSTANTS {
+            round::<_, true>(words, self.0, constant);
+        }
     }
 
     // Keep the rounds outside the SVE2 dispatch function. Inlining can let LLVM combine plain logic

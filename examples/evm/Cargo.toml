@@ -36,10 +36,8 @@ exoware = [
 ]
 fleet = [
 	"dep:alloy-eips",
-	"dep:commonware-allocator",
 	"dep:commonware-codec",
-	"dep:commonware-consensus",
-	"dep:commonware-cryptography-blake3",
+	"dep:commonware-cryptography-keccak",
 	"dep:commonware-cryptography-wots-c",
 	"dep:commonware-deployer",
 	"dep:futures",
@@ -54,12 +52,11 @@ alloy-eips = { workspace = true, optional = true }
 alloy-primitives.workspace = true
 anyhow = { workspace = true, features = ["std"] }
 clap = { workspace = true, features = ["derive"] }
-commonware-allocator = { workspace = true, features = ["mailloc"], optional = true }
+commonware-allocator = { workspace = true, features = ["mailloc"] }
 commonware-codec = { workspace = true, features = ["std"], optional = true }
-commonware-consensus = { workspace = true, optional = true }
+commonware-consensus.workspace = true
 commonware-cryptography = { workspace = true, features = ["std"] }
-commonware-cryptography-blake3 = { workspace = true, features = ["std"], optional = true }
-commonware-cryptography-fn-dsa = { workspace = true, features = ["std"] }
+commonware-cryptography-keccak = { workspace = true, features = ["std"], optional = true }
 commonware-cryptography-wots-c = { workspace = true, features = ["std"], optional = true }
 commonware-deployer = { workspace = true, optional = true }
 commonware-evm.workspace = true

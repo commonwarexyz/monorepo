@@ -9,7 +9,7 @@
 //! The worker runs under the actor so a canceled caller never leaves a
 //! storage read suspended. A different fork gets its own slot immediately.
 
-use commonware_cryptography::blake3::Digest;
+use commonware_cryptography::keccak256::Digest;
 use commonware_utils::sync::{AsyncMutex, Mutex, OwnedAsyncMutexGuard};
 use futures::future::{BoxFuture, MaybeDone, maybe_done};
 use std::{pin::Pin, sync::Arc};

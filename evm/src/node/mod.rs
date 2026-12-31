@@ -412,6 +412,7 @@ where
         );
 
         let application = EvmApplication::new(
+            context.child("builder"),
             self.config,
             voting_commitments,
             genesis,

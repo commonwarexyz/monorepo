@@ -26,7 +26,7 @@ use commonware_p2p::{
     Receiver as _, Recipients, Sender as _,
     authenticated::{self, lookup},
 };
-use commonware_parallel::{Rayon, Strategy as _};
+use commonware_parallel::{Rayon, Strategy as _, rayon::ThreadPoolBuilder};
 use commonware_runtime::{
     Clock as _, Quota, Runner as _, Spawner as _, Strategizer as _, Supervisor as _,
     buffer::paged::CacheRef,
@@ -161,6 +161,7 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         markets = recorded.map_or(0, |t| t.markets),
         "preparing"
     );
+    let budget = evm.state_cache_bytes;
     let mut load = Load::prepare(
         &settings,
         &wallets,
@@ -169,22 +170,26 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
     );
     assert_eq!(load.is_some(), name == leader);
 
-    // Give concurrent stages independent worker budgets. A block with
-    // many ready calls must leave capacity for its parent's commitment.
+    // Leave workers for the parent commitment while the child executes.
+    // Admission fans out independent batches across its entire budget.
+    let execution = settings.workers / 5;
     let ingress = if load.is_some() {
-        settings.workers / 3
+        (settings.workers - settings.workers / 3).min(settings.workers - execution - 1)
     } else {
         0
     };
-    let execution = settings.workers / 3;
-    let strategy: Rayon = ctx.strategy(NZUsize!(settings.workers - ingress - execution));
-    let pool = |workers| {
-        NonZeroUsize::new(workers)
-            .map(|n| ctx.strategy(n))
-            .unwrap_or_else(|| strategy.clone())
-    };
-    let admission = pool(ingress);
-    let execution = pool(execution);
+    let strategy = ctx.strategy(NZUsize!(settings.workers - ingress - execution));
+    let admission = NonZeroUsize::new(ingress)
+        .map(|workers| {
+            let pool = ThreadPoolBuilder::new(workers)
+                .build()
+                .expect("admission worker pool");
+            Rayon::with_pool(Arc::new(pool))
+        })
+        .unwrap_or_else(|| strategy.clone());
+    let execution = NonZeroUsize::new(execution)
+        .map(|workers| ctx.strategy(workers))
+        .unwrap_or_else(|| strategy.clone());
 
     // Authenticate the SAKE handshake with SLH-DSA and each SIPS direction with WOTS+C.
     let (transport, entry) = wots::transport(
@@ -314,7 +319,7 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
     let start = Instant::now();
     if let Some(load) = &mut load {
         info!(index, time_us = now_us(), "submitting");
-        load.start(&pool, &admission);
+        load.start(&pool, &admission, budget);
     }
 
     // Only contiguous, successful, applied transactions count. Every replica records

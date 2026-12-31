@@ -29,7 +29,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 pub(crate) struct InputTx {
     pub(crate) raw: Bytes,
-    pub(crate) tx: Recovered<CwTxEnvelope>,
+    pub(crate) tx: Arc<Recovered<CwTxEnvelope>>,
     pub(crate) hint: Option<B256>,
     pub(crate) verified: Option<Arc<[wots::Verified]>>,
 }
@@ -316,7 +316,7 @@ where
     let transactions = strategy.try_map_collect_vec(txs, |(raw, sender)| {
         decode_tx(raw, *sender).map(|tx| InputTx {
             raw: raw.clone(),
-            tx,
+            tx: Arc::new(tx),
             hint: None,
             verified: None,
         })

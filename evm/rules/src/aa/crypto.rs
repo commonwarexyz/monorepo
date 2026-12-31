@@ -79,7 +79,7 @@ pub enum KeyType {
     MlDsa65 = 0x21,
     /// Post-Quantum **ML-DSA-87** (NIST FIPS 204; 2592-byte pubkey, 4627-byte sig).
     MlDsa87 = 0x22,
-    /// Stateful WOTS+C with BLAKE3 and W512.
+    /// Stateful WOTS+C with Keccak-256 and W512.
     WotsC = 0x30,
     /// FIPS 205 SLH-DSA-SHAKE-128s.
     SlhDsaShake128s = 0x40,

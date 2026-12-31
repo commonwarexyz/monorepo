@@ -31,7 +31,9 @@ use commonware_consensus::{
     simplex::{marshal::ancestry, types::Context},
     types::{Epoch, Round, View},
 };
-use commonware_cryptography::{Digested, Digestible as _, Signer as _, blake3, ed25519};
+use commonware_cryptography::{
+    Digested, Digestible as _, Signer as _, ed25519, keccak256 as hash_suite,
+};
 use commonware_cryptography_wots_c::consensus::EpochCommitment;
 use commonware_evm::{
     BlockLimits, Bootstrap, ChannelSink, Ed25519Preset, EvmBlock, EvmConfig, EvmError, EvmNode,
@@ -1299,7 +1301,7 @@ fn network_budget_includes_block_framing_before_coding() {
 #[test]
 fn evm_block_codec_roundtrip_and_digest_sensitivity() {
     let leader = ed25519::PrivateKey::from_seed(1).public_key();
-    let root = blake3::Digest::from([0xaa; 32]);
+    let root = hash_suite::Digest::from([0xaa; 32]);
     let target = sync::Target {
         root,
         range: non_empty_range!(mmr::Location::new(0), mmr::Location::new(5)),
@@ -1340,6 +1342,48 @@ fn evm_block_codec_roundtrip_and_digest_sensitivity() {
     assert_eq!(decoded, block);
     assert_eq!(decoded.digest(), block.digest());
 
+    // Compute the expected commitment independently from the ordinary codec.
+    let pool = commonware_parallel::Rayon::new(commonware_parallel::rayon::ThreadPoolBuilder::new(
+        NZUsize!(4),
+    ))
+    .unwrap();
+    let mut specimen = block.clone();
+    for count in [0, 1, 2, 7, 8, 9, 127, 128, 129, 1025] {
+        specimen.transactions = (0..count)
+            .map(|i| {
+                Bytes::from(vec![
+                    (i % 253) as u8;
+                    [0, 1, 135, 136, 137, 512, 677, 805][i % 8]
+                ])
+            })
+            .collect();
+        let mut reference = specimen.clone();
+        reference.transactions = specimen
+            .transactions
+            .iter()
+            .map(|x| Bytes::copy_from_slice(keccak256(x).as_slice()))
+            .collect();
+        let encoded = reference.encode();
+        let expected = keccak256(
+            [
+                b"_COMMONWARE_EVM_BLOCK_TX_IDS_V1".as_slice(),
+                encoded.as_ref(),
+            ]
+            .concat(),
+        );
+        assert_eq!(specimen.digest_across(&pool).as_ref(), expected.as_slice());
+        assert_eq!(specimen.digest().as_ref(), expected.as_slice());
+    }
+    let original = specimen.digest();
+    specimen.transactions.swap(1, 2);
+    assert_ne!(original, specimen.digest());
+    specimen.transactions.swap(1, 2);
+    let mut last = specimen.transactions[3].to_vec();
+    *last.last_mut().unwrap() ^= 1;
+    specimen.transactions[3] = last.into();
+    assert_ne!(original, specimen.digest());
+    assert_eq!(specimen.eth_hash(), block.eth_hash());
+
     // The handoff is signed by Simplex alongside the Ethereum header.
     let orig_digest = block.digest();
     let header = block.eth_hash();
@@ -1351,7 +1395,7 @@ fn evm_block_codec_roundtrip_and_digest_sensitivity() {
     assert_eq!(block.eth_hash(), header);
     assert!(
         block.accounts_target.encode().len()
-            <= sync::Target::<mmr::Family, blake3::Digest>::MAX_ENCODE_SIZE
+            <= sync::Target::<mmr::Family, hash_suite::Digest>::MAX_ENCODE_SIZE
     );
 
     // Changing only the receipts must also change the consensus digest.

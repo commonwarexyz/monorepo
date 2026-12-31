@@ -67,7 +67,11 @@ impl Load {
         })
     }
 
-    pub fn start(&mut self, pool: &MempoolHandle, strategy: &impl Strategy) {
+    pub fn start(&mut self, pool: &MempoolHandle, strategy: &impl Strategy, budget: usize) {
+        // The admission mirror grows with the validator's decoded state.
+        self.state.reserve_storage(budget);
+
+        // Submit the first offers against genesis.
         match &mut self.traffic {
             Traffic::Uniform(queues) => {
                 let first = queues.values().map(|q| q[0].clone()).collect::<Vec<_>>();
@@ -162,7 +166,7 @@ fn submit(
     time: u64,
     raws: &[Bytes],
 ) {
-    strategy.map_collect_vec(raws.chunks(128), |chunk| {
+    strategy.map_collect_vec(raws.chunks(16), |chunk| {
         let admitted = pool.submit_batch_with_db(chunk, state, time, &Sequential);
         assert_eq!(admitted.len(), chunk.len());
         for result in admitted {

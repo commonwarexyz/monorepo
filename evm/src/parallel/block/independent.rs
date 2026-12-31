@@ -40,31 +40,45 @@ use std::{
 #[derive(Default)]
 struct Node {
     waiting: usize,
-    children: Vec<usize>,
+    children: Range<usize>,
     depth: usize,
 }
 
 struct Schedule {
     nodes: Vec<Node>,
+    children: Vec<usize>,
     ready: BinaryHeap<(usize, Reverse<usize>)>,
 }
 
 impl Schedule {
     fn new(txs: &[InputTx]) -> Self {
         let mut nodes: Vec<Node> = (0..txs.len()).map(|_| Node::default()).collect();
+        let mut children = Vec::with_capacity(txs.len());
         let mut accounts = AHashMap::with_capacity(txs.len());
-        let mut slots = AHashMap::new();
+        let mut slots = AHashMap::with_capacity(txs.len());
+        let mut linked = vec![usize::MAX; txs.len()];
 
-        // Link consecutive uses. Each predecessor's children arrive in
-        // block order, even when several keys give the same edge.
-        for (i, input) in txs.iter().enumerate() {
-            let mut link = |previous: Option<usize>| {
-                if let Some(prev) = previous
-                    && prev != i
-                    && nodes[prev].children.last() != Some(&i)
+        // Walk backward so every successor already has a depth. Store
+        // consecutive uses of several keys by the same pair only once.
+        //
+        //   input       0    1    2    3
+        //   sender      A    B    B    A
+        //   slot        x    x    x    y
+        //
+        //   children   [2 | 3 1]
+        //   parent      1    0
+        for (i, input) in txs.iter().enumerate().rev() {
+            let start = children.len();
+            let mut depth = 0;
+            let mut link = |next: Option<usize>| {
+                if let Some(j) = next
+                    && j != i
+                    && linked[j] != i
                 {
-                    nodes[prev].children.push(i);
-                    nodes[i].waiting += 1;
+                    linked[j] = i;
+                    nodes[j].waiting += 1;
+                    depth = depth.max(nodes[j].depth + 1);
+                    children.push(j);
                 }
             };
             link(accounts.insert(input.tx.signer(), i));
@@ -81,33 +95,30 @@ impl Schedule {
                     }
                 }
             }
+            nodes[i].children = start..children.len();
+            nodes[i].depth = depth;
         }
 
-        // Start the longest chains first. The priority changes only
-        // scheduling, never the order of transitions for a key.
-        let mut ready = BinaryHeap::new();
-        for i in (0..nodes.len()).rev() {
-            let depth = nodes[i]
-                .children
-                .iter()
-                .map(|&j| nodes[j].depth + 1)
-                .max()
-                .unwrap_or(0);
-            nodes[i].depth = depth;
-            if nodes[i].waiting == 0 {
-                ready.push((depth, Reverse(i)));
-            }
+        // Start the longest chains first, breaking ties by block position.
+        let ready = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.waiting == 0)
+            .map(|(i, node)| (node.depth, Reverse(i)))
+            .collect();
+        Self {
+            nodes,
+            children,
+            ready,
         }
-        Self { nodes, ready }
     }
 
     // Publish writes before releasing successors. No worker waits for
     // another job, so the same schedule works on a single thread.
     fn claim(&mut self, finished: Option<usize>) -> Option<usize> {
         if let Some(i) = finished {
-            let (prefix, suffix) = self.nodes.split_at_mut(i + 1);
-            for &child in &prefix[i].children {
-                let node = &mut suffix[child - i - 1];
+            for &child in &self.children[self.nodes[i].children.clone()] {
+                let node = &mut self.nodes[child];
                 node.waiting -= 1;
                 if node.waiting == 0 {
                     self.ready.push((node.depth, Reverse(child)));
@@ -127,6 +138,8 @@ impl Schedule {
 struct Version<V> {
     reader: usize,
     writer: usize,
+    // Until the first write, this is the value at the immutable parent.
+    // Only a positive writer position contributes to the block diff.
     value: Option<V>,
 }
 
@@ -151,12 +164,17 @@ impl<K: Copy + Eq + Hash, V: Copy> Table<K, V> {
         &self.shards[self.hash.hash_one(key) as usize % self.shards.len()]
     }
 
-    fn read(&self, key: K, position: usize) -> Result<Option<V>, ()> {
+    fn read(
+        &self,
+        key: K,
+        position: usize,
+        load: impl FnOnce() -> Option<V>,
+    ) -> Result<Option<V>, ()> {
         let mut shard = self.shard(key).lock();
-        let version = shard.entry(key).or_insert(Version {
+        let version = shard.entry(key).or_insert_with(|| Version {
             reader: 0,
             writer: 0,
-            value: None,
+            value: load(),
         });
         if version.writer > position {
             return Err(());
@@ -196,6 +214,7 @@ impl<K: Copy + Eq + Hash, V: Copy> Table<K, V> {
             shard
                 .into_inner()
                 .into_iter()
+                .filter(|(_, version)| version.writer != 0)
                 .filter_map(|(key, version)| diff(key, version.value?))
                 .collect::<Vec<_>>()
         });
@@ -217,6 +236,7 @@ impl<K: Copy + Eq + Hash, V: Copy> Table<K, V> {
             shard
                 .into_inner()
                 .into_iter()
+                .filter(|(_, version)| version.writer != 0)
                 .filter_map(|(k, v)| Some((k, v.value?)))
         })
     }
@@ -243,9 +263,11 @@ impl Database for Reads<'_> {
         if *address == EIP2935_HISTORY_ADDRESS {
             self.invalid.set(true);
         }
-        match self.changes.accounts.read(*address, self.position) {
+        match self.changes.accounts.read(*address, self.position, || {
+            self.parent.account_record(address)
+        }) {
             Ok(Some(record)) => Ok(Some(record.to_account_info())),
-            Ok(None) => self.parent.get_account(address),
+            Ok(None) => Ok(None),
             Err(()) => {
                 self.invalid.set(true);
                 Ok(None)
@@ -261,9 +283,18 @@ impl Database for Reads<'_> {
         if *address == EIP2935_HISTORY_ADDRESS {
             self.invalid.set(true);
         }
-        match self.changes.storage.read((*address, *slot), self.position) {
+        match self
+            .changes
+            .storage
+            .read((*address, *slot), self.position, || {
+                Some(
+                    self.parent
+                        .get_storage(address, slot)
+                        .expect("infallible snapshot"),
+                )
+            }) {
             Ok(Some(value)) => Ok(value),
-            Ok(None) => self.parent.get_storage(address, slot),
+            Ok(None) => unreachable!("storage reads return a word"),
             Err(()) => {
                 self.invalid.set(true);
                 Ok(U256::ZERO)
@@ -280,7 +311,13 @@ impl Database for Reads<'_> {
 impl Changes {
     pub(super) fn account(&self, address: Address) -> Option<AccountInfo> {
         let shard = self.accounts.shard(address).lock();
-        Some(shard.get(&address)?.value?.to_account_info())
+        Some(
+            shard
+                .get(&address)
+                .filter(|v| v.writer != 0)?
+                .value?
+                .to_account_info(),
+        )
     }
 
     // A system call after the user transactions needs every final write.
@@ -327,6 +364,7 @@ impl Changes {
             let mut shard = self.accounts.shard(update.address).lock();
             let Some(record) = shard
                 .get_mut(&update.address)
+                .filter(|v| v.writer != 0)
                 .and_then(|v| v.value.as_mut())
             else {
                 return true;
@@ -548,10 +586,10 @@ mod tests {
                 raw: Bytes::new(),
                 hint: None,
                 verified: None,
-                tx: Recovered::new_unchecked(
+                tx: Arc::new(Recovered::new_unchecked(
                     CwTxEnvelope::Ethereum(TxEnvelope::Eip1559(tx)),
                     Address::repeat_byte(trader),
-                ),
+                )),
             }
         };
 
@@ -573,26 +611,45 @@ mod tests {
         assert_eq!(queue.claim(None), Some(2));
         assert_eq!(queue.claim(None), Some(3));
         assert_eq!(queue.claim(None), None);
+
+        // The overlapping sender and slot form one edge from 1 to 2.
+        let txs = [order(1, 1), order(2, 1), order(2, 1), order(1, 2)];
+        let mut queue = Schedule::new(&txs);
+        assert_eq!(queue.children.len(), 3);
+        assert_eq!(queue.claim(None), Some(0));
+        assert_eq!(queue.claim(None), None);
+        assert_eq!(queue.claim(Some(0)), Some(1));
+        assert_eq!(queue.claim(None), Some(3));
+        assert_eq!(queue.claim(Some(1)), Some(2));
+        assert_eq!(queue.claim(None), None);
     }
 
     #[test]
     fn speculation_rejects_reversed_reads_and_writes() {
         let table = Table::<u64, u64>::new(2);
 
+        // A repeated parent read can reuse a value without exporting a write.
+        assert_eq!(table.read(6, 1, || Some(9)).unwrap(), Some(9));
+        assert_eq!(
+            table.read(6, 2, || panic!("already read")).unwrap(),
+            Some(9)
+        );
+
         // A later read has already returned the parent value.
-        assert_eq!(table.read(7, 2).unwrap(), None);
+        assert_eq!(table.read(7, 2, || None).unwrap(), None);
         assert!(table.write(7, 1, 41).is_none());
 
         // An earlier read or write cannot observe a later write.
         table.write(8, 2, 42).unwrap();
-        assert!(table.read(8, 1).is_err());
+        assert!(table.read(8, 1, || None).is_err());
         assert!(table.write(8, 1, 41).is_none());
 
         // Reading the same version out of order is harmless.
-        assert_eq!(table.read(8, 4).unwrap(), Some(42));
-        assert_eq!(table.read(8, 3).unwrap(), Some(42));
+        assert_eq!(table.read(8, 4, || None).unwrap(), Some(42));
+        assert_eq!(table.read(8, 3, || None).unwrap(), Some(42));
         table.write(8, 4, 43).unwrap();
-        assert_eq!(table.read(8, 5).unwrap(), Some(43));
+        assert_eq!(table.read(8, 5, || None).unwrap(), Some(43));
+        assert_eq!(table.writes().collect::<Vec<_>>(), vec![(8, 43)]);
     }
 
     #[test]
@@ -681,7 +738,7 @@ mod tests {
                         raw: raw.clone(),
                         hint: None,
                         verified: None,
-                        tx: decode(raw, *sender)?,
+                        tx: Arc::new(decode(raw, *sender)?),
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()

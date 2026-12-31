@@ -29,7 +29,7 @@ shows local finality, an optional Exoware index and a multi-validator fleet.
 
 ```rust,ignore
 use commonware_evm::{
-    EvmConfig, EvmNode, FnDsa512Preset, OrchestratorConfig, ValidatorNetwork,
+    EvmConfig, EvmNode, WotsCPreset, OrchestratorConfig, ValidatorNetwork,
     lookup_peers,
     rules::{AdminValidatorPolicy, FeePolicy},
 };
@@ -47,7 +47,7 @@ let _transport = transport.start();
 let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(8)))?;
 let (node, consensus_handle) = EvmNode::builder(
     EvmConfig::default(),
-    FnDsa512Preset::new(signer),
+    WotsCPreset::new(name, Some(&vote_seed), committees)?,
     AdminValidatorPolicy::from_bootstrap_spec(&admin_spec, genesis_peers),
     strategy,
 )
@@ -131,6 +131,12 @@ cached parent   execute 0..N ------------> stage writes --> seal
 cold parent     stage A ----+-> execute A ---+--> execute B --> seal
                             +-> load B ------+
 ```
+
+When starting from genesis, the validator reserves space for storage
+slots using half of `state_cache_bytes`. The fleet's admission mirror
+does the same. This limits copying and rehashing while the state grows.
+The account, storage and code entries still share the full budget.
+The hash index and unused capacity also consume memory.
 
 The second half sees the preceding writes. A different branch loads its
 own reads from its QMDB batches.
@@ -337,10 +343,24 @@ An interior finalization can start Simplex without the previous epoch's last
 block. At a boundary the next epoch starts from the finalized block commitment.
 A completed store recovers locally on restart.
 
-The FN-DSA-512 and ML-DSA-65 presets offer ML-KEM-768 with encrypted CUPS
-streams. The hash-based example uses SLH-DSA-BLAKE3-128f for the SAKE
-handshake and independent WOTS+C signing chains for the two SIPS directions.
-SIPS authenticates records in cleartext.
+The examples use SLH-DSA-SHAKE-128f for the SAKE handshake and independent
+WOTS+C signing chains for the two SIPS directions. SIPS authenticates
+records in cleartext. Hosts can also select the FN-DSA-512 or ML-DSA-65
+preset with ML-KEM-768 and encrypted CUPS streams.
+
+### Keccak network profile
+
+Both examples use Keccak-256 WOTS+C with W512 parameters for votes,
+streams and wallet payments. Start with fresh keys and empty storage.
+All validators and wallets must agree on the network profile.
+Keccak-256 hashes the signed transaction bytes, the ordered list of
+transaction hashes with the other block fields, and all QMDB commitments.
+Ethereum transaction, receipt and header hashing follow their ordinary
+encoding rules. SHAKE256 expands WOTS+C secrets.
+
+The Reed-Solomon shard commitments and signed SIPS records use 16 KiB
+chunks. The signature covers a commitment to every byte in the frame.
+The record suite has its own authenticated domain.
 
 ### WOTS+C votes
 

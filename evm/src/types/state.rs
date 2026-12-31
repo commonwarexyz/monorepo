@@ -5,8 +5,8 @@ use bytes::BufMut;
 use commonware_codec::{
     EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read, ReadExt as _, Write,
 };
-use commonware_cryptography::{Hasher, blake3};
-use commonware_cryptography_blake3::Blake3;
+use commonware_cryptography::{Hasher, keccak256};
+use commonware_cryptography_keccak::Keccak256;
 use commonware_parallel::Strategy;
 use commonware_utils::sequence::FixedBytes;
 use evm2::evm::AccountInfo;
@@ -44,12 +44,27 @@ pub const fn code_hash_key(hash: B256) -> CodeHashKey {
     FixedBytes::new(hash.0)
 }
 
-/// Computes the `StorageQmdb` key for `(address, slot)` using `Blake3`.
-pub fn storage_db_key(address: Address, slot: U256) -> blake3::Digest {
+fn storage_key_input(address: Address, slot: U256) -> [u8; 52] {
     let mut input = [0u8; 52];
     input[..20].copy_from_slice(address.as_slice());
-    input[20..52].copy_from_slice(&slot.to_be_bytes::<32>());
-    Blake3::hash(&[&input[..]])
+    input[20..].copy_from_slice(&slot.to_be_bytes::<32>());
+    input
+}
+
+/// Computes the `StorageQmdb` key for `(address, slot)` using `Keccak256`.
+pub fn storage_db_key(address: Address, slot: U256) -> keccak256::Digest {
+    Keccak256::hash(&[&storage_key_input(address, slot)])
+}
+
+// Keep request order. Each staged position belongs to its input slot.
+pub(crate) fn storage_db_keys(
+    slots: impl Iterator<Item = (Address, U256)>,
+    strategy: &impl Strategy,
+) -> Vec<keccak256::Digest> {
+    let inputs = slots
+        .map(|(address, slot)| storage_key_input(address, slot))
+        .collect::<Vec<_>>();
+    Keccak256::hash_many(&inputs, strategy)
 }
 
 /// Fixed 72-byte EVM account record stored in `AccountsQmdb`:

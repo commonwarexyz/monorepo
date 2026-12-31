@@ -13,8 +13,8 @@ use crate::types::{
 use ahash::{AHashMap, AHashSet, RandomState};
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256, map::IndexMap};
 use commonware_codec::RangeCfg;
-use commonware_cryptography::blake3;
-use commonware_cryptography_blake3::Blake3;
+use commonware_cryptography::keccak256;
+use commonware_cryptography_keccak::Keccak256;
 use commonware_evm_rules::{
     BASE_SYSTEM_ACCOUNTS, EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE, PolicyError,
     StateSnapshot,
@@ -33,7 +33,7 @@ use commonware_storage::{
     },
     merkle::mmr,
     qmdb::{Error as QmdbError, current::unordered::fixed::partitioned::p256, immutable::variable},
-    translator::TwoCap,
+    translator::{FourCap, TwoCap},
 };
 use commonware_utils::{NZU64, NZUsize};
 use evm2::{
@@ -54,18 +54,19 @@ use std::{
 
 /// Partitioned `current::unordered::fixed` QMDB storing 72-byte [`AccountRecord`]s.
 pub type AccountsQmdb<E, S> =
-    p256::Db<mmr::Family, E, AccountKey, AccountRecord, Blake3, TwoCap, 32, S>;
+    p256::Db<mmr::Family, E, AccountKey, AccountRecord, Keccak256, FourCap, 32, S>;
 
 /// Partitioned `current::unordered::fixed` QMDB storing 32-byte [`StorageSlotValue`]s keyed by
-/// `Blake3(address || slot_be)`.
+/// `Keccak256(address || slot_be)`.
 pub type StorageQmdb<E, S> =
-    p256::Db<mmr::Family, E, blake3::Digest, StorageSlotValue, Blake3, TwoCap, 32, S>;
+    p256::Db<mmr::Family, E, keccak256::Digest, StorageSlotValue, Keccak256, FourCap, 32, S>;
 
 /// Append-only `immutable::variable` QMDB storing contract bytecodes and `0xefaa01` PQ key blobs.
 ///
 /// The inactivity floor is never advanced (`Location::new(0)`), so all deployed bytecodes and
 /// registered public keys remain permanently readable and verifiable.
-pub type CodeQmdb<E, S> = variable::Db<mmr::Family, E, CodeHashKey, CodeBytes, Blake3, TwoCap, S>;
+pub type CodeQmdb<E, S> =
+    variable::Db<mmr::Family, E, CodeHashKey, CodeBytes, Keccak256, TwoCap, S>;
 
 /// 3-QMDB [`DatabaseSet`] managed by `glue::stateful::Stateful`.
 pub type EvmDatabases<E, S> = (
@@ -117,7 +118,7 @@ where
             replay_buffer: io_buffer,
         },
         grafted_metadata_partition: format!("{partition_prefix}-accounts-grafted"),
-        translator: TwoCap,
+        translator: FourCap,
         init_buffer,
         init_concurrency,
     };
@@ -137,7 +138,7 @@ where
             replay_buffer: io_buffer,
         },
         grafted_metadata_partition: format!("{partition_prefix}-storage-grafted"),
-        translator: TwoCap,
+        translator: FourCap,
         init_buffer,
         init_concurrency,
     };
@@ -310,7 +311,7 @@ where
         return Ok(());
     }
     let (_, stor_batch, _) = batches;
-    let skeys: Vec<blake3::Digest> = missing
+    let skeys: Vec<keccak256::Digest> = missing
         .iter()
         .map(|&n| storage_db_key(EIP2935_HISTORY_ADDRESS, U256::from(n % 8191)))
         .collect();
@@ -404,6 +405,18 @@ impl StateMisses {
 }
 
 impl PreloadedDb {
+    /// Reserve half the decoded state budget for storage keys and values.
+    /// Leave the other half for accounts and code. The split is an
+    /// allocation hint. Only the total retained bytes limit the cache.
+    pub fn reserve_storage(&mut self, budget: usize) {
+        let slots = budget / 2 / size_of::<((Address, U256), U256)>();
+        let additional = slots.saturating_sub(self.storage.len());
+
+        // A large configured ceiling need not fit in a single allocation.
+        // The table can still grow incrementally as values arrive.
+        let _ = self.storage.try_reserve_exact(additional);
+    }
+
     /// Constructs a complete in-memory [`PreloadedDb`] seeded directly from a genesis allocation.
     pub fn from_genesis_alloc(
         alloc: &BTreeMap<Address, GenesisAccount>,
@@ -555,6 +568,15 @@ impl PreloadedDb {
         );
     }
 
+    pub(crate) fn account_record(&self, address: &Address) -> Option<AccountRecord> {
+        self.accounts.get(address).copied().unwrap_or_else(|| {
+            if !self.complete {
+                self.misses.lock().accounts.insert(*address);
+            }
+            None
+        })
+    }
+
     // The outer option distinguishes a missing read from a known empty value.
     pub(crate) fn loaded_account(&self, address: &Address) -> Option<Option<AccountInfo>> {
         self.accounts
@@ -629,10 +651,7 @@ impl DatabaseRef for PreloadedDb {
     type Error = Infallible;
 
     fn get_account(&self, address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
-        Ok(self.loaded_account(address).unwrap_or_else(|| {
-            self.misses.lock().accounts.insert(*address);
-            None
-        }))
+        Ok(self.account_record(address).map(|a| a.to_account_info()))
     }
 
     fn get_code_by_hash(&self, code_hash: &B256) -> Result<Bytecode, Self::Error> {

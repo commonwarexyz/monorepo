@@ -18,7 +18,8 @@ send Bob 17 wei            2        K2            17 wei   success
 * Alice knows K0. The chain learns it from the first call.
 ```
 
-A WOTS+C spending key signs one message. Alice can sign both calls
+The wallet uses Keccak-256 WOTS+C with W512 parameters and SHAKE256 for
+secret expansion. A spending key signs one message. Alice can sign both calls
 before the first one lands. The validator must process them in order.
 
 ## How Bob can fund Alice before she registers

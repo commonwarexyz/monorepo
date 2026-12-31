@@ -1,7 +1,8 @@
 //! WOTS+C one-time signatures for individual messages, ordered streams and consensus votes.
 //!
-//! A [Variant] pairs a [HashFamily] ([Blake3], [Sha256] or [Sha3]) with a [Parameters] profile. The
-//! profile sets the node width `n` in bytes, radix `w`, chain count `l` and target digit sum.
+//! A [Variant] pairs a [HashFamily] ([Blake3], [Sha256], [Keccak] or [Sha3]) with a
+//! [Parameters] profile. The profile sets the node width `n` in bytes, radix `w`, chain count
+//! `l` and target digit sum.
 //!
 //! ```text
 //!   profile        chain bits    n     w    l    target sum   sig bytes   chained sig
@@ -126,13 +127,14 @@ commonware_macros::stability_scope!(ALPHA {
     }
 
     pub use scheme::{
-        BatchItem, Blake3, ChainSigner, ChainVerifier, ChainedSignature, Error, HashFamily, LABEL_LEN, Label,
+        BatchItem, Blake3, ChainSigner, ChainVerifier, ChainedSignature, Error, HashFamily, Keccak,
+        LABEL_LEN, Label,
         Parameters, PreparedKey, PublicKey, SEED_LEN, Sha3, Sha256, Signature, Variant, W16, W256,
         W256_192, W256_256, W256Balanced, W512, W1024, W2048, WotsC, WotsCBlake3_192,
         WotsCBlake3_256, WotsCBlake3W16, WotsCBlake3W256, WotsCBlake3W256Balanced, WotsCBlake3W512,
         WotsCBlake3W1024, WotsCBlake3W2048, WotsCSha3_192, WotsCSha3_256, WotsCSha3W16,
         WotsCSha3W256, WotsCSha3W256Balanced, WotsCSha3W512, WotsCSha3W1024, WotsCSha3W2048,
         WotsCSha256_192, WotsCSha256_256, WotsCSha256W16, WotsCSha256W256, WotsCSha256W256Balanced,
-        WotsCSha256W512, WotsCSha256W1024, WotsCSha256W2048, verify_batch,
+        WotsCSha256W512, WotsCSha256W1024, WotsCSha256W2048, WotsCKeccakW512, verify_batch,
     };
 });

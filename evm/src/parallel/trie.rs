@@ -16,10 +16,63 @@
 //! path or an inline node, so the top builder takes those leaves directly.
 
 use alloy_primitives::B256;
-use alloy_trie::{HashBuilder, Nibbles, root::adjust_index_for_rlp};
+use alloy_rlp::Encodable as _;
+use alloy_trie::{
+    HashBuilder, Nibbles, TrieMask,
+    nodes::{BranchNodeRef, LeafNodeRef, RlpNode},
+    root::adjust_index_for_rlp,
+};
+use commonware_cryptography_keccak::keccak256_many;
 use commonware_parallel::Strategy;
 
-const WIDTH: usize = 256;
+const RADIX: usize = 16;
+const WIDTH: usize = RADIX * RADIX;
+
+// A short child is its own RLP reference. Longer children use Keccak-256.
+fn references(rlps: &[Vec<u8>; RADIX]) -> [RlpNode; RADIX] {
+    let mut hashes = [[0; 32]; RADIX];
+    keccak256_many(rlps, &mut hashes);
+    std::array::from_fn(|i| {
+        if rlps[i].len() < B256::len_bytes() {
+            RlpNode::from_rlp(&rlps[i])
+        } else {
+            RlpNode::word_rlp(&B256::from(hashes[i]))
+        }
+    })
+}
+
+// The last byte selects two branches. All their children exist, so
+// every leaf has the empty remaining path. Alloy encodes both levels.
+//
+//    00 ... 0f     10 ... 1f         f0 ... ff
+//     |      |      |      |          |      |
+//     +-- 0 -+      +-- 1 -+    ...   +-- f -+
+//         |             |                 |
+//         +-------------+-----------------+
+//                       |
+//                     root
+fn complete<'a, T, V: AsRef<[u8]>>(items: &'a [T], encode: &impl Fn(&'a T) -> V) -> B256 {
+    let full = TrieMask::from(u16::MAX);
+    let empty = Nibbles::default();
+    let mut leaves: [Vec<u8>; RADIX] = std::array::from_fn(|_| Vec::new());
+    let mut branches: [Vec<u8>; RADIX] = std::array::from_fn(|_| Vec::new());
+
+    // Reuse the leaf buffers across the sixteen rows.
+    for (row, parent) in items.chunks_exact(RADIX).zip(&mut branches) {
+        for (item, leaf) in row.iter().zip(&mut leaves) {
+            leaf.clear();
+            let value = encode(item);
+            let node = LeafNodeRef::new(&empty, value.as_ref());
+            leaf.reserve(node.length());
+            node.encode(leaf);
+        }
+        BranchNodeRef::new(&references(&leaves), full).encode(parent);
+    }
+    BranchNodeRef::new(&references(&branches), full)
+        .rlp(&mut Vec::new())
+        .as_hash()
+        .expect("a complete branch has a hash reference")
+}
 
 pub(crate) fn root<'a, T: Sync, V: AsRef<[u8]>>(
     items: &'a [T],
@@ -28,11 +81,7 @@ pub(crate) fn root<'a, T: Sync, V: AsRef<[u8]>>(
 ) -> B256 {
     // Each worker sees only the final byte of the key.
     let branches = strategy.map_collect_vec(items.chunks_exact(WIDTH).skip(1), |chunk| {
-        let mut builder = HashBuilder::default();
-        for (offset, item) in chunk.iter().enumerate() {
-            builder.add_leaf(Nibbles::unpack([offset as u8]), encode(item).as_ref());
-        }
-        builder.root()
+        complete(chunk, &encode)
     });
 
     // Only the first run needs to move zero behind 127 in RLP order.

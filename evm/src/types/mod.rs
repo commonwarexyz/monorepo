@@ -1,12 +1,13 @@
 //! Consensus blocks, authenticated state and finalized execution outcomes.
 
 pub mod block;
+pub mod shard;
 pub mod state;
 
 use alloy_consensus::Header;
 use alloy_primitives::{Address, B256, Bytes};
 pub use block::{BlockLimits, EvmBlock, MAX_TX_BYTES};
-use commonware_cryptography::blake3;
+use commonware_cryptography::keccak256;
 use commonware_cryptography_wots_c::consensus::EpochCommitment;
 use commonware_evm_rules::CanonicalReceipt;
 use commonware_storage::{merkle::mmr, qmdb::sync};
@@ -25,8 +26,8 @@ pub const P2P_NAMESPACE: &[u8] = b"_COMMONWARE_EVM_P2P";
 /// Domain separator for transaction signing.
 pub const TX_NAMESPACE: &[u8] = b"_COMMONWARE_EVM_TX";
 
-/// Default blocks per consensus epoch.
-pub const DEFAULT_BLOCKS_PER_EPOCH: u64 = 864_000;
+/// The default epoch fits one voting tree per validator.
+pub const DEFAULT_BLOCKS_PER_EPOCH: u64 = crate::consensus::wots::EPOCH_LENGTH;
 
 /// Default leader term length (views per leader).
 pub const DEFAULT_TERM_LENGTH: u64 = 16;
@@ -35,15 +36,15 @@ pub const DEFAULT_TERM_LENGTH: u64 = 16;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QmdbRoots {
     /// Canonical root of `AccountsQmdb`.
-    pub accounts_root: blake3::Digest,
+    pub accounts_root: keccak256::Digest,
     /// Canonical root of `StorageQmdb`.
-    pub storage_root: blake3::Digest,
+    pub storage_root: keccak256::Digest,
     /// State-sync target (ops root + range) for `AccountsQmdb`.
-    pub accounts_target: sync::Target<mmr::Family, blake3::Digest>,
+    pub accounts_target: sync::Target<mmr::Family, keccak256::Digest>,
     /// State-sync target (ops root + range) for `StorageQmdb`.
-    pub storage_target: sync::Target<mmr::Family, blake3::Digest>,
+    pub storage_target: sync::Target<mmr::Family, keccak256::Digest>,
     /// State-sync target (ops root + range) for `CodeQmdb`.
-    pub code_target: sync::Target<mmr::Family, blake3::Digest>,
+    pub code_target: sync::Target<mmr::Family, keccak256::Digest>,
 }
 
 /// Complete finalized block event delivered asynchronously to [`crate::outbox::FinalizedBlockSink`].
@@ -68,7 +69,7 @@ pub struct FinalizedBlock {
     /// Authenticated 3-QMDB roots and sync targets after applying this block.
     pub qmdb_roots: QmdbRoots,
     /// Voting commitment for the next epoch, when the schedule advances.
-    pub voting_commitment: Option<EpochCommitment<blake3::Digest>>,
+    pub voting_commitment: Option<EpochCommitment<keccak256::Digest>>,
     /// Canonical bytes of the proposing validator's stable name.
     pub leader: Bytes,
     /// Encoded consensus block size, excluding transport framing.

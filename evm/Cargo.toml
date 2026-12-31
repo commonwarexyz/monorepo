@@ -37,8 +37,8 @@ commonware-coding.workspace = true
 commonware-coding-reed-solomon = { workspace = true, features = ["std"] }
 commonware-consensus.workspace = true
 commonware-cryptography = { workspace = true, features = ["std"] }
-commonware-cryptography-blake3 = { workspace = true, features = ["std"] }
 commonware-cryptography-fn-dsa = { workspace = true, features = ["std"] }
+commonware-cryptography-keccak = { workspace = true, features = ["std"] }
 commonware-cryptography-ml-dsa = { workspace = true, features = ["std"] }
 commonware-cryptography-ml-kem = { workspace = true, features = ["std"] }
 commonware-cryptography-slh-dsa = { workspace = true, features = ["std"] }

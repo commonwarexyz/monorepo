@@ -23,10 +23,15 @@ If both payments land in the same block, both output lines show the
 block's closing balance of 34 wei.
 
 The [node](src/bin/node/main.rs) uses [commonware-evm](../../evm/README.md)
-with FN-DSA-512 votes, authenticated lookup and a temporary QMDB directory.
+with Keccak-256 WOTS+C votes, authenticated lookup and a temporary QMDB
+directory. SLH-DSA-SHAKE-128f authenticates the handshake. Each direction
+uses a separate WOTS+C chain to sign cleartext SIPS records. Both EVM
+binaries use mailloc. The fleet retains up to 16 GiB of freed pages for
+reuse. The local node uses the allocator defaults.
 The validator listens on `127.0.0.1:8228` for peer traffic. Use `--port` to
 change the port, `--chain-id` to select the chain and `--seed` to set the
-local validator key. One validator is enough to exercise the code paths
+demo handshake key. Each run generates a fresh voting tree for one
+256-block epoch. One validator is enough to exercise the code paths
 on a laptop. It provides no fault tolerance.
 
 Each invocation generates a new wallet and keeps its signing reservations
@@ -121,13 +126,11 @@ hold up every later height. The single-region fleet gives a fetch attempt
 latency and bandwidth of your deployment. Every replica must report the
 full workload before a run is complete.
 
-Pass `--workers` to set the compute budget per validator. The leader
-reserves one third for admission and workload checks, rounded down.
-Each validator reserves one third for execution. The rest handles
-consensus, signature checks and QMDB. For 52 workers the leader has 17
-for admission, 17 for execution and 18 for the shared work. Followers
-have 17 for execution and 35 for shared work. A stage without a dedicated worker
-shares the consensus pool.
+Pass `--workers` to set the compute budget per validator. With 52 workers,
+the leader uses 35 for admission and workload checks, 10 for execution
+and 7 for shared work. Followers use 10 for execution and 42 for shared
+work. Consensus, signature checks and QMDB share that pool. With a
+smaller budget an unstaffed stage shares the same pool.
 
 Each validator shares a 2,048 MiB page cache across the state and consensus
 journals. Pass `--page-cache-mib` to `generate` to change the budget. Journal
@@ -135,10 +138,6 @@ cache hits include reads served from the in-memory tail. The separate
 `--state-cache-mib` budget covers the keys, values and code bytes of a
 decoded parent. It defaults to 256 MiB. Zero disables this cache. Its
 budget excludes allocation overhead and concurrent execution snapshots.
-
-The fleet binary uses mailloc. Once it has used 16 GiB, it keeps that
-much memory available for reuse. The process can grow beyond this
-threshold. Applications embedding the EVM choose their own allocator.
 
 ### Uniform traffic
 

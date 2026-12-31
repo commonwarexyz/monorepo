@@ -12,8 +12,8 @@ use commonware_consensus::{
     Application, Block, Handoff, Reporter,
     simplex::marshal::{Update, ancestry::Ancestry},
 };
-use commonware_cryptography::{Digested, Digestible as _, blake3::Digest};
-use commonware_utils::sync::Mutex;
+use commonware_cryptography::{Digested, Digestible as _, keccak256::Digest};
+use commonware_utils::sync::{Mutex, Notify};
 use std::{
     collections::VecDeque,
     sync::{Arc, Weak},
@@ -25,17 +25,23 @@ struct Child<B> {
     block: Weak<B>,
 }
 
-pub(super) struct Incoming<B>(Mutex<VecDeque<Child<B>>>);
+pub(super) struct Incoming<B> {
+    children: Mutex<VecDeque<Child<B>>>,
+    offered: Notify,
+}
 
 impl<B> Default for Incoming<B> {
     fn default() -> Self {
-        Self(Mutex::new(VecDeque::new()))
+        Self {
+            children: Mutex::new(VecDeque::new()),
+            offered: Notify::new(),
+        }
     }
 }
 
 impl<B: Block<Digest = Digest>> Incoming<B> {
     pub(super) fn offer(&self, block: &Digested<B>) {
-        let mut children = self.0.lock();
+        let mut children = self.children.lock();
         children.retain(|entry| entry.digest != block.digest() && entry.block.strong_count() != 0);
 
         // Keep at most the finalized delivery window. Losing a hint only
@@ -48,10 +54,29 @@ impl<B: Block<Digest = Digest>> Incoming<B> {
             digest: block.digest(),
             block: Arc::downgrade(&block.inner_shared()),
         });
+        drop(children);
+        self.offered.notify_waiters();
+    }
+
+    // A hint can arrive between advancing the image and sealing the
+    // block. Subscribe before inspecting the queue to cover both orders.
+    pub(super) async fn available(&self, parent: Digest) {
+        loop {
+            let offered = self.offered.notified();
+            if self
+                .children
+                .lock()
+                .iter()
+                .any(|entry| entry.parent == parent && entry.block.strong_count() != 0)
+            {
+                return;
+            }
+            offered.await;
+        }
     }
 
     pub(super) fn child(&self, parent: Digest) -> Option<(Digest, Arc<B>)> {
-        let mut children = self.0.lock();
+        let mut children = self.children.lock();
         let index = children.iter().rposition(|entry| entry.parent == parent)?;
         let child = children.remove(index)?;
         Some((child.digest, child.block.upgrade()?))

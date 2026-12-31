@@ -11,9 +11,9 @@ use crate::{
             verify_signature,
         },
         storage::{
-            AccountMeta, KeySlotMeta, account_meta_at, ethereum_signer, install_key, key_id_at,
-            key_meta_at, load_key_blob, read_key_escrow, read_key_selectors, read_key_target,
-            read_nonce_2d, selector_allowed, slot_account_meta, slot_key_id, slot_key_meta,
+            AccountMeta, KeySlotMeta, account_meta_at, account_meta_input, ethereum_signer,
+            install_key, key_id_at, key_id_input, key_meta_at, key_meta_input, load_key_blob,
+            read_key_escrow, read_key_selectors, read_key_target, read_nonce_2d, selector_allowed,
             stage_key_blob, write_account_meta, write_key_escrow, write_nonce_2d,
         },
         wots,
@@ -25,6 +25,7 @@ use alloy_consensus::transaction::Recovered;
 use alloy_eips::{eip2718::Typed2718, eip2930::AccessList};
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, TxKind, U256, keccak256};
 use alloy_rlp::{Decodable, Encodable as _, Header, RlpDecodable, RlpEncodable};
+use commonware_cryptography_keccak::keccak256_many;
 use evm2::{
     AnyError, Evm,
     env::TxEnvExt,
@@ -337,20 +338,38 @@ struct KeySlots {
 
 impl From<TxAaNative> for AaEnvelope {
     fn from(tx: TxAaNative) -> Self {
-        // Stateless validation rejects any excess witnesses before lookup.
-        let slots = tx
-            .signers
-            .iter()
-            .take(MAX_AA_SIGNERS)
-            .map(|w| KeySlots {
-                meta: slot_key_meta(tx.sender, w.key_slot),
-                id: slot_key_id(tx.sender, w.key_slot),
+        // The payload digests and the storage slots are all independent.
+        // Stateless validation rejects excess signers before slot lookup.
+        //
+        //   data | access list | spec | account | meta 0 | id 0 | meta 1 | id 1 | ...
+        let list = alloy_rlp::encode(&tx.access_list);
+        let mut keys = Vec::with_capacity(1 + 2 * tx.signers.len().min(MAX_AA_SIGNERS));
+        keys.push(account_meta_input(tx.sender));
+        for witness in tx.signers.iter().take(MAX_AA_SIGNERS) {
+            keys.push(key_meta_input(tx.sender, witness.key_slot));
+            keys.push(key_id_input(tx.sender, witness.key_slot));
+        }
+        let mut inputs = Vec::with_capacity(3 + keys.len());
+        inputs.extend([
+            tx.data.as_ref(),
+            list.as_slice(),
+            tx.bootstrap_spec.as_ref(),
+        ]);
+        inputs.extend(keys.iter().map(Vec::as_slice));
+        let mut hashes = vec![[0u8; 32]; inputs.len()];
+        keccak256_many(&inputs, &mut hashes);
+        let digest = tx.digest_with_fields(&hashes[0], &hashes[1], &hashes[2]);
+        let slots = hashes[4..]
+            .chunks_exact(2)
+            .map(|pair| KeySlots {
+                meta: U256::from_be_bytes(pair[0]),
+                id: U256::from_be_bytes(pair[1]),
             })
             .collect();
         Self {
-            digest: tx.signing_digest(),
-            account: slot_account_meta(tx.sender),
             tx,
+            digest,
+            account: U256::from_be_bytes(hashes[3]),
             slots,
         }
     }
@@ -431,7 +450,14 @@ impl TxAaNative {
     pub fn signing_digest(&self) -> B256 {
         let mut al_rlp = Vec::new();
         self.access_list.encode(&mut al_rlp);
+        self.digest_with_fields(
+            &keccak256(&self.data).0,
+            &keccak256(&al_rlp).0,
+            &keccak256(&self.bootstrap_spec).0,
+        )
+    }
 
+    fn digest_with_fields(&self, data: &[u8; 32], list: &[u8; 32], spec: &[u8; 32]) -> B256 {
         let mut buf = Vec::with_capacity(256);
         buf.extend_from_slice(DOMAIN_AA_TX);
         buf.extend_from_slice(&self.chain_id.to_be_bytes());
@@ -452,10 +478,10 @@ impl TxAaNative {
             }
         }
         buf.extend_from_slice(&self.value.to_be_bytes::<32>());
-        buf.extend_from_slice(keccak256(&self.data).as_slice());
-        buf.extend_from_slice(keccak256(&al_rlp).as_slice());
+        buf.extend_from_slice(data);
+        buf.extend_from_slice(list);
         buf.push(self.access_mode);
-        buf.extend_from_slice(keccak256(&self.bootstrap_spec).as_slice());
+        buf.extend_from_slice(spec);
         buf.extend_from_slice(&(self.signers.len() as u16).to_be_bytes());
         for w in &self.signers {
             buf.extend_from_slice(&w.key_slot.to_be_bytes());
@@ -1237,6 +1263,41 @@ mod tests {
                 signature: Bytes::from_static(&[0xaa; 64]),
             }],
         };
+
+        // Slot pairs follow the four independent fields in the batch.
+        // Cross a full Keccak rate block and the maximum signer count.
+        for (size, count) in [(0, 0), (135, 1), (136, 2), (137, 3), (288, MAX_AA_SIGNERS)] {
+            let mut input = tx.clone();
+            input.data = Bytes::from(vec![0x93; size]);
+            input.bootstrap_spec = Bytes::from(vec![0x51; 2 * size]);
+            input
+                .access_list
+                .0
+                .push(alloy_eips::eip2930::AccessListItem {
+                    address: input.sender,
+                    storage_keys: vec![B256::repeat_byte(0x64); count],
+                });
+            input.signers = (1..=count)
+                .map(|index| AaSignerWitness {
+                    key_slot: index as u16,
+                    signature: Bytes::new(),
+                })
+                .collect();
+            let prepared = AaEnvelope::from(input.clone());
+            assert_eq!(prepared.digest, input.signing_digest());
+            assert_eq!(prepared.account, crate::aa::slot_account_meta(input.sender));
+            assert_eq!(prepared.slots.len(), count);
+            for (slots, signer) in prepared.slots.iter().zip(&input.signers) {
+                assert_eq!(
+                    slots.meta,
+                    crate::aa::slot_key_meta(input.sender, signer.key_slot)
+                );
+                assert_eq!(
+                    slots.id,
+                    crate::aa::slot_key_id(input.sender, signer.key_slot)
+                );
+            }
+        }
 
         let raw = tx.encode_2718();
         assert_eq!(raw[0], TX_AA_NATIVE_TYPE);

@@ -10,7 +10,9 @@ use crate::{
 use ahash::AHashSet;
 use alloy_consensus::{Transaction as _, transaction::Recovered};
 use alloy_eips::eip2718::{Decodable2718 as _, Typed2718 as _};
-use alloy_primitives::{Address, B256, Bytes, U256, U512, keccak256};
+use alloy_primitives::{Address, B256, Bytes, U256, U512};
+use commonware_cryptography::Hasher as _;
+use commonware_cryptography_keccak::Keccak256;
 use commonware_evm_rules::{
     ACCOUNT_MANAGER_ADDRESS, AaAuthMode, CwBlockEnv, CwEvmTypes, CwTxEnvelope, TxAaNative,
     aa::{
@@ -85,7 +87,7 @@ impl From<HandlerError> for MempoolError {
 struct Decoded {
     raw: Bytes,
     hash: B256,
-    recovered: Recovered<CwTxEnvelope>,
+    recovered: Arc<Recovered<CwTxEnvelope>>,
     relayed: bool,
 }
 
@@ -126,8 +128,11 @@ impl<E: Context + Spawner, S: Strategy> NodeHandle<E, S> {
         let decoder = pool.clone();
         let (entries, reads) = strategy
             .spawn(count, move |strategy| {
-                let entries = strategy
-                    .map_collect_vec(entries, |(raw, approval)| decoder.decode(&raw, approval));
+                let entries = decoder.decode_batch(
+                    entries.len(),
+                    |i| (&entries[i].0, entries[i].1),
+                    &strategy,
+                );
                 let mut reads = Preload::default();
                 for entry in entries.iter().flatten() {
                     let owner = entry.recovered.signer();
@@ -236,7 +241,7 @@ impl Mempool {
         timestamp: u64,
         strategy: &impl Strategy,
     ) -> Vec<Result<B256, MempoolError>> {
-        let entries = strategy.map_collect_vec(raws, |raw| self.decode(raw, None));
+        let entries = self.decode_batch(raws.len(), |i| (&raws[i], None), strategy);
         self.admit(
             &entries,
             state,
@@ -298,7 +303,7 @@ impl Mempool {
             remaining = rest;
 
             // Workers share one parent and reuse their EVM read caches.
-            let checked = strategy.map_collect_vec(group.chunks(128), |chunk| {
+            let checked = strategy.map_collect_vec(group.chunks(16), |chunk| {
                 self.check_batch(
                     state,
                     block,
@@ -409,7 +414,7 @@ impl Mempool {
         }
 
         // Verify every link before any part of the prefix can be selected.
-        let checked = strategy.map_collect_vec(projected.chunks(128), |chunk| {
+        let checked = strategy.map_collect_vec(projected.chunks(16), |chunk| {
             self.check_batch(
                 state,
                 block,
@@ -417,6 +422,7 @@ impl Mempool {
                     Ok((
                         entry,
                         Position {
+                            recovered: Arc::clone(&entry.recovered),
                             floor: root.floor,
                             balance: root.balance,
                             allowance: root.allowance,
@@ -471,41 +477,64 @@ impl Mempool {
         Some(results)
     }
 
-    fn decode(&self, raw: &Bytes, approval: Option<(B256, Address)>) -> Entry {
-        // Check the wire limit before decoding variable-length fields.
-        if raw.len() > MAX_TX_BYTES {
-            return Err(MempoolError::InvalidEncoding(format!(
-                "transaction exceeds {MAX_TX_BYTES} bytes"
-            )));
-        }
-        if raw.len() > self.config.max_bytes {
-            return Err(MempoolError::Full);
-        }
-        let hash = keccak256(raw);
-        let approved = approval
-            .filter(|(h, _)| *h == hash)
-            .map(|(_, sender)| sender);
-        let (tx, sender) = decode(raw, self.config.chain_id, approved)?;
-        let relayed = approved == Some(sender);
-        let gas_limit = tx.gas_limit();
-        if gas_limit < commonware_evm_rules::evm::BASE_GAS
-            || gas_limit > self.config.max_tx_gas_limit
-        {
-            return Err(MempoolError::InvalidGasLimit(gas_limit));
-        }
-        if self.shards[Self::shard_index(sender)]
-            .lock()
-            .by_hash
-            .contains_key(&hash)
-        {
-            return Err(MempoolError::AlreadyKnown(hash));
-        }
+    fn decode_batch<'a>(
+        &self,
+        count: usize,
+        entry: impl Fn(usize) -> (&'a Bytes, Option<(B256, Address)>) + Sync,
+        strategy: &impl Strategy,
+    ) -> Vec<Entry> {
+        // Limit hashing as well as decoding. An oversized input gets its own
+        // error and never occupies a digest in the batch.
+        let limit = self.config.max_bytes.min(MAX_TX_BYTES);
+        let inputs = (0..count).map(|i| entry(i)).collect::<Vec<_>>();
+        let bounded = inputs
+            .iter()
+            .filter_map(|(raw, _)| (raw.len() <= limit).then_some(*raw))
+            .collect::<Vec<_>>();
+        let hashes = Keccak256::hash_many(&bounded, strategy);
+        let mut hashes = hashes.into_iter();
+        let checked = inputs
+            .into_iter()
+            .map(|(raw, approval)| {
+                if raw.len() > MAX_TX_BYTES {
+                    return Err(MempoolError::InvalidEncoding(format!(
+                        "transaction exceeds {MAX_TX_BYTES} bytes"
+                    )));
+                }
+                if raw.len() > self.config.max_bytes {
+                    return Err(MempoolError::Full);
+                }
+                let hash = B256::from(hashes.next().expect("one digest per bounded input").0);
+                Ok((raw, hash, approval))
+            })
+            .collect::<Vec<_>>();
+        strategy.map_collect_vec(checked, |item| {
+            let (raw, hash, approval) = item?;
+            let approved = approval
+                .filter(|(h, _)| *h == hash)
+                .map(|(_, sender)| sender);
+            let (tx, sender) = decode(raw, self.config.chain_id, approved)?;
+            let relayed = approved == Some(sender);
+            let gas_limit = tx.gas_limit();
+            if gas_limit < commonware_evm_rules::evm::BASE_GAS
+                || gas_limit > self.config.max_tx_gas_limit
+            {
+                return Err(MempoolError::InvalidGasLimit(gas_limit));
+            }
+            if self.shards[Self::shard_index(sender)]
+                .lock()
+                .by_hash
+                .contains_key(&hash)
+            {
+                return Err(MempoolError::AlreadyKnown(hash));
+            }
 
-        Ok(Decoded {
-            raw: raw.clone(),
-            hash,
-            recovered: Recovered::new_unchecked(tx, sender),
-            relayed,
+            Ok(Decoded {
+                raw: raw.clone(),
+                hash,
+                recovered: Arc::new(Recovered::new_unchecked(tx, sender)),
+                relayed,
+            })
         })
     }
 
@@ -534,6 +563,7 @@ impl Mempool {
             None => Vec::new(),
         };
         Ok(Position {
+            recovered: Arc::clone(&entry.recovered),
             floor,
             balance: account.balance,
             allowance,

@@ -29,7 +29,7 @@ use super::{
 use crate::{AaAuthMode, AaSignerWitness, TxAaNative, TxAuthRole, aa::pop_digest};
 use alloy_primitives::{Address, B256, Bytes, TxKind, keccak256};
 use commonware_cryptography::{Hasher as _, Secret};
-use commonware_cryptography_blake3::Blake3;
+use commonware_cryptography_keccak::Keccak256;
 use commonware_cryptography_wots_c::PreparedKey;
 
 type Key = PreparedKey<Profile>;
@@ -78,7 +78,7 @@ impl Wallet {
         let (address, index) = target.unwrap_or_default();
         let root = seed.expose(|k| {
             Secret::new(
-                Blake3::hash(&[
+                Keccak256::hash(&[
                     b"_COMMONWARE_EVM_WOTS_C_WALLET_V3",
                     k,
                     &chain.to_be_bytes(),
@@ -90,7 +90,7 @@ impl Wallet {
             )
         });
         let initial = root.expose(|k| {
-            let hash = Blake3::hash(&[b"_COMMONWARE_EVM_WOTS_C_LABEL", k]);
+            let hash = Keccak256::hash(&[b"_COMMONWARE_EVM_WOTS_C_LABEL", k]);
             let label = *hash.first_chunk().expect("digest contains label");
             Opening {
                 label,

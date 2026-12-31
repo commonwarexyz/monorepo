@@ -1,13 +1,14 @@
 //! Consensus-committed `EvmBlock` implementing Commonware's `CertifiableBlock` and `BoundedBlock`.
 
 use super::EvmError;
+use crate::types::shard::ShardHash;
 use alloy_consensus::Header;
 use alloy_primitives::{B256, Bytes};
 use alloy_rlp::{Decodable as _, Encodable as _};
 use bytes::BufMut;
 use commonware_codec::{
-    Encode as _, EncodeSize, Error as CodecError, MaxEncodeSize as _, RangeCfg, Read, ReadExt as _,
-    Write, varint::UInt,
+    EncodeSize, Error as CodecError, MaxEncodeSize as _, RangeCfg, Read, ReadExt as _, Write,
+    varint::UInt,
 };
 use commonware_coding::Scheme as _;
 use commonware_coding_reed_solomon::ReedSolomon;
@@ -21,10 +22,11 @@ use commonware_consensus::{
     },
     types::{Height, coding::Commitment},
 };
-use commonware_cryptography::{Digest, Digestible, Hasher, blake3};
-use commonware_cryptography_blake3::Blake3;
+use commonware_cryptography::{Digest, Digestible, Hasher, keccak256};
+use commonware_cryptography_keccak::Keccak256;
 use commonware_cryptography_wots_c::consensus::EpochCommitment;
 use commonware_evm_rules::evm::{BASE_GAS, DATA_FLOOR_PER_BYTE, TX_GAS_CAP};
+use commonware_parallel::{Sequential, Strategy};
 use commonware_storage::{merkle::mmr, qmdb::sync};
 use commonware_utils::Array;
 
@@ -124,10 +126,10 @@ pub struct Whole;
 
 impl<P: Array> BlockFormat<P> for Whole {
     const MIN_VALIDATORS: usize = 1;
-    type Commitment = blake3::Digest;
+    type Commitment = keccak256::Digest;
 
     fn genesis_parent(_: usize) -> Self::Commitment {
-        blake3::Digest::EMPTY
+        keccak256::Digest::EMPTY
     }
 }
 
@@ -136,7 +138,7 @@ impl<P: Array> BlockFormat<P> for Whole {
 pub struct Coded;
 
 /// Payload of a vote for an erasure-coded block.
-pub type CodingCommitment<P> = Commitment<EvmBlock<P, Coded>, ReedSolomon<Blake3>, Blake3>;
+pub type CodingCommitment<P> = Commitment<EvmBlock<P, Coded>, ReedSolomon<ShardHash>, Keccak256>;
 
 impl<P: Array> BlockFormat<P> for Coded {
     const MIN_VALIDATORS: usize = commonware_evm_rules::staking::MIN_CODED_VALIDATORS;
@@ -146,11 +148,11 @@ impl<P: Array> BlockFormat<P> for Coded {
         u16::try_from(count)
             .ok()
             .and_then(try_coding_config_for_participants)
-            .is_some_and(|config| ReedSolomon::<Blake3>::supports(&config))
+            .is_some_and(|config| ReedSolomon::<ShardHash>::supports(&config))
     }
 
     fn genesis_parent(participants: usize) -> Self::Commitment {
-        let zero = blake3::Digest::EMPTY;
+        let zero = keccak256::Digest::EMPTY;
         let config =
             coding_config_for_participants(participants.try_into().expect("validated committee"));
         Commitment::from((zero, zero, zero, config))
@@ -166,23 +168,23 @@ pub struct EvmBlock<P: Array, C: BlockFormat<P>> {
     /// Simplex consensus context (round, leader, parent commitment).
     pub context: Context<C::Commitment, P>,
     /// Parent consensus digest (for `Block::parent`).
-    pub parent: blake3::Digest,
+    pub parent: keccak256::Digest,
     /// WOTS+C committee certified for the next epoch, or epoch zero at genesis.
-    pub voting_commitment: Option<EpochCommitment<blake3::Digest>>,
+    pub voting_commitment: Option<EpochCommitment<keccak256::Digest>>,
     /// Canonical Osaka Ethereum header (`header.hash_slow()` is the Ethereum block hash).
     pub header: Header,
     /// Raw EIP-2718 encoded transactions.
     pub transactions: Vec<Bytes>,
     /// Canonical root of `AccountsQmdb` after executing this block.
-    pub accounts_root: blake3::Digest,
+    pub accounts_root: keccak256::Digest,
     /// Canonical root of `StorageQmdb` after executing this block.
-    pub storage_root: blake3::Digest,
+    pub storage_root: keccak256::Digest,
     /// Sync target for `AccountsQmdb`.
-    pub accounts_target: sync::Target<mmr::Family, blake3::Digest>,
+    pub accounts_target: sync::Target<mmr::Family, keccak256::Digest>,
     /// Sync target for `StorageQmdb`.
-    pub storage_target: sync::Target<mmr::Family, blake3::Digest>,
+    pub storage_target: sync::Target<mmr::Family, keccak256::Digest>,
     /// Sync target for `CodeQmdb`.
-    pub code_target: sync::Target<mmr::Family, blake3::Digest>,
+    pub code_target: sync::Target<mmr::Family, keccak256::Digest>,
 }
 
 impl<P: Array, C: BlockFormat<P>> EvmBlock<P, C> {
@@ -202,6 +204,26 @@ impl<P: Array, C: BlockFormat<P>> EvmBlock<P, C> {
         self.header.encode(&mut out);
         out
     }
+
+    // Only the transaction list differs between the wire and the digest preimage.
+    fn write_body(&self, txs: &[impl AsRef<[u8]>], buf: &mut impl BufMut) {
+        self.context.write(buf);
+        self.parent.write(buf);
+        self.voting_commitment.write(buf);
+        let header_rlp = self.header_rlp();
+        header_rlp.as_slice().write(buf);
+
+        UInt(txs.len() as u32).write(buf);
+        for raw in txs {
+            raw.as_ref().write(buf);
+        }
+
+        self.accounts_root.write(buf);
+        self.storage_root.write(buf);
+        self.accounts_target.write(buf);
+        self.storage_target.write(buf);
+        self.code_target.write(buf);
+    }
 }
 
 impl<P: Array, C: BlockFormat<P>> Heightable for EvmBlock<P, C> {
@@ -211,13 +233,22 @@ impl<P: Array, C: BlockFormat<P>> Heightable for EvmBlock<P, C> {
 }
 
 impl<P: Array, C: BlockFormat<P>> Digestible for EvmBlock<P, C> {
-    type Digest = blake3::Digest;
+    type Digest = keccak256::Digest;
 
     fn digest(&self) -> Self::Digest {
-        let mut hasher = Blake3::default();
-        hasher.update(b"_COMMONWARE_EVM_BLOCK_V3");
-        hasher.update(&self.encode());
-        hasher.finalize().1
+        self.digest_across(&Sequential)
+    }
+
+    fn digest_across(&self, strategy: &impl Strategy) -> Self::Digest {
+        // A header can arrive with the wrong body. Derive every ID from the
+        // supplied signed bytes before using the digest for a cache lookup.
+        //
+        //   envelope 0 --- Keccak-256 ---> id 0 --+
+        //   envelope 1 --- Keccak-256 ---> id 1 --+--> block with ordered IDs --> Keccak-256
+        let ids = Keccak256::hash_many(&self.transactions, strategy);
+        let mut encoded = Vec::with_capacity(1024 + 33 * ids.len());
+        self.write_body(&ids, &mut encoded);
+        Keccak256::hash(&[b"_COMMONWARE_EVM_BLOCK_TX_IDS_V1", &encoded])
     }
 }
 
@@ -237,22 +268,7 @@ impl<P: Array, C: BlockFormat<P>> CertifiableBlock for EvmBlock<P, C> {
 
 impl<P: Array, C: BlockFormat<P>> Write for EvmBlock<P, C> {
     fn write(&self, buf: &mut impl BufMut) {
-        self.context.write(buf);
-        self.parent.write(buf);
-        self.voting_commitment.write(buf);
-        let header_rlp = self.header_rlp();
-        header_rlp.as_slice().write(buf);
-
-        UInt(self.transactions.len() as u32).write(buf);
-        for raw in &self.transactions {
-            raw.as_ref().write(buf);
-        }
-
-        self.accounts_root.write(buf);
-        self.storage_root.write(buf);
-        self.accounts_target.write(buf);
-        self.storage_target.write(buf);
-        self.code_target.write(buf);
+        self.write_body(&self.transactions, buf);
     }
 }
 
@@ -285,8 +301,8 @@ impl<P: Array, C: BlockFormat<P>> Read for EvmBlock<P, C> {
     ) -> Result<Self, CodecError> {
         // Match the trusted budget before allocating any transaction buffers.
         let context = Context::<C::Commitment, P>::read(buf)?;
-        let parent = blake3::Digest::read(buf)?;
-        let voting_commitment = Option::<EpochCommitment<blake3::Digest>>::read(buf)?;
+        let parent = keccak256::Digest::read(buf)?;
+        let voting_commitment = Option::<EpochCommitment<keccak256::Digest>>::read(buf)?;
         let header_bytes =
             Vec::<u8>::read_cfg(buf, &(RangeCfg::from(..=MAX_HEADER_RLP_BYTES), ()))?;
         let mut slice = header_bytes.as_slice();
@@ -318,11 +334,11 @@ impl<P: Array, C: BlockFormat<P>> Read for EvmBlock<P, C> {
         }
 
         // The state commitments follow the last signed envelope.
-        let accounts_root = blake3::Digest::read(buf)?;
-        let storage_root = blake3::Digest::read(buf)?;
-        let accounts_target = sync::Target::<mmr::Family, blake3::Digest>::read(buf)?;
-        let storage_target = sync::Target::<mmr::Family, blake3::Digest>::read(buf)?;
-        let code_target = sync::Target::<mmr::Family, blake3::Digest>::read(buf)?;
+        let accounts_root = keccak256::Digest::read(buf)?;
+        let storage_root = keccak256::Digest::read(buf)?;
+        let accounts_target = sync::Target::<mmr::Family, keccak256::Digest>::read(buf)?;
+        let storage_target = sync::Target::<mmr::Family, keccak256::Digest>::read(buf)?;
+        let code_target = sync::Target::<mmr::Family, keccak256::Digest>::read(buf)?;
 
         Ok(Self {
             context,
@@ -344,12 +360,12 @@ impl<P: Array, C: BlockFormat<P>> BoundedBlock for EvmBlock<P, C> {
         // A host may use a name larger than the voting key. Size the context
         // from its codec independently of the transaction payload budget.
         Context::<C::Commitment, P>::MAX_ENCODE_SIZE
-            + Option::<EpochCommitment<blake3::Digest>>::MAX_ENCODE_SIZE
+            + Option::<EpochCommitment<keccak256::Digest>>::MAX_ENCODE_SIZE
             + MAX_HEADER_RLP_BYTES
             + limits.body
             + limits.transactions * UInt::<u32>::MAX_ENCODE_SIZE
             + 2 * UInt::<u32>::MAX_ENCODE_SIZE
-            + 3 * blake3::Digest::MAX_ENCODE_SIZE
-            + 3 * sync::Target::<mmr::Family, blake3::Digest>::MAX_ENCODE_SIZE
+            + 3 * keccak256::Digest::MAX_ENCODE_SIZE
+            + 3 * sync::Target::<mmr::Family, keccak256::Digest>::MAX_ENCODE_SIZE
     }
 }

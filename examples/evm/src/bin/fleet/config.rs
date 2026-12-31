@@ -7,7 +7,7 @@ use clap::Args;
 use commonware_codec::{Copying, DecodeExt as _, Encode as _};
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::{Hasher as _, Secret, Signer as _};
-use commonware_cryptography_blake3::Blake3;
+use commonware_cryptography_keccak::Keccak256;
 use commonware_cryptography_wots_c::consensus::EpochRoots;
 use commonware_deployer::aws::{Config, InstanceConfig, MonitoringConfig, PortConfig};
 use commonware_evm::{
@@ -133,7 +133,7 @@ pub fn secret(encoded: &str) -> Secret<[u8; 32]> {
 
 pub fn wallet(seed: &Secret<[u8; 32]>, index: usize) -> Wallet {
     let secret = seed.expose(|s| {
-        Blake3::hash(&[
+        Keccak256::hash(&[
             b"_COMMONWARE_EVM_FLEET_WALLET",
             s,
             &(index as u64).to_be_bytes(),

@@ -119,8 +119,8 @@ mod tests {
         },
         types::{TermLength, ViewDelta},
     };
-    use commonware_cryptography::{Signer as _, blake3, ed25519};
-    use commonware_cryptography_blake3::Blake3;
+    use commonware_cryptography::{Signer as _, ed25519, keccak256};
+    use commonware_cryptography_keccak::Keccak256;
     use commonware_parallel::Sequential;
     use commonware_utils::{NZDuration, NZU32, non_empty, ordered::Set};
     use std::time::Duration;
@@ -131,7 +131,7 @@ mod tests {
     struct ReporterStub;
 
     impl Reporter for ReporterStub {
-        type Activity = Activity<Scheme, blake3::Digest>;
+        type Activity = Activity<Scheme, keccak256::Digest>;
 
         fn report(&mut self, _: Self::Activity) -> Feedback {
             Feedback::Backoff
@@ -146,7 +146,7 @@ mod tests {
             .collect();
         let names =
             Set::try_from(presets.iter().map(SchemeBuilder::name).collect::<Vec<_>>()).unwrap();
-        let elector: RoundRobinElector<Scheme> = RoundRobin::<Blake3>::default()
+        let elector: RoundRobinElector<Scheme> = RoundRobin::<Keccak256>::default()
             .with_term(
                 TermLength::new(NZU32!(16)),
                 NZDuration!(Duration::from_secs(2)),
@@ -175,7 +175,7 @@ mod tests {
             .collect();
         let votes: Vec<_> = schemes
             .iter()
-            .map(|s| Nullify::sign::<blake3::Digest>(s, round).unwrap())
+            .map(|s| Nullify::sign::<keccak256::Digest>(s, round).unwrap())
             .collect();
         let certificate =
             Nullification::from_nullifies(&schemes[0], non_empty![@votes.iter()], &Sequential)

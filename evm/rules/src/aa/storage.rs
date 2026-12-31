@@ -231,17 +231,29 @@ pub fn selector_allowed(word: U256, count: u8, selector: [u8; 4]) -> bool {
 
 /// Deterministic storage slot for `account`'s [`AccountMeta`].
 pub fn slot_account_meta(account: Address) -> U256 {
-    slot_hash(b"aa:meta", account, 0)
+    U256::from_be_bytes(keccak256(account_meta_input(account)).0)
+}
+
+pub(super) fn account_meta_input(account: Address) -> Vec<u8> {
+    slot_input(b"aa:meta", account, 0)
 }
 
 /// Deterministic storage slot for `(account, slot)`'s [`KeySlotMeta`].
 pub fn slot_key_meta(account: Address, slot: u16) -> U256 {
-    slot_hash(b"aa:kmeta", account, slot)
+    U256::from_be_bytes(keccak256(key_meta_input(account, slot)).0)
+}
+
+pub(super) fn key_meta_input(account: Address, slot: u16) -> Vec<u8> {
+    slot_input(b"aa:kmeta", account, slot)
 }
 
 /// Deterministic storage slot for `(account, slot)`'s `key_id` (`keccak256(0xefaa01 || ...)`).
 pub fn slot_key_id(account: Address, slot: u16) -> U256 {
-    slot_hash(b"aa:kid", account, slot)
+    U256::from_be_bytes(keccak256(key_id_input(account, slot)).0)
+}
+
+pub(super) fn key_id_input(account: Address, slot: u16) -> Vec<u8> {
+    slot_input(b"aa:kid", account, slot)
 }
 
 /// Deterministic storage slot for `(account, slot)`'s pinned `FunctionCall` target address.
@@ -273,12 +285,16 @@ pub fn slot_active_key_id(account: Address, key_id: B256) -> U256 {
     U256::from_be_bytes(keccak256(&buf).0)
 }
 
-fn slot_hash(tag: &[u8], account: Address, idx: u16) -> U256 {
+fn slot_input(tag: &[u8], account: Address, idx: u16) -> Vec<u8> {
     let mut buf = Vec::with_capacity(tag.len() + 22);
     buf.extend_from_slice(tag);
     buf.extend_from_slice(account.as_slice());
     buf.extend_from_slice(&idx.to_be_bytes());
-    U256::from_be_bytes(keccak256(&buf).0)
+    buf
+}
+
+fn slot_hash(tag: &[u8], account: Address, idx: u16) -> U256 {
+    U256::from_be_bytes(keccak256(slot_input(tag, account, idx)).0)
 }
 
 /// Reads [`AccountMeta`] for `account` from `0x201` storage.

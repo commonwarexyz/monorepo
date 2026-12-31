@@ -29,11 +29,11 @@ use crate::{ACCOUNT_MANAGER_ADDRESS, CwEvmTypes};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 pub use batch::{Batch, Payment, Verification, Verified};
 use commonware_codec::{Copying, DecodeExt as _, FixedSize};
-use commonware_cryptography_wots_c::{PublicKey, Signature, WotsCBlake3W512};
+use commonware_cryptography_wots_c::{PublicKey, Signature, WotsCKeccakW512};
 use evm2::{Evm, evm::DbResult};
 
 const PAYMENT_NS: &[u8] = b"_COMMONWARE_EVM_WOTS_C_PAYMENT_V2";
-type Profile = WotsCBlake3W512;
+type Profile = WotsCKeccakW512;
 type Key = PublicKey<Profile>;
 type Sig = Signature<Profile>;
 type Head = [u8; Key::SIZE];

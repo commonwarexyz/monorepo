@@ -52,6 +52,7 @@ impl Image {
         if let Some(loaded) = loaded {
             db.block_hashes.clone_from(&loaded.block_hashes);
             if loaded.complete {
+                db.reserve_storage(budget);
                 db.complete = true;
             } else if !db.complete {
                 db.accounts
@@ -97,6 +98,19 @@ mod tests {
     use crate::types::{CodeDiff, StorageDiff};
     use alloy_primitives::keccak256;
     use commonware_parallel::Sequential;
+
+    #[test]
+    fn reserve_keeps_an_absent_slot_distinct_from_a_known_zero() {
+        // Reserving positions must not add a single decoded value.
+        let owner = Address::repeat_byte(7);
+        let mut db = PreloadedDb::default();
+        db.insert_storage(owner, U256::ONE, U256::ZERO);
+        db.reserve_storage(32 * size_of::<((Address, U256), U256)>());
+        assert!(db.storage.capacity() >= 16);
+        assert_eq!(db.storage.len(), 1);
+        assert_eq!(db.loaded_storage(&owner, &U256::ONE), Some(U256::ZERO));
+        assert_eq!(db.loaded_storage(&owner, &U256::ZERO), None);
+    }
 
     #[test]
     fn image_budget_counts_unique_values_and_discards_wipes() {
