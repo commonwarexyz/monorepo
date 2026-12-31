@@ -18,7 +18,7 @@ use super::{
 };
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
-use commonware_math::algebra::{Additive, Space};
+use commonware_math::algebra::Space;
 use commonware_parallel::Strategy;
 use commonware_utils::iter::NonEmpty;
 use core::num::NonZeroUsize;
@@ -169,7 +169,7 @@ fn bisect<V: Variant>(
 /// Verifies multiple signatures over the same message from different public keys,
 /// ensuring each individual signature is valid.
 ///
-/// Returns the original indices of invalid signatures in ascending order.
+/// Returns the indices of any invalid signatures found.
 ///
 /// # Performance
 ///
@@ -181,9 +181,11 @@ fn bisect<V: Variant>(
 ///
 /// # Warning
 ///
-/// This function assumes a group check was already performed on each public key
-/// and signature. Duplicate public keys are safe because random scalar weights
-/// ensure each (public key, signature) pair is verified independently.
+/// Callers must check that each public key and signature belongs to the correct
+/// subgroup and that no public key is the identity.
+///
+/// Duplicate public keys are safe because random scalar weights ensure each
+/// (public key, signature) pair is verified independently.
 pub fn verify_same_message<R, V, I>(
     rng: &mut R,
     namespace: &[u8],
@@ -196,27 +198,11 @@ where
     V: Variant,
     I: Iterator<Item = (V::Public, V::Signature)>,
 {
-    // An identity key and signature contribute nothing to either sum. Reject
-    // identity signatures before a successful aggregate can hide them.
-    let entries = entries.into_iter();
-    let capacity = entries.size_hint().0;
-    let mut pks = Vec::with_capacity(capacity);
-    let mut sigs = Vec::with_capacity(capacity);
-    let mut identities = Vec::new();
-    for (index, (pk, sig)) in entries.enumerate() {
-        if sig == V::Signature::zero() {
-            identities.push(index);
-        } else {
-            pks.push(pk);
-            sigs.push(sig);
-        }
-    }
-    if pks.is_empty() {
-        return identities;
-    }
-
     // Every entry signs the same message, so hash it once for the shared pairing input.
     let hm = hash_with_namespace::<V>(V::MESSAGE, namespace, message);
+
+    // Extract pks and sigs for MSM.
+    let (pks, sigs) = entries.into_iter().collect::<(Vec<_>, Vec<_>)>();
 
     // Generate 128-bit random scalars (sufficient for batch verification security)
     let scalars: Vec<SmallScalar> = (0..pks.len())
@@ -229,41 +215,18 @@ where
         || V::Signature::msm(&sigs, &scalars, par),
     );
 
-    // A valid aggregate clears all remaining entries.
+    // Fast path: if all signatures are valid, return empty
     if V::verify(&sum_pk, &hm, &sum_sig).is_ok() {
-        return identities;
+        return Vec::new();
     }
 
-    // Bisect the weighted entries to find other invalid signatures.
+    // Slow path: bisection to find invalid signatures
+    // Pre-compute individual weighted values for bisection
     let weighted_entries = par.map_collect_vec(
         scalars.iter().zip(pks.iter().zip(sigs.iter())),
         |(s, (&pk, &sig))| (pk * s, sig * s),
     );
-    let failures = bisect::<V>(&weighted_entries, &hm, par);
-    if identities.is_empty() {
-        return failures;
-    }
-
-    // Merge the two sorted lists in input order. Only non-identity entries
-    // advance the index into the filtered batch.
-    //
-    // original    0 1 2 3 4 5    identities at 0, 3
-    // filtered    - 0 1 - 2 3    bisection rejects 1, 2
-    // invalid     ^   ^ ^ ^
-    let total = pks.len() + identities.len();
-    let mut identities = identities.into_iter().peekable();
-    let mut failures = failures.into_iter().peekable();
-    let mut filtered = 0;
-    (0..total)
-        .filter(|index| {
-            if identities.next_if_eq(index).is_some() {
-                return true;
-            }
-            let failed = failures.next_if_eq(&filtered).is_some();
-            filtered += 1;
-            failed
-        })
-        .collect()
+    bisect::<V>(&weighted_entries, &hm, par)
 }
 
 /// Verifies multiple signatures over multiple messages from a single public key,
@@ -320,7 +283,7 @@ mod tests {
         *,
     };
     use crate::bls12381::primitives::variant::{MinPk, MinSig};
-    use commonware_math::algebra::{CryptoGroup, Random};
+    use commonware_math::algebra::{Additive, CryptoGroup, Random};
     use commonware_parallel::{Sequential, mocks::explore};
     use commonware_utils::{non_empty, test_rng};
 
@@ -382,40 +345,22 @@ mod tests {
         verify_same_signer_rejects_identity_signature::<MinSig>();
     }
 
-    fn invalid_indices<V: Variant>(
-        rng: &mut impl CryptoRng,
-        entries: &[(V::Public, V::Signature)],
-    ) -> Vec<usize> {
-        explore(|strategy| {
-            verify_same_message::<_, V, _>(
-                rng,
-                b"test",
-                b"message",
-                non_empty![@entries.iter().copied()],
-                strategy,
-            )
-        })
-    }
-
     fn verify_same_message_detects_identity_signature<V: Variant>() {
         let mut rng = test_rng();
-        let (private, public) = keypair::<_, V>(&mut rng);
+        let (_, public) = keypair::<_, V>(&mut rng);
         let namespace = b"test";
         let message = b"message";
-        let valid = (public, sign_message::<V>(&private, namespace, message));
-        let wrong = (public, sign_message::<V>(&private, namespace, b"other"));
-        let identity = (V::Public::zero(), V::Signature::zero());
-        let mut find = |entries: &[_]| invalid_indices::<V>(&mut rng, entries);
+        let entries = [(public, V::Signature::zero())];
 
-        // An identity signature is invalid even when the other entries verify.
-        assert_eq!(find(&[(public, V::Signature::zero())]), [0]);
-        assert_eq!(find(&[identity, identity]), [0, 1]);
-        assert_eq!(find(&[valid, identity]), [1]);
-
-        // Bisection must preserve the original positions across identity entries.
         assert_eq!(
-            find(&[identity, valid, wrong, identity, wrong, valid]),
-            [0, 2, 3, 4]
+            verify_same_message::<_, V, _>(
+                &mut rng,
+                namespace,
+                message,
+                non_empty![@entries.iter().copied()],
+                &Sequential,
+            ),
+            vec![0]
         );
     }
 
@@ -434,6 +379,19 @@ mod tests {
     /// A pair is corrupted by opposite offsets that cancel in an unweighted aggregate, so the test
     /// also checks that bisection runs on the weighted entries.
     fn verify_same_message_finds_corrupted_entries_in_every_shape<V: Variant>() {
+        fn find<V: Variant>(
+            rng: &mut impl CryptoRng,
+            entries: &[(V::Public, V::Signature)],
+            strategy: &impl Strategy,
+        ) -> Vec<usize> {
+            verify_same_message::<_, V, _>(
+                rng,
+                b"test",
+                b"message",
+                non_empty![@entries.iter().copied()],
+                strategy,
+            )
+        }
         let mut rng = test_rng();
         for total in 1..=9 {
             let valid: Vec<(V::Public, V::Signature)> = (0..total)
@@ -455,7 +413,7 @@ mod tests {
                     }
                     _ => unreachable!(),
                 }
-                let found = invalid_indices::<V>(&mut rng, &entries);
+                let found = explore(|strategy| find::<V>(&mut rng, &entries, strategy));
                 assert_eq!(
                     found, corrupted,
                     "bisection must report exactly {corrupted:?} of {total} entries"
