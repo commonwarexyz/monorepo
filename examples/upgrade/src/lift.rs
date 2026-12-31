@@ -107,7 +107,7 @@ where
                     debug!(
                         epoch = %proposal.round.epoch(),
                         view = %proposal.round.view(),
-                        votes = proof.wots.as_ref().map_or(0, |part| part.signatures.len()),
+                        votes = proof.wots.as_ref().map_or(0, |part| part.signatures().len()),
                         fallback = proof.fallback.is_some(),
                         "WOTS+C finalization"
                     );

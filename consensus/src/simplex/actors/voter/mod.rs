@@ -66,8 +66,10 @@ mod tests {
             metrics::TimeoutReason,
             mocks::{self, application::Certifier},
             scheme::{
-                Scheme, bls12381_multisig, bls12381_threshold::vrf as bls12381_threshold_vrf,
-                ed25519, secp256r1, wots_c,
+                Scheme, bls12381_multisig,
+                bls12381_threshold::vrf as bls12381_threshold_vrf,
+                ed25519, secp256r1,
+                wots_c::{self, fallback as wots_fallback},
             },
             types::{
                 Artifact, Certificate, Context, Finalization, Finalize, Notarization, Notarize,
@@ -80,14 +82,17 @@ mod tests {
     use commonware_actor::mailbox;
     use commonware_codec::{Decode, DecodeExt, Encode};
     use commonware_cryptography::{
-        Hasher as _, Sha256,
+        Hasher as _, Sha256, Signer as _,
         bls12381::primitives::variant::{MinPk, MinSig},
         certificate::{Roster, Verifier as _, mocks::Fixture},
-        ed25519::PublicKey,
+        ed25519::{PrivateKey as Ed25519PrivateKey, PublicKey},
         sha256::Digest as Sha256Digest,
     };
-    use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16};
+    use commonware_cryptography_wots_c::{
+        LABEL_LEN, SEED_LEN, TreeLayout, WotsCBlake3W16, consensus::EpochTree,
+    };
     use commonware_macros::{select, test_collect_traces, test_traced};
+    use commonware_math::algebra::Random as _;
     use commonware_p2p::{
         Channel, Receiver as _, Recipients,
         simulated::{self, Config as NConfig, Link, Network, Oracle},
@@ -108,13 +113,13 @@ mod tests {
         N3f1, NZDuration, NZU16, NZU32, NZU64, NZUsize, TestRng,
         channel::{mpsc, oneshot},
         non_empty,
-        ordered::Quorum as _,
+        ordered::{Map, Quorum as _},
         probability,
         sync::Mutex,
         test_rng,
     };
     use futures::FutureExt;
-    use rand_core::CryptoRng;
+    use rand_core::{CryptoRng, Rng as _};
     use rstest::rstest;
     use std::{
         collections::BTreeMap,
@@ -14990,34 +14995,26 @@ mod tests {
         }
     }
 
-    type WithFallback = wots_c::fallback::Scheme<
-        PublicKey,
-        WotsCBlake3W16,
-        TreeLayout<2, 3>,
-        commonware_cryptography::ed25519::PrivateKey,
-    >;
+    type WithFallback =
+        wots_fallback::Scheme<PublicKey, WotsCBlake3W16, TreeLayout<2, 3>, Ed25519PrivateKey>;
 
-    /// A timeout in view 3 must leave the last key for a delayed vote in view 1.
+    /// A delayed view-1 finalize uses the fallback key after view 3 spends the last counter key.
     #[test_traced("WARN")]
-    fn wots_c_counter_preserves_late_finalize() {
+    fn wots_c_counter_falls_back_for_late_finalize_after_exhaustion() {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
-            // The first leader can sign exactly two WOTS+C votes.
+            // The first leader has two WOTS+C slots.
             let epoch = Epoch::new(333);
             let Fixture {
                 participants,
                 schemes,
                 verifier,
                 ..
-            } = wots_c::fallback::fixture::<
-                WotsCBlake3W16,
-                TreeLayout<1, 1>,
-                commonware_cryptography::ed25519::PrivateKey,
-                _,
-            >(
+            } = wots_fallback::fixture::<WotsCBlake3W16, TreeLayout<1, 1>, Ed25519PrivateKey, _>(
                 &mut context,
                 b"late_finalize",
                 epoch,
-                wots_c::fallback::Policy::Counter,
+                wots_fallback::Policy::Counter,
+                4,
                 4,
             );
             let oracle =
@@ -15053,7 +15050,8 @@ mod tests {
                 .map(|s| Finalize::sign(s, first.proposal.clone()).unwrap())
                 .collect();
 
-            // Nullifying view 2 skips ahead without settling view 1.
+            // Nullifying view 2 skips ahead without settling view 1. View 3 spends the last
+            // WOTS+C key.
             let (_, skip) = build_nullification(&others, Round::new(epoch, View::new(2)));
             assert!(skip.verify::<_, Sha256Digest>(&mut context, &verifier, &Sequential));
             mailbox.recovered(Certificate::Nullification(skip));
@@ -15068,10 +15066,10 @@ mod tests {
             assert!(timeout.verify::<_, Sha256Digest>(&mut context, &verifier, &Sequential));
             assert!(matches!(
                 timeout.attestation.signature.get(),
-                Some(wots_c::fallback::Proof::Fallback(_))
+                Some(wots_fallback::Proof::Wots(s)) if s.slot == 1
             ));
 
-            // The fourth validator withholds its vote, so the delayed vote decides the quorum.
+            // The delayed finalize uses the fallback key and completes a mixed quorum in view 1.
             certify.send(true).unwrap();
             let Vote::Finalize(last) = next_wots_vote(&mut batcher).await else {
                 panic!("certification must release the delayed finalize vote");
@@ -15079,7 +15077,7 @@ mod tests {
             assert_eq!(last.proposal, first.proposal);
             assert!(matches!(
                 last.attestation.signature.get(),
-                Some(wots_c::fallback::Proof::Wots(s)) if s.slot == 1
+                Some(wots_fallback::Proof::Fallback(_))
             ));
             votes.push(last);
             let proof =
@@ -15088,21 +15086,22 @@ mod tests {
         });
     }
 
-    /// A covering finalization releases saved counter keys for both votes on a proposal.
+    /// Counter signers can spend the WOTS+C keys saved by skipped views at any later view.
     #[test_traced("WARN")]
-    fn wots_c_counter_spends_saved_keys_after_finalization() {
+    fn wots_c_counter_spends_saved_keys_across_skipped_views() {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
-            // Validator 0 leads view 11 after its peers finalize beyond the eight-view window.
+            // Validator 0 leads view 11 after skipping views 1..=10.
             let Fixture {
                 participants,
                 schemes,
                 verifier,
                 ..
-            }: Fixture<WithFallback> = wots_c::fallback::fixture(
+            }: Fixture<WithFallback> = wots_fallback::fixture(
                 &mut context,
                 b"saved_keys",
                 Epoch::new(333),
-                wots_c::fallback::Policy::Counter,
+                wots_fallback::Policy::Counter,
+                4,
                 4,
             );
             let oracle =
@@ -15121,7 +15120,7 @@ mod tests {
             let view = View::new(11);
             advance_to_view(&mut mailbox, &mut batcher, &others, view).await;
 
-            // The voter can spend a saved key where a direct caller uses fallback.
+            // The leader and its peers spend saved WOTS+C keys in view 11.
             let Vote::Notarize(first) = next_wots_vote(&mut batcher).await else {
                 panic!("the leader must notarize its proposal");
             };
@@ -15129,10 +15128,11 @@ mod tests {
             assert!(first.verify(&mut context, &verifier, &Sequential));
             assert!(matches!(
                 first.attestation.signature.get(),
-                Some(wots_c::fallback::Proof::Wots(s)) if s.slot == 0
+                Some(wots_fallback::Proof::Wots(s)) if s.slot == 0
             ));
             let (_, notarization) = build_notarization(&others, &first.proposal);
-            assert!(notarization.certificate.wots.is_none());
+            assert!(notarization.certificate.wots.is_some());
+            assert!(notarization.certificate.fallback.is_none());
             assert!(notarization.verify(&mut context, &verifier, &Sequential));
 
             // Certification of the same proposal spends the next saved key.
@@ -15144,8 +15144,158 @@ mod tests {
             assert!(last.verify(&mut context, &verifier, &Sequential));
             assert!(matches!(
                 last.attestation.signature.get(),
-                Some(wots_c::fallback::Proof::Wots(s)) if s.slot == 1
+                Some(wots_fallback::Proof::Wots(s)) if s.slot == 1
             ));
+        });
+    }
+
+    /// A validator that loses its WOTS+C tree restarts without it, replays its journal, and keeps
+    /// voting with its fallback key.
+    #[test_traced("WARN")]
+    fn wots_c_lost_tree_restarts_on_fallback() {
+        let epoch = Epoch::new(333);
+
+        // Every call derives the same committee. `lost_zero` opens validator 0 without its tree.
+        let build_committee = |lost_zero: bool| -> Fixture<WithFallback> {
+            let mut rng = TestRng::new(77);
+            let ids: Vec<Ed25519PrivateKey> = (0..4)
+                .map(|_| Ed25519PrivateKey::random(&mut rng))
+                .collect();
+            let mut entries: Vec<_> = ids
+                .into_iter()
+                .map(|sk| {
+                    let mut seed = [0u8; SEED_LEN];
+                    let mut label = [0u8; LABEL_LEN];
+                    rng.fill_bytes(&mut seed);
+                    rng.fill_bytes(&mut label);
+                    let tree = EpochTree::<WotsCBlake3W16, TreeLayout<2, 3>>::build(seed, label);
+                    (sk.public_key(), sk, tree)
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let fb_keys: Vec<_> = (0..4)
+                .map(|_| Ed25519PrivateKey::random(&mut rng))
+                .collect();
+            let regs = Map::try_from(
+                entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (pk, _, tree))| {
+                        (
+                            pk.clone(),
+                            wots_fallback::Registration {
+                                wots: Some(tree.roots()),
+                                fallback: fb_keys[i].public_key(),
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let participants: Vec<_> = entries.iter().map(|(pk, _, _)| pk.clone()).collect();
+            let private_keys: Vec<_> = entries.iter().map(|(_, sk, _)| sk.clone()).collect();
+            let schemes: Vec<_> = entries
+                .into_iter()
+                .zip(fb_keys)
+                .enumerate()
+                .map(|(i, ((_, _, tree), fb))| {
+                    let local_tree = (!(lost_zero && i == 0)).then_some(tree);
+                    WithFallback::signer(
+                        b"lost_tree",
+                        epoch,
+                        wots_fallback::Policy::Counter,
+                        regs.clone(),
+                        local_tree,
+                        fb,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let verifier =
+                WithFallback::verifier(b"lost_tree", epoch, wots_fallback::Policy::Counter, regs)
+                    .unwrap();
+            Fixture {
+                participants,
+                private_keys,
+                schemes,
+                verifier,
+            }
+        };
+
+        // Start validator 0 with its WOTS+C tree and record one spent counter slot.
+        let Fixture {
+            participants,
+            schemes,
+            verifier,
+            ..
+        } = build_committee(false);
+        let others = peers(&schemes, 0);
+
+        let runner = deterministic::Runner::timed(Duration::from_secs(20));
+        let ((), checkpoint) = runner.start_and_recover(async |context| {
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let (mut mailbox, mut batcher, _resolver, _, _) = setup_voter(
+                &context,
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                VoterOptions {
+                    stall_proposals: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+
+            // Validator 0 nullifies view 1 with WOTS+C slot 0.
+            let round1 = Round::new(epoch, View::new(1));
+            mailbox.timeout(round1, TimeoutReason::LeaderNullify);
+            let Vote::Nullify(vote1) = next_wots_vote(&mut batcher).await else {
+                panic!("validator 0 must nullify view 1");
+            };
+            assert!(matches!(
+                vote1.attestation.signature.get(),
+                Some(wots_fallback::Proof::Wots(s)) if s.slot == 0
+            ));
+            let (_, skip1) = build_nullification(&others, round1);
+            mailbox.recovered(Certificate::Nullification(skip1));
+            context.sleep(Duration::from_millis(50)).await;
+        });
+
+        // Restart validator 0 without its WOTS+C tree. It nullifies view 2 with its fallback key.
+        deterministic::Runner::from(checkpoint).start(async |context| {
+            let schemes = build_committee(true).schemes;
+            assert_eq!(schemes[0].next_slot(), None);
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let (mut mailbox, mut batcher, _resolver, _, _) = setup_voter(
+                &context,
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                VoterOptions {
+                    stall_proposals: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+
+            // Trigger a timeout in view 2 and verify validator 0 emits a fallback nullify vote.
+            let round2 = Round::new(epoch, View::new(2));
+            mailbox.timeout(round2, TimeoutReason::LeaderNullify);
+            let Vote::Nullify(vote2) = next_wots_vote(&mut batcher).await else {
+                panic!("validator 0 must nullify view 2");
+            };
+            assert_eq!(vote2.view(), View::new(2));
+            assert!(matches!(
+                vote2.attestation.signature.get(),
+                Some(wots_fallback::Proof::Fallback(_))
+            ));
+            assert!(vote2.verify::<_, Sha256Digest>(&mut test_rng(), &verifier, &Sequential));
         });
     }
 
@@ -15155,11 +15305,12 @@ mod tests {
         let epoch = Epoch::new(333);
         let last = Round::new(epoch, View::new(8));
         let fixture = || -> Fixture<WithFallback> {
-            wots_c::fallback::fixture(
+            wots_fallback::fixture(
                 &mut TestRng::new(41),
                 b"assigned_restart",
                 epoch,
-                wots_c::fallback::Policy::Assigned,
+                wots_fallback::Policy::Assigned,
+                4,
                 4,
             )
         };
@@ -15213,7 +15364,7 @@ mod tests {
             };
             assert!(matches!(
                 vote.attestation.signature.get(),
-                Some(wots_c::fallback::Proof::Wots(s)) if s.slot == 15
+                Some(wots_fallback::Proof::Wots(s)) if s.slot == 15
             ));
             vote.encode()
         });
@@ -15268,7 +15419,7 @@ mod tests {
             assert_eq!(local.proposal, proposal);
             assert!(matches!(
                 local.attestation.signature.get(),
-                Some(wots_c::fallback::Proof::Fallback(_))
+                Some(wots_fallback::Proof::Fallback(_))
             ));
             let mut votes = vec![local];
             votes.extend(
@@ -15424,18 +15575,19 @@ mod tests {
             pinned,
             released,
             || {
-                wots_c::fallback::fixture(
+                wots_fallback::fixture(
                     &mut TestRng::new(42),
                     b"wots_c_prune_recovery",
                     Epoch::new(333),
-                    wots_c::fallback::Policy::Counter,
+                    wots_fallback::Policy::Counter,
+                    4,
                     4,
                 )
             },
             WithFallback::next_slot,
             |s| match s {
-                wots_c::fallback::Proof::Wots(vote) => vote.slot,
-                wots_c::fallback::Proof::Fallback(_) => {
+                wots_fallback::Proof::Wots(vote) => vote.slot,
+                wots_fallback::Proof::Fallback(_) => {
                     panic!("the signer must spend a saved counter key")
                 }
             },

@@ -994,6 +994,7 @@ macro_rules! impl_certificate_bls12381_threshold {
             fn is_batchable() -> bool {
                 $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::is_batchable()
             }
+
         }
 
         impl<

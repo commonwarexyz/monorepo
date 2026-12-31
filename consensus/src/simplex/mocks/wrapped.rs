@@ -12,8 +12,9 @@ use commonware_cryptography::{
     },
     sha256::Sha256,
 };
-use commonware_parallel::Sequential;
+use commonware_parallel::{Sequential, Strategy};
 use commonware_utils::{NZU64, Participant, iter::NonEmpty, modulo, non_empty, test_rng};
+use rand_core::CryptoRng;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Behavior {
@@ -49,6 +50,16 @@ impl<S> Scheme<S> {
         Attestation {
             signer: attestation.signer,
             signature: attestation.signature.clone(),
+        }
+    }
+
+    fn into_inner_attestation(attestation: Attestation<Self>) -> Attestation<S>
+    where
+        S: Attester,
+    {
+        Attestation {
+            signer: attestation.signer,
+            signature: attestation.signature,
         }
     }
 
@@ -288,10 +299,7 @@ where
         let verification = self.inner.verify_attestations(
             rng,
             subject,
-            attestations.into_iter().map(|attestation| Attestation {
-                signer: attestation.signer,
-                signature: attestation.signature,
-            }),
+            attestations.into_iter().map(Self::into_inner_attestation),
             strategy,
         );
 
@@ -334,10 +342,7 @@ where
         I: Iterator<Item = Attestation<Self>>,
     {
         let result = self.inner.assemble(
-            non_empty![@attestations.into_iter().map(|attestation| Attestation {
-                signer: attestation.signer,
-                signature: attestation.signature,
-            })],
+            non_empty![@attestations.into_iter().map(Self::into_inner_attestation)],
             strategy,
         );
         if self.behavior == Behavior::RecoveryFailure {
@@ -352,6 +357,43 @@ where
 
     fn is_batchable() -> bool {
         S::is_batchable()
+    }
+
+    fn is_shrinkable<D: Digest>(
+        &self,
+        subject: Self::Subject<'_, D>,
+        certificate: &Self::Certificate,
+    ) -> bool {
+        self.inner.is_shrinkable(subject, certificate)
+    }
+
+    fn shrink<'a, R, D, I, J>(
+        &self,
+        rng: &mut R,
+        subject: Self::Subject<'_, D>,
+        certificate: Self::Certificate,
+        pending: I,
+        verified: J,
+        strategy: &impl Strategy,
+    ) -> (Self::Certificate, Vec<Participant>)
+    where
+        R: CryptoRng,
+        D: Digest,
+        I: IntoIterator<Item = Attestation<Self>>,
+        J: IntoIterator<Item = &'a Attestation<Self>>,
+    {
+        let verified: Vec<_> = verified
+            .into_iter()
+            .map(Self::to_inner_attestation)
+            .collect();
+        self.inner.shrink(
+            rng,
+            subject,
+            certificate,
+            pending.into_iter().map(Self::into_inner_attestation),
+            verified.iter(),
+            strategy,
+        )
     }
 }
 

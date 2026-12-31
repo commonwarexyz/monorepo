@@ -4398,7 +4398,8 @@ mod tests {
         });
     }
 
-    /// An optimistic child cannot spend the key needed to abandon its parent.
+    /// The parent can time out with the fallback key after an optimistic child spends the last
+    /// one-time key.
     #[test]
     fn optimistic_notarize_preserves_the_current_timeout() {
         deterministic::Runner::default().start(|mut context| async move {
@@ -4410,6 +4411,7 @@ mod tests {
                 b"ns",
                 Epoch::new(9),
                 fallback::Policy::Counter,
+                4,
                 4,
             );
             let mut state = build_state(
@@ -4432,11 +4434,16 @@ mod tests {
                 assert!(vote.verify(&mut context, &verifier, &Sequential));
             }
 
-            // View 1 still requires a one-time signature even after voting for view 2.
+            // View 2 spent the last one-time key, so view 1 times out with the fallback key.
+            assert_eq!(schemes[0].next_slot(), Some(2));
             assert_eq!(state.current_view(), View::new(1));
             let (_, timeout) = state
                 .construct_nullify(View::new(1), TimeoutReason::CertificationTimeout)
                 .expect("the current view must still be able to time out");
+            assert!(matches!(
+                timeout.attestation.signature.get(),
+                Some(fallback::Proof::Fallback(_))
+            ));
             assert!(timeout.verify::<_, Sha256Digest>(&mut context, &verifier, &Sequential));
             assert_eq!(schemes[0].next_slot(), Some(2));
         });

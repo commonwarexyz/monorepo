@@ -18,7 +18,7 @@ use commonware_runtime::telemetry::traces::TracedExt as _;
 use commonware_utils::{non_empty, ordered::Set};
 use rand::rngs::StdRng;
 use rand_core::{CryptoRng, SeedableRng};
-use std::{mem, sync::Arc};
+use std::{iter, mem, sync::Arc};
 use tracing::{Span, info_span};
 
 /// The outcome of processing one vote kind.
@@ -114,10 +114,12 @@ impl<C, S: Attester> Certification<C, S> {
         }
     }
 
-    /// Processes pending votes and assembles any resulting quorum in one worker.
+    /// Processes pending votes and assembles any resulting quorum in one job through the strategy.
+    ///
     /// Pending verification requires one context, retained with every attestation so
-    /// proposal changes can filter both buffers. An existing verified quorum skips
-    /// pending votes and can complete before proposal selection.
+    /// proposal changes can filter both buffers. An existing verified quorum can complete
+    /// before proposal selection. It uses matching pending votes only to shrink the
+    /// certificate.
     async fn try_construct<R, D, F, G>(
         &mut self,
         scheme: &Arc<S>,
@@ -131,7 +133,7 @@ impl<C, S: Attester> Certification<C, S> {
         R: CryptoRng,
         D: Digest,
         S: CertificateVerifier<D>,
-        C: Clone + Send + Sync + 'static,
+        C: Clone + PartialEq + Send + Sync + 'static,
         F: for<'a> Fn(&'a C) -> Subject<'a, D> + Send + 'static,
         G: FnOnce(C, S::Certificate) -> Certificate<S, D> + Send + 'static,
     {
@@ -142,16 +144,15 @@ impl<C, S: Attester> Certification<C, S> {
             unreachable!("complete certification cannot require construction");
         };
 
-        // A verified quorum can construct the certificate without processing pending votes.
-        if verified.len() >= self.quorum {
-            pending.clear();
-        }
-
         // Move the inputs into one worker for assembly and any fallback verification.
-        let processed = pending.len();
-        let len = processed + verified.len();
+        let has_verified_quorum = verified.len() >= self.quorum;
         let quorum = self.quorum;
         let (pending, mut verified) = (mem::take(pending), mem::take(verified));
+        let len = if has_verified_quorum {
+            verified.len()
+        } else {
+            pending.len() + verified.len()
+        };
         let scheme = Arc::clone(scheme);
         let mut rng = StdRng::from_rng(rng);
         let outcome = try_offload(len, span(), strategy, move |strategy| {
@@ -161,6 +162,55 @@ impl<C, S: Attester> Certification<C, S> {
                 .expect("construction attempt requires votes")
                 .0
                 .clone();
+
+            // A verified quorum constructs the certificate without pending votes. Matching
+            // pending votes are processed only if they could shrink the result.
+            if has_verified_quorum {
+                let prior = verified.drain(..).map(|(_, attestation)| attestation);
+                let mut certificate = scheme
+                    .assemble(non_empty![@prior], &strategy)
+                    .expect("verified quorum must assemble");
+                let mut processed = 0;
+                let mut invalid = Vec::new();
+
+                // Collect matching pending votes only when the certificate can still shrink.
+                let matching: Vec<_> = if scheme.is_shrinkable::<D>(subject(&context), &certificate)
+                {
+                    pending
+                        .into_iter()
+                        .filter_map(|(c, a)| (c == context).then_some(a))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+                // Shrink the certificate and capture any invalid pending signers.
+                if !matching.is_empty() {
+                    processed = matching.len();
+                    (certificate, invalid) = scheme.shrink::<_, D, _, _>(
+                        &mut rng,
+                        subject(&context),
+                        certificate,
+                        matching,
+                        iter::empty(),
+                        &strategy,
+                    );
+                }
+
+                // Exclude batches with invalid votes from offload timing metrics.
+                let batch = Batch {
+                    processed,
+                    invalid,
+                    certificate: Some(wrap(context, certificate)),
+                    fallback: false,
+                };
+                return if batch.invalid.is_empty() {
+                    Ok((Vec::new(), batch))
+                } else {
+                    Err((Vec::new(), batch))
+                };
+            }
+            let processed = pending.len();
 
             // A candidate quorum can authenticate the certificate without establishing
             // individual vote validity. Failure returns verification results for pending votes.
@@ -263,6 +313,26 @@ impl<C, S: Attester> Certification<C, S> {
             verified.retain(|(context, _)| f(context));
         }
     }
+
+    /// Drains both buffers and returns the `(pending, verified)` attestations whose context
+    /// matches `f`.
+    fn take_matching(
+        &mut self,
+        f: impl Fn(&C) -> bool,
+    ) -> (Vec<Attestation<S>>, Vec<Attestation<S>>) {
+        let State::Incomplete { pending, verified } = &mut self.state else {
+            return (Vec::new(), Vec::new());
+        };
+        let pending = mem::take(pending)
+            .into_iter()
+            .filter_map(|(context, att)| f(&context).then_some(att))
+            .collect();
+        let verified = mem::take(verified)
+            .into_iter()
+            .filter_map(|(context, att)| f(&context).then_some(att))
+            .collect();
+        (pending, verified)
+    }
 }
 
 /// How the selected proposal changed after an update.
@@ -320,7 +390,8 @@ impl<D: Digest> ProposalState<D> {
 /// together could form a quorum. Other schemes check each vote as it arrives.
 ///
 /// [Optimistic assembly](Attester::optimistic_assemble) keeps verified votes between
-/// attempts. A verified quorum can skip all pending votes.
+/// attempts. A verified quorum skips pending votes unless
+/// [`Attester::is_shrinkable`] reports that they could shrink the certificate.
 ///
 /// The first poll moves both sets of votes into the worker. Cancel construction
 /// only if the verifier will also be discarded.
@@ -371,6 +442,24 @@ impl<S: Attester + CertificateVerifier<D>, D: Digest> Verifier<S, D> {
             notarize: Certification::new(quorum),
             nullify: Certification::new(quorum),
             finalize: Certification::new(quorum),
+        }
+    }
+
+    /// Returns the signing scheme.
+    pub(super) const fn scheme(&self) -> &Arc<S> {
+        &self.scheme
+    }
+
+    /// Drains the buffers for `certificate`'s kind and returns the `(pending, verified)`
+    /// attestations that match its subject.
+    pub(super) fn take_matching(
+        &mut self,
+        certificate: &Certificate<S, D>,
+    ) -> (Vec<Attestation<S>>, Vec<Attestation<S>>) {
+        match certificate {
+            Certificate::Notarization(n) => self.notarize.take_matching(|p| p == &n.proposal),
+            Certificate::Nullification(n) => self.nullify.take_matching(|r| r == &n.round),
+            Certificate::Finalization(f) => self.finalize.take_matching(|p| p == &f.proposal),
         }
     }
 
@@ -625,6 +714,7 @@ mod tests {
                     standard as bls12381_threshold_std, vrf as bls12381_threshold_vrf,
                 },
                 ed25519, secp256r1,
+                wots_c::fallback::{self as wots_fallback, Policy},
             },
             types::{Finalize, Nullify},
         },
@@ -633,9 +723,10 @@ mod tests {
     use commonware_cryptography::{
         bls12381::primitives::variant::{MinPk, MinSig},
         certificate::{Roster as _, mocks::Fixture},
-        ed25519::PublicKey,
+        ed25519::{PrivateKey, PublicKey},
         sha256::Digest as Sha256,
     };
+    use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16};
     use commonware_macros::test_async;
     use commonware_parallel::Sequential;
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
@@ -2359,5 +2450,66 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    /// Constructing from a verified quorum replaces a fallback vote with a pending WOTS+C vote.
+    #[test_async]
+    async fn test_verified_fallback_quorum_shrinks_with_pending_wots() {
+        let mut rng = test_rng();
+        let epoch = Epoch::new(7);
+        let round = Round::new(epoch, View::new(1));
+
+        // Of 5 validators (quorum = 4), the first 2 have WOTS+C and the last 3 are fallback-only.
+        let Fixture {
+            schemes, verifier, ..
+        } = wots_fallback::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, PrivateKey, _>(
+            &mut rng,
+            NAMESPACE,
+            epoch,
+            Policy::Assigned,
+            5,
+            2,
+        );
+        let quorum = verifier.participants().quorum::<N3f1>();
+        assert_eq!(quorum, 4);
+        let mut batcher_verifier = Verifier::<_, Sha256>::new(round, verifier.clone(), quorum);
+
+        // Buffer a verified quorum of 1 WOTS+C vote and 3 fallback votes, plus a valid pending
+        // WOTS+C vote from validator 1.
+        let proposal = Proposal::new(round, View::zero(), Sha256::from([1u8; 32]));
+        let leader_vote = Notarize::sign(&schemes[0], proposal.clone()).unwrap();
+        batcher_verifier.set_leader(leader_vote.signer(), Some(&leader_vote));
+        batcher_verifier.add(Vote::Notarize(leader_vote), true);
+        for scheme in &schemes[2..5] {
+            let vote = Notarize::sign(scheme, proposal.clone()).unwrap();
+            batcher_verifier.add(Vote::Notarize(vote), true);
+        }
+        let wots_pending = Notarize::sign(&schemes[1], proposal.clone()).unwrap();
+        batcher_verifier.add(Vote::Notarize(wots_pending), false);
+
+        // The certificate has 2 WOTS+C votes and 2 fallback votes.
+        let result = batcher_verifier
+            .try_construct_notarization(&mut rng, &Sequential)
+            .await
+            .expect("verified quorum must construct");
+        assert_eq!(result.processed, 1);
+        assert!(result.invalid.is_empty());
+        let Certificate::Notarization(cert) = result.certificate.unwrap() else {
+            panic!("certificate must be a notarization");
+        };
+        assert_eq!(
+            cert.certificate.wots.as_ref().unwrap().signatures().len(),
+            2
+        );
+        assert_eq!(
+            cert.certificate
+                .fallback
+                .as_ref()
+                .unwrap()
+                .signatures()
+                .len(),
+            2
+        );
+        assert!(cert.verify(&mut rng, &verifier, &Sequential));
     }
 }

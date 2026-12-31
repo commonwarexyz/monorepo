@@ -1,19 +1,19 @@
 //! A vote carries one signature. A quorum may include both kinds of vote.
 
-use super::Route;
+use super::{Route, shared};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, EncodeSize, Error, FixedSize, MaxEncodeSize, Read, ReadExt, ReadSize, Write,
 };
-use commonware_cryptography::certificate::{AssemblyError, Signers};
+use commonware_cryptography::certificate::Signers;
 use commonware_cryptography_wots_c::{
     Variant,
     consensus::{self, EpochConfig},
 };
-use commonware_utils::{Faults, N3f1, max};
+use commonware_utils::max;
 use core::num::NonZeroU32;
 
-/// The tag selects a decoder. The signed view determines whether the tag is valid.
+/// The tag selects a decoder. Assigned verification checks WOTS+C slots against the signed view.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Proof<W, F> {
     /// A vote signed under the registered WOTS+C roots.
@@ -124,46 +124,23 @@ impl<W: Read<Cfg = usize>, F: Read<Cfg = usize>> Read for Certificate<W, F> {
     }
 }
 
-// The same membership check applies to full and light proofs. A duplicate
-// across bitmaps must fail even if the remaining signers still form a quorum.
-pub(super) fn quorum(
-    participants: NonZeroU32,
-    wots: Option<&Signers>,
-    fallback: Option<&Signers>,
-) -> Result<(), AssemblyError> {
-    let required = N3f1::quorum(participants);
-    let found = match (wots, fallback) {
-        (Some(a), Some(b)) => Signers::new(participants.get(), a.iter().chain(b.iter()))?.count(),
-        (Some(s), None) | (None, Some(s)) => s.count(),
-        (None, None) => 0,
-    };
-    if found < required as usize {
-        return Err(AssemblyError::InsufficientAttestations(
-            required,
-            found as u32,
-        ));
-    }
-    Ok(())
-}
-
 impl Route {
+    /// Returns whether a certificate's slots and signer bitmaps satisfy this route.
     pub(super) fn accepts_certificate<V: Variant, E: EpochConfig>(
         self,
         participants: NonZeroU32,
         wots: Option<&consensus::Certificate<V, E>>,
         fallback: Option<&Signers>,
     ) -> bool {
-        let n = participants.get() as usize;
         if let Some(c) = wots
-            && (c.signers.len() != n || !c.signatures.iter().all(|s| self.accepts_wots(s.slot)))
+            && !c.signatures().iter().all(|s| self.accepts_wots(s.slot))
         {
             return false;
         }
-        if let Some(s) = fallback
-            && (s.len() != n || !self.accepts_fallback())
-        {
-            return false;
-        }
-        quorum(participants, wots.map(|c| &c.signers), fallback).is_ok()
+        shared::has_quorum(
+            participants,
+            wots.map(consensus::Certificate::signers),
+            fallback,
+        )
     }
 }

@@ -6,22 +6,26 @@ use super::{
 use crate::{
     Reporter,
     simplex::{
-        actors::span::ViewSpan,
+        actors::{offload::try_offload, span::ViewSpan},
         scheme::CertificateVerifier,
         types::{
-            Activity, Certificate, ConflictingFinalize, ConflictingNotarize, Kind, NullifyFinalize,
-            Proposal, Vote,
+            Activity, Certificate, ConflictingFinalize, ConflictingNotarize, Finalization, Kind,
+            Notarization, Nullification, NullifyFinalize, Proposal, Subject, Vote,
         },
     },
     types::{Attributable, Participant, Round as Rnd},
 };
-use commonware_cryptography::{Digest, certificate::Attester};
+use commonware_cryptography::{
+    Digest,
+    certificate::{Attestation, Attester},
+};
 use commonware_p2p::Blocker;
 use commonware_parallel::Strategy;
 use commonware_utils::{N3f1, ordered::Quorum};
-use rand_core::CryptoRng;
+use rand::rngs::StdRng;
+use rand_core::{CryptoRng, SeedableRng};
 use std::sync::Arc;
-use tracing::Span;
+use tracing::{Span, info_span};
 
 /// Per-view state for vote accumulation and certificate tracking.
 pub struct Round<
@@ -124,6 +128,123 @@ impl<
         self.verifier.has_certificate(kind)
     }
 
+    /// Shrinks a verified inbound certificate with the matching votes already held locally.
+    ///
+    /// ```text
+    ///   verified inbound cert
+    ///        |
+    ///        +--> !is_shrinkable? -> return it unchanged
+    ///        |
+    ///        v  take matching (pending, verified) votes from Verifier
+    ///           + recover votes filtered by a conflicting proposal from VoteTracker
+    ///        |
+    ///        +--> no pending votes -> run inline
+    ///        +--> pending votes    -> run through strategy
+    ///        |
+    ///        v
+    ///   (certificate, invalid pending signers)
+    /// ```
+    ///
+    /// Returns the certificate, shrunk if possible, and the pending signers found invalid along the
+    /// way. Call before [`Self::record_certificate`].
+    pub async fn shrink_certificate<E: CryptoRng>(
+        &mut self,
+        rng: &mut E,
+        strategy: &impl Strategy,
+        certificate: Certificate<S, D>,
+    ) -> (Certificate<S, D>, Vec<Participant>) {
+        let scheme = self.verifier.scheme();
+        let shrinkable = match &certificate {
+            Certificate::Notarization(n) => scheme.is_shrinkable::<D>(
+                Subject::Notarize {
+                    proposal: &n.proposal,
+                },
+                &n.certificate,
+            ),
+            Certificate::Nullification(n) => {
+                scheme.is_shrinkable::<D>(Subject::Nullify { round: n.round }, &n.certificate)
+            }
+            Certificate::Finalization(f) => scheme.is_shrinkable::<D>(
+                Subject::Finalize {
+                    proposal: &f.proposal,
+                },
+                &f.certificate,
+            ),
+        };
+        if !shrinkable {
+            return (certificate, Vec::new());
+        }
+
+        // Take matching votes from the verifier before record_certificate drops them.
+        let (mut pending, verified) = self.verifier.take_matching(&certificate);
+
+        // The verifier drops votes that conflict with its selected proposal, so take_matching
+        // returns nothing for a conflicting certificate. Recover those votes from the tracker,
+        // which stores at most one vote per signer and kind.
+        match &certificate {
+            Certificate::Notarization(n) if matches!(self.verifier.proposal(), Some(p) if p != &n.proposal) =>
+            {
+                pending.extend(
+                    self.votes
+                        .iter_notarizes()
+                        .filter(|v| v.proposal == n.proposal)
+                        .map(|v| v.attestation.clone()),
+                );
+            }
+            Certificate::Finalization(f) if matches!(self.verifier.proposal(), Some(p) if p != &f.proposal) =>
+            {
+                pending.extend(
+                    self.votes
+                        .iter_finalizes()
+                        .filter(|v| v.proposal == f.proposal)
+                        .map(|v| v.attestation.clone()),
+                );
+            }
+            _ => {}
+        }
+
+        // Without pending votes there is nothing to verify, so shrink inline.
+        if pending.is_empty() {
+            return shrink(
+                self.verifier.scheme().as_ref(),
+                rng,
+                certificate,
+                pending,
+                verified,
+                strategy,
+            );
+        }
+
+        // Submit one shrink job through the strategy.
+        let scheme = Arc::clone(self.verifier.scheme());
+        let len = pending.len();
+        let span = info_span!(
+            parent: self.span(),
+            "simplex.batcher.shrink_certificate",
+            kind = %certificate.kind(),
+        );
+        let mut rng = StdRng::from_rng(rng);
+        let outcome = try_offload(len, span, strategy, move |strategy| {
+            let (cert, invalid) = shrink(
+                scheme.as_ref(),
+                &mut rng,
+                certificate,
+                pending,
+                verified,
+                &strategy,
+            );
+            if invalid.is_empty() {
+                Ok((cert, invalid))
+            } else {
+                Err((cert, invalid))
+            }
+        })
+        .await;
+        match outcome {
+            Ok(result) | Err(result) => result,
+        }
+    }
+
     /// Records a verified certificate.
     ///
     /// Completes its verifier phase and applies the configured vote retention
@@ -131,20 +252,20 @@ impl<
     /// proposal evidence. Returns `true` when a notarization selects a new proposal,
     /// making buffered finalize votes eligible for processing.
     pub fn record_certificate(&mut self, certificate: &Certificate<S, D>) -> bool {
+        self.verifier.record_certificate(certificate.kind());
         let process_votes = match certificate {
             Certificate::Notarization(notarization) => {
                 self.set_authoritative_proposal(&notarization.proposal)
             }
             Certificate::Finalization(finalization) => {
-                // A finalization may replace the leader-selected proposal, but its
-                // certificate makes reprocessing buffered finalize votes unnecessary.
-                self.verifier
-                    .set_proposal(ProposalState::Certificate(finalization.proposal.clone()));
+                // A finalization may replace the leader-selected proposal. Notarize votes filtered
+                // by the conflicting proposal are restored so a later notarization can shrink. The
+                // certificate completes finalization, so finalize votes need no processing.
+                self.set_authoritative_proposal(&finalization.proposal);
                 false
             }
             Certificate::Nullification(_) => false,
         };
-        self.verifier.record_certificate(certificate.kind());
         self.release_votes(certificate.kind());
         process_votes
     }
@@ -218,24 +339,35 @@ impl<
         Outcome::Added { retained }
     }
 
-    /// Makes an independently authenticated proposal authoritative, restoring
-    /// finalize votes filtered by a conflicting leader proposal.
+    /// Makes an independently authenticated proposal authoritative.
     ///
-    /// Returns whether the selected proposal changed.
+    /// Restores tracked votes that a conflicting leader proposal filtered for phases not yet
+    /// certified. Returns whether the selected proposal changed.
     fn set_authoritative_proposal(&mut self, proposal: &Proposal<D>) -> bool {
         let update = self
             .verifier
             .set_proposal(ProposalState::Certificate(proposal.clone()));
         if update.replaced {
-            // Matching tracked finalizes are unverified network votes: the conflicting
-            // leader proposal filtered them, while constructed finalizes establish the
-            // proposal before entering the tracker.
-            for finalize in self
-                .votes
-                .iter_finalizes()
-                .filter(|finalize| &finalize.proposal == proposal)
-            {
-                self.verifier.add(Vote::Finalize(finalize.clone()), false);
+            // Matching tracked votes are unverified network votes filtered by the conflicting
+            // leader proposal. Constructed finalizes establish the proposal before entering the
+            // tracker.
+            if !self.verifier.has_certificate(Kind::Notarization) {
+                for notarize in self
+                    .votes
+                    .iter_notarizes()
+                    .filter(|notarize| &notarize.proposal == proposal)
+                {
+                    self.verifier.add(Vote::Notarize(notarize.clone()), false);
+                }
+            }
+            if !self.verifier.has_certificate(Kind::Finalization) {
+                for finalize in self
+                    .votes
+                    .iter_finalizes()
+                    .filter(|finalize| &finalize.proposal == proposal)
+                {
+                    self.verifier.add(Vote::Finalize(finalize.clone()), false);
+                }
             }
         }
         update.changed
@@ -445,5 +577,78 @@ impl<
             .map(Participant::from_usize)
             .filter(|&p| self.is_missing_voter(proposal, p))
             .collect()
+    }
+}
+
+/// Shrinks `certificate` for its own subject and returns it with the invalid pending signers.
+fn shrink<S, D, R>(
+    scheme: &S,
+    rng: &mut R,
+    certificate: Certificate<S, D>,
+    pending: Vec<Attestation<S>>,
+    verified: Vec<Attestation<S>>,
+    strategy: &impl Strategy,
+) -> (Certificate<S, D>, Vec<Participant>)
+where
+    S: Attester + CertificateVerifier<D>,
+    D: Digest,
+    R: CryptoRng,
+{
+    match certificate {
+        Certificate::Notarization(n) => {
+            let (certificate, invalid) = scheme.shrink::<_, D, _, _>(
+                rng,
+                Subject::Notarize {
+                    proposal: &n.proposal,
+                },
+                n.certificate,
+                pending,
+                verified.iter(),
+                strategy,
+            );
+            (
+                Certificate::Notarization(Notarization {
+                    proposal: n.proposal,
+                    certificate,
+                }),
+                invalid,
+            )
+        }
+        Certificate::Nullification(n) => {
+            let (certificate, invalid) = scheme.shrink::<_, D, _, _>(
+                rng,
+                Subject::Nullify { round: n.round },
+                n.certificate,
+                pending,
+                verified.iter(),
+                strategy,
+            );
+            (
+                Certificate::Nullification(Nullification {
+                    round: n.round,
+                    certificate,
+                }),
+                invalid,
+            )
+        }
+        Certificate::Finalization(f) => {
+            let (certificate, invalid) = scheme.shrink::<_, D, _, _>(
+                rng,
+                Subject::Finalize {
+                    proposal: &f.proposal,
+                },
+                f.certificate,
+                pending,
+                verified.iter(),
+                strategy,
+            );
+            (
+                Certificate::Finalization(Finalization {
+                    proposal: f.proposal,
+                    certificate,
+                }),
+                invalid,
+            )
+        }
     }
 }

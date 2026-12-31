@@ -10,7 +10,7 @@ use commonware_cryptography::{
     certificate::{AssemblyError, Membership, Term, Verification},
 };
 use commonware_parallel::Strategy;
-use commonware_utils::{iter::NonEmpty, ordered::Set};
+use commonware_utils::{Participant, iter::NonEmpty, ordered::Set};
 use rand_core::CryptoRng;
 use std::sync::{
     Arc,
@@ -49,6 +49,16 @@ where
     certificate::Attestation {
         signer: attestation.signer,
         signature: attestation.signature.clone(),
+    }
+}
+
+fn unwrap_owned<R>(attestation: certificate::Attestation<Counted<R>>) -> certificate::Attestation<R>
+where
+    R: certificate::Attester,
+{
+    certificate::Attestation {
+        signer: attestation.signer,
+        signature: attestation.signature,
     }
 }
 
@@ -227,6 +237,45 @@ impl<R: certificate::Attester> certificate::Attester for Counted<R> {
 
     fn is_attributable() -> bool {
         R::is_attributable()
+    }
+
+    fn is_shrinkable<D: DigestTrait>(
+        &self,
+        subject: Self::Subject<'_, D>,
+        certificate: &Self::Certificate,
+    ) -> bool {
+        self.inner.is_shrinkable(subject, certificate)
+    }
+
+    fn shrink<'a, G, D, I, J>(
+        &self,
+        rng: &mut G,
+        subject: Self::Subject<'_, D>,
+        certificate: Self::Certificate,
+        pending: I,
+        verified: J,
+        strategy: &impl Strategy,
+    ) -> (Self::Certificate, Vec<Participant>)
+    where
+        G: CryptoRng,
+        D: DigestTrait,
+        I: IntoIterator<Item = certificate::Attestation<Self>>,
+        J: IntoIterator<Item = &'a certificate::Attestation<Self>>,
+    {
+        if !self.inner.is_shrinkable(subject.clone(), &certificate) {
+            return (certificate, Vec::new());
+        }
+        let pending: Vec<_> = pending.into_iter().map(unwrap_owned).collect();
+        let verified: Vec<_> = verified.into_iter().map(unwrap).collect();
+        self.record(pending.len());
+        self.inner.shrink(
+            rng,
+            subject,
+            certificate,
+            pending,
+            verified.iter(),
+            strategy,
+        )
     }
 }
 

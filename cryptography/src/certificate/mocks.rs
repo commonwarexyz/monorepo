@@ -848,6 +848,7 @@ macro_rules! impl_certificate_mock {
                     ALLOW_INVALID,
                 >::is_batchable()
             }
+
         }
 
         impl<
