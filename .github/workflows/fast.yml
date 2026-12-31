@@ -359,6 +359,10 @@ jobs:
           # their features, which the workspace test build leaves off.
           - package: commonware-allocator
             flags: *mailloc-api
+          # Exercise the test attributes without other crates enabling std.
+          - os: ubuntu-latest
+            package: commonware-macros
+            flags: "--no-default-features --features commonware-macros/test-utils"
           - os: ubuntu-latest
             package: commonware-cryptography
             flags: "--cargo-profile release --target x86_64-unknown-linux-gnu --no-default-features --lib -p commonware-cryptography-crc -p commonware-cryptography-curve25519"

@@ -26,3 +26,4 @@ commonware-macros.workspace = true
 [dev-dependencies]
 arbitrary = { workspace = true, features = ["derive"] }
 commonware-invariants.workspace = true
+commonware-macros = { workspace = true, features = ["test-utils"] }

@@ -1,3 +1,4 @@
+#![cfg(feature = "test-utils")]
 #![no_std]
 
 extern crate std as harness;

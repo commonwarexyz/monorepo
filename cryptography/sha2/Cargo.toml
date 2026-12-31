@@ -24,6 +24,7 @@ zeroize = { workspace = true, features = ["zeroize_derive"] }
 [dev-dependencies]
 commonware-cryptography = { workspace = true, features = ["mocks"] }
 commonware-formatting.workspace = true
+commonware-macros = { workspace = true, features = ["test-utils"] }
 
 [lib]
 bench = false

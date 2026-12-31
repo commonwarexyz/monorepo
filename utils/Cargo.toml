@@ -60,7 +60,7 @@ commonware-allocator = { workspace = true, features = ["mimalloc"] }
 commonware-bench.workspace = true
 commonware-conformance.workspace = true
 commonware-invariants.workspace = true
-commonware-macros.workspace = true
+commonware-macros = { workspace = true, features = ["test-utils"] }
 criterion.workspace = true
 num-bigint = { workspace = true, default-features = false }
 rand = { workspace = true, features = ["std_rng", "sys_rng"] }
