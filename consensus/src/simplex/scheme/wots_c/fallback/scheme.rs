@@ -126,7 +126,10 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
         local: Option<(Option<EpochTree<V, E>>, K)>,
     ) -> Option<Self> {
         const {
-            assert!(E::SLOTS >= 2, "fallback scheme requires at least two slots");
+            assert!(
+                E::SLOTS >= 2,
+                "fallback scheme must have at least two slots"
+            );
         }
 
         // Both inner schemes share the same ordered committee indices.
@@ -190,6 +193,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
         mut wots: Vec<(Participant, VoteSignature<V, E>)>,
         mut fallback: Vec<(Participant, Lazy<K::Signature>)>,
     ) -> Result<<Self as Verifier>::Certificate, AssemblyError> {
+        // Require enough distinct votes across both parts before selecting signers.
         let quorum_u32 = N3f1::quorum(self.committee_size);
         let quorum: usize = Widen::widen(quorum_u32);
         let found = wots.len() + fallback.len();
@@ -223,6 +227,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
         wots: Vec<(Participant, VoteSignature<V, E>)>,
         fallback: Vec<(Participant, Lazy<K::Signature>)>,
     ) -> Result<<Self as Verifier>::Certificate, AssemblyError> {
+        // Preserve participant order when splitting WOTS+C entries into bitmap and signatures.
         let n = self.committee_size.get();
         let wots_cert = (!wots.is_empty())
             .then(|| {
@@ -231,6 +236,8 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
                 Ok(consensus::Certificate::new(signers, signatures))
             })
             .transpose()?;
+
+        // Encode the fallback part in the same order and omit it if empty.
         let fallback_cert = (!fallback.is_empty())
             .then(|| {
                 let signers = Signers::new(n, fallback.iter().map(|(s, _)| *s))?;
@@ -447,6 +454,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Attester for Scheme<P,
         D: Digest,
         I: IntoIterator<Item = Attestation<Self>>,
     {
+        // Split votes by scheme and reject undecodable or misrouted votes before batching.
         let mut invalid = BTreeSet::new();
         let mut wots_batch = Vec::new();
         let mut fallback_batch = Vec::new();
@@ -592,12 +600,15 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Attester for Scheme<P,
         subject: Subject<'_, D>,
         certificate: &Self::Certificate,
     ) -> bool {
+        // Reject an invalid round before checking whether the certificate can shrink.
         let quorum: usize = Widen::widen(N3f1::quorum(self.committee_size));
         let (wots, fallback) = certificate.parts();
         let wots_count = wots.map_or(0, |w| w.signatures().len());
         let Some(route) = Route::new::<E, _>(self.policy, self.epoch, subject) else {
             return false;
         };
+
+        // Any certificate with signatures beyond quorum can drop surplus signers.
         let total = wots_count + fallback.map_or(0, |f| f.signatures().len());
         if total > quorum {
             return true;

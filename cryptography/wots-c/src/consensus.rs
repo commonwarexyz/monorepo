@@ -883,7 +883,10 @@ impl<V: Variant, E: EpochConfig> VoteSignature<V, E> {
     ///
     /// Panics if `slot >= E::SLOTS`.
     pub fn new(slot: u32, signature: Signature<V>, path: E::Path<PublicKey<V>>) -> Self {
-        assert!(Widen::widen(slot) < E::SLOTS, "slot out of range");
+        assert!(
+            Widen::widen(slot) < E::SLOTS,
+            "slot must be less than E::SLOTS"
+        );
         Self {
             slot,
             signature,
@@ -1767,6 +1770,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
             entries.push((att.signer, vote));
         }
 
+        // Count only distinct registered signers toward the quorum.
         let quorum_u32 = F::quorum(self.committee_size);
         let quorum: usize = Widen::widen(quorum_u32);
         if entries.len() < quorum {
@@ -3266,6 +3270,47 @@ macro_rules! impl_certificate_wots_c {
             fn is_batchable() -> bool {
                 $crate::consensus::Generic::<P, V, E, $namespace>::is_batchable()
             }
+
+            fn is_shrinkable<
+                D: $crate::consensus::__private::commonware_cryptography::Digest,
+            >(
+                &self,
+                _subject: Self::Subject<'_, D>,
+                _certificate: &Self::Certificate,
+            ) -> bool {
+                false
+            }
+
+            fn shrink<'a, R, D, I, J>(
+                &self,
+                _rng: &mut R,
+                _subject: Self::Subject<'_, D>,
+                certificate: Self::Certificate,
+                _pending: I,
+                _verified: J,
+                _strategy: &impl $crate::consensus::__private::commonware_parallel::Strategy,
+            ) -> (
+                Self::Certificate,
+                $crate::consensus::__private::Vec<
+                    $crate::consensus::__private::commonware_utils::Participant,
+                >,
+            )
+            where
+                R: $crate::consensus::__private::rand_core::CryptoRng,
+                D: $crate::consensus::__private::commonware_cryptography::Digest,
+                I: ::core::iter::IntoIterator<
+                    Item = $crate::consensus::__private::commonware_cryptography::certificate::Attestation<
+                        Self,
+                    >,
+                >,
+                J: ::core::iter::IntoIterator<
+                    Item = &'a $crate::consensus::__private::commonware_cryptography::certificate::Attestation<
+                        Self,
+                    >,
+                >,
+            {
+                (certificate, $crate::consensus::__private::Vec::new())
+            }
         }
 
         impl<
@@ -4121,8 +4166,7 @@ mod tests {
                 (k.public_key(), Some(r))
             })
             .collect();
-        let participants =
-            Map::try_from(pairs).expect("registrations sharing only one root must remain distinct");
+        let participants = Map::try_from(pairs).expect("validator identities must be distinct");
 
         // Confirm the original vote verifies under the identity that signed it.
         let participants_for_c = participants.clone();
@@ -4881,6 +4925,17 @@ mod tests {
 
     #[allow(dead_code)]
     mod macro_hygiene {
+        use crate::{Variant as WotsVariant, consensus::EpochConfig as WotsEpochConfig};
+        use bytes::Bytes as WireBytes;
+        use commonware_cryptography::{
+            Digest as CryptoDigest, PublicKey as CryptoPublicKey,
+            certificate::{
+                Namespace as CertNamespace, Subject as CertSubject, Verifier as CertVerifier,
+            },
+        };
+        use commonware_utils::N3f1 as TestFaults;
+        use std::vec::Vec as StdVec;
+
         // Shadow prelude names with unit structs so that an unqualified name in the macro fails to
         // compile. The Clone-only namespace also catches a hidden `N: Debug` bound.
         struct Option;
@@ -4895,41 +4950,35 @@ mod tests {
         struct ExactSizeIterator;
 
         #[derive(Clone)]
-        pub struct CloneOnlyNs(std::vec::Vec<u8>);
+        pub struct CloneOnlyNs(StdVec<u8>);
 
-        impl commonware_cryptography::certificate::Namespace for CloneOnlyNs {
+        impl CertNamespace for CloneOnlyNs {
             fn derive(namespace: &[u8]) -> Self {
                 Self(namespace.to_vec())
             }
         }
 
         #[derive(Clone, Copy, Debug)]
-        pub struct HygieneSubject<'a, D: commonware_cryptography::Digest> {
+        pub struct HygieneSubject<'a, D: CryptoDigest> {
             digest: &'a D,
         }
 
-        impl<'a, D: commonware_cryptography::Digest> commonware_cryptography::certificate::Subject
-            for HygieneSubject<'a, D>
-        {
+        impl<'a, D: CryptoDigest> CertSubject for HygieneSubject<'a, D> {
             type Namespace = CloneOnlyNs;
 
             fn namespace<'b>(&self, derived: &'b Self::Namespace) -> &'b [u8] {
                 &derived.0
             }
 
-            fn message(&self) -> bytes::Bytes {
-                bytes::Bytes::copy_from_slice(self.digest.as_ref())
+            fn message(&self) -> WireBytes {
+                WireBytes::copy_from_slice(self.digest.as_ref())
             }
         }
 
-        crate::impl_certificate_wots_c!(HygieneSubject<'a, D>, CloneOnlyNs, commonware_utils::N3f1);
+        crate::impl_certificate_wots_c!(HygieneSubject<'a, D>, CloneOnlyNs, TestFaults);
 
-        fn assert_verifiers<
-            P: commonware_cryptography::PublicKey,
-            V: crate::Variant,
-            E: crate::consensus::EpochConfig,
-        >() {
-            fn check<T: commonware_cryptography::certificate::Verifier>() {}
+        fn assert_verifiers<P: CryptoPublicKey, V: WotsVariant, E: WotsEpochConfig>() {
+            fn check<T: CertVerifier>() {}
             check::<Scheme<P, V, E>>();
             check::<LightVerifier<P, V, E>>();
         }

@@ -507,11 +507,9 @@ pub trait Attester: Roster {
     /// Schemes with a single kind of signature or a fixed-size certificate return `false`.
     fn is_shrinkable<D: Digest>(
         &self,
-        _subject: Self::Subject<'_, D>,
-        _certificate: &Self::Certificate,
-    ) -> bool {
-        false
-    }
+        subject: Self::Subject<'_, D>,
+        certificate: &Self::Certificate,
+    ) -> bool;
 
     /// Replaces lower-priority signatures in `certificate` with preferred attestations from
     /// `pending` and `verified`, and drops signers beyond quorum.
@@ -540,21 +538,18 @@ pub trait Attester: Roster {
     /// Attestations that cannot improve `certificate` may be left unchecked.
     fn shrink<'a, R, D, I, J>(
         &self,
-        _rng: &mut R,
-        _subject: Self::Subject<'_, D>,
+        rng: &mut R,
+        subject: Self::Subject<'_, D>,
         certificate: Self::Certificate,
-        _pending: I,
-        _verified: J,
-        _strategy: &impl Strategy,
+        pending: I,
+        verified: J,
+        strategy: &impl Strategy,
     ) -> (Self::Certificate, Vec<Participant>)
     where
         R: CryptoRng,
         D: Digest,
         I: IntoIterator<Item = Attestation<Self>>,
-        J: IntoIterator<Item = &'a Attestation<Self>>,
-    {
-        (certificate, Vec::new())
-    }
+        J: IntoIterator<Item = &'a Attestation<Self>>;
 }
 
 /// Signs without requiring the caller to replay local signatures after a restart.

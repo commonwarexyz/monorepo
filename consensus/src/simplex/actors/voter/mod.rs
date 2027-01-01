@@ -15159,6 +15159,7 @@ mod tests {
 
         // Every call derives the same committee. `lost_zero` opens validator 0 without its tree.
         let build_committee = |lost_zero: bool| -> Fixture<WithFallback> {
+            // Derive and sort the same identities and trees across restarts.
             let mut rng = TestRng::new(77);
             let ids: Vec<Ed25519PrivateKey> = (0..4)
                 .map(|_| Ed25519PrivateKey::random(&mut rng))
@@ -15175,6 +15176,8 @@ mod tests {
                 })
                 .collect();
             entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+            // Keep every public registration unchanged across the restart.
             let fb_keys: Vec<_> = (0..4)
                 .map(|_| Ed25519PrivateKey::random(&mut rng))
                 .collect();
@@ -15194,6 +15197,7 @@ mod tests {
                     .collect::<Vec<_>>(),
             )
             .unwrap();
+            // Drop only validator 0's local tree when simulating lost state.
             let participants: Vec<_> = entries.iter().map(|(pk, _, _)| pk.clone()).collect();
             let private_keys: Vec<_> = entries.iter().map(|(_, sk, _)| sk.clone()).collect();
             let schemes: Vec<_> = entries
@@ -15261,6 +15265,7 @@ mod tests {
                 vote1.attestation.signature.get(),
                 Some(wots_fallback::Proof::Wots(s)) if s.slot == 0
             ));
+            // Deliver the peer nullification so replay advances to view 2.
             let (_, skip1) = build_nullification(&others, round1);
             mailbox.recovered(Certificate::Nullification(skip1));
             context.sleep(Duration::from_millis(50)).await;
@@ -15554,8 +15559,11 @@ mod tests {
 
     /// A late certification can spend the highest slot in an earlier view.
     #[rstest]
+    // One view per journal section isolates every retained vote.
     #[case::per_view(NZU64!(1), &[1, 2, 19, 20], &[19, 20, 21])]
+    // Two views per section keep views 1 and 2 in separate sections.
     #[case::separate_sections(NZU64!(2), &[0, 1, 9, 10], &[9, 10])]
+    // Four views per section share a section across views 1 and 2.
     #[case::shared_section(NZU64!(4), &[0, 4, 5], &[4, 5])]
     #[test_traced("WARN")]
     fn test_wots_c_slot_recovery_survives_prune_views(

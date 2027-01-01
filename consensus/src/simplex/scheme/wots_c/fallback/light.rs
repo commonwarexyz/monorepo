@@ -61,6 +61,13 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Prover<P, V, E, F> 
         participants: Map<P, Registration<V, E, F>>,
         strategy: &impl Strategy,
     ) -> Option<Self> {
+        const {
+            assert!(
+                E::SLOTS >= 2,
+                "fallback scheme must have at least two slots"
+            );
+        }
+
         let roster = BiMap::try_from(participants.map_values(|_, r| r.fallback.clone())).ok()?;
         let wots_roots = participants.map_values_into(|_, r| r.wots);
         let wots = EpochSuperTree::build(&wots_roots, strategy)?;
@@ -90,11 +97,14 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Prover<P, V, E, F> 
         &self,
         certificate: FullCertificate<V, E, F>,
     ) -> Option<LightCertificate<P, V, E, F>> {
+        // Open registered roots only for the WOTS+C part.
         let (wots, fallback) = certificate.into_parts();
         let wots = match wots {
             Some(c) => Some(self.wots.prove_certificate(c)?),
             None => None,
         };
+
+        // Include the fallback roster only when a fallback signature is present.
         let fallback = match fallback {
             Some(c) => Some(shared::Proof::new(self.roster.clone(), c)?),
             None => None,
@@ -137,7 +147,10 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> LightVerifier<P, V,
         checkpoint: (EpochCommitment<V::Digest>, V::Digest),
     ) -> Self {
         const {
-            assert!(E::SLOTS >= 2, "fallback scheme requires at least two slots");
+            assert!(
+                E::SLOTS >= 2,
+                "fallback scheme must have at least two slots"
+            );
         }
         let (commitment, roster_digest) = checkpoint;
         let (wots_ns, fallback_ns) = namespaces::<V, E>(base, epoch, policy, &roster_digest);

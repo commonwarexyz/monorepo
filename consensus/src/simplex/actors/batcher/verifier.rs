@@ -320,9 +320,12 @@ impl<C, S: Attester> Certification<C, S> {
         &mut self,
         f: impl Fn(&C) -> bool,
     ) -> (Vec<Attestation<S>>, Vec<Attestation<S>>) {
+        // Certified phases have no buffered votes to drain.
         let State::Incomplete { pending, verified } = &mut self.state else {
             return (Vec::new(), Vec::new());
         };
+
+        // Drain both buffers and discard votes for other subjects.
         let pending = mem::take(pending)
             .into_iter()
             .filter_map(|(context, att)| f(&context).then_some(att))
@@ -2499,7 +2502,7 @@ mod tests {
         };
         assert!(matches!(
             &cert.certificate,
-            crate::simplex::scheme::wots_c::fallback::Certificate::Hybrid(wots, fb)
+            wots_fallback::Certificate::Hybrid(wots, fb)
                 if wots.signatures().len() == 2 && fb.signatures().len() == 2
         ));
         assert!(cert.verify(&mut rng, &verifier, &Sequential));

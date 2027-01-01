@@ -153,6 +153,7 @@ impl<
         strategy: &impl Strategy,
         certificate: Certificate<S, D>,
     ) -> (Certificate<S, D>, Vec<Participant>) {
+        // Leave matching votes buffered if no local vote could improve the certificate.
         let scheme = self.verifier.scheme();
         let shrinkable = match &certificate {
             Certificate::Notarization(n) => scheme.is_shrinkable::<D>(
@@ -181,9 +182,9 @@ impl<
         // The verifier drops votes that conflict with its selected proposal, so take_matching
         // returns nothing for a conflicting certificate. Recover those votes from the tracker,
         // which stores at most one vote per signer and kind.
+        let selected = self.verifier.proposal();
         match &certificate {
-            Certificate::Notarization(n) if matches!(self.verifier.proposal(), Some(p) if p != &n.proposal) =>
-            {
+            Certificate::Notarization(n) if selected.is_some_and(|p| p != &n.proposal) => {
                 pending.extend(
                     self.votes
                         .iter_notarizes()
@@ -191,8 +192,7 @@ impl<
                         .map(|v| v.attestation.clone()),
                 );
             }
-            Certificate::Finalization(f) if matches!(self.verifier.proposal(), Some(p) if p != &f.proposal) =>
-            {
+            Certificate::Finalization(f) if selected.is_some_and(|p| p != &f.proposal) => {
                 pending.extend(
                     self.votes
                         .iter_finalizes()
@@ -233,6 +233,7 @@ impl<
                 verified,
                 &strategy,
             );
+            // Exclude jobs with invalid votes from offload timing samples.
             if invalid.is_empty() {
                 Ok((cert, invalid))
             } else {

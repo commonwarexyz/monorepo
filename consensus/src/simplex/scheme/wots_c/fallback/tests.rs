@@ -88,9 +88,13 @@ fn fallback_attestation(
     }
 }
 
+/// The roster commitment and both signing namespaces use the variant's own hash family.
 #[rstest]
+// BLAKE3 hasher.
 #[case::blake3(PhantomData::<(WotsCBlake3W16, Blake3)>)]
+// SHA-256 hasher.
 #[case::sha256(PhantomData::<(WotsCSha256W16, Sha256)>)]
+// SHA3-256 hasher.
 #[case::sha3(PhantomData::<(WotsCSha3W16, Sha3_256)>)]
 fn fallback_uses_the_selected_hash<V: Variant, H: Hasher<Digest = V::Digest>>(
     #[case] _suite: PhantomData<(V, H)>,
@@ -122,7 +126,7 @@ fn fallback_uses_the_selected_hash<V: Variant, H: Hasher<Digest = V::Digest>>(
     let vote = schemes[0].sign_after(timeout(1), 0).unwrap();
     let cert = verifier.assemble(non_empty![vote], &Sequential).unwrap();
     let Certificate::Wots(proof) = prover.prove(cert).unwrap() else {
-        panic!("expected a pure WOTS+C light certificate");
+        panic!("light certificate must be pure WOTS+C");
     };
     let wots = wots_c::LightVerifier::<ed25519::PublicKey, V, Tree>::new(&primary, tree);
     assert!(wots.verify_certificate(&mut rng, timeout(1), &proof, &Sequential));
@@ -186,6 +190,8 @@ fn assigned_slots_allow_late_votes_and_exclude_conflicts() {
         assert!(verifier.verify_attestation(&mut rng, subject, &att, &Sequential));
         assert!(verifier.sign_after(subject, 0).is_none());
     }
+
+    // View 0 and other epochs have no route, so signing must return None.
     assert!(voter.sign_after(timeout(0), 0).is_none());
     assert!(
         voter
@@ -199,8 +205,8 @@ fn assigned_slots_allow_late_votes_and_exclude_conflicts() {
     );
 }
 
-/// WOTS+C and fallback certificates verify on both full and light paths and reject mismatched
-/// subjects, epochs, and namespaces.
+/// WOTS+C and fallback certificates verify on both full and light paths, reject a different view,
+/// and reject a mismatched roster commitment.
 #[test]
 fn certificates_verify_across_views_and_reject_mismatched_subjects() {
     let Fixture {
@@ -442,8 +448,7 @@ fn counter_counts_each_identity_once_across_both_schemes() {
     let light = Light::new(NS, EPOCH, Policy::Counter, prover.checkpoint());
 
     // Validators 0 and 1 registered WOTS+C roots, and validators 2 and 3 registered only fallback
-    // keys. A quorum of two WOTS+C votes and one fallback vote must verify on the full and light
-    // paths.
+    // keys.
     let p1 = proposal(1);
     let subject = Subject::Notarize { proposal: &p1 };
     let a = schemes[0].sign_after(subject, 0).unwrap();
@@ -453,7 +458,7 @@ fn counter_counts_each_identity_once_across_both_schemes() {
     assert!(matches!(b.signature.get(), Some(Proof::Wots(s)) if s.slot == 0));
     assert!(matches!(c.signature.get(), Some(Proof::Fallback(_))));
 
-    // Assemble and verify the mixed quorum, then check shrinking eligibility.
+    // A quorum of two WOTS+C votes and one fallback vote must assemble and verify.
     let mixed = verifier
         .optimistic_assemble(
             &mut rng,
@@ -467,6 +472,8 @@ fn counter_counts_each_identity_once_across_both_schemes() {
 
     // Both registered WOTS+C validators already signed, so no third WOTS+C vote can exist.
     assert!(!verifier.is_shrinkable(subject, &mixed));
+
+    // With a third registered WOTS+C validator, the same mix is shrinkable.
     let three_reg = partial_committee(Policy::Counter, 3);
     let mixed_three = three_reg
         .verifier
@@ -480,6 +487,8 @@ fn counter_counts_each_identity_once_across_both_schemes() {
         )
         .unwrap();
     assert!(three_reg.verifier.is_shrinkable(subject, &mixed_three));
+
+    // The mixed certificate must fit the size bounds, decode, and verify on the light path.
     let wire = mixed.encode();
     assert!(wire.len() <= TestScheme::max_certificate_size(4));
     let decoded = <TestScheme as Verifier>::Certificate::decode_cfg(wire, &4).unwrap();
@@ -505,7 +514,7 @@ fn counter_counts_each_identity_once_across_both_schemes() {
 
     // Bypass assembly to check overlapping signers, a missing vote and invalid signatures.
     let Certificate::Hybrid(mixed_wots, mixed_fb) = &mixed else {
-        panic!("expected a hybrid certificate");
+        panic!("certificate must be hybrid");
     };
     let other = schemes[0].fallback.sign(subject).unwrap();
     let overlap = Certificate::Hybrid(
@@ -569,7 +578,6 @@ fn counter_counts_each_identity_once_across_both_schemes() {
 #[case::assigned(Policy::Assigned)]
 // Counter-ordered slot schedule.
 #[case::counter(Policy::Counter)]
-#[test]
 fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
     let mut rng = test_rng();
 
@@ -628,8 +636,7 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
     let proof = prover.prove(shrunk_fb).unwrap();
     assert!(light.verify_certificate(&mut rng, subject, &proof, &Sequential));
 
-    // With partial registration, an unregistered validator's WOTS+C vote must fail full
-    // verification, assembly, proving and light verification.
+    // With partial registration, an unregistered validator's WOTS+C vote must fail verification.
     let full = committee(policy);
     let partial = partial_committee(policy, 2);
     let fake_wots_from_2 = full.schemes[2].sign_after(subject, 0).unwrap();
@@ -643,6 +650,8 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
         &fake_wots_from_2,
         &Sequential
     ));
+
+    // Assembly must reject the unregistered signer before counting votes.
     let v0 = partial.schemes[0].sign_after(subject, 0).unwrap();
     let v1 = partial.schemes[1].sign_after(subject, 0).unwrap();
     assert!(matches!(
@@ -651,6 +660,8 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
             .assemble(non_empty![v0.clone(), v1.clone(), fake_wots_from_2.clone()], &Sequential),
         Err(AssemblyError::MalformedSignature(p)) if p == Participant::new(2)
     ));
+
+    // Bypass assembly and confirm full verification and partial proving reject the forged quorum.
     let forged_wots = wots_certificate(4, &[v0, v1, fake_wots_from_2]);
     let forged_cert = Certificate::Wots(forged_wots);
     assert!(
@@ -660,6 +671,8 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
     );
     let partial_prover = partial.verifier.prover(&Sequential).unwrap();
     assert!(partial_prover.prove(forged_cert.clone()).is_none());
+
+    // A full-roster proof cannot open the partial checkpoint.
     let full_prover = full.verifier.prover(&Sequential).unwrap();
     let partial_light = Light::new(NS, EPOCH, policy, partial_prover.checkpoint());
     let full_light_proof = full_prover.prove(forged_cert).unwrap();
@@ -704,8 +717,8 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
         .unwrap()
     };
 
-    // Construction must reject a key and tree from different participants, a prefix tree, a tree
-    // for an unregistered validator, duplicate roots and duplicate fallback keys.
+    // Local signer construction must reject a mismatched key and tree, a prefix tree, or a tree
+    // for an unregistered validator.
     let full_regs = regs(Some(tree_full(2).roots()), Some(other.roots()));
     assert!(
         TestScheme::signer(
@@ -740,6 +753,8 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
         )
         .is_none()
     );
+
+    // Committee construction must reject duplicate WOTS+C root sets.
     assert!(
         TestScheme::verifier(
             NS,
@@ -749,6 +764,8 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
         )
         .is_none()
     );
+
+    // Fallback keys must stay unique even when no validator registers WOTS+C roots.
     let dup_fallback = Map::try_from([
         (
             names[0].clone(),
@@ -768,8 +785,7 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
     .unwrap();
     assert!(TestScheme::verifier(NS, EPOCH, policy, dup_fallback).is_none());
 
-    // A validator that lost its WOTS+C state must be able to restart without a tree. Replaying its
-    // old WOTS+C vote must not pin the journal, and new votes must use the fallback key.
+    // Spend one slot before losing the local WOTS+C tree.
     let with_tree = TestScheme::signer(
         NS,
         EPOCH,
@@ -782,6 +798,7 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
     let old_wots = with_tree.sign_after(timeout(1), 0).unwrap();
     assert!(matches!(old_wots.signature.get(), Some(Proof::Wots(_))));
 
+    // Restart without a tree. Replay must not pin the journal, and new votes use the fallback key.
     let lost_state =
         TestScheme::signer(NS, EPOCH, policy, full_regs.clone(), None, keys[0].clone()).unwrap();
     assert_eq!(lost_state.next_slot(), None);
@@ -798,7 +815,6 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
 #[case::assigned(Policy::Assigned)]
 // Counter-ordered slot schedule.
 #[case::counter(Policy::Counter)]
-#[test]
 fn assembly_prefers_wots_and_skips_fallback(#[case] policy: Policy) {
     let Fixture {
         schemes, verifier, ..
@@ -913,7 +929,6 @@ fn assembly_prefers_wots_and_skips_fallback(#[case] policy: Policy) {
 #[case::assigned(Policy::Assigned)]
 // Counter-ordered slot schedule.
 #[case::counter(Policy::Counter)]
-#[test]
 fn shrink_prefers_wots_and_reports_invalid(#[case] policy: Policy) {
     let Fixture {
         schemes, verifier, ..
@@ -987,7 +1002,7 @@ fn shrink_prefers_wots_and_reports_invalid(#[case] policy: Policy) {
     // A certificate with a WOTS+C quorum and a surplus fallback signature must shrink without local
     // votes.
     let Certificate::Wots(pure_wots) = &pure else {
-        panic!("expected a pure WOTS+C certificate");
+        panic!("certificate must be pure WOTS+C");
     };
     let bloated = Certificate::Hybrid(
         pure_wots.clone(),
@@ -1037,7 +1052,7 @@ fn shrink_prefers_wots_and_reports_invalid(#[case] policy: Policy) {
     assert!(invalid.is_empty());
     assert_eq!(untouched, mixed);
 
-    // Assembly must reject a decoded WOTS+C vote whose slot is out of range.
+    // Assembly must reject an in-memory WOTS+C vote whose slot is out of range.
     let w0_valid = schemes[0].sign_after(timeout(3), 0).unwrap();
     let Proof::Wots(mut oob_vote) = w0_valid.signature.get().unwrap().clone() else {
         panic!("the vote must be a WOTS+C signature");
@@ -1055,6 +1070,8 @@ fn shrink_prefers_wots_and_reports_invalid(#[case] policy: Policy) {
     );
 }
 
+/// Corrupting one lazily decoded WOTS+C attestation must leave the adjacent fallback attestation
+/// valid.
 #[test]
 fn lazy_attestations_keep_adjacent_signatures_separate() {
     let Fixture {
@@ -1079,6 +1096,8 @@ fn lazy_attestations_keep_adjacent_signatures_separate() {
     assert!(verifier.verify_attestation(&mut rng, timeout(9), &second, &Sequential));
 }
 
+/// WOTS+C votes keep their own width beside SLH-DSA fallback votes, unknown tags fail before
+/// reading payloads, and size bounds stay positive at `u32::MAX`.
 #[test]
 fn slh_dsa_fallback_keeps_wots_votes_unpadded() {
     type SlhScheme =
@@ -1123,7 +1142,7 @@ fn slh_dsa_fallback_keeps_wots_votes_unpadded() {
         Err(Error::InvalidEnum(3))
     ));
 
-    // Size bounds saturate at u32::MAX participants.
+    // Both size bounds must remain positive without overflowing at u32::MAX participants.
     assert!(
         Scheme::<
             ed25519::PublicKey,
@@ -1144,10 +1163,10 @@ fn slh_dsa_fallback_keeps_wots_votes_unpadded() {
     );
 }
 
-/// Checks that [Prover::new] works from public registrations alone, that [LightVerifier] and
-/// [Scheme] expose matching metadata and checkpoints, that batched light verification accepts
-/// pure WOTS+C, pure fallback and hybrid certificates while rejecting mismatched subjects, and
-/// that unbundled proof batches verify against [wots_c::LightVerifier].
+/// Checks that [Prover::new] and [Scheme::prover] produce matching checkpoints, that
+/// [LightVerifier] and [Scheme] expose their epoch and policy metadata, that batched light
+/// verification handles pure and hybrid certificates, and that unbundled proof batches verify
+/// against [wots_c::LightVerifier].
 #[test]
 fn standalone_prover_and_batched_light_verification() {
     // Build deterministic registrations, WOTS+C trees and fallback keys for four validators.
@@ -1181,7 +1200,7 @@ fn standalone_prover_and_batched_light_verification() {
         roster_commitment::<WotsCBlake3W16>(prover.roster())
     );
 
-    // Open a full verifier and check that its metadata and checkpoint match the prover.
+    // Check the verifier's epoch and policy, and confirm its prover produces the same checkpoint.
     let verifier =
         TestScheme::verifier(NS, EPOCH, Policy::Assigned, registrations.clone()).unwrap();
     assert_eq!(verifier.epoch(), EPOCH);
@@ -1243,7 +1262,7 @@ fn standalone_prover_and_batched_light_verification() {
         NS,
         EPOCH,
         Policy::Assigned,
-        registrations.clone(),
+        registrations,
         None,
         ed25519::PrivateKey::from_seed(202),
     )
