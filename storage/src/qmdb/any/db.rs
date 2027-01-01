@@ -14,7 +14,14 @@ use crate::{
         contiguous::{Contiguous, Mutable},
     },
     merkle::{Family, Location, Proof},
-    qmdb::{Error, bitmap::fill_from, chain::Commitment, metrics::Metrics, operation::KeyConfig},
+    qmdb::{
+        Error,
+        bitmap::fill_from,
+        candidate::{self, Buckets, Candidate, Reads, same_position},
+        chain::Commitment,
+        metrics::Metrics,
+        operation::KeyConfig,
+    },
 };
 use commonware_codec::{Codec, CodecShared};
 use commonware_cryptography::Hasher;
@@ -27,38 +34,23 @@ use core::{
     future::Future,
     num::{NonZeroU64, NonZeroUsize},
 };
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
-/// One shard's output from the fused [`Db::get_many_map`] path: mapped results for the shard's
-/// keys plus `(global key index, position)` pairs for page-cache misses.
-type ShardReads<T> = (Vec<Option<T>>, Vec<(usize, u64)>);
+/// A crowded shard defers its input range before reading any journal pages.
+/// The caller can then visit its buckets once across all shards.
+type ShardReads<T> = Result<(Vec<Option<T>>, Vec<Candidate>), Range<usize>>;
 
-/// Whether two `(key index, position)` candidates share a position.
-const fn same_position(a: &(usize, u64), b: &(usize, u64)) -> bool {
-    a.1 == b.1
-}
-
-/// Collapse position-sorted `(key index, position)` candidates into deduplicated positions.
-fn dedup_positions(candidates: &[(usize, u64)]) -> Vec<u64> {
-    let mut positions = Vec::with_capacity(candidates.len());
-    positions.extend(candidates.chunk_by(same_position).map(|group| group[0].1));
-    positions
-}
-
-/// Match the operations read for the deduplicated positions of position-sorted
-/// `(key index, position)` candidates back to those candidates, filling each unresolved key
-/// slot whose operation carries its exact key. `ops` yields one slot per deduplicated
-/// position, in order: the operation read there, or `None` when the page cache could not
-/// serve it, which is reported to `on_miss` with each candidate's key index and position.
+/// Match each operation to its group of slots. On a cache miss, preserve
+/// every slot in the group for a single batched read of the position.
 fn match_read_ops<F: Family, U: Update, T>(
     keys: &[impl Borrow<U::Key>],
-    candidates: &[(usize, u64)],
+    candidates: &[Candidate],
     ops: impl Iterator<Item = Option<Operation<F, U>>>,
     map: &impl Fn(U, Location<F>) -> T,
     results: &mut [Option<T>],
     mut on_miss: impl FnMut(usize, u64),
 ) {
-    for (group, op) in candidates.chunk_by(same_position).zip(ops) {
+    for (op, group) in ops.zip(candidates.chunk_by(same_position)) {
         let pos = group[0].1;
         let Some(op) = op else {
             for &(key_idx, _) in group {
@@ -70,9 +62,8 @@ fn match_read_ops<F: Family, U: Update, T>(
             unreachable!("location does not reference update operation. loc={pos}");
         };
 
-        // The candidates sharing this position match the update only for repeated input
-        // keys. Defer each match so every slot but the last takes a clone and the last
-        // takes the update itself.
+        // Several slots can match one update when a key repeats. Defer each
+        // assignment so the last matching slot can take ownership.
         let loc = Location::new(pos);
         let mut pending = None;
         for &(key_idx, _) in group {
@@ -90,11 +81,11 @@ fn match_read_ops<F: Family, U: Update, T>(
 }
 
 /// Batch read `keys`, which must not be empty, through `index` and `reader`, mapping each
-/// matched update through `map` along with the location it was read from. A key repeated in
-/// `keys` receives a clone of its update in every slot but the last.
+/// matched update through `map` along with its location. A repeated key receives
+/// a result in every slot.
 ///
-/// Positions the page cache holds are served without awaiting, split across `strategy` when the
-/// batch is large enough. One batched read then serves the rest.
+/// Shards probe the page cache without awaiting. Batched reads serve the remaining
+/// positions and any shards that deferred their crowded buckets.
 pub(crate) async fn read_many_map<F, R, I, U, S, T>(
     index: &I,
     reader: &R,
@@ -110,21 +101,31 @@ where
     S: Strategy,
     T: Send,
 {
-    // One fused pass resolves everything the page cache can serve: probe the index, sort
-    // candidate locations, read cached operations, and match them back to keys, collecting
-    // misses. The strategy policy decides per batch size whether the pass runs on the
-    // calling thread or sharded across the pool.
-    let (mut results, mut misses) =
+    // Keep the fused index and cache probe for ordinary batches. A worker
+    // retains scratch space proportional to the number of keys it was given.
+    let (mut results, misses, crowded) =
         strategy.run_batches(keys.len(), NonZeroUsize::MIN, 1, |batches| {
-            let mut shards = batches
-                .map_collect_vec(
-                    |ranges| ranges,
-                    |range| resolve_cached(index, reader, &keys[range.clone()], &map, range.start),
-                )
-                .into_iter();
+            let shards = batches.map_collect_vec(
+                |ranges| ranges,
+                |range| resolve_cached(index, reader, &keys[range.clone()], &map, range.start),
+            );
 
-            // The first shard's vectors are kept and the rest appended, so a whole-input
-            // run moves nothing and a split run reserves the results buffer once.
+            // Gather large buckets once across all deferred shards.
+            let mut crowded = None;
+            let mut shards = shards.into_iter().map(|shard| {
+                shard.unwrap_or_else(|range| {
+                    let buckets = crowded.get_or_insert_with(Buckets::default);
+                    for key in &keys[range.clone()] {
+                        buckets.gather(index.get(key.borrow().as_ref()).map(|loc| **loc));
+                    }
+                    (
+                        core::iter::repeat_with(|| None).take(range.len()).collect(),
+                        Vec::new(),
+                    )
+                })
+            });
+
+            // Keep the first shard's buffers so a whole-input run moves nothing.
             let (mut results, mut misses) = shards
                 .next()
                 .expect("run_batches must supply a batch for nonempty keys");
@@ -133,37 +134,57 @@ where
                 results.extend(shard_results);
                 misses.extend(shard_misses);
             }
-            (results, misses)
+            (results, misses, crowded)
         });
+
+    // A cold position can occur in both an ordinary and a deferred shard.
+    if let Some(Buckets { mut positions, .. }) = crowded {
+        positions.extend(misses.into_iter().map(|(_, pos)| pos));
+        candidate::read_crowded(
+            reader,
+            keys,
+            positions,
+            &mut results,
+            |op| match op {
+                Operation::Update(data) => data.key(),
+                _ => unreachable!("location does not reference an update"),
+            },
+            |op, pos| match op {
+                Operation::Update(data) => map(data, Location::new(pos)),
+                _ => unreachable!("location does not reference an update"),
+            },
+        )
+        .await?;
+        return Ok(results);
+    }
     if misses.is_empty() {
         return Ok(results);
     }
 
-    // Shard probes have already served their hits. One batched read serves the remaining
-    // candidates, reading each distinct missed position once.
-    misses.sort_unstable_by_key(|&(_, pos)| pos);
-    let positions = dedup_positions(&misses);
-    let ops = reader.read_many(&positions).await?;
-    assert_eq!(
-        ops.len(),
-        positions.len(),
-        "read_many returns one operation per position"
-    );
-    match_read_ops(
-        keys,
-        &misses,
-        ops.into_iter().map(Some),
-        &map,
-        &mut results,
-        |_, pos| unreachable!("read_many returns one operation per position, pos={pos}"),
-    );
+    // A few extra positions can span reads without losing their request slots.
+    let reads = Reads::new(misses, keys.len());
+    for (chunk, slots) in reads.chunks() {
+        let ops = reader.read_many(chunk).await?;
+        assert_eq!(
+            ops.len(),
+            chunk.len(),
+            "read_many returns one operation per position"
+        );
+        match_read_ops(
+            keys,
+            slots,
+            ops.into_iter().map(Some),
+            &map,
+            &mut results,
+            |_, pos| unreachable!("read_many returns one operation per position, pos={pos}"),
+        );
+    }
     Ok(results)
 }
 
 /// Probe the index for `keys`, serve page-cache hits synchronously, and match them back to
-/// keys. Returns per-key results plus `(base + key index, position)` pairs for positions
-/// the cache could not serve. A miss is recorded even when its key already resolved so the
-/// fallback read still validates the position.
+/// keys. A miss is recorded even when its key already resolved so the fallback
+/// read still validates the position.
 fn resolve_cached<F, R, I, U, T>(
     index: &I,
     reader: &R,
@@ -178,34 +199,44 @@ where
     U: Update,
     T: Send,
 {
-    // Probe the in-memory index with the bytes a write indexes each key by. Each key may map
-    // to multiple locations due to hash collisions.
-    let mut candidates: Vec<(usize, u64)> = Vec::with_capacity(keys.len());
-    index.get_many(keys.iter().map(Borrow::borrow), |key_idx, &loc| {
-        candidates.push((key_idx, *loc))
+    // Do not materialize a large bucket independently on every worker.
+    // Defer the shard before reading any pages if its candidates exceed the budget.
+    let limit = candidate::limit(keys.len());
+    let mut candidates = Vec::with_capacity(keys.len());
+    let mut crowded = false;
+    index.get_many(keys.iter().map(Borrow::borrow), |slot, &loc| {
+        if candidates.len() == limit {
+            crowded = true;
+        } else {
+            candidates.push((slot, *loc));
+        }
     });
 
-    // Sort by position and deduplicate for the batched cache read.
-    candidates.sort_unstable_by_key(|&(_, pos)| pos);
-    let positions = dedup_positions(&candidates);
+    if crowded {
+        return Err(base..base + keys.len());
+    }
 
-    let served = reader.try_read_many_sync(&positions);
-    assert_eq!(
-        served.len(),
-        positions.len(),
-        "try_read_many_sync returns one slot per position"
-    );
+    // Retain the global slots of every position the cache declined.
+    let reads = Reads::new(candidates, keys.len());
     let mut results: Vec<Option<T>> = (0..keys.len()).map(|_| None).collect();
-    let mut misses: Vec<(usize, u64)> = Vec::new();
-    match_read_ops(
-        keys,
-        &candidates,
-        served.into_iter(),
-        map,
-        &mut results,
-        |key_idx, pos| misses.push((base + key_idx, pos)),
-    );
-    (results, misses)
+    let mut misses = Vec::new();
+    for (chunk, slots) in reads.chunks() {
+        let served = reader.try_read_many_sync(chunk);
+        assert_eq!(
+            served.len(),
+            chunk.len(),
+            "try_read_many_sync returns one slot per position"
+        );
+        match_read_ops(
+            keys,
+            slots,
+            served.into_iter(),
+            map,
+            &mut results,
+            |key_idx, pos| misses.push((base + key_idx, pos)),
+        );
+    }
+    Ok((results, misses))
 }
 
 /// Append `position` to `positions`, sorting and deduplicating the buffer first if it is full. The
@@ -222,7 +253,7 @@ where
 /// full        | c a d b e a c b |
 /// compacted   | a b c d e . . . . . . . . . . . |     more than half full: double it
 /// ```
-pub(super) fn push_position(positions: &mut Vec<u64>, position: u64) {
+pub(super) fn push_position<T: Ord>(positions: &mut Vec<T>, position: T) {
     if positions.len() == positions.capacity() {
         positions.sort_unstable();
         positions.dedup();
@@ -529,8 +560,8 @@ where
     }
 
     /// Like [`Self::get_many`] but maps each matched update through `map`, which takes the
-    /// update by value along with the committed location it was read from. A key repeated in
-    /// `keys` receives a clone of its update in every slot but the last.
+    /// update by value along with its committed location. Each matching request gets
+    /// an owned update, including repeated keys.
     pub(crate) async fn get_many_map<T: Send>(
         &self,
         keys: &[impl Borrow<U::Key> + Sync],
@@ -951,9 +982,144 @@ mod tests {
     use crate::{
         index::{ordered, partitioned, unordered},
         merkle::mmr,
+        qmdb::any::{
+            test::{colliding_digest, fixed_db_config, fixed_db_config_with_strategy},
+            unordered::fixed,
+        },
         translator::{OneCap, TwoCap},
     };
-    use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+    use commonware_cryptography::{Sha256, sha256::Digest};
+    use commonware_parallel::{Sequential, mocks::Explorer};
+    use commonware_runtime::{Runner as _, Strategizer as _, Supervisor as _, deterministic};
+    use commonware_utils::NZUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_repeated_key_keeps_direct_slots() {
+        struct Query<'a>(Digest, &'a AtomicUsize);
+        impl Borrow<Digest> for Query<'_> {
+            fn borrow(&self) -> &Digest {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                &self.0
+            }
+        }
+
+        deterministic::Runner::default().start(|context| async move {
+            // Give each distinct key its own bucket.
+            type TestDb = fixed::Db<
+                mmr::Family,
+                deterministic::Context,
+                Digest,
+                Digest,
+                Sha256,
+                OneCap,
+                Sequential,
+            >;
+            let config = fixed_db_config::<OneCap>("direct-slots");
+            let db = TestDb::init(context, config, None).await.unwrap();
+            let keys: Vec<_> = (0..64).map(|i| colliding_digest(i, 0)).collect();
+            let batch = keys
+                .iter()
+                .fold(db.new_batch(), |batch, &key| batch.write(key, Some(key)));
+            let batch = batch.merkleize(&db).await.unwrap();
+            let db = db.apply_batch(batch).await.unwrap();
+
+            // One duplicate needs no full-key comparisons between unrelated requests.
+            let borrows = AtomicUsize::new(0);
+            let queries: Vec<_> = keys
+                .iter()
+                .chain([&keys[3]])
+                .map(|&key| Query(key, &borrows))
+                .collect();
+            let values = db.get_many(&queries).await.unwrap();
+            assert!(values.iter().copied().eq(queries.iter().map(|q| Some(q.0))));
+
+            // Each slot supplies its key to the index and to the exact match.
+            let count = borrows.load(Ordering::Relaxed);
+            assert!(count <= 2 * queries.len(), "{count} key accesses");
+
+            // Repeated pairs span groups. The first slot of the next group
+            // must still see its operation.
+            let repeated: Vec<_> = keys.iter().chain(&keys).copied().collect();
+            let values = db.get_many(&repeated).await.unwrap();
+            assert!(values.into_iter().eq(repeated.into_iter().map(Some)));
+
+            // One extra record needs one extra comparison, even when its
+            // position pushes the journal read into a second group.
+            let sibling = colliding_digest(1, 1);
+            let batch = db.new_batch().write(sibling, Some(sibling));
+            let batch = batch.merkleize(&db).await.unwrap();
+            let db = db.apply_batch(batch).await.unwrap();
+            borrows.store(0, Ordering::Relaxed);
+            let values = db.get_many(&queries[..keys.len()]).await.unwrap();
+            assert!(values.into_iter().eq(keys.iter().copied().map(Some)));
+            let count = borrows.load(Ordering::Relaxed);
+            assert!(count <= 2 * keys.len() + 1, "{count} key accesses");
+        });
+    }
+
+    #[test]
+    fn shared_bucket_bounds_cold_read_candidates() {
+        deterministic::Runner::default().start(|context| async move {
+            // Seed a crowded bucket and two singletons, then evict their journal pages.
+            type TestDb = fixed::Db<
+                mmr::Family,
+                deterministic::Context,
+                Digest,
+                Digest,
+                Sha256,
+                OneCap,
+                Explorer,
+            >;
+            let strategy = Explorer::parallel(&context.strategy(NZUsize!(4)));
+            let config = fixed_db_config_with_strategy::<OneCap, _>("cold-candidates", strategy);
+            let cache = config.log.page_cache.clone();
+            let db = TestDb::init(context, config, None).await.unwrap();
+            let keys: Vec<_> = (0..64).map(|i| colliding_digest(1, i)).collect();
+            let seed = keys
+                .iter()
+                .fold(db.new_batch(), |batch, &key| batch.write(key, Some(key)));
+            let single = colliding_digest(2, 0);
+            let other = colliding_digest(3, 0);
+            let seed = seed
+                .write(single, Some(single))
+                .write(other, Some(other))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let db = db.apply_batch(seed).await.unwrap().sync().await.unwrap();
+            cache.clear();
+
+            // Probe both present and absent keys, including repeated slots.
+            let mut queries = keys.clone();
+            queries.extend([keys[0], colliding_digest(1, 100), keys[0]]);
+            for (base, chunk) in queries.chunks(16).enumerate() {
+                let start = base * 16;
+                let shard = resolve_cached(
+                    &db.index,
+                    &db.log,
+                    chunk,
+                    &|data, _| data.into_value(),
+                    start,
+                );
+                assert!(matches!(shard, Err(range) if range == (start..start + chunk.len())));
+            }
+
+            // The merged read matches full keys and scatters repeats back to their slots.
+            let mut expected: Vec<_> = keys.iter().copied().map(Some).collect();
+            expected.extend([Some(keys[0]), None, Some(keys[0])]);
+            assert_eq!(db.get_many(&queries).await.unwrap(), expected);
+
+            // The two kinds of shard share one cold position. Only the last
+            // shard requests the other singleton.
+            cache.clear();
+            let mut mixed = vec![single; 64];
+            mixed[1] = keys[3];
+            mixed[63] = other;
+            let values = db.get_many(&mixed).await.unwrap();
+            assert!(values.into_iter().eq(mixed.into_iter().map(Some)));
+        });
+    }
 
     /// Check [key_positions] over an empty `index` that translates keys to their first two bytes.
     fn check_key_positions(mut index: impl UnorderedIndex<Value = Location<mmr::Family>>) {

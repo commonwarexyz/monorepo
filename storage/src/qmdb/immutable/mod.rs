@@ -2472,6 +2472,10 @@ pub(super) mod tests {
         // The floor retires key1 from reads, and it stays indexed until it is pruned.
         assert_eq!(db.get(&key1).await.unwrap(), None);
         assert_eq!(db.get(&key2).await.unwrap(), Some(v2));
+        assert_eq!(
+            db.get_many(&[key2, key1, key3, key2]).await.unwrap(),
+            [Some(v2), None, Some(v3), Some(v2)]
+        );
         assert_eq!(db.index.len(), 3);
 
         // Prune past the first Set (loc 1). With items_per_section=1, pruning to loc 2 removes
@@ -3802,6 +3806,24 @@ pub(super) mod tests {
 
         let results = db.get_many(&[&key, &k_missing, &key, &key]).await.unwrap();
         assert_eq!(results, vec![Some(value), None, Some(value), Some(value)]);
+
+        // Retire the original key while its position still shares a crowded bucket.
+        let mut batch = db.new_batch();
+        let mut live = key;
+        for i in 2..=42 {
+            live.0[31] = i;
+            batch = batch.set(live, live);
+        }
+        let batch = batch
+            .with_inactivity_floor(Location::new(3))
+            .merkleize(&db)
+            .await
+            .unwrap();
+        let db = db.apply_batch(batch).await.unwrap();
+        assert_eq!(
+            db.get_many(&[live, key, k_missing, live]).await.unwrap(),
+            [Some(live), None, None, Some(live)]
+        );
 
         db.destroy().await.unwrap();
     }

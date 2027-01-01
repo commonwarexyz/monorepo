@@ -8,7 +8,9 @@ use crate::{
     },
     merkle::{Family, Location, Proof},
     qmdb::{
-        Error, chain,
+        Error,
+        candidate::{self, Buckets, Reads, same_position},
+        chain,
         metrics::Metrics,
         operation::{Committable as _, Key, KeyConfig},
         sync::source,
@@ -283,6 +285,26 @@ where
         self.get_many_from(keys, self.inactivity_floor_loc).await
     }
 
+    /// Stop before repeated probes can multiply the candidate buffer.
+    fn direct_candidates(&self, keys: &[impl Borrow<K>], floor: Location<F>) -> Option<Reads> {
+        // Match only positions at or above the batch floor.
+        let mut candidates = Vec::with_capacity(keys.len());
+        let limit = candidate::limit(keys.len());
+        for (slot, key) in keys.iter().enumerate() {
+            for pos in self.index.get(key.borrow().as_ref()) {
+                if pos < *floor {
+                    continue;
+                }
+                if candidates.len() == limit {
+                    return None;
+                }
+                candidates.push((slot, pos));
+            }
+        }
+
+        Some(Reads::new(candidates, keys.len()))
+    }
+
     /// Batch read multiple keys, ignoring operations below `floor`.
     pub(crate) async fn get_many_from(
         &self,
@@ -296,59 +318,62 @@ where
         let _timer = self.metrics.get_many_timer();
         self.metrics.get_many_calls.inc();
         self.metrics.lookups_requested.inc_by(keys.len() as u64);
-        let mut candidates: Vec<(usize, u64)> = Vec::with_capacity(keys.len());
         let mut results: Vec<Option<V::Value>> = vec![None; keys.len()];
 
-        // Every location at or above `floor` whose translated key matches a requested key is a
-        // candidate for it, including collisions. They are read in one batch below, each location
-        // once, and resolved by comparing full keys.
-        for (key_idx, key) in keys.iter().enumerate() {
-            for loc in self.index.get(key.borrow().as_ref()) {
-                if loc < *floor {
-                    continue;
-                }
-                candidates.push((key_idx, loc));
-            }
-        }
-
-        if candidates.is_empty() {
-            return Ok(results);
-        }
-
-        candidates.sort_unstable_by_key(|&(_, pos)| pos);
-
-        let same_pos = |a: &(usize, u64), b: &(usize, u64)| a.1 == b.1;
-        let mut positions: Vec<u64> = Vec::with_capacity(candidates.len());
-        positions.extend(candidates.chunk_by(same_pos).map(|group| group[0].1));
-
-        let ops = self.journal.read_many(&positions).await?;
-        assert_eq!(
-            ops.len(),
-            positions.len(),
-            "read_many returns one operation per position"
-        );
-
-        for (op, group) in ops.into_iter().zip(candidates.chunk_by(same_pos)) {
-            let Operation::Set(k, v) = op else {
-                unreachable!(
-                    "location does not reference set operation. loc={}",
-                    group[0].1
+        // Collect crowded buckets once, excluding every retired position.
+        let Some(reads) = self.direct_candidates(keys, floor) else {
+            let mut buckets = Buckets::default();
+            for k in keys {
+                buckets.gather(
+                    self.index
+                        .get(k.borrow().as_ref())
+                        .filter(|&pos| pos >= *floor),
                 );
-            };
-            let mut pending = None;
-            for &(key_idx, _) in group {
-                if results[key_idx].is_some() || &k != keys[key_idx].borrow() {
-                    continue;
-                }
-                if let Some(prev) = pending.replace(key_idx) {
-                    results[prev] = Some(v.clone());
-                }
             }
-            if let Some(last) = pending {
-                results[last] = Some(v);
+            candidate::read_crowded(
+                &self.journal,
+                keys,
+                buckets.positions,
+                &mut results,
+                |op| op.key().expect("location does not reference a set"),
+                |op, _| match op {
+                    Operation::Set(_, value) => value,
+                    _ => unreachable!("location does not reference a set"),
+                },
+            )
+            .await?;
+            return Ok(results);
+        };
+
+        // Each operation serves every matching request in its group.
+        for (chunk, slots) in reads.chunks() {
+            let ops = self.journal.read_many(chunk).await?;
+            assert_eq!(
+                ops.len(),
+                chunk.len(),
+                "read_many returns one operation per position"
+            );
+            for (op, group) in ops.into_iter().zip(slots.chunk_by(same_position)) {
+                let Operation::Set(k, v) = op else {
+                    unreachable!(
+                        "location does not reference set operation. loc={}",
+                        group[0].1
+                    );
+                };
+                let mut pending = None;
+                for &(key_idx, _) in group {
+                    if results[key_idx].is_some() || &k != keys[key_idx].borrow() {
+                        continue;
+                    }
+                    if let Some(prev) = pending.replace(key_idx) {
+                        results[prev] = Some(v.clone());
+                    }
+                }
+                if let Some(last) = pending {
+                    results[last] = Some(v);
+                }
             }
         }
-
         Ok(results)
     }
 
